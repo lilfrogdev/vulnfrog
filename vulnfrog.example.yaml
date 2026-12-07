@@ -49,3 +49,5 @@ agent:
     - "/etc/nginx/**/*.conf"
   logs_enabled: false     # opt-in log shipping
   logs_interval: 60s
+  ebpf_enabled: false     # opt-in runtime detection (CAP_BPF + CAP_PERFMON)
+  runtime_interval: 30s

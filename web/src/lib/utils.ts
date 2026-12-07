@@ -91,6 +91,8 @@ export function categoryLabel(category: string): string {
       return 'FIM'
     case 'logs':
       return 'Logs'
+    case 'runtime':
+      return 'Runtime'
     default:
       return category
   }

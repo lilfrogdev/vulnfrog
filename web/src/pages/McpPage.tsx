@@ -74,6 +74,8 @@ const MCP_TOOLS: { name: string; scope: 'read' | 'write' }[] = [
   { name: 'export_poam', scope: 'read' },
   { name: 'query_security_logs', scope: 'read' },
   { name: 'get_fim_status', scope: 'read' },
+  { name: 'get_runtime_summary', scope: 'read' },
+  { name: 'query_runtime_events', scope: 'read' },
   { name: 'create_enrollment_token', scope: 'write' },
   { name: 'suppress_finding', scope: 'write' },
   { name: 'unsuppress_finding', scope: 'write' },

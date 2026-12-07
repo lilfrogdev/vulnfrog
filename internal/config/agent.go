@@ -25,17 +25,25 @@ type AgentConfig struct {
 	LogsEnabled       bool              `yaml:"logs_enabled"`
 	LogsInterval      time.Duration     `yaml:"logs_interval"`
 	LogCursorFile     string            `yaml:"log_cursor_file"`
+	EBPFEnabled       bool              `yaml:"ebpf_enabled"`
+	RuntimeInterval   time.Duration     `yaml:"runtime_interval"`
 }
 
 type agentYAML struct {
 	AgentConfig `yaml:",inline"`
-	Logs        *agentLogsYAML `yaml:"logs"`
+	Logs        *agentLogsYAML    `yaml:"logs"`
+	Runtime     *agentRuntimeYAML `yaml:"runtime"`
 }
 
 type agentLogsYAML struct {
 	Enabled    *bool          `yaml:"enabled"`
 	Interval   *time.Duration `yaml:"interval"`
 	CursorFile string         `yaml:"cursor_file"`
+}
+
+type agentRuntimeYAML struct {
+	Enabled  *bool          `yaml:"enabled"`
+	Interval *time.Duration `yaml:"interval"`
 }
 
 func DefaultAgentConfig() AgentConfig {
@@ -49,6 +57,8 @@ func DefaultAgentConfig() AgentConfig {
 		Tags:              map[string]string{},
 		LogsEnabled:       false,
 		LogsInterval:      60 * time.Second,
+		EBPFEnabled:       false,
+		RuntimeInterval:   30 * time.Second,
 	}
 }
 
@@ -90,6 +100,14 @@ func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
 		}
 		if logs.CursorFile != "" {
 			dst.LogCursorFile = logs.CursorFile
+		}
+	}
+	if runtime := src.Runtime; runtime != nil {
+		if runtime.Enabled != nil {
+			dst.EBPFEnabled = *runtime.Enabled
+		}
+		if runtime.Interval != nil && *runtime.Interval > 0 {
+			dst.RuntimeInterval = *runtime.Interval
 		}
 	}
 }
@@ -139,6 +157,12 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	}
 	if src.LogCursorFile != "" {
 		dst.LogCursorFile = src.LogCursorFile
+	}
+	if src.EBPFEnabled {
+		dst.EBPFEnabled = true
+	}
+	if src.RuntimeInterval > 0 {
+		dst.RuntimeInterval = src.RuntimeInterval
 	}
 }
 
@@ -196,6 +220,16 @@ func applyAgentEnv(cfg *AgentConfig) {
 	}
 	if v := os.Getenv("VULNFROG_LOG_CURSOR_FILE"); v != "" {
 		cfg.LogCursorFile = v
+	}
+	if v := os.Getenv("VULNFROG_ENABLE_EBPF"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.EBPFEnabled = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_RUNTIME_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.RuntimeInterval = d
+		}
 	}
 }
 

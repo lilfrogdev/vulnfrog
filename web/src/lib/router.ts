@@ -20,6 +20,7 @@ export type Route =
   | { name: 'mcp' }
   | { name: 'compliance' }
   | { name: 'logs' }
+  | { name: 'runtime' }
 
 export function parseRoute(pathname: string, search = ''): Route {
   const clean = pathname.replace(/\/+$/, '') || '/'
@@ -59,6 +60,7 @@ export function parseRoute(pathname: string, search = ''): Route {
   if (clean === '/mcp') return { name: 'mcp' }
   if (clean === '/compliance') return { name: 'compliance' }
   if (clean === '/logs') return { name: 'logs' }
+  if (clean === '/runtime') return { name: 'runtime' }
   return { name: 'overview' }
 }
 

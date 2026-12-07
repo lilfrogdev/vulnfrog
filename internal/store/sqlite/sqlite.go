@@ -691,7 +691,7 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 
 	if resolveMissing {
 		for fingerprint, ex := range existing {
-			if incoming[fingerprint] || ex.category == models.CategoryLogs {
+			if incoming[fingerprint] || ex.category == models.CategoryLogs || ex.category == models.CategoryRuntime {
 				continue
 			}
 			if ex.status != models.FindingStatusOpen && ex.status != models.FindingStatusSuppressed {
@@ -1503,6 +1503,9 @@ func normalizeFacts(facts *models.SnapshotFacts) {
 	}
 	if facts.Collectors == nil {
 		facts.Collectors = []models.CollectorStatus{}
+	}
+	if facts.RuntimeSensor != nil && facts.RuntimeSensor.ProbesAttached == nil {
+		facts.RuntimeSensor.ProbesAttached = []string{}
 	}
 }
 

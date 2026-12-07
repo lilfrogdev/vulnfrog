@@ -486,6 +486,104 @@ func TestReplaceHostFindingsPreservesLogs(t *testing.T) {
 	assertTime(t, "scan resolved at", *scanOld.ResolvedAt, t1)
 }
 
+func TestReplaceHostFindingsPreservesRuntime(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	t0 := ts(2026, 1, 1, 10, 0, 0)
+	t1 := ts(2026, 1, 2, 10, 0, 0)
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-scan-old", Title: "old scan finding", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+	}, t0); err != nil {
+		t.Fatalf("seed scan finding: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: "host_1", Fingerprint: "fp-runtime-sup", Reason: "accepted", CreatedBy: "tester"}); err != nil {
+		t.Fatalf("upsert suppression: %v", err)
+	}
+	if _, err := s.UpsertFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-log", Title: "ssh brute-force", Severity: models.SeverityHigh, Category: models.CategoryLogs},
+		{Fingerprint: "fp-runtime-open", Title: "reverse shell exec", Severity: models.SeverityCritical, Category: models.CategoryRuntime},
+		{Fingerprint: "fp-runtime-sup", Title: "suspicious connect", Severity: models.SeverityMedium, Category: models.CategoryRuntime},
+	}, t0); err != nil {
+		t.Fatalf("upsert non-snapshot findings: %v", err)
+	}
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-scan-new", Title: "new scan finding", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t1); err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+
+	runtimeOpen, err := s.GetFindingByFingerprint(ctx, ws, "fp-runtime-open")
+	if err != nil {
+		t.Fatalf("get open runtime finding: %v", err)
+	}
+	if runtimeOpen.Status != models.FindingStatusOpen || runtimeOpen.ResolvedAt != nil {
+		t.Fatalf("runtime finding resolved by snapshot replace: %+v", runtimeOpen)
+	}
+	assertTime(t, "runtime first seen", runtimeOpen.FirstSeenAt, t0)
+
+	logFinding, err := s.GetFindingByFingerprint(ctx, ws, "fp-log")
+	if err != nil {
+		t.Fatalf("get log finding: %v", err)
+	}
+	if logFinding.Status != models.FindingStatusOpen || logFinding.ResolvedAt != nil {
+		t.Fatalf("log finding resolved by snapshot replace: %+v", logFinding)
+	}
+
+	runtimeSup, err := s.GetFindingByFingerprint(ctx, ws, "fp-runtime-sup")
+	if err != nil {
+		t.Fatalf("get suppressed runtime finding: %v", err)
+	}
+	if runtimeSup.Status != models.FindingStatusSuppressed || runtimeSup.ResolvedAt != nil {
+		t.Fatalf("suppressed runtime finding resolved by snapshot replace: %+v", runtimeSup)
+	}
+
+	scanOld, err := s.GetFindingByFingerprint(ctx, ws, "fp-scan-old")
+	if err != nil {
+		t.Fatalf("get omitted scan finding: %v", err)
+	}
+	if scanOld.Status != models.FindingStatusResolved || scanOld.ResolvedAt == nil {
+		t.Fatalf("omitted scan finding not resolved: %+v", scanOld)
+	}
+	assertTime(t, "scan resolved at", *scanOld.ResolvedAt, t1)
+
+	sensor := &models.RuntimeSensorStatus{
+		Enabled:        true,
+		Active:         true,
+		Mode:           models.RuntimeModeCoreEBPF,
+		KernelVersion:  "6.6.0",
+		BTFAvailable:   true,
+		ProbesAttached: []string{"sys_enter_execve", "tcp_connect"},
+		EventsCaptured: 42,
+		EventsDropped:  3,
+		UpdatedAt:      t0,
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{
+		ID: "snap_rt", WorkspaceID: ws, HostID: "host_1", CollectedAt: t0,
+		Facts: models.SnapshotFacts{RuntimeSensor: sensor},
+	}); err != nil {
+		t.Fatalf("create snapshot with runtime sensor: %v", err)
+	}
+	snap, err := s.GetSnapshot(ctx, ws, "snap_rt")
+	if err != nil {
+		t.Fatalf("get snapshot: %v", err)
+	}
+	if snap.Facts.RuntimeSensor == nil {
+		t.Fatalf("runtime sensor not persisted")
+	}
+	got := snap.Facts.RuntimeSensor
+	if got.Mode != sensor.Mode || !got.Active || got.EventsCaptured != sensor.EventsCaptured || got.EventsDropped != sensor.EventsDropped {
+		t.Fatalf("runtime sensor round-trip mismatch: %+v", got)
+	}
+	if len(got.ProbesAttached) != len(sensor.ProbesAttached) {
+		t.Fatalf("probes attached = %v, want %v", got.ProbesAttached, sensor.ProbesAttached)
+	}
+}
+
 func TestSuppressionStatusSync(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

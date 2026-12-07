@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -30,6 +32,7 @@ const (
 	fimLdSoPreloadPath   = "/etc/ld.so.preload"
 	maxLogQueryLimit     = 500
 	defaultLogQueryLimit = 100
+	runtimeRecentCap     = 25
 )
 
 type Options struct {
@@ -238,7 +241,7 @@ func (s *Server) registerTools() {
 			"host_id":  stringSchema("Only include findings for this host ID."),
 			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
 			"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
-			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs"),
+			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs", "runtime"),
 			"query":    stringSchema("Case-insensitive text matched against finding fields."),
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
 		}),
@@ -371,7 +374,7 @@ func (s *Server) registerTools() {
 		description: "Query centralized security log events (auth, auditd, firewall, journald, fim) from the external log store with optional host, source, category, severity, text, and time filters.",
 		inputSchema: objectSchema(map[string]any{
 			"host_id":  stringSchema("Only include log events for this host ID."),
-			"source":   enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim"),
+			"source":   enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim", "ebpf"),
 			"category": enumSchema("Filter by event category.", "ssh_failed", "ssh_accepted", "sudo", "firewall_block", "audit_event", "user_change", "fim_change", "docker_event"),
 			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
 			"query":    stringSchema("Case-insensitive text matched against message, actor, source IP, process, hostname, and structured fields."),
@@ -387,6 +390,28 @@ func (s *Server) registerTools() {
 			"host_id": stringSchema("Optional host ID to scope FIM status to a single host."),
 		}),
 		run: s.getFIMStatus,
+	})
+	s.add(&tool{
+		name:        "get_runtime_summary",
+		description: "Return fleet Linux CO-RE eBPF runtime sensor status, active coverage, MITRE ATT&CK technique breakdown, severity counts, and recent runtime detections.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Optional host ID to scope the runtime summary to a single host."),
+		}),
+		run: s.getRuntimeSummary,
+	})
+	s.add(&tool{
+		name:        "query_runtime_events",
+		description: "Query Linux eBPF runtime telemetry and threat detections from the external log store filtered by host, event kind, severity, rule ID, time window, or free text.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id":  stringSchema("Only include runtime events for this host ID."),
+			"kind":     enumSchema("Filter by runtime event kind.", "exec", "net_connect", "file_open", "priv_esc"),
+			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
+			"rule_id":  stringSchema("Only include events matching this runtime detection rule ID."),
+			"query":    stringSchema("Case-insensitive text matched against event message, process, executable, IP, and structured fields."),
+			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
+			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
+		}),
+		run: s.queryRuntimeEvents,
 	})
 }
 
@@ -776,6 +801,270 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 		res.Events = []models.SecurityLogEvent{}
 	}
 	return res, nil
+}
+
+func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string `json:"host_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	hostFilter := strings.TrimSpace(args.HostID)
+
+	resp := models.RuntimeSummaryResponse{
+		LogDriver:        "none",
+		MITREBreakdown:   []models.RuntimeMITRECount{},
+		Hosts:            []models.RuntimeHostSensorSummary{},
+		RecentDetections: []models.RuntimeEvent{},
+	}
+	if s.logStore != nil {
+		resp.LogDriver = s.logStore.Driver()
+	}
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	openFindings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{
+		HostID:   hostFilter,
+		Category: models.CategoryRuntime,
+		Status:   models.FindingStatusOpen,
+	})
+	if err != nil {
+		return nil, err
+	}
+	openByHost := make(map[string]int, len(openFindings))
+	for _, finding := range openFindings {
+		openByHost[finding.HostID]++
+	}
+
+	for _, host := range hosts {
+		if hostFilter != "" && host.ID != hostFilter {
+			continue
+		}
+		sensor := models.RuntimeSensorStatus{
+			Enabled:        false,
+			Active:         false,
+			Mode:           models.RuntimeModeDisabled,
+			KernelVersion:  host.Kernel,
+			ProbesAttached: []string{},
+		}
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if err == nil && snap.Facts.RuntimeSensor != nil {
+			sensor = *snap.Facts.RuntimeSensor
+			sensor.ProbesAttached = append([]string{}, snap.Facts.RuntimeSensor.ProbesAttached...)
+		}
+		if sensor.Mode == "" {
+			sensor.Mode = models.RuntimeModeDisabled
+		}
+		if sensor.KernelVersion == "" {
+			sensor.KernelVersion = host.Kernel
+		}
+		if sensor.ProbesAttached == nil {
+			sensor.ProbesAttached = []string{}
+		}
+		resp.Hosts = append(resp.Hosts, models.RuntimeHostSensorSummary{
+			HostID:         host.ID,
+			Hostname:       host.Hostname,
+			HostStatus:     host.Status,
+			OS:             host.OS,
+			Kernel:         host.Kernel,
+			Sensor:         sensor,
+			OpenDetections: openByHost[host.ID],
+		})
+		if sensor.Active && host.Status != models.HostStatusOffline {
+			resp.ActiveSensors++
+		}
+	}
+	resp.TotalHosts = len(resp.Hosts)
+	sort.SliceStable(resp.Hosts, func(i, j int) bool {
+		if resp.Hosts[i].Sensor.Active != resp.Hosts[j].Sensor.Active {
+			return resp.Hosts[i].Sensor.Active
+		}
+		return resp.Hosts[i].Hostname < resp.Hosts[j].Hostname
+	})
+
+	if s.logStore != nil {
+		result, err := s.logStore.Query(ctx, p.WorkspaceID, models.LogQuery{
+			HostID: hostFilter,
+			Source: "ebpf",
+			Limit:  maxLogQueryLimit,
+		})
+		if err != nil {
+			log.Printf("mcp: query runtime summary events: %v", err)
+			result = models.LogQueryResult{}
+		}
+		resp.TotalEvents = result.Total
+		type mitreKey struct {
+			technique string
+			ruleID    string
+		}
+		breakdown := make(map[mitreKey]*models.RuntimeMITRECount)
+		matchedRecent := make([]models.RuntimeEvent, 0, runtimeRecentCap)
+		otherRecent := make([]models.RuntimeEvent, 0, 32)
+		for _, stored := range result.Events {
+			event := ebpf.LogEventToRuntimeEvent(stored)
+			if event.RuleID != "" {
+				addSeverityCount(&resp.SeverityCounts, event.Severity)
+				matchedRecent = append(matchedRecent, event)
+			} else {
+				otherRecent = append(otherRecent, event)
+			}
+			if event.MITRETechnique == "" && event.RuleID == "" {
+				continue
+			}
+			key := mitreKey{technique: event.MITRETechnique, ruleID: event.RuleID}
+			entry, ok := breakdown[key]
+			if !ok {
+				entry = &models.RuntimeMITRECount{
+					Technique: event.MITRETechnique,
+					RuleID:    event.RuleID,
+					RuleTitle: event.RuleTitle,
+					Severity:  event.Severity,
+				}
+				breakdown[key] = entry
+			}
+			entry.Count++
+		}
+		for _, entry := range breakdown {
+			resp.MITREBreakdown = append(resp.MITREBreakdown, *entry)
+		}
+		sort.SliceStable(resp.MITREBreakdown, func(i, j int) bool {
+			left, right := resp.MITREBreakdown[i], resp.MITREBreakdown[j]
+			if left.Count != right.Count {
+				return left.Count > right.Count
+			}
+			if models.SeverityRank(left.Severity) != models.SeverityRank(right.Severity) {
+				return models.SeverityRank(left.Severity) > models.SeverityRank(right.Severity)
+			}
+			return left.Technique < right.Technique
+		})
+
+		sortRuntimeEventsNewest(matchedRecent)
+		sortRuntimeEventsNewest(otherRecent)
+		recent := matchedRecent
+		if len(recent) == 0 {
+			recent = otherRecent
+		}
+		if len(recent) > runtimeRecentCap {
+			recent = recent[:runtimeRecentCap]
+		}
+		resp.RecentDetections = recent
+	}
+	return resp, nil
+}
+
+func (s *Server) queryRuntimeEvents(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID   string `json:"host_id"`
+		Kind     string `json:"kind"`
+		Severity string `json:"severity"`
+		RuleID   string `json:"rule_id"`
+		Query    string `json:"query"`
+		Q        string `json:"q"`
+		Since    string `json:"since"`
+		Limit    int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if s.logStore == nil {
+		return models.RuntimeEventsResponse{
+			Events: []models.RuntimeEvent{},
+			Total:  0,
+			Stats:  models.LogStoreStats{Driver: "none"},
+		}, nil
+	}
+
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		query = strings.TrimSpace(args.Q)
+	}
+	q := models.LogQuery{
+		HostID:   strings.TrimSpace(args.HostID),
+		Source:   "ebpf",
+		Category: strings.TrimSpace(args.Kind),
+		Query:    query,
+	}
+	if args.Severity != "" {
+		severity, err := parseSeverity(args.Severity)
+		if err != nil {
+			return nil, err
+		}
+		q.Severity = severity
+	}
+	if rawSince := strings.TrimSpace(args.Since); rawSince != "" {
+		since, err := parseLogSince(rawSince, time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
+		q.Since = since
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultLogQueryLimit
+	}
+	if limit > maxLogQueryLimit {
+		limit = maxLogQueryLimit
+	}
+	ruleID := strings.TrimSpace(args.RuleID)
+	q.Limit = limit
+	if ruleID != "" {
+		q.Limit = 2000
+		if q.Query == "" {
+			q.Query = ruleID
+		}
+	}
+
+	result, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]models.RuntimeEvent, 0, len(result.Events))
+	matched := 0
+	for _, stored := range result.Events {
+		event := ebpf.LogEventToRuntimeEvent(stored)
+		if ruleID != "" && !strings.EqualFold(event.RuleID, ruleID) {
+			continue
+		}
+		matched++
+		if len(events) < limit {
+			events = append(events, event)
+		}
+	}
+	total := result.Total
+	if ruleID != "" {
+		total = matched
+	}
+	return models.RuntimeEventsResponse{Events: events, Total: total, Stats: result.Stats}, nil
+}
+
+func addSeverityCount(counts *models.SeverityCounts, severity models.Severity) {
+	switch severity {
+	case models.SeverityCritical:
+		counts.Critical++
+	case models.SeverityHigh:
+		counts.High++
+	case models.SeverityMedium:
+		counts.Medium++
+	case models.SeverityLow:
+		counts.Low++
+	default:
+		counts.Info++
+	}
+}
+
+func sortRuntimeEventsNewest(events []models.RuntimeEvent) {
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].Timestamp.Equal(events[j].Timestamp) {
+			return events[i].ID > events[j].ID
+		}
+		return events[i].Timestamp.After(events[j].Timestamp)
+	})
 }
 
 func (s *Server) getFIMStatus(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -1588,7 +1877,7 @@ func parseStatus(raw string) (models.FindingStatus, error) {
 func parseCategory(raw string) (models.FindingCategory, error) {
 	value := models.FindingCategory(strings.ToLower(strings.TrimSpace(raw)))
 	switch value {
-	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs:
+	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime:
 		return value, nil
 	default:
 		return "", fmt.Errorf("invalid category %q", raw)

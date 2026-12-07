@@ -206,6 +206,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		if len(req.Facts.FIM) == 0 && len(prev.Facts.FIM) > 0 && collectorFailed(req.Facts.Collectors, "fim") {
 			req.Facts.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
 		}
+		if req.Facts.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil &&
+			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "runtime")) {
+			req.Facts.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
+		}
 	}
 
 	collectedAt := req.CollectedAt
@@ -385,6 +389,15 @@ func cloneIntPtr(src *int) *int {
 	}
 	v := *src
 	return &v
+}
+
+func cloneRuntimeSensorStatus(src *models.RuntimeSensorStatus) *models.RuntimeSensorStatus {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.ProbesAttached = append([]string(nil), src.ProbesAttached...)
+	return &cp
 }
 
 func mergeTags(existing, incoming map[string]string) map[string]string {

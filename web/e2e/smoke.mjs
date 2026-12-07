@@ -398,9 +398,80 @@ async function run() {
     assert.ok(fimData.summary?.monitored_files > 0, 'GET /api/v1/fim summary.monitored_files should be non-zero')
     assert.ok(fimData.recent_changes.length > 0, 'GET /api/v1/fim should return recent changes')
 
+    // 12. Runtime Detection (eBPF)
+    await page.getByRole('link', { name: 'Runtime', exact: true }).click()
+    await page.waitForURL('**/runtime')
+    await page.getByRole('heading', { name: /Runtime Detection/i }).waitFor({ timeout: 10000 })
+    await page.getByRole('heading', { name: 'Fleet Sensor Status' }).waitFor({ timeout: 10000 })
+    await page.getByRole('heading', { name: /Runtime Detections & Telemetry/i }).waitFor({ timeout: 10000 })
+
+    await page.getByText('3/4 CO-RE eBPF Active').first().waitFor({ timeout: 10000 })
+
+    const sensorSection = page.locator('section', {
+      has: page.getByRole('heading', { name: 'Fleet Sensor Status' }),
+    })
+    for (const host of ['prod-api-1', 'prod-db-edge-2', 'worker-edge-3', 'db-01']) {
+      await sensorSection.getByText(host, { exact: true }).first().waitFor({ timeout: 10000 })
+    }
+    await sensorSection.getByText('CO-RE eBPF').first().waitFor({ timeout: 10000 })
+    await sensorSection.getByText('BTF', { exact: true }).first().waitFor({ timeout: 10000 })
+
+    const runtimeSection = page.locator('section', {
+      has: page.getByRole('heading', { name: /Runtime Detections & Telemetry/i }),
+    })
+    await runtimeSection.getByText('T1059.004').first().waitFor({ timeout: 10000 })
+    await runtimeSection.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
+
+    await page.getByLabel('Filter by kind').click()
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/runtime/events') && r.url().includes('kind=exec') && r.status() === 200,
+      ),
+      page.getByRole('option', { name: 'Exec' }).click(),
+    ])
+    await page.getByLabel('Filter by kind').click()
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/runtime/events') && !r.url().includes('kind=') && r.status() === 200,
+      ),
+      page.getByRole('option', { name: 'All kinds' }).click(),
+    ])
+
+    const runtimeSearch = page.getByLabel('Search runtime events')
+    await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/v1/runtime/events') && r.url().includes('q=T1059.004') && r.status() === 200,
+      ),
+      runtimeSearch.fill('T1059.004'),
+    ])
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/runtime/events') && !r.url().includes('q=') && r.status() === 200,
+      ),
+      runtimeSearch.fill(''),
+    ])
+
+    await runtimeSection.locator('tbody tr').first().locator('td:nth-child(2)').click()
+    await runtimeSection.getByText('Event ID', { exact: true }).first().waitFor({ timeout: 5000 })
+
+    const runtimeSummaryResponse = await page.request.get(`${baseURL}/api/v1/runtime/summary`)
+    assert.equal(runtimeSummaryResponse.status(), 200, 'GET /api/v1/runtime/summary should return 200')
+    const runtimeSummary = await runtimeSummaryResponse.json()
+    assert.equal(runtimeSummary.active_sensors, 3, 'runtime summary active_sensors should be 3')
+    assert.equal(runtimeSummary.total_hosts, 4, 'runtime summary total_hosts should be 4')
+    assert.equal(runtimeSummary.hosts.length, 4, 'runtime summary should list all four hosts')
+    assert.ok(runtimeSummary.recent_detections.length > 0, 'runtime summary should include recent detections')
+
+    const runtimeEventsResponse = await page.request.get(`${baseURL}/api/v1/runtime/events`)
+    assert.equal(runtimeEventsResponse.status(), 200, 'GET /api/v1/runtime/events should return 200')
+    const runtimeEvents = await runtimeEventsResponse.json()
+    assert.ok(runtimeEvents.events.length > 0, 'GET /api/v1/runtime/events should return seeded events')
+    assert.equal(runtimeEvents.stats?.driver, 'parquet', 'runtime events stats.driver should be parquet')
+
     assert.deepEqual(errors, [], `UI smoke test encountered runtime/network errors:\n${errors.join('\n')}`)
     console.log(
-      'UI smoke test passed: all 11 routes + interactive flows (trends, inventory tabs/search, triage, enroll, compliance exports, security logs, FIM, drawers) with 0 errors.',
+      'UI smoke test passed: all 12 routes + interactive flows (trends, inventory tabs/search, triage, enroll, compliance exports, security logs, FIM, eBPF runtime, drawers) with 0 errors.',
     )
   } catch (err) {
     if (hubLogs.length > 0) {

@@ -2,19 +2,20 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.4` · Apache-2.0 · self-hosted · MCP-native
+`v0.5` · Apache-2.0 · self-hosted · MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
-baselines, sends alerts, and exposes the whole model to Claude Code, Codex,
-Antigravity, OpenCode, and any other MCP client.
+baselines, optionally detects runtime threats via eBPF, sends alerts, and exposes
+the whole model to Claude Code, Codex, Antigravity, OpenCode, and any other MCP
+client.
 
 No SaaS control plane. No inbound port on monitored hosts. No remote shell.
 Just a small read-only collector and a single-binary hub.
 
 [Quickstart](#quickstart) · [Enroll a server](#enroll-a-linux-server) ·
-[MCP](#connect-ai-agents-via-mcp) · [Security](#security-model) ·
-[Configuration](#configuration)
+[MCP](#connect-ai-agents-via-mcp) · [Runtime detection](#runtime-detection-ebpf) ·
+[Security](#security-model) · [Configuration](#configuration)
 
 ## Why Vulnfrog
 
@@ -34,6 +35,15 @@ Just a small read-only collector and a single-binary hub.
 - **Read-only file integrity monitoring.** SHA-256 and metadata baselines for
   critical system, auth, and audit paths, plus any `fim_paths` you add. Only
   digests and metadata are stored or sent — never file contents.
+- **Opt-in runtime detection.** A pure-Go Linux CO-RE eBPF sensor watches
+  process execution, network connections, and privileged container activity,
+  matching seven threat signatures — reverse shells, container escapes, fileless
+  `memfd` execution, credential access, crypto miners, suspicious daemon
+  outbound connections, and unexpected privilege escalation — mapped to MITRE
+  ATT&CK and NIST 800-53 `SI-4`. Raw runtime events go to the external log store
+  under `source: "ebpf"`, never into SQLite. Built on `cilium/ebpf` with zero
+  CGo, no clang/llvm toolchain, a BTF preflight check, and graceful fallback when
+  eBPF or BTF is unavailable.
 - **FedRAMP & NIST 800-53 Rev 5 ConMon.** Read-only collection of FIPS 140-3
   mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
   auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
@@ -61,7 +71,7 @@ of an enterprise security platform.
 │ vulnfrog-agent           │ ───────► │ vulnfrog-hub                       │
 │ read-only collectors     │ snapshot │ REST API · React UI · MCP          │
 │ FIM SHA-256 baselines    │ + events │ SQLite: posture + FIM only         │
-│ opt-in log shipping      │          └───┬──────────────────┬─────────────┘
+│ opt-in logs · eBPF       │          └───┬──────────────────┬─────────────┘
 └──────────────────────────┘              │                  │
                              alerts ◄─────┘                  └────► log store
                      Discord / Slack / Telegram /          partitioned Parquet (default)
@@ -74,13 +84,13 @@ of an enterprise security platform.
 
 | Component | What it does |
 | --- | --- |
-| `vulnfrog-agent` | Static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when log shipping is opted in, tails auth, audit, firewall, and journald logs. Sends snapshots and heartbeats outbound over HTTPS. |
+| `vulnfrog-agent` | Static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when opted in, tails auth, audit, firewall, and journald logs and runs a CO-RE eBPF runtime sensor. Sends snapshots, heartbeats, and events outbound over HTTPS. |
 | `vulnfrog-hub` | Single Go binary with an embedded React UI and pure-Go SQLite. Stores workspaces, hosts, snapshots, findings, suppressions, drift, alerts, API keys, policy, and FIM baselines. Serves REST, the UI, and `/mcp`. |
-| Log store | Pluggable external archive for raw security log events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
+| Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
 
 The hub evaluates findings and drift from each new snapshot, and appends shipped
-security log events to the configured log store. Agents are pull-free: the hub
-never opens a connection to a monitored host.
+security log and runtime events to the configured log store. Agents are
+pull-free: the hub never opens a connection to a monitored host.
 
 ## Quickstart
 
@@ -170,6 +180,11 @@ a strict read-only filesystem, and one writable state directory,
    `enrollment_token` from the config after the first successful run. The unit
    grants write access only to `/var/lib/vulnfrog-agent`.
 
+Runtime detection is opt-in and needs kernel eBPF capabilities. Install
+`deploy/systemd/vulnfrog-agent-ebpf.conf` as a unit drop-in to add
+`CAP_BPF CAP_PERFMON` to that host (it also sets `VULNFROG_ENABLE_EBPF=true`).
+The default unit is unchanged.
+
 ### Inspect a host before enrolling
 
 `scan` collects locally and prints the snapshot as JSON. It is useful for
@@ -236,24 +251,29 @@ OpenCode (`opencode.json`):
 }
 ```
 
-The server exposes 18 tools:
+The server exposes 20 tools:
 
 `list_hosts`, `get_host_detail`, `get_attack_surface`, `search_inventory`,
 `assess_cve`, `list_findings`, `get_host_drift`, `get_compliance_summary`,
-`export_poam`, `query_security_logs`, `get_fim_status`,
-`create_enrollment_token`, `suppress_finding`, `unsuppress_finding`,
-`list_alert_channels`, `upsert_alert_channel`, `get_policy`, `update_policy`.
+`export_poam`, `query_security_logs`, `get_fim_status`, `get_runtime_summary`,
+`query_runtime_events`, `create_enrollment_token`, `suppress_finding`,
+`unsuppress_finding`, `list_alert_channels`, `upsert_alert_channel`,
+`get_policy`, `update_policy`.
 
-All posture, log, and FIM tools use the `read` scope; only enrollment,
+All posture, log, runtime, and FIM tools use the `read` scope; only enrollment,
 suppressions, channels, and policy need `write`.
 
-Security log and file integrity endpoints over the same authenticated REST API:
+Security log, runtime detection, and file integrity endpoints over the same
+authenticated REST API:
 
 | Endpoint | Method | Use |
 | --- | --- | --- |
 | `/api/v1/agent/logs` | `POST` | Agent → hub log batch ingestion (agent token) |
+| `/api/v1/agent/runtime` | `POST` | Agent → hub runtime event batch ingestion (agent token) |
 | `/api/v1/logs` | `GET` | Query archived events by `host_id`, `source`, `category`, `severity`, `q`, `since`, and `limit` |
 | `/api/v1/fim` | `GET` | File integrity summary, per-host rollup, monitored paths, and recent changes |
+| `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
+| `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
 
 Copy [`SKILL.md`](SKILL.md) into your agent's skills directory to give it the
 triage workflow, attack-path checks, suppression policy, and lockout-safe
@@ -272,6 +292,7 @@ firewall changes without cutting the connection they are using.
 | Packages | Installed packages and OSV CVE matches when `enable_osv` is on |
 | File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only — file contents are never captured in the snapshot or sent to the hub. |
 | Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
+| Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against seven threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation). Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
 | Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
@@ -309,6 +330,41 @@ than hashed. `/etc/ld.so.preload` is flagged whenever it exists, because it is a
 common rootkit and credential-interception technique. Changes produce drift
 events, findings, and `fim_change` security log events.
 
+## Runtime detection (eBPF)
+
+**Runtime detection is opt-in.** The agent ships a pure-Go Linux CO-RE eBPF
+sensor built on `cilium/ebpf`. It needs no CGo, no clang/llvm toolchain, and no
+per-host compilation: programs load from embedded CO-RE bytecode against the
+host's BTF. On startup the sensor runs a BTF and capability preflight; if eBPF or
+BTF is unavailable it logs the reason and the rest of the agent keeps reporting.
+Process and network collection is unaffected.
+
+When enabled, the sensor observes process execution, outbound connections, and
+container activity and matches seven threat signatures, including reverse
+shells, container escapes, fileless `memfd` execution, credential access, crypto
+miners, suspicious daemon outbound connections, and unexpected privilege
+escalation. Matches are mapped to MITRE ATT&CK techniques and NIST 800-53
+`SI-4`, and reported as findings and archived events. Raw runtime events are
+written to the external `log_store` under `source: "ebpf"` and are **never**
+stored in SQLite.
+
+The default `deploy/systemd/vulnfrog-agent.service` stays hardened with
+`CAP_DAC_READ_SEARCH CAP_NET_ADMIN`. Enable runtime detection with the optional
+drop-in instead, which adds only `CAP_BPF` and `CAP_PERFMON`:
+
+```bash
+sudo install -d -m 0755 /etc/systemd/system/vulnfrog-agent.service.d
+sudo install -m 0644 deploy/systemd/vulnfrog-agent-ebpf.conf \
+  /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf
+sudo systemctl daemon-reload && sudo systemctl restart vulnfrog-agent
+```
+
+The drop-in is required to grant `CAP_BPF` and `CAP_PERFMON` and already sets
+`VULNFROG_ENABLE_EBPF=true`. Separately, the agent switch (`ebpf_enabled: true`,
+`--enable-ebpf`, or `VULNFROG_ENABLE_EBPF=true`) turns the sensor on and
+`runtime_interval` / `--runtime-interval` (default `30s`) sets the collection
+cadence.
+
 ## Security model
 
 **Agent isolation**
@@ -318,9 +374,23 @@ events, findings, and `fim_change` security log events.
 - Outbound HTTPS only. Snapshots and heartbeats flow agent → hub.
 - Systemd hardening: `ProtectSystem=strict`, `ProtectHome=true`,
   `NoNewPrivileges=true`, a private `/tmp`, and a capability bounding set of only
-  `CAP_DAC_READ_SEARCH CAP_NET_ADMIN`.
+  `CAP_DAC_READ_SEARCH CAP_NET_ADMIN`. The optional eBPF drop-in is the only
+  supported way to widen it (`CAP_BPF CAP_PERFMON`) and is never required.
 - One writable path, `/var/lib/vulnfrog-agent`, for the host token, log cursor,
   and local state.
+
+**Runtime detection**
+
+- The eBPF sensor is disabled by default and only runs after a successful BTF
+  and capability preflight. It loads embedded CO-RE programs; it does not compile
+  on the host or download anything.
+- It observes kernel events; it does not modify kernel state, and it never
+  accepts commands from the hub.
+- Matched runtime events are findings plus log-store records under
+  `source: "ebpf"`. Raw events are never written to SQLite.
+- Enabling it requires the explicit `ebpf.conf` drop-in for `CAP_BPF` and
+  `CAP_PERFMON`; the `ebpf_enabled` switch turns the sensor on, and the default
+  unit keeps its minimal capability set.
 
 **Security logs and file integrity**
 
@@ -388,7 +458,7 @@ Hub keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
 `inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
 `docker_socket`, `tags`, `insecure_skip_tls`, `fim_paths`, `logs_enabled`,
-`logs_interval`, `log_cursor_file`.
+`logs_interval`, `log_cursor_file`, `ebpf_enabled`, `runtime_interval`.
 
 Durations are Go duration strings such as `5m` and `60s`. Most settings can be
 overridden with an environment variable:
@@ -397,7 +467,7 @@ overridden with an environment variable:
 | --- | --- |
 | Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AIRGAP_MODE` |
 | Hub log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
-| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE` |
+| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### Log store
 
@@ -434,10 +504,11 @@ hub:
     clickhouse_password: ""
 ```
 
-### FIM and log shipping
+### FIM, log shipping, and runtime detection
 
 FIM baselines for the built-in critical paths are always collected. Add extra
-paths with glob support. Log shipping stays off until you opt in:
+paths with glob support. Log shipping and runtime detection stay off until you
+opt in:
 
 ```yaml
 agent:
@@ -447,11 +518,18 @@ agent:
   logs_enabled: false        # opt-in log shipping
   logs_interval: 60s
   # log_cursor_file: "/var/lib/vulnfrog-agent/logs.cursor.json"
+  ebpf_enabled: false        # opt-in runtime detection
+  runtime_interval: 30s
 ```
 
 Enable log shipping with `logs_enabled: true`, `VULNFROG_ENABLE_LOGS=true`, or
 `vulnfrog-agent run --enable-logs`. The cursor file persists inode and offset
 state so restarts and log rotation do not replay or skip events.
+
+Enable runtime detection with `ebpf_enabled: true`,
+`VULNFROG_ENABLE_EBPF=true`, or `--enable-ebpf`; granting the kernel
+capabilities requires the drop-in described in
+[Runtime detection](#runtime-detection-ebpf).
 
 For air-gapped deployments, load a signed offline advisory bundle with
 `offline_bundle_path` (or `--offline-bundle <path>`) and set `airgap_mode: true`
@@ -508,6 +586,7 @@ internal/alerts/           alert routing and channel notifiers
 internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
 internal/auth/             sessions, API keys, agent tokens, scopes
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
+internal/ebpf/             CO-RE eBPF runtime sensor, threat signatures, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, POA&M/OSCAL export
 internal/config/           hub and agent YAML + environment config
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive

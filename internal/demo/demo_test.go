@@ -12,6 +12,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -49,6 +50,15 @@ func findingsFor(t *testing.T, st store.Store, hostID string) []models.Finding {
 func hasRule(findings []models.Finding, ruleID string) bool {
 	for _, finding := range findings {
 		if finding.RuleID == ruleID {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOpenCategoryRule(findings []models.Finding, category models.FindingCategory, ruleID string) bool {
+	for _, finding := range findings {
+		if finding.Category == category && finding.RuleID == ruleID && finding.Status == models.FindingStatusOpen {
 			return true
 		}
 	}
@@ -404,6 +414,45 @@ func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
 	}
 	apiHost := hostByName(t, hosts, "prod-api-1")
 	db01 := hostByName(t, hosts, "db-01")
+	dbHost := hostByName(t, hosts, "prod-db-edge-2")
+	workerHost := hostByName(t, hosts, "worker-edge-3")
+
+	for _, tc := range []struct {
+		host   models.Host
+		kernel string
+	}{
+		{apiHost, "6.8.0-45-generic"},
+		{dbHost, "6.8.0-45-generic"},
+		{workerHost, "6.8.12-amd64"},
+	} {
+		snap, err := st.GetLatestSnapshot(ctx, models.DefaultWorkspaceID, tc.host.ID)
+		if err != nil {
+			t.Fatalf("latest snapshot for %s: %v", tc.host.Hostname, err)
+		}
+		sensor := snap.Facts.RuntimeSensor
+		if sensor == nil {
+			t.Fatalf("%s missing runtime sensor", tc.host.Hostname)
+		}
+		if !sensor.Enabled || !sensor.Active || sensor.Mode != models.RuntimeModeCoreEBPF {
+			t.Fatalf("%s runtime sensor = %+v, want active core_ebpf", tc.host.Hostname, sensor)
+		}
+		if sensor.KernelVersion != tc.kernel || !sensor.BTFAvailable || len(sensor.ProbesAttached) != 3 {
+			t.Fatalf("%s runtime sensor kernel/btf/probes = %+v", tc.host.Hostname, sensor)
+		}
+		if tc.host.Kernel != tc.kernel {
+			t.Fatalf("%s kernel = %q, want %q", tc.host.Hostname, tc.host.Kernel, tc.kernel)
+		}
+	}
+
+	db01Snap, err := st.GetLatestSnapshot(ctx, models.DefaultWorkspaceID, db01.ID)
+	if err != nil {
+		t.Fatalf("latest snapshot for db-01: %v", err)
+	}
+	if sensor := db01Snap.Facts.RuntimeSensor; sensor == nil {
+		t.Fatal("db-01 missing runtime sensor")
+	} else if sensor.Enabled || sensor.Active || sensor.Mode != models.RuntimeModeDisabled {
+		t.Fatalf("db-01 runtime sensor = %+v, want disabled", sensor)
+	}
 
 	apiFindings := findingsFor(t, st, apiHost.ID)
 	var ldFinding, sshFinding bool
@@ -438,6 +487,65 @@ func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
 	}
 	if findings := findingsFor(t, st, db01.ID); len(findings) != 0 {
 		t.Fatalf("db-01 findings = %d, want 0", len(findings))
+	}
+	if !hasOpenCategoryRule(apiFindings, models.CategoryRuntime, ebpf.RuleReverseShell) {
+		t.Fatalf("prod-api-1 missing open %s runtime finding: %+v", ebpf.RuleReverseShell, apiFindings)
+	}
+	if !hasOpenCategoryRule(apiFindings, models.CategoryRuntime, ebpf.RuleCredentialAccess) {
+		t.Fatalf("prod-api-1 missing open %s runtime finding: %+v", ebpf.RuleCredentialAccess, apiFindings)
+	}
+	dbFindings := findingsFor(t, st, dbHost.ID)
+	if !hasOpenCategoryRule(dbFindings, models.CategoryRuntime, ebpf.RuleSuspiciousOutbound) {
+		t.Fatalf("prod-db-edge-2 missing open %s runtime finding: %+v", ebpf.RuleSuspiciousOutbound, dbFindings)
+	}
+	if findings := findingsFor(t, st, workerHost.ID); countCategory(findings, models.CategoryRuntime) != 0 {
+		t.Fatalf("worker-edge-3 runtime findings = %d, want 0", countCategory(findings, models.CategoryRuntime))
+	}
+
+	var apiRuntime *models.Finding
+	for i := range apiFindings {
+		if apiFindings[i].RuleID == ebpf.RuleReverseShell {
+			apiRuntime = &apiFindings[i]
+		}
+	}
+	if apiRuntime == nil {
+		t.Fatalf("prod-api-1 missing %s runtime finding", ebpf.RuleReverseShell)
+	}
+	if want := analyzer.Fingerprint(apiHost.ID, ebpf.RuleReverseShell, "bash"); apiRuntime.Fingerprint != want {
+		t.Fatalf("prod-api-1 runtime fingerprint = %q, want %q", apiRuntime.Fingerprint, want)
+	}
+	if apiRuntime.Service != "bash" || apiRuntime.SnapshotID != apiHost.LatestSnapshotID {
+		t.Fatalf("prod-api-1 runtime finding service/snapshot = %+v", apiRuntime)
+	}
+
+	var dbRuntime *models.Finding
+	for i := range dbFindings {
+		if dbFindings[i].RuleID == ebpf.RuleSuspiciousOutbound {
+			dbRuntime = &dbFindings[i]
+		}
+	}
+	if dbRuntime == nil {
+		t.Fatalf("prod-db-edge-2 missing %s runtime finding", ebpf.RuleSuspiciousOutbound)
+	}
+	if want := analyzer.Fingerprint(dbHost.ID, ebpf.RuleSuspiciousOutbound, "185.220.101.47:8443"); dbRuntime.Fingerprint != want {
+		t.Fatalf("prod-db-edge-2 runtime fingerprint = %q, want %q", dbRuntime.Fingerprint, want)
+	}
+	if dbRuntime.Service != "postgres" || dbRuntime.Port != 8443 || dbRuntime.SnapshotID != dbHost.LatestSnapshotID {
+		t.Fatalf("prod-db-edge-2 runtime finding service/port/snapshot = %+v", dbRuntime)
+	}
+
+	for _, host := range []models.Host{apiHost, dbHost, workerHost} {
+		snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, host.ID, 10)
+		if err != nil {
+			t.Fatalf("list %s snapshots: %v", host.Hostname, err)
+		}
+		if len(snaps) != 2 || snaps[0].Facts.RuntimeSensor == nil || snaps[1].Facts.RuntimeSensor == nil {
+			t.Fatalf("%s runtime snapshots = %+v", host.Hostname, snaps)
+		}
+		curr, prev := snaps[0].Facts.RuntimeSensor, snaps[1].Facts.RuntimeSensor
+		if !curr.UpdatedAt.After(prev.UpdatedAt) || curr.EventsCaptured <= prev.EventsCaptured {
+			t.Fatalf("%s sensor did not advance: prev=%+v curr=%+v", host.Hostname, prev, curr)
+		}
 	}
 
 	snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, db01.ID, 10)
@@ -474,9 +582,40 @@ func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
 	for _, event := range query.Events {
 		sources[event.Source] = true
 	}
-	for _, want := range []string{"auth", "firewall", "auditd", "fim"} {
+	for _, want := range []string{"auth", "firewall", "auditd", "fim", "ebpf"} {
 		if !sources[want] {
 			t.Fatalf("log store missing %q events, sources = %v", want, sources)
+		}
+	}
+
+	runtimeQuery, err := logs.Query(ctx, models.DefaultWorkspaceID, models.LogQuery{Source: "ebpf", Limit: 500})
+	if err != nil {
+		t.Fatalf("query runtime events: %v", err)
+	}
+	if runtimeQuery.Total < 4 {
+		t.Fatalf("runtime log events = %d, want at least 4", runtimeQuery.Total)
+	}
+	runtimeRules := map[string]bool{}
+	for _, event := range runtimeQuery.Events {
+		if event.Source != "ebpf" {
+			t.Fatalf("runtime event source = %q, want ebpf", event.Source)
+		}
+		runtimeRules[event.Fields["rule_id"]] = true
+	}
+	for _, want := range []string{ebpf.RuleReverseShell, ebpf.RuleCredentialAccess, ebpf.RuleSuspiciousOutbound} {
+		if !runtimeRules[want] {
+			t.Fatalf("runtime log store missing rule %q, rules = %v", want, runtimeRules)
+		}
+	}
+	for _, want := range []string{"T1059.004", "T1003.008", "T1071"} {
+		found := false
+		for _, event := range runtimeQuery.Events {
+			if event.Fields["mitre_technique"] == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("runtime log store missing MITRE technique %q", want)
 		}
 	}
 }

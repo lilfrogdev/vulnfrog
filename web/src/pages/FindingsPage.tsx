@@ -45,6 +45,7 @@ const CATEGORY_OPTIONS: FindingCategory[] = [
   'compliance',
   'fim',
   'logs',
+  'runtime',
 ]
 
 function absoluteTime(iso: string): string {

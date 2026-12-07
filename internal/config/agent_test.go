@@ -142,6 +142,102 @@ func TestLoadAgentConfigLogsEnvDisable(t *testing.T) {
 	}
 }
 
+func TestAgentRuntimeDefaults(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	if cfg.EBPFEnabled {
+		t.Error("EBPFEnabled = true, want opt-in default false")
+	}
+	if cfg.RuntimeInterval != 30*time.Second {
+		t.Errorf("RuntimeInterval = %s, want 30s", cfg.RuntimeInterval)
+	}
+}
+
+func TestLoadAgentConfigRuntimeFlatYAML(t *testing.T) {
+	cases := map[string]string{
+		"wrapped": `
+agent:
+  ebpf_enabled: true
+  runtime_interval: 45s
+`,
+		"direct": `
+ebpf_enabled: true
+runtime_interval: 45s
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.EBPFEnabled {
+				t.Error("EBPFEnabled = false, want true")
+			}
+			if cfg.RuntimeInterval != 45*time.Second {
+				t.Errorf("RuntimeInterval = %s, want 45s", cfg.RuntimeInterval)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigNestedRuntimeYAML(t *testing.T) {
+	cases := map[string]string{
+		"wrapped": `
+agent:
+  runtime:
+    enabled: true
+    interval: 20s
+`,
+		"direct": `
+runtime:
+  enabled: true
+  interval: 20s
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.EBPFEnabled {
+				t.Error("EBPFEnabled = false, want true")
+			}
+			if cfg.RuntimeInterval != 20*time.Second {
+				t.Errorf("RuntimeInterval = %s, want 20s", cfg.RuntimeInterval)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigRuntimeEnv(t *testing.T) {
+	t.Setenv("VULNFROG_ENABLE_EBPF", "true")
+	t.Setenv("VULNFROG_RUNTIME_INTERVAL", "10s")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.EBPFEnabled {
+		t.Error("EBPFEnabled = false, want true")
+	}
+	if cfg.RuntimeInterval != 10*time.Second {
+		t.Errorf("RuntimeInterval = %s, want 10s", cfg.RuntimeInterval)
+	}
+}
+
+func TestLoadAgentConfigRuntimeEnvDisable(t *testing.T) {
+	t.Setenv("VULNFROG_ENABLE_EBPF", "false")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "runtime:\n  enabled: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EBPFEnabled {
+		t.Error("EBPFEnabled = true, want env override false")
+	}
+}
+
 func TestLoadAgentConfigMalformedYAMLErrors(t *testing.T) {
 	if _, err := LoadAgentConfig(writeAgentYAML(t, "fim_paths: [unclosed\n")); err == nil {
 		t.Fatal("malformed agent YAML should return an error")

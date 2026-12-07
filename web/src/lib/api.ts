@@ -26,6 +26,8 @@ import type {
   TrendsResponse,
   TriageRequest,
   TriageResponse,
+  RuntimeSummaryResponse,
+  RuntimeEventsResponse,
 } from './types'
 
 export class APIError extends Error {
@@ -235,5 +237,33 @@ export const api = {
     if (params?.host_id) qs.set('host_id', params.host_id)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<FIMStatusResponse>(`/api/v1/fim${suffix}`)
+  },
+
+  runtimeSummary: (params?: { host_id?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<RuntimeSummaryResponse>(`/api/v1/runtime/summary${suffix}`)
+  },
+
+  runtimeEvents: (params?: {
+    host_id?: string
+    kind?: string
+    severity?: Severity | ''
+    rule_id?: string
+    q?: string
+    since?: string
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    if (params?.kind) qs.set('kind', params.kind)
+    if (params?.severity) qs.set('severity', params.severity)
+    if (params?.rule_id) qs.set('rule_id', params.rule_id)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.since) qs.set('since', params.since)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<RuntimeEventsResponse>(`/api/v1/runtime/events${suffix}`)
   },
 }

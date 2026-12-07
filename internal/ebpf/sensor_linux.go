@@ -1,0 +1,295 @@
+//go:build linux
+
+package ebpf
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/features"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+type platformState struct {
+	mu            sync.Mutex
+	wg            sync.WaitGroup
+	rbMap         *ebpf.Map
+	progs         []*ebpf.Program
+	links         []link.Link
+	reader        *ringbuf.Reader
+	lastTelemetry time.Time
+}
+
+type probeDef struct {
+	group     string
+	name      string
+	eventType uint32
+}
+
+var probeDefs = []probeDef{
+	{group: "sched", name: "sched_process_exec", eventType: RingEventExec},
+	{group: "syscalls", name: "sys_enter_openat", eventType: RingEventFileOpen},
+	{group: "syscalls", name: "sys_enter_connect", eventType: RingEventNetConnect},
+	{group: "syscalls", name: "sys_enter_setuid", eventType: RingEventPrivEsc},
+}
+
+func probeKernelPlatform() KernelInfo {
+	info := KernelInfo{OS: runtime.GOOS}
+	if raw, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		info.KernelVersion = strings.TrimSpace(string(raw))
+	}
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err == nil {
+		info.BTFAvailable = true
+	}
+	if !info.BTFAvailable {
+		info.Reason = "kernel BTF not found at /sys/kernel/btf/vmlinux; the runtime sensor needs CONFIG_DEBUG_INFO_BTF"
+		return info
+	}
+
+	memlockErr := rlimit.RemoveMemlock()
+	if err := features.HaveMapType(ebpf.RingBuf); err != nil {
+		if isPermissionError(err) {
+			info.Reason = permissionReason(err)
+		} else {
+			info.Reason = fmt.Sprintf("ring buffer maps are not supported by this kernel (requires Linux 5.8+): %v", err)
+		}
+		return info
+	}
+	info.RingBufOK = true
+	info.Supported = true
+	if memlockErr != nil && isPermissionError(memlockErr) {
+		info.Reason = "memlock limit could not be raised; grant CAP_BPF and CAP_PERFMON via a systemd drop-in if probes fail to load: " + memlockErr.Error()
+	}
+	return info
+}
+
+func (s *Sensor) startPlatform(ctx context.Context) error {
+	info := probeKernelPlatform()
+	if !info.Supported {
+		s.markUnavailableInfo(info.Reason, info)
+		return nil
+	}
+
+	rbMap, err := ebpf.NewMap(newRingBufMapSpec())
+	if err != nil {
+		reason := fmt.Sprintf("create ring buffer map: %v", err)
+		if isPermissionError(err) {
+			reason = permissionReason(err)
+		}
+		s.markUnavailableInfo(reason, info)
+		return nil
+	}
+
+	var (
+		progs    []*ebpf.Program
+		links    []link.Link
+		attached []string
+		lastErr  error
+	)
+	for _, def := range probeDefs {
+		spec := buildTracepointProgramSpec(def.name, rbMap.FD(), def.eventType)
+		prog, err := ebpf.NewProgram(spec)
+		if err != nil {
+			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
+			continue
+		}
+		l, err := link.Tracepoint(def.group, def.name, prog, nil)
+		if err != nil {
+			_ = prog.Close()
+			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
+			continue
+		}
+		progs = append(progs, prog)
+		links = append(links, l)
+		attached = append(attached, def.group+"/"+def.name)
+	}
+
+	if len(attached) == 0 {
+		closeProbeResources(links, progs, nil, rbMap)
+		reason := "no tracepoint probes could be attached"
+		if lastErr != nil {
+			reason = lastErr.Error()
+		}
+		s.markUnavailableInfo(reason, info)
+		return nil
+	}
+
+	reader, err := ringbuf.NewReader(rbMap)
+	if err != nil {
+		closeProbeResources(links, progs, nil, rbMap)
+		s.markUnavailableInfo(fmt.Sprintf("open ring buffer reader: %v", err), info)
+		return nil
+	}
+
+	s.plat.mu.Lock()
+	s.plat.rbMap = rbMap
+	s.plat.progs = progs
+	s.plat.links = links
+	s.plat.reader = reader
+	s.plat.mu.Unlock()
+
+	s.setStatus(func(st *models.RuntimeSensorStatus) {
+		st.Enabled = s.opts.Enabled
+		st.Active = true
+		st.Mode = models.RuntimeModeCoreEBPF
+		st.KernelVersion = info.KernelVersion
+		st.BTFAvailable = info.BTFAvailable
+		st.ProbesAttached = append([]string(nil), attached...)
+		st.Reason = info.Reason
+	})
+
+	s.plat.wg.Add(1)
+	go s.readLoop(ctx, reader)
+	return nil
+}
+
+func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
+	defer s.plat.wg.Done()
+
+	stopWatcher := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = reader.Close()
+		case <-stopWatcher:
+		}
+	}()
+	defer close(stopWatcher)
+
+	for {
+		rec, err := reader.Read()
+		if err != nil {
+			if !errors.Is(err, ringbuf.ErrClosed) && ctx.Err() == nil && !s.isStopped() {
+				s.setStatus(func(st *models.RuntimeSensorStatus) {
+					st.Active = false
+					st.Mode = models.RuntimeModeUnavailable
+					st.Reason = err.Error()
+				})
+			}
+			return
+		}
+		evt, err := DecodeRingRecord(rec.RawSample)
+		if err != nil {
+			s.eventsDropped.Add(1)
+			continue
+		}
+		s.eventsCaptured.Add(1)
+		switch evt.Kind {
+		case models.RuntimeKindFileOpen:
+			if !securityRelevantPath(evt.FilePath) {
+				continue
+			}
+		case models.RuntimeKindNetConnect:
+			if !IsPublicIP(evt.DestIP) {
+				continue
+			}
+		case models.RuntimeKindExec, models.RuntimeKindPrivEsc:
+		default:
+			continue
+		}
+		EnrichFromProc(s.opts.ProcRoot, &evt)
+		_, matched := EvaluateEvent(&evt)
+		if matched {
+			s.Enqueue(evt)
+			continue
+		}
+		if evt.Kind == models.RuntimeKindExec && s.allowBaseline() {
+			s.Enqueue(evt)
+		}
+	}
+}
+
+func securityRelevantPath(path string) bool {
+	p := strings.ToLower(path)
+	for _, marker := range []string{"shadow", "opasswd", "/.ssh/id_", "docker.sock", "containerd.sock"} {
+		if strings.Contains(p, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Sensor) allowBaseline() bool {
+	s.plat.mu.Lock()
+	defer s.plat.mu.Unlock()
+	now := time.Now()
+	if now.Sub(s.plat.lastTelemetry) < time.Second {
+		return false
+	}
+	s.plat.lastTelemetry = now
+	return true
+}
+
+func (s *Sensor) stopPlatform() error {
+	s.plat.mu.Lock()
+	reader := s.plat.reader
+	links := s.plat.links
+	progs := s.plat.progs
+	rbMap := s.plat.rbMap
+	s.plat.reader = nil
+	s.plat.links = nil
+	s.plat.progs = nil
+	s.plat.rbMap = nil
+	s.plat.mu.Unlock()
+
+	var firstErr error
+	if reader != nil {
+		if err := reader.Close(); err != nil && !errors.Is(err, ringbuf.ErrClosed) {
+			firstErr = err
+		}
+	}
+	s.plat.wg.Wait()
+	closeProbeResources(links, progs, nil, rbMap)
+	return firstErr
+}
+
+func closeProbeResources(links []link.Link, progs []*ebpf.Program, reader *ringbuf.Reader, rbMap *ebpf.Map) {
+	if reader != nil {
+		_ = reader.Close()
+	}
+	for _, l := range links {
+		if l != nil {
+			_ = l.Close()
+		}
+	}
+	for _, p := range progs {
+		if p != nil {
+			_ = p.Close()
+		}
+	}
+	if rbMap != nil {
+		_ = rbMap.Close()
+	}
+}
+
+func (s *Sensor) markUnavailableInfo(reason string, info KernelInfo) {
+	s.setStatus(func(st *models.RuntimeSensorStatus) {
+		st.Enabled = s.opts.Enabled
+		st.Active = false
+		st.Mode = models.RuntimeModeUnavailable
+		st.KernelVersion = info.KernelVersion
+		st.BTFAvailable = info.BTFAvailable
+		st.ProbesAttached = []string{}
+		st.Reason = reason
+	})
+}
+
+func isPermissionError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+}
+
+func permissionReason(err error) string {
+	return fmt.Sprintf("permission denied probing eBPF capabilities (%v); grant CAP_BPF and CAP_PERFMON, e.g. AmbientCapabilities=CAP_BPF CAP_PERFMON in a systemd drop-in, or run as root", err)
+}

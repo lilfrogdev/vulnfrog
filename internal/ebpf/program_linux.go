@@ -1,0 +1,154 @@
+//go:build linux
+
+package ebpf
+
+import (
+	"strings"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+)
+
+func newRingBufMapSpec() *ebpf.MapSpec {
+	return &ebpf.MapSpec{
+		Name:       "vulnfrog_events",
+		Type:       ebpf.RingBuf,
+		MaxEntries: 256 * 1024,
+	}
+}
+
+// buildTracepointProgramSpec emits a verifier-friendly tracepoint program that serializes a fixed 120-byte RingRecord.
+func buildTracepointProgramSpec(name string, ringBufFD int, eventType uint32) *ebpf.ProgramSpec {
+	insns := asm.Instructions{
+		asm.Mov.Reg(asm.R7, asm.R1),
+		asm.LoadMapPtr(asm.R1, ringBufFD),
+		asm.Mov.Imm(asm.R2, int32(RingRecordSize)),
+		asm.Mov.Imm(asm.R3, 0),
+		asm.FnRingbufReserve.Call(),
+		asm.JEq.Imm(asm.R0, 0, "exit"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		asm.StoreImm(asm.R6, 0, int64(eventType), asm.Word),
+		asm.StoreImm(asm.R6, 4, 0, asm.Word),
+		asm.FnGetCurrentPidTgid.Call(),
+		asm.RSh.Imm(asm.R0, 32),
+		asm.StoreMem(asm.R6, 8, asm.R0, asm.Word),
+		asm.StoreImm(asm.R6, 12, 0, asm.Word),
+		asm.FnGetCurrentUidGid.Call(),
+		asm.StoreMem(asm.R6, 16, asm.R0, asm.Word),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.StoreImm(asm.R6, 20, 0, asm.Word),
+	}
+	for off := int16(24); off < RingRecordSize; off += 8 {
+		insns = append(insns, asm.StoreMem(asm.R6, off, asm.R0, asm.DWord))
+	}
+	insns = append(insns,
+		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.Add.Imm(asm.R1, 40),
+		asm.Mov.Imm(asm.R2, int32(RingCommLen)),
+		asm.FnGetCurrentComm.Call(),
+	)
+
+	if eventType == RingEventFileOpen {
+		insns = append(insns,
+			asm.LoadMem(asm.R3, asm.R7, 24, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.Add.Imm(asm.R1, 56),
+			asm.Mov.Imm(asm.R2, int32(RingAuxLen)),
+			asm.FnProbeReadUserStr.Call(),
+		)
+	}
+
+	if eventType == RingEventNetConnect {
+		insns = append(insns,
+			asm.LoadMem(asm.R8, asm.R7, 24, asm.DWord),
+			asm.Mov.Imm(asm.R9, 0),
+			asm.StoreMem(asm.R10, -16, asm.R9, asm.DWord),
+			asm.StoreMem(asm.R10, -8, asm.R9, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 16),
+			asm.Mov.Reg(asm.R3, asm.R8),
+			asm.FnProbeReadUser.Call(),
+			asm.JNE.Imm(asm.R0, 0, "discard"),
+			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
+			asm.StoreMem(asm.R6, 22, asm.R1, asm.Half),
+			asm.JNE.Imm(asm.R1, int32(AFInet), "ipv6"),
+			asm.LoadMem(asm.R2, asm.R10, -14, asm.Half),
+			asm.HostTo(asm.BE, asm.R2, asm.Half),
+			asm.StoreMem(asm.R6, 20, asm.R2, asm.Half),
+			asm.LoadMem(asm.R2, asm.R10, -12, asm.Word),
+			asm.StoreMem(asm.R6, 24, asm.R2, asm.Word),
+			asm.Ja.Label("submit"),
+			asm.JNE.Imm(asm.R1, int32(AFInet6), "discard").WithSymbol("ipv6"),
+			asm.LoadMem(asm.R2, asm.R10, -14, asm.Half),
+			asm.HostTo(asm.BE, asm.R2, asm.Half),
+			asm.StoreMem(asm.R6, 20, asm.R2, asm.Half),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.Add.Imm(asm.R1, 24),
+			asm.Mov.Imm(asm.R2, 16),
+			asm.Mov.Reg(asm.R3, asm.R8),
+			asm.Add.Imm(asm.R3, 8),
+			asm.FnProbeReadUser.Call(),
+			asm.JNE.Imm(asm.R0, 0, "discard"),
+		)
+	}
+
+	if eventType == RingEventPrivEsc {
+		insns = append(insns,
+			asm.LoadMem(asm.R1, asm.R7, 16, asm.DWord),
+			asm.JNE.Imm(asm.R1, 0, "discard"),
+			asm.LoadMem(asm.R1, asm.R6, 16, asm.Word),
+			asm.JEq.Imm(asm.R1, 0, "discard"),
+			asm.StoreImm(asm.R6, 16, 0, asm.Word),
+		)
+	}
+
+	if eventType == RingEventNetConnect || eventType == RingEventPrivEsc {
+		insns = append(insns,
+			asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("submit"),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.FnRingbufSubmit.Call(),
+			asm.Ja.Label("exit"),
+			asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("discard"),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.FnRingbufDiscard.Call(),
+		)
+	} else {
+		insns = append(insns,
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.FnRingbufSubmit.Call(),
+		)
+	}
+	insns = append(insns,
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("exit"),
+		asm.Return(),
+	)
+
+	return &ebpf.ProgramSpec{
+		Name:         sanitizeProgramName(name),
+		Type:         ebpf.TracePoint,
+		License:      "Dual MIT/GPL",
+		Instructions: insns,
+	}
+}
+
+func sanitizeProgramName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if len(out) > 15 {
+		out = out[:15]
+	}
+	if out == "" {
+		out = "vf_probe"
+	}
+	return out
+}

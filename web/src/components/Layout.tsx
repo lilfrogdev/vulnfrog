@@ -32,6 +32,7 @@ type NavName =
   | 'findings'
   | 'compliance'
   | 'logs'
+  | 'runtime'
   | 'hosts'
   | 'alerts'
   | 'mcp'
@@ -49,6 +50,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { name: 'findings', label: 'Findings', to: '/findings', icon: ShieldAlert },
       { name: 'compliance', label: 'Compliance', to: '/compliance', icon: ShieldCheck },
       { name: 'logs', label: 'Logs & FIM', to: '/logs', icon: ScrollText },
+      { name: 'runtime', label: 'Runtime', to: '/runtime', icon: Radar },
       { name: 'hosts', label: 'Hosts', to: '/hosts', icon: Server },
     ],
   },
@@ -77,6 +79,8 @@ function routeTitle(route: Route): string {
       return 'Compliance'
     case 'logs':
       return 'Logs & FIM'
+    case 'runtime':
+      return 'Runtime'
     case 'hosts':
       return 'Hosts'
     case 'host-detail':

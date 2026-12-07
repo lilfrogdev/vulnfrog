@@ -1,0 +1,570 @@
+package ebpf
+
+import (
+	"fmt"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	RuleReverseShell       = "runtime-reverse-shell"
+	RuleContainerEscape    = "runtime-container-escape"
+	RuleMemfdExec          = "runtime-memfd-exec"
+	RuleCryptoMiner        = "runtime-crypto-miner"
+	RuleCredentialAccess   = "runtime-credential-access"
+	RuleUnexpectedPrivEsc  = "runtime-unexpected-privesc"
+	RuleSuspiciousOutbound = "runtime-suspicious-outbound"
+)
+
+type DetectionMatch struct {
+	RuleID         string
+	Title          string
+	Severity       models.Severity
+	MITRETechnique string
+	Description    string
+	Remediation    string
+}
+
+var ruleCatalog = map[string]DetectionMatch{
+	RuleReverseShell: {
+		RuleID:         RuleReverseShell,
+		Title:          "Interactive reverse shell detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1059.004",
+		Description:    "A process spawned an interactive shell connected to a remote endpoint, a common post-exploitation technique.",
+		Remediation:    "Terminate the offending process, isolate the host, and review authentication and egress logs.",
+	},
+	RuleContainerEscape: {
+		RuleID:         RuleContainerEscape,
+		Title:          "Container escape attempt detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1611",
+		Description:    "A process attempted to enter host namespaces or access the container runtime socket from inside a container.",
+		Remediation:    "Do not mount runtime sockets into containers; apply seccomp/AppArmor profiles and drop CAP_SYS_ADMIN.",
+	},
+	RuleMemfdExec: {
+		RuleID:         RuleMemfdExec,
+		Title:          "Fileless or shared-memory binary execution",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1620",
+		Description:    "A process executed a binary from anonymous memory or shared memory, indicating fileless malware.",
+		Remediation:    "Capture process memory for forensics, block unsigned in-memory execution, and audit the parent process.",
+	},
+	RuleCryptoMiner: {
+		RuleID:         RuleCryptoMiner,
+		Title:          "Cryptocurrency mining activity detected",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1496",
+		Description:    "Cryptocurrency mining software or mining pool traffic was observed on the host.",
+		Remediation:    "Terminate the miner, remove persistence, and audit resource usage and image provenance.",
+	},
+	RuleCredentialAccess: {
+		RuleID:         RuleCredentialAccess,
+		Title:          "Unauthorized credential store access",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1003.008",
+		Description:    "An unexpected process accessed a sensitive password, group, or SSH private key file.",
+		Remediation:    "Rotate affected credentials, review the process tree, and restrict sensitive file permissions.",
+	},
+	RuleUnexpectedPrivEsc: {
+		RuleID:         RuleUnexpectedPrivEsc,
+		Title:          "Unexpected privilege escalation to root",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1548",
+		Description:    "An unexpected process escalated to root privileges outside the trusted setuid and system helpers.",
+		Remediation:    "Review the parent process, audit setuid binaries, and remove the escalation path.",
+	},
+	RuleSuspiciousOutbound: {
+		RuleID:         RuleSuspiciousOutbound,
+		Title:          "Unexpected outbound public connection from service daemon",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1071",
+		Description:    "A service daemon initiated a connection to a public IP address, which may indicate compromise.",
+		Remediation:    "Validate the destination, review the daemon configuration, and restrict egress to required endpoints.",
+	},
+}
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	broadcastIPv4   = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	nsenterTargetRe = regexp.MustCompile(`(^|[\s;|&])-t\s?1(\s|$|[;|&])|(^|[\s;|&])--target[= ]1(\s|$|[;|&])|/proc/1/ns/`)
+)
+
+var credentialTrustedBinaries = map[string]struct{}{
+	"sshd": {}, "sudo": {}, "su": {}, "passwd": {}, "login": {}, "chpasswd": {},
+	"unix_chkpwd": {}, "chage": {}, "useradd": {}, "usermod": {}, "userdel": {},
+	"groupadd": {}, "groupmod": {}, "groupdel": {}, "gpasswd": {}, "vipw": {},
+	"vigr": {}, "pwck": {}, "grpck": {}, "cron": {}, "crond": {}, "systemd": {},
+	"vulnfrog-agent": {},
+}
+
+var privEscTrustedBinaries = map[string]struct{}{
+	"sudo": {}, "su": {}, "sshd": {}, "login": {}, "passwd": {}, "systemd": {},
+	"cron": {}, "crond": {}, "polkit-agent-helper-1": {}, "pkexec": {},
+	"newgrp": {}, "gpasswd": {}, "chsh": {}, "chfn": {},
+	"dbus-daemon-launch-helper": {}, "vulnfrog-agent": {},
+}
+
+var suspiciousOutboundDaemons = map[string]struct{}{
+	"nginx": {}, "apache2": {}, "httpd": {}, "caddy": {}, "postgres": {},
+	"postgresql": {}, "mysqld": {}, "mariadbd": {}, "redis-server": {},
+	"mongod": {}, "memcached": {}, "elasticsearch": {},
+}
+
+var cryptoMinerMarkers = []string{
+	"xmrig", "ethminer", "cpuminer", "nbminer", "kdevtmpfsi", "kinsing",
+	"stratum+tcp://", "stratum+ssl://", "stratum2+tcp://", "--donate-level",
+}
+
+// RuleMetadata returns the static metadata for a runtime detection rule.
+func RuleMetadata(ruleID string) (DetectionMatch, bool) {
+	m, ok := ruleCatalog[ruleID]
+	return m, ok
+}
+
+// IsPublicIP reports whether raw is a routable, non-private IP address.
+func IsPublicIP(raw string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	switch {
+	case addr.IsLoopback(),
+		addr.IsPrivate(),
+		addr.IsLinkLocalUnicast(),
+		addr.IsLinkLocalMulticast(),
+		addr.IsMulticast(),
+		addr.IsUnspecified():
+		return false
+	}
+	if cgnatPrefix.Contains(addr) || addr == broadcastIPv4 {
+		return false
+	}
+	return true
+}
+
+// EvaluateEvent applies the runtime detection rules to evt in priority order.
+func EvaluateEvent(evt *models.RuntimeEvent) (DetectionMatch, bool) {
+	if evt == nil {
+		return DetectionMatch{}, false
+	}
+	if match, ok := evaluate(evt); ok {
+		evt.RuleID = match.RuleID
+		evt.RuleTitle = match.Title
+		evt.MITRETechnique = match.MITRETechnique
+		if evt.Severity == "" || models.SeverityRank(match.Severity) > models.SeverityRank(evt.Severity) {
+			evt.Severity = match.Severity
+		}
+		return match, true
+	}
+	if evt.Severity == "" {
+		evt.Severity = models.SeverityInfo
+	}
+	return DetectionMatch{}, false
+}
+
+func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
+	if isReverseShell(evt) {
+		return ruleCatalog[RuleReverseShell], true
+	}
+	if isContainerEscape(evt) {
+		return ruleCatalog[RuleContainerEscape], true
+	}
+	if isMemfdExec(evt) {
+		return ruleCatalog[RuleMemfdExec], true
+	}
+	if isCryptoMiner(evt) {
+		return ruleCatalog[RuleCryptoMiner], true
+	}
+	if isCredentialAccess(evt) {
+		return ruleCatalog[RuleCredentialAccess], true
+	}
+	if isUnexpectedPrivEsc(evt) {
+		return ruleCatalog[RuleUnexpectedPrivEsc], true
+	}
+	if isSuspiciousOutbound(evt) {
+		return ruleCatalog[RuleSuspiciousOutbound], true
+	}
+	return DetectionMatch{}, false
+}
+
+func isReverseShell(evt *models.RuntimeEvent) bool {
+	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
+	if strings.Contains(hay, "/dev/tcp/") || strings.Contains(hay, "/dev/udp/") {
+		return true
+	}
+	if hasInteractiveShell(hay) {
+		return true
+	}
+	if hasCommandToken(hay, "nc", "ncat", "netcat") &&
+		(hasExactToken(hay, "-e") || hasExactToken(hay, "-c") ||
+			hasExactToken(hay, "--exec") || hasExactToken(hay, "--sh-exec")) {
+		return true
+	}
+	if hasCommandToken(hay, "socat") && strings.Contains(hay, "exec:") {
+		return true
+	}
+	if hasCommandToken(hay, "python", "python3") && strings.Contains(hay, "socket") {
+		if strings.Contains(hay, "dup2") || strings.Contains(hay, "pty.spawn") ||
+			(strings.Contains(hay, "subprocess") && strings.Contains(hay, "connect")) {
+			return true
+		}
+	}
+	if hasCommandToken(hay, "perl") && strings.Contains(hay, "socket") &&
+		(strings.Contains(hay, "exec") || strings.Contains(hay, "/bin/sh")) {
+		return true
+	}
+	if hasCommandToken(hay, "php") && strings.Contains(hay, "fsockopen") &&
+		(strings.Contains(hay, "exec") || strings.Contains(hay, "proc_open") || strings.Contains(hay, "/bin/sh")) {
+		return true
+	}
+	if hasCommandToken(hay, "mkfifo") &&
+		(hasCommandToken(hay, "nc", "ncat", "telnet") || strings.Contains(hay, "/bin/sh")) {
+		return true
+	}
+	return false
+}
+
+func isContainerEscape(evt *models.RuntimeEvent) bool {
+	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
+	if hasCommandToken(hay, "nsenter") && nsenterTargetRe.MatchString(hay) {
+		return true
+	}
+	if hasCommandToken(hay, "mount") &&
+		(strings.Contains(hay, "/proc/1/root") || strings.Contains(hay, "release_agent")) {
+		return true
+	}
+	if evt.ContainerID != "" {
+		combined := strings.ToLower(evt.FilePath + " " + evt.Args)
+		if strings.Contains(combined, "/var/run/docker.sock") ||
+			strings.Contains(combined, "/run/docker.sock") ||
+			strings.Contains(combined, "/run/containerd/containerd.sock") {
+			return true
+		}
+	}
+	return false
+}
+
+func isMemfdExec(evt *models.RuntimeEvent) bool {
+	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+		return false
+	}
+	exe := evt.Exe
+	if strings.HasPrefix(exe, "/memfd:") || strings.Contains(exe, "memfd:") || strings.HasPrefix(exe, "/dev/shm/") {
+		return true
+	}
+	if fields := strings.Fields(evt.Args); len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/shm/") {
+		return true
+	}
+	return false
+}
+
+func isCryptoMiner(evt *models.RuntimeEvent) bool {
+	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
+	for _, marker := range cryptoMinerMarkers {
+		if strings.Contains(hay, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCredentialAccess(evt *models.RuntimeEvent) bool {
+	if hasAnyBinary(evt, credentialTrustedBinaries) {
+		return false
+	}
+	hay := strings.ToLower(evt.FilePath + " " + evt.Args)
+	if strings.Contains(hay, "/etc/shadow") || strings.Contains(hay, "/etc/gshadow") ||
+		strings.Contains(hay, "/etc/security/opasswd") {
+		return true
+	}
+	for _, tok := range strings.Fields(hay) {
+		tok = strings.Trim(tok, "\"'`()[]{}<>,;|&")
+		if strings.HasPrefix(tok, "/root/.ssh/id_") && !strings.HasSuffix(tok, ".pub") {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnexpectedPrivEsc(evt *models.RuntimeEvent) bool {
+	if evt.Kind != models.RuntimeKindPrivEsc || evt.UID != 0 {
+		return false
+	}
+	return !hasAnyBinary(evt, privEscTrustedBinaries)
+}
+
+func isSuspiciousOutbound(evt *models.RuntimeEvent) bool {
+	if evt.Kind != models.RuntimeKindNetConnect || !IsPublicIP(evt.DestIP) {
+		return false
+	}
+	for _, name := range binaryNames(evt) {
+		if _, ok := suspiciousOutboundDaemons[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerAll(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.ToLower(strings.Join(kept, " "))
+}
+
+func binaryNames(evt *models.RuntimeEvent) []string {
+	var names []string
+	for _, p := range []string{evt.Comm, evt.Exe} {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		names = append(names, strings.ToLower(filepath.Base(p)))
+	}
+	return names
+}
+
+func hasAnyBinary(evt *models.RuntimeEvent, set map[string]struct{}) bool {
+	exe := strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")
+	if exe != "" {
+		if !trustedBinaryPath(exe) {
+			return false
+		}
+		_, ok := set[strings.ToLower(filepath.Base(exe))]
+		return ok
+	}
+	comm := strings.TrimSpace(evt.Comm)
+	if comm == "" {
+		return false
+	}
+	_, ok := set[strings.ToLower(filepath.Base(comm))]
+	return ok
+}
+
+func trustedBinaryPath(exe string) bool {
+	if exe == "/usr/local/bin/vulnfrog-agent" {
+		return true
+	}
+	for _, prefix := range []string{"/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/usr/lib/", "/usr/libexec/"} {
+		if strings.HasPrefix(exe, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInteractiveShell(hay string) bool {
+	shells := map[string]struct{}{"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {}}
+	fields := strings.Fields(hay)
+	for i, field := range fields {
+		token := strings.Trim(field, "\"'`()[]{}<>,;|&")
+		if token == "" {
+			continue
+		}
+		if _, ok := shells[filepath.Base(token)]; !ok {
+			continue
+		}
+		for _, next := range fields[i+1:] {
+			flag := strings.Trim(next, "\"'`()[]{}<>,;|&")
+			if flag == "-i" || flag == "-ic" || flag == "-li" {
+				return true
+			}
+			if !strings.HasPrefix(flag, "-") {
+				break
+			}
+		}
+	}
+	return false
+}
+
+func hasCommandToken(hay string, names ...string) bool {
+	for _, tok := range strings.Fields(hay) {
+		tok = strings.Trim(tok, "\"'`()[]{}<>,;|&")
+		if tok == "" {
+			continue
+		}
+		base := filepath.Base(tok)
+		for _, name := range names {
+			if base == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasExactToken(hay, want string) bool {
+	for _, tok := range strings.Fields(hay) {
+		tok = strings.Trim(tok, "\"'`()[]{}<>,;|&")
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+// EventToLogEvent converts a runtime event into the canonical security log shape.
+func EventToLogEvent(evt models.RuntimeEvent) models.SecurityLogEvent {
+	sev := evt.Severity
+	if sev == "" {
+		sev = models.SeverityInfo
+	}
+	out := models.SecurityLogEvent{
+		ID:          evt.ID,
+		WorkspaceID: evt.WorkspaceID,
+		HostID:      evt.HostID,
+		Hostname:    evt.Hostname,
+		Timestamp:   evt.Timestamp,
+		Source:      "ebpf",
+		Category:    evt.Kind,
+		Severity:    sev,
+		Process:     evt.Comm,
+		SrcIP:       evt.DestIP,
+	}
+	if evt.UID == 0 {
+		out.Actor = "root"
+	} else {
+		out.Actor = fmt.Sprintf("uid:%d", evt.UID)
+	}
+	out.Message = runtimeEventMessage(evt)
+	out.Fields = runtimeEventFields(evt)
+	return out
+}
+
+// LogEventToRuntimeEvent reconstructs a runtime event from a stored security log.
+func LogEventToRuntimeEvent(ev models.SecurityLogEvent) models.RuntimeEvent {
+	sev := ev.Severity
+	if sev == "" {
+		sev = models.SeverityInfo
+	}
+	evt := models.RuntimeEvent{
+		ID:          ev.ID,
+		WorkspaceID: ev.WorkspaceID,
+		HostID:      ev.HostID,
+		Hostname:    ev.Hostname,
+		Timestamp:   ev.Timestamp,
+		Kind:        ev.Category,
+		Severity:    sev,
+		Comm:        ev.Process,
+		DestIP:      ev.SrcIP,
+	}
+	if ev.Fields == nil {
+		return evt
+	}
+	if v := ev.Fields["kind"]; v != "" {
+		evt.Kind = v
+	}
+	if v := ev.Fields["comm"]; v != "" {
+		evt.Comm = v
+	}
+	if v := ev.Fields["dest_ip"]; v != "" {
+		evt.DestIP = v
+	}
+	evt.RuleID = ev.Fields["rule_id"]
+	evt.RuleTitle = ev.Fields["rule_title"]
+	evt.MITRETechnique = ev.Fields["mitre_technique"]
+	evt.Exe = ev.Fields["exe"]
+	evt.Args = ev.Fields["args"]
+	evt.ContainerID = ev.Fields["container_id"]
+	evt.FilePath = ev.Fields["file_path"]
+	evt.SensorMode = ev.Fields["sensor_mode"]
+	evt.PID = uint32(parseFieldUint(ev.Fields["pid"], 32))
+	evt.PPID = uint32(parseFieldUint(ev.Fields["ppid"], 32))
+	evt.UID = uint32(parseFieldUint(ev.Fields["uid"], 32))
+	evt.DestPort = uint16(parseFieldUint(ev.Fields["dest_port"], 16))
+	return evt
+}
+
+func runtimeEventMessage(evt models.RuntimeEvent) string {
+	var b strings.Builder
+	switch {
+	case evt.RuleTitle != "":
+		b.WriteString(evt.RuleTitle)
+		b.WriteString(": ")
+	case evt.RuleID != "":
+		b.WriteString(evt.RuleID)
+		b.WriteString(": ")
+	}
+	proc := evt.Comm
+	if proc == "" {
+		proc = evt.Exe
+	}
+	if proc == "" {
+		proc = "unknown process"
+	}
+	b.WriteString(proc)
+	if evt.Args != "" {
+		b.WriteString(" ")
+		b.WriteString(evt.Args)
+	}
+	if evt.FilePath != "" {
+		b.WriteString(" file=")
+		b.WriteString(evt.FilePath)
+	}
+	if evt.DestIP != "" {
+		b.WriteString(" -> ")
+		b.WriteString(evt.DestIP)
+		if evt.DestPort != 0 {
+			b.WriteString(":")
+			b.WriteString(strconv.FormatUint(uint64(evt.DestPort), 10))
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
+	fields := make(map[string]string)
+	set := func(key, value string) {
+		if value != "" {
+			fields[key] = value
+		}
+	}
+	set("rule_id", evt.RuleID)
+	set("rule_title", evt.RuleTitle)
+	set("mitre_technique", evt.MITRETechnique)
+	if evt.PID != 0 {
+		set("pid", strconv.FormatUint(uint64(evt.PID), 10))
+	}
+	if evt.PPID != 0 {
+		set("ppid", strconv.FormatUint(uint64(evt.PPID), 10))
+	}
+	set("uid", strconv.FormatUint(uint64(evt.UID), 10))
+	set("comm", evt.Comm)
+	set("exe", evt.Exe)
+	set("args", evt.Args)
+	set("container_id", evt.ContainerID)
+	set("dest_ip", evt.DestIP)
+	if evt.DestPort != 0 {
+		set("dest_port", strconv.FormatUint(uint64(evt.DestPort), 10))
+	}
+	set("file_path", evt.FilePath)
+	set("sensor_mode", evt.SensorMode)
+	if len(fields) == 0 {
+		return nil
+	}
+	return fields
+}
+
+func parseFieldUint(raw string, bits int) uint64 {
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(raw, 10, bits)
+	if err != nil {
+		return 0
+	}
+	return v
+}

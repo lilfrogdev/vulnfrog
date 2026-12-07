@@ -17,6 +17,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -71,6 +72,7 @@ func cmdScan(args []string) int {
 	enroll := fs.String("enroll", "", "enrollment token")
 	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	enableEBPF := fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	var fimPaths stringList
 	fs.Var(&fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	if err := fs.Parse(args); err != nil {
@@ -90,7 +92,19 @@ func cmdScan(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	facts := collectFacts(ctx, cfg, models.SnapshotModeFull)
+	var sensor *ebpf.Sensor
+	if setFlags(fs)["enable-ebpf"] {
+		cfg.EBPFEnabled = *enableEBPF
+	}
+	if cfg.EBPFEnabled {
+		sensor = ebpf.NewSensor(ebpf.SensorOptions{Enabled: true})
+		if err := sensor.Start(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: ebpf sensor: %v\n", err)
+		}
+		defer func() { _ = sensor.Stop() }()
+	}
+
+	facts := collectFacts(ctx, cfg, models.SnapshotModeFull, sensor)
 
 	if *jsonOut || !*submit {
 		if err := printJSON(facts); err != nil {
@@ -185,6 +199,8 @@ type runFlagValues struct {
 	enableLogs        *bool
 	logsInterval      *time.Duration
 	logCursor         *string
+	enableEBPF        *bool
+	runtimeInterval   *time.Duration
 }
 
 func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
@@ -203,6 +219,8 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.enableLogs = fs.Bool("enable-logs", false, "enable opt-in security log shipping")
 	rv.logsInterval = fs.Duration("logs-interval", 60*time.Second, "log shipping interval")
 	rv.logCursor = fs.String("log-cursor", "", "path to persist the log offset cursor")
+	rv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
+	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
 	fs.Var(&rv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
 	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
@@ -250,6 +268,12 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	if set["log-cursor"] {
 		cfg.LogCursorFile = *rv.logCursor
 	}
+	if set["enable-ebpf"] {
+		cfg.EBPFEnabled = *rv.enableEBPF
+	}
+	if set["runtime-interval"] {
+		cfg.RuntimeInterval = *rv.runtimeInterval
+	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
 	}
@@ -261,6 +285,9 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 	if cfg.LogsInterval <= 0 {
 		cfg.LogsInterval = 60 * time.Second
+	}
+	if cfg.RuntimeInterval <= 0 {
+		cfg.RuntimeInterval = 30 * time.Second
 	}
 	if cfg.LogCursorFile == "" && *rv.stateFile != "" {
 		cfg.LogCursorFile = filepath.Join(filepath.Dir(*rv.stateFile), "logs.cursor.json")
@@ -274,13 +301,22 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	if cfg.LogsEnabled {
 		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
 	}
-	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState)
+	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled})
+	if err := sensor.Start(ctx); err != nil {
+		log.Printf("ebpf sensor: %v", err)
+	}
+	defer func() { _ = sensor.Stop() }()
+	sensorStatus := sensor.Status()
+	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s, ebpf %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState, sensorStatus.Mode)
+	if sensorStatus.Enabled && !sensorStatus.Active {
+		log.Printf("ebpf sensor inactive: %s", sensorStatus.Reason)
+	}
 
 	var lastFullScan time.Time
 	lastPkgFingerprint := ""
 
 	// Startup scans always run full inventory.
-	if resp, err := scanAndSubmit(ctx, cfg, client, models.SnapshotModeFull); err != nil {
+	if resp, err := scanAndSubmit(ctx, cfg, client, models.SnapshotModeFull, sensor); err != nil {
 		log.Printf("initial snapshot: %v", err)
 	} else {
 		log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
@@ -304,10 +340,22 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 		logsCh = logsTicker.C
 	}
 
+	var runtimeCh <-chan time.Time
+	if cfg.EBPFEnabled && sensor.Status().Active {
+		runtimeTicker := time.NewTicker(cfg.RuntimeInterval)
+		defer runtimeTicker.Stop()
+		runtimeCh = runtimeTicker.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			log.Printf("shutting down")
+			if cfg.EBPFEnabled && sensor.Status().Active {
+				flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = shipRuntimeEvents(flushCtx, sensor, client)
+			}
 			return 0
 		case <-heartbeatTicker.C:
 			req := HeartbeatRequest{
@@ -327,7 +375,7 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 			if shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
 				mode = models.SnapshotModeFull
 			}
-			if resp, err := scanAndSubmit(ctx, cfg, client, mode); err != nil {
+			if resp, err := scanAndSubmit(ctx, cfg, client, mode, sensor); err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
 			} else {
 				log.Printf("%s snapshot %s submitted (posture %d)", mode, resp.SnapshotID, resp.PostureScore)
@@ -339,6 +387,10 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 		case <-logsCh:
 			if err := collectAndShipLogs(ctx, cfg, client, logOpts); err != nil {
 				log.Printf("logs: %v", err)
+			}
+		case <-runtimeCh:
+			if err := shipRuntimeEvents(ctx, sensor, client); err != nil {
+				log.Printf("runtime events: %v", err)
 			}
 		}
 	}
@@ -422,8 +474,8 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 	return nil
 }
 
-func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string) (SnapshotResponse, error) {
-	facts := collectFacts(ctx, cfg, mode)
+func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string, sensor *ebpf.Sensor) (SnapshotResponse, error) {
+	facts := collectFacts(ctx, cfg, mode, sensor)
 	var resp SnapshotResponse
 	err := withRetry(ctx, func() error {
 		result, err := client.SubmitSnapshot(ctx, SnapshotRequest{
@@ -461,14 +513,45 @@ func withRetry(ctx context.Context, fn func() error) error {
 	return err
 }
 
-func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string) models.SnapshotFacts {
-	return collectors.CollectAll(ctx, collectors.Options{
+func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+	opts := collectors.Options{
 		DockerSocket: cfg.DockerSocket,
 		TLSPaths:     cfg.TLSPaths,
 		TLSEndpoints: cfg.TLSEndpoints,
 		FIMPaths:     cfg.FIMPaths,
 		Mode:         mode,
-	})
+	}
+	if sensor != nil {
+		status := sensor.Status()
+		opts.RuntimeSensor = &status
+	}
+	return collectors.CollectAll(ctx, opts)
+}
+
+const runtimeBatchSize = 500
+
+func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client) error {
+	events := sensor.DrainEvents()
+	if len(events) == 0 {
+		return nil
+	}
+	for start := 0; start < len(events); start += runtimeBatchSize {
+		end := start + runtimeBatchSize
+		if end > len(events) {
+			end = len(events)
+		}
+		batch := events[start:end]
+		if err := withRetry(ctx, func() error {
+			_, err := client.SubmitRuntimeEvents(ctx, RuntimeRequest{Events: batch})
+			return err
+		}); err != nil {
+			for _, evt := range events[start:] {
+				sensor.Enqueue(evt)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[string]string) EnrollRequest {

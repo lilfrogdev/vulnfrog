@@ -52,6 +52,7 @@ const (
 	CategoryCompliance FindingCategory = "compliance"
 	CategoryFIM        FindingCategory = "fim"
 	CategoryLogs       FindingCategory = "logs"
+	CategoryRuntime    FindingCategory = "runtime"
 )
 
 const (
@@ -170,6 +171,7 @@ type SnapshotFacts struct {
 	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
 	Compliance        *CompliancePosture     `json:"compliance,omitempty"`
 	FIM               []FIMEntry             `json:"fim,omitempty"`
+	RuntimeSensor     *RuntimeSensorStatus   `json:"runtime_sensor,omitempty"`
 	SnapshotMode      string                 `json:"snapshot_mode,omitempty"`
 	InventoryHash     string                 `json:"inventory_hash,omitempty"`
 	Collectors        []CollectorStatus      `json:"collectors,omitempty"`
@@ -834,4 +836,90 @@ type FIMStatusResponse struct {
 	Hosts         []FIMHostSummary `json:"hosts"`
 	Entries       []FIMFileStatus  `json:"entries"`
 	RecentChanges []DriftEvent     `json:"recent_changes"`
+}
+
+const (
+	RuntimeModeCoreEBPF      = "core_ebpf"
+	RuntimeModeDisabled      = "disabled"
+	RuntimeModeUnavailable   = "unavailable"
+	RuntimeModeUnsupportedOS = "unsupported_os"
+)
+
+const (
+	RuntimeKindExec       = "exec"
+	RuntimeKindNetConnect = "net_connect"
+	RuntimeKindFileOpen   = "file_open"
+	RuntimeKindPrivEsc    = "priv_esc"
+)
+
+type RuntimeSensorStatus struct {
+	Enabled        bool      `json:"enabled"`
+	Active         bool      `json:"active"`
+	Mode           string    `json:"mode"`
+	KernelVersion  string    `json:"kernel_version,omitempty"`
+	BTFAvailable   bool      `json:"btf_available"`
+	ProbesAttached []string  `json:"probes_attached,omitempty"`
+	EventsCaptured int64     `json:"events_captured"`
+	EventsDropped  int64     `json:"events_dropped"`
+	Reason         string    `json:"reason,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+}
+
+type RuntimeEvent struct {
+	ID             string    `json:"id"`
+	WorkspaceID    string    `json:"workspace_id"`
+	HostID         string    `json:"host_id"`
+	Hostname       string    `json:"hostname"`
+	Timestamp      time.Time `json:"timestamp"`
+	Kind           string    `json:"kind"`
+	Severity       Severity  `json:"severity"`
+	RuleID         string    `json:"rule_id,omitempty"`
+	RuleTitle      string    `json:"rule_title,omitempty"`
+	MITRETechnique string    `json:"mitre_technique,omitempty"`
+	PID            uint32    `json:"pid"`
+	PPID           uint32    `json:"ppid"`
+	UID            uint32    `json:"uid"`
+	Comm           string    `json:"comm"`
+	Exe            string    `json:"exe,omitempty"`
+	Args           string    `json:"args,omitempty"`
+	ContainerID    string    `json:"container_id,omitempty"`
+	DestIP         string    `json:"dest_ip,omitempty"`
+	DestPort       uint16    `json:"dest_port,omitempty"`
+	FilePath       string    `json:"file_path,omitempty"`
+	SensorMode     string    `json:"sensor_mode,omitempty"`
+}
+
+type RuntimeHostSensorSummary struct {
+	HostID         string              `json:"host_id"`
+	Hostname       string              `json:"hostname"`
+	HostStatus     HostStatus          `json:"host_status"`
+	OS             string              `json:"os"`
+	Kernel         string              `json:"kernel"`
+	Sensor         RuntimeSensorStatus `json:"sensor"`
+	OpenDetections int                 `json:"open_detections"`
+}
+
+type RuntimeMITRECount struct {
+	Technique string   `json:"technique"`
+	RuleID    string   `json:"rule_id"`
+	RuleTitle string   `json:"rule_title"`
+	Count     int      `json:"count"`
+	Severity  Severity `json:"severity"`
+}
+
+type RuntimeSummaryResponse struct {
+	TotalHosts       int                        `json:"total_hosts"`
+	ActiveSensors    int                        `json:"active_sensors"`
+	LogDriver        string                     `json:"log_driver"`
+	TotalEvents      int                        `json:"total_events"`
+	SeverityCounts   SeverityCounts             `json:"severity_counts"`
+	MITREBreakdown   []RuntimeMITRECount        `json:"mitre_breakdown"`
+	Hosts            []RuntimeHostSensorSummary `json:"hosts"`
+	RecentDetections []RuntimeEvent             `json:"recent_detections"`
+}
+
+type RuntimeEventsResponse struct {
+	Events []RuntimeEvent `json:"events"`
+	Total  int            `json:"total"`
+	Stats  LogStoreStats  `json:"stats"`
 }

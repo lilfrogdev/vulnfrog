@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), and read-only file integrity (FIM) baselines; export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), read-only file integrity (FIM) baselines, and opt-in Linux CO-RE eBPF runtime detection telemetry (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections); export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -10,15 +10,19 @@ read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
 active services, running processes, TLS certificates, compliance posture
 (FIPS 140-3, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync,
-automatic updates), SHA-256 file integrity baselines, and — when log shipping is
-opted in — security log events. The hub correlates that data into findings,
-attack paths, drift events, alerts, CVE triage, NIST SP 800-53 Rev 5 control
-status with FedRAMP ConMon SLAs, POA&M exports, a queryable security log
+automatic updates), SHA-256 file integrity baselines, opt-in Linux CO-RE eBPF
+runtime detection telemetry, and — when log shipping is opted in — security log
+events. Runtime telemetry covers reverse shells, container escapes, fileless
+`memfd` execution, credential access, crypto miners, unexpected privilege
+escalation, and suspicious daemon outbound connections, mapped to MITRE ATT&CK
+and NIST 800-53 `SI-4`. The hub correlates that data into findings, attack
+paths, drift events, alerts, CVE triage, NIST SP 800-53 Rev 5 control status with
+FedRAMP ConMon SLAs, POA&M exports, a queryable security log and runtime event
 archive, and a fleet posture score.
 
 Use this skill when the user asks about server exposure, security findings, host
-drift, hardening, SSH brute-force or firewall activity, tampering with critical
-files, or Vulnfrog itself.
+drift, hardening, SSH brute-force or firewall activity, runtime compromise or
+suspicious process activity, tampering with critical files, or Vulnfrog itself.
 
 ## Connect
 
@@ -82,9 +86,9 @@ Keep keys out of shell history, logs, and committed files.
 - Vulnfrog's MCP server is a control plane for posture data. It does **not**
   execute commands on monitored hosts. Apply remediation through your normal
   SSH, configuration-management, or IaC path.
-- Security logs come from an opt-in agent collector and live in an external log
-  store. FIM returns SHA-256 and metadata only, never file contents. Neither
-  tool runs commands on a host.
+- Security logs and runtime events come from opt-in agent collectors and live in
+  an external log store. FIM returns SHA-256 and metadata only, never file
+  contents. None of these tools runs commands on a host.
 - After remediation, the agent reports again on its collection interval (default
   `5m`). Do not claim a fix is verified until a newer snapshot or drift event
   shows it.
@@ -109,8 +113,10 @@ Keep keys out of shell history, logs, and committed files.
 | `get_host_drift` | read | Recent changes between snapshots | `host_id`, `limit?` |
 | `get_compliance_summary` | read | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
 | `export_poam` | read | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
-| `query_security_logs` | read | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
+| `query_security_logs` | read | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
 | `get_fim_status` | read | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
+| `get_runtime_summary` | read | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
+| `query_runtime_events` | read | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
 | `create_enrollment_token` | write | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
 | `suppress_finding` | write | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | write | Reopen a suppressed finding | `fingerprint` |
@@ -120,12 +126,13 @@ Keep keys out of shell history, logs, and committed files.
 | `update_policy` | write | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`) |
 
 Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
-`cve`, `tls`, `compliance`, `fim`, `logs`. Severities: `critical`, `high`,
-`medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
+`cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
+`high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 18 tools: 13 `read` and 5 `write`. `query_security_logs` and
-`get_fim_status` are read-only; the write surface is enrollment, suppressions,
-alert channels, and policy.
+The server exposes 20 tools: 15 `read` and 5 `write`. `query_security_logs`,
+`get_fim_status`, `get_runtime_summary`, and `query_runtime_events` are
+read-only; the write surface is enrollment, suppressions, alert channels, and
+policy.
 
 ## Triage workflow
 
@@ -138,7 +145,9 @@ alert channels, and policy.
 4. **Deep-dive the risky hosts.** For each priority host, call
    `get_host_detail`, then `get_attack_surface`, `list_findings`, and
    `get_host_drift`. Add `query_security_logs` when the question is
-   event-driven and `get_fim_status` when integrity is in scope.
+   event-driven, `get_fim_status` when integrity is in scope, and
+   `get_runtime_summary` / `query_runtime_events` when compromise, persistence,
+   or live process and network behavior is in scope.
 5. **Check freshness before acting.** Confirm `last_heartbeat_at`,
    `last_snapshot_at`, and collector errors. If the host is offline or data is
    stale, say so and do not recommend changes based on old evidence.
@@ -225,7 +234,7 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
    bundle. Confirm the bundle is current before treating KEV flags or SLA
    urgency as authoritative.
 
-## Security logs & file integrity
+## Security logs, runtime detection & file integrity
 
 Log shipping is opt-in. If `query_security_logs` returns no events, say that
 collection may be disabled or outside retention — never report "no attack" from
@@ -271,6 +280,45 @@ drift rather than trusting a single source.
 5. A hash match is not proof of safety on a compromised host (an attacker can
    also alter the baseline). Verify from an independent vantage point and
    re-check after remediation with the next snapshot.
+
+### Runtime detection
+
+Runtime detection is opt-in and depends on a successful eBPF/BTF preflight. If
+`get_runtime_summary` reports the sensor disabled, unsupported, or without
+events, say so — never report "no compromise" from missing telemetry.
+
+1. Start with `get_runtime_summary`, scoped by `host_id` when the question is
+   about one host. Read event counts by severity and `rule_id`, the active
+   matches, and sensor status.
+2. Drill in with `query_runtime_events`. Filter by `kind`, `severity`,
+   `rule_id`, `query`, or `since`, and page with `limit`. Prioritize `critical`
+   and `high` events that are recent and repeated.
+3. Interpret the common signatures:
+   - **Reverse shells.** A shell spawned by a web, database, or daemon process,
+     especially paired with an outbound connection to an unexpected peer.
+   - **Container escapes.** Privileged containers, host namespace access, or
+     mount/`nsenter` activity crossing the container boundary.
+   - **Fileless `memfd` execution.** Executable content staged and run from
+     memory with no file on disk; often a dropper or miner.
+   - **Credential access.** Reads of `/etc/shadow`, SSH keys, or process memory
+     by an unexpected process.
+   - **Unexpected privilege escalation (`T1548`).** A process escalating to root
+     outside the trusted setuid and system helpers.
+   - **Crypto miners.** Sustained CPU use plus outbound connections to mining
+     pools or unknown hosts.
+   - **Suspicious daemon outbound connections.** A long-running service opening
+     connections it should not, which can indicate beaconing or a backdoor.
+4. Correlate, don't act on one event: check `list_findings` with the `runtime`
+   category, `get_host_drift`, `query_security_logs`, and `get_attack_surface`
+   for the same host and window. A single event can be a false positive;
+   repetition plus a matching connection or file change is the escalation
+   signal.
+5. Preserve evidence before changing the host. Capture the process tree, parent
+   PID, command line, and peer addresses, and prefer network isolation over
+   killing a process that may restart from persistence.
+6. Runtime events are archived in the external log store under
+   `source: "ebpf"`, never in SQLite. Do not edit or delete them; reference
+   `rule_id` and event timestamps in the report.
 
 ## Lockout-safe remediation
 

@@ -1,0 +1,277 @@
+package ebpf
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	RingEventExec       uint32 = 1
+	RingEventNetConnect uint32 = 2
+	RingEventFileOpen   uint32 = 3
+	RingEventPrivEsc    uint32 = 4
+
+	RingCommLen    = 16
+	RingAuxLen     = 64
+	RingRecordSize = 120
+
+	AFInet  uint16 = 2
+	AFInet6 uint16 = 10
+)
+
+type RingRecord struct {
+	EventType  uint32
+	Flags      uint32
+	PID        uint32
+	PPID       uint32
+	UID        uint32
+	DestPort   uint16
+	AddrFamily uint16
+	DestIP     [16]byte
+	Comm       [RingCommLen]byte
+	Aux        [RingAuxLen]byte
+}
+
+var (
+	containerIDRe       = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+	containerIDPrefixes = []string{"docker-", "cri-containerd-", "containerd-", "libpod-", "crio-"}
+)
+
+// EncodeRingRecord serializes rec into the fixed 120-byte ring buffer layout.
+func EncodeRingRecord(rec RingRecord) []byte {
+	raw := make([]byte, RingRecordSize)
+	binary.LittleEndian.PutUint32(raw[0:4], rec.EventType)
+	binary.LittleEndian.PutUint32(raw[4:8], rec.Flags)
+	binary.LittleEndian.PutUint32(raw[8:12], rec.PID)
+	binary.LittleEndian.PutUint32(raw[12:16], rec.PPID)
+	binary.LittleEndian.PutUint32(raw[16:20], rec.UID)
+	binary.LittleEndian.PutUint16(raw[20:22], rec.DestPort)
+	binary.LittleEndian.PutUint16(raw[22:24], rec.AddrFamily)
+	copy(raw[24:40], rec.DestIP[:])
+	copy(raw[40:56], rec.Comm[:])
+	copy(raw[56:120], rec.Aux[:])
+	return raw
+}
+
+// DecodeRingRecord parses a ring buffer sample into a runtime event.
+func DecodeRingRecord(raw []byte) (models.RuntimeEvent, error) {
+	if len(raw) < RingRecordSize {
+		return models.RuntimeEvent{}, fmt.Errorf("ring record too short: got %d bytes, want at least %d", len(raw), RingRecordSize)
+	}
+	eventType := binary.LittleEndian.Uint32(raw[0:4])
+	kind, ok := kindForRingEvent(eventType)
+	if !ok {
+		return models.RuntimeEvent{}, fmt.Errorf("unknown ring event type %d", eventType)
+	}
+	var rec RingRecord
+	rec.EventType = eventType
+	rec.Flags = binary.LittleEndian.Uint32(raw[4:8])
+	rec.PID = binary.LittleEndian.Uint32(raw[8:12])
+	rec.PPID = binary.LittleEndian.Uint32(raw[12:16])
+	rec.UID = binary.LittleEndian.Uint32(raw[16:20])
+	rec.DestPort = binary.LittleEndian.Uint16(raw[20:22])
+	rec.AddrFamily = binary.LittleEndian.Uint16(raw[22:24])
+	copy(rec.DestIP[:], raw[24:40])
+	copy(rec.Comm[:], raw[40:56])
+	copy(rec.Aux[:], raw[56:120])
+
+	evt := models.RuntimeEvent{
+		Timestamp:  time.Now().UTC(),
+		Kind:       kind,
+		Severity:   models.SeverityInfo,
+		PID:        rec.PID,
+		PPID:       rec.PPID,
+		UID:        rec.UID,
+		DestPort:   rec.DestPort,
+		SensorMode: models.RuntimeModeCoreEBPF,
+		Comm:       trimNUL(rec.Comm[:]),
+	}
+	aux := trimNUL(rec.Aux[:])
+	switch eventType {
+	case RingEventExec:
+		evt.Args = aux
+	case RingEventFileOpen:
+		evt.FilePath = aux
+	}
+	switch rec.AddrFamily {
+	case AFInet:
+		var v4 [4]byte
+		copy(v4[:], rec.DestIP[:4])
+		evt.DestIP = netip.AddrFrom4(v4).String()
+	case AFInet6:
+		evt.DestIP = netip.AddrFrom16(rec.DestIP).String()
+	}
+	return evt, nil
+}
+
+// EnrichFromProc fills missing process metadata from procfs.
+func EnrichFromProc(procRoot string, evt *models.RuntimeEvent) {
+	if evt == nil || evt.PID == 0 {
+		return
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	base := filepath.Join(procRoot, strconv.FormatUint(uint64(evt.PID), 10))
+	if evt.Args == "" {
+		if raw, err := readLimited(filepath.Join(base, "cmdline"), 2048); err == nil {
+			args := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+			if args != "" {
+				evt.Args = args
+			}
+		}
+	}
+	if evt.Exe == "" {
+		if exe, err := os.Readlink(filepath.Join(base, "exe")); err == nil {
+			if !strings.HasPrefix(exe, "/memfd:") {
+				exe = strings.TrimSuffix(exe, " (deleted)")
+			}
+			evt.Exe = exe
+		}
+	}
+	if evt.PPID == 0 {
+		if raw, err := readLimited(filepath.Join(base, "status"), 4096); err == nil {
+			evt.PPID = parsePPID(string(raw))
+		}
+	}
+	if evt.ContainerID == "" {
+		if raw, err := readLimited(filepath.Join(base, "cgroup"), 4096); err == nil {
+			evt.ContainerID = parseContainerID(string(raw))
+		}
+	}
+}
+
+func kindForRingEvent(eventType uint32) (string, bool) {
+	switch eventType {
+	case RingEventExec:
+		return models.RuntimeKindExec, true
+	case RingEventNetConnect:
+		return models.RuntimeKindNetConnect, true
+	case RingEventFileOpen:
+		return models.RuntimeKindFileOpen, true
+	case RingEventPrivEsc:
+		return models.RuntimeKindPrivEsc, true
+	default:
+		return "", false
+	}
+}
+
+func trimNUL(raw []byte) string {
+	if i := bytes.IndexByte(raw, 0); i >= 0 {
+		raw = raw[:i]
+	}
+	return string(raw)
+}
+
+func readLimited(path string, max int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, int64(max)))
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func parsePPID(status string) uint32 {
+	for _, line := range strings.Split(status, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "PPid:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "PPid:"))
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return 0
+		}
+		return uint32(v)
+	}
+	return 0
+}
+
+func parseContainerID(cgroup string) string {
+	for _, line := range strings.Split(cgroup, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if id := containerIDFromPath(parts[2]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func containerIDFromPath(path string) string {
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	for i, segment := range segments {
+		segment = strings.TrimSuffix(segment, ".scope")
+		for _, prefix := range containerIDPrefixes {
+			if strings.HasPrefix(segment, prefix) {
+				if id := matchContainerID(strings.TrimPrefix(segment, prefix)); id != "" {
+					return id
+				}
+			}
+		}
+		switch segment {
+		case "docker", "containerd", "crio", "libpod":
+			if i+1 < len(segments) {
+				if id := matchContainerID(strings.TrimSuffix(segments[i+1], ".scope")); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	kubepods := false
+	for _, segment := range segments {
+		if segment == "kubepods" || strings.HasPrefix(segment, "kubepods") {
+			kubepods = true
+			break
+		}
+	}
+	if !kubepods {
+		return ""
+	}
+	for i := len(segments) - 1; i >= 0; i-- {
+		segment := strings.TrimSuffix(segments[i], ".scope")
+		if segment == "" || strings.HasPrefix(segment, "pod") {
+			continue
+		}
+		if id := matchContainerID(segment); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func matchContainerID(value string) string {
+	if !containerIDRe.MatchString(value) {
+		return ""
+	}
+	return truncateContainerID(value)
+}
+
+func truncateContainerID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}

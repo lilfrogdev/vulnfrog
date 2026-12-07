@@ -22,6 +22,14 @@ const (
 	RuleFIMCriticalFileChanged = "fim-critical-file-changed"
 	RuleFIMLdSoPreloadPresent  = "fim-ld-so-preload-present"
 	RuleLogsSSHBruteforce      = "logs-ssh-bruteforce"
+
+	RuleRuntimeReverseShell       = "runtime-reverse-shell"
+	RuleRuntimeContainerEscape    = "runtime-container-escape"
+	RuleRuntimeMemfdExec          = "runtime-memfd-exec"
+	RuleRuntimeCryptoMiner        = "runtime-crypto-miner"
+	RuleRuntimeCredentialAccess   = "runtime-credential-access"
+	RuleRuntimeUnexpectedPrivEsc  = "runtime-unexpected-privesc"
+	RuleRuntimeSuspiciousOutbound = "runtime-suspicious-outbound"
 )
 
 var ruleControls = map[string][]string{
@@ -58,6 +66,14 @@ var ruleControls = map[string][]string{
 	RuleFIMCriticalFileChanged: {"SI-7"},
 	RuleFIMLdSoPreloadPresent:  {"SI-7", "CM-6"},
 	RuleLogsSSHBruteforce:      {"AC-7", "AU-6"},
+
+	RuleRuntimeReverseShell:       {"SI-4", "SC-7"},
+	RuleRuntimeContainerEscape:    {"SI-4", "AC-6", "SC-39"},
+	RuleRuntimeMemfdExec:          {"SI-4", "SI-7"},
+	RuleRuntimeCryptoMiner:        {"SI-4"},
+	RuleRuntimeCredentialAccess:   {"SI-4", "IA-5", "AC-6"},
+	RuleRuntimeUnexpectedPrivEsc:  {"SI-4", "AC-6"},
+	RuleRuntimeSuspiciousOutbound: {"SI-4", "SC-7"},
 }
 
 var categoryControls = map[string][]string{
@@ -71,6 +87,7 @@ var categoryControls = map[string][]string{
 	"compliance":  {"CM-6"},
 	"fim":         {"SI-7"},
 	"logs":        {"AU-6"},
+	"runtime":     {"SI-4"},
 }
 
 // ControlsForRule maps a finding rule (or category fallback) to NIST SP 800-53 Rev 5 controls.

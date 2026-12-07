@@ -50,6 +50,13 @@ func TestControlsForRule(t *testing.T) {
 		{RuleComplianceEmptyPassword, "", []string{"IA-5"}},
 		{RuleComplianceSSHWeakCrypto, "", []string{"SC-13", "SC-8"}},
 		{RuleComplianceAutoUpdatesMissing, "", []string{"SI-2"}},
+		{RuleRuntimeReverseShell, "", []string{"SI-4", "SC-7"}},
+		{RuleRuntimeContainerEscape, "", []string{"SI-4", "AC-6", "SC-39"}},
+		{RuleRuntimeMemfdExec, "", []string{"SI-4", "SI-7"}},
+		{RuleRuntimeCryptoMiner, "", []string{"SI-4"}},
+		{RuleRuntimeCredentialAccess, "", []string{"SI-4", "IA-5", "AC-6"}},
+		{RuleRuntimeUnexpectedPrivEsc, "", []string{"SI-4", "AC-6"}},
+		{RuleRuntimeSuspiciousOutbound, "", []string{"SI-4", "SC-7"}},
 	}
 	for _, tc := range cases {
 		if got := ControlsForRule(tc.rule, tc.category); !reflect.DeepEqual(got, tc.want) {
@@ -69,6 +76,7 @@ func TestControlsForRule(t *testing.T) {
 		{"cve", []string{"RA-5", "SI-2"}},
 		{"toxic_combo", []string{"RA-5", "SC-7"}},
 		{"compliance", []string{"CM-6"}},
+		{"runtime", []string{"SI-4"}},
 	}
 	for _, tc := range fallbacks {
 		if got := ControlsForRule("some-new-rule", tc.category); !reflect.DeepEqual(got, tc.want) {
@@ -246,6 +254,28 @@ func TestCompliancePostureScoreCalibration(t *testing.T) {
 	}
 	if score := ComputePostureScore(criticals); score != 75 {
 		t.Fatalf("compliance critical cap score = %d, want 75", score)
+	}
+}
+
+func TestComputePostureScoreRuntimeImpact(t *testing.T) {
+	staticCritical := []models.Finding{{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusOpen}}
+	runtimeCritical := []models.Finding{{RuleID: RuleRuntimeReverseShell, Severity: models.SeverityCritical, Category: models.CategoryRuntime, Status: models.FindingStatusOpen}}
+	if got, want := ComputePostureScore(runtimeCritical), ComputePostureScore(staticCritical); got >= want {
+		t.Fatalf("runtime critical score = %d, want below static direct score %d", got, want)
+	}
+
+	staticHigh := []models.Finding{{Severity: models.SeverityHigh, Category: models.CategoryExposure, Status: models.FindingStatusOpen}}
+	runtimeHigh := []models.Finding{{RuleID: RuleRuntimeSuspiciousOutbound, Severity: models.SeverityHigh, Category: models.CategoryRuntime, Status: models.FindingStatusOpen}}
+	if got, want := ComputePostureScore(runtimeHigh), ComputePostureScore(staticHigh); got >= want {
+		t.Fatalf("runtime high score = %d, want below static direct score %d", got, want)
+	}
+
+	ignored := []models.Finding{
+		{RuleID: RuleRuntimeReverseShell, Severity: models.SeverityCritical, Category: models.CategoryRuntime, Status: models.FindingStatusSuppressed},
+		{RuleID: RuleRuntimeCryptoMiner, Severity: models.SeverityHigh, Category: models.CategoryRuntime, Status: models.FindingStatusResolved},
+	}
+	if score := ComputePostureScore(ignored); score != 100 {
+		t.Fatalf("suppressed/resolved runtime score = %d, want 100", score)
 	}
 }
 

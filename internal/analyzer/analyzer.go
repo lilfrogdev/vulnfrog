@@ -109,6 +109,7 @@ func ComputePostureScore(findings []models.Finding) int {
 	}
 
 	var directCritical, directHigh, directMedium, directLow int
+	var runtimeCritical, runtimeHigh, runtimeMedium, runtimeLow int
 	var cveExposedCritical, cveExposedHigh, cveExposedMedium, cveExposedLow int
 	var compCritical, compHigh, compMedium, compLow int
 	var toxic int
@@ -129,6 +130,19 @@ func ComputePostureScore(findings []models.Finding) int {
 				compMedium++
 			case models.SeverityLow:
 				compLow++
+			}
+			continue
+		}
+		if finding.Category == models.CategoryRuntime {
+			switch finding.Severity {
+			case models.SeverityCritical:
+				runtimeCritical++
+			case models.SeverityHigh:
+				runtimeHigh++
+			case models.SeverityMedium:
+				runtimeMedium++
+			case models.SeverityLow:
+				runtimeLow++
 			}
 			continue
 		}
@@ -176,6 +190,10 @@ func ComputePostureScore(findings []models.Finding) int {
 	penalty += diminishingPenalty(directHigh, []int{10, 7, 5}, 3, 0)
 	penalty += diminishingPenalty(directMedium, []int{4, 3, 2}, 1, 16)
 	penalty += diminishingPenalty(directLow, []int{1}, 1, 6)
+	penalty += diminishingPenalty(runtimeCritical, []int{24, 16, 12}, 8, 0)
+	penalty += diminishingPenalty(runtimeHigh, []int{14, 10, 6}, 4, 0)
+	penalty += diminishingPenalty(runtimeMedium, []int{6, 4}, 2, 16)
+	penalty += diminishingPenalty(runtimeLow, []int{2}, 1, 6)
 	penalty += diminishingPenalty(cveExposedCritical, []int{14, 10}, 6, 36)
 	penalty += diminishingPenalty(cveExposedHigh, []int{8, 5}, 3, 22)
 	penalty += diminishingPenalty(cveExposedMedium, []int{3, 2}, 1, 8)

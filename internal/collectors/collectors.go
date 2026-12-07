@@ -65,6 +65,7 @@ type Options struct {
 	TLSEndpoints   []string
 	FIMPaths       []string
 	CommandTimeout time.Duration
+	RuntimeSensor  *models.RuntimeSensorStatus
 	// Mode selects the collectors to run: "full" (default) or "fast".
 	Mode string
 }
@@ -263,6 +264,11 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	}
 	if facts.FIM == nil {
 		facts.FIM = []models.FIMEntry{}
+	}
+	if opts.RuntimeSensor != nil {
+		status := *opts.RuntimeSensor
+		status.ProbesAttached = append([]string(nil), opts.RuntimeSensor.ProbesAttached...)
+		facts.RuntimeSensor = &status
 	}
 
 	return facts

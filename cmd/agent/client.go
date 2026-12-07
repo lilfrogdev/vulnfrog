@@ -21,6 +21,7 @@ import (
 const (
 	maxResponseBody = 64 << 10
 	logsPath        = "/api/v1/agent/logs"
+	runtimePath     = "/api/v1/agent/runtime"
 )
 
 type Client struct {
@@ -127,6 +128,15 @@ type LogsResponse struct {
 	FindingsCreated int `json:"findings_created"`
 }
 
+type RuntimeRequest struct {
+	Events []models.RuntimeEvent `json:"events"`
+}
+
+type RuntimeResponse struct {
+	Accepted        int `json:"accepted"`
+	FindingsCreated int `json:"findings_created"`
+}
+
 func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (EnrollResponse, error) {
 	var resp EnrollResponse
 	err := c.do(ctx, http.MethodPost, "/api/v1/ingest/enroll", false, req, &resp)
@@ -160,6 +170,24 @@ func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse,
 		return resp, fmt.Errorf("compress %s: %w", logsPath, err)
 	}
 	err = c.send(ctx, http.MethodPost, logsPath, true, &compressed, "gzip", &resp)
+	return resp, err
+}
+
+func (c *Client) SubmitRuntimeEvents(ctx context.Context, req RuntimeRequest) (RuntimeResponse, error) {
+	var resp RuntimeResponse
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return resp, fmt.Errorf("encode %s: %w", runtimePath, err)
+	}
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write(raw); err != nil {
+		return resp, fmt.Errorf("compress %s: %w", runtimePath, err)
+	}
+	if err := zw.Close(); err != nil {
+		return resp, fmt.Errorf("compress %s: %w", runtimePath, err)
+	}
+	err = c.send(ctx, http.MethodPost, runtimePath, true, &compressed, "gzip", &resp)
 	return resp, err
 }
 

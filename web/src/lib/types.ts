@@ -11,6 +11,7 @@ export type FindingCategory =
   | 'compliance'
   | 'fim'
   | 'logs'
+  | 'runtime'
 export type HostStatus = 'online' | 'degraded' | 'offline'
 export type AlertChannelType = 'discord' | 'slack' | 'telegram' | 'email' | 'webhook'
 export type ComplianceBaseline = 'standard' | 'fedramp_moderate' | 'fedramp_high' | 'stig'
@@ -242,6 +243,7 @@ export interface SnapshotFacts {
   container_packages?: ContainerPackageInfo[]
   compliance?: CompliancePosture
   fim?: FIMEntry[]
+  runtime_sensor?: RuntimeSensorStatus
   snapshot_mode?: string
   inventory_hash?: string
   collectors?: CollectorStatus[]
@@ -662,7 +664,7 @@ export interface ComplianceSummary {
   generated_at: string
 }
 
-export type LogSource = 'auth' | 'auditd' | 'firewall' | 'journald' | 'fim'
+export type LogSource = 'auth' | 'auditd' | 'firewall' | 'journald' | 'fim' | 'ebpf'
 
 export type LogCategory =
   | 'ssh_failed'
@@ -759,4 +761,79 @@ export interface FIMStatusResponse {
   hosts: FIMHostSummary[]
   entries: FIMFileStatus[]
   recent_changes: DriftEvent[]
+}
+
+export type RuntimeSensorMode = 'core_ebpf' | 'disabled' | 'unavailable' | 'unsupported_os'
+export type RuntimeEventKind = 'exec' | 'net_connect' | 'file_open' | 'priv_esc'
+
+export interface RuntimeSensorStatus {
+  enabled: boolean
+  active: boolean
+  mode: RuntimeSensorMode | string
+  kernel_version?: string
+  btf_available: boolean
+  probes_attached?: string[]
+  events_captured: number
+  events_dropped: number
+  reason?: string
+  updated_at?: string
+}
+
+export interface RuntimeEvent {
+  id: string
+  workspace_id: string
+  host_id: string
+  hostname: string
+  timestamp: string
+  kind: RuntimeEventKind | string
+  severity: Severity
+  rule_id?: string
+  rule_title?: string
+  mitre_technique?: string
+  pid: number
+  ppid: number
+  uid: number
+  comm: string
+  exe?: string
+  args?: string
+  container_id?: string
+  dest_ip?: string
+  dest_port?: number
+  file_path?: string
+  sensor_mode?: string
+}
+
+export interface RuntimeHostSensorSummary {
+  host_id: string
+  hostname: string
+  host_status: HostStatus
+  os: string
+  kernel: string
+  sensor: RuntimeSensorStatus
+  open_detections: number
+}
+
+export interface RuntimeMITRECount {
+  technique: string
+  rule_id: string
+  rule_title: string
+  count: number
+  severity: Severity
+}
+
+export interface RuntimeSummaryResponse {
+  total_hosts: number
+  active_sensors: number
+  log_driver: string
+  total_events: number
+  severity_counts: SeverityCounts
+  mitre_breakdown: RuntimeMITRECount[]
+  hosts: RuntimeHostSensorSummary[]
+  recent_detections: RuntimeEvent[]
+}
+
+export interface RuntimeEventsResponse {
+  events: RuntimeEvent[]
+  total: number
+  stats: LogStoreStats
 }
