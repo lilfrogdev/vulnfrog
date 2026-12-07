@@ -1,15 +1,16 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review VPS exposure, findings, toxic combinations, SSH/firewall/Docker/TLS posture, and drift; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, and drift; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
 
-Vulnfrog is a self-hosted VPS security posture hub. Monitored Linux hosts run a
+Vulnfrog is a self-hosted Linux server security posture hub. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
-configuration, Docker posture, packages, and TLS certificates. The hub
-correlates that data into findings, toxic combinations, drift events, alerts, and
-a fleet posture score.
+configuration, Docker posture, host packages, container-interior packages,
+active services, running processes, and TLS certificates. The hub correlates
+that data into findings, attack paths, drift events, alerts, CVE triage,
+and a fleet posture score.
 
 Use this skill when the user asks about server exposure, security findings, host
 drift, hardening, or Vulnfrog itself.
@@ -93,10 +94,12 @@ Keep keys out of shell history, logs, and committed files.
 | --- | --- | --- | --- |
 | `list_hosts` | read | Fleet inventory, status, posture score, finding counts | none |
 | `get_host_detail` | read | Host metadata, latest/previous snapshot, findings, attack surface, drift | `host_id` |
-| `get_attack_surface` | read | Public binds, exposure risk, firewall status, toxic listeners | `host_id?`, `severity?`, `query?` |
+| `get_attack_surface` | read | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
+| `search_inventory` | read | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
+| `assess_cve` | read | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | read | Filter findings by host, severity, status, category, or text | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `limit?` |
 | `get_host_drift` | read | Recent changes between snapshots | `host_id`, `limit?` |
-| `create_enrollment_token` | write | Issue a one-time token for onboarding a host | `label`, `ttl_hours?` |
+| `create_enrollment_token` | write | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
 | `suppress_finding` | write | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | write | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | read | List Discord, Slack, Telegram, email, and webhook channels | none |
@@ -122,7 +125,7 @@ Statuses: `open`, `suppressed`, `resolved`.
 5. **Check freshness before acting.** Confirm `last_heartbeat_at`,
    `last_snapshot_at`, and collector errors. If the host is offline or data is
    stale, say so and do not recommend changes based on old evidence.
-6. **Correlate, do not just list.** Look for toxic combinations:
+6. **Correlate, do not just list.** Look for attack paths:
    - Public Docker API (`2375`/`2376`) plus privileged, root, host-namespace, or
      Docker-socket-mounted containers.
    - Public database or cache ports (`3306`, `5432`, `6379`, `27017`, `9200`)
@@ -145,6 +148,42 @@ Statuses: `open`, `suppressed`, `resolved`.
     fixed or when a suppression was applied too broadly.
 11. **Report.** Lead with the verdict and the three highest-risk items. Include
     host, severity, evidence, action, verification, and residual risk.
+
+## CVE & Zero-Day Exploitability Triage
+
+Use this when asked "Are we vulnerable to CVE-X?" or "Does package Y / image Z /
+service on port N affect us?"
+
+1. Call `assess_cve` with at least one selector:
+   - `cve_id` for a CVE or GHSA identifier.
+   - `package` (plus optional `version_lt`) for a zero-day or unpatched advisory.
+   - `image`, `service`, or `port` when only the asset is known.
+2. Call `search_inventory` (`type`: `packages`, `containers`, `services`, or
+   `processes`) to confirm where the asset runs, which version is installed,
+   whether it is active, and whether it is public. Use `host_id`, `query`, and
+   `public_only` to narrow the result.
+3. Read each host's `verdict`, `reasons`, `matched_assets`, `amplifiers`, and
+   `remediation`. Lead with any `exploitable_now` hosts, then `internal_only`.
+4. Confirm freshness (`last_snapshot_at`, collector errors) before recommending a
+   patch. A stale or missing snapshot cannot prove presence or absence.
+5. Patch outside Vulnfrog, then re-run `assess_cve` after the next snapshot to
+   verify the verdict changed.
+
+Verdict tiers:
+
+| Verdict | Meaning | Urgency |
+| --- | --- | --- |
+| `exploitable_now` | Vulnerable asset is present, running, and reachable from an untrusted network with the firewall permitting it. | Patch or isolate now. |
+| `internal_only` | Asset is present and running but not publicly reachable (loopback/private bind, firewall-restricted, or exploited only via a local attack vector). | Patch on the normal cycle; keep it internal. |
+| `present_mitigated` | Asset exists but is not running, or a compensating control (for example hardened SSH) neutralizes it. Already-patched versions are reported as `not_affected`. | Verify the mitigation still holds. |
+| `not_affected` | No matching vulnerable asset was found, or no snapshot is available. | Confirm data freshness before concluding. |
+
+Amplifiers escalate severity: `kev` (CISA known exploited), `high_epss`
+(exploitation likely), `public_unblocked` (reachable with the firewall open),
+`root` (asset runs as root), and `privileged` (privileged container). If a
+`cve_id` advisory cannot be loaded, the tool degrades to a custom `package`
+match and returns `warnings`; a bare `cve_id` without `package` returns an
+error. If the response includes `warnings`, say so.
 
 ## Lockout-safe remediation
 
@@ -198,9 +237,12 @@ Statuses: `open`, `suppressed`, `resolved`.
 ## Enrollment
 
 Call `create_enrollment_token` only when the user explicitly wants to add a
-host. Use a descriptive `label` and the shortest practical TTL. The raw token is
-returned once; hand it to the user through a secure channel, do not print it in
-logs or commit it, and do not reuse it after enrollment.
+host. Use a descriptive `label` and the shortest practical TTL. It returns a
+one-time token plus an `install_command` of the form
+`curl -fsSL <hub>/install.sh | sudo sh -s -- --enroll <token>`; run it as root on
+the new host. The raw token is returned once; hand it to the user through a
+secure channel, do not print it in logs or commit it, and do not reuse it after
+enrollment.
 
 A host agent token is scoped to one host and is not interchangeable with a
 user's API key. Never use an agent token for MCP access.

@@ -1,17 +1,17 @@
 # Vulnfrog
 
-**Open-source, self-hosted security posture for the VPS fleet you actually run.**
+**Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.1` · Apache-2.0 · self-hosted · MCP-native
+`v0.2` · Apache-2.0 · self-hosted · MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
-toxic combinations, tracks drift over time, sends alerts, and exposes the whole
+attack paths, tracks drift over time, sends alerts, and exposes the whole
 model to Claude Code, Codex, Antigravity, OpenCode, and any other MCP client.
 
 No SaaS control plane. No inbound port on monitored hosts. No remote shell.
 Just a small read-only collector and a single-binary hub.
 
-[Quickstart](#quickstart) · [Enroll a host](#enroll-an-ubuntu-vps) ·
+[Quickstart](#quickstart) · [Enroll a server](#enroll-a-linux-server) ·
 [MCP](#connect-ai-agents-via-mcp) · [Security](#security-model) ·
 [Configuration](#configuration)
 
@@ -20,7 +20,7 @@ Just a small read-only collector and a single-binary hub.
 - **Exposure-first.** Know which sockets are public, which process owns them,
   whether the firewall actually covers them, and whether a container is behind
   them.
-- **Toxic combinations, not noise.** A public Docker API plus a privileged
+- **Attack paths, not noise.** A public Docker API plus a privileged
   container is a different problem from either fact alone. Vulnfrog scores the
   combination.
 - **Drift monitoring.** See when a port opens, an SSH setting changes, a
@@ -33,14 +33,14 @@ Just a small read-only collector and a single-binary hub.
 - **One binary, zero CGo.** The hub embeds the React UI and uses pure-Go SQLite.
   Deploy it with a binary and a database file.
 
-Vulnfrog is Apache-2.0 licensed and built for small fleets: side projects,
-agencies, self-hosters, and teams that run a handful of VPSs without an
-enterprise security platform.
+Vulnfrog is Apache-2.0 licensed and built for teams and self-hosters running Linux
+servers—bare metal, cloud instances, VMs, on-prem, or homelabs—without the weight
+of an enterprise security platform.
 
 ## Architecture
 
 ```text
- Ubuntu VPS                         Your hub
+ Linux Server                       Your hub
 ┌──────────────────────┐  HTTPS    ┌──────────────────────────────────┐
 │ vulnfrog-agent       │ ────────► │ vulnfrog-hub                     │
 │ read-only collectors │ snapshot  │ REST API · React UI · MCP · SQLite│
@@ -109,24 +109,24 @@ make build
 | `make demo` | Builds everything and runs the hub with demo data |
 | `make clean` | Removes `bin/` and the generated web build |
 
-## Enroll an Ubuntu VPS
+## Enroll a Linux Server
 
 The agent needs host visibility. Its systemd unit runs it as root with a
 capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
-`/var/lib/vulnfrog`.
+`/var/lib/vulnfrog-agent`.
 
 1. **Create an enrollment token** in the hub (hosts page) or with the
    `create_enrollment_token` MCP tool. Tokens are one-time and expire.
-2. **Install the agent** on the VPS:
+2. **Install the agent** on the server:
 
    ```bash
    make build-linux   # run on your workstation
-   scp bin/vulnfrog-agent-linux-amd64 root@vps:/tmp/vulnfrog-agent
+   scp bin/vulnfrog-agent-linux-amd64 root@server:/tmp/vulnfrog-agent
    ```
 
    ```bash
-   # on the VPS
+   # on the server
    sudo install -m 0755 /tmp/vulnfrog-agent /usr/local/bin/vulnfrog-agent
    sudo install -d -m 0750 /etc/vulnfrog /var/lib/vulnfrog
    sudo tee /etc/vulnfrog/agent.yaml >/dev/null <<'EOF'
@@ -219,7 +219,7 @@ The server exposes 12 tools:
 `get_policy`, `update_policy`.
 
 Copy [`SKILL.md`](SKILL.md) into your agent's skills directory to give it the
-triage workflow, toxic-combination checks, suppression policy, and lockout-safe
+triage workflow, attack-path checks, suppression policy, and lockout-safe
 remediation rules. The skill deliberately teaches agents to plan SSH and
 firewall changes without cutting the connection they are using.
 
@@ -237,7 +237,7 @@ firewall changes without cutting the connection they are using.
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
 
 Each snapshot is fingerprinted into findings with severity, category, evidence,
-remediation guidance, and toxic factors. New snapshots are diffed against the
+remediation guidance, and correlated attack-path stages. New snapshots are diffed against the
 previous one to produce drift events.
 
 ## Security model
@@ -353,7 +353,7 @@ Layout:
 ```text
 cmd/                       hub and agent entrypoints
 internal/alerts/           alert routing and channel notifiers
-internal/analyzer/         findings, toxic combinations, drift, OSV lookups
+internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
 internal/auth/             sessions, API keys, agent tokens, scopes
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host
 internal/config/           hub and agent YAML + environment config

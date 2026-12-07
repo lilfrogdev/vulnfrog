@@ -6,15 +6,16 @@ import {
   ChevronDown,
   Clock,
   ExternalLink,
-  Flame,
   Loader2,
   ShieldOff,
   Undo2,
   X,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import type { Finding } from '../lib/types'
 import { api } from '../lib/api'
 import { relativeTime } from '../lib/utils'
+import { AttackPathGraph } from './AttackPathGraph'
 import { CategoryBadge, SeverityBadge, StatusBadge } from './Badges'
 import { CopyButton } from './CopyButton'
 
@@ -81,7 +82,7 @@ function CommandBlock({ command }: { command: string }): JSX.Element {
         <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-zinc-500">shell</span>
         <CopyButton text={command} label="Copy" />
       </div>
-      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-zinc-200">
+      <pre className="code-scroll overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-zinc-200">
         <code>
           <span className="select-none text-emerald-400/90">$ </span>
           {command}
@@ -172,6 +173,7 @@ export function FindingDrawer({
       setSuppressOpen(false)
       setReason('')
       setTtl(0)
+      toast.success('Finding suppressed')
       onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to suppress this finding.')
@@ -185,6 +187,7 @@ export function FindingDrawer({
     setError(null)
     try {
       await api.unsuppressFinding(finding.fingerprint)
+      toast.success('Finding unsuppressed')
       onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to unsuppress this finding.')
@@ -311,22 +314,9 @@ export function FindingDrawer({
             </p>
           </Section>
 
-          {finding.toxic_factors && finding.toxic_factors.length > 0 ? (
-            <Section title="Toxic Factors">
-              <div className="rounded-lg border border-violet-500/25 bg-violet-500/[0.06] p-3">
-                <div className="flex items-center gap-1.5 text-[12px] font-medium text-violet-600 dark:text-violet-300">
-                  <Flame className="h-3.5 w-3.5" strokeWidth={2} />
-                  Individually low risk, dangerous together
-                </div>
-                <ul className="mt-2 space-y-1.5">
-                  {finding.toxic_factors.map((factor, index) => (
-                    <li key={`${factor}-${index}`} className="flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
-                      <span className="mt-[6px] h-1 w-1 shrink-0 rounded-full bg-violet-500" aria-hidden="true" />
-                      <span>{factor}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+          {finding.category === 'toxic_combo' || (finding.toxic_factors && finding.toxic_factors.length > 0) ? (
+            <Section title="Attack Path">
+              <AttackPathGraph finding={finding} />
             </Section>
           ) : null}
 

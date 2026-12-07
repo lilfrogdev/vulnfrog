@@ -1,0 +1,1571 @@
+package analyzer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	defaultKEVURL     = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	defaultEPSSURL    = "https://api.first.org/data/v1/epss"
+	triageCacheTTL    = 6 * time.Hour
+	triageHTTPTimeout = 3 * time.Second
+	kevHTTPTimeout    = 6 * time.Second
+	kevFailureBackoff = 60 * time.Second
+	triageMaxBody     = 8 << 20
+)
+
+type AdvisoryFetcher interface {
+	GetAdvisory(ctx context.Context, id string) (*models.TriageAdvisory, error)
+}
+
+type TriageHostInput struct {
+	Host     models.Host
+	Snapshot *models.Snapshot
+}
+
+type TriageOptions struct {
+	OSV          AdvisoryFetcher
+	HTTPClient   *http.Client
+	KEVURL       string
+	EPSSBaseURL  string
+	DemoFixtures map[string]models.TriageAdvisory
+	OfflineOnly  bool
+}
+
+type TriageEngine struct {
+	osv         AdvisoryFetcher
+	httpClient  *http.Client
+	kevURL      string
+	epssBaseURL string
+	demo        map[string]models.TriageAdvisory
+	offline     bool
+
+	mu            sync.Mutex
+	kev           map[string]string
+	kevExpires    time.Time
+	kevRetryAfter time.Time
+	epss          map[string]epssCacheEntry
+
+	kevFetchMu sync.Mutex
+}
+
+type epssCacheEntry struct {
+	score      float64
+	percentile float64
+	found      bool
+	expires    time.Time
+}
+
+type versionRange struct {
+	introduced   string
+	fixed        string
+	lastAffected string
+	versions     []string
+}
+
+type packageTarget struct {
+	name   string
+	ranges []versionRange
+}
+
+type triageQuery struct {
+	advisory     *models.TriageAdvisory
+	targets      []packageTarget
+	image        string
+	service      string
+	port         int
+	attackVector string
+	authGated    bool
+}
+
+type hostEvaluation struct {
+	query          triageQuery
+	facts          models.SnapshotFacts
+	result         models.TriageHostResult
+	present        bool
+	running        bool
+	patched        bool
+	exposed        bool
+	mitigated      bool
+	sockets        []models.ListeningSocket
+	socketKeys     map[string]struct{}
+	packageManager string
+	primaryPackage string
+	rootSeen       bool
+	privilegedSeen bool
+}
+
+func NewTriageEngine(opts TriageOptions) *TriageEngine {
+	engine := &TriageEngine{
+		osv:         opts.OSV,
+		httpClient:  opts.HTTPClient,
+		kevURL:      strings.TrimSpace(opts.KEVURL),
+		epssBaseURL: strings.TrimRight(strings.TrimSpace(opts.EPSSBaseURL), "/"),
+		offline:     opts.OfflineOnly,
+		epss:        make(map[string]epssCacheEntry),
+	}
+	if engine.httpClient == nil {
+		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout}
+	}
+	if engine.kevURL == "" {
+		engine.kevURL = defaultKEVURL
+	}
+	if engine.epssBaseURL == "" {
+		engine.epssBaseURL = defaultEPSSURL
+	}
+	engine.demo = make(map[string]models.TriageAdvisory, len(opts.DemoFixtures)*2)
+	for id, advisory := range opts.DemoFixtures {
+		if advisory.ID == "" {
+			advisory.ID = id
+		}
+		engine.demo[strings.ToUpper(id)] = advisory
+		if advisory.ID != "" {
+			engine.demo[strings.ToUpper(advisory.ID)] = advisory
+		}
+		for _, alias := range advisory.Aliases {
+			engine.demo[strings.ToUpper(alias)] = advisory
+		}
+	}
+	return engine
+}
+
+func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, hosts []TriageHostInput) (*models.TriageResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req.CVEID = strings.TrimSpace(req.CVEID)
+	req.Package = strings.TrimSpace(req.Package)
+	req.VersionLT = strings.TrimSpace(req.VersionLT)
+	req.Image = strings.TrimSpace(req.Image)
+	req.Service = strings.TrimSpace(req.Service)
+
+	response := &models.TriageResponse{
+		Query:       req,
+		Hosts:       []models.TriageHostResult{},
+		EvaluatedAt: time.Now().UTC(),
+	}
+
+	var advisory models.TriageAdvisory
+	fromDemo := false
+	if req.CVEID != "" {
+		response.Mode = "cve"
+		id := strings.ToUpper(req.CVEID)
+		if fixture, ok := e.demo[id]; ok {
+			advisory = cloneTriageAdvisory(fixture)
+			fromDemo = true
+		} else {
+			loaded := false
+			var loadErr error
+			if !e.offline && e.osv != nil {
+				fetched, err := e.osv.GetAdvisory(ctx, id)
+				if err != nil {
+					loadErr = err
+				} else if fetched != nil {
+					advisory = cloneTriageAdvisory(*fetched)
+					loaded = true
+				} else {
+					loadErr = fmt.Errorf("advisory %s was not found", id)
+				}
+			} else {
+				loadErr = fmt.Errorf("advisory %s is unavailable in offline mode", id)
+			}
+			if !loaded {
+				if req.Package == "" {
+					return nil, fmt.Errorf("unable to load advisory %s: %w", id, loadErr)
+				}
+				response.Warnings = append(response.Warnings, fmt.Sprintf("unable to load advisory %s (%v); falling back to custom package match", id, loadErr))
+				advisory = syntheticAdvisory(id, req)
+			}
+		}
+		if advisory.ID == "" {
+			advisory.ID = id
+		}
+		if advisory.Source == "" {
+			advisory.Source = "osv"
+		}
+		if advisory.AttackVector == "" {
+			advisory.AttackVector = attackVectorFromCVSS(advisory.CVSSVector)
+		}
+		if !fromDemo && !e.offline {
+			e.enrich(ctx, &advisory)
+		}
+		response.Advisory = &advisory
+	} else {
+		if req.Package == "" && req.Image == "" && req.Service == "" && req.Port <= 0 {
+			return nil, fmt.Errorf("zero-day triage requires at least one of package, image, service, or port")
+		}
+		response.Mode = "zero_day"
+		advisory = syntheticAdvisory("", req)
+		response.Advisory = &advisory
+	}
+
+	query := newTriageQuery(req, &advisory)
+	results := make([]models.TriageHostResult, 0, len(hosts))
+	for _, host := range hosts {
+		results = append(results, evaluateHost(query, host))
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		left, right := verdictRank(results[i].Verdict), verdictRank(results[j].Verdict)
+		if left != right {
+			return left < right
+		}
+		return strings.ToLower(results[i].Hostname) < strings.ToLower(results[j].Hostname)
+	})
+	response.Hosts = results
+	response.Summary = summarizeTriage(results)
+	return response, nil
+}
+
+func syntheticAdvisory(id string, req models.TriageRequest) models.TriageAdvisory {
+	parts := make([]string, 0, 4)
+	if req.Package != "" {
+		part := req.Package
+		if req.VersionLT != "" {
+			part += " < " + req.VersionLT
+		}
+		parts = append(parts, part)
+	}
+	if req.Image != "" {
+		parts = append(parts, "image "+req.Image)
+	}
+	if req.Service != "" {
+		parts = append(parts, "service "+req.Service)
+	}
+	if req.Port > 0 {
+		parts = append(parts, fmt.Sprintf("port %d", req.Port))
+	}
+	summary := "Custom zero-day inventory query"
+	if len(parts) > 0 {
+		summary += ": " + strings.Join(parts, ", ")
+	}
+	if id == "" {
+		id = "zero_day"
+	}
+	advisory := models.TriageAdvisory{
+		ID:           id,
+		Summary:      summary,
+		Severity:     models.SeverityHigh,
+		AttackVector: "unknown",
+		Source:       "zero_day",
+	}
+	if req.Package != "" {
+		advisory.AffectedPackages = []models.AdvisoryAffectedPackage{{
+			Name:       req.Package,
+			Introduced: "0",
+			Fixed:      req.VersionLT,
+		}}
+		if req.VersionLT != "" {
+			advisory.FixedVersions = []string{req.VersionLT}
+		}
+	}
+	return advisory
+}
+
+func newTriageQuery(req models.TriageRequest, advisory *models.TriageAdvisory) triageQuery {
+	query := triageQuery{
+		advisory: advisory,
+		image:    req.Image,
+		service:  req.Service,
+		port:     req.Port,
+	}
+	if advisory != nil {
+		query.authGated = advisory.AuthGated
+		query.attackVector = strings.ToLower(strings.TrimSpace(advisory.AttackVector))
+		if query.attackVector == "" {
+			query.attackVector = attackVectorFromCVSS(advisory.CVSSVector)
+		}
+		for _, affected := range advisory.AffectedPackages {
+			fixed := affected.Fixed
+			if fixed == "" && len(advisory.FixedVersions) == 1 {
+				fixed = advisory.FixedVersions[0]
+			}
+			query.addTarget(affected.Name, versionRange{
+				introduced:   affected.Introduced,
+				fixed:        fixed,
+				lastAffected: affected.LastAffected,
+				versions:     append([]string(nil), affected.Versions...),
+			})
+		}
+	}
+	if req.Package != "" {
+		matched := false
+		for i := range query.targets {
+			if packageMatches(req.Package, query.targets[i].name) {
+				matched = true
+				if req.VersionLT != "" {
+					query.targets[i].ranges = []versionRange{{introduced: "0", fixed: req.VersionLT}}
+				}
+			}
+		}
+		if !matched {
+			query.addTarget(req.Package, versionRange{introduced: "0", fixed: req.VersionLT})
+		}
+	}
+	return query
+}
+
+func (q *triageQuery) addTarget(name string, r versionRange) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	for i := range q.targets {
+		if strings.EqualFold(q.targets[i].name, name) {
+			q.targets[i].ranges = append(q.targets[i].ranges, r)
+			return
+		}
+	}
+	q.targets = append(q.targets, packageTarget{name: name, ranges: []versionRange{r}})
+}
+
+func (q triageQuery) matchTarget(name string) (packageTarget, bool) {
+	for _, target := range q.targets {
+		if packageMatches(name, target.name) {
+			return target, true
+		}
+	}
+	return packageTarget{}, false
+}
+
+func (q triageQuery) isSSH() bool {
+	if q.service != "" && processMatchesPackage(q.service, "openssh") {
+		return true
+	}
+	for _, target := range q.targets {
+		lower := strings.ToLower(target.name)
+		if strings.Contains(lower, "openssh") || strings.Contains(lower, "ssh") {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostResult {
+	host := input.Host
+	hostname := host.Hostname
+	if hostname == "" && input.Snapshot != nil {
+		hostname = input.Snapshot.Facts.Host.Hostname
+	}
+	if hostname == "" {
+		hostname = host.ID
+	}
+	result := models.TriageHostResult{
+		HostID:        host.ID,
+		Hostname:      hostname,
+		HostStatus:    host.Status,
+		Reasons:       []string{},
+		MatchedAssets: []models.TriageMatchedAsset{},
+		Amplifiers:    []string{},
+	}
+	if input.Snapshot == nil {
+		result.Verdict = models.VerdictNotAffected
+		result.Reasons = append(result.Reasons, "No snapshot is available for this host, so exposure cannot be verified.")
+		return result
+	}
+
+	facts := input.Snapshot.Facts
+	distro := host.Distro
+	if distro == "" {
+		distro = facts.Host.Distro
+	}
+	result.Distro = distro
+
+	ev := &hostEvaluation{
+		query:          query,
+		facts:          facts,
+		result:         result,
+		socketKeys:     make(map[string]struct{}),
+		packageManager: managerFromEcosystem(distro + " " + facts.Host.Distro + " " + facts.Host.OS),
+	}
+
+	for _, pkg := range facts.Packages {
+		target, ok := query.matchTarget(pkg.Name)
+		if !ok {
+			continue
+		}
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, "", "", "", packageRunning(pkg.Name, facts))
+	}
+
+	for _, pkg := range facts.ContainerPackages {
+		target, ok := query.matchTarget(pkg.Name)
+		if !ok {
+			continue
+		}
+		running := true
+		if container, found := containerByNameOrID(pkg.ContainerName, facts.Docker.Containers); found {
+			running = containerRunningState(container.State)
+		}
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, pkg.ContainerID, pkg.ContainerName, pkg.Image, running)
+	}
+
+	for _, container := range facts.Docker.Containers {
+		matched := false
+		if query.image != "" && imageMatches(container.Image, query.image) {
+			matched = true
+		}
+		if query.service != "" && processMatchesPackage(container.Name+" "+container.Image, query.service) {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		ev.present = true
+		ev.addAsset(models.TriageMatchedAsset{
+			Kind:          "container",
+			Name:          container.Name,
+			ContainerName: container.Name,
+			Image:         container.Image,
+		})
+		if containerRunningState(container.State) {
+			ev.running = true
+			ev.addReason("Container %q (%s) is running.", container.Name, container.Image)
+		} else {
+			ev.addReason("Container %q (%s) exists but is not running.", container.Name, container.Image)
+		}
+		ev.associateContainer(container)
+	}
+
+	if query.service != "" {
+		for _, service := range facts.Services {
+			if !processMatchesPackage(service.Unit+" "+service.Process+" "+service.Description, query.service) {
+				continue
+			}
+			ev.present = true
+			ev.addAsset(models.TriageMatchedAsset{Kind: "service", Name: service.Unit})
+			if serviceActiveState(service.ActiveState) {
+				ev.running = true
+				ev.addReason("Service %s is active.", service.Unit)
+			} else {
+				ev.addReason("Service %s is not active (%s).", service.Unit, service.ActiveState)
+			}
+		}
+		for _, socket := range facts.Ports {
+			if !processMatchesPackage(socket.Process+" "+socket.ContainerName, query.service) {
+				continue
+			}
+			ev.present = true
+			ev.running = true
+			ev.addSocket(socket)
+			ev.addAsset(models.TriageMatchedAsset{
+				Kind:        "service",
+				Name:        socket.Process,
+				Port:        socket.Port,
+				BindAddress: socket.BindAddress,
+			})
+		}
+	}
+
+	if query.port > 0 {
+		for _, socket := range facts.Ports {
+			if socket.Port != query.port {
+				continue
+			}
+			ev.present = true
+			ev.running = true
+			ev.addSocket(socket)
+			ev.addAsset(models.TriageMatchedAsset{
+				Kind:        "port",
+				Name:        socket.Process,
+				Port:        socket.Port,
+				BindAddress: socket.BindAddress,
+			})
+			ev.addReason("Port %d/%s is listening on %s.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+		}
+	}
+
+	ev.evaluateExposure()
+
+	if query.authGated && query.isSSH() && sshAuthHardened(facts.SSH) {
+		ev.mitigated = true
+		ev.addReason("SSH is hardened (PermitRootLogin no, PasswordAuthentication no), neutralizing this advisory.")
+	}
+
+	verdict := models.VerdictNotAffected
+	switch {
+	case !ev.present:
+		verdict = models.VerdictNotAffected
+		if !ev.patched {
+			ev.addReason("No vulnerable asset matching the advisory was found on this host.")
+		}
+	case ev.mitigated:
+		verdict = models.VerdictPresentMitigated
+	case !ev.running:
+		verdict = models.VerdictPresentMitigated
+		ev.addReason("The vulnerable asset is present but no owning process, service, or container is running.")
+	case query.attackVector == "local":
+		verdict = models.VerdictInternalOnly
+		ev.addReason("The attack vector is local-only, so remote exploitation is not possible.")
+	case ev.exposed:
+		verdict = models.VerdictExploitableNow
+	default:
+		verdict = models.VerdictInternalOnly
+		ev.addReason("The vulnerable asset is running but is not reachable from an untrusted network.")
+	}
+	ev.result.Verdict = verdict
+
+	if ev.present {
+		if query.advisory != nil {
+			if query.advisory.KEV {
+				ev.addAmplifier("kev")
+			}
+			if query.advisory.EPSSScore >= 0.1 {
+				ev.addAmplifier("high_epss")
+			}
+		}
+		if ev.exposed {
+			ev.addAmplifier("public_unblocked")
+		}
+		if ev.rootSeen {
+			ev.addAmplifier("root")
+		}
+		if ev.privilegedSeen {
+			ev.addAmplifier("privileged")
+		}
+	}
+	if verdict != models.VerdictNotAffected {
+		ev.result.Remediation = ev.remediation()
+	}
+	return ev.result
+}
+
+func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, manager, ecosystem, containerID, containerName, image string, running bool) {
+	kind := "package"
+	if containerName != "" || containerID != "" {
+		kind = "container_package"
+	}
+	status, fixed, introduced := evaluateVersionRanges(target.ranges, version)
+	if status == versionPatched {
+		ev.patched = true
+		ev.addAsset(models.TriageMatchedAsset{
+			Kind:          kind,
+			Name:          name,
+			Version:       version,
+			FixedVersion:  fixed,
+			ContainerName: containerName,
+			Image:         image,
+		})
+		if fixed != "" {
+			ev.addReason("Installed %s %s is already patched (>= %s).", name, version, fixed)
+		} else {
+			ev.addReason("Installed %s %s is newer than the last affected version.", name, version)
+		}
+		return
+	}
+	if status == versionNotAffected {
+		ev.patched = true
+		if introduced != "" {
+			ev.addReason("Installed %s %s predates the vulnerable range (introduced in %s).", name, version, introduced)
+		} else {
+			ev.addReason("Installed %s %s is not within the vulnerable range.", name, version)
+		}
+		return
+	}
+
+	ev.present = true
+	ev.addAsset(models.TriageMatchedAsset{
+		Kind:          kind,
+		Name:          name,
+		Version:       version,
+		FixedVersion:  fixed,
+		ContainerName: containerName,
+		Image:         image,
+	})
+	if fixed != "" {
+		ev.addReason("Installed %s %s is vulnerable (< %s).", name, version, fixed)
+	} else {
+		ev.addReason("Installed %s %s is vulnerable.", name, version)
+	}
+	if ev.primaryPackage == "" {
+		ev.primaryPackage = name
+	}
+	if manager == "" {
+		manager = managerFromEcosystem(ecosystem)
+	}
+	if ev.packageManager == "" {
+		ev.packageManager = manager
+	}
+
+	if containerName == "" && containerID == "" {
+		if running {
+			ev.running = true
+			ev.addReason("%s is actively running on the host.", name)
+		}
+		sockets := socketsForTarget(name, ev.facts)
+		if len(sockets) > 0 && !running {
+			ev.running = true
+			ev.addReason("%s is listening on a host port.", name)
+		}
+		for _, socket := range sockets {
+			ev.addSocket(socket)
+		}
+		return
+	}
+	if running {
+		ev.running = true
+		ev.addReason("%s is running inside container %q.", name, containerName)
+	}
+	associated := false
+	if container, ok := containerByNameOrID(containerName, ev.facts.Docker.Containers); ok {
+		ev.associateContainer(container)
+		associated = true
+	}
+	if !associated && containerID != "" {
+		if container, ok := containerByNameOrID(containerID, ev.facts.Docker.Containers); ok {
+			ev.associateContainer(container)
+			associated = true
+		}
+	}
+	if !associated {
+		for _, socket := range ev.facts.Ports {
+			if containerName != "" && strings.EqualFold(socket.ContainerName, containerName) {
+				ev.addSocket(socket)
+				continue
+			}
+			if containerID != "" && socket.ContainerID != "" &&
+				(strings.HasPrefix(socket.ContainerID, containerID) || strings.HasPrefix(containerID, socket.ContainerID)) {
+				ev.addSocket(socket)
+			}
+		}
+	}
+}
+
+type packageVersionStatus int
+
+const (
+	versionAffected packageVersionStatus = iota
+	versionPatched
+	versionNotAffected
+)
+
+func evaluateVersionRanges(ranges []versionRange, installed string) (packageVersionStatus, string, string) {
+	if len(ranges) == 0 {
+		return versionAffected, "", ""
+	}
+	patchedFixed := ""
+	allBelow := true
+	anyVersionRange := false
+	for _, r := range ranges {
+		if len(r.versions) > 0 {
+			for _, candidate := range r.versions {
+				if strings.EqualFold(strings.TrimSpace(candidate), strings.TrimSpace(installed)) {
+					return versionAffected, r.fixed, r.introduced
+				}
+			}
+			if r.introduced == "" && r.fixed == "" && r.lastAffected == "" {
+				continue
+			}
+		}
+		anyVersionRange = true
+		if r.introduced != "" && r.introduced != "0" && comparePackageVersion(installed, r.introduced) < 0 {
+			continue
+		}
+		allBelow = false
+		if r.fixed != "" && comparePackageVersion(installed, r.fixed) >= 0 {
+			if patchedFixed == "" {
+				patchedFixed = r.fixed
+			}
+			continue
+		}
+		if r.lastAffected != "" && comparePackageVersion(installed, r.lastAffected) > 0 {
+			if patchedFixed == "" {
+				patchedFixed = r.lastAffected
+			}
+			continue
+		}
+		return versionAffected, r.fixed, r.introduced
+	}
+	if patchedFixed != "" {
+		return versionPatched, patchedFixed, ""
+	}
+	if !anyVersionRange {
+		return versionNotAffected, "", ""
+	}
+	if allBelow {
+		introduced := ""
+		for _, r := range ranges {
+			if r.introduced != "" && r.introduced != "0" {
+				introduced = r.introduced
+				break
+			}
+		}
+		return versionNotAffected, "", introduced
+	}
+	return versionAffected, "", ""
+}
+
+func (ev *hostEvaluation) associateContainer(container models.DockerContainer) {
+	if container.RunningAsRoot {
+		ev.rootSeen = true
+	}
+	if container.Privileged {
+		ev.privilegedSeen = true
+	}
+	for _, socket := range ev.facts.Ports {
+		if _, ok := containerForSocket(socket, []models.DockerContainer{container}); ok {
+			ev.addSocket(socket)
+		}
+	}
+}
+
+func (ev *hostEvaluation) evaluateExposure() {
+	for _, socket := range ev.sockets {
+		status := firewallStatusFor(socket, ev.facts.Firewall)
+		asset := models.TriageMatchedAsset{
+			Kind:          "port",
+			Name:          socket.Process,
+			Port:          socket.Port,
+			BindAddress:   socket.BindAddress,
+			Firewall:      status,
+			ContainerName: socket.ContainerName,
+		}
+		ev.addAsset(asset)
+		service := socket.Process
+		if service == "" {
+			service = portServiceName(socket.Port)
+		}
+		switch status {
+		case FirewallStatusExposed:
+			ev.exposed = true
+			ev.addReason("Port %d/%s (%s) is publicly reachable and the firewall permits inbound access (exposed).", socket.Port, normalizeProtocol(socket.Protocol), service)
+		case FirewallStatusRestricted, FirewallStatusBlocked:
+			ev.addReason("Port %d/%s (%s) is bound publicly but the firewall status is %s.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+		case FirewallStatusLoopback:
+			ev.addReason("Port %d/%s (%s) is bound to loopback/private addresses only.", socket.Port, normalizeProtocol(socket.Protocol), service)
+		}
+	}
+}
+
+func (ev *hostEvaluation) addReason(format string, args ...any) {
+	ev.result.Reasons = append(ev.result.Reasons, fmt.Sprintf(format, args...))
+}
+
+func (ev *hostEvaluation) addAsset(asset models.TriageMatchedAsset) {
+	key := assetKey(asset)
+	for _, existing := range ev.result.MatchedAssets {
+		if assetKey(existing) == key {
+			return
+		}
+	}
+	ev.result.MatchedAssets = append(ev.result.MatchedAssets, asset)
+}
+
+func assetKey(asset models.TriageMatchedAsset) string {
+	return fmt.Sprintf("%s|%s|%s|%d|%s|%s", asset.Kind, asset.Name, asset.Version, asset.Port, asset.ContainerName, asset.BindAddress)
+}
+
+func (ev *hostEvaluation) addSocket(socket models.ListeningSocket) {
+	key := fmt.Sprintf("%s|%s|%d", normalizeProtocol(socket.Protocol), socket.BindAddress, socket.Port)
+	if _, ok := ev.socketKeys[key]; ok {
+		return
+	}
+	ev.socketKeys[key] = struct{}{}
+	ev.sockets = append(ev.sockets, socket)
+}
+
+func (ev *hostEvaluation) addAmplifier(value string) {
+	for _, existing := range ev.result.Amplifiers {
+		if existing == value {
+			return
+		}
+	}
+	ev.result.Amplifiers = append(ev.result.Amplifiers, value)
+}
+
+func (ev *hostEvaluation) remediation() string {
+	for _, asset := range ev.result.MatchedAssets {
+		if asset.Kind == "package" && asset.ContainerName == "" && asset.Name != "" {
+			return packageUpgradeCommand(models.PackageInfo{Name: asset.Name, Manager: ev.packageManager, Ecosystem: ev.packageManager})
+		}
+	}
+	for _, asset := range ev.result.MatchedAssets {
+		if asset.Kind != "container" && asset.Kind != "container_package" {
+			continue
+		}
+		image := asset.Image
+		if image == "" {
+			image = ev.query.image
+		}
+		if image == "" {
+			image = "the affected image"
+		}
+		name := asset.ContainerName
+		if name == "" {
+			name = asset.Name
+		}
+		return fmt.Sprintf("Rebuild and redeploy container image %s so the patched package is included (docker pull %s; docker stop %s; docker run %s).", image, image, name, image)
+	}
+	if ev.query.image != "" {
+		return fmt.Sprintf("Rebuild and redeploy container image %s from a patched base.", ev.query.image)
+	}
+	if ev.query.service != "" {
+		return fmt.Sprintf("Patch %s to a vendor-supported version or restrict access to it.", ev.query.service)
+	}
+	if ev.query.port > 0 {
+		return fmt.Sprintf("Patch or restrict the process listening on port %d; close the port if it is not required.", ev.query.port)
+	}
+	if ev.primaryPackage != "" {
+		return packageUpgradeCommand(models.PackageInfo{Name: ev.primaryPackage, Manager: ev.packageManager, Ecosystem: ev.packageManager})
+	}
+	return ""
+}
+
+func verdictRank(verdict models.TriageVerdict) int {
+	switch verdict {
+	case models.VerdictExploitableNow:
+		return 0
+	case models.VerdictInternalOnly:
+		return 1
+	case models.VerdictPresentMitigated:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func summarizeTriage(results []models.TriageHostResult) models.TriageSummary {
+	summary := models.TriageSummary{TotalHosts: len(results)}
+	for _, result := range results {
+		switch result.Verdict {
+		case models.VerdictExploitableNow:
+			summary.ExploitableNow++
+		case models.VerdictInternalOnly:
+			summary.InternalOnly++
+		case models.VerdictPresentMitigated:
+			summary.PresentMitigated++
+		case models.VerdictNotAffected:
+			summary.NotAffected++
+		}
+	}
+	return summary
+}
+
+func sshAuthHardened(ssh models.SSHConfig) bool {
+	return isNoValue(ssh.PermitRootLogin) && isNoValue(ssh.PasswordAuthentication)
+}
+
+func isNoValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "no", "false", "off", "0":
+		return true
+	}
+	return false
+}
+
+func serviceActiveState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "active", "running", "started":
+		return true
+	}
+	return false
+}
+
+func containerRunningState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "running", "up":
+		return true
+	}
+	return false
+}
+
+func containerByNameOrID(value string, containers []models.DockerContainer) (models.DockerContainer, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return models.DockerContainer{}, false
+	}
+	for _, container := range containers {
+		if strings.EqualFold(container.Name, value) {
+			return container, true
+		}
+		if container.ID != "" && (strings.HasPrefix(container.ID, value) || strings.HasPrefix(value, container.ID)) {
+			return container, true
+		}
+	}
+	return models.DockerContainer{}, false
+}
+
+func managerFromEcosystem(ecosystem string) string {
+	ecosystem = strings.ToLower(strings.TrimSpace(ecosystem))
+	switch {
+	case strings.Contains(ecosystem, "alpine") || ecosystem == "apk":
+		return "apk"
+	case strings.Contains(ecosystem, "red hat") || strings.Contains(ecosystem, "rhel") ||
+		strings.Contains(ecosystem, "centos") || strings.Contains(ecosystem, "fedora") ||
+		ecosystem == "rpm" || ecosystem == "dnf":
+		return "rpm"
+	case strings.Contains(ecosystem, "ubuntu") || strings.Contains(ecosystem, "debian") ||
+		ecosystem == "apt" || ecosystem == "dpkg":
+		return "dpkg"
+	}
+	return ""
+}
+
+func normalizePackageName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return ""
+	}
+	if index := strings.LastIndex(name, ":"); index > 0 {
+		switch name[index+1:] {
+		case "amd64", "arm64", "i386", "armhf", "armel", "ppc64el", "s390x", "all", "noarch", "x86_64", "aarch64":
+			name = name[:index]
+		}
+	}
+	return name
+}
+
+var packageAliasGroups = [][]string{
+	{"openssh", "openssh-server", "openssh-client", "sshd", "ssh"},
+	{"openssl", "libssl3", "libssl3t64", "libssl1.1", "libssl", "openssl1.1"},
+	{"postgresql", "postgresql-15", "postgresql-16", "postgresql-14", "postgresql-server", "postgres", "postgresql-client"},
+	{"xz-utils", "liblzma5", "liblzma", "xz"},
+	{"runc", "docker.io", "containerd", "docker-ce", "docker", "dockerd", "moby-engine"},
+	{"nginx", "nginx-core", "nginx-full", "nginx-common"},
+	{"redis", "redis-server", "redis-tools"},
+}
+
+func packageAliases(name string) []string {
+	name = normalizePackageName(name)
+	if name == "" {
+		return nil
+	}
+	for _, group := range packageAliasGroups {
+		for _, alias := range group {
+			if name == alias {
+				return group
+			}
+			if len(name) > len(alias) && strings.HasPrefix(name, alias) {
+				next := name[len(alias)]
+				if next == '-' || (next >= '0' && next <= '9') {
+					return group
+				}
+			}
+		}
+	}
+	return []string{name}
+}
+
+func packageMatches(candidate, target string) bool {
+	candidate = normalizePackageName(candidate)
+	target = normalizePackageName(target)
+	if candidate == "" || target == "" {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	if len(candidate) >= 4 && len(target) >= 4 {
+		if strings.Contains(candidate, target) || strings.Contains(target, candidate) {
+			return true
+		}
+	}
+	for _, left := range packageAliases(candidate) {
+		for _, right := range packageAliases(target) {
+			if left == right {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func processMatchesPackage(value, name string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	name = strings.ToLower(strings.TrimSpace(name))
+	if value == "" || name == "" {
+		return false
+	}
+	keywords := packageServiceKeywords(name)
+	keywords = append(keywords, packageAliases(name)...)
+	for _, keyword := range keywords {
+		keyword = strings.ToLower(strings.TrimSpace(keyword))
+		if len(keyword) < 2 {
+			continue
+		}
+		if strings.Contains(value, keyword) {
+			return true
+		}
+	}
+	return len(name) >= 3 && strings.Contains(value, name)
+}
+
+func socketsForTarget(name string, facts models.SnapshotFacts) []models.ListeningSocket {
+	out := make([]models.ListeningSocket, 0)
+	for _, socket := range facts.Ports {
+		if socketMatchesPackage(name, socket, facts) {
+			out = append(out, socket)
+		}
+	}
+	return out
+}
+
+func socketMatchesPackage(name string, socket models.ListeningSocket, facts models.SnapshotFacts) bool {
+	name = normalizePackageName(name)
+	if name == "" {
+		return false
+	}
+	if strings.HasPrefix(name, "openssl") || strings.Contains(name, "libssl") {
+		switch socket.Port {
+		case 22, 443, 8443, 993, 995:
+			return true
+		}
+		if certServesPort(socket.Port, facts.TLSCerts) {
+			return true
+		}
+	}
+	haystack := strings.ToLower(strings.Join([]string{socket.Process, socket.ContainerName, portServiceName(socket.Port)}, " "))
+	if container, ok := containerForSocket(socket, facts.Docker.Containers); ok {
+		haystack += " " + strings.ToLower(container.Image+" "+container.Name)
+	}
+	for _, keyword := range packageServiceKeywords(name) {
+		if keyword != "" && strings.Contains(haystack, keyword) {
+			return true
+		}
+	}
+	for _, alias := range packageAliases(name) {
+		alias = strings.ToLower(alias)
+		if len(alias) < 2 {
+			continue
+		}
+		if strings.Contains(haystack, alias) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeImageName(image string) string {
+	image = strings.ToLower(strings.TrimSpace(image))
+	if index := strings.Index(image, "@"); index >= 0 {
+		image = image[:index]
+	}
+	return image
+}
+
+func imageRepo(image string) string {
+	image = normalizeImageName(image)
+	if index := strings.LastIndex(image, "/"); index >= 0 {
+		image = image[index+1:]
+	}
+	if index := strings.Index(image, ":"); index >= 0 {
+		image = image[:index]
+	}
+	return image
+}
+
+func imageMatches(candidate, target string) bool {
+	candidate = normalizeImageName(candidate)
+	target = normalizeImageName(target)
+	if candidate == "" || target == "" {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	if strings.Contains(target, ":") {
+		return strings.HasPrefix(candidate, target)
+	}
+	return imageRepo(candidate) == imageRepo(target) || strings.Contains(candidate, target)
+}
+
+func (e *TriageEngine) enrich(ctx context.Context, advisory *models.TriageAdvisory) {
+	if advisory == nil {
+		return
+	}
+	cveID := advisoryCVEID(advisory)
+	if cveID == "" {
+		return
+	}
+	if date, ok := e.kevLookup(ctx, cveID); ok {
+		advisory.KEV = true
+		advisory.KEVDateAdded = date
+	}
+	if score, percentile, ok := e.epssLookup(ctx, cveID); ok {
+		advisory.EPSSScore = score
+		advisory.EPSSPercentile = percentile
+	}
+}
+
+func advisoryCVEID(advisory *models.TriageAdvisory) string {
+	if advisory == nil {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToUpper(advisory.ID), "CVE-") {
+		return strings.ToUpper(advisory.ID)
+	}
+	for _, alias := range advisory.Aliases {
+		if strings.HasPrefix(strings.ToUpper(alias), "CVE-") {
+			return strings.ToUpper(alias)
+		}
+	}
+	return ""
+}
+
+func (e *TriageEngine) kevLookup(ctx context.Context, cveID string) (string, bool) {
+	if e == nil || cveID == "" {
+		return "", false
+	}
+	cveID = strings.ToUpper(cveID)
+	now := time.Now()
+	e.mu.Lock()
+	if e.kev != nil && now.Before(e.kevExpires) {
+		date, ok := e.kev[cveID]
+		e.mu.Unlock()
+		return date, ok
+	}
+	e.mu.Unlock()
+
+	e.kevFetchMu.Lock()
+	defer e.kevFetchMu.Unlock()
+	now = time.Now()
+	e.mu.Lock()
+	if e.kev != nil && now.Before(e.kevExpires) {
+		date, ok := e.kev[cveID]
+		e.mu.Unlock()
+		return date, ok
+	}
+	retryAfter := e.kevRetryAfter
+	e.mu.Unlock()
+	if now.Before(retryAfter) {
+		return "", false
+	}
+
+	feed, err := e.fetchKEV(ctx)
+	e.mu.Lock()
+	if err != nil {
+		e.kevRetryAfter = now.Add(kevFailureBackoff)
+	} else {
+		e.kev = feed
+		e.kevExpires = now.Add(triageCacheTTL)
+		e.kevRetryAfter = time.Time{}
+	}
+	e.mu.Unlock()
+	if err != nil {
+		return "", false
+	}
+	date, ok := feed[cveID]
+	return date, ok
+}
+
+func (e *TriageEngine) fetchKEV(ctx context.Context) (map[string]string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, kevHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, e.kevURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := e.client().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, triageMaxBody))
+		return nil, fmt.Errorf("kev status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Vulnerabilities []struct {
+			CVEID     string `json:"cveID"`
+			DateAdded string `json:"dateAdded"`
+		} `json:"vulnerabilities"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, triageMaxBody)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	feed := make(map[string]string, len(payload.Vulnerabilities))
+	for _, vuln := range payload.Vulnerabilities {
+		if vuln.CVEID == "" {
+			continue
+		}
+		feed[strings.ToUpper(vuln.CVEID)] = vuln.DateAdded
+	}
+	return feed, nil
+}
+
+func (e *TriageEngine) epssLookup(ctx context.Context, cveID string) (float64, float64, bool) {
+	if e == nil || cveID == "" {
+		return 0, 0, false
+	}
+	cveID = strings.ToUpper(cveID)
+	now := time.Now()
+	e.mu.Lock()
+	if entry, ok := e.epss[cveID]; ok && now.Before(entry.expires) {
+		e.mu.Unlock()
+		return entry.score, entry.percentile, entry.found
+	}
+	e.mu.Unlock()
+
+	score, percentile, found, err := e.fetchEPSS(ctx, cveID)
+	if err != nil {
+		return 0, 0, false
+	}
+	e.mu.Lock()
+	if e.epss == nil {
+		e.epss = make(map[string]epssCacheEntry)
+	}
+	e.epss[cveID] = epssCacheEntry{score: score, percentile: percentile, found: found, expires: now.Add(triageCacheTTL)}
+	e.mu.Unlock()
+	return score, percentile, found
+}
+
+func (e *TriageEngine) client() *http.Client {
+	if e == nil || e.httpClient == nil {
+		return &http.Client{Timeout: kevHTTPTimeout}
+	}
+	return e.httpClient
+}
+
+func (e *TriageEngine) fetchEPSS(ctx context.Context, cveID string) (float64, float64, bool, error) {
+	endpoint := e.epssBaseURL + "?cve=" + url.QueryEscape(cveID)
+	reqCtx, cancel := context.WithTimeout(ctx, triageHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	resp, err := e.client().Do(req)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, triageMaxBody))
+		return 0, 0, false, fmt.Errorf("epss status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data []struct {
+			EPSS       string `json:"epss"`
+			Percentile string `json:"percentile"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, triageMaxBody)).Decode(&payload); err != nil {
+		return 0, 0, false, err
+	}
+	if len(payload.Data) == 0 {
+		return 0, 0, false, nil
+	}
+	score, err := strconv.ParseFloat(strings.TrimSpace(payload.Data[0].EPSS), 64)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	percentile, _ := strconv.ParseFloat(strings.TrimSpace(payload.Data[0].Percentile), 64)
+	return score, percentile, true, nil
+}
+
+func DefaultDemoAdvisories() map[string]models.TriageAdvisory {
+	fixtures := map[string]models.TriageAdvisory{}
+	fixtures["CVE-2024-6387"] = models.TriageAdvisory{
+		ID:             "CVE-2024-6387",
+		Aliases:        []string{"CVE-2024-6387"},
+		Summary:        "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
+		Severity:       models.SeverityCritical,
+		CVSSScore:      8.1,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		AttackVector:   "network",
+		KEV:            false,
+		EPSSScore:      0.41,
+		EPSSPercentile: 0.97,
+		FixedVersions:  []string{"1:9.6p1-3ubuntu13.3"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name:       "openssh-server",
+			Ecosystem:  "Ubuntu",
+			Introduced: "4.4p1",
+			Fixed:      "1:9.6p1-3ubuntu13.3",
+		}},
+		Source: "demo",
+	}
+	fixtures["CVE-2024-3094"] = models.TriageAdvisory{
+		ID:             "CVE-2024-3094",
+		Aliases:        []string{"CVE-2024-3094"},
+		Summary:        "XZ Utils / liblzma supply chain backdoor",
+		Severity:       models.SeverityCritical,
+		CVSSScore:      10.0,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		AttackVector:   "network",
+		KEV:            true,
+		KEVDateAdded:   "2024-03-29",
+		EPSSScore:      0.94,
+		EPSSPercentile: 0.999,
+		FixedVersions:  []string{"5.6.1+really5.4.5-1"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "xz-utils", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "liblzma5", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+		},
+		Source: "demo",
+	}
+	fixtures["CVE-2024-21626"] = models.TriageAdvisory{
+		ID:             "CVE-2024-21626",
+		Aliases:        []string{"CVE-2024-21626"},
+		Summary:        "runc leaked file descriptor container breakout",
+		Severity:       models.SeverityHigh,
+		CVSSScore:      8.6,
+		CVSSVector:     "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H",
+		AttackVector:   "local",
+		KEV:            true,
+		KEVDateAdded:   "2024-02-01",
+		EPSSScore:      0.78,
+		EPSSPercentile: 0.98,
+		FixedVersions:  []string{"1.1.12"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "runc", Ecosystem: "Go", Introduced: "1.0.0", Fixed: "1.1.12"},
+			{Name: "docker.io", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
+			{Name: "containerd", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
+		},
+		Source: "demo",
+	}
+	fixtures["CVE-2024-5535"] = models.TriageAdvisory{
+		ID:             "CVE-2024-5535",
+		Aliases:        []string{"CVE-2024-5535"},
+		Summary:        "OpenSSL SSL_select_next_proto buffer overread",
+		Severity:       models.SeverityHigh,
+		CVSSScore:      7.5,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+		AttackVector:   "network",
+		KEV:            false,
+		EPSSScore:      0.19,
+		EPSSPercentile: 0.87,
+		FixedVersions:  []string{"3.0.13-0ubuntu3.2"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name:       "openssl",
+			Ecosystem:  "Ubuntu",
+			Introduced: "3.0.0",
+			Fixed:      "3.0.13-0ubuntu3.2",
+		}},
+		Source: "demo",
+	}
+	fixtures["CVE-2024-7348"] = models.TriageAdvisory{
+		ID:             "CVE-2024-7348",
+		Aliases:        []string{"CVE-2024-7348"},
+		Summary:        "PostgreSQL pg_dump TOCTOU race condition",
+		Severity:       models.SeverityHigh,
+		CVSSScore:      8.8,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+		AttackVector:   "network",
+		KEV:            false,
+		EPSSScore:      0.14,
+		EPSSPercentile: 0.86,
+		FixedVersions:  []string{"15.8-0ubuntu0.22.04.1"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name:       "postgresql-15",
+			Ecosystem:  "Ubuntu",
+			Introduced: "0",
+			Fixed:      "15.8-0ubuntu0.22.04.1",
+		}},
+		Source: "demo",
+	}
+	return fixtures
+}
+
+type parsedPackageVersion struct {
+	epoch      string
+	upstream   string
+	prerelease string
+	revision   string
+}
+
+func comparePackageVersion(installed, target string) int {
+	left := parsePackageVersion(installed)
+	right := parsePackageVersion(target)
+	if result := compareNumericString(left.epoch, right.epoch); result != 0 {
+		return result
+	}
+	if result := compareDebianPart(left.upstream, right.upstream); result != 0 {
+		return result
+	}
+	if result := comparePrerelease(left.prerelease, right.prerelease); result != 0 {
+		return result
+	}
+	return compareDebianPart(left.revision, right.revision)
+}
+
+func parsePackageVersion(version string) parsedPackageVersion {
+	parsed := parsedPackageVersion{epoch: "0", revision: "0"}
+	version = strings.TrimSpace(version)
+	if len(version) > 1 && (version[0] == 'v' || version[0] == 'V') && isASCIIDigit(version[1]) {
+		version = version[1:]
+	}
+	if index := strings.IndexByte(version, ':'); index > 0 {
+		if _, err := strconv.Atoi(version[:index]); err == nil {
+			parsed.epoch = version[:index]
+			version = version[index+1:]
+		}
+	}
+	revisionSet := false
+	if upstream, revision, ok := splitAlpineRevision(version); ok {
+		version = upstream
+		parsed.revision = revision
+		revisionSet = true
+	}
+	if index, prerelease := findPrerelease(version, '-'); index > 0 {
+		version = version[:index]
+		parsed.prerelease = prerelease
+	} else if index, prerelease := findPrerelease(version, '_'); index > 0 {
+		version = version[:index]
+		parsed.prerelease = prerelease
+	}
+	if !revisionSet {
+		if index := strings.LastIndexByte(version, '-'); index >= 0 && index+1 < len(version) {
+			parsed.revision = version[index+1:]
+			version = version[:index]
+		}
+	}
+	parsed.upstream = version
+	return parsed
+}
+
+func splitAlpineRevision(version string) (string, string, bool) {
+	index := strings.LastIndex(version, "-r")
+	if index <= 0 || index+2 >= len(version) {
+		return version, "", false
+	}
+	revision := version[index+2:]
+	for i := 0; i < len(revision); i++ {
+		if !isASCIIDigit(revision[i]) {
+			return version, "", false
+		}
+	}
+	return version[:index], revision, true
+}
+
+func findPrerelease(version string, separator byte) (int, string) {
+	for index := 0; index < len(version); index++ {
+		if version[index] != separator || index == 0 || index+1 >= len(version) {
+			continue
+		}
+		rest := version[index+1:]
+		if hasPrereleasePrefix(rest) {
+			return index, rest
+		}
+	}
+	return -1, ""
+}
+
+func hasPrereleasePrefix(value string) bool {
+	lower := strings.ToLower(value)
+	for _, keyword := range []string{"alpha", "beta", "rc", "pre", "preview", "dev", "snapshot"} {
+		if !strings.HasPrefix(lower, keyword) {
+			continue
+		}
+		next := len(keyword)
+		if len(lower) == next || !isASCIILetter(lower[next]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIILetter(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
+}
+
+func comparePrerelease(left, right string) int {
+	switch {
+	case left == "" && right == "":
+		return 0
+	case left == "":
+		return 1
+	case right == "":
+		return -1
+	}
+	return compareDebianPart(left, right)
+}
+
+func compareNumericString(left, right string) int {
+	left = strings.TrimLeft(left, "0")
+	right = strings.TrimLeft(right, "0")
+	if left == "" {
+		left = "0"
+	}
+	if right == "" {
+		right = "0"
+	}
+	if len(left) != len(right) {
+		if len(left) > len(right) {
+			return 1
+		}
+		return -1
+	}
+	return strings.Compare(left, right)
+}
+
+func compareDebianPart(left, right string) int {
+	i, j := 0, 0
+	for i < len(left) || j < len(right) {
+		for (i < len(left) && !isASCIIDigit(left[i])) || (j < len(right) && !isASCIIDigit(right[j])) {
+			leftOrder := debianCharOrder(byteAt(left, i))
+			rightOrder := debianCharOrder(byteAt(right, j))
+			if leftOrder != rightOrder {
+				if leftOrder < rightOrder {
+					return -1
+				}
+				return 1
+			}
+			if i < len(left) {
+				i++
+			}
+			if j < len(right) {
+				j++
+			}
+		}
+		for i < len(left) && left[i] == '0' {
+			i++
+		}
+		for j < len(right) && right[j] == '0' {
+			j++
+		}
+		leftStart, rightStart := i, j
+		for i < len(left) && isASCIIDigit(left[i]) {
+			i++
+		}
+		for j < len(right) && isASCIIDigit(right[j]) {
+			j++
+		}
+		if leftLen, rightLen := i-leftStart, j-rightStart; leftLen != rightLen {
+			if leftLen > rightLen {
+				return 1
+			}
+			return -1
+		}
+		if result := strings.Compare(left[leftStart:i], right[rightStart:j]); result != 0 {
+			return result
+		}
+	}
+	return 0
+}
+
+func debianCharOrder(char byte) int {
+	switch {
+	case char == 0:
+		return 0
+	case isASCIIDigit(char):
+		return 0
+	case (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z'):
+		return int(char)
+	case char == '~':
+		return -1
+	default:
+		return int(char) + 256
+	}
+}
+
+func byteAt(value string, index int) byte {
+	if index < 0 || index >= len(value) {
+		return 0
+	}
+	return value[index]
+}
+
+func isASCIIDigit(char byte) bool {
+	return char >= '0' && char <= '9'
+}

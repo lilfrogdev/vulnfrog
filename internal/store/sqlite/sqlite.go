@@ -487,11 +487,39 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now().UTC()
 	}
+	if snap.CollectedAt.IsZero() {
+		snap.CollectedAt = snap.CreatedAt
+	}
 	normalizeFacts(&snap.Facts)
-	_, err := s.db.ExecContext(ctx,
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var hostname string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT hostname FROM hosts WHERE workspace_id = ? AND id = ?`, snap.WorkspaceID, snap.HostID).Scan(&hostname); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		return err
+	}
+	if snap.Facts.Host.Hostname != "" {
+		hostname = snap.Facts.Host.Hostname
+	}
+
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), encodeJSON(snap.Facts))
-	return mapConflict(err)
+		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), encodeJSON(snap.Facts)); err != nil {
+		return mapConflict(err)
+	}
+
+	if err := replaceHostInventoryTx(ctx, tx, snap.WorkspaceID, snap.HostID, hostname, snap.Facts, snap.CollectedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID string) (*models.Snapshot, error) {
@@ -1426,6 +1454,15 @@ func normalizeFacts(facts *models.SnapshotFacts) {
 	}
 	if facts.Packages == nil {
 		facts.Packages = []models.PackageInfo{}
+	}
+	if facts.Processes == nil {
+		facts.Processes = []models.ProcessInfo{}
+	}
+	if facts.Services == nil {
+		facts.Services = []models.ServiceInfo{}
+	}
+	if facts.ContainerPackages == nil {
+		facts.ContainerPackages = []models.ContainerPackageInfo{}
 	}
 	if facts.TLSCerts == nil {
 		facts.TLSCerts = []models.TLSCertInfo{}

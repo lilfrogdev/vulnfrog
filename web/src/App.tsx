@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import { AlertCircle, Loader2, RefreshCw } from 'lucide-react'
+import { Toaster } from 'sonner'
 import { api, APIError } from './lib/api'
 import type { AuthStatus, Finding } from './lib/types'
-import { useRouter } from './lib/router'
+import { useRouter, type TriageInitialQuery } from './lib/router'
 import { useTheme } from './hooks/useTheme'
 import { AuthScreen } from './components/AuthScreen'
 import { BrandMark } from './components/BrandMark'
@@ -10,6 +11,8 @@ import { Layout } from './components/Layout'
 import { FindingDrawer } from './components/FindingDrawer'
 import { EnrollHostModal } from './components/EnrollHostModal'
 import { OverviewPage } from './pages/OverviewPage'
+import { InventoryPage } from './pages/InventoryPage'
+import { TriagePage } from './pages/TriagePage'
 import { AttackSurfacePage } from './pages/AttackSurfacePage'
 import { FindingsPage } from './pages/FindingsPage'
 import { HostsPage } from './pages/HostsPage'
@@ -149,6 +152,19 @@ export function App(): JSX.Element {
   }, [refreshAuth, selectedFinding])
 
   const navigateHost = useCallback((hostId: string) => navigate(`/hosts/${encodeURIComponent(hostId)}`), [navigate])
+  const navigateTriage = useCallback(
+    (query: TriageInitialQuery) => {
+      const params = new URLSearchParams()
+      if (query.cve_id) params.set('cve', query.cve_id)
+      if (query.package) params.set('package', query.package)
+      if (query.image) params.set('image', query.image)
+      if (query.service) params.set('service', query.service)
+      if (typeof query.port === 'number') params.set('port', String(query.port))
+      const search = params.toString()
+      navigate(search ? `/triage?${search}` : '/triage')
+    },
+    [navigate],
+  )
 
   if (!authStatus) {
     if (authLoading) return <BootScreen />
@@ -169,6 +185,23 @@ export function App(): JSX.Element {
             onNavigate={navigate}
             onEnrollClick={() => setEnrollOpen(true)}
             refreshKey={refreshKey}
+          />
+        )
+      case 'inventory':
+        return (
+          <InventoryPage
+            onNavigateHost={navigateHost}
+            onNavigateTriage={navigateTriage}
+            refreshKey={refreshKey}
+          />
+        )
+      case 'triage':
+        return (
+          <TriagePage
+            key={JSON.stringify(route.initialQuery ?? {})}
+            initialQuery={route.initialQuery}
+            demoMode={authStatus.demo_mode}
+            onNavigateHost={navigateHost}
           />
         )
       case 'attack-surface':
@@ -242,6 +275,8 @@ export function App(): JSX.Element {
         onClose={() => setEnrollOpen(false)}
         onCreated={() => setRefreshKey((value) => value + 1)}
       />
+
+      <Toaster theme={theme} position="bottom-right" richColors closeButton />
 
       {lookupError ? (
         <div className="fixed bottom-4 left-1/2 z-50 w-[min(92vw,380px)] -translate-x-1/2">

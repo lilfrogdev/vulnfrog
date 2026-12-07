@@ -276,6 +276,28 @@ func (f *fakeStore) GetLastAlertSentAt(context.Context, string, string, string) 
 	return nil, nil
 }
 
+func (f *fakeStore) ReplaceHostInventory(context.Context, string, string, string, models.SnapshotFacts, time.Time) error {
+	return nil
+}
+
+func (f *fakeStore) SearchInventoryPackages(context.Context, string, store.InventoryFilter) ([]models.InventoryPackage, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) SearchInventoryContainers(context.Context, string, store.InventoryFilter) ([]models.InventoryContainer, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) SearchInventoryServices(context.Context, string, store.InventoryFilter) ([]models.InventoryService, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) RecordPostureHistory(context.Context, models.PosturePoint) error { return nil }
+
+func (f *fakeStore) ListPostureHistory(context.Context, string, time.Time, int) ([]models.PosturePoint, error) {
+	return nil, nil
+}
+
 func newTestAuth(t *testing.T) (*LocalAdminAuth, *fakeStore) {
 	t.Helper()
 	st := newFakeStore()

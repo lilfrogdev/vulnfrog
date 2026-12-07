@@ -403,6 +403,9 @@ func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *a
 	}
 	if raw := query.Get("limit"); raw != "" {
 		if limit, err := strconv.Atoi(raw); err == nil && limit > 0 {
+			if limit > 2000 {
+				limit = 2000
+			}
 			filter.Limit = limit
 		}
 	}
@@ -412,6 +415,138 @@ func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"findings": nonNil(findings)})
+}
+
+func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	query := r.URL.Query()
+	invType := strings.ToLower(strings.TrimSpace(query.Get("type")))
+	if invType == "" {
+		invType = "packages"
+	}
+	filter := store.InventoryFilter{
+		HostID:     strings.TrimSpace(query.Get("host_id")),
+		Query:      strings.TrimSpace(query.Get("q")),
+		PublicOnly: query.Get("public_only") == "true" || query.Get("public_only") == "1",
+		Limit:      500,
+	}
+	if raw := strings.TrimSpace(query.Get("limit")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 {
+			writeError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		if limit > 2000 {
+			limit = 2000
+		}
+		filter.Limit = limit
+	}
+
+	ctx := r.Context()
+	switch invType {
+	case "packages":
+		items, err := s.store.SearchInventoryPackages(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to search packages")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"type": invType, "items": nonNil(items), "total": len(items)})
+	case "containers":
+		items, err := s.store.SearchInventoryContainers(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to search containers")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"type": invType, "items": nonNil(items), "total": len(items)})
+	case "services":
+		items, err := s.store.SearchInventoryServices(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to search services")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"type": invType, "items": nonNil(items), "total": len(items)})
+	default:
+		writeError(w, http.StatusBadRequest, "unknown inventory type")
+	}
+}
+
+func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req models.TriageRequest
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Port < 0 || req.Port > 65535 {
+		writeError(w, http.StatusBadRequest, "invalid port")
+		return
+	}
+	if req.VersionLT != "" && req.Package == "" {
+		writeError(w, http.StatusBadRequest, "version_lt requires package")
+		return
+	}
+	if strings.TrimSpace(req.CVEID) == "" && strings.TrimSpace(req.Package) == "" &&
+		strings.TrimSpace(req.Image) == "" && strings.TrimSpace(req.Service) == "" && req.Port <= 0 {
+		writeError(w, http.StatusBadRequest, "at least one of cve_id, package, image, service, or port is required")
+		return
+	}
+
+	ctx := r.Context()
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		return
+	}
+	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		input := analyzer.TriageHostInput{Host: host}
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if err == nil {
+			input.Snapshot = snap
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		inputs = append(inputs, input)
+	}
+
+	resp, err := s.triage.Evaluate(ctx, req, inputs)
+	if err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "not found"), strings.Contains(msg, "unavailable in offline"):
+			writeError(w, http.StatusNotFound, msg)
+		case strings.Contains(msg, "unable to load advisory"):
+			writeError(w, http.StatusBadGateway, msg)
+		default:
+			writeError(w, http.StatusBadRequest, msg)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleTrends(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	rangeParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("range")))
+	if rangeParam == "" {
+		rangeParam = "30d"
+	}
+	var window time.Duration
+	switch rangeParam {
+	case "7d":
+		window = 7 * 24 * time.Hour
+	case "30d":
+		window = 30 * 24 * time.Hour
+	case "90d":
+		window = 90 * 24 * time.Hour
+	default:
+		writeError(w, http.StatusBadRequest, "invalid range")
+		return
+	}
+	points, err := s.store.ListPostureHistory(r.Context(), p.WorkspaceID, time.Now().UTC().Add(-window), 500)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load posture history")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"range": rangeParam, "points": nonNil(points)})
 }
 
 func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -516,7 +651,7 @@ func (s *Server) recalculateHost(ctx context.Context, workspaceID, hostID string
 	}
 	counts := analyzer.CountOpenFindings(findings)
 	host.FindingCounts = counts
-	host.PostureScore = analyzer.ComputePostureScore(counts)
+	host.PostureScore = analyzer.ComputePostureScore(findings)
 	return s.store.UpsertHost(ctx, *host)
 }
 
@@ -561,8 +696,8 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "unable to save enrollment token")
 		return
 	}
-	hubURL := strings.TrimRight(s.baseURL, "/")
-	command := fmt.Sprintf("vulnfrog-agent run --hub %s --enroll %s", hubURL, raw)
+	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
+	command := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --enroll %s", hubURL, raw)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":           token,
 		"raw_token":       raw,

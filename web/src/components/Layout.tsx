@@ -1,7 +1,9 @@
 import { useEffect, useState, type JSX, type ReactNode } from 'react'
 import {
   Bell,
+  Boxes,
   ChevronRight,
+  Crosshair,
   Gauge,
   LogOut,
   Menu,
@@ -20,7 +22,7 @@ import type { AuthStatus } from '../lib/types'
 import type { Route } from '../lib/router'
 import { BrandMark } from './BrandMark'
 
-type NavName = 'overview' | 'attack-surface' | 'findings' | 'hosts' | 'alerts' | 'mcp'
+type NavName = 'overview' | 'inventory' | 'attack-surface' | 'triage' | 'findings' | 'hosts' | 'alerts' | 'mcp'
 
 type NavItem = { name: NavName; label: string; to: string; icon: LucideIcon }
 
@@ -29,7 +31,9 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     label: 'Monitor',
     items: [
       { name: 'overview', label: 'Overview', to: '/', icon: Gauge },
+      { name: 'inventory', label: 'Inventory', to: '/inventory', icon: Boxes },
       { name: 'attack-surface', label: 'Attack Surface', to: '/attack-surface', icon: Radar },
+      { name: 'triage', label: 'CVE Triage', to: '/triage', icon: Crosshair },
       { name: 'findings', label: 'Findings', to: '/findings', icon: ShieldAlert },
       { name: 'hosts', label: 'Hosts', to: '/hosts', icon: Server },
     ],
@@ -47,8 +51,12 @@ function routeTitle(route: Route): string {
   switch (route.name) {
     case 'overview':
       return 'Overview'
+    case 'inventory':
+      return 'Inventory'
     case 'attack-surface':
       return 'Attack Surface'
+    case 'triage':
+      return 'CVE Triage'
     case 'findings':
       return 'Findings'
     case 'hosts':
@@ -139,6 +147,7 @@ export function Layout({
 
       <aside
         aria-hidden={!mobileOpen && !isDesktop}
+        inert={!isDesktop && !mobileOpen}
         className={[
           'fixed inset-y-0 left-0 z-50 flex w-[232px] flex-col border-r border-[var(--border)] bg-[var(--surface)] transition-transform duration-300 ease-out lg:translate-x-0',
           mobileOpen ? 'translate-x-0' : '-translate-x-full',
@@ -272,7 +281,7 @@ export function Layout({
             <span className="text-emerald-600/70 dark:text-emerald-300/70" aria-hidden="true">
               ·
             </span>
-            <span className="min-w-0 flex-1 truncate">Sample Ubuntu fleet with simulated drift &amp; CVEs</span>
+            <span className="min-w-0 flex-1 truncate">Sample Linux fleet with simulated drift &amp; CVEs</span>
           </div>
         ) : null}
 

@@ -12,11 +12,17 @@ import type {
   FleetOverview,
   Host,
   HostDetailResponse,
+  InventoryResponseMap,
+  InventoryType,
   Policy,
   Severity,
   FindingStatus,
   FindingCategory,
   AlertChannelType,
+  TrendRange,
+  TrendsResponse,
+  TriageRequest,
+  TriageResponse,
 } from './types'
 
 export class APIError extends Error {
@@ -42,9 +48,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new APIError(0, 'Cannot reach Vulnfrog hub — make sure vulnfrog-hub is running.')
   }
   const text = await res.text()
-  const data = text ? JSON.parse(text) : null
+  let data: unknown = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      throw new APIError(
+        res.status,
+        res.ok ? 'Received an unreadable response from the server.' : `Request failed (${res.status})`,
+      )
+    }
+  }
   if (!res.ok) {
-    const msg = data?.error || data?.message || `Request failed (${res.status})`
+    const body = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>
+    const msg =
+      (typeof body.error === 'string' && body.error) ||
+      (typeof body.message === 'string' && body.message) ||
+      `Request failed (${res.status})`
     throw new APIError(res.status, msg)
   }
   return data as T
@@ -158,4 +178,29 @@ export const api = {
     }),
   deleteAPIKey: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  inventory: <T extends InventoryType>(params: {
+    type: T
+    q?: string
+    host_id?: string
+    public_only?: boolean
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    qs.set('type', params.type)
+    if (params.q) qs.set('q', params.q)
+    if (params.host_id) qs.set('host_id', params.host_id)
+    if (params.public_only) qs.set('public_only', 'true')
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request<InventoryResponseMap[T]>(`/api/v1/inventory?${qs.toString()}`)
+  },
+
+  triage: (payload: TriageRequest) =>
+    request<TriageResponse>('/api/v1/triage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  trends: (range: TrendRange = '30d') =>
+    request<TrendsResponse>(`/api/v1/trends?range=${encodeURIComponent(range)}`),
 }

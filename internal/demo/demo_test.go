@@ -2,8 +2,12 @@ package demo
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -11,6 +15,15 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
+
+type blockingTransport struct {
+	calls atomic.Int32
+}
+
+func (b *blockingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	b.calls.Add(1)
+	return nil, errors.New("unexpected network call")
+}
 
 func newTestSeed(t *testing.T) (store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
@@ -311,5 +324,161 @@ func TestSeedIsIdempotent(t *testing.T) {
 	}
 	if driftAfter != driftBefore {
 		t.Fatalf("drift after = %d, want %d", driftAfter, driftBefore)
+	}
+}
+
+func TestSeedMaterializesInventoryPostureAndTriage(t *testing.T) {
+	ctx := context.Background()
+	st, authenticator := newTestSeed(t)
+	if _, err := Seed(ctx, st, authenticator); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	wid := models.DefaultWorkspaceID
+
+	packages, err := st.SearchInventoryPackages(ctx, wid, store.InventoryFilter{})
+	if err != nil {
+		t.Fatalf("search inventory packages: %v", err)
+	}
+	sources := map[string]int{}
+	for _, pkg := range packages {
+		sources[pkg.Source]++
+	}
+	if sources["host"] == 0 || sources["container"] == 0 {
+		t.Fatalf("inventory package sources = %+v, want host and container", sources)
+	}
+
+	containers, err := st.SearchInventoryContainers(ctx, wid, store.InventoryFilter{})
+	if err != nil {
+		t.Fatalf("search inventory containers: %v", err)
+	}
+	containerNames := map[string]bool{}
+	for _, container := range containers {
+		containerNames[container.Name] = true
+	}
+	for _, want := range []string{"api-gateway", "portainer-agent", "pg-exporter"} {
+		if !containerNames[want] {
+			t.Fatalf("inventory containers missing %q: %+v", want, containers)
+		}
+	}
+
+	services, err := st.SearchInventoryServices(ctx, wid, store.InventoryFilter{})
+	if err != nil {
+		t.Fatalf("search inventory services: %v", err)
+	}
+	serviceUnits := map[string]bool{}
+	for _, service := range services {
+		serviceUnits[service.UnitName] = true
+	}
+	for _, want := range []string{"ssh.service", "nginx.service", "docker.service", "postgresql.service"} {
+		if !serviceUnits[want] {
+			t.Fatalf("inventory services missing %q: %+v", want, services)
+		}
+	}
+
+	points, err := st.ListPostureHistory(ctx, wid, time.Time{}, 0)
+	if err != nil {
+		t.Fatalf("list posture history: %v", err)
+	}
+	if len(points) != 14 {
+		t.Fatalf("posture history points = %d, want 14", len(points))
+	}
+	for i := 1; i < len(points); i++ {
+		if !points[i].RecordedAt.After(points[i-1].RecordedAt) {
+			t.Fatalf("posture history not chronological at %d: %v then %v", i, points[i-1].RecordedAt, points[i].RecordedAt)
+		}
+	}
+
+	hosts, err := st.ListHosts(ctx, wid)
+	if err != nil {
+		t.Fatalf("list hosts: %v", err)
+	}
+	openFindings, err := st.ListFindings(ctx, wid, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil {
+		t.Fatalf("list open findings: %v", err)
+	}
+	counts := analyzer.CountOpenFindings(openFindings)
+	online, scoreTotal, toxic := 0, 0, 0
+	for _, host := range hosts {
+		scoreTotal += host.PostureScore
+		if host.Status == models.HostStatusOnline {
+			online++
+		}
+	}
+	for _, finding := range openFindings {
+		if finding.Category == models.CategoryToxicCombo {
+			toxic++
+		}
+	}
+	latest := points[len(points)-1]
+	if latest.PostureScore != scoreTotal/len(hosts) {
+		t.Fatalf("latest posture = %d, want fleet average %d", latest.PostureScore, scoreTotal/len(hosts))
+	}
+	if latest.CriticalCount != counts.Critical || latest.HighCount != counts.High || latest.MediumCount != counts.Medium || latest.LowCount != counts.Low {
+		t.Fatalf("latest finding counts = %+v, want %+v", latest, counts)
+	}
+	if latest.HostsOnline != online || latest.HostsTotal != len(hosts) || latest.ToxicCount != toxic {
+		t.Fatalf("latest fleet counts = %+v, want online=%d total=%d toxic=%d", latest, online, len(hosts), toxic)
+	}
+
+	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		snap, err := st.GetLatestSnapshot(ctx, wid, host.ID)
+		if err != nil {
+			t.Fatalf("latest snapshot for %s: %v", host.Hostname, err)
+		}
+		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snap})
+	}
+
+	transport := &blockingTransport{}
+	engine := analyzer.NewTriageEngine(analyzer.TriageOptions{
+		DemoFixtures: analyzer.DefaultDemoAdvisories(),
+		OfflineOnly:  true,
+		HTTPClient:   &http.Client{Transport: transport},
+	})
+
+	cases := []struct {
+		cve      string
+		hostname string
+		verdict  models.TriageVerdict
+	}{
+		{"CVE-2024-6387", "prod-api-1", models.VerdictExploitableNow},
+		{"CVE-2024-6387", "prod-db-edge-2", models.VerdictNotAffected},
+		{"CVE-2024-3094", "prod-api-1", models.VerdictNotAffected},
+		{"CVE-2024-3094", "prod-db-edge-2", models.VerdictPresentMitigated},
+		{"CVE-2024-21626", "prod-api-1", models.VerdictInternalOnly},
+		{"CVE-2024-21626", "prod-db-edge-2", models.VerdictNotAffected},
+	}
+	for _, tc := range cases {
+		resp, err := engine.Evaluate(ctx, models.TriageRequest{CVEID: tc.cve}, inputs)
+		if err != nil {
+			t.Fatalf("triage %s: %v", tc.cve, err)
+		}
+		var result *models.TriageHostResult
+		for i := range resp.Hosts {
+			if resp.Hosts[i].Hostname == tc.hostname {
+				result = &resp.Hosts[i]
+				break
+			}
+		}
+		if result == nil {
+			t.Fatalf("triage %s missing host %s", tc.cve, tc.hostname)
+		}
+		if result.Verdict != tc.verdict {
+			t.Fatalf("triage %s on %s = %s, want %s (%v)", tc.cve, tc.hostname, result.Verdict, tc.verdict, result.Reasons)
+		}
+		if tc.cve == "CVE-2024-21626" && tc.hostname == "prod-api-1" {
+			amplifiers := map[string]bool{}
+			for _, amplifier := range result.Amplifiers {
+				amplifiers[amplifier] = true
+			}
+			for _, want := range []string{"kev", "high_epss"} {
+				if !amplifiers[want] {
+					t.Fatalf("triage CVE-2024-21626 amplifiers = %v, want %s", result.Amplifiers, want)
+				}
+			}
+		}
+	}
+	if transport.calls.Load() != 0 {
+		t.Fatalf("triage made %d network calls in offline demo mode", transport.calls.Load())
 	}
 }

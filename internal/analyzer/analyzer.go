@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -95,8 +96,80 @@ func CountOpenFindings(findings []models.Finding) models.SeverityCounts {
 	return counts
 }
 
-func ComputePostureScore(counts models.SeverityCounts) int {
-	score := 100 - counts.Critical*22 - counts.High*10 - counts.Medium*4 - counts.Low
+func ComputePostureScore(findings []models.Finding) int {
+	open := make([]models.Finding, 0, len(findings))
+	for _, finding := range findings {
+		if finding.Status == models.FindingStatusOpen {
+			open = append(open, finding)
+		}
+	}
+	if len(open) == 0 {
+		return 100
+	}
+
+	var directCritical, directHigh, directMedium, directLow int
+	var cveExposedCritical, cveExposedHigh, cveExposedMedium, cveExposedLow int
+	var toxic int
+	var unexposedRaw float64
+
+	for _, finding := range open {
+		if finding.Category == models.CategoryToxicCombo {
+			toxic++
+			continue
+		}
+		if finding.Category != models.CategoryCVE {
+			switch finding.Severity {
+			case models.SeverityCritical:
+				directCritical++
+			case models.SeverityHigh:
+				directHigh++
+			case models.SeverityMedium:
+				directMedium++
+			case models.SeverityLow:
+				directLow++
+			}
+			continue
+		}
+		if evidenceBool(finding.Evidence, "exposed") {
+			switch finding.Severity {
+			case models.SeverityCritical:
+				cveExposedCritical++
+			case models.SeverityHigh:
+				cveExposedHigh++
+			case models.SeverityMedium:
+				cveExposedMedium++
+			case models.SeverityLow:
+				cveExposedLow++
+			}
+			continue
+		}
+		switch finding.Severity {
+		case models.SeverityCritical:
+			unexposedRaw += 3.0
+		case models.SeverityHigh:
+			unexposedRaw += 1.5
+		case models.SeverityMedium:
+			unexposedRaw += 0.5
+		case models.SeverityLow:
+			unexposedRaw += 0.2
+		}
+	}
+
+	penalty := 0
+	penalty += diminishingPenalty(toxic, []int{28, 18, 12}, 8, 0)
+	penalty += diminishingPenalty(directCritical, []int{18, 13, 10}, 9, 0)
+	penalty += diminishingPenalty(directHigh, []int{10, 7, 5}, 3, 0)
+	penalty += diminishingPenalty(directMedium, []int{4, 3, 2}, 1, 16)
+	penalty += diminishingPenalty(directLow, []int{1}, 1, 6)
+	penalty += diminishingPenalty(cveExposedCritical, []int{14, 10}, 6, 36)
+	penalty += diminishingPenalty(cveExposedHigh, []int{8, 5}, 3, 22)
+	penalty += diminishingPenalty(cveExposedMedium, []int{3, 2}, 1, 8)
+	penalty += diminishingPenalty(cveExposedLow, []int{1}, 1, 3)
+	if unexposedRaw > 0 {
+		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-unexposedRaw/14.0))))
+	}
+
+	score := 100 - penalty
 	if score < 0 {
 		return 0
 	}
@@ -104,6 +177,34 @@ func ComputePostureScore(counts models.SeverityCounts) int {
 		return 100
 	}
 	return score
+}
+
+func diminishingPenalty(count int, weights []int, tail, cap int) int {
+	total := 0
+	for i := 0; i < count; i++ {
+		if i < len(weights) {
+			total += weights[i]
+		} else {
+			total += tail
+		}
+	}
+	if cap > 0 && total > cap {
+		total = cap
+	}
+	return total
+}
+
+func evidenceBool(evidence map[string]any, key string) bool {
+	if evidence == nil {
+		return false
+	}
+	switch typed := evidence[key].(type) {
+	case bool:
+		return typed
+	case string:
+		return isYes(typed)
+	}
+	return false
 }
 
 func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, policy models.Policy, suppressions []models.Suppression) AnalysisResult {
@@ -552,6 +653,13 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 					"ecosystem":       pkg.Ecosystem,
 					"vulnerabilities": vulnIDs(vulns),
 				}
+				socket, exposed := serviceExposureSocket(pkg.Name, facts)
+				running := packageRunning(pkg.Name, facts)
+				if socket.Port != 0 {
+					running = true
+				}
+				evidence["exposed"] = exposed
+				evidence["running"] = running
 				if fixed != "" {
 					evidence["fixed_version"] = fixed
 				}
@@ -718,7 +826,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		Findings:      findings,
 		AttackSurface: surface,
 		Drift:         drift,
-		PostureScore:  ComputePostureScore(counts),
+		PostureScore:  ComputePostureScore(findings),
 		FindingCounts: counts,
 	}
 }
@@ -1037,6 +1145,69 @@ func packageServiceKeywords(name string) []string {
 func certServesPort(port int, certs []models.TLSCertInfo) bool {
 	for _, cert := range certs {
 		if certTargetPort(cert.Target) == port {
+			return true
+		}
+	}
+	return false
+}
+
+func packageRunning(name string, facts models.SnapshotFacts) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "openssl") || strings.Contains(lower, "libssl") {
+		for _, socket := range facts.Ports {
+			if socket.Process == "" && socket.PID == 0 {
+				continue
+			}
+			switch socket.Port {
+			case 22, 443, 8443, 993, 995:
+				return true
+			}
+			if certServesPort(socket.Port, facts.TLSCerts) {
+				return true
+			}
+		}
+	}
+	matches := func(value string) bool { return processMatchesPackage(value, name) }
+	for _, process := range facts.Processes {
+		if matches(process.Comm + " " + process.Args) {
+			return true
+		}
+	}
+	for _, service := range facts.Services {
+		if !serviceActiveState(service.ActiveState) {
+			continue
+		}
+		if matches(service.Unit + " " + service.Process + " " + service.Description) {
+			return true
+		}
+	}
+	for _, container := range facts.Docker.Containers {
+		if !containerRunningState(container.State) {
+			continue
+		}
+		if matches(container.Name + " " + container.Image) {
+			return true
+		}
+	}
+	for _, pkg := range facts.ContainerPackages {
+		if !packageMatches(pkg.Name, name) {
+			continue
+		}
+		if container, ok := containerByNameOrID(pkg.ContainerName, facts.Docker.Containers); ok {
+			if containerRunningState(container.State) {
+				return true
+			}
+		}
+	}
+	for _, socket := range facts.Ports {
+		if socket.Process == "" && socket.PID == 0 {
+			continue
+		}
+		if matches(socket.Process + " " + socket.ContainerName) {
 			return true
 		}
 	}

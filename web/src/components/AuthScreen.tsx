@@ -81,7 +81,7 @@ export function AuthScreen({
           <p className="mt-1.5 max-w-[330px] text-[13px] leading-relaxed text-[var(--text-secondary)]">
             {needsSetup
               ? 'Create the first administrator account for this workspace.'
-              : 'Continuous attack-surface monitoring for your Ubuntu fleet.'}
+              : 'Continuous attack-surface monitoring for your Linux servers.'}
           </p>
         </div>
 
@@ -164,7 +164,7 @@ export function AuthScreen({
                   Demo fleet is available
                 </p>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  Explore a sample Ubuntu fleet with simulated drift and CVEs.
+                  Explore a sample Linux fleet with simulated drift and CVEs.
                 </p>
                 <div className="mt-2.5 flex flex-wrap gap-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                   <code className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5">

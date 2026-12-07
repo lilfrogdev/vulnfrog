@@ -78,6 +78,9 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 	if err := seedAlerts(ctx, st, wid, primaryHost, primaryFindings, now); err != nil {
 		return nil, err
 	}
+	if err := seedPostureHistory(ctx, st, wid, now); err != nil {
+		return nil, err
+	}
 
 	return &Result{
 		Seeded:       true,
@@ -117,7 +120,6 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 	if err := st.CreateSnapshot(ctx, prevSnap); err != nil {
 		return nil, nil, err
 	}
-	an.Analyze(ctx, wid, host, prevSnap, nil, policy, nil)
 
 	currSnap := models.Snapshot{
 		ID:          host.ID + "_snap_curr",
@@ -204,6 +206,66 @@ func seedAlerts(ctx context.Context, st store.Store, wid string, host *models.Ho
 	return nil
 }
 
+func seedPostureHistory(ctx context.Context, st store.Store, wid string, now time.Time) error {
+	hosts, err := st.ListHosts(ctx, wid)
+	if err != nil {
+		return err
+	}
+	findings, err := st.ListFindings(ctx, wid, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil {
+		return err
+	}
+	counts := analyzer.CountOpenFindings(findings)
+
+	online, scoreTotal, toxic := 0, 0, 0
+	for _, host := range hosts {
+		scoreTotal += host.PostureScore
+		if host.Status == models.HostStatusOnline {
+			online++
+		}
+	}
+	for _, finding := range findings {
+		if finding.Category == models.CategoryToxicCombo {
+			toxic++
+		}
+	}
+	score := 100
+	if len(hosts) > 0 {
+		score = scoreTotal / len(hosts)
+	}
+
+	for day := 13; day >= 0; day-- {
+		point := models.PosturePoint{
+			WorkspaceID:   wid,
+			RecordedAt:    now.Add(-time.Duration(day) * 24 * time.Hour),
+			PostureScore:  score,
+			CriticalCount: counts.Critical,
+			HighCount:     counts.High,
+			MediumCount:   counts.Medium,
+			LowCount:      counts.Low,
+			HostsOnline:   online,
+			HostsTotal:    len(hosts),
+			ToxicCount:    toxic,
+		}
+		if day > 0 {
+			// Older days started cleaner, with small dips around drift events.
+			point.PostureScore = 82 - (82-score)*(13-day)/13
+			if day == 10 || day == 4 {
+				point.PostureScore -= 3
+			}
+			point.CriticalCount = max(0, counts.Critical-day/3)
+			point.HighCount = max(0, counts.High-day/4)
+			point.MediumCount = max(0, counts.Medium-day/5)
+			point.LowCount = max(0, counts.Low-day/6)
+			point.ToxicCount = max(0, toxic-day/4)
+		}
+		if err := st.RecordPostureHistory(ctx, point); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type demoOSVQuerier struct{}
 
 func (demoOSVQuerier) QueryBatch(_ context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
@@ -268,7 +330,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 1_382_400,
 		IPs:           []string{"203.0.113.41", "10.0.1.10"},
-		AgentVersion:  "0.1.0",
+		AgentVersion:  "0.2.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("openssh-server", "1:9.6p1-3ubuntu13.2"),
@@ -278,6 +340,8 @@ func prodAPIHost(now time.Time) hostPlan {
 		pkg("systemd", "255.4-1ubuntu8.5"),
 		pkg("redis-server", "7.0.15-1ubuntu0.24.04.1"),
 		pkg("docker.io", "26.1.3-0ubuntu1~24.04.1"),
+		pkg("runc", "1.1.11"),
+		pkg("xz-utils", "5.6.1+really5.4.5-1"),
 	}
 	ssh := models.SSHConfig{
 		Present:                true,
@@ -341,6 +405,37 @@ func prodAPIHost(now time.Time) hostPlan {
 	prevRules := []models.FirewallRule{ufwRule(22), ufwRule(80), ufwRule(443), ufwRule(8080)}
 	currRules := append(append([]models.FirewallRule{}, prevRules...), ufwRule(6379), ufwRule(9001))
 
+	prevProcesses := []models.ProcessInfo{
+		{PID: 912, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+		{PID: 1204, PPID: 1, User: "www-data", Comm: "nginx", Args: "nginx: worker process"},
+		{PID: 640, PPID: 1, User: "root", Comm: "dockerd", Args: "/usr/bin/dockerd -H fd://"},
+		{PID: 2241, PPID: 640, User: "root", Comm: "api-gateway", Args: "/app/api-gateway --listen :8080"},
+	}
+	currProcesses := append(append([]models.ProcessInfo{}, prevProcesses...),
+		models.ProcessInfo{PID: 3018, PPID: 1, User: "redis", Comm: "redis-server", Args: "/usr/bin/redis-server 0.0.0.0:6379"},
+		models.ProcessInfo{PID: 3387, PPID: 640, User: "root", Comm: "portainer-agent", Args: "/agent --no-secret"},
+	)
+
+	prevServices := []models.ServiceInfo{
+		{Unit: "ssh.service", ActiveState: "active", SubState: "running", Description: "OpenBSD Secure Shell server", PID: 912, Process: "sshd", User: "root"},
+		{Unit: "nginx.service", ActiveState: "active", SubState: "running", Description: "A high performance web server and a reverse proxy server", PID: 1204, Process: "nginx", User: "www-data"},
+		{Unit: "docker.service", ActiveState: "active", SubState: "running", Description: "Docker Application Container Engine", PID: 640, Process: "dockerd", User: "root"},
+	}
+	currServices := append(append([]models.ServiceInfo{}, prevServices...),
+		models.ServiceInfo{Unit: "redis-server.service", ActiveState: "active", SubState: "running", Description: "Advanced key-value store", PID: 3018, Process: "redis-server", User: "redis"},
+	)
+
+	prevContainerPackages := []models.ContainerPackageInfo{
+		ctrPkg(gateway, "openssl", "3.0.13-0ubuntu3.1", "amd64", "Ubuntu", "dpkg"),
+		ctrPkg(gateway, "libssl3", "3.0.13-0ubuntu3.1", "amd64", "Ubuntu", "dpkg"),
+		ctrPkg(gateway, "ca-certificates", "20240203", "all", "Ubuntu", "dpkg"),
+	}
+	currContainerPackages := append(append([]models.ContainerPackageInfo{}, prevContainerPackages...),
+		ctrPkg(portainer, "musl", "1.2.4-r2", "x86_64", "Alpine", "apk"),
+		ctrPkg(portainer, "libcrypto3", "3.1.4-r5", "x86_64", "Alpine", "apk"),
+		ctrPkg(portainer, "curl", "8.5.0-r0", "x86_64", "Alpine", "apk"),
+	)
+
 	host := models.Host{
 		ID:            "hst_demo_prod_api_1",
 		Hostname:      meta.Hostname,
@@ -360,22 +455,30 @@ func prodAPIHost(now time.Time) hostPlan {
 	return hostPlan{
 		host: host,
 		prev: models.SnapshotFacts{
-			Host:     meta,
-			Ports:    prevPorts,
-			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: prevRules},
-			SSH:      ssh,
-			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{gateway}},
-			Packages: packages,
-			TLSCerts: []models.TLSCertInfo{cert},
+			Host:              meta,
+			Ports:             prevPorts,
+			Firewall:          models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: prevRules},
+			SSH:               ssh,
+			Docker:            models.DockerPosture{Available: true, Containers: []models.DockerContainer{gateway}},
+			Packages:          packages,
+			TLSCerts:          []models.TLSCertInfo{cert},
+			Processes:         prevProcesses,
+			Services:          prevServices,
+			ContainerPackages: prevContainerPackages,
+			SnapshotMode:      models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
-			Host:     meta,
-			Ports:    currPorts,
-			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: currRules},
-			SSH:      ssh,
-			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{gateway, portainer}},
-			Packages: packages,
-			TLSCerts: []models.TLSCertInfo{cert},
+			Host:              meta,
+			Ports:             currPorts,
+			Firewall:          models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: currRules},
+			SSH:               ssh,
+			Docker:            models.DockerPosture{Available: true, Containers: []models.DockerContainer{gateway, portainer}},
+			Packages:          packages,
+			TLSCerts:          []models.TLSCertInfo{cert},
+			Processes:         currProcesses,
+			Services:          currServices,
+			ContainerPackages: currContainerPackages,
+			SnapshotMode:      models.SnapshotModeFull,
 		},
 		prevAt: now.Add(-6 * time.Hour),
 		currAt: now.Add(-4 * time.Minute),
@@ -392,7 +495,7 @@ func prodDBHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 2_419_200,
 		IPs:           []string{"198.51.100.22", "10.0.1.24"},
-		AgentVersion:  "0.1.0",
+		AgentVersion:  "0.2.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("postgresql-15", "15.6-0ubuntu0.22.04.1"),
@@ -400,6 +503,9 @@ func prodDBHost(now time.Time) hostPlan {
 		pkg("openssl", "3.0.13-0ubuntu3.1"),
 		pkg("curl", "7.81.0-1ubuntu1.20"),
 		pkg("systemd", "249.11-0ubuntu3.12"),
+		pkg("openssh-server", "1:9.6p1-3ubuntu13.3"),
+		pkg("xz-utils", "5.6.0-0ubuntu1"),
+		pkg("runc", "1.1.12"),
 	}
 	ssh := models.SSHConfig{
 		Present:                true,
@@ -441,6 +547,28 @@ func prodDBHost(now time.Time) hostPlan {
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9187, PID: 2740, Process: "pg-exporter", User: "root", Public: true, ContainerID: exporter.ID, ContainerName: exporter.Name},
 	}
 
+	prevProcesses := []models.ProcessInfo{
+		{PID: 733, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+		{PID: 1811, PPID: 1, User: "postgres", Comm: "postgres", Args: "/usr/lib/postgresql/15/bin/postgres"},
+		{PID: 520, PPID: 1, User: "root", Comm: "dockerd", Args: "/usr/bin/dockerd -H fd://"},
+	}
+	currProcesses := append(append([]models.ProcessInfo{}, prevProcesses...),
+		models.ProcessInfo{PID: 2740, PPID: 520, User: "root", Comm: "pg-exporter", Args: "/bin/pg_exporter --web.listen-address=:9187"},
+	)
+
+	prevServices := []models.ServiceInfo{
+		{Unit: "ssh.service", ActiveState: "active", SubState: "running", Description: "OpenBSD Secure Shell server", PID: 733, Process: "sshd", User: "root"},
+		{Unit: "postgresql.service", ActiveState: "active", SubState: "running", Description: "PostgreSQL RDBMS", PID: 1811, Process: "postgres", User: "postgres"},
+		{Unit: "docker.service", ActiveState: "active", SubState: "running", Description: "Docker Application Container Engine", PID: 520, Process: "dockerd", User: "root"},
+	}
+	currServices := append([]models.ServiceInfo{}, prevServices...)
+
+	currContainerPackages := []models.ContainerPackageInfo{
+		ctrPkg(exporter, "musl", "1.2.4-r2", "x86_64", "Alpine", "apk"),
+		ctrPkg(exporter, "libssl3", "3.1.6-r0", "x86_64", "Alpine", "apk"),
+		ctrPkg(exporter, "busybox", "1.36.1-r19", "x86_64", "Alpine", "apk"),
+	}
+
 	host := models.Host{
 		ID:            "hst_demo_prod_db_edge_2",
 		Hostname:      meta.Hostname,
@@ -460,22 +588,29 @@ func prodDBHost(now time.Time) hostPlan {
 	return hostPlan{
 		host: host,
 		prev: models.SnapshotFacts{
-			Host:     meta,
-			Ports:    prevPorts,
-			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: []models.FirewallRule{ufwRuleFrom(22, "10.0.0.0/8")}},
-			SSH:      ssh,
-			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{}},
-			Packages: packages,
-			TLSCerts: []models.TLSCertInfo{prevCert},
+			Host:         meta,
+			Ports:        prevPorts,
+			Firewall:     models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: []models.FirewallRule{ufwRuleFrom(22, "10.0.0.0/8")}},
+			SSH:          ssh,
+			Docker:       models.DockerPosture{Available: true, Containers: []models.DockerContainer{}},
+			Packages:     packages,
+			TLSCerts:     []models.TLSCertInfo{prevCert},
+			Processes:    prevProcesses,
+			Services:     prevServices,
+			SnapshotMode: models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
-			Host:     meta,
-			Ports:    currPorts,
-			Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow", DefaultOutbound: "allow", Rules: []models.FirewallRule{}},
-			SSH:      ssh,
-			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{exporter}},
-			Packages: packages,
-			TLSCerts: []models.TLSCertInfo{currCert},
+			Host:              meta,
+			Ports:             currPorts,
+			Firewall:          models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow", DefaultOutbound: "allow", Rules: []models.FirewallRule{}},
+			SSH:               ssh,
+			Docker:            models.DockerPosture{Available: true, Containers: []models.DockerContainer{exporter}},
+			Packages:          packages,
+			TLSCerts:          []models.TLSCertInfo{currCert},
+			Processes:         currProcesses,
+			Services:          currServices,
+			ContainerPackages: currContainerPackages,
+			SnapshotMode:      models.SnapshotModeFull,
 		},
 		prevAt: now.Add(-8 * time.Hour),
 		currAt: now.Add(-3 * time.Minute),
@@ -498,6 +633,19 @@ func dbCert(now time.Time, days int) models.TLSCertInfo {
 
 func pkg(name, version string) models.PackageInfo {
 	return models.PackageInfo{Name: name, Version: version, Arch: "amd64", Ecosystem: "ubuntu", Manager: "apt"}
+}
+
+func ctrPkg(container models.DockerContainer, name, version, arch, ecosystem, manager string) models.ContainerPackageInfo {
+	return models.ContainerPackageInfo{
+		ContainerID:   container.ID,
+		ContainerName: container.Name,
+		Image:         container.Image,
+		Name:          name,
+		Version:       version,
+		Arch:          arch,
+		Ecosystem:     ecosystem,
+		Manager:       manager,
+	}
 }
 
 func ufwRule(port int) models.FirewallRule {

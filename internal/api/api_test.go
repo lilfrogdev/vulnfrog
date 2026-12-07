@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -40,6 +42,16 @@ type userJSON struct {
 
 func newTestEnv(t *testing.T, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
 	t.Helper()
+	return newTestEnvWithAnalyzer(t, analyzer.New(nil), webFS, mcpHandlers...)
+}
+
+func newTestEnvWithAnalyzer(t *testing.T, an *analyzer.Analyzer, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
+	t.Helper()
+	return newTestEnvWithAnalyzerAndTriage(t, an, nil, webFS, mcpHandlers...)
+}
+
+func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage *analyzer.TriageEngine, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
+	t.Helper()
 	st, err := sqlite.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -54,7 +66,8 @@ func newTestEnv(t *testing.T, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv
 	server := api.NewServer(api.Options{
 		Store:      st,
 		Auth:       a,
-		Analyzer:   analyzer.New(nil),
+		Analyzer:   an,
+		Triage:     triage,
 		Alerts:     alerts.NewRouter(st, nil),
 		BaseURL:    "http://hub.test",
 		MCPHandler: mcpHandler,
@@ -526,6 +539,7 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 	target := findings.Findings[0]
 	beforeCounts := detail.Host.FindingCounts
 	beforeCritical := beforeCounts.Critical
+	beforeFindings := append([]models.Finding(nil), detail.Findings...)
 	beforeScore := detail.Host.PostureScore
 
 	resp = env.request(http.MethodPost, "/api/v1/findings/suppress", map[string]any{
@@ -545,11 +559,11 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 	if detail.Host.FindingCounts.Critical != beforeCritical-1 {
 		t.Fatalf("suppression did not decrement critical count: before=%d after=%d", beforeCritical, detail.Host.FindingCounts.Critical)
 	}
-	if detail.Host.PostureScore != analyzer.ComputePostureScore(detail.Host.FindingCounts) {
+	if detail.Host.PostureScore != analyzer.ComputePostureScore(detail.Findings) {
 		t.Fatalf("suppression did not recalculate posture: counts=%+v score=%d", detail.Host.FindingCounts, detail.Host.PostureScore)
 	}
-	if beforeScore != analyzer.ComputePostureScore(beforeCounts) {
-		t.Fatalf("initial posture score was not derived from counts: %+v score=%d", beforeCounts, beforeScore)
+	if beforeScore != analyzer.ComputePostureScore(beforeFindings) {
+		t.Fatalf("initial posture score was not derived from findings: %+v score=%d", beforeCounts, beforeScore)
 	}
 
 	resp = env.request(http.MethodPost, "/api/v1/findings/unsuppress", map[string]any{
@@ -737,6 +751,419 @@ func TestEnrollRollsBackHostWhenTokenAlreadyUsed(t *testing.T) {
 	}
 }
 
+func TestInstallScriptEndpoint(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+
+	server := api.NewServer(api.Options{
+		Store:            st,
+		Auth:             a,
+		Analyzer:         analyzer.New(nil),
+		Alerts:           alerts.NewRouter(st, nil),
+		BaseURL:          "https://hub.example.com/",
+		AgentDownloadURL: "https://dl.example.com/vulnfrog/",
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/install.sh")
+	if err != nil {
+		t.Fatalf("install request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read install script: %v", err)
+	}
+	requireStatus(t, resp, http.StatusOK)
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/x-shellscript") {
+		t.Fatalf("unexpected content type: %q", ct)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected cache control: %q", resp.Header.Get("Cache-Control"))
+	}
+	for _, want := range []string{
+		"DEFAULT_HUB_URL='https://hub.example.com'",
+		"DEFAULT_DOWNLOAD_BASE='https://dl.example.com/vulnfrog'",
+		"--enroll",
+		"StateDirectory=vulnfrog-agent",
+		"enrollment_token",
+		"${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}",
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("install script missing %q:\n%s", want, body)
+		}
+	}
+
+	if _, err := os.Stat("/bin/sh"); err == nil {
+		scriptPath := t.TempDir() + "/install.sh"
+		if err := os.WriteFile(scriptPath, body, 0o700); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		if out, err := exec.Command("/bin/sh", "-n", scriptPath).CombinedOutput(); err != nil {
+			t.Fatalf("install script failed sh -n: %v\n%s", err, out)
+		}
+	}
+
+	derived := api.NewServer(api.Options{Store: st, Auth: a, Analyzer: analyzer.New(nil)})
+	dts := httptest.NewServer(derived.Handler())
+	t.Cleanup(dts.Close)
+	req, err := http.NewRequest(http.MethodGet, dts.URL+"/install.sh", nil)
+	if err != nil {
+		t.Fatalf("build derived request: %v", err)
+	}
+	req.Header.Set("X-Forwarded-Proto", "https")
+	dresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("derived install request: %v", err)
+	}
+	dbody, err := io.ReadAll(dresp.Body)
+	dresp.Body.Close()
+	if err != nil {
+		t.Fatalf("read derived install script: %v", err)
+	}
+	requireStatus(t, dresp, http.StatusOK)
+	wantHub := "DEFAULT_HUB_URL='https://" + strings.TrimPrefix(dts.URL, "http://") + "'"
+	if !strings.Contains(string(dbody), wantHub) {
+		t.Fatalf("derived hub URL %q missing from script", wantHub)
+	}
+}
+
+func TestEnrollmentTokenInstallCommand(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.setupAdmin()
+
+	var out struct {
+		RawToken       string `json:"raw_token"`
+		InstallCommand string `json:"install_command"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	want := "curl -fsSL http://hub.test/install.sh | sudo sh -s -- --enroll " + out.RawToken
+	if out.InstallCommand != want {
+		t.Fatalf("install command = %q, want %q", out.InstallCommand, want)
+	}
+}
+
+func TestFastSnapshotCarryForward(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	facts := testRichFacts()
+	var first struct {
+		PostureScore  int                   `json:"posture_score"`
+		FindingCounts models.SeverityCounts `json:"finding_counts"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         facts,
+		"snapshot_mode": models.SnapshotModeFull,
+	}, agentToken, &first)
+	requireStatus(t, resp, http.StatusOK)
+	if first.FindingCounts.Critical == 0 {
+		t.Fatalf("expected critical findings from full snapshot: %+v", first.FindingCounts)
+	}
+
+	fast := testRichFacts()
+	fast.Packages = nil
+	fast.TLSCerts = nil
+	fast.ContainerPackages = nil
+	var second struct {
+		PostureScore  int                   `json:"posture_score"`
+		FindingCounts models.SeverityCounts `json:"finding_counts"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         fast,
+		"snapshot_mode": models.SnapshotModeFast,
+	}, agentToken, &second)
+	requireStatus(t, resp, http.StatusOK)
+	if second.FindingCounts != first.FindingCounts || second.PostureScore != first.PostureScore {
+		t.Fatalf("fast snapshot changed findings: first=%+v/%d second=%+v/%d",
+			first.FindingCounts, first.PostureScore, second.FindingCounts, second.PostureScore)
+	}
+
+	var detail api.HostDetailResponse
+	resp = env.request(http.MethodGet, "/api/v1/hosts/"+hostID, nil, "", &detail)
+	requireStatus(t, resp, http.StatusOK)
+	if detail.LatestSnapshot == nil {
+		t.Fatal("missing latest snapshot")
+	}
+	latest := detail.LatestSnapshot.Facts
+	if len(latest.Packages) != len(facts.Packages) ||
+		len(latest.TLSCerts) != len(facts.TLSCerts) ||
+		len(latest.ContainerPackages) != len(facts.ContainerPackages) {
+		t.Fatalf("fast snapshot did not carry inventory: packages=%d certs=%d container_packages=%d",
+			len(latest.Packages), len(latest.TLSCerts), len(latest.ContainerPackages))
+	}
+	if latest.SnapshotMode != models.SnapshotModeFast {
+		t.Fatalf("snapshot mode = %q, want fast", latest.SnapshotMode)
+	}
+
+	var inv struct {
+		Items []models.InventoryPackage `json:"items"`
+		Total int                       `json:"total"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages", nil, "", &inv)
+	requireStatus(t, resp, http.StatusOK)
+	if inv.Total != len(facts.Packages)+len(facts.ContainerPackages) {
+		t.Fatalf("inventory total = %d, want %d", inv.Total, len(facts.Packages)+len(facts.ContainerPackages))
+	}
+}
+
+func TestFullSnapshotCarriesForwardOnFailedCollectors(t *testing.T) {
+	osv := staticOSV{
+		"openssl@3.0.0": []analyzer.Vulnerability{{
+			ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
+		}},
+	}
+	env := newTestEnvWithAnalyzer(t, analyzer.New(osv), nil)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	now := time.Now().UTC()
+	facts := testRichFacts()
+	facts.TLSCerts = []models.TLSCertInfo{{
+		Source:        "file",
+		Target:        "/etc/ssl/prod.pem",
+		Subject:       "CN=prod-1",
+		NotAfter:      now.Add(12 * 24 * time.Hour),
+		DaysRemaining: 12,
+	}}
+
+	var first struct {
+		PostureScore  int                   `json:"posture_score"`
+		FindingCounts models.SeverityCounts `json:"finding_counts"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         facts,
+		"snapshot_mode": models.SnapshotModeFull,
+	}, agentToken, &first)
+	requireStatus(t, resp, http.StatusOK)
+	if first.FindingCounts.Critical == 0 {
+		t.Fatalf("expected critical findings from full snapshot: %+v", first.FindingCounts)
+	}
+
+	broken := testRichFacts()
+	broken.Packages = nil
+	broken.TLSCerts = nil
+	broken.ContainerPackages = nil
+	broken.Collectors = []models.CollectorStatus{
+		{Name: "packages", OK: false, Error: "timeout"},
+		{Name: "tls", OK: false, Error: "timeout"},
+		{Name: "container_packages", OK: false, Error: "timeout"},
+	}
+	var second struct {
+		PostureScore  int                   `json:"posture_score"`
+		FindingCounts models.SeverityCounts `json:"finding_counts"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         broken,
+		"snapshot_mode": models.SnapshotModeFull,
+	}, agentToken, &second)
+	requireStatus(t, resp, http.StatusOK)
+	if second.FindingCounts != first.FindingCounts || second.PostureScore != first.PostureScore {
+		t.Fatalf("failed-collector snapshot changed findings: first=%+v/%d second=%+v/%d",
+			first.FindingCounts, first.PostureScore, second.FindingCounts, second.PostureScore)
+	}
+
+	var detail api.HostDetailResponse
+	resp = env.request(http.MethodGet, "/api/v1/hosts/"+hostID, nil, "", &detail)
+	requireStatus(t, resp, http.StatusOK)
+	if detail.LatestSnapshot == nil {
+		t.Fatal("missing latest snapshot")
+	}
+	latest := detail.LatestSnapshot.Facts
+	if len(latest.Packages) != len(facts.Packages) {
+		t.Fatalf("carried packages = %d, want %d", len(latest.Packages), len(facts.Packages))
+	}
+	if len(latest.ContainerPackages) != len(facts.ContainerPackages) {
+		t.Fatalf("carried container packages = %d, want %d", len(latest.ContainerPackages), len(facts.ContainerPackages))
+	}
+	if len(latest.TLSCerts) != len(facts.TLSCerts) {
+		t.Fatalf("carried TLS certs = %d, want %d", len(latest.TLSCerts), len(facts.TLSCerts))
+	}
+	cert := latest.TLSCerts[0]
+	if cert.DaysRemaining < 11 || cert.DaysRemaining > 12 {
+		t.Fatalf("carried TLS days_remaining = %d, want refreshed 11-12", cert.DaysRemaining)
+	}
+	if cert.Expired {
+		t.Fatal("carried TLS cert unexpectedly expired")
+	}
+
+	cvePreserved := false
+	for _, finding := range detail.Findings {
+		if finding.RuleID == analyzer.RuleCVEPackage {
+			cvePreserved = true
+			break
+		}
+	}
+	if !cvePreserved {
+		t.Fatalf("cve-pkg finding not preserved after failed packages collector: %+v", detail.Findings)
+	}
+
+	var inv struct {
+		Total int `json:"total"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages", nil, "", &inv)
+	requireStatus(t, resp, http.StatusOK)
+	if inv.Total != len(facts.Packages)+len(facts.ContainerPackages) {
+		t.Fatalf("inventory total = %d, want %d", inv.Total, len(facts.Packages)+len(facts.ContainerPackages))
+	}
+}
+
+func TestInventoryEndpoints(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	facts := testRichFacts()
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": facts}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	type inventoryResponse struct {
+		Type  string `json:"type"`
+		Items []struct {
+			Name    string `json:"name"`
+			HostID  string `json:"host_id"`
+			Public  bool   `json:"public"`
+			Unit    string `json:"unit_name"`
+			Version string `json:"version"`
+		} `json:"items"`
+		Total int `json:"total"`
+	}
+
+	var pkgs inventoryResponse
+	resp = env.request(http.MethodGet, "/api/v1/inventory", nil, "", &pkgs)
+	requireStatus(t, resp, http.StatusOK)
+	if pkgs.Type != "packages" || pkgs.Total != len(facts.Packages)+len(facts.ContainerPackages) {
+		t.Fatalf("unexpected default inventory: %+v", pkgs)
+	}
+
+	pkgs = inventoryResponse{}
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages&q=openssh&host_id="+hostID, nil, "", &pkgs)
+	requireStatus(t, resp, http.StatusOK)
+	if pkgs.Total != 1 || pkgs.Items[0].Name != "openssh-server" {
+		t.Fatalf("unexpected package query result: %+v", pkgs)
+	}
+
+	pkgs = inventoryResponse{}
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages&host_id=hst_other", nil, "", &pkgs)
+	requireStatus(t, resp, http.StatusOK)
+	if pkgs.Total != 0 || pkgs.Items == nil {
+		t.Fatalf("expected empty non-nil package list, got %+v", pkgs)
+	}
+
+	var containers inventoryResponse
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=containers&q=nginx&public_only=true", nil, "", &containers)
+	requireStatus(t, resp, http.StatusOK)
+	if containers.Total != 1 || !containers.Items[0].Public {
+		t.Fatalf("unexpected container query result: %+v", containers)
+	}
+
+	var services inventoryResponse
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=services&q=sshd&public_only=1", nil, "", &services)
+	requireStatus(t, resp, http.StatusOK)
+	if services.Total != 1 || services.Items[0].Unit != "sshd" {
+		t.Fatalf("unexpected service query result: %+v", services)
+	}
+
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=bogus", nil, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages&limit=-1", nil, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+	resp = env.request(http.MethodGet, "/api/v1/inventory?type=packages&limit=1", nil, "", &pkgs)
+	requireStatus(t, resp, http.StatusOK)
+	if pkgs.Total != 1 {
+		t.Fatalf("limit was not applied: %+v", pkgs)
+	}
+}
+
+func TestTriageEndpoint(t *testing.T) {
+	env := newTestEnvWithAnalyzerAndTriage(t, analyzer.New(nil), analyzer.NewTriageEngine(analyzer.TriageOptions{
+		DemoFixtures: analyzer.DefaultDemoAdvisories(),
+		OfflineOnly:  true,
+	}), nil)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": testRichFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var cve models.TriageResponse
+	resp = env.request(http.MethodPost, "/api/v1/triage", map[string]any{"cve_id": "CVE-2024-6387"}, "", &cve)
+	requireStatus(t, resp, http.StatusOK)
+	if cve.Mode != "cve" || cve.Advisory == nil || cve.Advisory.ID != "CVE-2024-6387" {
+		t.Fatalf("unexpected CVE triage response: %+v", cve)
+	}
+	if len(cve.Hosts) != 1 || cve.Hosts[0].HostID != hostID || cve.Hosts[0].Verdict != models.VerdictExploitableNow {
+		t.Fatalf("unexpected CVE host verdict: %+v", cve.Hosts)
+	}
+	if cve.Summary.TotalHosts != 1 || cve.Summary.ExploitableNow != 1 {
+		t.Fatalf("unexpected CVE summary: %+v", cve.Summary)
+	}
+
+	for _, body := range []map[string]any{
+		{"package": "openssh-server"},
+		{"service": "sshd"},
+		{"port": 22},
+	} {
+		var out models.TriageResponse
+		resp = env.request(http.MethodPost, "/api/v1/triage", body, "", &out)
+		requireStatus(t, resp, http.StatusOK)
+		if out.Mode != "zero_day" || len(out.Hosts) != 1 || out.Hosts[0].Verdict != models.VerdictExploitableNow {
+			t.Fatalf("unexpected zero-day triage for %+v: %+v", body, out)
+		}
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/triage", map[string]any{}, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+}
+
+func TestTrendsEndpoint(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.setupAdmin()
+	_, agentToken := env.enrollHost()
+
+	var snap struct {
+		PostureScore int `json:"posture_score"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": testRichFacts()}, agentToken, &snap)
+	requireStatus(t, resp, http.StatusOK)
+
+	type trendsResponse struct {
+		Range  string                `json:"range"`
+		Points []models.PosturePoint `json:"points"`
+	}
+	for _, rng := range []string{"7d", "30d", "90d"} {
+		var trends trendsResponse
+		resp = env.request(http.MethodGet, "/api/v1/trends?range="+rng, nil, "", &trends)
+		requireStatus(t, resp, http.StatusOK)
+		if trends.Range != rng || len(trends.Points) == 0 {
+			t.Fatalf("unexpected %s trends: %+v", rng, trends)
+		}
+		point := trends.Points[len(trends.Points)-1]
+		if point.PostureScore != snap.PostureScore || point.HostsTotal != 1 || point.HostsOnline != 1 {
+			t.Fatalf("unexpected posture point: %+v", point)
+		}
+		if point.CriticalCount == 0 || point.ToxicCount == 0 {
+			t.Fatalf("posture point missing open finding counts: %+v", point)
+		}
+	}
+
+	var trends trendsResponse
+	resp = env.request(http.MethodGet, "/api/v1/trends", nil, "", &trends)
+	requireStatus(t, resp, http.StatusOK)
+	if trends.Range != "30d" {
+		t.Fatalf("default range = %q, want 30d", trends.Range)
+	}
+	resp = env.request(http.MethodGet, "/api/v1/trends?range=1d", nil, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+}
+
 func containsFingerprint(findings []models.Finding, fingerprint string) bool {
 	for _, finding := range findings {
 		if finding.Fingerprint == fingerprint {
@@ -799,4 +1226,62 @@ func testSnapshotFacts() models.SnapshotFacts {
 		Packages: []models.PackageInfo{},
 		TLSCerts: []models.TLSCertInfo{},
 	}
+}
+
+func (e *testEnv) enrollHost() (string, string) {
+	e.t.Helper()
+	var tokenResp struct {
+		RawToken string `json:"raw_token"`
+	}
+	resp := e.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "test"}, "", &tokenResp)
+	requireStatus(e.t, resp, http.StatusCreated)
+
+	var enrollResp struct {
+		HostID     string `json:"host_id"`
+		AgentToken string `json:"agent_token"`
+	}
+	resp = e.request(http.MethodPost, "/api/v1/ingest/enroll", map[string]any{
+		"enrollment_token": tokenResp.RawToken,
+		"hostname":         "prod-1",
+		"os":               "linux",
+		"distro":           "ubuntu",
+		"distro_version":   "24.04",
+		"kernel":           "6.8",
+		"arch":             "amd64",
+		"agent_version":    "0.1.0",
+		"ips":              []string{"10.0.0.5"},
+	}, "", &enrollResp)
+	requireStatus(e.t, resp, http.StatusOK)
+	return enrollResp.HostID, enrollResp.AgentToken
+}
+
+func testRichFacts() models.SnapshotFacts {
+	facts := testSnapshotFacts()
+	facts.Packages = []models.PackageInfo{
+		{Name: "openssh-server", Version: "1:9.0p1-1ubuntu8", Ecosystem: "Ubuntu", Manager: "apt"},
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"},
+	}
+	facts.ContainerPackages = []models.ContainerPackageInfo{
+		{ContainerID: "c1", ContainerName: "web", Image: "nginx:latest", Name: "openssl", Version: "1.0.0", Ecosystem: "Debian", Manager: "dpkg"},
+	}
+	now := time.Now().UTC()
+	facts.TLSCerts = []models.TLSCertInfo{
+		{
+			Source:        "file",
+			Target:        "/etc/ssl/prod.pem",
+			Subject:       "CN=prod-1",
+			Issuer:        "CN=test-ca",
+			NotBefore:     now.Add(-90 * 24 * time.Hour),
+			NotAfter:      now.Add(-24 * time.Hour),
+			DaysRemaining: -1,
+			Expired:       true,
+		},
+	}
+	return facts
+}
+
+type staticOSV map[string][]analyzer.Vulnerability
+
+func (s staticOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	return s, nil
 }

@@ -7,10 +7,14 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -914,8 +918,322 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 	if facts.TLSCerts == nil {
 		t.Error("TLSCerts is nil")
 	}
+	if facts.Processes == nil {
+		t.Error("Processes is nil")
+	}
+	if facts.Services == nil {
+		t.Error("Services is nil")
+	}
+	if facts.ContainerPackages == nil {
+		t.Error("ContainerPackages is nil")
+	}
+	if facts.SnapshotMode != models.SnapshotModeFull {
+		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFull)
+	}
+	if len(facts.Collectors) != 10 {
+		t.Errorf("got %d collector statuses, want 10", len(facts.Collectors))
+	}
+}
+
+func TestCollectFastSkipsSlowCollectors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	facts := CollectFast(ctx, Options{CommandTimeout: time.Millisecond})
+	if facts.SnapshotMode != models.SnapshotModeFast {
+		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFast)
+	}
+	if facts.Packages == nil || facts.TLSCerts == nil || facts.ContainerPackages == nil {
+		t.Error("fast-mode slices must be non-nil")
+	}
+	if len(facts.Packages) != 0 || len(facts.TLSCerts) != 0 || len(facts.ContainerPackages) != 0 {
+		t.Errorf("fast mode collected slow facts: packages=%d tls=%d container=%d",
+			len(facts.Packages), len(facts.TLSCerts), len(facts.ContainerPackages))
+	}
 	if len(facts.Collectors) != 7 {
-		t.Errorf("got %d collector statuses, want 7", len(facts.Collectors))
+		t.Fatalf("got %d collector statuses, want 7", len(facts.Collectors))
+	}
+	for _, status := range facts.Collectors {
+		switch status.Name {
+		case "packages", "tls", "container_packages":
+			t.Errorf("fast mode ran slow collector %q", status.Name)
+		}
+	}
+}
+
+func TestParseProcessList(t *testing.T) {
+	output := `  PID  PPID USER     COMMAND         COMMAND
+    1     0 root     systemd         /sbin/init splash
+ 1024     1 root     sshd            /usr/sbin/sshd -D
+ 2048  1024 www-data nginx           nginx: worker process
+bad line
+`
+	processes := ParseProcessList(output)
+	if len(processes) != 3 {
+		t.Fatalf("got %d processes, want 3: %+v", len(processes), processes)
+	}
+	if processes[1].PID != 1024 || processes[1].PPID != 1 || processes[1].User != "root" ||
+		processes[1].Comm != "sshd" || processes[1].Args != "/usr/sbin/sshd -D" {
+		t.Errorf("unexpected sshd process: %+v", processes[1])
+	}
+	if processes[2].User != "www-data" || processes[2].Args != "nginx: worker process" {
+		t.Errorf("unexpected nginx process: %+v", processes[2])
+	}
+}
+
+func TestParseProcessListCaps(t *testing.T) {
+	long := strings.Repeat("x", 600)
+	processes := ParseProcessList(fmt.Sprintf("1 0 root long %s\n", long))
+	if len(processes) != 1 {
+		t.Fatalf("got %d processes, want 1", len(processes))
+	}
+	if len(processes[0].Args) != maxProcessArgs {
+		t.Errorf("Args length = %d, want %d", len(processes[0].Args), maxProcessArgs)
+	}
+
+	var many strings.Builder
+	for i := 0; i < maxProcesses+5; i++ {
+		fmt.Fprintf(&many, "%d 0 root proc%d proc%d\n", i+1, i, i)
+	}
+	if got := len(ParseProcessList(many.String())); got != maxProcesses {
+		t.Errorf("got %d processes, want cap %d", got, maxProcesses)
+	}
+}
+
+func TestParseSystemdServices(t *testing.T) {
+	output := `  ssh.service                  loaded active running OpenBSD Secure Shell server
+  nginx.service                loaded active running A high performance web server
+  postgresql@16-main.service   loaded active running PostgreSQL Cluster 16-main
+● broken.service               loaded failed failed  Broken unit
+  tailscaled.socket            loaded active running Tailscale socket
+0 loaded units listed.
+`
+	services := ParseSystemdServices(output)
+	if len(services) != 4 {
+		t.Fatalf("got %d services, want 4: %+v", len(services), services)
+	}
+	if services[0].Unit != "ssh.service" || services[0].ActiveState != "active" ||
+		services[0].SubState != "running" || services[0].Description != "OpenBSD Secure Shell server" {
+		t.Errorf("unexpected ssh service: %+v", services[0])
+	}
+	if services[2].Unit != "postgresql@16-main.service" {
+		t.Errorf("template unit = %q", services[2].Unit)
+	}
+	if services[3].Unit != "broken.service" {
+		t.Errorf("bullet-prefixed unit = %q", services[3].Unit)
+	}
+}
+
+func TestCorrelateServicesWithProcesses(t *testing.T) {
+	services := []models.ServiceInfo{
+		{Unit: "ssh.service", ActiveState: "active", SubState: "running"},
+		{Unit: "nginx.service", ActiveState: "active", SubState: "running"},
+		{Unit: "postgresql@16-main.service", ActiveState: "active", SubState: "running"},
+		{Unit: "redis-server.service", ActiveState: "active", SubState: "running"},
+		{Unit: "missing.service", ActiveState: "active", SubState: "running"},
+	}
+	processes := []models.ProcessInfo{
+		{PID: 100, User: "root", Comm: "sshd"},
+		{PID: 200, User: "www-data", Comm: "nginx"},
+		{PID: 250, User: "www-data", Comm: "nginx"},
+		{PID: 300, User: "postgres", Comm: "postgres"},
+		{PID: 400, User: "redis", Comm: "redis-server"},
+	}
+
+	correlated := CorrelateServicesWithProcesses(services, processes)
+	if correlated[0].PID != 100 || correlated[0].Process != "sshd" || correlated[0].User != "root" {
+		t.Errorf("ssh correlation = %+v", correlated[0])
+	}
+	if correlated[1].PID != 200 || correlated[1].Process != "nginx" || correlated[1].User != "www-data" {
+		t.Errorf("nginx should match the lowest PID: %+v", correlated[1])
+	}
+	if correlated[2].PID != 300 || correlated[2].Process != "postgres" {
+		t.Errorf("postgres correlation = %+v", correlated[2])
+	}
+	if correlated[3].PID != 400 || correlated[3].Process != "redis-server" {
+		t.Errorf("redis correlation = %+v", correlated[3])
+	}
+	if correlated[4].PID != 0 || correlated[4].Process != "" {
+		t.Errorf("missing service should stay unmatched: %+v", correlated[4])
+	}
+	if services[0].PID != 0 {
+		t.Error("input services must not be mutated")
+	}
+}
+
+func TestParseDpkgStatus(t *testing.T) {
+	raw := `Package: bash
+Status: install ok installed
+Architecture: amd64
+Version: 5.2.15-2ubuntu1
+Description: GNU Bourne Again SHell
+ This is a continuation line.
+
+Package: libc6
+Status: install ok installed
+Architecture: amd64
+Version: 2.36-9+deb12u4
+
+Package: removed
+Status: deinstall ok config-files
+Architecture: all
+Version: 1.0
+`
+	ctr := models.DockerContainer{ID: "abc123", Name: "web", Image: "debian:12"}
+	packages := ParseDpkgStatus(raw, ctr)
+	if len(packages) != 2 {
+		t.Fatalf("got %d packages, want 2: %+v", len(packages), packages)
+	}
+	bash := packages[0]
+	if bash.Name != "bash" || bash.Version != "5.2.15-2ubuntu1" || bash.Arch != "amd64" ||
+		bash.Ecosystem != "Ubuntu" || bash.Manager != "dpkg" {
+		t.Errorf("unexpected bash package: %+v", bash)
+	}
+	if bash.ContainerID != "abc123" || bash.ContainerName != "web" || bash.Image != "debian:12" {
+		t.Errorf("missing container metadata: %+v", bash)
+	}
+	if packages[1].Ecosystem != "Debian" {
+		t.Errorf("libc6 ecosystem = %q, want Debian", packages[1].Ecosystem)
+	}
+}
+
+func TestParseApkInstalled(t *testing.T) {
+	raw := `P:musl
+V:1.2.4-r2
+A:x86_64
+T:the musl c library
+
+P:busybox
+V:1.36.1-r15
+A:x86_64
+
+`
+	ctr := models.DockerContainer{ID: "def456", Name: "api", Image: "alpine:3.20"}
+	packages := ParseApkInstalled(raw, ctr)
+	if len(packages) != 2 {
+		t.Fatalf("got %d packages, want 2: %+v", len(packages), packages)
+	}
+	busybox := packages[1]
+	if busybox.Name != "busybox" || busybox.Version != "1.36.1-r15" || busybox.Arch != "x86_64" ||
+		busybox.Ecosystem != "Alpine" || busybox.Manager != "apk" {
+		t.Errorf("unexpected apk package: %+v", busybox)
+	}
+	if busybox.ContainerID != "def456" || busybox.ContainerName != "api" || busybox.Image != "alpine:3.20" {
+		t.Errorf("missing container metadata: %+v", busybox)
+	}
+}
+
+func TestCollectContainerPackagesSkipsWhenUnavailable(t *testing.T) {
+	packages, err := CollectContainerPackages(context.Background(), models.DockerPosture{}, "")
+	if err != nil {
+		t.Fatalf("CollectContainerPackages() error = %v", err)
+	}
+	if packages == nil || len(packages) != 0 {
+		t.Fatalf("packages = %+v, want empty non-nil slice", packages)
+	}
+
+	noRunning := models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+		{ID: "abc123", State: "exited"},
+	}}
+	packages, err = CollectContainerPackages(context.Background(), noRunning, "")
+	if err != nil {
+		t.Fatalf("CollectContainerPackages() error = %v", err)
+	}
+	if len(packages) != 0 {
+		t.Fatalf("packages = %+v, want none for stopped containers", packages)
+	}
+}
+
+func TestCappedBufferTruncationTrimsToStanzaBoundary(t *testing.T) {
+	full := "Package: a\nVersion: 1\n\nPackage: b\nVersion: 2\n"
+
+	var buf cappedBuffer
+	buf.remaining = 25
+	if n, err := buf.Write([]byte(full)); err != nil || n != len(full) {
+		t.Fatalf("Write = %d, %v, want %d, nil", n, err, len(full))
+	}
+	if !buf.truncated {
+		t.Fatal("expected capped buffer to be marked truncated")
+	}
+	if got, want := buf.String(), full[:25]; got != want {
+		t.Fatalf("buffer content = %q, want %q", got, want)
+	}
+	if got, want := trimToStanzaBoundary(buf.String()), "Package: a\nVersion: 1"; got != want {
+		t.Fatalf("trimmed = %q, want %q", got, want)
+	}
+
+	if got := trimToStanzaBoundary("Package: partial"); got != "" {
+		t.Fatalf("trim without stanza boundary = %q, want empty", got)
+	}
+
+	var exact cappedBuffer
+	exact.remaining = len(full)
+	if _, err := exact.Write([]byte(full)); err != nil {
+		t.Fatalf("write exact: %v", err)
+	}
+	if exact.truncated {
+		t.Fatal("exact-fit buffer should not be marked truncated")
+	}
+	if got, want := trimToStanzaBoundary(exact.String()), "Package: a\nVersion: 1"; got != want {
+		t.Fatalf("trimmed exact = %q, want %q", got, want)
+	}
+}
+
+func TestTruncateRunes(t *testing.T) {
+	if got := truncateRunes("héllo", 2); got != "hé" {
+		t.Fatalf("truncateRunes unicode = %q, want %q", got, "hé")
+	}
+	invalid := "ok\xffrest"
+	if got := truncateRunes(invalid, 3); got != "ok\xff" {
+		t.Fatalf("truncateRunes invalid prefix = %q, want %q", got, "ok\xff")
+	}
+	if got := truncateRunes(invalid, 32); got != invalid {
+		t.Fatalf("truncateRunes under limit = %q, want %q", got, invalid)
+	}
+	if got := truncateRunes("abc", 0); got != "" {
+		t.Fatalf("truncateRunes zero limit = %q, want empty", got)
+	}
+}
+
+func TestPackageDBFingerprint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status")
+	if got := PackageDBFingerprint([]string{filepath.Join(t.TempDir(), "missing")}); got != "" {
+		t.Fatalf("missing path fingerprint = %q, want empty", got)
+	}
+
+	if err := os.WriteFile(path, []byte("Package: bash\n"), 0o644); err != nil {
+		t.Fatalf("write package db: %v", err)
+	}
+	first := PackageDBFingerprint([]string{path})
+	if len(first) != 24 {
+		t.Fatalf("fingerprint length = %d, want 24 (%q)", len(first), first)
+	}
+	if _, err := hex.DecodeString(first); err != nil {
+		t.Fatalf("fingerprint %q is not hex: %v", first, err)
+	}
+
+	if err := os.WriteFile(path, []byte("Package: bash\nPackage: curl\n"), 0o644); err != nil {
+		t.Fatalf("rewrite package db: %v", err)
+	}
+	resized := PackageDBFingerprint([]string{path})
+	if resized == first {
+		t.Error("size change did not change the fingerprint")
+	}
+
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, base, base); err != nil {
+		t.Fatalf("set mtime: %v", err)
+	}
+	touched := PackageDBFingerprint([]string{path})
+	if touched == resized {
+		t.Error("mtime change did not change the fingerprint")
+	}
+
+	if err := os.Chtimes(path, base.Add(time.Hour), base.Add(time.Hour)); err != nil {
+		t.Fatalf("set mtime: %v", err)
+	}
+	if again := PackageDBFingerprint([]string{path}); again == touched {
+		t.Error("second mtime change did not change the fingerprint")
 	}
 }
 

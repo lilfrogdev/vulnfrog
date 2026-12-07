@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type JSX } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } from 'react'
 import {
   AlertCircle,
   Bell,
@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { toast } from 'sonner'
 import { api } from '../lib/api'
 import type { AlertChannel, AlertChannelType, AlertEvent, Policy, Severity } from '../lib/types'
 import { relativeTime } from '../lib/utils'
@@ -316,7 +317,6 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
   const [events, setEvents] = useState<AlertEvent[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
 
   const [draft, setDraft] = useState<ChannelDraft | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
@@ -329,7 +329,11 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [policyError, setPolicyError] = useState<string | null>(null)
 
+  const loadSeqRef = useRef(0)
+
   const load = useCallback(async () => {
+    const seq = loadSeqRef.current + 1
+    loadSeqRef.current = seq
     setLoading(true)
     setLoadError(null)
     const [channelsResult, policyResult, eventsResult] = await Promise.allSettled([
@@ -337,6 +341,7 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
       api.getPolicy(),
       api.listAlertEvents(),
     ])
+    if (loadSeqRef.current !== seq) return
     const errors: string[] = []
     if (channelsResult.status === 'fulfilled') setChannels(channelsResult.value.channels)
     else errors.push(channelsResult.reason instanceof Error ? channelsResult.reason.message : 'Unable to load alert channels.')
@@ -355,12 +360,6 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
   useEffect(() => {
     void load()
   }, [load, refreshKey])
-
-  useEffect(() => {
-    if (!notice) return
-    const timer = window.setTimeout(() => setNotice(null), 4500)
-    return () => window.clearTimeout(timer)
-  }, [notice])
 
   useEffect(() => {
     if (Object.keys(testResults).length === 0) return
@@ -443,7 +442,7 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
           : [channel, ...current],
       )
       setDraft(null)
-      setNotice({ tone: 'success', text: draft.id ? 'Alert channel updated.' : 'Alert channel created.' })
+      toast.success(draft.id ? 'Alert channel updated.' : 'Alert channel created.')
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Unable to save this channel.')
     } finally {
@@ -464,7 +463,7 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
       })
       setChannels((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (err) {
-      setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Unable to update channel.' })
+      toast.error(err instanceof Error ? err.message : 'Unable to update channel.')
     } finally {
       setTogglingId(null)
     }
@@ -481,6 +480,8 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
           message: result.ok ? 'Test notification delivered successfully.' : result.error || 'Test delivery failed.',
         },
       }))
+      if (result.ok) toast.success('Test alert sent.')
+      else toast.error(result.error || 'Test alert failed.')
       try {
         const { events: next } = await api.listAlertEvents()
         setEvents(next)
@@ -492,6 +493,7 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
         ...current,
         [channel.id]: { ok: false, message: err instanceof Error ? err.message : 'Test delivery failed.' },
       }))
+      toast.error(err instanceof Error ? err.message : 'Test alert failed.')
     } finally {
       setTestingId(null)
     }
@@ -503,9 +505,9 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
       await api.deleteAlertChannel(channel.id)
       setChannels((current) => current.filter((item) => item.id !== channel.id))
       setConfirmDelete(null)
-      setNotice({ tone: 'success', text: `${channel.name} deleted.` })
+      toast.success(`${channel.name} deleted.`)
     } catch (err) {
-      setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Unable to delete channel.' })
+      toast.error(err instanceof Error ? err.message : 'Unable to delete channel.')
     } finally {
       setDeletingId(null)
     }
@@ -541,7 +543,7 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
       })
       setPolicy(updated)
       setPolicyDraft(updated)
-      setNotice({ tone: 'success', text: 'Security policy saved.' })
+      toast.success('Security policy saved.')
     } catch (err) {
       setPolicyError(err instanceof Error ? err.message : 'Unable to save the policy.')
     } finally {
@@ -1056,35 +1058,6 @@ export function AlertsPage({ refreshKey }: { refreshKey: number }): JSX.Element 
       ) : (
         renderLog()
       )}
-
-      {notice ? (
-        <div className="fixed bottom-4 right-4 z-50 max-w-sm">
-          <div
-            role="status"
-            className={`flex items-start gap-2 rounded-lg border bg-[var(--surface)] px-3 py-2 text-[12px] shadow-lg ${
-              notice.tone === 'success'
-                ? 'border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                : 'border-rose-500/30 text-rose-600 dark:text-rose-300'
-            }`}
-          >
-            <span
-              className={`mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full ${
-                notice.tone === 'success' ? 'bg-emerald-500' : 'bg-rose-500'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="min-w-0 flex-1">{notice.text}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss notice"
-              className="shrink-0 text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
-            >
-              <X className="h-3.5 w-3.5" strokeWidth={2} />
-            </button>
-          </div>
-        </div>
-      ) : null}
     </div>
   )
 }

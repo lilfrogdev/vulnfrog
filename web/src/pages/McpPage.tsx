@@ -114,7 +114,7 @@ function SnippetBlock({ language, code }: { language: string; code: string }): J
         <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-zinc-500">{language}</span>
         <CopyButton text={code} label="Copy" />
       </div>
-      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-zinc-200">
+      <pre className="code-scroll overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-zinc-200">
         <code>{code}</code>
       </pre>
     </div>
@@ -640,7 +640,7 @@ export function McpPage({ authStatus }: { authStatus: AuthStatus }): JSX.Element
             </p>
             <p className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
               Copy the repository&apos;s <code className="font-mono text-[10px] text-[var(--text-secondary)]">SKILL.md</code> into
-              your agent&apos;s skills directory for triage workflows, toxic-combo checks, and lockout-safe SSH and firewall
+              your agent&apos;s skills directory for triage workflows, attack-path checks, and lockout-safe SSH and firewall
               remediation.
             </p>
           </div>

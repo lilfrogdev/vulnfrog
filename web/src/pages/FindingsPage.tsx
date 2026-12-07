@@ -3,7 +3,7 @@ import {
   AlertCircle,
   ArrowUpRight,
   ChevronDown,
-  Flame,
+  Route,
   RefreshCw,
   Search,
   Server,
@@ -160,7 +160,7 @@ export function FindingsPage({
       <div>
         <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--text)]">Findings</h2>
         <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
-          Triage exposures, misconfigurations, and toxic combinations across the fleet.
+          Triage exposures, misconfigurations, and attack paths across the fleet.
         </p>
       </div>
       <button
@@ -339,7 +339,7 @@ export function FindingsPage({
               description={
                 filtersActive
                   ? 'Widen the status, severity, or host filters, or clear the search to see more.'
-                  : 'Your fleet is clean. New exposures and toxic combinations will surface here automatically.'
+                  : 'Your fleet is clean. New exposures and attack paths will surface here automatically.'
               }
               action={
                 filtersActive ? (
@@ -402,9 +402,9 @@ export function FindingsPage({
                                   ? finding.toxic_factors.slice(0, 2).map((factor, index) => (
                                       <span
                                         key={`${factor}-${index}`}
-                                        className="inline-flex max-w-[180px] items-center gap-1 rounded-md border border-violet-500/25 bg-violet-500/[0.07] px-1.5 py-[1px] text-[10px] font-medium text-violet-600 dark:text-violet-300"
+                                        className="inline-flex max-w-[180px] items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/[0.07] px-1.5 py-[1px] text-[10px] font-medium text-rose-600 dark:text-rose-300"
                                       >
-                                        <Flame className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+                                        <Route className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
                                         <span className="truncate">{factor}</span>
                                       </span>
                                     ))

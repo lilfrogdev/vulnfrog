@@ -1,0 +1,779 @@
+package analyzer
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+type stubAdvisoryFetcher struct {
+	advisory *models.TriageAdvisory
+	err      error
+	calls    atomic.Int32
+}
+
+func (s *stubAdvisoryFetcher) GetAdvisory(_ context.Context, _ string) (*models.TriageAdvisory, error) {
+	s.calls.Add(1)
+	return s.advisory, s.err
+}
+
+func TestOSVGetAdvisory(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/vulns/GHSA-test-1234" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"GHSA-test-1234",
+			"details":"A detailed description of the advisory.",
+			"aliases":["CVE-2024-9999"],
+			"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+			"affected":[
+				{"package":{"ecosystem":"Ubuntu","name":"openssl"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.13-0ubuntu3.2"}]}]},
+				{"package":{"ecosystem":"Ubuntu","name":"libssl3"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.13-0ubuntu3.2"}]}]}
+			]
+		}`)
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	first, err := client.GetAdvisory(context.Background(), "GHSA-test-1234")
+	if err != nil {
+		t.Fatalf("GetAdvisory error: %v", err)
+	}
+	if first.ID != "GHSA-test-1234" || first.Source != "osv" {
+		t.Fatalf("advisory identity = %+v", first)
+	}
+	if first.Summary == "" || !strings.Contains(first.Summary, "detailed description") {
+		t.Fatalf("summary fallback = %q", first.Summary)
+	}
+	if first.Severity != models.SeverityCritical || first.CVSSScore != 9.8 {
+		t.Fatalf("severity = %s score = %v, want critical/9.8", first.Severity, first.CVSSScore)
+	}
+	if first.CVSSVector != "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" || first.AttackVector != "network" {
+		t.Fatalf("vector = %q attack = %q", first.CVSSVector, first.AttackVector)
+	}
+	if len(first.FixedVersions) != 1 || first.FixedVersions[0] != "3.0.13-0ubuntu3.2" {
+		t.Fatalf("fixed versions = %v", first.FixedVersions)
+	}
+	if len(first.AffectedPackages) != 2 {
+		t.Fatalf("affected packages = %+v", first.AffectedPackages)
+	}
+	if !containsString(first.Aliases, "CVE-2024-9999") {
+		t.Fatalf("aliases = %v", first.Aliases)
+	}
+
+	second, err := client.GetAdvisory(context.Background(), "ghsa-test-1234")
+	if err != nil {
+		t.Fatalf("cached GetAdvisory error: %v", err)
+	}
+	if second.ID != "GHSA-test-1234" {
+		t.Fatalf("cached advisory = %+v", second)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("detail calls = %d, want 1 (cache)", calls.Load())
+	}
+}
+
+func TestOSVAdvisoryAuthGatedAndVersions(t *testing.T) {
+	cases := []struct {
+		name     string
+		vector   string
+		pkg      string
+		wantAuth bool
+	}{
+		{"privileged ssh", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H", "openssh-server", true},
+		{"high privilege ssh", "CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H", "openssh", true},
+		{"anonymous ssh", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H", "openssh-server", false},
+		{"privileged non-ssh", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H", "nginx", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"id":"CVE-2025-8888","summary":"auth fixture","severity":[{"type":"CVSS_V3","score":%q}],"affected":[{"package":{"ecosystem":"Ubuntu","name":%q},"versions":["9.0p1","9.2p1"]}]}`, tc.vector, tc.pkg)
+			}))
+			defer server.Close()
+
+			advisory, err := NewOSVClient(server.URL, server.Client()).GetAdvisory(context.Background(), "CVE-2025-8888")
+			if err != nil {
+				t.Fatalf("GetAdvisory error: %v", err)
+			}
+			if advisory.AuthGated != tc.wantAuth {
+				t.Fatalf("AuthGated = %v, want %v", advisory.AuthGated, tc.wantAuth)
+			}
+			if len(advisory.AffectedPackages) != 1 || len(advisory.AffectedPackages[0].Versions) != 2 {
+				t.Fatalf("affected packages = %+v, want versions preserved", advisory.AffectedPackages)
+			}
+		})
+	}
+}
+
+func TestTriageKEVEPSSEnrichment(t *testing.T) {
+	var kevCalls, epssCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/kev.json":
+			kevCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"vulnerabilities":[{"cveID":"CVE-2025-9999","dateAdded":"2025-01-02"}]}`)
+		case "/epss":
+			epssCalls.Add(1)
+			if r.URL.Query().Get("cve") != "CVE-2025-9999" {
+				t.Errorf("epss query = %q", r.URL.Query().Get("cve"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"epss":"0.52","percentile":"0.98"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	fetcher := &stubAdvisoryFetcher{advisory: &models.TriageAdvisory{
+		ID:               "GHSA-aaaa-bbbb",
+		Aliases:          []string{"CVE-2025-9999"},
+		Summary:          "stub advisory",
+		Severity:         models.SeverityHigh,
+		CVSSVector:       "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		AttackVector:     "network",
+		FixedVersions:    []string{"1.2.3"},
+		Source:           "osv",
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "example", Fixed: "1.2.3"}},
+	}}
+	engine := NewTriageEngine(TriageOptions{
+		OSV:          fetcher,
+		HTTPClient:   server.Client(),
+		KEVURL:       server.URL + "/kev.json",
+		EPSSBaseURL:  server.URL + "/epss",
+		DemoFixtures: map[string]models.TriageAdvisory{},
+	})
+
+	hosts := []TriageHostInput{{Host: models.Host{ID: "h1", Hostname: "web1", Status: models.HostStatusOnline}, Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{}}}}
+	first, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9999"}, hosts)
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	if first.Advisory == nil {
+		t.Fatal("expected advisory")
+	}
+	if !first.Advisory.KEV || first.Advisory.KEVDateAdded != "2025-01-02" {
+		t.Fatalf("KEV enrichment = %+v", first.Advisory)
+	}
+	if first.Advisory.EPSSScore != 0.52 || first.Advisory.EPSSPercentile != 0.98 {
+		t.Fatalf("EPSS enrichment = %+v", first.Advisory)
+	}
+
+	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9999"}, hosts); err != nil {
+		t.Fatalf("second Evaluate error: %v", err)
+	}
+	if kevCalls.Load() != 1 || epssCalls.Load() != 1 {
+		t.Fatalf("enrichment calls kev=%d epss=%d, want 1/1", kevCalls.Load(), epssCalls.Load())
+	}
+}
+
+func TestTriageGracefulOfflineFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	fetcher := &stubAdvisoryFetcher{advisory: &models.TriageAdvisory{
+		ID:           "CVE-2025-1111",
+		Summary:      "stub",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "osv",
+	}}
+	engine := NewTriageEngine(TriageOptions{
+		OSV:          fetcher,
+		HTTPClient:   server.Client(),
+		KEVURL:       server.URL + "/kev.json",
+		EPSSBaseURL:  server.URL + "/epss",
+		DemoFixtures: map[string]models.TriageAdvisory{},
+	})
+	hosts := []TriageHostInput{{Host: models.Host{ID: "h1", Hostname: "web1"}, Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{}}}}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-1111"}, hosts)
+	if err != nil {
+		t.Fatalf("Evaluate error = %v, want nil graceful fallback", err)
+	}
+	if response.Advisory == nil || response.Advisory.KEV || response.Advisory.EPSSScore != 0 {
+		t.Fatalf("fallback advisory = %+v, want no KEV/EPSS", response.Advisory)
+	}
+}
+
+func TestTriageVerdicts(t *testing.T) {
+	exposedFacts := func(hostname, version string) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: hostname},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			Processes: []models.ProcessInfo{
+				{PID: 100, Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+			},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: version, Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		}
+	}
+
+	exposed := exposedFacts("exposed", "1:9.6p1-3ubuntu13.2")
+	exposed.SSH = models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"}
+
+	keyOnly := exposedFacts("key-only", "1:9.6p1-3ubuntu13.2")
+	keyOnly.SSH = models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"}
+
+	internal := exposedFacts("internal", "1:9.6p1-3ubuntu13.2")
+	internal.Ports = []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 22, Process: "sshd", Public: false}}
+
+	stopped := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "stopped"},
+		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+	}
+
+	absent := models.SnapshotFacts{
+		Host:  models.HostMetadata{Hostname: "absent"},
+		Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+	}
+
+	patched := exposedFacts("patched", "1:9.6p1-3ubuntu13.3")
+
+	hosts := []TriageHostInput{
+		{Host: models.Host{ID: "h_exposed", Hostname: "exposed"}, Snapshot: &models.Snapshot{Facts: exposed}},
+		{Host: models.Host{ID: "h_key", Hostname: "key-only"}, Snapshot: &models.Snapshot{Facts: keyOnly}},
+		{Host: models.Host{ID: "h_internal", Hostname: "internal"}, Snapshot: &models.Snapshot{Facts: internal}},
+		{Host: models.Host{ID: "h_stopped", Hostname: "stopped"}, Snapshot: &models.Snapshot{Facts: stopped}},
+		{Host: models.Host{ID: "h_absent", Hostname: "absent"}, Snapshot: &models.Snapshot{Facts: absent}},
+		{Host: models.Host{ID: "h_patched", Hostname: "patched"}, Snapshot: &models.Snapshot{Facts: patched}},
+		{Host: models.Host{ID: "h_nosnapshot", Hostname: "nosnap"}},
+	}
+
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: DefaultDemoAdvisories()})
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "cve-2024-6387"}, hosts)
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	if response.Advisory == nil || response.Advisory.ID != "CVE-2024-6387" {
+		t.Fatalf("advisory = %+v", response.Advisory)
+	}
+	if response.Advisory.AuthGated {
+		t.Fatal("regreSSHion must not be marked auth-gated")
+	}
+	if len(response.Hosts) != 7 {
+		t.Fatalf("hosts = %d, want 7", len(response.Hosts))
+	}
+
+	wantOrder := []string{"exposed", "key-only", "internal", "stopped", "absent", "nosnap", "patched"}
+	for i, want := range wantOrder {
+		if response.Hosts[i].Hostname != want {
+			t.Fatalf("host order = %v, want %v", hostnames(response.Hosts), wantOrder)
+		}
+	}
+	wantVerdicts := []models.TriageVerdict{
+		models.VerdictExploitableNow,
+		models.VerdictExploitableNow,
+		models.VerdictInternalOnly,
+		models.VerdictPresentMitigated,
+		models.VerdictNotAffected,
+		models.VerdictNotAffected,
+		models.VerdictNotAffected,
+	}
+	for i, want := range wantVerdicts {
+		if response.Hosts[i].Verdict != want {
+			t.Fatalf("host %s verdict = %s, want %s", response.Hosts[i].Hostname, response.Hosts[i].Verdict, want)
+		}
+	}
+	summary := response.Summary
+	if summary.TotalHosts != 7 || summary.ExploitableNow != 2 || summary.InternalOnly != 1 || summary.PresentMitigated != 1 || summary.NotAffected != 3 {
+		t.Fatalf("summary = %+v", summary)
+	}
+
+	exposedResult := response.Hosts[0]
+	if !containsString(exposedResult.Amplifiers, "high_epss") || !containsString(exposedResult.Amplifiers, "public_unblocked") {
+		t.Fatalf("exposed amplifiers = %v", exposedResult.Amplifiers)
+	}
+	if containsString(exposedResult.Amplifiers, "kev") {
+		t.Fatalf("unexpected kev amplifier: %v", exposedResult.Amplifiers)
+	}
+	if !strings.Contains(exposedResult.Remediation, "apt-get") {
+		t.Fatalf("remediation = %q", exposedResult.Remediation)
+	}
+	if len(exposedResult.MatchedAssets) == 0 {
+		t.Fatal("expected matched assets")
+	}
+
+	if !containsFold(exposedResult.Reasons, "exposed") {
+		t.Fatalf("exposed reasons = %v", exposedResult.Reasons)
+	}
+	if !containsFold(response.Hosts[2].Reasons, "loopback") {
+		t.Fatalf("internal reasons = %v", response.Hosts[2].Reasons)
+	}
+	if len(response.Hosts[3].MatchedAssets) == 0 {
+		t.Fatal("expected stopped host matched assets")
+	}
+	if !containsFold(response.Hosts[6].Reasons, "already patched") {
+		t.Fatalf("patched reasons = %v", response.Hosts[6].Reasons)
+	}
+}
+
+func TestTriageAuthGatedSSHMitigation(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "auth-gated"},
+		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
+	}
+
+	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory.AuthGated = true
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+	})
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{hostInput("auth-gated", facts)})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	result := response.Hosts[0]
+	if result.Verdict != models.VerdictPresentMitigated {
+		t.Fatalf("verdict = %s, want present_mitigated (%v)", result.Verdict, result.Reasons)
+	}
+	if !containsFold(result.Reasons, "hardened") {
+		t.Fatalf("reasons = %v, want hardened SSH mitigation", result.Reasons)
+	}
+}
+
+func TestTriageMultiRangeAdvisory(t *testing.T) {
+	advisory := models.TriageAdvisory{
+		ID:            "CVE-2025-4242",
+		Summary:       "multi-range advisory",
+		Severity:      models.SeverityCritical,
+		AttackVector:  "network",
+		Source:        "demo",
+		FixedVersions: []string{"2.0.0", "3.5.0"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "example", Introduced: "1.0.0", Fixed: "2.0.0"},
+			{Name: "example", Introduced: "3.0.0", Fixed: "3.5.0"},
+			{Name: "exact-only", Versions: []string{"1.0.0", "1.0.1"}},
+		},
+	}
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-4242": advisory},
+	})
+
+	facts := func(version string) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "example", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			Packages: []models.PackageInfo{{Name: "example", Version: version, Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		}
+	}
+	hosts := []TriageHostInput{
+		hostInput("range-two", facts("3.2.0")),
+		hostInput("range-one", facts("1.5.0")),
+		hostInput("gap", facts("2.5.0")),
+		hostInput("patched", facts("3.6.0")),
+		hostInput("below", facts("0.9.0")),
+	}
+
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-4242"}, hosts)
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	results := map[string]models.TriageHostResult{}
+	for _, result := range response.Hosts {
+		results[result.Hostname] = result
+	}
+
+	rangeTwo := results["range-two"]
+	if rangeTwo.Verdict != models.VerdictExploitableNow {
+		t.Fatalf("range-two verdict = %s, want exploitable_now (%v)", rangeTwo.Verdict, rangeTwo.Reasons)
+	}
+	if len(rangeTwo.MatchedAssets) == 0 || rangeTwo.MatchedAssets[0].FixedVersion != "3.5.0" {
+		t.Fatalf("range-two assets = %+v, want fixed 3.5.0", rangeTwo.MatchedAssets)
+	}
+	if results["range-one"].Verdict != models.VerdictExploitableNow {
+		t.Fatalf("range-one verdict = %s, want exploitable_now", results["range-one"].Verdict)
+	}
+	if results["gap"].Verdict != models.VerdictNotAffected || !containsFold(results["gap"].Reasons, "already patched") {
+		t.Fatalf("gap result = %s %v, want patched not affected", results["gap"].Verdict, results["gap"].Reasons)
+	}
+	if results["patched"].Verdict != models.VerdictNotAffected || !containsFold(results["patched"].Reasons, "already patched") {
+		t.Fatalf("patched result = %s %v, want patched not affected", results["patched"].Verdict, results["patched"].Reasons)
+	}
+	if results["below"].Verdict != models.VerdictNotAffected || !containsFold(results["below"].Reasons, "predates") {
+		t.Fatalf("below result = %s %v, want not affected below introduced", results["below"].Verdict, results["below"].Reasons)
+	}
+}
+
+func TestTriageExactVersionList(t *testing.T) {
+	advisory := models.TriageAdvisory{
+		ID:           "CVE-2025-4343",
+		Summary:      "exact versions advisory",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "exact-only", Versions: []string{"1.0.0"}},
+		},
+	}
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-4343": advisory},
+	})
+	facts := func(version string) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "exact-only", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			Packages: []models.PackageInfo{{Name: "exact-only", Version: version, Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		}
+	}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-4343"}, []TriageHostInput{
+		hostInput("exact", facts("1.0.0")),
+		hostInput("other", facts("2.0.0")),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	results := map[string]models.TriageHostResult{}
+	for _, result := range response.Hosts {
+		results[result.Hostname] = result
+	}
+	if results["exact"].Verdict != models.VerdictExploitableNow {
+		t.Fatalf("exact verdict = %s, want exploitable_now", results["exact"].Verdict)
+	}
+	if results["other"].Verdict != models.VerdictNotAffected {
+		t.Fatalf("other verdict = %s, want not_affected", results["other"].Verdict)
+	}
+}
+
+func TestTriageVersionsWithRangeUnion(t *testing.T) {
+	status, fixed, _ := evaluateVersionRanges([]versionRange{{
+		introduced: "0",
+		fixed:      "1:8.9p1-3ubuntu0.10",
+		versions:   []string{"1:8.9p1-3ubuntu0.1", "1:8.9p1-3ubuntu0.9"},
+	}}, "1:8.9p1-3ubuntu0.8")
+	if status != versionAffected || fixed != "1:8.9p1-3ubuntu0.10" {
+		t.Fatalf("intermediate build = (%v, %q), want affected/fixed=1:8.9p1-3ubuntu0.10", status, fixed)
+	}
+	status, fixed, _ = evaluateVersionRanges([]versionRange{{
+		introduced: "0",
+		fixed:      "1:8.9p1-3ubuntu0.10",
+		versions:   []string{"1:8.9p1-3ubuntu0.1", "1:8.9p1-3ubuntu0.9"},
+	}}, "1:8.9p1-3ubuntu0.10")
+	if status != versionPatched || fixed != "1:8.9p1-3ubuntu0.10" {
+		t.Fatalf("patched build = (%v, %q), want patched/fixed=1:8.9p1-3ubuntu0.10", status, fixed)
+	}
+}
+
+func TestTriageEngineHasNoImplicitDemoFixtures(t *testing.T) {
+	engine := NewTriageEngine(TriageOptions{})
+	if len(engine.demo) != 0 {
+		t.Fatalf("demo fixtures = %d, want 0", len(engine.demo))
+	}
+	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, nil); err == nil {
+		t.Fatal("expected production engine to fail loading a demo CVE")
+	}
+}
+
+func TestTriageKEVSingleflight(t *testing.T) {
+	var kevCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/kev.json":
+			kevCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"vulnerabilities":[{"cveID":"CVE-2025-7777","dateAdded":"2025-02-03"}]}`)
+		case "/epss":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	fetcher := &stubAdvisoryFetcher{advisory: &models.TriageAdvisory{
+		ID:           "CVE-2025-7777",
+		Summary:      "concurrent advisory",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "osv",
+	}}
+	engine := NewTriageEngine(TriageOptions{
+		OSV:          fetcher,
+		HTTPClient:   server.Client(),
+		KEVURL:       server.URL + "/kev.json",
+		EPSSBaseURL:  server.URL + "/epss",
+		DemoFixtures: map[string]models.TriageAdvisory{},
+	})
+
+	const workers = 8
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-7777"}, nil)
+			if err != nil {
+				t.Errorf("Evaluate error: %v", err)
+				return
+			}
+			if response.Advisory == nil || !response.Advisory.KEV {
+				t.Errorf("advisory KEV = %+v, want enriched", response.Advisory)
+			}
+		}()
+	}
+	wg.Wait()
+	if kevCalls.Load() != 1 {
+		t.Fatalf("kev calls = %d, want 1", kevCalls.Load())
+	}
+}
+
+func TestTriageZeroDay(t *testing.T) {
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{}})
+
+	t.Run("package version_lt", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "openssl", VersionLT: "3.0.13"}, []TriageHostInput{hostInput("zero-package", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("verdict = %s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+		if !hasAssetKind(result.MatchedAssets, "package") {
+			t.Fatalf("assets = %+v", result.MatchedAssets)
+		}
+	})
+
+	t.Run("image", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "nginx", Public: true, ContainerName: "web"}},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+				ID: "c1", Name: "web", Image: "nginx:1.25", State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+			}}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Image: "nginx"}, []TriageHostInput{hostInput("zero-image", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("verdict = %s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+		if !hasAssetKind(result.MatchedAssets, "container") {
+			t.Fatalf("assets = %+v", result.MatchedAssets)
+		}
+	})
+
+	t.Run("service", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Services: []models.ServiceInfo{{Unit: "redis-server.service", ActiveState: "active", Process: "redis-server"}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 6379, Process: "redis-server", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Service: "redis"}, []TriageHostInput{hostInput("zero-service", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("verdict = %s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+		if !hasAssetKind(result.MatchedAssets, "service") {
+			t.Fatalf("assets = %+v", result.MatchedAssets)
+		}
+	})
+
+	t.Run("port", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9090, Process: "app", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Port: 9090}, []TriageHostInput{hostInput("zero-port", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("verdict = %s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+	})
+
+	t.Run("container interior package", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			ContainerPackages: []models.ContainerPackageInfo{{
+				ContainerID: "c1", ContainerName: "web", Image: "nginx:1.25",
+				Name: "openssl", Version: "3.0.12", Ecosystem: "Alpine", Manager: "apk",
+			}},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+				ID: "c1", Name: "web", Image: "nginx:1.25", State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+			}}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "nginx", Public: true, ContainerName: "web", ContainerID: "c1"}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "openssl", VersionLT: "3.0.13"}, []TriageHostInput{hostInput("zero-container", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("verdict = %s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+		if !hasAssetKind(result.MatchedAssets, "container_package") {
+			t.Fatalf("assets = %+v", result.MatchedAssets)
+		}
+		if !strings.Contains(result.Remediation, "container image") {
+			t.Fatalf("remediation = %q", result.Remediation)
+		}
+	})
+}
+
+func TestTriageValidationAndFallback(t *testing.T) {
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{}})
+	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{}, nil); err == nil {
+		t.Fatal("expected zero-day validation error")
+	}
+
+	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-0000"}, nil); err == nil {
+		t.Fatal("expected offline advisory error")
+	}
+
+	failing := &stubAdvisoryFetcher{err: fmt.Errorf("osv unavailable")}
+	failingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failingServer.Close()
+	fetcherEngine := NewTriageEngine(TriageOptions{
+		OSV:          failing,
+		HTTPClient:   failingServer.Client(),
+		KEVURL:       failingServer.URL + "/kev.json",
+		EPSSBaseURL:  failingServer.URL + "/epss",
+		DemoFixtures: map[string]models.TriageAdvisory{},
+	})
+	if _, err := fetcherEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-0001"}, nil); err == nil {
+		t.Fatal("expected advisory lookup error without package fallback")
+	}
+
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+	}
+	response, err := fetcherEngine.Evaluate(context.Background(), models.TriageRequest{
+		CVEID: "CVE-2025-0001", Package: "openssl", VersionLT: "3.0.13",
+	}, []TriageHostInput{hostInput("fallback", facts)})
+	if err != nil {
+		t.Fatalf("fallback Evaluate error: %v", err)
+	}
+	if len(response.Warnings) != 1 {
+		t.Fatalf("warnings = %v", response.Warnings)
+	}
+	if response.Advisory == nil || response.Advisory.Source != "zero_day" {
+		t.Fatalf("fallback advisory = %+v", response.Advisory)
+	}
+	if response.Hosts[0].Verdict != models.VerdictExploitableNow {
+		t.Fatalf("fallback verdict = %s (%v)", response.Hosts[0].Verdict, response.Hosts[0].Reasons)
+	}
+}
+
+func TestComparePackageVersion(t *testing.T) {
+	cases := []struct {
+		installed string
+		target    string
+		want      int
+	}{
+		{"1:9.6p1-3ubuntu13.2", "1:9.6p1-3ubuntu13.3", -1},
+		{"1:9.6p1-3ubuntu13.3", "1:9.6p1-3ubuntu13.3", 0},
+		{"3.0.13-0ubuntu3.2", "3.0.13-0ubuntu3.2", 0},
+		{"1.2.3", "1.2.10", -1},
+		{"1.2.10", "1.2.3", 1},
+		{"1.0~rc1", "1.0", -1},
+		{"5.6.1+really5.4.5-1", "5.6.1+really5.4.5-1", 0},
+		{"9.6p1", "9.6", 1},
+		{"2.0", "1:0.1", -1},
+		{"v1.2.3", "1.2.3", 0},
+		{"1.2.3-rc.1", "1.2.3", -1},
+		{"1.2.3", "1.2.3-rc.1", 1},
+		{"1.2.3-alpha.1", "1.2.3-beta.1", -1},
+		{"1.2.3-beta.1", "1.2.3", -1},
+		{"1.2.3-rc.1", "1.2.3-rc.2", -1},
+		{"1.2.3_alpha1", "1.2.3", -1},
+		{"1.2.3_rc1", "1.2.3", -1},
+		{"1.2.3_rc1", "1.2.3_beta1", 1},
+		{"1.2.3-r0", "1.2.3", 0},
+		{"1.2.3-r1", "1.2.3-r0", 1},
+		{"1.2.3-r1", "1.2.3", 1},
+	}
+	for _, tc := range cases {
+		got := comparePackageVersion(tc.installed, tc.target)
+		if normalizeSign(got) != tc.want {
+			t.Fatalf("comparePackageVersion(%q, %q) = %d, want %d", tc.installed, tc.target, got, tc.want)
+		}
+	}
+}
+
+func hostInput(hostname string, facts models.SnapshotFacts) TriageHostInput {
+	return TriageHostInput{
+		Host:     models.Host{ID: "h_" + hostname, Hostname: hostname, Status: models.HostStatusOnline},
+		Snapshot: &models.Snapshot{ID: "snap_" + hostname, Facts: facts},
+	}
+}
+
+func hasAssetKind(assets []models.TriageMatchedAsset, kind string) bool {
+	for _, asset := range assets {
+		if asset.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func hostnames(results []models.TriageHostResult) []string {
+	out := make([]string, 0, len(results))
+	for _, result := range results {
+		out = append(out, result.Hostname)
+	}
+	return out
+}
+
+func normalizeSign(value int) int {
+	switch {
+	case value < 0:
+		return -1
+	case value > 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func containsFold(values []string, want string) bool {
+	want = strings.ToLower(want)
+	for _, value := range values {
+		if strings.Contains(strings.ToLower(value), want) {
+			return true
+		}
+	}
+	return false
+}

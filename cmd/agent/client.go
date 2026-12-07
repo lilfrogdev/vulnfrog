@@ -99,9 +99,11 @@ type HeartbeatResponse struct {
 }
 
 type SnapshotRequest struct {
-	CollectedAt time.Time            `json:"collected_at"`
-	Facts       models.SnapshotFacts `json:"facts"`
-	Tags        map[string]string    `json:"tags"`
+	CollectedAt   time.Time            `json:"collected_at"`
+	Facts         models.SnapshotFacts `json:"facts"`
+	Tags          map[string]string    `json:"tags"`
+	SnapshotMode  string               `json:"snapshot_mode,omitempty"`
+	InventoryHash string               `json:"inventory_hash,omitempty"`
 }
 
 type SnapshotResponse struct {

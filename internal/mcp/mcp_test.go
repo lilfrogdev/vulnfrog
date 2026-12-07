@@ -28,8 +28,12 @@ func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
 	})
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	s := NewServer(Options{
-		Store:   st,
-		Auth:    a,
+		Store: st,
+		Auth:  a,
+		Triage: analyzer.NewTriageEngine(analyzer.TriageOptions{
+			DemoFixtures: analyzer.DefaultDemoAdvisories(),
+			OfflineOnly:  true,
+		}),
 		BaseURL: "https://vulnfrog.test",
 	})
 	return s, st, a
@@ -75,9 +79,31 @@ func seedHost(t *testing.T, st store.Store) (models.Host, models.Finding) {
 		HostID:      host.ID,
 		CollectedAt: now,
 		Facts: models.SnapshotFacts{
-			Host:     models.HostMetadata{Hostname: host.Hostname, OS: "linux"},
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 6379, Process: "redis-server", Public: true}},
+			Host: models.HostMetadata{Hostname: host.Hostname, OS: "linux", Distro: "Ubuntu", DistroVersion: "24.04"},
+			Ports: []models.ListeningSocket{{
+				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 6379, Process: "redis-server", User: "redis", Public: true,
+			}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
+			Packages: []models.PackageInfo{
+				{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "redis-server", Version: "7:7.0.15-1", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			},
+			Processes: []models.ProcessInfo{
+				{PID: 100, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+				{PID: 200, PPID: 1, User: "redis", Comm: "redis-server", Args: "/usr/bin/redis-server 0.0.0.0:6379"},
+			},
+			Services: []models.ServiceInfo{
+				{Unit: "ssh.service", ActiveState: "active", Process: "sshd", User: "root"},
+				{Unit: "redis-server.service", ActiveState: "active", Process: "redis-server", User: "redis"},
+			},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+				ID: "ctr_web", Name: "web", Image: "nginx:1.25", State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 8081, ContainerPort: 80, Protocol: "tcp"}},
+			}}},
+			ContainerPackages: []models.ContainerPackageInfo{{
+				ContainerID: "ctr_web", ContainerName: "web", Image: "nginx:1.25",
+				Name: "openssl", Version: "3.0.12", Ecosystem: "Alpine", Manager: "apk",
+			}},
 		},
 	}
 	for _, snap := range []models.Snapshot{previous, latest} {
@@ -122,7 +148,7 @@ func seedHost(t *testing.T, st store.Store) (models.Host, models.Finding) {
 	host.LatestSnapshotID = latest.ID
 	host.LastSnapshotAt = &latest.CollectedAt
 	host.FindingCounts = counts
-	host.PostureScore = analyzer.ComputePostureScore(counts)
+	host.PostureScore = analyzer.ComputePostureScore(findings)
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatalf("update seeded host: %v", err)
 	}
@@ -312,6 +338,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"list_hosts":              true,
 		"get_host_detail":         true,
 		"get_attack_surface":      true,
+		"search_inventory":        true,
+		"assess_cve":              true,
 		"list_findings":           true,
 		"get_host_drift":          true,
 		"create_enrollment_token": true,
@@ -442,6 +470,404 @@ func TestReadTools(t *testing.T) {
 	}
 }
 
+func seedPublicHost(t *testing.T, st store.Store) models.Host {
+	t.Helper()
+	ctx := context.Background()
+	workspaceID := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Second)
+
+	host := models.Host{
+		ID:              "hst_public",
+		WorkspaceID:     workspaceID,
+		Hostname:        "edge-1",
+		Distro:          "Ubuntu",
+		Status:          models.HostStatusOnline,
+		LastHeartbeatAt: now,
+		CreatedAt:       now,
+	}
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("seed public host: %v", err)
+	}
+
+	snap := models.Snapshot{
+		ID:          "snap_public",
+		WorkspaceID: workspaceID,
+		HostID:      host.ID,
+		CollectedAt: now,
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: host.Hostname, OS: "linux", Distro: "Ubuntu"},
+			Ports: []models.ListeningSocket{{
+				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", User: "root", Public: true,
+			}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+			Packages: []models.PackageInfo{
+				{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			},
+			Processes: []models.ProcessInfo{
+				{PID: 300, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+			},
+			Services: []models.ServiceInfo{
+				{Unit: "ssh.service", ActiveState: "active", Process: "sshd", User: "root"},
+			},
+		},
+	}
+	if err := st.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatalf("seed public snapshot: %v", err)
+	}
+	host.LatestSnapshotID = snap.ID
+	host.LastSnapshotAt = &snap.CollectedAt
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("update public host: %v", err)
+	}
+	return host
+}
+
+func containsValue(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func asStrings(t *testing.T, value any) []string {
+	t.Helper()
+	raw := asSlice(t, value)
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		s, ok := entry.(string)
+		if !ok {
+			t.Fatalf("expected string, got %T", entry)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func TestSearchInventory(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	token := createKey(t, a, "read", auth.ScopeRead)
+
+	result, text, isErr := callTool(t, s, token, "search_inventory", map[string]any{})
+	if isErr {
+		t.Fatalf("search_inventory packages error: %s", text)
+	}
+	if result["type"] != "packages" {
+		t.Fatalf("default type = %v, want packages", result["type"])
+	}
+	if total := result["total"].(float64); total != 3 {
+		t.Errorf("package total = %v, want 3", total)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":  "packages",
+		"query": "OPENSSL",
+	})
+	if isErr {
+		t.Fatalf("search_inventory package query error: %s", text)
+	}
+	items := asSlice(t, result["items"])
+	if len(items) != 1 {
+		t.Fatalf("openssl package count = %d, want 1", len(items))
+	}
+	openssl := asMap(t, items[0])
+	if openssl["name"] != "openssl" || openssl["source"] != "container" || openssl["container_name"] != "web" {
+		t.Errorf("openssl package = %+v", openssl)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":  "packages",
+		"limit": 1,
+	})
+	if isErr {
+		t.Fatalf("search_inventory limited error: %s", text)
+	}
+	if items := asSlice(t, result["items"]); len(items) != 1 {
+		t.Fatalf("limited package count = %d, want 1", len(items))
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{"type": "containers"})
+	if isErr {
+		t.Fatalf("search_inventory containers error: %s", text)
+	}
+	if total := result["total"].(float64); total != 1 {
+		t.Errorf("container total = %v, want 1", total)
+	}
+	container := asMap(t, asSlice(t, result["items"])[0])
+	if container["name"] != "web" || container["image"] != "nginx:1.25" || container["public"] != false {
+		t.Errorf("container = %+v", container)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":        "containers",
+		"query":       "nginx",
+		"public_only": true,
+	})
+	if isErr {
+		t.Fatalf("search_inventory public containers error: %s", text)
+	}
+	if total := result["total"].(float64); total != 0 {
+		t.Errorf("public container total = %v, want 0", total)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{"type": "services"})
+	if isErr {
+		t.Fatalf("search_inventory services error: %s", text)
+	}
+	if total := result["total"].(float64); total != 2 {
+		t.Errorf("service total = %v, want 2", total)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":        "services",
+		"query":       "redis",
+		"public_only": true,
+		"host_id":     host.ID,
+	})
+	if isErr {
+		t.Fatalf("search_inventory public services error: %s", text)
+	}
+	services := asSlice(t, result["items"])
+	if len(services) != 1 {
+		t.Fatalf("public redis service count = %d, want 1", len(services))
+	}
+	if svc := asMap(t, services[0]); svc["unit_name"] != "redis-server.service" || svc["public"] != true {
+		t.Errorf("redis service = %+v", svc)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{"type": "processes"})
+	if isErr {
+		t.Fatalf("search_inventory processes error: %s", text)
+	}
+	if total := result["total"].(float64); total != 2 {
+		t.Errorf("process total = %v, want 2", total)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":  "processes",
+		"query": "redis",
+	})
+	if isErr {
+		t.Fatalf("search_inventory process query error: %s", text)
+	}
+	procs := asSlice(t, result["items"])
+	if len(procs) != 1 {
+		t.Fatalf("redis process count = %d, want 1", len(procs))
+	}
+	proc := asMap(t, procs[0])
+	if proc["host_id"] != host.ID || proc["hostname"] != "web-1" || proc["comm"] != "redis-server" ||
+		proc["pid"] != float64(200) || proc["ppid"] != float64(1) || proc["user"] != "redis" {
+		t.Errorf("redis process = %+v", proc)
+	}
+	if args, _ := proc["args"].(string); !strings.Contains(args, "6379") {
+		t.Errorf("redis process args = %q", args)
+	}
+
+	if _, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":    "processes",
+		"host_id": "hst_missing",
+	}); !isErr || !strings.Contains(text, "not found") {
+		t.Errorf("missing host error = %q isError = %v", text, isErr)
+	}
+
+	if _, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{"type": "bogus"}); !isErr || !strings.Contains(text, "invalid type") {
+		t.Errorf("invalid type error = %q isError = %v", text, isErr)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other", Name: "Other", CreatedAt: now}); err != nil {
+		t.Fatalf("seed other workspace: %v", err)
+	}
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: "hst_other", WorkspaceID: "ws_other", Hostname: "other-1", Status: models.HostStatusOnline, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed other host: %v", err)
+	}
+	if err := st.CreateSnapshot(ctx, models.Snapshot{
+		ID: "snap_other", WorkspaceID: "ws_other", HostID: "hst_other", CollectedAt: now,
+		Facts: models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "other-1"},
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "9.9", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		},
+	}); err != nil {
+		t.Fatalf("seed other snapshot: %v", err)
+	}
+
+	result, text, isErr = callTool(t, s, token, "search_inventory", map[string]any{
+		"type":  "packages",
+		"query": "openssl",
+	})
+	if isErr {
+		t.Fatalf("search_inventory isolation error: %s", text)
+	}
+	if total := result["total"].(float64); total != 1 {
+		t.Errorf("workspace-isolated openssl total = %v, want 1", total)
+	}
+}
+
+func TestAssessCVE(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	public := seedPublicHost(t, st)
+	token := createKey(t, a, "read", auth.ScopeRead)
+
+	result, text, isErr := callTool(t, s, token, "assess_cve", map[string]any{"cve_id": "CVE-2024-6387"})
+	if isErr {
+		t.Fatalf("assess_cve error: %s", text)
+	}
+	if result["mode"] != "cve" {
+		t.Errorf("mode = %v, want cve", result["mode"])
+	}
+	advisory := asMap(t, result["advisory"])
+	if advisory["id"] != "CVE-2024-6387" {
+		t.Errorf("advisory id = %v", advisory["id"])
+	}
+	hosts := asSlice(t, result["hosts"])
+	if len(hosts) != 2 {
+		t.Fatalf("triage host count = %d, want 2", len(hosts))
+	}
+	summary := asMap(t, result["summary"])
+	if summary["total_hosts"] != float64(2) || summary["exploitable_now"] != float64(1) ||
+		summary["internal_only"] != float64(1) || summary["present_mitigated"] != float64(0) ||
+		summary["not_affected"] != float64(0) {
+		t.Errorf("summary = %+v", summary)
+	}
+
+	byHost := map[string]map[string]any{}
+	for _, entry := range hosts {
+		m := asMap(t, entry)
+		byHost[m["host_id"].(string)] = m
+	}
+
+	publicResult := byHost[public.ID]
+	if publicResult["verdict"] != "exploitable_now" {
+		t.Errorf("public verdict = %v, want exploitable_now", publicResult["verdict"])
+	}
+	amplifiers := asStrings(t, publicResult["amplifiers"])
+	if !containsValue(amplifiers, "public_unblocked") || !containsValue(amplifiers, "high_epss") {
+		t.Errorf("public amplifiers = %v", amplifiers)
+	}
+	if reasons := asStrings(t, publicResult["reasons"]); len(reasons) == 0 {
+		t.Error("public reasons are empty")
+	}
+	if remediation, _ := publicResult["remediation"].(string); !strings.Contains(remediation, "apt-get") {
+		t.Errorf("public remediation = %q", remediation)
+	}
+	if len(asSlice(t, publicResult["matched_assets"])) == 0 {
+		t.Error("public matched_assets are empty")
+	}
+
+	internal := byHost[host.ID]
+	if internal["verdict"] != "internal_only" {
+		t.Errorf("internal verdict = %v, want internal_only", internal["verdict"])
+	}
+	if reasons := asStrings(t, internal["reasons"]); len(reasons) == 0 {
+		t.Error("internal reasons are empty")
+	}
+
+	result, text, isErr = callTool(t, s, token, "assess_cve", map[string]any{
+		"package":    "openssl",
+		"version_lt": "3.0.13",
+	})
+	if isErr {
+		t.Fatalf("assess_cve zero-day error: %s", text)
+	}
+	if result["mode"] != "zero_day" {
+		t.Errorf("zero-day mode = %v, want zero_day", result["mode"])
+	}
+	zeroAdvisory := asMap(t, result["advisory"])
+	if zeroAdvisory["id"] != "zero_day" {
+		t.Errorf("zero-day advisory id = %v", zeroAdvisory["id"])
+	}
+	var containerPackageSeen bool
+	for _, entry := range asSlice(t, result["hosts"]) {
+		m := asMap(t, entry)
+		if m["host_id"] != host.ID {
+			continue
+		}
+		if m["verdict"] != "internal_only" {
+			t.Errorf("zero-day verdict = %v, want internal_only", m["verdict"])
+		}
+		for _, asset := range asSlice(t, m["matched_assets"]) {
+			if asMap(t, asset)["kind"] == "container_package" {
+				containerPackageSeen = true
+			}
+		}
+		if remediation, _ := m["remediation"].(string); remediation == "" {
+			t.Error("zero-day remediation is empty")
+		}
+	}
+	if !containerPackageSeen {
+		t.Error("zero-day matched no container package")
+	}
+
+	findHost := func(t *testing.T, result map[string]any, hostID string) map[string]any {
+		t.Helper()
+		for _, entry := range asSlice(t, result["hosts"]) {
+			m := asMap(t, entry)
+			if m["host_id"] == hostID {
+				return m
+			}
+		}
+		t.Fatalf("host %s missing from triage results", hostID)
+		return nil
+	}
+
+	result, text, isErr = callTool(t, s, token, "assess_cve", map[string]any{"image": "nginx:1.25"})
+	if isErr {
+		t.Fatalf("assess_cve image error: %s", text)
+	}
+	if result["mode"] != "zero_day" {
+		t.Errorf("image mode = %v, want zero_day", result["mode"])
+	}
+	imageHost := findHost(t, result, host.ID)
+	if imageHost["verdict"] != "internal_only" {
+		t.Errorf("image verdict = %v, want internal_only", imageHost["verdict"])
+	}
+	if remediation, _ := imageHost["remediation"].(string); !strings.Contains(remediation, "nginx:1.25") {
+		t.Errorf("image remediation = %q", remediation)
+	}
+
+	result, text, isErr = callTool(t, s, token, "assess_cve", map[string]any{"service": "redis-server"})
+	if isErr {
+		t.Fatalf("assess_cve service error: %s", text)
+	}
+	serviceHost := findHost(t, result, host.ID)
+	if serviceHost["verdict"] != "exploitable_now" {
+		t.Errorf("service verdict = %v, want exploitable_now", serviceHost["verdict"])
+	}
+
+	result, text, isErr = callTool(t, s, token, "assess_cve", map[string]any{"port": 6379})
+	if isErr {
+		t.Fatalf("assess_cve port error: %s", text)
+	}
+	portHost := findHost(t, result, host.ID)
+	if portHost["verdict"] != "exploitable_now" {
+		t.Errorf("port verdict = %v, want exploitable_now", portHost["verdict"])
+	}
+
+	for _, invalid := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"version_lt": "3.0.13"}, "version_lt requires package"},
+		{map[string]any{"port": 70000}, "port must be between"},
+	} {
+		if _, text, isErr = callTool(t, s, token, "assess_cve", invalid.args); !isErr || !strings.Contains(text, invalid.want) {
+			t.Errorf("assess_cve %v error = %q isError = %v", invalid.args, text, isErr)
+		}
+	}
+
+	_, text, isErr = callTool(t, s, token, "assess_cve", map[string]any{})
+	if !isErr || !strings.Contains(text, "at least one") {
+		t.Errorf("empty query error = %q isError = %v", text, isErr)
+	}
+}
+
 func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	s, st, a := newTestServer(t)
 	host, finding := seedHost(t, st)
@@ -486,7 +912,7 @@ func TestWriteTools(t *testing.T) {
 		t.Errorf("raw_token = %q, want vfe_ prefix", rawToken)
 	}
 	install, _ := result["install_command"].(string)
-	if !strings.Contains(install, rawToken) || !strings.Contains(install, "https://vulnfrog.test") {
+	if !strings.HasPrefix(install, "curl -fsSL https://vulnfrog.test/install.sh | sudo sh -s -- --enroll ") || !strings.HasSuffix(install, rawToken) {
 		t.Errorf("install_command = %q", install)
 	}
 	if result["hub_url"] != "https://vulnfrog.test" {
@@ -545,8 +971,12 @@ func TestWriteTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get host: %v", err)
 	}
-	if updated.FindingCounts.Critical != 1 || updated.PostureScore != 78 {
-		t.Errorf("after unsuppress counts = %+v score = %d", updated.FindingCounts, updated.PostureScore)
+	hostFindings, err := st.ListFindings(ctx, models.DefaultWorkspaceID, store.FindingFilter{HostID: host.ID})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	if updated.FindingCounts.Critical != 1 || updated.PostureScore != analyzer.ComputePostureScore(hostFindings) {
+		t.Errorf("after unsuppress counts = %+v score = %d, want %d", updated.FindingCounts, updated.PostureScore, analyzer.ComputePostureScore(hostFindings))
 	}
 
 	result, text, isErr = callTool(t, s, token, "upsert_alert_channel", map[string]any{

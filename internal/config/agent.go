@@ -10,26 +10,28 @@ import (
 )
 
 type AgentConfig struct {
-	HubURL          string            `yaml:"hub_url"`
-	AgentToken      string            `yaml:"agent_token"`
-	EnrollmentToken string            `yaml:"enrollment_token"`
-	Interval        time.Duration     `yaml:"interval"`
-	Heartbeat       time.Duration     `yaml:"heartbeat"`
-	TLSPaths        []string          `yaml:"tls_paths"`
-	TLSEndpoints    []string          `yaml:"tls_endpoints"`
-	DockerSocket    string            `yaml:"docker_socket"`
-	Tags            map[string]string `yaml:"tags"`
-	InsecureSkipTLS bool              `yaml:"insecure_skip_tls"`
+	HubURL            string            `yaml:"hub_url"`
+	AgentToken        string            `yaml:"agent_token"`
+	EnrollmentToken   string            `yaml:"enrollment_token"`
+	Interval          time.Duration     `yaml:"interval"`
+	InventoryInterval time.Duration     `yaml:"inventory_interval"`
+	Heartbeat         time.Duration     `yaml:"heartbeat"`
+	TLSPaths          []string          `yaml:"tls_paths"`
+	TLSEndpoints      []string          `yaml:"tls_endpoints"`
+	DockerSocket      string            `yaml:"docker_socket"`
+	Tags              map[string]string `yaml:"tags"`
+	InsecureSkipTLS   bool              `yaml:"insecure_skip_tls"`
 }
 
 func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
-		HubURL:       "http://127.0.0.1:8080",
-		Interval:     5 * time.Minute,
-		Heartbeat:    60 * time.Second,
-		TLSPaths:     []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"},
-		DockerSocket: "/var/run/docker.sock",
-		Tags:         map[string]string{},
+		HubURL:            "http://127.0.0.1:8080",
+		Interval:          5 * time.Minute,
+		InventoryInterval: 60 * time.Minute,
+		Heartbeat:         60 * time.Second,
+		TLSPaths:          []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"},
+		DockerSocket:      "/var/run/docker.sock",
+		Tags:              map[string]string{},
 	}
 }
 
@@ -70,6 +72,9 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	if src.Interval > 0 {
 		dst.Interval = src.Interval
 	}
+	if src.InventoryInterval > 0 {
+		dst.InventoryInterval = src.InventoryInterval
+	}
 	if src.Heartbeat > 0 {
 		dst.Heartbeat = src.Heartbeat
 	}
@@ -103,6 +108,11 @@ func applyAgentEnv(cfg *AgentConfig) {
 	if v := os.Getenv("VULNFROG_INTERVAL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.Interval = d
+		}
+	}
+	if v := os.Getenv("VULNFROG_INVENTORY_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.InventoryInterval = d
 		}
 	}
 	if v := os.Getenv("VULNFROG_HEARTBEAT"); v != "" {

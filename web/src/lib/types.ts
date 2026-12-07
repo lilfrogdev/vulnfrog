@@ -154,6 +154,35 @@ export interface CollectorStatus {
   duration_ms: number
 }
 
+export interface ProcessInfo {
+  pid: number
+  ppid: number
+  user: string
+  comm: string
+  args: string
+}
+
+export interface ServiceInfo {
+  unit: string
+  active_state: string
+  sub_state?: string
+  description?: string
+  pid?: number
+  process?: string
+  user?: string
+}
+
+export interface ContainerPackageInfo {
+  container_id: string
+  container_name: string
+  image: string
+  name: string
+  version: string
+  arch?: string
+  ecosystem: string
+  manager: string
+}
+
 export interface SnapshotFacts {
   host: {
     hostname: string
@@ -172,6 +201,11 @@ export interface SnapshotFacts {
   docker: DockerPosture
   packages: PackageInfo[]
   tls_certs: TLSCertInfo[]
+  processes?: ProcessInfo[]
+  services?: ServiceInfo[]
+  container_packages?: ContainerPackageInfo[]
+  snapshot_mode?: string
+  inventory_hash?: string
   collectors?: CollectorStatus[]
 }
 
@@ -349,4 +383,157 @@ export interface APIKey {
 export interface CreateAPIKeyResponse {
   api_key: APIKey
   raw_key: string
+}
+
+export type InventoryType = 'packages' | 'containers' | 'services'
+
+export interface InventoryPackage {
+  workspace_id: string
+  host_id: string
+  hostname: string
+  source: string
+  container_name?: string
+  name: string
+  version: string
+  arch?: string
+  ecosystem: string
+  manager: string
+  updated_at: string
+}
+
+export interface InventoryContainer {
+  workspace_id: string
+  host_id: string
+  hostname: string
+  container_id: string
+  name: string
+  image: string
+  state: string
+  running_as_root: boolean
+  privileged: boolean
+  docker_sock: boolean
+  host_network: boolean
+  ports: DockerPortBinding[]
+  public: boolean
+  updated_at: string
+}
+
+export interface InventoryService {
+  workspace_id: string
+  host_id: string
+  hostname: string
+  unit_name: string
+  process_name: string
+  user_name: string
+  active: boolean
+  public: boolean
+  ports: number[]
+  updated_at: string
+}
+
+export interface InventoryResponseMap {
+  packages: { type: 'packages'; items: InventoryPackage[]; total: number }
+  containers: { type: 'containers'; items: InventoryContainer[]; total: number }
+  services: { type: 'services'; items: InventoryService[]; total: number }
+}
+
+export type TrendRange = '7d' | '30d' | '90d'
+
+export interface PosturePoint {
+  id: string
+  workspace_id: string
+  recorded_at: string
+  posture_score: number
+  critical_count: number
+  high_count: number
+  medium_count: number
+  low_count: number
+  hosts_online: number
+  hosts_total: number
+  toxic_count: number
+}
+
+export interface TrendsResponse {
+  range: TrendRange
+  points: PosturePoint[]
+}
+
+export type TriageVerdict = 'exploitable_now' | 'internal_only' | 'present_mitigated' | 'not_affected'
+
+export interface TriageRequest {
+  cve_id?: string
+  package?: string
+  version_lt?: string
+  image?: string
+  service?: string
+  port?: number
+}
+
+export interface AdvisoryAffectedPackage {
+  name: string
+  ecosystem?: string
+  introduced?: string
+  fixed?: string
+  last_affected?: string
+  versions?: string[]
+}
+
+export interface TriageAdvisory {
+  id: string
+  aliases?: string[]
+  summary: string
+  severity: Severity
+  cvss_score?: number
+  cvss_vector?: string
+  attack_vector?: string
+  kev: boolean
+  kev_date_added?: string
+  epss_score?: number
+  epss_percentile?: number
+  fixed_versions?: string[]
+  affected_packages?: AdvisoryAffectedPackage[]
+  source?: string
+  auth_gated?: boolean
+}
+
+export interface TriageMatchedAsset {
+  kind: string
+  name: string
+  version?: string
+  fixed_version?: string
+  container_name?: string
+  image?: string
+  port?: number
+  bind_address?: string
+  firewall?: string
+}
+
+export interface TriageHostResult {
+  host_id: string
+  hostname: string
+  host_status: HostStatus
+  distro?: string
+  verdict: TriageVerdict
+  reasons: string[]
+  matched_assets: TriageMatchedAsset[]
+  amplifiers?: string[]
+  remediation?: string
+}
+
+export interface TriageSummary {
+  total_hosts: number
+  exploitable_now: number
+  internal_only: number
+  present_mitigated: number
+  not_affected: number
+}
+
+export interface TriageResponse {
+  mode: 'cve' | 'zero_day'
+  query: TriageRequest
+  advisory?: TriageAdvisory
+  summary: TriageSummary
+  hosts: TriageHostResult[]
+  evaluated_at: string
+  warnings?: string[]
 }

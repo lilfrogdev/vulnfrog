@@ -87,7 +87,7 @@ func cmdScan(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	facts := collectFacts(ctx, cfg)
+	facts := collectFacts(ctx, cfg, models.SnapshotModeFull)
 
 	if *jsonOut || !*submit {
 		if err := printJSON(facts); err != nil {
@@ -125,9 +125,11 @@ func cmdScan(args []string) int {
 	}
 
 	resp, err := client.SubmitSnapshot(ctx, SnapshotRequest{
-		CollectedAt: time.Now().UTC(),
-		Facts:       facts,
-		Tags:        cfg.Tags,
+		CollectedAt:   time.Now().UTC(),
+		Facts:         facts,
+		Tags:          cfg.Tags,
+		SnapshotMode:  facts.SnapshotMode,
+		InventoryHash: facts.InventoryHash,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "submit snapshot: %v\n", err)
@@ -146,6 +148,7 @@ func cmdRun(args []string) int {
 	enroll := fs.String("enroll", "", "enrollment token")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	interval := fs.Duration("interval", 5*time.Minute, "scan interval")
+	inventoryInterval := fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
 	heartbeat := fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
 	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
 	var tlsPaths, tlsEndpoints stringList
@@ -176,6 +179,9 @@ func cmdRun(args []string) int {
 	if set["interval"] {
 		cfg.Interval = *interval
 	}
+	if set["inventory-interval"] {
+		cfg.InventoryInterval = *inventoryInterval
+	}
 	if set["heartbeat"] {
 		cfg.Heartbeat = *heartbeat
 	}
@@ -190,6 +196,9 @@ func cmdRun(args []string) int {
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
+	}
+	if cfg.InventoryInterval <= 0 {
+		cfg.InventoryInterval = 60 * time.Minute
 	}
 	if cfg.Heartbeat <= 0 {
 		cfg.Heartbeat = 60 * time.Second
@@ -209,12 +218,18 @@ func cmdRun(args []string) int {
 func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	start := time.Now()
-	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, heartbeat %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.Heartbeat)
+	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat)
 
-	if resp, err := scanAndSubmit(ctx, cfg, client); err != nil {
+	var lastFullScan time.Time
+	lastPkgFingerprint := ""
+
+	// Startup scans always run full inventory.
+	if resp, err := scanAndSubmit(ctx, cfg, client, models.SnapshotModeFull); err != nil {
 		log.Printf("initial snapshot: %v", err)
 	} else {
 		log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
+		lastFullScan = time.Now()
+		lastPkgFingerprint = collectors.PackageDBFingerprint(nil)
 	}
 
 	heartbeatTicker := time.NewTicker(cfg.Heartbeat)
@@ -239,13 +254,33 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 				log.Printf("heartbeat: %v", err)
 			}
 		case <-scanTicker.C:
-			if resp, err := scanAndSubmit(ctx, cfg, client); err != nil {
-				log.Printf("snapshot: %v", err)
+			now := time.Now()
+			currHash := collectors.PackageDBFingerprint(nil)
+			mode := models.SnapshotModeFast
+			if shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
+				mode = models.SnapshotModeFull
+			}
+			if resp, err := scanAndSubmit(ctx, cfg, client, mode); err != nil {
+				log.Printf("%s snapshot: %v", mode, err)
 			} else {
-				log.Printf("snapshot %s submitted (posture %d)", resp.SnapshotID, resp.PostureScore)
+				log.Printf("%s snapshot %s submitted (posture %d)", mode, resp.SnapshotID, resp.PostureScore)
+				if mode == models.SnapshotModeFull {
+					lastFullScan = now
+				}
+				lastPkgFingerprint = currHash
 			}
 		}
 	}
+}
+
+func shouldRunFullInventory(now, lastFull time.Time, inventoryInterval time.Duration, prevHash, currHash string) bool {
+	if lastFull.IsZero() {
+		return true
+	}
+	if inventoryInterval > 0 && now.Sub(lastFull) >= inventoryInterval {
+		return true
+	}
+	return currHash != "" && currHash != prevHash
 }
 
 func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile string) error {
@@ -296,14 +331,16 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 	return nil
 }
 
-func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client) (SnapshotResponse, error) {
-	facts := collectFacts(ctx, cfg)
+func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string) (SnapshotResponse, error) {
+	facts := collectFacts(ctx, cfg, mode)
 	var resp SnapshotResponse
 	err := withRetry(ctx, func() error {
 		result, err := client.SubmitSnapshot(ctx, SnapshotRequest{
-			CollectedAt: time.Now().UTC(),
-			Facts:       facts,
-			Tags:        cfg.Tags,
+			CollectedAt:   time.Now().UTC(),
+			Facts:         facts,
+			Tags:          cfg.Tags,
+			SnapshotMode:  facts.SnapshotMode,
+			InventoryHash: facts.InventoryHash,
 		})
 		if err != nil {
 			return err
@@ -333,11 +370,12 @@ func withRetry(ctx context.Context, fn func() error) error {
 	return err
 }
 
-func collectFacts(ctx context.Context, cfg config.AgentConfig) models.SnapshotFacts {
+func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string) models.SnapshotFacts {
 	return collectors.CollectAll(ctx, collectors.Options{
 		DockerSocket: cfg.DockerSocket,
 		TLSPaths:     cfg.TLSPaths,
 		TLSEndpoints: cfg.TLSEndpoints,
+		Mode:         mode,
 	})
 }
 

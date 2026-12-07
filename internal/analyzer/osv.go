@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +23,7 @@ const (
 	osvBatchSize       = 100
 	osvCacheTTL        = 30 * time.Minute
 	osvDetailWorkers   = 6
-	osvDetailLimit     = 25
+	osvDetailLimit     = 100
 	osvMaxBodyBytes    = 8 << 20
 )
 
@@ -42,13 +43,25 @@ type OSVClient struct {
 	endpoint   string
 	httpClient *http.Client
 
-	mu    sync.RWMutex
-	cache map[string]osvCacheEntry
+	mu            sync.RWMutex
+	cache         map[string]osvCacheEntry
+	advisoryCache map[string]advisoryCacheEntry
+	rawDetails    map[string]osvDetailEntry
+}
+
+type osvDetailEntry struct {
+	vuln    osvVuln
+	expires time.Time
 }
 
 type osvCacheEntry struct {
 	vulns   []Vulnerability
 	expires time.Time
+}
+
+type advisoryCacheEntry struct {
+	advisory models.TriageAdvisory
+	expires  time.Time
 }
 
 type osvQuery struct {
@@ -94,8 +107,9 @@ type osvSeverityScore struct {
 }
 
 type osvAffected struct {
-	Package osvAffectedPackage `json:"package"`
-	Ranges  []osvRange         `json:"ranges"`
+	Package  osvAffectedPackage `json:"package"`
+	Ranges   []osvRange         `json:"ranges"`
+	Versions []string           `json:"versions"`
 }
 
 type osvAffectedPackage struct {
@@ -129,9 +143,11 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 		httpClient = &cp
 	}
 	return &OSVClient{
-		endpoint:   endpoint,
-		httpClient: httpClient,
-		cache:      make(map[string]osvCacheEntry),
+		endpoint:      endpoint,
+		httpClient:    httpClient,
+		cache:         make(map[string]osvCacheEntry),
+		advisoryCache: make(map[string]advisoryCacheEntry),
+		rawDetails:    make(map[string]osvDetailEntry),
 	}
 }
 
@@ -235,6 +251,41 @@ func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (
 	return out, batchErr
 }
 
+func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.TriageAdvisory, error) {
+	if c == nil {
+		return nil, fmt.Errorf("osv client is not configured")
+	}
+	vulnID = strings.TrimSpace(vulnID)
+	if vulnID == "" {
+		return nil, fmt.Errorf("empty advisory id")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := strings.ToUpper(vulnID)
+	now := time.Now()
+	c.mu.RLock()
+	entry, ok := c.advisoryCache[key]
+	c.mu.RUnlock()
+	if ok && now.Before(entry.expires) {
+		advisory := cloneTriageAdvisory(entry.advisory)
+		return &advisory, nil
+	}
+
+	vuln, err := c.fetchDetail(ctx, vulnID)
+	if err != nil {
+		return nil, err
+	}
+	advisory := advisoryFromOSVVuln(vuln, vulnID)
+	c.mu.Lock()
+	if c.advisoryCache == nil {
+		c.advisoryCache = make(map[string]advisoryCacheEntry)
+	}
+	c.advisoryCache[key] = advisoryCacheEntry{advisory: cloneTriageAdvisory(advisory), expires: now.Add(osvCacheTTL)}
+	c.mu.Unlock()
+	return &advisory, nil
+}
+
 func (c *OSVClient) batch(ctx context.Context, queries []osvQuery) ([][]osvVuln, error) {
 	payload := osvBatchRequest{Queries: make([]osvQuerySpec, len(queries))}
 	for i, q := range queries {
@@ -280,11 +331,16 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 	if len(ids) == 0 {
 		return out
 	}
+	now := time.Now()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, osvDetailWorkers)
 	for _, id := range ids {
 		id := id
+		if vuln, ok := c.cachedDetail(id, now); ok {
+			out[id] = vuln
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -298,6 +354,7 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 			if err != nil {
 				return
 			}
+			c.storeDetail(id, vuln, now)
 			mu.Lock()
 			out[id] = vuln
 			mu.Unlock()
@@ -305,6 +362,25 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 	}
 	wg.Wait()
 	return out
+}
+
+func (c *OSVClient) cachedDetail(id string, now time.Time) (osvVuln, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.rawDetails[id]
+	if !ok || !now.Before(entry.expires) {
+		return osvVuln{}, false
+	}
+	return entry.vuln, true
+}
+
+func (c *OSVClient) storeDetail(id string, vuln osvVuln, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rawDetails == nil {
+		c.rawDetails = make(map[string]osvDetailEntry)
+	}
+	c.rawDetails[id] = osvDetailEntry{vuln: vuln, expires: now.Add(osvCacheTTL)}
 }
 
 func (c *OSVClient) fetchDetail(ctx context.Context, id string) (osvVuln, error) {
@@ -703,4 +779,185 @@ func osvFixedVersion(v osvVuln, pkgName string) string {
 		}
 	}
 	return fallback
+}
+
+func advisoryFromOSVVuln(v osvVuln, fallbackID string) models.TriageAdvisory {
+	id := v.ID
+	if id == "" {
+		id = fallbackID
+	}
+	summary := v.Summary
+	if summary == "" && v.Details != "" {
+		summary = truncate(v.Details, 240)
+	}
+	score, vector := osvCVSS(v)
+	return models.TriageAdvisory{
+		ID:               id,
+		Aliases:          append([]string(nil), v.Aliases...),
+		Summary:          summary,
+		Severity:         osvSeverity(v),
+		CVSSScore:        score,
+		CVSSVector:       vector,
+		AttackVector:     attackVectorFromCVSS(vector),
+		FixedVersions:    osvFixedVersions(v.Affected),
+		AffectedPackages: osvAffectedPackages(v.Affected),
+		Source:           "osv",
+		AuthGated:        osvAuthGated(v, vector),
+	}
+}
+
+func osvAuthGated(v osvVuln, vector string) bool {
+	privileges := cvssMetrics(vector)["PR"]
+	if privileges != "L" && privileges != "H" {
+		return false
+	}
+	for _, affected := range v.Affected {
+		if isSSHPackageName(affected.Package.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSSHPackageName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	return name == "ssh" || name == "sshd" || strings.HasPrefix(name, "ssh-") || strings.HasPrefix(name, "openssh")
+}
+
+func osvCVSS(v osvVuln) (float64, string) {
+	for _, entry := range v.Severity {
+		raw := strings.TrimSpace(entry.Score)
+		if raw == "" {
+			continue
+		}
+		vector := strings.ToUpper(raw)
+		if strings.Contains(vector, "CVSS:4") {
+			continue
+		}
+		if strings.Contains(vector, "CVSS:3") || (strings.Contains(vector, "AV:") && !strings.Contains(vector, "CVSS:2")) {
+			if score, ok := cvssV3BaseScore(vector); ok {
+				return score, raw
+			}
+		}
+		if strings.Contains(vector, "CVSS:2") || strings.HasPrefix(vector, "AV:") {
+			if score, ok := cvssV2BaseScore(vector); ok {
+				return score, raw
+			}
+		}
+		if score, err := strconv.ParseFloat(vector, 64); err == nil {
+			return score, raw
+		}
+	}
+	return 0, ""
+}
+
+func attackVectorFromCVSS(vector string) string {
+	switch cvssMetrics(vector)["AV"] {
+	case "N":
+		return "network"
+	case "A":
+		return "adjacent"
+	case "L":
+		return "local"
+	case "P":
+		return "physical"
+	}
+	return "unknown"
+}
+
+func osvAffectedPackages(affected []osvAffected) []models.AdvisoryAffectedPackage {
+	out := make([]models.AdvisoryAffectedPackage, 0, len(affected))
+	seen := make(map[string]struct{})
+	add := func(pkg models.AdvisoryAffectedPackage) {
+		key := strings.Join([]string{
+			strings.ToLower(pkg.Name), strings.ToLower(pkg.Ecosystem), pkg.Introduced,
+			pkg.Fixed, pkg.LastAffected, strings.Join(pkg.Versions, ","),
+		}, "|")
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, pkg)
+	}
+	for _, entry := range affected {
+		name := entry.Package.Name
+		ecosystem := entry.Package.Ecosystem
+		versions := append([]string(nil), entry.Versions...)
+		if len(entry.Ranges) == 0 {
+			add(models.AdvisoryAffectedPackage{Name: name, Ecosystem: ecosystem, Versions: versions})
+			continue
+		}
+		for _, rng := range entry.Ranges {
+			introduced := ""
+			pending := false
+			flush := func(fixed, lastAffected string) {
+				add(models.AdvisoryAffectedPackage{
+					Name:         name,
+					Ecosystem:    ecosystem,
+					Introduced:   introduced,
+					Fixed:        fixed,
+					LastAffected: lastAffected,
+					Versions:     versions,
+				})
+				introduced = ""
+				pending = false
+			}
+			for _, event := range rng.Events {
+				switch {
+				case event.Introduced != "":
+					if pending {
+						flush("", "")
+					}
+					introduced = event.Introduced
+					pending = true
+				case event.Fixed != "":
+					flush(event.Fixed, "")
+				case event.LastAffected != "":
+					flush("", event.LastAffected)
+				}
+			}
+			if pending {
+				flush("", "")
+			}
+		}
+	}
+	return out
+}
+
+func osvFixedVersions(affected []osvAffected) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, entry := range affected {
+		for _, rng := range entry.Ranges {
+			for _, event := range rng.Events {
+				if event.Fixed == "" {
+					continue
+				}
+				if _, ok := seen[event.Fixed]; ok {
+					continue
+				}
+				seen[event.Fixed] = struct{}{}
+				out = append(out, event.Fixed)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cloneTriageAdvisory(advisory models.TriageAdvisory) models.TriageAdvisory {
+	out := advisory
+	out.Aliases = append([]string(nil), advisory.Aliases...)
+	out.FixedVersions = append([]string(nil), advisory.FixedVersions...)
+	if advisory.AffectedPackages != nil {
+		out.AffectedPackages = make([]models.AdvisoryAffectedPackage, len(advisory.AffectedPackages))
+		for i, affected := range advisory.AffectedPackages {
+			out.AffectedPackages[i] = affected
+			out.AffectedPackages[i].Versions = append([]string(nil), affected.Versions...)
+		}
+	}
+	return out
 }

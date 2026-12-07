@@ -16,6 +16,7 @@ agent:
   agent_token: ""        # normally persisted under /var/lib/vulnfrog
   enrollment_token: ""   # one-time token for first enrollment
   interval: 5m
+  inventory_interval: 60m
   heartbeat: 60s
   tls_paths:
     - "/etc/letsencrypt/live/*/fullchain.pem"

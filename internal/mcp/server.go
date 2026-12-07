@@ -27,12 +27,14 @@ const (
 type Options struct {
 	Store   store.Store
 	Auth    *auth.LocalAdminAuth
+	Triage  *analyzer.TriageEngine
 	BaseURL string
 }
 
 type Server struct {
 	store   store.Store
 	auth    *auth.LocalAdminAuth
+	triage  *analyzer.TriageEngine
 	baseURL string
 	tools   map[string]*tool
 	order   []string
@@ -50,8 +52,12 @@ func NewServer(opts Options) *Server {
 	s := &Server{
 		store:   opts.Store,
 		auth:    opts.Auth,
+		triage:  opts.Triage,
 		baseURL: strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
 		tools:   map[string]*tool{},
+	}
+	if s.triage == nil {
+		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
 	}
 	if s.baseURL == "" {
 		s.baseURL = "http://127.0.0.1:8080"
@@ -219,6 +225,31 @@ func (s *Server) registerTools() {
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
 		}),
 		run: s.listFindings,
+	})
+	s.add(&tool{
+		name:        "search_inventory",
+		description: "Search indexed packages, container images, active services, or running processes across the fleet.",
+		inputSchema: objectSchema(map[string]any{
+			"type":        enumSchema("Asset type to search.", "packages", "containers", "services", "processes"),
+			"query":       stringSchema("Case-insensitive substring matched against relevant asset fields."),
+			"host_id":     stringSchema("Only include results for this host ID."),
+			"public_only": boolSchema("Only include publicly exposed containers and services."),
+			"limit":       integerSchema("Maximum number of results to return, default 200.", 1),
+		}),
+		run: s.searchInventory,
+	})
+	s.add(&tool{
+		name:        "assess_cve",
+		description: "Assess whether a CVE/GHSA or Zero-Day package/image/service/port is present and exploitable across the fleet, returning a 4-tier per-host verdict (exploitable_now, internal_only, present_mitigated, not_affected), concrete evidence, amplifiers, and patch commands.",
+		inputSchema: objectSchema(map[string]any{
+			"cve_id":     stringSchema("CVE or GHSA identifier, for example CVE-2024-6387."),
+			"package":    stringSchema("Zero-Day or raw package name to match."),
+			"version_lt": stringSchema("Version ceiling for Zero-Day package mode; installed versions below it are vulnerable."),
+			"image":      stringSchema("Container image substring to match."),
+			"service":    stringSchema("Service or process name to match."),
+			"port":       integerSchema("Listening port to match.", 1),
+		}),
+		run: s.assessCVE,
 	})
 	s.add(&tool{
 		name:        "get_host_drift",
@@ -425,6 +456,161 @@ func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw js
 	return map[string]any{"entries": entries}, nil
 }
 
+func (s *Server) searchInventory(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Type       string `json:"type"`
+		Query      string `json:"query"`
+		HostID     string `json:"host_id"`
+		PublicOnly bool   `json:"public_only"`
+		Limit      int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	kind := strings.ToLower(strings.TrimSpace(args.Type))
+	if kind == "" {
+		kind = "packages"
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	filter := store.InventoryFilter{
+		HostID:     strings.TrimSpace(args.HostID),
+		Query:      args.Query,
+		PublicOnly: args.PublicOnly,
+		Limit:      limit,
+	}
+
+	switch kind {
+	case "packages":
+		items, err := s.store.SearchInventoryPackages(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": kind, "items": items, "total": len(items)}, nil
+	case "containers":
+		items, err := s.store.SearchInventoryContainers(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": kind, "items": items, "total": len(items)}, nil
+	case "services":
+		items, err := s.store.SearchInventoryServices(ctx, p.WorkspaceID, filter)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": kind, "items": items, "total": len(items)}, nil
+	case "processes":
+		items, err := s.searchProcesses(ctx, p.WorkspaceID, filter, limit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"type": kind, "items": items, "total": len(items)}, nil
+	default:
+		return nil, fmt.Errorf("invalid type %q: must be one of packages, containers, services, processes", args.Type)
+	}
+}
+
+func (s *Server) searchProcesses(ctx context.Context, workspaceID string, filter store.InventoryFilter, limit int) ([]map[string]any, error) {
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if filter.HostID != "" {
+		host, err := s.store.GetHost(ctx, workspaceID, filter.HostID)
+		if err != nil {
+			return nil, notFoundError(err, "host", filter.HostID)
+		}
+		hosts = []models.Host{*host}
+	}
+
+	items := make([]map[string]any, 0)
+	for _, host := range hosts {
+		if len(items) >= limit {
+			break
+		}
+		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		hostname := host.Hostname
+		if hostname == "" {
+			hostname = snapshot.Facts.Host.Hostname
+		}
+		for _, proc := range snapshot.Facts.Processes {
+			if len(items) >= limit {
+				break
+			}
+			if filter.Query != "" && !processMatchesQuery(proc, hostname, filter.Query) {
+				continue
+			}
+			items = append(items, map[string]any{
+				"host_id":  host.ID,
+				"hostname": hostname,
+				"pid":      proc.PID,
+				"ppid":     proc.PPID,
+				"user":     proc.User,
+				"comm":     proc.Comm,
+				"args":     proc.Args,
+			})
+		}
+	}
+	return items, nil
+}
+
+func (s *Server) assessCVE(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		CVEID     string `json:"cve_id"`
+		Package   string `json:"package"`
+		VersionLT string `json:"version_lt"`
+		Image     string `json:"image"`
+		Service   string `json:"service"`
+		Port      int    `json:"port"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.Port < 0 || args.Port > 65535 {
+		return nil, errors.New("port must be between 1 and 65535")
+	}
+	req := models.TriageRequest{
+		CVEID:     strings.TrimSpace(args.CVEID),
+		Package:   strings.TrimSpace(args.Package),
+		VersionLT: strings.TrimSpace(args.VersionLT),
+		Image:     strings.TrimSpace(args.Image),
+		Service:   strings.TrimSpace(args.Service),
+		Port:      args.Port,
+	}
+	if req.VersionLT != "" && req.Package == "" {
+		return nil, errors.New("version_lt requires package")
+	}
+	if req.CVEID == "" && req.Package == "" && req.Image == "" && req.Service == "" && req.Port <= 0 {
+		return nil, errors.New("at least one of cve_id, package, image, service, or port is required")
+	}
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			inputs = append(inputs, analyzer.TriageHostInput{Host: host})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snapshot})
+	}
+	return s.triage.Evaluate(ctx, req, inputs)
+}
+
 func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		HostID   string `json:"host_id"`
@@ -545,7 +731,7 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 		return nil, err
 	}
 
-	install := fmt.Sprintf("vulnfrog-agent run --hub %s --enroll %s", s.baseURL, rawToken)
+	install := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --enroll %s", s.baseURL, rawToken)
 	return map[string]any{
 		"token":           token,
 		"raw_token":       rawToken,
@@ -783,7 +969,7 @@ func (s *Server) recalcHost(ctx context.Context, workspaceID, hostID string) (*m
 		return nil, err
 	}
 	host.FindingCounts = counts
-	host.PostureScore = analyzer.ComputePostureScore(counts)
+	host.PostureScore = analyzer.ComputePostureScore(findings)
 	if err := s.store.UpsertHost(ctx, *host); err != nil {
 		return nil, err
 	}
@@ -911,6 +1097,15 @@ func surfaceMatchesQuery(entry models.AttackSurfaceEntry, query string) bool {
 		fmt.Sprintf("%d", entry.Port),
 	}, " "))
 	return strings.Contains(haystack, strings.ToLower(strings.TrimSpace(query)))
+}
+
+func processMatchesQuery(proc models.ProcessInfo, hostname, query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	haystack := strings.ToLower(strings.Join([]string{proc.Comm, proc.Args, proc.User, hostname}, " "))
+	return strings.Contains(haystack, q)
 }
 
 func objectSchema(properties map[string]any, required ...string) map[string]any {

@@ -113,16 +113,27 @@ func run(args []string) int {
 		}
 	}
 
-	var osv analyzer.OSVQuerier
+	var osvQuerier analyzer.OSVQuerier
+	var advisoryFetcher analyzer.AdvisoryFetcher
 	if cfg.EnableOSV {
-		osv = analyzer.NewOSVClient("", nil)
+		osvClient := analyzer.NewOSVClient("", nil)
+		osvQuerier = osvClient
+		advisoryFetcher = osvClient
 	}
-	anlz := analyzer.New(osv)
+	anlz := analyzer.New(osvQuerier)
 	alertRouter := alerts.NewRouter(st, nil)
+
+	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher}
+	if cfg.Demo {
+		triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
+		triageOpts.OfflineOnly = true
+	}
+	triageEngine := analyzer.NewTriageEngine(triageOpts)
 
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:   st,
 		Auth:    authenticator,
+		Triage:  triageEngine,
 		BaseURL: cfg.BaseURL,
 	})
 
@@ -133,14 +144,16 @@ func run(args []string) int {
 	}
 
 	apiSrv := api.NewServer(api.Options{
-		Store:      st,
-		Auth:       authenticator,
-		Analyzer:   anlz,
-		Alerts:     alertRouter,
-		BaseURL:    cfg.BaseURL,
-		DemoMode:   cfg.Demo,
-		MCPHandler: mcpSrv,
-		WebFS:      webFS,
+		Store:            st,
+		Auth:             authenticator,
+		Analyzer:         anlz,
+		Triage:           triageEngine,
+		Alerts:           alertRouter,
+		BaseURL:          cfg.BaseURL,
+		AgentDownloadURL: cfg.AgentDownloadURL,
+		DemoMode:         cfg.Demo,
+		MCPHandler:       mcpSrv,
+		WebFS:            webFS,
 	})
 
 	srv := &http.Server{

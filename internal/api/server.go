@@ -21,26 +21,30 @@ const (
 )
 
 type Options struct {
-	Store      store.Store
-	Auth       *auth.LocalAdminAuth
-	Analyzer   *analyzer.Analyzer
-	Alerts     *alerts.Router
-	BaseURL    string
-	DemoMode   bool
-	MCPHandler http.Handler
-	WebFS      fs.FS
+	Store            store.Store
+	Auth             *auth.LocalAdminAuth
+	Analyzer         *analyzer.Analyzer
+	Triage           *analyzer.TriageEngine
+	Alerts           *alerts.Router
+	BaseURL          string
+	AgentDownloadURL string
+	DemoMode         bool
+	MCPHandler       http.Handler
+	WebFS            fs.FS
 }
 
 type Server struct {
-	store      store.Store
-	auth       *auth.LocalAdminAuth
-	analyzer   *analyzer.Analyzer
-	alerts     *alerts.Router
-	baseURL    string
-	demoMode   bool
-	mcpHandler http.Handler
-	webFS      fs.FS
-	fileServer http.Handler
+	store            store.Store
+	auth             *auth.LocalAdminAuth
+	analyzer         *analyzer.Analyzer
+	triage           *analyzer.TriageEngine
+	alerts           *alerts.Router
+	baseURL          string
+	agentDownloadURL string
+	demoMode         bool
+	mcpHandler       http.Handler
+	webFS            fs.FS
+	fileServer       http.Handler
 }
 
 func NewServer(opts Options) *Server {
@@ -48,15 +52,28 @@ func NewServer(opts Options) *Server {
 	if an == nil {
 		an = analyzer.New(nil)
 	}
+	triage := opts.Triage
+	if triage == nil {
+		if opts.DemoMode {
+			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{
+				DemoFixtures: analyzer.DefaultDemoAdvisories(),
+				OfflineOnly:  true,
+			})
+		} else {
+			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
+		}
+	}
 	s := &Server{
-		store:      opts.Store,
-		auth:       opts.Auth,
-		analyzer:   an,
-		alerts:     opts.Alerts,
-		baseURL:    opts.BaseURL,
-		demoMode:   opts.DemoMode,
-		mcpHandler: opts.MCPHandler,
-		webFS:      opts.WebFS,
+		store:            opts.Store,
+		auth:             opts.Auth,
+		analyzer:         an,
+		triage:           triage,
+		alerts:           opts.Alerts,
+		baseURL:          opts.BaseURL,
+		agentDownloadURL: opts.AgentDownloadURL,
+		demoMode:         opts.DemoMode,
+		mcpHandler:       opts.MCPHandler,
+		webFS:            opts.WebFS,
 	}
 	if opts.WebFS != nil {
 		s.fileServer = http.FileServer(http.FS(opts.WebFS))
@@ -68,6 +85,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
@@ -85,6 +103,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteHost))
 	mux.HandleFunc("GET /api/v1/attack-surface", s.withUser(auth.ScopeRead, s.handleAttackSurface))
 	mux.HandleFunc("GET /api/v1/findings", s.withUser(auth.ScopeRead, s.handleListFindings))
+	mux.HandleFunc("GET /api/v1/inventory", s.withUser(auth.ScopeRead, s.handleInventory))
+	mux.HandleFunc("POST /api/v1/triage", s.withUser(auth.ScopeRead, s.handleTriage))
+	mux.HandleFunc("GET /api/v1/trends", s.withUser(auth.ScopeRead, s.handleTrends))
 	mux.HandleFunc("POST /api/v1/findings/suppress", s.withUser(auth.ScopeWrite, s.handleSuppressFinding))
 	mux.HandleFunc("POST /api/v1/findings/unsuppress", s.withUser(auth.ScopeWrite, s.handleUnsuppressFinding))
 	mux.HandleFunc("GET /api/v1/enrollment-tokens", s.withUser(auth.ScopeRead, s.handleListEnrollmentTokens))

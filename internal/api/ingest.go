@@ -138,9 +138,11 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 
 func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		CollectedAt time.Time            `json:"collected_at"`
-		Facts       models.SnapshotFacts `json:"facts"`
-		Tags        map[string]string    `json:"tags"`
+		CollectedAt   time.Time            `json:"collected_at"`
+		Facts         models.SnapshotFacts `json:"facts"`
+		Tags          map[string]string    `json:"tags"`
+		SnapshotMode  string               `json:"snapshot_mode"`
+		InventoryHash string               `json:"inventory_hash"`
 	}
 	if err := decodeBody(w, r, &req, snapshotBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -148,6 +150,20 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 	ctx := r.Context()
 	now := time.Now().UTC()
+
+	mode := strings.TrimSpace(req.SnapshotMode)
+	if mode == "" {
+		mode = strings.TrimSpace(req.Facts.SnapshotMode)
+	}
+	if mode == "" {
+		mode = models.SnapshotModeFull
+	}
+	hash := strings.TrimSpace(req.InventoryHash)
+	if hash == "" {
+		hash = strings.TrimSpace(req.Facts.InventoryHash)
+	}
+	req.Facts.SnapshotMode = mode
+	req.Facts.InventoryHash = hash
 
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
@@ -166,6 +182,22 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		prev = nil
+	}
+
+	// Carry forward slow-collector inventory when omitted by a fast scan or a failed collector.
+	if prev != nil {
+		if len(req.Facts.Packages) == 0 && len(prev.Facts.Packages) > 0 &&
+			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "packages")) {
+			req.Facts.Packages = prev.Facts.Packages
+		}
+		if len(req.Facts.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 &&
+			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "tls")) {
+			req.Facts.TLSCerts = refreshCertExpiry(prev.Facts.TLSCerts, now)
+		}
+		if len(req.Facts.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 &&
+			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "container_packages")) {
+			req.Facts.ContainerPackages = prev.Facts.ContainerPackages
+		}
 	}
 
 	collectedAt := req.CollectedAt
@@ -222,7 +254,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	counts := analyzer.CountOpenFindings(persisted)
-	score := analyzer.ComputePostureScore(counts)
+	score := analyzer.ComputePostureScore(persisted)
 	host.LatestSnapshotID = snap.ID
 	host.LastSnapshotAt = &now
 	host.LastHeartbeatAt = now
@@ -233,6 +265,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to update host")
 		return
 	}
+	s.recordFleetPosture(ctx, p.WorkspaceID, now)
 
 	if s.alerts != nil {
 		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -247,6 +280,67 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		"finding_counts": counts,
 		"drift_count":    len(res.Drift),
 	})
+}
+
+func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now time.Time) {
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return
+	}
+	open, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil {
+		return
+	}
+	point := models.PosturePoint{
+		WorkspaceID:  workspaceID,
+		RecordedAt:   now,
+		HostsTotal:   len(hosts),
+		PostureScore: 100,
+	}
+	if len(hosts) > 0 {
+		total := 0
+		for _, host := range hosts {
+			total += host.PostureScore
+			if host.Status == models.HostStatusOnline {
+				point.HostsOnline++
+			}
+		}
+		point.PostureScore = total / len(hosts)
+	}
+	counts := analyzer.CountOpenFindings(open)
+	point.CriticalCount = counts.Critical
+	point.HighCount = counts.High
+	point.MediumCount = counts.Medium
+	point.LowCount = counts.Low
+	for _, finding := range open {
+		if finding.Category == models.CategoryToxicCombo {
+			point.ToxicCount++
+		}
+	}
+	_ = s.store.RecordPostureHistory(ctx, point)
+}
+
+func collectorFailed(collectors []models.CollectorStatus, name string) bool {
+	for _, status := range collectors {
+		if status.Name == name {
+			return !status.OK
+		}
+	}
+	return false
+}
+
+// refreshCertExpiry clones carried-forward certs and recomputes expiry against now.
+func refreshCertExpiry(certs []models.TLSCertInfo, now time.Time) []models.TLSCertInfo {
+	out := make([]models.TLSCertInfo, len(certs))
+	copy(out, certs)
+	for i := range out {
+		if out[i].NotAfter.IsZero() {
+			continue
+		}
+		out[i].DaysRemaining = int(out[i].NotAfter.Sub(now).Hours() / 24)
+		out[i].Expired = now.After(out[i].NotAfter)
+	}
+	return out
 }
 
 func mergeTags(existing, incoming map[string]string) map[string]string {

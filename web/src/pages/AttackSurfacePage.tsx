@@ -4,7 +4,7 @@ import {
   ArrowUpRight,
   Box,
   ChevronDown,
-  Flame,
+  Route,
   Globe,
   Lock,
   Radar,
@@ -259,7 +259,7 @@ export function AttackSurfacePage({
                 [
                   { value: 'all', label: 'All' },
                   { value: 'exposed', label: 'Exposed Only' },
-                  { value: 'toxic', label: 'Toxic Only' },
+                  { value: 'toxic', label: 'Attack Paths' },
                 ] as { value: ExposureFilter; label: string }[]
               ).map((option) => {
                 const active = exposureFilter === option.value
@@ -316,7 +316,7 @@ export function AttackSurfacePage({
             <Stat label="Total Listeners" value={stats.total} tone="text-[var(--text)]" />
             <Stat label="Internet-Exposed" value={stats.exposed} tone="text-rose-600 dark:text-rose-400" />
             <Stat label="Blocked by Firewall" value={stats.blocked} tone="text-emerald-600 dark:text-emerald-400" />
-            <Stat label="Toxic Listeners" value={stats.toxic} tone="text-violet-600 dark:text-violet-400" />
+            <Stat label="Attack Path Listeners" value={stats.toxic} tone="text-rose-600 dark:text-rose-400" />
           </div>
 
           {filtered.length === 0 && !(error && entries.length === 0) ? (
@@ -445,9 +445,9 @@ export function AttackSurfacePage({
                             <div className="flex flex-wrap items-center gap-1.5">
                               <SeverityBadge severity={entry.exposure_risk} />
                               {entry.toxic ? (
-                                <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-[1px] text-[10.5px] font-medium leading-5 text-violet-600 dark:text-violet-300">
-                                  <Flame className="h-3 w-3" strokeWidth={2} />
-                                  Toxic
+                                <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-[1px] text-[10.5px] font-medium leading-5 text-rose-600 dark:text-rose-300">
+                                  <Route className="h-3 w-3" strokeWidth={2} />
+                                  Attack Path
                                 </span>
                               ) : null}
                             </div>

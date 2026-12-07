@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type JSX } from 'react'
 import { Check, Copy } from 'lucide-react'
+import { toast } from 'sonner'
 import { copyToClipboard } from '../lib/utils'
 
 export function CopyButton({
@@ -24,6 +25,7 @@ export function CopyButton({
   const handleCopy = async () => {
     if (!(await copyToClipboard(text))) return
     setCopied(true)
+    toast.success('Copied to clipboard')
     if (timer.current !== null) window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setCopied(false), 1800)
   }

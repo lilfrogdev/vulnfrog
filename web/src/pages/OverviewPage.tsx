@@ -5,16 +5,35 @@ import {
   ArrowUpRight,
   ChevronRight,
   Clock,
-  Flame,
+  Route,
   Plus,
   Radar,
   RefreshCw,
   Server,
   ShieldAlert,
   ShieldCheck,
+  TrendingUp,
 } from 'lucide-react'
+import {
+  Area,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+  type TooltipContentProps,
+} from 'recharts'
 import { api } from '../lib/api'
-import type { Finding, FleetOverview, HostStatus, Severity } from '../lib/types'
+import type {
+  Finding,
+  FleetOverview,
+  HostStatus,
+  PosturePoint,
+  Severity,
+  TrendRange,
+} from '../lib/types'
 import { relativeTime } from '../lib/utils'
 import { CategoryBadge, PostureRing, SeverityBadge, StatusBadge } from '../components/Badges'
 import { EmptyState } from '../components/EmptyState'
@@ -52,6 +71,215 @@ function postureLabel(score: number): { label: string; tone: string } {
   if (score >= 80) return { label: 'Strong posture', tone: 'text-emerald-600 dark:text-emerald-400' }
   if (score >= 60) return { label: 'Needs attention', tone: 'text-amber-600 dark:text-amber-400' }
   return { label: 'At risk', tone: 'text-rose-600 dark:text-rose-400' }
+}
+
+const TREND_RANGES: TrendRange[] = ['7d', '30d', '90d']
+
+const TREND_LEGEND = [
+  { key: 'posture', label: 'Posture score', dot: 'bg-emerald-500' },
+  { key: 'critical', label: 'Critical', dot: 'bg-rose-500' },
+  { key: 'high', label: 'High', dot: 'bg-orange-500' },
+]
+
+function shortDate(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+}
+
+function TrendTooltip({ active, payload, label }: TooltipContentProps): JSX.Element | null {
+  if (!active || !payload || payload.length === 0) return null
+  return (
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 shadow-lg">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">
+        {String(label ?? '')}
+      </p>
+      <div className="mt-1 space-y-0.5">
+        {payload.map((entry) => (
+          <div key={String(entry.dataKey)} className="flex items-center justify-between gap-5 text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: entry.color }}
+                aria-hidden="true"
+              />
+              {entry.name}
+            </span>
+            <span className="font-medium tabular-nums text-[var(--text)]">{String(entry.value ?? '')}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function TrendCard({ refreshKey, reloadToken }: { refreshKey: number; reloadToken: number }): JSX.Element {
+  const [range, setRange] = useState<TrendRange>('30d')
+  const [points, setPoints] = useState<PosturePoint[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    api
+      .trends(range)
+      .then((response) => {
+        if (!cancelled) setPoints(response.points ?? [])
+      })
+      .catch(() => {
+        // Trend history is supplementary; a failure must never break the overview.
+        if (!cancelled) setPoints([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [range, refreshKey, reloadToken])
+
+  const chartData = points.map((point) => ({
+    label: shortDate(point.recorded_at),
+    posture: point.posture_score,
+    critical: point.critical_count,
+    high: point.high_count,
+  }))
+
+  return (
+    <section className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <TrendingUp className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={1.75} />
+            <h3 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text)]">
+              Findings &amp; Posture Trend
+            </h3>
+          </div>
+          <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+            Posture score against critical and high findings over time.
+          </p>
+        </div>
+        <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+          {TREND_RANGES.map((option) => {
+            const active = range === option
+            return (
+              <button
+                key={option}
+                type="button"
+                onClick={() => setRange(option)}
+                aria-pressed={active}
+                className={[
+                  'rounded-md px-2.5 py-[5px] text-[11.5px] font-medium tabular-nums transition-colors',
+                  active
+                    ? 'border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text)]',
+                ].join(' ')}
+              >
+                {option}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 pt-3">
+        {TREND_LEGEND.map((item) => (
+          <span key={item.key} className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+            <span className={`h-1.5 w-1.5 rounded-full ${item.dot}`} aria-hidden="true" />
+            {item.label}
+          </span>
+        ))}
+      </div>
+
+      <div className="w-full min-w-0 px-2 pb-3 pt-2 sm:px-3">
+        {points.length === 0 ? (
+          <div className="flex h-[220px] flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/50 text-center">
+            <TrendingUp className="h-5 w-5 text-[var(--text-muted)]" strokeWidth={1.5} />
+            <p className="mt-2 text-[12px] font-medium text-[var(--text-secondary)]">
+              {loading ? 'Loading trend history…' : 'No trend history yet'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+              {loading ? 'Fetching posture snapshots.' : 'Trend history will populate as snapshots arrive.'}
+            </p>
+          </div>
+        ) : (
+          <div className={loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+            <ResponsiveContainer width="100%" height={220} minWidth={0}>
+              <ComposedChart data={chartData} margin={{ top: 8, right: 8, bottom: 0, left: -14 }}>
+                <defs>
+                  <linearGradient id="postureTrendFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#10b981" stopOpacity={0.32} />
+                    <stop offset="100%" stopColor="#10b981" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={28}
+                  tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
+                  dy={4}
+                />
+                <YAxis
+                  yAxisId="left"
+                  domain={[0, 100]}
+                  tickLine={false}
+                  axisLine={false}
+                  width={40}
+                  tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  allowDecimals={false}
+                  tickLine={false}
+                  axisLine={false}
+                  width={30}
+                  tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
+                />
+                <Tooltip
+                  content={(props) => <TrendTooltip {...props} />}
+                  cursor={{ stroke: 'var(--border-strong)', strokeWidth: 1 }}
+                />
+                <Area
+                  yAxisId="left"
+                  type="monotone"
+                  dataKey="posture"
+                  name="Posture score"
+                  stroke="#10b981"
+                  strokeWidth={2}
+                  fill="url(#postureTrendFill)"
+                  dot={false}
+                  activeDot={{ r: 3, strokeWidth: 0 }}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="critical"
+                  name="Critical"
+                  stroke="#f43f5e"
+                  strokeWidth={1.75}
+                  dot={false}
+                  activeDot={{ r: 3, strokeWidth: 0 }}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="high"
+                  name="High"
+                  stroke="#f97316"
+                  strokeWidth={1.75}
+                  dot={false}
+                  activeDot={{ r: 3, strokeWidth: 0 }}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
+    </section>
+  )
 }
 
 function MetricCard({ label, icon, children }: { label: string; icon: ReactNode; children: ReactNode }): JSX.Element {
@@ -275,19 +503,21 @@ export function OverviewPage({
           </div>
           <div className="mt-2.5">
             {data.toxic_combo_count > 0 ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-[2px] text-[10.5px] font-medium text-violet-600 dark:text-violet-300">
-                <Flame className="h-3 w-3" strokeWidth={2} />
-                {data.toxic_combo_count} toxic {data.toxic_combo_count === 1 ? 'combo' : 'combos'}
+              <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-[2px] text-[10.5px] font-medium text-rose-600 dark:text-rose-300">
+                <Route className="h-3 w-3" strokeWidth={2} />
+                {data.toxic_combo_count} attack {data.toxic_combo_count === 1 ? 'path' : 'paths'}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-[2px] text-[10.5px] font-medium text-emerald-600 dark:text-emerald-300">
                 <ShieldCheck className="h-3 w-3" strokeWidth={2} />
-                No toxic combos
+                No attack paths
               </span>
             )}
           </div>
         </MetricCard>
       </div>
+
+      <TrendCard refreshKey={refreshKey} reloadToken={reloadToken} />
 
       <div className="grid gap-5 xl:grid-cols-3">
         <div className="space-y-5 xl:col-span-2">
@@ -301,7 +531,7 @@ export function OverviewPage({
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  Toxic combinations first, then highest severity.
+                  Attack paths first, then highest severity.
                 </p>
               </div>
               <button
@@ -321,7 +551,7 @@ export function OverviewPage({
                 </span>
                 <p className="text-[13px] font-medium text-[var(--text)]">No priority findings</p>
                 <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                  No toxic combinations or high-severity issues are open across the fleet.
+                  No attack paths or high-severity issues are open across the fleet.
                 </p>
               </div>
             ) : (
@@ -361,9 +591,9 @@ export function OverviewPage({
                               {finding.toxic_factors.slice(0, 2).map((factor, index) => (
                                 <span
                                   key={`${factor}-${index}`}
-                                  className="inline-flex max-w-[240px] items-center gap-1 rounded-md border border-violet-500/25 bg-violet-500/[0.07] px-1.5 py-[1px] text-[10px] font-medium text-violet-600 dark:text-violet-300"
+                                  className="inline-flex max-w-[240px] items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/[0.07] px-1.5 py-[1px] text-[10px] font-medium text-rose-600 dark:text-rose-300"
                                 >
-                                  <Flame className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+                                  <Route className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
                                   <span className="truncate">{factor}</span>
                                 </span>
                               ))}

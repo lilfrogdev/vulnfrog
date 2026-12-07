@@ -322,6 +322,72 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestShouldRunFullInventory(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	hour := time.Hour
+
+	cases := []struct {
+		name     string
+		lastFull time.Time
+		interval time.Duration
+		prevHash string
+		currHash string
+		want     bool
+	}{
+		{"never scanned", time.Time{}, hour, "", "hash-a", true},
+		{"interval elapsed", now.Add(-hour), hour, "hash-a", "hash-a", true},
+		{"interval not elapsed", now.Add(-time.Minute), hour, "hash-a", "hash-a", false},
+		{"package database changed", now.Add(-time.Minute), hour, "hash-a", "hash-b", true},
+		{"package database appeared", now.Add(-time.Minute), hour, "", "hash-a", true},
+		{"package database missing", now.Add(-time.Minute), hour, "hash-a", "", false},
+		{"both missing", now.Add(-time.Minute), hour, "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRunFullInventory(now, tc.lastFull, tc.interval, tc.prevHash, tc.currHash); got != tc.want {
+				t.Fatalf("shouldRunFullInventory() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSnapshotRequestJSONModeAndHash(t *testing.T) {
+	req := SnapshotRequest{
+		CollectedAt:   time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+		Facts:         models.SnapshotFacts{Host: models.HostMetadata{Hostname: "web-01"}},
+		Tags:          map[string]string{"env": "prod"},
+		SnapshotMode:  models.SnapshotModeFast,
+		InventoryHash: "0123456789abcdef01234567",
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"snapshot_mode":"fast"`) {
+		t.Errorf("json missing snapshot_mode: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"inventory_hash":"0123456789abcdef01234567"`) {
+		t.Errorf("json missing inventory_hash: %s", raw)
+	}
+
+	var decoded SnapshotRequest
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if decoded.SnapshotMode != models.SnapshotModeFast || decoded.InventoryHash != req.InventoryHash {
+		t.Fatalf("decoded mode/hash = %q/%q, want %q/%q",
+			decoded.SnapshotMode, decoded.InventoryHash, req.SnapshotMode, req.InventoryHash)
+	}
+
+	empty, err := json.Marshal(SnapshotRequest{})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(empty), "snapshot_mode") || strings.Contains(string(empty), "inventory_hash") {
+		t.Errorf("omitempty fields leaked: %s", empty)
+	}
+}
+
 func TestNewClientHandlesNonTransportDefault(t *testing.T) {
 	original := http.DefaultTransport
 	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) {

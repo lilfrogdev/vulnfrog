@@ -22,6 +22,13 @@ type FindingFilter struct {
 	Limit    int
 }
 
+type InventoryFilter struct {
+	HostID     string
+	Query      string
+	PublicOnly bool
+	Limit      int
+}
+
 type Store interface {
 	Close() error
 
@@ -87,4 +94,12 @@ type Store interface {
 	CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error
 	ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error)
 	GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error)
+
+	// Fleet Inventory & Posture History
+	ReplaceHostInventory(ctx context.Context, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error
+	SearchInventoryPackages(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryPackage, error)
+	SearchInventoryContainers(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryContainer, error)
+	SearchInventoryServices(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryService, error)
+	RecordPostureHistory(ctx context.Context, point models.PosturePoint) error
+	ListPostureHistory(ctx context.Context, workspaceID string, since time.Time, limit int) ([]models.PosturePoint, error)
 }

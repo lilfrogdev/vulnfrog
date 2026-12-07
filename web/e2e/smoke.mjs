@@ -106,7 +106,9 @@ async function run() {
       if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`)
     })
     page.on('requestfailed', (req) => {
-      errors.push(`requestfailed: ${req.method()} ${req.url()} (${req.failure()?.errorText || 'unknown'})`)
+      const reason = req.failure()?.errorText || 'unknown'
+      if (reason === 'net::ERR_ABORTED') return
+      errors.push(`requestfailed: ${req.method()} ${req.url()} (${reason})`)
     })
     page.on('response', (res) => {
       if (res.status() >= 400) {
@@ -114,24 +116,96 @@ async function run() {
       }
     })
 
-    // 1. Login via UI form
+    // 1. Login + Overview, wait for both overview and trend chart requests
     await page.goto(baseURL, { waitUntil: 'networkidle' })
     await page.locator('input[type="email"]').fill('admin@vulnfrog.local')
     await page.locator('input[type="password"]').fill('vulnfrog-demo')
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/v1/overview') && r.status() === 200),
+      page.waitForResponse((r) => r.url().includes('/api/v1/trends') && r.status() === 200),
       page.locator('button[type="submit"]').click(),
     ])
     await page.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
     await page.getByText('prod-db-edge-2').first().waitFor({ timeout: 10000 })
+    await page.getByRole('heading', { name: /Findings & Posture Trend/i }).waitFor({ timeout: 10000 })
+    for (const range of ['7d', '90d']) {
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().includes('/api/v1/trends') && r.url().includes(`range=${range}`) && r.status() === 200,
+        ),
+        page.getByRole('button', { name: range, exact: true }).click(),
+      ])
+    }
 
-    // 2. Attack Surface
+    // 2. Inventory tabs + search filtering
+    await page.getByRole('link', { name: 'Inventory', exact: true }).click()
+    await page.waitForURL('**/inventory')
+    await page.getByRole('heading', { name: 'Fleet Inventory' }).waitFor({ timeout: 10000 })
+    const packagesPanel = page.getByRole('tabpanel', { name: /Packages/i })
+    const containersPanel = page.getByRole('tabpanel', { name: /Containers/i })
+    const servicesPanel = page.getByRole('tabpanel', { name: /Services/i })
+    await packagesPanel.getByText(/openssh-server|openssl/).first().waitFor({ timeout: 10000 })
+
+    await page.getByRole('tab', { name: /Containers/i }).click()
+    await containersPanel.getByText('api-gateway').first().waitFor({ timeout: 10000 })
+
+    await page.getByRole('tab', { name: /Services/i }).click()
+    await servicesPanel.getByText('sshd').first().waitFor({ timeout: 10000 })
+
+    await page.getByRole('tab', { name: /Packages/i }).click()
+    const inventorySearch = page.getByLabel('Search inventory')
+    await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/v1/inventory') &&
+          r.url().includes('type=packages') &&
+          r.url().includes('q=openssh') &&
+          r.status() === 200,
+      ),
+      inventorySearch.fill('openssh'),
+    ])
+    await packagesPanel.getByText('openssh-server').first().waitFor({ timeout: 10000 })
+    await packagesPanel.getByText('nginx', { exact: true }).first().waitFor({ state: 'hidden', timeout: 10000 })
+    assert.equal(
+      await packagesPanel.getByText('nginx', { exact: true }).count(),
+      0,
+      'inventory search should filter out non-matching packages',
+    )
+    await inventorySearch.fill('')
+    await packagesPanel.getByText('nginx', { exact: true }).first().waitFor({ timeout: 10000 })
+
+    // 3. Attack Surface
     await page.getByRole('link', { name: 'Attack Surface' }).click()
     await page.waitForURL('**/attack-surface')
     await page.getByRole('heading', { name: 'Attack Surface' }).first().waitFor({ timeout: 10000 })
     await page.locator('tbody').getByText('prod-api-1').first().waitFor({ timeout: 10000 })
 
-    // 3. Findings + Drawer
+    // 4. CVE Triage: CVE example then zero-day package mode
+    await page.getByRole('link', { name: 'CVE Triage', exact: true }).click()
+    await page.waitForURL('**/triage')
+    await page.getByRole('heading', { name: /CVE & Zero-Day Triage/i }).waitFor({ timeout: 10000 })
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().endsWith('/api/v1/triage') && r.request().method() === 'POST' && r.status() === 200,
+      ),
+      page.getByRole('button', { name: 'CVE-2024-6387', exact: true }).click(),
+    ])
+    await page.getByText(/OpenSSH regreSSHion/i).first().waitFor({ timeout: 10000 })
+    await page.getByText('Exploitable Now').first().waitFor({ timeout: 10000 })
+    await page.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
+
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().endsWith('/api/v1/triage') && r.request().method() === 'POST' && r.status() === 200,
+      ),
+      page.getByRole('button', { name: 'openssl', exact: true }).click(),
+    ])
+    await page.getByText(/OpenSSH regreSSHion/i).waitFor({ state: 'hidden', timeout: 10000 })
+    await page.getByRole('heading', { name: 'Per-host verdicts' }).waitFor({ timeout: 10000 })
+    assert.equal(await page.locator('#triage-package').inputValue(), 'openssl')
+    await page.locator('article').first().waitFor({ timeout: 10000 })
+
+    // 5. Findings + Drawer
     await page.getByRole('link', { name: 'Findings' }).click()
     await page.waitForURL('**/findings')
     await page.getByRole('heading', { name: 'Findings' }).first().waitFor({ timeout: 10000 })
@@ -140,22 +214,41 @@ async function run() {
     await firstRow.click()
     await page.getByText('Remediation').first().waitFor({ timeout: 5000 })
     await page.keyboard.press('Escape')
+    await page.getByText('Remediation').first().waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 4. Hosts + Enroll modal + Host Detail tabs
+    // 6. Hosts + Enroll modal (create invite, tab switching, collapsible)
     await page.getByRole('link', { name: 'Hosts' }).click()
     await page.waitForURL('**/hosts')
     await page.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
     await page.getByRole('button', { name: 'Enroll Host' }).first().click()
-    await page.getByRole('heading', { name: /Enroll/i }).first().waitFor({ timeout: 5000 })
+    await page.getByRole('heading', { name: /Enroll a host/i }).waitFor({ timeout: 5000 })
+    await page.locator('#enroll-host-label').fill('smoke-server')
+    await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/v1/enrollment-tokens') && r.request().method() === 'POST' && r.ok(),
+      ),
+      page.getByRole('button', { name: /Create invite/i }).click(),
+    ])
+    await page.getByText('One-time invite ready').waitFor({ timeout: 5000 })
+    await page.getByRole('tab', { name: /Run on server/i }).waitFor({ timeout: 5000 })
+    await page.getByText(/curl -fsSL/).first().waitFor({ timeout: 5000 })
+    await page.getByRole('tab', { name: /Ask your agent/i }).click()
+    await page.getByText(/Install and enroll vulnfrog-agent/i).first().waitFor({ timeout: 5000 })
+    await page.getByRole('tab', { name: /Run on server/i }).click()
+    await page.getByRole('button', { name: /What does this script do\?/i }).click()
+    await page.getByText(/Detects your CPU architecture/i).waitFor({ timeout: 5000 })
     await page.keyboard.press('Escape')
+    await page.getByRole('heading', { name: /Enroll a host/i }).waitFor({ state: 'hidden', timeout: 5000 })
 
+    // 7. Host Detail across all six tabs
     await page.goto(`${baseURL}/hosts/hst_demo_prod_api_1`, { waitUntil: 'networkidle' })
     await page.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
-    for (const tab of ['Ports & Firewall', 'Docker', 'Packages & CVEs', 'TLS Certificates', 'Drift']) {
+    for (const tab of ['Overview', 'Ports & Firewall', 'Docker', 'Packages & CVEs', 'TLS Certificates', 'Drift']) {
       await page.getByRole('button', { name: new RegExp(tab, 'i') }).first().click()
     }
 
-    // 5. Alerts & Policy tabs
+    // 8. Alerts & Policy tabs
     await page.getByRole('link', { name: 'Alerts & Policy' }).click()
     await page.waitForURL('**/alerts')
     await page.getByRole('heading', { name: 'Alerts & Policy' }).first().waitFor({ timeout: 10000 })
@@ -163,13 +256,24 @@ async function run() {
     await page.getByText('Alert routing').first().waitFor({ timeout: 5000 })
     await page.getByRole('button', { name: /Delivery Log/i }).click()
 
-    // 6. MCP & API Keys
+    // 9. MCP & API Keys
     await page.getByRole('link', { name: 'MCP & API Keys' }).click()
     await page.waitForURL('**/mcp')
     await page.getByText('demo-mcp-key').first().waitFor({ timeout: 10000 })
 
+    const installScript = await fetch(`${baseURL}/install.sh`)
+    assert.equal(installScript.status, 200, 'GET /install.sh should return 200')
+    assert.match(
+      installScript.headers.get('content-type') || '',
+      /text\/x-shellscript/i,
+      'GET /install.sh should be served as a shell script',
+    )
+    assert.ok((await installScript.text()).includes('vulnfrog-agent'), 'install.sh should reference vulnfrog-agent')
+
     assert.deepEqual(errors, [], `UI smoke test encountered runtime/network errors:\n${errors.join('\n')}`)
-    console.log('UI smoke test passed: all 7 routes + interactive drawers/modals/tabs rendered with 0 errors.')
+    console.log(
+      'UI smoke test passed: all 9 routes + interactive v0.2 flows (trends, inventory tabs/search, triage, enroll, drawers) with 0 errors.',
+    )
   } catch (err) {
     if (hubLogs.length > 0) {
       console.error('--- vulnfrog-hub logs ---\n' + hubLogs.join(''))

@@ -767,8 +767,8 @@ export function HostDetailPage({
                       {row.port}
                       <span className="text-[var(--text-muted)]">/{row.protocol}</span>
                       {row.toxic ? (
-                        <span className="ml-1.5 rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase text-violet-600 dark:text-violet-300">
-                          toxic
+                        <span className="ml-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-1 py-0.5 text-[9px] uppercase text-rose-600 dark:text-rose-300">
+                          attack path
                         </span>
                       ) : null}
                     </td>

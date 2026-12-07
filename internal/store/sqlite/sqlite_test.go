@@ -861,3 +861,477 @@ func TestReplaceHostFindingsDeduplicatesFingerprints(t *testing.T) {
 		t.Fatalf("stored findings = %d, want 2", count)
 	}
 }
+
+func TestCreateSnapshotMaterializesInventory(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	collected := ts(2026, 8, 1, 9, 0, 0)
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.1", Arch: "amd64", Ecosystem: "deb", Manager: "apt"},
+			{Name: "", Version: "skip-me"},
+		},
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "web", Image: "nginx:1.25", Name: "lodash", Version: "4.17.21", Ecosystem: "npm", Manager: "npm"},
+		},
+		Docker: models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{
+				{ID: "c1", Name: "web", Image: "nginx:1.25", State: "running", RunningAsRoot: true, Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}}},
+				{ID: "c2", Name: "db", Image: "postgres:16", State: "running", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 5432, ContainerPort: 5432, Protocol: "tcp"}}},
+				{ID: "c3", Name: "cache", Image: "redis:7", State: "running", Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 6379, ContainerPort: 6379, Protocol: "tcp"}}},
+			},
+		},
+		Services: []models.ServiceInfo{
+			{Unit: "ssh.service", ActiveState: "active", PID: 100, Process: "/usr/sbin/sshd"},
+			{Unit: "node-app.service", ActiveState: "active", Process: "/usr/bin/node"},
+			{Unit: "redis-server.service", ActiveState: "inactive"},
+		},
+		Ports: []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "docker-proxy", Public: true, ContainerID: "c1", ContainerName: "web"},
+			{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 3000, Process: "node", Public: false},
+			{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 6379, Process: "redis-server", Public: false},
+		},
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_1", WorkspaceID: ws, HostID: "host_1", CollectedAt: collected, Facts: facts}); err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+
+	packages, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(packages) != 2 {
+		t.Fatalf("materialized packages = %+v, %v", packages, err)
+	}
+	if packages[0].Name != "lodash" || packages[0].Source != "container" || packages[0].ContainerName != "web" {
+		t.Fatalf("unexpected container package: %+v", packages[0])
+	}
+	if packages[0].Hostname != "alpha" {
+		t.Fatalf("hostname fallback not applied: %+v", packages[0])
+	}
+	if packages[1].Name != "openssl" || packages[1].Source != "host" || packages[1].Version != "3.0.1" {
+		t.Fatalf("unexpected host package: %+v", packages[1])
+	}
+	assertTime(t, "package updated_at", packages[1].UpdatedAt, collected)
+
+	containers, err := s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{})
+	if err != nil || len(containers) != 3 {
+		t.Fatalf("materialized containers = %+v, %v", containers, err)
+	}
+	byName := map[string]models.InventoryContainer{}
+	for _, c := range containers {
+		byName[c.Name] = c
+		if c.Ports == nil {
+			t.Fatalf("container ports not initialized: %+v", c)
+		}
+	}
+	if !byName["web"].Public {
+		t.Fatalf("web container not public despite public matching socket: %+v", byName["web"])
+	}
+	if !byName["db"].Public || len(byName["db"].Ports) != 1 || byName["db"].Ports[0].HostIP != "0.0.0.0" {
+		t.Fatalf("db container public/ports wrong: %+v", byName["db"])
+	}
+	if byName["cache"].Public {
+		t.Fatalf("loopback container marked public: %+v", byName["cache"])
+	}
+	if !byName["web"].RunningAsRoot {
+		t.Fatalf("container flags not persisted: %+v", byName["web"])
+	}
+
+	publicContainers, err := s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{PublicOnly: true})
+	if err != nil || len(publicContainers) != 2 {
+		t.Fatalf("public containers = %+v, %v", publicContainers, err)
+	}
+
+	services, err := s.SearchInventoryServices(ctx, ws, store.InventoryFilter{})
+	if err != nil || len(services) != 3 {
+		t.Fatalf("materialized services = %+v, %v", services, err)
+	}
+	if services[0].UnitName != "ssh.service" || !services[0].Public || !services[0].Active {
+		t.Fatalf("ssh service wrong: %+v", services[0])
+	}
+	if services[0].ProcessName != "sshd" || len(services[0].Ports) != 1 || services[0].Ports[0] != 22 {
+		t.Fatalf("ssh service port correlation wrong: %+v", services[0])
+	}
+	if services[1].UnitName != "node-app.service" || len(services[1].Ports) != 1 || services[1].Ports[0] != 3000 {
+		t.Fatalf("node service port correlation wrong: %+v", services[1])
+	}
+	if services[2].UnitName != "redis-server.service" || len(services[2].Ports) != 1 || services[2].Ports[0] != 6379 || services[2].Active {
+		t.Fatalf("redis service unit correlation wrong: %+v", services[2])
+	}
+	publicServices, err := s.SearchInventoryServices(ctx, ws, store.InventoryFilter{PublicOnly: true})
+	if err != nil || len(publicServices) != 1 || publicServices[0].UnitName != "ssh.service" {
+		t.Fatalf("public services = %+v, %v", publicServices, err)
+	}
+
+	next := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "curl", Version: "8.0.1", Ecosystem: "deb", Manager: "apt"}},
+		Services: []models.ServiceInfo{{Unit: "nginx.service", ActiveState: "active"}},
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_2", WorkspaceID: ws, HostID: "host_1", CollectedAt: collected.Add(time.Hour), Facts: next}); err != nil {
+		t.Fatalf("create second snapshot: %v", err)
+	}
+	packages, err = s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(packages) != 1 || packages[0].Name != "curl" {
+		t.Fatalf("packages after replacement = %+v, %v", packages, err)
+	}
+	containers, err = s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(containers) != 0 {
+		t.Fatalf("containers after replacement = %+v, %v", containers, err)
+	}
+	services, err = s.SearchInventoryServices(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(services) != 1 || services[0].UnitName != "nginx.service" {
+		t.Fatalf("services after replacement = %+v, %v", services, err)
+	}
+	var snapshotCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshots WHERE workspace_id = ? AND host_id = ?`, ws, "host_1").Scan(&snapshotCount); err != nil {
+		t.Fatalf("count snapshots: %v", err)
+	}
+	if snapshotCount != 2 {
+		t.Fatalf("snapshots retained = %d, want 2", snapshotCount)
+	}
+}
+
+func TestInventoryServicesFromListeningPorts(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	facts := models.SnapshotFacts{
+		Ports: []models.ListeningSocket{
+			{Port: 80, Process: "/usr/sbin/nginx", User: "www-data", Public: true},
+			{Port: 443, Process: "nginx", User: "www-data", Public: true},
+			{Port: 25, Process: "postfix", User: "postfix", Public: false},
+		},
+	}
+	if err := s.ReplaceHostInventory(ctx, ws, "host_1", "alpha", facts, ts(2026, 8, 2, 0, 0, 0)); err != nil {
+		t.Fatalf("replace inventory: %v", err)
+	}
+
+	services, err := s.SearchInventoryServices(ctx, ws, store.InventoryFilter{})
+	if err != nil || len(services) != 2 {
+		t.Fatalf("derived services = %+v, %v", services, err)
+	}
+	if services[0].UnitName != "nginx" || !services[0].Active || !services[0].Public {
+		t.Fatalf("derived nginx service = %+v", services[0])
+	}
+	if len(services[0].Ports) != 2 || services[0].Ports[0] != 80 || services[0].Ports[1] != 443 {
+		t.Fatalf("derived nginx ports = %+v", services[0].Ports)
+	}
+	if services[0].UserName != "www-data" {
+		t.Fatalf("derived nginx user = %q", services[0].UserName)
+	}
+	if services[1].UnitName != "postfix" || services[1].Public || len(services[1].Ports) != 1 || services[1].Ports[0] != 25 {
+		t.Fatalf("derived postfix service = %+v", services[1])
+	}
+}
+
+func TestInventorySearchFiltersAndWorkspaceIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure second workspace: %v", err)
+	}
+	mustHost(t, s, ws1, "host_1", "alpha")
+	mustHost(t, s, ws2, "host_2", "beta")
+
+	ws1Facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.1", Ecosystem: "deb", Manager: "apt"}},
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "web", Name: "lodash", Version: "4.17.21", Ecosystem: "npm", Manager: "npm"},
+		},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+			{ID: "c1", Name: "web", Image: "nginx:1.25", State: "running", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 443, ContainerPort: 443, Protocol: "tcp"}}},
+			{ID: "c2", Name: "db", Image: "postgres:16", State: "running", Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 5432, ContainerPort: 5432, Protocol: "tcp"}}},
+		}},
+		Services: []models.ServiceInfo{{Unit: "ssh.service", ActiveState: "active", Process: "sshd"}},
+		Ports:    []models.ListeningSocket{{Port: 22, Process: "sshd", Public: true}},
+	}
+	ws2Facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "nginx", Version: "1.25.3", Ecosystem: "deb", Manager: "apt"}},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+			{ID: "c9", Name: "internal", Image: "redis:7", State: "running", Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 6379, ContainerPort: 6379, Protocol: "tcp"}}},
+		}},
+		Services: []models.ServiceInfo{{Unit: "cron.service", ActiveState: "active"}},
+	}
+	if err := s.ReplaceHostInventory(ctx, ws1, "host_1", "alpha", ws1Facts, ts(2026, 8, 3, 0, 0, 0)); err != nil {
+		t.Fatalf("replace ws1 inventory: %v", err)
+	}
+	if err := s.ReplaceHostInventory(ctx, ws2, "host_2", "beta", ws2Facts, ts(2026, 8, 3, 0, 0, 0)); err != nil {
+		t.Fatalf("replace ws2 inventory: %v", err)
+	}
+
+	ws1Packages, err := s.SearchInventoryPackages(ctx, ws1, store.InventoryFilter{})
+	if err != nil || len(ws1Packages) != 2 {
+		t.Fatalf("ws1 packages = %+v, %v", ws1Packages, err)
+	}
+	ws2Packages, err := s.SearchInventoryPackages(ctx, ws2, store.InventoryFilter{})
+	if err != nil || len(ws2Packages) != 1 || ws2Packages[0].Name != "nginx" {
+		t.Fatalf("ws2 packages = %+v, %v", ws2Packages, err)
+	}
+	byQuery, err := s.SearchInventoryPackages(ctx, ws1, store.InventoryFilter{Query: "LODASH"})
+	if err != nil || len(byQuery) != 1 || byQuery[0].Source != "container" {
+		t.Fatalf("package query filter = %+v, %v", byQuery, err)
+	}
+	byHostname, err := s.SearchInventoryPackages(ctx, ws1, store.InventoryFilter{Query: "ALPHA"})
+	if err != nil || len(byHostname) != 2 {
+		t.Fatalf("package hostname query filter = %+v, %v", byHostname, err)
+	}
+	if cross, err := s.SearchInventoryPackages(ctx, ws1, store.InventoryFilter{HostID: "host_2"}); err != nil || len(cross) != 0 {
+		t.Fatalf("cross-workspace package host filter = %+v, %v", cross, err)
+	}
+	limited, err := s.SearchInventoryPackages(ctx, ws1, store.InventoryFilter{Limit: 1})
+	if err != nil || len(limited) != 1 || limited[0].Name != "lodash" {
+		t.Fatalf("package limit = %+v, %v", limited, err)
+	}
+
+	if cs, err := s.SearchInventoryContainers(ctx, ws1, store.InventoryFilter{PublicOnly: true}); err != nil || len(cs) != 1 || cs[0].Name != "web" {
+		t.Fatalf("ws1 public containers = %+v, %v", cs, err)
+	}
+	if cs, err := s.SearchInventoryContainers(ctx, ws2, store.InventoryFilter{PublicOnly: true}); err != nil || len(cs) != 0 {
+		t.Fatalf("ws2 public containers = %+v, %v", cs, err)
+	}
+	if cs, err := s.SearchInventoryContainers(ctx, ws2, store.InventoryFilter{Query: "INTERNAL"}); err != nil || len(cs) != 1 || cs[0].Name != "internal" {
+		t.Fatalf("ws2 container query = %+v, %v", cs, err)
+	}
+	if cs, err := s.SearchInventoryContainers(ctx, ws1, store.InventoryFilter{Query: "internal"}); err != nil || len(cs) != 0 {
+		t.Fatalf("ws1 leaked ws2 containers = %+v, %v", cs, err)
+	}
+
+	if svcs, err := s.SearchInventoryServices(ctx, ws1, store.InventoryFilter{PublicOnly: true}); err != nil || len(svcs) != 1 || svcs[0].UnitName != "ssh.service" {
+		t.Fatalf("ws1 public services = %+v, %v", svcs, err)
+	}
+	if svcs, err := s.SearchInventoryServices(ctx, ws2, store.InventoryFilter{Query: "cron"}); err != nil || len(svcs) != 1 || svcs[0].UnitName != "cron.service" {
+		t.Fatalf("ws2 service query = %+v, %v", svcs, err)
+	}
+	if svcs, err := s.SearchInventoryServices(ctx, ws1, store.InventoryFilter{Query: "cron"}); err != nil || len(svcs) != 0 {
+		t.Fatalf("ws1 leaked ws2 services = %+v, %v", svcs, err)
+	}
+
+	at := ts(2026, 8, 3, 12, 0, 0)
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws1, RecordedAt: at, PostureScore: 90}); err != nil {
+		t.Fatalf("record ws1 posture: %v", err)
+	}
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws2, RecordedAt: at, PostureScore: 50}); err != nil {
+		t.Fatalf("record ws2 posture: %v", err)
+	}
+	ws1History, err := s.ListPostureHistory(ctx, ws1, time.Time{}, 0)
+	if err != nil || len(ws1History) != 1 || ws1History[0].PostureScore != 90 {
+		t.Fatalf("ws1 posture history = %+v, %v", ws1History, err)
+	}
+	ws2History, err := s.ListPostureHistory(ctx, ws2, time.Time{}, 0)
+	if err != nil || len(ws2History) != 1 || ws2History[0].PostureScore != 50 {
+		t.Fatalf("ws2 posture history = %+v, %v", ws2History, err)
+	}
+}
+
+func TestDeleteHostCascadesInventory(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	mustHost(t, s, ws, "host_2", "beta")
+
+	facts := func(name string) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: name + "-pkg", Version: "1.0", Ecosystem: "deb", Manager: "apt"}},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+				{ID: name + "-c1", Name: name + "-container", Image: name + ":1", State: "running"},
+			}},
+			Services: []models.ServiceInfo{{Unit: name + ".service", ActiveState: "active"}},
+		}
+	}
+	now := ts(2026, 8, 4, 0, 0, 0)
+	if err := s.ReplaceHostInventory(ctx, ws, "host_1", "alpha", facts("alpha"), now); err != nil {
+		t.Fatalf("replace host_1 inventory: %v", err)
+	}
+	if err := s.ReplaceHostInventory(ctx, ws, "host_2", "beta", facts("beta"), now); err != nil {
+		t.Fatalf("replace host_2 inventory: %v", err)
+	}
+
+	if err := s.DeleteHost(ctx, ws, "host_1"); err != nil {
+		t.Fatalf("delete host_1: %v", err)
+	}
+	for _, table := range []string{"inventory_packages", "inventory_containers", "inventory_services"} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE workspace_id = ? AND host_id = ?`, ws, "host_1").Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s rows for deleted host = %d, want 0", table, n)
+		}
+	}
+
+	packages, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_2"})
+	if err != nil || len(packages) != 1 || packages[0].Name != "beta-pkg" {
+		t.Fatalf("host_2 packages after cascade = %+v, %v", packages, err)
+	}
+	containers, err := s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{HostID: "host_2"})
+	if err != nil || len(containers) != 1 || containers[0].Name != "beta-container" {
+		t.Fatalf("host_2 containers after cascade = %+v, %v", containers, err)
+	}
+	services, err := s.SearchInventoryServices(ctx, ws, store.InventoryFilter{HostID: "host_2"})
+	if err != nil || len(services) != 1 || services[0].UnitName != "beta.service" {
+		t.Fatalf("host_2 services after cascade = %+v, %v", services, err)
+	}
+}
+
+func TestCrossWorkspaceSnapshotAndInventoryOwnership(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure second workspace: %v", err)
+	}
+	mustHost(t, s, ws1, "host_1", "alpha")
+
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.1", Ecosystem: "deb", Manager: "apt"}},
+	}
+	err := s.CreateSnapshot(ctx, models.Snapshot{
+		ID: "snap_cross", WorkspaceID: ws2, HostID: "host_1",
+		CollectedAt: ts(2026, 8, 1, 0, 0, 0), Facts: facts,
+	})
+	assertNotFound(t, "cross-workspace create snapshot", err)
+
+	var snapshots, inventory int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshots WHERE workspace_id = ?`, ws2).Scan(&snapshots); err != nil {
+		t.Fatalf("count snapshots: %v", err)
+	}
+	if snapshots != 0 {
+		t.Fatalf("cross-workspace snapshot was persisted: %d", snapshots)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_packages WHERE workspace_id = ?`, ws2).Scan(&inventory); err != nil {
+		t.Fatalf("count inventory: %v", err)
+	}
+	if inventory != 0 {
+		t.Fatalf("cross-workspace inventory was published: %d", inventory)
+	}
+
+	err = s.ReplaceHostInventory(ctx, ws2, "host_1", "alpha", facts, ts(2026, 8, 1, 0, 0, 0))
+	assertNotFound(t, "cross-workspace replace inventory", err)
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_packages WHERE workspace_id = ?`, ws2).Scan(&inventory); err != nil {
+		t.Fatalf("count inventory after replace: %v", err)
+	}
+	if inventory != 0 {
+		t.Fatalf("cross-workspace inventory replace published rows: %d", inventory)
+	}
+}
+
+func TestCreateSnapshotDefaultsCollectedAt(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_default", WorkspaceID: ws, HostID: "host_1"}); err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	snap, err := s.GetSnapshot(ctx, ws, "snap_default")
+	if err != nil {
+		t.Fatalf("get snapshot: %v", err)
+	}
+	if snap.CollectedAt.IsZero() || !snap.CollectedAt.Equal(snap.CreatedAt) {
+		t.Fatalf("collected_at = %s, created_at = %s; want equal non-zero", snap.CollectedAt, snap.CreatedAt)
+	}
+}
+
+func TestCreateSnapshotDedupesInventory(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.1", Ecosystem: "deb", Manager: "apt"},
+			{Name: "openssl", Version: "3.0.1", Ecosystem: "deb", Manager: "apt"},
+		},
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "web", Name: "openssl", Version: "1.0.0", Ecosystem: "Debian", Manager: "dpkg"},
+			{ContainerID: "c1", ContainerName: "web", Name: "openssl", Version: "1.0.0", Ecosystem: "Debian", Manager: "dpkg"},
+		},
+		Docker: models.DockerPosture{Containers: []models.DockerContainer{
+			{ID: "c1", Name: "web", State: "running"},
+			{ID: "c1", Name: "web", State: "running"},
+		}},
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{
+		ID: "snap_dedupe", WorkspaceID: ws, HostID: "host_1",
+		CollectedAt: ts(2026, 8, 1, 0, 0, 0), Facts: facts,
+	}); err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+
+	packages, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(packages) != 2 {
+		t.Fatalf("deduped packages = %+v, %v; want 2", packages, err)
+	}
+	containers, err := s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{HostID: "host_1"})
+	if err != nil || len(containers) != 1 {
+		t.Fatalf("deduped containers = %+v, %v; want 1", containers, err)
+	}
+}
+
+func TestPostureHistoryBucketsRangeAndOrder(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	first := ts(2026, 8, 5, 10, 7, 0)
+	second := ts(2026, 8, 5, 10, 14, 0)
+	third := ts(2026, 8, 5, 10, 15, 0)
+	fourth := ts(2026, 8, 5, 10, 30, 0)
+
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws, RecordedAt: first, PostureScore: 80, CriticalCount: 2, HostsOnline: 3, HostsTotal: 4, ToxicCount: 1}); err != nil {
+		t.Fatalf("record first point: %v", err)
+	}
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws, RecordedAt: second, PostureScore: 72, CriticalCount: 1, HighCount: 3, HostsOnline: 2, HostsTotal: 4, ToxicCount: 2}); err != nil {
+		t.Fatalf("record coalesced point: %v", err)
+	}
+
+	history, err := s.ListPostureHistory(ctx, ws, time.Time{}, 0)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("coalesced history = %+v, %v", history, err)
+	}
+	if history[0].ID == "" || history[0].PostureScore != 72 || history[0].CriticalCount != 1 || history[0].HighCount != 3 || history[0].ToxicCount != 2 {
+		t.Fatalf("coalesced point values = %+v", history[0])
+	}
+	assertTime(t, "coalesced recorded_at", history[0].RecordedAt, second)
+
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws, RecordedAt: third, PostureScore: 90}); err != nil {
+		t.Fatalf("record third point: %v", err)
+	}
+	if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws, RecordedAt: fourth, PostureScore: 60}); err != nil {
+		t.Fatalf("record fourth point: %v", err)
+	}
+
+	history, err = s.ListPostureHistory(ctx, ws, time.Time{}, 0)
+	if err != nil || len(history) != 3 {
+		t.Fatalf("distinct bucket history = %+v, %v", history, err)
+	}
+	if !history[0].RecordedAt.Equal(second) || !history[1].RecordedAt.Equal(third) || !history[2].RecordedAt.Equal(fourth) {
+		t.Fatalf("history not chronological ascending: %+v", history)
+	}
+	if history[0].PostureScore != 72 || history[1].PostureScore != 90 || history[2].PostureScore != 60 {
+		t.Fatalf("history scores = %+v", history)
+	}
+
+	sinceHistory, err := s.ListPostureHistory(ctx, ws, third, 0)
+	if err != nil || len(sinceHistory) != 2 || !sinceHistory[0].RecordedAt.Equal(third) {
+		t.Fatalf("since filter history = %+v, %v", sinceHistory, err)
+	}
+	limited, err := s.ListPostureHistory(ctx, ws, time.Time{}, 2)
+	if err != nil || len(limited) != 2 || !limited[0].RecordedAt.Equal(third) || !limited[1].RecordedAt.Equal(fourth) {
+		t.Fatalf("limited history = %+v, %v", limited, err)
+	}
+	if empty, err := s.ListPostureHistory(ctx, "ws_missing", time.Time{}, 0); err != nil || len(empty) != 0 {
+		t.Fatalf("cross-workspace history = %+v, %v", empty, err)
+	}
+}

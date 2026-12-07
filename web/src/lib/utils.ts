@@ -72,7 +72,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 export function categoryLabel(category: string): string {
   switch (category) {
     case 'toxic_combo':
-      return 'Toxic Combo'
+      return 'Attack Path'
     case 'exposure':
       return 'Exposure'
     case 'ssh':

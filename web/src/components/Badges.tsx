@@ -1,5 +1,5 @@
 import type { JSX } from 'react'
-import { Flame } from 'lucide-react'
+import { Route } from 'lucide-react'
 import type { FindingCategory, FindingStatus, HostStatus, Severity } from '../lib/types'
 import { categoryLabel } from '../lib/utils'
 
@@ -97,17 +97,17 @@ export function StatusBadge({ status }: { status: HostStatus | FindingStatus | s
 }
 
 export function CategoryBadge({ category }: { category: FindingCategory | string }): JSX.Element {
-  const toxic = category === 'toxic_combo'
+  const isAttackPath = category === 'toxic_combo'
   return (
     <span
       className={[
         'inline-flex items-center gap-1 rounded-md border px-1.5 py-[1px] text-[10px] font-semibold uppercase tracking-[0.06em] leading-5',
-        toxic
-          ? 'border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-300'
+        isAttackPath
+          ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300'
           : 'border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
       ].join(' ')}
     >
-      {toxic ? <Flame className="h-3 w-3" strokeWidth={2} aria-hidden="true" /> : null}
+      {isAttackPath ? <Route className="h-3 w-3" strokeWidth={2} aria-hidden="true" /> : null}
       {categoryLabel(category)}
     </span>
   )

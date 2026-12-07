@@ -42,21 +42,21 @@ const (
 type FindingCategory string
 
 const (
-	CategoryExposure    FindingCategory = "exposure"
-	CategoryToxicCombo  FindingCategory = "toxic_combo"
-	CategorySSH         FindingCategory = "ssh"
-	CategoryFirewall    FindingCategory = "firewall"
-	CategoryDocker      FindingCategory = "docker"
-	CategoryCVE         FindingCategory = "cve"
-	CategoryTLS         FindingCategory = "tls"
+	CategoryExposure   FindingCategory = "exposure"
+	CategoryToxicCombo FindingCategory = "toxic_combo"
+	CategorySSH        FindingCategory = "ssh"
+	CategoryFirewall   FindingCategory = "firewall"
+	CategoryDocker     FindingCategory = "docker"
+	CategoryCVE        FindingCategory = "cve"
+	CategoryTLS        FindingCategory = "tls"
 )
 
 type HostStatus string
 
 const (
-	HostStatusOnline  HostStatus = "online"
+	HostStatusOnline   HostStatus = "online"
 	HostStatusDegraded HostStatus = "degraded"
-	HostStatusOffline HostStatus = "offline"
+	HostStatusOffline  HostStatus = "offline"
 )
 
 type Workspace struct {
@@ -126,15 +126,54 @@ type Snapshot struct {
 	Facts       SnapshotFacts `json:"facts"`
 }
 
+const (
+	SnapshotModeFull = "full"
+	SnapshotModeFast = "fast"
+)
+
 type SnapshotFacts struct {
-	Host       HostMetadata      `json:"host"`
-	Ports      []ListeningSocket `json:"ports"`
-	Firewall   FirewallPosture   `json:"firewall"`
-	SSH        SSHConfig         `json:"ssh"`
-	Docker     DockerPosture     `json:"docker"`
-	Packages   []PackageInfo     `json:"packages"`
-	TLSCerts   []TLSCertInfo     `json:"tls_certs"`
-	Collectors []CollectorStatus `json:"collectors,omitempty"`
+	Host              HostMetadata           `json:"host"`
+	Ports             []ListeningSocket      `json:"ports"`
+	Firewall          FirewallPosture        `json:"firewall"`
+	SSH               SSHConfig              `json:"ssh"`
+	Docker            DockerPosture          `json:"docker"`
+	Packages          []PackageInfo          `json:"packages"`
+	TLSCerts          []TLSCertInfo          `json:"tls_certs"`
+	Processes         []ProcessInfo          `json:"processes,omitempty"`
+	Services          []ServiceInfo          `json:"services,omitempty"`
+	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
+	SnapshotMode      string                 `json:"snapshot_mode,omitempty"`
+	InventoryHash     string                 `json:"inventory_hash,omitempty"`
+	Collectors        []CollectorStatus      `json:"collectors,omitempty"`
+}
+
+type ProcessInfo struct {
+	PID  int    `json:"pid"`
+	PPID int    `json:"ppid"`
+	User string `json:"user"`
+	Comm string `json:"comm"`
+	Args string `json:"args"`
+}
+
+type ServiceInfo struct {
+	Unit        string `json:"unit"`
+	ActiveState string `json:"active_state"`
+	SubState    string `json:"sub_state,omitempty"`
+	Description string `json:"description,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	Process     string `json:"process,omitempty"`
+	User        string `json:"user,omitempty"`
+}
+
+type ContainerPackageInfo struct {
+	ContainerID   string `json:"container_id"`
+	ContainerName string `json:"container_name"`
+	Image         string `json:"image"`
+	Name          string `json:"name"`
+	Version       string `json:"version"`
+	Arch          string `json:"arch,omitempty"`
+	Ecosystem     string `json:"ecosystem"`
+	Manager       string `json:"manager"`
 }
 
 type CollectorStatus struct {
@@ -169,11 +208,11 @@ type ListeningSocket struct {
 }
 
 type FirewallPosture struct {
-	Backend        string         `json:"backend"`
-	Active         bool           `json:"active"`
-	DefaultInbound string         `json:"default_inbound"`
-	DefaultOutbound string        `json:"default_outbound,omitempty"`
-	Rules          []FirewallRule `json:"rules"`
+	Backend         string         `json:"backend"`
+	Active          bool           `json:"active"`
+	DefaultInbound  string         `json:"default_inbound"`
+	DefaultOutbound string         `json:"default_outbound,omitempty"`
+	Rules           []FirewallRule `json:"rules"`
 }
 
 type FirewallRule struct {
@@ -204,19 +243,19 @@ type DockerPosture struct {
 }
 
 type DockerContainer struct {
-	ID            string               `json:"id"`
-	Name          string               `json:"name"`
-	Image         string               `json:"image"`
-	State         string               `json:"state"`
-	User          string               `json:"user"`
-	RunningAsRoot bool                 `json:"running_as_root"`
-	Privileged    bool                 `json:"privileged"`
-	DockerSock    bool                 `json:"docker_sock"`
-	HostNetwork   bool                 `json:"host_network"`
-	HostPID       bool                 `json:"host_pid"`
-	HostIPC       bool                 `json:"host_ipc"`
-	Mounts        []string             `json:"mounts,omitempty"`
-	Ports         []DockerPortBinding  `json:"ports,omitempty"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Image         string              `json:"image"`
+	State         string              `json:"state"`
+	User          string              `json:"user"`
+	RunningAsRoot bool                `json:"running_as_root"`
+	Privileged    bool                `json:"privileged"`
+	DockerSock    bool                `json:"docker_sock"`
+	HostNetwork   bool                `json:"host_network"`
+	HostPID       bool                `json:"host_pid"`
+	HostIPC       bool                `json:"host_ipc"`
+	Mounts        []string            `json:"mounts,omitempty"`
+	Ports         []DockerPortBinding `json:"ports,omitempty"`
 }
 
 type DockerPortBinding struct {
@@ -235,17 +274,17 @@ type PackageInfo struct {
 }
 
 type TLSCertInfo struct {
-	Source         string    `json:"source"`
-	Target         string    `json:"target"`
-	Subject        string    `json:"subject"`
-	Issuer         string    `json:"issuer"`
-	SANs           []string  `json:"sans,omitempty"`
-	NotBefore      time.Time `json:"not_before"`
-	NotAfter       time.Time `json:"not_after"`
-	DaysRemaining  int       `json:"days_remaining"`
-	SelfSigned     bool      `json:"self_signed"`
-	Expired        bool      `json:"expired"`
-	Error          string    `json:"error,omitempty"`
+	Source        string    `json:"source"`
+	Target        string    `json:"target"`
+	Subject       string    `json:"subject"`
+	Issuer        string    `json:"issuer"`
+	SANs          []string  `json:"sans,omitempty"`
+	NotBefore     time.Time `json:"not_before"`
+	NotAfter      time.Time `json:"not_after"`
+	DaysRemaining int       `json:"days_remaining"`
+	SelfSigned    bool      `json:"self_signed"`
+	Expired       bool      `json:"expired"`
+	Error         string    `json:"error,omitempty"`
 }
 
 type Finding struct {
@@ -286,23 +325,23 @@ type Suppression struct {
 }
 
 type AttackSurfaceEntry struct {
-	HostID         string   `json:"host_id"`
-	Hostname       string   `json:"hostname"`
+	HostID         string     `json:"host_id"`
+	Hostname       string     `json:"hostname"`
 	HostStatus     HostStatus `json:"host_status"`
-	Protocol       string   `json:"protocol"`
-	BindAddress    string   `json:"bind_address"`
-	Port           int      `json:"port"`
-	Process        string   `json:"process"`
-	PID            int      `json:"pid,omitempty"`
-	ContainerName  string   `json:"container_name,omitempty"`
-	ContainerImage string   `json:"container_image,omitempty"`
-	Public         bool     `json:"public"`
-	FirewallStatus string   `json:"firewall_status"`
-	ExposureRisk   Severity `json:"exposure_risk"`
-	Toxic          bool     `json:"toxic"`
-	FindingIDs     []string `json:"finding_ids"`
-	FindingCount   int      `json:"finding_count"`
-	Summary        string   `json:"summary"`
+	Protocol       string     `json:"protocol"`
+	BindAddress    string     `json:"bind_address"`
+	Port           int        `json:"port"`
+	Process        string     `json:"process"`
+	PID            int        `json:"pid,omitempty"`
+	ContainerName  string     `json:"container_name,omitempty"`
+	ContainerImage string     `json:"container_image,omitempty"`
+	Public         bool       `json:"public"`
+	FirewallStatus string     `json:"firewall_status"`
+	ExposureRisk   Severity   `json:"exposure_risk"`
+	Toxic          bool       `json:"toxic"`
+	FindingIDs     []string   `json:"finding_ids"`
+	FindingCount   int        `json:"finding_count"`
+	Summary        string     `json:"summary"`
 }
 
 type DriftEvent struct {
@@ -370,14 +409,14 @@ type APIKey struct {
 }
 
 type Policy struct {
-	WorkspaceID           string   `json:"workspace_id"`
-	MinAlertSeverity      Severity `json:"min_alert_severity"`
-	AlertCooldownMinutes  int      `json:"alert_cooldown_minutes"`
-	CertWarnDays          int      `json:"cert_warn_days"`
-	CertHighDays          int      `json:"cert_high_days"`
-	HeartbeatOfflineMins  int      `json:"heartbeat_offline_mins"`
-	EnableOSV             bool     `json:"enable_osv"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	WorkspaceID          string    `json:"workspace_id"`
+	MinAlertSeverity     Severity  `json:"min_alert_severity"`
+	AlertCooldownMinutes int       `json:"alert_cooldown_minutes"`
+	CertWarnDays         int       `json:"cert_warn_days"`
+	CertHighDays         int       `json:"cert_high_days"`
+	HeartbeatOfflineMins int       `json:"heartbeat_offline_mins"`
+	EnableOSV            bool      `json:"enable_osv"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 func DefaultPolicy(workspaceID string) Policy {
@@ -405,4 +444,149 @@ type FleetOverview struct {
 	TopToxicFindings []Finding      `json:"top_toxic_findings"`
 	RecentDrift      []DriftEvent   `json:"recent_drift"`
 	DemoMode         bool           `json:"demo_mode"`
+}
+
+type InventoryPackage struct {
+	WorkspaceID   string    `json:"workspace_id"`
+	HostID        string    `json:"host_id"`
+	Hostname      string    `json:"hostname"`
+	Source        string    `json:"source"`
+	ContainerName string    `json:"container_name,omitempty"`
+	Name          string    `json:"name"`
+	Version       string    `json:"version"`
+	Arch          string    `json:"arch,omitempty"`
+	Ecosystem     string    `json:"ecosystem"`
+	Manager       string    `json:"manager"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type InventoryContainer struct {
+	WorkspaceID   string              `json:"workspace_id"`
+	HostID        string              `json:"host_id"`
+	Hostname      string              `json:"hostname"`
+	ContainerID   string              `json:"container_id"`
+	Name          string              `json:"name"`
+	Image         string              `json:"image"`
+	State         string              `json:"state"`
+	RunningAsRoot bool                `json:"running_as_root"`
+	Privileged    bool                `json:"privileged"`
+	DockerSock    bool                `json:"docker_sock"`
+	HostNetwork   bool                `json:"host_network"`
+	Ports         []DockerPortBinding `json:"ports"`
+	Public        bool                `json:"public"`
+	UpdatedAt     time.Time           `json:"updated_at"`
+}
+
+type InventoryService struct {
+	WorkspaceID string    `json:"workspace_id"`
+	HostID      string    `json:"host_id"`
+	Hostname    string    `json:"hostname"`
+	UnitName    string    `json:"unit_name"`
+	ProcessName string    `json:"process_name"`
+	UserName    string    `json:"user_name"`
+	Active      bool      `json:"active"`
+	Public      bool      `json:"public"`
+	Ports       []int     `json:"ports"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type PosturePoint struct {
+	ID            string    `json:"id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	RecordedAt    time.Time `json:"recorded_at"`
+	PostureScore  int       `json:"posture_score"`
+	CriticalCount int       `json:"critical_count"`
+	HighCount     int       `json:"high_count"`
+	MediumCount   int       `json:"medium_count"`
+	LowCount      int       `json:"low_count"`
+	HostsOnline   int       `json:"hosts_online"`
+	HostsTotal    int       `json:"hosts_total"`
+	ToxicCount    int       `json:"toxic_count"`
+}
+
+type TriageVerdict string
+
+const (
+	VerdictExploitableNow   TriageVerdict = "exploitable_now"
+	VerdictInternalOnly     TriageVerdict = "internal_only"
+	VerdictPresentMitigated TriageVerdict = "present_mitigated"
+	VerdictNotAffected      TriageVerdict = "not_affected"
+)
+
+type TriageRequest struct {
+	CVEID     string `json:"cve_id,omitempty"`
+	Package   string `json:"package,omitempty"`
+	VersionLT string `json:"version_lt,omitempty"`
+	Image     string `json:"image,omitempty"`
+	Service   string `json:"service,omitempty"`
+	Port      int    `json:"port,omitempty"`
+}
+
+type AdvisoryAffectedPackage struct {
+	Name         string   `json:"name"`
+	Ecosystem    string   `json:"ecosystem,omitempty"`
+	Introduced   string   `json:"introduced,omitempty"`
+	Fixed        string   `json:"fixed,omitempty"`
+	LastAffected string   `json:"last_affected,omitempty"`
+	Versions     []string `json:"versions,omitempty"`
+}
+
+type TriageAdvisory struct {
+	ID               string                    `json:"id"`
+	Aliases          []string                  `json:"aliases,omitempty"`
+	Summary          string                    `json:"summary"`
+	Severity         Severity                  `json:"severity"`
+	CVSSScore        float64                   `json:"cvss_score,omitempty"`
+	CVSSVector       string                    `json:"cvss_vector,omitempty"`
+	AttackVector     string                    `json:"attack_vector,omitempty"`
+	KEV              bool                      `json:"kev"`
+	KEVDateAdded     string                    `json:"kev_date_added,omitempty"`
+	EPSSScore        float64                   `json:"epss_score,omitempty"`
+	EPSSPercentile   float64                   `json:"epss_percentile,omitempty"`
+	FixedVersions    []string                  `json:"fixed_versions,omitempty"`
+	AffectedPackages []AdvisoryAffectedPackage `json:"affected_packages,omitempty"`
+	Source           string                    `json:"source,omitempty"`
+	AuthGated        bool                      `json:"auth_gated,omitempty"`
+}
+
+type TriageMatchedAsset struct {
+	Kind          string `json:"kind"`
+	Name          string `json:"name"`
+	Version       string `json:"version,omitempty"`
+	FixedVersion  string `json:"fixed_version,omitempty"`
+	ContainerName string `json:"container_name,omitempty"`
+	Image         string `json:"image,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	BindAddress   string `json:"bind_address,omitempty"`
+	Firewall      string `json:"firewall,omitempty"`
+}
+
+type TriageHostResult struct {
+	HostID        string               `json:"host_id"`
+	Hostname      string               `json:"hostname"`
+	HostStatus    HostStatus           `json:"host_status"`
+	Distro        string               `json:"distro,omitempty"`
+	Verdict       TriageVerdict        `json:"verdict"`
+	Reasons       []string             `json:"reasons"`
+	MatchedAssets []TriageMatchedAsset `json:"matched_assets"`
+	Amplifiers    []string             `json:"amplifiers,omitempty"`
+	Remediation   string               `json:"remediation,omitempty"`
+}
+
+type TriageSummary struct {
+	TotalHosts       int `json:"total_hosts"`
+	ExploitableNow   int `json:"exploitable_now"`
+	InternalOnly     int `json:"internal_only"`
+	PresentMitigated int `json:"present_mitigated"`
+	NotAffected      int `json:"not_affected"`
+}
+
+type TriageResponse struct {
+	Mode        string             `json:"mode"`
+	Query       TriageRequest      `json:"query"`
+	Advisory    *TriageAdvisory    `json:"advisory,omitempty"`
+	Summary     TriageSummary      `json:"summary"`
+	Hosts       []TriageHostResult `json:"hosts"`
+	EvaluatedAt time.Time          `json:"evaluated_at"`
+	Warnings    []string           `json:"warnings,omitempty"`
 }

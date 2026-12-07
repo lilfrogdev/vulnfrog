@@ -505,26 +505,105 @@ func TestFingerprintAndScoring(t *testing.T) {
 		t.Fatalf("fingerprint is not hex: %v", err)
 	}
 
-	counts := CountOpenFindings([]models.Finding{
-		{Severity: models.SeverityCritical, Status: models.FindingStatusOpen},
-		{Severity: models.SeverityHigh, Status: models.FindingStatusOpen},
-		{Severity: models.SeverityMedium, Status: models.FindingStatusOpen},
-		{Severity: models.SeverityLow, Status: models.FindingStatusOpen},
-		{Severity: models.SeverityCritical, Status: models.FindingStatusSuppressed},
-		{Severity: models.SeverityHigh, Status: models.FindingStatusResolved},
-	})
+	findings := []models.Finding{
+		{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityHigh, Category: models.CategorySSH, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityMedium, Category: models.CategoryDocker, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityLow, Category: models.CategoryTLS, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusSuppressed},
+		{Severity: models.SeverityHigh, Category: models.CategorySSH, Status: models.FindingStatusResolved},
+	}
+	counts := CountOpenFindings(findings)
 	if counts != (models.SeverityCounts{Critical: 1, High: 1, Medium: 1, Low: 1}) {
 		t.Fatalf("counts = %+v", counts)
 	}
-	if score := ComputePostureScore(counts); score != 63 {
-		t.Fatalf("score = %d, want 63", score)
+	// 18 (critical) + 10 (high) + 4 (medium) + 1 (low)
+	if score := ComputePostureScore(findings); score != 67 {
+		t.Fatalf("score = %d, want 67", score)
 	}
-	if score := ComputePostureScore(models.SeverityCounts{Critical: 10}); score != 0 {
-		t.Fatalf("clamped low score = %d, want 0", score)
+	if score := ComputePostureScore([]models.Finding{{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusSuppressed}}); score != 100 {
+		t.Fatalf("suppressed-only score = %d, want 100", score)
 	}
-	if score := ComputePostureScore(models.SeverityCounts{}); score != 100 {
+	if score := ComputePostureScore(nil); score != 100 {
 		t.Fatalf("empty score = %d, want 100", score)
 	}
+}
+
+func TestCalibratedPostureScore(t *testing.T) {
+	unexposedCVEs := func(count int) []models.Finding {
+		out := make([]models.Finding, 0, count)
+		for i := 0; i < count; i++ {
+			out = append(out, models.Finding{
+				Severity: models.SeverityCritical,
+				Category: models.CategoryCVE,
+				Status:   models.FindingStatusOpen,
+				Evidence: map[string]any{"exposed": false, "running": false},
+			})
+		}
+		return out
+	}
+
+	t.Run("hardened ubuntu with background OS CVEs", func(t *testing.T) {
+		findings := unexposedCVEs(40)
+		score := ComputePostureScore(findings)
+		if score < 75 || score > 92 {
+			t.Fatalf("hardened score = %d, want 75..92", score)
+		}
+	})
+
+	t.Run("exposed misconfigured VPS", func(t *testing.T) {
+		findings := []models.Finding{
+			{Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+			{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusOpen},
+			{Severity: models.SeverityHigh, Category: models.CategoryFirewall, Status: models.FindingStatusOpen},
+			{Severity: models.SeverityHigh, Category: models.CategorySSH, Status: models.FindingStatusOpen},
+			{Severity: models.SeverityMedium, Category: models.CategorySSH, Status: models.FindingStatusOpen},
+		}
+		score := ComputePostureScore(findings)
+		if score < 15 || score > 45 {
+			t.Fatalf("exposed score = %d, want 15..45", score)
+		}
+	})
+
+	t.Run("exposed CVE hurts more than background CVEs", func(t *testing.T) {
+		exposed := []models.Finding{{
+			Severity: models.SeverityCritical,
+			Category: models.CategoryCVE,
+			Status:   models.FindingStatusOpen,
+			Evidence: map[string]any{"exposed": true},
+		}}
+		background := unexposedCVEs(1)
+		exposedScore := ComputePostureScore(exposed)
+		backgroundScore := ComputePostureScore(background)
+		if exposedScore >= backgroundScore {
+			t.Fatalf("exposed CVE score = %d, background score = %d; exposed should hurt more", exposedScore, backgroundScore)
+		}
+	})
+
+	t.Run("single toxic combo with background CVEs drops below 60", func(t *testing.T) {
+		findings := append(unexposedCVEs(12), models.Finding{
+			Severity: models.SeverityCritical,
+			Category: models.CategoryToxicCombo,
+			Status:   models.FindingStatusOpen,
+		})
+		score := ComputePostureScore(findings)
+		if score >= 60 {
+			t.Fatalf("score = %d, want < 60", score)
+		}
+		if score < 45 {
+			t.Fatalf("score = %d, want background CVEs to remain visible", score)
+		}
+	})
+
+	t.Run("score clamps at zero", func(t *testing.T) {
+		findings := make([]models.Finding, 0, 20)
+		for i := 0; i < 20; i++ {
+			findings = append(findings, models.Finding{Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen})
+		}
+		if score := ComputePostureScore(findings); score != 0 {
+			t.Fatalf("score = %d, want 0", score)
+		}
+	})
 }
 
 func TestOSVClientRichBatch(t *testing.T) {
@@ -625,6 +704,35 @@ func TestOSVClientMinimalBatchDetailsAndCache(t *testing.T) {
 	}
 	if batchCalls.Load() != 1 || detailCalls.Load() != 1 {
 		t.Fatalf("cached calls batch=%d detail=%d, want 1/1", batchCalls.Load(), detailCalls.Load())
+	}
+}
+
+func TestOSVDetailCacheReusedAcrossBatches(t *testing.T) {
+	var detailCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"CVE-2024-3333"}]}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2024-3333":
+			detailCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"CVE-2024-3333","summary":"cached detail","database_specific":{"severity":"HIGH"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	if _, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "redis-server", Version: "7.0.14", Ecosystem: "Debian"}}); err != nil {
+		t.Fatalf("first QueryBatch error: %v", err)
+	}
+	if _, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "redis-server", Version: "7.0.13", Ecosystem: "Debian"}}); err != nil {
+		t.Fatalf("second QueryBatch error: %v", err)
+	}
+	if detailCalls.Load() != 1 {
+		t.Fatalf("detail calls = %d, want 1 (raw detail cache)", detailCalls.Load())
 	}
 }
 
