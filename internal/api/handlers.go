@@ -87,7 +87,18 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if p, err := s.auth.AuthenticateRequest(r); err == nil {
 		resp.Authenticated = true
-		resp.User = &userView{ID: p.ID, Email: p.Email, WorkspaceID: p.WorkspaceID, Role: "admin"}
+		role := p.Role
+		if p.Kind == auth.PrincipalUser {
+			if p.UserID != "" {
+				if u, uerr := s.store.GetUserByIDGlobal(r.Context(), p.UserID); uerr == nil && u.Role != "" {
+					role = u.Role
+				}
+			}
+			if role == "" {
+				role = "admin"
+			}
+		}
+		resp.User = &userView{ID: p.ID, Email: p.Email, WorkspaceID: p.WorkspaceID, Role: role}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -698,6 +709,10 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if req.TTLHours > 8760 {
+		writeError(w, http.StatusBadRequest, "ttl_hours must not exceed 8760")
+		return
+	}
 	ttl := req.TTLHours
 	if ttl <= 0 {
 		ttl = 24
@@ -857,19 +872,23 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth
 		writeError(w, http.StatusInternalServerError, "unable to load policy")
 		return
 	}
+	if policy.RuntimeAllowlist == nil {
+		policy.RuntimeAllowlist = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
 func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		MinAlertSeverity     *string `json:"min_alert_severity"`
-		AlertCooldownMinutes *int    `json:"alert_cooldown_minutes"`
-		CertWarnDays         *int    `json:"cert_warn_days"`
-		CertHighDays         *int    `json:"cert_high_days"`
-		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
-		EnableOSV            *bool   `json:"enable_osv"`
-		FedRAMPMode          *bool   `json:"fedramp_mode"`
-		ComplianceBaseline   *string `json:"compliance_baseline"`
+		MinAlertSeverity     *string   `json:"min_alert_severity"`
+		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
+		CertWarnDays         *int      `json:"cert_warn_days"`
+		CertHighDays         *int      `json:"cert_high_days"`
+		HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins"`
+		EnableOSV            *bool     `json:"enable_osv"`
+		FedRAMPMode          *bool     `json:"fedramp_mode"`
+		ComplianceBaseline   *string   `json:"compliance_baseline"`
+		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -940,6 +959,23 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			policy.ComplianceBaseline = baseline
 			complianceChanged = true
 		}
+	}
+	if req.RuntimeAllowlist != nil {
+		seen := make(map[string]struct{}, len(*req.RuntimeAllowlist))
+		allowlist := make([]string, 0, len(*req.RuntimeAllowlist))
+		for _, entry := range *req.RuntimeAllowlist {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			key := strings.ToLower(entry)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			allowlist = append(allowlist, entry)
+		}
+		policy.RuntimeAllowlist = allowlist
 	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()
@@ -1023,6 +1059,14 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request, p *a
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	targetScopes := req.Scopes
+	if len(targetScopes) == 0 {
+		targetScopes = []string{auth.ScopeRead}
+	}
+	if !callerCanGrantPermissions(p, models.PermissionsForScopes(targetScopes)) {
+		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
 		return
 	}
 	key, raw, err := s.auth.CreateAPIKey(r.Context(), p.WorkspaceID, req.Name, req.Scopes, nil)

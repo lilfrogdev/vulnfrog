@@ -19,6 +19,7 @@ import (
 type APIError struct {
 	StatusCode int
 	Message    string
+	Code       string
 }
 
 func (e *APIError) Error() string {
@@ -72,10 +73,53 @@ type CreateEnrollmentTokenResponse struct {
 	HubURL         string                 `json:"hub_url"`
 }
 
+type DeviceAuthResponse struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+type OAuthTokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+	Scope        string `json:"scope"`
+}
+
+type MoveHostResponse struct {
+	HostID          string `json:"host_id"`
+	FromWorkspaceID string `json:"from_workspace_id,omitempty"`
+	ToWorkspaceID   string `json:"to_workspace_id"`
+}
+
+type CreateInviteResponse struct {
+	Invite    models.WorkspaceInvite `json:"invite"`
+	RawToken  string                 `json:"raw_token"`
+	InviteURL string                 `json:"invite_url"`
+}
+
+type AcceptInviteResponse struct {
+	Workspace    models.Workspace `json:"workspace"`
+	Role         string           `json:"role"`
+	Email        string           `json:"email"`
+	UserID       string           `json:"user_id"`
+	Created      bool             `json:"created"`
+	LoginCommand string           `json:"login_command,omitempty"`
+}
+
 type hubClient struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL        string
+	apiKey         string
+	bearerToken    string
+	refreshToken   string
+	tokenExpiresAt time.Time
+	workspace      string
+	onTokenRefresh func(access, refresh string, expiresAt time.Time) error
+	httpClient     *http.Client
 }
 
 // maxResponseBytes caps response bodies to bound memory use on hostile hubs.
@@ -102,6 +146,60 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 		apiKey:     strings.TrimSpace(apiKey),
 		httpClient: httpClient,
 	}
+}
+
+func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.Client) *hubClient {
+	c := newHubClient(cfg.HubURL, cfg.APIKey, httpClient)
+	c.bearerToken = strings.TrimSpace(cfg.AccessToken)
+	c.refreshToken = strings.TrimSpace(cfg.RefreshToken)
+	c.workspace = strings.TrimSpace(cfg.Workspace)
+	if cfg.TokenExpiresAt != "" {
+		if t, err := time.Parse(time.RFC3339, cfg.TokenExpiresAt); err == nil {
+			c.tokenExpiresAt = t.UTC()
+		}
+	}
+	if configPath != "" {
+		c.onTokenRefresh = func(access, refresh string, expiresAt time.Time) error {
+			latest, err := loadConfigFile(configPath)
+			if err != nil {
+				return err
+			}
+			latest.AccessToken = access
+			latest.RefreshToken = refresh
+			latest.TokenExpiresAt = expiresAt.UTC().Format(time.RFC3339)
+			return saveConfigFile(configPath, latest)
+		}
+	}
+	return c
+}
+
+func (c *hubClient) shouldRefresh() bool {
+	return c.refreshToken != "" && !c.tokenExpiresAt.IsZero() &&
+		time.Now().UTC().Add(2*time.Minute).After(c.tokenExpiresAt)
+}
+
+func (c *hubClient) refreshTokens(ctx context.Context) error {
+	if c.refreshToken == "" {
+		return fmt.Errorf("no refresh token available")
+	}
+	tok, err := c.RefreshOAuthToken(ctx, c.refreshToken)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return fmt.Errorf("refresh response did not include an access token")
+	}
+	expiresAt := time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
+	c.bearerToken = strings.TrimSpace(tok.AccessToken)
+	if strings.TrimSpace(tok.RefreshToken) != "" {
+		c.refreshToken = strings.TrimSpace(tok.RefreshToken)
+	}
+	c.tokenExpiresAt = expiresAt
+	if c.onTokenRefresh != nil {
+		// The server already rotated the token; a failed config write must not fail the request.
+		_ = c.onTokenRefresh(c.bearerToken, c.refreshToken, expiresAt)
+	}
+	return nil
 }
 
 func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
@@ -389,6 +487,211 @@ func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, 
 	}
 }
 
+func (c *hubClient) StartDeviceAuth(ctx context.Context, clientID, scope string) (DeviceAuthResponse, error) {
+	var out DeviceAuthResponse
+	body := map[string]string{"client_id": clientID, "scope": scope}
+	data, status, err := c.send(ctx, http.MethodPost, "/oauth/device", nil, body, "")
+	if err != nil {
+		return out, err
+	}
+	if status < 200 || status >= 300 {
+		return out, newAPIError(status, data)
+	}
+	if err := decodeAPIResponse(data, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (c *hubClient) PollDeviceToken(ctx context.Context, deviceCode, clientID string) (OAuthTokenResponse, string, error) {
+	var out OAuthTokenResponse
+	body := map[string]string{
+		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+		"device_code": deviceCode,
+		"client_id":   clientID,
+	}
+	data, status, err := c.send(ctx, http.MethodPost, "/oauth/token", nil, body, "")
+	if err != nil {
+		return out, "", err
+	}
+	if status == http.StatusBadRequest {
+		apiErr := newAPIError(status, data)
+		return out, apiErr.Code, apiErr
+	}
+	if status < 200 || status >= 300 {
+		return out, "", newAPIError(status, data)
+	}
+	if err := decodeAPIResponse(data, &out); err != nil {
+		return out, "", err
+	}
+	return out, "", nil
+}
+
+func (c *hubClient) RefreshOAuthToken(ctx context.Context, refreshToken string) (OAuthTokenResponse, error) {
+	var out OAuthTokenResponse
+	body := map[string]string{"grant_type": "refresh_token", "refresh_token": refreshToken}
+	data, status, err := c.send(ctx, http.MethodPost, "/oauth/token", nil, body, "")
+	if err != nil {
+		return out, err
+	}
+	if status < 200 || status >= 300 {
+		return out, newAPIError(status, data)
+	}
+	if err := decodeAPIResponse(data, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (c *hubClient) RevokeOAuthToken(ctx context.Context, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	body := map[string]string{"token": token}
+	data, status, err := c.send(ctx, http.MethodPost, "/oauth/revoke", nil, body, "")
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return newAPIError(status, data)
+	}
+	return nil
+}
+
+func (c *hubClient) ListWorkspaces(ctx context.Context) ([]models.WorkspaceSummary, error) {
+	data, err := c.do(ctx, http.MethodGet, "/api/v1/workspaces", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeList[models.WorkspaceSummary](data, "workspaces")
+}
+
+func (c *hubClient) CreateWorkspace(ctx context.Context, name, slug string) (models.Workspace, error) {
+	body := map[string]string{"name": name, "slug": slug}
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/workspaces", nil, body, "")
+	if err != nil {
+		return models.Workspace{}, err
+	}
+	return decodeObject[models.Workspace](data, "workspace")
+}
+
+func (c *hubClient) DeleteWorkspace(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/workspaces/"+url.PathEscape(id), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) MoveHost(ctx context.Context, hostID, targetWorkspace string) (MoveHostResponse, error) {
+	body := map[string]string{"target_workspace_id": targetWorkspace}
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/move", nil, body, "")
+	if err != nil {
+		return MoveHostResponse{}, err
+	}
+	return decodeObject[MoveHostResponse](data, "")
+}
+
+func (c *hubClient) ListRoles(ctx context.Context) ([]models.WorkspaceRole, error) {
+	data, err := c.do(ctx, http.MethodGet, "/api/v1/roles", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeList[models.WorkspaceRole](data, "roles")
+}
+
+func (c *hubClient) CreateRole(ctx context.Context, name, description string, permissions []string) (models.WorkspaceRole, error) {
+	body := map[string]any{"name": name, "description": description, "permissions": permissions}
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/roles", nil, body, "")
+	if err != nil {
+		return models.WorkspaceRole{}, err
+	}
+	return decodeObject[models.WorkspaceRole](data, "role")
+}
+
+func (c *hubClient) UpdateRole(ctx context.Context, id string, name, description *string, permissions *[]string) (models.WorkspaceRole, error) {
+	body := map[string]any{}
+	if name != nil {
+		body["name"] = *name
+	}
+	if description != nil {
+		body["description"] = *description
+	}
+	if permissions != nil {
+		body["permissions"] = *permissions
+	}
+	data, err := c.do(ctx, http.MethodPatch, "/api/v1/roles/"+url.PathEscape(id), nil, body, "")
+	if err != nil {
+		return models.WorkspaceRole{}, err
+	}
+	return decodeObject[models.WorkspaceRole](data, "role")
+}
+
+func (c *hubClient) DeleteRole(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/roles/"+url.PathEscape(id), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) ListMembers(ctx context.Context) ([]models.WorkspaceMember, error) {
+	data, err := c.do(ctx, http.MethodGet, "/api/v1/members", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeList[models.WorkspaceMember](data, "members")
+}
+
+func (c *hubClient) SetMemberRole(ctx context.Context, userID, roleRef string) (models.WorkspaceMember, error) {
+	body := map[string]string{}
+	if strings.HasPrefix(roleRef, "rol_") {
+		body["role_id"] = roleRef
+	} else {
+		body["role_name"] = roleRef
+	}
+	data, err := c.do(ctx, http.MethodPatch, "/api/v1/members/"+url.PathEscape(userID), nil, body, "")
+	if err != nil {
+		return models.WorkspaceMember{}, err
+	}
+	return decodeObject[models.WorkspaceMember](data, "member")
+}
+
+func (c *hubClient) RemoveMember(ctx context.Context, userID string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/members/"+url.PathEscape(userID), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) ListInvites(ctx context.Context) ([]models.WorkspaceInvite, error) {
+	data, err := c.do(ctx, http.MethodGet, "/api/v1/invites", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeList[models.WorkspaceInvite](data, "invites")
+}
+
+func (c *hubClient) CreateInvite(ctx context.Context, email, roleRef string, ttlHours int) (CreateInviteResponse, error) {
+	body := map[string]any{"email": email, "ttl_hours": ttlHours}
+	if strings.HasPrefix(roleRef, "rol_") {
+		body["role_id"] = roleRef
+	} else {
+		body["role_name"] = roleRef
+	}
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/invites", nil, body, "")
+	if err != nil {
+		return CreateInviteResponse{}, err
+	}
+	return decodeObject[CreateInviteResponse](data, "")
+}
+
+func (c *hubClient) RevokeInvite(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/invites/"+url.PathEscape(id), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) AcceptInvite(ctx context.Context, token, password string) (AcceptInviteResponse, error) {
+	body := map[string]string{"token": token, "password": password}
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/invites/accept", nil, body, "")
+	if err != nil {
+		return AcceptInviteResponse{}, err
+	}
+	return decodeObject[AcceptInviteResponse](data, "")
+}
+
 func (c *hubClient) getJSON(ctx context.Context, path string, params url.Values, out any, accept string) error {
 	data, err := c.do(ctx, http.MethodGet, path, params, nil, accept)
 	if err != nil {
@@ -409,6 +712,34 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 	if err := validateHubURL(c.baseURL); err != nil {
 		return nil, err
 	}
+
+	authenticated := strings.HasPrefix(path, "/api/v1/")
+	if authenticated && c.shouldRefresh() {
+		// Best effort: if refresh fails, fall through and let the request (or a 401 retry) decide.
+		_ = c.refreshTokens(ctx)
+	}
+
+	data, status, err := c.send(ctx, method, path, params, body, accept)
+	if err != nil {
+		return nil, err
+	}
+
+	if status == http.StatusUnauthorized && authenticated && c.refreshToken != "" {
+		if rerr := c.refreshTokens(ctx); rerr == nil {
+			data, status, err = c.send(ctx, method, path, params, body, accept)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if status < 200 || status >= 300 {
+		return nil, newAPIError(status, data)
+	}
+	return data, nil
+}
+
+func (c *hubClient) send(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, int, error) {
 	endpoint := c.baseURL + path
 	if len(params) > 0 {
 		endpoint += "?" + params.Encode()
@@ -418,14 +749,14 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 	if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("encode request: %w", err)
+			return nil, 0, fmt.Errorf("encode request: %w", err)
 		}
 		payload = bytes.NewReader(encoded)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, payload)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	if accept == "" {
 		accept = "application/json"
@@ -435,34 +766,55 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.apiKey != "" {
+	if c.workspace != "" {
+		req.Header.Set("X-Workspace-ID", c.workspace)
+	}
+	switch {
+	case c.bearerToken != "":
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	case c.apiKey != "":
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("read response: %w", err)
 	}
 	if len(data) > maxResponseBytes {
-		return nil, fmt.Errorf("response exceeds %d byte limit", maxResponseBytes)
+		return nil, resp.StatusCode, fmt.Errorf("response exceeds %d byte limit", maxResponseBytes)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{StatusCode: resp.StatusCode, Message: apiErrorMessage(resp.StatusCode, data)}
-	}
-	return data, nil
+	return data, resp.StatusCode, nil
 }
 
-func apiErrorMessage(status int, data []byte) string {
+func newAPIError(status int, data []byte) *APIError {
+	return &APIError{StatusCode: status, Message: apiErrorMessage(status, data), Code: apiErrorCode(data)}
+}
+
+func apiErrorCode(data []byte) string {
 	var payload struct {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(data, &payload); err == nil {
+		return strings.TrimSpace(payload.Error)
+	}
+	return ""
+}
+
+func apiErrorMessage(status int, data []byte) string {
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if err := json.Unmarshal(data, &payload); err == nil {
+		if msg := strings.TrimSpace(payload.ErrorDescription); msg != "" {
+			return shortenMessage(msg)
+		}
 		if msg := strings.TrimSpace(payload.Error); msg != "" {
 			return shortenMessage(msg)
 		}
@@ -490,6 +842,56 @@ func decodeAPIResponse(data []byte, out any) error {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil
+}
+
+func decodeList[T any](data []byte, key string) ([]T, error) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(data, &env); err == nil {
+		if raw, ok := env[key]; ok {
+			var out []T
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return nil, fmt.Errorf("decode response: %w", err)
+			}
+			return nonNilSlice(out), nil
+		}
+	}
+	var arr []T
+	if err := json.Unmarshal(data, &arr); err == nil {
+		return nonNilSlice(arr), nil
+	}
+	for _, raw := range env {
+		if len(raw) > 0 && raw[0] == '[' {
+			var out []T
+			if err := json.Unmarshal(raw, &out); err == nil {
+				return nonNilSlice(out), nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("decode response: unexpected list shape")
+}
+
+func decodeObject[T any](data []byte, key string) (T, error) {
+	var out T
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(data, &env); err == nil {
+		if raw, ok := env[key]; ok {
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return out, fmt.Errorf("decode response: %w", err)
+			}
+			return out, nil
+		}
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return out, fmt.Errorf("decode response: %w", err)
+	}
+	return out, nil
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	return in
 }
 
 func setQueryParam(params url.Values, key, value string) {

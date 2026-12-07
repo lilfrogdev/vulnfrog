@@ -43,27 +43,71 @@ func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 	return 0
 }
 
+const (
+	loginClientID = "vulnfrog-cli"
+	loginScope    = "read write admin"
+)
+
 func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 	p := a.newParser("login", &g)
-	if _, code, ok := p.parse(args); !ok {
+	pos, code, ok := p.parse(args)
+	if !ok {
 		return code
 	}
 
-	url := strings.TrimSpace(g.URL)
+	path, err := a.effectiveConfigPath()
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	saved, err := loadConfigFile(path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+
+	url := ""
+	if len(pos) > 0 {
+		url = strings.TrimSpace(pos[0])
+	}
+	if url == "" {
+		url = strings.TrimSpace(g.URL)
+	}
 	if url == "" {
 		url = strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL"))
 	}
+	if url == "" {
+		url = saved.HubURL
+	}
+	if url == "" {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog login <hub-url>")
+		fmt.Fprintln(a.stderr, "       vulnfrog login --url <hub-url> --key <api-key>")
+		fmt.Fprintln(a.stderr, "       (or set VULNFROG_HUB_URL and VULNFROG_API_KEY)")
+		return 2
+	}
+	url = normalizeHubURL(url)
+	if err := validateHubURL(url); err != nil {
+		return a.errf("%v", err)
+	}
+
 	key := strings.TrimSpace(g.Key)
 	if key == "" {
 		key = strings.TrimSpace(os.Getenv("VULNFROG_API_KEY"))
 	}
-	if url == "" || key == "" {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog login --url <hub-url> --key <api-key>")
-		fmt.Fprintln(a.stderr, "       (or set VULNFROG_HUB_URL and VULNFROG_API_KEY)")
-		return 2
-	}
-	url = strings.TrimRight(url, "/")
 
+	workspace := strings.TrimSpace(g.Workspace)
+	if workspace == "" {
+		workspace = strings.TrimSpace(os.Getenv("VULNFROG_WORKSPACE"))
+	}
+	if workspace == "" {
+		workspace = saved.Workspace
+	}
+
+	if key != "" {
+		return a.loginWithAPIKey(url, key, workspace, path, g)
+	}
+	return a.loginWithDeviceFlow(url, workspace, path, g)
+}
+
+func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags) int {
 	ctx := context.Background()
 	c := newHubClient(url, key, a.httpClient)
 	health, err := c.Health(ctx)
@@ -75,11 +119,7 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 		return a.errf("hub reachable but API key was rejected: %v", err)
 	}
 
-	path, err := a.effectiveConfigPath()
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	if err := saveConfigFile(path, CLIConfig{HubURL: url, APIKey: key}); err != nil {
+	if err := saveConfigFile(path, CLIConfig{HubURL: url, APIKey: key, Workspace: workspace}); err != nil {
 		return a.errf("cannot save config: %v", err)
 	}
 
@@ -105,6 +145,109 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 	fmt.Fprintf(a.stdout, "Hub: %s\n", url)
 	fmt.Fprintf(a.stdout, "Hub version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, fips)
 	fmt.Fprintf(a.stdout, "Fleet: %d servers\n", overview.HostCount)
+	return 0
+}
+
+func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags) int {
+	ctx := context.Background()
+	c := newHubClient(url, "", a.httpClient)
+	if _, err := c.Health(ctx); err != nil {
+		return a.errf("cannot reach hub at %s: %v", url, err)
+	}
+
+	dev, err := c.StartDeviceAuth(ctx, loginClientID, loginScope)
+	if err != nil {
+		return a.errf("start device authorization: %v", err)
+	}
+	prompt := a.stdout
+	if g.JSON {
+		prompt = a.stderr
+	}
+	if strings.TrimSpace(dev.VerificationURIComplete) != "" {
+		fmt.Fprintf(prompt, "Open %s (or %s and enter code %s)\n", dev.VerificationURIComplete, dev.VerificationURI, dev.UserCode)
+	} else {
+		fmt.Fprintf(prompt, "Open %s and enter code %s\n", dev.VerificationURI, dev.UserCode)
+	}
+	fmt.Fprintf(prompt, "Or approve headlessly on the hub: vulnfrog-hub auth approve %s\n", dev.UserCode)
+	fmt.Fprintln(prompt)
+
+	interval := dev.Interval
+	if interval <= 0 {
+		interval = 5
+	}
+	expiresIn := dev.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = 600
+	}
+	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
+
+	for {
+		a.snooze(time.Duration(interval) * time.Second)
+		tok, oauthErr, err := c.PollDeviceToken(ctx, dev.DeviceCode, loginClientID)
+		switch oauthErr {
+		case "":
+			if err != nil {
+				return a.errf("authorization failed: %v", err)
+			}
+			if strings.TrimSpace(tok.AccessToken) == "" {
+				return a.errf("authorization failed: hub returned an empty access token")
+			}
+			return a.saveDeviceLogin(url, workspace, path, tok, g)
+		case "authorization_pending":
+			// keep polling
+		case "slow_down":
+			interval += 5
+		case "access_denied":
+			return a.errf("authorization denied by the user")
+		case "expired_token":
+			return a.errf("device code expired: run 'vulnfrog login' again")
+		default:
+			return a.errf("authorization failed: %v", err)
+		}
+		if time.Now().After(deadline) {
+			return a.errf("timed out waiting for authorization: run 'vulnfrog login' again")
+		}
+	}
+}
+
+func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResponse, g globalFlags) int {
+	cfg := CLIConfig{
+		HubURL:       url,
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		Workspace:    workspace,
+	}
+	if tok.ExpiresIn > 0 {
+		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)
+	}
+	if err := saveConfigFile(path, cfg); err != nil {
+		return a.errf("cannot save config: %v", err)
+	}
+
+	if g.JSON {
+		out := struct {
+			OK             bool   `json:"ok"`
+			HubURL         string `json:"hub_url"`
+			ConfigPath     string `json:"config_path"`
+			TokenExpiresAt string `json:"token_expires_at,omitempty"`
+			Workspace      string `json:"workspace,omitempty"`
+		}{true, url, path, cfg.TokenExpiresAt, cfg.Workspace}
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
+	fmt.Fprintf(a.stdout, "Hub: %s\n", url)
+	if cfg.TokenExpiresAt != "" {
+		fmt.Fprintf(a.stdout, "Signed in with OAuth device flow (token expires %s)\n", cfg.TokenExpiresAt)
+	} else {
+		fmt.Fprintln(a.stdout, "Signed in with OAuth device flow")
+	}
+	if cfg.Workspace != "" {
+		fmt.Fprintf(a.stdout, "Workspace: %s\n", cfg.Workspace)
+	}
 	return 0
 }
 
@@ -432,6 +575,12 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) cmdHost(args []string, g globalFlags) int {
+	if idx := hostMoveArgIndex(args); idx >= 0 {
+		rest := make([]string, 0, len(args)-1)
+		rest = append(rest, args[:idx]...)
+		rest = append(rest, args[idx+1:]...)
+		return a.cmdHostMove(rest, g)
+	}
 	p := a.newParser("host", &g)
 	pos, code, ok := p.parse(args)
 	if !ok {
@@ -614,6 +763,31 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 		}
 	}
 	return 0
+}
+
+func hostMoveArgIndex(args []string) int {
+	valueFlags := map[string]bool{"url": true, "key": true, "workspace": true}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && args[i+1] == "move" {
+				return i + 1
+			}
+			return -1
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			name, inline := flagTokenName(arg)
+			if !inline && valueFlags[name] {
+				i++
+			}
+			continue
+		}
+		if arg == "move" {
+			return i
+		}
+		return -1
+	}
+	return -1
 }
 
 type topoPortView struct {

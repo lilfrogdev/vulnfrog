@@ -2,12 +2,17 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 type migration struct {
-	version    int
-	statements []string
+	version     int
+	statements  []string
+	postMigrate func(context.Context, *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -252,6 +257,184 @@ var migrations = []migration{
 			`ALTER TABLE policies ADD COLUMN compliance_baseline TEXT NOT NULL DEFAULT 'standard'`,
 		},
 	},
+	{
+		version: 4,
+		statements: []string{
+			`ALTER TABLE policies ADD COLUMN runtime_allowlist_json TEXT NOT NULL DEFAULT '[]'`,
+			`CREATE TABLE IF NOT EXISTS workspace_roles (
+				id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+				name TEXT NOT NULL,
+				description TEXT NOT NULL DEFAULT '',
+				permissions_json TEXT NOT NULL DEFAULT '[]',
+				is_system INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				UNIQUE(workspace_id, name)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_roles_ws ON workspace_roles(workspace_id)`,
+			`CREATE TABLE IF NOT EXISTS workspace_members (
+				workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				role_id TEXT NOT NULL REFERENCES workspace_roles(id),
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (workspace_id, user_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_members_role ON workspace_members(workspace_id, role_id)`,
+			`CREATE TABLE IF NOT EXISTS workspace_invites (
+				id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+				email TEXT NOT NULL,
+				role_id TEXT NOT NULL REFERENCES workspace_roles(id),
+				token_hash TEXT NOT NULL UNIQUE,
+				token_prefix TEXT NOT NULL,
+				invited_by TEXT NOT NULL DEFAULT '',
+				expires_at TEXT NOT NULL,
+				accepted_at TEXT,
+				accepted_by TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_invites_ws ON workspace_invites(workspace_id)`,
+			`CREATE TABLE IF NOT EXISTS oauth_clients (
+				client_id TEXT PRIMARY KEY,
+				client_name TEXT NOT NULL DEFAULT '',
+				redirect_uris_json TEXT NOT NULL DEFAULT '[]',
+				grant_types_json TEXT NOT NULL DEFAULT '[]',
+				token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+				code_hash TEXT PRIMARY KEY,
+				client_id TEXT NOT NULL,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				workspace_id TEXT NOT NULL DEFAULT '',
+				redirect_uri TEXT NOT NULL,
+				scope TEXT NOT NULL DEFAULT '',
+				permissions_json TEXT NOT NULL DEFAULT '[]',
+				code_challenge TEXT NOT NULL,
+				code_challenge_method TEXT NOT NULL DEFAULT 'S256',
+				expires_at TEXT NOT NULL,
+				used_at TEXT,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS oauth_device_codes (
+				device_code_hash TEXT PRIMARY KEY,
+				user_code TEXT NOT NULL UNIQUE,
+				client_id TEXT NOT NULL DEFAULT '',
+				scope TEXT NOT NULL DEFAULT '',
+				workspace_id TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL DEFAULT '',
+				permissions_json TEXT NOT NULL DEFAULT '[]',
+				status TEXT NOT NULL DEFAULT 'pending',
+				interval_seconds INTEGER NOT NULL DEFAULT 5,
+				expires_at TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS oauth_tokens (
+				id TEXT PRIMARY KEY,
+				token_hash TEXT NOT NULL UNIQUE,
+				refresh_token_hash TEXT UNIQUE,
+				client_id TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				workspace_id TEXT NOT NULL DEFAULT '',
+				scope TEXT NOT NULL DEFAULT '',
+				permissions_json TEXT NOT NULL DEFAULT '[]',
+				expires_at TEXT NOT NULL,
+				refresh_expires_at TEXT,
+				revoked_at TEXT,
+				created_at TEXT NOT NULL,
+				last_used_at TEXT
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_tokens(user_id)`,
+		},
+		postMigrate: backfillRBACTx,
+	},
+}
+
+func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {
+	now := time.Now().UTC()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM workspaces`)
+	if err != nil {
+		return err
+	}
+	workspaceIDs := []string{}
+	for rows.Next() {
+		var wsID string
+		if err := rows.Scan(&wsID); err != nil {
+			rows.Close()
+			return err
+		}
+		workspaceIDs = append(workspaceIDs, wsID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, wsID := range workspaceIDs {
+		if err := seedSystemRolesTx(ctx, tx, wsID, now); err != nil {
+			return err
+		}
+	}
+
+	type legacyUser struct {
+		id          string
+		workspaceID string
+		role        string
+		createdAt   string
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT id, workspace_id, role, created_at FROM users ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return err
+	}
+	users := []legacyUser{}
+	for rows.Next() {
+		var u legacyUser
+		if err := rows.Scan(&u.id, &u.workspaceID, &u.role, &u.createdAt); err != nil {
+			rows.Close()
+			return err
+		}
+		users = append(users, u)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	owners := map[string]bool{}
+	for _, u := range users {
+		roleName := legacyRoleName(strings.ToLower(strings.TrimSpace(u.role)), owners[u.workspaceID])
+		if roleName == models.SystemRoleOwner {
+			owners[u.workspaceID] = true
+		}
+		var roleID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_roles WHERE workspace_id = ? AND name = ?`, u.workspaceID, roleName).Scan(&roleID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)`,
+			u.workspaceID, u.id, roleID, u.createdAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func legacyRoleName(role string, hasOwner bool) string {
+	switch {
+	case (role == "admin" || role == "owner") && !hasOwner:
+		return models.SystemRoleOwner
+	case role == "owner":
+		return models.SystemRoleOwner
+	case role == "admin":
+		return models.SystemRoleAdmin
+	case role == "editor", role == "write", role == "member":
+		return models.SystemRoleMember
+	default:
+		return models.SystemRoleViewer
+	}
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -278,6 +461,11 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		for _, stmt := range m.statements {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		if m.postMigrate != nil {
+			if err := m.postMigrate(ctx, tx); err != nil {
 				return err
 			}
 		}

@@ -364,6 +364,9 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"get_fim_status":          true,
 		"get_runtime_summary":     true,
 		"query_runtime_events":    true,
+		"list_workspaces":         true,
+		"list_roles":              true,
+		"list_members":            true,
 	}
 	if len(listing.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(listing.Tools), len(want))
@@ -377,6 +380,14 @@ func TestInitializeAndToolsList(t *testing.T) {
 		}
 		if tool.InputSchema["type"] != "object" {
 			t.Errorf("tool %q inputSchema.type = %v", tool.Name, tool.InputSchema["type"])
+		}
+		properties, _ := tool.InputSchema["properties"].(map[string]any)
+		_, hasWorkspace := properties["workspace"]
+		if tool.Name == "list_workspaces" && hasWorkspace {
+			t.Errorf("list_workspaces must not accept a workspace argument")
+		}
+		if tool.Name != "list_workspaces" && !hasWorkspace {
+			t.Errorf("tool %q is missing the optional workspace property", tool.Name)
 		}
 		delete(want, tool.Name)
 	}
@@ -896,7 +907,7 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	if !isErr {
 		t.Fatal("suppress_finding with read-only key succeeded")
 	}
-	if !strings.Contains(text, "forbidden: missing write scope") {
+	if !strings.Contains(text, "forbidden: missing permission findings:suppress") {
 		t.Errorf("suppress_finding error = %q", text)
 	}
 
@@ -904,7 +915,7 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	if !isErr {
 		t.Fatal("create_enrollment_token with read-only key succeeded")
 	}
-	if !strings.Contains(text, "forbidden: missing write scope") {
+	if !strings.Contains(text, "forbidden: missing permission hosts:enroll") {
 		t.Errorf("create_enrollment_token error = %q", text)
 	}
 }
@@ -1040,6 +1051,29 @@ func TestWriteTools(t *testing.T) {
 	}
 	if stored.MinAlertSeverity != models.SeverityCritical || stored.CertWarnDays != 30 || stored.EnableOSV {
 		t.Errorf("stored policy = %+v", stored)
+	}
+
+	result, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"runtime_allowlist": []string{" /usr/bin/curl ", "", "/usr/bin/curl", "/opt/agent"},
+	})
+	if isErr {
+		t.Fatalf("update_policy allowlist error: %s", text)
+	}
+	stored, err = st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy after allowlist: %v", err)
+	}
+	wantAllowlist := []string{"/usr/bin/curl", "/opt/agent"}
+	if len(stored.RuntimeAllowlist) != len(wantAllowlist) {
+		t.Fatalf("runtime allowlist = %v, want %v", stored.RuntimeAllowlist, wantAllowlist)
+	}
+	for i, entry := range wantAllowlist {
+		if stored.RuntimeAllowlist[i] != entry {
+			t.Errorf("runtime allowlist[%d] = %q, want %q", i, stored.RuntimeAllowlist[i], entry)
+		}
+	}
+	if policy := asMap(t, result["policy"]); len(asStrings(t, policy["runtime_allowlist"])) != len(wantAllowlist) {
+		t.Errorf("update_policy allowlist response = %+v", policy["runtime_allowlist"])
 	}
 }
 
@@ -2038,5 +2072,304 @@ func TestListFindingsRuntimeCategory(t *testing.T) {
 	}
 	if controls := asStrings(t, finding["controls"]); !containsValue(controls, "SI-4") {
 		t.Errorf("runtime finding controls = %v, want SI-4", controls)
+	}
+}
+
+func createWorkspaceUser(t *testing.T, st store.Store, userID, workspaceID, email, roleName string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.CreateUser(ctx, models.User{ID: userID, WorkspaceID: workspaceID, Email: email, Role: roleName}); err != nil {
+		t.Fatalf("create user %s: %v", userID, err)
+	}
+}
+
+func addWorkspaceMember(t *testing.T, st store.Store, workspaceID, userID, roleName string) {
+	t.Helper()
+	ctx := context.Background()
+	role, err := st.GetWorkspaceRoleByName(ctx, workspaceID, roleName)
+	if err != nil {
+		t.Fatalf("get role %s in %s: %v", roleName, workspaceID, err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, workspaceID, userID, role.ID); err != nil {
+		t.Fatalf("add member %s to %s: %v", userID, workspaceID, err)
+	}
+}
+
+func createOAuthToken(t *testing.T, st store.Store, a *auth.LocalAdminAuth, userID, workspaceID string, perms []string) string {
+	t.Helper()
+	raw, hash, _, err := a.GenerateToken("vfo")
+	if err != nil {
+		t.Fatalf("generate oauth token: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateOAuthToken(context.Background(), models.OAuthToken{
+		TokenHash:   hash,
+		UserID:      userID,
+		WorkspaceID: workspaceID,
+		Scope:       auth.ScopeRead,
+		Permissions: perms,
+		ExpiresAt:   now.Add(time.Hour),
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create oauth token: %v", err)
+	}
+	return raw
+}
+
+func TestUnauthenticatedRequestsAdvertiseOAuthDiscovery(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	want := `Bearer resource_metadata="https://vulnfrog.test/.well-known/oauth-protected-resource"`
+
+	for _, tc := range []struct {
+		method string
+		body   []byte
+	}{
+		{http.MethodPost, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)},
+		{http.MethodGet, nil},
+	} {
+		rec := do(t, s, tc.method, "", tc.body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s status = %d, want %d", tc.method, rec.Code, http.StatusUnauthorized)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != want {
+			t.Errorf("%s WWW-Authenticate = %q, want %q", tc.method, got, want)
+		}
+	}
+}
+
+func TestGranularAPIKeyPermissions(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	token := createKey(t, a, "hosts-reader", models.PermHostsRead)
+
+	result, text, isErr := callTool(t, s, token, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("list_hosts error: %s", text)
+	}
+	hosts := asSlice(t, result["hosts"])
+	if len(hosts) != 1 || asMap(t, hosts[0])["id"] != host.ID {
+		t.Errorf("list_hosts = %+v", hosts)
+	}
+
+	for _, tc := range []struct {
+		tool string
+		want string
+	}{
+		{"list_findings", "forbidden: missing permission findings:read"},
+		{"export_poam", "forbidden: missing permission compliance:export"},
+		{"list_roles", "forbidden: missing permission members:read"},
+	} {
+		_, text, isErr = callTool(t, s, token, tc.tool, map[string]any{})
+		if !isErr || text != tc.want {
+			t.Errorf("%s error = %q isError = %v, want %q", tc.tool, text, isErr, tc.want)
+		}
+	}
+}
+
+func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "workspace-admin", models.PermWorkspaceManage)
+
+	cases := []struct {
+		tool string
+		perm string
+	}{
+		{"list_hosts", models.PermHostsRead},
+		{"get_host_detail", models.PermHostsRead},
+		{"get_attack_surface", models.PermHostsRead},
+		{"list_findings", models.PermFindingsRead},
+		{"search_inventory", models.PermHostsRead},
+		{"assess_cve", models.PermFindingsRead},
+		{"get_host_drift", models.PermHostsRead},
+		{"create_enrollment_token", models.PermHostsEnroll},
+		{"suppress_finding", models.PermFindingsSuppress},
+		{"unsuppress_finding", models.PermFindingsSuppress},
+		{"list_alert_channels", models.PermAlertsRead},
+		{"upsert_alert_channel", models.PermAlertsWrite},
+		{"get_policy", models.PermComplianceRead},
+		{"update_policy", models.PermCompliancePolicy},
+		{"get_compliance_summary", models.PermComplianceRead},
+		{"export_poam", models.PermComplianceExport},
+		{"query_security_logs", models.PermLogsRead},
+		{"get_fim_status", models.PermFIMRead},
+		{"get_runtime_summary", models.PermRuntimeRead},
+		{"query_runtime_events", models.PermRuntimeRead},
+		{"list_roles", models.PermMembersRead},
+		{"list_members", models.PermMembersRead},
+	}
+	if len(cases) != 22 {
+		t.Fatalf("permission-gated tool count = %d, want 22", len(cases))
+	}
+	for _, tc := range cases {
+		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
+		want := fmt.Sprintf("forbidden: missing permission %s", tc.perm)
+		if !isErr || text != want {
+			t.Errorf("%s error = %q isError = %v, want %q", tc.tool, text, isErr, want)
+		}
+	}
+}
+
+func TestOAuthTokenAccessAndWorkspaceTools(t *testing.T) {
+	s, st, a := newTestServer(t)
+	seedHost(t, st)
+	createWorkspaceUser(t, st, "usr_oauth", models.DefaultWorkspaceID, "oauth@example.com", models.SystemRoleViewer)
+	addWorkspaceMember(t, st, models.DefaultWorkspaceID, "usr_oauth", models.SystemRoleViewer)
+	token := createOAuthToken(t, st, a, "usr_oauth", models.DefaultWorkspaceID, models.PermissionsForScopes([]string{auth.ScopeRead}))
+
+	if rec := rpc(t, s, token, "initialize", nil); rec.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	result, text, isErr := callTool(t, s, token, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("list_hosts error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 {
+		t.Errorf("list_hosts count = %d, want 1", len(hosts))
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_workspaces", map[string]any{})
+	if isErr {
+		t.Fatalf("list_workspaces error: %s", text)
+	}
+	workspaces := asSlice(t, result["workspaces"])
+	if len(workspaces) != 1 {
+		t.Fatalf("list_workspaces count = %d, want 1", len(workspaces))
+	}
+	ws := asMap(t, workspaces[0])
+	if ws["id"] != models.DefaultWorkspaceID || ws["role_name"] != models.SystemRoleViewer || ws["host_count"] != float64(1) {
+		t.Errorf("workspace summary = %+v", ws)
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_roles", map[string]any{})
+	if isErr {
+		t.Fatalf("list_roles error: %s", text)
+	}
+	roles := asSlice(t, result["roles"])
+	if len(roles) != 4 {
+		t.Fatalf("list_roles count = %d, want 4", len(roles))
+	}
+	var viewerPermissions []string
+	for _, raw := range roles {
+		role := asMap(t, raw)
+		if role["name"] == models.SystemRoleViewer {
+			viewerPermissions = asStrings(t, role["permissions"])
+		}
+	}
+	if !containsValue(viewerPermissions, models.PermMembersRead) {
+		t.Errorf("viewer permissions = %v, want %s", viewerPermissions, models.PermMembersRead)
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_members", map[string]any{})
+	if isErr {
+		t.Fatalf("list_members error: %s", text)
+	}
+	members := asSlice(t, result["members"])
+	if len(members) != 1 {
+		t.Fatalf("list_members count = %d, want 1", len(members))
+	}
+	if member := asMap(t, members[0]); member["user_id"] != "usr_oauth" || member["role_name"] != models.SystemRoleViewer {
+		t.Errorf("member = %+v", member)
+	}
+}
+
+func TestMultiWorkspaceOAuthTokenSwitching(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seedHost(t, st)
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other", Name: "Other", CreatedAt: now}); err != nil {
+		t.Fatalf("seed other workspace: %v", err)
+	}
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: "hst_other", WorkspaceID: "ws_other", Hostname: "other-1", Status: models.HostStatusOnline, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed other host: %v", err)
+	}
+
+	createWorkspaceUser(t, st, "usr_multi", models.DefaultWorkspaceID, "multi@example.com", models.SystemRoleMember)
+	addWorkspaceMember(t, st, models.DefaultWorkspaceID, "usr_multi", models.SystemRoleMember)
+	addWorkspaceMember(t, st, "ws_other", "usr_multi", models.SystemRoleViewer)
+	token := createOAuthToken(t, st, a, "usr_multi", "", models.AllPermissions())
+
+	result, text, isErr := callTool(t, s, token, "list_workspaces", map[string]any{})
+	if isErr {
+		t.Fatalf("list_workspaces error: %s", text)
+	}
+	workspaces := asSlice(t, result["workspaces"])
+	if len(workspaces) != 2 {
+		t.Fatalf("list_workspaces count = %d, want 2", len(workspaces))
+	}
+	for _, raw := range workspaces {
+		if asMap(t, raw)["host_count"] != float64(1) {
+			t.Errorf("workspace host_count = %+v", raw)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("list_hosts default error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["id"] != "hst_test" {
+		t.Errorf("default hosts = %+v", hosts)
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "Other"})
+	if isErr {
+		t.Fatalf("list_hosts other error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["id"] != "hst_other" {
+		t.Errorf("other workspace hosts = %+v", hosts)
+	}
+
+	_, text, isErr = callTool(t, s, token, "suppress_finding", map[string]any{
+		"workspace":   models.DefaultWorkspaceID,
+		"fingerprint": "fp-multi",
+		"reason":      "member can suppress",
+	})
+	if isErr {
+		t.Fatalf("suppress_finding as member error: %s", text)
+	}
+
+	_, text, isErr = callTool(t, s, token, "suppress_finding", map[string]any{
+		"workspace":   "ws_other",
+		"fingerprint": "fp-multi",
+		"reason":      "viewer cannot suppress",
+	})
+	if !isErr || text != "forbidden: missing permission findings:suppress" {
+		t.Errorf("suppress_finding as viewer error = %q isError = %v", text, isErr)
+	}
+
+	_, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "ws_missing"})
+	if !isErr || text != "forbidden: unauthorized workspace" {
+		t.Errorf("unauthorized workspace error = %q isError = %v", text, isErr)
+	}
+
+	pinnedKey := createKey(t, a, "pinned", models.PermHostsRead)
+	_, text, isErr = callTool(t, s, pinnedKey, "list_hosts", map[string]any{"workspace": "ws_other"})
+	if !isErr || text != "forbidden: unauthorized workspace" {
+		t.Errorf("pinned api key cross-workspace error = %q isError = %v", text, isErr)
+	}
+
+	headerReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+	headerReq.Header.Set("Authorization", "Bearer "+pinnedKey)
+	headerReq.Header.Set("X-Workspace-ID", "ws_other")
+	headerRec := httptest.NewRecorder()
+	s.ServeHTTP(headerRec, headerReq)
+	if headerRec.Code != http.StatusForbidden {
+		t.Errorf("X-Workspace-ID status = %d, want %d", headerRec.Code, http.StatusForbidden)
+	}
+
+	pinnedToken := createOAuthToken(t, st, a, "usr_multi", models.DefaultWorkspaceID, models.AllPermissions())
+	result, text, isErr = callTool(t, s, pinnedToken, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("pinned oauth list_hosts error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["id"] != "hst_test" {
+		t.Errorf("pinned oauth hosts = %+v", hosts)
+	}
+	_, text, isErr = callTool(t, s, pinnedToken, "list_hosts", map[string]any{"workspace": "ws_other"})
+	if !isErr || text != "forbidden: unauthorized workspace" {
+		t.Errorf("pinned oauth cross-workspace error = %q isError = %v", text, isErr)
 	}
 }

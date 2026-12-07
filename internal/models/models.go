@@ -484,6 +484,7 @@ type Policy struct {
 	EnableOSV            bool      `json:"enable_osv"`
 	FedRAMPMode          bool      `json:"fedramp_mode"`
 	ComplianceBaseline   string    `json:"compliance_baseline"`
+	RuntimeAllowlist     []string  `json:"runtime_allowlist"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
@@ -498,6 +499,7 @@ func DefaultPolicy(workspaceID string) Policy {
 		EnableOSV:            true,
 		FedRAMPMode:          false,
 		ComplianceBaseline:   BaselineStandard,
+		RuntimeAllowlist:     []string{},
 		UpdatedAt:            time.Now().UTC(),
 	}
 }

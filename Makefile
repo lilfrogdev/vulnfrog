@@ -7,7 +7,7 @@ CLI_CMD   ?= ./cmd/vulnfrog
 HUB_CMD   ?= ./cmd/hub
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.6.0})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.7.0})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 

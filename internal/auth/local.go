@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -34,13 +36,68 @@ var (
 	ErrInvalidScope = errors.New("invalid scope")
 )
 
-var dummyPasswordHash = func() []byte {
-	hash, err := bcrypt.GenerateFromPassword([]byte("vulnfrog-dummy-password"), bcrypt.DefaultCost)
+const (
+	argonTime    = 1
+	argonMemory  = 64 * 1024
+	argonThreads = 4
+	argonKeyLen  = 32
+)
+
+var dummyPasswordHash = func() string {
+	hash, err := HashPassword("vulnfrog-dummy-password")
 	if err != nil {
 		panic("auth: unable to generate dummy password hash: " + err.Error())
 	}
 	return hash
 }()
+
+// HashPassword hashes a password with Argon2id in PHC string format.
+func HashPassword(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, argonMemory, argonTime, argonThreads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key),
+	), nil
+}
+
+// VerifyPassword verifies Argon2id hashes, falling back to bcrypt for legacy users.
+func VerifyPassword(hash, password string) bool {
+	if strings.HasPrefix(hash, "$argon2id$") {
+		return verifyArgon2id(hash, password)
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
+func verifyArgon2id(hash, password string) bool {
+	parts := strings.Split(hash, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	var version int
+	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
+		return false
+	}
+	var memory, iterations uint32
+	var threads uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &threads); err != nil || memory == 0 || iterations == 0 || threads == 0 {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil {
+		return false
+	}
+	key, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil || len(key) == 0 {
+		return false
+	}
+	computed := argon2.IDKey([]byte(password), salt, iterations, memory, threads, uint32(len(key)))
+	return subtle.ConstantTimeCompare(computed, key) == 1
+}
 
 type LocalAdminAuth struct {
 	st           store.Store
@@ -90,7 +147,7 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 	if count != 0 {
 		return nil, ErrAlreadySetup
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := HashPassword(password)
 	if err != nil {
 		return nil, err
 	}
@@ -98,12 +155,16 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 		ID:           id.New("usr"),
 		WorkspaceID:  workspaceID,
 		Email:        email,
-		PasswordHash: string(hash),
+		PasswordHash: hash,
 		Role:         "admin",
 		CreatedAt:    a.now().UTC(),
 	}
 	if err := a.st.CreateUser(ctx, user); err != nil {
 		return nil, err
+	}
+	_ = a.st.EnsureSystemRoles(ctx, workspaceID)
+	if ownerRole, err := a.st.GetWorkspaceRoleByName(ctx, workspaceID, models.SystemRoleOwner); err == nil && ownerRole != nil {
+		_ = a.st.UpsertWorkspaceMember(ctx, workspaceID, user.ID, ownerRole.ID)
 	}
 	return &user, nil
 }
@@ -111,18 +172,88 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password string) (*models.User, string, error) {
 	email = normalizeEmail(email)
 	user, err := a.st.GetUserByEmail(ctx, workspaceID, email)
-	if err != nil {
-		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+	sessionWS := workspaceID
+	if errors.Is(err, store.ErrNotFound) {
+		user, err = a.st.GetUserByEmailGlobal(ctx, email)
+		if err != nil || user == nil {
+			_ = VerifyPassword(dummyPasswordHash, password)
+			return nil, "", ErrInvalidCreds
+		}
+		if !VerifyPassword(user.PasswordHash, password) {
+			return nil, "", ErrInvalidCreds
+		}
+		sessionWS = user.WorkspaceID
+		if workspaceID != "" {
+			if _, merr := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID); merr == nil {
+				sessionWS = workspaceID
+			} else if workspaceID == models.DefaultWorkspaceID {
+				if list, lerr := a.st.ListUserWorkspaces(ctx, user.ID); lerr == nil && len(list) > 0 {
+					sessionWS = list[0].ID
+				}
+			} else {
+				return nil, "", ErrInvalidCreds
+			}
+		}
+	} else if err != nil || user == nil {
+		_ = VerifyPassword(dummyPasswordHash, password)
+		return nil, "", ErrInvalidCreds
+	} else if !VerifyPassword(user.PasswordHash, password) {
 		return nil, "", ErrInvalidCreds
 	}
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
-		return nil, "", ErrInvalidCreds
+	if sessionWS == "" {
+		sessionWS = user.WorkspaceID
 	}
-	token, err := a.CreateSessionToken(*user)
+	sessionUser := *user
+	sessionUser.WorkspaceID = sessionWS
+	token, err := a.CreateSessionToken(sessionUser)
 	if err != nil {
 		return nil, "", err
 	}
-	return user, token, nil
+	return &sessionUser, token, nil
+}
+
+// AuthenticateCredentials verifies an email/password pair across all workspaces.
+func (a *LocalAdminAuth) AuthenticateCredentials(ctx context.Context, email, password string) (*models.User, error) {
+	email = normalizeEmail(email)
+	user, err := a.st.GetUserByEmailGlobal(ctx, email)
+	if errors.Is(err, store.ErrNotFound) {
+		user, err = a.st.GetUserByEmail(ctx, models.DefaultWorkspaceID, email)
+	}
+	if err != nil || user == nil {
+		_ = VerifyPassword(dummyPasswordHash, password)
+		return nil, ErrInvalidCreds
+	}
+	if !VerifyPassword(user.PasswordHash, password) {
+		return nil, ErrInvalidCreds
+	}
+	return user, nil
+}
+
+// CreateUserWithPassword creates a user with a hashed password in a workspace.
+func (a *LocalAdminAuth) CreateUserWithPassword(ctx context.Context, workspaceID, email, password, roleName string) (*models.User, error) {
+	email = normalizeEmail(email)
+	if !strings.Contains(email, "@") {
+		return nil, ErrInvalidEmail
+	}
+	if len(password) < 8 {
+		return nil, ErrWeakPassword
+	}
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	user := models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  workspaceID,
+		Email:        email,
+		PasswordHash: hash,
+		Role:         roleName,
+		CreatedAt:    a.now().UTC(),
+	}
+	if err := a.st.CreateUser(ctx, user); err != nil {
+		return nil, err
+	}
+	return &user, nil
 }
 
 type sessionPayload struct {
@@ -172,17 +303,49 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 	if !a.now().Before(time.Unix(p.Exp, 0)) {
 		return nil, ErrInvalidToken
 	}
-	user, err := a.st.GetUserByID(ctx, p.WID, p.UID)
+	user, err := a.st.GetUserByIDGlobal(ctx, p.UID)
 	if err != nil {
-		return nil, ErrInvalidToken
+		user, err = a.st.GetUserByID(ctx, p.WID, p.UID)
+		if err != nil {
+			return nil, ErrInvalidToken
+		}
+	}
+	role, scopes, perms, err := a.resolveWorkspaceRole(ctx, p.WID, user)
+	if err != nil {
+		return nil, err
 	}
 	return &Principal{
-		Kind:        PrincipalUser,
-		ID:          user.ID,
-		WorkspaceID: user.WorkspaceID,
-		Email:       user.Email,
-		Scopes:      scopesForRole(user.Role),
+		Kind:          PrincipalUser,
+		ID:            user.ID,
+		UserID:        user.ID,
+		WorkspaceID:   p.WID,
+		AllWorkspaces: true,
+		Email:         user.Email,
+		Role:          role,
+		Scopes:        scopes,
+		Permissions:   perms,
 	}, nil
+}
+
+func (a *LocalAdminAuth) resolveWorkspaceRole(ctx context.Context, workspaceID string, user *models.User) (string, []string, []string, error) {
+	member, err := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID)
+	if err == nil {
+		perms := append([]string(nil), member.Permissions...)
+		return member.RoleName, models.ScopesFromPermissions(perms), perms, nil
+	}
+	roles, rolesErr := a.st.ListWorkspaceRoles(ctx, workspaceID)
+	if rolesErr == nil && len(roles) == 0 && user.WorkspaceID == workspaceID {
+		return user.Role, scopesForRole(user.Role), models.PermissionsForLegacyRole(user.Role), nil
+	}
+	if list, listErr := a.st.ListUserWorkspaces(ctx, user.ID); listErr == nil {
+		for _, ws := range list {
+			if ws.ID == workspaceID {
+				perms := append([]string(nil), ws.Permissions...)
+				return ws.RoleName, models.ScopesFromPermissions(perms), perms, nil
+			}
+		}
+	}
+	return "", nil, nil, ErrInvalidToken
 }
 
 func scopesForRole(role string) []string {
@@ -200,6 +363,29 @@ func (a *LocalAdminAuth) sign(payload []byte) string {
 	mac := hmac.New(sha256.New, a.secret)
 	mac.Write(payload)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (a *LocalAdminAuth) CookieSecure() bool {
+	return a.cookieSecure
+}
+
+// SignValue returns an HMAC-SHA256 signature usable for OAuth state and CSRF tokens.
+func (a *LocalAdminAuth) SignValue(value string) string {
+	mac := hmac.New(sha256.New, a.secret)
+	mac.Write([]byte(value))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (a *LocalAdminAuth) VerifySignedValue(value, sig string) bool {
+	expected, err := base64.RawURLEncoding.DecodeString(a.SignValue(value))
+	if err != nil {
+		return false
+	}
+	actual, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(actual, expected)
 }
 
 func (a *LocalAdminAuth) SetSessionCookie(w http.ResponseWriter, token string) {
@@ -254,11 +440,15 @@ func (a *LocalAdminAuth) CreateAPIKey(ctx context.Context, workspaceID, name str
 	if len(scopes) == 0 {
 		scopes = []string{ScopeRead}
 	}
+	normalized := make([]string, 0, len(scopes))
 	for _, s := range scopes {
+		s = strings.ToLower(strings.TrimSpace(s))
 		if !validScope(s) {
 			return nil, "", fmt.Errorf("%w: %q", ErrInvalidScope, s)
 		}
+		normalized = append(normalized, s)
 	}
+	scopes = normalized
 	raw, hash, shortPrefix, err := a.GenerateToken(apiKeyPrefix)
 	if err != nil {
 		return nil, "", err
@@ -289,12 +479,110 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 	}
 	_ = a.st.TouchAPIKey(ctx, key.WorkspaceID, key.ID, a.now().UTC())
 	return &Principal{
-		Kind:        PrincipalAPIKey,
-		ID:          key.ID,
-		WorkspaceID: key.WorkspaceID,
-		Name:        key.Name,
-		Scopes:      key.Scopes,
+		Kind:          PrincipalAPIKey,
+		ID:            key.ID,
+		WorkspaceID:   key.WorkspaceID,
+		AllWorkspaces: false,
+		Name:          key.Name,
+		Scopes:        key.Scopes,
+		Permissions:   models.PermissionsForScopes(key.Scopes),
 	}, nil
+}
+
+func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) (*Principal, error) {
+	tok, err := a.st.GetOAuthTokenByAccessHash(ctx, a.HashToken(rawToken))
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	if tok.RevokedAt != nil || !a.now().Before(tok.ExpiresAt) {
+		return nil, ErrInvalidToken
+	}
+	user, err := a.st.GetUserByIDGlobal(ctx, tok.UserID)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	_ = a.st.TouchOAuthToken(ctx, tok.ID, a.now().UTC())
+	tokenPerms := append([]string(nil), tok.Permissions...)
+	if tok.WorkspaceID != "" {
+		member, err := a.st.GetWorkspaceMember(ctx, tok.WorkspaceID, user.ID)
+		if err != nil {
+			return nil, ErrInvalidToken
+		}
+		effPerms := models.IntersectPermissions(member.Permissions, tok.Permissions)
+		return &Principal{
+			Kind:             PrincipalOAuth,
+			ID:               tok.ID,
+			UserID:           user.ID,
+			WorkspaceID:      tok.WorkspaceID,
+			AllWorkspaces:    false,
+			Email:            user.Email,
+			Role:             member.RoleName,
+			Scopes:           models.ScopesFromPermissions(effPerms),
+			Permissions:      effPerms,
+			TokenPermissions: tokenPerms,
+		}, nil
+	}
+	workspaces, err := a.st.ListUserWorkspaces(ctx, user.ID)
+	if err != nil || len(workspaces) == 0 {
+		return nil, ErrInvalidToken
+	}
+	chosen := workspaces[0]
+	for _, ws := range workspaces {
+		if ws.ID == user.WorkspaceID {
+			chosen = ws
+			break
+		}
+	}
+	effPerms := models.IntersectPermissions(chosen.Permissions, tok.Permissions)
+	return &Principal{
+		Kind:             PrincipalOAuth,
+		ID:               tok.ID,
+		UserID:           user.ID,
+		WorkspaceID:      chosen.ID,
+		AllWorkspaces:    true,
+		Email:            user.Email,
+		Role:             chosen.RoleName,
+		Scopes:           models.ScopesFromPermissions(effPerms),
+		Permissions:      effPerms,
+		TokenPermissions: tokenPerms,
+	}, nil
+}
+
+func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Principal, workspaceRef string) (*Principal, error) {
+	workspaceRef = strings.TrimSpace(workspaceRef)
+	if workspaceRef == "" {
+		return p, nil
+	}
+	targetWSID := ""
+	if workspaceRef == p.WorkspaceID {
+		targetWSID = p.WorkspaceID
+	} else {
+		ws, err := a.st.GetWorkspace(ctx, workspaceRef)
+		if err != nil {
+			ws, err = a.st.GetWorkspaceByName(ctx, workspaceRef)
+		}
+		if err != nil || ws == nil {
+			return nil, ErrForbidden
+		}
+		targetWSID = ws.ID
+	}
+	if !p.AllWorkspaces {
+		if targetWSID != p.WorkspaceID {
+			return nil, ErrForbidden
+		}
+		return p, nil
+	}
+	member, err := a.st.GetWorkspaceMember(ctx, targetWSID, p.UserID)
+	if err != nil {
+		return nil, ErrForbidden
+	}
+	effPerms := models.IntersectPermissions(member.Permissions, p.TokenPermissions)
+	cp := *p
+	cp.WorkspaceID = targetWSID
+	cp.Role = member.RoleName
+	cp.Permissions = effPerms
+	cp.Scopes = models.ScopesFromPermissions(effPerms)
+	return &cp, nil
 }
 
 func (a *LocalAdminAuth) VerifyAgentToken(ctx context.Context, rawToken string) (*Principal, error) {
@@ -321,13 +609,32 @@ func (a *LocalAdminAuth) AuthenticateAgentRequest(r *http.Request) (*Principal, 
 }
 
 func (a *LocalAdminAuth) AuthenticateRequest(r *http.Request) (*Principal, error) {
+	var (
+		p   *Principal
+		err error
+	)
 	if raw, ok := bearerToken(r); ok {
-		return a.VerifyAPIKey(r.Context(), raw)
+		if strings.HasPrefix(raw, "vfo_") {
+			p, err = a.VerifyOAuthToken(r.Context(), raw)
+		} else {
+			p, err = a.VerifyAPIKey(r.Context(), raw)
+		}
+	} else if c, cerr := r.Cookie(SessionCookieName); cerr == nil && c.Value != "" {
+		p, err = a.VerifySessionToken(r.Context(), c.Value)
+	} else {
+		return nil, ErrUnauthorized
 	}
-	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
-		return a.VerifySessionToken(r.Context(), c.Value)
+	if err != nil {
+		return nil, err
 	}
-	return nil, ErrUnauthorized
+	wsRef := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+	if wsRef == "" {
+		wsRef = strings.TrimSpace(r.URL.Query().Get("workspace"))
+	}
+	if wsRef != "" {
+		return a.ResolvePrincipalWorkspace(r.Context(), p, wsRef)
+	}
+	return p, nil
 }
 
 func normalizeEmail(email string) string {
@@ -339,7 +646,7 @@ func validScope(scope string) bool {
 	case ScopeRead, ScopeWrite, ScopeAdmin:
 		return true
 	default:
-		return false
+		return models.ValidPermission(scope)
 	}
 }
 

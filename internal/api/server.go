@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -101,38 +103,56 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/agent/logs", s.withAgent(s.handleAgentLogs))
 	mux.HandleFunc("POST /api/v1/agent/runtime", s.withAgent(s.handleAgentRuntime))
 
-	mux.HandleFunc("GET /api/v1/auth/me", s.withUser(auth.ScopeRead, s.handleAuthMe))
-	mux.HandleFunc("GET /api/v1/overview", s.withUser(auth.ScopeRead, s.handleOverview))
-	mux.HandleFunc("GET /api/v1/hosts", s.withUser(auth.ScopeRead, s.handleListHosts))
-	mux.HandleFunc("GET /api/v1/hosts/{id}", s.withUser(auth.ScopeRead, s.handleHostDetail))
-	mux.HandleFunc("GET /api/v1/hosts/{id}/drift", s.withUser(auth.ScopeRead, s.handleHostDrift))
-	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteHost))
-	mux.HandleFunc("GET /api/v1/attack-surface", s.withUser(auth.ScopeRead, s.handleAttackSurface))
-	mux.HandleFunc("GET /api/v1/findings", s.withUser(auth.ScopeRead, s.handleListFindings))
-	mux.HandleFunc("GET /api/v1/logs", s.withUser(auth.ScopeRead, s.handleQueryLogs))
-	mux.HandleFunc("GET /api/v1/fim", s.withUser(auth.ScopeRead, s.handleFIMStatus))
-	mux.HandleFunc("GET /api/v1/runtime/summary", s.withUser(auth.ScopeRead, s.handleRuntimeSummary))
-	mux.HandleFunc("GET /api/v1/runtime/events", s.withUser(auth.ScopeRead, s.handleRuntimeEvents))
-	mux.HandleFunc("GET /api/v1/inventory", s.withUser(auth.ScopeRead, s.handleInventory))
-	mux.HandleFunc("POST /api/v1/triage", s.withUser(auth.ScopeRead, s.handleTriage))
-	mux.HandleFunc("GET /api/v1/trends", s.withUser(auth.ScopeRead, s.handleTrends))
-	mux.HandleFunc("POST /api/v1/findings/suppress", s.withUser(auth.ScopeWrite, s.handleSuppressFinding))
-	mux.HandleFunc("POST /api/v1/findings/unsuppress", s.withUser(auth.ScopeWrite, s.handleUnsuppressFinding))
-	mux.HandleFunc("GET /api/v1/enrollment-tokens", s.withUser(auth.ScopeRead, s.handleListEnrollmentTokens))
-	mux.HandleFunc("POST /api/v1/enrollment-tokens", s.withUser(auth.ScopeWrite, s.handleCreateEnrollmentToken))
-	mux.HandleFunc("GET /api/v1/alert-channels", s.withUser(auth.ScopeRead, s.handleListAlertChannels))
-	mux.HandleFunc("POST /api/v1/alert-channels", s.withUser(auth.ScopeWrite, s.handleUpsertAlertChannel))
-	mux.HandleFunc("DELETE /api/v1/alert-channels/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteAlertChannel))
-	mux.HandleFunc("POST /api/v1/alert-channels/{id}/test", s.withUser(auth.ScopeWrite, s.handleTestAlertChannel))
-	mux.HandleFunc("GET /api/v1/alert-events", s.withUser(auth.ScopeRead, s.handleListAlertEvents))
-	mux.HandleFunc("GET /api/v1/policy", s.withUser(auth.ScopeRead, s.handleGetPolicy))
-	mux.HandleFunc("PUT /api/v1/policy", s.withUser(auth.ScopeWrite, s.handleUpdatePolicy))
-	mux.HandleFunc("GET /api/v1/compliance/summary", s.withUser(auth.ScopeRead, s.handleComplianceSummary))
-	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withUser(auth.ScopeRead, s.handleCompliancePOAMCSV))
-	mux.HandleFunc("GET /api/v1/compliance/oscal.json", s.withUser(auth.ScopeRead, s.handleComplianceOSCAL))
-	mux.HandleFunc("GET /api/v1/api-keys", s.withUser(auth.ScopeRead, s.handleListAPIKeys))
-	mux.HandleFunc("POST /api/v1/api-keys", s.withUser(auth.ScopeWrite, s.handleCreateAPIKey))
-	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteAPIKey))
+	mux.HandleFunc("GET /api/v1/auth/me", s.withPerm("", s.handleAuthMe))
+	mux.HandleFunc("GET /api/v1/overview", s.withPerm(models.PermHostsRead, s.handleOverview))
+	mux.HandleFunc("GET /api/v1/hosts", s.withPerm(models.PermHostsRead, s.handleListHosts))
+	mux.HandleFunc("GET /api/v1/hosts/{id}", s.withPerm(models.PermHostsRead, s.handleHostDetail))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/drift", s.withPerm(models.PermHostsRead, s.handleHostDrift))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withPerm(models.PermHostsDelete, s.handleDeleteHost))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/move", s.withPerm(models.PermHostsMove, s.handleMoveHost))
+	mux.HandleFunc("GET /api/v1/attack-surface", s.withPerm(models.PermHostsRead, s.handleAttackSurface))
+	mux.HandleFunc("GET /api/v1/findings", s.withPerm(models.PermFindingsRead, s.handleListFindings))
+	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
+	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
+	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))
+	mux.HandleFunc("GET /api/v1/runtime/events", s.withPerm(models.PermRuntimeRead, s.handleRuntimeEvents))
+	mux.HandleFunc("GET /api/v1/inventory", s.withPerm(models.PermHostsRead, s.handleInventory))
+	mux.HandleFunc("POST /api/v1/triage", s.withPerm(models.PermFindingsRead, s.handleTriage))
+	mux.HandleFunc("GET /api/v1/trends", s.withPerm(models.PermHostsRead, s.handleTrends))
+	mux.HandleFunc("POST /api/v1/findings/suppress", s.withPerm(models.PermFindingsSuppress, s.handleSuppressFinding))
+	mux.HandleFunc("POST /api/v1/findings/unsuppress", s.withPerm(models.PermFindingsSuppress, s.handleUnsuppressFinding))
+	mux.HandleFunc("GET /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleListEnrollmentTokens))
+	mux.HandleFunc("POST /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleCreateEnrollmentToken))
+	mux.HandleFunc("GET /api/v1/alert-channels", s.withPerm(models.PermAlertsRead, s.handleListAlertChannels))
+	mux.HandleFunc("POST /api/v1/alert-channels", s.withPerm(models.PermAlertsWrite, s.handleUpsertAlertChannel))
+	mux.HandleFunc("DELETE /api/v1/alert-channels/{id}", s.withPerm(models.PermAlertsWrite, s.handleDeleteAlertChannel))
+	mux.HandleFunc("POST /api/v1/alert-channels/{id}/test", s.withPerm(models.PermAlertsWrite, s.handleTestAlertChannel))
+	mux.HandleFunc("GET /api/v1/alert-events", s.withPerm(models.PermAlertsRead, s.handleListAlertEvents))
+	mux.HandleFunc("GET /api/v1/policy", s.withPerm(models.PermComplianceRead, s.handleGetPolicy))
+	mux.HandleFunc("PUT /api/v1/policy", s.withPerm(models.PermCompliancePolicy, s.handleUpdatePolicy))
+	mux.HandleFunc("GET /api/v1/compliance/summary", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
+	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withPerm(models.PermComplianceExport, s.handleCompliancePOAMCSV))
+	mux.HandleFunc("GET /api/v1/compliance/oscal.json", s.withPerm(models.PermComplianceExport, s.handleComplianceOSCAL))
+	mux.HandleFunc("GET /api/v1/api-keys", s.withPerm(models.PermKeysManage, s.handleListAPIKeys))
+	mux.HandleFunc("POST /api/v1/api-keys", s.withPerm(models.PermKeysManage, s.handleCreateAPIKey))
+	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.withPerm(models.PermKeysManage, s.handleDeleteAPIKey))
+
+	mux.HandleFunc("GET /api/v1/workspaces", s.withPerm("", s.handleListWorkspaces))
+	mux.HandleFunc("POST /api/v1/workspaces", s.withPerm(models.PermWorkspaceManage, s.handleCreateWorkspace))
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", s.withPerm("", s.handleDeleteWorkspace))
+	mux.HandleFunc("GET /api/v1/roles", s.withPerm(models.PermMembersRead, s.handleListRoles))
+	mux.HandleFunc("POST /api/v1/roles", s.withPerm(models.PermRolesManage, s.handleCreateRole))
+	mux.HandleFunc("PATCH /api/v1/roles/{id}", s.withPerm(models.PermRolesManage, s.handleUpdateRole))
+	mux.HandleFunc("DELETE /api/v1/roles/{id}", s.withPerm(models.PermRolesManage, s.handleDeleteRole))
+	mux.HandleFunc("GET /api/v1/members", s.withPerm(models.PermMembersRead, s.handleListMembers))
+	mux.HandleFunc("PATCH /api/v1/members/{user_id}", s.withPerm(models.PermMembersManage, s.handleUpdateMember))
+	mux.HandleFunc("DELETE /api/v1/members/{user_id}", s.withPerm(models.PermMembersManage, s.handleDeleteMember))
+	mux.HandleFunc("GET /api/v1/invites", s.withPerm(models.PermMembersManage, s.handleListInvites))
+	mux.HandleFunc("POST /api/v1/invites", s.withPerm(models.PermMembersManage, s.handleCreateInvite))
+	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.withPerm(models.PermMembersManage, s.handleDeleteInvite))
+	mux.HandleFunc("POST /api/v1/invites/accept", s.handleAcceptInvite)
+
+	s.registerOAuthRoutes(mux)
 
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)
@@ -146,19 +166,43 @@ func (s *Server) Handler() http.Handler {
 
 type userHandler func(http.ResponseWriter, *http.Request, *auth.Principal)
 
-func (s *Server) withUser(scope string, next userHandler) http.HandlerFunc {
+func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.auth.AuthenticateRequest(r)
 		if err != nil {
+			if errors.Is(err, auth.ErrForbidden) {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if scope != "" && !p.HasScope(scope) {
-			writeError(w, http.StatusForbidden, "forbidden")
+		if perm != "" && !p.HasPermission(perm) {
+			writeError(w, http.StatusForbidden, "forbidden: missing permission "+perm)
 			return
 		}
 		next(w, r, p)
 	}
+}
+
+func (s *Server) effectiveBaseURL(r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(s.baseURL), "/"); base != "" {
+		return base
+	}
+	scheme := "http"
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		scheme = strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
+		if scheme == "" {
+			scheme = "http"
+		}
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + host
 }
 
 func (s *Server) withAgent(next userHandler) http.HandlerFunc {
@@ -191,6 +235,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			"api":     "/api/v1",
 			"mcp":     "/mcp",
 			"install": "/install.sh",
+			"oauth":   "/.well-known/oauth-authorization-server",
 		},
 		"docs": "https://github.com/lilfrogdev/vulnfrog",
 	})

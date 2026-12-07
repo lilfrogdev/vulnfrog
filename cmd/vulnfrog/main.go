@@ -9,20 +9,24 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type globalFlags struct {
-	URL  string
-	Key  string
-	JSON bool
+	URL       string
+	Key       string
+	Workspace string
+	JSON      bool
 }
 
 type cliApp struct {
 	stdout     io.Writer
 	stderr     io.Writer
+	stdin      io.Reader
 	configPath string
 	noColor    bool
 	httpClient *http.Client
+	sleep      func(time.Duration)
 }
 
 func main() {
@@ -30,7 +34,7 @@ func main() {
 }
 
 func newApp(stdout, stderr io.Writer) *cliApp {
-	app := &cliApp{stdout: stdout, stderr: stderr}
+	app := &cliApp{stdout: stdout, stderr: stderr, stdin: os.Stdin, sleep: time.Sleep}
 	if os.Getenv("NO_COLOR") != "" {
 		app.noColor = true
 	}
@@ -47,6 +51,14 @@ func newApp(stdout, stderr io.Writer) *cliApp {
 
 func (a *cliApp) useColor() bool { return !a.noColor }
 
+func (a *cliApp) snooze(d time.Duration) {
+	if a.sleep != nil {
+		a.sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
 func (a *cliApp) effectiveConfigPath() (string, error) {
 	if a.configPath != "" {
 		return a.configPath, nil
@@ -59,11 +71,15 @@ func (a *cliApp) resolve(g globalFlags) (CLIConfig, error) {
 	if err != nil {
 		return CLIConfig{}, err
 	}
-	return resolveConfig(g.URL, g.Key, path)
+	return resolveConfig(g.URL, g.Key, g.Workspace, path)
 }
 
 func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
-	cfg, err := a.resolve(g)
+	path, err := a.effectiveConfigPath()
+	if err != nil {
+		return nil, CLIConfig{}, err
+	}
+	cfg, err := resolveConfig(g.URL, g.Key, g.Workspace, path)
 	if err != nil {
 		return nil, CLIConfig{}, err
 	}
@@ -73,7 +89,7 @@ func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return nil, cfg, err
 	}
-	return newHubClient(cfg.HubURL, cfg.APIKey, a.httpClient), cfg, nil
+	return newHubClientFromConfig(cfg, path, a.httpClient), cfg, nil
 }
 
 func (a *cliApp) errf(format string, args ...any) int {
@@ -87,22 +103,24 @@ func (a *cliApp) usagef(format string, args ...any) int {
 }
 
 type flagParser struct {
-	fs   *flag.FlagSet
-	g    *globalFlags
-	url  *string
-	key  *string
-	json *bool
+	fs        *flag.FlagSet
+	g         *globalFlags
+	url       *string
+	key       *string
+	workspace *string
+	json      *bool
 }
 
 func (a *cliApp) newParser(name string, g *globalFlags) *flagParser {
 	fs := flag.NewFlagSet("vulnfrog "+name, flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	return &flagParser{
-		fs:   fs,
-		g:    g,
-		url:  fs.String("url", "", "hub URL (default: config file or VULNFROG_HUB_URL)"),
-		key:  fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
-		json: fs.Bool("json", false, "emit JSON instead of a table"),
+		fs:        fs,
+		g:         g,
+		url:       fs.String("url", "", "hub URL (default: config file or VULNFROG_HUB_URL)"),
+		key:       fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
+		workspace: fs.String("workspace", "", "workspace ID (default: config file or VULNFROG_WORKSPACE)"),
+		json:      fs.Bool("json", false, "emit JSON instead of a table"),
 	}
 }
 
@@ -147,6 +165,8 @@ func (p *flagParser) parse(args []string) (pos []string, code int, ok bool) {
 			p.g.URL = *p.url
 		case "key":
 			p.g.Key = *p.key
+		case "workspace":
+			p.g.Workspace = *p.workspace
 		case "json":
 			p.g.JSON = *p.json
 		}
@@ -206,6 +226,15 @@ func (a *cliApp) run(args []string) int {
 				value = args[i]
 			}
 			g.Key = value
+		case "workspace":
+			if !hasValue {
+				if i+1 >= len(args) {
+					return a.usagef("flag --workspace requires a value")
+				}
+				i++
+				value = args[i]
+			}
+			g.Workspace = value
 		case "json":
 			if hasValue {
 				parsed, err := strconv.ParseBool(value)
@@ -238,6 +267,18 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdVersion(cmdArgs, g)
 	case "login":
 		return a.cmdLogin(cmdArgs, g)
+	case "logout":
+		return a.cmdLogout(cmdArgs, g)
+	case "join":
+		return a.cmdJoin(cmdArgs, g)
+	case "workspace":
+		return a.cmdWorkspace(cmdArgs, g)
+	case "role":
+		return a.cmdRole(cmdArgs, g)
+	case "member":
+		return a.cmdMember(cmdArgs, g)
+	case "invite":
+		return a.cmdInvite(cmdArgs, g)
 	case "status":
 		return a.cmdStatus(cmdArgs, g)
 	case "hosts":
@@ -313,20 +354,30 @@ Usage:
   vulnfrog [global flags] <command> [flags] [args]
 
 Global flags:
-  --url string    Hub base URL (overrides config and VULNFROG_HUB_URL)
-  --key string    API key (overrides config and VULNFROG_API_KEY)
-  --json          Emit JSON instead of tables
-  -h, --help      Show this help
+  --url string        Hub base URL (overrides config and VULNFROG_HUB_URL)
+  --key string        API key (overrides config and VULNFROG_API_KEY)
+  --workspace string  Workspace ID (overrides config and VULNFROG_WORKSPACE)
+  --json              Emit JSON instead of tables
+  -h, --help          Show this help
 
 Commands:
   Setup
     version       Print CLI version and build info
-    login         Save hub URL and API key to the config file
+    login         Sign in with OAuth device flow (or --key for an API key)
+    logout        Revoke tokens and clear saved credentials
+    join          Accept a workspace invite and join the hub
     status        Show hub health and fleet overview
+
+  Workspace administration
+    workspace     List, create, use, or delete workspaces
+    role          List, create, update, or delete roles
+    member        List, set-role, or remove workspace members
+    invite        Create, list, or revoke invites
 
   Fleet
     hosts         List hosts
     host <host>   Show host detail, findings, and attack surface
+    host move <host> --to <workspace>
     topology      Show attack surface across the fleet
 
   Findings
@@ -351,9 +402,10 @@ Commands:
     report        Generate a fleet report
 
 Environment:
-  VULNFROG_HUB_URL    Hub base URL
-  VULNFROG_API_KEY    API key
-  NO_COLOR            Disable colored output
+  VULNFROG_HUB_URL     Hub base URL
+  VULNFROG_API_KEY     API key (overrides saved OAuth tokens)
+  VULNFROG_WORKSPACE   Workspace ID
+  NO_COLOR             Disable colored output
 
 Config:
   $XDG_CONFIG_HOME/vulnfrog/config.yaml (defaults to ~/.config/vulnfrog/config.yaml)

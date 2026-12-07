@@ -9,8 +9,12 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("record not found")
-	ErrConflict = errors.New("record already exists")
+	ErrNotFound      = errors.New("record not found")
+	ErrConflict      = errors.New("record already exists")
+	ErrInUse         = errors.New("record is in use")
+	ErrSystemRole    = errors.New("system role cannot be modified or deleted")
+	ErrLastOwner     = errors.New("cannot remove or demote the last workspace owner")
+	ErrLastWorkspace = errors.New("cannot delete the last remaining workspace")
 )
 
 type FindingFilter struct {
@@ -103,4 +107,61 @@ type Store interface {
 	SearchInventoryServices(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryService, error)
 	RecordPostureHistory(ctx context.Context, point models.PosturePoint) error
 	ListPostureHistory(ctx context.Context, workspaceID string, since time.Time, limit int) ([]models.PosturePoint, error)
+
+	// Workspaces (extended)
+	ListWorkspaces(ctx context.Context) ([]models.Workspace, error)
+	GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error)
+	DeleteWorkspace(ctx context.Context, workspaceID string) error
+	CountWorkspaces(ctx context.Context) (int, error)
+
+	// Users (extended)
+	GetUserByEmailGlobal(ctx context.Context, email string) (*models.User, error)
+	GetUserByIDGlobal(ctx context.Context, userID string) (*models.User, error)
+
+	// Hosts (extended)
+	MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error
+
+	// RBAC Roles
+	EnsureSystemRoles(ctx context.Context, workspaceID string) error
+	CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
+	UpdateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
+	DeleteWorkspaceRole(ctx context.Context, workspaceID, roleID string) error
+	GetWorkspaceRole(ctx context.Context, workspaceID, roleID string) (*models.WorkspaceRole, error)
+	GetWorkspaceRoleByName(ctx context.Context, workspaceID, name string) (*models.WorkspaceRole, error)
+	ListWorkspaceRoles(ctx context.Context, workspaceID string) ([]models.WorkspaceRole, error)
+
+	// RBAC Members
+	UpsertWorkspaceMember(ctx context.Context, workspaceID, userID, roleID string) error
+	GetWorkspaceMember(ctx context.Context, workspaceID, userID string) (*models.WorkspaceMember, error)
+	ListWorkspaceMembers(ctx context.Context, workspaceID string) ([]models.WorkspaceMember, error)
+	ListUserWorkspaces(ctx context.Context, userID string) ([]models.WorkspaceSummary, error)
+	DeleteWorkspaceMember(ctx context.Context, workspaceID, userID string) error
+
+	// Workspace Invites
+	CreateWorkspaceInvite(ctx context.Context, invite models.WorkspaceInvite) error
+	ListWorkspaceInvites(ctx context.Context, workspaceID string) ([]models.WorkspaceInvite, error)
+	GetWorkspaceInviteByHash(ctx context.Context, tokenHash string) (*models.WorkspaceInvite, error)
+	DeleteWorkspaceInvite(ctx context.Context, workspaceID, inviteID string) error
+	MarkWorkspaceInviteAccepted(ctx context.Context, inviteID, userID string, acceptedAt time.Time) error
+
+	// OAuth 2.1 & Device Flow
+	CreateOAuthClient(ctx context.Context, client models.OAuthClient) error
+	GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error)
+
+	CreateOAuthAuthCode(ctx context.Context, code models.OAuthAuthCode) error
+	ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error)
+
+	CreateOAuthDeviceCode(ctx context.Context, dc models.OAuthDeviceCode) error
+	GetOAuthDeviceCodeByHash(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error)
+	GetOAuthDeviceCodeByUserCode(ctx context.Context, userCode string) (*models.OAuthDeviceCode, error)
+	ApproveOAuthDeviceCode(ctx context.Context, userCode, userID, workspaceID string, perms []string) error
+	DenyOAuthDeviceCode(ctx context.Context, userCode string) error
+	ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error)
+
+	CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error
+	GetOAuthTokenByAccessHash(ctx context.Context, tokenHash string) (*models.OAuthToken, error)
+	GetOAuthTokenByRefreshHash(ctx context.Context, refreshHash string) (*models.OAuthToken, error)
+	TouchOAuthToken(ctx context.Context, tokenID string, usedAt time.Time) error
+	RevokeOAuthToken(ctx context.Context, tokenID string, revokedAt time.Time) error
+	RevokeOAuthTokenByHash(ctx context.Context, hash string, revokedAt time.Time) error
 }

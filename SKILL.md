@@ -1,11 +1,12 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), read-only file integrity (FIM) baselines, and opt-in Linux CO-RE eBPF runtime detection telemetry (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections); export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), read-only file integrity (FIM) baselines, and opt-in Linux CO-RE eBPF runtime detection telemetry (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections); export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
 
-Vulnfrog is a self-hosted Linux server security posture hub. Monitored hosts run a
+Vulnfrog is a self-hosted Linux server security posture hub with OAuth 2.1 and
+multi-workspace RBAC. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
 active services, running processes, TLS certificates, compliance posture
@@ -28,13 +29,26 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
 
 - Endpoint: `https://<your-hub>/mcp` (local demo: `http://127.0.0.1:8080/mcp`)
 - Transport: Streamable HTTP
-- Authentication: `Authorization: Bearer <API_KEY>`
-- Mint a scoped **API key** with `vulnfrog-hub init` or
-  `vulnfrog-hub key create --name <name> --scopes read,write`. Never use a host
-  agent token.
-- Grant the narrowest scope that works: `read` for triage; `read,write` for
-  suppressions, alerts, or policy changes (`write` alone does not grant `read`).
-  Use `admin` only when required.
+- **Default auth: OAuth 2.1, URL-only.** Connect without a key. The first request
+  returns `401` with `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource"`;
+  the client then follows RFC 9728 protected-resource and RFC 8414
+  authorization-server discovery, registers with RFC 7591 dynamic client
+  registration, and completes authorization code + PKCE `S256`. Access tokens
+  last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
+  and invite pages are pure-Go, zero-JS HTML.
+- **API-key fallback.** Mint a scoped key with `vulnfrog-hub init` or
+  `vulnfrog-hub key create --name <name> --scopes read,write` and send
+  `Authorization: Bearer <API_KEY>`. `--scopes` accepts legacy scopes (`read`,
+  `write`, `admin`) or granular permissions such as
+  `hosts:read,findings:suppress,compliance:export`. Never use a host agent token.
+- Choose the narrowest access that works: `read` (or read permissions) for
+  triage; `write` for suppressions, alerts, enrollment, or policy changes (`write`
+  includes read); `admin` (or the specific `members:manage`, `roles:manage`,
+  `keys:manage`, `workspace:manage` permissions) only when required.
+- API keys are bound to one workspace. OAuth tokens are pinned to the workspace
+  approved at consent, unless approved for all of a user's workspaces; only those
+  multi-workspace tokens can target another workspace with the optional
+  `workspace` tool argument.
 - The hub is headless: `GET /` returns JSON discovery (`mode: "headless"`,
   `fips_build: true`) and `GET /api/v1/health` reports `mode: "headless"` plus
   `fips_build`.
@@ -42,23 +56,20 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   JSON schema; parameter names below are the common contract.
 
 Generate a ready-to-paste config with
-`vulnfrog mcp-config --client claude|codex|opencode|antigravity`. Claude and
-Codex configs read `$VULNFROG_API_KEY` from the environment; OpenCode and
-Antigravity configs embed the configured key or a `YOUR_API_KEY` placeholder.
+`vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi`. OAuth 2.1
+configs need only the URL; add `--auth api-key` for a key/header config.
 
 Client setup:
 
 ```bash
-# Claude Code
-claude mcp add --transport http vulnfrog https://vulnfrog.example.com/mcp \
-  --header "Authorization: Bearer $VULNFROG_API_KEY"
+# Claude Code (OAuth 2.1 discovery)
+claude mcp add --transport http vulnfrog https://vulnfrog.example.com/mcp
 ```
 
 ```toml
 # Codex: ~/.codex/config.toml
 [mcp_servers.vulnfrog]
 url = "https://vulnfrog.example.com/mcp"
-bearer_token_env_var = "VULNFROG_API_KEY"
 ```
 
 Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
@@ -66,10 +77,7 @@ Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
 ```json
 {
   "mcpServers": {
-    "vulnfrog": {
-      "serverUrl": "https://vulnfrog.example.com/mcp",
-      "headers": { "Authorization": "Bearer YOUR_API_KEY" }
-    }
+    "vulnfrog": { "serverUrl": "https://vulnfrog.example.com/mcp" }
   }
 }
 ```
@@ -83,24 +91,43 @@ OpenCode (`opencode.json`):
     "vulnfrog": {
       "type": "remote",
       "url": "https://vulnfrog.example.com/mcp",
-      "enabled": true,
-      "headers": { "Authorization": "Bearer YOUR_API_KEY" }
+      "enabled": true
     }
   }
 }
 ```
 
-Keep keys out of shell history, logs, and committed files.
+Pi:
+
+```json
+{
+  "mcpServers": {
+    "vulnfrog": { "url": "https://vulnfrog.example.com/mcp" }
+  }
+}
+```
+
+API-key mode adds `Authorization: Bearer <API_KEY>` (or Codex
+`bearer_token_env_var = "VULNFROG_API_KEY"`). Generate it with
+`vulnfrog mcp-config --client <client> --auth api-key`. Keep keys out of shell
+history, logs, and committed files.
 
 ## Companion CLI
 
-`vulnfrog` is the first-class terminal client for the same headless hub. It uses
-the authenticated REST API, saves config at `~/.config/vulnfrog/config.yaml`
-with `0600` permissions, and supports `--json` on read commands:
+`vulnfrog` is the first-class terminal client for the same headless hub. It signs
+in with the OAuth 2.1 device flow (or `--key` for CI), uses the authenticated
+REST API, saves config at `~/.config/vulnfrog/config.yaml` with `0600`
+permissions, supports a global `--workspace <id|name>` flag, and supports
+`--json` on read commands:
 
 ```bash
-vulnfrog login --url https://vulnfrog.example.com --key "$VULNFROG_API_KEY"
+vulnfrog login https://vulnfrog.example.com        # OAuth 2.1 device flow
 vulnfrog status
+vulnfrog workspace list
+vulnfrog workspace use production
+vulnfrog role list
+vulnfrog invite create teammate@example.com --role member
+vulnfrog join https://vulnfrog.example.com/invite/<token>
 vulnfrog hosts
 vulnfrog topology
 vulnfrog triage CVE-2024-6387
@@ -110,8 +137,12 @@ vulnfrog compliance oscal --out oscal.json
 vulnfrog report --out report.html
 ```
 
-Use the CLI for a fast human-readable view or scripted evidence collection; the
-MCP tools below expose the same posture model to agents.
+For CI or a machine without browser access, save a scoped key instead
+(`vulnfrog login --url https://vulnfrog.example.com --key "$VULNFROG_API_KEY"`)
+or approve the device code headlessly on the hub with
+`vulnfrog-hub auth approve <USER-CODE>`. Use the CLI for a fast human-readable
+view or scripted evidence collection; the MCP tools below expose the same posture
+model to agents.
 
 ## Operating rules
 
@@ -134,42 +165,51 @@ MCP tools below expose the same posture model to agents.
 
 ## Tools
 
-| Tool | Access | Use | Key arguments |
+| Tool | Permission | Use | Key arguments |
 | --- | --- | --- | --- |
-| `list_hosts` | read | Fleet inventory, status, posture score, finding counts | none |
-| `get_host_detail` | read | Host metadata, latest/previous snapshot, findings, attack surface, drift | `host_id` |
-| `get_attack_surface` | read | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
-| `search_inventory` | read | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
-| `assess_cve` | read | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
-| `list_findings` | read | Filter findings by host, severity, status, category, or text | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `limit?` |
-| `get_host_drift` | read | Recent changes between snapshots | `host_id`, `limit?` |
-| `get_compliance_summary` | read | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
-| `export_poam` | read | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
-| `query_security_logs` | read | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
-| `get_fim_status` | read | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
-| `get_runtime_summary` | read | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
-| `query_runtime_events` | read | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
-| `create_enrollment_token` | write | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
-| `suppress_finding` | write | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
-| `unsuppress_finding` | write | Reopen a suppressed finding | `fingerprint` |
-| `list_alert_channels` | read | List Discord, Slack, Telegram, email, and webhook channels | none |
-| `upsert_alert_channel` | write | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
-| `get_policy` | read | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, and compliance baseline | none |
-| `update_policy` | write | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`) |
+| `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts | none |
+| `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift | `host_id` |
+| `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
+| `search_inventory` | `hosts:read` | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
+| `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
+| `list_findings` | `findings:read` | Filter findings by host, severity, status, category, or text | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `limit?` |
+| `get_host_drift` | `hosts:read` | Recent changes between snapshots | `host_id`, `limit?` |
+| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
+| `export_poam` | `compliance:export` | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
+| `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
+| `get_fim_status` | `fim:read` | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
+| `get_runtime_summary` | `runtime:read` | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
+| `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
+| `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
+| `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
+| `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
+| `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, and webhook channels | none |
+| `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
+| `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, and runtime allowlist | none |
+| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `runtime_allowlist?` (replaces the list) |
+| `list_workspaces` | authenticated | Workspaces visible to the caller with role, permissions, and host counts | none |
+| `list_roles` | `members:read` | System and custom roles with their granular permissions | none |
+| `list_members` | `members:read` | Workspace members with roles and permissions | none |
+
+Every tool except `list_workspaces` also accepts an optional `workspace?`
+argument for multi-workspace OAuth tokens. API keys and workspace-pinned tokens
+cannot switch workspaces.
 
 Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 20 tools: 15 `read` and 5 `write`. `query_security_logs`,
+The server exposes 23 tools: 18 read-only and 5 write. `query_security_logs`,
 `get_fim_status`, `get_runtime_summary`, and `query_runtime_events` are
 read-only; the write surface is enrollment, suppressions, alert channels, and
-policy.
+policy. Legacy `read`, `write`, and `admin` scopes are still accepted and expand
+to the granular permissions above (`write` includes read).
 
 ## Triage workflow
 
-1. **Set scope.** Ask which hosts or time window matters. The API key already
-   determines the workspace.
+1. **Set scope.** Ask which hosts or time window matters. The OAuth token or API
+   key already determines the workspace; call `list_workspaces` when the caller
+   may span several, and pass `workspace` only when scoped to one intentionally.
 2. **Read the fleet.** Call `list_hosts`. Rank by critical/high counts, low
    posture score, and offline or degraded status.
 3. **Read the policy.** Call `get_policy` and `list_alert_channels` so advice
@@ -427,6 +467,9 @@ user's API key. Never use an agent token for MCP access.
   `compliance_baseline` selects the control baseline (`standard`,
   `fedramp_moderate`, `fedramp_high`, or `stig`). Confirm with the user before
   changing either.
+- `runtime_allowlist` replaces the entire workspace allowlist; it suppresses
+  matching eBPF events across hosts. Read `get_policy` first, keep entries narrow
+  (one binary, process, or destination), and confirm the change with the user.
 
 ## Suppressions
 

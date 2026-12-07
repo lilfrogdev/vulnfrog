@@ -93,6 +93,12 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if err != nil {
+		fallback := models.DefaultPolicy(p.WorkspaceID)
+		policy = &fallback
+	}
+
 	logEvents := make([]models.SecurityLogEvent, 0, len(req.Events))
 	findings := make([]models.Finding, 0)
 	for i := range req.Events {
@@ -122,7 +128,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.SensorMode = models.RuntimeModeCoreEBPF
 		}
 
-		match, matched := ebpf.EvaluateEvent(evt)
+		match, matched := ebpf.EvaluateEventWithAllowlist(evt, policy.RuntimeAllowlist)
 		if !matched {
 			evt.RuleID = ""
 			evt.RuleTitle = ""
@@ -160,11 +166,6 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 		s.recordFleetPosture(ctx, p.WorkspaceID, now)
 		if s.alerts != nil {
-			policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-			if err != nil {
-				fallback := models.DefaultPolicy(p.WorkspaceID)
-				policy = &fallback
-			}
 			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
 			cancel()

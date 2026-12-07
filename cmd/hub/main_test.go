@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -208,6 +210,305 @@ func TestVersionReportsFIPS(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "fips=") {
 			t.Fatalf("%v output missing fips flag:\n%s", args, out.String())
+		}
+	}
+}
+
+func TestWorkspaceCreateAndList(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	var initOut, initErr bytes.Buffer
+	if code := runWithIO([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
+	}
+
+	var out, errOut bytes.Buffer
+	if code := runWithIO([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &out, &errOut); code != 0 {
+		t.Fatalf("workspace create exit code = %d, stderr: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "ws_staging") || !strings.Contains(out.String(), "Staging") {
+		t.Fatalf("workspace create output missing id/name:\n%s", out.String())
+	}
+
+	var dupNameOut, dupNameErr bytes.Buffer
+	if code := runWithIO([]string{"workspace", "create", "--db", dbPath, "--name", "staging", "--slug", "staging-2"}, &dupNameOut, &dupNameErr); code == 0 {
+		t.Fatalf("workspace create accepted a duplicate name:\n%s", dupNameOut.String())
+	}
+
+	var dupSlugOut, dupSlugErr bytes.Buffer
+	if code := runWithIO([]string{"workspace", "create", "--db", dbPath, "--name", "Other", "--slug", "staging"}, &dupSlugOut, &dupSlugErr); code == 0 {
+		t.Fatalf("workspace create accepted a duplicate slug:\n%s", dupSlugOut.String())
+	}
+
+	var listOut, listErr bytes.Buffer
+	if code := runWithIO([]string{"workspace", "list", "--db", dbPath}, &listOut, &listErr); code != 0 {
+		t.Fatalf("workspace list exit code = %d, stderr: %s", code, listErr.String())
+	}
+	for _, want := range []string{models.DefaultWorkspaceID, "ws_staging", "Staging"} {
+		if !strings.Contains(listOut.String(), want) {
+			t.Fatalf("workspace list missing %q:\n%s", want, listOut.String())
+		}
+	}
+
+	missingDB := filepath.Join(t.TempDir(), "missing.db")
+	var noNameOut, noNameErr bytes.Buffer
+	if code := runWithIO([]string{"workspace", "create", "--db", missingDB}, &noNameOut, &noNameErr); code != 2 {
+		t.Fatalf("workspace create without --name exit code = %d, stderr: %s", code, noNameErr.String())
+	}
+	if _, err := os.Stat(missingDB); !os.IsNotExist(err) {
+		t.Fatalf("workspace create without --name created a database (stat err %v)", err)
+	}
+}
+
+func TestKeyCreateGranularScopesInNamedWorkspace(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	var initOut, initErr bytes.Buffer
+	if code := runWithIO([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
+	}
+	var wsOut, wsErr bytes.Buffer
+	if code := runWithIO([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &wsOut, &wsErr); code != 0 {
+		t.Fatalf("workspace create exit code = %d, stderr: %s", code, wsErr.String())
+	}
+
+	var out, errOut bytes.Buffer
+	code := runWithIO([]string{"key", "create", "--db", dbPath, "--name", "ci", "--workspace", "Staging", "--scopes", "hosts:read,compliance:export"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("key create exit code = %d, stderr: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "workspace: ws_staging") {
+		t.Fatalf("key create output missing target workspace:\n%s", out.String())
+	}
+	rawKey := extractKey(t, out.String())
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	principal, err := auth.NewLocalAdminAuth(st, "", false).VerifyAPIKey(context.Background(), rawKey)
+	if err != nil {
+		t.Fatalf("minted key did not authenticate: %v", err)
+	}
+	if principal.WorkspaceID != "ws_staging" {
+		t.Fatalf("key workspace = %q, want ws_staging", principal.WorkspaceID)
+	}
+	if got := strings.Join(principal.Permissions, ","); got != "compliance:export,hosts:read" {
+		t.Fatalf("key permissions = %q, want exact granular permissions", got)
+	}
+}
+
+func TestAuthApproveDeviceCode(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	var initOut, initErr bytes.Buffer
+	if code := runWithIO([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
+	}
+
+	ctx := context.Background()
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	admin, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	now := time.Now().UTC()
+	deviceCodes := []models.OAuthDeviceCode{
+		{DeviceCodeHash: "hash-one", UserCode: "ABCD-1234", ClientID: "cli", Scope: "hosts:read compliance:export", Status: models.DeviceCodeStatusPending, ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now},
+		{DeviceCodeHash: "hash-two", UserCode: "EFGH-5678", ClientID: "cli", Scope: "read", Status: models.DeviceCodeStatusPending, ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now},
+	}
+	for _, dc := range deviceCodes {
+		if err := st.CreateOAuthDeviceCode(ctx, dc); err != nil {
+			t.Fatalf("create device code %s: %v", dc.UserCode, err)
+		}
+	}
+	_ = st.Close()
+
+	// Positional user code first, no --email, all workspaces.
+	var out, errOut bytes.Buffer
+	if code := runWithIO([]string{"auth", "approve", "abcd1234", "--db", dbPath}, &out, &errOut); code != 0 {
+		t.Fatalf("positional approve exit code = %d, stderr: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "admin@example.com") || !strings.Contains(out.String(), "workspace: all") {
+		t.Fatalf("positional approve output missing user/workspace:\n%s", out.String())
+	}
+
+	// Flags before the positional user code, explicit email and workspace.
+	var flagsOut, flagsErr bytes.Buffer
+	if code := runWithIO([]string{"auth", "approve", "--db", dbPath, "--email", "admin@example.com", "--workspace", models.DefaultWorkspaceID, "efgh5678"}, &flagsOut, &flagsErr); code != 0 {
+		t.Fatalf("flags-first approve exit code = %d, stderr: %s", code, flagsErr.String())
+	}
+	if !strings.Contains(flagsOut.String(), "workspace: "+models.DefaultWorkspaceID) {
+		t.Fatalf("flags-first approve output missing workspace:\n%s", flagsOut.String())
+	}
+
+	st, err = sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	dc, err := st.GetOAuthDeviceCodeByUserCode(ctx, "ABCD-1234")
+	if err != nil {
+		t.Fatalf("load approved device code: %v", err)
+	}
+	if dc.Status != models.DeviceCodeStatusApproved || dc.UserID != admin.ID || dc.WorkspaceID != "" {
+		t.Fatalf("unexpected approved device code: status=%s user=%s workspace=%s", dc.Status, dc.UserID, dc.WorkspaceID)
+	}
+	wantPerms := strings.Join(models.PermissionsForScopes([]string{"hosts:read", "compliance:export"}), ",")
+	if got := strings.Join(dc.Permissions, ","); got != wantPerms {
+		t.Fatalf("device code permissions = %q, want %q", got, wantPerms)
+	}
+
+	dc, err = st.GetOAuthDeviceCodeByUserCode(ctx, "EFGH-5678")
+	if err != nil {
+		t.Fatalf("load scoped device code: %v", err)
+	}
+	if dc.Status != models.DeviceCodeStatusApproved || dc.UserID != admin.ID || dc.WorkspaceID != models.DefaultWorkspaceID {
+		t.Fatalf("unexpected scoped device code: status=%s user=%s workspace=%s", dc.Status, dc.UserID, dc.WorkspaceID)
+	}
+}
+
+func TestInitCreatesWorkspaceWithOwnerAndKey(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	var out, errOut bytes.Buffer
+	code := runWithIO([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com", "--workspace", "staging"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "vulnfrog login --url http://hub.test --key ") {
+		t.Fatalf("init output missing login command:\n%s", out.String())
+	}
+	rawKey := extractKey(t, out.String())
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	ws, err := st.GetWorkspaceByName(ctx, "staging")
+	if err != nil {
+		t.Fatalf("staging workspace was not created: %v", err)
+	}
+	admin, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	member, err := st.GetWorkspaceMember(ctx, ws.ID, admin.ID)
+	if err != nil {
+		t.Fatalf("admin is not a staging member: %v", err)
+	}
+	if !strings.EqualFold(member.RoleName, models.SystemRoleOwner) {
+		t.Fatalf("admin role in staging = %q, want owner", member.RoleName)
+	}
+
+	principal, err := auth.NewLocalAdminAuth(st, "", false).VerifyAPIKey(ctx, rawKey)
+	if err != nil {
+		t.Fatalf("minted key did not authenticate: %v", err)
+	}
+	if principal.WorkspaceID != ws.ID {
+		t.Fatalf("minted key workspace = %q, want %q", principal.WorkspaceID, ws.ID)
+	}
+	if !principal.HasScope(auth.ScopeAdmin) {
+		t.Fatalf("minted key is not admin-scoped: %v", principal.Scopes)
+	}
+}
+
+func TestHelpAndUnknownCommand(t *testing.T) {
+	clearHubEnv(t)
+	for _, arg := range []string{"help", "-h", "--help"} {
+		var out, errOut bytes.Buffer
+		if code := runWithIO([]string{arg}, &out, &errOut); code != 0 {
+			t.Fatalf("%q exit code = %d, stderr: %s", arg, code, errOut.String())
+		}
+		for _, want := range []string{"serve", "init", "workspace", "key", "auth", "version"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("%q usage missing %q:\n%s", arg, want, out.String())
+			}
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := runWithIO([]string{"bogus"}, &out, &errOut); code != 2 {
+		t.Fatalf("bogus exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "unknown command or argument") {
+		t.Fatalf("bogus stderr missing unknown command message:\n%s", errOut.String())
+	}
+}
+
+func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	secondID := "ws_second"
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: secondID, Name: "Second", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("create second workspace: %v", err)
+	}
+
+	// Different thresholds prove each workspace's own policy drives the sweep.
+	defaultPolicy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	defaultPolicy.HeartbeatOfflineMins = 5
+	if err := st.UpsertPolicy(ctx, defaultPolicy); err != nil {
+		t.Fatalf("default policy: %v", err)
+	}
+	secondPolicy := models.DefaultPolicy(secondID)
+	secondPolicy.HeartbeatOfflineMins = 90
+	if err := st.UpsertPolicy(ctx, secondPolicy); err != nil {
+		t.Fatalf("second policy: %v", err)
+	}
+
+	now := time.Now().UTC()
+	hosts := []models.Host{
+		{ID: "hst_default_stale", WorkspaceID: models.DefaultWorkspaceID, Hostname: "default-stale",
+			Status: models.HostStatusOnline, LastHeartbeatAt: now.Add(-10 * time.Minute), CreatedAt: now.Add(-time.Hour)},
+		{ID: "hst_second_stale", WorkspaceID: secondID, Hostname: "second-stale",
+			Status: models.HostStatusOnline, LastHeartbeatAt: now.Add(-120 * time.Minute), CreatedAt: now.Add(-time.Hour)},
+		{ID: "hst_second_fresh", WorkspaceID: secondID, Hostname: "second-fresh",
+			Status: models.HostStatusOnline, LastHeartbeatAt: now.Add(-30 * time.Minute), CreatedAt: now.Add(-time.Hour)},
+	}
+	for _, host := range hosts {
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("seed host %s: %v", host.ID, err)
+		}
+	}
+
+	sweepOfflineHosts(ctx, st, alerts.NewRouter(st, nil), "http://hub.test")
+
+	cases := []struct {
+		workspace string
+		hostID    string
+		want      models.HostStatus
+	}{
+		{models.DefaultWorkspaceID, "hst_default_stale", models.HostStatusOffline},
+		{secondID, "hst_second_stale", models.HostStatusOffline},
+		{secondID, "hst_second_fresh", models.HostStatusOnline},
+	}
+	for _, tc := range cases {
+		got, err := st.GetHost(ctx, tc.workspace, tc.hostID)
+		if err != nil {
+			t.Fatalf("load host %s: %v", tc.hostID, err)
+		}
+		if got.Status != tc.want {
+			t.Errorf("host %s status = %s, want %s", tc.hostID, got.Status, tc.want)
 		}
 	}
 }

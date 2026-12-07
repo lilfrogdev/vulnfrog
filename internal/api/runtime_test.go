@@ -164,8 +164,9 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 	wantTables := []string{
 		"alert_channels", "alert_events", "api_keys", "drift_events", "enrollment_tokens",
 		"findings", "hosts", "inventory_containers", "inventory_packages", "inventory_services",
+		"oauth_auth_codes", "oauth_clients", "oauth_device_codes", "oauth_tokens",
 		"policies", "posture_history", "schema_migrations", "snapshots", "suppressions",
-		"users", "workspaces",
+		"users", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
 	}
 	if !reflect.DeepEqual(tables, wantTables) {
 		t.Fatalf("sqlite tables = %v, want %v", tables, wantTables)
@@ -448,5 +449,52 @@ func TestRuntimeSummaryEventsAndCarryForward(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if summary.ActiveSensors != 1 || len(summary.Hosts) != 1 || !summary.Hosts[0].Sensor.Active {
 		t.Fatalf("carried sensor missing from summary: %+v", summary)
+	}
+}
+
+func TestRuntimeAllowlistSuppressesMatchingEvents(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	var policyResp struct {
+		Policy models.Policy `json:"policy"`
+	}
+	resp := env.request(http.MethodPut, "/api/v1/policy", map[string]any{
+		"runtime_allowlist": []string{" /dev/shm/hstgr. ", "", "/dev/shm/hstgr."},
+	}, "", &policyResp)
+	requireStatus(t, resp, http.StatusOK)
+	if want := []string{"/dev/shm/hstgr."}; !reflect.DeepEqual(policyResp.Policy.RuntimeAllowlist, want) {
+		t.Fatalf("runtime allowlist = %v, want %v", policyResp.Policy.RuntimeAllowlist, want)
+	}
+
+	events := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, PID: 501, UID: 0, Comm: "hstgr", Exe: "/dev/shm/hstgr.agent"},
+		{Kind: models.RuntimeKindExec, PID: 502, UID: 0, Comm: "evil", Exe: "/dev/shm/evil"},
+	}
+	var ingest struct {
+		Accepted        int `json:"accepted"`
+		FindingsCreated int `json:"findings_created"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{"events": events}, agentToken, &ingest)
+	requireStatus(t, resp, http.StatusOK)
+	if ingest.Accepted != 2 || ingest.FindingsCreated != 1 {
+		t.Fatalf("unexpected ingest response: %+v", ingest)
+	}
+
+	var findingsResp struct {
+		Findings []models.Finding `json:"findings"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/findings?category=runtime&status=open", nil, "", &findingsResp)
+	requireStatus(t, resp, http.StatusOK)
+	if len(findingsResp.Findings) != 1 {
+		t.Fatalf("expected only the non-allowlisted event to create a finding: %+v", findingsResp.Findings)
+	}
+	finding := findingsResp.Findings[0]
+	if finding.RuleID != ebpf.RuleMemfdExec || finding.HostID != hostID {
+		t.Fatalf("unexpected finding: %+v", finding)
+	}
+	if finding.Evidence["exe"] != "/dev/shm/evil" {
+		t.Fatalf("finding came from the allowlisted event: %+v", finding.Evidence)
 	}
 }

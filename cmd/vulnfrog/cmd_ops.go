@@ -640,19 +640,27 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 
 func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	p := a.newParser("mcp-config", &g)
-	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity)")
+	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi)")
+	auth := p.fs.String("auth", "oauth", "authentication mode (oauth, api-key)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity]")
+		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi] [--auth oauth|api-key]")
 	}
 	name := strings.ToLower(strings.TrimSpace(*client))
 	switch name {
-	case "claude", "codex", "opencode", "antigravity":
+	case "claude", "codex", "opencode", "antigravity", "pi":
 	default:
-		fmt.Fprintf(a.stderr, "unknown client %q (valid: claude, codex, opencode, antigravity)\n", *client)
+		fmt.Fprintf(a.stderr, "unknown client %q (valid: claude, codex, opencode, antigravity, pi)\n", *client)
+		return 2
+	}
+	authMode := strings.ToLower(strings.TrimSpace(*auth))
+	switch authMode {
+	case "oauth", "api-key":
+	default:
+		fmt.Fprintf(a.stderr, "unknown auth mode %q (valid: oauth, api-key)\n", *auth)
 		return 2
 	}
 
@@ -669,7 +677,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		}
 	}
 	mcpURL := strings.TrimRight(hubURL, "/") + "/mcp"
-	snippet, err := opsMCPConfigSnippet(name, mcpURL, apiKey)
+	snippet, err := opsMCPConfigSnippet(name, mcpURL, apiKey, authMode)
 	if err != nil {
 		return a.errf("encode mcp config: %v", err)
 	}
@@ -677,6 +685,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, map[string]any{
 			"client":  name,
+			"auth":    authMode,
 			"mcp_url": mcpURL,
 			"snippet": snippet,
 		}); err != nil {
@@ -686,11 +695,11 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	}
 
 	fmt.Fprintf(a.stdout, "%s MCP configuration\n", opsMCPClientTitle(name))
-	hint := opsMCPConfigHint(name)
+	hint := opsMCPConfigHint(name, authMode)
 	if hint != "" {
 		fmt.Fprintf(a.stdout, "Config: %s\n", hint)
 	}
-	if name == "claude" {
+	if authMode == "api-key" && name == "claude" {
 		fmt.Fprintln(a.stdout, "# Ensure VULNFROG_API_KEY is exported in your environment")
 	}
 	fmt.Fprintln(a.stdout)
@@ -708,55 +717,69 @@ func opsMCPClientTitle(name string) string {
 		return "OpenCode"
 	case "antigravity":
 		return "Antigravity"
+	case "pi":
+		return "Pi"
 	default:
 		return name
 	}
 }
 
-func opsMCPConfigHint(name string) string {
+func opsMCPConfigHint(name, authMode string) string {
 	switch name {
 	case "claude":
-		return "run this command in your shell (VULNFROG_API_KEY must be exported)"
+		if authMode == "api-key" {
+			return "run this command in your shell (VULNFROG_API_KEY must be exported)"
+		}
+		return "the client signs in with OAuth 2.1 when it connects"
 	case "codex":
 		return "~/.codex/config.toml"
 	case "opencode":
 		return "opencode.json"
 	case "antigravity":
 		return "~/.gemini/config/mcp_config.json or .agents/mcp_config.json"
+	case "pi":
+		return "pi MCP client configuration"
 	default:
 		return ""
 	}
 }
 
-func opsMCPConfigSnippet(name, mcpURL, apiKey string) (string, error) {
+func opsMCPConfigSnippet(name, mcpURL, apiKey, authMode string) (string, error) {
 	bearer := "Bearer " + apiKey
+	apiKeyMode := authMode == "api-key"
 	switch name {
 	case "claude":
+		if !apiKeyMode {
+			return fmt.Sprintf("claude mcp add --transport http vulnfrog %s", opsShellQuote(mcpURL)), nil
+		}
 		return fmt.Sprintf("claude mcp add --transport http vulnfrog %s --header \"Authorization: Bearer $VULNFROG_API_KEY\"",
 			opsShellQuote(mcpURL)), nil
 	case "codex":
+		if !apiKeyMode {
+			return fmt.Sprintf("[mcp_servers.vulnfrog]\nurl = %q", mcpURL), nil
+		}
 		return fmt.Sprintf("[mcp_servers.vulnfrog]\nurl = %q\nbearer_token_env_var = \"VULNFROG_API_KEY\"", mcpURL), nil
 	case "opencode":
+		server := map[string]any{"type": "remote", "url": mcpURL, "enabled": true}
+		if apiKeyMode {
+			server["headers"] = map[string]string{"Authorization": bearer}
+		}
 		return opsJSONSnippet(map[string]any{
 			"$schema": "https://opencode.ai/config.json",
-			"mcp": map[string]any{
-				"vulnfrog": map[string]any{
-					"type":    "remote",
-					"url":     mcpURL,
-					"enabled": true,
-					"headers": map[string]string{"Authorization": bearer},
-				},
-			},
+			"mcp":     map[string]any{"vulnfrog": server},
 		})
 	case "antigravity":
-		return opsJSONSnippet(map[string]any{
-			"mcpServers": map[string]any{
-				"vulnfrog": map[string]any{
-					"serverUrl": mcpURL,
-					"headers":   map[string]string{"Authorization": bearer},
-				},
-			},
-		})
+		server := map[string]any{"serverUrl": mcpURL}
+		if apiKeyMode {
+			server["headers"] = map[string]string{"Authorization": bearer}
+		}
+		return opsJSONSnippet(map[string]any{"mcpServers": map[string]any{"vulnfrog": server}})
+	case "pi":
+		server := map[string]any{"url": mcpURL}
+		if apiKeyMode {
+			server["headers"] = map[string]string{"Authorization": bearer}
+		}
+		return opsJSONSnippet(map[string]any{"mcpServers": map[string]any{"vulnfrog": server}})
 	default:
 		return "", nil
 	}

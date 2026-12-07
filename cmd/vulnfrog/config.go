@@ -11,8 +11,12 @@ import (
 )
 
 type CLIConfig struct {
-	HubURL string `yaml:"hub_url"`
-	APIKey string `yaml:"api_key"`
+	HubURL         string `yaml:"hub_url"`
+	APIKey         string `yaml:"api_key,omitempty"`
+	AccessToken    string `yaml:"access_token,omitempty"`
+	RefreshToken   string `yaml:"refresh_token,omitempty"`
+	TokenExpiresAt string `yaml:"token_expires_at,omitempty"`
+	Workspace      string `yaml:"workspace,omitempty"`
 }
 
 func defaultConfigPath() (string, error) {
@@ -40,12 +44,20 @@ func loadConfigFile(path string) (CLIConfig, error) {
 	}
 	cfg.HubURL = normalizeHubURL(cfg.HubURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
+	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
+	cfg.TokenExpiresAt = strings.TrimSpace(cfg.TokenExpiresAt)
+	cfg.Workspace = strings.TrimSpace(cfg.Workspace)
 	return cfg, nil
 }
 
 func saveConfigFile(path string, cfg CLIConfig) error {
 	cfg.HubURL = normalizeHubURL(cfg.HubURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
+	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
+	cfg.TokenExpiresAt = strings.TrimSpace(cfg.TokenExpiresAt)
+	cfg.Workspace = strings.TrimSpace(cfg.Workspace)
 
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
@@ -94,7 +106,7 @@ func saveConfigFile(path string, cfg CLIConfig) error {
 	return nil
 }
 
-func resolveConfig(flagURL, flagKey, configPath string) (CLIConfig, error) {
+func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfig, error) {
 	cfg := CLIConfig{}
 	if configPath != "" {
 		loaded, err := loadConfigFile(configPath)
@@ -103,20 +115,42 @@ func resolveConfig(flagURL, flagKey, configPath string) (CLIConfig, error) {
 		}
 		cfg = loaded
 	}
+
+	explicitKey := false
 	if v := strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL")); v != "" {
 		cfg.HubURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("VULNFROG_API_KEY")); v != "" {
 		cfg.APIKey = v
+		explicitKey = true
+	}
+	if v := strings.TrimSpace(os.Getenv("VULNFROG_WORKSPACE")); v != "" {
+		cfg.Workspace = v
 	}
 	if v := strings.TrimSpace(flagURL); v != "" {
 		cfg.HubURL = v
 	}
 	if v := strings.TrimSpace(flagKey); v != "" {
 		cfg.APIKey = v
+		explicitKey = true
 	}
+	if v := strings.TrimSpace(flagWorkspace); v != "" {
+		cfg.Workspace = v
+	}
+
+	// An explicit API key always overrides any saved OAuth session.
+	if explicitKey {
+		cfg.AccessToken = ""
+		cfg.RefreshToken = ""
+		cfg.TokenExpiresAt = ""
+	}
+
 	cfg.HubURL = normalizeHubURL(cfg.HubURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
+	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
+	cfg.TokenExpiresAt = strings.TrimSpace(cfg.TokenExpiresAt)
+	cfg.Workspace = strings.TrimSpace(cfg.Workspace)
 	return cfg, nil
 }
 

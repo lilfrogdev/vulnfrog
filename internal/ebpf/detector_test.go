@@ -172,6 +172,141 @@ func TestCredentialAccessRequiresTrustedExePath(t *testing.T) {
 	}
 }
 
+func TestCredentialAccessTrustsSystemdPAMHelpers(t *testing.T) {
+	for _, exe := range []string{"", "/usr/lib/systemd/systemd", "/lib/systemd/systemd", "/usr/bin/systemd"} {
+		evt := models.RuntimeEvent{Comm: "(systemd)", Exe: exe, FilePath: "/etc/shadow"}
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("unexpected credential match for exe=%q: %s", exe, got.RuleID)
+		}
+	}
+	for _, comm := range []string{"systemd-userwork", "systemd-homed"} {
+		evt := models.RuntimeEvent{Comm: comm, FilePath: "/etc/shadow"}
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("unexpected credential match for comm=%q: %s", comm, got.RuleID)
+		}
+	}
+	spoofed := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/systemd", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEvent(&spoofed); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("spoofed (systemd) exe not flagged, got %q ok=%v", got.RuleID, ok)
+	}
+	unauthorized := models.RuntimeEvent{Comm: "cat", Args: "/etc/shadow"}
+	if got, ok := EvaluateEvent(&unauthorized); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("unauthorized cat /etc/shadow not flagged, got %q ok=%v", got.RuleID, ok)
+	}
+}
+
+func TestMatchesAllowlist(t *testing.T) {
+	allowlist := []string{"/dev/shm/hstgr.", "custom-monitor"}
+	cases := []struct {
+		name string
+		evt  models.RuntimeEvent
+		want bool
+	}{
+		{"exe prefix", models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: "hstgr.agent", Exe: "/dev/shm/hstgr.agent"}, true},
+		{"comm exact", models.RuntimeEvent{Comm: "custom-monitor"}, true},
+		{"file path", models.RuntimeEvent{Comm: "cat", FilePath: "/dev/shm/hstgr.conf"}, true},
+		{"dest ip", models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: "agent", DestIP: "10.0.0.5", DestPort: 8125}, false},
+		{"unrelated", models.RuntimeEvent{Comm: "vim", Exe: "/usr/bin/vim"}, false},
+	}
+	for _, tt := range cases {
+		if got := MatchesAllowlist(&tt.evt, allowlist); got != tt.want {
+			t.Errorf("%s: MatchesAllowlist = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	if MatchesAllowlist(nil, allowlist) {
+		t.Error("nil event matched allowlist")
+	}
+	destAllow := []string{"10.0.0.5:8125"}
+	if !MatchesAllowlist(&models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, DestIP: "10.0.0.5", DestPort: 8125}, destAllow) {
+		t.Error("dest ip:port not matched")
+	}
+	if MatchesAllowlist(&models.RuntimeEvent{Comm: "anything"}, nil) {
+		t.Error("empty allowlist matched")
+	}
+	blank := []string{"", "   "}
+	if MatchesAllowlist(&models.RuntimeEvent{Comm: "cat", FilePath: "/etc/shadow"}, blank) {
+		t.Error("blank allowlist entries must not match")
+	}
+}
+
+func TestCredentialAccessTrustsTruncatedSystemdComm(t *testing.T) {
+	evt := models.RuntimeEvent{Comm: "systemd-userwor", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEvent(&evt); ok {
+		t.Errorf("truncated systemd-userwork comm flagged: %s", got.RuleID)
+	}
+}
+
+func TestCredentialAccessRejectsSpoofedSystemdPath(t *testing.T) {
+	evt := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/(systemd)", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEvent(&evt); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("spoofed systemd path not flagged, got %q ok=%v", got.RuleID, ok)
+	}
+}
+
+func TestAllowlistAntiBypass(t *testing.T) {
+	allowlist := []string{"/dev/shm/hstgr.", "custom-monitor", "198.51.100.5"}
+
+	comment := models.RuntimeEvent{Comm: "bash", Args: "-c 'cat /etc/shadow # /dev/shm/hstgr.'"}
+	if match, ok := EvaluateEventWithAllowlist(&comment, allowlist); !ok || match.RuleID != RuleCredentialAccess {
+		t.Errorf("Args comment injection bypassed allowlist, got %q ok=%v", match.RuleID, ok)
+	}
+
+	substring := models.RuntimeEvent{Comm: "cat", Args: "/etc/shadow custom-monitor"}
+	if match, ok := EvaluateEventWithAllowlist(&substring, allowlist); !ok || match.RuleID != RuleCredentialAccess {
+		t.Errorf("Args substring bypassed allowlist, got %q ok=%v", match.RuleID, ok)
+	}
+
+	for _, evt := range []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "hstgr.agent", Exe: "/dev/shm/hstgr.agent"},
+		{Kind: models.RuntimeKindExec, Comm: "bash", Args: "/dev/shm/hstgr.agent --run"},
+		{Comm: "custom-monitor"},
+	} {
+		if !MatchesAllowlist(&evt, allowlist) {
+			t.Errorf("legitimate allowlist entry not matched for %+v", evt)
+		}
+	}
+
+	exact := models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: "postgres", DestIP: "198.51.100.5", DestPort: 443}
+	if match, ok := EvaluateEventWithAllowlist(&exact, allowlist); ok {
+		t.Errorf("allowlisted destination matched %q", match.RuleID)
+	}
+	near := models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: "postgres", DestIP: "198.51.100.55", DestPort: 443}
+	if match, ok := EvaluateEventWithAllowlist(&near, allowlist); !ok || match.RuleID != RuleSuspiciousOutbound {
+		t.Errorf("prefix-near IP bypassed allowlist, got %q ok=%v", match.RuleID, ok)
+	}
+}
+
+func TestEvaluateEventWithAllowlist(t *testing.T) {
+	allowlist := []string{"/dev/shm/hstgr.", "custom-monitor"}
+
+	allowed := models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: "hstgr.agent", Exe: "/dev/shm/hstgr.agent", Severity: models.SeverityCritical}
+	if match, ok := EvaluateEventWithAllowlist(&allowed, allowlist); ok {
+		t.Errorf("allowlisted exec matched %q", match.RuleID)
+	}
+	if allowed.Severity != models.SeverityInfo || allowed.RuleID != "" || allowed.RuleTitle != "" || allowed.MITRETechnique != "" {
+		t.Errorf("allowlisted event not cleared: %+v", allowed)
+	}
+
+	evil := models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: "evil", Exe: "/dev/shm/evil"}
+	if match, ok := EvaluateEventWithAllowlist(&evil, allowlist); !ok || match.RuleID != RuleMemfdExec || match.Severity != models.SeverityCritical {
+		t.Errorf("evil exec not detected, got %q ok=%v", match.RuleID, ok)
+	}
+
+	shadow := models.RuntimeEvent{Comm: "cat", FilePath: "/etc/shadow"}
+	if match, ok := EvaluateEventWithAllowlist(&shadow, allowlist); !ok || match.RuleID != RuleCredentialAccess {
+		t.Errorf("cat /etc/shadow not detected, got %q ok=%v", match.RuleID, ok)
+	}
+
+	blank := models.RuntimeEvent{Comm: "cat", FilePath: "/etc/shadow"}
+	if match, ok := EvaluateEventWithAllowlist(&blank, []string{"", "   "}); !ok || match.RuleID != RuleCredentialAccess {
+		t.Errorf("blank allowlist suppressed detection, got %q ok=%v", match.RuleID, ok)
+	}
+
+	if _, ok := EvaluateEventWithAllowlist(nil, allowlist); ok {
+		t.Error("nil event matched")
+	}
+}
+
 func TestEvaluateContainerEscape(t *testing.T) {
 	positives := []models.RuntimeEvent{
 		{Comm: "nsenter", Args: "-t 1 -m -u -i -n -p"},

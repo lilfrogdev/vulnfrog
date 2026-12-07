@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"regexp"
@@ -100,11 +101,13 @@ var credentialTrustedBinaries = map[string]struct{}{
 	"unix_chkpwd": {}, "chage": {}, "useradd": {}, "usermod": {}, "userdel": {},
 	"groupadd": {}, "groupmod": {}, "groupdel": {}, "gpasswd": {}, "vipw": {},
 	"vigr": {}, "pwck": {}, "grpck": {}, "cron": {}, "crond": {}, "systemd": {},
+	"(systemd)": {}, "systemd-userwork": {}, "systemd-userwor": {}, "systemd-homed": {},
 	"vulnfrog-agent": {},
 }
 
 var privEscTrustedBinaries = map[string]struct{}{
 	"sudo": {}, "su": {}, "sshd": {}, "login": {}, "passwd": {}, "systemd": {},
+	"(systemd)": {}, "systemd-userwork": {}, "systemd-userwor": {}, "systemd-homed": {},
 	"cron": {}, "crond": {}, "polkit-agent-helper-1": {}, "pkexec": {},
 	"newgrp": {}, "gpasswd": {}, "chsh": {}, "chfn": {},
 	"dbus-daemon-launch-helper": {}, "vulnfrog-agent": {},
@@ -170,6 +173,86 @@ func EvaluateEvent(evt *models.RuntimeEvent) (DetectionMatch, bool) {
 		evt.Severity = models.SeverityInfo
 	}
 	return DetectionMatch{}, false
+}
+
+// MatchesAllowlist reports whether evt matches any non-empty allowlist entry.
+func MatchesAllowlist(evt *models.RuntimeEvent, allowlist []string) bool {
+	if evt == nil || len(allowlist) == 0 {
+		return false
+	}
+	comm := strings.ToLower(strings.TrimSpace(evt.Comm))
+	exe := strings.ToLower(strings.TrimSpace(evt.Exe))
+	filePath := strings.ToLower(strings.TrimSpace(evt.FilePath))
+	destIP := strings.ToLower(strings.TrimSpace(evt.DestIP))
+	execKind := evt.Kind == "" || evt.Kind == models.RuntimeKindExec
+	var firstArg string
+	if fields := strings.Fields(strings.ToLower(evt.Args)); len(fields) > 0 {
+		firstArg = fields[0]
+	}
+	for _, pattern := range allowlist {
+		pattern = strings.ToLower(strings.TrimSpace(pattern))
+		if pattern == "" {
+			continue
+		}
+		if strings.HasPrefix(pattern, "/") {
+			if strings.HasPrefix(exe, pattern) || strings.HasPrefix(filePath, pattern) {
+				return true
+			}
+			if execKind && firstArg != "" && strings.HasPrefix(firstArg, pattern) {
+				return true
+			}
+			continue
+		}
+		if isIPPattern(pattern) {
+			if destIP == "" {
+				continue
+			}
+			if destIP == pattern {
+				return true
+			}
+			if evt.DestPort != 0 && fmt.Sprintf("%s:%d", destIP, evt.DestPort) == pattern {
+				return true
+			}
+			continue
+		}
+		if comm != "" && comm == pattern {
+			return true
+		}
+		if exe != "" {
+			base := strings.ToLower(filepath.Base(strings.TrimSuffix(exe, " (deleted)")))
+			if base == pattern {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isIPPattern(pattern string) bool {
+	if _, err := netip.ParseAddr(pattern); err == nil {
+		return true
+	}
+	if host, _, err := net.SplitHostPort(pattern); err == nil {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateEventWithAllowlist suppresses detections matched by allowlist.
+func EvaluateEventWithAllowlist(evt *models.RuntimeEvent, allowlist []string) (DetectionMatch, bool) {
+	if evt == nil {
+		return DetectionMatch{}, false
+	}
+	if MatchesAllowlist(evt, allowlist) {
+		evt.RuleID = ""
+		evt.RuleTitle = ""
+		evt.MITRETechnique = ""
+		evt.Severity = models.SeverityInfo
+		return DetectionMatch{}, false
+	}
+	return EvaluateEvent(evt)
 }
 
 func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
@@ -358,7 +441,7 @@ func trustedBinaryPath(exe string) bool {
 	if exe == "/usr/local/bin/vulnfrog-agent" {
 		return true
 	}
-	for _, prefix := range []string{"/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/usr/lib/", "/usr/libexec/"} {
+	for _, prefix := range []string{"/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/usr/lib/", "/usr/libexec/", "/lib/systemd/"} {
 		if strings.HasPrefix(exe, prefix) {
 			return true
 		}

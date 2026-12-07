@@ -23,6 +23,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/demo"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -47,18 +48,37 @@ func run(args []string) int {
 func runWithIO(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "help", "-h", "--help":
+			printHubUsage(stdout)
+			return 0
 		case "serve":
 			return runServe(args[1:], stdout, stderr)
 		case "init":
 			return runInit(args[1:], stdout, stderr)
 		case "key":
 			return runKey(args[1:], stdout, stderr)
+		case "workspace":
+			return runWorkspace(args[1:], stdout, stderr)
+		case "auth":
+			return runAuth(args[1:], stdout, stderr)
 		case "version":
 			fmt.Fprintf(stdout, "vulnfrog-hub %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
 			return 0
 		}
 	}
 	return runServe(args, stdout, stderr)
+}
+
+func printHubUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnfrog-hub <command> [flags]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  serve      run the hub server (default)")
+	fmt.Fprintln(w, "  init       bootstrap an admin user and API key")
+	fmt.Fprintln(w, "  workspace  create or list workspaces")
+	fmt.Fprintln(w, "  key        create API keys")
+	fmt.Fprintln(w, "  auth       approve a device-flow login")
+	fmt.Fprintln(w, "  version    print version and build info")
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
@@ -81,6 +101,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "vulnfrog-hub: unknown command or argument %q\n", fs.Arg(0))
+		printHubUsage(stderr)
 		return 2
 	}
 	if *showVersion {
@@ -308,6 +333,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	emailFlag := fs.String("email", "", "bootstrap admin email")
 	passwordFlag := fs.String("password", "", "bootstrap admin password")
 	keyName := fs.String("key-name", "", "API key name")
+	workspaceFlag := fs.String("workspace", "", "workspace name or ID for the bootstrap key (created if missing)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -362,6 +388,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		password = cfg.AdminPassword
 	}
 	generated := false
+	var adminUser *models.User
 	if needsSetup {
 		if email == "" {
 			fmt.Fprintln(stderr, "vulnfrog-hub init: --email is required (or set admin_email in the config file)")
@@ -380,6 +407,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "vulnfrog-hub init: create admin: %v\n", err)
 			return 1
 		}
+		adminUser, _ = st.GetUserByEmail(ctx, models.DefaultWorkspaceID, strings.ToLower(email))
 		// Print before minting the key so a key failure cannot lose the password.
 		if generated {
 			fmt.Fprintf(stdout, "created admin %s\n  password: %s\n\n", email, password)
@@ -393,7 +421,34 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	key, rawKey, err := authenticator.CreateAPIKey(ctx, models.DefaultWorkspaceID, name,
+	targetWSID := models.DefaultWorkspaceID
+	if wsRef := strings.TrimSpace(*workspaceFlag); wsRef != "" && !strings.EqualFold(wsRef, "Default") && wsRef != models.DefaultWorkspaceID {
+		target, err := resolveOrCreateWorkspace(ctx, st, wsRef)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub init: resolve workspace %q: %v\n", wsRef, err)
+			return 1
+		}
+		targetWSID = target.ID
+		if adminUser == nil {
+			adminUser = findDefaultAdmin(ctx, st, email)
+		}
+		if adminUser == nil {
+			fmt.Fprintln(stderr, "vulnfrog-hub init: could not identify the admin user to assign to the workspace")
+			return 1
+		}
+		ownerRole, err := st.GetWorkspaceRoleByName(ctx, targetWSID, models.SystemRoleOwner)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub init: find owner role: %v\n", err)
+			return 1
+		}
+		if err := st.UpsertWorkspaceMember(ctx, targetWSID, adminUser.ID, ownerRole.ID); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub init: add admin to workspace: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "workspace ready: %s (%s)\n\n", target.Name, target.ID)
+	}
+
+	key, rawKey, err := authenticator.CreateAPIKey(ctx, targetWSID, name,
 		[]string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog-hub init: create API key: %v\n", err)
@@ -415,7 +470,12 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  export VULNFROG_API_KEY=%s\n\n", rawKey)
 	fmt.Fprintf(stdout, "MCP endpoint:\n")
 	fmt.Fprintf(stdout, "  %s/mcp\n", hubURL)
-	fmt.Fprintf(stdout, "  Authorization: Bearer %s\n", rawKey)
+	fmt.Fprintf(stdout, "  Authorization: Bearer %s\n\n", rawKey)
+	fmt.Fprintf(stdout, "log in with OAuth 2.1 (device flow, no password needed):\n")
+	fmt.Fprintf(stdout, "  vulnfrog login %s\n\n", hubURL)
+	fmt.Fprintf(stdout, "OAuth 2.1 MCP endpoint:\n")
+	fmt.Fprintf(stdout, "  %s/mcp\n", hubURL)
+	fmt.Fprintf(stdout, "  discovery: %s/.well-known/oauth-protected-resource\n", hubURL)
 	return 0
 }
 
@@ -444,6 +504,7 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 	dbPath := fs.String("db", "", "path to SQLite database")
 	name := fs.String("name", "", "API key name")
 	scopesFlag := fs.String("scopes", "read,write", "comma-separated scopes (default read,write; admin grants all scopes)")
+	workspaceRef := fs.String("workspace", "", "target workspace ID or name (default "+models.DefaultWorkspaceID+")")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -481,7 +542,20 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 	defer st.Close()
 
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
-	key, rawKey, err := authenticator.CreateAPIKey(context.Background(), models.DefaultWorkspaceID, *name, scopes, nil)
+	ctx := context.Background()
+	targetWSID := models.DefaultWorkspaceID
+	if ref := strings.TrimSpace(*workspaceRef); ref != "" {
+		ws, err := st.GetWorkspace(ctx, ref)
+		if err != nil {
+			ws, err = st.GetWorkspaceByName(ctx, ref)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub key create: workspace %q not found\n", ref)
+			return 1
+		}
+		targetWSID = ws.ID
+	}
+	key, rawKey, err := authenticator.CreateAPIKey(ctx, targetWSID, *name, scopes, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog-hub key create: %v\n", err)
 		return 1
@@ -489,6 +563,7 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "api key created\n")
 	fmt.Fprintf(stdout, "  id:       %s\n", key.ID)
+	fmt.Fprintf(stdout, "  workspace: %s\n", key.WorkspaceID)
 	fmt.Fprintf(stdout, "  name:     %s\n", key.Name)
 	fmt.Fprintf(stdout, "  scopes:   %s\n", strings.Join(key.Scopes, ", "))
 	fmt.Fprintf(stdout, "  key:      %s\n", rawKey)
@@ -503,6 +578,435 @@ func printKeyUsage(w io.Writer) {
 	fmt.Fprintln(w, "  create   create an API key (--name required; --scopes read,write)")
 }
 
+func runWorkspace(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printWorkspaceUsage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printWorkspaceUsage(stdout)
+		return 0
+	case "create":
+		return runWorkspaceCreate(args[1:], stdout, stderr)
+	case "list":
+		return runWorkspaceList(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace: unknown subcommand %q\n", args[0])
+		printWorkspaceUsage(stderr)
+		return 2
+	}
+}
+
+func printWorkspaceUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnfrog-hub workspace <command>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  create   create a workspace (--name required; --slug optional)")
+	fmt.Fprintln(w, "  list     list workspaces")
+}
+
+func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog-hub workspace create", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	name := fs.String("name", "", "workspace name")
+	slug := fs.String("slug", "", "workspace slug used to form the ID (<ws_>slug)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	trimmedName := strings.TrimSpace(*name)
+	if trimmedName == "" {
+		fmt.Fprintln(stderr, "vulnfrog-hub workspace create: --name is required")
+		return 2
+	}
+	wsID := ""
+	if slugRef := strings.ToLower(strings.TrimSpace(*slug)); slugRef != "" {
+		if !validSlug(slugRef) {
+			fmt.Fprintf(stderr, "vulnfrog-hub workspace create: invalid slug %q (use a-z, 0-9, _ and -)\n", slugRef)
+			return 2
+		}
+		wsID = "ws_" + slugRef
+	} else {
+		wsID = id.New("ws")
+	}
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: open database: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if existing, err := st.GetWorkspaceByName(ctx, trimmedName); err == nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: workspace name %q already exists (%s)\n", trimmedName, existing.ID)
+		return 1
+	} else if !errors.Is(err, store.ErrNotFound) {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: check name: %v\n", err)
+		return 1
+	}
+	if existing, err := st.GetWorkspace(ctx, wsID); err == nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: workspace ID %q already exists (%s)\n", wsID, existing.Name)
+		return 1
+	} else if !errors.Is(err, store.ErrNotFound) {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: check ID: %v\n", err)
+		return 1
+	}
+
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: wsID, Name: trimmedName, CreatedAt: time.Now().UTC()}); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "workspace created\n")
+	fmt.Fprintf(stdout, "  id:   %s\n", wsID)
+	fmt.Fprintf(stdout, "  name: %s\n", trimmedName)
+	return 0
+}
+
+func runWorkspaceList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog-hub workspace list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: open database: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	workspaces, err := st.ListWorkspaces(context.Background())
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "%-24s %-28s %s\n", "ID", "NAME", "CREATED")
+	for _, ws := range workspaces {
+		fmt.Fprintf(stdout, "%-24s %-28s %s\n", ws.ID, ws.Name, ws.CreatedAt.UTC().Format(time.RFC3339))
+	}
+	return 0
+}
+
+func runAuth(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printAuthUsage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printAuthUsage(stdout)
+		return 0
+	case "approve":
+		return runAuthApprove(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "vulnfrog-hub auth: unknown subcommand %q\n", args[0])
+		printAuthUsage(stderr)
+		return 2
+	}
+}
+
+func printAuthUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnfrog-hub auth <command>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  approve   approve a device-flow login (vulnfrog-hub auth approve <USER-CODE>)")
+}
+
+func runAuthApprove(args []string, stdout, stderr io.Writer) int {
+	flagArgs, positional := splitFlagsAndPositionals(args, map[string]bool{
+		"config": true, "db": true, "email": true, "workspace": true,
+	})
+	fs := flag.NewFlagSet("vulnfrog-hub auth approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	email := fs.String("email", "", "email of the approving user")
+	workspaceRef := fs.String("workspace", "", "workspace ID or name (default: all user workspaces)")
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if len(positional) == 0 {
+		fmt.Fprintln(stderr, "vulnfrog-hub auth approve: <USER-CODE> is required")
+		return 2
+	}
+	if len(positional) > 1 {
+		fmt.Fprintln(stderr, "vulnfrog-hub auth approve: expected a single <USER-CODE>")
+		return 2
+	}
+	userCode := normalizeUserCode(positional[0])
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: open database: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	dc, err := st.GetOAuthDeviceCodeByUserCode(ctx, userCode)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: unknown user code %s\n", userCode)
+		} else {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+		}
+		return 1
+	}
+	now := time.Now().UTC()
+	if !now.Before(dc.ExpiresAt) {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: user code %s expired at %s\n", dc.UserCode, dc.ExpiresAt.UTC().Format(time.RFC3339))
+		return 1
+	}
+	if dc.Status != models.DeviceCodeStatusPending {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: user code %s is already %s\n", dc.UserCode, dc.Status)
+		return 1
+	}
+
+	user, err := resolveDeviceUser(ctx, st, strings.TrimSpace(*email))
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+		return 1
+	}
+
+	targetWSID := ""
+	workspaceLabel := "all"
+	if ref := strings.TrimSpace(*workspaceRef); ref != "" && ref != "all" && ref != "*" {
+		ws, err := st.GetWorkspace(ctx, ref)
+		if err != nil {
+			ws, err = st.GetWorkspaceByName(ctx, ref)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: workspace %q not found\n", ref)
+			return 1
+		}
+		if _, err := st.GetWorkspaceMember(ctx, ws.ID, user.ID); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %s is not a member of workspace %s\n", user.Email, ws.ID)
+			return 1
+		}
+		targetWSID = ws.ID
+		workspaceLabel = fmt.Sprintf("%s (%s)", ws.ID, ws.Name)
+	} else {
+		list, err := st.ListUserWorkspaces(ctx, user.ID)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: list user workspaces: %v\n", err)
+			return 1
+		}
+		if len(list) == 0 {
+			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %s belongs to no workspaces\n", user.Email)
+			return 1
+		}
+	}
+
+	var perms []string
+	if scope := strings.TrimSpace(dc.Scope); scope != "" {
+		perms = models.PermissionsForScopes(strings.Fields(scope))
+	}
+	if err := st.ApproveOAuthDeviceCode(ctx, dc.UserCode, user.ID, targetWSID, perms); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "device login approved\n")
+	fmt.Fprintf(stdout, "  user_code: %s\n", dc.UserCode)
+	fmt.Fprintf(stdout, "  email:     %s\n", user.Email)
+	fmt.Fprintf(stdout, "  workspace: %s\n", workspaceLabel)
+	return 0
+}
+
+func splitFlagsAndPositionals(args []string, valueFlags map[string]bool) ([]string, []string) {
+	var flagArgs, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flagArgs = append(flagArgs, arg)
+			name := strings.TrimLeft(arg, "-")
+			if strings.IndexByte(name, '=') >= 0 {
+				continue
+			}
+			if valueFlags[name] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return flagArgs, positional
+}
+
+func normalizeUserCode(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	compact := strings.ReplaceAll(code, " ", "")
+	if strings.Contains(compact, "-") || len(compact) != 8 {
+		return code
+	}
+	for _, r := range compact {
+		if !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') {
+			return code
+		}
+	}
+	return compact[:4] + "-" + compact[4:]
+}
+
+func resolveDeviceUser(ctx context.Context, st store.Store, email string) (*models.User, error) {
+	if email != "" {
+		user, err := st.GetUserByEmailGlobal(ctx, strings.ToLower(email))
+		if err != nil {
+			return nil, fmt.Errorf("no user found for email %q", email)
+		}
+		return user, nil
+	}
+	workspaces, err := st.ListWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(workspaces) == 0 {
+		workspaces = []models.Workspace{{ID: models.DefaultWorkspaceID}}
+	}
+	type candidate struct {
+		userID   string
+		roleName string
+	}
+	seen := map[string]bool{}
+	var candidates []candidate
+	for _, ws := range workspaces {
+		members, err := st.ListWorkspaceMembers(ctx, ws.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range members {
+			if seen[m.UserID] {
+				continue
+			}
+			seen[m.UserID] = true
+			candidates = append(candidates, candidate{userID: m.UserID, roleName: m.RoleName})
+		}
+	}
+	var owners []candidate
+	for _, c := range candidates {
+		if strings.EqualFold(c.roleName, models.SystemRoleOwner) {
+			owners = append(owners, c)
+		}
+	}
+	pick := candidates
+	if len(owners) == 1 {
+		pick = owners
+	}
+	if len(pick) != 1 {
+		return nil, errors.New("multiple users found; pass --email to choose who approves this login")
+	}
+	return st.GetUserByIDGlobal(ctx, pick[0].userID)
+}
+
+func resolveOrCreateWorkspace(ctx context.Context, st store.Store, ref string) (*models.Workspace, error) {
+	ws, err := st.GetWorkspace(ctx, ref)
+	if err == nil {
+		return ws, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	ws, err = st.GetWorkspaceByName(ctx, ref)
+	if err == nil {
+		return ws, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	created := models.Workspace{ID: id.New("ws"), Name: ref, CreatedAt: time.Now().UTC()}
+	if err := st.EnsureWorkspace(ctx, created); err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+func findDefaultAdmin(ctx context.Context, st store.Store, email string) *models.User {
+	if email != "" {
+		if user, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, strings.ToLower(email)); err == nil {
+			return user
+		}
+	}
+	members, err := st.ListWorkspaceMembers(ctx, models.DefaultWorkspaceID)
+	if err != nil || len(members) == 0 {
+		return nil
+	}
+	var fallback *models.User
+	for _, m := range members {
+		user := &models.User{ID: m.UserID, WorkspaceID: m.WorkspaceID, Email: m.Email, Role: m.RoleName}
+		if strings.EqualFold(m.RoleName, models.SystemRoleOwner) {
+			return user
+		}
+		if fallback == nil {
+			fallback = user
+		}
+	}
+	return fallback
+}
+
+func validSlug(slug string) bool {
+	if slug == "" {
+		return false
+	}
+	for _, r := range slug {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func parseScopes(raw string) ([]string, error) {
 	var scopes []string
 	for _, part := range strings.Split(raw, ",") {
@@ -513,12 +1017,14 @@ func parseScopes(raw string) ([]string, error) {
 		switch scope {
 		case auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin:
 		default:
-			return nil, fmt.Errorf("invalid scope %q (valid: read, write, admin)", scope)
+			if !models.ValidPermission(scope) {
+				return nil, fmt.Errorf("invalid scope %q (valid: read, write, admin, or a granular permission such as hosts:read)", scope)
+			}
 		}
 		scopes = append(scopes, scope)
 	}
 	if len(scopes) == 0 {
-		return nil, errors.New("--scopes must be one of: read, write, admin")
+		return nil, errors.New("--scopes requires at least one of: read, write, admin, or a granular permission")
 	}
 	return scopes, nil
 }
@@ -545,7 +1051,16 @@ func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts
 }
 
 func sweepOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {
-	wid := models.DefaultWorkspaceID
+	workspaces, err := st.ListWorkspaces(ctx)
+	if err != nil || len(workspaces) == 0 {
+		workspaces = []models.Workspace{{ID: models.DefaultWorkspaceID}}
+	}
+	for _, ws := range workspaces {
+		sweepWorkspaceOfflineHosts(ctx, st, alertRouter, baseURL, ws.ID)
+	}
+}
+
+func sweepWorkspaceOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL, wid string) {
 	policy, err := st.GetPolicy(ctx, wid)
 	if err != nil || policy == nil || policy.HeartbeatOfflineMins <= 0 {
 		return

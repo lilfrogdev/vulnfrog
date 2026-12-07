@@ -1,0 +1,703 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+var workspaceSlugPattern = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+type acceptInviteResult struct {
+	Workspace    models.Workspace `json:"workspace"`
+	Role         string           `json:"role"`
+	Email        string           `json:"email"`
+	UserID       string           `json:"user_id"`
+	Created      bool             `json:"created"`
+	LoginCommand string           `json:"login_command,omitempty"`
+}
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	if p.AllWorkspaces && p.UserID != "" {
+		list, err := s.store.ListUserWorkspaces(ctx, p.UserID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list workspaces")
+			return
+		}
+		if len(p.TokenPermissions) > 0 {
+			for i := range list {
+				list[i].Permissions = models.IntersectPermissions(list[i].Permissions, p.TokenPermissions)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workspaces": nonNil(list)})
+		return
+	}
+	ws, err := s.store.GetWorkspace(ctx, p.WorkspaceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load workspace")
+		return
+	}
+	hosts, _ := s.store.ListHosts(ctx, p.WorkspaceID)
+	summary := models.WorkspaceSummary{
+		ID:          ws.ID,
+		Name:        ws.Name,
+		RoleName:    p.Role,
+		Permissions: nonNil(p.Permissions),
+		HostCount:   len(hosts),
+		CreatedAt:   ws.CreatedAt,
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": []models.WorkspaceSummary{summary}})
+}
+
+func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Name string `json:"name"`
+		Slug string `json:"slug"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	ctx := r.Context()
+	if _, err := s.store.GetWorkspaceByName(ctx, name); err == nil {
+		writeError(w, http.StatusConflict, "workspace name already exists")
+		return
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "unable to check workspace name")
+		return
+	}
+
+	wsID := ""
+	if slug := strings.ToLower(strings.TrimSpace(req.Slug)); slug != "" {
+		if !workspaceSlugPattern.MatchString(slug) {
+			writeError(w, http.StatusBadRequest, "invalid slug")
+			return
+		}
+		wsID = "ws_" + slug
+		if _, err := s.store.GetWorkspace(ctx, wsID); err == nil {
+			writeError(w, http.StatusConflict, "workspace already exists")
+			return
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "unable to check workspace")
+			return
+		}
+	} else {
+		wsID = id.New("ws")
+	}
+
+	ws := models.Workspace{ID: wsID, Name: name, CreatedAt: time.Now().UTC()}
+	if err := s.store.EnsureWorkspace(ctx, ws); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to create workspace")
+		return
+	}
+	if p.UserID != "" {
+		ownerRole, err := s.store.GetWorkspaceRoleByName(ctx, ws.ID, models.SystemRoleOwner)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load owner role")
+			return
+		}
+		if err := s.store.UpsertWorkspaceMember(ctx, ws.ID, p.UserID, ownerRole.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to add workspace owner")
+			return
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"workspace": ws})
+}
+
+func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	target, err := s.lookupWorkspace(ctx, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load workspace")
+		return
+	}
+	targetP, err := s.auth.ResolvePrincipalWorkspace(ctx, p, target.ID)
+	if err != nil || !targetP.HasPermission(models.PermWorkspaceManage) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if err := s.store.DeleteWorkspace(ctx, target.ID); err != nil {
+		switch {
+		case errors.Is(err, store.ErrLastWorkspace):
+			writeError(w, http.StatusBadRequest, "cannot delete the last workspace")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "workspace not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to delete workspace")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		TargetWorkspaceID string `json:"target_workspace_id"`
+		Workspace         string `json:"workspace"`
+		TargetWorkspace   string `json:"target_workspace"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ref := firstNonEmpty(req.TargetWorkspaceID, req.TargetWorkspace, req.Workspace)
+	if ref == "" {
+		writeError(w, http.StatusBadRequest, "target workspace is required")
+		return
+	}
+	ctx := r.Context()
+	target, err := s.lookupWorkspace(ctx, ref)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "target workspace not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load target workspace")
+		return
+	}
+	targetP, err := s.auth.ResolvePrincipalWorkspace(ctx, p, target.ID)
+	if err != nil || !targetP.HasPermission(models.PermHostsMove) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	hostID := r.PathValue("id")
+	if err := s.store.MoveHost(ctx, p.WorkspaceID, target.ID, hostID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to move host")
+		return
+	}
+	now := time.Now().UTC()
+	s.recordFleetPosture(ctx, p.WorkspaceID, now)
+	s.recordFleetPosture(ctx, target.ID, now)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"host_id":           hostID,
+		"from_workspace_id": p.WorkspaceID,
+		"to_workspace_id":   target.ID,
+	})
+}
+
+func (s *Server) handleListRoles(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	roles, err := s.store.ListWorkspaceRoles(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list roles")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"roles": nonNil(roles)})
+}
+
+func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if _, reserved := models.SystemRolePermissions(name); reserved {
+		writeError(w, http.StatusConflict, "role name is reserved")
+		return
+	}
+	perms, err := models.NormalizePermissions(req.Permissions)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(perms) == 0 {
+		writeError(w, http.StatusBadRequest, "at least one permission is required")
+		return
+	}
+	if !callerCanGrantPermissions(p, perms) {
+		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
+		return
+	}
+	ctx := r.Context()
+	if _, err := s.store.GetWorkspaceRoleByName(ctx, p.WorkspaceID, name); err == nil {
+		writeError(w, http.StatusConflict, "role already exists")
+		return
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "unable to check role")
+		return
+	}
+	now := time.Now().UTC()
+	role := models.WorkspaceRole{
+		ID:          id.New("rol"),
+		WorkspaceID: p.WorkspaceID,
+		Name:        name,
+		Description: strings.TrimSpace(req.Description),
+		Permissions: perms,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.store.CreateWorkspaceRole(ctx, role); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "role already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to create role")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"role": role})
+}
+
+func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Name        *string   `json:"name"`
+		Description *string   `json:"description"`
+		Permissions *[]string `json:"permissions"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := r.Context()
+	existing, err := s.store.GetWorkspaceRole(ctx, p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "role not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load role")
+		return
+	}
+	if existing.IsSystem {
+		writeError(w, http.StatusBadRequest, "system role cannot be modified")
+		return
+	}
+	updated := *existing
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if _, reserved := models.SystemRolePermissions(name); reserved {
+			writeError(w, http.StatusConflict, "role name is reserved")
+			return
+		}
+		updated.Name = name
+	}
+	if req.Description != nil {
+		updated.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.Permissions != nil {
+		perms, err := models.NormalizePermissions(*req.Permissions)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if len(perms) == 0 {
+			writeError(w, http.StatusBadRequest, "at least one permission is required")
+			return
+		}
+		updated.Permissions = perms
+	}
+	if !callerCanGrantPermissions(p, updated.Permissions) {
+		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
+		return
+	}
+	if err := s.store.UpdateWorkspaceRole(ctx, updated); err != nil {
+		switch {
+		case errors.Is(err, store.ErrSystemRole):
+			writeError(w, http.StatusBadRequest, "system role cannot be modified")
+		case errors.Is(err, store.ErrConflict):
+			writeError(w, http.StatusConflict, "role already exists")
+		case errors.Is(err, store.ErrInUse):
+			writeError(w, http.StatusConflict, "role is in use")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "role not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to update role")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"role": updated})
+}
+
+func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteWorkspaceRole(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "role not found")
+		case errors.Is(err, store.ErrSystemRole):
+			writeError(w, http.StatusBadRequest, "system role cannot be deleted")
+		case errors.Is(err, store.ErrInUse):
+			writeError(w, http.StatusConflict, "role is assigned to members or invites")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to delete role")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	members, err := s.store.ListWorkspaceMembers(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list members")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": nonNil(members)})
+}
+
+func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		RoleID   string `json:"role_id"`
+		RoleName string `json:"role_name"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := r.Context()
+	role, err := s.resolveWorkspaceRole(ctx, p.WorkspaceID, req.RoleID, req.RoleName)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, errMissingRole) {
+			writeError(w, http.StatusBadRequest, "role not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load role")
+		return
+	}
+	userID := r.PathValue("user_id")
+	if _, err := s.store.GetWorkspaceMember(ctx, p.WorkspaceID, userID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "member not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load member")
+		return
+	}
+	if !callerCanGrantPermissions(p, role.Permissions) {
+		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
+		return
+	}
+	if err := s.store.UpsertWorkspaceMember(ctx, p.WorkspaceID, userID, role.ID); err != nil {
+		switch {
+		case errors.Is(err, store.ErrLastOwner):
+			writeError(w, http.StatusConflict, "cannot demote the last workspace owner")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "member not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to update member")
+		}
+		return
+	}
+	member, err := s.store.GetWorkspaceMember(ctx, p.WorkspaceID, userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load member")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"member": member})
+}
+
+func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteWorkspaceMember(r.Context(), p.WorkspaceID, r.PathValue("user_id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "member not found")
+		case errors.Is(err, store.ErrLastOwner):
+			writeError(w, http.StatusConflict, "cannot remove the last workspace owner")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to remove member")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	invites, err := s.store.ListWorkspaceInvites(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list invites")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": nonNil(invites)})
+}
+
+func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Email    string `json:"email"`
+		RoleID   string `json:"role_id"`
+		RoleName string `json:"role_name"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if !strings.Contains(email, "@") {
+		writeError(w, http.StatusBadRequest, "valid email is required")
+		return
+	}
+	if req.TTLHours > 8760 {
+		writeError(w, http.StatusBadRequest, "ttl_hours must not exceed 8760")
+		return
+	}
+	ctx := r.Context()
+	roleName := strings.TrimSpace(req.RoleName)
+	if strings.TrimSpace(req.RoleID) == "" && roleName == "" {
+		roleName = models.SystemRoleMember
+	}
+	role, err := s.resolveWorkspaceRole(ctx, p.WorkspaceID, req.RoleID, roleName)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, errMissingRole) {
+			writeError(w, http.StatusBadRequest, "role not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load role")
+		return
+	}
+	if !callerCanGrantPermissions(p, role.Permissions) {
+		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
+		return
+	}
+	ttl := req.TTLHours
+	if ttl <= 0 {
+		ttl = 72
+	}
+	raw, hash, prefix, err := s.auth.GenerateToken("vfi")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to generate invite token")
+		return
+	}
+	now := time.Now().UTC()
+	invitedBy := p.UserID
+	if invitedBy == "" {
+		invitedBy = p.ID
+	}
+	invite := models.WorkspaceInvite{
+		ID:          id.New("inv"),
+		WorkspaceID: p.WorkspaceID,
+		Email:       email,
+		RoleID:      role.ID,
+		RoleName:    role.Name,
+		TokenHash:   hash,
+		TokenPrefix: prefix,
+		InvitedBy:   invitedBy,
+		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
+		CreatedAt:   now,
+	}
+	if err := s.store.CreateWorkspaceInvite(ctx, invite); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "invite already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to create invite")
+		return
+	}
+	baseURL := s.effectiveBaseURL(r)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"invite":     invite,
+		"raw_token":  raw,
+		"invite_url": baseURL + "/invite/" + raw,
+	})
+}
+
+func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteWorkspaceInvite(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "invite not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to delete invite")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token    string `json:"token"`
+		Password string `json:"password"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var caller *auth.Principal
+	if p, err := s.auth.AuthenticateRequest(r); err == nil {
+		caller = p
+	}
+	result, status, msg := s.acceptInvite(r.Context(), req.Token, req.Password, caller, s.effectiveBaseURL(r))
+	if msg != "" {
+		writeError(w, status, msg)
+		return
+	}
+	writeJSON(w, status, result)
+}
+
+func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, caller *auth.Principal, baseURL string) (*acceptInviteResult, int, string) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return nil, http.StatusBadRequest, "invite token is required"
+	}
+	inv, err := s.store.GetWorkspaceInviteByHash(ctx, s.auth.HashToken(rawToken))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, http.StatusNotFound, "invite not found"
+		}
+		return nil, http.StatusInternalServerError, "unable to load invite"
+	}
+	now := time.Now().UTC()
+	if inv.AcceptedAt != nil {
+		return nil, http.StatusConflict, "invite already accepted"
+	}
+	if !inv.ExpiresAt.After(now) {
+		return nil, http.StatusBadRequest, "invite expired"
+	}
+	ws, err := s.store.GetWorkspace(ctx, inv.WorkspaceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, http.StatusNotFound, "workspace not found"
+		}
+		return nil, http.StatusInternalServerError, "unable to load workspace"
+	}
+	role, err := s.store.GetWorkspaceRole(ctx, inv.WorkspaceID, inv.RoleID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, http.StatusNotFound, "role not found"
+		}
+		return nil, http.StatusInternalServerError, "unable to load role"
+	}
+
+	created := false
+	user, err := s.store.GetUserByEmailGlobal(ctx, inv.Email)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, http.StatusInternalServerError, "unable to load account"
+		}
+		if len(password) < 8 {
+			return nil, http.StatusBadRequest, "password must be at least 8 characters"
+		}
+		user, err = s.auth.CreateUserWithPassword(ctx, inv.WorkspaceID, inv.Email, password, role.Name)
+		if err != nil {
+			if errors.Is(err, auth.ErrInvalidEmail) || errors.Is(err, auth.ErrWeakPassword) {
+				return nil, http.StatusBadRequest, err.Error()
+			}
+			return nil, http.StatusInternalServerError, "unable to create account"
+		}
+		created = true
+	} else if user == nil {
+		return nil, http.StatusInternalServerError, "unable to load account"
+	} else if !(caller != nil && strings.EqualFold(caller.Email, inv.Email)) {
+		if password == "" || !auth.VerifyPassword(user.PasswordHash, password) {
+			return nil, http.StatusUnauthorized, "existing account password required"
+		}
+	}
+
+	if err := s.store.UpsertWorkspaceMember(ctx, inv.WorkspaceID, user.ID, inv.RoleID); err != nil {
+		switch {
+		case errors.Is(err, store.ErrLastOwner):
+			return nil, http.StatusConflict, "cannot demote the last workspace owner"
+		case errors.Is(err, store.ErrNotFound):
+			return nil, http.StatusNotFound, "role not found"
+		default:
+			return nil, http.StatusInternalServerError, "unable to add workspace member"
+		}
+	}
+	if err := s.store.MarkWorkspaceInviteAccepted(ctx, inv.ID, user.ID, now); err != nil {
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			return nil, http.StatusConflict, "invite already accepted"
+		case errors.Is(err, store.ErrNotFound):
+			return nil, http.StatusNotFound, "invite not found"
+		default:
+			return nil, http.StatusInternalServerError, "unable to accept invite"
+		}
+	}
+	return &acceptInviteResult{
+		Workspace:    *ws,
+		Role:         role.Name,
+		Email:        user.Email,
+		UserID:       user.ID,
+		Created:      created,
+		LoginCommand: fmt.Sprintf("vulnfrog login %s", baseURL),
+	}, http.StatusOK, ""
+}
+
+var errMissingRole = errors.New("role reference is required")
+
+// callerCanGrantPermissions reports whether the caller holds every permission being granted.
+func callerCanGrantPermissions(p *auth.Principal, perms []string) bool {
+	for _, perm := range perms {
+		if !p.HasPermission(perm) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) resolveWorkspaceRole(ctx context.Context, workspaceID, roleID, roleName string) (*models.WorkspaceRole, error) {
+	roleID = strings.TrimSpace(roleID)
+	roleName = strings.TrimSpace(roleName)
+	switch {
+	case roleID != "":
+		return s.store.GetWorkspaceRole(ctx, workspaceID, roleID)
+	case roleName != "":
+		return s.store.GetWorkspaceRoleByName(ctx, workspaceID, roleName)
+	default:
+		return nil, errMissingRole
+	}
+}
+
+func (s *Server) lookupWorkspace(ctx context.Context, ref string) (*models.Workspace, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, store.ErrNotFound
+	}
+	ws, err := s.store.GetWorkspace(ctx, ref)
+	if err == nil {
+		return ws, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	return s.store.GetWorkspaceByName(ctx, ref)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}

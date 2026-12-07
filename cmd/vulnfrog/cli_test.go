@@ -18,11 +18,12 @@ import (
 )
 
 type hubRequest struct {
-	Method   string
-	Path     string
-	RawQuery string
-	Auth     string
-	Body     []byte
+	Method    string
+	Path      string
+	RawQuery  string
+	Auth      string
+	Workspace string
+	Body      []byte
 }
 
 type testHub struct {
@@ -51,7 +52,26 @@ type testHub struct {
 	containers    InventoryContainersResponse
 	services      InventoryServicesResponse
 
-	failPaths map[string]bool
+	device         DeviceAuthResponse
+	devicePending  int
+	devicePoll     int
+	deviceTokens   OAuthTokenResponse
+	refreshTokens  OAuthTokenResponse
+	revokedTokens  []string
+	workspaces     []models.WorkspaceSummary
+	createdWS      models.Workspace
+	roles          []models.WorkspaceRole
+	createdRole    models.WorkspaceRole
+	updatedRole    models.WorkspaceRole
+	members        []models.WorkspaceMember
+	updatedMember  models.WorkspaceMember
+	invites        []models.WorkspaceInvite
+	createdInvite  CreateInviteResponse
+	acceptedInvite AcceptInviteResponse
+	moveHost       MoveHostResponse
+
+	failPaths            map[string]bool
+	overviewUnauthorized int
 }
 
 func newTestHub(t *testing.T) *testHub {
@@ -337,7 +357,7 @@ func (h *testHub) record(r *http.Request) []byte {
 	h.mu.Lock()
 	h.requests = append(h.requests, hubRequest{
 		Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
-		Auth: r.Header.Get("Authorization"), Body: body,
+		Auth: r.Header.Get("Authorization"), Workspace: r.Header.Get("X-Workspace-ID"), Body: body,
 	})
 	h.mu.Unlock()
 	return body
@@ -385,7 +405,87 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/v1/health":
 		writeJSON(h.health)
 	case path == "/api/v1/overview":
+		h.mu.Lock()
+		unauthorized := h.overviewUnauthorized > 0
+		if unauthorized {
+			h.overviewUnauthorized--
+		}
+		h.mu.Unlock()
+		if unauthorized {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_token"}`))
+			return
+		}
 		writeJSON(h.overview)
+	case path == "/api/v1/auth/me":
+		writeJSON(map[string]any{
+			"user_id": "usr_1", "email": "admin@example.com", "workspace_id": models.DefaultWorkspaceID,
+		})
+	case path == "/oauth/device" && r.Method == http.MethodPost:
+		writeJSON(h.device)
+	case path == "/oauth/token" && r.Method == http.MethodPost:
+		var req struct {
+			GrantType    string `json:"grant_type"`
+			RefreshToken string `json:"refresh_token"`
+			DeviceCode   string `json:"device_code"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.GrantType == "refresh_token" {
+			writeJSON(h.refreshTokens)
+			return
+		}
+		h.mu.Lock()
+		h.devicePoll++
+		poll := h.devicePoll
+		pending := h.devicePending
+		h.mu.Unlock()
+		if poll <= pending {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "authorization_pending"})
+			return
+		}
+		writeJSON(h.deviceTokens)
+	case path == "/oauth/revoke" && r.Method == http.MethodPost:
+		var req struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(body, &req)
+		h.mu.Lock()
+		h.revokedTokens = append(h.revokedTokens, req.Token)
+		h.mu.Unlock()
+		writeJSON(map[string]bool{"ok": true})
+	case path == "/api/v1/workspaces" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"workspaces": h.workspaces})
+	case path == "/api/v1/workspaces" && r.Method == http.MethodPost:
+		writeJSON(h.createdWS)
+	case strings.HasPrefix(path, "/api/v1/workspaces/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
+	case path == "/api/v1/roles" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"roles": h.roles})
+	case path == "/api/v1/roles" && r.Method == http.MethodPost:
+		writeJSON(h.createdRole)
+	case strings.HasPrefix(path, "/api/v1/roles/") && r.Method == http.MethodPatch:
+		writeJSON(h.updatedRole)
+	case strings.HasPrefix(path, "/api/v1/roles/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
+	case path == "/api/v1/members" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"members": h.members})
+	case strings.HasPrefix(path, "/api/v1/members/") && r.Method == http.MethodPatch:
+		writeJSON(h.updatedMember)
+	case strings.HasPrefix(path, "/api/v1/members/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
+	case path == "/api/v1/invites" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"invites": h.invites})
+	case path == "/api/v1/invites" && r.Method == http.MethodPost:
+		writeJSON(h.createdInvite)
+	case path == "/api/v1/invites/accept" && r.Method == http.MethodPost:
+		writeJSON(h.acceptedInvite)
+	case strings.HasPrefix(path, "/api/v1/invites/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
+	case strings.HasPrefix(path, "/api/v1/hosts/") && strings.HasSuffix(path, "/move") && r.Method == http.MethodPost:
+		writeJSON(h.moveHost)
 	case path == "/api/v1/hosts" && r.Method == http.MethodGet:
 		writeJSON(map[string]any{"hosts": h.hosts})
 	case strings.HasPrefix(path, "/api/v1/hosts/"):
@@ -987,6 +1087,13 @@ func TestOpsCommands(t *testing.T) {
 	args = []string{"mcp-config", "--client", "claude", "--url", "https://hub.example", "--key", "secret"}
 	code, out, _ = h.run(args...)
 	requireCode(t, code, 0)
+	requireContains(t, out, `claude mcp add --transport http vulnfrog 'https://hub.example/mcp'`)
+	requireNotContains(t, out, "Authorization")
+	requireNotContains(t, out, "$VULNFROG_API_KEY")
+
+	args = []string{"mcp-config", "--client", "claude", "--url", "https://hub.example", "--key", "secret", "--auth", "api-key"}
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
 	requireContains(t, out, `claude mcp add --transport http vulnfrog 'https://hub.example/mcp' --header "Authorization: Bearer $VULNFROG_API_KEY"`)
 	requireContains(t, out, "# Ensure VULNFROG_API_KEY is exported in your environment")
 	requireNotContains(t, out, "Bearer secret")
@@ -996,6 +1103,11 @@ func TestOpsCommands(t *testing.T) {
 	requireCode(t, code, 0)
 	requireContains(t, out, "[mcp_servers.vulnfrog]")
 	requireContains(t, out, `url = "https://hub.example/mcp"`)
+	requireNotContains(t, out, "bearer_token_env_var")
+
+	args = []string{"mcp-config", "--client", "codex", "--url", "https://hub.example", "--auth", "api-key"}
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
 	requireContains(t, out, `bearer_token_env_var = "VULNFROG_API_KEY"`)
 
 	args = []string{"mcp-config", "--client", "opencode", "--url", "https://hub.example", "--json"}
@@ -1003,32 +1115,52 @@ func TestOpsCommands(t *testing.T) {
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireContains(t, out, `"mcp_url": "https://hub.example/mcp"`)
+	requireContains(t, out, `"auth": "oauth"`)
 	var mcpOut struct {
 		Client  string `json:"client"`
+		Auth    string `json:"auth"`
 		MCPURL  string `json:"mcp_url"`
 		Snippet string `json:"snippet"`
 	}
 	if err := json.Unmarshal([]byte(out), &mcpOut); err != nil {
 		t.Fatalf("decode mcp json: %v", err)
 	}
-	if mcpOut.Client != "opencode" || mcpOut.MCPURL != "https://hub.example/mcp" {
+	if mcpOut.Client != "opencode" || mcpOut.Auth != "oauth" || mcpOut.MCPURL != "https://hub.example/mcp" {
 		t.Fatalf("mcp json = %+v", mcpOut)
 	}
 	requireContains(t, mcpOut.Snippet, `"type": "remote"`)
 	requireContains(t, mcpOut.Snippet, `"enabled": true`)
+	requireNotContains(t, mcpOut.Snippet, `"headers"`)
 
 	args = []string{"mcp-config", "--client", "antigravity", "--url", "https://hub.example"}
 	code, out, _ = h.run(args...)
 	requireCode(t, code, 0)
 	requireContains(t, out, `"serverUrl": "https://hub.example/mcp"`)
 	requireContains(t, out, `"mcpServers"`)
+	requireNotContains(t, out, `"headers"`)
+
+	args = []string{"mcp-config", "--client", "pi", "--url", "https://hub.example"}
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, `"url": "https://hub.example/mcp"`)
+	requireNotContains(t, out, `"headers"`)
+
+	args = []string{"mcp-config", "--client", "pi", "--url", "https://hub.example", "--key", "secret", "--auth", "api-key"}
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, `"Authorization": "Bearer secret"`)
 
 	// Unconfigured fallback keeps the template inspectable.
 	args = []string{"mcp-config", "--client", "claude", "--json"}
 	code, out, _ = h.run(args...)
 	requireCode(t, code, 0)
 	requireContains(t, out, `"mcp_url": "https://vulnfrog.example.com/mcp"`)
-	requireContains(t, out, "$VULNFROG_API_KEY")
+	requireContains(t, out, `"auth": "oauth"`)
+	requireNotContains(t, out, "$VULNFROG_API_KEY")
+
+	args = []string{"mcp-config", "--client", "claude", "--auth", "bogus"}
+	code, _, _ = h.run(args...)
+	requireCode(t, code, 2)
 
 	args = append([]string{"mcp-config", "--client", "bogus"}, base...)
 	code, _, _ = h.run(args...)
@@ -1210,15 +1342,15 @@ func TestMCPConfigSnippetsEscapeSpecialChars(t *testing.T) {
 	url := "https://hub.example/base?x=1&y=\"z\"&p=a$b\\c`d e"
 	mcpURL := strings.TrimRight(url, "/") + "/mcp"
 
-	code, out, _ := h.run("mcp-config", "--client", "claude", "--url", url, "--key", key)
+	code, out, _ := h.run("mcp-config", "--client", "claude", "--url", url, "--key", key, "--auth", "api-key")
 	requireCode(t, code, 0)
 	requireContains(t, out, "$VULNFROG_API_KEY")
 	requireNotContains(t, out, key)
 	requireNotContains(t, out, "Bearer vfk_")
 	requireContains(t, out, "Authorization: Bearer $VULNFROG_API_KEY")
 
-	for _, client := range []string{"opencode", "antigravity"} {
-		code, out, _ = h.run("mcp-config", "--client", client, "--url", url, "--key", key, "--json")
+	for _, client := range []string{"opencode", "antigravity", "pi"} {
+		code, out, _ = h.run("mcp-config", "--client", client, "--url", url, "--key", key, "--auth", "api-key", "--json")
 		requireCode(t, code, 0)
 		requireValidJSON(t, out)
 		var mcpOut struct {
@@ -1242,8 +1374,12 @@ func TestMCPConfigSnippetsEscapeSpecialChars(t *testing.T) {
 		} else {
 			servers, _ := snippet["mcpServers"].(map[string]any)
 			server, _ := servers["vulnfrog"].(map[string]any)
-			if server["serverUrl"] != mcpURL {
-				t.Fatalf("%s snippet serverUrl = %v, want %q", client, server["serverUrl"], mcpURL)
+			gotURL, _ := server["serverUrl"].(string)
+			if gotURL == "" {
+				gotURL, _ = server["url"].(string)
+			}
+			if gotURL != mcpURL {
+				t.Fatalf("%s snippet url = %v, want %q", client, gotURL, mcpURL)
 			}
 			headers, _ = server["headers"].(map[string]any)
 		}
@@ -1403,4 +1539,543 @@ func TestUsageValidation(t *testing.T) {
 			t.Errorf("%s exit code = %d, want 2", tc.name, code)
 		}
 	}
+}
+
+func TestLoginRequiresURL(t *testing.T) {
+	h := newCLI(t)
+	code, _, errOut := h.run("login")
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "vulnfrog login <hub-url>")
+}
+
+func TestDeviceFlowLogin(t *testing.T) {
+	hub := newTestHub(t)
+	hub.device = DeviceAuthResponse{
+		DeviceCode:              "dev_123",
+		UserCode:                "ABCD-EFGH",
+		VerificationURI:         "https://hub.example/device",
+		VerificationURIComplete: "https://hub.example/device?code=ABCD-EFGH",
+		ExpiresIn:               90,
+		Interval:                1,
+	}
+	hub.devicePending = 2
+	hub.deviceTokens = OAuthTokenResponse{
+		AccessToken: "at_login", RefreshToken: "rt_login", TokenType: "Bearer", ExpiresIn: 3600,
+	}
+
+	h := newCLI(t)
+	h.app.sleep = func(time.Duration) {}
+	code, out, errOut := h.run("login", hub.url())
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+	requireContains(t, out, "Open https://hub.example/device?code=ABCD-EFGH")
+	requireContains(t, out, "vulnfrog-hub auth approve ABCD-EFGH")
+	requireContains(t, out, "Saved credentials to")
+
+	polls := hub.requestsFor("/oauth/token")
+	if len(polls) != 3 {
+		t.Fatalf("device polls = %d, want 3 (2 pending + success)", len(polls))
+	}
+
+	info, err := os.Stat(h.configPath)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("config permissions = %o, want 600", perm)
+	}
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.HubURL != hub.url() || saved.AccessToken != "at_login" || saved.RefreshToken != "rt_login" {
+		t.Fatalf("saved config = %+v", saved)
+	}
+	if strings.TrimSpace(saved.TokenExpiresAt) == "" {
+		t.Fatal("token_expires_at was not persisted")
+	}
+}
+
+func TestDeviceFlowLoginJSONKeepsStdoutClean(t *testing.T) {
+	hub := newTestHub(t)
+	hub.device = DeviceAuthResponse{
+		DeviceCode:              "dev_json",
+		UserCode:                "JSON-1234",
+		VerificationURI:         "https://hub.example/device",
+		VerificationURIComplete: "https://hub.example/device?code=JSON-1234",
+		ExpiresIn:               90,
+		Interval:                1,
+	}
+	hub.deviceTokens = OAuthTokenResponse{
+		AccessToken: "at_json", RefreshToken: "rt_json", TokenType: "Bearer", ExpiresIn: 3600,
+	}
+
+	h := newCLI(t)
+	h.app.sleep = func(time.Duration) {}
+	code, out, errOut := h.run("login", hub.url(), "--json")
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireNotContains(t, out, "Open ")
+	requireNotContains(t, out, "vulnfrog-hub auth approve")
+	requireContains(t, errOut, "Open ")
+	requireContains(t, errOut, "vulnfrog-hub auth approve JSON-1234")
+
+	var loginOut struct {
+		OK     bool   `json:"ok"`
+		HubURL string `json:"hub_url"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &loginOut); err != nil {
+		t.Fatalf("decode login json: %v", err)
+	}
+	if !loginOut.OK || loginOut.HubURL != hub.url() {
+		t.Fatalf("login json = %+v", loginOut)
+	}
+
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.AccessToken != "at_json" || saved.RefreshToken != "rt_json" {
+		t.Fatalf("saved config = %+v", saved)
+	}
+}
+
+func TestAutomaticTokenRefreshPersistsRotatedTokens(t *testing.T) {
+	hub := newTestHub(t)
+	hub.refreshTokens = OAuthTokenResponse{AccessToken: "at_new", RefreshToken: "rt_new", ExpiresIn: 3600}
+
+	h := newCLI(t)
+	expires := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
+	if err := saveConfigFile(h.configPath, CLIConfig{
+		HubURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old",
+		TokenExpiresAt: expires, Workspace: "ws_alpha",
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, _, errOut := h.run("status")
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+
+	tokenReqs := hub.requestsFor("/oauth/token")
+	if len(tokenReqs) != 1 {
+		t.Fatalf("refresh requests = %d, want 1", len(tokenReqs))
+	}
+	var refreshBody struct {
+		GrantType    string `json:"grant_type"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(tokenReqs[0].Body, &refreshBody); err != nil {
+		t.Fatalf("decode refresh body: %v", err)
+	}
+	if refreshBody.GrantType != "refresh_token" || refreshBody.RefreshToken != "rt_old" {
+		t.Fatalf("refresh body = %+v", refreshBody)
+	}
+
+	overview := hub.requestsFor("/api/v1/overview")
+	if len(overview) != 1 {
+		t.Fatalf("overview requests = %d, want 1", len(overview))
+	}
+	if overview[0].Auth != "Bearer at_new" {
+		t.Fatalf("overview auth = %q, want Bearer at_new", overview[0].Auth)
+	}
+	if overview[0].Workspace != "ws_alpha" {
+		t.Fatalf("X-Workspace-ID = %q, want ws_alpha", overview[0].Workspace)
+	}
+
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.AccessToken != "at_new" || saved.RefreshToken != "rt_new" {
+		t.Fatalf("rotated tokens not persisted: %+v", saved)
+	}
+	if saved.Workspace != "ws_alpha" || saved.HubURL != hub.url() {
+		t.Fatalf("config lost fields during refresh: %+v", saved)
+	}
+}
+
+func TestUnauthorizedRetryRefreshesTransparently(t *testing.T) {
+	hub := newTestHub(t)
+	hub.overviewUnauthorized = 1
+	hub.refreshTokens = OAuthTokenResponse{AccessToken: "at_new", RefreshToken: "rt_new", ExpiresIn: 3600}
+
+	h := newCLI(t)
+	expires := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	if err := saveConfigFile(h.configPath, CLIConfig{
+		HubURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old", TokenExpiresAt: expires,
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, errOut := h.run("status", "--json")
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+
+	tokenReqs := hub.requestsFor("/oauth/token")
+	if len(tokenReqs) != 1 {
+		t.Fatalf("refresh requests = %d, want 1", len(tokenReqs))
+	}
+	var refreshBody struct {
+		GrantType    string `json:"grant_type"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(tokenReqs[0].Body, &refreshBody); err != nil {
+		t.Fatalf("decode refresh body: %v", err)
+	}
+	if refreshBody.GrantType != "refresh_token" || refreshBody.RefreshToken != "rt_old" {
+		t.Fatalf("refresh body = %+v", refreshBody)
+	}
+
+	overview := hub.requestsFor("/api/v1/overview")
+	if len(overview) != 2 {
+		t.Fatalf("overview requests = %d, want 2 (401 then retry)", len(overview))
+	}
+	if overview[0].Auth != "Bearer at_old" {
+		t.Fatalf("first overview auth = %q, want Bearer at_old", overview[0].Auth)
+	}
+	if overview[1].Auth != "Bearer at_new" {
+		t.Fatalf("retried overview auth = %q, want Bearer at_new", overview[1].Auth)
+	}
+
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.AccessToken != "at_new" || saved.RefreshToken != "rt_new" {
+		t.Fatalf("rotated tokens not persisted: %+v", saved)
+	}
+}
+
+func TestLogoutRevokesAndClearsTokens(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{
+		HubURL: hub.url(), AccessToken: "at_1", RefreshToken: "rt_1",
+		TokenExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), Workspace: "ws_a",
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, _ := h.run("logout")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Logged out")
+
+	revokes := hub.requestsFor("/oauth/revoke")
+	if len(revokes) != 2 {
+		t.Fatalf("revoke requests = %d, want 2 (refresh + access)", len(revokes))
+	}
+	got := map[string]bool{}
+	for _, req := range revokes {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			t.Fatalf("decode revoke body: %v", err)
+		}
+		got[body.Token] = true
+	}
+	if !got["rt_1"] || !got["at_1"] {
+		t.Fatalf("revoked tokens = %v, want rt_1 and at_1", got)
+	}
+
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.APIKey != "" || saved.AccessToken != "" || saved.RefreshToken != "" || saved.TokenExpiresAt != "" {
+		t.Fatalf("credentials not cleared: %+v", saved)
+	}
+	if saved.HubURL != hub.url() || saved.Workspace != "ws_a" {
+		t.Fatalf("logout clobbered hub/workspace: %+v", saved)
+	}
+}
+
+func TestJoinParsesInviteURL(t *testing.T) {
+	hub := newTestHub(t)
+	hub.acceptedInvite = AcceptInviteResponse{
+		UserID: "usr_9", Email: "new@example.com", Role: "member",
+		Workspace: models.Workspace{ID: "ws_alpha", Name: "Alpha"},
+	}
+	h := newCLI(t)
+
+	code, out, _ := h.run("join", hub.url()+"/invite/vfi_abc", "--password", "supersecret")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Joined workspace Alpha as member")
+	requireContains(t, out, "new@example.com")
+	requireContains(t, out, "vulnfrog login "+hub.url())
+
+	var body struct {
+		Token    string `json:"token"`
+		Password string `json:"password"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/invites/accept"), &body); err != nil {
+		t.Fatalf("decode accept body: %v", err)
+	}
+	if body.Token != "vfi_abc" || body.Password != "supersecret" {
+		t.Fatalf("accept body = %+v", body)
+	}
+
+	code, _, _ = h.run("join", "vfi_raw", "--url", hub.url(), "--password", "pw")
+	requireCode(t, code, 0)
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/invites/accept"), &body); err != nil {
+		t.Fatalf("decode accept body: %v", err)
+	}
+	if body.Token != "vfi_raw" {
+		t.Fatalf("raw token = %q, want vfi_raw", body.Token)
+	}
+}
+
+func TestWorkspaceCommands(t *testing.T) {
+	hub := newTestHub(t)
+	hub.workspaces = []models.WorkspaceSummary{
+		{ID: "ws_alpha", Name: "Alpha", RoleName: "owner", HostCount: 2},
+		{ID: "ws_beta", Name: "Beta", RoleName: "member", HostCount: 1},
+		{ID: "ws_gamma", Name: "Gamma", RoleName: "member", HostCount: 0},
+	}
+	hub.createdWS = models.Workspace{ID: "ws_gamma", Name: "Gamma"}
+
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key", Workspace: "ws_alpha"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, _ := h.run("workspace", "list")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Alpha")
+	requireContains(t, out, "owner")
+	requireContains(t, out, "Beta")
+	requireContains(t, out, "*")
+
+	code, out, _ = h.run("workspace", "create", "Gamma")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Created workspace Gamma (ws_gamma)")
+	var createBody struct {
+		Name string `json:"name"`
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/workspaces"), &createBody); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	if createBody.Name != "Gamma" || createBody.Slug != "gamma" {
+		t.Fatalf("create body = %+v", createBody)
+	}
+
+	code, out, _ = h.run("workspace", "use", "Beta")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Active workspace set to Beta (ws_beta)")
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.Workspace != "ws_beta" {
+		t.Fatalf("saved workspace = %q, want ws_beta", saved.Workspace)
+	}
+
+	code, out, _ = h.run("workspace", "delete", "Gamma")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Deleted workspace Gamma (ws_gamma)")
+	if len(hub.requestsFor("/api/v1/workspaces/ws_gamma")) != 1 {
+		t.Fatalf("delete workspace request missing")
+	}
+}
+
+func TestWorkspaceHeaderFromFlag(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	code, _, _ := h.run("status", "--url", hub.url(), "--key", "key", "--workspace", "ws_x")
+	requireCode(t, code, 0)
+	overview := hub.requestsFor("/api/v1/overview")
+	if len(overview) != 1 {
+		t.Fatalf("overview requests = %d, want 1", len(overview))
+	}
+	if overview[0].Workspace != "ws_x" {
+		t.Fatalf("X-Workspace-ID = %q, want ws_x", overview[0].Workspace)
+	}
+}
+
+func TestRoleCommands(t *testing.T) {
+	hub := newTestHub(t)
+	hub.roles = []models.WorkspaceRole{
+		{ID: "rol_owner", Name: "owner", IsSystem: true, Permissions: []string{"hosts:read"}, Description: "Full control"},
+		{ID: "rol_aud", Name: "auditor", Permissions: []string{"findings:read"}, Description: "Read only"},
+	}
+	hub.createdRole = models.WorkspaceRole{ID: "rol_new", Name: "analyst", Permissions: []string{"findings:read", "hosts:read"}}
+	hub.updatedRole = models.WorkspaceRole{ID: "rol_aud", Name: "auditor", Permissions: []string{"hosts:read"}}
+
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, _ := h.run("role", "list")
+	requireCode(t, code, 0)
+	requireContains(t, out, "rol_owner")
+	requireContains(t, out, "system")
+	requireContains(t, out, "auditor")
+
+	code, out, _ = h.run("role", "create", "--name", "analyst", "--permissions", "hosts:read,findings:read", "--description", "Triage")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Created role analyst")
+	var createBody struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/roles"), &createBody); err != nil {
+		t.Fatalf("decode create role body: %v", err)
+	}
+	if createBody.Name != "analyst" || len(createBody.Permissions) != 2 {
+		t.Fatalf("create role body = %+v", createBody)
+	}
+
+	code, out, _ = h.run("role", "update", "auditor", "--permissions", "hosts:read")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Updated role auditor")
+	patches := hub.requestsFor("/api/v1/roles/rol_aud")
+	if len(patches) != 1 || patches[0].Method != http.MethodPatch {
+		t.Fatalf("role patch requests = %d", len(patches))
+	}
+	var patchBody struct {
+		Permissions []string `json:"permissions"`
+	}
+	if err := json.Unmarshal(patches[0].Body, &patchBody); err != nil {
+		t.Fatalf("decode patch body: %v", err)
+	}
+	if len(patchBody.Permissions) != 1 || patchBody.Permissions[0] != "hosts:read" {
+		t.Fatalf("patch body = %+v", patchBody)
+	}
+
+	code, out, _ = h.run("role", "delete", "auditor")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Deleted role auditor")
+}
+
+func TestMemberCommands(t *testing.T) {
+	hub := newTestHub(t)
+	hub.members = []models.WorkspaceMember{
+		{UserID: "usr_1", Email: "admin@example.com", RoleName: "owner", Permissions: []string{"hosts:read"}},
+		{UserID: "usr_2", Email: "dev@example.com", RoleName: "member"},
+	}
+	hub.updatedMember = models.WorkspaceMember{UserID: "usr_2", Email: "dev@example.com", RoleName: "viewer"}
+
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, _ := h.run("member", "list")
+	requireCode(t, code, 0)
+	requireContains(t, out, "admin@example.com")
+	requireContains(t, out, "usr_2")
+
+	code, out, _ = h.run("member", "set-role", "dev@example.com", "viewer")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Set dev@example.com to role viewer")
+	patches := hub.requestsFor("/api/v1/members/usr_2")
+	if len(patches) != 1 || patches[0].Method != http.MethodPatch {
+		t.Fatalf("member patch requests = %d", len(patches))
+	}
+	var patchBody struct {
+		RoleName string `json:"role_name"`
+		RoleID   string `json:"role_id"`
+	}
+	if err := json.Unmarshal(patches[0].Body, &patchBody); err != nil {
+		t.Fatalf("decode member patch: %v", err)
+	}
+	if patchBody.RoleName != "viewer" || patchBody.RoleID != "" {
+		t.Fatalf("member patch body = %+v", patchBody)
+	}
+
+	code, out, _ = h.run("member", "remove", "dev@example.com")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Removed member dev@example.com")
+	deletes := hub.requestsFor("/api/v1/members/usr_2")
+	if len(deletes) != 2 || deletes[1].Method != http.MethodDelete {
+		t.Fatalf("member delete requests = %d", len(deletes))
+	}
+}
+
+func TestInviteCommands(t *testing.T) {
+	hub := newTestHub(t)
+	now := time.Now().UTC()
+	hub.invites = []models.WorkspaceInvite{
+		{ID: "inv_1", Email: "a@example.com", RoleName: "member", TokenPrefix: "vfi_ab", ExpiresAt: now.Add(time.Hour)},
+		{ID: "inv_2", Email: "b@example.com", RoleName: "viewer", TokenPrefix: "vfi_cd", ExpiresAt: now.Add(-time.Hour)},
+		{ID: "inv_3", Email: "c@example.com", RoleName: "member", TokenPrefix: "vfi_ef", ExpiresAt: now.Add(time.Hour), AcceptedAt: ptrTime(now.Add(-time.Minute))},
+	}
+	hub.createdInvite = CreateInviteResponse{
+		Invite:    models.WorkspaceInvite{ID: "inv_new", Email: "new@example.com", RoleName: "member"},
+		RawToken:  "vfi_raw",
+		InviteURL: hub.url() + "/invite/vfi_raw",
+	}
+
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	code, out, _ := h.run("invite", "create", "--email", "new@example.com", "--role", "member", "--ttl", "72h")
+	requireCode(t, code, 0)
+	requireContains(t, out, "inv_new")
+	requireContains(t, out, "vfi_raw")
+	requireContains(t, out, "vulnfrog join "+hub.url()+"/invite/vfi_raw")
+	var createBody struct {
+		Email    string `json:"email"`
+		RoleName string `json:"role_name"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/invites"), &createBody); err != nil {
+		t.Fatalf("decode invite body: %v", err)
+	}
+	if createBody.Email != "new@example.com" || createBody.RoleName != "member" || createBody.TTLHours != 72 {
+		t.Fatalf("invite body = %+v", createBody)
+	}
+
+	code, out, _ = h.run("invite", "list")
+	requireCode(t, code, 0)
+	requireContains(t, out, "pending")
+	requireContains(t, out, "expired")
+	requireContains(t, out, "accepted")
+
+	code, out, _ = h.run("invite", "revoke", "inv_1")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Revoked invite inv_1")
+	deletes := hub.requestsFor("/api/v1/invites/inv_1")
+	if len(deletes) != 1 || deletes[0].Method != http.MethodDelete {
+		t.Fatalf("invite delete requests = %d", len(deletes))
+	}
+}
+
+func TestHostMove(t *testing.T) {
+	hub := newTestHub(t)
+	hub.workspaces = []models.WorkspaceSummary{{ID: "ws_staging", Name: "staging"}}
+	hub.moveHost = MoveHostResponse{HostID: "hst_api1", ToWorkspaceID: "ws_staging"}
+
+	h := newCLI(t)
+	code, out, _ := h.run("host", "move", "prod-api-1", "--to", "staging", "--url", hub.url(), "--key", "key")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Moved host hst_api1 to workspace ws_staging")
+
+	var body struct {
+		TargetWorkspaceID string `json:"target_workspace_id"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/hosts/hst_api1/move"), &body); err != nil {
+		t.Fatalf("decode move body: %v", err)
+	}
+	if body.TargetWorkspaceID != "ws_staging" {
+		t.Fatalf("move body = %+v", body)
+	}
+
+	// Global flags ahead of the subcommand must still dispatch to host move.
+	code, out, _ = h.run("host", "--url", hub.url(), "--key", "key", "move", "prod-api-1", "--to", "ws_staging")
+	requireCode(t, code, 0)
+	requireContains(t, out, "Moved host hst_api1")
 }

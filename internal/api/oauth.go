@@ -1,0 +1,1060 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	oauthAuthCodeTTL     = 10 * time.Minute
+	oauthAccessTokenTTL  = time.Hour
+	oauthRefreshTokenTTL = 30 * 24 * time.Hour
+	oauthDeviceCodeTTL   = 15 * time.Minute
+	oauthDeviceInterval  = 5
+	oauthCSRFCookieName  = "vf_oauth_csrf"
+	oauthDeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+	oauthDefaultClientID = "vulnfrog-cli"
+	oauthUserCodeCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+)
+
+var (
+	oauthSupportScopes = append([]string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, models.AllPermissions()...)
+	oauthSchemePattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*$`)
+	oauthBlockedScheme = map[string]bool{
+		"javascript":    true,
+		"data":          true,
+		"vbscript":      true,
+		"file":          true,
+		"blob":          true,
+		"about":         true,
+		"intent":        true,
+		"chrome":        true,
+		"ms-appx":       true,
+		"itms-services": true,
+	}
+)
+
+func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
+	mux.HandleFunc("POST /oauth/register", s.handleOAuthRegister)
+	mux.HandleFunc("GET /oauth/authorize", s.handleOAuthAuthorizeGet)
+	mux.HandleFunc("POST /oauth/authorize", s.handleOAuthAuthorizePost)
+	mux.HandleFunc("POST /oauth/token", s.handleOAuthToken)
+	mux.HandleFunc("POST /oauth/device", s.handleOAuthDeviceCreate)
+	mux.HandleFunc("GET /oauth/device", s.handleOAuthDeviceGet)
+	mux.HandleFunc("POST /oauth/device/approve", s.handleOAuthDeviceApprove)
+	mux.HandleFunc("POST /oauth/revoke", s.handleOAuthRevoke)
+	mux.HandleFunc("GET /invite/{token}", s.handleInvitePageGet)
+	mux.HandleFunc("POST /invite/{token}", s.handleInvitePagePost)
+}
+
+func (s *Server) oauthBaseURL(r *http.Request) string {
+	return strings.TrimRight(s.effectiveBaseURL(r), "/")
+}
+
+func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
+	base := s.oauthBaseURL(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resource":              base + "/mcp",
+		"authorization_servers": []string{base},
+		"scopes_supported":      oauthSupportScopes,
+		"bearer_methods_supported": []string{
+			"header",
+		},
+	})
+}
+
+func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.Request) {
+	base := s.oauthBaseURL(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                                base,
+		"authorization_endpoint":                base + "/oauth/authorize",
+		"token_endpoint":                        base + "/oauth/token",
+		"registration_endpoint":                 base + "/oauth/register",
+		"device_authorization_endpoint":         base + "/oauth/device",
+		"revocation_endpoint":                   base + "/oauth/revoke",
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token", oauthDeviceGrantType},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{"none"},
+		"scopes_supported":                      oauthSupportScopes,
+	})
+}
+
+type oauthRegisterRequest struct {
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+}
+
+func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	var req oauthRegisterRequest
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.ClientName) == "" {
+		req.ClientName = "MCP Client"
+	}
+	if len(req.GrantTypes) == 0 {
+		req.GrantTypes = []string{"authorization_code", "refresh_token"}
+	}
+	if req.TokenEndpointAuthMethod == "" {
+		req.TokenEndpointAuthMethod = "none"
+	}
+	if req.TokenEndpointAuthMethod != "none" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only public PKCE clients are supported")
+		return
+	}
+
+	hasAuthCode := false
+	for _, grant := range req.GrantTypes {
+		switch grant {
+		case "authorization_code":
+			hasAuthCode = true
+		case "refresh_token", oauthDeviceGrantType:
+		default:
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", fmt.Sprintf("unsupported grant_type %q", grant))
+			return
+		}
+	}
+	if hasAuthCode && len(req.RedirectURIs) == 0 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "at least one redirect URI is required")
+		return
+	}
+	redirects := make([]string, 0, len(req.RedirectURIs))
+	for _, raw := range req.RedirectURIs {
+		if !validOAuthRedirectURI(raw) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("redirect URI %q is not allowed", raw))
+			return
+		}
+		redirects = append(redirects, raw)
+	}
+
+	now := time.Now().UTC()
+	client := models.OAuthClient{
+		ClientID:                id.New("cli"),
+		ClientName:              req.ClientName,
+		RedirectURIs:            redirects,
+		GrantTypes:              req.GrantTypes,
+		TokenEndpointAuthMethod: "none",
+		CreatedAt:               now,
+	}
+	if err := s.store.CreateOAuthClient(r.Context(), client); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to register client")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"client_id":                  client.ClientID,
+		"client_name":                client.ClientName,
+		"redirect_uris":              client.RedirectURIs,
+		"grant_types":                client.GrantTypes,
+		"token_endpoint_auth_method": client.TokenEndpointAuthMethod,
+		"client_id_issued_at":        now.Unix(),
+	})
+}
+
+func validOAuthRedirectURI(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if oauthBlockedScheme[scheme] || !oauthSchemePattern.MatchString(scheme) {
+		return false
+	}
+	switch scheme {
+	case "https":
+		return u.Host != ""
+	case "http":
+		switch strings.ToLower(u.Hostname()) {
+		case "127.0.0.1", "localhost", "::1":
+			return true
+		default:
+			return false
+		}
+	default:
+		return u.Host != "" || u.Path != ""
+	}
+}
+
+type oauthAuthorizeParams struct {
+	ResponseType        string
+	ClientID            string
+	RedirectURI         string
+	Scope               string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+}
+
+func oauthParamsFromValues(values url.Values) oauthAuthorizeParams {
+	return oauthAuthorizeParams{
+		ResponseType:        values.Get("response_type"),
+		ClientID:            values.Get("client_id"),
+		RedirectURI:         values.Get("redirect_uri"),
+		Scope:               values.Get("scope"),
+		State:               values.Get("state"),
+		CodeChallenge:       values.Get("code_challenge"),
+		CodeChallengeMethod: values.Get("code_challenge_method"),
+	}
+}
+
+func oauthParamError(p oauthAuthorizeParams) string {
+	if p.ResponseType != "code" {
+		return "response_type must be code"
+	}
+	if len(p.CodeChallenge) < 43 || len(p.CodeChallenge) > 128 {
+		return "code_challenge must be between 43 and 128 characters"
+	}
+	if p.CodeChallengeMethod != "S256" {
+		return "code_challenge_method must be S256"
+	}
+	if _, err := oauthPermissionsForScope(p.Scope); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func (s *Server) oauthAuthorizeClient(r *http.Request, p oauthAuthorizeParams) (*models.OAuthClient, bool) {
+	if p.ClientID == "" || p.RedirectURI == "" {
+		return nil, false
+	}
+	client, err := s.store.GetOAuthClient(r.Context(), p.ClientID)
+	if err != nil || client == nil {
+		return nil, false
+	}
+	for _, uri := range client.RedirectURIs {
+		if uri == p.RedirectURI {
+			return client, true
+		}
+	}
+	return nil, false
+}
+
+type oauthHiddenField struct {
+	Name  string
+	Value string
+}
+
+func oauthHiddenFields(p oauthAuthorizeParams) []oauthHiddenField {
+	return []oauthHiddenField{
+		{Name: "response_type", Value: p.ResponseType},
+		{Name: "client_id", Value: p.ClientID},
+		{Name: "redirect_uri", Value: p.RedirectURI},
+		{Name: "scope", Value: p.Scope},
+		{Name: "state", Value: p.State},
+		{Name: "code_challenge", Value: p.CodeChallenge},
+		{Name: "code_challenge_method", Value: p.CodeChallengeMethod},
+	}
+}
+
+func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	p := oauthParamsFromValues(r.URL.Query())
+	client, ok := s.oauthAuthorizeClient(r, p)
+	if !ok {
+		s.renderOAuthMessage(w, http.StatusBadRequest, "Authorization error", "Invalid authorization request", "The client or redirect URI is not valid.", "")
+		return
+	}
+	if msg := oauthParamError(p); msg != "" {
+		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_request", msg)
+		return
+	}
+	if user := s.oauthSessionUser(r); user != nil {
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "")
+		return
+	}
+	s.renderAuthorizeLogin(w, r, http.StatusOK, p, client, "", "")
+}
+
+func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		s.renderOAuthMessage(w, http.StatusBadRequest, "Authorization error", "Invalid request", "The request body could not be parsed.", "")
+		return
+	}
+	form := r.PostForm
+	p := oauthParamsFromValues(form)
+	client, ok := s.oauthAuthorizeClient(r, p)
+	if !ok {
+		s.renderOAuthMessage(w, http.StatusBadRequest, "Authorization error", "Invalid authorization request", "The client or redirect URI is not valid.", "")
+		return
+	}
+	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
+		s.renderOAuthMessage(w, http.StatusForbidden, "Authorization error", "Request rejected", "The security token was missing or invalid. Reload the page and try again.", "")
+		return
+	}
+	if msg := oauthParamError(p); msg != "" {
+		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_request", msg)
+		return
+	}
+
+	action := strings.TrimSpace(form.Get("action"))
+	decision := strings.TrimSpace(form.Get("decision"))
+	email := strings.TrimSpace(form.Get("email"))
+
+	if action == "login" {
+		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+		if err != nil {
+			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+			return
+		}
+		if token, err := s.auth.CreateSessionToken(*user); err == nil {
+			s.auth.SetSessionCookie(w, token)
+		}
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "")
+		return
+	}
+
+	if decision == "deny" {
+		if _, err := s.oauthAuthenticate(r, form); err != nil {
+			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+			return
+		}
+		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "access_denied", "The resource owner denied the request")
+		return
+	}
+
+	if decision == "approve" {
+		user, err := s.oauthAuthenticate(r, form)
+		if err != nil {
+			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+			return
+		}
+		wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
+		if err != nil {
+			s.renderAuthorizeConsent(w, r, http.StatusForbidden, p, client, user, "You do not have access to that workspace.")
+			return
+		}
+		perms, err := oauthPermissionsForScope(p.Scope)
+		if err != nil {
+			s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_scope", err.Error())
+			return
+		}
+		raw, hash, _, err := s.auth.GenerateToken("vfc")
+		if err != nil {
+			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete authorization", "The authorization code could not be created.", "")
+			return
+		}
+		code := models.OAuthAuthCode{
+			CodeHash:            hash,
+			ClientID:            client.ClientID,
+			UserID:              user.ID,
+			WorkspaceID:         wsID,
+			RedirectURI:         p.RedirectURI,
+			Scope:               p.Scope,
+			Permissions:         perms,
+			CodeChallenge:       p.CodeChallenge,
+			CodeChallengeMethod: p.CodeChallengeMethod,
+			ExpiresAt:           time.Now().UTC().Add(oauthAuthCodeTTL),
+		}
+		if err := s.store.CreateOAuthAuthCode(r.Context(), code); err != nil {
+			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete authorization", "The authorization code could not be stored.", "")
+			return
+		}
+		params := url.Values{"code": {raw}}
+		if p.State != "" {
+			params.Set("state", p.State)
+		}
+		s.redirectOAuth(w, r, p.RedirectURI, params)
+		return
+	}
+
+	if user := s.oauthSessionUser(r); user != nil {
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "")
+		return
+	}
+	if email != "" && form.Get("password") != "" {
+		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+		if err != nil {
+			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+			return
+		}
+		if token, err := s.auth.CreateSessionToken(*user); err == nil {
+			s.auth.SetSessionCookie(w, token)
+		}
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "")
+		return
+	}
+	s.renderAuthorizeLogin(w, r, http.StatusOK, p, client, email, "")
+}
+
+func (s *Server) oauthSessionUser(r *http.Request) *models.User {
+	cookie, err := r.Cookie(auth.SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	p, err := s.auth.VerifySessionToken(r.Context(), cookie.Value)
+	if err != nil || p.UserID == "" {
+		return nil
+	}
+	user, err := s.store.GetUserByIDGlobal(r.Context(), p.UserID)
+	if err != nil {
+		return nil
+	}
+	return user
+}
+
+func (s *Server) oauthAuthenticate(r *http.Request, form url.Values) (*models.User, error) {
+	if user := s.oauthSessionUser(r); user != nil {
+		return user, nil
+	}
+	email := strings.TrimSpace(form.Get("email"))
+	password := form.Get("password")
+	if email == "" || password == "" {
+		return nil, auth.ErrInvalidCreds
+	}
+	return s.auth.AuthenticateCredentials(r.Context(), email, password)
+}
+
+func (s *Server) oauthResolveWorkspace(ctx context.Context, userID, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		list, err := s.store.ListUserWorkspaces(ctx, userID)
+		if err != nil || len(list) == 0 {
+			return "", auth.ErrForbidden
+		}
+		return "", nil
+	}
+	wsID := ref
+	if _, err := s.store.GetWorkspace(ctx, wsID); err != nil {
+		ws, nameErr := s.store.GetWorkspaceByName(ctx, wsID)
+		if nameErr != nil {
+			return "", auth.ErrForbidden
+		}
+		wsID = ws.ID
+	}
+	if _, err := s.store.GetWorkspaceMember(ctx, wsID, userID); err != nil {
+		return "", auth.ErrForbidden
+	}
+	return wsID, nil
+}
+
+func oauthPermissionsForScope(scope string) ([]string, error) {
+	parts := strings.FieldsFunc(scope, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' })
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	for _, part := range parts {
+		if !validOAuthScope(part) {
+			return nil, fmt.Errorf("unknown scope %q", part)
+		}
+	}
+	perms := models.PermissionsForScopes(parts)
+	if len(perms) == 0 {
+		return nil, fmt.Errorf("unknown scope %q", scope)
+	}
+	return perms, nil
+}
+
+func validOAuthScope(scope string) bool {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	switch scope {
+	case auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin:
+		return true
+	default:
+		return models.ValidPermission(scope)
+	}
+}
+
+type oauthWorkspaceOption struct {
+	ID   string
+	Name string
+	Role string
+}
+
+func (s *Server) oauthWorkspaceOptions(ctx context.Context, userID string) []oauthWorkspaceOption {
+	list, err := s.store.ListUserWorkspaces(ctx, userID)
+	if err != nil {
+		return nil
+	}
+	out := make([]oauthWorkspaceOption, 0, len(list))
+	for _, ws := range list {
+		out = append(out, oauthWorkspaceOption{ID: ws.ID, Name: ws.Name, Role: ws.RoleName})
+	}
+	return out
+}
+
+func (s *Server) renderAuthorizeLogin(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, email, errMsg string) {
+	view := oauthLoginView{
+		Title:        "Sign in · Vulnfrog",
+		ClientName:   client.ClientName,
+		Email:        email,
+		Error:        errMsg,
+		HiddenFields: oauthHiddenFields(p),
+		CSRFToken:    s.issueCSRFToken(w),
+	}
+	renderOAuthTemplate(w, status, tplOAuthLogin, view)
+}
+
+func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, user *models.User, errMsg string) {
+	scopeLabel := p.Scope
+	if strings.TrimSpace(scopeLabel) == "" {
+		scopeLabel = "Full workspace access"
+	}
+	view := oauthConsentView{
+		Title:        "Authorize · Vulnfrog",
+		ClientName:   client.ClientName,
+		Email:        user.Email,
+		Scopes:       scopeLabel,
+		Error:        errMsg,
+		Workspaces:   s.oauthWorkspaceOptions(r.Context(), user.ID),
+		HiddenFields: oauthHiddenFields(p),
+		CSRFToken:    s.issueCSRFToken(w),
+	}
+	renderOAuthTemplate(w, status, tplOAuthConsent, view)
+}
+
+func (s *Server) redirectOAuth(w http.ResponseWriter, r *http.Request, redirectURI string, params url.Values) {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		s.renderOAuthMessage(w, http.StatusBadRequest, "Authorization error", "Invalid redirect", "The redirect URI could not be parsed.", "")
+		return
+	}
+	query := u.Query()
+	for key, values := range params {
+		query.Del(key)
+		for _, v := range values {
+			query.Add(key, v)
+		}
+	}
+	u.RawQuery = query.Encode()
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func (s *Server) redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, state, code, description string) {
+	params := url.Values{"error": {code}}
+	if description != "" {
+		params.Set("error_description", description)
+	}
+	if state != "" {
+		params.Set("state", state)
+	}
+	s.redirectOAuth(w, r, redirectURI, params)
+}
+
+func (s *Server) issueCSRFToken(w http.ResponseWriter) string {
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return ""
+	}
+	value := base64.RawURLEncoding.EncodeToString(nonce)
+	token := value + "." + s.auth.SignValue(value)
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.auth.CookieSecure(),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int((15 * time.Minute) / time.Second),
+	})
+	return token
+}
+
+func (s *Server) verifyCSRFToken(r *http.Request, formToken string) bool {
+	if formToken == "" {
+		return false
+	}
+	cookie, err := r.Cookie(oauthCSRFCookieName)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	if !hmac.Equal([]byte(cookie.Value), []byte(formToken)) {
+		return false
+	}
+	nonce, sig, ok := strings.Cut(formToken, ".")
+	if !ok || nonce == "" || sig == "" {
+		return false
+	}
+	return s.auth.VerifySignedValue(nonce, sig)
+}
+
+func (s *Server) handleOAuthDeviceCreate(w http.ResponseWriter, r *http.Request) {
+	values, err := oauthRequestValues(r)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
+		return
+	}
+	clientID := strings.TrimSpace(values.Get("client_id"))
+	if clientID == "" {
+		clientID = oauthDefaultClientID
+	}
+	scope := strings.TrimSpace(values.Get("scope"))
+	if _, err := oauthPermissionsForScope(scope); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_scope", err.Error())
+		return
+	}
+	raw, hash, _, err := s.auth.GenerateToken("vfd")
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to create device code")
+		return
+	}
+	userCode, err := generateOAuthUserCode()
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to create device code")
+		return
+	}
+	now := time.Now().UTC()
+	dc := models.OAuthDeviceCode{
+		DeviceCodeHash:  hash,
+		UserCode:        userCode,
+		ClientID:        clientID,
+		Scope:           scope,
+		Status:          models.DeviceCodeStatusPending,
+		IntervalSeconds: oauthDeviceInterval,
+		ExpiresAt:       now.Add(oauthDeviceCodeTTL),
+	}
+	if err := s.store.CreateOAuthDeviceCode(r.Context(), dc); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to store device code")
+		return
+	}
+	base := s.oauthBaseURL(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_code":               raw,
+		"user_code":                 userCode,
+		"verification_uri":          base + "/oauth/device",
+		"verification_uri_complete": base + "/oauth/device?user_code=" + url.QueryEscape(userCode),
+		"expires_in":                int(oauthDeviceCodeTTL / time.Second),
+		"interval":                  oauthDeviceInterval,
+	})
+}
+
+func generateOAuthUserCode() (string, error) {
+	alphabetLen := big.NewInt(int64(len(oauthUserCodeCharset)))
+	var buf strings.Builder
+	for i := 0; i < 8; i++ {
+		idx, err := rand.Int(rand.Reader, alphabetLen)
+		if err != nil {
+			return "", err
+		}
+		buf.WriteByte(oauthUserCodeCharset[idx.Int64()])
+	}
+	code := buf.String()
+	return code[:4] + "-" + code[4:], nil
+}
+
+func normalizeOAuthUserCode(code string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '-' || r == '\t' {
+			return -1
+		}
+		return r
+	}, strings.ToUpper(strings.TrimSpace(code)))
+	if len(cleaned) == 8 {
+		return cleaned[:4] + "-" + cleaned[4:]
+	}
+	return cleaned
+}
+
+func (s *Server) handleOAuthDeviceGet(w http.ResponseWriter, r *http.Request) {
+	userCode := normalizeOAuthUserCode(r.URL.Query().Get("user_code"))
+	s.renderAuthorizeDevice(w, r, http.StatusOK, userCode, "", "")
+}
+
+func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, status int, userCode, email, errMsg string) {
+	view := oauthDeviceView{
+		Title:     "Device login · Vulnfrog",
+		UserCode:  userCode,
+		Email:     email,
+		Error:     errMsg,
+		Scope:     "Workspace role permissions (or requested client scope)",
+		CSRFToken: s.issueCSRFToken(w),
+	}
+	if userCode != "" {
+		if dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), normalizeOAuthUserCode(userCode)); err == nil && dc != nil {
+			view.Scope = strings.TrimSpace(dc.Scope)
+			if view.Scope == "" {
+				view.Scope = "Full workspace role permissions"
+			}
+		}
+	}
+	if user := s.oauthSessionUser(r); user != nil {
+		view.LoggedIn = true
+		if view.Email == "" {
+			view.Email = user.Email
+		}
+		view.Workspaces = s.oauthWorkspaceOptions(r.Context(), user.ID)
+	}
+	renderOAuthTemplate(w, status, tplOAuthDevice, view)
+}
+
+func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, "", "", "The request body could not be parsed.")
+		return
+	}
+	form := r.PostForm
+	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
+		s.renderOAuthMessage(w, http.StatusForbidden, "Device login", "Request rejected", "The security token was missing or invalid. Reload the page and try again.", "")
+		return
+	}
+	userCode := normalizeOAuthUserCode(form.Get("user_code"))
+	email := strings.TrimSpace(form.Get("email"))
+	dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), userCode)
+	now := time.Now().UTC()
+	if err != nil || dc == nil || !now.Before(dc.ExpiresAt) || dc.Status != models.DeviceCodeStatusPending {
+		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This code is invalid or has expired.")
+		return
+	}
+	user, err := s.oauthAuthenticate(r, form)
+	if err != nil {
+		s.renderAuthorizeDevice(w, r, http.StatusUnauthorized, userCode, email, "Invalid email or password.")
+		return
+	}
+	if token, err := s.auth.CreateSessionToken(*user); err == nil {
+		s.auth.SetSessionCookie(w, token)
+	}
+	if strings.TrimSpace(form.Get("decision")) == "deny" {
+		_ = s.store.DenyOAuthDeviceCode(r.Context(), dc.UserCode)
+		s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device login denied", "You can close this tab and return to your terminal.", "")
+		return
+	}
+	wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
+	if err != nil {
+		s.renderAuthorizeDevice(w, r, http.StatusForbidden, userCode, email, "You do not have access to that workspace.")
+		return
+	}
+	perms, err := oauthPermissionsForScope(dc.Scope)
+	if err != nil {
+		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This device request has an invalid scope.")
+		return
+	}
+	if err := s.store.ApproveOAuthDeviceCode(r.Context(), dc.UserCode, user.ID, wsID, perms); err != nil {
+		s.renderAuthorizeDevice(w, r, http.StatusConflict, userCode, email, "This code can no longer be approved.")
+		return
+	}
+	s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device approved", "You can close this tab and return to your terminal.", "")
+}
+
+func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	values, err := oauthRequestValues(r)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
+		return
+	}
+	switch values.Get("grant_type") {
+	case "authorization_code":
+		s.oauthTokenAuthorizationCode(w, r, values)
+	case "refresh_token":
+		s.oauthTokenRefresh(w, r, values)
+	case oauthDeviceGrantType:
+		s.oauthTokenDeviceCode(w, r, values)
+	default:
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "unsupported grant_type")
+	}
+}
+
+func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Request, values url.Values) {
+	code := values.Get("code")
+	redirectURI := values.Get("redirect_uri")
+	verifier := values.Get("code_verifier")
+	clientID := values.Get("client_id")
+	if code == "" || redirectURI == "" || verifier == "" || clientID == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, redirect_uri, code_verifier and client_id are required")
+		return
+	}
+	now := time.Now().UTC()
+	ac, err := s.store.ConsumeOAuthAuthCode(r.Context(), s.auth.HashToken(code), now)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or already used")
+		return
+	}
+	if now.After(ac.ExpiresAt) || ac.ClientID != clientID || ac.RedirectURI != redirectURI {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code does not match the request")
+		return
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	computed := base64.RawURLEncoding.EncodeToString(sum[:])
+	if !hmac.Equal([]byte(computed), []byte(ac.CodeChallenge)) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+		return
+	}
+	pair, err := s.mintOAuthToken(r.Context(), ac.ClientID, ac.UserID, ac.WorkspaceID, ac.Scope, ac.Permissions)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		return
+	}
+	writeJSON(w, http.StatusOK, pair)
+}
+
+func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, values url.Values) {
+	refreshToken := values.Get("refresh_token")
+	if refreshToken == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
+		return
+	}
+	clientID := values.Get("client_id")
+	now := time.Now().UTC()
+	tok, err := s.store.GetOAuthTokenByRefreshHash(r.Context(), s.auth.HashToken(refreshToken))
+	if err != nil || tok == nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid")
+		return
+	}
+	if tok.RevokedAt != nil || tok.RefreshExpiresAt == nil || !now.Before(*tok.RefreshExpiresAt) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is expired or revoked")
+		return
+	}
+	if clientID != "" && tok.ClientID != "" && tok.ClientID != clientID {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token does not belong to this client")
+		return
+	}
+	user, err := s.store.GetUserByIDGlobal(r.Context(), tok.UserID)
+	if err != nil || user == nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer exists")
+		return
+	}
+	if tok.WorkspaceID != "" {
+		if _, err := s.store.GetWorkspaceMember(r.Context(), tok.WorkspaceID, user.ID); err != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to this workspace")
+			return
+		}
+	} else if list, err := s.store.ListUserWorkspaces(r.Context(), user.ID); err != nil || len(list) == 0 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to any workspace")
+		return
+	}
+	if err := s.store.RevokeOAuthToken(r.Context(), tok.ID, now); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token could not be rotated")
+		return
+	}
+	pair, err := s.mintOAuthToken(r.Context(), tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		return
+	}
+	writeJSON(w, http.StatusOK, pair)
+}
+
+func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, values url.Values) {
+	deviceCode := values.Get("device_code")
+	if deviceCode == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "device_code is required")
+		return
+	}
+	now := time.Now().UTC()
+	dc, err := s.store.GetOAuthDeviceCodeByHash(r.Context(), s.auth.HashToken(deviceCode))
+	if err != nil || dc == nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code is invalid")
+		return
+	}
+	if !now.Before(dc.ExpiresAt) {
+		writeOAuthError(w, http.StatusBadRequest, "expired_token", "device code has expired")
+		return
+	}
+	switch dc.Status {
+	case models.DeviceCodeStatusPending:
+		writeOAuthError(w, http.StatusBadRequest, "authorization_pending", "the user has not yet approved this device")
+		return
+	case models.DeviceCodeStatusDenied:
+		writeOAuthError(w, http.StatusBadRequest, "access_denied", "the user denied this device")
+		return
+	case models.DeviceCodeStatusConsumed:
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code has already been used")
+		return
+	case models.DeviceCodeStatusApproved:
+	default:
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code is not usable")
+		return
+	}
+	consumed, err := s.store.ConsumeOAuthDeviceCode(r.Context(), dc.DeviceCodeHash)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code could not be consumed")
+		return
+	}
+	pair, err := s.mintOAuthToken(r.Context(), consumed.ClientID, consumed.UserID, consumed.WorkspaceID, consumed.Scope, consumed.Permissions)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		return
+	}
+	writeJSON(w, http.StatusOK, pair)
+}
+
+type oauthTokenPair struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+	Scope        string `json:"scope,omitempty"`
+}
+
+func (s *Server) mintOAuthToken(ctx context.Context, clientID, userID, workspaceID, scope string, perms []string) (*oauthTokenPair, error) {
+	accessRaw, accessHash, _, err := s.auth.GenerateToken("vfo")
+	if err != nil {
+		return nil, err
+	}
+	refreshRaw, refreshHash, _, err := s.auth.GenerateToken("vfr")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	refreshExpires := now.Add(oauthRefreshTokenTTL)
+	tok := models.OAuthToken{
+		TokenHash:        accessHash,
+		RefreshTokenHash: refreshHash,
+		ClientID:         clientID,
+		UserID:           userID,
+		WorkspaceID:      workspaceID,
+		Scope:            scope,
+		Permissions:      perms,
+		ExpiresAt:        now.Add(oauthAccessTokenTTL),
+		RefreshExpiresAt: &refreshExpires,
+	}
+	if err := s.store.CreateOAuthToken(ctx, tok); err != nil {
+		return nil, err
+	}
+	return &oauthTokenPair{
+		AccessToken:  accessRaw,
+		TokenType:    "Bearer",
+		ExpiresIn:    int(oauthAccessTokenTTL / time.Second),
+		RefreshToken: refreshRaw,
+		Scope:        scope,
+	}, nil
+}
+
+func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
+	values, err := oauthRequestValues(r)
+	if err == nil {
+		if token := values.Get("token"); token != "" {
+			_ = s.store.RevokeOAuthTokenByHash(r.Context(), s.auth.HashToken(token), time.Now().UTC())
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func oauthRequestValues(r *http.Request) (url.Values, error) {
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(contentType, "application/json") {
+		body, err := io.ReadAll(io.LimitReader(r.Body, defaultBodyLimit))
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return url.Values{}, nil
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		values := url.Values{}
+		for key, raw := range payload {
+			var str string
+			if err := json.Unmarshal(raw, &str); err == nil {
+				values.Set(key, str)
+				continue
+			}
+			var list []string
+			if err := json.Unmarshal(raw, &list); err == nil {
+				for _, item := range list {
+					values.Add(key, item)
+				}
+				continue
+			}
+			var num float64
+			if err := json.Unmarshal(raw, &num); err == nil {
+				values.Set(key, strconv.FormatFloat(num, 'f', -1, 64))
+			}
+		}
+		return values, nil
+	}
+	if err := r.ParseForm(); err != nil {
+		return nil, err
+	}
+	return r.PostForm, nil
+}
+
+func writeOAuthError(w http.ResponseWriter, status int, code, description string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
+}
+
+func (s *Server) handleInvitePageGet(w http.ResponseWriter, r *http.Request) {
+	s.renderInvitePage(w, r, http.StatusOK, "")
+}
+
+func (s *Server) handleInvitePagePost(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		s.renderOAuthMessage(w, http.StatusBadRequest, "Invitation", "Invalid request", "The request body could not be parsed.", "")
+		return
+	}
+	if !s.verifyCSRFToken(r, r.PostForm.Get("csrf_token")) {
+		s.renderOAuthMessage(w, http.StatusForbidden, "Invitation", "Request rejected", "The security token was missing or invalid. Reload the page and try again.", "")
+		return
+	}
+	caller, _ := s.auth.AuthenticateRequest(r)
+	result, status, message := s.acceptInvite(r.Context(), r.PathValue("token"), r.PostForm.Get("password"), caller, s.oauthBaseURL(r))
+	if status >= http.StatusBadRequest || result == nil {
+		s.renderInvitePage(w, r, status, message)
+		return
+	}
+	loginCommand := result.LoginCommand
+	if strings.TrimSpace(loginCommand) == "" {
+		loginCommand = "vulnfrog login " + s.oauthBaseURL(r)
+	}
+	s.renderOAuthMessage(w, http.StatusOK, "Invitation accepted", "You're in", "Your account is ready and your workspace membership is active.", loginCommand)
+}
+
+func (s *Server) renderInvitePage(w http.ResponseWriter, r *http.Request, status int, errMsg string) {
+	invite, err := s.store.GetWorkspaceInviteByHash(r.Context(), s.auth.HashToken(r.PathValue("token")))
+	if err != nil || invite == nil {
+		s.renderOAuthMessage(w, http.StatusNotFound, "Invitation", "Invitation not found", "This invitation link is not valid.", "")
+		return
+	}
+	if invite.AcceptedAt != nil {
+		s.renderOAuthMessage(w, http.StatusGone, "Invitation", "Invitation already used", "This invitation has already been accepted.", "")
+		return
+	}
+	if time.Now().UTC().After(invite.ExpiresAt) {
+		s.renderOAuthMessage(w, http.StatusGone, "Invitation", "Invitation expired", "This invitation has expired. Ask a workspace admin for a new one.", "")
+		return
+	}
+	workspaceName := invite.WorkspaceID
+	if ws, err := s.store.GetWorkspace(r.Context(), invite.WorkspaceID); err == nil && ws != nil {
+		workspaceName = ws.Name
+	}
+	roleName := invite.RoleName
+	if roleName == "" {
+		roleName = invite.RoleID
+	}
+	view := oauthInviteView{
+		Title:         "Accept invitation · Vulnfrog",
+		WorkspaceName: workspaceName,
+		Email:         invite.Email,
+		Role:          roleName,
+		Error:         errMsg,
+		CSRFToken:     s.issueCSRFToken(w),
+	}
+	renderOAuthTemplate(w, status, tplOAuthInvite, view)
+}
+
+func (s *Server) renderOAuthMessage(w http.ResponseWriter, status int, title, heading, message, detail string) {
+	renderOAuthTemplate(w, status, tplOAuthMessage, oauthMessageView{
+		Title:   title + " · Vulnfrog",
+		Heading: heading,
+		Message: message,
+		Detail:  detail,
+	})
+}

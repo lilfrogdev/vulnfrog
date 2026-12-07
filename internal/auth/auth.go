@@ -18,12 +18,12 @@ const (
 )
 
 var (
-	ErrUnauthorized     = errors.New("unauthorized")
-	ErrForbidden        = errors.New("forbidden")
-	ErrSetupRequired    = errors.New("initial admin setup required")
-	ErrAlreadySetup     = errors.New("admin user already exists")
-	ErrInvalidCreds     = errors.New("invalid email or password")
-	ErrInvalidToken     = errors.New("invalid or expired token")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrForbidden     = errors.New("forbidden")
+	ErrSetupRequired = errors.New("initial admin setup required")
+	ErrAlreadySetup  = errors.New("admin user already exists")
+	ErrInvalidCreds  = errors.New("invalid email or password")
+	ErrInvalidToken  = errors.New("invalid or expired token")
 )
 
 type PrincipalKind string
@@ -32,22 +32,44 @@ const (
 	PrincipalUser   PrincipalKind = "user"
 	PrincipalAPIKey PrincipalKind = "api_key"
 	PrincipalAgent  PrincipalKind = "agent"
+	PrincipalOAuth  PrincipalKind = "oauth"
 )
 
 type Principal struct {
-	Kind        PrincipalKind `json:"kind"`
-	ID          string        `json:"id"`
-	WorkspaceID string        `json:"workspace_id"`
-	Email       string        `json:"email,omitempty"`
-	Name        string        `json:"name,omitempty"`
-	HostID      string        `json:"host_id,omitempty"`
-	Scopes      []string      `json:"scopes"`
+	Kind             PrincipalKind `json:"kind"`
+	ID               string        `json:"id"`
+	UserID           string        `json:"user_id,omitempty"`
+	WorkspaceID      string        `json:"workspace_id"`
+	AllWorkspaces    bool          `json:"all_workspaces,omitempty"`
+	Email            string        `json:"email,omitempty"`
+	Name             string        `json:"name,omitempty"`
+	Role             string        `json:"role,omitempty"`
+	HostID           string        `json:"host_id,omitempty"`
+	Scopes           []string      `json:"scopes"`
+	Permissions      []string      `json:"permissions"`
+	TokenPermissions []string      `json:"-"`
 }
 
 func (p Principal) HasScope(scope string) bool {
 	for _, s := range p.Scopes {
 		if s == ScopeAdmin || s == scope {
 			return true
+		}
+	}
+	return false
+}
+
+func (p Principal) HasPermission(perm string) bool {
+	for _, candidate := range p.Permissions {
+		if candidate == perm {
+			return true
+		}
+	}
+	if len(p.Permissions) == 0 && len(p.Scopes) > 0 {
+		for _, candidate := range models.PermissionsForScopes(p.Scopes) {
+			if candidate == perm {
+				return true
+			}
 		}
 	}
 	return false

@@ -1,0 +1,337 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+const oauthClientColumns = `client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at`
+
+const oauthAuthCodeColumns = `code_hash, client_id, user_id, workspace_id, redirect_uri, scope, permissions_json, code_challenge, code_challenge_method, expires_at, used_at, created_at`
+
+const oauthDeviceCodeColumns = `device_code_hash, user_code, client_id, scope, workspace_id, user_id, permissions_json, status, interval_seconds, expires_at, created_at`
+
+const oauthTokenColumns = `id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at`
+
+func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuthClient) error {
+	if client.CreatedAt.IsZero() {
+		client.CreatedAt = time.Now().UTC()
+	}
+	if client.TokenEndpointAuthMethod == "" {
+		client.TokenEndpointAuthMethod = "none"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthClientColumns+` FROM oauth_clients WHERE client_id = ?`, clientID)
+	client, err := scanOAuthClient(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &client, nil
+}
+
+func (s *SQLiteStore) CreateOAuthAuthCode(ctx context.Context, code models.OAuthAuthCode) error {
+	if code.CreatedAt.IsZero() {
+		code.CreatedAt = time.Now().UTC()
+	}
+	if code.CodeChallengeMethod == "" {
+		code.CodeChallengeMethod = "S256"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_auth_codes(code_hash, client_id, user_id, workspace_id, redirect_uri, scope, permissions_json, code_challenge, code_challenge_method, expires_at, used_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		code.CodeHash, code.ClientID, code.UserID, code.WorkspaceID, code.RedirectURI, code.Scope, encodeStrings(code.Permissions),
+		code.CodeChallenge, code.CodeChallengeMethod, formatTime(code.ExpiresAt), timePtrParam(code.UsedAt), formatTime(code.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	code, err := scanOAuthAuthCode(tx.QueryRowContext(ctx,
+		`SELECT `+oauthAuthCodeColumns+` FROM oauth_auth_codes WHERE code_hash = ?`, codeHash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if code.UsedAt != nil {
+		return nil, store.ErrConflict
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
+		formatTime(usedAt), codeHash)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, store.ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	used := usedAt
+	code.UsedAt = &used
+	return &code, nil
+}
+
+func (s *SQLiteStore) CreateOAuthDeviceCode(ctx context.Context, dc models.OAuthDeviceCode) error {
+	if dc.CreatedAt.IsZero() {
+		dc.CreatedAt = time.Now().UTC()
+	}
+	if dc.Status == "" {
+		dc.Status = models.DeviceCodeStatusPending
+	}
+	if dc.IntervalSeconds <= 0 {
+		dc.IntervalSeconds = 5
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_device_codes(device_code_hash, user_code, client_id, scope, workspace_id, user_id, permissions_json, status, interval_seconds, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dc.DeviceCodeHash, dc.UserCode, dc.ClientID, dc.Scope, dc.WorkspaceID, dc.UserID, encodeStrings(dc.Permissions),
+		dc.Status, dc.IntervalSeconds, formatTime(dc.ExpiresAt), formatTime(dc.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetOAuthDeviceCodeByHash(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash)
+	dc, err := scanOAuthDeviceCode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &dc, nil
+}
+
+func (s *SQLiteStore) GetOAuthDeviceCodeByUserCode(ctx context.Context, userCode string) (*models.OAuthDeviceCode, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE upper(user_code) = upper(?)`, userCode)
+	dc, err := scanOAuthDeviceCode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &dc, nil
+}
+
+func (s *SQLiteStore) ApproveOAuthDeviceCode(ctx context.Context, userCode, userID, workspaceID string, perms []string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_device_codes SET status = ?, user_id = ?, workspace_id = ?, permissions_json = ? WHERE user_code = ? AND status = ?`,
+		models.DeviceCodeStatusApproved, userID, workspaceID, encodeStrings(perms), userCode, models.DeviceCodeStatusPending)
+	return s.deviceCodeUpdateResult(ctx, res, err, userCode)
+}
+
+func (s *SQLiteStore) DenyOAuthDeviceCode(ctx context.Context, userCode string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_device_codes SET status = ? WHERE user_code = ? AND status = ?`,
+		models.DeviceCodeStatusDenied, userCode, models.DeviceCodeStatusPending)
+	return s.deviceCodeUpdateResult(ctx, res, err, userCode)
+}
+
+func (s *SQLiteStore) deviceCodeUpdateResult(ctx context.Context, res sql.Result, err error, userCode string) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE user_code = ?`, userCode).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return store.ErrNotFound
+	}
+	return store.ErrConflict
+}
+
+func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ?`,
+		models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists == 0 {
+			return nil, store.ErrNotFound
+		}
+		return nil, store.ErrConflict
+	}
+
+	dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
+		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &dc, nil
+}
+
+func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error {
+	if tok.ID == "" {
+		tok.ID = id.New("otok")
+	}
+	if tok.CreatedAt.IsZero() {
+		tok.CreatedAt = time.Now().UTC()
+	}
+	var refreshHash any
+	if strings.TrimSpace(tok.RefreshTokenHash) != "" {
+		refreshHash = tok.RefreshTokenHash
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		tok.ID, tok.TokenHash, refreshHash, tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, encodeStrings(tok.Permissions),
+		formatTime(tok.ExpiresAt), timePtrParam(tok.RefreshExpiresAt), timePtrParam(tok.RevokedAt), formatTime(tok.CreatedAt), timePtrParam(tok.LastUsedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetOAuthTokenByAccessHash(ctx context.Context, tokenHash string) (*models.OAuthToken, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthTokenColumns+` FROM oauth_tokens WHERE token_hash = ? AND token_hash <> ''`, tokenHash)
+	return tokenOrNotFound(row)
+}
+
+func (s *SQLiteStore) GetOAuthTokenByRefreshHash(ctx context.Context, refreshHash string) (*models.OAuthToken, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthTokenColumns+` FROM oauth_tokens WHERE refresh_token_hash = ? AND refresh_token_hash IS NOT NULL AND refresh_token_hash <> ''`, refreshHash)
+	return tokenOrNotFound(row)
+}
+
+func (s *SQLiteStore) TouchOAuthToken(ctx context.Context, tokenID string, usedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE oauth_tokens SET last_used_at = ? WHERE id = ?`, formatTime(usedAt), tokenID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) RevokeOAuthToken(ctx context.Context, tokenID string, revokedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE oauth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, formatTime(revokedAt), tokenID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) RevokeOAuthTokenByHash(ctx context.Context, hash string, revokedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE (token_hash = ? OR refresh_token_hash = ?) AND revoked_at IS NULL`,
+		formatTime(revokedAt), hash, hash)
+	return notFoundIfEmpty(res, err)
+}
+
+func tokenOrNotFound(row *sql.Row) (*models.OAuthToken, error) {
+	tok, err := scanOAuthToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &tok, nil
+}
+
+func scanOAuthClient(row rowScanner) (models.OAuthClient, error) {
+	var c models.OAuthClient
+	var redirects, grants, createdAt string
+	if err := row.Scan(&c.ClientID, &c.ClientName, &redirects, &grants, &c.TokenEndpointAuthMethod, &createdAt); err != nil {
+		return c, err
+	}
+	c.RedirectURIs = decodeStrings(redirects)
+	c.GrantTypes = decodeStrings(grants)
+	c.CreatedAt = parseTime(createdAt)
+	return c, nil
+}
+
+func scanOAuthAuthCode(row rowScanner) (models.OAuthAuthCode, error) {
+	var c models.OAuthAuthCode
+	var perms, expiresAt, createdAt string
+	var usedAt sql.NullString
+	if err := row.Scan(&c.CodeHash, &c.ClientID, &c.UserID, &c.WorkspaceID, &c.RedirectURI, &c.Scope, &perms,
+		&c.CodeChallenge, &c.CodeChallengeMethod, &expiresAt, &usedAt, &createdAt); err != nil {
+		return c, err
+	}
+	c.Permissions = decodeStrings(perms)
+	c.ExpiresAt = parseTime(expiresAt)
+	c.UsedAt = parseNullTime(usedAt)
+	c.CreatedAt = parseTime(createdAt)
+	return c, nil
+}
+
+func scanOAuthDeviceCode(row rowScanner) (models.OAuthDeviceCode, error) {
+	var d models.OAuthDeviceCode
+	var perms, expiresAt, createdAt string
+	if err := row.Scan(&d.DeviceCodeHash, &d.UserCode, &d.ClientID, &d.Scope, &d.WorkspaceID, &d.UserID, &perms,
+		&d.Status, &d.IntervalSeconds, &expiresAt, &createdAt); err != nil {
+		return d, err
+	}
+	d.Permissions = decodeStrings(perms)
+	d.ExpiresAt = parseTime(expiresAt)
+	d.CreatedAt = parseTime(createdAt)
+	return d, nil
+}
+
+func scanOAuthToken(row rowScanner) (models.OAuthToken, error) {
+	var t models.OAuthToken
+	var refresh sql.NullString
+	var perms, expiresAt, createdAt string
+	var refreshExpires, revokedAt, lastUsed sql.NullString
+	if err := row.Scan(&t.ID, &t.TokenHash, &refresh, &t.ClientID, &t.UserID, &t.WorkspaceID, &t.Scope, &perms,
+		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed); err != nil {
+		return t, err
+	}
+	if refresh.Valid {
+		t.RefreshTokenHash = refresh.String
+	}
+	t.Permissions = decodeStrings(perms)
+	t.ExpiresAt = parseTime(expiresAt)
+	t.RefreshExpiresAt = parseNullTime(refreshExpires)
+	t.RevokedAt = parseNullTime(revokedAt)
+	t.CreatedAt = parseTime(createdAt)
+	t.LastUsedAt = parseNullTime(lastUsed)
+	return t, nil
+}

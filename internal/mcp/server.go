@@ -57,7 +57,7 @@ type tool struct {
 	name        string
 	description string
 	inputSchema map[string]any
-	write       bool
+	perm        string
 	run         func(ctx context.Context, p *auth.Principal, args json.RawMessage) (any, error)
 }
 
@@ -90,6 +90,11 @@ func (s *Server) isKEV(cveID string) bool {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.authenticate(r)
 	if err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
@@ -113,7 +118,13 @@ func (s *Server) authenticate(r *http.Request) (*auth.Principal, error) {
 		return nil, auth.ErrUnauthorized
 	}
 	principal, err := s.auth.AuthenticateRequest(r)
-	if err != nil || principal == nil {
+	if err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			return nil, auth.ErrForbidden
+		}
+		return nil, auth.ErrUnauthorized
+	}
+	if principal == nil {
 		return nil, auth.ErrUnauthorized
 	}
 	if principal.Kind == auth.PrincipalAgent {
@@ -181,15 +192,24 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + params.Name}
 	}
 
-	scope := auth.ScopeRead
-	if t.write {
-		scope = auth.ScopeWrite
+	wsArg := ""
+	if len(params.Arguments) > 0 {
+		var peek struct {
+			Workspace string `json:"workspace"`
+		}
+		if err := json.Unmarshal(params.Arguments, &peek); err == nil {
+			wsArg = peek.Workspace
+		}
 	}
-	if !principal.HasScope(scope) {
-		return textResult(fmt.Sprintf("forbidden: missing %s scope", scope), true), nil
+	effPrincipal, err := s.auth.ResolvePrincipalWorkspace(ctx, principal, wsArg)
+	if err != nil {
+		return textResult("forbidden: unauthorized workspace", true), nil
+	}
+	if t.perm != "" && !effPrincipal.HasPermission(t.perm) {
+		return textResult(fmt.Sprintf("forbidden: missing permission %s", t.perm), true), nil
 	}
 
-	result, err := t.run(ctx, principal, params.Arguments)
+	result, err := t.run(ctx, effPrincipal, params.Arguments)
 	if err != nil {
 		return textResult(err.Error(), true), nil
 	}
@@ -214,6 +234,7 @@ func (s *Server) registerTools() {
 		name:        "list_hosts",
 		description: "List every host in the workspace with status, posture score, finding counts, and heartbeat timestamps.",
 		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermHostsRead,
 		run:         s.listHosts,
 	})
 	s.add(&tool{
@@ -222,7 +243,8 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{
 			"host_id": stringSchema("Host ID to inspect."),
 		}, "host_id"),
-		run: s.getHostDetail,
+		perm: models.PermHostsRead,
+		run:  s.getHostDetail,
 	})
 	s.add(&tool{
 		name:        "get_attack_surface",
@@ -232,7 +254,8 @@ func (s *Server) registerTools() {
 			"severity": enumSchema("Only include entries with this exposure risk.", "critical", "high", "medium", "low", "info"),
 			"query":    stringSchema("Case-insensitive text matched against host, process, container, and summary."),
 		}),
-		run: s.getAttackSurface,
+		perm: models.PermHostsRead,
+		run:  s.getAttackSurface,
 	})
 	s.add(&tool{
 		name:        "list_findings",
@@ -245,7 +268,8 @@ func (s *Server) registerTools() {
 			"query":    stringSchema("Case-insensitive text matched against finding fields."),
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
 		}),
-		run: s.listFindings,
+		perm: models.PermFindingsRead,
+		run:  s.listFindings,
 	})
 	s.add(&tool{
 		name:        "search_inventory",
@@ -257,7 +281,8 @@ func (s *Server) registerTools() {
 			"public_only": boolSchema("Only include publicly exposed containers and services."),
 			"limit":       integerSchema("Maximum number of results to return, default 200.", 1),
 		}),
-		run: s.searchInventory,
+		perm: models.PermHostsRead,
+		run:  s.searchInventory,
 	})
 	s.add(&tool{
 		name:        "assess_cve",
@@ -270,7 +295,8 @@ func (s *Server) registerTools() {
 			"service":    stringSchema("Service or process name to match."),
 			"port":       integerSchema("Listening port to match.", 1),
 		}),
-		run: s.assessCVE,
+		perm: models.PermFindingsRead,
+		run:  s.assessCVE,
 	})
 	s.add(&tool{
 		name:        "get_host_drift",
@@ -279,7 +305,8 @@ func (s *Server) registerTools() {
 			"host_id": stringSchema("Host ID to inspect."),
 			"limit":   integerSchema("Maximum number of drift events to return, default 50.", 1),
 		}, "host_id"),
-		run: s.getHostDrift,
+		perm: models.PermHostsRead,
+		run:  s.getHostDrift,
 	})
 	s.add(&tool{
 		name:        "create_enrollment_token",
@@ -288,8 +315,8 @@ func (s *Server) registerTools() {
 			"label":     stringSchema("Human-readable label for the host being enrolled."),
 			"ttl_hours": integerSchema("Token lifetime in hours, default 24.", 1),
 		}),
-		write: true,
-		run:   s.createEnrollmentToken,
+		perm: models.PermHostsEnroll,
+		run:  s.createEnrollmentToken,
 	})
 	s.add(&tool{
 		name:        "suppress_finding",
@@ -300,8 +327,8 @@ func (s *Server) registerTools() {
 			"host_id":       stringSchema("Restrict the suppression to this host ID."),
 			"expires_hours": integerSchema("Hours until the suppression expires; omit for no expiry.", 1),
 		}, "fingerprint", "reason"),
-		write: true,
-		run:   s.suppressFinding,
+		perm: models.PermFindingsSuppress,
+		run:  s.suppressFinding,
 	})
 	s.add(&tool{
 		name:        "unsuppress_finding",
@@ -309,13 +336,14 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{
 			"fingerprint": stringSchema("Finding fingerprint to unsuppress."),
 		}, "fingerprint"),
-		write: true,
-		run:   s.unsuppressFinding,
+		perm: models.PermFindingsSuppress,
+		run:  s.unsuppressFinding,
 	})
 	s.add(&tool{
 		name:        "list_alert_channels",
 		description: "List configured Discord, Slack, Telegram, email, and webhook alert channels.",
 		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermAlertsRead,
 		run:         s.listAlertChannels,
 	})
 	s.add(&tool{
@@ -329,13 +357,14 @@ func (s *Server) registerTools() {
 			"min_severity": enumSchema("Minimum severity that triggers an alert.", "critical", "high", "medium", "low", "info"),
 			"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, or SMTP settings."),
 		}, "name", "type", "enabled", "min_severity", "config"),
-		write: true,
-		run:   s.upsertAlertChannel,
+		perm: models.PermAlertsWrite,
+		run:  s.upsertAlertChannel,
 	})
 	s.add(&tool{
 		name:        "get_policy",
 		description: "Return alert thresholds, certificate windows, heartbeat timeout, and OSV settings.",
 		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermComplianceRead,
 		run:         s.getPolicy,
 	})
 	s.add(&tool{
@@ -350,14 +379,16 @@ func (s *Server) registerTools() {
 			"enable_osv":             boolSchema("Enable OSV vulnerability lookups."),
 			"fedramp_mode":           boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
 			"compliance_baseline":    enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
+			"runtime_allowlist":      stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
 		}),
-		write: true,
-		run:   s.updatePolicy,
+		perm: models.PermCompliancePolicy,
+		run:  s.updatePolicy,
 	})
 	s.add(&tool{
 		name:        "get_compliance_summary",
 		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix.",
 		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermComplianceRead,
 		run:         s.getComplianceSummary,
 	})
 	s.add(&tool{
@@ -367,7 +398,8 @@ func (s *Server) registerTools() {
 			"status": enumSchema("Filter POA&M rows by finding status (default all).", "open", "suppressed", "all"),
 			"family": enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),
 		}),
-		run: s.exportPOAM,
+		perm: models.PermComplianceExport,
+		run:  s.exportPOAM,
 	})
 	s.add(&tool{
 		name:        "query_security_logs",
@@ -381,7 +413,8 @@ func (s *Server) registerTools() {
 			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
 			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
 		}),
-		run: s.querySecurityLogs,
+		perm: models.PermLogsRead,
+		run:  s.querySecurityLogs,
 	})
 	s.add(&tool{
 		name:        "get_fim_status",
@@ -389,7 +422,8 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{
 			"host_id": stringSchema("Optional host ID to scope FIM status to a single host."),
 		}),
-		run: s.getFIMStatus,
+		perm: models.PermFIMRead,
+		run:  s.getFIMStatus,
 	})
 	s.add(&tool{
 		name:        "get_runtime_summary",
@@ -397,7 +431,8 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{
 			"host_id": stringSchema("Optional host ID to scope the runtime summary to a single host."),
 		}),
-		run: s.getRuntimeSummary,
+		perm: models.PermRuntimeRead,
+		run:  s.getRuntimeSummary,
 	})
 	s.add(&tool{
 		name:        "query_runtime_events",
@@ -411,11 +446,37 @@ func (s *Server) registerTools() {
 			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
 			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
 		}),
-		run: s.queryRuntimeEvents,
+		perm: models.PermRuntimeRead,
+		run:  s.queryRuntimeEvents,
+	})
+	s.add(&tool{
+		name:        "list_workspaces",
+		description: "List workspaces accessible to the authenticated caller with their role and permissions.",
+		inputSchema: objectSchema(map[string]any{}),
+		run:         s.listWorkspaces,
+	})
+	s.add(&tool{
+		name:        "list_roles",
+		description: "List system and custom RBAC roles and their granular permissions in the workspace.",
+		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermMembersRead,
+		run:         s.listRoles,
+	})
+	s.add(&tool{
+		name:        "list_members",
+		description: "List workspace members with their assigned roles and granular permissions.",
+		inputSchema: objectSchema(map[string]any{}),
+		perm:        models.PermMembersRead,
+		run:         s.listMembers,
 	})
 }
 
 func (s *Server) add(t *tool) {
+	if t.name != "list_workspaces" {
+		if properties, ok := t.inputSchema["properties"].(map[string]any); ok {
+			properties["workspace"] = stringSchema("Optional workspace ID or name (requires multi-workspace access).")
+		}
+	}
 	s.tools[t.name] = t
 	s.order = append(s.order, t.name)
 }
@@ -426,6 +487,54 @@ func (s *Server) listHosts(ctx context.Context, p *auth.Principal, raw json.RawM
 		return nil, err
 	}
 	return map[string]any{"hosts": hosts}, nil
+}
+
+func (s *Server) listWorkspaces(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	if p.AllWorkspaces && p.UserID != "" {
+		list, err := s.store.ListUserWorkspaces(ctx, p.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if len(p.TokenPermissions) > 0 {
+			for i := range list {
+				list[i].Permissions = models.IntersectPermissions(list[i].Permissions, p.TokenPermissions)
+			}
+		}
+		return map[string]any{"workspaces": list}, nil
+	}
+	ws, err := s.store.GetWorkspace(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	list := []models.WorkspaceSummary{{
+		ID:          ws.ID,
+		Name:        ws.Name,
+		RoleName:    p.Role,
+		Permissions: p.Permissions,
+		HostCount:   len(hosts),
+		CreatedAt:   ws.CreatedAt,
+	}}
+	return map[string]any{"workspaces": list}, nil
+}
+
+func (s *Server) listRoles(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	roles, err := s.store.ListWorkspaceRoles(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"roles": roles}, nil
+}
+
+func (s *Server) listMembers(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	members, err := s.store.ListWorkspaceMembers(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"members": members}, nil
 }
 
 func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -1505,14 +1614,15 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 
 func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		MinAlertSeverity     *string `json:"min_alert_severity"`
-		AlertCooldownMinutes *int    `json:"alert_cooldown_minutes"`
-		CertWarnDays         *int    `json:"cert_warn_days"`
-		CertHighDays         *int    `json:"cert_high_days"`
-		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
-		EnableOSV            *bool   `json:"enable_osv"`
-		FedRAMPMode          *bool   `json:"fedramp_mode"`
-		ComplianceBaseline   *string `json:"compliance_baseline"`
+		MinAlertSeverity     *string   `json:"min_alert_severity"`
+		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
+		CertWarnDays         *int      `json:"cert_warn_days"`
+		CertHighDays         *int      `json:"cert_high_days"`
+		HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins"`
+		EnableOSV            *bool     `json:"enable_osv"`
+		FedRAMPMode          *bool     `json:"fedramp_mode"`
+		ComplianceBaseline   *string   `json:"compliance_baseline"`
+		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -1575,6 +1685,9 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 			policy.ComplianceBaseline = baseline
 			complianceChanged = true
 		}
+	}
+	if args.RuntimeAllowlist != nil {
+		policy.RuntimeAllowlist = normalizeAllowlist(*args.RuntimeAllowlist)
 	}
 	policy.UpdatedAt = time.Now().UTC()
 
@@ -1942,6 +2055,32 @@ func boolSchema(description string) map[string]any {
 
 func enumSchema(description string, values ...string) map[string]any {
 	return map[string]any{"type": "string", "description": description, "enum": values}
+}
+
+func stringArraySchema(description string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": description,
+		"items":       map[string]any{"type": "string"},
+	}
+}
+
+func normalizeAllowlist(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		key := strings.ToLower(entry)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func configSchema(description string) map[string]any {
