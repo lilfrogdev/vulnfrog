@@ -5,12 +5,13 @@ hub:
   base_url: "https://vulnfrog.example.com"
   db_path: "/var/lib/vulnfrog/vulnfrog.db"
   session_secret: ""  # set via openssl rand -hex 32 in production
-  admin_email: ""     # leave empty to complete first-run setup in the UI
+  admin_email: ""     # set via headless bootstrap: vulnfrog-hub init --email
   admin_password: ""
   demo: false
   cookie_secure: true
   enable_osv: true
   offline_bundle_path: ""
+  agent_download_url: ""   # defaults to <base_url>; set for an external release mirror
   airgap_mode: false
   log_store:
     driver: "parquet"

@@ -4,16 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
-	"path"
-	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 const (
@@ -33,7 +31,6 @@ type Options struct {
 	DemoMode         bool
 	AirgapMode       bool
 	MCPHandler       http.Handler
-	WebFS            fs.FS
 }
 
 type Server struct {
@@ -48,8 +45,6 @@ type Server struct {
 	demoMode         bool
 	airgapMode       bool
 	mcpHandler       http.Handler
-	webFS            fs.FS
-	fileServer       http.Handler
 }
 
 func NewServer(opts Options) *Server {
@@ -86,10 +81,6 @@ func NewServer(opts Options) *Server {
 		demoMode:         opts.DemoMode,
 		airgapMode:       opts.AirgapMode,
 		mcpHandler:       opts.MCPHandler,
-		webFS:            opts.WebFS,
-	}
-	if opts.WebFS != nil {
-		s.fileServer = http.FileServer(http.FS(opts.WebFS))
 	}
 	return s
 }
@@ -149,9 +140,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/api", s.handleAPINotFound)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
-	if s.webFS != nil {
-		mux.HandleFunc("/", s.handleSPA)
-	}
+	mux.HandleFunc("/", s.handleRoot)
 	return mux
 }
 
@@ -187,35 +176,24 @@ func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "not found")
 }
 
-func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	cleaned := path.Clean("/" + r.URL.Path)
-	if cleaned == "/" {
-		s.serveIndex(w, r)
-		return
-	}
-	name := strings.TrimPrefix(cleaned, "/")
-	if info, err := fs.Stat(s.webFS, name); err == nil && !info.IsDir() {
-		s.fileServer.ServeHTTP(w, r)
-		return
-	}
-	s.serveIndex(w, r)
-}
-
-func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
-	data, err := fs.ReadFile(s.webFS, "index.html")
-	if err != nil {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
-	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":       "vulnfrog-hub",
+		"version":    version.Version,
+		"mode":       "headless",
+		"fips_build": version.IsFIPS(),
+		"endpoints": map[string]string{
+			"health":  "/api/v1/health",
+			"api":     "/api/v1",
+			"mcp":     "/mcp",
+			"install": "/install.sh",
+		},
+		"docs": "https://github.com/lilfrogdev/vulnfrog",
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

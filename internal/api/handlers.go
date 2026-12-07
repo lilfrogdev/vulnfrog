@@ -47,6 +47,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      "ok",
 		"version":     version.Version,
+		"mode":        "headless",
 		"demo_mode":   s.demoMode,
 		"fips_build":  version.IsFIPS(),
 		"airgap_mode": s.airgapMode,

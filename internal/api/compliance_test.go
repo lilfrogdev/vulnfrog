@@ -119,7 +119,7 @@ func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 		AirgapMode bool   `json:"airgap_mode"`
 	}
 
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	var got health
 	resp := env.request(http.MethodGet, "/api/v1/health", nil, "", &got)
 	requireStatus(t, resp, http.StatusOK)
@@ -137,7 +137,7 @@ func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 }
 
 func TestComplianceSummaryEndpoint(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, token := env.enrollHost()
 	ingestComplianceSnapshot(t, env, token, testCompliancePosture())
@@ -188,7 +188,7 @@ func TestComplianceSummaryEndpoint(t *testing.T) {
 }
 
 func TestCompliancePOAMCSVEndpoint(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
 	ingestComplianceSnapshot(t, env, token, testCompliancePosture())
@@ -257,7 +257,7 @@ func TestCompliancePOAMCSVEndpoint(t *testing.T) {
 }
 
 func TestComplianceOSCALEndpoint(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
 	ingestComplianceSnapshot(t, env, token, testCompliancePosture())
@@ -295,7 +295,7 @@ func TestComplianceOSCALEndpoint(t *testing.T) {
 }
 
 func TestPolicyComplianceBaselineValidationAndReconcile(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
 	ingestComplianceSnapshot(t, env, token, testCompliancePosture())
@@ -378,7 +378,7 @@ func TestPolicyComplianceBaselineValidationAndReconcile(t *testing.T) {
 }
 
 func TestFindingsExposeComplianceEnrichment(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
 	ingestComplianceSnapshot(t, env, token, testCompliancePosture())
@@ -408,7 +408,7 @@ func TestFindingsExposeComplianceEnrichment(t *testing.T) {
 }
 
 func TestFastSnapshotCarriesForwardComplianceFacts(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, token := env.enrollHost()
 	posture := testCompliancePosture()

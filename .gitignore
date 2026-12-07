@@ -4,11 +4,9 @@ dist/
 *.db-wal
 *.db-shm
 *.sqlite
-vulnfrog-hub
-vulnfrog-agent
-web/node_modules/
-web/dist/*
-!web/dist/.gitkeep
+/vulnfrog
+/vulnfrog-hub
+/vulnfrog-agent
 .DS_Store
 .env
 *.local

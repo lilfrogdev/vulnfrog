@@ -1,0 +1,360 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+)
+
+type globalFlags struct {
+	URL  string
+	Key  string
+	JSON bool
+}
+
+type cliApp struct {
+	stdout     io.Writer
+	stderr     io.Writer
+	configPath string
+	noColor    bool
+	httpClient *http.Client
+}
+
+func main() {
+	os.Exit(newApp(os.Stdout, os.Stderr).run(os.Args[1:]))
+}
+
+func newApp(stdout, stderr io.Writer) *cliApp {
+	app := &cliApp{stdout: stdout, stderr: stderr}
+	if os.Getenv("NO_COLOR") != "" {
+		app.noColor = true
+	}
+	if file, ok := stdout.(*os.File); ok {
+		info, err := file.Stat()
+		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+			app.noColor = true
+		}
+	} else {
+		app.noColor = true
+	}
+	return app
+}
+
+func (a *cliApp) useColor() bool { return !a.noColor }
+
+func (a *cliApp) effectiveConfigPath() (string, error) {
+	if a.configPath != "" {
+		return a.configPath, nil
+	}
+	return defaultConfigPath()
+}
+
+func (a *cliApp) resolve(g globalFlags) (CLIConfig, error) {
+	path, err := a.effectiveConfigPath()
+	if err != nil {
+		return CLIConfig{}, err
+	}
+	return resolveConfig(g.URL, g.Key, path)
+}
+
+func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
+	cfg, err := a.resolve(g)
+	if err != nil {
+		return nil, CLIConfig{}, err
+	}
+	if strings.TrimSpace(cfg.HubURL) == "" {
+		return nil, cfg, fmt.Errorf("hub URL not configured: run 'vulnfrog login' or set VULNFROG_HUB_URL")
+	}
+	if err := validateHubURL(cfg.HubURL); err != nil {
+		return nil, cfg, err
+	}
+	return newHubClient(cfg.HubURL, cfg.APIKey, a.httpClient), cfg, nil
+}
+
+func (a *cliApp) errf(format string, args ...any) int {
+	fmt.Fprintf(a.stderr, "vulnfrog: "+format+"\n", args...)
+	return 1
+}
+
+func (a *cliApp) usagef(format string, args ...any) int {
+	fmt.Fprintf(a.stderr, "vulnfrog: "+format+"\n", args...)
+	return 2
+}
+
+type flagParser struct {
+	fs   *flag.FlagSet
+	g    *globalFlags
+	url  *string
+	key  *string
+	json *bool
+}
+
+func (a *cliApp) newParser(name string, g *globalFlags) *flagParser {
+	fs := flag.NewFlagSet("vulnfrog "+name, flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	return &flagParser{
+		fs:   fs,
+		g:    g,
+		url:  fs.String("url", "", "hub URL (default: config file or VULNFROG_HUB_URL)"),
+		key:  fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
+		json: fs.Bool("json", false, "emit JSON instead of a table"),
+	}
+}
+
+func (p *flagParser) parse(args []string) (pos []string, code int, ok bool) {
+	flagArgs := make([]string, 0, len(args))
+	positional := make([]string, 0, len(args))
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			continue
+		}
+		if leadingDashes(arg) > 2 {
+			fmt.Fprintf(p.fs.Output(), "vulnfrog: invalid flag %q\n", arg)
+			return nil, 2, false
+		}
+		flagArgs = append(flagArgs, arg)
+		name, inline := flagTokenName(arg)
+		if inline || !p.flagTakesValue(name) {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+
+	if err := p.fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil, 0, false
+		}
+		return nil, 2, false
+	}
+	p.fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "url":
+			p.g.URL = *p.url
+		case "key":
+			p.g.Key = *p.key
+		case "json":
+			p.g.JSON = *p.json
+		}
+	})
+	return positional, 0, true
+}
+
+func (p *flagParser) flagTakesValue(name string) bool {
+	f := p.fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	if boolFlag, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
+		return false
+	}
+	return true
+}
+
+func (a *cliApp) run(args []string) int {
+	g := globalFlags{}
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if arg == "-h" || arg == "--help" {
+			a.printUsage()
+			return 0
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			break
+		}
+		if leadingDashes(arg) > 2 {
+			return a.usagef("invalid global flag %q", arg)
+		}
+
+		name, value, hasValue := splitGlobalFlag(arg)
+		switch name {
+		case "url":
+			if !hasValue {
+				if i+1 >= len(args) {
+					return a.usagef("flag --url requires a value")
+				}
+				i++
+				value = args[i]
+			}
+			g.URL = value
+		case "key":
+			if !hasValue {
+				if i+1 >= len(args) {
+					return a.usagef("flag --key requires a value")
+				}
+				i++
+				value = args[i]
+			}
+			g.Key = value
+		case "json":
+			if hasValue {
+				parsed, err := strconv.ParseBool(value)
+				if err != nil {
+					return a.usagef("invalid value for --json: %q", value)
+				}
+				g.JSON = parsed
+			} else {
+				g.JSON = true
+			}
+		case "h", "help":
+			a.printUsage()
+			return 0
+		default:
+			return a.usagef("unknown global flag %q", arg)
+		}
+		i++
+	}
+
+	rest := args[i:]
+	if len(rest) == 0 || rest[0] == "help" {
+		a.printUsage()
+		return 0
+	}
+
+	command := rest[0]
+	cmdArgs := rest[1:]
+	switch command {
+	case "version":
+		return a.cmdVersion(cmdArgs, g)
+	case "login":
+		return a.cmdLogin(cmdArgs, g)
+	case "status":
+		return a.cmdStatus(cmdArgs, g)
+	case "hosts":
+		return a.cmdHosts(cmdArgs, g)
+	case "host":
+		return a.cmdHost(cmdArgs, g)
+	case "topology":
+		return a.cmdTopology(cmdArgs, g)
+	case "findings":
+		return a.cmdFindings(cmdArgs, g)
+	case "finding":
+		return a.cmdFinding(cmdArgs, g)
+	case "suppress":
+		return a.cmdSuppress(cmdArgs, g)
+	case "unsuppress":
+		return a.cmdUnsuppress(cmdArgs, g)
+	case "triage":
+		return a.cmdTriage(cmdArgs, g)
+	case "inventory":
+		return a.cmdInventory(cmdArgs, g)
+	case "compliance":
+		return a.cmdCompliance(cmdArgs, g)
+	case "logs":
+		return a.cmdLogs(cmdArgs, g)
+	case "fim":
+		return a.cmdFIM(cmdArgs, g)
+	case "runtime":
+		return a.cmdRuntime(cmdArgs, g)
+	case "enroll":
+		return a.cmdEnroll(cmdArgs, g)
+	case "mcp-config":
+		return a.cmdMCPConfig(cmdArgs, g)
+	case "report":
+		return a.cmdReport(cmdArgs, g)
+	default:
+		fmt.Fprintf(a.stderr, "vulnfrog: unknown command %q\n", command)
+		fmt.Fprintln(a.stderr, "run 'vulnfrog help' for usage")
+		return 2
+	}
+}
+
+func leadingDashes(arg string) int {
+	n := 0
+	for n < len(arg) && arg[n] == '-' {
+		n++
+	}
+	return n
+}
+
+func splitGlobalFlag(arg string) (name, value string, hasValue bool) {
+	trimmed := strings.TrimLeft(arg, "-")
+	if idx := strings.IndexByte(trimmed, '='); idx >= 0 {
+		return trimmed[:idx], trimmed[idx+1:], true
+	}
+	return trimmed, "", false
+}
+
+func flagTokenName(arg string) (name string, inline bool) {
+	trimmed := strings.TrimLeft(arg, "-")
+	if idx := strings.IndexByte(trimmed, '='); idx >= 0 {
+		return trimmed[:idx], true
+	}
+	return trimmed, false
+}
+
+func (a *cliApp) printUsage() {
+	fmt.Fprint(a.stdout, usageText)
+}
+
+const usageText = `vulnfrog - command line client for the VulnFrog hub
+
+Usage:
+  vulnfrog [global flags] <command> [flags] [args]
+
+Global flags:
+  --url string    Hub base URL (overrides config and VULNFROG_HUB_URL)
+  --key string    API key (overrides config and VULNFROG_API_KEY)
+  --json          Emit JSON instead of tables
+  -h, --help      Show this help
+
+Commands:
+  Setup
+    version       Print CLI version and build info
+    login         Save hub URL and API key to the config file
+    status        Show hub health and fleet overview
+
+  Fleet
+    hosts         List hosts
+    host <host>   Show host detail, findings, and attack surface
+    topology      Show attack surface across the fleet
+
+  Findings
+    findings      List findings
+    finding <id>  Show a finding
+    suppress      Suppress a finding
+    unsuppress    Remove a suppression
+    triage        Triage a CVE, package, image, service, or port
+
+  Inventory and compliance
+    inventory     Query packages, containers, or services
+    compliance    Show compliance summary or export POA&M/OSCAL
+
+  Telemetry
+    logs          Query security logs
+    fim           Show file integrity status
+    runtime       Show runtime sensor summary or events
+
+  Administration
+    enroll        Create or list enrollment tokens
+    mcp-config    Print MCP client configuration
+    report        Generate a fleet report
+
+Environment:
+  VULNFROG_HUB_URL    Hub base URL
+  VULNFROG_API_KEY    API key
+  NO_COLOR            Disable colored output
+
+Config:
+  $XDG_CONFIG_HOME/vulnfrog/config.yaml (defaults to ~/.config/vulnfrog/config.yaml)
+`

@@ -5,15 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
@@ -24,6 +23,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 type testEnv struct {
@@ -40,17 +40,17 @@ type userJSON struct {
 	Role        string `json:"role"`
 }
 
-func newTestEnv(t *testing.T, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
+func newTestEnv(t *testing.T, mcpHandlers ...http.Handler) *testEnv {
 	t.Helper()
-	return newTestEnvWithAnalyzer(t, analyzer.New(nil), webFS, mcpHandlers...)
+	return newTestEnvWithAnalyzer(t, analyzer.New(nil), mcpHandlers...)
 }
 
-func newTestEnvWithAnalyzer(t *testing.T, an *analyzer.Analyzer, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
+func newTestEnvWithAnalyzer(t *testing.T, an *analyzer.Analyzer, mcpHandlers ...http.Handler) *testEnv {
 	t.Helper()
-	return newTestEnvWithAnalyzerAndTriage(t, an, nil, webFS, mcpHandlers...)
+	return newTestEnvWithAnalyzerAndTriage(t, an, nil, mcpHandlers...)
 }
 
-func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage *analyzer.TriageEngine, webFS fs.FS, mcpHandlers ...http.Handler) *testEnv {
+func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage *analyzer.TriageEngine, mcpHandlers ...http.Handler) *testEnv {
 	t.Helper()
 	st, err := sqlite.Open(":memory:")
 	if err != nil {
@@ -71,7 +71,6 @@ func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage
 		Alerts:     alerts.NewRouter(st, nil),
 		BaseURL:    "http://hub.test",
 		MCPHandler: mcpHandler,
-		WebFS:      webFS,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -163,7 +162,7 @@ func (e *testEnv) setupAdmin() {
 }
 
 func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 
 	var health struct {
 		Status   string `json:"status"`
@@ -332,7 +331,7 @@ func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
 }
 
 func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 
 	var tokenResp struct {
@@ -614,47 +613,77 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 	requireStatus(t, resp, http.StatusNotFound)
 }
 
-func TestSPAFallbackAndAPI404(t *testing.T) {
-	webFS := fstest.MapFS{
-		"index.html":    &fstest.MapFile{Data: []byte("<html>vulnfrog app</html>")},
-		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('app')")},
-	}
-	env := newTestEnv(t, webFS)
+func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
+	env := newTestEnv(t)
 
-	resp, body := env.rawRequest(http.MethodGet, "/", nil, "")
+	var discovery struct {
+		Name      string            `json:"name"`
+		Version   string            `json:"version"`
+		Mode      string            `json:"mode"`
+		FIPSBuild bool              `json:"fips_build"`
+		Endpoints map[string]string `json:"endpoints"`
+		Docs      string            `json:"docs"`
+	}
+	resp := env.request(http.MethodGet, "/", nil, "", &discovery)
 	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(string(body), "vulnfrog app") {
-		t.Fatalf("unexpected index body: %s", body)
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("root content type = %q, want application/json", ct)
+	}
+	if discovery.Name != "vulnfrog-hub" || discovery.Mode != "headless" || discovery.Version == "" {
+		t.Fatalf("unexpected discovery document: %+v", discovery)
+	}
+	for _, key := range []string{"health", "api", "mcp", "install"} {
+		if discovery.Endpoints[key] == "" {
+			t.Fatalf("discovery missing endpoint %q: %+v", key, discovery.Endpoints)
+		}
+	}
+	if discovery.Docs == "" {
+		t.Fatal("discovery missing docs link")
+	}
+	if discovery.FIPSBuild != version.IsFIPS() {
+		t.Fatalf("fips_build = %t, want %t", discovery.FIPSBuild, version.IsFIPS())
 	}
 
-	resp, body = env.rawRequest(http.MethodGet, "/hosts/some-route", nil, "")
+	_, getBody := env.rawRequest(http.MethodGet, "/", nil, "")
+	headResp, headBody := env.rawRequest(http.MethodHead, "/", nil, "")
+	requireStatus(t, headResp, http.StatusOK)
+	if ct := headResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("HEAD / content type = %q, want application/json", ct)
+	}
+	if len(headBody) != 0 {
+		t.Fatalf("HEAD / returned %d body bytes: %s", len(headBody), headBody)
+	}
+	if got, want := headResp.Header.Get("Content-Length"), strconv.Itoa(len(getBody)); got != want {
+		t.Fatalf("HEAD / content length = %q, want %q (GET body %d bytes)", got, want, len(getBody))
+	}
+
+	var health struct {
+		Mode string `json:"mode"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/health", nil, "", &health)
 	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(string(body), "vulnfrog app") {
-		t.Fatalf("SPA route did not fall back to index: %s", body)
+	if health.Mode != "headless" {
+		t.Fatalf("health mode = %q, want headless", health.Mode)
 	}
 
-	resp, body = env.rawRequest(http.MethodGet, "/assets/app.js", nil, "")
-	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(string(body), "console.log") {
-		t.Fatalf("static asset was not served: %s", body)
-	}
-
-	resp, body = env.rawRequest(http.MethodGet, "/api/v1/does-not-exist", nil, "")
-	requireStatus(t, resp, http.StatusNotFound)
-	if !strings.Contains(string(body), `"error":"not found"`) {
-		t.Fatalf("unknown API route must return JSON 404, got: %s", body)
+	for _, path := range []string{"/hosts/some-route", "/settings/alerts", "/api/v1/does-not-exist"} {
+		resp, body := env.rawRequest(http.MethodGet, path, nil, "")
+		requireStatus(t, resp, http.StatusNotFound)
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("%s content type = %q, want application/json", path, ct)
+		}
+		if strings.TrimSpace(string(body)) != `{"error":"not found"}` {
+			t.Fatalf("%s body = %s, want JSON not-found error", path, body)
+		}
 	}
 }
 
-func TestMCPMountAndSPAFallback(t *testing.T) {
-	webFS := fstest.MapFS{
-		"index.html": &fstest.MapFile{Data: []byte("<html>vulnfrog app</html>")},
-	}
+func TestMCPMountRouting(t *testing.T) {
 	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"path":"` + r.URL.Path + `"}`))
 	})
-	env := newTestEnv(t, webFS, mcpHandler)
+	env := newTestEnv(t, mcpHandler)
 
 	resp, body := env.rawRequest(http.MethodPost, "/mcp", nil, "")
 	requireStatus(t, resp, http.StatusOK)
@@ -666,12 +695,6 @@ func TestMCPMountAndSPAFallback(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if !strings.Contains(string(body), `"path":"/mcp/session"`) {
 		t.Fatalf("unexpected /mcp/session response: %s", body)
-	}
-
-	resp, body = env.rawRequest(http.MethodGet, "/settings/alerts", nil, "")
-	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(string(body), "vulnfrog app") {
-		t.Fatalf("SPA route should still fall back to index: %s", body)
 	}
 }
 
@@ -834,7 +857,7 @@ func TestInstallScriptEndpoint(t *testing.T) {
 }
 
 func TestEnrollmentTokenInstallCommand(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 
 	var out struct {
@@ -850,7 +873,7 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 }
 
 func TestFastSnapshotCarryForward(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 
@@ -920,7 +943,7 @@ func TestFullSnapshotCarriesForwardOnFailedCollectors(t *testing.T) {
 			ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
 		}},
 	}
-	env := newTestEnvWithAnalyzer(t, analyzer.New(osv), nil)
+	env := newTestEnvWithAnalyzer(t, analyzer.New(osv))
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 
@@ -1016,7 +1039,7 @@ func TestFullSnapshotCarriesForwardOnFailedCollectors(t *testing.T) {
 }
 
 func TestInventoryEndpoints(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 
@@ -1086,7 +1109,7 @@ func TestTriageEndpoint(t *testing.T) {
 	env := newTestEnvWithAnalyzerAndTriage(t, analyzer.New(nil), analyzer.NewTriageEngine(analyzer.TriageOptions{
 		DemoFixtures: analyzer.DefaultDemoAdvisories(),
 		OfflineOnly:  true,
-	}), nil)
+	}))
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 
@@ -1124,7 +1147,7 @@ func TestTriageEndpoint(t *testing.T) {
 }
 
 func TestTrendsEndpoint(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
 

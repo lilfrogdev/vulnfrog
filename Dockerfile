@@ -1,39 +1,30 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS web
-RUN npm install -g pnpm@11.17.0
-WORKDIR /src/web
-COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
-COPY web/index.html web/tsconfig.json web/vite.config.ts ./
-COPY web/src ./src
-RUN pnpm build
-
-FROM golang:1.26-alpine AS build
-ARG VERSION=0.1.0
+FROM golang:1.26.2-alpine AS build
+ARG VERSION=0.6.0
 ARG COMMIT=dev
 ARG BUILD_DATE=unknown
+ARG GOFIPS140=v1.0.0
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-COPY web/embed.go ./web/embed.go
-COPY --from=web /src/web/dist ./web/dist
 RUN set -eu; \
-	hub=./cmd/hub; \
-	if [ ! -d "$$hub" ] && [ -d ./cmd/vulnfrog-hub ]; then hub=./cmd/vulnfrog-hub; fi; \
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-	-ldflags "-s -w \
+	fips_build=true; \
+	if [ -z "${GOFIPS140}" ] || [ "${GOFIPS140}" = "off" ]; then fips_build=false; fi; \
+	LDFLAGS="-s -w \
 	-X github.com/lilfrogdev/vulnfrog/internal/version.Version=${VERSION} \
 	-X github.com/lilfrogdev/vulnfrog/internal/version.Commit=${COMMIT} \
-	-X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=${BUILD_DATE}" \
-	-o /out/vulnfrog-hub "$$hub" \
-	&& mkdir -p /out/data \
-	&& touch /out/data/.keep
+	-X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=${BUILD_DATE} \
+	-X github.com/lilfrogdev/vulnfrog/internal/version.FIPSBuild=${fips_build}"; \
+	CGO_ENABLED=0 GOFIPS140="${GOFIPS140}" go build -trimpath -buildvcs=false -ldflags "${LDFLAGS}" -o /out/vulnfrog-hub ./cmd/hub; \
+	CGO_ENABLED=0 GOFIPS140="${GOFIPS140}" go build -trimpath -buildvcs=false -ldflags "${LDFLAGS}" -o /out/vulnfrog ./cmd/vulnfrog; \
+	mkdir -p /out/data && touch /out/data/.keep
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/vulnfrog-hub /usr/local/bin/vulnfrog-hub
+COPY --from=build /out/vulnfrog /usr/local/bin/vulnfrog
 COPY --from=build --chown=nonroot:nonroot /out/data/ /data/
 USER nonroot:nonroot
 WORKDIR /data

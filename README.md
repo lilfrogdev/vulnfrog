@@ -2,18 +2,19 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.5` · Apache-2.0 · self-hosted · MCP-native
+`v0.6.0` · Apache-2.0 · headless · FIPS 140-3 · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
 baselines, optionally detects runtime threats via eBPF, sends alerts, and exposes
-the whole model to Claude Code, Codex, Antigravity, OpenCode, and any other MCP
-client.
+the whole model to a first-class terminal CLI, Claude Code, Codex, Antigravity,
+OpenCode, and any other MCP client.
 
-No SaaS control plane. No inbound port on monitored hosts. No remote shell.
-Just a small read-only collector and a single-binary hub.
+No SaaS control plane. No inbound port on monitored hosts. No remote shell. No
+Node.js toolchain and no browser UI. Just a small read-only collector, a single
+pure-Go headless hub, and a fast CLI.
 
-[Quickstart](#quickstart) · [Enroll a server](#enroll-a-linux-server) ·
+[Quickstart](#quickstart) · [CLI](#cli) · [Enroll a server](#enroll-a-linux-server) ·
 [MCP](#connect-ai-agents-via-mcp) · [Runtime detection](#runtime-detection-ebpf) ·
 [Security](#security-model) · [Configuration](#configuration)
 
@@ -48,16 +49,20 @@ Just a small read-only collector and a single-binary hub.
   mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
   auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
   ConMon remediation SLAs (15d KEV, 30d Critical/High, 90d Medium, 180d Low);
-  one-click POA&M CSV and NIST OSCAL 1.1.2 JSON exports; native Go FIPS 140-3
-  builds; and air-gapped offline advisory/KEV/EPSS bundles.
+  auditor-ready POA&M CSV via the CLI, REST, or MCP (`export_poam`) and NIST
+  OSCAL 1.1.2 JSON via the CLI or REST; native Go FIPS 140-3 builds; and
+  air-gapped offline advisory/KEV/EPSS bundles.
 - **MCP-native.** Every host, finding, drift event, security log, file integrity
   baseline, suppression, alert channel, and policy is available to AI agents
   through a scoped Streamable HTTP MCP server.
+- **CLI-native.** `vulnfrog` is a first-class terminal client for the whole API,
+  with `--json` on every read command and a self-contained offline HTML
+  executive report.
 - **Read-only by design.** The agent reports state; it does not accept commands
   from the hub and does not mutate the host.
-- **One binary, zero CGo.** The hub embeds the React UI and uses pure-Go SQLite.
-  Deploy it with a binary, a database file, and a log archive directory — or
-  point `log_store` at S3 or ClickHouse.
+- **Pure Go, zero CGo.** Three static binaries, pure-Go SQLite, and no runtime
+  dependencies. Deploy the hub with a binary, a database file, and a log archive
+  directory — or point `log_store` at S3 or ClickHouse.
 
 Vulnfrog is Apache-2.0 licensed and built for teams and self-hosters running Linux
 servers—bare metal, cloud instances, VMs, on-prem, or homelabs—without the weight
@@ -67,25 +72,26 @@ of an enterprise security platform.
 
 ```text
   Linux Server                        Your hub
-┌──────────────────────────┐  HTTPS   ┌────────────────────────────────────┐
-│ vulnfrog-agent           │ ───────► │ vulnfrog-hub                       │
-│ read-only collectors     │ snapshot │ REST API · React UI · MCP          │
-│ FIM SHA-256 baselines    │ + events │ SQLite: posture + FIM only         │
-│ opt-in logs · eBPF       │          └───┬──────────────────┬─────────────┘
-└──────────────────────────┘              │                  │
+┌──────────────────────────┐  HTTPS   ┌──────────────────────────────────────┐
+│ vulnfrog-agent           │ ───────► │ vulnfrog-hub                         │
+│ read-only collectors     │ snapshot │ REST API · Streamable HTTP MCP       │
+│ FIM SHA-256 baselines    │ + events │ /install.sh · JSON discovery on GET / │
+│ opt-in logs · eBPF       │          │ SQLite: posture + FIM only           │
+└──────────────────────────┘          └───┬──────────────────┬───────────────┘
                              alerts ◄─────┘                  └────► log store
                      Discord / Slack / Telegram /          partitioned Parquet (default)
                      email / webhook                       S3 Parquet · ClickHouse
 
-  Claude Code · Codex · Antigravity · OpenCode · your agent
+  vulnfrog CLI · Claude Code · Codex · Antigravity · OpenCode · your agent
         ▲
-        └────────────── MCP over HTTPS (/mcp) ──────────────
+        └──────── REST + MCP over HTTPS (/mcp) ──────────
 ```
 
 | Component | What it does |
 | --- | --- |
+| `vulnfrog` | First-class terminal CLI. Talks to the hub over the authenticated REST API, prints human-readable output by default and `--json` on request, and generates a self-contained offline HTML executive report. |
+| `vulnfrog-hub` | Single pure-Go headless binary. Stores workspaces, hosts, snapshots, findings, suppressions, drift, alerts, API keys, policy, and FIM baselines in pure-Go SQLite. Serves the REST API, Streamable HTTP `/mcp`, `/install.sh`, and JSON discovery on `GET /`. |
 | `vulnfrog-agent` | Static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when opted in, tails auth, audit, firewall, and journald logs and runs a CO-RE eBPF runtime sensor. Sends snapshots, heartbeats, and events outbound over HTTPS. |
-| `vulnfrog-hub` | Single Go binary with an embedded React UI and pure-Go SQLite. Stores workspaces, hosts, snapshots, findings, suppressions, drift, alerts, API keys, policy, and FIM baselines. Serves REST, the UI, and `/mcp`. |
 | Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
 
 The hub evaluates findings and drift from each new snapshot, and appends shipped
@@ -96,9 +102,8 @@ pull-free: the hub never opens a connection to a monitored host.
 
 Requirements for building from source:
 
-- Go 1.26.2+
-- Node.js 22+ and pnpm 11 (the web UI is embedded into the hub)
-- Docker (optional)
+- Go 1.26.2+ only — there is no Node.js or frontend toolchain.
+- Docker (optional).
 
 ### Run the demo
 
@@ -106,24 +111,64 @@ Requirements for building from source:
 make demo
 ```
 
-This builds the web UI and both binaries, then starts a seeded demo fleet at
-<http://localhost:8080>. The demo includes security log events and FIM baselines
-so the **Logs & FIM** page is populated. No host or enrollment token is
-required; the demo admin credentials and a demo API key are printed to the
-terminal.
+This builds the three binaries and starts a seeded demo fleet at
+<http://localhost:8080>. The demo seeds security log events and FIM baselines so
+`vulnfrog logs`, `vulnfrog fim`, and the HTML report are populated. The demo API
+key is printed to the terminal. In a second terminal:
+
+```bash
+export VULNFROG_HUB_URL=http://localhost:8080
+export VULNFROG_API_KEY=vfk_...          # printed by make demo
+
+./bin/vulnfrog status
+./bin/vulnfrog topology
+./bin/vulnfrog triage CVE-2024-6387
+./bin/vulnfrog report --out report.html
+```
+
+Use `make demo-start` / `make demo-stop` to run the demo in the background.
+
+### Headless production bootstrap
+
+```bash
+# 1. Create the database, admin user, and first scoped API key.
+./bin/vulnfrog-hub init --config /etc/vulnfrog/hub.yaml --email ops@example.com
+
+# 2. Add more scoped keys whenever an automation or teammate needs one.
+./bin/vulnfrog-hub key create --config /etc/vulnfrog/hub.yaml \
+  --name ci-read --scopes read
+
+# 3. Point the CLI at the hub and store the key with 0600 permissions.
+./bin/vulnfrog login --url https://vulnfrog.example.com --key vfk_...
+./bin/vulnfrog status
+```
+
+`vulnfrog-hub init` is the only bootstrap step. There is no browser setup screen.
 
 ### Run with Docker
 
 ```bash
 docker build -t vulnfrog .
+docker volume create vulnfrog-data
+
+# 1. Bootstrap the admin user and first scoped API key headlessly.
+docker run --rm -v vulnfrog-data:/data \
+  -e VULNFROG_BASE_URL="http://localhost:8080" \
+  --entrypoint /usr/local/bin/vulnfrog-hub vulnfrog init --email ops@example.com
+
+# 2. Run the hub with the same base URL.
 docker run --rm -p 8080:8080 \
   -v vulnfrog-data:/data \
+  -e VULNFROG_BASE_URL="http://localhost:8080" \
   -e VULNFROG_SESSION_SECRET="$(openssl rand -hex 32)" \
   vulnfrog
+
+# The same image ships the CLI.
+docker run --rm --entrypoint /usr/local/bin/vulnfrog vulnfrog version
 ```
 
-Open <http://localhost:8080> and create the initial admin user. The image is
-distroless, runs as non-root, and keeps its database in the `/data` volume.
+The image is distroless, runs as non-root, ships both `vulnfrog-hub` and
+`vulnfrog`, and keeps its database in the `/data` volume.
 
 ### Build and run locally
 
@@ -136,13 +181,46 @@ make build
 
 | Target | Result |
 | --- | --- |
-| `make build` | `bin/vulnfrog-hub` and `bin/vulnfrog-agent` for the current platform |
-| `make build-linux` | `linux/amd64` and `linux/arm64` binaries for both components |
-| `make build-fips` | `bin/vulnfrog-hub-fips` and `bin/vulnfrog-agent-fips` using native Go 1.26 FIPS 140-3 (`GOFIPS140=v1.0.0`, `CGO_ENABLED=0`) |
-| `make build-linux-fips` | `linux/amd64` and `linux/arm64` FIPS 140-3 binaries for both components |
-| `make test` | `go vet`, Go tests, and the web TypeScript check |
+| `make build` | `bin/vulnfrog`, `bin/vulnfrog-hub`, and `bin/vulnfrog-agent` for the current platform, built with `CGO_ENABLED=0 GOFIPS140=v1.0.0` and `FIPSBuild=true` |
+| `make build-linux` | `linux/amd64` and `linux/arm64` binaries for all three components with the same unified FIPS 140-3 defaults |
+| `make test` | `go vet` and Go tests |
+| `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end headless CLI, REST discovery, MCP, and bootstrap smoke test |
 | `make demo` | Builds everything and runs the hub with demo data |
-| `make clean` | Removes `bin/` and the generated web build |
+| `make demo-start` / `make demo-stop` | Start or stop the demo hub in the background |
+| `make clean` | Removes `bin/` |
+
+## CLI
+
+`vulnfrog` talks to the hub over the authenticated REST API. Run `vulnfrog login`
+once (or set `VULNFROG_HUB_URL` and `VULNFROG_API_KEY`) and every command uses the
+saved config at `~/.config/vulnfrog/config.yaml` with `0600` permissions.
+
+| Command | What it does |
+| --- | --- |
+| `vulnfrog version` | Print version, commit, build date, and `fips=true` for FIPS 140-3 builds |
+| `vulnfrog login --url <hub> --key <key>` | Persist the hub URL and API key to the CLI config |
+| `vulnfrog status` | Fleet posture summary, severity counts, offline hosts, and top risks |
+| `vulnfrog hosts [--filter public]` | List hosts, optionally only public-exposure hosts |
+| `vulnfrog host <id-or-hostname>` | Host detail, latest findings, attack surface, and drift |
+| `vulnfrog topology` | Fleet attack-path and exposure topology |
+| `vulnfrog findings` | List findings with severity, category, status, and host |
+| `vulnfrog finding <id-prefix>` | Show a single finding and its remediation |
+| `vulnfrog suppress <fingerprint> --reason <text> --ttl 1h` | Record accepted risk with an expiry |
+| `vulnfrog unsuppress <fingerprint>` | Reopen a suppressed finding |
+| `vulnfrog triage <CVE-ID>` or `--package <name> [--version-lt <ver>]` / `--image` / `--service` / `--port` | Per-host CVE / zero-day exploitability verdict |
+| `vulnfrog inventory <packages\|containers\|services> [--q <text>]` | Search indexed packages, container images, or active services |
+| `vulnfrog compliance [summary\|poam\|oscal]` | NIST 800-53 / FedRAMP ConMon summary, POA&M CSV, or OSCAL JSON export |
+| `vulnfrog logs [--limit N]` | Query the archived security log store |
+| `vulnfrog fim` | File integrity summary, monitored paths, and recent changes |
+| `vulnfrog runtime` | eBPF runtime detection summary and active signatures |
+| `vulnfrog enroll create --label <name> --ttl 1h` | Issue a one-time enrollment token and install command |
+| `vulnfrog enroll list` | List outstanding enrollment tokens |
+| `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity>` | Print a ready-to-paste MCP client config |
+| `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report |
+
+Every read command accepts `--json` for scripting and agent use. Exports such as
+`compliance poam --out poam.csv` and `compliance oscal --out oscal.json` write to
+the path you choose.
 
 ## Enroll a Linux Server
 
@@ -151,9 +229,20 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-1. **Create an enrollment token** in the hub (hosts page) or with the
-   `create_enrollment_token` MCP tool. Tokens are one-time and expire.
-2. **Install the agent** on the server:
+1. **Create an enrollment token** with the CLI or the `create_enrollment_token`
+   MCP tool. Tokens are one-time and expire.
+
+   ```bash
+   vulnfrog enroll create --label web-1 --ttl 24h
+   ```
+
+   The command prints a one-command installer:
+
+   ```bash
+   curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --enroll <TOKEN>
+   ```
+
+2. **Run the installer on the server**, or install manually:
 
    ```bash
    make build-linux   # run on your workstation
@@ -175,10 +264,10 @@ a strict read-only filesystem, and one writable state directory,
    sudo systemctl enable --now vulnfrog-agent
    ```
 
-3. **Confirm the host is online** in the hub. The agent persists its issued token
-   at `/var/lib/vulnfrog-agent/agent.token`, so you can remove the one-time
-   `enrollment_token` from the config after the first successful run. The unit
-   grants write access only to `/var/lib/vulnfrog-agent`.
+3. **Confirm the host is online** with `vulnfrog hosts`. The agent persists its
+   issued token at `/var/lib/vulnfrog-agent/agent.token`, so you can remove the
+   one-time `enrollment_token` from the config after the first successful run.
+   The unit grants write access only to `/var/lib/vulnfrog-agent`.
 
 Runtime detection is opt-in and needs kernel eBPF capabilities. Install
 `deploy/systemd/vulnfrog-agent-ebpf.conf` as a unit drop-in to add
@@ -197,17 +286,33 @@ sudo ./bin/vulnfrog-agent version
 
 ## Connect AI agents via MCP
 
-Create a scoped API key in the hub, then point any Streamable HTTP MCP client at:
+Mint a scoped API key with `vulnfrog-hub init` or `vulnfrog-hub key create`, then
+point any Streamable HTTP MCP client at:
 
 ```text
 https://vulnfrog.example.com/mcp
 Authorization: Bearer <API_KEY>
 ```
 
-Use the narrowest scope that works: `read` for triage, `write` for suppressions,
-alert channels, and policy changes, and `admin` only when required. Host agent
-tokens are scoped to a single host and are not intended for MCP access; use a
-user API key instead.
+Use the narrowest scope that works: `read` for triage; `read,write` for
+suppressions, alert channels, and policy changes (`write` alone does not grant
+`read`); and `admin` only when required. Host agent tokens are scoped to a
+single host and are not intended for MCP access; use a user API key instead.
+
+Generate a ready-to-paste config for common clients:
+
+```bash
+vulnfrog mcp-config --client claude
+vulnfrog mcp-config --client codex
+vulnfrog mcp-config --client opencode
+vulnfrog mcp-config --client antigravity
+```
+
+`vulnfrog mcp-config` emits Claude and Codex configs that read
+`$VULNFROG_API_KEY` from the environment, and OpenCode and Antigravity configs
+that embed the configured key or a `YOUR_API_KEY` placeholder.
+
+Or wire it by hand:
 
 ```bash
 # Claude Code
@@ -245,7 +350,7 @@ OpenCode (`opencode.json`):
       "type": "remote",
       "url": "https://vulnfrog.example.com/mcp",
       "enabled": true,
-      "headers": { "Authorization": "Bearer {env:VULNFROG_API_KEY}" }
+      "headers": { "Authorization": "Bearer YOUR_API_KEY" }
     }
   }
 }
@@ -274,6 +379,13 @@ authenticated REST API:
 | `/api/v1/fim` | `GET` | File integrity summary, per-host rollup, monitored paths, and recent changes |
 | `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
 | `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
+
+Discovery and health:
+
+```bash
+curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-hub","mode":"headless",...}
+curl -fsS https://vulnfrog.example.com/api/v1/health    # {"status":"ok","mode":"headless","fips_build":true,...}
+```
 
 Copy [`SKILL.md`](SKILL.md) into your agent's skills directory to give it the
 triage workflow, attack-path checks, suppression policy, and lockout-safe
@@ -320,15 +432,16 @@ pluggable `log_store`:
 | `clickhouse` | ClickHouse over HTTP | For teams that already run ClickHouse |
 
 SQLite keeps posture metadata only: hosts, snapshots, findings, drift, policy,
-and FIM baselines. Query archived events in the UI under **Logs & FIM** or over
-REST at `/api/v1/logs`.
+and FIM baselines. Query archived events with `vulnfrog logs`, over REST at
+`/api/v1/logs`, or through the `query_security_logs` MCP tool.
 
 **FIM is hash-only.** The agent records SHA-256 plus size, mode, UID/GID, and
 modified time for each monitored path. File contents are never captured in the
 snapshot or transmitted to the hub. Files larger than 4 MiB are skipped rather
 than hashed. `/etc/ld.so.preload` is flagged whenever it exists, because it is a
 common rootkit and credential-interception technique. Changes produce drift
-events, findings, and `fim_change` security log events.
+events, findings, and `fim_change` security log events. Inspect current state
+with `vulnfrog fim` or the `get_fim_status` MCP tool.
 
 ## Runtime detection (eBPF)
 
@@ -346,7 +459,8 @@ miners, suspicious daemon outbound connections, and unexpected privilege
 escalation. Matches are mapped to MITRE ATT&CK techniques and NIST 800-53
 `SI-4`, and reported as findings and archived events. Raw runtime events are
 written to the external `log_store` under `source: "ebpf"` and are **never**
-stored in SQLite.
+stored in SQLite. Summarize them with `vulnfrog runtime` or the
+`get_runtime_summary` MCP tool.
 
 The default `deploy/systemd/vulnfrog-agent.service` stays hardened with
 `CAP_DAC_READ_SEARCH CAP_NET_ADMIN`. Enable runtime detection with the optional
@@ -364,6 +478,26 @@ The drop-in is required to grant `CAP_BPF` and `CAP_PERFMON` and already sets
 `--enable-ebpf`, or `VULNFROG_ENABLE_EBPF=true`) turns the sensor on and
 `runtime_interval` / `--runtime-interval` (default `30s`) sets the collection
 cadence.
+
+## FIPS 140-3 builds
+
+FIPS 140-3 is the default, not an extra target. `make build`, `make build-linux`,
+and the `Dockerfile` compile with `CGO_ENABLED=0` and `GOFIPS140=v1.0.0`, while
+the linker sets `FIPSBuild=true`. `vulnfrog version` and `GET /api/v1/health`
+report `fips_build` / `fips=true` accordingly.
+
+The Go standard library uses the FIPS 140-3 module in FIPS-compatible mode by
+default. To enforce strict runtime FIPS mode — failing closed instead of
+falling back — set:
+
+```bash
+GODEBUG=fips140=only vulnfrog-hub --config /etc/vulnfrog/hub.yaml
+GODEBUG=fips140=only vulnfrog status
+GODEBUG=fips140=only vulnfrog-agent run
+```
+
+Run agents and the hub with the same discipline in regulated environments, and
+record the health response as build evidence.
 
 ## Security model
 
@@ -409,10 +543,11 @@ cadence.
 
 - Each host gets a host-scoped agent token. Tokens are stored hashed and can be
   revoked by removing the host.
-- User API keys are separately hashed and scoped `read`, `write`, or `admin`.
-  MCP uses the same key model as the REST API.
-- Sessions use a signed cookie. Set `cookie_secure: true` and a strong
-  `session_secret` behind HTTPS.
+- User API keys are minted with `vulnfrog-hub init` or `vulnfrog-hub key create`,
+  stored hashed, and scoped `read`, `read,write`, or `admin`. MCP uses the same key
+  model as the REST API.
+- Set a strong `session_secret` and `cookie_secure: true` behind HTTPS for the
+  remaining session-based admin endpoints.
 - Every host, finding, snapshot, suppression, drift event, security log event,
   FIM baseline, alert, and policy is scoped to a workspace. Queries cannot cross
   workspace boundaries.
@@ -453,7 +588,7 @@ block in `/etc/vulnfrog/hub.yaml` or `/etc/vulnfrog/agent.yaml`.
 
 Hub keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
 `admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`,
-`offline_bundle_path`, `airgap_mode`, `log_store`.
+`offline_bundle_path`, `agent_download_url`, `airgap_mode`, `log_store`.
 
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
 `inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
@@ -465,8 +600,9 @@ overridden with an environment variable:
 
 | Component | Variables |
 | --- | --- |
-| Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AIRGAP_MODE` |
+| Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE` |
 | Hub log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| CLI | `VULNFROG_HUB_URL`, `VULNFROG_API_KEY`, `XDG_CONFIG_HOME`, `NO_COLOR` |
 | Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### Log store
@@ -540,8 +676,10 @@ Run the hub in production with the included unit:
 
 ```bash
 sudo useradd --system --user-group --home /var/lib/vulnfrog --shell /usr/sbin/nologin vulnfrog
+sudo install -d -o vulnfrog -g vulnfrog -m 0750 /var/lib/vulnfrog
 sudo install -d -o vulnfrog -g vulnfrog -m 0750 /etc/vulnfrog
 sudo install -m 0755 bin/vulnfrog-hub /usr/local/bin/vulnfrog-hub
+sudo install -m 0755 bin/vulnfrog /usr/local/bin/vulnfrog
 sudo install -m 0640 -o root -g vulnfrog vulnfrog.example.yaml /etc/vulnfrog/hub.yaml
 sudo install -m 0644 deploy/systemd/vulnfrog-hub.service /etc/systemd/system/
 ```
@@ -549,10 +687,10 @@ sudo install -m 0644 deploy/systemd/vulnfrog-hub.service /etc/systemd/system/
 Edit `/etc/vulnfrog/hub.yaml` before starting the service: set a strong
 `session_secret` (`openssl rand -hex 32`), a real `base_url`, and
 `db_path: /var/lib/vulnfrog/vulnfrog.db`. Keep the file readable only by root
-and the `vulnfrog` group, then enable the service and finish first-run admin
-setup in the UI:
+and the `vulnfrog` group, then bootstrap the admin and first API key headlessly:
 
 ```bash
+sudo -u vulnfrog vulnfrog-hub init --config /etc/vulnfrog/hub.yaml --email ops@example.com
 sudo systemctl daemon-reload
 sudo systemctl enable --now vulnfrog-hub
 ```
@@ -573,18 +711,21 @@ database in your backup plan if you need historical events.
 ## Development
 
 ```bash
-make test    # go vet ./... && go test ./... && pnpm --dir web exec tsc --noEmit
-make build   # fresh web build + hub and agent binaries
-make demo    # seeded fleet at http://localhost:8080
+make test       # go vet ./... && go test ./...
+make test-cli   # build binaries, then run scripts/smoke-cli.sh end to end
+make build      # FIPS-default vulnfrog, vulnfrog-hub, and vulnfrog-agent
+make demo       # seeded fleet at http://localhost:8080
 ```
 
 Layout:
 
 ```text
-cmd/                       hub and agent entrypoints
+cmd/vulnfrog/              first-class CLI entrypoint
+cmd/hub/                   headless hub entrypoint
+cmd/agent/                 host agent entrypoint
 internal/alerts/           alert routing and channel notifiers
 internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
-internal/auth/             sessions, API keys, agent tokens, scopes
+internal/auth/             API keys, agent tokens, scopes
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
 internal/ebpf/             CO-RE eBPF runtime sensor, threat signatures, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, POA&M/OSCAL export
@@ -592,7 +733,7 @@ internal/config/           hub and agent YAML + environment config
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
 internal/models/           hosts, snapshots, findings, drift, alerts, policy, logs, FIM
 internal/store/            SQLite persistence
-web/                       React + Vite + Tailwind UI, embedded into the hub
+scripts/smoke-cli.sh       end-to-end headless CLI, REST, MCP, and bootstrap smoke test
 deploy/systemd/            hardened production units
 SKILL.md                   portable agent skill for MCP workflows
 ```

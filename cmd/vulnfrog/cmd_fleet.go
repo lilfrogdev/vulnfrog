@@ -1,0 +1,916 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+)
+
+func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
+	p := a.newParser("version", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("version takes no arguments")
+	}
+	out := struct {
+		Version   string `json:"version"`
+		Commit    string `json:"commit"`
+		BuildDate string `json:"build_date"`
+		FIPSBuild bool   `json:"fips_build"`
+	}{
+		Version:   version.Version,
+		Commit:    version.Commit,
+		BuildDate: version.BuildDate,
+		FIPSBuild: version.IsFIPS(),
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", out.Version, out.Commit, out.BuildDate, out.FIPSBuild)
+	return 0
+}
+
+func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
+	p := a.newParser("login", &g)
+	if _, code, ok := p.parse(args); !ok {
+		return code
+	}
+
+	url := strings.TrimSpace(g.URL)
+	if url == "" {
+		url = strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL"))
+	}
+	key := strings.TrimSpace(g.Key)
+	if key == "" {
+		key = strings.TrimSpace(os.Getenv("VULNFROG_API_KEY"))
+	}
+	if url == "" || key == "" {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog login --url <hub-url> --key <api-key>")
+		fmt.Fprintln(a.stderr, "       (or set VULNFROG_HUB_URL and VULNFROG_API_KEY)")
+		return 2
+	}
+	url = strings.TrimRight(url, "/")
+
+	ctx := context.Background()
+	c := newHubClient(url, key, a.httpClient)
+	health, err := c.Health(ctx)
+	if err != nil {
+		return a.errf("cannot reach hub at %s: %v", url, err)
+	}
+	overview, err := c.Overview(ctx)
+	if err != nil {
+		return a.errf("hub reachable but API key was rejected: %v", err)
+	}
+
+	path, err := a.effectiveConfigPath()
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	if err := saveConfigFile(path, CLIConfig{HubURL: url, APIKey: key}); err != nil {
+		return a.errf("cannot save config: %v", err)
+	}
+
+	if g.JSON {
+		out := struct {
+			OK         bool           `json:"ok"`
+			HubURL     string         `json:"hub_url"`
+			ConfigPath string         `json:"config_path"`
+			Health     HealthResponse `json:"health"`
+			Hosts      int            `json:"hosts"`
+		}{true, url, path, health, overview.HostCount}
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	fips := "disabled"
+	if health.FIPSBuild {
+		fips = "enabled"
+	}
+	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
+	fmt.Fprintf(a.stdout, "Hub: %s\n", url)
+	fmt.Fprintf(a.stdout, "Hub version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, fips)
+	fmt.Fprintf(a.stdout, "Fleet: %d servers\n", overview.HostCount)
+	return 0
+}
+
+func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
+	p := a.newParser("status", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("status takes no arguments")
+	}
+	c, cfg, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	health, err := c.Health(ctx)
+	if err != nil {
+		return a.errf("cannot reach hub: %v", err)
+	}
+	overview, err := c.Overview(ctx)
+	if err != nil {
+		return a.errf("cannot load fleet overview: %v", err)
+	}
+
+	var compPtr *models.ComplianceSummary
+	if comp, err := c.ComplianceSummary(ctx); err == nil {
+		compPtr = &comp
+	}
+	var rtPtr *models.RuntimeSummaryResponse
+	if rt, err := c.RuntimeSummary(ctx, ""); err == nil {
+		rtPtr = &rt
+	}
+
+	if g.JSON {
+		out := struct {
+			Health     HealthResponse                 `json:"health"`
+			Overview   models.FleetOverview           `json:"overview"`
+			Compliance *models.ComplianceSummary      `json:"compliance"`
+			Runtime    *models.RuntimeSummaryResponse `json:"runtime"`
+		}{health, overview, compPtr, rtPtr}
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	color := a.useColor()
+	fips := "disabled"
+	if health.FIPSBuild {
+		fips = "enabled"
+	}
+	fmt.Fprintln(a.stdout, "Vulnfrog Fleet Security Overview")
+	fmt.Fprintf(a.stdout, "  Hub:        %s\n", cfg.HubURL)
+	fmt.Fprintf(a.stdout, "  Version:    %s (mode %s)\n", health.Version, health.Mode)
+	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", fips)
+	fmt.Fprintf(a.stdout, "  Log driver: %s\n", health.LogDriver)
+	tags := make([]string, 0, 2)
+	if health.DemoMode {
+		tags = append(tags, "demo")
+	}
+	if health.AirgapMode {
+		tags = append(tags, "airgap")
+	}
+	if len(tags) > 0 {
+		fmt.Fprintf(a.stdout, "  Mode tags:  %s\n", strings.Join(tags, ", "))
+	}
+	fmt.Fprintln(a.stdout)
+
+	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
+	fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
+	fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
+	fmt.Fprintf(a.stdout, "Attack Paths       %d\n", overview.ToxicComboCount)
+	fmt.Fprintln(a.stdout)
+
+	fc := overview.FindingCounts
+	fmt.Fprintf(a.stdout, "Open Findings      %s %d   %s %d   %s %d   %s %d   %s %d\n",
+		colorSev(models.SeverityCritical, color), fc.Critical,
+		colorSev(models.SeverityHigh, color), fc.High,
+		colorSev(models.SeverityMedium, color), fc.Medium,
+		colorSev(models.SeverityLow, color), fc.Low,
+		colorSev(models.SeverityInfo, color), fc.Info,
+	)
+
+	if compPtr != nil {
+		baseline := compPtr.Baseline
+		if baseline == "" {
+			baseline = models.BaselineStandard
+		}
+		fmt.Fprintf(a.stdout, "Compliance         %s: readiness %d%%, controls %d%%, overdue %d, due soon %d, KEV open %d\n",
+			baseline, compPtr.ReadinessScore, compPtr.ControlPassRate,
+			compPtr.SLA.Overdue, compPtr.SLA.DueSoon, compPtr.SLA.KEVOpen)
+	}
+	if rtPtr != nil {
+		fmt.Fprintf(a.stdout, "Runtime            %d/%d eBPF sensors active, %d events, %d MITRE techniques\n",
+			rtPtr.ActiveSensors, rtPtr.TotalHosts, rtPtr.TotalEvents, len(rtPtr.MITREBreakdown))
+	}
+
+	if len(overview.TopToxicFindings) > 0 {
+		fmt.Fprintln(a.stdout)
+		fmt.Fprintln(a.stdout, "Top Priority Findings / Attack Paths")
+		n := len(overview.TopToxicFindings)
+		if n > 5 {
+			n = 5
+		}
+		for i := 0; i < n; i++ {
+			f := overview.TopToxicFindings[i]
+			host := f.Hostname
+			if host == "" {
+				host = f.HostID
+			}
+			fmt.Fprintf(a.stdout, "  %d. %s  %s — %s\n", i+1, colorSev(f.Severity, color), host, f.Title)
+		}
+	}
+	return 0
+}
+
+type fleetHostRow struct {
+	Host          models.Host `json:"host"`
+	Addresses     string      `json:"addresses"`
+	ExposedPorts  []int       `json:"exposed_ports"`
+	HasAttackPath bool        `json:"has_attack_path"`
+	EBPFMode      string      `json:"ebpf_mode"`
+
+	exposure  string
+	hasPublic bool
+	isAtRisk  bool
+}
+
+type fleetHostsReport struct {
+	Filter string         `json:"filter"`
+	Count  int            `json:"count"`
+	Hosts  []fleetHostRow `json:"hosts"`
+}
+
+func fleetHasPublicIP(ips []string) bool {
+	for _, ip := range ips {
+		classified := classifyIP(ip)
+		if classified.Zone == ZonePublic && classified.IP != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hostDisplayName(h models.Host) string {
+	if name := strings.TrimSpace(h.Hostname); name != "" {
+		return name
+	}
+	return h.ID
+}
+
+func topoHostLess(a, b topoHostView) bool {
+	la, lb := strings.ToLower(a.Hostname), strings.ToLower(b.Hostname)
+	if la != lb {
+		return la < lb
+	}
+	return a.HostID < b.HostID
+}
+
+func joinPorts(ports []int) string {
+	parts := make([]string, len(ports))
+	for i, port := range ports {
+		parts[i] = strconv.Itoa(port)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
+	p := a.newParser("hosts", &g)
+	filter := p.fs.String("filter", "all", "host filter: all|public|internal|at_risk|offline (at_risk: crit/high, attack path, or posture <70)")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("hosts takes no arguments")
+	}
+	switch *filter {
+	case "all", "public", "internal", "at_risk", "offline":
+	default:
+		fmt.Fprintf(a.stderr, "unknown filter %q (want all, public, internal, at_risk, or offline)\n", *filter)
+		return 2
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hosts, err := c.ListHosts(ctx)
+	if err != nil {
+		return a.errf("cannot list hosts: %v", err)
+	}
+	surface, err := c.AttackSurface(ctx, "", "", "")
+	if err != nil {
+		return a.errf("cannot load attack surface: %v", err)
+	}
+	ebpfModes := map[string]string{}
+	if rt, err := c.RuntimeSummary(ctx, ""); err == nil {
+		for _, h := range rt.Hosts {
+			ebpfModes[h.HostID] = h.Sensor.Mode
+		}
+	}
+
+	byHost := map[string][]models.AttackSurfaceEntry{}
+	for _, e := range surface {
+		byHost[e.HostID] = append(byHost[e.HostID], e)
+	}
+
+	out := make([]fleetHostRow, 0, len(hosts))
+	for _, h := range hosts {
+		entries := byHost[h.ID]
+		publicIP := fleetHasPublicIP(h.IPs)
+		publicEntry := false
+		toxic := false
+		portSet := map[int]bool{}
+		blockedPorts := map[int]bool{}
+		for _, e := range entries {
+			if e.Public {
+				publicEntry = true
+			}
+			if e.Toxic {
+				toxic = true
+			}
+			if e.Public {
+				if e.FirewallStatus == "blocked" {
+					blockedPorts[e.Port] = true
+				} else {
+					portSet[e.Port] = true
+				}
+			}
+		}
+		ports := make([]int, 0, len(portSet))
+		for port := range portSet {
+			ports = append(ports, port)
+		}
+		sort.Ints(ports)
+		blocked := make([]int, 0, len(blockedPorts))
+		for port := range blockedPorts {
+			blocked = append(blocked, port)
+		}
+		sort.Ints(blocked)
+
+		exposure := "internal"
+		switch {
+		case len(ports) > 0:
+			exposure = joinPorts(ports)
+		case len(blocked) > 0:
+			exposure = "firewalled (" + joinPorts(blocked) + ")"
+		case publicIP:
+			exposure = "no listeners"
+		}
+		if toxic {
+			exposure += " [ATTACK PATH]"
+		}
+
+		row := fleetHostRow{
+			Host:          h,
+			Addresses:     formatHostIPs(h.IPs),
+			ExposedPorts:  ports,
+			HasAttackPath: toxic,
+			EBPFMode:      ebpfModes[h.ID],
+			exposure:      exposure,
+			hasPublic:     publicIP || publicEntry,
+			isAtRisk:      h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic || h.PostureScore < 70,
+		}
+		if row.EBPFMode == "" {
+			row.EBPFMode = "-"
+		}
+		if row.Addresses == "" {
+			row.Addresses = "-"
+		}
+
+		switch *filter {
+		case "public":
+			if !row.hasPublic {
+				continue
+			}
+		case "internal":
+			if row.hasPublic {
+				continue
+			}
+		case "at_risk":
+			if !row.isAtRisk {
+				continue
+			}
+		case "offline":
+			if h.Status != models.HostStatusOffline {
+				continue
+			}
+		}
+		out = append(out, row)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		return strings.ToLower(hostDisplayName(out[i].Host)) < strings.ToLower(hostDisplayName(out[j].Host))
+	})
+
+	if g.JSON {
+		report := fleetHostsReport{Filter: *filter, Count: len(out), Hosts: out}
+		if err := writeJSONOut(a.stdout, report); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	color := a.useColor()
+	rows := make([][]string, 0, len(out))
+	for _, r := range out {
+		rows = append(rows, []string{
+			hostDisplayName(r.Host),
+			fmt.Sprintf("%d/100", r.Host.PostureScore),
+			colorStatus(string(r.Host.Status), color),
+			r.Addresses,
+			r.exposure,
+			r.EBPFMode,
+			fmt.Sprintf("%d/%d", r.Host.FindingCounts.Critical, r.Host.FindingCounts.High),
+		})
+	}
+	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "ADDRESSES", "EXPOSURE", "EBPF", "CRIT/HIGH"}, rows)
+	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), *filter)
+	return 0
+}
+
+func (a *cliApp) cmdHost(args []string, g globalFlags) int {
+	p := a.newParser("host", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) != 1 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog host <hostname-or-id>")
+		return 2
+	}
+	if strings.TrimSpace(pos[0]) == "" {
+		fmt.Fprintln(a.stderr, "host reference must not be empty")
+		return 2
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hostID, err := c.ResolveHostID(ctx, pos[0])
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	detail, err := c.HostDetail(ctx, hostID)
+	if err != nil {
+		return a.errf("cannot load host %s: %v", pos[0], err)
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, detail); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	color := a.useColor()
+	now := time.Now()
+	h := detail.Host
+
+	fmt.Fprintf(a.stdout, "%s\n", hostDisplayName(h))
+	fmt.Fprintf(a.stdout, "  ID:             %s\n", h.ID)
+	fmt.Fprintf(a.stdout, "  Status:         %s\n", colorStatus(string(h.Status), color))
+	fmt.Fprintf(a.stdout, "  Posture:        %d/100\n", h.PostureScore)
+	osLine := strings.TrimSpace(strings.Join([]string{h.OS, h.Distro, h.DistroVersion}, " "))
+	if osLine != "" {
+		fmt.Fprintf(a.stdout, "  OS:             %s\n", osLine)
+	}
+	if h.Kernel != "" || h.Arch != "" {
+		fmt.Fprintf(a.stdout, "  Kernel/Arch:    %s / %s\n", joinOrDash([]string{h.Kernel}), joinOrDash([]string{h.Arch}))
+	}
+	fmt.Fprintf(a.stdout, "  Agent:          %s\n", joinOrDash([]string{h.AgentVersion}))
+	if h.LastHeartbeatAt.IsZero() {
+		fmt.Fprintf(a.stdout, "  Last heartbeat: -\n")
+	} else {
+		fmt.Fprintf(a.stdout, "  Last heartbeat: %s (%s)\n", h.LastHeartbeatAt.Format(time.RFC3339), formatAgo(h.LastHeartbeatAt, now))
+	}
+	if len(h.Tags) > 0 {
+		tags := make([]string, 0, len(h.Tags))
+		for k, v := range h.Tags {
+			tags = append(tags, k+"="+v)
+		}
+		sort.Strings(tags)
+		fmt.Fprintf(a.stdout, "  Tags:           %s\n", strings.Join(tags, ", "))
+	}
+	fmt.Fprintln(a.stdout)
+
+	publicIPs, meshIPs, lanIPs := make([]string, 0), make([]string, 0), make([]string, 0)
+	for _, ip := range h.IPs {
+		ci := classifyIP(ip)
+		switch ci.Zone {
+		case ZonePublic:
+			publicIPs = append(publicIPs, ci.IP)
+		case ZoneMesh:
+			meshIPs = append(meshIPs, ci.IP)
+		case ZoneLAN:
+			lanIPs = append(lanIPs, ci.IP)
+		}
+	}
+	fmt.Fprintln(a.stdout, "Network Trust Zones")
+	fmt.Fprintf(a.stdout, "  Public: %s\n", joinOrDash(publicIPs))
+	fmt.Fprintf(a.stdout, "  Mesh:   %s\n", joinOrDash(meshIPs))
+	fmt.Fprintf(a.stdout, "  LAN:    %s\n", joinOrDash(lanIPs))
+	fmt.Fprintln(a.stdout)
+
+	if len(detail.AttackSurface) > 0 {
+		fmt.Fprintln(a.stdout, "Open Listeners / Attack Surface")
+		rows := make([][]string, 0, len(detail.AttackSurface))
+		for _, e := range detail.AttackSurface {
+			notes := e.Summary
+			if e.Toxic {
+				notes = strings.TrimSpace(notes + " [ATTACK PATH]")
+			}
+			rows = append(rows, []string{
+				e.Protocol,
+				e.BindAddress,
+				fmt.Sprintf("%d", e.Port),
+				joinOrDash([]string{e.Process}),
+				joinOrDash([]string{e.FirewallStatus}),
+				colorSev(e.ExposureRisk, color),
+				joinOrDash([]string{notes}),
+			})
+		}
+		writeTable(a.stdout, []string{"PROTO", "BIND", "PORT", "PROCESS", "FIREWALL", "RISK", "NOTES"}, rows)
+		fmt.Fprintln(a.stdout)
+	}
+
+	if snap := detail.LatestSnapshot; snap != nil {
+		facts := snap.Facts
+		fmt.Fprintln(a.stdout, "Posture Summary")
+		fmt.Fprintf(a.stdout, "  SSH:        port %d, root_login=%s, password_auth=%s, pubkey_auth=%s\n",
+			facts.SSH.Port,
+			joinOrDash([]string{facts.SSH.PermitRootLogin}),
+			joinOrDash([]string{facts.SSH.PasswordAuthentication}),
+			joinOrDash([]string{facts.SSH.PubkeyAuthentication}))
+
+		privileged, asRoot, dockerSock := 0, 0, 0
+		for _, c := range facts.Docker.Containers {
+			if c.Privileged {
+				privileged++
+			}
+			if c.RunningAsRoot {
+				asRoot++
+			}
+			if c.DockerSock {
+				dockerSock++
+			}
+		}
+		fmt.Fprintf(a.stdout, "  Firewall:   backend=%s, active=%t, default_inbound=%s, rules=%d\n",
+			joinOrDash([]string{facts.Firewall.Backend}), facts.Firewall.Active,
+			joinOrDash([]string{facts.Firewall.DefaultInbound}), len(facts.Firewall.Rules))
+		fmt.Fprintf(a.stdout, "  Docker:     available=%t, containers=%d, privileged=%d, root=%d, docker.sock=%d\n",
+			facts.Docker.Available, len(facts.Docker.Containers), privileged, asRoot, dockerSock)
+		if comp := facts.Compliance; comp != nil {
+			fmt.Fprintf(a.stdout, "  Compliance: fips=%t, auditd=%t, mac=%s/%s, time_sync=%t, auto_updates=%t\n",
+				comp.FIPSEnabled, comp.AuditdActive,
+				joinOrDash([]string{comp.MACFramework}), joinOrDash([]string{comp.MACMode}),
+				comp.TimeSyncActive, comp.AutoUpdatesEnabled)
+		}
+		if rt := facts.RuntimeSensor; rt != nil {
+			fmt.Fprintf(a.stdout, "  eBPF:       mode=%s, active=%t, btf_available=%t\n",
+				joinOrDash([]string{rt.Mode}), rt.Active, rt.BTFAvailable)
+		}
+		fmt.Fprintln(a.stdout)
+	}
+
+	open := make([]models.Finding, 0, len(detail.Findings))
+	for _, f := range detail.Findings {
+		if f.Status == models.FindingStatusOpen {
+			open = append(open, f)
+		}
+	}
+	sort.SliceStable(open, func(i, j int) bool {
+		return models.SeverityRank(open[i].Severity) > models.SeverityRank(open[j].Severity)
+	})
+	if len(open) > 0 {
+		fmt.Fprintln(a.stdout, "Open Findings")
+		rows := make([][]string, 0, len(open))
+		for _, f := range open {
+			rows = append(rows, []string{
+				colorSev(f.Severity, color),
+				string(f.Category),
+				formatSLA(f, now),
+				truncateText(f.Title, 70),
+				f.Fingerprint,
+			})
+		}
+		writeTable(a.stdout, []string{"SEV", "CATEGORY", "SLA", "TITLE", "FINGERPRINT"}, rows)
+		fmt.Fprintln(a.stdout)
+	}
+
+	if len(detail.Drift) > 0 {
+		fmt.Fprintln(a.stdout, "Recent Drift")
+		n := len(detail.Drift)
+		if n > 5 {
+			n = 5
+		}
+		for i := 0; i < n; i++ {
+			d := detail.Drift[i]
+			fmt.Fprintf(a.stdout, "  %s  %s  %s (%s)\n",
+				colorSev(d.Severity, color), d.Kind, d.Title, formatAgo(d.CreatedAt, now))
+		}
+	}
+	return 0
+}
+
+type topoPortView struct {
+	Protocol string `json:"protocol"`
+	Port     int    `json:"port"`
+	Process  string `json:"process"`
+	Blocked  bool   `json:"blocked"`
+	Toxic    bool   `json:"toxic"`
+}
+
+type topoHostView struct {
+	HostID       string            `json:"host_id"`
+	Hostname     string            `json:"hostname"`
+	Status       models.HostStatus `json:"status"`
+	PostureScore int               `json:"posture_score"`
+	PublicIPs    []string          `json:"public_ips"`
+	ExposedPorts []topoPortView    `json:"exposed_ports"`
+	AttackPath   bool              `json:"attack_path"`
+}
+
+type topoBoundaryView struct {
+	Name  string   `json:"name"`
+	CIDR  string   `json:"cidr"`
+	Hosts []string `json:"hosts"`
+	IPs   []string `json:"ips"`
+
+	members map[string][]string
+	labels  map[string]string
+}
+
+type topoBoundaryAccum struct {
+	name    string
+	cidr    string
+	members map[string][]string
+	labels  map[string]string
+}
+
+func newTopoBoundary(name, cidr string) *topoBoundaryAccum {
+	return &topoBoundaryAccum{
+		name:    name,
+		cidr:    cidr,
+		members: map[string][]string{},
+		labels:  map[string]string{},
+	}
+}
+
+func (b *topoBoundaryAccum) add(host models.Host, ip string) {
+	key := host.ID
+	if key == "" {
+		key = hostDisplayName(host)
+	}
+	b.members[key] = append(b.members[key], ip)
+	b.labels[key] = hostDisplayName(host)
+}
+
+type topologyReport struct {
+	InternetExposedHosts []topoHostView     `json:"internet_exposed_hosts"`
+	TotalExposedPorts    int                `json:"total_exposed_ports"`
+	AttackPathHosts      int                `json:"attack_path_hosts"`
+	Hosts                []topoHostView     `json:"hosts"`
+	Boundaries           []topoBoundaryView `json:"boundaries"`
+}
+
+func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
+	p := a.newParser("topology", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("topology takes no arguments")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hosts, err := c.ListHosts(ctx)
+	if err != nil {
+		return a.errf("cannot list hosts: %v", err)
+	}
+	surface, err := c.AttackSurface(ctx, "", "", "")
+	if err != nil {
+		return a.errf("cannot load attack surface: %v", err)
+	}
+
+	byHost := map[string][]models.AttackSurfaceEntry{}
+	for _, e := range surface {
+		if e.Public {
+			byHost[e.HostID] = append(byHost[e.HostID], e)
+		}
+	}
+
+	mesh := newTopoBoundary("Overlay / Mesh VPN", "100.64.0.0/10")
+	lan := map[string]*topoBoundaryAccum{}
+
+	report := topologyReport{
+		InternetExposedHosts: []topoHostView{},
+		Hosts:                []topoHostView{},
+		Boundaries:           []topoBoundaryView{},
+	}
+
+	for _, h := range hosts {
+		publicIPs := make([]string, 0)
+		for _, ip := range h.IPs {
+			ci := classifyIP(ip)
+			switch ci.Zone {
+			case ZonePublic:
+				publicIPs = append(publicIPs, ci.IP)
+			case ZoneMesh:
+				mesh.add(h, ci.IP)
+			case ZoneLAN:
+				cidr := ci.CIDR
+				if cidr == "" {
+					cidr = "private"
+				}
+				b, exists := lan[cidr]
+				if !exists {
+					b = newTopoBoundary("Private LAN", cidr)
+					lan[cidr] = b
+				}
+				b.add(h, ci.IP)
+			}
+		}
+
+		entries := byHost[h.ID]
+		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Port < entries[j].Port })
+		ports := make([]topoPortView, 0, len(entries))
+		attackPath := false
+		exposed := 0
+		for _, e := range entries {
+			blocked := e.FirewallStatus == "blocked"
+			if e.Toxic {
+				attackPath = true
+			}
+			if !blocked {
+				exposed++
+			}
+			ports = append(ports, topoPortView{
+				Protocol: e.Protocol,
+				Port:     e.Port,
+				Process:  e.Process,
+				Blocked:  blocked,
+				Toxic:    e.Toxic,
+			})
+		}
+		hostView := topoHostView{
+			HostID:       h.ID,
+			Hostname:     hostDisplayName(h),
+			Status:       h.Status,
+			PostureScore: h.PostureScore,
+			PublicIPs:    publicIPs,
+			ExposedPorts: ports,
+			AttackPath:   attackPath,
+		}
+		report.Hosts = append(report.Hosts, hostView)
+		report.TotalExposedPorts += exposed
+		if len(publicIPs) > 0 || exposed > 0 {
+			report.InternetExposedHosts = append(report.InternetExposedHosts, hostView)
+		}
+		if attackPath {
+			report.AttackPathHosts++
+		}
+	}
+
+	sort.SliceStable(report.Hosts, func(i, j int) bool {
+		return topoHostLess(report.Hosts[i], report.Hosts[j])
+	})
+	sort.SliceStable(report.InternetExposedHosts, func(i, j int) bool {
+		return topoHostLess(report.InternetExposedHosts[i], report.InternetExposedHosts[j])
+	})
+
+	boundaries := make([]topoBoundaryView, 0, 1+len(lan))
+	if len(mesh.members) > 0 {
+		boundaries = append(boundaries, topoBoundaryToView(mesh))
+	}
+	lanCIDRs := make([]string, 0, len(lan))
+	for cidr := range lan {
+		lanCIDRs = append(lanCIDRs, cidr)
+	}
+	sort.Strings(lanCIDRs)
+	for _, cidr := range lanCIDRs {
+		boundaries = append(boundaries, topoBoundaryToView(lan[cidr]))
+	}
+	report.Boundaries = boundaries
+
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, report); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	color := a.useColor()
+	fmt.Fprintln(a.stdout, "Trust Boundary Topology")
+	fmt.Fprintf(a.stdout, "  Hosts:             %d\n", len(hosts))
+	fmt.Fprintf(a.stdout, "  Public-facing:     %d\n", len(report.InternetExposedHosts))
+	fmt.Fprintf(a.stdout, "  Exposed ports:     %d\n", report.TotalExposedPorts)
+	fmt.Fprintf(a.stdout, "  Attack paths:      %d\n", report.AttackPathHosts)
+	fmt.Fprintf(a.stdout, "  Shared boundaries: %d\n", len(boundaries))
+
+	publicIDs := map[string]bool{}
+	for _, hv := range report.InternetExposedHosts {
+		publicIDs[hv.HostID] = true
+	}
+
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintln(a.stdout, "[ PUBLIC INTERNET INGRESS ]")
+	if len(report.InternetExposedHosts) == 0 {
+		fmt.Fprintln(a.stdout, "  (none)")
+	}
+	for i, hv := range report.InternetExposedHosts {
+		branch := "├─"
+		if i == len(report.InternetExposedHosts)-1 {
+			branch = "└─"
+		}
+		fmt.Fprintf(a.stdout, "  %s %s  [posture %d/100, %s]\n", branch, hv.Hostname, hv.PostureScore, colorStatus(string(hv.Status), color))
+		indent := "  │  "
+		if i == len(report.InternetExposedHosts)-1 {
+			indent = "     "
+		}
+		if len(hv.PublicIPs) > 0 {
+			fmt.Fprintf(a.stdout, "%s  %s\n", indent, strings.Join(hv.PublicIPs, ", "))
+		}
+		if len(hv.ExposedPorts) > 0 {
+			parts := make([]string, 0, len(hv.ExposedPorts))
+			for _, pv := range hv.ExposedPorts {
+				label := fmt.Sprintf("%d/%s", pv.Port, pv.Protocol)
+				if pv.Process != "" {
+					label += " " + pv.Process
+				}
+				if pv.Toxic {
+					label += " [ATTACK PATH]"
+				}
+				if pv.Blocked {
+					label += " [BLOCKED]"
+				}
+				parts = append(parts, label)
+			}
+			fmt.Fprintf(a.stdout, "%s  %s\n", indent, strings.Join(parts, ", "))
+		}
+	}
+
+	internal := make([]topoHostView, 0)
+	for _, hv := range report.Hosts {
+		if !publicIDs[hv.HostID] {
+			internal = append(internal, hv)
+		}
+	}
+	sort.SliceStable(internal, func(i, j int) bool { return topoHostLess(internal[i], internal[j]) })
+	if len(internal) > 0 {
+		fmt.Fprintln(a.stdout)
+		fmt.Fprintln(a.stdout, "[ INTERNAL-ONLY HOSTS ]")
+		for i, hv := range internal {
+			branch := "├─"
+			if i == len(internal)-1 {
+				branch = "└─"
+			}
+			fmt.Fprintf(a.stdout, "  %s %s  [posture %d/100, %s]\n", branch, hv.Hostname, hv.PostureScore, colorStatus(string(hv.Status), color))
+		}
+	}
+
+	if len(boundaries) > 0 {
+		fmt.Fprintln(a.stdout)
+		fmt.Fprintln(a.stdout, "[ SHARED TRUST BOUNDARIES ]")
+		for _, b := range boundaries {
+			fmt.Fprintf(a.stdout, "  %s (%s)\n", b.Name, b.CIDR)
+			for _, hn := range b.Hosts {
+				label := b.labels[hn]
+				if label == "" {
+					label = hn
+				}
+				fmt.Fprintf(a.stdout, "    %s (%s)\n", label, strings.Join(b.members[hn], ", "))
+			}
+			if len(b.Hosts) >= 2 {
+				fmt.Fprintln(a.stdout, "    note: 2+ hosts share direct L3/mesh reachability")
+			}
+		}
+	}
+	return 0
+}
+
+func topoBoundaryToView(b *topoBoundaryAccum) topoBoundaryView {
+	names := make([]string, 0, len(b.members))
+	allIPs := make([]string, 0)
+	for hn, ips := range b.members {
+		names = append(names, hn)
+		allIPs = append(allIPs, ips...)
+	}
+	sort.Strings(names)
+	sort.Strings(allIPs)
+	return topoBoundaryView{
+		Name:    b.name,
+		CIDR:    b.cidr,
+		Hosts:   names,
+		IPs:     allIPs,
+		members: b.members,
+		labels:  b.labels,
+	}
+}

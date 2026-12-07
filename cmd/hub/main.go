@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -26,7 +29,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
-	"github.com/lilfrogdev/vulnfrog/web"
 )
 
 const (
@@ -39,8 +41,29 @@ func main() {
 }
 
 func run(args []string) int {
+	return runWithIO(args, os.Stdout, os.Stderr)
+}
+
+func runWithIO(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve":
+			return runServe(args[1:], stdout, stderr)
+		case "init":
+			return runInit(args[1:], stdout, stderr)
+		case "key":
+			return runKey(args[1:], stdout, stderr)
+		case "version":
+			fmt.Fprintf(stdout, "vulnfrog-hub %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
+			return 0
+		}
+	}
+	return runServe(args, stdout, stderr)
+}
+
+func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vulnfrog-hub", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	listen := fs.String("listen", "", "listen address (e.g. :8080)")
 	baseURL := fs.String("base-url", "", "public base URL")
@@ -61,7 +84,7 @@ func run(args []string) int {
 		return 2
 	}
 	if *showVersion {
-		fmt.Printf("vulnfrog-hub %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+		fmt.Fprintf(stdout, "vulnfrog-hub %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
 		return 0
 	}
 
@@ -152,7 +175,7 @@ func run(args []string) int {
 			log.Printf("seed demo data: %v", err)
 			return 1
 		}
-		logDemoBanner(cfg.BaseURL, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
+		logDemoBanner(cfg.BaseURL, cfg.DBPath, res.DemoAPIKey, res.Seeded)
 	} else if cfg.AdminEmail != "" && cfg.AdminPassword != "" {
 		if needs, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID); err == nil && needs {
 			if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, cfg.AdminEmail, cfg.AdminPassword); err != nil {
@@ -212,12 +235,6 @@ func run(args []string) int {
 		BaseURL:  cfg.BaseURL,
 	})
 
-	webFS, err := web.DistFS()
-	if err != nil {
-		log.Printf("load web assets: %v", err)
-		return 1
-	}
-
 	apiSrv := api.NewServer(api.Options{
 		Store:            st,
 		LogStore:         ls,
@@ -230,7 +247,6 @@ func run(args []string) int {
 		DemoMode:         cfg.Demo,
 		AirgapMode:       cfg.AirgapMode,
 		MCPHandler:       mcpSrv,
-		WebFS:            webFS,
 	})
 
 	srv := &http.Server{
@@ -266,23 +282,253 @@ func run(args []string) int {
 	return 0
 }
 
-func logDemoBanner(baseURL, adminEmail, adminPass, demoAPIKey string, seeded bool) {
-	uiURL := strings.TrimRight(baseURL, "/")
-	log.Printf("demo mode enabled")
-	log.Printf("  ui:       %s", uiURL)
-	if adminEmail != "" {
-		log.Printf("  admin:    %s", adminEmail)
-	}
-	if adminPass != "" {
-		log.Printf("  password: %s", adminPass)
-	}
+func logDemoBanner(baseURL, dbPath, demoAPIKey string, seeded bool) {
+	hubURL := strings.TrimRight(baseURL, "/")
+	log.Printf("demo mode enabled (headless)")
+	log.Printf("  hub:      %s", hubURL)
+	log.Printf("  mcp:      %s/mcp", hubURL)
 	if seeded && demoAPIKey != "" {
 		log.Printf("  api key:  %s", demoAPIKey)
+		log.Printf("  env:      export VULNFROG_HUB_URL=%s VULNFROG_API_KEY=%s", hubURL, demoAPIKey)
+		log.Printf("  try:      vulnfrog status")
+		log.Printf("            vulnfrog triage CVE-2024-6387")
+		log.Printf("            vulnfrog topology")
 	}
 	if !seeded {
-		log.Printf("  note:     using existing demo database (re-run with a fresh --db to generate a new demo API key)")
+		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run 'vulnfrog-hub key create --db %s --name demo' to mint a key)", dbPath)
 	}
-	log.Printf("  mcp:      %s/mcp", uiURL)
+}
+
+func runInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog-hub init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	baseURL := fs.String("base-url", "", "public base URL")
+	emailFlag := fs.String("email", "", "bootstrap admin email")
+	passwordFlag := fs.String("password", "", "bootstrap admin password")
+	keyName := fs.String("key-name", "", "API key name")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub init: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	if set["base-url"] {
+		cfg.BaseURL = *baseURL
+	}
+	email := strings.TrimSpace(*emailFlag)
+	if email == "" {
+		email = strings.TrimSpace(cfg.AdminEmail)
+	}
+	// Validate before opening so a bad address cannot leave a stray database behind.
+	if email != "" && !strings.Contains(email, "@") {
+		fmt.Fprintf(stderr, "vulnfrog-hub init: invalid email %q\n", email)
+		return 2
+	}
+	name := strings.TrimSpace(*keyName)
+	if name == "" {
+		name = "bootstrap-admin"
+	}
+
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub init: open database: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
+	needsSetup, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub init: read setup status: %v\n", err)
+		return 1
+	}
+
+	password := *passwordFlag
+	if password == "" {
+		password = cfg.AdminPassword
+	}
+	generated := false
+	if needsSetup {
+		if email == "" {
+			fmt.Fprintln(stderr, "vulnfrog-hub init: --email is required (or set admin_email in the config file)")
+			return 2
+		}
+		if password == "" {
+			generatedPassword, err := randomPassword()
+			if err != nil {
+				fmt.Fprintf(stderr, "vulnfrog-hub init: generate password: %v\n", err)
+				return 1
+			}
+			password = generatedPassword
+			generated = true
+		}
+		if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, email, password); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog-hub init: create admin: %v\n", err)
+			return 1
+		}
+		// Print before minting the key so a key failure cannot lose the password.
+		if generated {
+			fmt.Fprintf(stdout, "created admin %s\n  password: %s\n\n", email, password)
+		} else {
+			fmt.Fprintf(stdout, "created admin %s\n\n", email)
+		}
+	} else {
+		fmt.Fprintf(stdout, "reused existing workspace admin (workspace %s)\n\n", models.DefaultWorkspaceID)
+		if password != "" {
+			fmt.Fprintf(stdout, "note:     existing admin kept; --password not applied\n\n")
+		}
+	}
+
+	key, rawKey, err := authenticator.CreateAPIKey(ctx, models.DefaultWorkspaceID, name,
+		[]string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub init: create API key: %v\n", err)
+		return 1
+	}
+
+	hubURL := strings.TrimRight(cfg.BaseURL, "/")
+	fmt.Fprintf(stdout, "api key created\n")
+	fmt.Fprintf(stdout, "  id:       %s\n", key.ID)
+	fmt.Fprintf(stdout, "  name:     %s\n", key.Name)
+	fmt.Fprintf(stdout, "  scopes:   %s\n", strings.Join(key.Scopes, ", "))
+	fmt.Fprintf(stdout, "  key:      %s\n", rawKey)
+	fmt.Fprintf(stdout, "  (store this key now; it is shown only once)\n\n")
+
+	fmt.Fprintf(stdout, "log in with the CLI:\n")
+	fmt.Fprintf(stdout, "  vulnfrog login --url %s --key %s\n\n", hubURL, rawKey)
+	fmt.Fprintf(stdout, "or export the environment:\n")
+	fmt.Fprintf(stdout, "  export VULNFROG_HUB_URL=%s\n", hubURL)
+	fmt.Fprintf(stdout, "  export VULNFROG_API_KEY=%s\n\n", rawKey)
+	fmt.Fprintf(stdout, "MCP endpoint:\n")
+	fmt.Fprintf(stdout, "  %s/mcp\n", hubURL)
+	fmt.Fprintf(stdout, "  Authorization: Bearer %s\n", rawKey)
+	return 0
+}
+
+func runKey(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printKeyUsage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printKeyUsage(stdout)
+		return 0
+	case "create":
+		return runKeyCreate(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "vulnfrog-hub key: unknown subcommand %q\n", args[0])
+		printKeyUsage(stderr)
+		return 2
+	}
+}
+
+func runKeyCreate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog-hub key create", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	name := fs.String("name", "", "API key name")
+	scopesFlag := fs.String("scopes", "read,write", "comma-separated scopes (default read,write; admin grants all scopes)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if strings.TrimSpace(*name) == "" {
+		fmt.Fprintln(stderr, "vulnfrog-hub key create: --name is required")
+		return 2
+	}
+	// Validate scopes before opening the database so bad input leaves no file behind.
+	scopes, err := parseScopes(*scopesFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub key create: %v\n", err)
+		return 2
+	}
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub key create: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub key create: open database: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
+	key, rawKey, err := authenticator.CreateAPIKey(context.Background(), models.DefaultWorkspaceID, *name, scopes, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog-hub key create: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "api key created\n")
+	fmt.Fprintf(stdout, "  id:       %s\n", key.ID)
+	fmt.Fprintf(stdout, "  name:     %s\n", key.Name)
+	fmt.Fprintf(stdout, "  scopes:   %s\n", strings.Join(key.Scopes, ", "))
+	fmt.Fprintf(stdout, "  key:      %s\n", rawKey)
+	fmt.Fprintf(stdout, "  (store this key now; it is shown only once)\n")
+	return 0
+}
+
+func printKeyUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnfrog-hub key <command>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  create   create an API key (--name required; --scopes read,write)")
+}
+
+func parseScopes(raw string) ([]string, error) {
+	var scopes []string
+	for _, part := range strings.Split(raw, ",") {
+		scope := strings.ToLower(strings.TrimSpace(part))
+		if scope == "" {
+			continue
+		}
+		switch scope {
+		case auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin:
+		default:
+			return nil, fmt.Errorf("invalid scope %q (valid: read, write, admin)", scope)
+		}
+		scopes = append(scopes, scope)
+	}
+	if len(scopes) == 0 {
+		return nil, errors.New("--scopes must be one of: read, write, admin")
+	}
+	return scopes, nil
+}
+
+func randomPassword() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {

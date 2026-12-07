@@ -29,11 +29,22 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
 - Endpoint: `https://<your-hub>/mcp` (local demo: `http://127.0.0.1:8080/mcp`)
 - Transport: Streamable HTTP
 - Authentication: `Authorization: Bearer <API_KEY>`
-- Use a scoped **API key** from the hub UI. Never use a host agent token.
-- Grant the narrowest scope that works: `read` for triage, `write` for
-  suppressions, alerts, or policy changes. Use `admin` only when required.
+- Mint a scoped **API key** with `vulnfrog-hub init` or
+  `vulnfrog-hub key create --name <name> --scopes read,write`. Never use a host
+  agent token.
+- Grant the narrowest scope that works: `read` for triage; `read,write` for
+  suppressions, alerts, or policy changes (`write` alone does not grant `read`).
+  Use `admin` only when required.
+- The hub is headless: `GET /` returns JSON discovery (`mode: "headless"`,
+  `fips_build: true`) and `GET /api/v1/health` reports `mode: "headless"` plus
+  `fips_build`.
 - Call `tools/list` once before constructing a call. It is the authoritative
   JSON schema; parameter names below are the common contract.
+
+Generate a ready-to-paste config with
+`vulnfrog mcp-config --client claude|codex|opencode|antigravity`. Claude and
+Codex configs read `$VULNFROG_API_KEY` from the environment; OpenCode and
+Antigravity configs embed the configured key or a `YOUR_API_KEY` placeholder.
 
 Client setup:
 
@@ -73,13 +84,34 @@ OpenCode (`opencode.json`):
       "type": "remote",
       "url": "https://vulnfrog.example.com/mcp",
       "enabled": true,
-      "headers": { "Authorization": "Bearer {env:VULNFROG_API_KEY}" }
+      "headers": { "Authorization": "Bearer YOUR_API_KEY" }
     }
   }
 }
 ```
 
 Keep keys out of shell history, logs, and committed files.
+
+## Companion CLI
+
+`vulnfrog` is the first-class terminal client for the same headless hub. It uses
+the authenticated REST API, saves config at `~/.config/vulnfrog/config.yaml`
+with `0600` permissions, and supports `--json` on read commands:
+
+```bash
+vulnfrog login --url https://vulnfrog.example.com --key "$VULNFROG_API_KEY"
+vulnfrog status
+vulnfrog hosts
+vulnfrog topology
+vulnfrog triage CVE-2024-6387
+vulnfrog compliance summary
+vulnfrog compliance poam --out poam.csv
+vulnfrog compliance oscal --out oscal.json
+vulnfrog report --out report.html
+```
+
+Use the CLI for a fast human-readable view or scripted evidence collection; the
+MCP tools below expose the same posture model to agents.
 
 ## Operating rules
 
@@ -403,7 +435,7 @@ A suppression is an accepted-risk record, not a fix.
 - Call `suppress_finding` with the finding's `fingerprint`, a concrete `reason`,
   and a finite `expires_hours` for anything above `low`.
 - Never suppress a critical public exposure, a public Docker daemon, or a
-  credential-related finding just to clear the dashboard.
+  credential-related finding just to clear alerts or reports.
 - Prefer host-scoped suppressions over workspace-wide ones.
 - Re-check with `list_findings` after suppressing, and use
   `unsuppress_finding` when the condition is gone.
