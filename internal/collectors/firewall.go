@@ -98,6 +98,9 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 		if from == "" {
 			from = "Anywhere"
 		}
+		if iface := extractUFWPrivateInterface(toPart); iface != "" && strings.EqualFold(from, "Anywhere") {
+			from = "on " + iface
+		}
 
 		direction := "in"
 		switch {
@@ -107,7 +110,7 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 			direction = "forward"
 		}
 
-		profile := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(toPart, "(v6)")))
+		profile := strings.ToLower(strings.TrimSpace(stripUFWTargetQualifiers(toPart)))
 		if ports, ok := ufwProfiles[profile]; ok {
 			for _, entry := range ports {
 				firewall.Rules = append(firewall.Rules, models.FirewallRule{
@@ -475,4 +478,37 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 		})
 	}
 	return rules
+}
+
+func extractUFWPrivateInterface(toPart string) string {
+	fields := strings.Fields(toPart)
+	for i := 0; i < len(fields)-1; i++ {
+		if strings.EqualFold(fields[i], "on") {
+			iface := strings.ToLower(strings.TrimSpace(fields[i+1]))
+			if isPrivateInterface(iface) {
+				return iface
+			}
+		}
+	}
+	return ""
+}
+
+func isPrivateInterface(iface string) bool {
+	if iface == "lo" {
+		return true
+	}
+	for _, prefix := range []string{"tailscale", "wg", "zt", "nebula", "docker", "br-"} {
+		if strings.HasPrefix(iface, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripUFWTargetQualifiers(toPart string) string {
+	clean := strings.TrimSpace(toPart)
+	if idx := strings.Index(strings.ToLower(clean), " on "); idx >= 0 {
+		clean = strings.TrimSpace(clean[:idx])
+	}
+	return strings.TrimSpace(strings.TrimSuffix(clean, "(v6)"))
 }

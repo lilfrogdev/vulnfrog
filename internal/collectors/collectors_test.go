@@ -65,6 +65,12 @@ func TestIsPublicBind(t *testing.T) {
 		{"localhost", false},
 		{"fe80::1", false},
 		{"127.0.0.53%lo", false},
+		{"100.123.163.1", false},
+		{"100.64.0.1", false},
+		{"100.127.255.254", false},
+		{"100.128.0.1", true},
+		{"fd7a:115c:a1e0::ad28:a302", false},
+		{"fc00::1", false},
 	}
 	for _, tc := range cases {
 		if got := IsPublicBind(tc.addr); got != tc.public {
@@ -345,6 +351,28 @@ To                         Action      From
 	}
 	if inactive.Rules == nil {
 		t.Error("inactive rules should be non-nil")
+	}
+
+	tailscaleScoped := ParseUFWStatus(`Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp on tailscale0       ALLOW IN    Anywhere
+41641/udp                  ALLOW IN    Anywhere
+22/tcp (v6) on tailscale0  ALLOW IN    Anywhere (v6)
+`)
+	if len(tailscaleScoped.Rules) != 3 {
+		t.Fatalf("tailscale rules len = %d, want 3", len(tailscaleScoped.Rules))
+	}
+	if tailscaleScoped.Rules[0].From != "on tailscale0" {
+		t.Errorf("ssh rule From = %q, want %q", tailscaleScoped.Rules[0].From, "on tailscale0")
+	}
+	if tailscaleScoped.Rules[1].From != "Anywhere" {
+		t.Errorf("udp rule From = %q, want Anywhere", tailscaleScoped.Rules[1].From)
+	}
+	if tailscaleScoped.Rules[2].From != "on tailscale0" {
+		t.Errorf("ssh v6 rule From = %q, want %q", tailscaleScoped.Rules[2].From, "on tailscale0")
 	}
 }
 

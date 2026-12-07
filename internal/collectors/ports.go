@@ -39,7 +39,19 @@ func IsPublicBind(addr string) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 		return ip.IsUnspecified()
 	}
+	if isMeshOrULA(ip) {
+		return false
+	}
 	return true
+}
+
+func isMeshOrULA(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil {
+		// RFC 6598 CGNAT (100.64.0.0/10), used by Tailscale and mesh VPNs.
+		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	}
+	// RFC 4193 IPv6 ULA (fc00::/7), including Tailscale fd7a:115c:a1e0::/48.
+	return len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc
 }
 
 func ParseSSOutput(output string) []models.ListeningSocket {
