@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -17,7 +18,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const maxResponseBody = 64 << 10
+const (
+	maxResponseBody = 64 << 10
+	logsPath        = "/api/v1/agent/logs"
+)
 
 type Client struct {
 	HubURL string
@@ -114,6 +118,15 @@ type SnapshotResponse struct {
 	DriftCount    int                   `json:"drift_count"`
 }
 
+type LogsRequest struct {
+	Events []models.SecurityLogEvent `json:"events"`
+}
+
+type LogsResponse struct {
+	Accepted        int `json:"accepted"`
+	FindingsCreated int `json:"findings_created"`
+}
+
 func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (EnrollResponse, error) {
 	var resp EnrollResponse
 	err := c.do(ctx, http.MethodPost, "/api/v1/ingest/enroll", false, req, &resp)
@@ -132,6 +145,24 @@ func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (Snaps
 	return resp, err
 }
 
+func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse, error) {
+	var resp LogsResponse
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return resp, fmt.Errorf("encode %s: %w", logsPath, err)
+	}
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write(raw); err != nil {
+		return resp, fmt.Errorf("compress %s: %w", logsPath, err)
+	}
+	if err := zw.Close(); err != nil {
+		return resp, fmt.Errorf("compress %s: %w", logsPath, err)
+	}
+	err = c.send(ctx, http.MethodPost, logsPath, true, &compressed, "gzip", &resp)
+	return resp, err
+}
+
 func (c *Client) do(ctx context.Context, method, path string, auth bool, payload, out any) error {
 	var body io.Reader
 	if payload != nil {
@@ -141,13 +172,19 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, payload
 		}
 		body = bytes.NewReader(raw)
 	}
+	return c.send(ctx, method, path, auth, body, "", out)
+}
 
+func (c *Client) send(ctx context.Context, method, path string, auth bool, body io.Reader, contentEncoding string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, c.HubURL+path, body)
 	if err != nil {
 		return err
 	}
-	if payload != nil {
+	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if contentEncoding != "" {
+		req.Header.Set("Content-Encoding", contentEncoding)
 	}
 	if auth {
 		if c.Token == "" {
@@ -202,13 +239,29 @@ func saveAgentToken(path, token string) error {
 	if token == "" {
 		return errors.New("empty agent token")
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".agent-token-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	tmp := f.Name()
+	defer os.Remove(tmp)
+
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

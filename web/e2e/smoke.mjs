@@ -318,6 +318,7 @@ async function run() {
     const health = await healthResponse.json()
     assert.equal(typeof health.fips_build, 'boolean', 'health.fips_build should be a boolean')
     assert.equal(typeof health.airgap_mode, 'boolean', 'health.airgap_mode should be a boolean')
+    assert.equal(health.log_driver, 'parquet', 'health.log_driver should report the parquet log store')
 
     const installScript = await fetch(`${baseURL}/install.sh`)
     assert.equal(installScript.status, 200, 'GET /install.sh should return 200')
@@ -328,9 +329,78 @@ async function run() {
     )
     assert.ok((await installScript.text()).includes('vulnfrog-agent'), 'install.sh should reference vulnfrog-agent')
 
+    // 11. Security Logs & FIM
+    await page.getByRole('link', { name: 'Logs & FIM', exact: true }).click()
+    await page.waitForURL('**/logs')
+    await page.getByRole('heading', { name: /Security Logs & File Integrity/i }).waitFor({ timeout: 10000 })
+    await page.getByText('Parquet Archive').first().waitFor({ timeout: 10000 })
+
+    const logsSection = page.locator('section', { has: page.getByRole('heading', { name: 'Event Stream' }) })
+    await logsSection.locator('tbody tr').first().waitFor({ timeout: 10000 })
+    await logsSection.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
+    await logsSection.getByText('185.220.101.47').first().waitFor({ timeout: 10000 })
+
+    await page.getByLabel('Filter by source').click()
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/logs') && r.url().includes('source=firewall') && r.status() === 200,
+      ),
+      page.getByRole('option', { name: 'Firewall' }).click(),
+    ])
+    await page.getByLabel('Filter by source').click()
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/logs') && !r.url().includes('source=') && r.status() === 200,
+      ),
+      page.getByRole('option', { name: 'All sources' }).click(),
+    ])
+
+    const logSearch = page.getByLabel('Search security logs')
+    await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/v1/logs') && r.url().includes('q=185.220.101.47') && r.status() === 200,
+      ),
+      logSearch.fill('185.220.101.47'),
+    ])
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/logs') && !r.url().includes('q=') && r.status() === 200,
+      ),
+      logSearch.fill(''),
+    ])
+
+    await logsSection.locator('tbody tr').first().locator('td:nth-child(2)').click()
+    await logsSection.getByText('Event ID', { exact: true }).first().waitFor({ timeout: 5000 })
+
+    await page.getByRole('tab', { name: /File Integrity/i }).click()
+    const fimSection = page.locator('section', { has: page.getByRole('heading', { name: 'Monitored Files' }) })
+    const fimRows = fimSection.locator('tbody')
+    await fimSection.getByText('/etc/ssh/sshd_config', { exact: true }).first().waitFor({ timeout: 10000 })
+    await fimSection.getByText('/etc/ld.so.preload', { exact: true }).first().waitFor({ timeout: 10000 })
+    await fimRows.getByText('Verified', { exact: true }).first().waitFor({ timeout: 10000 })
+    await fimRows.getByText('Hash modified', { exact: true }).first().waitFor({ timeout: 10000 })
+    assert.ok(
+      (await fimRows.getByText(/^(Modified|Alert)$/).count()) > 0,
+      'FIM should surface at least one Modified or Alert baseline',
+    )
+
+    const logsResponse = await page.request.get(`${baseURL}/api/v1/logs`)
+    assert.equal(logsResponse.status(), 200, 'GET /api/v1/logs should return 200')
+    const logsData = await logsResponse.json()
+    assert.ok(logsData.events.length > 0, 'GET /api/v1/logs should return seeded events')
+    assert.equal(logsData.stats?.driver, 'parquet', 'GET /api/v1/logs stats.driver should be parquet')
+
+    const fimResponse = await page.request.get(`${baseURL}/api/v1/fim`)
+    assert.equal(fimResponse.status(), 200, 'GET /api/v1/fim should return 200')
+    const fimData = await fimResponse.json()
+    assert.ok(fimData.entries.length > 0, 'GET /api/v1/fim should return monitored files')
+    assert.ok(fimData.summary?.monitored_files > 0, 'GET /api/v1/fim summary.monitored_files should be non-zero')
+    assert.ok(fimData.recent_changes.length > 0, 'GET /api/v1/fim should return recent changes')
+
     assert.deepEqual(errors, [], `UI smoke test encountered runtime/network errors:\n${errors.join('\n')}`)
     console.log(
-      'UI smoke test passed: all 10 routes + interactive flows (trends, inventory tabs/search, triage, enroll, compliance exports, drawers) with 0 errors.',
+      'UI smoke test passed: all 11 routes + interactive flows (trends, inventory tabs/search, triage, enroll, compliance exports, security logs, FIM, drawers) with 0 errors.',
     )
   } catch (err) {
     if (hubLogs.length > 0) {

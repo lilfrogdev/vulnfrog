@@ -1,0 +1,618 @@
+package logstore
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	defaultQueryLimit = 200
+	maxQueryLimit     = 2000
+	maxScanRows       = 50_000
+	partitionDateFmt  = "2006-01-02"
+)
+
+type parquetRow struct {
+	ID          string `parquet:"id"`
+	WorkspaceID string `parquet:"workspace_id"`
+	HostID      string `parquet:"host_id"`
+	Hostname    string `parquet:"hostname"`
+	Timestamp   int64  `parquet:"timestamp"`
+	Source      string `parquet:"source"`
+	Category    string `parquet:"category"`
+	Severity    string `parquet:"severity"`
+	Actor       string `parquet:"actor"`
+	SrcIP       string `parquet:"src_ip"`
+	Process     string `parquet:"process"`
+	Message     string `parquet:"message"`
+	FieldsJSON  string `parquet:"fields_json"`
+}
+
+type ParquetStore struct {
+	baseDir string
+	mu      sync.RWMutex
+}
+
+type writtenPartitionFile struct {
+	WorkspaceID string
+	Date        string
+	Path        string
+	Data        []byte
+}
+
+type partition struct {
+	date time.Time
+	dir  string
+}
+
+func NewParquetStore(baseDir string) (*ParquetStore, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return nil, errors.New("logstore: parquet base directory is required")
+	}
+	if err := os.MkdirAll(baseDir, 0o750); err != nil {
+		return nil, fmt.Errorf("logstore: create base directory: %w", err)
+	}
+	return &ParquetStore{baseDir: baseDir}, nil
+}
+
+func (s *ParquetStore) Driver() string { return DriverParquet }
+
+func (s *ParquetStore) Append(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) error {
+	_, err := s.appendAndListFiles(ctx, workspaceID, events)
+	return err
+}
+
+func (s *ParquetStore) appendAndListFiles(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) ([]writtenPartitionFile, error) {
+	if err := validateWorkspaceID(workspaceID); err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	grouped := make(map[string][]parquetRow)
+	for _, evt := range events {
+		if evt.Timestamp.IsZero() {
+			evt.Timestamp = now
+		}
+		evt.Timestamp = evt.Timestamp.UTC()
+		evt.WorkspaceID = workspaceID
+		if evt.ID == "" {
+			evt.ID = id.New("log")
+		}
+		date := evt.Timestamp.Format(partitionDateFmt)
+		grouped[date] = append(grouped[date], rowFromEvent(evt))
+	}
+
+	dates := make([]string, 0, len(grouped))
+	for date := range grouped {
+		dates = append(dates, date)
+	}
+	sort.Strings(dates)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	wsDir := filepath.Join(s.baseDir, workspaceID)
+	written := make([]writtenPartitionFile, 0, len(dates))
+	for _, date := range dates {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		dir := filepath.Join(wsDir, "dt="+date)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return written, fmt.Errorf("logstore: create partition: %w", err)
+		}
+		path, data, err := writePartitionFile(dir, grouped[date], now)
+		if err != nil {
+			return written, err
+		}
+		written = append(written, writtenPartitionFile{WorkspaceID: workspaceID, Date: date, Path: path, Data: data})
+	}
+	return written, nil
+}
+
+func writePartitionFile(dir string, rows []parquetRow, now time.Time) (string, []byte, error) {
+	var buf bytes.Buffer
+	writer := parquet.NewGenericWriter[parquetRow](&buf)
+	if _, err := writer.Write(rows); err != nil {
+		_ = writer.Close()
+		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
+	}
+	data := buf.Bytes()
+
+	tmp, err := os.CreateTemp(dir, ".tmp-*.parquet")
+	if err != nil {
+		return "", nil, fmt.Errorf("logstore: create temp partition: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("logstore: close temp partition: %w", err)
+	}
+	name := fmt.Sprintf("%019d-%s.parquet", now.UnixNano(), randomHex(4))
+	path := filepath.Join(dir, name)
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("logstore: commit partition: %w", err)
+	}
+	return path, data, nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func rowFromEvent(evt models.SecurityLogEvent) parquetRow {
+	fieldsJSON := "{}"
+	if len(evt.Fields) > 0 {
+		if b, err := json.Marshal(evt.Fields); err == nil {
+			fieldsJSON = string(b)
+		}
+	}
+	return parquetRow{
+		ID:          evt.ID,
+		WorkspaceID: evt.WorkspaceID,
+		HostID:      evt.HostID,
+		Hostname:    evt.Hostname,
+		Timestamp:   evt.Timestamp.UnixNano(),
+		Source:      evt.Source,
+		Category:    evt.Category,
+		Severity:    string(evt.Severity),
+		Actor:       evt.Actor,
+		SrcIP:       evt.SrcIP,
+		Process:     evt.Process,
+		Message:     evt.Message,
+		FieldsJSON:  fieldsJSON,
+	}
+}
+
+func eventFromRow(row parquetRow) models.SecurityLogEvent {
+	evt := models.SecurityLogEvent{
+		ID:          row.ID,
+		WorkspaceID: row.WorkspaceID,
+		HostID:      row.HostID,
+		Hostname:    row.Hostname,
+		Timestamp:   time.Unix(0, row.Timestamp).UTC(),
+		Source:      row.Source,
+		Category:    row.Category,
+		Severity:    models.Severity(row.Severity),
+		Actor:       row.Actor,
+		SrcIP:       row.SrcIP,
+		Process:     row.Process,
+		Message:     row.Message,
+	}
+	if row.FieldsJSON != "" && row.FieldsJSON != "null" {
+		fields := make(map[string]string)
+		if err := json.Unmarshal([]byte(row.FieldsJSON), &fields); err == nil && len(fields) > 0 {
+			evt.Fields = fields
+		}
+	}
+	return evt
+}
+
+func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error) {
+	result := models.LogQueryResult{Events: []models.SecurityLogEvent{}}
+	if err := validateWorkspaceID(workspaceID); err != nil {
+		return result, err
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = defaultQueryLimit
+	}
+	if limit > maxQueryLimit {
+		limit = maxQueryLimit
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	partitions, err := s.listPartitions(workspaceID)
+	if err != nil {
+		return result, err
+	}
+
+	var sinceDate, untilDate time.Time
+	if !q.Since.IsZero() {
+		sinceDate = utcDate(q.Since)
+	}
+	if !q.Until.IsZero() {
+		untilDate = utcDate(q.Until)
+	}
+
+	needle := strings.ToLower(q.Query)
+	matched := make([]models.SecurityLogEvent, 0, 64)
+	total := 0
+	scanned := 0
+
+scan:
+	for _, part := range partitions {
+		if !sinceDate.IsZero() && part.date.Before(sinceDate) {
+			continue
+		}
+		if !untilDate.IsZero() && part.date.After(untilDate) {
+			continue
+		}
+		files, err := partitionFiles(part.dir)
+		if err != nil {
+			return result, err
+		}
+		for _, path := range files {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			if scanned >= maxScanRows {
+				break scan
+			}
+			n, err := scanPartitionFile(path, func(row parquetRow) {
+				if !matchesQuery(row, q, needle) {
+					return
+				}
+				total++
+				matched = append(matched, eventFromRow(row))
+			}, maxScanRows-scanned)
+			scanned += n
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return result, ctxErr
+				}
+				continue // skip corrupt partition files
+			}
+		}
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Timestamp.Equal(matched[j].Timestamp) {
+			return matched[i].ID > matched[j].ID
+		}
+		return matched[i].Timestamp.After(matched[j].Timestamp)
+	})
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+
+	stats, err := s.statsLocked(ctx, workspaceID)
+	if err != nil {
+		return result, err
+	}
+	result.Events = matched
+	result.Total = total
+	result.Stats = stats
+	return result, nil
+}
+
+func scanPartitionFile(path string, visit func(parquetRow), budget int) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("logstore: open partition: %w", err)
+	}
+	defer f.Close()
+
+	reader := parquet.NewGenericReader[parquetRow](f)
+	defer reader.Close()
+
+	buf := make([]parquetRow, 512)
+	scanned := 0
+	for scanned < budget {
+		want := len(buf)
+		if remaining := budget - scanned; remaining < want {
+			want = remaining
+		}
+		n, err := reader.Read(buf[:want])
+		for i := 0; i < n; i++ {
+			visit(buf[i])
+		}
+		scanned += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return scanned, fmt.Errorf("logstore: read partition: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return scanned, nil
+}
+
+func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
+	if q.HostID != "" && row.HostID != q.HostID {
+		return false
+	}
+	if q.Source != "" && !strings.EqualFold(row.Source, q.Source) {
+		return false
+	}
+	if q.Category != "" && !strings.EqualFold(row.Category, q.Category) {
+		return false
+	}
+	if q.Severity != "" && !strings.EqualFold(row.Severity, string(q.Severity)) {
+		return false
+	}
+	ts := time.Unix(0, row.Timestamp).UTC()
+	if !q.Since.IsZero() && ts.Before(q.Since) {
+		return false
+	}
+	if !q.Until.IsZero() && ts.After(q.Until) {
+		return false
+	}
+	if needle == "" {
+		return true
+	}
+	haystack := strings.ToLower(strings.Join([]string{
+		row.Message, row.Actor, row.SrcIP, row.Process, row.Hostname, row.Category, row.Source,
+	}, "\x00"))
+	if strings.Contains(haystack, needle) {
+		return true
+	}
+	if row.FieldsJSON == "" || row.FieldsJSON == "null" {
+		return false
+	}
+	var fields map[string]string
+	if err := json.Unmarshal([]byte(row.FieldsJSON), &fields); err != nil {
+		return false
+	}
+	for _, value := range fields {
+		if strings.Contains(strings.ToLower(value), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ParquetStore) Stats(ctx context.Context, workspaceID string) (models.LogStoreStats, error) {
+	if err := validateWorkspaceID(workspaceID); err != nil {
+		return models.LogStoreStats{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.statsLocked(ctx, workspaceID)
+}
+
+func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (models.LogStoreStats, error) {
+	stats := models.LogStoreStats{Driver: DriverParquet}
+	partitions, err := s.listPartitions(workspaceID)
+	if err != nil {
+		return stats, err
+	}
+	stats.PartitionCount = len(partitions)
+
+	for _, part := range partitions {
+		files, err := partitionFiles(part.dir)
+		if err != nil {
+			return stats, err
+		}
+		for _, path := range files {
+			info, err := os.Stat(path)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return stats, fmt.Errorf("logstore: stat partition: %w", err)
+			}
+			stats.DiskBytes += info.Size()
+			rows, minTS, maxTS, ok, err := parquetFileStats(path)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return stats, ctxErr
+				}
+				continue // skip corrupt partition files
+			}
+			stats.TotalEvents += rows
+			if !ok {
+				continue
+			}
+			oldest := time.Unix(0, minTS).UTC()
+			newest := time.Unix(0, maxTS).UTC()
+			if stats.OldestTimestamp == nil || oldest.Before(*stats.OldestTimestamp) {
+				stats.OldestTimestamp = &oldest
+			}
+			if stats.NewestTimestamp == nil || newest.After(*stats.NewestTimestamp) {
+				stats.NewestTimestamp = &newest
+			}
+		}
+	}
+	return stats, nil
+}
+
+func parquetFileStats(path string) (rows, minTS, maxTS int64, ok bool, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, 0, false, fmt.Errorf("logstore: open partition: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return 0, 0, 0, false, fmt.Errorf("logstore: stat partition: %w", err)
+	}
+	pf, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		return 0, 0, 0, false, fmt.Errorf("logstore: open parquet metadata: %w", err)
+	}
+	rows = pf.NumRows()
+	for _, rg := range pf.Metadata().RowGroups {
+		for _, col := range rg.Columns {
+			colPath := col.MetaData.PathInSchema
+			if len(colPath) == 0 || colPath[len(colPath)-1] != "timestamp" {
+				continue
+			}
+			lo, hi, found := columnTimestampBounds(col.MetaData.Statistics)
+			if !found {
+				continue
+			}
+			if !ok || lo < minTS {
+				minTS = lo
+			}
+			if !ok || hi > maxTS {
+				maxTS = hi
+			}
+			ok = true
+		}
+	}
+	if !ok && rows > 0 {
+		read, readErr := parquet.ReadFile[parquetRow](path)
+		if readErr != nil {
+			return 0, 0, 0, false, fmt.Errorf("logstore: read timestamps: %w", readErr)
+		}
+		for i, row := range read {
+			if i == 0 || row.Timestamp < minTS {
+				minTS = row.Timestamp
+			}
+			if i == 0 || row.Timestamp > maxTS {
+				maxTS = row.Timestamp
+			}
+		}
+		ok = len(read) > 0
+	}
+	return rows, minTS, maxTS, ok, nil
+}
+
+func columnTimestampBounds(stats format.Statistics) (int64, int64, bool) {
+	for _, b := range [][2][]byte{{stats.MinValue, stats.MaxValue}, {stats.Min, stats.Max}} {
+		if len(b[0]) >= 8 && len(b[1]) >= 8 {
+			return int64(binary.LittleEndian.Uint64(b[0][:8])), int64(binary.LittleEndian.Uint64(b[1][:8])), true
+		}
+	}
+	return 0, 0, false
+}
+
+func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
+
+	workspaces, err := os.ReadDir(s.baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("logstore: list workspaces: %w", err)
+	}
+
+	deleted := 0
+	for _, wsEntry := range workspaces {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		if !wsEntry.IsDir() || validateWorkspaceID(wsEntry.Name()) != nil {
+			continue
+		}
+		wsDir := filepath.Join(s.baseDir, wsEntry.Name())
+		entries, err := os.ReadDir(wsDir)
+		if err != nil {
+			return deleted, fmt.Errorf("logstore: list partitions: %w", err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "dt=") {
+				continue
+			}
+			date, err := time.Parse(partitionDateFmt, strings.TrimPrefix(entry.Name(), "dt="))
+			if err != nil {
+				continue
+			}
+			if !date.Before(cutoff) {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(wsDir, entry.Name())); err != nil {
+				return deleted, fmt.Errorf("logstore: prune partition: %w", err)
+			}
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+func (s *ParquetStore) Close() error { return nil }
+
+func (s *ParquetStore) listPartitions(workspaceID string) ([]partition, error) {
+	wsDir := filepath.Join(s.baseDir, workspaceID)
+	entries, err := os.ReadDir(wsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("logstore: list partitions: %w", err)
+	}
+	partitions := make([]partition, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "dt=") {
+			continue
+		}
+		date, err := time.Parse(partitionDateFmt, strings.TrimPrefix(entry.Name(), "dt="))
+		if err != nil {
+			continue
+		}
+		partitions = append(partitions, partition{date: date, dir: filepath.Join(wsDir, entry.Name())})
+	}
+	sort.Slice(partitions, func(i, j int) bool {
+		return partitions[i].date.After(partitions[j].date)
+	})
+	return partitions, nil
+}
+
+func partitionFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("logstore: list partition files: %w", err)
+	}
+	files := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".parquet") {
+			continue
+		}
+		files = append(files, filepath.Join(dir, entry.Name()))
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(files)))
+	return files, nil
+}
+
+func utcDate(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}

@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, and drift; export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), and read-only file integrity (FIM) baselines; export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -8,14 +8,17 @@ description: Query and triage a self-hosted Vulnfrog security hub over Streamabl
 Vulnfrog is a self-hosted Linux server security posture hub. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
-active services, running processes, TLS certificates, and compliance posture
+active services, running processes, TLS certificates, compliance posture
 (FIPS 140-3, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync,
-automatic updates). The hub correlates that data into findings, attack paths,
-drift events, alerts, CVE triage, NIST SP 800-53 Rev 5 control status with
-FedRAMP ConMon SLAs, POA&M exports, and a fleet posture score.
+automatic updates), SHA-256 file integrity baselines, and — when log shipping is
+opted in — security log events. The hub correlates that data into findings,
+attack paths, drift events, alerts, CVE triage, NIST SP 800-53 Rev 5 control
+status with FedRAMP ConMon SLAs, POA&M exports, a queryable security log
+archive, and a fleet posture score.
 
 Use this skill when the user asks about server exposure, security findings, host
-drift, hardening, or Vulnfrog itself.
+drift, hardening, SSH brute-force or firewall activity, tampering with critical
+files, or Vulnfrog itself.
 
 ## Connect
 
@@ -79,6 +82,9 @@ Keep keys out of shell history, logs, and committed files.
 - Vulnfrog's MCP server is a control plane for posture data. It does **not**
   execute commands on monitored hosts. Apply remediation through your normal
   SSH, configuration-management, or IaC path.
+- Security logs come from an opt-in agent collector and live in an external log
+  store. FIM returns SHA-256 and metadata only, never file contents. Neither
+  tool runs commands on a host.
 - After remediation, the agent reports again on its collection interval (default
   `5m`). Do not claim a fix is verified until a newer snapshot or drift event
   shows it.
@@ -103,6 +109,8 @@ Keep keys out of shell history, logs, and committed files.
 | `get_host_drift` | read | Recent changes between snapshots | `host_id`, `limit?` |
 | `get_compliance_summary` | read | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
 | `export_poam` | read | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
+| `query_security_logs` | read | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
+| `get_fim_status` | read | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
 | `create_enrollment_token` | write | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
 | `suppress_finding` | write | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | write | Reopen a suppressed finding | `fingerprint` |
@@ -112,8 +120,12 @@ Keep keys out of shell history, logs, and committed files.
 | `update_policy` | write | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`) |
 
 Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
-`cve`, `tls`, `compliance`. Severities: `critical`, `high`, `medium`, `low`, `info`.
-Statuses: `open`, `suppressed`, `resolved`.
+`cve`, `tls`, `compliance`, `fim`, `logs`. Severities: `critical`, `high`,
+`medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
+
+The server exposes 18 tools: 13 `read` and 5 `write`. `query_security_logs` and
+`get_fim_status` are read-only; the write surface is enrollment, suppressions,
+alert channels, and policy.
 
 ## Triage workflow
 
@@ -125,7 +137,8 @@ Statuses: `open`, `suppressed`, `resolved`.
    matches the user's alerting and severity thresholds.
 4. **Deep-dive the risky hosts.** For each priority host, call
    `get_host_detail`, then `get_attack_surface`, `list_findings`, and
-   `get_host_drift`.
+   `get_host_drift`. Add `query_security_logs` when the question is
+   event-driven and `get_fim_status` when integrity is in scope.
 5. **Check freshness before acting.** Confirm `last_heartbeat_at`,
    `last_snapshot_at`, and collector errors. If the host is offline or data is
    stale, say so and do not recommend changes based on old evidence.
@@ -211,6 +224,53 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 6. For air-gapped hubs, advisory and KEV/EPSS data comes from the offline
    bundle. Confirm the bundle is current before treating KEV flags or SLA
    urgency as authoritative.
+
+## Security logs & file integrity
+
+Log shipping is opt-in. If `query_security_logs` returns no events, say that
+collection may be disabled or outside retention — never report "no attack" from
+an empty archive. Correlate archived events with FIM status, findings, and
+drift rather than trusting a single source.
+
+### SSH brute-force bursts
+
+1. Call `query_security_logs` with `source: "auth"` (or
+   `category: "ssh_failed"`) for the affected host and window. Page with
+   `limit` and narrow with `q` for a username or source IP.
+2. Group by `src_ip` and `actor`. Look for many `ssh_failed` events from one
+   source, then search for a later `ssh_accepted` from the same IP or a new
+   actor. Failures alone are noise; a failure burst followed by success is the
+   escalation signal.
+3. Check `source: "firewall"` / `category: "firewall_block"` to see whether the
+   firewall blocked the source, and `source: "auditd"` for sudo or user changes
+   after a successful login.
+4. Confirm host posture with `get_host_detail` and `list_findings` (`ssh`,
+   `exposure`): password auth, root login, exposed SSH port, missing rate
+   limits.
+5. Recommend rate limiting or source blocking at the firewall, key-only auth,
+   and disabling root/password login — lockout-safe rules apply. Verify with
+   newer `ssh_failed`/`ssh_accepted` events after the change.
+
+### FIM tampering
+
+1. Call `get_fim_status` and read `summary` plus `entries`. Prioritize
+   `alert`, then `modified`, then `missing` statuses and the `recent_changes`
+   list.
+2. Treat `/etc/ld.so.preload` as suspicious whenever it exists: it forces an
+   arbitrary library into every process and is a common rootkit or credential
+   interceptor. Treat unexpected changes to `/etc/ssh/sshd_config`,
+   `/etc/sudoers`, PAM configs, `authorized_keys`, `crontab`, and
+   `sysctl.conf` as persistence candidates.
+3. Correlate with `query_security_logs` (`source: "fim"`,
+   `category: "fim_change"`) and `get_host_drift` to establish what changed and
+   when.
+4. Vulnfrog stores SHA-256 and metadata only — it never returns file contents.
+   Do not claim to know what a changed file contains from Vulnfrog data.
+   Inspect the host through your own SSH or IR path, preserve evidence, and
+   compare the hash against the package or golden-image baseline.
+5. A hash match is not proof of safety on a compromised host (an attacker can
+   also alter the baseline). Verify from an independent vantage point and
+   re-check after remediation with the next snapshot.
 
 ## Lockout-safe remediation
 

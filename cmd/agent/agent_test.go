@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -402,5 +406,222 @@ func TestNewClientHandlesNonTransportDefault(t *testing.T) {
 	}
 	if transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
 		t.Error("insecure TLS config not applied to cloned transport")
+	}
+}
+
+func TestClientSubmitLogs(t *testing.T) {
+	want := LogsResponse{Accepted: 1, FindingsCreated: 1}
+	srv, requests := captureServer(t, http.StatusOK, want)
+	client := NewClient(srv.URL, "secret-token", false)
+
+	req := LogsRequest{Events: []models.SecurityLogEvent{{
+		Timestamp: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+		Source:    "auth",
+		Category:  "ssh_failed",
+		Severity:  models.SeverityMedium,
+		Actor:     "bob",
+		SrcIP:     "10.0.0.9",
+		Message:   "Failed password for invalid user bob from 10.0.0.9 port 2222 ssh2",
+	}}}
+	got, err := client.SubmitLogs(context.Background(), req)
+	if err != nil {
+		t.Fatalf("SubmitLogs() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("SubmitLogs() = %+v, want %+v", got, want)
+	}
+
+	captured := <-requests
+	if captured.method != http.MethodPost {
+		t.Errorf("method = %s, want POST", captured.method)
+	}
+	if captured.path != "/api/v1/agent/logs" {
+		t.Errorf("path = %s, want /api/v1/agent/logs", captured.path)
+	}
+	if ct := captured.header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	if ce := captured.header.Get("Content-Encoding"); ce != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip", ce)
+	}
+	if auth := captured.header.Get("Authorization"); auth != "Bearer secret-token" {
+		t.Errorf("Authorization = %q, want Bearer secret-token", auth)
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(captured.body))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	var sent LogsRequest
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		t.Fatalf("decode gzip body: %v", err)
+	}
+	if !reflect.DeepEqual(sent, req) {
+		t.Fatalf("sent request = %+v, want %+v", sent, req)
+	}
+}
+
+func TestClientSubmitLogsRequiresToken(t *testing.T) {
+	client := NewClient("http://127.0.0.1:1", "", false)
+	if _, err := client.SubmitLogs(context.Background(), LogsRequest{}); err == nil {
+		t.Fatal("SubmitLogs() error = nil, want missing token error")
+	}
+}
+
+const testAuthLine = "Dec  6 12:00:00 web-01 sshd[123]: Failed password for invalid user bob from 10.0.0.9 port 2222 ssh2\n"
+
+func testLogOptions(t *testing.T) (collectors.LogCollectorOptions, string) {
+	t.Helper()
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "auth.log")
+	if err := os.WriteFile(authPath, []byte(testAuthLine), 0o600); err != nil {
+		t.Fatalf("write auth log: %v", err)
+	}
+	cursorPath := filepath.Join(dir, "logs.cursor.json")
+	missing := filepath.Join(dir, "missing.log")
+	return collectors.LogCollectorOptions{
+		CursorPath:    cursorPath,
+		AuthLogPaths:  []string{authPath},
+		AuditLogPaths: []string{missing},
+		FirewallPaths: []string{missing},
+	}, cursorPath
+}
+
+func TestCollectAndShipLogsPersistsCursorOnSuccess(t *testing.T) {
+	opts, cursorPath := testLogOptions(t)
+	var submissions int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&submissions, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(LogsResponse{Accepted: 1})
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "secret-token", false)
+
+	if err := collectAndShipLogs(context.Background(), config.DefaultAgentConfig(), client, opts); err != nil {
+		t.Fatalf("collectAndShipLogs() error = %v", err)
+	}
+	if got := atomic.LoadInt32(&submissions); got != 1 {
+		t.Fatalf("submissions = %d, want 1", got)
+	}
+
+	cursor, err := collectors.LoadLogCursor(cursorPath)
+	if err != nil {
+		t.Fatalf("LoadLogCursor() error = %v", err)
+	}
+	entry, ok := cursor.Files[opts.AuthLogPaths[0]]
+	if !ok || entry.Offset <= 0 {
+		t.Fatalf("cursor entry = %+v, want positive offset for %s", entry, opts.AuthLogPaths[0])
+	}
+
+	if err := collectAndShipLogs(context.Background(), config.DefaultAgentConfig(), client, opts); err != nil {
+		t.Fatalf("second collectAndShipLogs() error = %v", err)
+	}
+	if got := atomic.LoadInt32(&submissions); got != 1 {
+		t.Fatalf("submissions after consumed cursor = %d, want 1", got)
+	}
+}
+
+func TestCollectAndShipLogsKeepsCursorOnServerError(t *testing.T) {
+	opts, cursorPath := testLogOptions(t)
+	var submissions int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&submissions, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"boom"}`))
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "secret-token", false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := collectAndShipLogs(ctx, config.DefaultAgentConfig(), client, opts); err == nil {
+		t.Fatal("collectAndShipLogs() error = nil, want HTTP 500 failure")
+	}
+	if got := atomic.LoadInt32(&submissions); got == 0 {
+		t.Fatal("server received no submissions, want at least one attempt")
+	}
+	if _, err := os.Stat(cursorPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cursor file err = %v, want not-exist (events must be retried)", err)
+	}
+
+	// Cursor must remain empty so the next tick re-reads and re-ships the events.
+	cursor, err := collectors.LoadLogCursor(cursorPath)
+	if err != nil {
+		t.Fatalf("LoadLogCursor() error = %v", err)
+	}
+	if len(cursor.Files) != 0 {
+		t.Fatalf("cursor files = %+v, want empty", cursor.Files)
+	}
+}
+
+func TestRunFlagsOptIn(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.LogsInterval = 0
+	rv.apply(fs, &cfg)
+	if cfg.LogsEnabled {
+		t.Error("LogsEnabled = true by default, want false")
+	}
+	if cfg.LogsInterval != time.Minute {
+		t.Errorf("LogsInterval = %s, want 1m", cfg.LogsInterval)
+	}
+	wantCursor := filepath.Join(filepath.Dir(defaultStateFile), "logs.cursor.json")
+	if cfg.LogCursorFile != wantCursor {
+		t.Errorf("LogCursorFile = %q, want %q", cfg.LogCursorFile, wantCursor)
+	}
+
+	fs2, rv2 := newRunFlagSet()
+	err := fs2.Parse([]string{
+		"--enable-logs",
+		"--fim-paths", "/etc/app.conf,/opt/app.conf",
+		"--logs-interval", "5s",
+		"--log-cursor", "/tmp/cursor.json",
+		"--state-file", "/tmp/state.token",
+	})
+	if err != nil {
+		t.Fatalf("parse opt-in flags: %v", err)
+	}
+	cfg2 := config.DefaultAgentConfig()
+	rv2.apply(fs2, &cfg2)
+	if !cfg2.LogsEnabled {
+		t.Error("LogsEnabled = false after --enable-logs, want true")
+	}
+	if cfg2.LogsInterval != 5*time.Second {
+		t.Errorf("LogsInterval = %s, want 5s", cfg2.LogsInterval)
+	}
+	if cfg2.LogCursorFile != "/tmp/cursor.json" {
+		t.Errorf("LogCursorFile = %q, want /tmp/cursor.json", cfg2.LogCursorFile)
+	}
+	if want := []string{"/etc/app.conf", "/opt/app.conf"}; !reflect.DeepEqual(cfg2.FIMPaths, want) {
+		t.Errorf("FIMPaths = %v, want %v", cfg2.FIMPaths, want)
+	}
+}
+
+func TestRunFlagsPreserveConfigWhenUnset(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse([]string{"--state-file", ""}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.FIMPaths = []string{"/etc/from-config"}
+	cfg.LogsEnabled = true
+	cfg.LogCursorFile = "/var/lib/vulnfrog/configured.cursor.json"
+	rv.apply(fs, &cfg)
+	if !reflect.DeepEqual(cfg.FIMPaths, []string{"/etc/from-config"}) {
+		t.Errorf("FIMPaths = %v, want config value preserved", cfg.FIMPaths)
+	}
+	if !cfg.LogsEnabled {
+		t.Error("LogsEnabled = false, want config value preserved")
+	}
+	if cfg.LogCursorFile != "/var/lib/vulnfrog/configured.cursor.json" {
+		t.Errorf("LogCursorFile = %q, want config value preserved", cfg.LogCursorFile)
 	}
 }

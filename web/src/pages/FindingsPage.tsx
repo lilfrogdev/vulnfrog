@@ -43,6 +43,8 @@ const CATEGORY_OPTIONS: FindingCategory[] = [
   'cve',
   'tls',
   'compliance',
+  'fim',
+  'logs',
 ]
 
 function absoluteTime(iso: string): string {
@@ -190,11 +192,8 @@ export function FindingsPage({
         </div>
       ) : null}
 
-      {loading && findings.length === 0 ? (
-        <TableSkeleton />
-      ) : (
-        <>
-          <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5">
+      <>
+        <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
                 <Search
@@ -333,7 +332,9 @@ export function FindingsPage({
             </div>
           </div>
 
-          {findings.length === 0 && !error ? (
+          {loading && findings.length === 0 ? (
+            <TableSkeleton />
+          ) : findings.length === 0 && !error ? (
             <EmptyState
               icon={<ShieldCheck className="h-5 w-5" strokeWidth={1.75} />}
               title={filtersActive ? 'No findings match these filters' : 'No open findings'}
@@ -484,8 +485,7 @@ export function FindingsPage({
               </div>
             </div>
           )}
-        </>
-      )}
+      </>
     </div>
   )
 }

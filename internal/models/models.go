@@ -50,6 +50,8 @@ const (
 	CategoryCVE        FindingCategory = "cve"
 	CategoryTLS        FindingCategory = "tls"
 	CategoryCompliance FindingCategory = "compliance"
+	CategoryFIM        FindingCategory = "fim"
+	CategoryLogs       FindingCategory = "logs"
 )
 
 const (
@@ -167,6 +169,7 @@ type SnapshotFacts struct {
 	Services          []ServiceInfo          `json:"services,omitempty"`
 	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
 	Compliance        *CompliancePosture     `json:"compliance,omitempty"`
+	FIM               []FIMEntry             `json:"fim,omitempty"`
 	SnapshotMode      string                 `json:"snapshot_mode,omitempty"`
 	InventoryHash     string                 `json:"inventory_hash,omitempty"`
 	Collectors        []CollectorStatus      `json:"collectors,omitempty"`
@@ -733,4 +736,102 @@ type ComplianceSummary struct {
 	SLAItems         []ComplianceSLAItem              `json:"sla_items"`
 	HostMatrix       []ComplianceHostMatrixRow        `json:"host_matrix"`
 	GeneratedAt      time.Time                        `json:"generated_at"`
+}
+
+type FIMEntry struct {
+	Path          string    `json:"path"`
+	SHA256        string    `json:"sha256,omitempty"`
+	Size          int64     `json:"size"`
+	Mode          string    `json:"mode,omitempty"`
+	UID           int       `json:"uid"`
+	GID           int       `json:"gid"`
+	ModTime       time.Time `json:"mod_time,omitempty"`
+	Exists        bool      `json:"exists"`
+	MissingReason string    `json:"missing_reason,omitempty"`
+}
+
+type SecurityLogEvent struct {
+	ID          string            `json:"id"`
+	WorkspaceID string            `json:"workspace_id"`
+	HostID      string            `json:"host_id"`
+	Hostname    string            `json:"hostname"`
+	Timestamp   time.Time         `json:"timestamp"`
+	Source      string            `json:"source"`
+	Category    string            `json:"category"`
+	Severity    Severity          `json:"severity"`
+	Actor       string            `json:"actor,omitempty"`
+	SrcIP       string            `json:"src_ip,omitempty"`
+	Process     string            `json:"process,omitempty"`
+	Message     string            `json:"message"`
+	Fields      map[string]string `json:"fields,omitempty"`
+}
+
+type LogQuery struct {
+	HostID   string    `json:"host_id,omitempty"`
+	Source   string    `json:"source,omitempty"`
+	Category string    `json:"category,omitempty"`
+	Severity Severity  `json:"severity,omitempty"`
+	Query    string    `json:"q,omitempty"`
+	Since    time.Time `json:"since,omitempty"`
+	Until    time.Time `json:"until,omitempty"`
+	Limit    int       `json:"limit,omitempty"`
+}
+
+type LogStoreStats struct {
+	Driver          string     `json:"driver"`
+	TotalEvents     int64      `json:"total_events"`
+	PartitionCount  int        `json:"partition_count"`
+	DiskBytes       int64      `json:"disk_bytes"`
+	OldestTimestamp *time.Time `json:"oldest_timestamp,omitempty"`
+	NewestTimestamp *time.Time `json:"newest_timestamp,omitempty"`
+}
+
+type LogQueryResult struct {
+	Events []SecurityLogEvent `json:"events"`
+	Total  int                `json:"total"`
+	Stats  LogStoreStats      `json:"stats"`
+}
+
+type FIMFileStatus struct {
+	HostID        string     `json:"host_id"`
+	Hostname      string     `json:"hostname"`
+	Path          string     `json:"path"`
+	SHA256        string     `json:"sha256,omitempty"`
+	Size          int64      `json:"size"`
+	Mode          string     `json:"mode,omitempty"`
+	UID           int        `json:"uid"`
+	GID           int        `json:"gid"`
+	ModTime       *time.Time `json:"mod_time,omitempty"`
+	Exists        bool       `json:"exists"`
+	MissingReason string     `json:"missing_reason,omitempty"`
+	Status        string     `json:"status"`
+	LastChange    string     `json:"last_change,omitempty"`
+}
+
+type FIMHostSummary struct {
+	HostID         string     `json:"host_id"`
+	Hostname       string     `json:"hostname"`
+	HostStatus     HostStatus `json:"host_status"`
+	MonitoredFiles int        `json:"monitored_files"`
+	VerifiedFiles  int        `json:"verified_files"`
+	ChangedFiles   int        `json:"changed_files"`
+	AlertFiles     int        `json:"alert_files"`
+	MissingFiles   int        `json:"missing_files"`
+	LastCheckedAt  *time.Time `json:"last_checked_at,omitempty"`
+}
+
+type FIMSummary struct {
+	TotalHosts     int `json:"total_hosts"`
+	MonitoredFiles int `json:"monitored_files"`
+	VerifiedFiles  int `json:"verified_files"`
+	ChangedFiles   int `json:"changed_files"`
+	AlertFiles     int `json:"alert_files"`
+	RecentChanges  int `json:"recent_changes"`
+}
+
+type FIMStatusResponse struct {
+	Summary       FIMSummary       `json:"summary"`
+	Hosts         []FIMHostSummary `json:"hosts"`
+	Entries       []FIMFileStatus  `json:"entries"`
+	RecentChanges []DriftEvent     `json:"recent_changes"`
 }

@@ -50,7 +50,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"demo_mode":   s.demoMode,
 		"fips_build":  version.IsFIPS(),
 		"airgap_mode": s.airgapMode,
+		"log_driver":  s.logDriver(),
 	})
+}
+
+func (s *Server) logDriver() string {
+	if s.logStore == nil {
+		return "none"
+	}
+	return s.logStore.Driver()
 }
 
 func (s *Server) enrichFindings(findings []models.Finding) {

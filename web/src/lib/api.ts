@@ -9,12 +9,14 @@ import type {
   CreateEnrollmentTokenResponse,
   DriftEvent,
   EnrollmentToken,
+  FIMStatusResponse,
   Finding,
   FleetOverview,
   Host,
   HostDetailResponse,
   InventoryResponseMap,
   InventoryType,
+  LogQueryResult,
   Policy,
   Severity,
   FindingStatus,
@@ -39,11 +41,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(path, {
       credentials: 'include',
+      ...init,
       headers: {
         'Content-Type': 'application/json',
         ...(init?.headers ?? {}),
       },
-      ...init,
     })
   } catch {
     throw new APIError(0, 'Cannot reach Vulnfrog hub — make sure vulnfrog-hub is running.')
@@ -206,4 +208,32 @@ export const api = {
     request<TrendsResponse>(`/api/v1/trends?range=${encodeURIComponent(range)}`),
 
   complianceSummary: () => request<ComplianceSummary>('/api/v1/compliance/summary'),
+
+  queryLogs: (params?: {
+    host_id?: string
+    source?: string
+    category?: string
+    severity?: Severity | ''
+    q?: string
+    since?: string
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    if (params?.source) qs.set('source', params.source)
+    if (params?.category) qs.set('category', params.category)
+    if (params?.severity) qs.set('severity', params.severity)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.since) qs.set('since', params.since)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<LogQueryResult>(`/api/v1/logs${suffix}`)
+  },
+
+  getFIMStatus: (params?: { host_id?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<FIMStatusResponse>(`/api/v1/fim${suffix}`)
+  },
 }

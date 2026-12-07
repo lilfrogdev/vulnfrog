@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -376,6 +378,106 @@ func TestSeedIsIdempotent(t *testing.T) {
 	}
 	if driftAfter != driftBefore {
 		t.Fatalf("drift after = %d, want %d", driftAfter, driftBefore)
+	}
+}
+
+func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
+	ctx := context.Background()
+	st, authenticator := newTestSeed(t)
+	logs, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+
+	result, err := Seed(ctx, st, authenticator, logs)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if !result.Seeded {
+		t.Fatal("expected Seeded=true on first run")
+	}
+
+	hosts, err := st.ListHosts(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list hosts: %v", err)
+	}
+	apiHost := hostByName(t, hosts, "prod-api-1")
+	db01 := hostByName(t, hosts, "db-01")
+
+	apiFindings := findingsFor(t, st, apiHost.ID)
+	var ldFinding, sshFinding bool
+	for _, finding := range apiFindings {
+		switch {
+		case finding.RuleID == analyzer.RuleFIMLdSoPreloadPresent:
+			ldFinding = finding.Severity == models.SeverityCritical
+		case finding.RuleID == analyzer.RuleFIMCriticalFileChanged && finding.Evidence["path"] == "/etc/ssh/sshd_config":
+			sshFinding = true
+		}
+	}
+	if !ldFinding {
+		t.Fatalf("prod-api-1 missing critical %s finding: %+v", analyzer.RuleFIMLdSoPreloadPresent, apiFindings)
+	}
+	if !sshFinding {
+		t.Fatalf("prod-api-1 missing %s for /etc/ssh/sshd_config: %+v", analyzer.RuleFIMCriticalFileChanged, apiFindings)
+	}
+	if !hasRule(apiFindings, analyzer.RuleLogsSSHBruteforce) {
+		t.Fatalf("prod-api-1 missing %s finding: %+v", analyzer.RuleLogsSSHBruteforce, apiFindings)
+	}
+
+	apiDrift := driftEventsFor(t, st, apiHost.ID)
+	if !hasDrift(apiDrift, "fim_modified", "/etc/ssh/sshd_config") {
+		t.Fatalf("prod-api-1 missing fim_modified drift: %+v", apiDrift)
+	}
+	if !hasDrift(apiDrift, "fim_added", "/etc/ld.so.preload") {
+		t.Fatalf("prod-api-1 missing fim_added drift: %+v", apiDrift)
+	}
+
+	if db01.PostureScore != 100 {
+		t.Fatalf("db-01 posture = %d, want 100", db01.PostureScore)
+	}
+	if findings := findingsFor(t, st, db01.ID); len(findings) != 0 {
+		t.Fatalf("db-01 findings = %d, want 0", len(findings))
+	}
+
+	snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, db01.ID, 10)
+	if err != nil {
+		t.Fatalf("list db-01 snapshots: %v", err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("db-01 snapshots = %d, want 2", len(snaps))
+	}
+	if len(snaps[0].Facts.FIM) == 0 || len(snaps[1].Facts.FIM) == 0 {
+		t.Fatalf("db-01 FIM not populated: prev=%d curr=%d", len(snaps[1].Facts.FIM), len(snaps[0].Facts.FIM))
+	}
+	if !reflect.DeepEqual(snaps[0].Facts.FIM, snaps[1].Facts.FIM) {
+		t.Fatal("db-01 prev and curr FIM must be identical")
+	}
+	var ldClean bool
+	for _, entry := range snaps[0].Facts.FIM {
+		if entry.Path == "/etc/ld.so.preload" {
+			ldClean = !entry.Exists && entry.MissingReason == "not_found"
+		}
+	}
+	if !ldClean {
+		t.Fatal("db-01 /etc/ld.so.preload must be absent with missing_reason=not_found")
+	}
+
+	query, err := logs.Query(ctx, models.DefaultWorkspaceID, models.LogQuery{Limit: 500})
+	if err != nil {
+		t.Fatalf("query log store: %v", err)
+	}
+	if query.Stats.TotalEvents <= 15 {
+		t.Fatalf("log store total events = %d, want > 15", query.Stats.TotalEvents)
+	}
+	sources := map[string]bool{}
+	for _, event := range query.Events {
+		sources[event.Source] = true
+	}
+	for _, want := range []string{"auth", "firewall", "auditd", "fim"} {
+		if !sources[want] {
+			t.Fatalf("log store missing %q events, sources = %v", want, sources)
+		}
 	}
 }
 

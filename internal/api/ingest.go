@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -202,6 +203,9 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 			((req.Facts.Compliance == nil && mode == models.SnapshotModeFast) || collectorFailed(req.Facts.Collectors, "compliance")) {
 			req.Facts.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
 		}
+		if len(req.Facts.FIM) == 0 && len(prev.Facts.FIM) > 0 && collectorFailed(req.Facts.Collectors, "fim") {
+			req.Facts.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
+		}
 	}
 
 	collectedAt := req.CollectedAt
@@ -247,6 +251,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	host.Tags = mergeTags(host.Tags, req.Tags)
 
 	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *host, snap, prev, *policy, suppressions)
+	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
+		if err := s.logStore.Append(ctx, p.WorkspaceID, res.FIMLogEvents); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
 	persisted, err := s.store.ReplaceHostFindings(ctx, p.WorkspaceID, host.ID, res.Findings, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
@@ -259,6 +268,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 
 	counts := analyzer.CountOpenFindings(persisted)
 	score := analyzer.ComputePostureScore(persisted)
+	if allFindings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
+		counts = analyzer.CountOpenFindings(allFindings)
+		score = analyzer.ComputePostureScore(allFindings)
+	}
 	host.LatestSnapshotID = snap.ID
 	host.LastSnapshotAt = &now
 	host.LastHeartbeatAt = now

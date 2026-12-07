@@ -441,6 +441,51 @@ func TestReplaceHostFindings(t *testing.T) {
 	}
 }
 
+func TestReplaceHostFindingsPreservesLogs(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	t0 := ts(2026, 1, 1, 10, 0, 0)
+	t1 := ts(2026, 1, 2, 10, 0, 0)
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-scan-old", Title: "old scan finding", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+	}, t0); err != nil {
+		t.Fatalf("seed scan finding: %v", err)
+	}
+	if _, err := s.UpsertFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-log", Title: "ssh brute-force", Severity: models.SeverityHigh, Category: models.CategoryLogs},
+	}, t0); err != nil {
+		t.Fatalf("upsert log finding: %v", err)
+	}
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-scan-new", Title: "new scan finding", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t1); err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+
+	logFinding, err := s.GetFindingByFingerprint(ctx, ws, "fp-log")
+	if err != nil {
+		t.Fatalf("get log finding: %v", err)
+	}
+	if logFinding.Status != models.FindingStatusOpen || logFinding.ResolvedAt != nil {
+		t.Fatalf("log finding resolved by snapshot replace: %+v", logFinding)
+	}
+	assertTime(t, "log first seen", logFinding.FirstSeenAt, t0)
+
+	scanOld, err := s.GetFindingByFingerprint(ctx, ws, "fp-scan-old")
+	if err != nil {
+		t.Fatalf("get omitted scan finding: %v", err)
+	}
+	if scanOld.Status != models.FindingStatusResolved || scanOld.ResolvedAt == nil {
+		t.Fatalf("omitted scan finding not resolved: %+v", scanOld)
+	}
+	assertTime(t, "scan resolved at", *scanOld.ResolvedAt, t1)
+}
+
 func TestSuppressionStatusSync(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

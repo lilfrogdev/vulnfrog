@@ -930,8 +930,8 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 	if facts.SnapshotMode != models.SnapshotModeFull {
 		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFull)
 	}
-	if len(facts.Collectors) != 11 {
-		t.Errorf("got %d collector statuses, want 11", len(facts.Collectors))
+	if len(facts.Collectors) != 12 {
+		t.Errorf("got %d collector statuses, want 12", len(facts.Collectors))
 	}
 }
 
@@ -950,8 +950,8 @@ func TestCollectFastSkipsSlowCollectors(t *testing.T) {
 		t.Errorf("fast mode collected slow facts: packages=%d tls=%d container=%d",
 			len(facts.Packages), len(facts.TLSCerts), len(facts.ContainerPackages))
 	}
-	if len(facts.Collectors) != 8 {
-		t.Fatalf("got %d collector statuses, want 8", len(facts.Collectors))
+	if len(facts.Collectors) != 9 {
+		t.Fatalf("got %d collector statuses, want 9", len(facts.Collectors))
 	}
 	for _, status := range facts.Collectors {
 		switch status.Name {

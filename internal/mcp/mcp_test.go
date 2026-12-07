@@ -12,12 +12,18 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
+	t.Helper()
+	return newTestServerWithLogStore(t, nil)
+}
+
+func newTestServerWithLogStore(t *testing.T, ls logstore.LogStore) (*Server, store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
 	st, err := sqlite.Open(":memory:")
 	if err != nil {
@@ -34,7 +40,8 @@ func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
 			DemoFixtures: analyzer.DefaultDemoAdvisories(),
 			OfflineOnly:  true,
 		}),
-		BaseURL: "https://vulnfrog.test",
+		BaseURL:  "https://vulnfrog.test",
+		LogStore: ls,
 	})
 	return s, st, a
 }
@@ -351,6 +358,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"update_policy":           true,
 		"get_compliance_summary":  true,
 		"export_poam":             true,
+		"query_security_logs":     true,
+		"get_fim_status":          true,
 	}
 	if len(listing.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(listing.Tools), len(want))
@@ -1307,5 +1316,342 @@ func TestListFindingsComplianceCategory(t *testing.T) {
 	}
 	if controls := asStrings(t, finding["controls"]); !containsValue(controls, "AU-2") {
 		t.Errorf("finding controls = %v, want AU-2", controls)
+	}
+}
+
+func TestQuerySecurityLogs(t *testing.T) {
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ls.Close()
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := ls.Append(ctx, models.DefaultWorkspaceID, []models.SecurityLogEvent{
+		{
+			ID: "log_recent", HostID: "hst_test", Hostname: "web-1", Timestamp: now,
+			Source: "auth", Category: "ssh_failed", Severity: models.SeverityHigh,
+			Actor: "root", SrcIP: "203.0.113.9", Message: "Failed password for root",
+		},
+		{
+			ID: "log_old", HostID: "hst_test", Hostname: "web-1", Timestamp: now.Add(-2 * time.Hour),
+			Source: "auth", Category: "ssh_accepted", Severity: models.SeverityInfo,
+			Actor: "deploy", Message: "Accepted publickey for deploy",
+		},
+		{
+			ID: "log_firewall", HostID: "hst_test", Hostname: "web-1", Timestamp: now.Add(-time.Minute),
+			Source: "firewall", Category: "firewall_block", Severity: models.SeverityMedium,
+			Message: "Blocked inbound tcp/22",
+		},
+	}); err != nil {
+		t.Fatalf("append workspace logs: %v", err)
+	}
+	if err := ls.Append(ctx, "ws_other", []models.SecurityLogEvent{{
+		ID: "log_other", HostID: "hst_other", Hostname: "other-1", Timestamp: now,
+		Source: "auth", Category: "ssh_failed", Severity: models.SeverityHigh,
+		Actor: "root", SrcIP: "203.0.113.9", Message: "Failed password for root",
+	}}); err != nil {
+		t.Fatalf("append other workspace logs: %v", err)
+	}
+
+	s, _, a := newTestServerWithLogStore(t, ls)
+	token := createKey(t, a, "read", auth.ScopeRead)
+
+	result, text, isErr := callTool(t, s, token, "query_security_logs", map[string]any{"category": "ssh_failed"})
+	if isErr {
+		t.Fatalf("query_security_logs error: %s", text)
+	}
+	events := asSlice(t, result["events"])
+	if len(events) != 1 {
+		t.Fatalf("ssh_failed event count = %d, want 1", len(events))
+	}
+	if result["total"] != float64(1) {
+		t.Errorf("ssh_failed total = %v, want 1", result["total"])
+	}
+	event := asMap(t, events[0])
+	if event["id"] != "log_recent" || event["host_id"] != "hst_test" {
+		t.Errorf("ssh_failed event = %+v", event)
+	}
+	if stats := asMap(t, result["stats"]); stats["driver"] != logstore.DriverParquet {
+		t.Errorf("stats driver = %v, want %s", stats["driver"], logstore.DriverParquet)
+	}
+
+	result, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{
+		"source":   "auth",
+		"severity": "high",
+		"query":    "203.0.113",
+		"since":    "1h",
+	})
+	if isErr {
+		t.Fatalf("query_security_logs filtered error: %s", text)
+	}
+	events = asSlice(t, result["events"])
+	if len(events) != 1 || asMap(t, events[0])["id"] != "log_recent" {
+		t.Errorf("filtered events = %+v", events)
+	}
+
+	result, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{"q": "203.0.113"})
+	if isErr {
+		t.Fatalf("query_security_logs q alias error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 1 || asMap(t, events[0])["id"] != "log_recent" {
+		t.Errorf("q alias events = %+v", events)
+	}
+
+	result, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{"since": "3h"})
+	if isErr {
+		t.Fatalf("query_security_logs since error: %s", text)
+	}
+	if result["total"] != float64(3) {
+		t.Errorf("since total = %v, want 3", result["total"])
+	}
+
+	result, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{"limit": 1})
+	if isErr {
+		t.Fatalf("query_security_logs limit error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 1 {
+		t.Errorf("limited event count = %d, want 1", len(events))
+	}
+	if result["total"] != float64(3) {
+		t.Errorf("limited total = %v, want 3", result["total"])
+	}
+
+	for _, invalid := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"severity": "bogus"}, "invalid severity"},
+		{map[string]any{"since": "bogus"}, "invalid since"},
+	} {
+		if _, text, isErr = callTool(t, s, token, "query_security_logs", invalid.args); !isErr || !strings.Contains(text, invalid.want) {
+			t.Errorf("query_security_logs %v error = %q isError = %v", invalid.args, text, isErr)
+		}
+	}
+
+	noStore, _, noStoreAuth := newTestServer(t)
+	noStoreToken := createKey(t, noStoreAuth, "read", auth.ScopeRead)
+	result, text, isErr = callTool(t, noStore, noStoreToken, "query_security_logs", map[string]any{})
+	if isErr {
+		t.Fatalf("query_security_logs without store error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 0 {
+		t.Errorf("no-store event count = %d, want 0", len(events))
+	}
+	if stats := asMap(t, result["stats"]); stats["driver"] != "none" {
+		t.Errorf("no-store driver = %v, want none", stats["driver"])
+	}
+}
+
+func seedFIMHost(t *testing.T, st store.Store, workspaceID, hostID, hostname string) models.Host {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	host := models.Host{
+		ID: hostID, WorkspaceID: workspaceID, Hostname: hostname,
+		Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now,
+	}
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("seed fim host: %v", err)
+	}
+
+	snap := models.Snapshot{
+		ID:          "snap_" + hostID,
+		WorkspaceID: workspaceID,
+		HostID:      hostID,
+		CollectedAt: now,
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: hostname},
+			FIM: []models.FIMEntry{
+				{Path: "/etc/ld.so.preload", SHA256: "preload-hash", Size: 64, Mode: "0644", UID: 0, GID: 0, Exists: true},
+				{Path: "/etc/sudoers", SHA256: "sudoers-hash", Size: 1024, Mode: "0440", UID: 0, GID: 0, Exists: true},
+				{Path: "/etc/passwd", SHA256: "passwd-hash", Size: 2048, Mode: "0644", UID: 0, GID: 0, Exists: true},
+				{Path: "/root/.ssh/authorized_keys", Exists: false, MissingReason: "not_found"},
+			},
+		},
+	}
+	if err := st.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatalf("seed fim snapshot: %v", err)
+	}
+	host.LatestSnapshotID = snap.ID
+	host.LastSnapshotAt = &snap.CollectedAt
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("update fim host: %v", err)
+	}
+	return host
+}
+
+func TestGetFIMStatus(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	host := seedFIMHost(t, st, models.DefaultWorkspaceID, "hst_fim", "fim-1")
+	now := time.Now().UTC()
+
+	if _, err := st.ReplaceHostFindings(ctx, models.DefaultWorkspaceID, host.ID, []models.Finding{{
+		ID: "fnd_preload", Fingerprint: "fp-preload", RuleID: analyzer.RuleFIMLdSoPreloadPresent,
+		Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Title:    "Suspicious /etc/ld.so.preload file detected",
+		Evidence: map[string]any{"path": "/etc/ld.so.preload"}, Service: "/etc/ld.so.preload",
+	}}, now); err != nil {
+		t.Fatalf("seed fim finding: %v", err)
+	}
+	if err := st.CreateDriftEvents(ctx, []models.DriftEvent{
+		{
+			ID: "drift_fim", WorkspaceID: models.DefaultWorkspaceID, HostID: host.ID, Hostname: host.Hostname,
+			PrevSnapshotID: "snap_previous", CurrSnapshotID: host.LatestSnapshotID,
+			Kind: "fim_modified", Severity: models.SeverityHigh,
+			Title: "Critical file modified: /etc/sudoers", Detail: "The sudoers hash changed.",
+			Metadata: map[string]any{"path": "/etc/sudoers", "change": "modified"}, CreatedAt: now,
+		},
+		{
+			ID: "drift_fim_removed", WorkspaceID: models.DefaultWorkspaceID, HostID: host.ID, Hostname: host.Hostname,
+			PrevSnapshotID: "snap_previous", CurrSnapshotID: host.LatestSnapshotID,
+			Kind: "fim_removed", Severity: models.SeverityHigh,
+			Title: "Critical file removed: /root/.ssh/authorized_keys", Detail: "The file disappeared.",
+			Metadata: map[string]any{"path": "/root/.ssh/authorized_keys"}, CreatedAt: now,
+		},
+		{
+			ID: "drift_port", WorkspaceID: models.DefaultWorkspaceID, HostID: host.ID, Hostname: host.Hostname,
+			Kind: "port_opened", Severity: models.SeverityHigh, Title: "Port opened", CreatedAt: now,
+		},
+	}); err != nil {
+		t.Fatalf("seed fim drift: %v", err)
+	}
+
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other", Name: "Other", CreatedAt: now}); err != nil {
+		t.Fatalf("seed other workspace: %v", err)
+	}
+	other := seedFIMHost(t, st, "ws_other", "hst_other_fim", "other-fim")
+
+	token := createKey(t, a, "read", auth.ScopeRead)
+	result, text, isErr := callTool(t, s, token, "get_fim_status", map[string]any{})
+	if isErr {
+		t.Fatalf("get_fim_status error: %s", text)
+	}
+
+	statusByPath := map[string]string{}
+	lastChangeByPath := map[string]string{}
+	for _, raw := range asSlice(t, result["entries"]) {
+		entry := asMap(t, raw)
+		if entry["host_id"] == other.ID {
+			t.Fatalf("other workspace entry leaked: %+v", entry)
+		}
+		path := entry["path"].(string)
+		statusByPath[path] = entry["status"].(string)
+		if lastChange, ok := entry["last_change"].(string); ok {
+			lastChangeByPath[path] = lastChange
+		}
+	}
+	wantStatuses := map[string]string{
+		"/etc/ld.so.preload":         "alert",
+		"/etc/sudoers":               "modified",
+		"/root/.ssh/authorized_keys": "missing",
+		"/etc/passwd":                "verified",
+	}
+	if len(statusByPath) != len(wantStatuses) {
+		t.Fatalf("entry count = %d, want %d", len(statusByPath), len(wantStatuses))
+	}
+	for path, want := range wantStatuses {
+		if statusByPath[path] != want {
+			t.Errorf("%s status = %q, want %q", path, statusByPath[path], want)
+		}
+	}
+	if got := lastChangeByPath["/root/.ssh/authorized_keys"]; got != "fim_removed" {
+		t.Errorf("removed file last_change = %q, want fim_removed", got)
+	}
+	entries := asSlice(t, result["entries"])
+	if got := asMap(t, entries[0])["status"]; got != "alert" {
+		t.Errorf("first entry status = %v, want alert", got)
+	}
+
+	summary := asMap(t, result["summary"])
+	if summary["total_hosts"] != float64(1) || summary["monitored_files"] != float64(4) ||
+		summary["verified_files"] != float64(1) || summary["changed_files"] != float64(1) ||
+		summary["alert_files"] != float64(1) || summary["recent_changes"] != float64(2) {
+		t.Errorf("summary = %+v", summary)
+	}
+
+	hosts := asSlice(t, result["hosts"])
+	if len(hosts) != 1 {
+		t.Fatalf("fim host count = %d, want 1", len(hosts))
+	}
+	hostSummary := asMap(t, hosts[0])
+	if hostSummary["host_id"] != host.ID || hostSummary["missing_files"] != float64(1) ||
+		hostSummary["changed_files"] != float64(1) || hostSummary["verified_files"] != float64(1) {
+		t.Errorf("host summary = %+v", hostSummary)
+	}
+
+	recent := asSlice(t, result["recent_changes"])
+	if len(recent) != 2 {
+		t.Fatalf("recent changes = %d, want 2", len(recent))
+	}
+	kinds := map[string]bool{}
+	for _, raw := range recent {
+		change := asMap(t, raw)
+		if change["host_id"] != host.ID {
+			t.Errorf("recent change host = %+v", change)
+		}
+		kinds[change["kind"].(string)] = true
+	}
+	if !kinds["fim_modified"] || !kinds["fim_removed"] {
+		t.Errorf("recent change kinds = %v", kinds)
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_fim_status", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("get_fim_status scoped error: %s", text)
+	}
+	if entries := asSlice(t, result["entries"]); len(entries) != len(wantStatuses) {
+		t.Errorf("scoped entry count = %d, want %d", len(entries), len(wantStatuses))
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_fim_status", map[string]any{"host_id": other.ID})
+	if isErr {
+		t.Fatalf("get_fim_status isolation error: %s", text)
+	}
+	if entries := asSlice(t, result["entries"]); len(entries) != 0 {
+		t.Errorf("other workspace scoped entry count = %d, want 0", len(entries))
+	}
+}
+
+func TestListFindingsFIMAndLogsCategories(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if _, err := st.ReplaceHostFindings(ctx, models.DefaultWorkspaceID, host.ID, []models.Finding{
+		{
+			ID: "fnd_fim", Fingerprint: "fp-fim", RuleID: analyzer.RuleFIMCriticalFileChanged,
+			Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Monitored file modified", Description: "sudoers changed", Remediation: "review",
+		},
+		{
+			ID: "fnd_logs", Fingerprint: "fp-logs", RuleID: analyzer.RuleLogsSSHBruteforce,
+			Category: models.CategoryLogs, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "SSH brute-force burst", Description: "many failures", Remediation: "block",
+		},
+	}, now); err != nil {
+		t.Fatalf("seed fim/logs findings: %v", err)
+	}
+
+	token := createKey(t, a, "read", auth.ScopeRead)
+	for category, wantID := range map[string]string{"fim": "fnd_fim", "logs": "fnd_logs"} {
+		result, text, isErr := callTool(t, s, token, "list_findings", map[string]any{"category": category})
+		if isErr {
+			t.Fatalf("list_findings %s error: %s", category, text)
+		}
+		findings := asSlice(t, result["findings"])
+		if len(findings) != 1 {
+			t.Fatalf("list_findings %s count = %d, want 1", category, len(findings))
+		}
+		finding := asMap(t, findings[0])
+		if finding["id"] != wantID || finding["category"] != category {
+			t.Errorf("list_findings %s = %+v", category, finding)
+		}
 	}
 }

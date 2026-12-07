@@ -63,6 +63,7 @@ type Options struct {
 	DockerSocket   string
 	TLSPaths       []string
 	TLSEndpoints   []string
+	FIMPaths       []string
 	CommandTimeout time.Duration
 	// Mode selects the collectors to run: "full" (default) or "fast".
 	Mode string
@@ -92,6 +93,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		Processes:         []models.ProcessInfo{},
 		Services:          []models.ServiceInfo{},
 		ContainerPackages: []models.ContainerPackageInfo{},
+		FIM:               []models.FIMEntry{},
 		SnapshotMode:      mode,
 	}
 
@@ -180,6 +182,15 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
+	record("fim", func(ctx context.Context) error {
+		entries, err := CollectFIM(ctx, opts.FIMPaths)
+		if err != nil {
+			return err
+		}
+		facts.FIM = entries
+		return nil
+	})
+
 	record("compliance", func(ctx context.Context) error {
 		posture, err := CollectCompliance(ctx, facts.Services)
 		if err != nil {
@@ -249,6 +260,9 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	}
 	if facts.ContainerPackages == nil {
 		facts.ContainerPackages = []models.ContainerPackageInfo{}
+	}
+	if facts.FIM == nil {
+		facts.FIM = []models.FIMEntry{}
 	}
 
 	return facts

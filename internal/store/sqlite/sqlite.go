@@ -584,6 +584,17 @@ func (s *SQLiteStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID
 }
 
 func (s *SQLiteStore) ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error) {
+	return s.syncHostFindings(ctx, workspaceID, hostID, findings, now, true)
+}
+
+func (s *SQLiteStore) UpsertFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error) {
+	if len(findings) == 0 {
+		return []models.Finding{}, nil
+	}
+	return s.syncHostFindings(ctx, workspaceID, hostID, findings, now, false)
+}
+
+func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
 	now = now.UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -595,21 +606,27 @@ func (s *SQLiteStore) ReplaceHostFindings(ctx context.Context, workspaceID, host
 		id        string
 		firstSeen time.Time
 		status    models.FindingStatus
+		category  models.FindingCategory
 	}
 	existing := map[string]existingFinding{}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, fingerprint, first_seen_at, status FROM findings WHERE workspace_id = ? AND host_id = ?`,
+		`SELECT id, fingerprint, first_seen_at, status, category FROM findings WHERE workspace_id = ? AND host_id = ?`,
 		workspaceID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var id, fingerprint, firstSeen, status string
-		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status); err != nil {
+		var id, fingerprint, firstSeen, status, category string
+		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status, &category); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		existing[fingerprint] = existingFinding{id: id, firstSeen: parseTime(firstSeen), status: models.FindingStatus(status)}
+		existing[fingerprint] = existingFinding{
+			id:        id,
+			firstSeen: parseTime(firstSeen),
+			status:    models.FindingStatus(status),
+			category:  models.FindingCategory(category),
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -672,17 +689,19 @@ func (s *SQLiteStore) ReplaceHostFindings(ctx context.Context, workspaceID, host
 		incoming[f.Fingerprint] = true
 	}
 
-	for fingerprint, ex := range existing {
-		if incoming[fingerprint] {
-			continue
-		}
-		if ex.status != models.FindingStatusOpen && ex.status != models.FindingStatusSuppressed {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE findings SET status = ?, resolved_at = ? WHERE workspace_id = ? AND host_id = ? AND fingerprint = ?`,
-			string(models.FindingStatusResolved), formatTime(now), workspaceID, hostID, fingerprint); err != nil {
-			return nil, err
+	if resolveMissing {
+		for fingerprint, ex := range existing {
+			if incoming[fingerprint] || ex.category == models.CategoryLogs {
+				continue
+			}
+			if ex.status != models.FindingStatusOpen && ex.status != models.FindingStatusSuppressed {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE findings SET status = ?, resolved_at = ? WHERE workspace_id = ? AND host_id = ? AND fingerprint = ?`,
+				string(models.FindingStatusResolved), formatTime(now), workspaceID, hostID, fingerprint); err != nil {
+				return nil, err
+			}
 		}
 	}
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,30 +16,38 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 const (
-	protocolVersion = "2025-03-26"
-	maxBodyBytes    = 1 << 20
+	protocolVersion      = "2025-03-26"
+	maxBodyBytes         = 1 << 20
+	fimDriftScanLimit    = 200
+	fimRecentChangeCap   = 50
+	fimLdSoPreloadPath   = "/etc/ld.so.preload"
+	maxLogQueryLimit     = 500
+	defaultLogQueryLimit = 100
 )
 
 type Options struct {
-	Store   store.Store
-	Auth    *auth.LocalAdminAuth
-	Triage  *analyzer.TriageEngine
-	BaseURL string
+	Store    store.Store
+	Auth     *auth.LocalAdminAuth
+	Triage   *analyzer.TriageEngine
+	BaseURL  string
+	LogStore logstore.LogStore
 }
 
 type Server struct {
-	store   store.Store
-	auth    *auth.LocalAdminAuth
-	triage  *analyzer.TriageEngine
-	baseURL string
-	tools   map[string]*tool
-	order   []string
+	store    store.Store
+	auth     *auth.LocalAdminAuth
+	triage   *analyzer.TriageEngine
+	baseURL  string
+	logStore logstore.LogStore
+	tools    map[string]*tool
+	order    []string
 }
 
 type tool struct {
@@ -51,11 +60,12 @@ type tool struct {
 
 func NewServer(opts Options) *Server {
 	s := &Server{
-		store:   opts.Store,
-		auth:    opts.Auth,
-		triage:  opts.Triage,
-		baseURL: strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		tools:   map[string]*tool{},
+		store:    opts.Store,
+		auth:     opts.Auth,
+		triage:   opts.Triage,
+		baseURL:  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		logStore: opts.LogStore,
+		tools:    map[string]*tool{},
 	}
 	if s.triage == nil {
 		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
@@ -228,7 +238,7 @@ func (s *Server) registerTools() {
 			"host_id":  stringSchema("Only include findings for this host ID."),
 			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
 			"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
-			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance"),
+			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs"),
 			"query":    stringSchema("Case-insensitive text matched against finding fields."),
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
 		}),
@@ -355,6 +365,28 @@ func (s *Server) registerTools() {
 			"family": enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),
 		}),
 		run: s.exportPOAM,
+	})
+	s.add(&tool{
+		name:        "query_security_logs",
+		description: "Query centralized security log events (auth, auditd, firewall, journald, fim) from the external log store with optional host, source, category, severity, text, and time filters.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id":  stringSchema("Only include log events for this host ID."),
+			"source":   enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim"),
+			"category": enumSchema("Filter by event category.", "ssh_failed", "ssh_accepted", "sudo", "firewall_block", "audit_event", "user_change", "fim_change", "docker_event"),
+			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
+			"query":    stringSchema("Case-insensitive text matched against message, actor, source IP, process, hostname, and structured fields."),
+			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
+			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
+		}),
+		run: s.querySecurityLogs,
+	})
+	s.add(&tool{
+		name:        "get_fim_status",
+		description: "Return File Integrity Monitoring (FIM) summary, per-host integrity counts, monitored file hashes and statuses, and recent FIM drift changes across the workspace or a single host.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Optional host ID to scope FIM status to a single host."),
+		}),
+		run: s.getFIMStatus,
 	})
 }
 
@@ -679,6 +711,302 @@ func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.R
 	}
 	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
 	return map[string]any{"findings": findings}, nil
+}
+
+func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID   string `json:"host_id"`
+		Source   string `json:"source"`
+		Category string `json:"category"`
+		Severity string `json:"severity"`
+		Query    string `json:"query"`
+		Q        string `json:"q"`
+		Since    string `json:"since"`
+		Limit    int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if s.logStore == nil {
+		return models.LogQueryResult{
+			Events: []models.SecurityLogEvent{},
+			Total:  0,
+			Stats:  models.LogStoreStats{Driver: "none"},
+		}, nil
+	}
+
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		query = strings.TrimSpace(args.Q)
+	}
+	q := models.LogQuery{
+		HostID:   strings.TrimSpace(args.HostID),
+		Source:   strings.TrimSpace(args.Source),
+		Category: strings.TrimSpace(args.Category),
+		Query:    query,
+	}
+	if args.Severity != "" {
+		severity, err := parseSeverity(args.Severity)
+		if err != nil {
+			return nil, err
+		}
+		q.Severity = severity
+	}
+	if rawSince := strings.TrimSpace(args.Since); rawSince != "" {
+		since, err := parseLogSince(rawSince, time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
+		q.Since = since
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultLogQueryLimit
+	}
+	if limit > maxLogQueryLimit {
+		limit = maxLogQueryLimit
+	}
+	q.Limit = limit
+
+	res, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if err != nil {
+		return nil, err
+	}
+	if res.Events == nil {
+		res.Events = []models.SecurityLogEvent{}
+	}
+	return res, nil
+}
+
+func (s *Server) getFIMStatus(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string `json:"host_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	hostFilter := strings.TrimSpace(args.HostID)
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{
+		HostID:   hostFilter,
+		Category: models.CategoryFIM,
+		Status:   models.FindingStatusOpen,
+	})
+	if err != nil {
+		return nil, err
+	}
+	driftEvents, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostFilter, fimDriftScanLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	openByPath := make(map[string][]models.Finding, len(findings))
+	for _, finding := range findings {
+		path := fimFindingPath(finding)
+		if path == "" {
+			continue
+		}
+		key := finding.HostID + "\x00" + path
+		openByPath[key] = append(openByPath[key], finding)
+	}
+	driftByPath := make(map[string][]models.DriftEvent, len(driftEvents))
+	resp := models.FIMStatusResponse{
+		Hosts:         []models.FIMHostSummary{},
+		Entries:       []models.FIMFileStatus{},
+		RecentChanges: []models.DriftEvent{},
+	}
+	for _, event := range driftEvents {
+		if !strings.HasPrefix(event.Kind, "fim_") {
+			continue
+		}
+		if len(resp.RecentChanges) < fimRecentChangeCap {
+			resp.RecentChanges = append(resp.RecentChanges, event)
+		}
+		path := fimDriftPath(event)
+		if path == "" {
+			continue
+		}
+		key := event.HostID + "\x00" + path
+		driftByPath[key] = append(driftByPath[key], event)
+	}
+
+	for _, host := range hosts {
+		if hostFilter != "" && host.ID != hostFilter {
+			continue
+		}
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		summary := models.FIMHostSummary{
+			HostID:     host.ID,
+			Hostname:   host.Hostname,
+			HostStatus: host.Status,
+		}
+		for _, entry := range snap.Facts.FIM {
+			key := host.ID + "\x00" + entry.Path
+			status, lastChange := fimEntryStatus(entry, snap.ID, openByPath[key], driftByPath[key])
+			file := models.FIMFileStatus{
+				HostID:        host.ID,
+				Hostname:      host.Hostname,
+				Path:          entry.Path,
+				SHA256:        entry.SHA256,
+				Size:          entry.Size,
+				Mode:          entry.Mode,
+				UID:           entry.UID,
+				GID:           entry.GID,
+				Exists:        entry.Exists,
+				MissingReason: entry.MissingReason,
+				Status:        status,
+				LastChange:    lastChange,
+			}
+			if !entry.ModTime.IsZero() {
+				modTime := entry.ModTime
+				file.ModTime = &modTime
+			}
+			resp.Entries = append(resp.Entries, file)
+
+			summary.MonitoredFiles++
+			switch status {
+			case "alert":
+				summary.AlertFiles++
+			case "modified":
+				summary.ChangedFiles++
+			case "missing":
+				summary.MissingFiles++
+			default:
+				summary.VerifiedFiles++
+			}
+		}
+		if len(snap.Facts.FIM) > 0 {
+			checked := snap.CollectedAt
+			summary.LastCheckedAt = &checked
+		}
+		resp.Hosts = append(resp.Hosts, summary)
+	}
+
+	sort.SliceStable(resp.Hosts, func(i, j int) bool {
+		return resp.Hosts[i].Hostname < resp.Hosts[j].Hostname
+	})
+	sort.SliceStable(resp.Entries, func(i, j int) bool {
+		left := resp.Entries[i]
+		right := resp.Entries[j]
+		if fimStatusPriority(left.Status) != fimStatusPriority(right.Status) {
+			return fimStatusPriority(left.Status) > fimStatusPriority(right.Status)
+		}
+		if left.Hostname != right.Hostname {
+			return left.Hostname < right.Hostname
+		}
+		return left.Path < right.Path
+	})
+
+	resp.Summary = models.FIMSummary{
+		TotalHosts:    len(resp.Hosts),
+		RecentChanges: len(resp.RecentChanges),
+	}
+	for _, host := range resp.Hosts {
+		resp.Summary.MonitoredFiles += host.MonitoredFiles
+		resp.Summary.VerifiedFiles += host.VerifiedFiles
+		resp.Summary.ChangedFiles += host.ChangedFiles
+		resp.Summary.AlertFiles += host.AlertFiles
+	}
+	return resp, nil
+}
+
+func fimEntryStatus(entry models.FIMEntry, snapID string, findings []models.Finding, drift []models.DriftEvent) (string, string) {
+	lastChange := ""
+	for _, event := range drift {
+		if event.CurrSnapshotID == snapID {
+			lastChange = event.Kind
+			break
+		}
+	}
+	if !entry.Exists {
+		return "missing", lastChange
+	}
+	if entry.Path == fimLdSoPreloadPath {
+		return "alert", ""
+	}
+	for _, finding := range findings {
+		if finding.Severity == models.SeverityCritical {
+			return "alert", ""
+		}
+	}
+	if lastChange != "" {
+		return "modified", lastChange
+	}
+	if len(findings) > 0 {
+		return "modified", "modified"
+	}
+	if entry.SHA256 == "" || entry.MissingReason != "" {
+		reason := entry.MissingReason
+		if reason == "" {
+			reason = "unverified"
+		}
+		return "modified", reason
+	}
+	return "verified", ""
+}
+
+func fimStatusPriority(status string) int {
+	switch status {
+	case "alert":
+		return 3
+	case "modified":
+		return 2
+	case "missing":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func fimFindingPath(finding models.Finding) string {
+	if finding.Evidence != nil {
+		if path, ok := finding.Evidence["path"].(string); ok && path != "" {
+			return path
+		}
+	}
+	return finding.Service
+}
+
+func fimDriftPath(event models.DriftEvent) string {
+	if event.Metadata != nil {
+		if path, ok := event.Metadata["path"].(string); ok {
+			return path
+		}
+	}
+	return ""
+}
+
+func parseLogSince(raw string, now time.Time) (time.Time, error) {
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasSuffix(lower, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(lower, "d"))
+		if err == nil && days > 0 {
+			return now.Add(-time.Duration(days) * 24 * time.Hour).UTC(), nil
+		}
+		return time.Time{}, errors.New("invalid since")
+	}
+	duration, err := time.ParseDuration(lower)
+	if err != nil || duration <= 0 {
+		return time.Time{}, errors.New("invalid since")
+	}
+	return now.Add(-duration).UTC(), nil
 }
 
 func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -1260,7 +1588,7 @@ func parseStatus(raw string) (models.FindingStatus, error) {
 func parseCategory(raw string) (models.FindingCategory, error) {
 	value := models.FindingCategory(strings.ToLower(strings.TrimSpace(raw)))
 	switch value {
-	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance:
+	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs:
 		return value, nil
 	default:
 		return "", fmt.Errorf("invalid category %q", raw)

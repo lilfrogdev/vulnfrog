@@ -44,6 +44,7 @@ func ComputeDrift(workspaceID string, host models.Host, prev, curr models.Snapsh
 	diffDocker(prev.Facts.Docker, curr.Facts.Docker, add)
 	diffPackages(prev.Facts.Packages, curr.Facts.Packages, add)
 	diffTLS(prev.Facts.TLSCerts, curr.Facts.TLSCerts, add)
+	events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChanges(&prev, curr), now)...)
 	return events
 }
 

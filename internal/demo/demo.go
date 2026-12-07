@@ -7,6 +7,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -24,9 +25,13 @@ type Result struct {
 	HostsCreated int
 }
 
-func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth) (*Result, error) {
+func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, logs ...logstore.LogStore) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	var ls logstore.LogStore
+	if len(logs) > 0 {
+		ls = logs[0]
 	}
 	wid := models.DefaultWorkspaceID
 
@@ -64,14 +69,42 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 
 	var primaryHost *models.Host
 	var primaryFindings []models.Finding
+	var logEvents []models.SecurityLogEvent
+	seeded := make(map[string]*models.Host, len(plans))
 	for _, plan := range plans {
-		host, findings, err := seedHost(ctx, st, an, wid, policy, plan)
+		host, findings, fimLogs, err := seedHost(ctx, st, an, wid, policy, plan)
 		if err != nil {
 			return nil, err
 		}
+		seeded[host.Hostname] = host
+		logEvents = append(logEvents, fimLogs...)
 		if primaryHost == nil {
 			primaryHost = host
 			primaryFindings = findings
+		}
+	}
+
+	if ls != nil {
+		securityLogs := seedSecurityLogs(now, seeded)
+		if apiHost := seeded["prod-api-1"]; apiHost != nil {
+			apiEvents := make([]models.SecurityLogEvent, 0, len(securityLogs))
+			for _, event := range securityLogs {
+				if event.HostID == apiHost.ID {
+					apiEvents = append(apiEvents, event)
+				}
+			}
+			if anomalies := analyzer.DetectLogAnomalies(wid, *apiHost, apiEvents, now); len(anomalies) > 0 {
+				if _, err := st.UpsertFindings(ctx, wid, apiHost.ID, anomalies, now); err != nil {
+					return nil, err
+				}
+				if err := refreshHostPosture(ctx, st, wid, apiHost.ID); err != nil {
+					return nil, err
+				}
+			}
+		}
+		logEvents = append(logEvents, securityLogs...)
+		if err := ls.Append(ctx, wid, logEvents); err != nil {
+			return nil, err
 		}
 	}
 
@@ -100,14 +133,14 @@ type hostPlan struct {
 	firstSeenAt time.Time
 }
 
-func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid string, policy models.Policy, plan hostPlan) (*models.Host, []models.Finding, error) {
+func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid string, policy models.Policy, plan hostPlan) (*models.Host, []models.Finding, []models.SecurityLogEvent, error) {
 	host := plan.host
 	host.WorkspaceID = wid
 	if host.CreatedAt.IsZero() {
 		host.CreatedAt = plan.prevAt.Add(-48 * time.Hour)
 	}
 	if err := st.UpsertHost(ctx, host); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	prevSnap := models.Snapshot{
@@ -119,7 +152,7 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 		Facts:       plan.prev,
 	}
 	if err := st.CreateSnapshot(ctx, prevSnap); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	currSnap := models.Snapshot{
@@ -131,21 +164,21 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 		Facts:       plan.curr,
 	}
 	if err := st.CreateSnapshot(ctx, currSnap); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !plan.firstSeenAt.IsZero() {
 		prevResult := an.Analyze(ctx, wid, host, prevSnap, nil, policy, nil)
 		if _, err := st.ReplaceHostFindings(ctx, wid, host.ID, prevResult.Findings, plan.firstSeenAt); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	result := an.Analyze(ctx, wid, host, currSnap, &prevSnap, policy, nil)
 
 	if _, err := st.ReplaceHostFindings(ctx, wid, host.ID, result.Findings, plan.currAt); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := st.CreateDriftEvents(ctx, result.Drift); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	lastSnapshot := plan.currAt
@@ -157,9 +190,9 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 	host.PostureScore = result.PostureScore
 	host.FindingCounts = result.FindingCounts
 	if err := st.UpsertHost(ctx, host); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return &host, result.Findings, nil
+	return &host, result.Findings, result.FIMLogEvents, nil
 }
 
 func seedAlerts(ctx context.Context, st store.Store, wid string, host *models.Host, findings []models.Finding, now time.Time) error {
@@ -335,6 +368,135 @@ func demoHostPlans(now time.Time) []hostPlan {
 	return []hostPlan{prodAPIHost(now), prodDBHost(now), db01Host(now), workerEdgeHost(now)}
 }
 
+func demoFIMEntries(now time.Time) []models.FIMEntry {
+	mod := func(days int) time.Time { return now.Add(-time.Duration(days) * 24 * time.Hour) }
+	return []models.FIMEntry{
+		{Path: "/etc/passwd", SHA256: "0d6be69b264717f2dd33652e212b173104b4a647b7c11ae72e9885f11cd312fb", Size: 2841, Mode: "0644", UID: 0, GID: 0, ModTime: mod(58), Exists: true},
+		{Path: "/etc/group", SHA256: "ad936fcbed631fa67e05c3ea03953905221c9d46af0616b70badf105a966fb11", Size: 1214, Mode: "0644", UID: 0, GID: 0, ModTime: mod(58), Exists: true},
+		{Path: "/etc/sudoers", SHA256: "f5ba91605c1884f01ee414ac946652df349b28437c70cae1e2dc30ae714b2f36", Size: 1621, Mode: "0440", UID: 0, GID: 0, ModTime: mod(96), Exists: true},
+		{Path: "/etc/ssh/sshd_config", SHA256: "a7c9c6f20a11bc5855b4704e409fa35defe2f38b503cfdea1b344b693b7bb0c0", Size: 3142, Mode: "0600", UID: 0, GID: 0, ModTime: mod(21), Exists: true},
+		{Path: "/etc/hosts", SHA256: "4f8a2cc398d8664277a96a7843ab4958ab1d0a347cbe7c071fde0fcb58230793", Size: 221, Mode: "0644", UID: 0, GID: 0, ModTime: mod(140), Exists: true},
+		{Path: "/etc/crontab", SHA256: "a67a6ade2e900a46b512ce4d22012f5f46c8d9c2be0df06969aa8aef8883b923", Size: 1136, Mode: "0644", UID: 0, GID: 0, ModTime: mod(213), Exists: true},
+		{Path: "/etc/sysctl.conf", SHA256: "ec3612f7532c97b43c8fdd095dcecd68dcbb27f5a8d129b8722c706a21fef1ed", Size: 2079, Mode: "0644", UID: 0, GID: 0, ModTime: mod(77), Exists: true},
+		{Path: "/etc/pam.d/sshd", SHA256: "5ec998998865cc78408a339ba3d91541161d98d154a2e3bd96c860b43b2b4aa3", Size: 1724, Mode: "0644", UID: 0, GID: 0, ModTime: mod(31), Exists: true},
+		{Path: "/etc/audit/auditd.conf", SHA256: "73780c7df3bcc07d77d28b76dbdb9ac698cbd2d1671aff6548a3983fcf40b5a2", Size: 964, Mode: "0640", UID: 0, GID: 0, ModTime: mod(64), Exists: true},
+		{Path: "/etc/ld.so.preload", Size: 0, Exists: false, MissingReason: "not_found"},
+	}
+}
+
+func apiDriftedFIM(now time.Time) []models.FIMEntry {
+	entries := demoFIMEntries(now)
+	modifiedAt := now.Add(-37 * time.Minute)
+	for i := range entries {
+		switch entries[i].Path {
+		case "/etc/ssh/sshd_config":
+			entries[i].SHA256 = "ad667a5ad453f37715bd579bcd523f6abf1f2e5705f44399c8be70b14f3a02b8"
+			entries[i].Size = 3178
+			entries[i].ModTime = modifiedAt
+		case "/etc/ld.so.preload":
+			entries[i] = models.FIMEntry{
+				Path:    entries[i].Path,
+				SHA256:  "3eb32267f199016918c1e6b4b419925dd5d2b69959c1c7c4f179826ec53e59d8",
+				Size:    42,
+				Mode:    "0644",
+				UID:     0,
+				GID:     0,
+				ModTime: modifiedAt,
+				Exists:  true,
+			}
+		}
+	}
+	return entries
+}
+
+func seedSecurityLogs(now time.Time, hosts map[string]*models.Host) []models.SecurityLogEvent {
+	events := make([]models.SecurityLogEvent, 0, 24)
+	add := func(hostname, source, category string, severity models.Severity, at time.Time, actor, srcIP, process, message string, fields map[string]string) {
+		host := hosts[hostname]
+		if host == nil {
+			return
+		}
+		events = append(events, models.SecurityLogEvent{
+			ID:          fmt.Sprintf("log_demo_%s_%02d", category, len(events)+1),
+			WorkspaceID: models.DefaultWorkspaceID,
+			HostID:      host.ID,
+			Hostname:    host.Hostname,
+			Timestamp:   at.UTC(),
+			Source:      source,
+			Category:    category,
+			Severity:    severity,
+			Actor:       actor,
+			SrcIP:       srcIP,
+			Process:     process,
+			Message:     message,
+			Fields:      fields,
+		})
+	}
+
+	accounts := []string{"root", "admin", "ubuntu", "deploy"}
+	for i := 0; i < 12; i++ {
+		account := accounts[i%len(accounts)]
+		add("prod-api-1", "auth", "ssh_failed", models.SeverityMedium, now.Add(-time.Duration(25-i*2)*time.Minute),
+			account, "185.220.101.47", "sshd",
+			fmt.Sprintf("Failed password for %s from 185.220.101.47 port %d ssh2", account, 51000+i*17),
+			map[string]string{"auth_method": "password"})
+	}
+
+	add("prod-api-1", "auth", "ssh_accepted", models.SeverityInfo, now.Add(-15*time.Minute),
+		"deploy", "10.0.1.5", "sshd", "Accepted publickey for deploy from 10.0.1.5 port 40222 ssh2",
+		map[string]string{"auth_method": "publickey"})
+	add("db-01", "auth", "ssh_accepted", models.SeverityInfo, now.Add(-19*time.Minute),
+		"deploy", "10.0.1.5", "sshd", "Accepted publickey for deploy from 10.0.1.5 port 40230 ssh2",
+		map[string]string{"auth_method": "publickey"})
+
+	add("prod-api-1", "auth", "sudo", models.SeverityLow, now.Add(-12*time.Minute),
+		"deploy", "", "sudo", "deploy : TTY=pts/0 ; PWD=/srv/api ; USER=root ; COMMAND=/usr/bin/systemctl reload nginx",
+		map[string]string{"target_user": "root", "command": "/usr/bin/systemctl reload nginx"})
+	add("prod-db-edge-2", "auth", "sudo", models.SeverityLow, now.Add(-18*time.Minute),
+		"deploy", "", "sudo", "deploy : TTY=pts/1 ; PWD=/var/lib/postgresql ; USER=root ; COMMAND=/usr/bin/systemctl reload nginx",
+		map[string]string{"target_user": "root", "command": "/usr/bin/systemctl reload nginx"})
+
+	add("prod-api-1", "firewall", "firewall_block", models.SeverityLow, now.Add(-8*time.Minute),
+		"", "45.155.205.91", "kernel", "UFW BLOCK IN=eth0 OUT= SRC=45.155.205.91 DST=10.0.1.10 PROTO=TCP DPT=6379",
+		map[string]string{"dst_port": "6379", "proto": "TCP", "in": "eth0"})
+	add("worker-edge-3", "firewall", "firewall_block", models.SeverityLow, now.Add(-5*time.Minute),
+		"", "91.240.118.172", "kernel", "nftables DROP IN=eth0 SRC=91.240.118.172 DST=10.0.3.30 PROTO=TCP DPT=6379",
+		map[string]string{"dst_port": "6379", "proto": "TCP", "in": "eth0"})
+
+	add("db-01", "auditd", "audit_event", models.SeverityInfo, now.Add(-47*time.Minute),
+		"dba", "", "auditd", "type=USER_AUTH msg=audit(1720000000.114:4471): pid=2210 uid=0 auid=1001 ses=4 msg='op=PAM:authentication acct=\"dba\" exe=\"/usr/sbin/sshd\" res=success'",
+		map[string]string{"audit_type": "USER_AUTH", "res": "success"})
+	add("prod-db-edge-2", "auditd", "audit_event", models.SeverityMedium, now.Add(-33*time.Minute),
+		"dba", "", "auditd", "type=USER_ACCT msg=audit(1720000500.882:4487): pid=8831 uid=0 auid=1001 ses=6 msg='op=PAM:accounting acct=\"dba\" exe=\"/usr/sbin/sshd\" res=success'",
+		map[string]string{"audit_type": "USER_ACCT", "res": "success"})
+
+	add("prod-db-edge-2", "auth", "user_change", models.SeverityMedium, now.Add(-41*time.Minute),
+		"root", "", "usermod", "usermod: add 'deploy' to group 'pg_read_all_data'",
+		map[string]string{"target_user": "deploy", "group": "pg_read_all_data"})
+
+	return events
+}
+
+func refreshHostPosture(ctx context.Context, st store.Store, wid, hostID string) error {
+	findings, err := st.ListFindings(ctx, wid, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		return err
+	}
+	hosts, err := st.ListHosts(ctx, wid)
+	if err != nil {
+		return err
+	}
+	for _, host := range hosts {
+		if host.ID != hostID {
+			continue
+		}
+		host.PostureScore = analyzer.ComputePostureScore(findings)
+		host.FindingCounts = analyzer.CountOpenFindings(findings)
+		return st.UpsertHost(ctx, host)
+	}
+	return nil
+}
+
 func prodAPIHost(now time.Time) hostPlan {
 	meta := models.HostMetadata{
 		Hostname:      "prod-api-1",
@@ -345,7 +507,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 1_382_400,
 		IPs:           []string{"203.0.113.41", "10.0.1.10"},
-		AgentVersion:  "0.3.0",
+		AgentVersion:  "0.4.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("openssh-server", "1:9.6p1-3ubuntu13.2"),
@@ -497,6 +659,7 @@ func prodAPIHost(now time.Time) hostPlan {
 			Services:          prevServices,
 			ContainerPackages: prevContainerPackages,
 			Compliance:        compliance,
+			FIM:               demoFIMEntries(now),
 			SnapshotMode:      models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
@@ -511,6 +674,7 @@ func prodAPIHost(now time.Time) hostPlan {
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
 			Compliance:        compliance,
+			FIM:               apiDriftedFIM(now),
 			SnapshotMode:      models.SnapshotModeFull,
 		},
 		prevAt:      now.Add(-6 * time.Hour),
@@ -529,7 +693,7 @@ func prodDBHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 2_419_200,
 		IPs:           []string{"198.51.100.22", "10.0.1.24"},
-		AgentVersion:  "0.3.0",
+		AgentVersion:  "0.4.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("postgresql-15", "15.6-0ubuntu0.22.04.1"),
@@ -649,6 +813,7 @@ func prodDBHost(now time.Time) hostPlan {
 			Processes:    prevProcesses,
 			Services:     prevServices,
 			Compliance:   compliance,
+			FIM:          demoFIMEntries(now),
 			SnapshotMode: models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
@@ -663,6 +828,7 @@ func prodDBHost(now time.Time) hostPlan {
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
 			Compliance:        compliance,
+			FIM:               demoFIMEntries(now),
 			SnapshotMode:      models.SnapshotModeFull,
 		},
 		prevAt:      now.Add(-8 * time.Hour),
@@ -681,7 +847,7 @@ func db01Host(now time.Time) hostPlan {
 		Arch:          "x86_64",
 		UptimeSeconds: 1_762_800,
 		IPs:           []string{"10.20.4.11"},
-		AgentVersion:  "0.3.0",
+		AgentVersion:  "0.4.0",
 	}
 	packages := []models.PackageInfo{
 		rpmPkg("openssh-server", "9.6p1-1.el9"),
@@ -749,6 +915,7 @@ func db01Host(now time.Time) hostPlan {
 		Processes:    processes,
 		Services:     services,
 		Compliance:   compliance,
+		FIM:          demoFIMEntries(now),
 		SnapshotMode: models.SnapshotModeFull,
 	}
 	host := models.Host{
@@ -786,7 +953,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 907_200,
 		IPs:           []string{"203.0.113.77", "10.0.3.30"},
-		AgentVersion:  "0.3.0",
+		AgentVersion:  "0.4.0",
 	}
 	packages := []models.PackageInfo{
 		debPkg("runc", "1.1.11"),
@@ -839,6 +1006,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		Processes:    processes,
 		Services:     services,
 		Compliance:   compliance,
+		FIM:          demoFIMEntries(now),
 		SnapshotMode: models.SnapshotModeFull,
 	}
 	host := models.Host{

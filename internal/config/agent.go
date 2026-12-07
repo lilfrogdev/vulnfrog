@@ -21,6 +21,21 @@ type AgentConfig struct {
 	DockerSocket      string            `yaml:"docker_socket"`
 	Tags              map[string]string `yaml:"tags"`
 	InsecureSkipTLS   bool              `yaml:"insecure_skip_tls"`
+	FIMPaths          []string          `yaml:"fim_paths"`
+	LogsEnabled       bool              `yaml:"logs_enabled"`
+	LogsInterval      time.Duration     `yaml:"logs_interval"`
+	LogCursorFile     string            `yaml:"log_cursor_file"`
+}
+
+type agentYAML struct {
+	AgentConfig `yaml:",inline"`
+	Logs        *agentLogsYAML `yaml:"logs"`
+}
+
+type agentLogsYAML struct {
+	Enabled    *bool          `yaml:"enabled"`
+	Interval   *time.Duration `yaml:"interval"`
+	CursorFile string         `yaml:"cursor_file"`
 }
 
 func DefaultAgentConfig() AgentConfig {
@@ -32,6 +47,8 @@ func DefaultAgentConfig() AgentConfig {
 		TLSPaths:          []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"},
 		DockerSocket:      "/var/run/docker.sock",
 		Tags:              map[string]string{},
+		LogsEnabled:       false,
+		LogsInterval:      60 * time.Second,
 	}
 }
 
@@ -43,20 +60,38 @@ func LoadAgentConfig(path string) (AgentConfig, error) {
 			return cfg, err
 		}
 		var wrapper struct {
-			Agent *AgentConfig `yaml:"agent"`
+			Agent *agentYAML `yaml:"agent"`
 		}
-		if err := yaml.Unmarshal(raw, &wrapper); err == nil && wrapper.Agent != nil {
-			mergeAgentConfig(&cfg, *wrapper.Agent)
+		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
+			return cfg, err
+		}
+		if wrapper.Agent != nil {
+			mergeAgentYAML(&cfg, *wrapper.Agent)
 		} else {
-			var direct AgentConfig
+			var direct agentYAML
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
 				return cfg, err
 			}
-			mergeAgentConfig(&cfg, direct)
+			mergeAgentYAML(&cfg, direct)
 		}
 	}
 	applyAgentEnv(&cfg)
 	return cfg, nil
+}
+
+func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
+	mergeAgentConfig(dst, src.AgentConfig)
+	if logs := src.Logs; logs != nil {
+		if logs.Enabled != nil {
+			dst.LogsEnabled = *logs.Enabled
+		}
+		if logs.Interval != nil && *logs.Interval > 0 {
+			dst.LogsInterval = *logs.Interval
+		}
+		if logs.CursorFile != "" {
+			dst.LogCursorFile = logs.CursorFile
+		}
+	}
 }
 
 func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
@@ -92,6 +127,18 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	}
 	if src.InsecureSkipTLS {
 		dst.InsecureSkipTLS = true
+	}
+	if len(src.FIMPaths) > 0 {
+		dst.FIMPaths = src.FIMPaths
+	}
+	if src.LogsEnabled {
+		dst.LogsEnabled = true
+	}
+	if src.LogsInterval > 0 {
+		dst.LogsInterval = src.LogsInterval
+	}
+	if src.LogCursorFile != "" {
+		dst.LogCursorFile = src.LogCursorFile
 	}
 }
 
@@ -133,6 +180,22 @@ func applyAgentEnv(cfg *AgentConfig) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.InsecureSkipTLS = b
 		}
+	}
+	if v := os.Getenv("VULNFROG_FIM_PATHS"); v != "" {
+		cfg.FIMPaths = splitCSV(v)
+	}
+	if v := os.Getenv("VULNFROG_ENABLE_LOGS"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.LogsEnabled = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_LOGS_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.LogsInterval = d
+		}
+	}
+	if v := os.Getenv("VULNFROG_LOG_CURSOR_FILE"); v != "" {
+		cfg.LogCursorFile = v
 	}
 }
 

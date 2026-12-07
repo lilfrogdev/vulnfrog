@@ -2,11 +2,12 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.3` · Apache-2.0 · self-hosted · MCP-native
+`v0.4` · Apache-2.0 · self-hosted · MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
-attack paths, tracks drift over time, sends alerts, and exposes the whole
-model to Claude Code, Codex, Antigravity, OpenCode, and any other MCP client.
+attack paths, tracks drift over time, archives security logs and file integrity
+baselines, sends alerts, and exposes the whole model to Claude Code, Codex,
+Antigravity, OpenCode, and any other MCP client.
 
 No SaaS control plane. No inbound port on monitored hosts. No remote shell.
 Just a small read-only collector and a single-binary hub.
@@ -25,19 +26,28 @@ Just a small read-only collector and a single-binary hub.
   combination.
 - **Drift monitoring.** See when a port opens, an SSH setting changes, a
   container gains privileges, or a certificate is replaced.
+- **Security log archive.** The agent can ship auth, audit, firewall, and
+  journald events on an opt-in schedule. Events are queryable by host, source,
+  severity, and free text, and are archived in a pluggable log store — local
+  partitioned Parquet by default, S3-compatible Parquet, or ClickHouse. Raw
+  events never go into SQLite.
+- **Read-only file integrity monitoring.** SHA-256 and metadata baselines for
+  critical system, auth, and audit paths, plus any `fim_paths` you add. Only
+  digests and metadata are stored or sent — never file contents.
 - **FedRAMP & NIST 800-53 Rev 5 ConMon.** Read-only collection of FIPS 140-3
   mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
   auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
   ConMon remediation SLAs (15d KEV, 30d Critical/High, 90d Medium, 180d Low);
   one-click POA&M CSV and NIST OSCAL 1.1.2 JSON exports; native Go FIPS 140-3
   builds; and air-gapped offline advisory/KEV/EPSS bundles.
-- **MCP-native.** Every host, finding, drift event, suppression, alert channel,
-  and policy is available to AI agents through a scoped Streamable HTTP MCP
-  server.
+- **MCP-native.** Every host, finding, drift event, security log, file integrity
+  baseline, suppression, alert channel, and policy is available to AI agents
+  through a scoped Streamable HTTP MCP server.
 - **Read-only by design.** The agent reports state; it does not accept commands
   from the hub and does not mutate the host.
 - **One binary, zero CGo.** The hub embeds the React UI and uses pure-Go SQLite.
-  Deploy it with a binary and a database file.
+  Deploy it with a binary, a database file, and a log archive directory — or
+  point `log_store` at S3 or ClickHouse.
 
 Vulnfrog is Apache-2.0 licensed and built for teams and self-hosters running Linux
 servers—bare metal, cloud instances, VMs, on-prem, or homelabs—without the weight
@@ -46,26 +56,31 @@ of an enterprise security platform.
 ## Architecture
 
 ```text
- Linux Server                       Your hub
-┌──────────────────────┐  HTTPS    ┌──────────────────────────────────┐
-│ vulnfrog-agent       │ ────────► │ vulnfrog-hub                     │
-│ read-only collectors │ snapshot  │ REST API · React UI · MCP · SQLite│
-└──────────────────────┘           └──────────────┬───────────────────┘
-                                                  │ alerts
-                                     Discord / Slack / Telegram /
-                                     email / webhook
-                                                  │ MCP over HTTPS
-                                     Claude Code · Codex · Antigravity ·
-                                     OpenCode · your agent
+  Linux Server                        Your hub
+┌──────────────────────────┐  HTTPS   ┌────────────────────────────────────┐
+│ vulnfrog-agent           │ ───────► │ vulnfrog-hub                       │
+│ read-only collectors     │ snapshot │ REST API · React UI · MCP          │
+│ FIM SHA-256 baselines    │ + events │ SQLite: posture + FIM only         │
+│ opt-in log shipping      │          └───┬──────────────────┬─────────────┘
+└──────────────────────────┘              │                  │
+                             alerts ◄─────┘                  └────► log store
+                     Discord / Slack / Telegram /          partitioned Parquet (default)
+                     email / webhook                       S3 Parquet · ClickHouse
+
+  Claude Code · Codex · Antigravity · OpenCode · your agent
+        ▲
+        └────────────── MCP over HTTPS (/mcp) ──────────────
 ```
 
 | Component | What it does |
 | --- | --- |
-| `vulnfrog-agent` | Static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Sends snapshots and heartbeats outbound over HTTPS. |
-| `vulnfrog-hub` | Single Go binary with an embedded React UI and pure-Go SQLite. Stores workspaces, hosts, snapshots, findings, suppressions, drift, alerts, API keys, and policy. Serves REST, the UI, and `/mcp`. |
+| `vulnfrog-agent` | Static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when log shipping is opted in, tails auth, audit, firewall, and journald logs. Sends snapshots and heartbeats outbound over HTTPS. |
+| `vulnfrog-hub` | Single Go binary with an embedded React UI and pure-Go SQLite. Stores workspaces, hosts, snapshots, findings, suppressions, drift, alerts, API keys, policy, and FIM baselines. Serves REST, the UI, and `/mcp`. |
+| Log store | Pluggable external archive for raw security log events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
 
-The hub evaluates findings and drift from each new snapshot. Agents are
-pull-free: the hub never opens a connection to a monitored host.
+The hub evaluates findings and drift from each new snapshot, and appends shipped
+security log events to the configured log store. Agents are pull-free: the hub
+never opens a connection to a monitored host.
 
 ## Quickstart
 
@@ -82,8 +97,10 @@ make demo
 ```
 
 This builds the web UI and both binaries, then starts a seeded demo fleet at
-<http://localhost:8080>. No host or enrollment token is required; the demo
-admin credentials and a demo API key are printed to the terminal.
+<http://localhost:8080>. The demo includes security log events and FIM baselines
+so the **Logs & FIM** page is populated. No host or enrollment token is
+required; the demo admin credentials and a demo API key are printed to the
+terminal.
 
 ### Run with Docker
 
@@ -136,7 +153,7 @@ a strict read-only filesystem, and one writable state directory,
    ```bash
    # on the server
    sudo install -m 0755 /tmp/vulnfrog-agent /usr/local/bin/vulnfrog-agent
-   sudo install -d -m 0750 /etc/vulnfrog /var/lib/vulnfrog
+   sudo install -d -m 0750 /etc/vulnfrog /var/lib/vulnfrog-agent
    sudo tee /etc/vulnfrog/agent.yaml >/dev/null <<'EOF'
    agent:
      hub_url: "https://vulnfrog.example.com"
@@ -149,9 +166,9 @@ a strict read-only filesystem, and one writable state directory,
    ```
 
 3. **Confirm the host is online** in the hub. The agent persists its issued token
-   at `/var/lib/vulnfrog/agent.token`, so you can remove the one-time
+   at `/var/lib/vulnfrog-agent/agent.token`, so you can remove the one-time
    `enrollment_token` from the config after the first successful run. The unit
-   grants write access only to `/var/lib/vulnfrog`.
+   grants write access only to `/var/lib/vulnfrog-agent`.
 
 ### Inspect a host before enrolling
 
@@ -219,13 +236,24 @@ OpenCode (`opencode.json`):
 }
 ```
 
-The server exposes 16 tools:
+The server exposes 18 tools:
 
 `list_hosts`, `get_host_detail`, `get_attack_surface`, `search_inventory`,
 `assess_cve`, `list_findings`, `get_host_drift`, `get_compliance_summary`,
-`export_poam`, `create_enrollment_token`, `suppress_finding`,
-`unsuppress_finding`, `list_alert_channels`, `upsert_alert_channel`,
-`get_policy`, `update_policy`.
+`export_poam`, `query_security_logs`, `get_fim_status`,
+`create_enrollment_token`, `suppress_finding`, `unsuppress_finding`,
+`list_alert_channels`, `upsert_alert_channel`, `get_policy`, `update_policy`.
+
+All posture, log, and FIM tools use the `read` scope; only enrollment,
+suppressions, channels, and policy need `write`.
+
+Security log and file integrity endpoints over the same authenticated REST API:
+
+| Endpoint | Method | Use |
+| --- | --- | --- |
+| `/api/v1/agent/logs` | `POST` | Agent → hub log batch ingestion (agent token) |
+| `/api/v1/logs` | `GET` | Query archived events by `host_id`, `source`, `category`, `severity`, `q`, `since`, and `limit` |
+| `/api/v1/fim` | `GET` | File integrity summary, per-host rollup, monitored paths, and recent changes |
 
 Copy [`SKILL.md`](SKILL.md) into your agent's skills directory to give it the
 triage workflow, attack-path checks, suppression policy, and lockout-safe
@@ -242,6 +270,8 @@ firewall changes without cutting the connection they are using.
 | SSH | Port, root login, password/public-key auth, empty passwords, max auth tries, allowed users |
 | Docker | Containers, root/privileged flags, Docker socket mounts, host network/PID/IPC, published ports |
 | Packages | Installed packages and OSV CVE matches when `enable_osv` is on |
+| File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only — file contents are never captured in the snapshot or sent to the hub. |
+| Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
 | Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
@@ -249,6 +279,35 @@ firewall changes without cutting the connection they are using.
 Each snapshot is fingerprinted into findings with severity, category, evidence,
 remediation guidance, and correlated attack-path stages. New snapshots are diffed against the
 previous one to produce drift events.
+
+## Security logs & file integrity
+
+**Log shipping is opt-in.** The agent does not tail logs unless you enable it
+with `--enable-logs` on `vulnfrog-agent run`, `VULNFROG_ENABLE_LOGS=true`, or
+`logs_enabled: true` in `agent.yaml`. When enabled it keeps an inode-aware
+cursor per file (and a journald cursor), resumes after rotation or truncation,
+and caps each collection by a byte budget (512 KiB) and event count (200) so a
+log burst cannot stall a snapshot.
+
+**Raw events never live in SQLite.** The hub appends shipped events to the
+pluggable `log_store`:
+
+| Driver | Storage | Notes |
+| --- | --- | --- |
+| `parquet` (default) | Local partitioned Parquet files under `<db_dir>/logs` | Partitions by workspace and day; pure-Go reader/writer; 30-day retention by default |
+| `s3_parquet` | S3-compatible object storage | Partitioned Parquet uploaded with a pure-Go SigV4 signer; works with AWS S3, MinIO, and other S3 APIs |
+| `clickhouse` | ClickHouse over HTTP | For teams that already run ClickHouse |
+
+SQLite keeps posture metadata only: hosts, snapshots, findings, drift, policy,
+and FIM baselines. Query archived events in the UI under **Logs & FIM** or over
+REST at `/api/v1/logs`.
+
+**FIM is hash-only.** The agent records SHA-256 plus size, mode, UID/GID, and
+modified time for each monitored path. File contents are never captured in the
+snapshot or transmitted to the hub. Files larger than 4 MiB are skipped rather
+than hashed. `/etc/ld.so.preload` is flagged whenever it exists, because it is a
+common rootkit and credential-interception technique. Changes produce drift
+events, findings, and `fim_change` security log events.
 
 ## Security model
 
@@ -260,7 +319,21 @@ previous one to produce drift events.
 - Systemd hardening: `ProtectSystem=strict`, `ProtectHome=true`,
   `NoNewPrivileges=true`, a private `/tmp`, and a capability bounding set of only
   `CAP_DAC_READ_SEARCH CAP_NET_ADMIN`.
-- One writable path, `/var/lib/vulnfrog`, for the host token and local state.
+- One writable path, `/var/lib/vulnfrog-agent`, for the host token, log cursor,
+  and local state.
+
+**Security logs and file integrity**
+
+- FIM hashes only. The agent reads file metadata and a SHA-256 digest; file
+  contents are never stored in a snapshot, sent to the hub, or written to the
+  log store.
+- Log shipping is disabled by default and bounded when enabled: inode-aware
+  cursors, a byte budget per collection, an event cap, and no arbitrary log
+  paths beyond the built-in auth, audit, and firewall locations.
+- Raw security events are archived in the external log store, never in SQLite.
+  SQLite holds posture metadata and FIM baselines only.
+- Log events are workspace-scoped like every other record; queries cannot cross
+  workspace boundaries.
 
 **Authentication and scoping**
 
@@ -270,13 +343,17 @@ previous one to produce drift events.
   MCP uses the same key model as the REST API.
 - Sessions use a signed cookie. Set `cookie_secure: true` and a strong
   `session_secret` behind HTTPS.
-- Every host, finding, snapshot, suppression, drift event, alert, and policy is
-  scoped to a workspace. Queries cannot cross workspace boundaries.
+- Every host, finding, snapshot, suppression, drift event, security log event,
+  FIM baseline, alert, and policy is scoped to a workspace. Queries cannot cross
+  workspace boundaries.
 
 **Data handling**
 
 - State lives in a local SQLite database. Vulnfrog has no telemetry and no
   hosted control plane.
+- Raw security logs live in the configured `log_store` (local Parquet, S3, or
+  ClickHouse), separate from SQLite. Back up that location alongside the
+  database when you need the full event archive.
 - OSV lookups send package names, versions, and ecosystems, not hostnames or
   file contents. Set `enable_osv: false` to disable them, or `airgap_mode: true`
   to resolve only from the local offline bundle.
@@ -306,11 +383,12 @@ block in `/etc/vulnfrog/hub.yaml` or `/etc/vulnfrog/agent.yaml`.
 
 Hub keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
 `admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`,
-`offline_bundle_path`, `airgap_mode`.
+`offline_bundle_path`, `airgap_mode`, `log_store`.
 
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
-`heartbeat`, `tls_paths`, `tls_endpoints`, `docker_socket`, `tags`,
-`insecure_skip_tls`.
+`inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
+`docker_socket`, `tags`, `insecure_skip_tls`, `fim_paths`, `logs_enabled`,
+`logs_interval`, `log_cursor_file`.
 
 Durations are Go duration strings such as `5m` and `60s`. Most settings can be
 overridden with an environment variable:
@@ -318,7 +396,62 @@ overridden with an environment variable:
 | Component | Variables |
 | --- | --- |
 | Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AIRGAP_MODE` |
-| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS` |
+| Hub log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE` |
+
+### Log store
+
+Local partitioned Parquet is the default. Point `dir` at a volume with room for
+your retention window, or switch drivers:
+
+```yaml
+hub:
+  log_store:
+    driver: "parquet"        # parquet | s3_parquet | clickhouse
+    dir: ""                  # defaults to <db_dir>/logs
+    retention_days: 30
+```
+
+```yaml
+hub:
+  log_store:
+    driver: "s3_parquet"
+    s3_endpoint: "https://s3.amazonaws.com"
+    s3_region: "us-east-1"
+    s3_bucket: "acme-vulnfrog-logs"
+    s3_prefix: "vulnfrog/logs"
+    s3_access_key: ""
+    s3_secret_key: ""
+```
+
+```yaml
+hub:
+  log_store:
+    driver: "clickhouse"
+    clickhouse_url: "http://localhost:8123"
+    clickhouse_db: "vulnfrog"
+    clickhouse_user: ""
+    clickhouse_password: ""
+```
+
+### FIM and log shipping
+
+FIM baselines for the built-in critical paths are always collected. Add extra
+paths with glob support. Log shipping stays off until you opt in:
+
+```yaml
+agent:
+  fim_paths:
+    - "/var/www/**/*"
+    - "/etc/nginx/**/*.conf"
+  logs_enabled: false        # opt-in log shipping
+  logs_interval: 60s
+  # log_cursor_file: "/var/lib/vulnfrog-agent/logs.cursor.json"
+```
+
+Enable log shipping with `logs_enabled: true`, `VULNFROG_ENABLE_LOGS=true`, or
+`vulnfrog-agent run --enable-logs`. The cursor file persists inode and offset
+state so restarts and log rotation do not replay or skip events.
 
 For air-gapped deployments, load a signed offline advisory bundle with
 `offline_bundle_path` (or `--offline-bundle <path>`) and set `airgap_mode: true`
@@ -355,7 +488,9 @@ journalctl -u vulnfrog-agent -f
 
 Back up the SQLite database from `/var/lib/vulnfrog/` (including its WAL files)
 or with SQLite's online backup API. The hub owns the database; do not copy it
-mid-write without a consistent snapshot.
+mid-write without a consistent snapshot. The security log archive lives in the
+log store instead: include the Parquet directory, S3 bucket, or ClickHouse
+database in your backup plan if you need historical events.
 
 ## Development
 
@@ -372,10 +507,11 @@ cmd/                       hub and agent entrypoints
 internal/alerts/           alert routing and channel notifiers
 internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
 internal/auth/             sessions, API keys, agent tokens, scopes
-internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host
+internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, POA&M/OSCAL export
 internal/config/           hub and agent YAML + environment config
-internal/models/           hosts, snapshots, findings, drift, alerts, policy
+internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
+internal/models/           hosts, snapshots, findings, drift, alerts, policy, logs, FIM
 internal/store/            SQLite persistence
 web/                       React + Vite + Tailwind UI, embedded into the hub
 deploy/systemd/            hardened production units

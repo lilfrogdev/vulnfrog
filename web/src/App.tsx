@@ -20,6 +20,7 @@ import { HostsPage } from './pages/HostsPage'
 import { HostDetailPage } from './pages/HostDetailPage'
 import { AlertsPage } from './pages/AlertsPage'
 import { McpPage } from './pages/McpPage'
+import { LogsPage } from './pages/LogsPage'
 
 function BootScreen(): JSX.Element {
   return (
@@ -243,6 +244,8 @@ export function App(): JSX.Element {
         )
       case 'alerts':
         return <AlertsPage refreshKey={refreshKey} />
+      case 'logs':
+        return <LogsPage onNavigateHost={navigateHost} refreshKey={refreshKey} />
       case 'mcp':
         return <McpPage authStatus={authStatus} />
       default:

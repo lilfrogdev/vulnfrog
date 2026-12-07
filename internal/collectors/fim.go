@@ -1,0 +1,170 @@
+package collectors
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+// MaxFIMFileSize bounds hashing so a huge log or database never stalls a snapshot.
+const MaxFIMFileSize = 4 << 20
+
+var DefaultFIMPaths = []string{
+	"/etc/passwd",
+	"/etc/group",
+	"/etc/sudoers",
+	"/etc/ssh/sshd_config",
+	"/etc/hosts",
+	"/etc/crontab",
+	"/etc/ld.so.preload",
+	"/etc/pam.d/common-auth",
+	"/etc/pam.d/sshd",
+	"/etc/audit/auditd.conf",
+	"/etc/sysctl.conf",
+	"/root/.ssh/authorized_keys",
+}
+
+var errFIMTooLarge = errors.New("fim: file exceeds max size")
+
+// CollectFIM hashes the default critical files plus any extra paths.
+func CollectFIM(ctx context.Context, extraPaths []string) ([]models.FIMEntry, error) {
+	return collectFIMPaths(ctx, mergeFIMPaths(DefaultFIMPaths, extraPaths))
+}
+
+func collectFIMPaths(ctx context.Context, paths []string) ([]models.FIMEntry, error) {
+	entries := make([]models.FIMEntry, 0, len(paths))
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return entries, err
+		}
+		entries = append(entries, collectFIMEntry(path))
+	}
+	return entries, nil
+}
+
+func collectFIMEntry(path string) models.FIMEntry {
+	entry := models.FIMEntry{Path: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		entry.MissingReason = fimMissingReason(err)
+		return entry
+	}
+
+	entry.Exists = true
+	entry.Size = info.Size()
+	entry.Mode = fmt.Sprintf("%04o", fimMode(info))
+	entry.ModTime = info.ModTime().UTC()
+	entry.UID, entry.GID = fimOwner(info)
+
+	if info.IsDir() {
+		entry.Exists = false
+		entry.MissingReason = "is_directory"
+		return entry
+	}
+	if !info.Mode().IsRegular() {
+		entry.Exists = false
+		entry.MissingReason = "not_regular_file"
+		return entry
+	}
+	if info.Size() > MaxFIMFileSize {
+		entry.MissingReason = "exceeds_max_size"
+		return entry
+	}
+
+	sum, n, err := hashFIMFile(path)
+	switch {
+	case errors.Is(err, errFIMTooLarge):
+		entry.Size = n
+		entry.MissingReason = "exceeds_max_size"
+	case err != nil:
+		entry.MissingReason = fimMissingReason(err)
+	case n != entry.Size:
+		entry.Size = n
+		entry.SHA256 = sum
+	default:
+		entry.SHA256 = sum
+	}
+	return entry
+}
+
+// hashFIMFile streams a bounded hash and never keeps file contents.
+func hashFIMFile(path string) (string, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer file.Close()
+
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(file, MaxFIMFileSize+1))
+	if err != nil {
+		return "", n, err
+	}
+	if n > MaxFIMFileSize {
+		return "", n, errFIMTooLarge
+	}
+	return hex.EncodeToString(digest.Sum(nil)), n, nil
+}
+
+func fimMissingReason(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied"
+	default:
+		return "error"
+	}
+}
+
+func fimOwner(info os.FileInfo) (int, int) {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid), int(st.Gid)
+	}
+	return 0, 0
+}
+
+// fimMode returns the full 12-bit permission and special bits as a Unix mode.
+func fimMode(info os.FileInfo) uint32 {
+	mode := uint32(info.Mode().Perm())
+	if info.Mode()&os.ModeSetuid != 0 {
+		mode |= 0o4000
+	}
+	if info.Mode()&os.ModeSetgid != 0 {
+		mode |= 0o2000
+	}
+	if info.Mode()&os.ModeSticky != 0 {
+		mode |= 0o1000
+	}
+	return mode
+}
+
+func mergeFIMPaths(defaults, extra []string) []string {
+	paths := make([]string, 0, len(defaults)+len(extra))
+	seen := make(map[string]bool, len(defaults)+len(extra))
+	add := func(path string) {
+		path = filepath.Clean(strings.TrimSpace(path))
+		if path == "" || path == "." || seen[path] {
+			return
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	for _, path := range defaults {
+		add(path)
+	}
+	for _, path := range extra {
+		add(path)
+	}
+	return paths
+}

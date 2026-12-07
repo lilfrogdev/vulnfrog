@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -70,6 +71,8 @@ func cmdScan(args []string) int {
 	enroll := fs.String("enroll", "", "enrollment token")
 	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	var fimPaths stringList
+	fs.Var(&fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -82,7 +85,7 @@ func cmdScan(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	overlayFlags(fs, &cfg, *hub, *token, *enroll, *dockerSocket)
+	overlayFlags(fs, &cfg, *hub, *token, *enroll, *dockerSocket, []string(fimPaths))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -140,20 +143,7 @@ func cmdScan(args []string) int {
 }
 
 func cmdRun(args []string) int {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	configPath := fs.String("config", "", "path to agent config file")
-	hub := fs.String("hub", "", "hub base URL")
-	token := fs.String("token", "", "agent token")
-	enroll := fs.String("enroll", "", "enrollment token")
-	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
-	interval := fs.Duration("interval", 5*time.Minute, "scan interval")
-	inventoryInterval := fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
-	heartbeat := fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
-	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
-	var tlsPaths, tlsEndpoints stringList
-	fs.Var(&tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
-	fs.Var(&tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
+	fs, rv := newRunFlagSet()
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -161,38 +151,104 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
-	cfg, err := config.LoadAgentConfig(*configPath)
+	cfg, err := config.LoadAgentConfig(*rv.configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
+	rv.apply(fs, &cfg)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := resolveAgentToken(ctx, &cfg, *rv.stateFile); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	return runDaemon(ctx, cfg)
+}
+
+type runFlagValues struct {
+	configPath        *string
+	hub               *string
+	token             *string
+	enroll            *string
+	stateFile         *string
+	interval          *time.Duration
+	inventoryInterval *time.Duration
+	heartbeat         *time.Duration
+	dockerSocket      *string
+	tlsPaths          stringList
+	tlsEndpoints      stringList
+	fimPaths          stringList
+	enableLogs        *bool
+	logsInterval      *time.Duration
+	logCursor         *string
+}
+
+func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	rv := &runFlagValues{}
+	rv.configPath = fs.String("config", "", "path to agent config file")
+	rv.hub = fs.String("hub", "", "hub base URL")
+	rv.token = fs.String("token", "", "agent token")
+	rv.enroll = fs.String("enroll", "", "enrollment token")
+	rv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	rv.interval = fs.Duration("interval", 5*time.Minute, "scan interval")
+	rv.inventoryInterval = fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
+	rv.heartbeat = fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
+	rv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
+	rv.enableLogs = fs.Bool("enable-logs", false, "enable opt-in security log shipping")
+	rv.logsInterval = fs.Duration("logs-interval", 60*time.Second, "log shipping interval")
+	rv.logCursor = fs.String("log-cursor", "", "path to persist the log offset cursor")
+	fs.Var(&rv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
+	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
+	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
+	return fs, rv
+}
+
+func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	set := setFlags(fs)
 	if set["hub"] {
-		cfg.HubURL = *hub
+		cfg.HubURL = *rv.hub
 	}
 	if set["token"] {
-		cfg.AgentToken = *token
+		cfg.AgentToken = *rv.token
 	}
 	if set["enroll"] {
-		cfg.EnrollmentToken = *enroll
+		cfg.EnrollmentToken = *rv.enroll
 	}
 	if set["interval"] {
-		cfg.Interval = *interval
+		cfg.Interval = *rv.interval
 	}
 	if set["inventory-interval"] {
-		cfg.InventoryInterval = *inventoryInterval
+		cfg.InventoryInterval = *rv.inventoryInterval
 	}
 	if set["heartbeat"] {
-		cfg.Heartbeat = *heartbeat
+		cfg.Heartbeat = *rv.heartbeat
 	}
 	if set["docker-socket"] {
-		cfg.DockerSocket = *dockerSocket
+		cfg.DockerSocket = *rv.dockerSocket
 	}
 	if set["tls-paths"] {
-		cfg.TLSPaths = []string(tlsPaths)
+		cfg.TLSPaths = []string(rv.tlsPaths)
 	}
 	if set["tls-endpoints"] {
-		cfg.TLSEndpoints = []string(tlsEndpoints)
+		cfg.TLSEndpoints = []string(rv.tlsEndpoints)
+	}
+	if set["fim-paths"] {
+		cfg.FIMPaths = []string(rv.fimPaths)
+	}
+	if set["enable-logs"] {
+		cfg.LogsEnabled = *rv.enableLogs
+	}
+	if set["logs-interval"] {
+		cfg.LogsInterval = *rv.logsInterval
+	}
+	if set["log-cursor"] {
+		cfg.LogCursorFile = *rv.logCursor
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
@@ -203,22 +259,22 @@ func cmdRun(args []string) int {
 	if cfg.Heartbeat <= 0 {
 		cfg.Heartbeat = 60 * time.Second
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	if err := resolveAgentToken(ctx, &cfg, *stateFile); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	if cfg.LogsInterval <= 0 {
+		cfg.LogsInterval = 60 * time.Second
 	}
-
-	return runDaemon(ctx, cfg)
+	if cfg.LogCursorFile == "" && *rv.stateFile != "" {
+		cfg.LogCursorFile = filepath.Join(filepath.Dir(*rv.stateFile), "logs.cursor.json")
+	}
 }
 
 func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	start := time.Now()
-	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat)
+	logsState := "disabled"
+	if cfg.LogsEnabled {
+		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
+	}
+	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState)
 
 	var lastFullScan time.Time
 	lastPkgFingerprint := ""
@@ -236,6 +292,17 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	defer heartbeatTicker.Stop()
 	scanTicker := time.NewTicker(cfg.Interval)
 	defer scanTicker.Stop()
+
+	var logsCh <-chan time.Time
+	logOpts := collectors.LogCollectorOptions{
+		CursorPath:       cfg.LogCursorFile,
+		JournaldFallback: true,
+	}
+	if cfg.LogsEnabled {
+		logsTicker := time.NewTicker(cfg.LogsInterval)
+		defer logsTicker.Stop()
+		logsCh = logsTicker.C
+	}
 
 	for {
 		select {
@@ -269,8 +336,32 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 				}
 				lastPkgFingerprint = currHash
 			}
+		case <-logsCh:
+			if err := collectAndShipLogs(ctx, cfg, client, logOpts); err != nil {
+				log.Printf("logs: %v", err)
+			}
 		}
 	}
+}
+
+func collectAndShipLogs(ctx context.Context, cfg config.AgentConfig, client *Client, opts collectors.LogCollectorOptions) error {
+	if opts.CursorPath == "" {
+		opts.CursorPath = cfg.LogCursorFile
+	}
+	res, err := collectors.CollectLogs(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if len(res.Events) == 0 {
+		return collectors.SaveLogCursor(opts.CursorPath, res.Cursor)
+	}
+	if err := withRetry(ctx, func() error {
+		_, err := client.SubmitLogs(ctx, LogsRequest{Events: res.Events})
+		return err
+	}); err != nil {
+		return err
+	}
+	return collectors.SaveLogCursor(opts.CursorPath, res.Cursor)
 }
 
 func shouldRunFullInventory(now, lastFull time.Time, inventoryInterval time.Duration, prevHash, currHash string) bool {
@@ -375,6 +466,7 @@ func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string) mode
 		DockerSocket: cfg.DockerSocket,
 		TLSPaths:     cfg.TLSPaths,
 		TLSEndpoints: cfg.TLSEndpoints,
+		FIMPaths:     cfg.FIMPaths,
 		Mode:         mode,
 	})
 }
@@ -400,7 +492,7 @@ func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[st
 	}
 }
 
-func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string) {
+func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string, fimPaths []string) {
 	set := setFlags(fs)
 	if set["hub"] {
 		cfg.HubURL = hub
@@ -413,6 +505,9 @@ func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll,
 	}
 	if set["docker-socket"] {
 		cfg.DockerSocket = dockerSocket
+	}
+	if set["fim-paths"] {
+		cfg.FIMPaths = fimPaths
 	}
 }
 

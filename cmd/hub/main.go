@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/demo"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -27,7 +29,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/web"
 )
 
-const offlineCheckInterval = 30 * time.Second
+const (
+	offlineCheckInterval = 30 * time.Second
+	logPruneInterval     = 24 * time.Hour
+)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -45,6 +50,9 @@ func run(args []string) int {
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
 	offlineBundle := fs.String("offline-bundle", "", "path to offline advisory/KEV/EPSS JSON bundle")
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
+	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
+	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
+	logRetentionDays := fs.Int("log-retention-days", 0, "security log retention period in days")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -88,6 +96,15 @@ func run(args []string) int {
 	if set["airgap-mode"] {
 		cfg.AirgapMode = *airgapMode
 	}
+	if set["log-driver"] {
+		cfg.LogStore.Driver = *logDriver
+	}
+	if set["log-dir"] {
+		cfg.LogStore.Dir = *logDir
+	}
+	if set["log-retention-days"] {
+		cfg.LogStore.RetentionDays = *logRetentionDays
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -99,13 +116,38 @@ func run(args []string) int {
 	}
 	defer st.Close()
 
+	lsCfg := logstore.Config{
+		Driver:             cfg.LogStore.Driver,
+		Dir:                cfg.LogStore.Dir,
+		RetentionDays:      cfg.LogStore.RetentionDays,
+		ClickHouseURL:      cfg.LogStore.ClickHouseURL,
+		ClickHouseDB:       cfg.LogStore.ClickHouseDB,
+		ClickHouseUser:     cfg.LogStore.ClickHouseUser,
+		ClickHousePassword: cfg.LogStore.ClickHousePassword,
+		S3Endpoint:         cfg.LogStore.S3Endpoint,
+		S3Region:           cfg.LogStore.S3Region,
+		S3Bucket:           cfg.LogStore.S3Bucket,
+		S3Prefix:           cfg.LogStore.S3Prefix,
+		S3AccessKey:        cfg.LogStore.S3AccessKey,
+		S3SecretKey:        cfg.LogStore.S3SecretKey,
+	}
+	if lsCfg.Dir == "" && (lsCfg.Driver == "" || lsCfg.Driver == logstore.DriverParquet || lsCfg.Driver == logstore.DriverS3Parquet) {
+		lsCfg.Dir = defaultLogDir(cfg.DBPath)
+	}
+	ls, err := logstore.Open(lsCfg)
+	if err != nil {
+		log.Printf("open log store: %v", err)
+		return 1
+	}
+	defer ls.Close()
+
 	if cfg.Demo && cfg.SessionSecret == "" {
 		// Keep demo cookies valid across local restarts; production always uses random or configured secrets.
 		cfg.SessionSecret = "vulnfrog-demo-session-secret-v1"
 	}
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
 	if cfg.Demo {
-		res, err := demo.Seed(ctx, st, authenticator)
+		res, err := demo.Seed(ctx, st, authenticator, ls)
 		if err != nil {
 			log.Printf("seed demo data: %v", err)
 			return 1
@@ -163,10 +205,11 @@ func run(args []string) int {
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
 
 	mcpSrv := mcp.NewServer(mcp.Options{
-		Store:   st,
-		Auth:    authenticator,
-		Triage:  triageEngine,
-		BaseURL: cfg.BaseURL,
+		Store:    st,
+		LogStore: ls,
+		Auth:     authenticator,
+		Triage:   triageEngine,
+		BaseURL:  cfg.BaseURL,
 	})
 
 	webFS, err := web.DistFS()
@@ -177,6 +220,7 @@ func run(args []string) int {
 
 	apiSrv := api.NewServer(api.Options{
 		Store:            st,
+		LogStore:         ls,
 		Auth:             authenticator,
 		Analyzer:         anlz,
 		Triage:           triageEngine,
@@ -200,6 +244,9 @@ func run(args []string) int {
 
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
+		if cfg.LogStore.RetentionDays > 0 {
+			go runLogPruner(ctx, ls, cfg.LogStore.RetentionDays)
+		}
 	}
 
 	go func() {
@@ -211,7 +258,7 @@ func run(args []string) int {
 		}
 	}()
 
-	log.Printf("vulnfrog-hub %s listening on %s (base URL %s)", version.Version, cfg.ListenAddr, cfg.BaseURL)
+	log.Printf("vulnfrog-hub %s listening on %s (base URL %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, ls.Driver())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Printf("serve: %v", err)
 		return 1
@@ -275,5 +322,30 @@ func sweepOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.
 			continue
 		}
 		alertRouter.DispatchHostOffline(ctx, wid, *fresh, *policy, baseURL)
+	}
+}
+
+func defaultLogDir(dbPath string) string {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") {
+		return filepath.Join(".", "logs")
+	}
+	return filepath.Join(filepath.Dir(trimmed), "logs")
+}
+
+func runLogPruner(ctx context.Context, ls logstore.LogStore, retentionDays int) {
+	ticker := time.NewTicker(logPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if pruned, err := ls.Prune(ctx, retentionDays); err != nil {
+				log.Printf("prune logs: %v", err)
+			} else if pruned > 0 {
+				log.Printf("pruned %d expired log partition(s)", pruned)
+			}
+		}
 	}
 }

@@ -7,19 +7,68 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type LogStoreConfig struct {
+	Driver             string `yaml:"driver"`
+	Dir                string `yaml:"dir"`
+	RetentionDays      int    `yaml:"retention_days"`
+	ClickHouseURL      string `yaml:"clickhouse_url"`
+	ClickHouseDB       string `yaml:"clickhouse_db"`
+	ClickHouseUser     string `yaml:"clickhouse_user"`
+	ClickHousePassword string `yaml:"clickhouse_password"`
+	S3Endpoint         string `yaml:"s3_endpoint"`
+	S3Region           string `yaml:"s3_region"`
+	S3Bucket           string `yaml:"s3_bucket"`
+	S3Prefix           string `yaml:"s3_prefix"`
+	S3AccessKey        string `yaml:"s3_access_key"`
+	S3SecretKey        string `yaml:"s3_secret_key"`
+}
+
 type HubConfig struct {
-	ListenAddr        string `yaml:"listen_addr"`
-	BaseURL           string `yaml:"base_url"`
-	DBPath            string `yaml:"db_path"`
-	SessionSecret     string `yaml:"session_secret"`
-	AdminEmail        string `yaml:"admin_email"`
-	AdminPassword     string `yaml:"admin_password"`
-	Demo              bool   `yaml:"demo"`
-	CookieSecure      bool   `yaml:"cookie_secure"`
-	EnableOSV         bool   `yaml:"enable_osv"`
-	AgentDownloadURL  string `yaml:"agent_download_url"`
-	OfflineBundlePath string `yaml:"offline_bundle_path"`
-	AirgapMode        bool   `yaml:"airgap_mode"`
+	ListenAddr        string         `yaml:"listen_addr"`
+	BaseURL           string         `yaml:"base_url"`
+	DBPath            string         `yaml:"db_path"`
+	SessionSecret     string         `yaml:"session_secret"`
+	AdminEmail        string         `yaml:"admin_email"`
+	AdminPassword     string         `yaml:"admin_password"`
+	Demo              bool           `yaml:"demo"`
+	CookieSecure      bool           `yaml:"cookie_secure"`
+	EnableOSV         bool           `yaml:"enable_osv"`
+	AgentDownloadURL  string         `yaml:"agent_download_url"`
+	OfflineBundlePath string         `yaml:"offline_bundle_path"`
+	AirgapMode        bool           `yaml:"airgap_mode"`
+	LogStore          LogStoreConfig `yaml:"log_store"`
+}
+
+type hubYAML struct {
+	ListenAddr        string        `yaml:"listen_addr"`
+	BaseURL           string        `yaml:"base_url"`
+	DBPath            string        `yaml:"db_path"`
+	SessionSecret     string        `yaml:"session_secret"`
+	AdminEmail        string        `yaml:"admin_email"`
+	AdminPassword     string        `yaml:"admin_password"`
+	Demo              *bool         `yaml:"demo"`
+	CookieSecure      *bool         `yaml:"cookie_secure"`
+	EnableOSV         *bool         `yaml:"enable_osv"`
+	AgentDownloadURL  string        `yaml:"agent_download_url"`
+	OfflineBundlePath string        `yaml:"offline_bundle_path"`
+	AirgapMode        *bool         `yaml:"airgap_mode"`
+	LogStore          *logStoreYAML `yaml:"log_store"`
+}
+
+type logStoreYAML struct {
+	Driver             string `yaml:"driver"`
+	Dir                string `yaml:"dir"`
+	RetentionDays      *int   `yaml:"retention_days"`
+	ClickHouseURL      string `yaml:"clickhouse_url"`
+	ClickHouseDB       string `yaml:"clickhouse_db"`
+	ClickHouseUser     string `yaml:"clickhouse_user"`
+	ClickHousePassword string `yaml:"clickhouse_password"`
+	S3Endpoint         string `yaml:"s3_endpoint"`
+	S3Region           string `yaml:"s3_region"`
+	S3Bucket           string `yaml:"s3_bucket"`
+	S3Prefix           string `yaml:"s3_prefix"`
+	S3AccessKey        string `yaml:"s3_access_key"`
+	S3SecretKey        string `yaml:"s3_secret_key"`
 }
 
 func DefaultHubConfig() HubConfig {
@@ -28,6 +77,10 @@ func DefaultHubConfig() HubConfig {
 		BaseURL:    "http://localhost:8080",
 		DBPath:     "./vulnfrog.db",
 		EnableOSV:  true,
+		LogStore: LogStoreConfig{
+			Driver:        "parquet",
+			RetentionDays: 30,
+		},
 	}
 }
 
@@ -39,87 +92,106 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			return cfg, err
 		}
 		var wrapper struct {
-			Hub *struct {
-				ListenAddr        string `yaml:"listen_addr"`
-				BaseURL           string `yaml:"base_url"`
-				DBPath            string `yaml:"db_path"`
-				SessionSecret     string `yaml:"session_secret"`
-				AdminEmail        string `yaml:"admin_email"`
-				AdminPassword     string `yaml:"admin_password"`
-				Demo              *bool  `yaml:"demo"`
-				CookieSecure      *bool  `yaml:"cookie_secure"`
-				EnableOSV         *bool  `yaml:"enable_osv"`
-				AgentDownloadURL  string `yaml:"agent_download_url"`
-				OfflineBundlePath string `yaml:"offline_bundle_path"`
-				AirgapMode        *bool  `yaml:"airgap_mode"`
-			} `yaml:"hub"`
+			Hub *hubYAML `yaml:"hub"`
 		}
 		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
 			return cfg, err
 		}
 		if wrapper.Hub != nil {
-			mergeHubOverlay(&cfg, wrapper.Hub.ListenAddr, wrapper.Hub.BaseURL, wrapper.Hub.DBPath, wrapper.Hub.SessionSecret, wrapper.Hub.AdminEmail, wrapper.Hub.AdminPassword, wrapper.Hub.AgentDownloadURL, wrapper.Hub.OfflineBundlePath, wrapper.Hub.Demo, wrapper.Hub.CookieSecure, wrapper.Hub.EnableOSV, wrapper.Hub.AirgapMode)
+			mergeHubYAML(&cfg, *wrapper.Hub)
 		} else {
-			var direct struct {
-				ListenAddr        string `yaml:"listen_addr"`
-				BaseURL           string `yaml:"base_url"`
-				DBPath            string `yaml:"db_path"`
-				SessionSecret     string `yaml:"session_secret"`
-				AdminEmail        string `yaml:"admin_email"`
-				AdminPassword     string `yaml:"admin_password"`
-				Demo              *bool  `yaml:"demo"`
-				CookieSecure      *bool  `yaml:"cookie_secure"`
-				EnableOSV         *bool  `yaml:"enable_osv"`
-				AgentDownloadURL  string `yaml:"agent_download_url"`
-				OfflineBundlePath string `yaml:"offline_bundle_path"`
-				AirgapMode        *bool  `yaml:"airgap_mode"`
-			}
+			var direct hubYAML
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
 				return cfg, err
 			}
-			mergeHubOverlay(&cfg, direct.ListenAddr, direct.BaseURL, direct.DBPath, direct.SessionSecret, direct.AdminEmail, direct.AdminPassword, direct.AgentDownloadURL, direct.OfflineBundlePath, direct.Demo, direct.CookieSecure, direct.EnableOSV, direct.AirgapMode)
+			mergeHubYAML(&cfg, direct)
 		}
 	}
 	applyHubEnv(&cfg)
 	return cfg, nil
 }
 
-func mergeHubOverlay(dst *HubConfig, listenAddr, baseURL, dbPath, secret, email, pass, agentDownloadURL, offlineBundlePath string, demo, secure, osv, airgap *bool) {
-	if listenAddr != "" {
-		dst.ListenAddr = listenAddr
+func mergeHubYAML(dst *HubConfig, src hubYAML) {
+	if src.ListenAddr != "" {
+		dst.ListenAddr = src.ListenAddr
 	}
-	if baseURL != "" {
-		dst.BaseURL = baseURL
+	if src.BaseURL != "" {
+		dst.BaseURL = src.BaseURL
 	}
-	if dbPath != "" {
-		dst.DBPath = dbPath
+	if src.DBPath != "" {
+		dst.DBPath = src.DBPath
 	}
-	if secret != "" {
-		dst.SessionSecret = secret
+	if src.SessionSecret != "" {
+		dst.SessionSecret = src.SessionSecret
 	}
-	if email != "" {
-		dst.AdminEmail = email
+	if src.AdminEmail != "" {
+		dst.AdminEmail = src.AdminEmail
 	}
-	if pass != "" {
-		dst.AdminPassword = pass
+	if src.AdminPassword != "" {
+		dst.AdminPassword = src.AdminPassword
 	}
-	if agentDownloadURL != "" {
-		dst.AgentDownloadURL = agentDownloadURL
+	if src.AgentDownloadURL != "" {
+		dst.AgentDownloadURL = src.AgentDownloadURL
 	}
-	if offlineBundlePath != "" {
-		dst.OfflineBundlePath = offlineBundlePath
+	if src.OfflineBundlePath != "" {
+		dst.OfflineBundlePath = src.OfflineBundlePath
 	}
-	if demo != nil {
-		dst.Demo = *demo
+	if src.Demo != nil {
+		dst.Demo = *src.Demo
 	}
-	if secure != nil {
-		dst.CookieSecure = *secure
+	if src.CookieSecure != nil {
+		dst.CookieSecure = *src.CookieSecure
 	}
-	if osv != nil {
-		dst.EnableOSV = *osv
+	if src.EnableOSV != nil {
+		dst.EnableOSV = *src.EnableOSV
 	}
-	if airgap != nil {
-		dst.AirgapMode = *airgap
+	if src.AirgapMode != nil {
+		dst.AirgapMode = *src.AirgapMode
+	}
+	if src.LogStore != nil {
+		mergeLogStore(dst, *src.LogStore)
+	}
+}
+
+func mergeLogStore(dst *HubConfig, src logStoreYAML) {
+	if src.Driver != "" {
+		dst.LogStore.Driver = src.Driver
+	}
+	if src.Dir != "" {
+		dst.LogStore.Dir = src.Dir
+	}
+	if src.RetentionDays != nil {
+		dst.LogStore.RetentionDays = *src.RetentionDays
+	}
+	if src.ClickHouseURL != "" {
+		dst.LogStore.ClickHouseURL = src.ClickHouseURL
+	}
+	if src.ClickHouseDB != "" {
+		dst.LogStore.ClickHouseDB = src.ClickHouseDB
+	}
+	if src.ClickHouseUser != "" {
+		dst.LogStore.ClickHouseUser = src.ClickHouseUser
+	}
+	if src.ClickHousePassword != "" {
+		dst.LogStore.ClickHousePassword = src.ClickHousePassword
+	}
+	if src.S3Endpoint != "" {
+		dst.LogStore.S3Endpoint = src.S3Endpoint
+	}
+	if src.S3Region != "" {
+		dst.LogStore.S3Region = src.S3Region
+	}
+	if src.S3Bucket != "" {
+		dst.LogStore.S3Bucket = src.S3Bucket
+	}
+	if src.S3Prefix != "" {
+		dst.LogStore.S3Prefix = src.S3Prefix
+	}
+	if src.S3AccessKey != "" {
+		dst.LogStore.S3AccessKey = src.S3AccessKey
+	}
+	if src.S3SecretKey != "" {
+		dst.LogStore.S3SecretKey = src.S3SecretKey
 	}
 }
 
@@ -167,5 +239,46 @@ func applyHubEnv(cfg *HubConfig) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.AirgapMode = b
 		}
+	}
+	if v := os.Getenv("VULNFROG_LOG_DRIVER"); v != "" {
+		cfg.LogStore.Driver = v
+	}
+	if v := os.Getenv("VULNFROG_LOG_DIR"); v != "" {
+		cfg.LogStore.Dir = v
+	}
+	if v := os.Getenv("VULNFROG_LOG_RETENTION_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.LogStore.RetentionDays = n
+		}
+	}
+	if v := os.Getenv("VULNFROG_CLICKHOUSE_URL"); v != "" {
+		cfg.LogStore.ClickHouseURL = v
+	}
+	if v := os.Getenv("VULNFROG_CLICKHOUSE_DB"); v != "" {
+		cfg.LogStore.ClickHouseDB = v
+	}
+	if v := os.Getenv("VULNFROG_CLICKHOUSE_USER"); v != "" {
+		cfg.LogStore.ClickHouseUser = v
+	}
+	if v := os.Getenv("VULNFROG_CLICKHOUSE_PASSWORD"); v != "" {
+		cfg.LogStore.ClickHousePassword = v
+	}
+	if v := os.Getenv("VULNFROG_S3_ENDPOINT"); v != "" {
+		cfg.LogStore.S3Endpoint = v
+	}
+	if v := os.Getenv("VULNFROG_S3_REGION"); v != "" {
+		cfg.LogStore.S3Region = v
+	}
+	if v := os.Getenv("VULNFROG_S3_BUCKET"); v != "" {
+		cfg.LogStore.S3Bucket = v
+	}
+	if v := os.Getenv("VULNFROG_S3_PREFIX"); v != "" {
+		cfg.LogStore.S3Prefix = v
+	}
+	if v := os.Getenv("VULNFROG_S3_ACCESS_KEY"); v != "" {
+		cfg.LogStore.S3AccessKey = v
+	}
+	if v := os.Getenv("VULNFROG_S3_SECRET_KEY"); v != "" {
+		cfg.LogStore.S3SecretKey = v
 	}
 }

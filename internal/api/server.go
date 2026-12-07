@@ -12,6 +12,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -26,6 +27,7 @@ type Options struct {
 	Analyzer         *analyzer.Analyzer
 	Triage           *analyzer.TriageEngine
 	Alerts           *alerts.Router
+	LogStore         logstore.LogStore
 	BaseURL          string
 	AgentDownloadURL string
 	DemoMode         bool
@@ -40,6 +42,7 @@ type Server struct {
 	analyzer         *analyzer.Analyzer
 	triage           *analyzer.TriageEngine
 	alerts           *alerts.Router
+	logStore         logstore.LogStore
 	baseURL          string
 	agentDownloadURL string
 	demoMode         bool
@@ -77,6 +80,7 @@ func NewServer(opts Options) *Server {
 		analyzer:         an,
 		triage:           triage,
 		alerts:           opts.Alerts,
+		logStore:         opts.LogStore,
 		baseURL:          opts.BaseURL,
 		agentDownloadURL: opts.AgentDownloadURL,
 		demoMode:         opts.DemoMode,
@@ -103,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ingest/enroll", s.handleIngestEnroll)
 	mux.HandleFunc("POST /api/v1/ingest/heartbeat", s.withAgent(s.handleIngestHeartbeat))
 	mux.HandleFunc("POST /api/v1/ingest/snapshot", s.withAgent(s.handleIngestSnapshot))
+	mux.HandleFunc("POST /api/v1/agent/logs", s.withAgent(s.handleAgentLogs))
 
 	mux.HandleFunc("GET /api/v1/auth/me", s.withUser(auth.ScopeRead, s.handleAuthMe))
 	mux.HandleFunc("GET /api/v1/overview", s.withUser(auth.ScopeRead, s.handleOverview))
@@ -112,6 +117,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteHost))
 	mux.HandleFunc("GET /api/v1/attack-surface", s.withUser(auth.ScopeRead, s.handleAttackSurface))
 	mux.HandleFunc("GET /api/v1/findings", s.withUser(auth.ScopeRead, s.handleListFindings))
+	mux.HandleFunc("GET /api/v1/logs", s.withUser(auth.ScopeRead, s.handleQueryLogs))
+	mux.HandleFunc("GET /api/v1/fim", s.withUser(auth.ScopeRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/inventory", s.withUser(auth.ScopeRead, s.handleInventory))
 	mux.HandleFunc("POST /api/v1/triage", s.withUser(auth.ScopeRead, s.handleTriage))
 	mux.HandleFunc("GET /api/v1/trends", s.withUser(auth.ScopeRead, s.handleTrends))

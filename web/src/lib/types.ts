@@ -9,6 +9,8 @@ export type FindingCategory =
   | 'cve'
   | 'tls'
   | 'compliance'
+  | 'fim'
+  | 'logs'
 export type HostStatus = 'online' | 'degraded' | 'offline'
 export type AlertChannelType = 'discord' | 'slack' | 'telegram' | 'email' | 'webhook'
 export type ComplianceBaseline = 'standard' | 'fedramp_moderate' | 'fedramp_high' | 'stig'
@@ -239,6 +241,7 @@ export interface SnapshotFacts {
   services?: ServiceInfo[]
   container_packages?: ContainerPackageInfo[]
   compliance?: CompliancePosture
+  fim?: FIMEntry[]
   snapshot_mode?: string
   inventory_hash?: string
   collectors?: CollectorStatus[]
@@ -657,4 +660,103 @@ export interface ComplianceSummary {
   sla_items: ComplianceSLAItem[]
   host_matrix: ComplianceHostMatrixRow[]
   generated_at: string
+}
+
+export type LogSource = 'auth' | 'auditd' | 'firewall' | 'journald' | 'fim'
+
+export type LogCategory =
+  | 'ssh_failed'
+  | 'ssh_accepted'
+  | 'sudo'
+  | 'firewall_block'
+  | 'audit_event'
+  | 'user_change'
+  | 'fim_change'
+  | 'docker_event'
+
+export interface FIMEntry {
+  path: string
+  sha256?: string
+  size: number
+  mode?: string
+  uid: number
+  gid: number
+  mod_time?: string
+  exists: boolean
+  missing_reason?: string
+}
+
+export interface SecurityLogEvent {
+  id: string
+  workspace_id: string
+  host_id: string
+  hostname: string
+  timestamp: string
+  source: LogSource | string
+  category: LogCategory | string
+  severity: Severity
+  actor?: string
+  src_ip?: string
+  process?: string
+  message: string
+  fields?: Record<string, string>
+}
+
+export interface LogStoreStats {
+  driver: string
+  total_events: number
+  partition_count: number
+  disk_bytes: number
+  oldest_timestamp?: string
+  newest_timestamp?: string
+}
+
+export interface LogQueryResult {
+  events: SecurityLogEvent[]
+  total: number
+  stats: LogStoreStats
+}
+
+export interface FIMFileStatus {
+  host_id: string
+  hostname: string
+  path: string
+  sha256?: string
+  size: number
+  mode?: string
+  uid: number
+  gid: number
+  mod_time?: string
+  exists: boolean
+  missing_reason?: string
+  status: 'verified' | 'modified' | 'alert' | 'missing' | string
+  last_change?: string
+}
+
+export interface FIMHostSummary {
+  host_id: string
+  hostname: string
+  host_status: HostStatus
+  monitored_files: number
+  verified_files: number
+  changed_files: number
+  alert_files: number
+  missing_files: number
+  last_checked_at?: string
+}
+
+export interface FIMSummary {
+  total_hosts: number
+  monitored_files: number
+  verified_files: number
+  changed_files: number
+  alert_files: number
+  recent_changes: number
+}
+
+export interface FIMStatusResponse {
+  summary: FIMSummary
+  hosts: FIMHostSummary[]
+  entries: FIMFileStatus[]
+  recent_changes: DriftEvent[]
 }

@@ -12,6 +12,20 @@ hub:
   enable_osv: true
   offline_bundle_path: ""
   airgap_mode: false
+  log_store:
+    driver: "parquet"
+    dir: ""                # defaults to <db_dir>/logs
+    retention_days: 30
+    # clickhouse_url: "http://localhost:8123"
+    # clickhouse_db: "vulnfrog"
+    # clickhouse_user: ""
+    # clickhouse_password: ""
+    # s3_endpoint: "https://s3.amazonaws.com"
+    # s3_region: "us-east-1"
+    # s3_bucket: ""
+    # s3_prefix: "vulnfrog/logs"
+    # s3_access_key: ""
+    # s3_secret_key: ""
 
 agent:
   hub_url: "https://vulnfrog.example.com"
@@ -30,3 +44,8 @@ agent:
     role: "web"
     env: "production"
   insecure_skip_tls: false
+  fim_paths:
+    - "/var/www/**/*"
+    - "/etc/nginx/**/*.conf"
+  logs_enabled: false     # opt-in log shipping
+  logs_interval: 60s

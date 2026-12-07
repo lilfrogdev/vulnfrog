@@ -49,6 +49,7 @@ type AnalysisResult struct {
 	Findings      []models.Finding
 	AttackSurface []models.AttackSurfaceEntry
 	Drift         []models.DriftEvent
+	FIMLogEvents  []models.SecurityLogEvent
 	PostureScore  int
 	FindingCounts models.SeverityCounts
 }
@@ -804,6 +805,10 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		findings = append(findings, EvaluateComplianceFindings(workspaceID, host, snap, policy, suppressions)...)
 	}
 
+	// Drift is emitted by ComputeDrift to keep a single source of truth.
+	fimFindings, _, fimLogs := EvaluateFIM(workspaceID, host, snap, prev, suppressions)
+	findings = append(findings, fimFindings...)
+
 	sort.SliceStable(findings, func(i, j int) bool {
 		left := models.SeverityRank(findings[i].Severity)
 		right := models.SeverityRank(findings[j].Severity)
@@ -849,6 +854,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		Findings:      findings,
 		AttackSurface: surface,
 		Drift:         drift,
+		FIMLogEvents:  fimLogs,
 		PostureScore:  ComputePostureScore(findings),
 		FindingCounts: counts,
 	}

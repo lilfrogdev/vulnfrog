@@ -10,6 +10,7 @@ import {
   Moon,
   Plus,
   Radar,
+  ScrollText,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -30,6 +31,7 @@ type NavName =
   | 'triage'
   | 'findings'
   | 'compliance'
+  | 'logs'
   | 'hosts'
   | 'alerts'
   | 'mcp'
@@ -46,6 +48,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { name: 'triage', label: 'CVE Triage', to: '/triage', icon: Crosshair },
       { name: 'findings', label: 'Findings', to: '/findings', icon: ShieldAlert },
       { name: 'compliance', label: 'Compliance', to: '/compliance', icon: ShieldCheck },
+      { name: 'logs', label: 'Logs & FIM', to: '/logs', icon: ScrollText },
       { name: 'hosts', label: 'Hosts', to: '/hosts', icon: Server },
     ],
   },
@@ -72,6 +75,8 @@ function routeTitle(route: Route): string {
       return 'Findings'
     case 'compliance':
       return 'Compliance'
+    case 'logs':
+      return 'Logs & FIM'
     case 'hosts':
       return 'Hosts'
     case 'host-detail':

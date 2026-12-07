@@ -7,7 +7,7 @@ PKG       := github.com/lilfrogdev/vulnfrog
 HUB_CMD   ?= ./cmd/hub
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.3.0})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.4.0})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -67,12 +67,12 @@ test-ui: build
 	$(PNPM) --dir web run test:ui
 
 demo: build
-	@rm -f /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm
-	./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db
+	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
+	./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs
 
 demo-start: build demo-stop
-	@rm -f /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm
-	@nohup ./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db </dev/null >/tmp/vulnfrog-demo.log 2>&1 & \
+	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
+	@nohup ./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs </dev/null >/tmp/vulnfrog-demo.log 2>&1 & \
 		echo $$! > /tmp/vulnfrog-demo.pid
 	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
 		curl -fsS http://localhost:8080/api/v1/health >/dev/null 2>&1 && break; \

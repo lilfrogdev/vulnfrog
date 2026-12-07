@@ -18,6 +18,10 @@ const (
 	RuleComplianceEmptyPassword      = "compliance-empty-password"
 	RuleComplianceSSHWeakCrypto      = "compliance-ssh-weak-crypto"
 	RuleComplianceAutoUpdatesMissing = "compliance-auto-updates-missing"
+
+	RuleFIMCriticalFileChanged = "fim-critical-file-changed"
+	RuleFIMLdSoPreloadPresent  = "fim-ld-so-preload-present"
+	RuleLogsSSHBruteforce      = "logs-ssh-bruteforce"
 )
 
 var ruleControls = map[string][]string{
@@ -50,6 +54,10 @@ var ruleControls = map[string][]string{
 	RuleComplianceEmptyPassword:      {"IA-5"},
 	RuleComplianceSSHWeakCrypto:      {"SC-13", "SC-8"},
 	RuleComplianceAutoUpdatesMissing: {"SI-2"},
+
+	RuleFIMCriticalFileChanged: {"SI-7"},
+	RuleFIMLdSoPreloadPresent:  {"SI-7", "CM-6"},
+	RuleLogsSSHBruteforce:      {"AC-7", "AU-6"},
 }
 
 var categoryControls = map[string][]string{
@@ -61,6 +69,8 @@ var categoryControls = map[string][]string{
 	"cve":         {"RA-5", "SI-2"},
 	"toxic_combo": {"RA-5", "SC-7"},
 	"compliance":  {"CM-6"},
+	"fim":         {"SI-7"},
+	"logs":        {"AU-6"},
 }
 
 // ControlsForRule maps a finding rule (or category fallback) to NIST SP 800-53 Rev 5 controls.

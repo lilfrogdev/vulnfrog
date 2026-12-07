@@ -1,0 +1,822 @@
+package collectors
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	DefaultMaxLogBytes  = 512 << 10
+	DefaultMaxLogEvents = 200
+)
+
+var (
+	defaultAuthLogPaths = []string{
+		"/var/log/auth.log",
+		"/var/log/secure",
+	}
+	defaultAuditLogPaths = []string{
+		"/var/log/audit/audit.log",
+	}
+	defaultFirewallLogPaths = []string{
+		"/var/log/ufw.log",
+		"/var/log/kern.log",
+		"/var/log/syslog",
+		"/var/log/messages",
+	}
+)
+
+type LogCollectorOptions struct {
+	CursorPath       string
+	MaxBytes         int64
+	MaxEvents        int
+	AuthLogPaths     []string
+	AuditLogPaths    []string
+	FirewallPaths    []string
+	JournaldFallback bool
+	Now              func() time.Time
+}
+
+type LogCursorState struct {
+	Files         map[string]FileCursor `json:"files"`
+	JournalCursor string                `json:"journal_cursor,omitempty"`
+	UpdatedAt     time.Time             `json:"updated_at"`
+}
+
+type FileCursor struct {
+	Inode  uint64 `json:"inode"`
+	Offset int64  `json:"offset"`
+}
+
+type LogCollectResult struct {
+	Events []models.SecurityLogEvent
+	Cursor LogCursorState
+}
+
+type logLineParser func(line string, now time.Time) (models.SecurityLogEvent, bool)
+
+func LoadLogCursor(path string) (LogCursorState, error) {
+	empty := LogCursorState{Files: map[string]FileCursor{}}
+	if path == "" {
+		return empty, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return empty, nil
+	}
+	if err != nil {
+		return empty, err
+	}
+	state := LogCursorState{}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return empty, nil // corrupt cursor: restart from tail rather than stall
+	}
+	if state.Files == nil {
+		state.Files = map[string]FileCursor{}
+	}
+	return state, nil
+}
+
+func SaveLogCursor(path string, state LogCursorState) error {
+	if path == "" {
+		return nil
+	}
+	if state.Files == nil {
+		state.Files = map[string]FileCursor{}
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".log-cursor-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// CollectLogs reads new log lines since the persisted cursor; the caller saves the cursor after upload.
+func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResult, error) {
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxLogBytes
+	}
+	maxEvents := opts.MaxEvents
+	if maxEvents <= 0 {
+		maxEvents = DefaultMaxLogEvents
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	cursor, err := LoadLogCursor(opts.CursorPath)
+	if err != nil {
+		return LogCollectResult{}, err
+	}
+	if cursor.Files == nil {
+		cursor.Files = map[string]FileCursor{}
+	}
+
+	authPaths := opts.AuthLogPaths
+	if len(authPaths) == 0 {
+		authPaths = defaultAuthLogPaths
+	}
+	auditPaths := opts.AuditLogPaths
+	if len(auditPaths) == 0 {
+		auditPaths = defaultAuditLogPaths
+	}
+	firewallPaths := opts.FirewallPaths
+	if len(firewallPaths) == 0 {
+		firewallPaths = defaultFirewallLogPaths
+	}
+
+	result := LogCollectResult{
+		Events: []models.SecurityLogEvent{},
+		Cursor: cursor,
+	}
+	remainingBytes := maxBytes
+	authAuditReadable := 0
+	seen := map[string]bool{}
+
+	collect := func(paths []string, parse logLineParser) int {
+		readable := 0
+		for _, path := range paths {
+			if path == "" || seen[path] {
+				continue
+			}
+			seen[path] = true
+			if remainingBytes <= 0 || len(result.Events) >= maxEvents || ctx.Err() != nil {
+				continue
+			}
+			prior, hasPrior := cursor.Files[path]
+			res := readLogFile(ctx, path, parse, prior, hasPrior, remainingBytes, maxEvents-len(result.Events), nowFn())
+			remainingBytes -= res.bytesRead
+			if res.hasCursor {
+				result.Cursor.Files[path] = res.cursor
+			}
+			result.Events = append(result.Events, res.events...)
+			if res.readable {
+				readable++
+			}
+		}
+		return readable
+	}
+
+	authAuditReadable += collect(authPaths, ParseAuthLine)
+	authAuditReadable += collect(auditPaths, ParseAuditLine)
+	collect(firewallPaths, ParseFirewallLine)
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
+
+	if authAuditReadable == 0 && opts.JournaldFallback && len(result.Events) < maxEvents {
+		events, next := collectJournaldEvents(ctx, cursor.JournalCursor, maxBytes, maxEvents-len(result.Events), nowFn)
+		result.Events = append(result.Events, events...)
+		if next != "" {
+			result.Cursor.JournalCursor = next
+		}
+	}
+
+	result.Cursor.UpdatedAt = nowFn().UTC()
+	return result, nil
+}
+
+type logFileResult struct {
+	events    []models.SecurityLogEvent
+	cursor    FileCursor
+	hasCursor bool
+	bytesRead int64
+	readable  bool
+}
+
+// readLogFile consumes at most byteBudget bytes and only advances over complete lines.
+func readLogFile(ctx context.Context, path string, parse logLineParser, prior FileCursor, hasPrior bool, byteBudget int64, eventBudget int, now time.Time) logFileResult {
+	var res logFileResult
+	if byteBudget <= 0 || eventBudget <= 0 || ctx.Err() != nil {
+		return res
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return res
+	}
+	inode := fileInode(info)
+	size := info.Size()
+
+	offset := int64(0)
+	switch {
+	case hasPrior && (prior.Inode != inode || size < prior.Offset):
+		offset = 0 // rotated or truncated
+	case hasPrior:
+		offset = prior.Offset
+	case size > byteBudget:
+		offset = size - byteBudget
+	}
+	if offset > size {
+		offset = size
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return res
+	}
+	defer file.Close()
+	res.readable = true
+
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return res
+	}
+	buf := make([]byte, byteBudget)
+	n, err := io.ReadFull(file, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return res
+	}
+	buf = buf[:n]
+	res.bytesRead = int64(n)
+
+	start := 0
+	if offset > 0 && n > 0 {
+		var prev [1]byte
+		if _, err := file.ReadAt(prev[:], offset-1); err == nil && prev[0] != '\n' {
+			idx := bytes.IndexByte(buf, '\n')
+			if idx < 0 {
+				// Full chunk with no newline means a single line exceeds the budget; skip it so we never stall.
+				if int64(n) == byteBudget {
+					res.cursor = FileCursor{Inode: inode, Offset: offset + int64(n)}
+				} else {
+					res.cursor = FileCursor{Inode: inode, Offset: offset}
+				}
+				res.hasCursor = true
+				return res
+			}
+			start = idx + 1
+		}
+	}
+
+	consumed := start
+	for i := start; i < len(buf); {
+		idx := bytes.IndexByte(buf[i:], '\n')
+		if idx < 0 {
+			break
+		}
+		end := i + idx
+		line := strings.TrimSuffix(string(buf[i:end]), "\r")
+		if event, ok := parse(line, now); ok {
+			res.events = append(res.events, event)
+		}
+		i = end + 1
+		consumed = i
+		if len(res.events) >= eventBudget {
+			break
+		}
+	}
+
+	if consumed == 0 && int64(n) == byteBudget {
+		consumed = n // trailing overlong line filled the chunk: advance past it
+	}
+
+	res.cursor = FileCursor{Inode: inode, Offset: offset + int64(consumed)}
+	res.hasCursor = true
+	return res
+}
+
+func collectJournaldEvents(ctx context.Context, afterCursor string, maxBytes int64, limit int, now func() time.Time) ([]models.SecurityLogEvent, string) {
+	if limit <= 0 {
+		return nil, afterCursor
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxLogBytes
+	}
+	if maxInt := int64(^uint(0) >> 1); maxBytes > maxInt {
+		maxBytes = maxInt
+	}
+	args := []string{"-o", "json", "--no-pager", "-n", strconv.Itoa(limit * 4)}
+	if afterCursor != "" {
+		args = append(args, "--after-cursor", afterCursor)
+	}
+	var out cappedBuffer
+	out.remaining = int(maxBytes)
+	cmd := commandContext(ctx, "journalctl", args...)
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, afterCursor
+	}
+
+	events := []models.SecurityLogEvent{}
+	cursor := afterCursor
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(events) >= limit {
+			break
+		}
+		var meta struct {
+			Cursor string `json:"__CURSOR"`
+		}
+		if json.Unmarshal([]byte(line), &meta) == nil && meta.Cursor != "" {
+			cursor = meta.Cursor
+		}
+		if event, ok := ParseJournaldJSON(line, now()); ok {
+			events = append(events, event)
+		}
+	}
+	return events, cursor
+}
+
+func fileInode(info os.FileInfo) uint64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Ino)
+	}
+	return 0
+}
+
+type syslogFields struct {
+	timestamp time.Time
+	host      string
+	process   string
+	pid       string
+	message   string
+}
+
+func parseSyslogLine(line string, now time.Time) syslogFields {
+	line = strings.TrimRight(line, "\r")
+	fields := syslogFields{timestamp: now, message: line}
+
+	rest := strings.TrimLeft(line, " ")
+	if ts, consumed, ok := parseSyslogTimestamp(rest, now); ok {
+		fields.timestamp = ts
+		rest = strings.TrimLeft(rest[consumed:], " ")
+		if host, tail, ok := cutToken(rest); ok {
+			fields.host = host
+			rest = tail
+		}
+	}
+	if process, pid, message, ok := splitSyslogProcess(rest); ok {
+		fields.process, fields.pid, fields.message = process, pid, message
+	} else {
+		fields.message = rest
+	}
+	return fields
+}
+
+func parseSyslogTimestamp(line string, now time.Time) (time.Time, int, bool) {
+	if len(line) >= 20 && line[4] == '-' && line[10] == 'T' {
+		if idx := strings.IndexByte(line, ' '); idx > 0 {
+			if ts, err := time.Parse(time.RFC3339Nano, line[:idx]); err == nil {
+				return ts.UTC(), idx, true
+			}
+		}
+	}
+	if len(line) > 15 {
+		if ts, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], time.UTC); err == nil {
+			ts = ts.AddDate(now.Year(), 0, 0)
+			if ts.After(now.Add(24 * time.Hour)) {
+				ts = ts.AddDate(-1, 0, 0)
+			}
+			return ts.UTC(), 15, true
+		}
+	}
+	return now, 0, false
+}
+
+func cutToken(s string) (string, string, bool) {
+	idx := strings.IndexByte(s, ' ')
+	if idx < 0 {
+		return "", "", false
+	}
+	return s[:idx], strings.TrimLeft(s[idx+1:], " "), true
+}
+
+func splitSyslogProcess(s string) (string, string, string, bool) {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return "", "", "", false
+	}
+	head := s[:colon]
+	if strings.ContainsAny(head, " \t") {
+		return "", "", "", false
+	}
+	process := head
+	pid := ""
+	if open := strings.IndexByte(head, '['); open > 0 && strings.HasSuffix(head, "]") {
+		process = head[:open]
+		pid = head[open+1 : len(head)-1]
+	}
+	if process == "" {
+		return "", "", "", false
+	}
+	return process, pid, strings.TrimSpace(s[colon+1:]), true
+}
+
+var (
+	authFailedRe   = regexp.MustCompile(`(?i)failed password for (?:invalid user )?(\S+) from (\S+) port (\d+)`)
+	authInvalidRe  = regexp.MustCompile(`(?i)invalid user (\S+) from (\S+)`)
+	authAcceptedRe = regexp.MustCompile(`(?i)accepted (\S+) for (\S+) from (\S+) port (\d+)`)
+	sudoUserRe     = regexp.MustCompile(`(?:^|[;\s])USER=([^;\s]+)`)
+	sudoCommandRe  = regexp.MustCompile(`(?:^|[;\s])COMMAND=(.+)$`)
+	userNameRe     = regexp.MustCompile(`name=([^,\s]+)`)
+	passwdActorRe  = regexp.MustCompile(`(?i)password changed for (\S+)`)
+	auditTimestamp = regexp.MustCompile(`audit\((\d+)\.(\d+):(\d+)\)`)
+	auditTypeRe    = regexp.MustCompile(`\btype=([A-Z_]+)`)
+	firewallKVRe   = regexp.MustCompile(`\b(IN|OUT|MAC|SRC|DST|PROTO|SPT|DPT)=([^\s]*)`)
+)
+
+// ParseAuthLine turns sshd/sudo/account syslog lines into security events.
+func ParseAuthLine(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	fields := parseSyslogLine(line, now)
+	msg := fields.message
+	lower := strings.ToLower(msg)
+	process := strings.ToLower(fields.process)
+
+	event := models.SecurityLogEvent{
+		Timestamp: fields.timestamp,
+		Source:    "auth",
+		Process:   fields.process,
+		Message:   logMessage(msg),
+	}
+
+	switch {
+	case strings.Contains(lower, "failed password for"):
+		match := authFailedRe.FindStringSubmatch(msg)
+		if match == nil {
+			return models.SecurityLogEvent{}, false
+		}
+		event.Category = "ssh_failed"
+		event.Severity = models.SeverityMedium
+		event.Actor = match[1]
+		event.SrcIP = match[2]
+		event.Process = firstNonEmpty(fields.process, "sshd")
+
+	case strings.Contains(lower, "invalid user"):
+		match := authInvalidRe.FindStringSubmatch(msg)
+		if match == nil {
+			return models.SecurityLogEvent{}, false
+		}
+		event.Category = "ssh_failed"
+		event.Severity = models.SeverityMedium
+		event.Actor = match[1]
+		event.SrcIP = match[2]
+		event.Process = firstNonEmpty(fields.process, "sshd")
+
+	case strings.Contains(lower, "accepted "):
+		match := authAcceptedRe.FindStringSubmatch(msg)
+		if match == nil {
+			return models.SecurityLogEvent{}, false
+		}
+		event.Category = "ssh_accepted"
+		event.Severity = models.SeverityInfo
+		event.Actor = match[2]
+		event.SrcIP = match[3]
+		event.Process = firstNonEmpty(fields.process, "sshd")
+		event.Fields = map[string]string{"auth_method": strings.ToLower(match[1])}
+		if event.Actor == "root" {
+			event.Severity = models.SeverityLow
+		}
+
+	case process == "sudo" || process == "sudoedit" || strings.Contains(lower, "sudo:"):
+		target := sudoValue(sudoUserRe, msg)
+		command := sudoValue(sudoCommandRe, msg)
+		if target == "" || command == "" {
+			return models.SecurityLogEvent{}, false
+		}
+		actor := strings.TrimSpace(strings.SplitN(msg, ":", 2)[0])
+		severity := models.SeverityLow
+		if target == "root" && touchesSensitivePath(command) {
+			severity = models.SeverityMedium
+		}
+		event.Category = "sudo"
+		event.Severity = severity
+		event.Actor = actor
+		event.Process = "sudo"
+		event.Fields = map[string]string{
+			"target_user": target,
+			"command":     truncateRunes(command, 512),
+		}
+
+	case isUserChange(process, lower):
+		event.Category = "user_change"
+		event.Severity = models.SeverityMedium
+		event.Actor = userChangeActor(msg)
+		event.Process = firstNonEmpty(fields.process, "account")
+
+	default:
+		return models.SecurityLogEvent{}, false
+	}
+	return event, true
+}
+
+func sudoValue(re *regexp.Regexp, msg string) string {
+	match := re.FindStringSubmatch(msg)
+	if match == nil {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(match[1]), `"'`)
+}
+
+func touchesSensitivePath(command string) bool {
+	lower := strings.ToLower(command)
+	for _, marker := range []string{"/etc/shadow", "sudoers", "sshd_config", "chmod", "useradd"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUserChange(process, lower string) bool {
+	switch process {
+	case "useradd", "usermod", "userdel", "groupadd", "groupdel", "passwd", "chpasswd":
+		return true
+	}
+	for _, marker := range []string{"new user:", "delete user", "password changed for", "usermod", "userdel"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func userChangeActor(msg string) string {
+	if match := userNameRe.FindStringSubmatch(msg); match != nil {
+		return match[1]
+	}
+	if match := passwdActorRe.FindStringSubmatch(msg); match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+// ParseAuditLine parses Linux auditd records into security events.
+func ParseAuditLine(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	if !strings.Contains(line, "audit(") {
+		return models.SecurityLogEvent{}, false
+	}
+	match := auditTypeRe.FindStringSubmatch(line)
+	if match == nil {
+		return models.SecurityLogEvent{}, false
+	}
+	auditType := match[1]
+	switch auditType {
+	case "USER_AUTH", "USER_ACCT", "EXECVE", "ADD_USER", "DEL_USER", "MAC_STATUS":
+	default:
+		return models.SecurityLogEvent{}, false
+	}
+
+	event := models.SecurityLogEvent{
+		Timestamp: now,
+		Source:    "auditd",
+		Category:  "audit_event",
+		Severity:  models.SeverityInfo,
+		Message:   logMessage(line),
+		Fields:    map[string]string{"type": auditType},
+	}
+
+	if ts := auditTimestamp.FindStringSubmatch(line); ts != nil {
+		sec, _ := strconv.ParseInt(ts[1], 10, 64)
+		msec, _ := strconv.ParseInt(ts[2], 10, 64)
+		event.Timestamp = time.Unix(sec, msec*int64(time.Millisecond)).UTC()
+		event.Fields["serial"] = ts[3]
+	}
+	for _, key := range []string{"auid", "uid", "res"} {
+		if value := auditValue(line, key); value != "" {
+			event.Fields[key] = value
+		}
+	}
+	if res := event.Fields["res"]; res == "failed" {
+		event.Severity = models.SeverityMedium
+	}
+	event.Actor = auditValue(line, "acct")
+	if addr := auditValue(line, "addr"); addr != "" && addr != "?" {
+		event.SrcIP = addr
+	}
+	if exe := firstNonEmpty(auditValue(line, "exe"), auditValue(line, "comm")); exe != "" {
+		event.Process = filepath.Base(exe)
+	}
+	if auditType == "EXECVE" {
+		if argv0 := auditValue(line, "a0"); argv0 != "" {
+			event.Process = filepath.Base(argv0)
+			event.Fields["a0"] = argv0
+		}
+	}
+	if auditType == "ADD_USER" || auditType == "DEL_USER" {
+		event.Category = "user_change"
+		event.Severity = models.SeverityMedium
+	}
+	if auditType == "MAC_STATUS" {
+		event.Severity = models.SeverityHigh
+	}
+	return event, true
+}
+
+func auditValue(line, key string) string {
+	needle := key + "="
+	for start := 0; start < len(line); {
+		idx := strings.Index(line[start:], needle)
+		if idx < 0 {
+			return ""
+		}
+		idx += start
+		if idx > 0 {
+			switch line[idx-1] {
+			case ' ', '\t', '\'', '"':
+			default:
+				start = idx + len(needle)
+				continue
+			}
+		}
+		value := line[idx+len(needle):]
+		if value == "" {
+			return ""
+		}
+		if value[0] == '"' || value[0] == '\'' {
+			if end := strings.IndexByte(value[1:], value[0]); end >= 0 {
+				return value[1 : end+1]
+			}
+			return ""
+		}
+		if end := strings.IndexAny(value, " \t"); end >= 0 {
+			return strings.Trim(value[:end], `'"`)
+		}
+		return strings.Trim(value, `'"`)
+	}
+	return ""
+}
+
+// ParseFirewallLine parses UFW/nftables/iptables drop records.
+func ParseFirewallLine(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	fields := parseSyslogLine(line, now)
+	msg := fields.message
+	upper := strings.ToUpper(msg)
+
+	blocked := strings.Contains(upper, "[UFW BLOCK]") ||
+		strings.Contains(upper, "NFT_DROP") ||
+		strings.Contains(upper, "IPTABLES") ||
+		(strings.Contains(upper, "SRC=") && strings.Contains(upper, "PROTO=") &&
+			(strings.Contains(upper, "IN=") || strings.Contains(upper, "DROP")))
+	if !blocked {
+		return models.SecurityLogEvent{}, false
+	}
+
+	event := models.SecurityLogEvent{
+		Timestamp: fields.timestamp,
+		Source:    "firewall",
+		Category:  "firewall_block",
+		Severity:  models.SeverityLow,
+		Process:   "kernel",
+		Message:   logMessage(msg),
+	}
+	values := map[string]string{}
+	for _, match := range firewallKVRe.FindAllStringSubmatch(msg, -1) {
+		key := strings.ToLower(match[1])
+		value := match[2]
+		if value == "" {
+			continue
+		}
+		if key == "src" {
+			event.SrcIP = value
+		}
+		values[key] = value
+	}
+	if len(values) > 0 {
+		event.Fields = values
+	}
+	return event, true
+}
+
+// ParseJournaldJSON parses `journalctl -o json` output and routes MESSAGE through the file parsers.
+func ParseJournaldJSON(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	var raw struct {
+		Realtime   string          `json:"__REALTIME_TIMESTAMP"`
+		Cursor     string          `json:"__CURSOR"`
+		Comm       string          `json:"_COMM"`
+		Identifier string          `json:"SYSLOG_IDENTIFIER"`
+		Message    json.RawMessage `json:"MESSAGE"`
+	}
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		return models.SecurityLogEvent{}, false
+	}
+	msg := journalMessage(raw.Message)
+	if msg == "" {
+		return models.SecurityLogEvent{}, false
+	}
+
+	timestamp := now
+	if micros, err := strconv.ParseInt(raw.Realtime, 10, 64); err == nil && micros > 0 {
+		timestamp = time.UnixMicro(micros).UTC()
+	}
+
+	if event, ok := ParseAuthLine(msg, timestamp); ok {
+		event.Timestamp = timestamp
+		return event, true
+	}
+	if event, ok := ParseFirewallLine(msg, timestamp); ok {
+		event.Timestamp = timestamp
+		return event, true
+	}
+	if event, ok := ParseAuditLine(msg, timestamp); ok {
+		event.Timestamp = timestamp
+		return event, true
+	}
+
+	comm := strings.ToLower(raw.Comm)
+	ident := strings.ToLower(raw.Identifier)
+	target := comm + " " + ident
+	security := false
+	for _, name := range []string{"sshd", "sudo", "dockerd", "docker", "containerd", "auditd"} {
+		if strings.Contains(target, name) {
+			security = true
+			break
+		}
+	}
+	if !security {
+		return models.SecurityLogEvent{}, false
+	}
+
+	category := "audit_event"
+	severity := models.SeverityInfo
+	switch {
+	case strings.Contains(target, "docker") || strings.Contains(target, "containerd"):
+		category = "docker_event"
+	case strings.Contains(target, "sudo"):
+		category = "sudo"
+		severity = models.SeverityLow
+	}
+	event := models.SecurityLogEvent{
+		Timestamp: timestamp,
+		Source:    "journald",
+		Category:  category,
+		Severity:  severity,
+		Process:   firstNonEmpty(raw.Identifier, raw.Comm),
+		Message:   logMessage(msg),
+	}
+	if raw.Cursor != "" {
+		event.Fields = map[string]string{"cursor": raw.Cursor}
+	}
+	return event, true
+}
+
+func journalMessage(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	var bytesValue []byte
+	if err := json.Unmarshal(raw, &bytesValue); err == nil {
+		return string(bytesValue)
+	}
+	return ""
+}
+
+func logMessage(msg string) string {
+	return truncateRunes(strings.TrimSpace(msg), 1024)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}

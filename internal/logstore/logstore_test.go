@@ -1,0 +1,937 @@
+package logstore
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/parquet-go/parquet-go"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+func mustQuery(t *testing.T, store LogStore, ws string, q models.LogQuery) models.LogQueryResult {
+	t.Helper()
+	result, err := store.Query(context.Background(), ws, q)
+	if err != nil {
+		t.Fatalf("Query(%q): %v", ws, err)
+	}
+	return result
+}
+
+func mustStats(t *testing.T, store LogStore, ws string) models.LogStoreStats {
+	t.Helper()
+	stats, err := store.Stats(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("Stats(%q): %v", ws, err)
+	}
+	return stats
+}
+
+func TestParquetStoreRoundTripIsolationAndFilters(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	d1 := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)
+	d2 := time.Date(2024, 5, 2, 12, 0, 0, 0, time.UTC)
+	d3 := time.Date(2024, 5, 3, 9, 0, 0, 0, time.UTC)
+
+	a1 := models.SecurityLogEvent{
+		ID: "a1", HostID: "h1", Hostname: "web-1", Timestamp: d1,
+		Source: "sshd", Category: "ssh", Severity: models.SeverityHigh,
+		Actor: "root", SrcIP: "10.0.0.1", Process: "sshd",
+		Message: "Failed password for root", Fields: map[string]string{"rule": "auth_fail"},
+	}
+	a2 := models.SecurityLogEvent{
+		ID: "a2", HostID: "h1", Hostname: "web-1", Timestamp: d2,
+		Source: "auditd", Category: "fim", Severity: models.SeverityMedium,
+		Message: "File changed /etc/passwd", Fields: map[string]string{"path": "/etc/passwd"},
+	}
+	a3 := models.SecurityLogEvent{
+		ID: "a3", HostID: "h2", Hostname: "db-1", Timestamp: d3,
+		Source: "docker", Category: "docker", Severity: models.SeverityLow,
+		Message: "Container started nginx", Fields: map[string]string{"container": "web"},
+	}
+	b1 := models.SecurityLogEvent{
+		ID: "b1", HostID: "h9", Hostname: "other", Timestamp: d2,
+		Source: "sshd", Category: "ssh", Severity: models.SeverityCritical,
+		Message: "root login", Fields: map[string]string{"rule": "auth_success"},
+	}
+
+	if err := store.Append(ctx, "ws_a", []models.SecurityLogEvent{a1, a2, a3}); err != nil {
+		t.Fatalf("Append ws_a: %v", err)
+	}
+	if err := store.Append(ctx, "ws_b", []models.SecurityLogEvent{b1}); err != nil {
+		t.Fatalf("Append ws_b: %v", err)
+	}
+	if err := store.Append(ctx, "ws_a", nil); err != nil {
+		t.Fatalf("Append empty: %v", err)
+	}
+
+	all := mustQuery(t, store, "ws_a", models.LogQuery{})
+	if all.Events == nil {
+		t.Fatal("Events must be non-nil")
+	}
+	if all.Total != 3 || len(all.Events) != 3 {
+		t.Fatalf("ws_a total=%d len=%d, want 3", all.Total, len(all.Events))
+	}
+	gotOrder := []string{all.Events[0].ID, all.Events[1].ID, all.Events[2].ID}
+	if want := []string{"a3", "a2", "a1"}; fmt.Sprint(gotOrder) != fmt.Sprint(want) {
+		t.Fatalf("order=%v, want %v", gotOrder, want)
+	}
+	for _, evt := range all.Events {
+		if evt.WorkspaceID != "ws_a" {
+			t.Fatalf("event %s leaked workspace %q", evt.ID, evt.WorkspaceID)
+		}
+	}
+	if !all.Events[1].Timestamp.Equal(d2) {
+		t.Fatalf("timestamp=%v, want %v", all.Events[1].Timestamp, d2)
+	}
+	if got := all.Events[1].Fields["path"]; got != "/etc/passwd" {
+		t.Fatalf("fields round-trip=%q", got)
+	}
+
+	isolated := mustQuery(t, store, "ws_b", models.LogQuery{})
+	if isolated.Total != 1 || len(isolated.Events) != 1 || isolated.Events[0].ID != "b1" {
+		t.Fatalf("ws_b result=%+v", isolated)
+	}
+
+	empty := mustQuery(t, store, "ws_empty", models.LogQuery{})
+	if empty.Events == nil || empty.Total != 0 || len(empty.Events) != 0 {
+		t.Fatalf("empty workspace result=%+v", empty)
+	}
+
+	stats := mustStats(t, store, "ws_a")
+	if stats.Driver != DriverParquet || stats.TotalEvents != 3 || stats.PartitionCount != 3 || stats.DiskBytes <= 0 {
+		t.Fatalf("stats=%+v", stats)
+	}
+	if stats.OldestTimestamp == nil || !stats.OldestTimestamp.Equal(d1) {
+		t.Fatalf("oldest=%v, want %v", stats.OldestTimestamp, d1)
+	}
+	if stats.NewestTimestamp == nil || !stats.NewestTimestamp.Equal(d3) {
+		t.Fatalf("newest=%v, want %v", stats.NewestTimestamp, d3)
+	}
+	if bStats := mustStats(t, store, "ws_b"); bStats.TotalEvents != 1 {
+		t.Fatalf("ws_b stats=%+v", bStats)
+	}
+
+	cases := []struct {
+		name string
+		q    models.LogQuery
+		want []string
+	}{
+		{"host", models.LogQuery{HostID: "h1"}, []string{"a2", "a1"}},
+		{"source", models.LogQuery{Source: "sshd"}, []string{"a1"}},
+		{"category", models.LogQuery{Category: "fim"}, []string{"a2"}},
+		{"severity", models.LogQuery{Severity: models.SeverityHigh}, []string{"a1"}},
+		{"since", models.LogQuery{Since: d2}, []string{"a3", "a2"}},
+		{"until", models.LogQuery{Until: d1}, []string{"a1"}},
+		{"message", models.LogQuery{Query: "PASSWORD"}, []string{"a1"}},
+		{"field value", models.LogQuery{Query: "auth_fail"}, []string{"a1"}},
+		{"actor", models.LogQuery{Query: "ROOT"}, []string{"a1"}},
+		{"src ip", models.LogQuery{Query: "10.0.0.1"}, []string{"a1"}},
+		{"process", models.LogQuery{Query: "sshd"}, []string{"a1"}},
+		{"hostname", models.LogQuery{Query: "db-1"}, []string{"a3"}},
+		{"combined", models.LogQuery{HostID: "h1", Source: "sshd", Category: "ssh", Severity: models.SeverityHigh, Query: "failed"}, []string{"a1"}},
+		{"no match", models.LogQuery{Query: "does-not-exist"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := mustQuery(t, store, "ws_a", tc.q)
+			ids := make([]string, 0, len(res.Events))
+			for _, evt := range res.Events {
+				ids = append(ids, evt.ID)
+			}
+			if fmt.Sprint(ids) != fmt.Sprint(tc.want) {
+				t.Fatalf("ids=%v, want %v", ids, tc.want)
+			}
+			if res.Total != len(tc.want) {
+				t.Fatalf("total=%d, want %d", res.Total, len(tc.want))
+			}
+		})
+	}
+
+	limited := mustQuery(t, store, "ws_a", models.LogQuery{Limit: 2})
+	if limited.Total != 3 || len(limited.Events) != 2 || limited.Events[0].ID != "a3" || limited.Events[1].ID != "a2" {
+		t.Fatalf("limited result=%+v", limited)
+	}
+
+	// Appended without ID enrichment must synthesize IDs.
+	if err := store.Append(ctx, "ws_a", []models.SecurityLogEvent{{HostID: "h1", Timestamp: d1, Message: "no id"}}); err != nil {
+		t.Fatalf("Append without id: %v", err)
+	}
+	withID := mustQuery(t, store, "ws_a", models.LogQuery{Query: "no id"})
+	if len(withID.Events) != 1 || withID.Events[0].ID == "" {
+		t.Fatalf("generated id result=%+v", withID)
+	}
+}
+
+func TestParquetStoreStatsAndPrune(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -30)
+	recent := now.AddDate(0, 0, -1)
+
+	if err := store.Append(ctx, "ws_a", []models.SecurityLogEvent{
+		{ID: "old", HostID: "h1", Timestamp: old, Source: "sshd", Message: "old event"},
+		{ID: "recent", HostID: "h1", Timestamp: recent, Source: "sshd", Message: "recent event"},
+	}); err != nil {
+		t.Fatalf("Append ws_a: %v", err)
+	}
+	if err := store.Append(ctx, "ws_b", []models.SecurityLogEvent{
+		{ID: "b-old", HostID: "h2", Timestamp: old, Source: "auditd", Message: "old other workspace"},
+	}); err != nil {
+		t.Fatalf("Append ws_b: %v", err)
+	}
+
+	stats := mustStats(t, store, "ws_a")
+	if stats.TotalEvents != 2 || stats.PartitionCount != 2 {
+		t.Fatalf("stats=%+v", stats)
+	}
+	if stats.OldestTimestamp == nil || !stats.OldestTimestamp.Equal(old) || stats.NewestTimestamp == nil || !stats.NewestTimestamp.Equal(recent) {
+		t.Fatalf("timestamp bounds oldest=%v newest=%v", stats.OldestTimestamp, stats.NewestTimestamp)
+	}
+
+	deleted, err := store.Prune(ctx, 7)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted=%d, want 2 (one per workspace)", deleted)
+	}
+
+	stats = mustStats(t, store, "ws_a")
+	if stats.TotalEvents != 1 || stats.PartitionCount != 1 {
+		t.Fatalf("stats after prune=%+v", stats)
+	}
+	res := mustQuery(t, store, "ws_a", models.LogQuery{})
+	if res.Total != 1 || res.Events[0].ID != "recent" {
+		t.Fatalf("query after prune=%+v", res)
+	}
+	if bStats := mustStats(t, store, "ws_b"); bStats.TotalEvents != 0 || bStats.PartitionCount != 0 {
+		t.Fatalf("ws_b after prune=%+v", bStats)
+	}
+	if _, err := os.Stat(filepath.Join(store.baseDir, "ws_b", "dt="+old.Format(partitionDateFmt))); !os.IsNotExist(err) {
+		t.Fatalf("old ws_b partition still present: %v", err)
+	}
+
+	for _, days := range []int{0, -1} {
+		deleted, err := store.Prune(ctx, days)
+		if err != nil || deleted != 0 {
+			t.Fatalf("Prune(%d)=%d,%v; want 0,nil", days, deleted, err)
+		}
+	}
+}
+
+func TestParquetStoreRejectsInvalidWorkspaceID(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	if _, err := NewParquetStore("  "); err == nil {
+		t.Fatal("NewParquetStore with blank dir must fail")
+	}
+
+	for _, ws := range []string{"", ".", "..", "../escape", "a/b", `a\b`, "ws with space", "ws.", "ws:bad"} {
+		if err := store.Append(ctx, ws, []models.SecurityLogEvent{{Message: "x"}}); err == nil {
+			t.Fatalf("Append accepted invalid workspace %q", ws)
+		}
+		if _, err := store.Query(ctx, ws, models.LogQuery{}); err == nil {
+			t.Fatalf("Query accepted invalid workspace %q", ws)
+		}
+		if _, err := store.Stats(ctx, ws); err == nil {
+			t.Fatalf("Stats accepted invalid workspace %q", ws)
+		}
+	}
+
+	if err := store.Append(ctx, "WS_ok-1", []models.SecurityLogEvent{{Message: "valid"}}); err != nil {
+		t.Fatalf("valid workspace rejected: %v", err)
+	}
+}
+
+func TestOpenDispatch(t *testing.T) {
+	store, err := Open(Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open default driver: %v", err)
+	}
+	if store.Driver() != DriverParquet {
+		t.Fatalf("driver=%q", store.Driver())
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, err := Open(Config{Driver: "unknown"}); err == nil {
+		t.Fatal("unknown driver must fail")
+	}
+	if _, err := Open(Config{Driver: DriverS3Parquet, Dir: t.TempDir()}); err == nil {
+		t.Fatal("s3 driver without bucket must fail")
+	}
+
+	ch, err := Open(Config{Driver: DriverClickHouse, ClickHouseURL: "http://localhost:8123", ClickHouseDB: "default"})
+	if err != nil {
+		t.Fatalf("Open clickhouse: %v", err)
+	}
+	if ch.Driver() != DriverClickHouse {
+		t.Fatalf("driver=%q", ch.Driver())
+	}
+	if _, err := Open(Config{Driver: DriverClickHouse, ClickHouseURL: "http://localhost:8123", ClickHouseDB: "bad;db"}); err == nil {
+		t.Fatal("invalid clickhouse database must fail")
+	}
+}
+
+type capturedS3Put struct {
+	mu          sync.Mutex
+	method      string
+	path        string
+	escapedPath string
+	rawQuery    string
+	host        string
+	auth        string
+	amzDate     string
+	contentSHA  string
+	contentType string
+	body        []byte
+	calls       int
+}
+
+type s3PutSnapshot struct {
+	method      string
+	path        string
+	escapedPath string
+	rawQuery    string
+	host        string
+	auth        string
+	amzDate     string
+	contentSHA  string
+	contentType string
+	body        []byte
+	calls       int
+}
+
+func (c *capturedS3Put) record(r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	c.method = r.Method
+	c.path = r.URL.Path
+	c.escapedPath = r.URL.EscapedPath()
+	c.rawQuery = r.URL.RawQuery
+	c.host = r.Host
+	c.auth = r.Header.Get("Authorization")
+	c.amzDate = r.Header.Get("X-Amz-Date")
+	c.contentSHA = r.Header.Get("X-Amz-Content-Sha256")
+	c.contentType = r.Header.Get("Content-Type")
+	c.body = body
+}
+
+func (c *capturedS3Put) snapshot() s3PutSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return s3PutSnapshot{
+		method: c.method, path: c.path, escapedPath: c.escapedPath, rawQuery: c.rawQuery,
+		host: c.host, auth: c.auth, amzDate: c.amzDate, contentSHA: c.contentSHA,
+		contentType: c.contentType, body: append([]byte(nil), c.body...), calls: c.calls,
+	}
+}
+
+func testAWSURIEncode(s string, encodeSlash bool) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '-', c == '.', c == '_', c == '~':
+			b.WriteByte(c)
+		case c == '/' && !encodeSlash:
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+func testCanonicalQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return ""
+	}
+	type pair struct{ key, value string }
+	pairs := make([]pair, 0)
+	for key, vals := range values {
+		encodedKey := testAWSURIEncode(key, true)
+		for _, val := range vals {
+			pairs = append(pairs, pair{key: encodedKey, value: testAWSURIEncode(val, true)})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].key == pairs[j].key {
+			return pairs[i].value < pairs[j].value
+		}
+		return pairs[i].key < pairs[j].key
+	})
+	parts := make([]string, len(pairs))
+	for i, p := range pairs {
+		parts[i] = p.key + "=" + p.value
+	}
+	return strings.Join(parts, "&")
+}
+
+func testHMACSHA256(key []byte, data string) []byte {
+	h := hmac.New(sha256.New, key)
+	_, _ = h.Write([]byte(data))
+	return h.Sum(nil)
+}
+
+func testSHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func expectedS3Signature(got s3PutSnapshot, secret, region string) string {
+	signedHeaders := "content-type;host;x-amz-content-sha256;x-amz-date"
+	canonicalHeaders := "content-type:" + strings.TrimSpace(got.contentType) + "\n" +
+		"host:" + got.host + "\n" +
+		"x-amz-content-sha256:" + got.contentSHA + "\n" +
+		"x-amz-date:" + got.amzDate + "\n"
+	canonicalRequest := strings.Join([]string{
+		got.method,
+		got.escapedPath,
+		testCanonicalQuery(got.rawQuery),
+		canonicalHeaders,
+		signedHeaders,
+		got.contentSHA,
+	}, "\n")
+
+	date := got.amzDate[:8]
+	scope := date + "/" + region + "/s3/aws4_request"
+	stringToSign := "AWS4-HMAC-SHA256\n" + got.amzDate + "\n" + scope + "\n" + testSHA256Hex([]byte(canonicalRequest))
+
+	key := testHMACSHA256([]byte("AWS4"+secret), date)
+	key = testHMACSHA256(key, region)
+	key = testHMACSHA256(key, "s3")
+	key = testHMACSHA256(key, "aws4_request")
+	return hex.EncodeToString(testHMACSHA256(key, stringToSign))
+}
+
+func TestS3ParquetStoreUploadsSignedPartitions(t *testing.T) {
+	ctx := context.Background()
+	captured := &capturedS3Put{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := NewS3ParquetStore(t.TempDir(), S3Config{
+		Endpoint:  srv.URL,
+		Region:    "eu-west-1",
+		Bucket:    "vuln-logs",
+		Prefix:    "tenant",
+		AccessKey: "AKIDEXAMPLE",
+		SecretKey: "secretkey",
+	})
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	if store.Driver() != DriverS3Parquet {
+		t.Fatalf("driver=%q", store.Driver())
+	}
+
+	ts := time.Date(2024, 5, 1, 10, 30, 15, 123456789, time.UTC)
+	events := []models.SecurityLogEvent{
+		{ID: "s1", HostID: "h1", Hostname: "web-1", Timestamp: ts, Source: "sshd", Category: "ssh", Severity: models.SeverityHigh, Message: "failed login", Fields: map[string]string{"rule": "auth_fail"}},
+		{ID: "s2", HostID: "h1", Timestamp: ts.Add(time.Minute), Source: "auditd", Category: "fim", Severity: models.SeverityMedium, Message: "file changed"},
+	}
+	if err := store.Append(ctx, "ws_s3", events); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	got := captured.snapshot()
+	if got.calls != 1 {
+		t.Fatalf("PUT calls=%d, want 1", got.calls)
+	}
+	if got.method != http.MethodPut {
+		t.Fatalf("method=%q", got.method)
+	}
+	wantPrefix := "/vuln-logs/tenant/ws_s3/dt=2024-05-01/"
+	if !strings.HasPrefix(got.path, wantPrefix) || !strings.HasSuffix(got.path, ".parquet") {
+		t.Fatalf("upload path=%q, want prefix %q and .parquet suffix", got.path, wantPrefix)
+	}
+	if strings.Contains(got.escapedPath, "dt=") || !strings.Contains(got.escapedPath, "dt%3D2024-05-01") {
+		t.Fatalf("escaped upload path=%q, want dt%%3D encoding", got.escapedPath)
+	}
+
+	if !strings.HasPrefix(got.auth, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/") {
+		t.Fatalf("authorization=%q", got.auth)
+	}
+	if !strings.Contains(got.auth, "/eu-west-1/s3/aws4_request") || !strings.Contains(got.auth, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("authorization scope=%q", got.auth)
+	}
+	idx := strings.LastIndex(got.auth, "Signature=")
+	if idx < 0 || len(got.auth[idx+len("Signature="):]) != 64 {
+		t.Fatalf("authorization signature missing/invalid: %q", got.auth)
+	}
+	if _, err := time.Parse("20060102T150405Z", got.amzDate); err != nil {
+		t.Fatalf("X-Amz-Date=%q: %v", got.amzDate, err)
+	}
+	if !strings.Contains(got.auth, "/"+got.amzDate[:8]+"/eu-west-1/s3/aws4_request") {
+		t.Fatalf("credential date does not match X-Amz-Date: %q vs %q", got.auth, got.amzDate)
+	}
+
+	sum := sha256.Sum256(got.body)
+	if got.contentSHA != hex.EncodeToString(sum[:]) {
+		t.Fatalf("content sha=%q, want %q", got.contentSHA, hex.EncodeToString(sum[:]))
+	}
+
+	wantSignature := expectedS3Signature(got, "secretkey", "eu-west-1")
+	gotSignature := got.auth[idx+len("Signature="):]
+	if gotSignature != wantSignature {
+		t.Fatalf("signature mismatch: got %q want %q (escaped path %q)", gotSignature, wantSignature, got.escapedPath)
+	}
+
+	uploaded := filepath.Join(t.TempDir(), "upload.parquet")
+	if err := os.WriteFile(uploaded, got.body, 0o600); err != nil {
+		t.Fatalf("write uploaded body: %v", err)
+	}
+	rows, err := parquet.ReadFile[parquetRow](uploaded)
+	if err != nil {
+		t.Fatalf("decode uploaded parquet: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("uploaded rows=%d, want 2", len(rows))
+	}
+	if rows[0].ID != "s1" || rows[0].WorkspaceID != "ws_s3" || rows[0].Timestamp != ts.UnixNano() {
+		t.Fatalf("uploaded row[0]=%+v", rows[0])
+	}
+	if rows[1].ID != "s2" || rows[1].WorkspaceID != "ws_s3" || rows[1].Timestamp != ts.Add(time.Minute).UnixNano() || rows[1].Message != "file changed" {
+		t.Fatalf("uploaded row[1]=%+v", rows[1])
+	}
+	var fields map[string]string
+	if err := json.Unmarshal([]byte(rows[0].FieldsJSON), &fields); err != nil || fields["rule"] != "auth_fail" {
+		t.Fatalf("uploaded fields=%q err=%v", rows[0].FieldsJSON, err)
+	}
+
+	res := mustQuery(t, store, "ws_s3", models.LogQuery{})
+	if res.Total != 2 || res.Stats.Driver != DriverS3Parquet {
+		t.Fatalf("local query result=%+v", res)
+	}
+	if stats := mustStats(t, store, "ws_s3"); stats.Driver != DriverS3Parquet || stats.TotalEvents != 2 {
+		t.Fatalf("stats=%+v", stats)
+	}
+}
+
+func TestS3ParquetStoreValidationAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := NewS3ParquetStore(dir, S3Config{}); err == nil {
+		t.Fatal("missing bucket must fail")
+	}
+	if _, err := NewS3ParquetStore(dir, S3Config{Bucket: "b"}); err == nil {
+		t.Fatal("missing access key must fail")
+	}
+	if _, err := NewS3ParquetStore(dir, S3Config{Bucket: "b", AccessKey: "a"}); err == nil {
+		t.Fatal("missing secret key must fail")
+	}
+	if _, err := NewS3ParquetStore(dir, S3Config{Bucket: "b", AccessKey: "a", SecretKey: "s", Endpoint: "ftp://example.com"}); err == nil {
+		t.Fatal("unsupported endpoint scheme must fail")
+	}
+
+	store, err := NewS3ParquetStore(dir, S3Config{Bucket: "b", AccessKey: "a", SecretKey: "s"})
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if store.region != s3DefaultRegion || store.endpoint.Host != "s3.us-east-1.amazonaws.com" {
+		t.Fatalf("region=%q endpoint=%q", store.region, store.endpoint.Host)
+	}
+	if err := store.Append(context.Background(), "ws_defaults", nil); err != nil {
+		t.Fatalf("Append empty: %v", err)
+	}
+}
+
+type chRequest struct {
+	sql    string
+	body   string
+	params url.Values
+	user   string
+	key    string
+}
+
+type chRecorder struct {
+	mu       sync.Mutex
+	requests []chRequest
+}
+
+func (r *chRecorder) add(req chRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests = append(r.requests, req)
+}
+
+func (r *chRecorder) all() []chRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]chRequest(nil), r.requests...)
+}
+
+func (r *chRecorder) find(t *testing.T, prefix string) chRequest {
+	t.Helper()
+	reqs := r.all()
+	for i := len(reqs) - 1; i >= 0; i-- {
+		if strings.HasPrefix(reqs[i].sql, prefix) {
+			return reqs[i]
+		}
+	}
+	t.Fatalf("no clickhouse request with prefix %q in %d requests", prefix, len(reqs))
+	return chRequest{}
+}
+
+func newClickHouseTestServer(t *testing.T, rec *chRecorder) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		params := r.URL.Query()
+		sql := params.Get("query")
+		if sql == "" {
+			sql = string(body)
+		}
+		rec.add(chRequest{
+			sql:    sql,
+			body:   string(body),
+			params: params,
+			user:   r.Header.Get("X-ClickHouse-User"),
+			key:    r.Header.Get("X-ClickHouse-Key"),
+		})
+
+		switch {
+		case strings.HasPrefix(sql, "CREATE TABLE"):
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(sql, "INSERT INTO"):
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(sql, "count() AS total_events"):
+			row, _ := json.Marshal(map[string]string{
+				"total_events":    "2",
+				"partition_count": "1",
+				"oldest":          "2024-05-01 10:00:00.000",
+				"newest":          "2024-05-01 11:00:00.000",
+			})
+			_, _ = w.Write(append(row, '\n'))
+		case strings.HasPrefix(sql, "ALTER TABLE"):
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(sql, "SELECT id,"):
+			rows := []map[string]string{
+				{
+					"id": "ch1", "workspace_id": "ws_ch", "host_id": "h1", "hostname": "web-1",
+					"timestamp": "2024-05-01 10:00:00.000", "source": "sshd", "category": "ssh",
+					"severity": "high", "actor": "root", "src_ip": "10.0.0.1", "process": "sshd",
+					"message": "failed login", "fields_json": `{"rule":"auth_fail"}`,
+				},
+				{
+					"id": "ch2", "workspace_id": "ws_ch", "host_id": "h1", "hostname": "web-1",
+					"timestamp": "2024-05-01 11:00:00.000", "source": "auditd", "category": "fim",
+					"severity": "medium", "actor": "root", "src_ip": "", "process": "auditd",
+					"message": "file changed", "fields_json": "{}",
+				},
+				{
+					"id": "ch3", "workspace_id": "ws_other", "host_id": "h1", "hostname": "web-1",
+					"timestamp": "2024-05-01 12:00:00.000", "source": "sshd", "category": "ssh",
+					"severity": "high", "actor": "root", "src_ip": "", "process": "sshd",
+					"message": "foreign workspace row", "fields_json": "{}",
+				},
+			}
+			for _, row := range rows {
+				b, _ := json.Marshal(row)
+				_, _ = w.Write(append(b, '\n'))
+			}
+		default:
+			t.Errorf("unexpected clickhouse query: %s", sql)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+}
+
+func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
+	ctx := context.Background()
+	rec := &chRecorder{}
+	srv := newClickHouseTestServer(t, rec)
+	defer srv.Close()
+
+	store, err := NewClickHouseStore(ClickHouseConfig{
+		URL:      srv.URL,
+		Database: "default",
+		User:     "vuln",
+		Password: "s3cret",
+	})
+	if err != nil {
+		t.Fatalf("NewClickHouseStore: %v", err)
+	}
+	if store.Driver() != DriverClickHouse {
+		t.Fatalf("driver=%q", store.Driver())
+	}
+
+	if err := store.EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	if err := store.EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema second call: %v", err)
+	}
+	creates := 0
+	for _, req := range rec.all() {
+		if strings.HasPrefix(req.sql, "CREATE TABLE") {
+			creates++
+			if !strings.Contains(req.sql, "default.vulnfrog_security_logs") ||
+				!strings.Contains(req.sql, "PARTITION BY toYYYYMM(timestamp)") ||
+				!strings.Contains(req.sql, "ORDER BY (workspace_id, timestamp, host_id, id)") {
+				t.Fatalf("schema sql=%s", req.sql)
+			}
+		}
+	}
+	if creates != 1 {
+		t.Fatalf("CREATE TABLE requests=%d, want 1", creates)
+	}
+
+	events := []models.SecurityLogEvent{
+		{
+			ID: "ch1", HostID: "h1", Hostname: "web-1",
+			Timestamp: time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC),
+			Source:    "sshd", Category: "ssh", Severity: models.SeverityHigh,
+			Actor: "root", SrcIP: "10.0.0.1", Process: "sshd", Message: "failed login",
+			Fields: map[string]string{"rule": "auth_fail"},
+		},
+		{
+			ID: "ch2", HostID: "h1", Timestamp: time.Date(2024, 5, 1, 11, 0, 0, 0, time.UTC),
+			Source: "auditd", Category: "fim", Severity: models.SeverityMedium, Message: "file changed",
+		},
+	}
+	if err := store.Append(ctx, "ws_ch", events); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	insert := rec.find(t, "INSERT INTO")
+	if insert.params.Get("query") != "INSERT INTO default.vulnfrog_security_logs FORMAT JSONEachRow" {
+		t.Fatalf("insert query param=%q", insert.params.Get("query"))
+	}
+	lines := strings.Split(strings.TrimSpace(insert.body), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("insert lines=%d, want 2", len(lines))
+	}
+	var inserted map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &inserted); err != nil {
+		t.Fatalf("decode insert row: %v", err)
+	}
+	if inserted["workspace_id"] != "ws_ch" || inserted["timestamp"] != "2024-05-01 10:00:00.000" {
+		t.Fatalf("insert row=%v", inserted)
+	}
+	if inserted["fields_json"] != `{"rule":"auth_fail"}` {
+		t.Fatalf("insert fields_json=%v", inserted["fields_json"])
+	}
+
+	maliciousQuery := `'; DROP TABLE vulnfrog_security_logs; --`
+	maliciousHost := `h1' OR '1'='1`
+	res, err := store.Query(ctx, "ws_ch", models.LogQuery{
+		HostID:   maliciousHost,
+		Source:   "sshd",
+		Category: "ssh",
+		Severity: models.SeverityHigh,
+		Query:    maliciousQuery,
+		Since:    time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC),
+		Until:    time.Date(2024, 5, 2, 0, 0, 0, 0, time.UTC),
+		Limit:    5,
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+
+	selectReq := rec.find(t, "SELECT id,")
+	for _, banned := range []string{"DROP TABLE", "vulnfrog_security_logs; --", maliciousHost, `OR '1'='1`} {
+		if strings.Contains(selectReq.sql, banned) {
+			t.Fatalf("user input %q interpolated into SQL: %s", banned, selectReq.sql)
+		}
+	}
+	if !strings.Contains(selectReq.sql, "workspace_id = {ws:String}") ||
+		!strings.Contains(selectReq.sql, "host_id = {host_id:String}") ||
+		!strings.Contains(selectReq.sql, "lower(source) = lower({source:String})") ||
+		!strings.Contains(selectReq.sql, "lower(category) = lower({category:String})") ||
+		!strings.Contains(selectReq.sql, "lower(severity) = lower({severity:String})") ||
+		!strings.Contains(selectReq.sql, "{q:String}") ||
+		!strings.Contains(selectReq.sql, "positionCaseInsensitive") ||
+		!strings.Contains(selectReq.sql, "LIMIT {limit:UInt64}") {
+		t.Fatalf("select sql missing placeholders: %s", selectReq.sql)
+	}
+	checks := map[string]string{
+		"param_ws":       "ws_ch",
+		"param_host_id":  maliciousHost,
+		"param_q":        maliciousQuery,
+		"param_source":   "sshd",
+		"param_category": "ssh",
+		"param_severity": "high",
+		"param_since":    "2024-05-01 00:00:00.000",
+		"param_until":    "2024-05-02 00:00:00.000",
+		"param_limit":    "5",
+	}
+	for key, want := range checks {
+		if got := selectReq.params.Get(key); got != want {
+			t.Fatalf("%s=%q, want %q", key, got, want)
+		}
+	}
+
+	if len(res.Events) != 2 || res.Total != 2 {
+		t.Fatalf("query result=%+v", res)
+	}
+	if res.Events[0].ID != "ch1" || res.Events[0].Fields["rule"] != "auth_fail" {
+		t.Fatalf("parsed event=%+v", res.Events[0])
+	}
+	if want := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC); !res.Events[0].Timestamp.Equal(want) {
+		t.Fatalf("parsed timestamp=%v, want %v", res.Events[0].Timestamp, want)
+	}
+	if res.Stats.Driver != DriverClickHouse || res.Stats.TotalEvents != 2 || res.Stats.PartitionCount != 1 {
+		t.Fatalf("query stats=%+v", res.Stats)
+	}
+
+	stats := mustStats(t, store, "ws_ch")
+	if stats.Driver != DriverClickHouse || stats.TotalEvents != 2 || stats.PartitionCount != 1 {
+		t.Fatalf("stats=%+v", stats)
+	}
+	if stats.OldestTimestamp == nil || !stats.OldestTimestamp.Equal(time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("oldest=%v", stats.OldestTimestamp)
+	}
+	if stats.NewestTimestamp == nil || !stats.NewestTimestamp.Equal(time.Date(2024, 5, 1, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("newest=%v", stats.NewestTimestamp)
+	}
+
+	statsReq := rec.find(t, "SELECT count() AS total_events")
+	if statsReq.params.Get("param_ws") != "ws_ch" || !strings.Contains(statsReq.sql, "workspace_id = {ws:String}") {
+		t.Fatalf("stats request params=%v sql=%s", statsReq.params, statsReq.sql)
+	}
+
+	before := len(rec.all())
+	if deleted, err := store.Prune(ctx, 0); err != nil || deleted != 0 {
+		t.Fatalf("Prune(0)=%d,%v", deleted, err)
+	}
+	if len(rec.all()) != before {
+		t.Fatal("Prune(0) must not send a request")
+	}
+	if _, err := store.Prune(ctx, 7); err != nil {
+		t.Fatalf("Prune(7): %v", err)
+	}
+	alter := rec.find(t, "ALTER TABLE")
+	if alter.params.Get("param_days") != "7" || !strings.Contains(alter.sql, "{days:UInt32}") || strings.Contains(alter.sql, "INTERVAL 7") {
+		t.Fatalf("alter params=%v sql=%s", alter.params, alter.sql)
+	}
+
+	for _, req := range rec.all() {
+		if req.user != "vuln" || req.key != "s3cret" {
+			t.Fatalf("missing clickhouse auth headers: user=%q key=%q", req.user, req.key)
+		}
+	}
+
+	custom, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, Database: "vulnfrog_events"})
+	if err != nil {
+		t.Fatalf("custom db store: %v", err)
+	}
+	if err := custom.EnsureSchema(ctx); err != nil {
+		t.Fatalf("custom EnsureSchema: %v", err)
+	}
+	if !strings.Contains(rec.find(t, "CREATE TABLE").sql, "vulnfrog_events.vulnfrog_security_logs") {
+		t.Fatalf("custom database not applied: %s", rec.find(t, "CREATE TABLE").sql)
+	}
+}
+
+func TestParquetStoreSkipsCorruptPartitionFiles(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	ts := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := store.Append(ctx, "ws_corrupt", []models.SecurityLogEvent{
+		{ID: "c1", HostID: "h1", Timestamp: ts, Source: "sshd", Message: "valid one"},
+		{ID: "c2", HostID: "h1", Timestamp: ts, Source: "sshd", Message: "valid two"},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	dir := filepath.Join(store.baseDir, "ws_corrupt", "dt="+ts.Format(partitionDateFmt))
+	corrupt := filepath.Join(dir, "0000000000000000001-corrupt.parquet")
+	if err := os.WriteFile(corrupt, []byte("this is not a parquet file"), 0o600); err != nil {
+		t.Fatalf("write corrupt file: %v", err)
+	}
+
+	res := mustQuery(t, store, "ws_corrupt", models.LogQuery{})
+	if res.Total != 2 || len(res.Events) != 2 {
+		t.Fatalf("query total=%d len=%d, want 2 valid events", res.Total, len(res.Events))
+	}
+	seen := map[string]bool{}
+	for _, evt := range res.Events {
+		seen[evt.ID] = true
+	}
+	if !seen["c1"] || !seen["c2"] {
+		t.Fatalf("query events=%v, want c1 and c2", seen)
+	}
+
+	stats := mustStats(t, store, "ws_corrupt")
+	if stats.TotalEvents != 2 || stats.PartitionCount != 1 {
+		t.Fatalf("stats=%+v, want 2 events in 1 partition", stats)
+	}
+	if stats.OldestTimestamp == nil || !stats.OldestTimestamp.Equal(ts) {
+		t.Fatalf("oldest=%v, want %v", stats.OldestTimestamp, ts)
+	}
+}
+
+func TestClickHouseValidation(t *testing.T) {
+	for _, cfg := range []ClickHouseConfig{
+		{},
+		{URL: "not a url"},
+		{URL: "ftp://example.com"},
+		{URL: "http://localhost:8123", Database: "bad;db"},
+		{URL: "http://localhost:8123", Database: "1bad"},
+		{URL: "http://localhost:8123", Database: "bad-name"},
+	} {
+		if _, err := NewClickHouseStore(cfg); err == nil {
+			t.Fatalf("NewClickHouseStore(%+v) must fail", cfg)
+		}
+	}
+
+	store, err := NewClickHouseStore(ClickHouseConfig{URL: "http://localhost:8123"})
+	if err != nil {
+		t.Fatalf("default database: %v", err)
+	}
+	if store.db != clickHouseDefaultDB {
+		t.Fatalf("db=%q", store.db)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

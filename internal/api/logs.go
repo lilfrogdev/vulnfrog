@@ -1,0 +1,429 @@
+package api
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+const (
+	maxLogBatchEvents  = 500
+	maxLogBodyBytes    = 1 << 20
+	maxLogMessageBytes = 4096
+	maxFIMRecent       = 50
+)
+
+func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxLogBodyBytes)
+	var reader io.Reader = r.Body
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid gzip body")
+			return
+		}
+		defer gz.Close()
+		reader = io.LimitReader(gz, maxLogBodyBytes+1)
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "log payload too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(body) > maxLogBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "log payload too large")
+		return
+	}
+
+	var req struct {
+		Events []models.SecurityLogEvent `json:"events"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(req.Events) > maxLogBatchEvents {
+		writeError(w, http.StatusBadRequest, "too many events in batch")
+		return
+	}
+
+	ctx := r.Context()
+	now := time.Now().UTC()
+	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load host")
+		return
+	}
+	if len(req.Events) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"accepted": 0, "findings_created": 0})
+		return
+	}
+
+	for i := range req.Events {
+		event := &req.Events[i]
+		if event.ID == "" {
+			event.ID = id.New("log")
+		}
+		event.WorkspaceID = p.WorkspaceID
+		event.HostID = host.ID
+		event.Hostname = host.Hostname
+		if event.Timestamp.IsZero() {
+			event.Timestamp = now
+		} else if event.Timestamp.Before(now.Add(-7 * 24 * time.Hour)) {
+			event.Timestamp = now.Add(-7 * 24 * time.Hour)
+		} else if event.Timestamp.After(now.Add(5 * time.Minute)) {
+			event.Timestamp = now.Add(5 * time.Minute)
+		}
+		if event.Severity == "" {
+			event.Severity = models.SeverityInfo
+		}
+		event.Message = truncateLogMessage(event.Message)
+	}
+
+	if s.logStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "log store unavailable")
+		return
+	}
+	if err := s.logStore.Append(ctx, p.WorkspaceID, req.Events); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to store logs")
+		return
+	}
+
+	anomalies := analyzer.DetectLogAnomalies(p.WorkspaceID, *host, req.Events, now)
+	if len(anomalies) > 0 {
+		persisted, err := s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, anomalies, now)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to save findings")
+			return
+		}
+		if err := s.recalculateHost(ctx, p.WorkspaceID, host.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
+			return
+		}
+		s.recordFleetPosture(ctx, p.WorkspaceID, now)
+		if s.alerts != nil {
+			policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+			if err != nil {
+				fallback := models.DefaultPolicy(p.WorkspaceID)
+				policy = &fallback
+			}
+			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
+			cancel()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accepted":         len(req.Events),
+		"findings_created": len(anomalies),
+	})
+}
+
+func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	if s.logStore == nil {
+		writeJSON(w, http.StatusOK, models.LogQueryResult{
+			Events: []models.SecurityLogEvent{},
+			Total:  0,
+			Stats:  models.LogStoreStats{Driver: "none"},
+		})
+		return
+	}
+
+	query := r.URL.Query()
+	q := models.LogQuery{
+		HostID:   strings.TrimSpace(query.Get("host_id")),
+		Source:   strings.TrimSpace(query.Get("source")),
+		Category: strings.TrimSpace(query.Get("category")),
+		Severity: models.Severity(strings.ToLower(strings.TrimSpace(query.Get("severity")))),
+		Query:    strings.TrimSpace(query.Get("q")),
+		Limit:    200,
+	}
+	if raw := strings.TrimSpace(query.Get("since")); raw != "" {
+		since, err := parseLogSince(raw, time.Now().UTC())
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid since")
+			return
+		}
+		q.Since = since
+	}
+	if raw := strings.TrimSpace(query.Get("limit")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 2000 {
+			writeError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		q.Limit = limit
+	}
+
+	res, err := s.logStore.Query(r.Context(), p.WorkspaceID, q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to query logs")
+		return
+	}
+	res.Events = nonNil(res.Events)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	hostFilter := strings.TrimSpace(r.URL.Query().Get("host_id"))
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		return
+	}
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{
+		HostID:   hostFilter,
+		Category: models.CategoryFIM,
+		Status:   models.FindingStatusOpen,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+	driftEvents, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostFilter, 200)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list drift events")
+		return
+	}
+
+	openByPath := make(map[string][]models.Finding, len(findings))
+	for _, finding := range findings {
+		path := fimFindingPath(finding)
+		if path == "" {
+			continue
+		}
+		key := finding.HostID + "\x00" + path
+		openByPath[key] = append(openByPath[key], finding)
+	}
+	driftByPath := make(map[string][]models.DriftEvent, len(driftEvents))
+	resp := models.FIMStatusResponse{
+		Hosts:         []models.FIMHostSummary{},
+		Entries:       []models.FIMFileStatus{},
+		RecentChanges: []models.DriftEvent{},
+	}
+	for _, event := range driftEvents {
+		if !strings.HasPrefix(event.Kind, "fim_") {
+			continue
+		}
+		if len(resp.RecentChanges) < maxFIMRecent {
+			resp.RecentChanges = append(resp.RecentChanges, event)
+		}
+		path := fimDriftPath(event)
+		if path == "" {
+			continue
+		}
+		key := event.HostID + "\x00" + path
+		driftByPath[key] = append(driftByPath[key], event)
+	}
+
+	for _, host := range hosts {
+		if hostFilter != "" && host.ID != hostFilter {
+			continue
+		}
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+
+		summary := models.FIMHostSummary{
+			HostID:     host.ID,
+			Hostname:   host.Hostname,
+			HostStatus: host.Status,
+		}
+		for _, entry := range snap.Facts.FIM {
+			key := host.ID + "\x00" + entry.Path
+			status, lastChange := fimEntryStatus(entry, snap.ID, openByPath[key], driftByPath[key])
+			file := models.FIMFileStatus{
+				HostID:        host.ID,
+				Hostname:      host.Hostname,
+				Path:          entry.Path,
+				SHA256:        entry.SHA256,
+				Size:          entry.Size,
+				Mode:          entry.Mode,
+				UID:           entry.UID,
+				GID:           entry.GID,
+				Exists:        entry.Exists,
+				MissingReason: entry.MissingReason,
+				Status:        status,
+				LastChange:    lastChange,
+			}
+			if !entry.ModTime.IsZero() {
+				modTime := entry.ModTime
+				file.ModTime = &modTime
+			}
+			resp.Entries = append(resp.Entries, file)
+
+			summary.MonitoredFiles++
+			switch status {
+			case "alert":
+				summary.AlertFiles++
+			case "modified":
+				summary.ChangedFiles++
+			case "missing":
+				summary.MissingFiles++
+			default:
+				summary.VerifiedFiles++
+			}
+		}
+		if len(snap.Facts.FIM) > 0 {
+			checked := snap.CollectedAt
+			summary.LastCheckedAt = &checked
+		}
+		resp.Hosts = append(resp.Hosts, summary)
+	}
+
+	sort.SliceStable(resp.Hosts, func(i, j int) bool {
+		return resp.Hosts[i].Hostname < resp.Hosts[j].Hostname
+	})
+	sort.SliceStable(resp.Entries, func(i, j int) bool {
+		left := resp.Entries[i]
+		right := resp.Entries[j]
+		if fimStatusPriority(left.Status) != fimStatusPriority(right.Status) {
+			return fimStatusPriority(left.Status) > fimStatusPriority(right.Status)
+		}
+		if left.Hostname != right.Hostname {
+			return left.Hostname < right.Hostname
+		}
+		return left.Path < right.Path
+	})
+
+	resp.Summary = models.FIMSummary{
+		TotalHosts:    len(resp.Hosts),
+		RecentChanges: len(resp.RecentChanges),
+	}
+	for _, host := range resp.Hosts {
+		resp.Summary.MonitoredFiles += host.MonitoredFiles
+		resp.Summary.VerifiedFiles += host.VerifiedFiles
+		resp.Summary.ChangedFiles += host.ChangedFiles
+		resp.Summary.AlertFiles += host.AlertFiles
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func fimEntryStatus(entry models.FIMEntry, snapID string, findings []models.Finding, drift []models.DriftEvent) (string, string) {
+	lastChange := ""
+	for _, event := range drift {
+		if event.CurrSnapshotID == snapID {
+			lastChange = event.Kind
+			break
+		}
+	}
+	if !entry.Exists {
+		return "missing", lastChange
+	}
+	if entry.Path == "/etc/ld.so.preload" {
+		return "alert", ""
+	}
+	for _, finding := range findings {
+		if finding.Severity == models.SeverityCritical {
+			return "alert", ""
+		}
+	}
+	if lastChange != "" {
+		return "modified", lastChange
+	}
+	if len(findings) > 0 {
+		return "modified", "modified"
+	}
+	if entry.SHA256 == "" || entry.MissingReason != "" {
+		reason := entry.MissingReason
+		if reason == "" {
+			reason = "unverified"
+		}
+		return "modified", reason
+	}
+	return "verified", ""
+}
+
+func fimStatusPriority(status string) int {
+	switch status {
+	case "alert":
+		return 3
+	case "modified":
+		return 2
+	case "missing":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func fimFindingPath(finding models.Finding) string {
+	if finding.Evidence != nil {
+		if path, ok := finding.Evidence["path"].(string); ok && path != "" {
+			return path
+		}
+	}
+	return finding.Service
+}
+
+func fimDriftPath(event models.DriftEvent) string {
+	if event.Metadata != nil {
+		if path, ok := event.Metadata["path"].(string); ok {
+			return path
+		}
+	}
+	return ""
+}
+
+func parseLogSince(raw string, now time.Time) (time.Time, error) {
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasSuffix(lower, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(lower, "d"))
+		if err == nil && days > 0 {
+			return now.Add(-time.Duration(days) * 24 * time.Hour).UTC(), nil
+		}
+		return time.Time{}, errors.New("invalid since")
+	}
+	duration, err := time.ParseDuration(lower)
+	if err != nil || duration <= 0 {
+		return time.Time{}, errors.New("invalid since")
+	}
+	return now.Add(-duration).UTC(), nil
+}
+
+func truncateLogMessage(message string) string {
+	if len(message) <= maxLogMessageBytes {
+		return message
+	}
+	cut := message[:maxLogMessageBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
+}

@@ -225,6 +225,9 @@ func (f *fakeStore) ListHostSnapshots(context.Context, string, string, int) ([]m
 func (f *fakeStore) ReplaceHostFindings(context.Context, string, string, []models.Finding, time.Time) ([]models.Finding, error) {
 	return nil, nil
 }
+func (f *fakeStore) UpsertFindings(context.Context, string, string, []models.Finding, time.Time) ([]models.Finding, error) {
+	return nil, nil
+}
 
 func (f *fakeStore) ListFindings(context.Context, string, store.FindingFilter) ([]models.Finding, error) {
 	return nil, nil

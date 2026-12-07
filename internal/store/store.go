@@ -73,6 +73,7 @@ type Store interface {
 
 	// Findings
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
+	UpsertFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
 	ListFindings(ctx context.Context, workspaceID string, filter FindingFilter) ([]models.Finding, error)
 	GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error)
 	GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error)

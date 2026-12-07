@@ -72,6 +72,8 @@ const MCP_TOOLS: { name: string; scope: 'read' | 'write' }[] = [
   { name: 'get_policy', scope: 'read' },
   { name: 'get_compliance_summary', scope: 'read' },
   { name: 'export_poam', scope: 'read' },
+  { name: 'query_security_logs', scope: 'read' },
+  { name: 'get_fim_status', scope: 'read' },
   { name: 'create_enrollment_token', scope: 'write' },
   { name: 'suppress_finding', scope: 'write' },
   { name: 'unsuppress_finding', scope: 'write' },
@@ -619,8 +621,11 @@ export function McpPage({ authStatus }: { authStatus: AuthStatus }): JSX.Element
               <Braces className="h-3.5 w-3.5" strokeWidth={1.75} />
             </span>
             <div>
-              <h3 className="text-[12.5px] font-semibold text-[var(--text)]">16 MCP tools</h3>
-              <p className="text-[10.5px] text-[var(--text-muted)]">11 read · 5 write</p>
+              <h3 className="text-[12.5px] font-semibold text-[var(--text)]">{MCP_TOOLS.length} MCP tools</h3>
+              <p className="text-[10.5px] text-[var(--text-muted)]">
+                {MCP_TOOLS.filter((tool) => tool.scope === 'read').length} read ·{' '}
+                {MCP_TOOLS.filter((tool) => tool.scope === 'write').length} write
+              </p>
             </div>
           </header>
 
