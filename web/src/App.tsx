@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
-import { AlertCircle, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
+import { AlertCircle, Loader2, RefreshCw } from 'lucide-react'
 import { api, APIError } from './lib/api'
 import type { AuthStatus, Finding } from './lib/types'
 import { useRouter } from './lib/router'
 import { useTheme } from './hooks/useTheme'
 import { AuthScreen } from './components/AuthScreen'
+import { BrandMark } from './components/BrandMark'
 import { Layout } from './components/Layout'
 import { FindingDrawer } from './components/FindingDrawer'
 import { EnrollHostModal } from './components/EnrollHostModal'
@@ -19,8 +20,8 @@ import { McpPage } from './pages/McpPage'
 function BootScreen(): JSX.Element {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[var(--bg)] px-4">
-      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] text-emerald-600 dark:text-emerald-400">
-        <ShieldAlert className="h-5 w-5" strokeWidth={1.75} />
+      <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+        <BrandMark size={30} />
       </div>
       <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
         <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />

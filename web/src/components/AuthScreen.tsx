@@ -2,36 +2,10 @@ import { useState, type FormEvent, type JSX } from 'react'
 import { AlertCircle, ArrowRight, Eye, EyeOff, Loader2, ShieldCheck, Sparkles } from 'lucide-react'
 import { api } from '../lib/api'
 import type { AuthStatus } from '../lib/types'
+import { BrandMark } from './BrandMark'
 
 const DEMO_EMAIL = 'admin@vulnfrog.local'
 const DEMO_PASSWORD = 'vulnfrog-demo'
-
-function BrandMark({ size = 40 }: { size?: number }): JSX.Element {
-  return (
-    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true" className="shrink-0">
-      <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="8.75" fill="var(--accent)" />
-      <rect
-        x="0.75"
-        y="0.75"
-        width="30.5"
-        height="30.5"
-        rx="8.75"
-        stroke="rgba(255,255,255,0.16)"
-        strokeWidth="1.5"
-      />
-      <circle cx="10.6" cy="12.2" r="3.15" stroke="var(--bg)" strokeWidth="1.8" />
-      <circle cx="21.4" cy="12.2" r="3.15" stroke="var(--bg)" strokeWidth="1.8" />
-      <circle cx="10.6" cy="12.2" r="0.95" fill="var(--bg)" />
-      <circle cx="21.4" cy="12.2" r="0.95" fill="var(--bg)" />
-      <path
-        d="M9 19.4c2 3.35 12 3.35 14 0"
-        stroke="var(--bg)"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
 
 function versionLabel(version: string): string {
   return version.startsWith('v') ? version : `v${version}`

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type JSX } from 'react'
-import { AlertCircle, ArrowRight, CheckCircle2, ChevronDown, Loader2, Plus, Server, X } from 'lucide-react'
+import { AlertCircle, ArrowRight, CheckCircle2, ChevronDown, Loader2, Plus, Server, Sparkles, Terminal, X } from 'lucide-react'
 import { api } from '../lib/api'
 import type { CreateEnrollmentTokenResponse } from '../lib/types'
 import { CopyButton } from './CopyButton'
@@ -10,7 +10,7 @@ const TTL_OPTIONS = [
   { value: 168, label: '7 days' },
 ] as const
 
-const SYSTEMD_HINT = 'sudo systemctl enable --now vulnfrog-agent'
+type InstallMethod = 'agent' | 'manual'
 
 function formatExpiry(iso: string): string {
   const date = new Date(iso)
@@ -23,30 +23,60 @@ function formatExpiry(iso: string): string {
   })
 }
 
-function TerminalBlock({ command }: { command: string }): JSX.Element {
+function buildManualSetup(result: CreateEnrollmentTokenResponse): string {
+  const hubURL = result.hub_url.replace(/\/+$/, '')
+  return [
+    'sudo install -d -m 0750 /etc/vulnfrog /var/lib/vulnfrog-agent',
+    `sudo tee /etc/vulnfrog/agent.yaml >/dev/null <<'EOF'`,
+    'agent:',
+    `  hub_url: "${hubURL}"`,
+    `  enrollment_token: "${result.raw_token}"`,
+    '  interval: "5m"',
+    '  heartbeat: "60s"',
+    'EOF',
+    'sudo chmod 600 /etc/vulnfrog/agent.yaml',
+    'sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent',
+  ].join('\n')
+}
+
+function buildAgentPrompt(label: string, result: CreateEnrollmentTokenResponse): string {
+  const hubURL = result.hub_url.replace(/\/+$/, '')
+  const hostName = label.trim() || result.token.label || 'my-vps'
+  return [
+    `Install and enroll vulnfrog-agent on my Linux server "${hostName}":`,
+    `- Hub URL: ${hubURL}`,
+    `- One-time invite token: ${result.raw_token} (expires ${formatExpiry(result.token.expires_at)} if unused)`,
+    '',
+    'Please:',
+    '1. Copy the matching linux/amd64 or linux/arm64 vulnfrog-agent binary to /usr/local/bin/vulnfrog-agent (0755) and deploy/systemd/vulnfrog-agent.service to /etc/systemd/system/vulnfrog-agent.service.',
+    '2. Write /etc/vulnfrog/agent.yaml (0600) with hub_url and enrollment_token, then enable and start vulnfrog-agent via systemd.',
+    '3. Verify the host registers and submits its first snapshot in journalctl -u vulnfrog-agent, then remove the used enrollment_token line from /etc/vulnfrog/agent.yaml (the agent persists a permanent host token at /var/lib/vulnfrog-agent/agent.token).',
+  ].join('\n')
+}
+
+function CodeBlock({
+  header,
+  content,
+  copyLabel = 'Copy',
+  prefix,
+}: {
+  header: string
+  content: string
+  copyLabel?: string
+  prefix?: string
+}): JSX.Element {
   return (
     <div className="dark overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-1.5">
-        <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-zinc-500">terminal</span>
-        <CopyButton text={command} label="Copy" />
+        <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-zinc-400">{header}</span>
+        <CopyButton text={content} label={copyLabel} />
       </div>
-      <pre className="whitespace-pre-wrap px-3 py-2.5 font-mono text-[12px] leading-relaxed text-zinc-200 [overflow-wrap:anywhere]">
+      <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-zinc-200 [overflow-wrap:anywhere]">
         <code>
-          <span className="select-none text-emerald-400/90">$ </span>
-          {command}
+          {prefix ? <span className="select-none text-emerald-400/90">{prefix}</span> : null}
+          {content}
         </code>
       </pre>
-    </div>
-  )
-}
-
-function Meta({ label, value, mono }: { label: string; value: string; mono?: boolean }): JSX.Element {
-  return (
-    <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2">
-      <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--text-muted)]">{label}</p>
-      <p className={`mt-1 truncate text-[12px] text-[var(--text)] ${mono ? 'font-mono text-[11.5px]' : 'font-medium'}`}>
-        {value}
-      </p>
     </div>
   )
 }
@@ -62,6 +92,7 @@ export function EnrollHostModal({
 }): JSX.Element | null {
   const [label, setLabel] = useState('')
   const [ttl, setTtl] = useState<number>(24)
+  const [method, setMethod] = useState<InstallMethod>('agent')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<CreateEnrollmentTokenResponse | null>(null)
@@ -70,6 +101,7 @@ export function EnrollHostModal({
     if (open) return
     setLabel('')
     setTtl(24)
+    setMethod('agent')
     setPending(false)
     setError(null)
     setResult(null)
@@ -115,6 +147,9 @@ export function EnrollHostModal({
     }
   }
 
+  const agentPrompt = result ? buildAgentPrompt(label, result) : ''
+  const manualSetup = result ? buildManualSetup(result) : ''
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center px-4 py-6">
       <div
@@ -126,7 +161,7 @@ export function EnrollHostModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="enroll-host-title"
-        className="relative z-10 flex max-h-[calc(100vh-3rem)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        className="relative z-10 flex max-h-[calc(100vh-3rem)] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
       >
         <header className="flex items-start gap-3 border-b border-[var(--border)] px-5 py-4">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
@@ -137,7 +172,9 @@ export function EnrollHostModal({
               Enroll a host
             </h2>
             <p className="mt-0.5 text-[12px] leading-snug text-[var(--text-secondary)]">
-              {result ? 'Token ready. Run the command on your server.' : 'Connect an Ubuntu VPS to this workspace.'}
+              {result
+                ? 'Hand the prompt to your AI agent or run the setup commands on your VPS.'
+                : 'Connect a Linux VPS to this workspace with a one-time invite.'}
             </p>
           </div>
           <button
@@ -153,36 +190,74 @@ export function EnrollHostModal({
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {result ? (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2 text-[12px] text-emerald-700 dark:text-emerald-300">
-                <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                <span className="font-medium">Enrollment token generated</span>
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2.5 text-[12px]">
+                <div className="flex items-start gap-2 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
+                  <div>
+                    <p className="font-medium">One-time invite ready</p>
+                    <p className="mt-0.5 text-[11px] text-emerald-700/85 dark:text-emerald-300/80">
+                      Only this invite expires ({formatExpiry(result.token.expires_at)} if unused). Once enrolled, the
+                      host receives a permanent agent token that never expires.
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">Install on the host</p>
-                <TerminalBlock command={result.install_command} />
-                <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  This enrolls the host and saves its agent token to{' '}
-                  <code className="font-mono text-[10.5px] text-[var(--text-secondary)]">/var/lib/vulnfrog/agent.token</code>.
-                </p>
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
+                <button
+                  type="button"
+                  onClick={() => setMethod('agent')}
+                  className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors ${
+                    method === 'agent'
+                      ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
+                  Ask your agent
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMethod('manual')}
+                  className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors ${
+                    method === 'manual'
+                      ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  <Terminal className="h-3.5 w-3.5" strokeWidth={1.9} />
+                  Run manually
+                </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <Meta label="Token prefix" value={result.token.token_prefix} mono />
-                <Meta label="Expires" value={formatExpiry(result.token.expires_at)} />
-              </div>
-
-              <div>
-                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">Run as a service</p>
-                <p className="mb-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  For a persistent systemd service, set <code className="font-mono text-[10.5px] text-[var(--text-secondary)]">hub_url</code> in{' '}
-                  <code className="font-mono text-[10.5px] text-[var(--text-secondary)]">/etc/vulnfrog/agent.yaml</code>, then run:
-                </p>
-                <TerminalBlock command={SYSTEMD_HINT} />
-              </div>
+              {method === 'agent' ? (
+                <div className="space-y-2.5">
+                  <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                    Paste this into Claude Code, Codex, Antigravity, or OpenCode and let your agent install and verify
+                    the host for you:
+                  </p>
+                  <CodeBlock header="agent prompt" content={agentPrompt} copyLabel="Copy prompt" />
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <p className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      1. Quick one-shot test (if <code className="font-mono text-[11px]">vulnfrog-agent</code> is already installed)
+                    </p>
+                    <CodeBlock header="shell" content={result.install_command} prefix="$ " />
+                  </div>
+                  <div>
+                    <p className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      2. Or run continuously as a systemd service
+                    </p>
+                    <CodeBlock header="systemd setup" content={manualSetup} copyLabel="Copy script" />
+                  </div>
+                </div>
+              )}
 
               <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                The command embeds a single-use token that cannot be recovered after you close this dialog.
+                Invite prefix <code className="font-mono text-[10.5px] text-[var(--text-secondary)]">{result.token.token_prefix}</code> ·
+                This secret is shown once and cannot be recovered after closing this dialog.
               </p>
             </div>
           ) : (
@@ -205,7 +280,7 @@ export function EnrollHostModal({
                   className="h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 font-mono text-[12.5px] text-[var(--text)] outline-none transition placeholder:text-[var(--text-muted)] focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20"
                 />
                 <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  A short, recognizable name. You can rename the host later.
+                  A short name to identify this invite in the audit list.
                 </p>
               </div>
 
@@ -214,7 +289,7 @@ export function EnrollHostModal({
                   htmlFor="enroll-host-ttl"
                   className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]"
                 >
-                  Token lifetime
+                  Invite expires in
                 </label>
                 <div className="relative">
                   <select
@@ -234,6 +309,9 @@ export function EnrollHostModal({
                     strokeWidth={1.75}
                   />
                 </div>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  One-time invite only. Enrolled hosts receive a permanent token that does not expire.
+                </p>
               </div>
 
               {error ? (
@@ -289,7 +367,7 @@ export function EnrollHostModal({
                 ) : (
                   <Plus className="h-3.5 w-3.5" strokeWidth={2} />
                 )}
-                Generate command
+                Create invite
               </button>
             </>
           )}
