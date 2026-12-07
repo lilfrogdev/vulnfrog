@@ -1,0 +1,833 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+)
+
+type userView struct {
+	ID          string `json:"id"`
+	Email       string `json:"email"`
+	WorkspaceID string `json:"workspace_id"`
+	Role        string `json:"role"`
+}
+
+type authStatusResponse struct {
+	NeedsSetup    bool      `json:"needs_setup"`
+	Authenticated bool      `json:"authenticated"`
+	DemoMode      bool      `json:"demo_mode"`
+	BaseURL       string    `json:"base_url"`
+	Version       string    `json:"version"`
+	User          *userView `json:"user,omitempty"`
+}
+
+type HostDetailResponse struct {
+	Host             models.Host                 `json:"host"`
+	LatestSnapshot   *models.Snapshot            `json:"latest_snapshot,omitempty"`
+	PreviousSnapshot *models.Snapshot            `json:"previous_snapshot,omitempty"`
+	Findings         []models.Finding            `json:"findings"`
+	AttackSurface    []models.AttackSurfaceEntry `json:"attack_surface"`
+	Drift            []models.DriftEvent         `json:"drift"`
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "ok",
+		"version":   version.Version,
+		"demo_mode": s.demoMode,
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	needsSetup, err := s.auth.NeedsSetup(r.Context(), models.DefaultWorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to read setup status")
+		return
+	}
+	resp := authStatusResponse{
+		NeedsSetup: needsSetup,
+		DemoMode:   s.demoMode,
+		BaseURL:    s.baseURL,
+		Version:    version.Version,
+	}
+	if p, err := s.auth.AuthenticateRequest(r); err == nil {
+		resp.Authenticated = true
+		resp.User = &userView{ID: p.ID, Email: p.Email, WorkspaceID: p.WorkspaceID, Role: "admin"}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	user, err := s.auth.SetupAdmin(r.Context(), models.DefaultWorkspaceID, req.Email, req.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrAlreadySetup):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, auth.ErrInvalidEmail), errors.Is(err, auth.ErrWeakPassword):
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to create admin")
+		}
+		return
+	}
+	token, err := s.auth.CreateSessionToken(*user)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to create session")
+		return
+	}
+	s.auth.SetSessionCookie(w, token)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"user": userView{ID: user.ID, Email: user.Email, WorkspaceID: user.WorkspaceID, Role: user.Role},
+	})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	user, token, err := s.auth.Login(r.Context(), models.DefaultWorkspaceID, req.Email, req.Password)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidCreds) {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to log in")
+		return
+	}
+	s.auth.SetSessionCookie(w, token)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": userView{ID: user.ID, Email: user.Email, WorkspaceID: user.WorkspaceID, Role: user.Role},
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	s.auth.ClearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	writeJSON(w, http.StatusOK, map[string]any{"principal": p})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		return
+	}
+	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+
+	overview := models.FleetOverview{
+		HostCount:        len(hosts),
+		Hosts:            nonNil(hosts),
+		FindingCounts:    analyzer.CountOpenFindings(open),
+		TopToxicFindings: []models.Finding{},
+		RecentDrift:      []models.DriftEvent{},
+		DemoMode:         s.demoMode,
+	}
+	scoreTotal := 0
+	for _, host := range hosts {
+		scoreTotal += host.PostureScore
+		switch host.Status {
+		case models.HostStatusOnline:
+			overview.OnlineHosts++
+		case models.HostStatusOffline:
+			overview.OfflineHosts++
+		}
+	}
+	if len(hosts) == 0 {
+		overview.PostureScore = 100
+	} else {
+		overview.PostureScore = scoreTotal / len(hosts)
+	}
+
+	for _, finding := range open {
+		if finding.Category == models.CategoryToxicCombo {
+			overview.ToxicComboCount++
+		}
+	}
+	top := make([]models.Finding, 0)
+	for _, finding := range open {
+		if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
+			top = append(top, finding)
+		}
+	}
+	sort.SliceStable(top, func(i, j int) bool {
+		leftToxic := top[i].Category == models.CategoryToxicCombo
+		rightToxic := top[j].Category == models.CategoryToxicCombo
+		if leftToxic != rightToxic {
+			return leftToxic
+		}
+		left := models.SeverityRank(top[i].Severity)
+		right := models.SeverityRank(top[j].Severity)
+		if left != right {
+			return left > right
+		}
+		return top[i].LastSeenAt.After(top[j].LastSeenAt)
+	})
+	if len(top) > 8 {
+		top = top[:8]
+	}
+	overview.TopToxicFindings = top
+
+	for _, host := range hosts {
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
+			if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
+				overview.ExposedPortCount++
+			}
+		}
+	}
+
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list drift events")
+		return
+	}
+	overview.RecentDrift = nonNil(drift)
+	writeJSON(w, http.StatusOK, overview)
+}
+
+func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	hosts, err := s.store.ListHosts(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": nonNil(hosts)})
+}
+
+func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	hostID := r.PathValue("id")
+	host, err := s.store.GetHost(ctx, p.WorkspaceID, hostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load host")
+		return
+	}
+
+	resp := HostDetailResponse{
+		Host:          *host,
+		Findings:      []models.Finding{},
+		AttackSurface: []models.AttackSurfaceEntry{},
+		Drift:         []models.DriftEvent{},
+	}
+	snaps, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, hostID, 2)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
+	if len(snaps) > 0 {
+		resp.LatestSnapshot = &snaps[0]
+	}
+	if len(snaps) > 1 {
+		resp.PreviousSnapshot = &snaps[1]
+	}
+
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+	resp.Findings = nonNil(findings)
+	if resp.LatestSnapshot != nil {
+		resp.AttackSurface = nonNil(analyzer.ComputeAttackSurface(*host, *resp.LatestSnapshot, findings))
+	}
+
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list drift events")
+		return
+	}
+	resp.Drift = nonNil(drift)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleHostDrift(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	hostID := r.PathValue("id")
+	if _, err := s.store.GetHost(ctx, p.WorkspaceID, hostID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load host")
+		return
+	}
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list drift events")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"drift": nonNil(drift)})
+}
+
+func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteHost(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to delete host")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAttackSurface(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	query := r.URL.Query()
+	hostFilter := query.Get("host_id")
+	severity := strings.ToLower(strings.TrimSpace(query.Get("severity")))
+	search := strings.ToLower(strings.TrimSpace(query.Get("q")))
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		return
+	}
+	entries := make([]models.AttackSurfaceEntry, 0)
+	for _, host := range hosts {
+		if hostFilter != "" && host.ID != hostFilter {
+			continue
+		}
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list findings")
+			return
+		}
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, findings) {
+			if severity != "" && !strings.EqualFold(string(entry.ExposureRisk), severity) {
+				continue
+			}
+			if search != "" && !surfaceMatches(entry, search) {
+				continue
+			}
+			entries = append(entries, entry)
+		}
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].Toxic != entries[j].Toxic {
+			return entries[i].Toxic
+		}
+		left := models.SeverityRank(entries[i].ExposureRisk)
+		right := models.SeverityRank(entries[j].ExposureRisk)
+		if left != right {
+			return left > right
+		}
+		if entries[i].Public != entries[j].Public {
+			return entries[i].Public
+		}
+		return entries[i].Port < entries[j].Port
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func surfaceMatches(entry models.AttackSurfaceEntry, query string) bool {
+	fields := []string{
+		entry.Hostname,
+		entry.Process,
+		entry.ContainerName,
+		entry.BindAddress,
+		strconv.Itoa(entry.Port),
+		entry.Summary,
+	}
+	for _, field := range fields {
+		if strings.Contains(strings.ToLower(field), query) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	query := r.URL.Query()
+	filter := store.FindingFilter{
+		HostID:   query.Get("host_id"),
+		Severity: models.Severity(strings.ToLower(strings.TrimSpace(query.Get("severity")))),
+		Status:   models.FindingStatus(strings.ToLower(strings.TrimSpace(query.Get("status")))),
+		Category: models.FindingCategory(strings.ToLower(strings.TrimSpace(query.Get("category")))),
+		Query:    strings.TrimSpace(query.Get("q")),
+	}
+	if raw := query.Get("limit"); raw != "" {
+		if limit, err := strconv.Atoi(raw); err == nil && limit > 0 {
+			filter.Limit = limit
+		}
+	}
+	findings, err := s.store.ListFindings(r.Context(), p.WorkspaceID, filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"findings": nonNil(findings)})
+}
+
+func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Fingerprint  string `json:"fingerprint"`
+		Reason       string `json:"reason"`
+		HostID       string `json:"host_id"`
+		ExpiresHours int    `json:"expires_hours"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	fingerprint := strings.TrimSpace(req.Fingerprint)
+	if fingerprint == "" {
+		writeError(w, http.StatusBadRequest, "fingerprint is required")
+		return
+	}
+
+	ctx := r.Context()
+	now := time.Now().UTC()
+	var expiresAt *time.Time
+	if req.ExpiresHours > 0 {
+		expires := now.Add(time.Duration(req.ExpiresHours) * time.Hour)
+		expiresAt = &expires
+	}
+	createdBy := p.Email
+	if createdBy == "" {
+		createdBy = p.ID
+	}
+	sup := models.Suppression{
+		ID:          id.New("sup"),
+		WorkspaceID: p.WorkspaceID,
+		HostID:      req.HostID,
+		Fingerprint: fingerprint,
+		Reason:      req.Reason,
+		CreatedBy:   createdBy,
+		ExpiresAt:   expiresAt,
+		CreatedAt:   now,
+	}
+	if err := s.store.UpsertSuppression(ctx, sup); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to save suppression")
+		return
+	}
+	if err := s.recalculateFindingHosts(ctx, p.WorkspaceID, fingerprint, req.HostID); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUnsuppressFinding(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	fingerprint := strings.TrimSpace(req.Fingerprint)
+	if fingerprint == "" {
+		writeError(w, http.StatusBadRequest, "fingerprint is required")
+		return
+	}
+	ctx := r.Context()
+	if err := s.store.DeleteSuppressionByFingerprint(ctx, p.WorkspaceID, fingerprint); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to remove suppression")
+		return
+	}
+	if err := s.recalculateFindingHosts(ctx, p.WorkspaceID, fingerprint, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) recalculateFindingHosts(ctx context.Context, workspaceID, fingerprint, hostID string) error {
+	if hostID == "" {
+		finding, err := s.store.GetFindingByFingerprint(ctx, workspaceID, fingerprint)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		hostID = finding.HostID
+	}
+	return s.recalculateHost(ctx, workspaceID, hostID)
+}
+
+func (s *Server) recalculateHost(ctx context.Context, workspaceID, hostID string) error {
+	host, err := s.store.GetHost(ctx, workspaceID, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		return err
+	}
+	counts := analyzer.CountOpenFindings(findings)
+	host.FindingCounts = counts
+	host.PostureScore = analyzer.ComputePostureScore(counts)
+	return s.store.UpsertHost(ctx, *host)
+}
+
+func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	tokens, err := s.store.ListEnrollmentTokens(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list enrollment tokens")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": nonNil(tokens)})
+}
+
+func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Label    string `json:"label"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ttl := req.TTLHours
+	if ttl <= 0 {
+		ttl = 24
+	}
+	raw, hash, prefix, err := s.auth.GenerateToken("vfe")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to generate token")
+		return
+	}
+	now := time.Now().UTC()
+	token := models.EnrollmentToken{
+		ID:          id.New("enr"),
+		WorkspaceID: p.WorkspaceID,
+		Label:       strings.TrimSpace(req.Label),
+		TokenHash:   hash,
+		TokenPrefix: prefix,
+		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
+		CreatedAt:   now,
+	}
+	if err := s.store.CreateEnrollmentToken(r.Context(), token); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to save enrollment token")
+		return
+	}
+	hubURL := strings.TrimRight(s.baseURL, "/")
+	command := fmt.Sprintf("vulnfrog-agent run --hub %s --enroll %s", hubURL, raw)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":           token,
+		"raw_token":       raw,
+		"install_command": command,
+		"hub_url":         s.baseURL,
+	})
+}
+
+func (s *Server) handleListAlertChannels(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	channels, err := s.store.ListAlertChannels(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list alert channels")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": nonNil(channels)})
+}
+
+func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		ID          string            `json:"id"`
+		Name        string            `json:"name"`
+		Type        string            `json:"type"`
+		Enabled     bool              `json:"enabled"`
+		MinSeverity string            `json:"min_severity"`
+		Config      map[string]string `json:"config"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	channelType := models.AlertChannelType(strings.ToLower(strings.TrimSpace(req.Type)))
+	if !validChannelType(channelType) {
+		writeError(w, http.StatusBadRequest, "invalid channel type")
+		return
+	}
+	minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(req.MinSeverity)))
+	if minSeverity == "" {
+		minSeverity = models.SeverityHigh
+	} else if !validSeverity(minSeverity) {
+		writeError(w, http.StatusBadRequest, "invalid minimum severity")
+		return
+	}
+	config := req.Config
+	if config == nil {
+		config = map[string]string{}
+	}
+
+	ctx := r.Context()
+	now := time.Now().UTC()
+	channel := models.AlertChannel{
+		ID:          req.ID,
+		WorkspaceID: p.WorkspaceID,
+		Name:        name,
+		Type:        channelType,
+		Enabled:     req.Enabled,
+		MinSeverity: minSeverity,
+		Config:      config,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if channel.ID == "" {
+		channel.ID = id.New("ach")
+	} else if existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, channel.ID); err == nil {
+		channel.CreatedAt = existing.CreatedAt
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
+		return
+	}
+	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to save alert channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channel": channel})
+}
+
+func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "alert channel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to delete alert channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	channel, err := s.store.GetAlertChannel(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "alert channel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
+		return
+	}
+	if s.alerts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "alert routing is not configured"})
+		return
+	}
+	if err := s.alerts.TestChannel(r.Context(), p.WorkspaceID, *channel, s.baseURL); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	events, err := s.store.ListAlertEvents(r.Context(), p.WorkspaceID, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list alert events")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": nonNil(events)})
+}
+
+func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	policy, err := s.store.GetPolicy(r.Context(), p.WorkspaceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fallback := models.DefaultPolicy(p.WorkspaceID)
+			writeJSON(w, http.StatusOK, map[string]any{"policy": fallback})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
+}
+
+func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		MinAlertSeverity     *string `json:"min_alert_severity"`
+		AlertCooldownMinutes *int    `json:"alert_cooldown_minutes"`
+		CertWarnDays         *int    `json:"cert_warn_days"`
+		CertHighDays         *int    `json:"cert_high_days"`
+		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
+		EnableOSV            *bool   `json:"enable_osv"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := r.Context()
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "unable to load policy")
+			return
+		}
+		fallback := models.DefaultPolicy(p.WorkspaceID)
+		policy = &fallback
+	}
+	if req.MinAlertSeverity != nil {
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(*req.MinAlertSeverity)))
+		if !validSeverity(severity) {
+			writeError(w, http.StatusBadRequest, "invalid minimum alert severity")
+			return
+		}
+		policy.MinAlertSeverity = severity
+	}
+	if req.AlertCooldownMinutes != nil {
+		if *req.AlertCooldownMinutes < 0 {
+			writeError(w, http.StatusBadRequest, "alert_cooldown_minutes must be zero or greater")
+			return
+		}
+		policy.AlertCooldownMinutes = *req.AlertCooldownMinutes
+	}
+	if req.CertWarnDays != nil {
+		if *req.CertWarnDays < 0 {
+			writeError(w, http.StatusBadRequest, "cert_warn_days must be zero or greater")
+			return
+		}
+		policy.CertWarnDays = *req.CertWarnDays
+	}
+	if req.CertHighDays != nil {
+		if *req.CertHighDays < 0 {
+			writeError(w, http.StatusBadRequest, "cert_high_days must be zero or greater")
+			return
+		}
+		policy.CertHighDays = *req.CertHighDays
+	}
+	if req.HeartbeatOfflineMins != nil {
+		if *req.HeartbeatOfflineMins < 0 {
+			writeError(w, http.StatusBadRequest, "heartbeat_offline_mins must be zero or greater")
+			return
+		}
+		policy.HeartbeatOfflineMins = *req.HeartbeatOfflineMins
+	}
+	if req.EnableOSV != nil {
+		policy.EnableOSV = *req.EnableOSV
+	}
+	policy.WorkspaceID = p.WorkspaceID
+	policy.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to save policy")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
+}
+
+func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	keys, err := s.store.ListAPIKeys(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list API keys")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"api_keys": nonNil(keys)})
+}
+
+func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var req struct {
+		Name   string   `json:"name"`
+		Scopes []string `json:"scopes"`
+	}
+	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	key, raw, err := s.auth.CreateAPIKey(r.Context(), p.WorkspaceID, req.Name, req.Scopes, nil)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidName) || errors.Is(err, auth.ErrInvalidScope) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to create API key")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"api_key": key, "raw_key": raw})
+}
+
+func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	err := s.store.DeleteAPIKey(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "API key not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to delete API key")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func validChannelType(value models.AlertChannelType) bool {
+	switch value {
+	case models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram,
+		models.AlertChannelEmail, models.AlertChannelWebhook:
+		return true
+	}
+	return false
+}
+
+func validSeverity(value models.Severity) bool {
+	switch value {
+	case models.SeverityCritical, models.SeverityHigh, models.SeverityMedium,
+		models.SeverityLow, models.SeverityInfo:
+		return true
+	}
+	return false
+}

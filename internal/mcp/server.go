@@ -1,0 +1,949 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+)
+
+const (
+	protocolVersion = "2025-03-26"
+	maxBodyBytes    = 1 << 20
+)
+
+type Options struct {
+	Store   store.Store
+	Auth    *auth.LocalAdminAuth
+	BaseURL string
+}
+
+type Server struct {
+	store   store.Store
+	auth    *auth.LocalAdminAuth
+	baseURL string
+	tools   map[string]*tool
+	order   []string
+}
+
+type tool struct {
+	name        string
+	description string
+	inputSchema map[string]any
+	write       bool
+	run         func(ctx context.Context, p *auth.Principal, args json.RawMessage) (any, error)
+}
+
+func NewServer(opts Options) *Server {
+	s := &Server{
+		store:   opts.Store,
+		auth:    opts.Auth,
+		baseURL: strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		tools:   map[string]*tool{},
+	}
+	if s.baseURL == "" {
+		s.baseURL = "http://127.0.0.1:8080"
+	}
+	s.registerTools()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	principal, err := s.authenticate(r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodDelete:
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case http.MethodGet:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	case http.MethodPost:
+		s.handlePost(w, r, principal)
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) authenticate(r *http.Request) (*auth.Principal, error) {
+	if s.auth == nil {
+		return nil, auth.ErrUnauthorized
+	}
+	principal, err := s.auth.AuthenticateRequest(r)
+	if err != nil || principal == nil {
+		return nil, auth.ErrUnauthorized
+	}
+	if principal.Kind == auth.PrincipalAgent {
+		return nil, auth.ErrUnauthorized
+	}
+	return principal, nil
+}
+
+func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeRPC(w, http.StatusBadRequest, json.RawMessage("null"), nil, &rpcError{Code: -32700, Message: "Parse error"})
+		return
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPC(w, http.StatusBadRequest, json.RawMessage("null"), nil, &rpcError{Code: -32700, Message: "Parse error"})
+		return
+	}
+
+	if strings.TrimSpace(req.Method) == "" {
+		writeRPC(w, http.StatusOK, req.ID, nil, &rpcError{Code: -32600, Message: "Invalid Request"})
+		return
+	}
+
+	if len(req.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	result, rpcErr := s.dispatch(r.Context(), principal, req)
+	writeRPC(w, http.StatusOK, req.ID, result, rpcErr)
+}
+
+func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rpcRequest) (any, *rpcError) {
+	switch req.Method {
+	case "initialize":
+		return map[string]any{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+			"serverInfo":      map[string]any{"name": "vulnfrog", "version": version.Version},
+		}, nil
+	case "ping":
+		return map[string]any{}, nil
+	case "tools/list":
+		return map[string]any{"tools": s.toolList()}, nil
+	case "tools/call":
+		return s.callTool(ctx, principal, req.Params)
+	default:
+		return nil, &rpcError{Code: -32601, Message: "Method not found"}
+	}
+}
+
+func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw json.RawMessage) (any, *rpcError) {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, &rpcError{Code: -32602, Message: "Invalid params"}
+	}
+	t, ok := s.tools[params.Name]
+	if !ok {
+		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + params.Name}
+	}
+
+	scope := auth.ScopeRead
+	if t.write {
+		scope = auth.ScopeWrite
+	}
+	if !principal.HasScope(scope) {
+		return textResult(fmt.Sprintf("forbidden: missing %s scope", scope), true), nil
+	}
+
+	result, err := t.run(ctx, principal, params.Arguments)
+	if err != nil {
+		return textResult(err.Error(), true), nil
+	}
+	return textResultValue(result), nil
+}
+
+func (s *Server) toolList() []map[string]any {
+	tools := make([]map[string]any, 0, len(s.order))
+	for _, name := range s.order {
+		t := s.tools[name]
+		tools = append(tools, map[string]any{
+			"name":        t.name,
+			"description": t.description,
+			"inputSchema": t.inputSchema,
+		})
+	}
+	return tools
+}
+
+func (s *Server) registerTools() {
+	s.add(&tool{
+		name:        "list_hosts",
+		description: "List every host in the workspace with status, posture score, finding counts, and heartbeat timestamps.",
+		inputSchema: objectSchema(map[string]any{}),
+		run:         s.listHosts,
+	})
+	s.add(&tool{
+		name:        "get_host_detail",
+		description: "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Host ID to inspect."),
+		}, "host_id"),
+		run: s.getHostDetail,
+	})
+	s.add(&tool{
+		name:        "get_attack_surface",
+		description: "List public listeners and exposure risk across hosts, optionally filtered by host, severity, or free-text query.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id":  stringSchema("Only include entries for this host ID."),
+			"severity": enumSchema("Only include entries with this exposure risk.", "critical", "high", "medium", "low", "info"),
+			"query":    stringSchema("Case-insensitive text matched against host, process, container, and summary."),
+		}),
+		run: s.getAttackSurface,
+	})
+	s.add(&tool{
+		name:        "list_findings",
+		description: "List findings, optionally filtered by host, severity, status, category, text, or result limit.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id":  stringSchema("Only include findings for this host ID."),
+			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
+			"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
+			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls"),
+			"query":    stringSchema("Case-insensitive text matched against finding fields."),
+			"limit":    integerSchema("Maximum number of findings to return.", 1),
+		}),
+		run: s.listFindings,
+	})
+	s.add(&tool{
+		name:        "get_host_drift",
+		description: "Return recent drift events for a host, newest first.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Host ID to inspect."),
+			"limit":   integerSchema("Maximum number of drift events to return, default 50.", 1),
+		}, "host_id"),
+		run: s.getHostDrift,
+	})
+	s.add(&tool{
+		name:        "create_enrollment_token",
+		description: "Issue a one-time enrollment token and an install command for onboarding a new host.",
+		inputSchema: objectSchema(map[string]any{
+			"label":     stringSchema("Human-readable label for the host being enrolled."),
+			"ttl_hours": integerSchema("Token lifetime in hours, default 24.", 1),
+		}),
+		write: true,
+		run:   s.createEnrollmentToken,
+	})
+	s.add(&tool{
+		name:        "suppress_finding",
+		description: "Record accepted risk for a finding fingerprint with a reason and optional expiry.",
+		inputSchema: objectSchema(map[string]any{
+			"fingerprint":   stringSchema("Finding fingerprint to suppress."),
+			"reason":        stringSchema("Why the finding is being accepted as risk."),
+			"host_id":       stringSchema("Restrict the suppression to this host ID."),
+			"expires_hours": integerSchema("Hours until the suppression expires; omit for no expiry.", 1),
+		}, "fingerprint", "reason"),
+		write: true,
+		run:   s.suppressFinding,
+	})
+	s.add(&tool{
+		name:        "unsuppress_finding",
+		description: "Remove a suppression by fingerprint and reopen the affected findings.",
+		inputSchema: objectSchema(map[string]any{
+			"fingerprint": stringSchema("Finding fingerprint to unsuppress."),
+		}, "fingerprint"),
+		write: true,
+		run:   s.unsuppressFinding,
+	})
+	s.add(&tool{
+		name:        "list_alert_channels",
+		description: "List configured Discord, Slack, Telegram, email, and webhook alert channels.",
+		inputSchema: objectSchema(map[string]any{}),
+		run:         s.listAlertChannels,
+	})
+	s.add(&tool{
+		name:        "upsert_alert_channel",
+		description: "Create or update an alert channel and return the stored channel.",
+		inputSchema: objectSchema(map[string]any{
+			"id":           stringSchema("Existing channel ID to update; omit to create a channel."),
+			"name":         stringSchema("Display name for the channel."),
+			"type":         enumSchema("Delivery type.", "discord", "slack", "telegram", "email", "webhook"),
+			"enabled":      boolSchema("Whether the channel is active."),
+			"min_severity": enumSchema("Minimum severity that triggers an alert.", "critical", "high", "medium", "low", "info"),
+			"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, or SMTP settings."),
+		}, "name", "type", "enabled", "min_severity", "config"),
+		write: true,
+		run:   s.upsertAlertChannel,
+	})
+	s.add(&tool{
+		name:        "get_policy",
+		description: "Return alert thresholds, certificate windows, heartbeat timeout, and OSV settings.",
+		inputSchema: objectSchema(map[string]any{}),
+		run:         s.getPolicy,
+	})
+	s.add(&tool{
+		name:        "update_policy",
+		description: "Merge fields onto the current policy and return the saved policy.",
+		inputSchema: objectSchema(map[string]any{
+			"min_alert_severity":     enumSchema("Minimum severity that triggers alerts.", "critical", "high", "medium", "low", "info"),
+			"alert_cooldown_minutes": integerSchema("Minutes between repeat alerts for the same fingerprint.", 0),
+			"cert_warn_days":         integerSchema("Days before certificate expiry to warn.", 0),
+			"cert_high_days":         integerSchema("Days before certificate expiry to raise a high finding.", 0),
+			"heartbeat_offline_mins": integerSchema("Minutes without a heartbeat before a host is offline.", 0),
+			"enable_osv":             boolSchema("Enable OSV vulnerability lookups."),
+		}),
+		write: true,
+		run:   s.updatePolicy,
+	})
+}
+
+func (s *Server) add(t *tool) {
+	s.tools[t.name] = t
+	s.order = append(s.order, t.name)
+}
+
+func (s *Server) listHosts(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"hosts": hosts}, nil
+}
+
+func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string `json:"host_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("host_id", args.HostID); err != nil {
+		return nil, err
+	}
+
+	host, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID)
+	if err != nil {
+		return nil, notFoundError(err, "host", args.HostID)
+	}
+
+	snapshots, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, args.HostID, 2)
+	if err != nil {
+		return nil, err
+	}
+	var latest, previous *models.Snapshot
+	if len(snapshots) > 0 {
+		latest = &snapshots[0]
+	}
+	if len(snapshots) > 1 {
+		previous = &snapshots[1]
+	}
+
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: args.HostID})
+	if err != nil {
+		return nil, err
+	}
+
+	surface := make([]models.AttackSurfaceEntry, 0)
+	if latest != nil {
+		surface = analyzer.ComputeAttackSurface(*host, *latest, findings)
+	}
+
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, 50)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"host":              host,
+		"latest_snapshot":   latest,
+		"previous_snapshot": previous,
+		"findings":          findings,
+		"attack_surface":    surface,
+		"drift":             drift,
+	}, nil
+}
+
+func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID   string `json:"host_id"`
+		Severity string `json:"severity"`
+		Query    string `json:"query"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+
+	var severity models.Severity
+	if args.Severity != "" {
+		parsed, err := parseSeverity(args.Severity)
+		if err != nil {
+			return nil, err
+		}
+		severity = parsed
+	}
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if args.HostID != "" {
+		host, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID)
+		if err != nil {
+			return nil, notFoundError(err, "host", args.HostID)
+		}
+		hosts = []models.Host{*host}
+	}
+
+	entries := make([]models.AttackSurfaceEntry, 0)
+	for _, host := range hosts {
+		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snapshot, findings) {
+			if severity != "" && entry.ExposureRisk != severity {
+				continue
+			}
+			if args.Query != "" && !surfaceMatchesQuery(entry, args.Query) {
+				continue
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return map[string]any{"entries": entries}, nil
+}
+
+func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID   string `json:"host_id"`
+		Severity string `json:"severity"`
+		Status   string `json:"status"`
+		Category string `json:"category"`
+		Query    string `json:"query"`
+		Limit    int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+
+	filter := store.FindingFilter{HostID: args.HostID, Query: args.Query, Limit: args.Limit}
+	if args.Severity != "" {
+		severity, err := parseSeverity(args.Severity)
+		if err != nil {
+			return nil, err
+		}
+		filter.Severity = severity
+	}
+	if args.Status != "" {
+		status, err := parseStatus(args.Status)
+		if err != nil {
+			return nil, err
+		}
+		filter.Status = status
+	}
+	if args.Category != "" {
+		category, err := parseCategory(args.Category)
+		if err != nil {
+			return nil, err
+		}
+		filter.Category = category
+	}
+
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, filter)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"findings": findings}, nil
+}
+
+func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string `json:"host_id"`
+		Limit  int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("host_id", args.HostID); err != nil {
+		return nil, err
+	}
+	if _, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID); err != nil {
+		return nil, notFoundError(err, "host", args.HostID)
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"drift": drift}, nil
+}
+
+func (s *Server) listAlertChannels(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	channels, err := s.store.ListAlertChannels(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"channels": channels}, nil
+}
+
+func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		fallback := models.DefaultPolicy(p.WorkspaceID)
+		return map[string]any{"policy": fallback}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"policy": policy}, nil
+}
+
+func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Label    string `json:"label"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	ttl := args.TTLHours
+	if ttl <= 0 {
+		ttl = 24
+	}
+
+	rawToken, hash, prefix, err := s.auth.GenerateToken("vfe")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	token := models.EnrollmentToken{
+		ID:          id.New("enr"),
+		WorkspaceID: p.WorkspaceID,
+		Label:       strings.TrimSpace(args.Label),
+		TokenHash:   hash,
+		TokenPrefix: prefix,
+		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
+		CreatedAt:   now,
+	}
+	if err := s.store.CreateEnrollmentToken(ctx, token); err != nil {
+		return nil, err
+	}
+
+	install := fmt.Sprintf("vulnfrog-agent run --hub %s --enroll %s", s.baseURL, rawToken)
+	return map[string]any{
+		"token":           token,
+		"raw_token":       rawToken,
+		"install_command": install,
+		"hub_url":         s.baseURL,
+	}, nil
+}
+
+func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Fingerprint  string `json:"fingerprint"`
+		Reason       string `json:"reason"`
+		HostID       string `json:"host_id"`
+		ExpiresHours int    `json:"expires_hours"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("fingerprint", args.Fingerprint); err != nil {
+		return nil, err
+	}
+	if err := requireValue("reason", args.Reason); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	var expires *time.Time
+	if args.ExpiresHours > 0 {
+		when := now.Add(time.Duration(args.ExpiresHours) * time.Hour)
+		expires = &when
+	}
+	suppression := models.Suppression{
+		ID:          id.New("sup"),
+		WorkspaceID: p.WorkspaceID,
+		HostID:      args.HostID,
+		Fingerprint: args.Fingerprint,
+		Reason:      strings.TrimSpace(args.Reason),
+		CreatedBy:   p.ID,
+		ExpiresAt:   expires,
+		CreatedAt:   now,
+	}
+	if err := s.store.UpsertSuppression(ctx, suppression); err != nil {
+		return nil, err
+	}
+
+	hosts, err := s.recalcFingerprintHosts(ctx, p.WorkspaceID, args.Fingerprint, args.HostID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"suppression": suppression, "hosts": hosts}, nil
+}
+
+func (s *Server) unsuppressFinding(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("fingerprint", args.Fingerprint); err != nil {
+		return nil, err
+	}
+
+	if err := s.store.DeleteSuppressionByFingerprint(ctx, p.WorkspaceID, args.Fingerprint); err != nil {
+		return nil, err
+	}
+	hosts, err := s.recalcFingerprintHosts(ctx, p.WorkspaceID, args.Fingerprint, "")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"fingerprint": args.Fingerprint, "hosts": hosts}, nil
+}
+
+func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		ID          string            `json:"id"`
+		Name        string            `json:"name"`
+		Type        string            `json:"type"`
+		Enabled     bool              `json:"enabled"`
+		MinSeverity string            `json:"min_severity"`
+		Config      map[string]string `json:"config"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("name", args.Name); err != nil {
+		return nil, err
+	}
+	channelType, err := parseChannelType(args.Type)
+	if err != nil {
+		return nil, err
+	}
+	minSeverity, err := parseSeverity(args.MinSeverity)
+	if err != nil {
+		return nil, fmt.Errorf("min_severity: %w", err)
+	}
+	if args.Config == nil {
+		return nil, errors.New("config is required")
+	}
+
+	now := time.Now().UTC()
+	channel := models.AlertChannel{
+		ID:          args.ID,
+		WorkspaceID: p.WorkspaceID,
+		Name:        strings.TrimSpace(args.Name),
+		Type:        channelType,
+		Enabled:     args.Enabled,
+		MinSeverity: minSeverity,
+		Config:      args.Config,
+		UpdatedAt:   now,
+	}
+	if channel.ID != "" {
+		existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, channel.ID)
+		if err != nil {
+			return nil, notFoundError(err, "alert channel", channel.ID)
+		}
+		channel.CreatedAt = existing.CreatedAt
+	} else {
+		channel.ID = id.New("chan")
+		channel.CreatedAt = now
+	}
+	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
+		return nil, err
+	}
+	return map[string]any{"channel": channel}, nil
+}
+
+func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		MinAlertSeverity     *string `json:"min_alert_severity"`
+		AlertCooldownMinutes *int    `json:"alert_cooldown_minutes"`
+		CertWarnDays         *int    `json:"cert_warn_days"`
+		CertHighDays         *int    `json:"cert_high_days"`
+		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
+		EnableOSV            *bool   `json:"enable_osv"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		fallback := models.DefaultPolicy(p.WorkspaceID)
+		policy = &fallback
+	} else if err != nil {
+		return nil, err
+	}
+
+	if args.MinAlertSeverity != nil {
+		severity, err := parseSeverity(*args.MinAlertSeverity)
+		if err != nil {
+			return nil, err
+		}
+		policy.MinAlertSeverity = severity
+	}
+	if args.AlertCooldownMinutes != nil {
+		if *args.AlertCooldownMinutes < 0 {
+			return nil, errors.New("alert_cooldown_minutes must be zero or greater")
+		}
+		policy.AlertCooldownMinutes = *args.AlertCooldownMinutes
+	}
+	if args.CertWarnDays != nil {
+		if *args.CertWarnDays < 0 {
+			return nil, errors.New("cert_warn_days must be zero or greater")
+		}
+		policy.CertWarnDays = *args.CertWarnDays
+	}
+	if args.CertHighDays != nil {
+		if *args.CertHighDays < 0 {
+			return nil, errors.New("cert_high_days must be zero or greater")
+		}
+		policy.CertHighDays = *args.CertHighDays
+	}
+	if args.HeartbeatOfflineMins != nil {
+		if *args.HeartbeatOfflineMins < 0 {
+			return nil, errors.New("heartbeat_offline_mins must be zero or greater")
+		}
+		policy.HeartbeatOfflineMins = *args.HeartbeatOfflineMins
+	}
+	if args.EnableOSV != nil {
+		policy.EnableOSV = *args.EnableOSV
+	}
+	policy.UpdatedAt = time.Now().UTC()
+
+	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
+		return nil, err
+	}
+	return map[string]any{"policy": policy}, nil
+}
+
+func (s *Server) recalcFingerprintHosts(ctx context.Context, workspaceID, fingerprint, hostID string) ([]models.Host, error) {
+	ids := map[string]struct{}{}
+	if hostID != "" {
+		ids[hostID] = struct{}{}
+	}
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
+	if err != nil {
+		return nil, err
+	}
+	for _, finding := range findings {
+		if finding.Fingerprint == fingerprint {
+			ids[finding.HostID] = struct{}{}
+		}
+	}
+
+	keys := make([]string, 0, len(ids))
+	for key := range ids {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	hosts := make([]models.Host, 0, len(keys))
+	for _, affected := range keys {
+		host, err := s.recalcHost(ctx, workspaceID, affected)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, *host)
+	}
+	return hosts, nil
+}
+
+func (s *Server) recalcHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error) {
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		return nil, err
+	}
+	counts := analyzer.CountOpenFindings(findings)
+
+	host, err := s.store.GetHost(ctx, workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	host.FindingCounts = counts
+	host.PostureScore = analyzer.ComputePostureScore(counts)
+	if err := s.store.UpsertHost(ctx, *host); err != nil {
+		return nil, err
+	}
+	return host, nil
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func writeRPC(w http.ResponseWriter, status int, id json.RawMessage, result any, rpcErr *rpcError) {
+	response := map[string]any{"jsonrpc": "2.0"}
+	if id == nil {
+		response["id"] = nil
+	} else {
+		response["id"] = id
+	}
+	if rpcErr != nil {
+		response["error"] = rpcErr
+	} else {
+		response["result"] = result
+	}
+	writeJSON(w, status, response)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func textResultValue(value any) map[string]any {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	return textResult(string(data), false)
+}
+
+func textResult(text string, isError bool) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{{"type": "text", "text": text}},
+		"isError": isError,
+	}
+}
+
+func decodeArgs(raw json.RawMessage, target any) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	return json.Unmarshal(raw, target)
+}
+
+func requireValue(name, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s is required", name)
+	}
+	return nil
+}
+
+func notFoundError(err error, kind, id string) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%s %q not found", kind, id)
+	}
+	return err
+}
+
+func parseSeverity(raw string) (models.Severity, error) {
+	value := models.Severity(strings.ToLower(strings.TrimSpace(raw)))
+	switch value {
+	case models.SeverityCritical, models.SeverityHigh, models.SeverityMedium, models.SeverityLow, models.SeverityInfo:
+		return value, nil
+	default:
+		return "", fmt.Errorf("invalid severity %q", raw)
+	}
+}
+
+func parseStatus(raw string) (models.FindingStatus, error) {
+	value := models.FindingStatus(strings.ToLower(strings.TrimSpace(raw)))
+	switch value {
+	case models.FindingStatusOpen, models.FindingStatusSuppressed, models.FindingStatusResolved:
+		return value, nil
+	default:
+		return "", fmt.Errorf("invalid status %q", raw)
+	}
+}
+
+func parseCategory(raw string) (models.FindingCategory, error) {
+	value := models.FindingCategory(strings.ToLower(strings.TrimSpace(raw)))
+	switch value {
+	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS:
+		return value, nil
+	default:
+		return "", fmt.Errorf("invalid category %q", raw)
+	}
+}
+
+func parseChannelType(raw string) (models.AlertChannelType, error) {
+	value := models.AlertChannelType(strings.ToLower(strings.TrimSpace(raw)))
+	switch value {
+	case models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram, models.AlertChannelEmail, models.AlertChannelWebhook:
+		return value, nil
+	default:
+		return "", fmt.Errorf("invalid channel type %q", raw)
+	}
+}
+
+func surfaceMatchesQuery(entry models.AttackSurfaceEntry, query string) bool {
+	haystack := strings.ToLower(strings.Join([]string{
+		entry.HostID,
+		entry.Hostname,
+		entry.Process,
+		entry.Summary,
+		entry.BindAddress,
+		entry.ContainerName,
+		entry.ContainerImage,
+		fmt.Sprintf("%d", entry.Port),
+	}, " "))
+	return strings.Contains(haystack, strings.ToLower(strings.TrimSpace(query)))
+}
+
+func objectSchema(properties map[string]any, required ...string) map[string]any {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": properties,
+	}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
+}
+
+func stringSchema(description string) map[string]any {
+	return map[string]any{"type": "string", "description": description}
+}
+
+func integerSchema(description string, minimum int) map[string]any {
+	return map[string]any{"type": "integer", "description": description, "minimum": minimum}
+}
+
+func boolSchema(description string) map[string]any {
+	return map[string]any{"type": "boolean", "description": description}
+}
+
+func enumSchema(description string, values ...string) map[string]any {
+	return map[string]any{"type": "string", "description": description, "enum": values}
+}
+
+func configSchema(description string) map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"description":          description,
+		"additionalProperties": map[string]any{"type": "string"},
+	}
+}

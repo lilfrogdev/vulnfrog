@@ -1,0 +1,14 @@
+bin/
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+vulnfrog-hub
+vulnfrog-agent
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+.DS_Store
+.env
+*.local

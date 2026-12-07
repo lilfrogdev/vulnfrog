@@ -1,0 +1,863 @@
+package sqlite
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+func newTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+	})
+	return s
+}
+
+func ts(year int, month time.Month, day, hour, min, sec int) time.Time {
+	return time.Date(year, month, day, hour, min, sec, 0, time.UTC)
+}
+
+func mustHost(t *testing.T, s *SQLiteStore, workspaceID, hostID, hostname string) {
+	t.Helper()
+	err := s.UpsertHost(context.Background(), models.Host{
+		ID:          hostID,
+		WorkspaceID: workspaceID,
+		Hostname:    hostname,
+		Status:      models.HostStatusOnline,
+	})
+	if err != nil {
+		t.Fatalf("upsert host %s: %v", hostID, err)
+	}
+}
+
+func assertTime(t *testing.T, label string, got, want time.Time) {
+	t.Helper()
+	if !got.Equal(want) {
+		t.Fatalf("%s = %s, want %s", label, got, want)
+	}
+}
+
+func assertNotFound(t *testing.T, label string, err error) {
+	t.Helper()
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("%s error = %v, want ErrNotFound", label, err)
+	}
+}
+
+func TestOpenMigrationsAndBootstrap(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "nested", "dir", "vulnfrog.db")
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	ws, err := s.GetWorkspace(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get default workspace: %v", err)
+	}
+	if ws.Name != "Default" {
+		t.Fatalf("default workspace name = %q, want Default", ws.Name)
+	}
+
+	policy, err := s.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get default policy: %v", err)
+	}
+	if policy.MinAlertSeverity != models.SeverityHigh || policy.AlertCooldownMinutes != 60 || !policy.EnableOSV {
+		t.Fatalf("unexpected default policy: %+v", policy)
+	}
+
+	var migrationCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
+		t.Fatalf("count migrations: %v", err)
+	}
+	if migrationCount != len(migrations) {
+		t.Fatalf("migration count = %d, want %d", migrationCount, len(migrations))
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+
+	var workspaceCount int
+	if err := s2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&workspaceCount); err != nil {
+		t.Fatalf("count workspaces: %v", err)
+	}
+	if workspaceCount != 1 {
+		t.Fatalf("workspace count after reopen = %d, want 1", workspaceCount)
+	}
+}
+
+func TestOpenMemory(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory: %v", err)
+	}
+	defer s.Close()
+
+	if _, err := s.GetWorkspace(ctx, models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("get default workspace: %v", err)
+	}
+
+	s2, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open second memory store: %v", err)
+	}
+	defer s2.Close()
+
+	mustHost(t, s, models.DefaultWorkspaceID, "host_1", "alpha")
+	hosts, err := s2.ListHosts(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list hosts in second memory store: %v", err)
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("memory stores are not isolated: %+v", hosts)
+	}
+}
+
+func TestCrossWorkspaceIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure second workspace: %v", err)
+	}
+
+	if err := s.CreateUser(ctx, models.User{ID: "usr_1", WorkspaceID: ws1, Email: "same@example.com", Role: "admin"}); err != nil {
+		t.Fatalf("create user ws1: %v", err)
+	}
+	if err := s.CreateUser(ctx, models.User{ID: "usr_2", WorkspaceID: ws2, Email: "same@example.com", Role: "admin"}); err != nil {
+		t.Fatalf("create same email in ws2: %v", err)
+	}
+	u1, err := s.GetUserByEmail(ctx, ws1, "same@example.com")
+	if err != nil || u1.ID != "usr_1" {
+		t.Fatalf("get user ws1 = %+v, %v", u1, err)
+	}
+	u2, err := s.GetUserByEmail(ctx, ws2, "same@example.com")
+	if err != nil || u2.ID != "usr_2" {
+		t.Fatalf("get user ws2 = %+v, %v", u2, err)
+	}
+	if err := s.CreateUser(ctx, models.User{WorkspaceID: ws1, Email: "same@example.com"}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate user email error = %v, want ErrConflict", err)
+	}
+
+	if err := s.CreateAPIKey(ctx, models.APIKey{ID: "key_1", WorkspaceID: ws1, Name: "one", KeyHash: "hash-1", Scopes: []string{"read"}}); err != nil {
+		t.Fatalf("create key ws1: %v", err)
+	}
+	if err := s.CreateAPIKey(ctx, models.APIKey{ID: "key_2", WorkspaceID: ws2, Name: "two", KeyHash: "hash-2"}); err != nil {
+		t.Fatalf("create key ws2: %v", err)
+	}
+	k2, err := s.GetAPIKeyByHash(ctx, "hash-2")
+	if err != nil || k2.WorkspaceID != ws2 {
+		t.Fatalf("get key by hash = %+v, %v", k2, err)
+	}
+	keys, err := s.ListAPIKeys(ctx, ws1)
+	if err != nil || len(keys) != 1 || keys[0].ID != "key_1" {
+		t.Fatalf("list keys ws1 = %+v, %v", keys, err)
+	}
+
+	mustHost(t, s, ws1, "host_1", "alpha")
+	mustHost(t, s, ws2, "host_2", "beta")
+
+	if _, err := s.GetHost(ctx, ws2, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace get host error = %v, want ErrNotFound", err)
+	}
+	hosts, err := s.ListHosts(ctx, ws2)
+	if err != nil || len(hosts) != 1 || hosts[0].ID != "host_2" {
+		t.Fatalf("list hosts ws2 = %+v, %v", hosts, err)
+	}
+	if hosts[0].IPs == nil || hosts[0].Tags == nil {
+		t.Fatalf("host JSON fields were not initialized: %+v", hosts[0])
+	}
+
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_1", WorkspaceID: ws2, Hostname: "hijack"}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-workspace upsert host error = %v, want ErrConflict", err)
+	}
+	if err := s.UpdateHostHeartbeat(ctx, ws2, "host_1", ts(2026, 1, 1, 0, 0, 0), models.HostStatusOffline); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace heartbeat error = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteHost(ctx, ws2, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace delete host error = %v, want ErrNotFound", err)
+	}
+
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_1", WorkspaceID: ws1, HostID: "host_1", CollectedAt: ts(2026, 1, 1, 0, 0, 0)}); err != nil {
+		t.Fatalf("create snapshot ws1: %v", err)
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_2", WorkspaceID: ws2, HostID: "host_2", CollectedAt: ts(2026, 1, 1, 0, 0, 0)}); err != nil {
+		t.Fatalf("create snapshot ws2: %v", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws2, "snap_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace get snapshot error = %v, want ErrNotFound", err)
+	}
+	snap1, err := s.GetSnapshot(ctx, ws1, "snap_1")
+	if err != nil {
+		t.Fatalf("get snapshot ws1: %v", err)
+	}
+	if snap1.Facts.Ports == nil || snap1.Facts.Packages == nil || snap1.Facts.Host.IPs == nil || snap1.Facts.Firewall.Rules == nil {
+		t.Fatalf("snapshot facts not initialized: %+v", snap1.Facts)
+	}
+
+	now := ts(2026, 2, 1, 0, 0, 0)
+	ws1Findings, err := s.ReplaceHostFindings(ctx, ws1, "host_1", []models.Finding{{Fingerprint: "shared-fp", Title: "ws1 finding", Severity: models.SeverityHigh}}, now)
+	if err != nil || len(ws1Findings) != 1 {
+		t.Fatalf("replace findings ws1 = %+v, %v", ws1Findings, err)
+	}
+	ws2Findings, err := s.ReplaceHostFindings(ctx, ws2, "host_2", []models.Finding{{Fingerprint: "shared-fp", Title: "ws2 finding", Severity: models.SeverityHigh}}, now)
+	if err != nil || len(ws2Findings) != 1 {
+		t.Fatalf("replace findings ws2 = %+v, %v", ws2Findings, err)
+	}
+	list1, err := s.ListFindings(ctx, ws1, store.FindingFilter{})
+	if err != nil || len(list1) != 1 || list1[0].Hostname != "alpha" {
+		t.Fatalf("list findings ws1 = %+v, %v", list1, err)
+	}
+	list2, err := s.ListFindings(ctx, ws2, store.FindingFilter{})
+	if err != nil || len(list2) != 1 || list2[0].Hostname != "beta" {
+		t.Fatalf("list findings ws2 = %+v, %v", list2, err)
+	}
+	if _, err := s.GetFinding(ctx, ws1, ws2Findings[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace get finding error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetFinding(ctx, ws2, ws1Findings[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace get finding error = %v, want ErrNotFound", err)
+	}
+
+	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_1", WorkspaceID: ws1, Name: "one", Type: models.AlertChannelDiscord, MinSeverity: models.SeverityHigh}); err != nil {
+		t.Fatalf("create channel ws1: %v", err)
+	}
+	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_2", WorkspaceID: ws2, Name: "two", Type: models.AlertChannelSlack, MinSeverity: models.SeverityLow}); err != nil {
+		t.Fatalf("create channel ws2: %v", err)
+	}
+	if _, err := s.GetAlertChannel(ctx, ws2, "chan_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace get channel error = %v, want ErrNotFound", err)
+	}
+	channels, err := s.ListAlertChannels(ctx, ws2)
+	if err != nil || len(channels) != 1 || channels[0].ID != "chan_2" {
+		t.Fatalf("list channels ws2 = %+v, %v", channels, err)
+	}
+	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_1", WorkspaceID: ws2, Name: "hijack", Type: models.AlertChannelWebhook}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-workspace upsert channel error = %v, want ErrConflict", err)
+	}
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws2, Fingerprint: "shared-fp", Reason: "noise"}); err != nil {
+		t.Fatalf("upsert suppression ws2: %v", err)
+	}
+	sups1, err := s.ListSuppressions(ctx, ws1)
+	if err != nil || len(sups1) != 0 {
+		t.Fatalf("list suppressions ws1 = %+v, %v", sups1, err)
+	}
+	ws1Finding, err := s.GetFindingByFingerprint(ctx, ws1, "shared-fp")
+	if err != nil || ws1Finding.Status != models.FindingStatusOpen {
+		t.Fatalf("ws1 finding affected by ws2 suppression: %+v, %v", ws1Finding, err)
+	}
+	ws2Finding, err := s.GetFindingByFingerprint(ctx, ws2, "shared-fp")
+	if err != nil || ws2Finding.Status != models.FindingStatusSuppressed {
+		t.Fatalf("ws2 finding not suppressed: %+v, %v", ws2Finding, err)
+	}
+
+	driftEvents := []models.DriftEvent{
+		{ID: "drift_1", WorkspaceID: ws1, HostID: "host_1", Kind: "port_opened", Severity: models.SeverityHigh, Title: "opened", CreatedAt: now},
+		{ID: "drift_2", WorkspaceID: ws2, HostID: "host_2", Kind: "port_closed", Severity: models.SeverityLow, Title: "closed", CreatedAt: now},
+	}
+	if err := s.CreateDriftEvents(ctx, driftEvents); err != nil {
+		t.Fatalf("create drift events: %v", err)
+	}
+	ws1Drift, err := s.ListDriftEvents(ctx, ws1, "", 0)
+	if err != nil || len(ws1Drift) != 1 || ws1Drift[0].ID != "drift_1" || ws1Drift[0].Hostname != "alpha" {
+		t.Fatalf("list drift ws1 = %+v, %v", ws1Drift, err)
+	}
+	ws2Drift, err := s.ListDriftEvents(ctx, ws2, "host_2", 10)
+	if err != nil || len(ws2Drift) != 1 || ws2Drift[0].ID != "drift_2" {
+		t.Fatalf("list drift ws2 = %+v, %v", ws2Drift, err)
+	}
+
+	if err := s.DeleteHost(ctx, ws1, "host_1"); err != nil {
+		t.Fatalf("delete host: %v", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws1, "snap_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("snapshot after delete host error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetFinding(ctx, ws1, ws1Findings[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("finding after delete host error = %v, want ErrNotFound", err)
+	}
+	ws1Drift, err = s.ListDriftEvents(ctx, ws1, "", 0)
+	if err != nil || len(ws1Drift) != 0 {
+		t.Fatalf("drift after delete host = %+v, %v", ws1Drift, err)
+	}
+	if err := s.DeleteHost(ctx, ws1, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second delete host error = %v, want ErrNotFound", err)
+	}
+}
+
+func findFingerprint(t *testing.T, findings []models.Finding, fingerprint string) models.Finding {
+	t.Helper()
+	for _, f := range findings {
+		if f.Fingerprint == fingerprint {
+			return f
+		}
+	}
+	t.Fatalf("fingerprint %q missing from %d findings", fingerprint, len(findings))
+	return models.Finding{}
+}
+
+func TestReplaceHostFindings(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	t0 := ts(2026, 1, 1, 10, 0, 0)
+	t1 := ts(2026, 1, 2, 10, 0, 0)
+	t2 := ts(2026, 1, 3, 10, 0, 0)
+
+	first := []models.Finding{
+		{Fingerprint: "fp-1", Title: "first", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-2", Title: "second", Severity: models.SeverityLow, Category: models.CategoryCVE},
+	}
+	out, err := s.ReplaceHostFindings(ctx, ws, "host_1", first, t0)
+	if err != nil {
+		t.Fatalf("replace initial findings: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("initial findings = %d, want 2", len(out))
+	}
+	fp1 := findFingerprint(t, out, "fp-1")
+	fp2 := findFingerprint(t, out, "fp-2")
+	if fp1.ID == "" || fp2.ID == "" || fp1.ID == fp2.ID {
+		t.Fatalf("unexpected generated IDs: %q %q", fp1.ID, fp2.ID)
+	}
+	for _, f := range out {
+		if f.Status != models.FindingStatusOpen {
+			t.Fatalf("initial status = %q, want open", f.Status)
+		}
+		if f.WorkspaceID != ws || f.HostID != "host_1" {
+			t.Fatalf("initial scoping = %q/%q", f.WorkspaceID, f.HostID)
+		}
+		assertTime(t, "first seen initial", f.FirstSeenAt, t0)
+		assertTime(t, "last seen initial", f.LastSeenAt, t0)
+		if f.ToxicFactors == nil || f.CVEIDs == nil {
+			t.Fatalf("list fields not initialized: %+v", f)
+		}
+	}
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, Fingerprint: "fp-1", Reason: "accepted", CreatedBy: "tester"}); err != nil {
+		t.Fatalf("upsert suppression: %v", err)
+	}
+
+	next := []models.Finding{
+		{Fingerprint: "fp-1", Title: "first updated", Severity: models.SeverityCritical, Category: models.CategoryExposure},
+		{Fingerprint: "fp-3", Title: "third", Severity: models.SeverityMedium, Category: models.CategoryDocker},
+	}
+	out, err = s.ReplaceHostFindings(ctx, ws, "host_1", next, t1)
+	if err != nil {
+		t.Fatalf("replace second findings: %v", err)
+	}
+	updated := findFingerprint(t, out, "fp-1")
+	if updated.ID != fp1.ID {
+		t.Fatalf("preserved ID = %q, want %q", updated.ID, fp1.ID)
+	}
+	if updated.Title != "first updated" || updated.Severity != models.SeverityCritical {
+		t.Fatalf("finding fields not updated: %+v", updated)
+	}
+	assertTime(t, "first seen preserved", updated.FirstSeenAt, t0)
+	assertTime(t, "last seen updated", updated.LastSeenAt, t1)
+	if updated.Status != models.FindingStatusSuppressed || updated.Suppression == nil {
+		t.Fatalf("finding not suppressed: %+v", updated)
+	}
+	fp3 := findFingerprint(t, out, "fp-3")
+	if fp3.ID == "" || fp3.ID == fp1.ID || fp3.Status != models.FindingStatusOpen {
+		t.Fatalf("unexpected third finding: %+v", fp3)
+	}
+	assertTime(t, "third first seen", fp3.FirstSeenAt, t1)
+
+	resolved, err := s.GetFindingByFingerprint(ctx, ws, "fp-2")
+	if err != nil {
+		t.Fatalf("get resolved finding: %v", err)
+	}
+	if resolved.Status != models.FindingStatusResolved || resolved.ResolvedAt == nil {
+		t.Fatalf("vanished finding not resolved: %+v", resolved)
+	}
+	assertTime(t, "resolved at", *resolved.ResolvedAt, t1)
+	assertTime(t, "resolved first seen", resolved.FirstSeenAt, t0)
+
+	reopen := []models.Finding{
+		{Fingerprint: "fp-1", Title: "first", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-2", Title: "second", Severity: models.SeverityLow, Category: models.CategoryCVE},
+		{Fingerprint: "fp-3", Title: "third", Severity: models.SeverityMedium, Category: models.CategoryDocker},
+	}
+	out, err = s.ReplaceHostFindings(ctx, ws, "host_1", reopen, t2)
+	if err != nil {
+		t.Fatalf("replace third findings: %v", err)
+	}
+	reopened := findFingerprint(t, out, "fp-2")
+	if reopened.ID != fp2.ID {
+		t.Fatalf("reopened ID = %q, want %q", reopened.ID, fp2.ID)
+	}
+	if reopened.Status != models.FindingStatusOpen || reopened.ResolvedAt != nil {
+		t.Fatalf("finding did not reopen: %+v", reopened)
+	}
+	assertTime(t, "reopened first seen", reopened.FirstSeenAt, t0)
+	assertTime(t, "reopened last seen", reopened.LastSeenAt, t2)
+
+	got, err := s.GetFindingByFingerprint(ctx, ws, "fp-1")
+	if err != nil {
+		t.Fatalf("get suppressed finding: %v", err)
+	}
+	if got.Hostname != "alpha" || got.Suppression == nil || got.Status != models.FindingStatusSuppressed {
+		t.Fatalf("unexpected suppressed finding: %+v", got)
+	}
+
+	if err := s.DeleteSuppressionByFingerprint(ctx, ws, "fp-1"); err != nil {
+		t.Fatalf("delete suppression: %v", err)
+	}
+	got, err = s.GetFinding(ctx, ws, fp1.ID)
+	if err != nil {
+		t.Fatalf("get finding after suppression delete: %v", err)
+	}
+	if got.Status != models.FindingStatusOpen || got.Suppression != nil {
+		t.Fatalf("finding still suppressed after delete: %+v", got)
+	}
+}
+
+func TestSuppressionStatusSync(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	mustHost(t, s, ws, "host_2", "beta")
+
+	now := ts(2026, 3, 1, 0, 0, 0)
+	host1Findings, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{{Fingerprint: "fp-x", Title: "x"}}, now)
+	if err != nil {
+		t.Fatalf("replace host_1: %v", err)
+	}
+	host2Findings, err := s.ReplaceHostFindings(ctx, ws, "host_2", []models.Finding{{Fingerprint: "fp-x", Title: "x"}}, now)
+	if err != nil {
+		t.Fatalf("replace host_2: %v", err)
+	}
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, Fingerprint: "fp-x", Reason: "global"}); err != nil {
+		t.Fatalf("upsert global suppression: %v", err)
+	}
+	suppressed, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusSuppressed})
+	if err != nil || len(suppressed) != 2 {
+		t.Fatalf("suppressed findings = %+v, %v", suppressed, err)
+	}
+	for _, f := range suppressed {
+		if f.Suppression == nil {
+			t.Fatalf("missing attached suppression: %+v", f)
+		}
+	}
+
+	if err := s.DeleteSuppressionByFingerprint(ctx, ws, "fp-x"); err != nil {
+		t.Fatalf("delete global suppression: %v", err)
+	}
+	open, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil || len(open) != 2 {
+		t.Fatalf("open findings after delete = %+v, %v", open, err)
+	}
+	for _, f := range open {
+		if f.Suppression != nil {
+			t.Fatalf("suppression still attached after delete: %+v", f)
+		}
+	}
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: "host_1", Fingerprint: "fp-x", Reason: "host only"}); err != nil {
+		t.Fatalf("upsert host suppression: %v", err)
+	}
+	suppressed, err = s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusSuppressed})
+	if err != nil || len(suppressed) != 1 || suppressed[0].HostID != "host_1" {
+		t.Fatalf("host-scoped suppressed findings = %+v, %v", suppressed, err)
+	}
+	host2, err := s.GetFinding(ctx, ws, host2Findings[0].ID)
+	if err != nil {
+		t.Fatalf("get host_2 finding: %v", err)
+	}
+	if host2.Status != models.FindingStatusOpen {
+		t.Fatalf("host_2 unexpectedly suppressed: %+v", host2)
+	}
+	host1, err := s.GetFinding(ctx, ws, host1Findings[0].ID)
+	if err != nil {
+		t.Fatalf("get host_1 finding: %v", err)
+	}
+	if host1.Status != models.FindingStatusSuppressed || host1.Suppression == nil {
+		t.Fatalf("host_1 not suppressed: %+v", host1)
+	}
+
+	if err := s.DeleteSuppressionByFingerprint(ctx, ws, "fp-x"); err != nil {
+		t.Fatalf("delete host suppression: %v", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		"sup_expired", ws, "", "fp-expired", "expired", "tester", formatTime(now.Add(-time.Hour)), formatTime(now.Add(-2*time.Hour))); err != nil {
+		t.Fatalf("insert expired suppression: %v", err)
+	}
+	out, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{{Fingerprint: "fp-expired", Title: "expired"}}, now)
+	if err != nil {
+		t.Fatalf("replace expired suppression finding: %v", err)
+	}
+	if out[0].Status != models.FindingStatusOpen || out[0].Suppression != nil {
+		t.Fatalf("expired suppression applied: %+v", out[0])
+	}
+}
+
+func TestEnrollmentTokens(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure workspace: %v", err)
+	}
+
+	expires := ts(2026, 4, 1, 0, 0, 0)
+	tok := models.EnrollmentToken{WorkspaceID: ws1, Label: "laptop", TokenHash: "tok-hash-1", TokenPrefix: "vf_enr_abc", ExpiresAt: expires}
+	if err := s.CreateEnrollmentToken(ctx, tok); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	got, err := s.GetEnrollmentTokenByHash(ctx, "tok-hash-1")
+	if err != nil {
+		t.Fatalf("get token by hash: %v", err)
+	}
+	if got.ID == "" || got.CreatedAt.IsZero() || got.WorkspaceID != ws1 {
+		t.Fatalf("token defaults not applied: %+v", got)
+	}
+	assertTime(t, "token expires", got.ExpiresAt, expires)
+
+	if err := s.CreateEnrollmentToken(ctx, models.EnrollmentToken{WorkspaceID: ws2, Label: "server", TokenHash: "tok-hash-2", TokenPrefix: "vf_enr_def", ExpiresAt: expires}); err != nil {
+		t.Fatalf("create token ws2: %v", err)
+	}
+	list, err := s.ListEnrollmentTokens(ctx, ws1)
+	if err != nil || len(list) != 1 || list[0].TokenHash != "tok-hash-1" {
+		t.Fatalf("list tokens ws1 = %+v, %v", list, err)
+	}
+	usedAt := ts(2026, 3, 15, 12, 0, 0)
+	if err := s.MarkEnrollmentTokenUsed(ctx, ws1, got.ID, "host_1", usedAt); err != nil {
+		t.Fatalf("mark token used: %v", err)
+	}
+	got, err = s.GetEnrollmentTokenByHash(ctx, "tok-hash-1")
+	if err != nil {
+		t.Fatalf("get used token: %v", err)
+	}
+	if got.UsedAt == nil || got.UsedByHost != "host_1" {
+		t.Fatalf("token usage not recorded: %+v", got)
+	}
+	assertTime(t, "token used at", *got.UsedAt, usedAt)
+
+	if err := s.MarkEnrollmentTokenUsed(ctx, ws2, got.ID, "host_2", usedAt); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace mark used error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetEnrollmentTokenByHash(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing token error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestAlertChannelsEventsAndCooldown(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure workspace: %v", err)
+	}
+	mustHost(t, s, ws1, "host_1", "alpha")
+
+	channel := models.AlertChannel{
+		ID:          "chan_primary",
+		WorkspaceID: ws1,
+		Name:        "Primary Discord",
+		Type:        models.AlertChannelDiscord,
+		Enabled:     true,
+		MinSeverity: models.SeverityHigh,
+		Config:      map[string]string{"webhook_url": "https://example.invalid/hook"},
+	}
+	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
+		t.Fatalf("upsert channel: %v", err)
+	}
+	got, err := s.GetAlertChannel(ctx, ws1, channel.ID)
+	if err != nil {
+		t.Fatalf("get channel: %v", err)
+	}
+	if got.ID == "" || got.CreatedAt.IsZero() || got.UpdatedAt.IsZero() {
+		t.Fatalf("channel defaults not applied: %+v", got)
+	}
+	if got.Config["webhook_url"] != "https://example.invalid/hook" || !got.Enabled {
+		t.Fatalf("channel config not persisted: %+v", got)
+	}
+
+	channel.Name = "Renamed"
+	channel.Enabled = false
+	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
+		t.Fatalf("update channel: %v", err)
+	}
+	got, err = s.GetAlertChannel(ctx, ws1, channel.ID)
+	if err != nil {
+		t.Fatalf("get updated channel: %v", err)
+	}
+	if got.Name != "Renamed" || got.Enabled {
+		t.Fatalf("channel not updated: %+v", got)
+	}
+
+	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{WorkspaceID: ws2, Name: "Slack", Type: models.AlertChannelSlack, MinSeverity: models.SeverityLow}); err != nil {
+		t.Fatalf("upsert channel ws2: %v", err)
+	}
+	list, err := s.ListAlertChannels(ctx, ws1)
+	if err != nil || len(list) != 1 || list[0].ID != channel.ID {
+		t.Fatalf("list channels ws1 = %+v, %v", list, err)
+	}
+
+	t1 := ts(2026, 5, 1, 0, 0, 0)
+	t2 := ts(2026, 5, 1, 1, 0, 0)
+	t3 := ts(2026, 5, 1, 2, 0, 0)
+	t4 := ts(2026, 5, 1, 3, 0, 0)
+
+	last, err := s.GetLastAlertSentAt(ctx, ws1, channel.ID, "fp-alert")
+	if err != nil || last != nil {
+		t.Fatalf("initial cooldown lookup = %v, %v", last, err)
+	}
+
+	events := []models.AlertEvent{
+		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "one", Status: "sent", SentAt: t1},
+		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "two", Status: "sent", SentAt: t2},
+		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "failed", Status: "failed", SentAt: t4},
+		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-other", Severity: models.SeverityLow, Title: "other", Status: "sent", SentAt: t3},
+	}
+	for _, ev := range events {
+		if err := s.CreateAlertEvent(ctx, ev); err != nil {
+			t.Fatalf("create alert event: %v", err)
+		}
+	}
+
+	last, err = s.GetLastAlertSentAt(ctx, ws1, channel.ID, "fp-alert")
+	if err != nil || last == nil {
+		t.Fatalf("cooldown lookup = %v, %v", last, err)
+	}
+	assertTime(t, "last alert sent", *last, t2)
+
+	if last, err := s.GetLastAlertSentAt(ctx, ws2, channel.ID, "fp-alert"); err != nil || last != nil {
+		t.Fatalf("cross-workspace cooldown lookup = %v, %v", last, err)
+	}
+
+	eventsOut, err := s.ListAlertEvents(ctx, ws1, 10)
+	if err != nil || len(eventsOut) != 4 {
+		t.Fatalf("list alert events = %+v, %v", eventsOut, err)
+	}
+	for _, ev := range eventsOut {
+		if ev.ChannelName != "Renamed" || ev.Hostname != "alpha" {
+			t.Fatalf("alert event joins missing: %+v", ev)
+		}
+	}
+	if !eventsOut[0].SentAt.Equal(t4) || !eventsOut[1].SentAt.Equal(t3) {
+		t.Fatalf("alert events not ordered by sent_at desc: %+v", eventsOut)
+	}
+	limited, err := s.ListAlertEvents(ctx, ws1, 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("limited alert events = %+v, %v", limited, err)
+	}
+
+	if err := s.DeleteAlertChannel(ctx, ws1, channel.ID); err != nil {
+		t.Fatalf("delete channel: %v", err)
+	}
+	if _, err := s.GetAlertChannel(ctx, ws1, channel.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted channel lookup error = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteAlertChannel(ctx, ws1, channel.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second channel delete error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListFindingsFilters(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	mustHost(t, s, ws, "host_2", "beta")
+
+	now := ts(2026, 6, 1, 0, 0, 0)
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-crit", Title: "Critical SSH exposure", Description: "root login enabled", RuleID: "ssh-root", Service: "ssh", Severity: models.SeverityCritical, Category: models.CategorySSH, CVEIDs: []string{"CVE-2026-0001"}},
+		{Fingerprint: "fp-high", Title: "High firewall gap", Severity: models.SeverityHigh, Category: models.CategoryFirewall},
+	}, now); err != nil {
+		t.Fatalf("replace host_1 findings: %v", err)
+	}
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_2", []models.Finding{
+		{Fingerprint: "fp-low", Title: "Low docker note", Severity: models.SeverityLow, Category: models.CategoryDocker},
+	}, now); err != nil {
+		t.Fatalf("replace host_2 findings: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, Fingerprint: "fp-low", Reason: "known"}); err != nil {
+		t.Fatalf("suppress fp-low: %v", err)
+	}
+
+	bySeverity, err := s.ListFindings(ctx, ws, store.FindingFilter{Severity: models.SeverityHigh})
+	if err != nil || len(bySeverity) != 1 || bySeverity[0].Fingerprint != "fp-high" {
+		t.Fatalf("severity filter = %+v, %v", bySeverity, err)
+	}
+	byStatus, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusSuppressed})
+	if err != nil || len(byStatus) != 1 || byStatus[0].Fingerprint != "fp-low" {
+		t.Fatalf("status filter = %+v, %v", byStatus, err)
+	}
+	byCategory, err := s.ListFindings(ctx, ws, store.FindingFilter{Category: models.CategoryDocker})
+	if err != nil || len(byCategory) != 1 || byCategory[0].Fingerprint != "fp-low" {
+		t.Fatalf("category filter = %+v, %v", byCategory, err)
+	}
+	byHost, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_1"})
+	if err != nil || len(byHost) != 2 {
+		t.Fatalf("host filter = %+v, %v", byHost, err)
+	}
+	byQueryTitle, err := s.ListFindings(ctx, ws, store.FindingFilter{Query: "ssh"})
+	if err != nil || len(byQueryTitle) != 1 || byQueryTitle[0].Fingerprint != "fp-crit" {
+		t.Fatalf("query title filter = %+v, %v", byQueryTitle, err)
+	}
+	byQueryCVE, err := s.ListFindings(ctx, ws, store.FindingFilter{Query: "cve-2026"})
+	if err != nil || len(byQueryCVE) != 1 || byQueryCVE[0].Fingerprint != "fp-crit" {
+		t.Fatalf("query cve filter = %+v, %v", byQueryCVE, err)
+	}
+	if byQueryCVE[0].Hostname != "alpha" {
+		t.Fatalf("hostname not joined: %+v", byQueryCVE[0])
+	}
+
+	ordered, err := s.ListFindings(ctx, ws, store.FindingFilter{})
+	if err != nil || len(ordered) != 3 {
+		t.Fatalf("ordered findings = %+v, %v", ordered, err)
+	}
+	if ordered[0].Severity != models.SeverityCritical || ordered[1].Severity != models.SeverityHigh || ordered[2].Severity != models.SeverityLow {
+		t.Fatalf("findings not ordered by severity: %+v", ordered)
+	}
+	limited, err := s.ListFindings(ctx, ws, store.FindingFilter{Limit: 1})
+	if err != nil || len(limited) != 1 || limited[0].Fingerprint != "fp-crit" {
+		t.Fatalf("limited findings = %+v, %v", limited, err)
+	}
+}
+
+func TestMarkEnrollmentTokenUsedIsSingleUse(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	tok := models.EnrollmentToken{WorkspaceID: ws, Label: "laptop", TokenHash: "tok-single", TokenPrefix: "vf_enr_single", ExpiresAt: ts(2027, 1, 1, 0, 0, 0)}
+	if err := s.CreateEnrollmentToken(ctx, tok); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	got, err := s.GetEnrollmentTokenByHash(ctx, "tok-single")
+	if err != nil {
+		t.Fatalf("get token: %v", err)
+	}
+
+	usedAt := time.Now().UTC()
+	if err := s.MarkEnrollmentTokenUsed(ctx, ws, got.ID, "host_1", usedAt); err != nil {
+		t.Fatalf("first redemption: %v", err)
+	}
+	if err := s.MarkEnrollmentTokenUsed(ctx, ws, got.ID, "host_2", usedAt); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second redemption error = %v, want ErrConflict", err)
+	}
+
+	after, err := s.GetEnrollmentTokenByHash(ctx, "tok-single")
+	if err != nil {
+		t.Fatalf("get token after redemption: %v", err)
+	}
+	if after.UsedByHost != "host_1" {
+		t.Fatalf("token holder overwritten: %+v", after)
+	}
+}
+
+func TestExpiredSuppressionReadNormalization(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	now := time.Now().UTC()
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{{Fingerprint: "fp-stale", Title: "stale"}}, now); err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+	expires := now.Add(time.Hour)
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, Fingerprint: "fp-stale", Reason: "temporary", ExpiresAt: &expires}); err != nil {
+		t.Fatalf("upsert suppression: %v", err)
+	}
+
+	filtered, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusSuppressed})
+	if err != nil || len(filtered) != 1 {
+		t.Fatalf("suppressed before expiry = %+v, %v", filtered, err)
+	}
+
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE suppressions SET expires_at = ? WHERE workspace_id = ? AND fingerprint = ?`,
+		formatTime(now.Add(-time.Minute)), ws, "fp-stale"); err != nil {
+		t.Fatalf("expire suppression: %v", err)
+	}
+
+	open, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusOpen})
+	if err != nil || len(open) != 1 || open[0].Status != models.FindingStatusOpen || open[0].Suppression != nil {
+		t.Fatalf("open after expiry = %+v, %v", open, err)
+	}
+	if suppressed, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusSuppressed}); err != nil || len(suppressed) != 0 {
+		t.Fatalf("stale suppressed results = %+v, %v", suppressed, err)
+	}
+
+	byID, err := s.GetFinding(ctx, ws, open[0].ID)
+	if err != nil {
+		t.Fatalf("get finding: %v", err)
+	}
+	if byID.Status != models.FindingStatusOpen || byID.Suppression != nil {
+		t.Fatalf("get finding after expiry = %+v", byID)
+	}
+	byFingerprint, err := s.GetFindingByFingerprint(ctx, ws, "fp-stale")
+	if err != nil {
+		t.Fatalf("get finding by fingerprint: %v", err)
+	}
+	if byFingerprint.Status != models.FindingStatusOpen || byFingerprint.Suppression != nil {
+		t.Fatalf("get fingerprint after expiry = %+v", byFingerprint)
+	}
+}
+
+func TestReplaceHostFindingsDeduplicatesFingerprints(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+
+	now := ts(2026, 7, 1, 0, 0, 0)
+	out, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-dup", Title: "first", Severity: models.SeverityLow},
+		{Fingerprint: "fp-other", Title: "other", Severity: models.SeverityMedium},
+		{Fingerprint: "fp-dup", Title: "last", Severity: models.SeverityHigh},
+	}, now)
+	if err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("deduplicated findings = %d, want 2", len(out))
+	}
+	dup := findFingerprint(t, out, "fp-dup")
+	if dup.Title != "last" || dup.Severity != models.SeverityHigh {
+		t.Fatalf("last duplicate did not win: %+v", dup)
+	}
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM findings WHERE workspace_id = ? AND host_id = ?`, ws, "host_1").Scan(&count); err != nil {
+		t.Fatalf("count findings: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("stored findings = %d, want 2", count)
+	}
+}

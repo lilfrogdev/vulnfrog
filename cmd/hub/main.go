@@ -1,0 +1,233 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/alerts"
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/api"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/demo"
+	"github.com/lilfrogdev/vulnfrog/internal/mcp"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+	"github.com/lilfrogdev/vulnfrog/web"
+)
+
+const offlineCheckInterval = 30 * time.Second
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("vulnfrog-hub", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configPath := fs.String("config", "", "path to hub config file")
+	listen := fs.String("listen", "", "listen address (e.g. :8080)")
+	baseURL := fs.String("base-url", "", "public base URL")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	demoMode := fs.Bool("demo", false, "enable demo mode with seeded data")
+	adminEmail := fs.String("admin-email", "", "bootstrap admin email")
+	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *showVersion {
+		fmt.Printf("vulnfrog-hub %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+		return 0
+	}
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		log.Printf("load config: %v", err)
+		return 1
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["listen"] {
+		cfg.ListenAddr = *listen
+	}
+	if set["base-url"] {
+		cfg.BaseURL = *baseURL
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	if set["demo"] {
+		cfg.Demo = *demoMode
+	}
+	if set["admin-email"] {
+		cfg.AdminEmail = *adminEmail
+	}
+	if set["admin-password"] {
+		cfg.AdminPassword = *adminPassword
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, err := sqlite.Open(cfg.DBPath)
+	if err != nil {
+		log.Printf("open database: %v", err)
+		return 1
+	}
+	defer st.Close()
+
+	if cfg.Demo && cfg.SessionSecret == "" {
+		// Keep demo cookies valid across local restarts; production always uses random or configured secrets.
+		cfg.SessionSecret = "vulnfrog-demo-session-secret-v1"
+	}
+	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
+	if cfg.Demo {
+		res, err := demo.Seed(ctx, st, authenticator)
+		if err != nil {
+			log.Printf("seed demo data: %v", err)
+			return 1
+		}
+		logDemoBanner(cfg.BaseURL, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
+	} else if cfg.AdminEmail != "" && cfg.AdminPassword != "" {
+		if needs, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID); err == nil && needs {
+			if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, cfg.AdminEmail, cfg.AdminPassword); err != nil {
+				log.Printf("bootstrap admin: %v", err)
+			} else {
+				log.Printf("bootstrapped admin user %s", cfg.AdminEmail)
+			}
+		}
+	}
+
+	var osv analyzer.OSVQuerier
+	if cfg.EnableOSV {
+		osv = analyzer.NewOSVClient("", nil)
+	}
+	anlz := analyzer.New(osv)
+	alertRouter := alerts.NewRouter(st, nil)
+
+	mcpSrv := mcp.NewServer(mcp.Options{
+		Store:   st,
+		Auth:    authenticator,
+		BaseURL: cfg.BaseURL,
+	})
+
+	webFS, err := web.DistFS()
+	if err != nil {
+		log.Printf("load web assets: %v", err)
+		return 1
+	}
+
+	apiSrv := api.NewServer(api.Options{
+		Store:      st,
+		Auth:       authenticator,
+		Analyzer:   anlz,
+		Alerts:     alertRouter,
+		BaseURL:    cfg.BaseURL,
+		DemoMode:   cfg.Demo,
+		MCPHandler: mcpSrv,
+		WebFS:      webFS,
+	})
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	if !cfg.Demo {
+		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
+
+	log.Printf("vulnfrog-hub %s listening on %s (base URL %s)", version.Version, cfg.ListenAddr, cfg.BaseURL)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("serve: %v", err)
+		return 1
+	}
+	return 0
+}
+
+func logDemoBanner(baseURL, adminEmail, adminPass, demoAPIKey string, seeded bool) {
+	uiURL := strings.TrimRight(baseURL, "/")
+	log.Printf("demo mode enabled")
+	log.Printf("  ui:       %s", uiURL)
+	if adminEmail != "" {
+		log.Printf("  admin:    %s", adminEmail)
+	}
+	if adminPass != "" {
+		log.Printf("  password: %s", adminPass)
+	}
+	if seeded && demoAPIKey != "" {
+		log.Printf("  api key:  %s", demoAPIKey)
+	}
+	if !seeded {
+		log.Printf("  note:     using existing demo database (re-run with a fresh --db to generate a new demo API key)")
+	}
+	log.Printf("  mcp:      %s/mcp", uiURL)
+}
+
+func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {
+	ticker := time.NewTicker(offlineCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweepOfflineHosts(ctx, st, alertRouter, baseURL)
+		}
+	}
+}
+
+func sweepOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {
+	wid := models.DefaultWorkspaceID
+	policy, err := st.GetPolicy(ctx, wid)
+	if err != nil || policy == nil || policy.HeartbeatOfflineMins <= 0 {
+		return
+	}
+	hosts, err := st.ListHosts(ctx, wid)
+	if err != nil {
+		return
+	}
+	threshold := time.Duration(policy.HeartbeatOfflineMins) * time.Minute
+	now := time.Now().UTC()
+	for _, host := range hosts {
+		if host.Status != models.HostStatusOnline {
+			continue
+		}
+		fresh, err := st.GetHost(ctx, wid, host.ID)
+		if err != nil || fresh.Status != models.HostStatusOnline || now.Sub(fresh.LastHeartbeatAt) <= threshold {
+			continue
+		}
+		if err := st.UpdateHostHeartbeat(ctx, wid, fresh.ID, fresh.LastHeartbeatAt, models.HostStatusOffline); err != nil {
+			continue
+		}
+		alertRouter.DispatchHostOffline(ctx, wid, *fresh, *policy, baseURL)
+	}
+}

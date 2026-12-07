@@ -1,0 +1,29 @@
+# Copy to /etc/vulnfrog/hub.yaml and /etc/vulnfrog/agent.yaml, keeping only the relevant block.
+
+hub:
+  listen_addr: ":8080"
+  base_url: "https://vulnfrog.example.com"
+  db_path: "/var/lib/vulnfrog/vulnfrog.db"
+  session_secret: ""  # set via openssl rand -hex 32 in production
+  admin_email: ""     # leave empty to complete first-run setup in the UI
+  admin_password: ""
+  demo: false
+  cookie_secure: true
+  enable_osv: true
+
+agent:
+  hub_url: "https://vulnfrog.example.com"
+  agent_token: ""        # normally persisted under /var/lib/vulnfrog
+  enrollment_token: ""   # one-time token for first enrollment
+  interval: 5m
+  heartbeat: 60s
+  tls_paths:
+    - "/etc/letsencrypt/live/*/fullchain.pem"
+    - "/etc/ssl/certs/vulnfrog-*.pem"
+  tls_endpoints:
+    - "vulnfrog.example.com:443"
+  docker_socket: "/var/run/docker.sock"
+  tags:
+    role: "web"
+    env: "production"
+  insecure_skip_tls: false

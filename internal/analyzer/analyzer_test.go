@@ -1,0 +1,974 @@
+package analyzer
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+func ruleFindings(findings []models.Finding, ruleID string) []models.Finding {
+	matches := make([]models.Finding, 0)
+	for _, finding := range findings {
+		if finding.RuleID == ruleID {
+			matches = append(matches, finding)
+		}
+	}
+	return matches
+}
+
+func mustRule(t *testing.T, findings []models.Finding, ruleID string) models.Finding {
+	t.Helper()
+	matches := ruleFindings(findings, ruleID)
+	if len(matches) == 0 {
+		t.Fatalf("expected finding %q, got rules: %v", ruleID, ruleIDs(findings))
+	}
+	return matches[0]
+}
+
+func assertSeverity(t *testing.T, finding models.Finding, want models.Severity) {
+	t.Helper()
+	if finding.Severity != want {
+		t.Fatalf("finding %s severity = %s, want %s", finding.RuleID, finding.Severity, want)
+	}
+}
+
+func assertNoRule(t *testing.T, findings []models.Finding, ruleID string) {
+	t.Helper()
+	if matches := ruleFindings(findings, ruleID); len(matches) > 0 {
+		t.Fatalf("did not expect finding %q, got %d", ruleID, len(matches))
+	}
+}
+
+func ruleIDs(findings []models.Finding) []string {
+	ids := make([]string, 0, len(findings))
+	for _, finding := range findings {
+		ids = append(ids, finding.RuleID)
+	}
+	return ids
+}
+
+func baseHost() models.Host {
+	return models.Host{ID: "host_1", WorkspaceID: "ws_1", Hostname: "web1", Status: models.HostStatusOnline}
+}
+
+func TestAnalyzeCorrelation(t *testing.T) {
+	snap := models.Snapshot{
+		ID:          "snap_1",
+		WorkspaceID: "ws_1",
+		HostID:      "host_1",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "app", Public: true},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8081, Process: "nginx", Public: true, ContainerName: "web", ContainerID: "c1"},
+			},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
+			SSH: models.SSHConfig{
+				Present:                true,
+				Port:                   22,
+				PermitRootLogin:        "yes",
+				PasswordAuthentication: "yes",
+				PermitEmptyPasswords:   "no",
+			},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+				{ID: "c1", Name: "web", Image: "nginx:latest", Privileged: true, RunningAsRoot: true},
+				{ID: "c2", Name: "agent", Image: "agent:1", DockerSock: true},
+			}},
+			TLSCerts: []models.TLSCertInfo{
+				{Source: "nginx", Target: "0.0.0.0:443", DaysRemaining: -1, Expired: true},
+				{Source: "nginx", Target: "0.0.0.0:8443", DaysRemaining: 5},
+				{Source: "nginx", Target: "0.0.0.0:9443", DaysRemaining: 10, SelfSigned: true},
+			},
+		},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+
+	inactive := mustRule(t, result.Findings, RuleFirewallInactive)
+	assertSeverity(t, inactive, models.SeverityCritical)
+	assertNoRule(t, result.Findings, RuleFirewallDefaultAllow)
+
+	sensitive := mustRule(t, result.Findings, RuleExposureSensitive)
+	assertSeverity(t, sensitive, models.SeverityCritical)
+	if sensitive.Port != 5432 {
+		t.Fatalf("sensitive port = %d, want 5432", sensitive.Port)
+	}
+
+	publicPort := mustRule(t, result.Findings, RuleExposurePublicPort)
+	assertSeverity(t, publicPort, models.SeverityMedium)
+	if publicPort.Port != 8080 {
+		t.Fatalf("public port = %d, want 8080", publicPort.Port)
+	}
+
+	assertSeverity(t, mustRule(t, result.Findings, RuleSSHRootLogin), models.SeverityCritical)
+	assertSeverity(t, mustRule(t, result.Findings, RuleSSHPasswordAuth), models.SeverityHigh)
+	assertSeverity(t, mustRule(t, result.Findings, RuleDockerPrivileged), models.SeverityHigh)
+	assertSeverity(t, mustRule(t, result.Findings, RuleDockerRootUser), models.SeverityMedium)
+	assertSeverity(t, mustRule(t, result.Findings, RuleDockerSockMount), models.SeverityCritical)
+	assertSeverity(t, mustRule(t, result.Findings, RuleTLSExpired), models.SeverityHigh)
+	assertSeverity(t, mustRule(t, result.Findings, RuleTLSSelfSigned), models.SeverityLow)
+
+	expiring := ruleFindings(result.Findings, RuleTLSExpiringSoon)
+	if len(expiring) != 2 {
+		t.Fatalf("expiring findings = %d, want 2", len(expiring))
+	}
+	expiringSeverities := map[models.Severity]int{}
+	for _, finding := range expiring {
+		expiringSeverities[finding.Severity]++
+	}
+	if expiringSeverities[models.SeverityHigh] != 1 || expiringSeverities[models.SeverityMedium] != 1 {
+		t.Fatalf("expiring severities = %v, want one high and one medium", expiringSeverities)
+	}
+
+	dockerToxic := mustRule(t, result.Findings, RuleToxicPublicDocker)
+	assertSeverity(t, dockerToxic, models.SeverityCritical)
+	if dockerToxic.Port != 8081 || dockerToxic.Service != "web" {
+		t.Fatalf("docker toxic port/service = %d/%s, want 8081/web", dockerToxic.Port, dockerToxic.Service)
+	}
+	for _, factor := range []string{"public_port", "firewall_allows", "privileged", "root_user"} {
+		if !containsString(dockerToxic.ToxicFactors, factor) {
+			t.Fatalf("toxic factors %v missing %q", dockerToxic.ToxicFactors, factor)
+		}
+	}
+
+	sshToxic := mustRule(t, result.Findings, RuleToxicPublicSSH)
+	assertSeverity(t, sshToxic, models.SeverityCritical)
+	for _, factor := range []string{"public_ssh", "permit_root_login", "password_auth"} {
+		if !containsString(sshToxic.ToxicFactors, factor) {
+			t.Fatalf("ssh toxic factors %v missing %q", sshToxic.ToxicFactors, factor)
+		}
+	}
+	assertNoRule(t, result.Findings, RuleToxicPublicService)
+
+	for _, finding := range result.Findings {
+		if len(finding.Fingerprint) != 24 {
+			t.Fatalf("fingerprint %q length = %d, want 24", finding.Fingerprint, len(finding.Fingerprint))
+		}
+		if _, err := hex.DecodeString(finding.Fingerprint); err != nil {
+			t.Fatalf("fingerprint %q is not hex: %v", finding.Fingerprint, err)
+		}
+		if finding.ID == "" || finding.HostID != "host_1" || finding.SnapshotID != "snap_1" {
+			t.Fatalf("finding %s missing identity fields: %+v", finding.RuleID, finding)
+		}
+	}
+
+	if result.FindingCounts.Critical == 0 || result.FindingCounts.High == 0 || result.PostureScore >= 100 {
+		t.Fatalf("unexpected posture result: score=%d counts=%+v", result.PostureScore, result.FindingCounts)
+	}
+	if len(result.AttackSurface) != 4 {
+		t.Fatalf("attack surface entries = %d, want 4", len(result.AttackSurface))
+	}
+}
+
+func TestAnalyzeFirewallDefaultAllow(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, Process: "nginx", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"},
+		},
+	}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	assertSeverity(t, mustRule(t, result.Findings, RuleFirewallDefaultAllow), models.SeverityHigh)
+	assertSeverity(t, mustRule(t, result.Findings, RuleExposurePublicPort), models.SeverityLow)
+	assertNoRule(t, result.Findings, RuleFirewallInactive)
+}
+
+func TestAnalyzeFirewallBlockedDowngrade(t *testing.T) {
+	t.Run("blocked", func(t *testing.T) {
+		snap := models.Snapshot{
+			ID: "snap_1",
+			Facts: models.SnapshotFacts{
+				Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true}},
+				Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+			},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+		finding := mustRule(t, result.Findings, RuleExposureFirewalled)
+		assertSeverity(t, finding, models.SeverityLow)
+		assertNoRule(t, result.Findings, RuleExposureSensitive)
+		if result.FindingCounts.Low != 1 || result.PostureScore != 99 {
+			t.Fatalf("counts=%+v score=%d, want low=1 score=99", result.FindingCounts, result.PostureScore)
+		}
+		if len(result.AttackSurface) != 1 || result.AttackSurface[0].FirewallStatus != FirewallStatusBlocked {
+			t.Fatalf("attack surface = %+v, want one blocked entry", result.AttackSurface)
+		}
+		if result.AttackSurface[0].ExposureRisk != models.SeverityLow {
+			t.Fatalf("exposure risk = %s, want low", result.AttackSurface[0].ExposureRisk)
+		}
+	})
+
+	t.Run("restricted", func(t *testing.T) {
+		snap := models.Snapshot{
+			ID: "snap_1",
+			Facts: models.SnapshotFacts{
+				Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true}},
+				Firewall: models.FirewallPosture{
+					Backend:        "ufw",
+					Active:         true,
+					DefaultInbound: "deny",
+					Rules:          []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "5432", From: "10.0.0.0/8"}},
+				},
+			},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+		finding := mustRule(t, result.Findings, RuleExposureFirewalled)
+		assertSeverity(t, finding, models.SeverityMedium)
+		assertNoRule(t, result.Findings, RuleExposureSensitive)
+		if len(result.AttackSurface) != 1 || result.AttackSurface[0].FirewallStatus != FirewallStatusRestricted {
+			t.Fatalf("attack surface = %+v, want one restricted entry", result.AttackSurface)
+		}
+	})
+}
+
+func TestSuppressionsExcludeFindingsFromPosture(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 3000, Process: "devserver"}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	first := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	firewallFinding := mustRule(t, first.Findings, RuleFirewallInactive)
+	assertSeverity(t, firewallFinding, models.SeverityHigh)
+	if first.FindingCounts.High != 1 {
+		t.Fatalf("initial counts = %+v, want high=1", first.FindingCounts)
+	}
+
+	expires := time.Now().Add(time.Hour)
+	suppressed := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, []models.Suppression{{
+		ID:          "sup_1",
+		WorkspaceID: "ws_1",
+		HostID:      "host_1",
+		Fingerprint: firewallFinding.Fingerprint,
+		Reason:      "accepted risk",
+		ExpiresAt:   &expires,
+	}})
+	suppressedFinding := mustRule(t, suppressed.Findings, RuleFirewallInactive)
+	if suppressedFinding.Status != models.FindingStatusSuppressed || suppressedFinding.Suppression == nil {
+		t.Fatalf("finding status = %s suppression=%v, want suppressed", suppressedFinding.Status, suppressedFinding.Suppression)
+	}
+	if suppressed.FindingCounts != (models.SeverityCounts{}) {
+		t.Fatalf("suppressed counts = %+v, want zero", suppressed.FindingCounts)
+	}
+	if suppressed.PostureScore != 100 {
+		t.Fatalf("suppressed posture = %d, want 100", suppressed.PostureScore)
+	}
+
+	expired := time.Now().Add(-time.Hour)
+	expiredSuppression := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, []models.Suppression{{
+		ID:          "sup_2",
+		WorkspaceID: "ws_1",
+		Fingerprint: firewallFinding.Fingerprint,
+		ExpiresAt:   &expired,
+	}})
+	expiredFinding := mustRule(t, expiredSuppression.Findings, RuleFirewallInactive)
+	if expiredFinding.Status != models.FindingStatusOpen || expiredSuppression.PostureScore != 90 {
+		t.Fatalf("expired suppression status=%s score=%d, want open/90", expiredFinding.Status, expiredSuppression.PostureScore)
+	}
+}
+
+type fakeOSV struct {
+	vulns map[string][]Vulnerability
+	err   error
+	calls int
+}
+
+func (f *fakeOSV) QueryBatch(_ context.Context, _ []models.PackageInfo) (map[string][]Vulnerability, error) {
+	f.calls++
+	return f.vulns, f.err
+}
+
+type recordingOSV struct {
+	packages []models.PackageInfo
+	vulns    map[string][]Vulnerability
+}
+
+func (r *recordingOSV) QueryBatch(_ context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
+	r.packages = append([]models.PackageInfo(nil), pkgs...)
+	return r.vulns, nil
+}
+
+func TestToxicPublicServiceCVE(t *testing.T) {
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{
+		"openssh-server@8.9": {{
+			ID:       "OSV-2024-1",
+			Summary:  "regreSSHion",
+			Severity: models.SeverityCritical,
+			Aliases:  []string{"CVE-2024-6387"},
+		}},
+	}}
+	facts := models.SnapshotFacts{
+		Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 22, Process: "sshd", Public: true}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "8.9", Ecosystem: "Ubuntu"}},
+	}
+	snap := models.Snapshot{ID: "snap_1", Facts: facts}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	assertSeverity(t, cve, models.SeverityCritical)
+	if !containsString(cve.CVEIDs, "CVE-2024-6387") {
+		t.Fatalf("cve ids = %v, want CVE-2024-6387", cve.CVEIDs)
+	}
+	if cve.RemediationCmd != "sudo apt-get update && sudo apt-get install --only-upgrade openssh-server" {
+		t.Fatalf("remediation cmd = %q", cve.RemediationCmd)
+	}
+
+	toxic := mustRule(t, result.Findings, RuleToxicPublicService)
+	assertSeverity(t, toxic, models.SeverityCritical)
+	if toxic.Port != 22 || toxic.Service != "openssh-server" || !containsString(toxic.CVEIDs, "CVE-2024-6387") {
+		t.Fatalf("toxic service finding = %+v", toxic)
+	}
+	for _, factor := range []string{"public_exposure", "high_or_critical_cve"} {
+		if !containsString(toxic.ToxicFactors, factor) {
+			t.Fatalf("toxic factors %v missing %q", toxic.ToxicFactors, factor)
+		}
+	}
+	mustRule(t, result.Findings, RuleToxicPublicSSH)
+
+	t.Run("blocked service is not toxic", func(t *testing.T) {
+		blockedFacts := facts
+		blockedFacts.Firewall = models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"}
+		blockedSnap := models.Snapshot{ID: "snap_2", Facts: blockedFacts}
+		blocked := New(fake).Analyze(context.Background(), "ws_1", baseHost(), blockedSnap, nil, policy, nil)
+		mustRule(t, blocked.Findings, RuleCVEPackage)
+		assertNoRule(t, blocked.Findings, RuleToxicPublicService)
+		assertNoRule(t, blocked.Findings, RuleToxicPublicSSH)
+	})
+}
+
+func TestComputeAttackSurface(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", Port: 443, Process: "nginx", Public: true, ContainerName: "web"},
+				{Protocol: "tcp", Port: 5432, Process: "postgres", Public: true},
+				{Protocol: "tcp", Port: 8080, Process: "app", Public: true},
+				{Protocol: "tcp", Port: 3000, Process: "dev", Public: false},
+			},
+			Firewall: models.FirewallPosture{
+				Backend:        "ufw",
+				Active:         true,
+				DefaultInbound: "deny",
+				Rules: []models.FirewallRule{
+					{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"},
+					{Action: "allow", Direction: "in", Protocol: "tcp", Port: "5432", From: "10.0.0.0/8"},
+				},
+			},
+			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
+				{ID: "c1", Name: "web", Image: "nginx:1.25", Ports: []models.DockerPortBinding{{HostPort: 443, ContainerPort: 443, Protocol: "tcp"}}},
+			}},
+		},
+	}
+	findings := []models.Finding{
+		{ID: "f_toxic", Port: 443, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen, Service: "web"},
+		{ID: "f_cve", Port: 5432, Severity: models.SeverityHigh, Category: models.CategoryCVE, Status: models.FindingStatusOpen},
+		{ID: "f_suppressed", Port: 8080, Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusSuppressed},
+	}
+
+	entries := ComputeAttackSurface(baseHost(), snap, findings)
+	if len(entries) != 4 {
+		t.Fatalf("entries = %d, want 4", len(entries))
+	}
+	ports := []int{entries[0].Port, entries[1].Port, entries[2].Port, entries[3].Port}
+	if fmt.Sprint(ports) != "[443 5432 8080 3000]" {
+		t.Fatalf("sort order = %v, want [443 5432 8080 3000]", ports)
+	}
+
+	first := entries[0]
+	if !first.Toxic || first.FirewallStatus != FirewallStatusExposed || first.ExposureRisk != models.SeverityCritical {
+		t.Fatalf("first entry = %+v", first)
+	}
+	if first.ContainerImage != "nginx:1.25" || first.ContainerName != "web" || first.FindingCount != 1 {
+		t.Fatalf("first entry container/finding data = %+v", first)
+	}
+	if !strings.Contains(first.Summary, "exposed to the internet") {
+		t.Fatalf("summary = %q", first.Summary)
+	}
+
+	second := entries[1]
+	if second.FirewallStatus != FirewallStatusRestricted || second.ExposureRisk != models.SeverityHigh {
+		t.Fatalf("second entry = %+v", second)
+	}
+	third := entries[2]
+	if third.Toxic || third.FirewallStatus != FirewallStatusBlocked || third.ExposureRisk != models.SeverityLow || third.FindingCount != 0 {
+		t.Fatalf("third entry = %+v", third)
+	}
+	fourth := entries[3]
+	if fourth.FirewallStatus != FirewallStatusLoopback || fourth.ExposureRisk != models.SeverityInfo || fourth.Toxic {
+		t.Fatalf("fourth entry = %+v", fourth)
+	}
+}
+
+func TestComputeDrift(t *testing.T) {
+	prev := models.Snapshot{
+		ID: "snap_prev",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+			},
+			Firewall: models.FirewallPosture{
+				Backend:        "ufw",
+				Active:         true,
+				DefaultInbound: "deny",
+				Rules:          []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", From: "anywhere"}},
+			},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
+			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx:1"}}},
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.1.1n", Arch: "amd64", Ecosystem: "Ubuntu"}},
+			TLSCerts: []models.TLSCertInfo{{Source: "nginx", Target: "example.com:443", DaysRemaining: 30}},
+		},
+	}
+	curr := models.Snapshot{
+		ID: "snap_curr",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+				{Protocol: "tcp", Port: 8080, Process: "app", Public: true},
+				{Protocol: "tcp", Port: 3000, Process: "dev", Public: false},
+			},
+			Firewall: models.FirewallPosture{
+				Backend:        "ufw",
+				Active:         false,
+				DefaultInbound: "allow",
+				Rules:          []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", From: "anywhere"}},
+			},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+			Docker:   models.DockerPosture{Available: true, Containers: []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx:1", Privileged: true, RunningAsRoot: true}}},
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.1.1o", Arch: "amd64", Ecosystem: "Ubuntu"}},
+			TLSCerts: []models.TLSCertInfo{{Source: "nginx", Target: "example.com:443", DaysRemaining: -1, Expired: true}},
+		},
+	}
+
+	events := ComputeDrift("ws_1", baseHost(), prev, curr)
+	if len(events) != 9 {
+		t.Fatalf("drift events = %d, want 9: %+v", len(events), events)
+	}
+
+	checks := []struct {
+		kind     string
+		severity models.Severity
+		title    string
+	}{
+		{"port_added", models.SeverityHigh, "New public listening port tcp/8080"},
+		{"port_added", models.SeverityLow, "New listening port tcp/3000"},
+		{"firewall_status", models.SeverityCritical, "Host firewall disabled"},
+		{"ssh_config", models.SeverityHigh, "SSH root login was enabled"},
+		{"ssh_config", models.SeverityHigh, "SSH password authentication was enabled"},
+		{"docker_posture", models.SeverityHigh, "Container \"web\" became privileged"},
+		{"docker_posture", models.SeverityMedium, "Container \"web\" started running as root"},
+		{"package_upgraded", models.SeverityInfo, "Package upgraded"},
+		{"tls_cert", models.SeverityHigh, "TLS certificate expired"},
+	}
+	for _, check := range checks {
+		if !hasDriftEvent(events, check.kind, check.severity, check.title) {
+			t.Fatalf("missing drift event kind=%s severity=%s title=%q in %+v", check.kind, check.severity, check.title, events)
+		}
+	}
+}
+
+func TestFingerprintAndScoring(t *testing.T) {
+	first := Fingerprint("host_1", "rule", "port", "22")
+	second := Fingerprint("host_1", "rule", "port", "22")
+	other := Fingerprint("host_1", "rule", "port", "23")
+	if first != second || first == other {
+		t.Fatalf("fingerprints not deterministic: %q %q %q", first, second, other)
+	}
+	if len(first) != 24 {
+		t.Fatalf("fingerprint length = %d, want 24", len(first))
+	}
+	if _, err := hex.DecodeString(first); err != nil {
+		t.Fatalf("fingerprint is not hex: %v", err)
+	}
+
+	counts := CountOpenFindings([]models.Finding{
+		{Severity: models.SeverityCritical, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityHigh, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityMedium, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityLow, Status: models.FindingStatusOpen},
+		{Severity: models.SeverityCritical, Status: models.FindingStatusSuppressed},
+		{Severity: models.SeverityHigh, Status: models.FindingStatusResolved},
+	})
+	if counts != (models.SeverityCounts{Critical: 1, High: 1, Medium: 1, Low: 1}) {
+		t.Fatalf("counts = %+v", counts)
+	}
+	if score := ComputePostureScore(counts); score != 63 {
+		t.Fatalf("score = %d, want 63", score)
+	}
+	if score := ComputePostureScore(models.SeverityCounts{Critical: 10}); score != 0 {
+		t.Fatalf("clamped low score = %d, want 0", score)
+	}
+	if score := ComputePostureScore(models.SeverityCounts{}); score != 100 {
+		t.Fatalf("empty score = %d, want 100", score)
+	}
+}
+
+func TestOSVClientRichBatch(t *testing.T) {
+	var batchCalls atomic.Int32
+	var detailCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			batchCalls.Add(1)
+			var payload struct {
+				Queries []struct {
+					Package struct {
+						Name      string `json:"name"`
+						Ecosystem string `json:"ecosystem"`
+					} `json:"package"`
+					Version string `json:"version"`
+				} `json:"queries"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+			}
+			if len(payload.Queries) != 1 || payload.Queries[0].Package.Name != "openssl" || payload.Queries[0].Package.Ecosystem != "Ubuntu" {
+				t.Errorf("unexpected batch payload: %+v", payload)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"GHSA-aaaa-bbbb","summary":"openssl memory corruption","aliases":["CVE-2024-1111"],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],"affected":[{"package":{"ecosystem":"Ubuntu","name":"openssl"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.2"}]}]}]}]}]}`)
+		default:
+			detailCalls.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	list := vulns["openssl@3.0.0"]
+	if len(list) != 1 {
+		t.Fatalf("vulns = %+v, want 1", vulns)
+	}
+	vuln := list[0]
+	if vuln.Severity != models.SeverityCritical {
+		t.Fatalf("severity = %s, want critical", vuln.Severity)
+	}
+	if vuln.Fixed != "3.0.2" || vuln.Summary == "" || !containsString(vuln.Aliases, "CVE-2024-1111") {
+		t.Fatalf("vuln = %+v", vuln)
+	}
+	if batchCalls.Load() != 1 || detailCalls.Load() != 0 {
+		t.Fatalf("batch calls = %d detail calls = %d, want 1/0", batchCalls.Load(), detailCalls.Load())
+	}
+}
+
+func TestOSVClientMinimalBatchDetailsAndCache(t *testing.T) {
+	var batchCalls atomic.Int32
+	var detailCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			batchCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"CVE-2024-2222","modified":"2024-01-01T00:00:00Z"}]}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2024-2222":
+			detailCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"CVE-2024-2222","summary":"redis remote code execution","database_specific":{"severity":"CRITICAL"},"aliases":["CVE-2024-2222"],"affected":[{"package":{"ecosystem":"Debian","name":"redis-server"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"7.0.15"}]}]}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	pkgs := []models.PackageInfo{{Name: "redis-server", Version: "7.0.14", Ecosystem: "Debian"}}
+
+	first, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("first QueryBatch error: %v", err)
+	}
+	firstList := first["redis-server@7.0.14"]
+	if len(firstList) != 1 {
+		t.Fatalf("first vulns = %+v", first)
+	}
+	if firstList[0].Severity != models.SeverityCritical || firstList[0].Fixed != "7.0.15" || firstList[0].Summary == "" {
+		t.Fatalf("first vuln = %+v", firstList[0])
+	}
+	if batchCalls.Load() != 1 || detailCalls.Load() != 1 {
+		t.Fatalf("first calls batch=%d detail=%d, want 1/1", batchCalls.Load(), detailCalls.Load())
+	}
+
+	second, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("second QueryBatch error: %v", err)
+	}
+	if len(second["redis-server@7.0.14"]) != 1 {
+		t.Fatalf("cached vulns = %+v", second)
+	}
+	if batchCalls.Load() != 1 || detailCalls.Load() != 1 {
+		t.Fatalf("cached calls batch=%d detail=%d, want 1/1", batchCalls.Load(), detailCalls.Load())
+	}
+}
+
+func TestOSVClientGracefulOfflineFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}})
+	if err != nil {
+		t.Fatalf("offline QueryBatch error = %v, want nil", err)
+	}
+	if len(vulns) != 0 {
+		t.Fatalf("offline vulns = %+v, want empty", vulns)
+	}
+}
+
+func TestOSVEcosystemReleaseSuffix(t *testing.T) {
+	cases := []struct {
+		name     string
+		pkg      models.PackageInfo
+		version  string
+		expected string
+	}{
+		{"ubuntu", models.PackageInfo{Ecosystem: "Ubuntu"}, "24.04.1 LTS", "Ubuntu:24.04"},
+		{"debian", models.PackageInfo{Ecosystem: "Debian"}, "12.5", "Debian:12"},
+		{"alpine", models.PackageInfo{Ecosystem: "Alpine"}, "3.20.3", "Alpine:v3.20"},
+		{"apk manager", models.PackageInfo{Manager: "apk"}, "3.19.1", "Alpine:v3.19"},
+		{"already versioned", models.PackageInfo{Ecosystem: "Ubuntu:22.04"}, "24.04", "Ubuntu:22.04"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := packageEcosystemWithRelease(tc.pkg, tc.version)
+			if got != tc.expected {
+				t.Fatalf("ecosystem = %q, want %q", got, tc.expected)
+			}
+			if normalized := normalizeEcosystem(got); normalized != tc.expected {
+				t.Fatalf("normalized = %q, want %q", normalized, tc.expected)
+			}
+		})
+	}
+}
+
+func TestAnalyzeEnrichesOSVEcosystem(t *testing.T) {
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"openssl@3.0.0": {{ID: "CVE-2024-0001", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-0001"}}},
+	}}
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1", DistroVersion: "24.04.1 LTS"},
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(rec).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	if len(rec.packages) != 1 || rec.packages[0].Ecosystem != "Ubuntu:24.04" {
+		t.Fatalf("queried packages = %+v, want Ubuntu:24.04", rec.packages)
+	}
+	if len(result.Findings) == 0 {
+		t.Fatal("expected CVE finding")
+	}
+	mustRule(t, result.Findings, RuleCVEPackage)
+}
+
+func TestOSVQueryBatchVersionedEcosystem(t *testing.T) {
+	var mu sync.Mutex
+	var ecosystems []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Queries []struct {
+				Package struct {
+					Ecosystem string `json:"ecosystem"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+		}
+		mu.Lock()
+		for _, query := range payload.Queries {
+			ecosystems = append(ecosystems, query.Package.Ecosystem)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{}]}`)
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	if _, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu:24.04"}}); err != nil {
+		t.Fatalf("QueryBatch: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ecosystems) != 1 || ecosystems[0] != "Ubuntu:24.04" {
+		t.Fatalf("ecosystems = %v, want [Ubuntu:24.04]", ecosystems)
+	}
+}
+
+func TestOSVPartialChunkFailureSurvives(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"CVE-2024-5555","summary":"partial chunk vuln","database_specific":{"severity":"HIGH"}}]}]}`)
+	}))
+	defer server.Close()
+
+	pkgs := make([]models.PackageInfo, 0, osvBatchSize+1)
+	for i := 0; i <= osvBatchSize; i++ {
+		pkgs = append(pkgs, models.PackageInfo{Name: fmt.Sprintf("pkg-%03d", i), Version: "1.0", Ecosystem: "Ubuntu"})
+	}
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("QueryBatch error = %v, want nil", err)
+	}
+	list := vulns["pkg-000@1.0"]
+	if len(list) != 1 || list[0].ID != "CVE-2024-5555" {
+		t.Fatalf("surviving chunk vulns = %+v, want CVE-2024-5555", vulns)
+	}
+}
+
+func TestOSVQueriesDeduplicateByEcosystem(t *testing.T) {
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var ecosystems []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Queries []struct {
+				Package struct {
+					Ecosystem string `json:"ecosystem"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+		}
+		calls.Add(int32(len(payload.Queries)))
+		mu.Lock()
+		for _, query := range payload.Queries {
+			ecosystems = append(ecosystems, query.Package.Ecosystem)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{},{}]}`)
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	if _, err := client.QueryBatch(context.Background(), []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"},
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Debian"},
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"},
+	}); err != nil {
+		t.Fatalf("QueryBatch: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls.Load() != 2 || len(ecosystems) != 2 {
+		t.Fatalf("queries = %d ecosystems = %v, want 2/2", calls.Load(), ecosystems)
+	}
+}
+
+func TestTruncateUTF8AndCVSSV4(t *testing.T) {
+	got := truncate("héllo wörld", 5)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate produced invalid UTF-8: %q", got)
+	}
+	if got != "héllo..." {
+		t.Fatalf("truncate = %q, want %q", got, "héllo...")
+	}
+	if severity := severityFromCVSS("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"); severity != "" {
+		t.Fatalf("CVSS 4.0 severity = %q, want empty", severity)
+	}
+}
+
+func TestTLSErrorProbeIgnored(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			TLSCerts: []models.TLSCertInfo{{
+				Source:        "probe",
+				Target:        "203.0.113.10:443",
+				DaysRemaining: 0,
+				SelfSigned:    true,
+				Error:         "dial tcp 203.0.113.10:443: connect: connection refused",
+			}},
+		},
+	}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	assertNoRule(t, result.Findings, RuleTLSExpired)
+	assertNoRule(t, result.Findings, RuleTLSExpiringSoon)
+	assertNoRule(t, result.Findings, RuleTLSSelfSigned)
+}
+
+func TestTLSZeroDaysRemainingIsExpiringSoon(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			TLSCerts: []models.TLSCertInfo{{Source: "nginx", Target: "0.0.0.0:443", DaysRemaining: 0}},
+		},
+	}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	assertNoRule(t, result.Findings, RuleTLSExpired)
+	assertSeverity(t, mustRule(t, result.Findings, RuleTLSExpiringSoon), models.SeverityHigh)
+}
+
+func TestContainerForSocketHostIPAndProtocol(t *testing.T) {
+	loopbackContainers := []models.DockerContainer{{
+		ID: "c1", Name: "redis", Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 6379, Protocol: "tcp"}},
+	}}
+	if _, ok := containerForSocket(models.ListeningSocket{Port: 6379, Protocol: "tcp", Public: true}, loopbackContainers); ok {
+		t.Fatal("loopback binding should not attribute a public socket")
+	}
+	if _, ok := containerForSocket(models.ListeningSocket{Port: 6379, Protocol: "tcp", Public: false, BindAddress: "127.0.0.1"}, loopbackContainers); !ok {
+		t.Fatal("loopback binding should attribute a loopback socket")
+	}
+
+	wildcardContainers := []models.DockerContainer{{
+		ID: "c2", Name: "redis", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 6379, Protocol: "tcp"}},
+	}}
+	if _, ok := containerForSocket(models.ListeningSocket{Port: 6379, Protocol: "tcp", Public: true}, wildcardContainers); !ok {
+		t.Fatal("wildcard binding should attribute a public socket")
+	}
+	if _, ok := containerForSocket(models.ListeningSocket{Port: 6379, Protocol: "udp", Public: true}, wildcardContainers); ok {
+		t.Fatal("udp socket should not match a tcp binding")
+	}
+}
+
+func TestLoopbackSurfaceDoesNotInheritPublicFindings(t *testing.T) {
+	snap := models.Snapshot{
+		ID: "snap_1",
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", Port: 8080, Process: "app", Public: false, BindAddress: "127.0.0.1"}},
+		},
+	}
+	findings := []models.Finding{
+		{ID: "f_toxic", Port: 8080, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+		{ID: "f_exposure", Port: 8080, Severity: models.SeverityHigh, Category: models.CategoryExposure, Status: models.FindingStatusOpen},
+	}
+	entries := ComputeAttackSurface(baseHost(), snap, findings)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.Toxic || entry.FindingCount != 0 || len(entry.FindingIDs) != 0 {
+		t.Fatalf("loopback entry inherited public findings: %+v", entry)
+	}
+}
+
+func TestDriftSkipsFirewallPolicyWhenInactiveOrUnknown(t *testing.T) {
+	prev := models.Snapshot{ID: "snap_prev", Facts: models.SnapshotFacts{
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+	}}
+	curr := models.Snapshot{ID: "snap_curr", Facts: models.SnapshotFacts{
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "unknown"},
+	}}
+	events := ComputeDrift("ws_1", baseHost(), prev, curr)
+	if !hasDriftEvent(events, "firewall_status", models.SeverityCritical, "Host firewall disabled") {
+		t.Fatalf("missing firewall disabled event: %+v", events)
+	}
+	if hasDriftEvent(events, "firewall_default_policy", models.SeverityHigh, "Firewall default inbound policy changed") {
+		t.Fatalf("unexpected firewall default policy event: %+v", events)
+	}
+}
+
+func TestDriftDockerRecreateKeepsSameName(t *testing.T) {
+	prev := models.Snapshot{ID: "snap_prev", Facts: models.SnapshotFacts{
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{ID: "old-id", Name: "web", Image: "nginx:1"}}},
+	}}
+	curr := models.Snapshot{ID: "snap_curr", Facts: models.SnapshotFacts{
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{ID: "new-id", Name: "web", Image: "nginx:1"}}},
+	}}
+	events := ComputeDrift("ws_1", baseHost(), prev, curr)
+	for _, event := range events {
+		if event.Kind == "docker_container" {
+			t.Fatalf("unexpected docker container drift: %+v", event)
+		}
+	}
+}
+
+func TestPackageUpgradeCommand(t *testing.T) {
+	cases := []struct {
+		pkg  models.PackageInfo
+		want string
+	}{
+		{models.PackageInfo{Name: "openssl", Manager: "apk"}, "sudo apk update && sudo apk upgrade openssl"},
+		{models.PackageInfo{Name: "openssl", Manager: "rpm"}, "sudo dnf upgrade -y openssl"},
+		{models.PackageInfo{Name: "openssl", Manager: "dpkg"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
+		{models.PackageInfo{Name: "openssl"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
+	}
+	for _, tc := range cases {
+		if got := packageUpgradeCommand(tc.pkg); got != tc.want {
+			t.Fatalf("packageUpgradeCommand(%+v) = %q, want %q", tc.pkg, got, tc.want)
+		}
+	}
+}
+
+func TestCVEDescriptionCapsIDs(t *testing.T) {
+	vulns := make([]Vulnerability, 0, 9)
+	aliases := make([]string, 0, 9)
+	for i := 1; i <= 9; i++ {
+		id := fmt.Sprintf("CVE-2024-%04d", i)
+		aliases = append(aliases, id)
+		vulns = append(vulns, Vulnerability{ID: id, Severity: models.SeverityHigh, Aliases: []string{id}})
+	}
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{"openssl@3.0.0": vulns}}
+	facts := models.SnapshotFacts{Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if !strings.Contains(cve.Description, "(+1 more)") {
+		t.Fatalf("description = %q, want (+1 more)", cve.Description)
+	}
+	if strings.Contains(cve.Description, "CVE-2024-0009") {
+		t.Fatalf("description contains capped CVE: %q", cve.Description)
+	}
+	if len(cve.CVEIDs) != 9 {
+		t.Fatalf("cve ids = %d, want 9", len(cve.CVEIDs))
+	}
+}
+
+func hasDriftEvent(events []models.DriftEvent, kind string, severity models.Severity, title string) bool {
+	for _, event := range events {
+		if event.Kind == kind && event.Severity == severity && event.Title == title {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,993 @@
+package collectors
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+func TestParseOSRelease(t *testing.T) {
+	content := `PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.1 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+`
+	distro, version := ParseOSRelease(content)
+	if distro != "ubuntu" {
+		t.Fatalf("distro = %q, want ubuntu", distro)
+	}
+	if version != "24.04" {
+		t.Fatalf("version = %q, want 24.04", version)
+	}
+}
+
+func TestParseProcUptime(t *testing.T) {
+	if got := ParseProcUptime("123456.78 987654.32\n"); got != 123456 {
+		t.Fatalf("uptime = %d, want 123456", got)
+	}
+	if got := ParseProcUptime(""); got != 0 {
+		t.Fatalf("uptime = %d, want 0", got)
+	}
+}
+
+func TestIsPublicBind(t *testing.T) {
+	cases := []struct {
+		addr   string
+		public bool
+	}{
+		{"0.0.0.0", true},
+		{"*", true},
+		{"::", true},
+		{"[::]", true},
+		{"0:0:0:0:0:0:0:0", true},
+		{"203.0.113.10", true},
+		{"2001:db8::1", true},
+		{"127.0.0.1", false},
+		{"127.0.0.53", false},
+		{"127.1.2.3", false},
+		{"::1", false},
+		{"localhost", false},
+		{"fe80::1", false},
+		{"127.0.0.53%lo", false},
+	}
+	for _, tc := range cases {
+		if got := IsPublicBind(tc.addr); got != tc.public {
+			t.Errorf("IsPublicBind(%q) = %v, want %v", tc.addr, got, tc.public)
+		}
+	}
+}
+
+func TestParseSSOutput(t *testing.T) {
+	output := `Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+tcp   LISTEN 0      4096   127.0.0.53%lo:53   0.0.0.0:*
+tcp   LISTEN 0      128    0.0.0.0:22          0.0.0.0:*
+tcp   LISTEN 0      4096   [::]:22             [::]:*       users:(("sshd",pid=1024,fd=4))
+tcp   LISTEN 0      128    127.0.0.1:8080      0.0.0.0:*
+tcp   LISTEN 0      128    *:80                *:*
+tcp   LISTEN 0      4096   [::]:443            [::]:*       users:(("nginx",pid=2222,fd=6))
+udp   UNCONN 0      0      0.0.0.0:68          0.0.0.0:*
+tcp   LISTEN 0      4096   0.0.0.0:2375        0.0.0.0:*    users:(("dockerd",pid=999,fd=10))
+tcp   LISTEN 0      128    0.0.0.0:22          0.0.0.0:*
+`
+	sockets := ParseSSOutput(output)
+	if len(sockets) != 8 {
+		t.Fatalf("got %d sockets, want 8: %+v", len(sockets), sockets)
+	}
+
+	loopback := findSocket(t, sockets, "tcp", "127.0.0.53", 53)
+	if loopback.Public {
+		t.Error("127.0.0.53:53 should not be public")
+	}
+
+	ipv6 := findSocket(t, sockets, "tcp", "::", 22)
+	if !ipv6.Public {
+		t.Error("[::]:22 should be public")
+	}
+	if ipv6.Process != "sshd" || ipv6.PID != 1024 {
+		t.Errorf("process = %q pid = %d, want sshd/1024", ipv6.Process, ipv6.PID)
+	}
+
+	wildcard := findSocket(t, sockets, "tcp", "*", 80)
+	if !wildcard.Public {
+		t.Error("*:80 should be public")
+	}
+
+	docker := findSocket(t, sockets, "tcp", "0.0.0.0", 2375)
+	if docker.Process != "dockerd" || docker.PID != 999 {
+		t.Errorf("docker process = %q pid = %d", docker.Process, docker.PID)
+	}
+
+	udp := findSocket(t, sockets, "udp", "0.0.0.0", 68)
+	if !udp.Public {
+		t.Error("0.0.0.0:68 should be public")
+	}
+
+	private := findSocket(t, sockets, "tcp", "127.0.0.1", 8080)
+	if private.Public {
+		t.Error("127.0.0.1:8080 should not be public")
+	}
+}
+
+func TestParseProcNet(t *testing.T) {
+	tcp4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 25236 1
+   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 25237 1
+   2: 00000000:1F91 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 25238 1
+`
+	sockets := ParseProcNet(tcp4, "tcp", false)
+	if len(sockets) != 2 {
+		t.Fatalf("got %d tcp4 sockets, want 2: %+v", len(sockets), sockets)
+	}
+	any := findSocket(t, sockets, "tcp", "0.0.0.0", 22)
+	if !any.Public {
+		t.Error("0.0.0.0:22 should be public")
+	}
+	local := findSocket(t, sockets, "tcp", "127.0.0.1", 8080)
+	if local.Public {
+		t.Error("127.0.0.1:8080 should not be public")
+	}
+
+	tcp6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 25239 1
+`
+	ipv6Sockets := ParseProcNet(tcp6, "tcp", true)
+	if len(ipv6Sockets) != 1 {
+		t.Fatalf("got %d tcp6 sockets, want 1", len(ipv6Sockets))
+	}
+	if s := findSocket(t, ipv6Sockets, "tcp", "::", 22); !s.Public {
+		t.Error(":::22 should be public")
+	}
+
+	udp := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 25240 1
+`
+	udpSockets := ParseProcNet(udp, "udp", false)
+	if len(udpSockets) != 1 {
+		t.Fatalf("got %d udp sockets, want 1", len(udpSockets))
+	}
+	if s := findSocket(t, udpSockets, "udp", "0.0.0.0", 53); !s.Public {
+		t.Error("0.0.0.0:53 udp should be public")
+	}
+}
+
+func TestCorrelateSocketsWithDocker(t *testing.T) {
+	sockets := []models.ListeningSocket{
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9000, Process: "hostnet-app", Public: true},
+		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 5353, Public: true},
+	}
+	docker := models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{
+			{
+				ID:    "abc123def456",
+				Name:  "web",
+				State: "running",
+				Ports: []models.DockerPortBinding{
+					{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"},
+				},
+			},
+			{
+				ID:          "def456abc123",
+				Name:        "hostnet-app",
+				State:       "running",
+				HostNetwork: true,
+			},
+			{
+				ID:    "999999999999",
+				Name:  "stopped",
+				State: "exited",
+				Ports: []models.DockerPortBinding{
+					{HostIP: "0.0.0.0", HostPort: 22, ContainerPort: 22, Protocol: "tcp"},
+				},
+			},
+		},
+	}
+
+	result := CorrelateSocketsWithDocker(sockets, docker)
+
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 8080); s.ContainerID != "abc123def456" || s.ContainerName != "web" {
+		t.Errorf("8080 container = %q/%q, want abc123def456/web", s.ContainerID, s.ContainerName)
+	}
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 22); s.ContainerID != "" {
+		t.Errorf("22 should not match an exited container, got %q", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 9000); s.ContainerID != "def456abc123" {
+		t.Errorf("9000 container = %q, want def456abc123", s.ContainerID)
+	}
+	if s := findSocket(t, result, "udp", "0.0.0.0", 5353); s.ContainerID != "" {
+		t.Errorf("udp 5353 should not match, got %q", s.ContainerID)
+	}
+}
+
+func TestCorrelateSocketsWithDockerBindAddress(t *testing.T) {
+	sockets := []models.ListeningSocket{
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
+		{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 8081},
+		{Protocol: "tcp", BindAddress: "::", Port: 8443, Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9000, Public: true},
+	}
+	docker := models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{
+			{
+				ID:    "aaa111",
+				Name:  "loopback-only",
+				State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+			},
+			{
+				ID:    "bbb222",
+				Name:  "loopback-match",
+				State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 8081, ContainerPort: 80, Protocol: "tcp"}},
+			},
+			{
+				ID:    "ccc333",
+				Name:  "ipv6-wildcard",
+				State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "::", HostPort: 8443, ContainerPort: 443, Protocol: "tcp"}},
+			},
+			{
+				ID:    "ddd444",
+				Name:  "all-interfaces",
+				State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "", HostPort: 9000, ContainerPort: 9000, Protocol: "tcp"}},
+			},
+		},
+	}
+
+	result := CorrelateSocketsWithDocker(sockets, docker)
+
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 8080); s.ContainerID != "" {
+		t.Errorf("0.0.0.0:8080 matched loopback-only container %q", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "127.0.0.1", 8081); s.ContainerID != "bbb222" {
+		t.Errorf("127.0.0.1:8081 container = %q, want bbb222", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "::", 8443); s.ContainerID != "ccc333" {
+		t.Errorf(":::8443 container = %q, want ccc333", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 9000); s.ContainerID != "ddd444" {
+		t.Errorf("0.0.0.0:9000 container = %q, want ddd444", s.ContainerID)
+	}
+}
+
+func TestCorrelateSocketsWithDockerHostNetworkName(t *testing.T) {
+	sockets := []models.ListeningSocket{
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9100, Process: "nginx", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9200, Process: "web", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9300, Process: "postgres", Public: true},
+	}
+	docker := models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{
+			{ID: "host1", Name: "my-nginx-server", State: "running", HostNetwork: true},
+			{ID: "host2", Name: "hostnet-app", State: "running", HostNetwork: true},
+			{ID: "host3", Name: "webapp", State: "running", HostNetwork: true},
+		},
+	}
+
+	result := CorrelateSocketsWithDocker(sockets, docker)
+
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 9100); s.ContainerID != "host1" {
+		t.Errorf("token match container = %q, want host1", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 9200); s.ContainerID != "" {
+		t.Errorf("webapp should not match bare token web, got %q", s.ContainerID)
+	}
+	if s := findSocket(t, result, "tcp", "0.0.0.0", 9300); s.ContainerID != "" {
+		t.Errorf("postgres should not match, got %q", s.ContainerID)
+	}
+}
+
+func TestParseUFWStatus(t *testing.T) {
+	active := `Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+80,443/tcp                 ALLOW IN    Anywhere
+5432/tcp                   DENY IN     10.0.0.0/8
+8080/tcp                   LIMIT IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+`
+	firewall := ParseUFWStatus(active)
+	if !firewall.Active {
+		t.Error("firewall should be active")
+	}
+	if firewall.Backend != "ufw" {
+		t.Errorf("backend = %q, want ufw", firewall.Backend)
+	}
+	if firewall.DefaultInbound != "deny" || firewall.DefaultOutbound != "allow" {
+		t.Errorf("defaults = %q/%q, want deny/allow", firewall.DefaultInbound, firewall.DefaultOutbound)
+	}
+	if len(firewall.Rules) != 5 {
+		t.Fatalf("got %d rules, want 5: %+v", len(firewall.Rules), firewall.Rules)
+	}
+
+	sshRule := findRule(t, firewall.Rules, "22")
+	if sshRule.Action != "ALLOW" || sshRule.Protocol != "tcp" || sshRule.From != "Anywhere" || sshRule.Direction != "in" {
+		t.Errorf("unexpected ssh rule: %+v", sshRule)
+	}
+
+	dbRule := findRule(t, firewall.Rules, "5432")
+	if dbRule.Action != "DENY" || dbRule.From != "10.0.0.0/8" {
+		t.Errorf("unexpected db rule: %+v", dbRule)
+	}
+
+	inactive := ParseUFWStatus("Status: inactive\n")
+	if inactive.Active {
+		t.Error("firewall should be inactive")
+	}
+	if inactive.DefaultInbound != "unknown" {
+		t.Errorf("default inbound = %q, want unknown", inactive.DefaultInbound)
+	}
+	if inactive.Rules == nil {
+		t.Error("inactive rules should be non-nil")
+	}
+}
+
+func TestParseUFWStatusApplicationProfiles(t *testing.T) {
+	output := `Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+OpenSSH                    ALLOW IN    Anywhere
+Nginx Full                 ALLOW IN    Anywhere
+Apache Secure              ALLOW IN    Anywhere
+CUPS                       LIMIT IN    Anywhere
+OpenSSH (v6)               ALLOW IN    Anywhere (v6)
+`
+	firewall := ParseUFWStatus(output)
+	if len(firewall.Rules) != 6 {
+		t.Fatalf("got %d rules, want 6: %+v", len(firewall.Rules), firewall.Rules)
+	}
+	if rule := findRule(t, firewall.Rules, "22"); rule.Protocol != "tcp" || rule.Action != "ALLOW" {
+		t.Errorf("OpenSSH rule = %+v, want ALLOW 22/tcp", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "80"); rule.Protocol != "tcp" || rule.Action != "ALLOW" {
+		t.Errorf("Nginx Full port 80 rule = %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "443"); rule.Protocol != "tcp" || rule.Action != "ALLOW" {
+		t.Errorf("Nginx Full port 443 rule = %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "631"); rule.Action != "LIMIT" {
+		t.Errorf("CUPS rule = %+v, want LIMIT 631/tcp", rule)
+	}
+	for _, rule := range firewall.Rules {
+		if rule.Port == "OpenSSH" || rule.Port == "Nginx" {
+			t.Errorf("profile name leaked into port: %+v", rule)
+		}
+	}
+}
+
+func TestParseNftRuleset(t *testing.T) {
+	output := `table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related accept
+		iif "lo" accept
+		tcp dport 22 accept
+		tcp dport { 80, 443 } accept
+		udp dport 53 accept
+		ip saddr 10.0.0.0/8 tcp dport 5432 accept
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+	}
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}
+`
+	firewall := ParseNftRuleset(output)
+	if firewall.Backend != "nftables" || !firewall.Active {
+		t.Errorf("backend/active = %q/%v", firewall.Backend, firewall.Active)
+	}
+	if firewall.DefaultInbound != "deny" {
+		t.Errorf("default inbound = %q, want deny", firewall.DefaultInbound)
+	}
+	if len(firewall.Rules) != 5 {
+		t.Fatalf("got %d rules, want 5: %+v", len(firewall.Rules), firewall.Rules)
+	}
+
+	if rule := findRule(t, firewall.Rules, "22"); rule.Protocol != "tcp" || rule.Action != "ACCEPT" {
+		t.Errorf("unexpected 22 rule: %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "443"); rule.Protocol != "tcp" {
+		t.Errorf("unexpected 443 rule: %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "53"); rule.Protocol != "udp" {
+		t.Errorf("unexpected 53 rule: %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "5432"); rule.From != "10.0.0.0/8" {
+		t.Errorf("unexpected 5432 rule: %+v", rule)
+	}
+}
+
+func TestParseIPTablesSave(t *testing.T) {
+	output := `-P INPUT DROP
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N DOCKER
+-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT
+-A INPUT -s 10.0.0.0/8 -p tcp -m tcp --dport 5432 -j ACCEPT
+-A INPUT -p udp -m udp --dport 53 -j ACCEPT
+-A INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+-A INPUT -j DROP
+-A OUTPUT -p tcp -m tcp --dport 443 -j ACCEPT
+`
+	firewall := ParseIPTablesSave(output)
+	if firewall.Backend != "iptables" || !firewall.Active {
+		t.Errorf("backend/active = %q/%v", firewall.Backend, firewall.Active)
+	}
+	if firewall.DefaultInbound != "deny" || firewall.DefaultOutbound != "allow" {
+		t.Errorf("defaults = %q/%q, want deny/allow", firewall.DefaultInbound, firewall.DefaultOutbound)
+	}
+	if len(firewall.Rules) != 5 {
+		t.Fatalf("got %d rules, want 5: %+v", len(firewall.Rules), firewall.Rules)
+	}
+	if rule := findRule(t, firewall.Rules, "5432"); rule.From != "10.0.0.0/8" || rule.Protocol != "tcp" {
+		t.Errorf("unexpected 5432 rule: %+v", rule)
+	}
+	if rule := findRule(t, firewall.Rules, "443"); rule.Action != "ACCEPT" {
+		t.Errorf("unexpected 443 rule: %+v", rule)
+	}
+}
+
+func TestParseSSHConfig(t *testing.T) {
+	main := `/etc/ssh/sshd_config`
+	dropIn := `/etc/ssh/sshd_config.d/50-cloud-init.conf`
+	files := map[string]string{
+		main: `# Ubuntu default
+Include /etc/ssh/sshd_config.d/*.conf
+Port 22
+PermitRootLogin yes
+PasswordAuthentication yes
+MaxAuthTries 6
+X11Forwarding yes
+
+Match User anoncvs
+    X11Forwarding no
+    AllowTcpForwarding no
+`,
+		dropIn: `PasswordAuthentication no
+PermitRootLogin no
+MaxAuthTries 3
+`,
+	}
+
+	config := ParseSSHConfig(files, []string{main, dropIn})
+	if !config.Present {
+		t.Error("config should be present")
+	}
+	if config.PasswordAuthentication != "no" {
+		t.Errorf("PasswordAuthentication = %q, want no (drop-in wins)", config.PasswordAuthentication)
+	}
+	if config.PermitRootLogin != "no" {
+		t.Errorf("PermitRootLogin = %q, want no", config.PermitRootLogin)
+	}
+	if config.MaxAuthTries != 3 {
+		t.Errorf("MaxAuthTries = %d, want 3", config.MaxAuthTries)
+	}
+	if config.Port != 22 {
+		t.Errorf("Port = %d, want 22", config.Port)
+	}
+	if config.X11Forwarding != "yes" {
+		t.Errorf("X11Forwarding = %q, want yes (Match block ignored)", config.X11Forwarding)
+	}
+	if config.PubkeyAuthentication != "yes" || config.PermitEmptyPasswords != "no" {
+		t.Errorf("defaults not applied: %+v", config)
+	}
+	if len(config.ConfigFiles) != 2 {
+		t.Errorf("ConfigFiles = %v, want 2 files", config.ConfigFiles)
+	}
+
+	defaults := ParseSSHConfig(map[string]string{}, nil)
+	if defaults.Present {
+		t.Error("empty config should not be present")
+	}
+	if defaults.Port != 22 || defaults.PermitRootLogin != "prohibit-password" ||
+		defaults.PasswordAuthentication != "yes" || defaults.PubkeyAuthentication != "yes" ||
+		defaults.PermitEmptyPasswords != "no" || defaults.MaxAuthTries != 6 || defaults.X11Forwarding != "no" {
+		t.Errorf("unexpected defaults: %+v", defaults)
+	}
+}
+
+func TestParseSSHConfigMatchOnly(t *testing.T) {
+	main := `/etc/ssh/sshd_config`
+	files := map[string]string{
+		main: `Port 2222
+Match User backup
+    Port 2022
+`,
+	}
+	config := ParseSSHConfig(files, []string{main})
+	if config.Port != 2222 {
+		t.Errorf("Port = %d, want 2222", config.Port)
+	}
+}
+
+func TestParseSSHConfigIgnoresDropInsWithoutInclude(t *testing.T) {
+	main := `/etc/ssh/sshd_config`
+	dropIn := `/etc/ssh/sshd_config.d/50-cloud-init.conf`
+	files := map[string]string{
+		main: `Port 22
+PasswordAuthentication yes
+`,
+		dropIn: `PasswordAuthentication no
+Port 2222
+PermitRootLogin no
+`,
+	}
+
+	config := ParseSSHConfig(files, []string{main, dropIn})
+	if config.PasswordAuthentication != "yes" {
+		t.Errorf("PasswordAuthentication = %q, want yes (drop-in ignored)", config.PasswordAuthentication)
+	}
+	if config.Port != 22 {
+		t.Errorf("Port = %d, want 22 (drop-in ignored)", config.Port)
+	}
+	if config.PermitRootLogin != "prohibit-password" {
+		t.Errorf("PermitRootLogin = %q, want default (drop-in ignored)", config.PermitRootLogin)
+	}
+	if len(config.ConfigFiles) != 1 || config.ConfigFiles[0] != main {
+		t.Errorf("ConfigFiles = %v, want only %s", config.ConfigFiles, main)
+	}
+
+	unmatched := map[string]string{
+		main:   "Include /etc/ssh/other.d/*.conf\nPort 22\n",
+		dropIn: "Port 2222\n",
+	}
+	if config := ParseSSHConfig(unmatched, []string{main, dropIn}); config.Port != 22 {
+		t.Errorf("Port = %d, want 22 (non-matching Include)", config.Port)
+	}
+}
+
+func TestParseDockerInspectJSON(t *testing.T) {
+	raw := []byte(`[
+  {
+    "Id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "Name": "/web",
+    "Image": "sha256:deadbeef",
+    "State": {"Status": "running", "Running": true},
+    "Config": {"Image": "nginx:latest", "User": "root"},
+    "HostConfig": {
+      "Privileged": true,
+      "NetworkMode": "host",
+      "PidMode": "host",
+      "IpcMode": "host",
+      "Binds": ["/var/run/docker.sock:/var/run/docker.sock"]
+    },
+    "Mounts": [
+      {"Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"},
+      {"Source": "/data", "Destination": "/usr/share/nginx/html"}
+    ],
+    "NetworkSettings": {
+      "Ports": {
+        "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}],
+        "443/tcp": [{"HostIp": "::", "HostPort": "8443"}]
+      }
+    }
+  },
+  {
+    "Id": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+    "Name": "/db",
+    "State": {"Status": "running", "Running": true},
+    "Config": {"Image": "postgres:16", "User": "postgres"},
+    "HostConfig": {"NetworkMode": "bridge"},
+    "NetworkSettings": {
+      "Ports": {
+        "5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5432"}]
+      }
+    }
+  }
+]`)
+
+	containers, err := ParseDockerInspectJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseDockerInspectJSON: %v", err)
+	}
+	if len(containers) != 2 {
+		t.Fatalf("got %d containers, want 2", len(containers))
+	}
+
+	web := containers[0]
+	if web.ID != "abcdef012345" {
+		t.Errorf("ID = %q, want 12-char short id", web.ID)
+	}
+	if web.Name != "web" {
+		t.Errorf("Name = %q, want web", web.Name)
+	}
+	if web.Image != "nginx:latest" {
+		t.Errorf("Image = %q, want nginx:latest", web.Image)
+	}
+	if web.State != "running" {
+		t.Errorf("State = %q, want running", web.State)
+	}
+	if web.User != "root" || !web.RunningAsRoot {
+		t.Errorf("user = %q root = %v, want root/true", web.User, web.RunningAsRoot)
+	}
+	if !web.Privileged || !web.DockerSock || !web.HostNetwork || !web.HostPID || !web.HostIPC {
+		t.Errorf("unexpected flags: %+v", web)
+	}
+	if len(web.Mounts) != 2 {
+		t.Errorf("Mounts = %v, want 2", web.Mounts)
+	}
+	if len(web.Ports) != 2 {
+		t.Fatalf("Ports = %+v, want 2", web.Ports)
+	}
+	webPort := findDockerPort(t, web.Ports, 8080)
+	if webPort.ContainerPort != 80 || webPort.Protocol != "tcp" || webPort.HostIP != "0.0.0.0" {
+		t.Errorf("unexpected 8080 binding: %+v", webPort)
+	}
+	if p := findDockerPort(t, web.Ports, 8443); p.ContainerPort != 443 || p.Protocol != "tcp" {
+		t.Errorf("unexpected 8443 binding: %+v", p)
+	}
+
+	db := containers[1]
+	if db.RunningAsRoot {
+		t.Error("postgres container should not be root")
+	}
+	if db.DockerSock || db.Privileged || db.HostNetwork {
+		t.Errorf("unexpected flags: %+v", db)
+	}
+	if p := findDockerPort(t, db.Ports, 5432); p.ContainerPort != 5432 || p.HostIP != "127.0.0.1" {
+		t.Errorf("unexpected 5432 binding: %+v", p)
+	}
+}
+
+func TestParseDockerInspectJSONSummaryShape(t *testing.T) {
+	raw := []byte(`[
+  {
+    "Id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "Names": ["/api"],
+    "Image": "my/api:1",
+    "State": "running",
+    "Status": "Up 2 hours",
+    "Ports": [
+      {"IP": "0.0.0.0", "PrivatePort": 3000, "PublicPort": 3001, "Type": "tcp"}
+    ],
+    "HostConfig": {"NetworkMode": "bridge"}
+  }
+]`)
+
+	containers, err := ParseDockerInspectJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseDockerInspectJSON: %v", err)
+	}
+	if len(containers) != 1 {
+		t.Fatalf("got %d containers, want 1", len(containers))
+	}
+	api := containers[0]
+	if api.Name != "api" || api.Image != "my/api:1" || api.State != "running" {
+		t.Errorf("unexpected summary container: %+v", api)
+	}
+	if !api.RunningAsRoot {
+		t.Error("empty summary user should be treated as root")
+	}
+	if p := findDockerPort(t, api.Ports, 3001); p.ContainerPort != 3000 || p.Protocol != "tcp" {
+		t.Errorf("unexpected port: %+v", p)
+	}
+}
+
+func TestParseDpkgQuery(t *testing.T) {
+	output := "bash\t5.2.15-2ubuntu1\tamd64\tinstall ok installed\n" +
+		"curl\t8.5.0-2ubuntu10.1\tamd64\tinstall ok installed\n" +
+		"old-lib\t1.0\tall\tdeinstall ok config-files\n"
+	packages := ParseDpkgQuery(output)
+	if len(packages) != 2 {
+		t.Fatalf("got %d packages, want 2: %+v", len(packages), packages)
+	}
+	if packages[0].Name != "bash" || packages[0].Version != "5.2.15-2ubuntu1" ||
+		packages[0].Arch != "amd64" || packages[0].Ecosystem != "Ubuntu" || packages[0].Manager != "dpkg" {
+		t.Errorf("unexpected package: %+v", packages[0])
+	}
+}
+
+func TestParseApkList(t *testing.T) {
+	output := "musl-1.2.4-r2\nca-certificates-20230506-r0\nnot a package\n"
+	packages := ParseApkList(output)
+	if len(packages) != 2 {
+		t.Fatalf("got %d packages, want 2: %+v", len(packages), packages)
+	}
+	if packages[1].Name != "ca-certificates" || packages[1].Version != "20230506-r0" {
+		t.Errorf("unexpected apk package: %+v", packages[1])
+	}
+	if packages[0].Ecosystem != "Alpine" || packages[0].Manager != "apk" {
+		t.Errorf("unexpected ecosystem: %+v", packages[0])
+	}
+}
+
+func TestParseRpmQuery(t *testing.T) {
+	output := "openssl\t3.0.7-24.el9\tx86_64\n"
+	packages := ParseRpmQuery(output)
+	if len(packages) != 1 {
+		t.Fatalf("got %d packages, want 1", len(packages))
+	}
+	if packages[0].Name != "openssl" || packages[0].Version != "3.0.7-24.el9" ||
+		packages[0].Arch != "x86_64" || packages[0].Ecosystem != "Red Hat" || packages[0].Manager != "rpm" {
+		t.Errorf("unexpected rpm package: %+v", packages[0])
+	}
+}
+
+func TestRefinePackageEcosystems(t *testing.T) {
+	cases := []struct {
+		distro  string
+		version string
+		want    string
+	}{
+		{"ubuntu", "24.04", "Ubuntu:24.04"},
+		{"debian", "12", "Debian:12"},
+		{"ubuntu", "", "Ubuntu"},
+		{"alpine", "3.20.3", "Alpine:v3.20"},
+		{"alpine", "", "Alpine"},
+		{"rhel", "9.4", "Red Hat"},
+		{"centos", "7", "Red Hat"},
+		{"rocky", "9", "Red Hat"},
+		{"almalinux", "9.3", "Red Hat"},
+		{"", "", ""},
+	}
+	for _, tc := range cases {
+		got := packageEcosystem(tc.distro, tc.version)
+		if got != tc.want {
+			t.Errorf("packageEcosystem(%q, %q) = %q, want %q", tc.distro, tc.version, got, tc.want)
+		}
+	}
+
+	packages := []models.PackageInfo{
+		{Name: "bash", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		{Name: "curl", Ecosystem: "Ubuntu", Manager: "dpkg"},
+	}
+	refined := refinePackageEcosystems(packages, "debian", "12")
+	if refined[0].Ecosystem != "Debian:12" || refined[1].Ecosystem != "Debian:12" {
+		t.Errorf("refined ecosystems = %q/%q, want Debian:12", refined[0].Ecosystem, refined[1].Ecosystem)
+	}
+
+	untouched := refinePackageEcosystems([]models.PackageInfo{{Name: "bash", Ecosystem: "Ubuntu"}}, "freebsd", "14")
+	if untouched[0].Ecosystem != "Ubuntu" {
+		t.Errorf("unknown distro ecosystem = %q, want parser default", untouched[0].Ecosystem)
+	}
+}
+
+func TestParseCertPEM(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	fresh := newSelfSignedCert(t, now.Add(-time.Hour), now.Add(30*24*time.Hour), "example.test", "www.example.test")
+	certs, err := ParseCertPEM(fresh, "/etc/ssl/certs/example.pem", now)
+	if err != nil {
+		t.Fatalf("ParseCertPEM: %v", err)
+	}
+	if len(certs) != 1 {
+		t.Fatalf("got %d certs, want 1", len(certs))
+	}
+	cert := certs[0]
+	if cert.Source != "file" || cert.Target != "/etc/ssl/certs/example.pem" {
+		t.Errorf("source/target = %q/%q", cert.Source, cert.Target)
+	}
+	if !strings.Contains(cert.Subject, "example.test") {
+		t.Errorf("subject = %q", cert.Subject)
+	}
+	if cert.DaysRemaining != 30 {
+		t.Errorf("DaysRemaining = %d, want 30", cert.DaysRemaining)
+	}
+	if !cert.SelfSigned || cert.Expired {
+		t.Errorf("self_signed/expired = %v/%v, want true/false", cert.SelfSigned, cert.Expired)
+	}
+	if len(cert.SANs) != 2 {
+		t.Errorf("SANs = %v, want 2", cert.SANs)
+	}
+
+	expiredPEM := newSelfSignedCert(t, now.Add(-48*time.Hour), now.Add(-24*time.Hour), "expired.test")
+	expired, err := ParseCertPEM(expiredPEM, "expired.pem", now)
+	if err != nil {
+		t.Fatalf("ParseCertPEM expired: %v", err)
+	}
+	if !expired[0].Expired || expired[0].DaysRemaining > 0 {
+		t.Errorf("expired cert: %+v", expired[0])
+	}
+
+	caPEM, leafPEM := newCertChain(t, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	chain, err := ParseCertPEM(append(caPEM, leafPEM...), "chain.pem", now)
+	if err != nil {
+		t.Fatalf("ParseCertPEM chain: %v", err)
+	}
+	if !strings.Contains(chain[0].Subject, "leaf.example.test") {
+		t.Errorf("leaf selection picked %q", chain[0].Subject)
+	}
+
+	if _, err := ParseCertPEM([]byte("not a cert"), "bad.pem", now); err == nil {
+		t.Error("expected error for invalid PEM")
+	}
+}
+
+func TestTLSDialAddress(t *testing.T) {
+	cases := []struct {
+		endpoint string
+		want     string
+	}{
+		{"example.com", "example.com:443"},
+		{"example.com:8443", "example.com:8443"},
+		{"2001:db8::1", "[2001:db8::1]:443"},
+		{"[2001:db8::1]", "[2001:db8::1]:443"},
+		{"[2001:db8::1]:8443", "[2001:db8::1]:8443"},
+		{"::1", "[::1]:443"},
+	}
+	for _, tc := range cases {
+		if got := tlsDialAddress(tc.endpoint); got != tc.want {
+			t.Errorf("tlsDialAddress(%q) = %q, want %q", tc.endpoint, got, tc.want)
+		}
+	}
+}
+
+func TestProbeTLSEndpoint(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+
+	endpoint := strings.TrimPrefix(server.URL, "https://")
+	now := time.Now().UTC()
+	info := ProbeTLSEndpoint(context.Background(), endpoint, now)
+	if info.Error != "" {
+		t.Fatalf("probe error: %s", info.Error)
+	}
+	if info.Source != "probe" || info.Target != endpoint {
+		t.Errorf("source/target = %q/%q, want probe/%q", info.Source, info.Target, endpoint)
+	}
+	if info.Subject == "" || info.Issuer == "" {
+		t.Errorf("missing subject/issuer: %+v", info)
+	}
+	if !info.NotAfter.After(now) {
+		t.Errorf("NotAfter = %v, want after %v", info.NotAfter, now)
+	}
+}
+
+func TestCollectAllNonNilSlices(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond})
+	if facts.Host.IPs == nil {
+		t.Error("Host.IPs is nil")
+	}
+	if facts.Ports == nil {
+		t.Error("Ports is nil")
+	}
+	if facts.Firewall.Rules == nil {
+		t.Error("Firewall.Rules is nil")
+	}
+	if facts.Docker.Containers == nil {
+		t.Error("Docker.Containers is nil")
+	}
+	if facts.Packages == nil {
+		t.Error("Packages is nil")
+	}
+	if facts.TLSCerts == nil {
+		t.Error("TLSCerts is nil")
+	}
+	if len(facts.Collectors) != 7 {
+		t.Errorf("got %d collector statuses, want 7", len(facts.Collectors))
+	}
+}
+
+func newSelfSignedCert(t *testing.T, notBefore, notAfter time.Time, dnsNames ...string) []byte {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:              dnsNames,
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func newCertChain(t *testing.T, notBefore, notAfter time.Time) (caPEM, leafPEM []byte) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ca key: %v", err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create ca certificate: %v", err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate leaf key: %v", err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(11),
+		Subject:               pkix.Name{CommonName: "leaf.example.test"},
+		DNSNames:              []string{"leaf.example.test"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf certificate: %v", err)
+	}
+
+	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	leafPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	return caPEM, leafPEM
+}
+
+func findSocket(t *testing.T, sockets []models.ListeningSocket, protocol, bind string, port int) models.ListeningSocket {
+	t.Helper()
+	for _, socket := range sockets {
+		if socket.Protocol == protocol && socket.BindAddress == bind && socket.Port == port {
+			return socket
+		}
+	}
+	t.Fatalf("socket %s %s:%d not found in %+v", protocol, bind, port, sockets)
+	return models.ListeningSocket{}
+}
+
+func findRule(t *testing.T, rules []models.FirewallRule, port string) models.FirewallRule {
+	t.Helper()
+	for _, rule := range rules {
+		if rule.Port == port {
+			return rule
+		}
+	}
+	t.Fatalf("rule for port %s not found in %+v", port, rules)
+	return models.FirewallRule{}
+}
+
+func findDockerPort(t *testing.T, ports []models.DockerPortBinding, hostPort int) models.DockerPortBinding {
+	t.Helper()
+	for _, port := range ports {
+		if port.HostPort == hostPort {
+			return port
+		}
+	}
+	t.Fatalf("host port %d not found in %+v", hostPort, ports)
+	return models.DockerPortBinding{}
+}

@@ -1,0 +1,426 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+)
+
+const (
+	usageText        = "usage: vulnfrog-agent <version|scan|run> [flags]"
+	defaultStateFile = "/var/lib/vulnfrog/agent.token"
+)
+
+func main() {
+	os.Exit(runCLI(os.Args[1:]))
+}
+
+func runCLI(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, usageText)
+		return 2
+	}
+	switch args[0] {
+	case "version":
+		return cmdVersion(args[1:])
+	case "scan":
+		return cmdScan(args[1:])
+	case "run":
+		return cmdRun(args[1:])
+	case "help", "-h", "--help":
+		fmt.Println(usageText)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n%s\n", args[0], usageText)
+		return 2
+	}
+}
+
+func cmdVersion(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintln(os.Stderr, usageText)
+		return 2
+	}
+	fmt.Printf("vulnfrog-agent %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+	return 0
+}
+
+func cmdScan(args []string) int {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configPath := fs.String("config", "", "path to agent config file")
+	jsonOut := fs.Bool("json", false, "print collected facts as JSON")
+	submit := fs.Bool("submit", false, "submit the snapshot to the hub")
+	hub := fs.String("hub", "", "hub base URL")
+	token := fs.String("token", "", "agent token")
+	enroll := fs.String("enroll", "", "enrollment token")
+	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
+	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg, err := config.LoadAgentConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	overlayFlags(fs, &cfg, *hub, *token, *enroll, *dockerSocket)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	facts := collectFacts(ctx, cfg)
+
+	if *jsonOut || !*submit {
+		if err := printJSON(facts); err != nil {
+			fmt.Fprintf(os.Stderr, "encode facts: %v\n", err)
+			return 1
+		}
+	}
+
+	if !*submit {
+		return 0
+	}
+
+	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	if client.Token == "" {
+		if cfg.EnrollmentToken == "" {
+			fmt.Fprintln(os.Stderr, "submit requires an agent token (--token or agent_token in config) or --enroll")
+			return 1
+		}
+		enrolled, err := client.Enroll(ctx, enrollRequest(facts.Host, cfg.EnrollmentToken, cfg.Tags))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+			return 1
+		}
+		if enrolled.AgentToken == "" {
+			fmt.Fprintln(os.Stderr, "enroll: hub returned an empty agent token")
+			return 1
+		}
+		client.Token = enrolled.AgentToken
+		fmt.Fprintf(summaryWriter(*jsonOut), "enrolled host %s\n", enrolled.HostID)
+		if *stateFile != "" {
+			if err := saveAgentToken(*stateFile, enrolled.AgentToken); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: persist agent token to %s: %v\n", *stateFile, err)
+			}
+		}
+	}
+
+	resp, err := client.SubmitSnapshot(ctx, SnapshotRequest{
+		CollectedAt: time.Now().UTC(),
+		Facts:       facts,
+		Tags:        cfg.Tags,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "submit snapshot: %v\n", err)
+		return 1
+	}
+	printSnapshotSummary(summaryWriter(*jsonOut), resp)
+	return 0
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configPath := fs.String("config", "", "path to agent config file")
+	hub := fs.String("hub", "", "hub base URL")
+	token := fs.String("token", "", "agent token")
+	enroll := fs.String("enroll", "", "enrollment token")
+	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	interval := fs.Duration("interval", 5*time.Minute, "scan interval")
+	heartbeat := fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
+	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
+	var tlsPaths, tlsEndpoints stringList
+	fs.Var(&tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
+	fs.Var(&tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg, err := config.LoadAgentConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	set := setFlags(fs)
+	if set["hub"] {
+		cfg.HubURL = *hub
+	}
+	if set["token"] {
+		cfg.AgentToken = *token
+	}
+	if set["enroll"] {
+		cfg.EnrollmentToken = *enroll
+	}
+	if set["interval"] {
+		cfg.Interval = *interval
+	}
+	if set["heartbeat"] {
+		cfg.Heartbeat = *heartbeat
+	}
+	if set["docker-socket"] {
+		cfg.DockerSocket = *dockerSocket
+	}
+	if set["tls-paths"] {
+		cfg.TLSPaths = []string(tlsPaths)
+	}
+	if set["tls-endpoints"] {
+		cfg.TLSEndpoints = []string(tlsEndpoints)
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = 5 * time.Minute
+	}
+	if cfg.Heartbeat <= 0 {
+		cfg.Heartbeat = 60 * time.Second
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := resolveAgentToken(ctx, &cfg, *stateFile); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	return runDaemon(ctx, cfg)
+}
+
+func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
+	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	start := time.Now()
+	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, heartbeat %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.Heartbeat)
+
+	if resp, err := scanAndSubmit(ctx, cfg, client); err != nil {
+		log.Printf("initial snapshot: %v", err)
+	} else {
+		log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
+	}
+
+	heartbeatTicker := time.NewTicker(cfg.Heartbeat)
+	defer heartbeatTicker.Stop()
+	scanTicker := time.NewTicker(cfg.Interval)
+	defer scanTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("shutting down")
+			return 0
+		case <-heartbeatTicker.C:
+			req := HeartbeatRequest{
+				AgentVersion:  version.Version,
+				UptimeSeconds: int64(time.Since(start).Seconds()),
+			}
+			if err := withRetry(ctx, func() error {
+				_, err := client.Heartbeat(ctx, req)
+				return err
+			}); err != nil {
+				log.Printf("heartbeat: %v", err)
+			}
+		case <-scanTicker.C:
+			if resp, err := scanAndSubmit(ctx, cfg, client); err != nil {
+				log.Printf("snapshot: %v", err)
+			} else {
+				log.Printf("snapshot %s submitted (posture %d)", resp.SnapshotID, resp.PostureScore)
+			}
+		}
+	}
+}
+
+func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile string) error {
+	if cfg.AgentToken != "" {
+		return nil
+	}
+	if stateFile != "" {
+		stored, err := loadAgentToken(stateFile)
+		if err != nil {
+			log.Printf("warning: read state file %s: %v", stateFile, err)
+		} else if stored != "" {
+			cfg.AgentToken = stored
+			return nil
+		}
+	}
+	if cfg.EnrollmentToken == "" {
+		return fmt.Errorf("no agent token: pass --token, set agent_token in config, provide an existing state file at %s, or pass --enroll", stateFile)
+	}
+
+	host, err := collectors.CollectHost(ctx)
+	if err != nil {
+		return fmt.Errorf("collect host metadata: %w", err)
+	}
+	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	var enrolled EnrollResponse
+	if err := withRetry(ctx, func() error {
+		resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
+		if err != nil {
+			return err
+		}
+		enrolled = resp
+		return nil
+	}); err != nil {
+		return fmt.Errorf("enroll: %w", err)
+	}
+	if enrolled.AgentToken == "" {
+		return errors.New("enroll: hub returned an empty agent token")
+	}
+	cfg.AgentToken = enrolled.AgentToken
+	log.Printf("enrolled host %s", enrolled.HostID)
+
+	if stateFile == "" {
+		return nil
+	}
+	if err := saveAgentToken(stateFile, enrolled.AgentToken); err != nil {
+		log.Printf("warning: persist agent token to %s: %v", stateFile, err)
+	}
+	return nil
+}
+
+func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client) (SnapshotResponse, error) {
+	facts := collectFacts(ctx, cfg)
+	var resp SnapshotResponse
+	err := withRetry(ctx, func() error {
+		result, err := client.SubmitSnapshot(ctx, SnapshotRequest{
+			CollectedAt: time.Now().UTC(),
+			Facts:       facts,
+			Tags:        cfg.Tags,
+		})
+		if err != nil {
+			return err
+		}
+		resp = result
+		return nil
+	})
+	return resp, err
+}
+
+func withRetry(ctx context.Context, fn func() error) error {
+	const attempts = 3
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || i == attempts-1 || !isRetryable(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(i+1) * time.Second):
+		}
+	}
+	return err
+}
+
+func collectFacts(ctx context.Context, cfg config.AgentConfig) models.SnapshotFacts {
+	return collectors.CollectAll(ctx, collectors.Options{
+		DockerSocket: cfg.DockerSocket,
+		TLSPaths:     cfg.TLSPaths,
+		TLSEndpoints: cfg.TLSEndpoints,
+	})
+}
+
+func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[string]string) EnrollRequest {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	if host.IPs == nil {
+		host.IPs = []string{}
+	}
+	return EnrollRequest{
+		EnrollmentToken: enrollmentToken,
+		Hostname:        host.Hostname,
+		OS:              host.OS,
+		Distro:          host.Distro,
+		DistroVersion:   host.DistroVersion,
+		Kernel:          host.Kernel,
+		Arch:            host.Arch,
+		AgentVersion:    version.Version,
+		IPs:             host.IPs,
+		Tags:            tags,
+	}
+}
+
+func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string) {
+	set := setFlags(fs)
+	if set["hub"] {
+		cfg.HubURL = hub
+	}
+	if set["token"] {
+		cfg.AgentToken = token
+	}
+	if set["enroll"] {
+		cfg.EnrollmentToken = enroll
+	}
+	if set["docker-socket"] {
+		cfg.DockerSocket = dockerSocket
+	}
+}
+
+func setFlags(fs *flag.FlagSet) map[string]bool {
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		set[f.Name] = true
+	})
+	return set
+}
+
+func printJSON(facts models.SnapshotFacts) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(facts)
+}
+
+func summaryWriter(jsonOut bool) io.Writer {
+	if jsonOut {
+		return os.Stderr
+	}
+	return os.Stdout
+}
+
+func printSnapshotSummary(w io.Writer, resp SnapshotResponse) {
+	fmt.Fprintf(w, "snapshot %s submitted (host %s)\n", resp.SnapshotID, resp.HostID)
+	fmt.Fprintf(w, "posture score: %d\n", resp.PostureScore)
+	fmt.Fprintf(w, "findings: critical=%d high=%d medium=%d low=%d info=%d\n",
+		resp.FindingCounts.Critical,
+		resp.FindingCounts.High,
+		resp.FindingCounts.Medium,
+		resp.FindingCounts.Low,
+		resp.FindingCounts.Info,
+	)
+	fmt.Fprintf(w, "drift events: %d\n", resp.DriftCount)
+}
+
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(value string) error {
+	for _, part := range strings.Split(value, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}

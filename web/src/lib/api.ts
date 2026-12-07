@@ -1,0 +1,161 @@
+import type {
+  AlertChannel,
+  AlertEvent,
+  APIKey,
+  AttackSurfaceEntry,
+  AuthStatus,
+  CreateAPIKeyResponse,
+  CreateEnrollmentTokenResponse,
+  DriftEvent,
+  EnrollmentToken,
+  Finding,
+  FleetOverview,
+  Host,
+  HostDetailResponse,
+  Policy,
+  Severity,
+  FindingStatus,
+  FindingCategory,
+  AlertChannelType,
+} from './types'
+
+export class APIError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, {
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    })
+  } catch {
+    throw new APIError(0, 'Cannot reach Vulnfrog hub — make sure vulnfrog-hub is running.')
+  }
+  const text = await res.text()
+  const data = text ? JSON.parse(text) : null
+  if (!res.ok) {
+    const msg = data?.error || data?.message || `Request failed (${res.status})`
+    throw new APIError(res.status, msg)
+  }
+  return data as T
+}
+
+export const api = {
+  authStatus: () => request<AuthStatus>('/api/v1/auth/status'),
+  setupAdmin: (email: string, password: string) =>
+    request<{ user: AuthStatus['user'] }>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  login: (email: string, password: string) =>
+    request<{ user: AuthStatus['user'] }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+
+  overview: () => request<FleetOverview>('/api/v1/overview'),
+
+  listHosts: () => request<{ hosts: Host[] }>('/api/v1/hosts'),
+  getHostDetail: (id: string) => request<HostDetailResponse>(`/api/v1/hosts/${encodeURIComponent(id)}`),
+  getHostDrift: (id: string) => request<{ drift: DriftEvent[] }>(`/api/v1/hosts/${encodeURIComponent(id)}/drift`),
+  deleteHost: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  attackSurface: (params?: { host_id?: string; severity?: string; q?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    if (params?.severity) qs.set('severity', params.severity)
+    if (params?.q) qs.set('q', params.q)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ entries: AttackSurfaceEntry[] }>(`/api/v1/attack-surface${suffix}`)
+  },
+
+  listFindings: (params?: {
+    host_id?: string
+    severity?: Severity | ''
+    status?: FindingStatus | ''
+    category?: FindingCategory | ''
+    q?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.host_id) qs.set('host_id', params.host_id)
+    if (params?.severity) qs.set('severity', params.severity)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.category) qs.set('category', params.category)
+    if (params?.q) qs.set('q', params.q)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ findings: Finding[] }>(`/api/v1/findings${suffix}`)
+  },
+
+  suppressFinding: (fingerprint: string, reason: string, hostId?: string, expiresHours?: number) =>
+    request<{ ok: boolean }>('/api/v1/findings/suppress', {
+      method: 'POST',
+      body: JSON.stringify({
+        fingerprint,
+        reason,
+        host_id: hostId || '',
+        expires_hours: expiresHours || 0,
+      }),
+    }),
+
+  unsuppressFinding: (fingerprint: string) =>
+    request<{ ok: boolean }>('/api/v1/findings/unsuppress', {
+      method: 'POST',
+      body: JSON.stringify({ fingerprint }),
+    }),
+
+  listEnrollmentTokens: () => request<{ tokens: EnrollmentToken[] }>('/api/v1/enrollment-tokens'),
+  createEnrollmentToken: (label: string, ttlHours = 24) =>
+    request<CreateEnrollmentTokenResponse>('/api/v1/enrollment-tokens', {
+      method: 'POST',
+      body: JSON.stringify({ label, ttl_hours: ttlHours }),
+    }),
+
+  listAlertChannels: () => request<{ channels: AlertChannel[] }>('/api/v1/alert-channels'),
+  upsertAlertChannel: (channel: {
+    id?: string
+    name: string
+    type: AlertChannelType
+    enabled: boolean
+    min_severity: Severity
+    config: Record<string, string>
+  }) =>
+    request<{ channel: AlertChannel }>('/api/v1/alert-channels', {
+      method: 'POST',
+      body: JSON.stringify(channel),
+    }),
+  deleteAlertChannel: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/alert-channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testAlertChannel: (id: string) =>
+    request<{ ok: boolean; error?: string }>(`/api/v1/alert-channels/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  listAlertEvents: () => request<{ events: AlertEvent[] }>('/api/v1/alert-events'),
+
+  getPolicy: () => request<{ policy: Policy }>('/api/v1/policy'),
+  updatePolicy: (policy: Partial<Policy>) =>
+    request<{ policy: Policy }>('/api/v1/policy', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+
+  listAPIKeys: () => request<{ api_keys: APIKey[] }>('/api/v1/api-keys'),
+  createAPIKey: (name: string, scopes: string[]) =>
+    request<CreateAPIKeyResponse>('/api/v1/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name, scopes }),
+    }),
+  deleteAPIKey: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+}

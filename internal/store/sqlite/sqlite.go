@@ -1,0 +1,1488 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+	sqlite3 "modernc.org/sqlite"
+)
+
+const sqlTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+const pragmaQuery = "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+
+var pragmas = []string{
+	"PRAGMA journal_mode=WAL",
+	"PRAGMA foreign_keys=ON",
+	"PRAGMA busy_timeout=5000",
+	"PRAGMA synchronous=NORMAL",
+}
+
+var _ store.Store = (*SQLiteStore)(nil)
+
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+func Open(path string) (*SQLiteStore, error) {
+	if path == "" {
+		return nil, fmt.Errorf("sqlite: empty database path")
+	}
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	db, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	for _, pragma := range pragmas {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+
+	s := &SQLiteStore{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.bootstrap(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func buildDSN(path string) string {
+	if path == ":memory:" {
+		return "file:" + id.New("mem") + "?mode=memory&cache=shared&" + pragmaQuery
+	}
+	if strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		return path + sep + pragmaQuery
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	return u.String() + "?" + pragmaQuery
+}
+
+func (s *SQLiteStore) bootstrap(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+		models.DefaultWorkspaceID, "Default", formatTime(now)); err != nil {
+		return err
+	}
+	p := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), formatTime(p.UpdatedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
+
+func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) error {
+	if ws.ID == "" {
+		ws.ID = id.New("ws")
+	}
+	if ws.CreatedAt.IsZero() {
+		ws.CreatedAt = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+		ws.ID, ws.Name, formatTime(ws.CreatedAt)); err != nil {
+		return err
+	}
+	p := models.DefaultPolicy(ws.ID)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), formatTime(p.UpdatedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) GetWorkspace(ctx context.Context, workspaceID string) (*models.Workspace, error) {
+	var ws models.Workspace
+	var createdAt string
+	err := s.db.QueryRowContext(ctx, `SELECT id, name, created_at FROM workspaces WHERE id = ?`, workspaceID).
+		Scan(&ws.ID, &ws.Name, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ws.CreatedAt = parseTime(createdAt)
+	return &ws, nil
+}
+
+func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
+	var p models.Policy
+	var severity, updatedAt string
+	var osv int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at FROM policies WHERE workspace_id = ?`,
+		workspaceID).
+		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.MinAlertSeverity = models.Severity(severity)
+	p.EnableOSV = osv != 0
+	p.UpdatedAt = parseTime(updatedAt)
+	return &p, nil
+}
+
+func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) error {
+	if policy.UpdatedAt.IsZero() {
+		policy.UpdatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(workspace_id) DO UPDATE SET
+			min_alert_severity = excluded.min_alert_severity,
+			alert_cooldown_minutes = excluded.alert_cooldown_minutes,
+			cert_warn_days = excluded.cert_warn_days,
+			cert_high_days = excluded.cert_high_days,
+			heartbeat_offline_mins = excluded.heartbeat_offline_mins,
+			enable_osv = excluded.enable_osv,
+			updated_at = excluded.updated_at`,
+		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), formatTime(policy.UpdatedAt))
+	return err
+}
+
+func (s *SQLiteStore) CountUsers(ctx context.Context, workspaceID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&n)
+	return n, err
+}
+
+func (s *SQLiteStore) CreateUser(ctx context.Context, user models.User) error {
+	if user.ID == "" {
+		user.ID = id.New("usr")
+	}
+	if user.CreatedAt.IsZero() {
+		user.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO users(id, workspace_id, email, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, formatTime(user.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error) {
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE workspace_id = ? AND email = ?`, workspaceID, email)
+}
+
+func (s *SQLiteStore) GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error) {
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE workspace_id = ? AND id = ?`, workspaceID, userID)
+}
+
+func (s *SQLiteStore) getUser(ctx context.Context, query string, args ...any) (*models.User, error) {
+	var u models.User
+	var createdAt string
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = parseTime(createdAt)
+	return &u, nil
+}
+
+func (s *SQLiteStore) CreateAPIKey(ctx context.Context, key models.APIKey) error {
+	if key.ID == "" {
+		key.ID = id.New("key")
+	}
+	if key.CreatedAt.IsZero() {
+		key.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO api_keys(id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		key.ID, key.WorkspaceID, key.Name, key.KeyHash, key.KeyPrefix, encodeStrings(key.Scopes), timePtrParam(key.LastUsedAt), timePtrParam(key.ExpiresAt), formatTime(key.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) ListAPIKeys(ctx context.Context, workspaceID string) ([]models.APIKey, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`,
+		workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := []models.APIKey{}
+	for rows.Next() {
+		var k models.APIKey
+		var scopes, createdAt string
+		var lastUsed, expires sql.NullString
+		if err := rows.Scan(&k.ID, &k.WorkspaceID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt); err != nil {
+			return nil, err
+		}
+		k.Scopes = decodeStrings(scopes)
+		k.LastUsedAt = parseNullTime(lastUsed)
+		k.ExpiresAt = parseNullTime(expires)
+		k.CreatedAt = parseTime(createdAt)
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
+func (s *SQLiteStore) GetAPIKeyByHash(ctx context.Context, keyHash string) (*models.APIKey, error) {
+	var k models.APIKey
+	var scopes, createdAt string
+	var lastUsed, expires sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE key_hash = ? AND key_hash <> ''`,
+		keyHash).
+		Scan(&k.ID, &k.WorkspaceID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	k.Scopes = decodeStrings(scopes)
+	k.LastUsedAt = parseNullTime(lastUsed)
+	k.ExpiresAt = parseNullTime(expires)
+	k.CreatedAt = parseTime(createdAt)
+	return &k, nil
+}
+
+func (s *SQLiteStore) TouchAPIKey(ctx context.Context, workspaceID, keyID string, usedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE api_keys SET last_used_at = ? WHERE workspace_id = ? AND id = ?`,
+		formatTime(usedAt), workspaceID, keyID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) DeleteAPIKey(ctx context.Context, workspaceID, keyID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM api_keys WHERE workspace_id = ? AND id = ?`, workspaceID, keyID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) CreateEnrollmentToken(ctx context.Context, token models.EnrollmentToken) error {
+	if token.ID == "" {
+		token.ID = id.New("enr")
+	}
+	if token.CreatedAt.IsZero() {
+		token.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO enrollment_tokens(id, workspace_id, label, token_hash, token_prefix, expires_at, used_at, used_by_host, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		token.ID, token.WorkspaceID, token.Label, token.TokenHash, token.TokenPrefix, formatTime(token.ExpiresAt), timePtrParam(token.UsedAt), token.UsedByHost, formatTime(token.CreatedAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) ListEnrollmentTokens(ctx context.Context, workspaceID string) ([]models.EnrollmentToken, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, workspace_id, label, token_hash, token_prefix, expires_at, used_at, used_by_host, created_at FROM enrollment_tokens WHERE workspace_id = ? ORDER BY created_at DESC`,
+		workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tokens := []models.EnrollmentToken{}
+	for rows.Next() {
+		t, err := scanEnrollmentToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		tokens = append(tokens, t)
+	}
+	return tokens, rows.Err()
+}
+
+func (s *SQLiteStore) GetEnrollmentTokenByHash(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, workspace_id, label, token_hash, token_prefix, expires_at, used_at, used_by_host, created_at FROM enrollment_tokens WHERE token_hash = ?`,
+		tokenHash)
+	t, err := scanEnrollmentToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *SQLiteStore) MarkEnrollmentTokenUsed(ctx context.Context, workspaceID, tokenID, hostID string, usedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE enrollment_tokens SET used_at = ?, used_by_host = ? WHERE workspace_id = ? AND id = ? AND used_at IS NULL`,
+		formatTime(usedAt), hostID, workspaceID, tokenID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM enrollment_tokens WHERE workspace_id = ? AND id = ?`, workspaceID, tokenID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists > 0 {
+		return store.ErrConflict
+	}
+	return store.ErrNotFound
+}
+
+func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
+	if host.ID == "" {
+		host.ID = id.New("hst")
+	}
+	if host.CreatedAt.IsZero() {
+		host.CreatedAt = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, last_heartbeat_at, last_snapshot_at, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			hostname = excluded.hostname,
+			os = excluded.os,
+			distro = excluded.distro,
+			distro_version = excluded.distro_version,
+			kernel = excluded.kernel,
+			arch = excluded.arch,
+			uptime_seconds = excluded.uptime_seconds,
+			ips_json = excluded.ips_json,
+			agent_version = excluded.agent_version,
+			agent_token_hash = excluded.agent_token_hash,
+			tags_json = excluded.tags_json,
+			status = excluded.status,
+			posture_score = excluded.posture_score,
+			finding_counts_json = excluded.finding_counts_json,
+			latest_snapshot_id = excluded.latest_snapshot_id,
+			last_heartbeat_at = excluded.last_heartbeat_at,
+			last_snapshot_at = excluded.last_snapshot_at
+		 WHERE hosts.workspace_id = excluded.workspace_id`,
+		host.ID, host.WorkspaceID, host.Hostname, host.OS, host.Distro, host.DistroVersion, host.Kernel, host.Arch, host.UptimeSeconds,
+		encodeStrings(host.IPs), host.AgentVersion, host.AgentTokenHash, encodeStringMap(host.Tags), string(host.Status), host.PostureScore,
+		encodeJSON(host.FindingCounts), host.LatestSnapshotID, timeParam(host.LastHeartbeatAt), timePtrParam(host.LastSnapshotAt), formatTime(host.CreatedAt))
+	if err != nil {
+		return mapConflict(err)
+	}
+	return conflictIfUnchanged(res)
+}
+
+func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+	h, err := scanHost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+hostColumns+` FROM hosts WHERE agent_token_hash = ? AND agent_token_hash <> ''`, tokenHash)
+	h, err := scanHost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? ORDER BY hostname COLLATE NOCASE ASC, created_at ASC`,
+		workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hosts := []models.Host{}
+	for rows.Next() {
+		h, err := scanHost(rows)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE hosts SET last_heartbeat_at = ?, status = ? WHERE workspace_id = ? AND id = ?`,
+		formatTime(at), string(status), workspaceID, hostID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) error {
+	if snap.ID == "" {
+		snap.ID = id.New("snap")
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+	normalizeFacts(&snap.Facts)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
+		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), encodeJSON(snap.Facts))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID string) (*models.Snapshot, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+snapshotColumns+` FROM snapshots WHERE workspace_id = ? AND id = ?`, workspaceID, snapshotID)
+	snap, err := scanSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func (s *SQLiteStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+snapshotColumns+` FROM snapshots WHERE workspace_id = ? AND host_id = ? ORDER BY collected_at DESC, created_at DESC LIMIT 1`,
+		workspaceID, hostID)
+	snap, err := scanSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func (s *SQLiteStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error) {
+	query := `SELECT ` + snapshotColumns + ` FROM snapshots WHERE workspace_id = ? AND host_id = ? ORDER BY collected_at DESC, created_at DESC`
+	args := []any{workspaceID, hostID}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	snaps := []models.Snapshot{}
+	for rows.Next() {
+		snap, err := scanSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		snaps = append(snaps, snap)
+	}
+	return snaps, rows.Err()
+}
+
+func (s *SQLiteStore) ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error) {
+	now = now.UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	type existingFinding struct {
+		id        string
+		firstSeen time.Time
+		status    models.FindingStatus
+	}
+	existing := map[string]existingFinding{}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, fingerprint, first_seen_at, status FROM findings WHERE workspace_id = ? AND host_id = ?`,
+		workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id, fingerprint, firstSeen, status string
+		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		existing[fingerprint] = existingFinding{id: id, firstSeen: parseTime(firstSeen), status: models.FindingStatus(status)}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sups, err := loadActiveSuppressions(ctx, tx, workspaceID, now)
+	if err != nil {
+		return nil, err
+	}
+	suppressionFor := suppressionMatcher(sups, hostID)
+
+	findings = dedupeFindingsByFingerprint(findings)
+	out := make([]models.Finding, len(findings))
+	incoming := make(map[string]bool, len(findings))
+	for i, f := range findings {
+		f.WorkspaceID = workspaceID
+		f.HostID = hostID
+		f.LastSeenAt = now
+		f.ResolvedAt = nil
+		f.Suppression = nil
+		if f.Evidence == nil {
+			f.Evidence = map[string]any{}
+		}
+		if f.ToxicFactors == nil {
+			f.ToxicFactors = []string{}
+		}
+		if f.CVEIDs == nil {
+			f.CVEIDs = []string{}
+		}
+
+		if ex, ok := existing[f.Fingerprint]; ok {
+			f.ID = ex.id
+			f.FirstSeenAt = ex.firstSeen
+		} else {
+			if f.ID == "" {
+				f.ID = id.New("fnd")
+			}
+			f.FirstSeenAt = now
+		}
+
+		if sup, ok := suppressionFor(f.Fingerprint); ok {
+			supCopy := sup
+			f.Status = models.FindingStatusSuppressed
+			f.Suppression = &supCopy
+		} else {
+			f.Status = models.FindingStatusOpen
+		}
+
+		if _, ok := existing[f.Fingerprint]; ok {
+			if err := updateFinding(ctx, tx, f); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := insertFinding(ctx, tx, f); err != nil {
+				return nil, err
+			}
+		}
+		out[i] = f
+		incoming[f.Fingerprint] = true
+	}
+
+	for fingerprint, ex := range existing {
+		if incoming[fingerprint] {
+			continue
+		}
+		if ex.status != models.FindingStatusOpen && ex.status != models.FindingStatusSuppressed {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE findings SET status = ?, resolved_at = ? WHERE workspace_id = ? AND host_id = ? AND fingerprint = ?`,
+			string(models.FindingStatusResolved), formatTime(now), workspaceID, hostID, fingerprint); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ?`
+	args := []any{workspaceID}
+
+	if filter.HostID != "" {
+		query += ` AND f.host_id = ?`
+		args = append(args, filter.HostID)
+	}
+	if filter.Severity != "" {
+		query += ` AND f.severity = ?`
+		args = append(args, string(filter.Severity))
+	}
+	if filter.Status != "" {
+		query += ` AND f.status = ?`
+		args = append(args, string(filter.Status))
+	}
+	if filter.Category != "" {
+		query += ` AND f.category = ?`
+		args = append(args, string(filter.Category))
+	}
+	if filter.Query != "" {
+		q := strings.ToLower(filter.Query)
+		query += ` AND (instr(lower(f.title), ?) > 0 OR instr(lower(f.description), ?) > 0 OR instr(lower(f.rule_id), ?) > 0 OR instr(lower(f.service), ?) > 0 OR instr(lower(f.fingerprint), ?) > 0 OR instr(lower(f.cve_ids_json), ?) > 0)`
+		args = append(args, q, q, q, q, q, q)
+	}
+
+	query += ` ORDER BY CASE f.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END DESC, f.last_seen_at DESC`
+	if filter.Limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, filter.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	findings := []models.Finding{}
+	for rows.Next() {
+		f, err := scanFinding(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		findings = append(findings, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sups, err := loadActiveSuppressions(ctx, s.db, workspaceID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	attachSuppressions(findings, sups)
+	return findings, nil
+}
+
+func (s *SQLiteStore) GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error) {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.id = ?`,
+		workspaceID, findingID)
+	return s.findingWithSuppression(ctx, row, workspaceID)
+}
+
+func (s *SQLiteStore) GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error) {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.fingerprint = ? ORDER BY f.last_seen_at DESC LIMIT 1`,
+		workspaceID, fingerprint)
+	return s.findingWithSuppression(ctx, row, workspaceID)
+}
+
+func (s *SQLiteStore) expireStaleSuppressions(ctx context.Context, workspaceID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE findings SET status = ? WHERE workspace_id = ? AND status = ? AND NOT EXISTS (
+			SELECT 1 FROM suppressions sup
+			WHERE sup.workspace_id = findings.workspace_id
+			  AND sup.fingerprint = findings.fingerprint
+			  AND (sup.host_id = '' OR sup.host_id = findings.host_id)
+			  AND (sup.expires_at IS NULL OR sup.expires_at > ?)
+		)`,
+		string(models.FindingStatusOpen), workspaceID, string(models.FindingStatusSuppressed), formatTime(time.Now().UTC()))
+	return err
+}
+
+func (s *SQLiteStore) findingWithSuppression(ctx context.Context, row *sql.Row, workspaceID string) (*models.Finding, error) {
+	f, err := scanFinding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sups, err := loadActiveSuppressions(ctx, s.db, workspaceID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	list := []models.Finding{f}
+	attachSuppressions(list, sups)
+	return &list[0], nil
+}
+
+func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppression) error {
+	now := time.Now().UTC()
+	if sup.ID == "" {
+		sup.ID = id.New("sup")
+	}
+	if sup.CreatedAt.IsZero() {
+		sup.CreatedAt = now
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(workspace_id, fingerprint) DO UPDATE SET
+			host_id = excluded.host_id,
+			reason = excluded.reason,
+			created_by = excluded.created_by,
+			expires_at = excluded.expires_at`,
+		sup.ID, sup.WorkspaceID, sup.HostID, sup.Fingerprint, sup.Reason, sup.CreatedBy, timePtrParam(sup.ExpiresAt), formatTime(sup.CreatedAt))
+	if err != nil {
+		return mapConflict(err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE findings SET status = ? WHERE workspace_id = ? AND fingerprint = ? AND status = ?`,
+		string(models.FindingStatusOpen), sup.WorkspaceID, sup.Fingerprint, string(models.FindingStatusSuppressed)); err != nil {
+		return err
+	}
+
+	if sup.ExpiresAt == nil || sup.ExpiresAt.After(now) {
+		query := `UPDATE findings SET status = ? WHERE workspace_id = ? AND fingerprint = ? AND status <> ?`
+		args := []any{string(models.FindingStatusSuppressed), sup.WorkspaceID, sup.Fingerprint, string(models.FindingStatusResolved)}
+		if sup.HostID != "" {
+			query += ` AND host_id = ?`
+			args = append(args, sup.HostID)
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) ListSuppressions(ctx context.Context, workspaceID string) ([]models.Suppression, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? ORDER BY created_at DESC`,
+		workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	sups := []models.Suppression{}
+	for rows.Next() {
+		sup, err := scanSuppression(rows)
+		if err != nil {
+			return nil, err
+		}
+		sups = append(sups, sup)
+	}
+	return sups, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteSuppressionByFingerprint(ctx context.Context, workspaceID, fingerprint string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, workspaceID, fingerprint); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE findings SET status = ?, resolved_at = NULL WHERE workspace_id = ? AND fingerprint = ? AND status = ?`,
+		string(models.FindingStatusOpen), workspaceID, fingerprint, string(models.FindingStatusSuppressed)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) CreateDriftEvents(ctx context.Context, events []models.DriftEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, ev := range events {
+		if ev.ID == "" {
+			ev.ID = id.New("drift")
+		}
+		if ev.CreatedAt.IsZero() {
+			ev.CreatedAt = time.Now().UTC()
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO drift_events(id, workspace_id, host_id, prev_snapshot_id, curr_snapshot_id, kind, severity, title, detail, metadata_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ev.ID, ev.WorkspaceID, ev.HostID, ev.PrevSnapshotID, ev.CurrSnapshotID, ev.Kind, string(ev.Severity), ev.Title, ev.Detail, encodeAnyMap(ev.Metadata), formatTime(ev.CreatedAt)); err != nil {
+			return mapConflict(err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error) {
+	query := `SELECT ` + driftColumns + `, COALESCE(h.hostname, '') FROM drift_events d LEFT JOIN hosts h ON h.workspace_id = d.workspace_id AND h.id = d.host_id WHERE d.workspace_id = ?`
+	args := []any{workspaceID}
+	if hostID != "" {
+		query += ` AND d.host_id = ?`
+		args = append(args, hostID)
+	}
+	query += ` ORDER BY d.created_at DESC`
+	if limit <= 0 {
+		limit = 100
+	}
+	query += ` LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	events := []models.DriftEvent{}
+	for rows.Next() {
+		ev, err := scanDriftEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+func (s *SQLiteStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
+	if ch.ID == "" {
+		ch.ID = id.New("chan")
+	}
+	now := time.Now().UTC()
+	if ch.CreatedAt.IsZero() {
+		ch.CreatedAt = now
+	}
+	if ch.UpdatedAt.IsZero() {
+		ch.UpdatedAt = now
+	}
+	var existingWorkspace string
+	err := s.db.QueryRowContext(ctx, `SELECT workspace_id FROM alert_channels WHERE id = ?`, ch.ID).Scan(&existingWorkspace)
+	if err == nil && existingWorkspace != ch.WorkspaceID {
+		return store.ErrConflict
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO alert_channels(id, workspace_id, name, channel_type, enabled, min_severity, config_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			channel_type = excluded.channel_type,
+			enabled = excluded.enabled,
+			min_severity = excluded.min_severity,
+			config_json = excluded.config_json,
+			updated_at = excluded.updated_at
+		 WHERE alert_channels.workspace_id = excluded.workspace_id`,
+		ch.ID, ch.WorkspaceID, ch.Name, string(ch.Type), boolInt(ch.Enabled), string(ch.MinSeverity), encodeStringMap(ch.Config), formatTime(ch.CreatedAt), formatTime(ch.UpdatedAt))
+	if err != nil {
+		return mapConflict(err)
+	}
+	return conflictIfUnchanged(res)
+}
+
+func (s *SQLiteStore) GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, channelID)
+	ch, err := scanAlertChannel(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ch, nil
+}
+
+func (s *SQLiteStore) ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? ORDER BY name COLLATE NOCASE ASC, created_at ASC`,
+		workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	channels := []models.AlertChannel{}
+	for rows.Next() {
+		ch, err := scanAlertChannel(rows)
+		if err != nil {
+			return nil, err
+		}
+		channels = append(channels, ch)
+	}
+	return channels, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteAlertChannel(ctx context.Context, workspaceID, channelID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, channelID)
+	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error {
+	if ev.ID == "" {
+		ev.ID = id.New("alert")
+	}
+	if ev.SentAt.IsZero() {
+		ev.SentAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO alert_events(id, workspace_id, channel_id, host_id, fingerprint, severity, title, status, error, sent_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.WorkspaceID, ev.ChannelID, ev.HostID, ev.Fingerprint, string(ev.Severity), ev.Title, ev.Status, ev.Error, formatTime(ev.SentAt))
+	return mapConflict(err)
+}
+
+func (s *SQLiteStore) ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+alertEventColumns+` FROM alert_events e LEFT JOIN alert_channels c ON c.workspace_id = e.workspace_id AND c.id = e.channel_id LEFT JOIN hosts h ON h.workspace_id = e.workspace_id AND h.id = e.host_id WHERE e.workspace_id = ? ORDER BY e.sent_at DESC LIMIT ?`,
+		workspaceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	events := []models.AlertEvent{}
+	for rows.Next() {
+		ev, err := scanAlertEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error) {
+	var sentAt string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT sent_at FROM alert_events WHERE workspace_id = ? AND channel_id = ? AND fingerprint = ? AND status = 'sent' ORDER BY sent_at DESC LIMIT 1`,
+		workspaceID, channelID, fingerprint).Scan(&sentAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t := parseTime(sentAt)
+	return &t, nil
+}
+
+const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, last_heartbeat_at, last_snapshot_at, created_at`
+
+const snapshotColumns = `id, workspace_id, host_id, collected_at, created_at, facts_json`
+
+const findingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category, f.severity, f.status, f.title, f.description, f.evidence_json, f.remediation, f.remediation_cmd, f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
+
+const suppressionColumns = `id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at`
+
+const driftColumns = `d.id, d.workspace_id, d.host_id, d.prev_snapshot_id, d.curr_snapshot_id, d.kind, d.severity, d.title, d.detail, d.metadata_json, d.created_at`
+
+const alertChannelColumns = `id, workspace_id, name, channel_type, enabled, min_severity, config_json, created_at, updated_at`
+
+const alertEventColumns = `e.id, e.workspace_id, e.channel_id, COALESCE(c.name, ''), e.host_id, COALESCE(h.hostname, ''), e.fingerprint, e.severity, e.title, e.status, e.error, e.sent_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func scanHost(row rowScanner) (models.Host, error) {
+	var h models.Host
+	var ips, tags, counts, status, createdAt string
+	var heartbeat, lastSnapshot sql.NullString
+	err := row.Scan(&h.ID, &h.WorkspaceID, &h.Hostname, &h.OS, &h.Distro, &h.DistroVersion, &h.Kernel, &h.Arch,
+		&h.UptimeSeconds, &ips, &h.AgentVersion, &h.AgentTokenHash, &tags, &status, &h.PostureScore, &counts,
+		&h.LatestSnapshotID, &heartbeat, &lastSnapshot, &createdAt)
+	if err != nil {
+		return h, err
+	}
+	h.IPs = decodeStrings(ips)
+	h.Tags = decodeStringMap(tags)
+	h.Status = models.HostStatus(status)
+	h.FindingCounts = decodeSeverityCounts(counts)
+	h.LastHeartbeatAt = parseTime(heartbeat.String)
+	h.LastSnapshotAt = parseNullTime(lastSnapshot)
+	h.CreatedAt = parseTime(createdAt)
+	return h, nil
+}
+
+func scanSnapshot(row rowScanner) (models.Snapshot, error) {
+	var snap models.Snapshot
+	var collectedAt, createdAt, facts string
+	err := row.Scan(&snap.ID, &snap.WorkspaceID, &snap.HostID, &collectedAt, &createdAt, &facts)
+	if err != nil {
+		return snap, err
+	}
+	snap.CollectedAt = parseTime(collectedAt)
+	snap.CreatedAt = parseTime(createdAt)
+	snap.Facts = decodeFacts(facts)
+	return snap, nil
+}
+
+func scanFinding(row rowScanner) (models.Finding, error) {
+	var f models.Finding
+	var category, severity, status string
+	var evidence, toxic, cves, firstSeen, lastSeen, hostname string
+	var resolved sql.NullString
+	err := row.Scan(&f.ID, &f.WorkspaceID, &f.HostID, &f.SnapshotID, &f.Fingerprint, &f.RuleID, &category, &severity, &status,
+		&f.Title, &f.Description, &evidence, &f.Remediation, &f.RemediationCmd, &toxic, &cves, &f.Port, &f.Service,
+		&firstSeen, &lastSeen, &resolved, &hostname)
+	if err != nil {
+		return f, err
+	}
+	f.Category = models.FindingCategory(category)
+	f.Severity = models.Severity(severity)
+	f.Status = models.FindingStatus(status)
+	f.Evidence = decodeAnyMap(evidence)
+	f.ToxicFactors = decodeStrings(toxic)
+	f.CVEIDs = decodeStrings(cves)
+	f.FirstSeenAt = parseTime(firstSeen)
+	f.LastSeenAt = parseTime(lastSeen)
+	f.ResolvedAt = parseNullTime(resolved)
+	f.Hostname = hostname
+	return f, nil
+}
+
+func scanSuppression(row rowScanner) (models.Suppression, error) {
+	var sup models.Suppression
+	var expires sql.NullString
+	var createdAt string
+	err := row.Scan(&sup.ID, &sup.WorkspaceID, &sup.HostID, &sup.Fingerprint, &sup.Reason, &sup.CreatedBy, &expires, &createdAt)
+	if err != nil {
+		return sup, err
+	}
+	sup.ExpiresAt = parseNullTime(expires)
+	sup.CreatedAt = parseTime(createdAt)
+	return sup, nil
+}
+
+func scanDriftEvent(row rowScanner) (models.DriftEvent, error) {
+	var ev models.DriftEvent
+	var severity, metadata, createdAt, hostname string
+	err := row.Scan(&ev.ID, &ev.WorkspaceID, &ev.HostID, &ev.PrevSnapshotID, &ev.CurrSnapshotID, &ev.Kind, &severity,
+		&ev.Title, &ev.Detail, &metadata, &createdAt, &hostname)
+	if err != nil {
+		return ev, err
+	}
+	ev.Severity = models.Severity(severity)
+	ev.Metadata = decodeAnyMap(metadata)
+	ev.CreatedAt = parseTime(createdAt)
+	ev.Hostname = hostname
+	return ev, nil
+}
+
+func scanAlertChannel(row rowScanner) (models.AlertChannel, error) {
+	var ch models.AlertChannel
+	var channelType, severity, config, createdAt, updatedAt string
+	var enabled int
+	err := row.Scan(&ch.ID, &ch.WorkspaceID, &ch.Name, &channelType, &enabled, &severity, &config, &createdAt, &updatedAt)
+	if err != nil {
+		return ch, err
+	}
+	ch.Type = models.AlertChannelType(channelType)
+	ch.Enabled = enabled != 0
+	ch.MinSeverity = models.Severity(severity)
+	ch.Config = decodeStringMap(config)
+	ch.CreatedAt = parseTime(createdAt)
+	ch.UpdatedAt = parseTime(updatedAt)
+	return ch, nil
+}
+
+func scanAlertEvent(row rowScanner) (models.AlertEvent, error) {
+	var ev models.AlertEvent
+	var severity, sentAt string
+	err := row.Scan(&ev.ID, &ev.WorkspaceID, &ev.ChannelID, &ev.ChannelName, &ev.HostID, &ev.Hostname, &ev.Fingerprint,
+		&severity, &ev.Title, &ev.Status, &ev.Error, &sentAt)
+	if err != nil {
+		return ev, err
+	}
+	ev.Severity = models.Severity(severity)
+	ev.SentAt = parseTime(sentAt)
+	return ev, nil
+}
+
+func scanEnrollmentToken(row rowScanner) (models.EnrollmentToken, error) {
+	var t models.EnrollmentToken
+	var expiresAt, createdAt string
+	var usedAt sql.NullString
+	err := row.Scan(&t.ID, &t.WorkspaceID, &t.Label, &t.TokenHash, &t.TokenPrefix, &expiresAt, &usedAt, &t.UsedByHost, &createdAt)
+	if err != nil {
+		return t, err
+	}
+	t.ExpiresAt = parseTime(expiresAt)
+	t.UsedAt = parseNullTime(usedAt)
+	t.CreatedAt = parseTime(createdAt)
+	return t, nil
+}
+
+func insertFinding(ctx context.Context, q execer, f models.Finding) error {
+	_, err := q.ExecContext(ctx,
+		`INSERT INTO findings(id, workspace_id, host_id, snapshot_id, fingerprint, rule_id, category, severity, status, title, description, evidence_json, remediation, remediation_cmd, toxic_factors_json, cve_ids_json, port, service, first_seen_at, last_seen_at, resolved_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.WorkspaceID, f.HostID, f.SnapshotID, f.Fingerprint, f.RuleID, string(f.Category), string(f.Severity), string(f.Status),
+		f.Title, f.Description, encodeAnyMap(f.Evidence), f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs),
+		f.Port, f.Service, formatTime(f.FirstSeenAt), formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt))
+	return mapConflict(err)
+}
+
+func updateFinding(ctx context.Context, q execer, f models.Finding) error {
+	_, err := q.ExecContext(ctx,
+		`UPDATE findings SET snapshot_id = ?, rule_id = ?, category = ?, severity = ?, status = ?, title = ?, description = ?, evidence_json = ?, remediation = ?, remediation_cmd = ?, toxic_factors_json = ?, cve_ids_json = ?, port = ?, service = ?, last_seen_at = ?, resolved_at = ? WHERE id = ? AND workspace_id = ? AND host_id = ?`,
+		f.SnapshotID, f.RuleID, string(f.Category), string(f.Severity), string(f.Status), f.Title, f.Description, encodeAnyMap(f.Evidence),
+		f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs), f.Port, f.Service,
+		formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt), f.ID, f.WorkspaceID, f.HostID)
+	return err
+}
+
+func loadActiveSuppressions(ctx context.Context, q querier, workspaceID string, now time.Time) ([]models.Suppression, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+		workspaceID, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	sups := []models.Suppression{}
+	for rows.Next() {
+		sup, err := scanSuppression(rows)
+		if err != nil {
+			return nil, err
+		}
+		sups = append(sups, sup)
+	}
+	return sups, rows.Err()
+}
+
+func suppressionMatcher(sups []models.Suppression, hostID string) func(string) (models.Suppression, bool) {
+	return func(fingerprint string) (models.Suppression, bool) {
+		var match models.Suppression
+		found := false
+		for _, sup := range sups {
+			if sup.Fingerprint != fingerprint {
+				continue
+			}
+			if sup.HostID != "" && sup.HostID != hostID {
+				continue
+			}
+			if !found || (match.HostID == "" && sup.HostID != "") {
+				match = sup
+				found = true
+			}
+		}
+		return match, found
+	}
+}
+
+func attachSuppressions(findings []models.Finding, sups []models.Suppression) {
+	for i := range findings {
+		if findings[i].Status == models.FindingStatusResolved {
+			findings[i].Suppression = nil
+			continue
+		}
+		if sup, ok := suppressionMatcher(sups, findings[i].HostID)(findings[i].Fingerprint); ok {
+			supCopy := sup
+			findings[i].Suppression = &supCopy
+		} else if findings[i].Status == models.FindingStatusSuppressed {
+			findings[i].Status = models.FindingStatusOpen
+		}
+	}
+}
+
+func dedupeFindingsByFingerprint(findings []models.Finding) []models.Finding {
+	index := make(map[string]int, len(findings))
+	out := make([]models.Finding, 0, len(findings))
+	for _, f := range findings {
+		if i, ok := index[f.Fingerprint]; ok {
+			out[i] = f
+			continue
+		}
+		index[f.Fingerprint] = len(out)
+		out = append(out, f)
+	}
+	return out
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(sqlTimeLayout)
+}
+
+func parseTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(sqlTimeLayout, raw)
+	if err != nil {
+		t, _ = time.Parse(time.RFC3339Nano, raw)
+	}
+	return t
+}
+
+func parseNullTime(ns sql.NullString) *time.Time {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	t := parseTime(ns.String)
+	return &t
+}
+
+func timeParam(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return formatTime(t)
+}
+
+func timePtrParam(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return formatTime(*t)
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func encodeJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "null"
+	}
+	return string(b)
+}
+
+func encodeStrings(v []string) string {
+	if v == nil {
+		v = []string{}
+	}
+	return encodeJSON(v)
+}
+
+func encodeStringMap(v map[string]string) string {
+	if v == nil {
+		v = map[string]string{}
+	}
+	return encodeJSON(v)
+}
+
+func encodeAnyMap(v map[string]any) string {
+	if v == nil {
+		v = map[string]any{}
+	}
+	return encodeJSON(v)
+}
+
+func decodeStrings(raw string) []string {
+	out := []string{}
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}
+
+func decodeStringMap(raw string) map[string]string {
+	out := map[string]string{}
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if out == nil {
+		out = map[string]string{}
+	}
+	return out
+}
+
+func decodeAnyMap(raw string) map[string]any {
+	out := map[string]any{}
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out
+}
+
+func decodeSeverityCounts(raw string) models.SeverityCounts {
+	var counts models.SeverityCounts
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &counts)
+	}
+	return counts
+}
+
+func decodeFacts(raw string) models.SnapshotFacts {
+	var facts models.SnapshotFacts
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &facts)
+	}
+	normalizeFacts(&facts)
+	return facts
+}
+
+func normalizeFacts(facts *models.SnapshotFacts) {
+	if facts.Host.IPs == nil {
+		facts.Host.IPs = []string{}
+	}
+	if facts.Ports == nil {
+		facts.Ports = []models.ListeningSocket{}
+	}
+	if facts.Firewall.Rules == nil {
+		facts.Firewall.Rules = []models.FirewallRule{}
+	}
+	if facts.SSH.AllowUsers == nil {
+		facts.SSH.AllowUsers = []string{}
+	}
+	if facts.SSH.ConfigFiles == nil {
+		facts.SSH.ConfigFiles = []string{}
+	}
+	if facts.Docker.Containers == nil {
+		facts.Docker.Containers = []models.DockerContainer{}
+	}
+	for i := range facts.Docker.Containers {
+		if facts.Docker.Containers[i].Mounts == nil {
+			facts.Docker.Containers[i].Mounts = []string{}
+		}
+		if facts.Docker.Containers[i].Ports == nil {
+			facts.Docker.Containers[i].Ports = []models.DockerPortBinding{}
+		}
+	}
+	if facts.Packages == nil {
+		facts.Packages = []models.PackageInfo{}
+	}
+	if facts.TLSCerts == nil {
+		facts.TLSCerts = []models.TLSCertInfo{}
+	}
+	for i := range facts.TLSCerts {
+		if facts.TLSCerts[i].SANs == nil {
+			facts.TLSCerts[i].SANs = []string{}
+		}
+	}
+	if facts.Collectors == nil {
+		facts.Collectors = []models.CollectorStatus{}
+	}
+}
+
+func notFoundIfEmpty(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func conflictIfUnchanged(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrConflict
+	}
+	return nil
+}
+
+func mapConflict(err error) error {
+	if err == nil || !isConflict(err) {
+		return err
+	}
+	return store.ErrConflict
+}
+
+func isConflict(err error) bool {
+	var se *sqlite3.Error
+	if errors.As(err, &se) {
+		code := se.Code()
+		if code&0xff == 19 {
+			kind := (code >> 8) & 0xff
+			if kind == 6 || kind == 8 {
+				return true
+			}
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "primary key constraint failed")
+}

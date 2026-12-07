@@ -1,0 +1,210 @@
+package alerts
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+type AlertPayload struct {
+	WorkspaceID  string                 `json:"workspace_id"`
+	HostID       string                 `json:"host_id"`
+	Hostname     string                 `json:"hostname"`
+	Fingerprint  string                 `json:"fingerprint"`
+	Title        string                 `json:"title"`
+	Description  string                 `json:"description"`
+	Remediation  string                 `json:"remediation,omitempty"`
+	URL          string                 `json:"url,omitempty"`
+	Severity     models.Severity        `json:"severity"`
+	Category     models.FindingCategory `json:"category,omitempty"`
+	ToxicFactors []string               `json:"toxic_factors,omitempty"`
+	SentAt       time.Time              `json:"sent_at"`
+}
+
+type Router struct {
+	st         store.Store
+	httpClient *http.Client
+	smtpSend   smtpSendFunc
+	now        func() time.Time
+}
+
+func NewRouter(st store.Store, httpClient *http.Client) *Router {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 8 * time.Second}
+	}
+	return &Router{
+		st:         st,
+		httpClient: httpClient,
+		smtpSend:   defaultSMTPSend,
+		now:        time.Now,
+	}
+}
+
+func (r *Router) DispatchFindings(ctx context.Context, workspaceID string, host models.Host, findings []models.Finding, policy models.Policy, baseURL string) []models.AlertEvent {
+	channels, err := r.st.ListAlertChannels(ctx, workspaceID)
+	if err != nil {
+		return nil
+	}
+	var events []models.AlertEvent
+	for _, ch := range channels {
+		if !ch.Enabled {
+			continue
+		}
+		for _, f := range findings {
+			if f.Status != models.FindingStatusOpen {
+				continue
+			}
+			payload := findingAlert(workspaceID, host, f, baseURL, r.now())
+			if ev := r.dispatch(ctx, ch, host, payload, policy); ev != nil {
+				events = append(events, *ev)
+			}
+		}
+	}
+	return events
+}
+
+func (r *Router) DispatchHostOffline(ctx context.Context, workspaceID string, host models.Host, policy models.Policy, baseURL string) []models.AlertEvent {
+	channels, err := r.st.ListAlertChannels(ctx, workspaceID)
+	if err != nil {
+		return nil
+	}
+	hostname := host.Hostname
+	if hostname == "" {
+		hostname = host.ID
+	}
+	payload := AlertPayload{
+		WorkspaceID: workspaceID,
+		HostID:      host.ID,
+		Hostname:    hostname,
+		Fingerprint: "host-offline:" + host.ID,
+		Title:       "Host offline: " + hostname,
+		Description: fmt.Sprintf("%s has stopped sending heartbeats.", hostname),
+		Remediation: "Check that the host is powered on and the Vulnfrog agent is running.",
+		URL:         joinURL(baseURL, "/hosts/"+host.ID),
+		Severity:    models.SeverityHigh,
+		SentAt:      r.now(),
+	}
+	var events []models.AlertEvent
+	for _, ch := range channels {
+		if !ch.Enabled {
+			continue
+		}
+		if ev := r.dispatch(ctx, ch, host, payload, policy); ev != nil {
+			events = append(events, *ev)
+		}
+	}
+	return events
+}
+
+func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.AlertChannel, baseURL string) error {
+	payload := AlertPayload{
+		WorkspaceID: workspaceID,
+		Hostname:    "vulnfrog-test",
+		Fingerprint: "test:" + ch.ID,
+		Title:       "Vulnfrog test notification",
+		Description: "This is a test notification from Vulnfrog. If you can read this, the channel is configured correctly.",
+		Remediation: "No action required.",
+		URL:         joinURL(baseURL, "/settings/alerts"),
+		Severity:    models.SeverityInfo,
+		Category:    models.CategoryExposure,
+		SentAt:      r.now(),
+	}
+	event := models.AlertEvent{
+		ID:          id.New("alert"),
+		WorkspaceID: workspaceID,
+		ChannelID:   ch.ID,
+		ChannelName: ch.Name,
+		Hostname:    payload.Hostname,
+		Fingerprint: payload.Fingerprint,
+		Severity:    payload.Severity,
+		Title:       payload.Title,
+		SentAt:      payload.SentAt,
+	}
+	n, err := r.notifierFor(ch)
+	if err == nil {
+		err = n.Notify(ctx, payload)
+	}
+	if err != nil {
+		event.Status = "failed"
+		event.Error = err.Error()
+	} else {
+		event.Status = "sent"
+	}
+	_ = r.st.CreateAlertEvent(ctx, event)
+	return err
+}
+
+func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host models.Host, payload AlertPayload, policy models.Policy) *models.AlertEvent {
+	threshold := ch.MinSeverity
+	if threshold == "" {
+		threshold = policy.MinAlertSeverity
+	}
+	if models.SeverityRank(payload.Severity) < models.SeverityRank(threshold) {
+		return nil
+	}
+	now := r.now()
+	lastSent, err := r.st.GetLastAlertSentAt(ctx, payload.WorkspaceID, ch.ID, payload.Fingerprint)
+	if err == nil && lastSent != nil && policy.AlertCooldownMinutes > 0 {
+		if now.Sub(*lastSent) < time.Duration(policy.AlertCooldownMinutes)*time.Minute {
+			return nil
+		}
+	}
+	event := models.AlertEvent{
+		ID:          id.New("alert"),
+		WorkspaceID: payload.WorkspaceID,
+		ChannelID:   ch.ID,
+		ChannelName: ch.Name,
+		HostID:      host.ID,
+		Hostname:    payload.Hostname,
+		Fingerprint: payload.Fingerprint,
+		Severity:    payload.Severity,
+		Title:       payload.Title,
+		SentAt:      now,
+	}
+	n, err := r.notifierFor(ch)
+	if err != nil {
+		event.Status = "failed"
+		event.Error = err.Error()
+	} else if err := n.Notify(ctx, payload); err != nil {
+		event.Status = "failed"
+		event.Error = err.Error()
+	} else {
+		event.Status = "sent"
+	}
+	_ = r.st.CreateAlertEvent(ctx, event)
+	return &event
+}
+
+func findingAlert(workspaceID string, host models.Host, f models.Finding, baseURL string, sentAt time.Time) AlertPayload {
+	hostname := f.Hostname
+	if hostname == "" {
+		hostname = host.Hostname
+	}
+	return AlertPayload{
+		WorkspaceID:  workspaceID,
+		HostID:       host.ID,
+		Hostname:     hostname,
+		Fingerprint:  f.Fingerprint,
+		Title:        f.Title,
+		Description:  f.Description,
+		Remediation:  f.Remediation,
+		URL:          joinURL(baseURL, "/findings/"+f.ID),
+		Severity:     f.Severity,
+		Category:     f.Category,
+		ToxicFactors: f.ToxicFactors,
+		SentAt:       sentAt,
+	}
+}
+
+func joinURL(base, path string) string {
+	if base == "" {
+		return ""
+	}
+	return strings.TrimRight(base, "/") + path
+}

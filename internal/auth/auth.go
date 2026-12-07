@@ -1,0 +1,79 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	ScopeRead  = "read"
+	ScopeWrite = "write"
+	ScopeAdmin = "admin"
+
+	SessionCookieName = "vf_session"
+)
+
+var (
+	ErrUnauthorized     = errors.New("unauthorized")
+	ErrForbidden        = errors.New("forbidden")
+	ErrSetupRequired    = errors.New("initial admin setup required")
+	ErrAlreadySetup     = errors.New("admin user already exists")
+	ErrInvalidCreds     = errors.New("invalid email or password")
+	ErrInvalidToken     = errors.New("invalid or expired token")
+)
+
+type PrincipalKind string
+
+const (
+	PrincipalUser   PrincipalKind = "user"
+	PrincipalAPIKey PrincipalKind = "api_key"
+	PrincipalAgent  PrincipalKind = "agent"
+)
+
+type Principal struct {
+	Kind        PrincipalKind `json:"kind"`
+	ID          string        `json:"id"`
+	WorkspaceID string        `json:"workspace_id"`
+	Email       string        `json:"email,omitempty"`
+	Name        string        `json:"name,omitempty"`
+	HostID      string        `json:"host_id,omitempty"`
+	Scopes      []string      `json:"scopes"`
+}
+
+func (p Principal) HasScope(scope string) bool {
+	for _, s := range p.Scopes {
+		if s == ScopeAdmin || s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+type Authenticator interface {
+	NeedsSetup(ctx context.Context, workspaceID string) (bool, error)
+	SetupAdmin(ctx context.Context, workspaceID, email, password string) (*models.User, error)
+	Login(ctx context.Context, workspaceID, email, password string) (*models.User, string, error)
+	CreateSessionToken(user models.User) (string, error)
+	VerifySessionToken(ctx context.Context, token string) (*Principal, error)
+	CreateAPIKey(ctx context.Context, workspaceID, name string, scopes []string, expiresAt *time.Time) (*models.APIKey, string, error)
+	VerifyAPIKey(ctx context.Context, rawKey string) (*Principal, error)
+	VerifyAgentToken(ctx context.Context, rawToken string) (*Principal, error)
+	AuthenticateRequest(r *http.Request) (*Principal, error)
+	HashToken(raw string) string
+	GenerateToken(prefix string) (raw string, hash string, shortPrefix string, err error)
+}
+
+type principalCtxKey struct{}
+
+func WithPrincipal(ctx context.Context, p *Principal) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, p)
+}
+
+func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
+	p, ok := ctx.Value(principalCtxKey{}).(*Principal)
+	return p, ok && p != nil
+}
