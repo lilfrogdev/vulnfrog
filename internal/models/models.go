@@ -49,6 +49,30 @@ const (
 	CategoryDocker     FindingCategory = "docker"
 	CategoryCVE        FindingCategory = "cve"
 	CategoryTLS        FindingCategory = "tls"
+	CategoryCompliance FindingCategory = "compliance"
+)
+
+const (
+	BaselineStandard        = "standard"
+	BaselineFedRAMPModerate = "fedramp_moderate"
+	BaselineFedRAMPHigh     = "fedramp_high"
+	BaselineSTIG            = "stig"
+)
+
+func ValidComplianceBaseline(baseline string) bool {
+	switch baseline {
+	case BaselineStandard, BaselineFedRAMPModerate, BaselineFedRAMPHigh, BaselineSTIG:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	SLAStatusOnTrack   = "on_track"
+	SLAStatusDueSoon   = "due_soon"
+	SLAStatusOverdue   = "overdue"
+	SLAStatusKEVUrgent = "kev_urgent"
 )
 
 type HostStatus string
@@ -142,9 +166,41 @@ type SnapshotFacts struct {
 	Processes         []ProcessInfo          `json:"processes,omitempty"`
 	Services          []ServiceInfo          `json:"services,omitempty"`
 	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
+	Compliance        *CompliancePosture     `json:"compliance,omitempty"`
 	SnapshotMode      string                 `json:"snapshot_mode,omitempty"`
 	InventoryHash     string                 `json:"inventory_hash,omitempty"`
 	Collectors        []CollectorStatus      `json:"collectors,omitempty"`
+}
+
+type CompliancePosture struct {
+	FIPSEnabled           bool            `json:"fips_enabled"`
+	CryptoPolicy          string          `json:"crypto_policy,omitempty"`
+	WeakSSHCrypto         []string        `json:"weak_ssh_crypto,omitempty"`
+	AuditdActive          bool            `json:"auditd_active"`
+	AuditRuleCount        int             `json:"audit_rule_count"`
+	AuditMaxLogAction     string          `json:"audit_max_log_action,omitempty"`
+	AuditSpaceLeftAction  string          `json:"audit_space_left_action,omitempty"`
+	MACFramework          string          `json:"mac_framework"`
+	MACMode               string          `json:"mac_mode"`
+	Sysctls               SysctlHardening `json:"sysctls"`
+	ExtraUID0Accounts     []string        `json:"extra_uid0_accounts,omitempty"`
+	EmptyPasswordAccounts int             `json:"empty_password_accounts"`
+	PassMaxDays           int             `json:"pass_max_days,omitempty"`
+	PassMinLen            int             `json:"pass_min_len,omitempty"`
+	TimeSyncActive        bool            `json:"time_sync_active"`
+	TimeSyncService       string          `json:"time_sync_service,omitempty"`
+	AutoUpdatesEnabled    bool            `json:"auto_updates_enabled"`
+	AutoUpdatesService    string          `json:"auto_updates_service,omitempty"`
+}
+
+type SysctlHardening struct {
+	ASLR            *int `json:"aslr,omitempty"`
+	IPForward       *int `json:"ip_forward,omitempty"`
+	RPFilter        *int `json:"rp_filter,omitempty"`
+	AcceptRedirects *int `json:"accept_redirects,omitempty"`
+	TCPSyncookies   *int `json:"tcp_syncookies,omitempty"`
+	SUIDDumpable    *int `json:"suid_dumpable,omitempty"`
+	DmesgRestrict   *int `json:"dmesg_restrict,omitempty"`
 }
 
 type ProcessInfo struct {
@@ -305,6 +361,11 @@ type Finding struct {
 	RemediationCmd string          `json:"remediation_cmd,omitempty"`
 	ToxicFactors   []string        `json:"toxic_factors,omitempty"`
 	CVEIDs         []string        `json:"cve_ids,omitempty"`
+	Controls       []string        `json:"controls,omitempty"`
+	SLADays        int             `json:"sla_days,omitempty"`
+	SLADueAt       *time.Time      `json:"sla_due_at,omitempty"`
+	SLAStatus      string          `json:"sla_status,omitempty"`
+	KEV            bool            `json:"kev,omitempty"`
 	Port           int             `json:"port,omitempty"`
 	Service        string          `json:"service,omitempty"`
 	FirstSeenAt    time.Time       `json:"first_seen_at"`
@@ -416,6 +477,8 @@ type Policy struct {
 	CertHighDays         int       `json:"cert_high_days"`
 	HeartbeatOfflineMins int       `json:"heartbeat_offline_mins"`
 	EnableOSV            bool      `json:"enable_osv"`
+	FedRAMPMode          bool      `json:"fedramp_mode"`
+	ComplianceBaseline   string    `json:"compliance_baseline"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
@@ -428,6 +491,8 @@ func DefaultPolicy(workspaceID string) Policy {
 		CertHighDays:         7,
 		HeartbeatOfflineMins: 5,
 		EnableOSV:            true,
+		FedRAMPMode:          false,
+		ComplianceBaseline:   BaselineStandard,
 		UpdatedAt:            time.Now().UTC(),
 	}
 }
@@ -589,4 +654,83 @@ type TriageResponse struct {
 	Hosts       []TriageHostResult `json:"hosts"`
 	EvaluatedAt time.Time          `json:"evaluated_at"`
 	Warnings    []string           `json:"warnings,omitempty"`
+}
+
+type ComplianceControlFamilySummary struct {
+	Family       string   `json:"family"`
+	Name         string   `json:"name"`
+	OpenFindings int      `json:"open_findings"`
+	Critical     int      `json:"critical"`
+	High         int      `json:"high"`
+	Medium       int      `json:"medium"`
+	Low          int      `json:"low"`
+	Info         int      `json:"info"`
+	Status       string   `json:"status"`
+	Controls     []string `json:"controls"`
+}
+
+type ComplianceSLABreakdown struct {
+	TotalOpen int `json:"total_open"`
+	Overdue   int `json:"overdue"`
+	DueSoon   int `json:"due_soon"`
+	OnTrack   int `json:"on_track"`
+	KEVOpen   int `json:"kev_open"`
+}
+
+type ComplianceSLAItem struct {
+	POAMID        string          `json:"poam_id"`
+	FindingID     string          `json:"finding_id"`
+	HostID        string          `json:"host_id"`
+	Hostname      string          `json:"hostname"`
+	RuleID        string          `json:"rule_id"`
+	Category      FindingCategory `json:"category"`
+	Severity      Severity        `json:"severity"`
+	Status        FindingStatus   `json:"status"`
+	Title         string          `json:"title"`
+	Controls      []string        `json:"controls"`
+	KEV           bool            `json:"kev"`
+	FirstSeenAt   time.Time       `json:"first_seen_at"`
+	SLADays       int             `json:"sla_days"`
+	SLADueAt      time.Time       `json:"sla_due_at"`
+	DaysRemaining int             `json:"days_remaining"`
+	SLAStatus     string          `json:"sla_status"`
+	Remediation   string          `json:"remediation"`
+	DeviationNote string          `json:"deviation_note,omitempty"`
+}
+
+type ComplianceHostMatrixRow struct {
+	HostID             string     `json:"host_id"`
+	Hostname           string     `json:"hostname"`
+	HostStatus         HostStatus `json:"host_status"`
+	Distro             string     `json:"distro,omitempty"`
+	Collected          bool       `json:"collected"`
+	FIPSEnabled        bool       `json:"fips_enabled"`
+	CryptoPolicy       string     `json:"crypto_policy,omitempty"`
+	AuditdActive       bool       `json:"auditd_active"`
+	AuditRuleCount     int        `json:"audit_rule_count"`
+	MACFramework       string     `json:"mac_framework"`
+	MACMode            string     `json:"mac_mode"`
+	ASLR               *int       `json:"aslr,omitempty"`
+	TimeSyncActive     bool       `json:"time_sync_active"`
+	TimeSyncService    string     `json:"time_sync_service,omitempty"`
+	AutoUpdatesEnabled bool       `json:"auto_updates_enabled"`
+	OpenFindings       int        `json:"open_findings"`
+	OverdueFindings    int        `json:"overdue_findings"`
+	PassCount          int        `json:"pass_count"`
+	TotalChecks        int        `json:"total_checks"`
+}
+
+type ComplianceSummary struct {
+	Baseline         string                           `json:"baseline"`
+	FedRAMPMode      bool                             `json:"fedramp_mode"`
+	ReadinessScore   int                              `json:"readiness_score"`
+	ControlPassRate  int                              `json:"control_pass_rate"`
+	FleetFIPSReady   int                              `json:"fleet_fips_ready"`
+	FleetAuditdReady int                              `json:"fleet_auditd_ready"`
+	TotalHosts       int                              `json:"total_hosts"`
+	ControlFamilies  []ComplianceControlFamilySummary `json:"control_families"`
+	SLA              ComplianceSLABreakdown           `json:"sla"`
+	SLAItems         []ComplianceSLAItem              `json:"sla_items"`
+	HostMatrix       []ComplianceHostMatrixRow        `json:"host_matrix"`
+	GeneratedAt      time.Time                        `json:"generated_at"`
 }

@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -77,6 +78,9 @@ func TestOpenMigrationsAndBootstrap(t *testing.T) {
 	}
 	if policy.MinAlertSeverity != models.SeverityHigh || policy.AlertCooldownMinutes != 60 || !policy.EnableOSV {
 		t.Fatalf("unexpected default policy: %+v", policy)
+	}
+	if policy.FedRAMPMode || policy.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("unexpected default compliance policy: %+v", policy)
 	}
 
 	var migrationCount int
@@ -1333,5 +1337,125 @@ func TestPostureHistoryBucketsRangeAndOrder(t *testing.T) {
 	}
 	if empty, err := s.ListPostureHistory(ctx, "ws_missing", time.Time{}, 0); err != nil || len(empty) != 0 {
 		t.Fatalf("cross-workspace history = %+v, %v", empty, err)
+	}
+}
+
+func TestPolicyComplianceRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_compliance"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Compliance"}); err != nil {
+		t.Fatalf("ensure second workspace: %v", err)
+	}
+
+	base, err := s.GetPolicy(ctx, ws1)
+	if err != nil {
+		t.Fatalf("get default policy: %v", err)
+	}
+	if base.FedRAMPMode || base.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("default compliance fields = %+v", base)
+	}
+
+	base.FedRAMPMode = true
+	base.ComplianceBaseline = models.BaselineFedRAMPHigh
+	if err := s.UpsertPolicy(ctx, *base); err != nil {
+		t.Fatalf("upsert ws1 policy: %v", err)
+	}
+	got, err := s.GetPolicy(ctx, ws1)
+	if err != nil {
+		t.Fatalf("get ws1 policy: %v", err)
+	}
+	if !got.FedRAMPMode || got.ComplianceBaseline != models.BaselineFedRAMPHigh {
+		t.Fatalf("ws1 compliance fields = %+v", got)
+	}
+
+	other, err := s.GetPolicy(ctx, ws2)
+	if err != nil {
+		t.Fatalf("get ws2 policy: %v", err)
+	}
+	if other.FedRAMPMode || other.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("ws2 leaked compliance fields = %+v", other)
+	}
+
+	other.ComplianceBaseline = ""
+	if err := s.UpsertPolicy(ctx, *other); err != nil {
+		t.Fatalf("upsert ws2 policy: %v", err)
+	}
+	other, err = s.GetPolicy(ctx, ws2)
+	if err != nil {
+		t.Fatalf("reget ws2 policy: %v", err)
+	}
+	if other.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("empty baseline not defaulted: %+v", other)
+	}
+}
+
+func TestPolicyMigrationV3OnPreV3Database(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 3 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_legacy", "Legacy", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert legacy workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ws_legacy", string(models.SeverityHigh), 60, 14, 7, 5, 1, now); err != nil {
+		raw.Close()
+		t.Fatalf("insert legacy policy: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&applied); err != nil {
+		t.Fatalf("count v3 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v3 applied = %d, want 1", applied)
+	}
+
+	p, err := s.GetPolicy(ctx, "ws_legacy")
+	if err != nil {
+		t.Fatalf("get legacy policy: %v", err)
+	}
+	if p.FedRAMPMode || p.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("legacy compliance defaults = %+v", p)
+	}
+	if p.MinAlertSeverity != models.SeverityHigh || p.AlertCooldownMinutes != 60 || !p.EnableOSV {
+		t.Fatalf("legacy policy values lost = %+v", p)
 	}
 }

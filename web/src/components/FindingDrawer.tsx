@@ -7,12 +7,13 @@ import {
   Clock,
   ExternalLink,
   Loader2,
+  ShieldAlert,
   ShieldOff,
   Undo2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Finding } from '../lib/types'
+import type { Finding, SLAStatus } from '../lib/types'
 import { api } from '../lib/api'
 import { relativeTime } from '../lib/utils'
 import { AttackPathGraph } from './AttackPathGraph'
@@ -99,6 +100,81 @@ function TimeCell({ label, iso }: { label: string; iso: string }): JSX.Element {
       <p className="mt-1 text-[12px] font-medium text-[var(--text)]">{relativeTime(iso)}</p>
       <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">{absoluteTime(iso)}</p>
     </div>
+  )
+}
+
+const SLA_TONES: Record<SLAStatus, { pill: string; dot: string }> = {
+  kev_urgent: {
+    pill: 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300',
+    dot: 'bg-rose-500',
+  },
+  overdue: {
+    pill: 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300',
+    dot: 'bg-rose-500',
+  },
+  due_soon: {
+    pill: 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300',
+    dot: 'bg-amber-500',
+  },
+  on_track: {
+    pill: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300',
+    dot: 'bg-emerald-500',
+  },
+}
+
+const SLA_LABELS: Record<SLAStatus, string> = {
+  kev_urgent: 'KEV',
+  overdue: 'Overdue',
+  due_soon: 'Due soon',
+  on_track: 'On track',
+}
+
+function daysUntil(iso?: string): number | null {
+  if (!iso) return null
+  const due = new Date(iso).getTime()
+  if (Number.isNaN(due)) return null
+  const diff = due - Date.now()
+  return diff >= 0 ? Math.ceil(diff / 86_400_000) : Math.floor(diff / 86_400_000)
+}
+
+function dueDate(iso?: string): string | null {
+  if (!iso) return null
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return null
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+function slaCaption(finding: Finding): string | null {
+  const remaining = daysUntil(finding.sla_due_at)
+  if (remaining === null) return null
+  if (remaining < 0) return `${Math.abs(remaining)}d overdue`
+  if (remaining === 0) return 'Due today'
+  return `${remaining}d remaining`
+}
+
+function SlaBadge({ finding, compact = false }: { finding: Finding; compact?: boolean }): JSX.Element | null {
+  const status = finding.sla_status
+  if (!status) return null
+  const tone = SLA_TONES[status]
+  const label = compact
+    ? SLA_LABELS[status]
+    : status === 'kev_urgent'
+      ? `KEV · ${finding.sla_days ?? 15}d SLA`
+      : SLA_LABELS[status]
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-[1px] text-[10.5px] font-medium leading-5 ${tone.pill}`}
+      >
+        <span className={`h-1.5 w-1.5 rounded-full ${tone.dot}`} aria-hidden="true" />
+        {label}
+      </span>
+      {finding.kev && status !== 'kev_urgent' ? (
+        <span className="inline-flex items-center rounded-full border border-orange-500/30 bg-orange-500/10 px-1.5 py-[1px] text-[10px] font-semibold uppercase tracking-[0.04em] leading-5 text-orange-600 dark:text-orange-300">
+          KEV 15d
+        </span>
+      ) : null}
+    </span>
   )
 }
 
@@ -198,6 +274,10 @@ export function FindingDrawer({
 
   const hostLabel = finding.hostname ?? finding.host_id.slice(0, 8)
   const evidence = finding.evidence && Object.keys(finding.evidence).length > 0 ? finding.evidence : null
+  const controls = finding.controls ?? []
+  const hasCompliance = controls.length > 0 || Boolean(finding.sla_status)
+  const slaDue = dueDate(finding.sla_due_at)
+  const slaNote = slaCaption(finding)
 
   return (
     <div className="fixed inset-0 z-50">
@@ -224,6 +304,9 @@ export function FindingDrawer({
               <SeverityBadge severity={finding.severity} />
               <StatusBadge status={finding.status} />
               <CategoryBadge category={finding.category} />
+              {finding.sla_status && finding.sla_status !== 'on_track' ? (
+                <SlaBadge finding={finding} compact />
+              ) : null}
             </div>
             <h2
               id="finding-drawer-title"
@@ -313,6 +396,46 @@ export function FindingDrawer({
               {finding.description}
             </p>
           </Section>
+
+          {hasCompliance ? (
+            <Section title="Compliance & SLA">
+              <div className="space-y-3">
+                {controls.length > 0 ? (
+                  <div>
+                    <p className="mb-1.5 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--text-muted)]">
+                      NIST SP 800-53 Rev 5
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {controls.map((control) => (
+                        <span
+                          key={control}
+                          className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-[1px] font-mono text-[10.5px] font-medium text-[var(--text-secondary)]"
+                        >
+                          {control}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {finding.sla_status ? (
+                  <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--text-muted)]">
+                        <ShieldAlert className="h-3 w-3" strokeWidth={2} />
+                        FedRAMP ConMon SLA
+                      </span>
+                      <SlaBadge finding={finding} />
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--text-secondary)]">
+                      {slaDue ? <span>Due {slaDue}</span> : null}
+                      {slaNote ? <span className="text-[var(--text-muted)]">{slaNote}</span> : null}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </Section>
+          ) : null}
 
           {finding.category === 'toxic_combo' || (finding.toxic_factors && finding.toxic_factors.length > 0) ? (
             <Section title="Attack Path">

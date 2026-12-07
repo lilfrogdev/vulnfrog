@@ -85,6 +85,8 @@ export function categoryLabel(category: string): string {
       return 'CVE'
     case 'tls':
       return 'TLS'
+    case 'compliance':
+      return 'Compliance'
     default:
       return category
   }

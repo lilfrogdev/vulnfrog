@@ -349,6 +349,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"upsert_alert_channel":    true,
 		"get_policy":              true,
 		"update_policy":           true,
+		"get_compliance_summary":  true,
+		"export_poam":             true,
 	}
 	if len(listing.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(listing.Tools), len(want))
@@ -1074,5 +1076,236 @@ func TestProtocolBehaviors(t *testing.T) {
 	env = decodeEnvelope(t, rec)
 	if env.Error == nil || env.Error.Code != -32700 {
 		t.Errorf("invalid json error = %+v", env.Error)
+	}
+}
+
+func TestComplianceSummary(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other", Name: "Other", CreatedAt: now}); err != nil {
+		t.Fatalf("seed other workspace: %v", err)
+	}
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: "hst_other", WorkspaceID: "ws_other", Hostname: "other-1", Status: models.HostStatusOnline, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed other host: %v", err)
+	}
+	if _, err := st.ReplaceHostFindings(ctx, "ws_other", "hst_other", []models.Finding{{
+		ID: "fnd_other", Fingerprint: "fp-other", RuleID: analyzer.RuleComplianceAuditdInactive,
+		Category: models.CategoryCompliance, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Title: "other auditd", Description: "auditd inactive", Remediation: "enable auditd",
+	}}, now); err != nil {
+		t.Fatalf("seed other finding: %v", err)
+	}
+
+	token := createKey(t, a, "read", auth.ScopeRead)
+	result, text, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{})
+	if isErr {
+		t.Fatalf("get_compliance_summary error: %s", text)
+	}
+	if result["baseline"] != models.BaselineStandard {
+		t.Errorf("baseline = %v, want %s", result["baseline"], models.BaselineStandard)
+	}
+	if result["fedramp_mode"] != false {
+		t.Errorf("fedramp_mode = %v, want false", result["fedramp_mode"])
+	}
+	if families := asSlice(t, result["control_families"]); len(families) != 7 {
+		t.Errorf("control family count = %d, want 7", len(families))
+	}
+	sla := asMap(t, result["sla"])
+	if sla["total_open"] != float64(1) || sla["on_track"] != float64(1) {
+		t.Errorf("sla breakdown = %+v", sla)
+	}
+	if got := result["total_hosts"]; got != float64(1) {
+		t.Errorf("total_hosts = %v, want 1", got)
+	}
+	matrix := asSlice(t, result["host_matrix"])
+	if len(matrix) != 1 {
+		t.Fatalf("host matrix rows = %d, want 1", len(matrix))
+	}
+	if row := asMap(t, matrix[0]); row["host_id"] != host.ID || row["hostname"] != host.Hostname {
+		t.Errorf("host matrix row = %+v", row)
+	}
+
+	writer := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{
+		"fedramp_mode":        true,
+		"compliance_baseline": models.BaselineFedRAMPModerate,
+	}); isErr {
+		t.Fatalf("update_policy for summary error: %s", text)
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_compliance_summary", map[string]any{})
+	if isErr {
+		t.Fatalf("get_compliance_summary after policy error: %s", text)
+	}
+	if result["baseline"] != models.BaselineFedRAMPModerate || result["fedramp_mode"] != true {
+		t.Errorf("summary policy snapshot baseline = %v fedramp_mode = %v", result["baseline"], result["fedramp_mode"])
+	}
+}
+
+func TestExportPOAM(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, finding := seedHost(t, st)
+	token := createKey(t, a, "read", auth.ScopeRead)
+
+	result, text, isErr := callTool(t, s, token, "export_poam", map[string]any{})
+	if isErr {
+		t.Fatalf("export_poam error: %s", text)
+	}
+	for _, key := range []string{"baseline", "fedramp_mode", "sla", "rows", "total", "generated_at"} {
+		if _, ok := result[key]; !ok {
+			t.Errorf("export_poam missing key %q", key)
+		}
+	}
+
+	rows := asSlice(t, result["rows"])
+	if len(rows) != 1 {
+		t.Fatalf("poam rows = %d, want 1", len(rows))
+	}
+	row := asMap(t, rows[0])
+	if row["finding_id"] != finding.ID || row["host_id"] != host.ID {
+		t.Errorf("poam row identity = %+v", row)
+	}
+	if poamID, _ := row["poam_id"].(string); !strings.HasPrefix(poamID, "POAM-") {
+		t.Errorf("poam_id = %q", row["poam_id"])
+	}
+	if controls := asStrings(t, row["controls"]); !containsValue(controls, "SC-7") {
+		t.Errorf("poam controls = %v, want SC-7", controls)
+	}
+	if row["sla_days"] != float64(30) || row["sla_status"] != models.SLAStatusOnTrack {
+		t.Errorf("poam sla = days %v status %v", row["sla_days"], row["sla_status"])
+	}
+
+	result, text, isErr = callTool(t, s, token, "export_poam", map[string]any{"family": "SC"})
+	if isErr {
+		t.Fatalf("export_poam family SC error: %s", text)
+	}
+	if rows := asSlice(t, result["rows"]); len(rows) != 1 {
+		t.Errorf("family SC rows = %d, want 1", len(rows))
+	}
+
+	result, text, isErr = callTool(t, s, token, "export_poam", map[string]any{"family": "AU"})
+	if isErr {
+		t.Fatalf("export_poam family AU error: %s", text)
+	}
+	if rows := asSlice(t, result["rows"]); len(rows) != 0 {
+		t.Errorf("family AU rows = %d, want 0", len(rows))
+	}
+
+	result, text, isErr = callTool(t, s, token, "export_poam", map[string]any{"status": "suppressed"})
+	if isErr {
+		t.Fatalf("export_poam suppressed error: %s", text)
+	}
+	if rows := asSlice(t, result["rows"]); len(rows) != 0 {
+		t.Errorf("suppressed rows before suppression = %d, want 0", len(rows))
+	}
+
+	writer := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+	if _, text, isErr = callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint": finding.Fingerprint,
+		"reason":      "compensating control",
+		"host_id":     host.ID,
+	}); isErr {
+		t.Fatalf("suppress_finding error: %s", text)
+	}
+
+	result, text, isErr = callTool(t, s, token, "export_poam", map[string]any{"status": "suppressed"})
+	if isErr {
+		t.Fatalf("export_poam suppressed after suppression error: %s", text)
+	}
+	rows = asSlice(t, result["rows"])
+	if len(rows) != 1 {
+		t.Fatalf("suppressed rows = %d, want 1", len(rows))
+	}
+	row = asMap(t, rows[0])
+	if row["status"] != string(models.FindingStatusSuppressed) {
+		t.Errorf("suppressed row status = %v", row["status"])
+	}
+	if row["deviation_note"] != "compensating control" {
+		t.Errorf("deviation_note = %v, want compensating control", row["deviation_note"])
+	}
+
+	result, text, isErr = callTool(t, s, token, "export_poam", map[string]any{"status": "open"})
+	if isErr {
+		t.Fatalf("export_poam open after suppression error: %s", text)
+	}
+	if rows := asSlice(t, result["rows"]); len(rows) != 0 {
+		t.Errorf("open rows after suppression = %d, want 0", len(rows))
+	}
+}
+
+func TestUpdatePolicyComplianceSettings(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"fedramp_mode":        true,
+		"compliance_baseline": models.BaselineFedRAMPHigh,
+	})
+	if isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+	policy := asMap(t, result["policy"])
+	if policy["fedramp_mode"] != true || policy["compliance_baseline"] != models.BaselineFedRAMPHigh {
+		t.Errorf("updated policy = %+v", policy)
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("get_policy error: %s", text)
+	}
+	stored := asMap(t, result["policy"])
+	if stored["fedramp_mode"] != true || stored["compliance_baseline"] != models.BaselineFedRAMPHigh {
+		t.Errorf("stored policy = %+v", stored)
+	}
+
+	_, text, isErr = callTool(t, s, token, "update_policy", map[string]any{"compliance_baseline": "bogus"})
+	if !isErr || !strings.Contains(text, "invalid compliance_baseline") {
+		t.Errorf("invalid baseline error = %q isError = %v", text, isErr)
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("get_policy after invalid baseline error: %s", text)
+	}
+	stored = asMap(t, result["policy"])
+	if stored["compliance_baseline"] != models.BaselineFedRAMPHigh {
+		t.Errorf("baseline changed after invalid update: %v", stored["compliance_baseline"])
+	}
+}
+
+func TestListFindingsComplianceCategory(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if _, err := st.ReplaceHostFindings(ctx, models.DefaultWorkspaceID, host.ID, []models.Finding{{
+		ID: "fnd_compliance", Fingerprint: "fp-compliance", RuleID: analyzer.RuleComplianceAuditdInactive,
+		Category: models.CategoryCompliance, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Title: "auditd inactive", Description: "auditd is not running", Remediation: "enable auditd",
+	}}, now); err != nil {
+		t.Fatalf("seed compliance finding: %v", err)
+	}
+
+	token := createKey(t, a, "read", auth.ScopeRead)
+	result, text, isErr := callTool(t, s, token, "list_findings", map[string]any{"category": "compliance"})
+	if isErr {
+		t.Fatalf("list_findings compliance error: %s", text)
+	}
+	findings := asSlice(t, result["findings"])
+	if len(findings) != 1 {
+		t.Fatalf("compliance findings = %d, want 1", len(findings))
+	}
+	finding := asMap(t, findings[0])
+	if finding["category"] != string(models.CategoryCompliance) {
+		t.Errorf("finding category = %v", finding["category"])
+	}
+	if controls := asStrings(t, finding["controls"]); !containsValue(controls, "AU-2") {
+		t.Errorf("finding controls = %v, want AU-2", controls)
 	}
 }

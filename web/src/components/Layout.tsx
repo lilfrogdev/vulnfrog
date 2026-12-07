@@ -12,6 +12,7 @@ import {
   Radar,
   Server,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Sun,
   Terminal,
@@ -22,7 +23,16 @@ import type { AuthStatus } from '../lib/types'
 import type { Route } from '../lib/router'
 import { BrandMark } from './BrandMark'
 
-type NavName = 'overview' | 'inventory' | 'attack-surface' | 'triage' | 'findings' | 'hosts' | 'alerts' | 'mcp'
+type NavName =
+  | 'overview'
+  | 'inventory'
+  | 'attack-surface'
+  | 'triage'
+  | 'findings'
+  | 'compliance'
+  | 'hosts'
+  | 'alerts'
+  | 'mcp'
 
 type NavItem = { name: NavName; label: string; to: string; icon: LucideIcon }
 
@@ -35,6 +45,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { name: 'attack-surface', label: 'Attack Surface', to: '/attack-surface', icon: Radar },
       { name: 'triage', label: 'CVE Triage', to: '/triage', icon: Crosshair },
       { name: 'findings', label: 'Findings', to: '/findings', icon: ShieldAlert },
+      { name: 'compliance', label: 'Compliance', to: '/compliance', icon: ShieldCheck },
       { name: 'hosts', label: 'Hosts', to: '/hosts', icon: Server },
     ],
   },
@@ -59,6 +70,8 @@ function routeTitle(route: Route): string {
       return 'CVE Triage'
     case 'findings':
       return 'Findings'
+    case 'compliance':
+      return 'Compliance'
     case 'hosts':
       return 'Hosts'
     case 'host-detail':

@@ -198,6 +198,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "container_packages")) {
 			req.Facts.ContainerPackages = prev.Facts.ContainerPackages
 		}
+		if prev.Facts.Compliance != nil &&
+			((req.Facts.Compliance == nil && mode == models.SnapshotModeFast) || collectorFailed(req.Facts.Collectors, "compliance")) {
+			req.Facts.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
+		}
 	}
 
 	collectedAt := req.CollectedAt
@@ -341,6 +345,33 @@ func refreshCertExpiry(certs []models.TLSCertInfo, now time.Time) []models.TLSCe
 		out[i].Expired = now.After(out[i].NotAfter)
 	}
 	return out
+}
+
+func cloneCompliancePosture(src *models.CompliancePosture) *models.CompliancePosture {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.WeakSSHCrypto = append([]string(nil), src.WeakSSHCrypto...)
+	cp.ExtraUID0Accounts = append([]string(nil), src.ExtraUID0Accounts...)
+	cp.Sysctls = models.SysctlHardening{
+		ASLR:            cloneIntPtr(src.Sysctls.ASLR),
+		IPForward:       cloneIntPtr(src.Sysctls.IPForward),
+		RPFilter:        cloneIntPtr(src.Sysctls.RPFilter),
+		AcceptRedirects: cloneIntPtr(src.Sysctls.AcceptRedirects),
+		TCPSyncookies:   cloneIntPtr(src.Sysctls.TCPSyncookies),
+		SUIDDumpable:    cloneIntPtr(src.Sysctls.SUIDDumpable),
+		DmesgRestrict:   cloneIntPtr(src.Sysctls.DmesgRestrict),
+	}
+	return &cp
+}
+
+func cloneIntPtr(src *int) *int {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
 }
 
 func mergeTags(existing, incoming map[string]string) map[string]string {

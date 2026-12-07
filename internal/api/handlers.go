@@ -45,10 +45,23 @@ type HostDetailResponse struct {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":    "ok",
-		"version":   version.Version,
-		"demo_mode": s.demoMode,
+		"status":      "ok",
+		"version":     version.Version,
+		"demo_mode":   s.demoMode,
+		"fips_build":  version.IsFIPS(),
+		"airgap_mode": s.airgapMode,
 	})
+}
+
+func (s *Server) enrichFindings(findings []models.Finding) {
+	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
+}
+
+func (s *Server) isKEV(cveID string) bool {
+	if s.triage == nil {
+		return false
+	}
+	return s.triage.IsKEV(cveID)
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +212,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 	if len(top) > 8 {
 		top = top[:8]
 	}
+	s.enrichFindings(top)
 	overview.TopToxicFindings = top
 
 	for _, host := range hosts {
@@ -272,6 +286,7 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	resp.Findings = nonNil(findings)
+	s.enrichFindings(resp.Findings)
 	if resp.LatestSnapshot != nil {
 		resp.AttackSurface = nonNil(analyzer.ComputeAttackSurface(*host, *resp.LatestSnapshot, findings))
 	}
@@ -414,6 +429,7 @@ func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
 	}
+	s.enrichFindings(findings)
 	writeJSON(w, http.StatusOK, map[string]any{"findings": nonNil(findings)})
 }
 
@@ -843,6 +859,8 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		CertHighDays         *int    `json:"cert_high_days"`
 		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
 		EnableOSV            *bool   `json:"enable_osv"`
+		FedRAMPMode          *bool   `json:"fedramp_mode"`
+		ComplianceBaseline   *string `json:"compliance_baseline"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -858,6 +876,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		fallback := models.DefaultPolicy(p.WorkspaceID)
 		policy = &fallback
 	}
+	previousPolicy := *policy
 	if req.MinAlertSeverity != nil {
 		severity := models.Severity(strings.ToLower(strings.TrimSpace(*req.MinAlertSeverity)))
 		if !validSeverity(severity) {
@@ -897,13 +916,86 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	if req.EnableOSV != nil {
 		policy.EnableOSV = *req.EnableOSV
 	}
+	complianceChanged := false
+	if req.FedRAMPMode != nil && policy.FedRAMPMode != *req.FedRAMPMode {
+		policy.FedRAMPMode = *req.FedRAMPMode
+		complianceChanged = true
+	}
+	if req.ComplianceBaseline != nil {
+		baseline := strings.ToLower(strings.TrimSpace(*req.ComplianceBaseline))
+		if !models.ValidComplianceBaseline(baseline) {
+			writeError(w, http.StatusBadRequest, "invalid compliance baseline")
+			return
+		}
+		if policy.ComplianceBaseline != baseline {
+			policy.ComplianceBaseline = baseline
+			complianceChanged = true
+		}
+	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to save policy")
 		return
 	}
+	if complianceChanged {
+		if err := s.reconcileCompliancePolicy(ctx, p.WorkspaceID, *policy); err != nil {
+			_ = s.store.UpsertPolicy(ctx, previousPolicy)
+			writeError(w, http.StatusInternalServerError, "unable to reconcile compliance policy")
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
+}
+
+// reconcileCompliancePolicy re-evaluates compliance findings on each host's latest snapshot without touching CVEs or making network calls.
+func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID string, policy models.Policy) error {
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, host := range hosts {
+		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if snap == nil || snap.Facts.Compliance == nil {
+			continue
+		}
+		existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
+		if err != nil {
+			return err
+		}
+		merged := make([]models.Finding, 0, len(existing)+9)
+		for _, finding := range existing {
+			if finding.Category == models.CategoryCompliance {
+				continue
+			}
+			if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
+				continue
+			}
+			merged = append(merged, finding)
+		}
+		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
+		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, merged, now)
+		if err != nil {
+			return err
+		}
+		host.FindingCounts = analyzer.CountOpenFindings(persisted)
+		host.PostureScore = analyzer.ComputePostureScore(persisted)
+		if err := s.store.UpsertHost(ctx, host); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request, p *auth.Principal) {

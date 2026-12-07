@@ -43,6 +43,8 @@ func run(args []string) int {
 	demoMode := fs.Bool("demo", false, "enable demo mode with seeded data")
 	adminEmail := fs.String("admin-email", "", "bootstrap admin email")
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
+	offlineBundle := fs.String("offline-bundle", "", "path to offline advisory/KEV/EPSS JSON bundle")
+	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -80,6 +82,12 @@ func run(args []string) int {
 	if set["admin-password"] {
 		cfg.AdminPassword = *adminPassword
 	}
+	if set["offline-bundle"] {
+		cfg.OfflineBundlePath = *offlineBundle
+	}
+	if set["airgap-mode"] {
+		cfg.AirgapMode = *airgapMode
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -115,7 +123,31 @@ func run(args []string) int {
 
 	var osvQuerier analyzer.OSVQuerier
 	var advisoryFetcher analyzer.AdvisoryFetcher
-	if cfg.EnableOSV {
+	var bundle *analyzer.OfflineBundle
+	if cfg.OfflineBundlePath != "" {
+		bundle, err = analyzer.LoadOfflineBundle(cfg.OfflineBundlePath)
+		if err != nil {
+			log.Printf("load offline bundle: %v", err)
+			return 1
+		}
+	}
+	if bundle != nil {
+		switch {
+		case cfg.AirgapMode:
+			osvClient := analyzer.NewOSVClient("", nil)
+			osvClient.SetOfflineBundle(bundle, true)
+			osvQuerier = osvClient
+			advisoryFetcher = osvClient
+		case cfg.EnableOSV:
+			osvClient := analyzer.NewOSVClient("", nil)
+			osvClient.SetOfflineBundle(bundle, false)
+			osvQuerier = osvClient
+			advisoryFetcher = osvClient
+		default:
+			osvQuerier = bundle
+			advisoryFetcher = bundle
+		}
+	} else if cfg.EnableOSV && !cfg.AirgapMode {
 		osvClient := analyzer.NewOSVClient("", nil)
 		osvQuerier = osvClient
 		advisoryFetcher = osvClient
@@ -123,7 +155,7 @@ func run(args []string) int {
 	anlz := analyzer.New(osvQuerier)
 	alertRouter := alerts.NewRouter(st, nil)
 
-	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher}
+	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher, OfflineBundle: bundle, OfflineOnly: cfg.AirgapMode}
 	if cfg.Demo {
 		triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
 		triageOpts.OfflineOnly = true
@@ -152,6 +184,7 @@ func run(args []string) int {
 		BaseURL:          cfg.BaseURL,
 		AgentDownloadURL: cfg.AgentDownloadURL,
 		DemoMode:         cfg.Demo,
+		AirgapMode:       cfg.AirgapMode,
 		MCPHandler:       mcpSrv,
 		WebFS:            webFS,
 	})

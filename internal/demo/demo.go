@@ -92,11 +92,12 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 }
 
 type hostPlan struct {
-	host   models.Host
-	prev   models.SnapshotFacts
-	curr   models.SnapshotFacts
-	prevAt time.Time
-	currAt time.Time
+	host        models.Host
+	prev        models.SnapshotFacts
+	curr        models.SnapshotFacts
+	prevAt      time.Time
+	currAt      time.Time
+	firstSeenAt time.Time
 }
 
 func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid string, policy models.Policy, plan hostPlan) (*models.Host, []models.Finding, error) {
@@ -131,6 +132,12 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 	}
 	if err := st.CreateSnapshot(ctx, currSnap); err != nil {
 		return nil, nil, err
+	}
+	if !plan.firstSeenAt.IsZero() {
+		prevResult := an.Analyze(ctx, wid, host, prevSnap, nil, policy, nil)
+		if _, err := st.ReplaceHostFindings(ctx, wid, host.ID, prevResult.Findings, plan.firstSeenAt); err != nil {
+			return nil, nil, err
+		}
 	}
 	result := an.Analyze(ctx, wid, host, currSnap, &prevSnap, policy, nil)
 
@@ -312,12 +319,20 @@ func demoVulnerabilities(pkg models.PackageInfo) []analyzer.Vulnerability {
 			Aliases:  []string{"CVE-2024-7347"},
 			Fixed:    "1.24.0-2ubuntu7.1",
 		}}
+	case "runc@1.1.11":
+		return []analyzer.Vulnerability{{
+			ID:       "CVE-2024-21626",
+			Summary:  "runc leaked file descriptor container breakout",
+			Severity: models.SeverityHigh,
+			Aliases:  []string{"CVE-2024-21626"},
+			Fixed:    "1.1.12",
+		}}
 	}
 	return nil
 }
 
 func demoHostPlans(now time.Time) []hostPlan {
-	return []hostPlan{prodAPIHost(now), prodDBHost(now)}
+	return []hostPlan{prodAPIHost(now), prodDBHost(now), db01Host(now), workerEdgeHost(now)}
 }
 
 func prodAPIHost(now time.Time) hostPlan {
@@ -330,7 +345,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 1_382_400,
 		IPs:           []string{"203.0.113.41", "10.0.1.10"},
-		AgentVersion:  "0.2.0",
+		AgentVersion:  "0.3.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("openssh-server", "1:9.6p1-3ubuntu13.2"),
@@ -436,6 +451,22 @@ func prodAPIHost(now time.Time) hostPlan {
 		ctrPkg(portainer, "curl", "8.5.0-r0", "x86_64", "Alpine", "apk"),
 	)
 
+	compliance := &models.CompliancePosture{
+		FIPSEnabled:        false,
+		CryptoPolicy:       "DEFAULT",
+		WeakSSHCrypto:      []string{"cipher:aes128-cbc", "mac:hmac-sha1"},
+		AuditdActive:       false,
+		AuditRuleCount:     0,
+		MACFramework:       "apparmor",
+		MACMode:            "enforcing",
+		Sysctls:            sysctlHardening(2, 1),
+		PassMaxDays:        99999,
+		PassMinLen:         8,
+		TimeSyncActive:     true,
+		TimeSyncService:    "systemd-timesyncd.service",
+		AutoUpdatesEnabled: false,
+	}
+
 	host := models.Host{
 		ID:            "hst_demo_prod_api_1",
 		Hostname:      meta.Hostname,
@@ -449,7 +480,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		AgentVersion:  meta.AgentVersion,
 		Tags:          map[string]string{"env": "prod", "role": "api", "region": "eu-central"},
 		Status:        models.HostStatusOnline,
-		CreatedAt:     now.Add(-26 * 24 * time.Hour),
+		CreatedAt:     now.Add(-45 * 24 * time.Hour),
 	}
 
 	return hostPlan{
@@ -465,6 +496,7 @@ func prodAPIHost(now time.Time) hostPlan {
 			Processes:         prevProcesses,
 			Services:          prevServices,
 			ContainerPackages: prevContainerPackages,
+			Compliance:        compliance,
 			SnapshotMode:      models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
@@ -478,10 +510,12 @@ func prodAPIHost(now time.Time) hostPlan {
 			Processes:         currProcesses,
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
+			Compliance:        compliance,
 			SnapshotMode:      models.SnapshotModeFull,
 		},
-		prevAt: now.Add(-6 * time.Hour),
-		currAt: now.Add(-4 * time.Minute),
+		prevAt:      now.Add(-6 * time.Hour),
+		currAt:      now.Add(-4 * time.Minute),
+		firstSeenAt: now.Add(-35 * 24 * time.Hour),
 	}
 }
 
@@ -495,7 +529,7 @@ func prodDBHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 2_419_200,
 		IPs:           []string{"198.51.100.22", "10.0.1.24"},
-		AgentVersion:  "0.2.0",
+		AgentVersion:  "0.3.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("postgresql-15", "15.6-0ubuntu0.22.04.1"),
@@ -569,6 +603,23 @@ func prodDBHost(now time.Time) hostPlan {
 		ctrPkg(exporter, "busybox", "1.36.1-r19", "x86_64", "Alpine", "apk"),
 	}
 
+	compliance := &models.CompliancePosture{
+		FIPSEnabled:          false,
+		CryptoPolicy:         "DEFAULT",
+		AuditdActive:         true,
+		AuditRuleCount:       18,
+		AuditMaxLogAction:    "rotate",
+		AuditSpaceLeftAction: "syslog",
+		MACFramework:         "apparmor",
+		MACMode:              "permissive",
+		Sysctls:              sysctlHardening(1, 0),
+		PassMaxDays:          90,
+		PassMinLen:           14,
+		TimeSyncActive:       false,
+		AutoUpdatesEnabled:   true,
+		AutoUpdatesService:   "unattended-upgrades",
+	}
+
 	host := models.Host{
 		ID:            "hst_demo_prod_db_edge_2",
 		Hostname:      meta.Hostname,
@@ -597,6 +648,7 @@ func prodDBHost(now time.Time) hostPlan {
 			TLSCerts:     []models.TLSCertInfo{prevCert},
 			Processes:    prevProcesses,
 			Services:     prevServices,
+			Compliance:   compliance,
 			SnapshotMode: models.SnapshotModeFull,
 		},
 		curr: models.SnapshotFacts{
@@ -610,10 +662,207 @@ func prodDBHost(now time.Time) hostPlan {
 			Processes:         currProcesses,
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
+			Compliance:        compliance,
 			SnapshotMode:      models.SnapshotModeFull,
 		},
-		prevAt: now.Add(-8 * time.Hour),
-		currAt: now.Add(-3 * time.Minute),
+		prevAt:      now.Add(-8 * time.Hour),
+		currAt:      now.Add(-3 * time.Minute),
+		firstSeenAt: now.Add(-25 * 24 * time.Hour),
+	}
+}
+
+func db01Host(now time.Time) hostPlan {
+	meta := models.HostMetadata{
+		Hostname:      "db-01",
+		OS:            "linux",
+		Distro:        "Red Hat Enterprise Linux",
+		DistroVersion: "9.4",
+		Kernel:        "5.14.0-427.13.1.el9_4.x86_64",
+		Arch:          "x86_64",
+		UptimeSeconds: 1_762_800,
+		IPs:           []string{"10.20.4.11"},
+		AgentVersion:  "0.3.0",
+	}
+	packages := []models.PackageInfo{
+		rpmPkg("openssh-server", "9.6p1-1.el9"),
+		rpmPkg("postgresql-15", "15.8-1.el9"),
+		rpmPkg("openssl", "3.0.13-1.el9"),
+	}
+	ssh := models.SSHConfig{
+		Present:                true,
+		Port:                   22,
+		PermitRootLogin:        "no",
+		PasswordAuthentication: "no",
+		PubkeyAuthentication:   "yes",
+		PermitEmptyPasswords:   "no",
+		MaxAuthTries:           3,
+		X11Forwarding:          "no",
+		AllowUsers:             []string{"dba", "deploy"},
+		ConfigFiles:            []string{"/etc/ssh/sshd_config"},
+	}
+	sshSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 811, Process: "sshd", User: "root", Public: true}
+	pgSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 5432, PID: 1604, Process: "postgres", User: "postgres", Public: false}
+	cert := models.TLSCertInfo{
+		Source:        "file",
+		Target:        "db-01:5432",
+		Subject:       "CN=db-01",
+		Issuer:        "CN=Vulnfrog Internal CA",
+		SANs:          []string{"db-01", "10.20.4.11"},
+		NotBefore:     now.Add(-275 * 24 * time.Hour),
+		NotAfter:      now.Add(90 * 24 * time.Hour),
+		DaysRemaining: 90,
+	}
+	compliance := &models.CompliancePosture{
+		FIPSEnabled:          true,
+		CryptoPolicy:         "FIPS",
+		AuditdActive:         true,
+		AuditRuleCount:       42,
+		AuditMaxLogAction:    "syslog",
+		AuditSpaceLeftAction: "email",
+		MACFramework:         "selinux",
+		MACMode:              "enforcing",
+		Sysctls:              sysctlHardening(2, 0),
+		PassMaxDays:          60,
+		PassMinLen:           15,
+		TimeSyncActive:       true,
+		TimeSyncService:      "chronyd.service",
+		AutoUpdatesEnabled:   true,
+		AutoUpdatesService:   "dnf-automatic",
+	}
+	processes := []models.ProcessInfo{
+		{PID: 811, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+		{PID: 1604, PPID: 1, User: "postgres", Comm: "postgres", Args: "/usr/pgsql-15/bin/postgres -D /var/lib/pgsql/15/data"},
+	}
+	services := []models.ServiceInfo{
+		{Unit: "sshd.service", ActiveState: "active", SubState: "running", Description: "OpenSSH server daemon", PID: 811, Process: "sshd", User: "root"},
+		{Unit: "postgresql-15.service", ActiveState: "active", SubState: "running", Description: "PostgreSQL 15 database server", PID: 1604, Process: "postgres", User: "postgres"},
+		{Unit: "auditd.service", ActiveState: "active", SubState: "running", Description: "Security Auditing Service", PID: 704, Process: "auditd", User: "root"},
+	}
+	facts := models.SnapshotFacts{
+		Host:         meta,
+		Ports:        []models.ListeningSocket{sshSocket, pgSocket},
+		Firewall:     models.FirewallPosture{Backend: "firewalld", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: []models.FirewallRule{ufwRuleFrom(22, "10.0.0.0/8")}},
+		SSH:          ssh,
+		Docker:       models.DockerPosture{Available: false, Containers: []models.DockerContainer{}},
+		Packages:     packages,
+		TLSCerts:     []models.TLSCertInfo{cert},
+		Processes:    processes,
+		Services:     services,
+		Compliance:   compliance,
+		SnapshotMode: models.SnapshotModeFull,
+	}
+	host := models.Host{
+		ID:            "hst_demo_db_01",
+		Hostname:      meta.Hostname,
+		OS:            meta.OS,
+		Distro:        meta.Distro,
+		DistroVersion: meta.DistroVersion,
+		Kernel:        meta.Kernel,
+		Arch:          meta.Arch,
+		UptimeSeconds: meta.UptimeSeconds,
+		IPs:           meta.IPs,
+		AgentVersion:  meta.AgentVersion,
+		Tags:          map[string]string{"env": "prod", "role": "database", "region": "us-gov-east", "tier": "fedramp"},
+		Status:        models.HostStatusOnline,
+		CreatedAt:     now.Add(-120 * 24 * time.Hour),
+	}
+	return hostPlan{
+		host:        host,
+		prev:        facts,
+		curr:        facts,
+		prevAt:      now.Add(-9 * time.Hour),
+		currAt:      now.Add(-2 * time.Minute),
+		firstSeenAt: now.Add(-20 * 24 * time.Hour),
+	}
+}
+
+func workerEdgeHost(now time.Time) hostPlan {
+	meta := models.HostMetadata{
+		Hostname:      "worker-edge-3",
+		OS:            "linux",
+		Distro:        "Debian",
+		DistroVersion: "12.5",
+		Kernel:        "6.1.0-21-amd64",
+		Arch:          "amd64",
+		UptimeSeconds: 907_200,
+		IPs:           []string{"203.0.113.77", "10.0.3.30"},
+		AgentVersion:  "0.3.0",
+	}
+	packages := []models.PackageInfo{
+		debPkg("runc", "1.1.11"),
+		debPkg("openssl", "3.0.13-0ubuntu3.2"),
+		debPkg("curl", "8.5.0"),
+	}
+	ssh := models.SSHConfig{
+		Present:                true,
+		Port:                   22,
+		PermitRootLogin:        "no",
+		PasswordAuthentication: "no",
+		PubkeyAuthentication:   "yes",
+		PermitEmptyPasswords:   "no",
+		MaxAuthTries:           4,
+		X11Forwarding:          "no",
+		ConfigFiles:            []string{"/etc/ssh/sshd_config"},
+	}
+	sshSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 688, Process: "sshd", User: "root", Public: true}
+	compliance := &models.CompliancePosture{
+		FIPSEnabled:          false,
+		CryptoPolicy:         "DEFAULT",
+		AuditdActive:         true,
+		AuditRuleCount:       12,
+		AuditMaxLogAction:    "rotate",
+		AuditSpaceLeftAction: "syslog",
+		MACFramework:         "apparmor",
+		MACMode:              "enforcing",
+		Sysctls:              sysctlHardening(2, 0),
+		PassMaxDays:          90,
+		PassMinLen:           12,
+		TimeSyncActive:       true,
+		TimeSyncService:      "chronyd.service",
+		AutoUpdatesEnabled:   false,
+	}
+	processes := []models.ProcessInfo{
+		{PID: 688, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+		{PID: 1422, PPID: 1, User: "worker", Comm: "worker", Args: "/usr/local/bin/worker --queue=edge"},
+	}
+	services := []models.ServiceInfo{
+		{Unit: "ssh.service", ActiveState: "active", SubState: "running", Description: "OpenBSD Secure Shell server", PID: 688, Process: "sshd", User: "root"},
+		{Unit: "auditd.service", ActiveState: "active", SubState: "running", Description: "Linux Audit daemon", PID: 611, Process: "auditd", User: "root"},
+	}
+	facts := models.SnapshotFacts{
+		Host:         meta,
+		Ports:        []models.ListeningSocket{sshSocket},
+		Firewall:     models.FirewallPosture{Backend: "nftables", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow", Rules: []models.FirewallRule{ufwRuleFrom(22, "10.0.0.0/8")}},
+		SSH:          ssh,
+		Docker:       models.DockerPosture{Available: false, Containers: []models.DockerContainer{}},
+		Packages:     packages,
+		Processes:    processes,
+		Services:     services,
+		Compliance:   compliance,
+		SnapshotMode: models.SnapshotModeFull,
+	}
+	host := models.Host{
+		ID:            "hst_demo_worker_edge_3",
+		Hostname:      meta.Hostname,
+		OS:            meta.OS,
+		Distro:        meta.Distro,
+		DistroVersion: meta.DistroVersion,
+		Kernel:        meta.Kernel,
+		Arch:          meta.Arch,
+		UptimeSeconds: meta.UptimeSeconds,
+		IPs:           meta.IPs,
+		AgentVersion:  meta.AgentVersion,
+		Tags:          map[string]string{"env": "prod", "role": "worker", "region": "us-west"},
+		Status:        models.HostStatusOnline,
+		CreatedAt:     now.Add(-45 * 24 * time.Hour),
+	}
+	return hostPlan{
+		host:        host,
+		prev:        facts,
+		curr:        facts,
+		prevAt:      now.Add(-7 * time.Hour),
+		currAt:      now.Add(-90 * time.Second),
+		firstSeenAt: now.Add(-8 * 24 * time.Hour),
 	}
 }
 
@@ -633,6 +882,28 @@ func dbCert(now time.Time, days int) models.TLSCertInfo {
 
 func pkg(name, version string) models.PackageInfo {
 	return models.PackageInfo{Name: name, Version: version, Arch: "amd64", Ecosystem: "ubuntu", Manager: "apt"}
+}
+
+func debPkg(name, version string) models.PackageInfo {
+	return models.PackageInfo{Name: name, Version: version, Arch: "amd64", Ecosystem: "debian", Manager: "apt"}
+}
+
+func rpmPkg(name, version string) models.PackageInfo {
+	return models.PackageInfo{Name: name, Version: version, Arch: "x86_64", Ecosystem: "rhel", Manager: "dnf"}
+}
+
+func intPtr(v int) *int { return &v }
+
+func sysctlHardening(aslr, ipForward int) models.SysctlHardening {
+	return models.SysctlHardening{
+		ASLR:            intPtr(aslr),
+		IPForward:       intPtr(ipForward),
+		RPFilter:        intPtr(1),
+		AcceptRedirects: intPtr(0),
+		TCPSyncookies:   intPtr(1),
+		SUIDDumpable:    intPtr(0),
+		DmesgRestrict:   intPtr(1),
+	}
 }
 
 func ctrPkg(container models.DockerContainer, name, version, arch, ecosystem, manager string) models.ContainerPackageInfo {

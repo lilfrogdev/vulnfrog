@@ -1,0 +1,631 @@
+package compliance
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
+)
+
+var testNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+func testInt(value int) *int { return &value }
+
+func testFindings() []models.Finding {
+	suppression := &models.Suppression{ID: "sup-1", Reason: "Compensating firewall at edge"}
+	findings := []models.Finding{
+		{
+			ID: "f-kev-overdue", HostID: "h-db", Fingerprint: "AAAA0001BBBB",
+			RuleID: analyzer.RuleCVEPackage, Category: models.CategoryCVE, Severity: models.SeverityHigh,
+			Status: models.FindingStatusOpen, Title: "Known exploited package vulnerability",
+			Description: "A KEV package is installed.", Remediation: "Upgrade the package.",
+			Controls: []string{"RA-5", "SI-2"}, CVEIDs: []string{"CVE-2026-0001"},
+			FirstSeenAt: testNow.Add(-20 * 24 * time.Hour),
+		},
+		{
+			ID: "f-overdue", HostID: "h-db", Fingerprint: "AAAA0002BBBB",
+			RuleID: analyzer.RuleComplianceEmptyPassword, Category: models.CategoryCompliance, Severity: models.SeverityCritical,
+			Status: models.FindingStatusOpen, Title: "Accounts with empty passwords are present",
+			Description: "Empty password hashes exist.", Remediation: "Lock or set passwords.",
+			Controls: []string{"IA-5"}, FirstSeenAt: testNow.Add(-40 * 24 * time.Hour),
+		},
+		{
+			ID: "f-due-soon", HostID: "h-db", Fingerprint: "AAAA0003BBBB",
+			RuleID: analyzer.RuleComplianceAuditdInactive, Category: models.CategoryCompliance, Severity: models.SeverityMedium,
+			Status: models.FindingStatusOpen, Title: "Audit \"rules\", missing\nincomplete",
+			Description: "auditd is inactive.", Remediation: "Install auditd, load rules\nand reload.",
+			Controls: []string{"AU-2", "AU-12"}, FirstSeenAt: testNow.Add(-85 * 24 * time.Hour),
+		},
+		{
+			ID: "f-on-track", HostID: "h-db", Fingerprint: "AAAA0004BBBB",
+			RuleID: analyzer.RuleComplianceTimeSyncMissing, Category: models.CategoryCompliance, Severity: models.SeverityLow,
+			Status: models.FindingStatusOpen, Title: "Time synchronization inactive",
+			Description: "Clock is not synchronized.", Remediation: "Enable chrony.",
+			Controls: []string{"AU-8"}, FirstSeenAt: testNow.Add(-10 * 24 * time.Hour),
+		},
+		{
+			ID: "f-kev-urgent", HostID: "h-db", Fingerprint: "AAAA0005BBBB",
+			RuleID: analyzer.RuleTLSExpired, Category: models.CategoryTLS, Severity: models.SeverityHigh,
+			Status: models.FindingStatusOpen, Title: "Expired TLS certificate",
+			Description: "A certificate expired.", Remediation: "Renew the certificate.",
+			Controls: []string{"SC-8", "SC-12"}, KEV: true,
+			FirstSeenAt: testNow.Add(-2 * 24 * time.Hour),
+		},
+		{
+			ID: "f-info", HostID: "h-legacy", Fingerprint: "AAAA0006BBBB",
+			RuleID: analyzer.RuleComplianceMACDisabled, Category: models.CategoryCompliance, Severity: models.SeverityInfo,
+			Status: models.FindingStatusOpen, Title: "Mandatory access control not enforcing",
+			Description: "No MAC framework.", Remediation: "Enable SELinux.",
+			Controls: []string{"AC-3", "CM-6"}, FirstSeenAt: testNow,
+		},
+		{
+			ID: "f-suppressed", HostID: "h-db", Fingerprint: "AAAA0007BBBB",
+			RuleID: analyzer.RuleFirewallInactive, Category: models.CategoryFirewall, Severity: models.SeverityHigh,
+			Status: models.FindingStatusSuppressed, Title: "Firewall inactive",
+			Description: "Firewall is inactive.", Remediation: "Enable the firewall.",
+			Controls: []string{"SC-7", "CM-7"}, Suppression: suppression,
+			FirstSeenAt: testNow.Add(-5 * 24 * time.Hour),
+		},
+		{
+			ID: "f-resolved", HostID: "h-db", Fingerprint: "AAAA0008BBBB",
+			RuleID: analyzer.RuleComplianceFIPSDisabled, Category: models.CategoryCompliance, Severity: models.SeverityMedium,
+			Status: models.FindingStatusResolved, Title: "FIPS disabled",
+			Description: "FIPS was disabled.", Remediation: "Enable FIPS mode.",
+			Controls: []string{"SC-13"}, FirstSeenAt: testNow.Add(-100 * 24 * time.Hour),
+		},
+	}
+	return findings
+}
+
+func testHosts() []models.Host {
+	return []models.Host{
+		{ID: "h-web", Hostname: "web-01", Status: models.HostStatusOnline, Distro: "ubuntu"},
+		{ID: "h-db", Hostname: "db-01", Status: models.HostStatusDegraded, Distro: "rhel"},
+		{ID: "h-legacy", Hostname: "Legacy-01", Status: models.HostStatusOffline},
+	}
+}
+
+func testSnapshots() map[string]*models.Snapshot {
+	return map[string]*models.Snapshot{
+		"h-web": {
+			ID: "s-web", HostID: "h-web",
+			Facts: models.SnapshotFacts{Compliance: &models.CompliancePosture{
+				FIPSEnabled: true, CryptoPolicy: "FIPS", AuditdActive: true, AuditRuleCount: 42,
+				MACFramework: "selinux", MACMode: "enforcing",
+				Sysctls:        models.SysctlHardening{ASLR: testInt(2)},
+				TimeSyncActive: true, TimeSyncService: "chronyd", AutoUpdatesEnabled: true,
+			}},
+		},
+		"h-db": {
+			ID: "s-db", HostID: "h-db",
+			Facts: models.SnapshotFacts{Compliance: &models.CompliancePosture{
+				FIPSEnabled: false, AuditdActive: false,
+				MACFramework: "apparmor", MACMode: "complain",
+				Sysctls:        models.SysctlHardening{ASLR: testInt(1)},
+				TimeSyncActive: false, AutoUpdatesEnabled: false,
+			}},
+		},
+	}
+}
+
+func testPolicy() models.Policy {
+	return models.Policy{ComplianceBaseline: models.BaselineFedRAMPModerate, FedRAMPMode: true}
+}
+
+func isKEV(cve string) bool { return cve == "CVE-2026-0001" }
+
+func TestCanonicalCatalog(t *testing.T) {
+	if len(CanonicalFamilies) != 7 {
+		t.Fatalf("families = %d, want 7", len(CanonicalFamilies))
+	}
+	wantFamilies := []string{"AC", "AU", "CM", "IA", "RA", "SC", "SI"}
+	count := 0
+	for i, family := range CanonicalFamilies {
+		if family.ID != wantFamilies[i] {
+			t.Errorf("family %d = %q, want %q", i, family.ID, wantFamilies[i])
+		}
+		if family.Name == "" || len(family.Controls) == 0 {
+			t.Errorf("family %s incomplete: %+v", family.ID, family)
+		}
+		count += len(family.Controls)
+	}
+	if count != 19 {
+		t.Fatalf("tracked controls = %d, want 19", count)
+	}
+	if len(TrackedControls) != 19 {
+		t.Fatalf("TrackedControls = %d, want 19", len(TrackedControls))
+	}
+}
+
+func TestBuildSummaryMixedFleet(t *testing.T) {
+	summary := BuildSummary(testHosts(), testSnapshots(), testFindings(), testPolicy(), testNow, isKEV)
+
+	if summary.Baseline != models.BaselineFedRAMPModerate {
+		t.Errorf("baseline = %q", summary.Baseline)
+	}
+	if !summary.FedRAMPMode {
+		t.Error("fedramp mode not propagated")
+	}
+	if summary.TotalHosts != 3 {
+		t.Errorf("total hosts = %d, want 3", summary.TotalHosts)
+	}
+	if !summary.GeneratedAt.Equal(testNow) {
+		t.Errorf("generated at = %v, want %v", summary.GeneratedAt, testNow)
+	}
+	if len(summary.ControlFamilies) != 7 {
+		t.Fatalf("families = %d, want 7", len(summary.ControlFamilies))
+	}
+
+	families := make(map[string]models.ComplianceControlFamilySummary, len(summary.ControlFamilies))
+	for i, family := range summary.ControlFamilies {
+		if family.Family != []string{"AC", "AU", "CM", "IA", "RA", "SC", "SI"}[i] {
+			t.Errorf("family %d = %q out of canonical order", i, family.Family)
+		}
+		if family.Controls == nil {
+			t.Errorf("family %s has nil controls", family.Family)
+		}
+		families[family.Family] = family
+	}
+
+	want := map[string]struct {
+		open         int
+		critical     int
+		high         int
+		medium       int
+		low          int
+		info         int
+		status       string
+		totalControl int
+	}{
+		"AC": {1, 0, 0, 0, 0, 1, "pass", 3},
+		"AU": {2, 0, 0, 1, 1, 0, "warn", 3},
+		"CM": {1, 0, 0, 0, 0, 1, "pass", 2},
+		"IA": {1, 1, 0, 0, 0, 0, "fail", 3},
+		"RA": {1, 0, 1, 0, 0, 0, "fail", 1},
+		"SC": {1, 0, 1, 0, 0, 0, "fail", 5},
+		"SI": {1, 0, 1, 0, 0, 0, "fail", 2},
+	}
+	for id, expected := range want {
+		got := families[id]
+		if got.OpenFindings != expected.open || got.Critical != expected.critical || got.High != expected.high ||
+			got.Medium != expected.medium || got.Low != expected.low || got.Info != expected.info {
+			t.Errorf("%s counts = open:%d crit:%d high:%d med:%d low:%d info:%d, want %+v",
+				id, got.OpenFindings, got.Critical, got.High, got.Medium, got.Low, got.Info, expected)
+		}
+		if got.Status != expected.status {
+			t.Errorf("%s status = %q, want %q", id, got.Status, expected.status)
+		}
+		if len(got.Controls) != expected.totalControl {
+			t.Errorf("%s controls = %v, want %d entries", id, got.Controls, expected.totalControl)
+		}
+	}
+
+	if summary.ControlPassRate != 58 {
+		t.Errorf("control pass rate = %d, want 58", summary.ControlPassRate)
+	}
+	if summary.FleetFIPSReady != 1 {
+		t.Errorf("fleet FIPS ready = %d, want 1", summary.FleetFIPSReady)
+	}
+	if summary.FleetAuditdReady != 1 {
+		t.Errorf("fleet auditd ready = %d, want 1", summary.FleetAuditdReady)
+	}
+
+	sla := summary.SLA
+	if sla.TotalOpen != 5 || sla.Overdue != 2 || sla.DueSoon != 1 || sla.OnTrack != 2 {
+		t.Errorf("SLA = %+v, want total 5 overdue 2 due-soon 1 on-track 2", sla)
+	}
+	if sla.Overdue+sla.DueSoon+sla.OnTrack != sla.TotalOpen {
+		t.Errorf("SLA partitions do not sum to total: %+v", sla)
+	}
+	if sla.KEVOpen != 2 {
+		t.Errorf("KEV open = %d, want 2", sla.KEVOpen)
+	}
+
+	if summary.SLAItems == nil {
+		t.Fatal("SLA items is nil")
+	}
+	wantOrder := []string{"f-kev-overdue", "f-overdue", "f-kev-urgent", "f-due-soon", "f-on-track"}
+	if len(summary.SLAItems) != len(wantOrder) {
+		t.Fatalf("SLA items = %d, want %d", len(summary.SLAItems), len(wantOrder))
+	}
+	for i, id := range wantOrder {
+		if summary.SLAItems[i].FindingID != id {
+			t.Errorf("SLA item %d = %q, want %q", i, summary.SLAItems[i].FindingID, id)
+		}
+		if summary.SLAItems[i].Controls == nil {
+			t.Errorf("SLA item %d has nil controls", i)
+		}
+	}
+	if summary.SLAItems[0].DaysRemaining != -5 {
+		t.Errorf("first days remaining = %d, want -5", summary.SLAItems[0].DaysRemaining)
+	}
+	if summary.SLAItems[2].SLAStatus != models.SLAStatusKEVUrgent || summary.SLAItems[2].DaysRemaining != 13 {
+		t.Errorf("KEV urgent item = %+v", summary.SLAItems[2])
+	}
+	if summary.SLAItems[0].POAMID != "POAM-AAAA0001" {
+		t.Errorf("POAM id = %q", summary.SLAItems[0].POAMID)
+	}
+
+	if summary.HostMatrix == nil {
+		t.Fatal("host matrix is nil")
+	}
+	if len(summary.HostMatrix) != 3 {
+		t.Fatalf("host matrix rows = %d, want 3", len(summary.HostMatrix))
+	}
+	if summary.HostMatrix[0].Hostname != "db-01" || summary.HostMatrix[1].Hostname != "Legacy-01" || summary.HostMatrix[2].Hostname != "web-01" {
+		t.Errorf("host matrix order = %q, %q, %q", summary.HostMatrix[0].Hostname, summary.HostMatrix[1].Hostname, summary.HostMatrix[2].Hostname)
+	}
+	db, legacy, web := summary.HostMatrix[0], summary.HostMatrix[1], summary.HostMatrix[2]
+	if !web.Collected || web.PassCount != 6 || web.TotalChecks != 6 {
+		t.Errorf("web row = %+v, want collected 6/6", web)
+	}
+	if !web.FIPSEnabled || web.MACMode != "enforcing" || web.ASLR == nil || *web.ASLR != 2 {
+		t.Errorf("web posture not copied: %+v", web)
+	}
+	if !db.Collected || db.PassCount != 0 || db.TotalChecks != 6 || db.OpenFindings != 5 || db.OverdueFindings != 2 {
+		t.Errorf("db row = %+v, want collected 0/6 open 5 overdue 2", db)
+	}
+	if legacy.Collected || legacy.TotalChecks != 6 || legacy.PassCount != 0 {
+		t.Errorf("legacy row = %+v, want uncollected 0/6", legacy)
+	}
+	if legacy.MACFramework != "none" || legacy.MACMode != "disabled" {
+		t.Errorf("legacy MAC defaults = %q/%q", legacy.MACFramework, legacy.MACMode)
+	}
+	if legacy.OpenFindings != 1 || legacy.OverdueFindings != 0 {
+		t.Errorf("legacy findings = open:%d overdue:%d", legacy.OpenFindings, legacy.OverdueFindings)
+	}
+
+	if summary.ReadinessScore != 48 {
+		t.Errorf("readiness = %d, want 48", summary.ReadinessScore)
+	}
+}
+
+func TestBuildSummaryEmpty(t *testing.T) {
+	summary := BuildSummary(nil, nil, nil, models.Policy{}, time.Time{}, nil)
+	if summary.Baseline != models.BaselineStandard {
+		t.Errorf("baseline = %q, want %q", summary.Baseline, models.BaselineStandard)
+	}
+	if summary.ControlFamilies == nil || summary.SLAItems == nil || summary.HostMatrix == nil {
+		t.Fatal("empty summary contains nil slices")
+	}
+	if len(summary.ControlFamilies) != 7 {
+		t.Errorf("families = %d, want 7", len(summary.ControlFamilies))
+	}
+	if summary.ReadinessScore != 100 || summary.ControlPassRate != 100 {
+		t.Errorf("empty readiness/pass = %d/%d, want 100/100", summary.ReadinessScore, summary.ControlPassRate)
+	}
+	if summary.GeneratedAt.IsZero() {
+		t.Error("generated at was not defaulted")
+	}
+}
+
+func TestBuildPOAMRows(t *testing.T) {
+	rows := BuildPOAMRows(testHosts(), testFindings(), testNow, isKEV)
+	if len(rows) != 6 {
+		t.Fatalf("rows = %d, want 6", len(rows))
+	}
+
+	var suppressed *models.ComplianceSLAItem
+	for i := range rows {
+		row := &rows[i]
+		if row.FindingID == "f-info" || row.FindingID == "f-resolved" {
+			t.Errorf("unexpected row %q", row.FindingID)
+		}
+		if row.Hostname == "" {
+			t.Errorf("row %q has empty hostname", row.FindingID)
+		}
+		if row.Status == models.FindingStatusSuppressed {
+			suppressed = row
+		}
+	}
+	if suppressed == nil {
+		t.Fatal("suppressed row missing")
+	}
+	if suppressed.DeviationNote != "Compensating firewall at edge" {
+		t.Errorf("deviation note = %q", suppressed.DeviationNote)
+	}
+	if suppressed.KEV {
+		t.Error("suppressed finding unexpectedly marked KEV")
+	}
+
+	wantOrder := []string{"f-kev-overdue", "f-overdue", "f-kev-urgent", "f-due-soon", "f-suppressed", "f-on-track"}
+	for i, id := range wantOrder {
+		if rows[i].FindingID != id {
+			t.Errorf("row %d = %q, want %q", i, rows[i].FindingID, id)
+		}
+	}
+}
+
+func TestRenderPOAMCSV(t *testing.T) {
+	rows := BuildPOAMRows(testHosts(), testFindings(), testNow, isKEV)
+	var buf bytes.Buffer
+	if err := RenderPOAMCSV(&buf, rows); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	wantHeader := []string{
+		"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity",
+		"KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status",
+		"Status", "Remediation Plan", "Deviation Rationale",
+	}
+	if len(records) != len(rows)+1 {
+		t.Fatalf("records = %d, want %d", len(records), len(rows)+1)
+	}
+	for i, column := range wantHeader {
+		if records[0][i] != column {
+			t.Errorf("header %d = %q, want %q", i, records[0][i], column)
+		}
+	}
+
+	byPOAM := make(map[string][]string, len(records)-1)
+	for _, record := range records[1:] {
+		if len(record) != 12 {
+			t.Fatalf("record has %d columns, want 12: %v", len(record), record)
+		}
+		byPOAM[record[0]] = record
+		if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(record[6]) ||
+			!regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(record[7]) {
+			t.Errorf("dates not formatted: %q %q", record[6], record[7])
+		}
+	}
+
+	kev := byPOAM["POAM-AAAA0001"]
+	if kev[5] != "Yes" {
+		t.Errorf("KEV column = %q, want Yes", kev[5])
+	}
+	if kev[6] != "2026-11-17" || kev[7] != "2026-12-02" {
+		t.Errorf("KEV dates = %q/%q", kev[6], kev[7])
+	}
+
+	escaped := byPOAM["POAM-AAAA0003"]
+	if escaped[2] != "Audit \"rules\", missing\nincomplete" {
+		t.Errorf("title did not round-trip: %q", escaped[2])
+	}
+	if escaped[10] != "Install auditd, load rules\nand reload." {
+		t.Errorf("remediation did not round-trip: %q", escaped[10])
+	}
+	if !strings.Contains(buf.String(), `"Audit ""rules"", missing`) {
+		t.Error("title was not quoted/escaped in raw CSV")
+	}
+
+	suppressed := byPOAM["POAM-AAAA0007"]
+	if suppressed[11] != "Compensating firewall at edge" {
+		t.Errorf("deviation rationale = %q", suppressed[11])
+	}
+	if suppressed[9] != string(models.FindingStatusSuppressed) {
+		t.Errorf("status = %q", suppressed[9])
+	}
+	if suppressed[1] != "SC-7; CM-7" {
+		t.Errorf("controls = %q", suppressed[1])
+	}
+}
+
+func TestRenderOSCALAssessmentResults(t *testing.T) {
+	summary := BuildSummary(testHosts(), testSnapshots(), testFindings(), testPolicy(), testNow, isKEV)
+	data, err := RenderOSCALAssessmentResults(summary, testHosts(), testFindings(), testNow)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	var doc struct {
+		AssessmentResults struct {
+			UUID     string `json:"uuid"`
+			Metadata struct {
+				Title        string `json:"title"`
+				LastModified string `json:"last-modified"`
+				Version      string `json:"version"`
+				OSCALVersion string `json:"oscal-version"`
+				Props        []struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"props"`
+			} `json:"metadata"`
+			ImportAP struct {
+				Href string `json:"href"`
+			} `json:"import-ap"`
+			Results []struct {
+				UUID             string `json:"uuid"`
+				Title            string `json:"title"`
+				Start            string `json:"start"`
+				End              string `json:"end"`
+				ReviewedControls struct {
+					ControlSelections []struct {
+						IncludeControls []struct {
+							ControlID string `json:"control-id"`
+						} `json:"include-controls"`
+					} `json:"control-selections"`
+				} `json:"reviewed-controls"`
+				Observations []struct {
+					UUID      string   `json:"uuid"`
+					Methods   []string `json:"methods"`
+					Collected string   `json:"collected"`
+					Props     []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"props"`
+				} `json:"observations"`
+				Findings []struct {
+					UUID   string `json:"uuid"`
+					Target struct {
+						Type     string `json:"type"`
+						TargetID string `json:"target-id"`
+						Status   struct {
+							State string `json:"state"`
+						} `json:"status"`
+					} `json:"target"`
+					RelatedObservations []struct {
+						ObservationUUID string `json:"observation-uuid"`
+					} `json:"related-observations"`
+					Props []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"props"`
+				} `json:"findings"`
+			} `json:"results"`
+		} `json:"assessment-results"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	ar := doc.AssessmentResults
+	if ar.Metadata.OSCALVersion != "1.1.2" {
+		t.Errorf("oscal-version = %q", ar.Metadata.OSCALVersion)
+	}
+	if ar.Metadata.Version != version.Version {
+		t.Errorf("version = %q, want %q", ar.Metadata.Version, version.Version)
+	}
+	if ar.Metadata.LastModified != testNow.Format(time.RFC3339) {
+		t.Errorf("last-modified = %q", ar.Metadata.LastModified)
+	}
+	if !uuidPattern.MatchString(ar.UUID) {
+		t.Errorf("assessment uuid invalid: %q", ar.UUID)
+	}
+	if ar.ImportAP.Href != "#vulnfrog-conmon-plan" {
+		t.Errorf("import-ap href = %q", ar.ImportAP.Href)
+	}
+
+	metaProps := make(map[string]string)
+	for _, prop := range ar.Metadata.Props {
+		metaProps[prop.Name] = prop.Value
+	}
+	if metaProps["baseline"] != models.BaselineFedRAMPModerate ||
+		metaProps["fedramp-mode"] != "true" ||
+		metaProps["readiness-score"] != "48" ||
+		metaProps["control-pass-rate"] != "58" {
+		t.Errorf("metadata props = %v", metaProps)
+	}
+
+	if len(ar.Results) != 1 {
+		t.Fatalf("results = %d, want 1", len(ar.Results))
+	}
+	result := ar.Results[0]
+	if !uuidPattern.MatchString(result.UUID) {
+		t.Errorf("result uuid invalid: %q", result.UUID)
+	}
+	if result.Start == "" || result.End == "" || result.Title == "" {
+		t.Errorf("result missing required fields: %+v", result)
+	}
+
+	if len(result.ReviewedControls.ControlSelections) != 1 {
+		t.Fatalf("control selections = %d", len(result.ReviewedControls.ControlSelections))
+	}
+	include := result.ReviewedControls.ControlSelections[0].IncludeControls
+	if len(include) != 19 {
+		t.Fatalf("included controls = %d, want 19", len(include))
+	}
+	reviewed := make(map[string]struct{}, len(include))
+	for _, control := range include {
+		if control.ControlID != strings.ToLower(control.ControlID) {
+			t.Errorf("control id not lowercase: %q", control.ControlID)
+		}
+		reviewed[control.ControlID] = struct{}{}
+	}
+	for _, control := range TrackedControls {
+		if _, ok := reviewed[strings.ToLower(control)]; !ok {
+			t.Errorf("tracked control %q missing from reviewed-controls", control)
+		}
+	}
+
+	if len(result.Observations) != 7 || len(result.Findings) != 7 {
+		t.Fatalf("observations/findings = %d/%d, want 7/7", len(result.Observations), len(result.Findings))
+	}
+
+	observationIDs := make(map[string]struct{}, len(result.Observations))
+	for _, observation := range result.Observations {
+		if !uuidPattern.MatchString(observation.UUID) {
+			t.Errorf("observation uuid invalid: %q", observation.UUID)
+		}
+		if len(observation.Methods) != 1 || observation.Methods[0] != "AUTOMATED" {
+			t.Errorf("observation methods = %v", observation.Methods)
+		}
+		if observation.Collected != testNow.Format(time.RFC3339) {
+			t.Errorf("collected = %q", observation.Collected)
+		}
+		observationIDs[observation.UUID] = struct{}{}
+	}
+
+	foundKEV := false
+	for _, finding := range result.Findings {
+		if !uuidPattern.MatchString(finding.UUID) {
+			t.Errorf("finding uuid invalid: %q", finding.UUID)
+		}
+		if finding.Target.Type != "statement-id" || finding.Target.Status.State != "not-satisfied" {
+			t.Errorf("finding target = %+v", finding.Target)
+		}
+		if !strings.HasSuffix(finding.Target.TargetID, "_smt") {
+			t.Errorf("target id = %q", finding.Target.TargetID)
+		}
+		if len(finding.RelatedObservations) != 1 {
+			t.Fatalf("related observations = %d", len(finding.RelatedObservations))
+		}
+		if _, ok := observationIDs[finding.RelatedObservations[0].ObservationUUID]; !ok {
+			t.Errorf("related observation %q not in observations", finding.RelatedObservations[0].ObservationUUID)
+		}
+		props := make(map[string]string)
+		for _, prop := range finding.Props {
+			props[prop.Name] = prop.Value
+		}
+		if props["poam-id"] == "" || props["rule-id"] == "" || props["host"] == "" {
+			t.Errorf("finding props incomplete: %v", props)
+		}
+		if props["poam-id"] == "POAM-AAAA0005" {
+			foundKEV = props["kev"] == "true"
+		}
+	}
+	if !foundKEV {
+		t.Error("KEV finding prop not set")
+	}
+}
+
+func TestRenderOSCALEmptyOmitsEmptyArrays(t *testing.T) {
+	summary := BuildSummary(nil, nil, nil, models.DefaultPolicy(models.DefaultWorkspaceID), testNow, nil)
+	data, err := RenderOSCALAssessmentResults(summary, nil, nil, testNow)
+	if err != nil {
+		t.Fatalf("render empty OSCAL: %v", err)
+	}
+	if strings.Contains(string(data), `"observations"`) || strings.Contains(string(data), `"findings"`) {
+		t.Fatalf("empty OSCAL should omit empty observations/findings arrays:\n%s", string(data))
+	}
+}
+
+func TestRenderPOAMCSVNeutralizesFormulas(t *testing.T) {
+	var buf bytes.Buffer
+	rows := []models.ComplianceSLAItem{{
+		POAMID:        "POAM-12345678",
+		Controls:      []string{"SC-7"},
+		Title:         "=HYPERLINK(\"http://evil\")",
+		Hostname:      "+prod-host",
+		Severity:      models.SeverityHigh,
+		FirstSeenAt:   testNow,
+		SLADueAt:      testNow.Add(30 * 24 * time.Hour),
+		SLAStatus:     models.SLAStatusOnTrack,
+		Status:        models.FindingStatusSuppressed,
+		Remediation:   "-disable formula",
+		DeviationNote: "@accepted",
+	}}
+	if err := RenderPOAMCSV(&buf, rows); err != nil {
+		t.Fatalf("render csv: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("parse csv: err=%v rows=%d", err, len(records))
+	}
+	for _, idx := range []int{2, 3, 10, 11} {
+		if !strings.HasPrefix(records[1][idx], "'") {
+			t.Errorf("column %d = %q, want formula prefix", idx, records[1][idx])
+		}
+	}
+}

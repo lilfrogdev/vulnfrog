@@ -1,7 +1,14 @@
 package version
 
+import "crypto/fips140"
+
 var (
-	Version   = "0.2.0"
+	Version   = "0.3.0"
 	Commit    = "dev"
 	BuildDate = "unknown"
+	FIPSBuild = "false"
 )
+
+func IsFIPS() bool {
+	return FIPSBuild == "true" || fips140.Enabled()
+}

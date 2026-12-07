@@ -1,0 +1,363 @@
+package analyzer
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	RuleComplianceFIPSDisabled       = "compliance-fips-disabled"
+	RuleComplianceAuditdInactive     = "compliance-auditd-inactive"
+	RuleComplianceASLRWeak           = "compliance-aslr-weak"
+	RuleComplianceMACDisabled        = "compliance-mac-disabled"
+	RuleComplianceTimeSyncMissing    = "compliance-time-sync-missing"
+	RuleComplianceUID0Extra          = "compliance-uid0-extra"
+	RuleComplianceEmptyPassword      = "compliance-empty-password"
+	RuleComplianceSSHWeakCrypto      = "compliance-ssh-weak-crypto"
+	RuleComplianceAutoUpdatesMissing = "compliance-auto-updates-missing"
+)
+
+var ruleControls = map[string][]string{
+	RuleFirewallInactive:     {"SC-7", "CM-7"},
+	RuleFirewallDefaultAllow: {"SC-7", "CM-7"},
+	RuleExposureSensitive:    {"SC-7", "CM-7", "AC-3"},
+	RuleExposureFirewalled:   {"CM-7", "SC-7"},
+	RuleExposurePublicPort:   {"CM-7", "SC-7"},
+	RuleSSHRootLogin:         {"IA-2", "AC-6", "CM-6"},
+	RuleSSHPasswordAuth:      {"IA-2", "IA-5"},
+	RuleSSHEmptyPasswords:    {"IA-5", "IA-2"},
+	RuleDockerPrivileged:     {"AC-6", "CM-7", "SC-39"},
+	RuleDockerSockMount:      {"AC-6", "SC-39"},
+	RuleDockerRootUser:       {"AC-6", "CM-6"},
+	RuleDockerHostNamespace:  {"SC-39", "CM-7"},
+	RuleTLSExpired:           {"SC-8", "SC-12"},
+	RuleTLSExpiringSoon:      {"SC-12", "SC-8"},
+	RuleTLSSelfSigned:        {"SC-12", "IA-3"},
+	RuleCVEPackage:           {"RA-5", "SI-2"},
+	RuleToxicPublicDocker:    {"AC-6", "SC-7", "SC-39", "RA-5"},
+	RuleToxicPublicService:   {"RA-5", "SI-2", "SC-7"},
+	RuleToxicPublicSSH:       {"IA-2", "AC-6", "SC-7"},
+
+	RuleComplianceFIPSDisabled:       {"SC-13"},
+	RuleComplianceAuditdInactive:     {"AU-2", "AU-12"},
+	RuleComplianceASLRWeak:           {"SI-16", "CM-6"},
+	RuleComplianceMACDisabled:        {"AC-3", "CM-6"},
+	RuleComplianceTimeSyncMissing:    {"AU-8"},
+	RuleComplianceUID0Extra:          {"AC-2", "IA-2"},
+	RuleComplianceEmptyPassword:      {"IA-5"},
+	RuleComplianceSSHWeakCrypto:      {"SC-13", "SC-8"},
+	RuleComplianceAutoUpdatesMissing: {"SI-2"},
+}
+
+var categoryControls = map[string][]string{
+	"exposure":    {"SC-7", "CM-7"},
+	"firewall":    {"SC-7"},
+	"ssh":         {"IA-2", "AC-6"},
+	"docker":      {"AC-6", "SC-39"},
+	"tls":         {"SC-8", "SC-12"},
+	"cve":         {"RA-5", "SI-2"},
+	"toxic_combo": {"RA-5", "SC-7"},
+	"compliance":  {"CM-6"},
+}
+
+// ControlsForRule maps a finding rule (or category fallback) to NIST SP 800-53 Rev 5 controls.
+func ControlsForRule(ruleID, category string) []string {
+	if controls, ok := ruleControls[ruleID]; ok {
+		return append([]string(nil), controls...)
+	}
+	if controls, ok := categoryControls[category]; ok {
+		return append([]string(nil), controls...)
+	}
+	return []string{}
+}
+
+func SLADaysForFinding(sev models.Severity, kev bool) int {
+	if kev {
+		return 15
+	}
+	switch sev {
+	case models.SeverityCritical, models.SeverityHigh:
+		return 30
+	case models.SeverityMedium:
+		return 90
+	case models.SeverityLow:
+		return 180
+	default:
+		return 0
+	}
+}
+
+func EnrichFindingCompliance(f *models.Finding, now time.Time, isKEV func(cveID string) bool) {
+	if f == nil {
+		return
+	}
+	if len(f.Controls) == 0 {
+		f.Controls = ControlsForRule(f.RuleID, string(f.Category))
+	}
+	if !f.KEV {
+		if evidenceBool(f.Evidence, "kev") {
+			f.KEV = true
+		} else if isKEV != nil {
+			for _, cve := range f.CVEIDs {
+				if isKEV(cve) {
+					f.KEV = true
+					break
+				}
+			}
+		}
+	}
+	slaDays := SLADaysForFinding(f.Severity, f.KEV)
+	if slaDays <= 0 || f.FirstSeenAt.IsZero() {
+		f.SLADays = 0
+		f.SLADueAt = nil
+		f.SLAStatus = ""
+		return
+	}
+	f.SLADays = slaDays
+	due := f.FirstSeenAt.UTC().Add(time.Duration(slaDays) * 24 * time.Hour)
+	f.SLADueAt = &due
+	if f.Status == models.FindingStatusResolved {
+		f.SLAStatus = ""
+		return
+	}
+	remaining := due.Sub(now)
+	switch {
+	case remaining < 0:
+		f.SLAStatus = models.SLAStatusOverdue
+	case f.KEV:
+		f.SLAStatus = models.SLAStatusKEVUrgent
+	case remaining <= 7*24*time.Hour:
+		f.SLAStatus = models.SLAStatusDueSoon
+	default:
+		f.SLAStatus = models.SLAStatusOnTrack
+	}
+}
+
+func EnrichFindingsCompliance(findings []models.Finding, now time.Time, isKEV func(cveID string) bool) {
+	for i := range findings {
+		EnrichFindingCompliance(&findings[i], now, isKEV)
+	}
+}
+
+func complianceStrict(policy models.Policy) bool {
+	return policy.FedRAMPMode ||
+		policy.ComplianceBaseline == models.BaselineFedRAMPModerate ||
+		policy.ComplianceBaseline == models.BaselineFedRAMPHigh ||
+		policy.ComplianceBaseline == models.BaselineSTIG
+}
+
+func complianceFIPSSeverity(policy models.Policy) models.Severity {
+	switch {
+	case policy.ComplianceBaseline == models.BaselineFedRAMPHigh:
+		return models.SeverityHigh
+	case complianceStrict(policy):
+		return models.SeverityMedium
+	default:
+		return models.SeverityInfo
+	}
+}
+
+func EvaluateComplianceFindings(workspaceID string, host models.Host, snap models.Snapshot, policy models.Policy, suppressions []models.Suppression) []models.Finding {
+	c := snap.Facts.Compliance
+	if c == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	hostname := host.Hostname
+	if hostname == "" {
+		hostname = snap.Facts.Host.Hostname
+	}
+	strict := complianceStrict(policy)
+
+	findings := make([]models.Finding, 0, 9)
+	add := func(ruleID string, severity models.Severity, title, description, remediation string, evidence map[string]any) {
+		findings = append(findings, models.Finding{
+			WorkspaceID: workspaceID,
+			HostID:      host.ID,
+			Hostname:    hostname,
+			SnapshotID:  snap.ID,
+			Fingerprint: Fingerprint(host.ID, ruleID),
+			RuleID:      ruleID,
+			Category:    models.CategoryCompliance,
+			Severity:    severity,
+			Status:      models.FindingStatusOpen,
+			Title:       title,
+			Description: description,
+			Evidence:    evidence,
+			Remediation: remediation,
+			Controls:    ControlsForRule(ruleID, string(models.CategoryCompliance)),
+			FirstSeenAt: now,
+			LastSeenAt:  now,
+		})
+	}
+
+	if !c.FIPSEnabled {
+		add(
+			RuleComplianceFIPSDisabled,
+			complianceFIPSSeverity(policy),
+			"FIPS 140 cryptographic mode is not enabled",
+			"The host is not running in FIPS 140 validated cryptographic mode, so cryptographic modules may not meet mandated assurance requirements.",
+			"Enable the operating system FIPS mode and validated cryptographic policy, then reboot or restart affected services.",
+			map[string]any{
+				"fips_enabled":  c.FIPSEnabled,
+				"crypto_policy": c.CryptoPolicy,
+				"baseline":      policy.ComplianceBaseline,
+				"fedramp_mode":  policy.FedRAMPMode,
+			},
+		)
+	}
+
+	if !c.AuditdActive {
+		severity := models.SeverityMedium
+		if strict {
+			severity = models.SeverityHigh
+		}
+		add(
+			RuleComplianceAuditdInactive,
+			severity,
+			"System audit daemon is not active",
+			"auditd is not running, so security-relevant system events are not being recorded for accountability or investigation.",
+			"Install and enable auditd, and load a baseline audit ruleset covering privileged actions and system changes.",
+			map[string]any{
+				"auditd_active":           c.AuditdActive,
+				"audit_rule_count":        c.AuditRuleCount,
+				"audit_max_log_action":    c.AuditMaxLogAction,
+				"audit_space_left_action": c.AuditSpaceLeftAction,
+			},
+		)
+	}
+
+	if c.Sysctls.ASLR != nil && *c.Sysctls.ASLR < 2 {
+		severity := models.SeverityMedium
+		if *c.Sysctls.ASLR == 0 {
+			severity = models.SeverityHigh
+		}
+		add(
+			RuleComplianceASLRWeak,
+			severity,
+			"Address space layout randomization is weakened",
+			"Kernel ASLR is disabled or partial, making memory-corruption exploits more reliable.",
+			"Set kernel.randomize_va_space to 2 in the system sysctl configuration and apply it at runtime.",
+			map[string]any{"aslr": *c.Sysctls.ASLR},
+		)
+	}
+
+	if c.MACFramework == "" || c.MACFramework == "none" || c.MACMode != "enforcing" {
+		severity := models.SeverityLow
+		if strict {
+			severity = models.SeverityMedium
+		}
+		add(
+			RuleComplianceMACDisabled,
+			severity,
+			"Mandatory access control is not enforcing",
+			"No mandatory access control framework (SELinux or AppArmor) is enforcing confined execution on the host.",
+			"Enable the platform MAC framework and set it to enforcing with an appropriate baseline policy.",
+			map[string]any{
+				"mac_framework": c.MACFramework,
+				"mac_mode":      c.MACMode,
+			},
+		)
+	}
+
+	if !c.TimeSyncActive {
+		severity := models.SeverityLow
+		if strict {
+			severity = models.SeverityMedium
+		}
+		add(
+			RuleComplianceTimeSyncMissing,
+			severity,
+			"System time synchronization is inactive",
+			"The host is not synchronizing its clock with a trusted time source, undermining log integrity and audit correlation.",
+			"Enable a time synchronization service (chrony, systemd-timesyncd, or ntpd) against an approved time source.",
+			map[string]any{
+				"time_sync_active":  c.TimeSyncActive,
+				"time_sync_service": c.TimeSyncService,
+			},
+		)
+	}
+
+	if len(c.ExtraUID0Accounts) > 0 {
+		add(
+			RuleComplianceUID0Extra,
+			models.SeverityHigh,
+			"Additional UID 0 accounts exist",
+			fmt.Sprintf("%d account(s) besides root share UID 0, bypassing accountability and least privilege.", len(c.ExtraUID0Accounts)),
+			"Remove or reassign UID 0 from non-root accounts and require sudo for administrative actions.",
+			map[string]any{"accounts": append([]string(nil), c.ExtraUID0Accounts...)},
+		)
+	}
+
+	if c.EmptyPasswordAccounts > 0 {
+		add(
+			RuleComplianceEmptyPassword,
+			models.SeverityCritical,
+			"Accounts with empty passwords are present",
+			fmt.Sprintf("%d account(s) have empty password hashes, allowing authentication without a credential.", c.EmptyPasswordAccounts),
+			"Lock or set strong passwords for all accounts with empty password hashes.",
+			map[string]any{"account_count": c.EmptyPasswordAccounts},
+		)
+	}
+
+	if len(c.WeakSSHCrypto) > 0 {
+		severity := models.SeverityMedium
+		if strict {
+			severity = models.SeverityHigh
+		}
+		add(
+			RuleComplianceSSHWeakCrypto,
+			severity,
+			"SSH permits weak cryptographic algorithms",
+			"The SSH daemon offers deprecated ciphers, MACs, or key exchange algorithms that do not meet current cryptographic standards.",
+			"Disable the weak algorithms in the SSH daemon configuration and reload sshd.",
+			map[string]any{"algorithms": append([]string(nil), c.WeakSSHCrypto...)},
+		)
+	}
+
+	if !c.AutoUpdatesEnabled {
+		add(
+			RuleComplianceAutoUpdatesMissing,
+			models.SeverityLow,
+			"Automatic security updates are not enabled",
+			"Unattended security updates are disabled, so published patches may not be applied within a defined remediation window.",
+			"Enable the distribution's unattended security update mechanism or an approved patch management pipeline.",
+			map[string]any{
+				"auto_updates_enabled": c.AutoUpdatesEnabled,
+				"auto_updates_service": c.AutoUpdatesService,
+			},
+		)
+	}
+
+	sort.SliceStable(findings, func(i, j int) bool {
+		left := models.SeverityRank(findings[i].Severity)
+		right := models.SeverityRank(findings[j].Severity)
+		if left != right {
+			return left > right
+		}
+		return findings[i].RuleID < findings[j].RuleID
+	})
+
+	for i := range findings {
+		finding := &findings[i]
+		for j := range suppressions {
+			suppression := suppressions[j]
+			if suppression.Fingerprint != finding.Fingerprint {
+				continue
+			}
+			if suppression.HostID != "" && suppression.HostID != host.ID {
+				continue
+			}
+			if suppression.ExpiresAt != nil && !suppression.ExpiresAt.After(now) {
+				continue
+			}
+			finding.Status = models.FindingStatusSuppressed
+			finding.Suppression = &suppression
+			break
+		}
+	}
+	return findings
+}

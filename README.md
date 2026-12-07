@@ -2,7 +2,7 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.2` · Apache-2.0 · self-hosted · MCP-native
+`v0.3` · Apache-2.0 · self-hosted · MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, sends alerts, and exposes the whole
@@ -25,6 +25,12 @@ Just a small read-only collector and a single-binary hub.
   combination.
 - **Drift monitoring.** See when a port opens, an SSH setting changes, a
   container gains privileges, or a certificate is replaced.
+- **FedRAMP & NIST 800-53 Rev 5 ConMon.** Read-only collection of FIPS 140-3
+  mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
+  auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
+  ConMon remediation SLAs (15d KEV, 30d Critical/High, 90d Medium, 180d Low);
+  one-click POA&M CSV and NIST OSCAL 1.1.2 JSON exports; native Go FIPS 140-3
+  builds; and air-gapped offline advisory/KEV/EPSS bundles.
 - **MCP-native.** Every host, finding, drift event, suppression, alert channel,
   and policy is available to AI agents through a scoped Streamable HTTP MCP
   server.
@@ -105,6 +111,8 @@ make build
 | --- | --- |
 | `make build` | `bin/vulnfrog-hub` and `bin/vulnfrog-agent` for the current platform |
 | `make build-linux` | `linux/amd64` and `linux/arm64` binaries for both components |
+| `make build-fips` | `bin/vulnfrog-hub-fips` and `bin/vulnfrog-agent-fips` using native Go 1.26 FIPS 140-3 (`GOFIPS140=v1.0.0`, `CGO_ENABLED=0`) |
+| `make build-linux-fips` | `linux/amd64` and `linux/arm64` FIPS 140-3 binaries for both components |
 | `make test` | `go vet`, Go tests, and the web TypeScript check |
 | `make demo` | Builds everything and runs the hub with demo data |
 | `make clean` | Removes `bin/` and the generated web build |
@@ -211,10 +219,11 @@ OpenCode (`opencode.json`):
 }
 ```
 
-The server exposes 12 tools:
+The server exposes 16 tools:
 
-`list_hosts`, `get_host_detail`, `get_attack_surface`, `list_findings`,
-`get_host_drift`, `create_enrollment_token`, `suppress_finding`,
+`list_hosts`, `get_host_detail`, `get_attack_surface`, `search_inventory`,
+`assess_cve`, `list_findings`, `get_host_drift`, `get_compliance_summary`,
+`export_poam`, `create_enrollment_token`, `suppress_finding`,
 `unsuppress_finding`, `list_alert_channels`, `upsert_alert_channel`,
 `get_policy`, `update_policy`.
 
@@ -233,6 +242,7 @@ firewall changes without cutting the connection they are using.
 | SSH | Port, root login, password/public-key auth, empty passwords, max auth tries, allowed users |
 | Docker | Containers, root/privileged flags, Docker socket mounts, host network/PID/IPC, published ports |
 | Packages | Installed packages and OSV CVE matches when `enable_osv` is on |
+| Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
 
@@ -268,7 +278,8 @@ previous one to produce drift events.
 - State lives in a local SQLite database. Vulnfrog has no telemetry and no
   hosted control plane.
 - OSV lookups send package names, versions, and ecosystems, not hostnames or
-  file contents. Set `enable_osv: false` to disable them.
+  file contents. Set `enable_osv: false` to disable them, or `airgap_mode: true`
+  to resolve only from the local offline bundle.
 - Suppressions record a reason, author, and optional expiry. They do not delete
   findings.
 - Do not expose demo mode publicly; it is for local evaluation.
@@ -294,7 +305,8 @@ Copy [`vulnfrog.example.yaml`](vulnfrog.example.yaml) and keep the relevant
 block in `/etc/vulnfrog/hub.yaml` or `/etc/vulnfrog/agent.yaml`.
 
 Hub keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
-`admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`.
+`admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`,
+`offline_bundle_path`, `airgap_mode`.
 
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
 `heartbeat`, `tls_paths`, `tls_endpoints`, `docker_socket`, `tags`,
@@ -305,8 +317,13 @@ overridden with an environment variable:
 
 | Component | Variables |
 | --- | --- |
-| Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV` |
+| Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AIRGAP_MODE` |
 | Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLLMENT_TOKEN`, `VULNFROG_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_INSECURE_SKIP_TLS` |
+
+For air-gapped deployments, load a signed offline advisory bundle with
+`offline_bundle_path` (or `--offline-bundle <path>`) and set `airgap_mode: true`
+(or `--airgap-mode`) so the hub never makes outbound OSV, KEV, or EPSS
+requests. The same bundle can be refreshed and shipped across the air gap.
 
 Run the hub in production with the included unit:
 
@@ -356,6 +373,7 @@ internal/alerts/           alert routing and channel notifiers
 internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
 internal/auth/             sessions, API keys, agent tokens, scopes
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host
+internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, POA&M/OSCAL export
 internal/config/           hub and agent YAML + environment config
 internal/models/           hosts, snapshots, findings, drift, alerts, policy
 internal/store/            SQLite persistence

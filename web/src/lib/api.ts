@@ -4,6 +4,7 @@ import type {
   APIKey,
   AttackSurfaceEntry,
   AuthStatus,
+  ComplianceSummary,
   CreateAPIKeyResponse,
   CreateEnrollmentTokenResponse,
   DriftEvent,
@@ -203,4 +204,6 @@ export const api = {
 
   trends: (range: TrendRange = '30d') =>
     request<TrendsResponse>(`/api/v1/trends?range=${encodeURIComponent(range)}`),
+
+  complianceSummary: () => request<ComplianceSummary>('/api/v1/compliance/summary'),
 }

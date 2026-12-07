@@ -13,6 +13,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -64,6 +65,13 @@ func NewServer(opts Options) *Server {
 	}
 	s.registerTools()
 	return s
+}
+
+func (s *Server) isKEV(cveID string) bool {
+	if s.triage == nil {
+		return false
+	}
+	return s.triage.IsKEV(cveID)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +228,7 @@ func (s *Server) registerTools() {
 			"host_id":  stringSchema("Only include findings for this host ID."),
 			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
 			"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
-			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls"),
+			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance"),
 			"query":    stringSchema("Case-insensitive text matched against finding fields."),
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
 		}),
@@ -327,9 +335,26 @@ func (s *Server) registerTools() {
 			"cert_high_days":         integerSchema("Days before certificate expiry to raise a high finding.", 0),
 			"heartbeat_offline_mins": integerSchema("Minutes without a heartbeat before a host is offline.", 0),
 			"enable_osv":             boolSchema("Enable OSV vulnerability lookups."),
+			"fedramp_mode":           boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
+			"compliance_baseline":    enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
 		}),
 		write: true,
 		run:   s.updatePolicy,
+	})
+	s.add(&tool{
+		name:        "get_compliance_summary",
+		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix.",
+		inputSchema: objectSchema(map[string]any{}),
+		run:         s.getComplianceSummary,
+	})
+	s.add(&tool{
+		name:        "export_poam",
+		description: "Export structured FedRAMP POA&M rows with SLA clocks, NIST 800-53 controls, KEV indicators, and suppression deviation rationales.",
+		inputSchema: objectSchema(map[string]any{
+			"status": enumSchema("Filter POA&M rows by finding status (default all).", "open", "suppressed", "all"),
+			"family": enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),
+		}),
+		run: s.exportPOAM,
 	})
 }
 
@@ -378,6 +403,7 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 	if err != nil {
 		return nil, err
 	}
+	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
 
 	surface := make([]models.AttackSurfaceEntry, 0)
 	if latest != nil {
@@ -651,6 +677,7 @@ func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.R
 	if err != nil {
 		return nil, err
 	}
+	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
 	return map[string]any{"findings": findings}, nil
 }
 
@@ -867,6 +894,8 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		CertHighDays         *int    `json:"cert_high_days"`
 		HeartbeatOfflineMins *int    `json:"heartbeat_offline_mins"`
 		EnableOSV            *bool   `json:"enable_osv"`
+		FedRAMPMode          *bool   `json:"fedramp_mode"`
+		ComplianceBaseline   *string `json:"compliance_baseline"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -880,6 +909,8 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		return nil, err
 	}
 
+	previousPolicy := *policy
+	complianceChanged := false
 	if args.MinAlertSeverity != nil {
 		severity, err := parseSeverity(*args.MinAlertSeverity)
 		if err != nil {
@@ -914,12 +945,173 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 	if args.EnableOSV != nil {
 		policy.EnableOSV = *args.EnableOSV
 	}
+	if args.FedRAMPMode != nil && policy.FedRAMPMode != *args.FedRAMPMode {
+		policy.FedRAMPMode = *args.FedRAMPMode
+		complianceChanged = true
+	}
+	if args.ComplianceBaseline != nil {
+		baseline := strings.ToLower(strings.TrimSpace(*args.ComplianceBaseline))
+		if !models.ValidComplianceBaseline(baseline) {
+			return nil, fmt.Errorf("invalid compliance_baseline %q", *args.ComplianceBaseline)
+		}
+		if policy.ComplianceBaseline != baseline {
+			policy.ComplianceBaseline = baseline
+			complianceChanged = true
+		}
+	}
 	policy.UpdatedAt = time.Now().UTC()
 
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
 		return nil, err
 	}
+	if complianceChanged {
+		if err := s.reconcileCompliancePolicy(ctx, p.WorkspaceID, *policy); err != nil {
+			_ = s.store.UpsertPolicy(ctx, previousPolicy)
+			return nil, err
+		}
+	}
 	return map[string]any{"policy": policy}, nil
+}
+
+func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID string, policy models.Policy) error {
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, host := range hosts {
+		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if snap == nil || snap.Facts.Compliance == nil {
+			continue
+		}
+		existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
+		if err != nil {
+			return err
+		}
+		merged := make([]models.Finding, 0, len(existing)+9)
+		for _, finding := range existing {
+			if finding.Category == models.CategoryCompliance {
+				continue
+			}
+			if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
+				continue
+			}
+			merged = append(merged, finding)
+		}
+		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
+		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, merged, now)
+		if err != nil {
+			return err
+		}
+		host.FindingCounts = analyzer.CountOpenFindings(persisted)
+		host.PostureScore = analyzer.ComputePostureScore(persisted)
+		if err := s.store.UpsertHost(ctx, host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV), nil
+}
+
+func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Status string `json:"status"`
+		Family string `json:"family"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+
+	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, now, s.isKEV)
+
+	status := strings.ToLower(strings.TrimSpace(args.Status))
+	familyPrefix := ""
+	if family := strings.ToUpper(strings.TrimSpace(args.Family)); family != "" {
+		familyPrefix = family + "-"
+	}
+	rows := make([]models.ComplianceSLAItem, 0)
+	for _, row := range compliance.BuildPOAMRows(hosts, findings, now, s.isKEV) {
+		if status != "" && status != "all" && string(row.Status) != status {
+			continue
+		}
+		if familyPrefix != "" && !hasControlFamily(row.Controls, familyPrefix) {
+			continue
+		}
+		rows = append(rows, row)
+	}
+
+	return map[string]any{
+		"baseline":     summary.Baseline,
+		"fedramp_mode": summary.FedRAMPMode,
+		"sla":          summary.SLA,
+		"rows":         rows,
+		"total":        len(rows),
+		"generated_at": summary.GeneratedAt,
+	}, nil
+}
+
+func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return nil, nil, nil, models.Policy{}, err
+	}
+
+	snapshots := make(map[string]*models.Snapshot, len(hosts))
+	for _, host := range hosts {
+		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, nil, models.Policy{}, err
+		}
+		snapshots[host.ID] = snapshot
+	}
+
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
+	if err != nil {
+		return nil, nil, nil, models.Policy{}, err
+	}
+
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return hosts, snapshots, findings, models.DefaultPolicy(workspaceID), nil
+	}
+	if err != nil {
+		return nil, nil, nil, models.Policy{}, err
+	}
+	return hosts, snapshots, findings, *policy, nil
+}
+
+func hasControlFamily(controls []string, prefix string) bool {
+	for _, control := range controls {
+		if strings.HasPrefix(strings.ToUpper(control), prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) recalcFingerprintHosts(ctx context.Context, workspaceID, fingerprint, hostID string) ([]models.Host, error) {
@@ -1068,7 +1260,7 @@ func parseStatus(raw string) (models.FindingStatus, error) {
 func parseCategory(raw string) (models.FindingCategory, error) {
 	value := models.FindingCategory(strings.ToLower(strings.TrimSpace(raw)))
 	switch value {
-	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS:
+	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance:
 		return value, nil
 	default:
 		return "", fmt.Errorf("invalid category %q", raw)

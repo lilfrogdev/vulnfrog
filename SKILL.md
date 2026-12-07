@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, and drift; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, and drift; export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -8,9 +8,11 @@ description: Query and triage a self-hosted Vulnfrog security hub over Streamabl
 Vulnfrog is a self-hosted Linux server security posture hub. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
-active services, running processes, and TLS certificates. The hub correlates
-that data into findings, attack paths, drift events, alerts, CVE triage,
-and a fleet posture score.
+active services, running processes, TLS certificates, and compliance posture
+(FIPS 140-3, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync,
+automatic updates). The hub correlates that data into findings, attack paths,
+drift events, alerts, CVE triage, NIST SP 800-53 Rev 5 control status with
+FedRAMP ConMon SLAs, POA&M exports, and a fleet posture score.
 
 Use this skill when the user asks about server exposure, security findings, host
 drift, hardening, or Vulnfrog itself.
@@ -99,16 +101,18 @@ Keep keys out of shell history, logs, and committed files.
 | `assess_cve` | read | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | read | Filter findings by host, severity, status, category, or text | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `limit?` |
 | `get_host_drift` | read | Recent changes between snapshots | `host_id`, `limit?` |
+| `get_compliance_summary` | read | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
+| `export_poam` | read | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
 | `create_enrollment_token` | write | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
 | `suppress_finding` | write | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | write | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | read | List Discord, Slack, Telegram, email, and webhook channels | none |
 | `upsert_alert_channel` | write | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
-| `get_policy` | read | Read alert thresholds, cert windows, heartbeat timeout, OSV setting | none |
-| `update_policy` | write | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?` |
+| `get_policy` | read | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, and compliance baseline | none |
+| `update_policy` | write | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`) |
 
 Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
-`cve`, `tls`. Severities: `critical`, `high`, `medium`, `low`, `info`.
+`cve`, `tls`, `compliance`. Severities: `critical`, `high`, `medium`, `low`, `info`.
 Statuses: `open`, `suppressed`, `resolved`.
 
 ## Triage workflow
@@ -185,6 +189,29 @@ Amplifiers escalate severity: `kev` (CISA known exploited), `high_epss`
 match and returns `warnings`; a bare `cve_id` without `package` returns an
 error. If the response includes `warnings`, say so.
 
+## Compliance & ConMon
+
+Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
+(ConMon), POA&M, audit evidence, or host hardening baselines.
+
+1. Call `get_compliance_summary`. Read `control_families` for status across AC,
+   AU, CM, IA, RA, SC, and SI; `sla` and `sla_items` for the ConMon clock; and
+   `host_matrix` for per-host control coverage.
+2. Prioritize by SLA: KEV findings at 15 days, Critical/High at 30, Medium at
+   90, Low at 180. Work `overdue` items first, then `due_soon`.
+3. Call `export_poam` for auditor-ready rows. Use `status: open` for active
+   remediation, `suppressed` to review deviation rationales, `all` for the full
+   register, and `family` to scope to one control family.
+4. Verify hardening evidence before reporting a control as met: FIPS 140-3
+   kernel mode, auditd running with rules, AppArmor/SELinux enforcing, ASLR
+   enabled, time sync active, and automatic security updates on.
+5. A suppression is a documented deviation, not a met control. It still carries
+   an SLA and appears in POA&M with its rationale; never suppress to clear a
+   ConMon clock.
+6. For air-gapped hubs, advisory and KEV/EPSS data comes from the offline
+   bundle. Confirm the bundle is current before treating KEV flags or SLA
+   urgency as authoritative.
+
 ## Lockout-safe remediation
 
 ### SSH
@@ -256,6 +283,10 @@ user's API key. Never use an agent token for MCP access.
   volume.
 - Keep OSV enabled if CVE correlation is part of the workflow. Changing policy
   affects the whole workspace; say so before calling `update_policy`.
+- `fedramp_mode` applies FedRAMP ConMon SLAs workspace-wide, and
+  `compliance_baseline` selects the control baseline (`standard`,
+  `fedramp_moderate`, `fedramp_high`, or `stig`). Confirm with the user before
+  changing either.
 
 ## Suppressions
 

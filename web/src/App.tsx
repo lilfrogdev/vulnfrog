@@ -15,6 +15,7 @@ import { InventoryPage } from './pages/InventoryPage'
 import { TriagePage } from './pages/TriagePage'
 import { AttackSurfacePage } from './pages/AttackSurfacePage'
 import { FindingsPage } from './pages/FindingsPage'
+import { CompliancePage } from './pages/CompliancePage'
 import { HostsPage } from './pages/HostsPage'
 import { HostDetailPage } from './pages/HostDetailPage'
 import { AlertsPage } from './pages/AlertsPage'
@@ -216,6 +217,14 @@ export function App(): JSX.Element {
         return (
           <FindingsPage
             onSelectFinding={setSelectedFinding}
+            onNavigateHost={navigateHost}
+            refreshKey={refreshKey}
+          />
+        )
+      case 'compliance':
+        return (
+          <CompliancePage
+            onSelectFindingById={handleSelectFindingById}
             onNavigateHost={navigateHost}
             refreshKey={refreshKey}
           />

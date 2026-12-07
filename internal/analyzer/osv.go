@@ -42,6 +42,8 @@ type OSVQuerier interface {
 type OSVClient struct {
 	endpoint   string
 	httpClient *http.Client
+	bundle     *OfflineBundle
+	airgap     bool
 
 	mu            sync.RWMutex
 	cache         map[string]osvCacheEntry
@@ -151,6 +153,23 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 	}
 }
 
+func (c *OSVClient) SetOfflineBundle(bundle *OfflineBundle, airgap bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.bundle = bundle
+	c.airgap = airgap
+	c.mu.Unlock()
+}
+
+func (c *OSVClient) offlineConfig() (*OfflineBundle, bool) {
+	c.mu.RLock()
+	bundle, airgap := c.bundle, c.airgap
+	c.mu.RUnlock()
+	return bundle, airgap
+}
+
 func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
 	out := make(map[string][]Vulnerability)
 	if c == nil || len(pkgs) == 0 {
@@ -158,6 +177,23 @@ func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	bundle, airgap := c.offlineConfig()
+	if bundle != nil {
+		bundled, err := bundle.QueryBatch(ctx, pkgs)
+		if err != nil {
+			if airgap {
+				return out, err
+			}
+		} else {
+			for key, vulns := range bundled {
+				out[key] = mergeVulnerabilities(out[key], vulns)
+			}
+		}
+	}
+	if airgap {
+		return out, nil
 	}
 
 	now := time.Now()
@@ -261,6 +297,22 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	bundle, airgap := c.offlineConfig()
+	if bundle != nil {
+		bundled, err := bundle.GetAdvisory(ctx, vulnID)
+		if err == nil && bundled != nil {
+			return bundled, nil
+		}
+		if airgap {
+			if err == nil {
+				err = fmt.Errorf("advisory %s was not found in offline bundle", vulnID)
+			}
+			return nil, err
+		}
+	}
+	if airgap {
+		return nil, fmt.Errorf("advisory %s is unavailable in airgap mode", vulnID)
 	}
 	key := strings.ToUpper(vulnID)
 	now := time.Now()

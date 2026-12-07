@@ -42,6 +42,7 @@ const CATEGORY_OPTIONS: FindingCategory[] = [
   'docker',
   'cve',
   'tls',
+  'compliance',
 ]
 
 function absoluteTime(iso: string): string {

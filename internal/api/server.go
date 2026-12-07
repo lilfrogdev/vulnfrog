@@ -29,6 +29,7 @@ type Options struct {
 	BaseURL          string
 	AgentDownloadURL string
 	DemoMode         bool
+	AirgapMode       bool
 	MCPHandler       http.Handler
 	WebFS            fs.FS
 }
@@ -42,6 +43,7 @@ type Server struct {
 	baseURL          string
 	agentDownloadURL string
 	demoMode         bool
+	airgapMode       bool
 	mcpHandler       http.Handler
 	webFS            fs.FS
 	fileServer       http.Handler
@@ -54,7 +56,13 @@ func NewServer(opts Options) *Server {
 	}
 	triage := opts.Triage
 	if triage == nil {
-		if opts.DemoMode {
+		if opts.AirgapMode {
+			triageOpts := analyzer.TriageOptions{OfflineOnly: true}
+			if opts.DemoMode {
+				triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
+			}
+			triage = analyzer.NewTriageEngine(triageOpts)
+		} else if opts.DemoMode {
 			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{
 				DemoFixtures: analyzer.DefaultDemoAdvisories(),
 				OfflineOnly:  true,
@@ -72,6 +80,7 @@ func NewServer(opts Options) *Server {
 		baseURL:          opts.BaseURL,
 		agentDownloadURL: opts.AgentDownloadURL,
 		demoMode:         opts.DemoMode,
+		airgapMode:       opts.AirgapMode,
 		mcpHandler:       opts.MCPHandler,
 		webFS:            opts.WebFS,
 	}
@@ -117,6 +126,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/alert-events", s.withUser(auth.ScopeRead, s.handleListAlertEvents))
 	mux.HandleFunc("GET /api/v1/policy", s.withUser(auth.ScopeRead, s.handleGetPolicy))
 	mux.HandleFunc("PUT /api/v1/policy", s.withUser(auth.ScopeWrite, s.handleUpdatePolicy))
+	mux.HandleFunc("GET /api/v1/compliance/summary", s.withUser(auth.ScopeRead, s.handleComplianceSummary))
+	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withUser(auth.ScopeRead, s.handleCompliancePOAMCSV))
+	mux.HandleFunc("GET /api/v1/compliance/oscal.json", s.withUser(auth.ScopeRead, s.handleComplianceOSCAL))
 	mux.HandleFunc("GET /api/v1/api-keys", s.withUser(auth.ScopeRead, s.handleListAPIKeys))
 	mux.HandleFunc("POST /api/v1/api-keys", s.withUser(auth.ScopeWrite, s.handleCreateAPIKey))
 	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.withUser(auth.ScopeWrite, s.handleDeleteAPIKey))

@@ -107,8 +107,8 @@ func (s *SQLiteStore) bootstrap(ctx context.Context) error {
 	}
 	p := models.DefaultPolicy(models.DefaultWorkspaceID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -138,8 +138,8 @@ func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) 
 	}
 	p := models.DefaultPolicy(ws.ID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -162,12 +162,12 @@ func (s *SQLiteStore) GetWorkspace(ctx context.Context, workspaceID string) (*mo
 
 func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
 	var p models.Policy
-	var severity, updatedAt string
-	var osv int
+	var severity, baseline, updatedAt string
+	var osv, fedramp int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at FROM policies WHERE workspace_id = ?`,
+		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, updated_at FROM policies WHERE workspace_id = ?`,
 		workspaceID).
-		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &updatedAt)
+		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -176,6 +176,11 @@ func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*model
 	}
 	p.MinAlertSeverity = models.Severity(severity)
 	p.EnableOSV = osv != 0
+	p.FedRAMPMode = fedramp != 0
+	if baseline == "" {
+		baseline = models.BaselineStandard
+	}
+	p.ComplianceBaseline = baseline
 	p.UpdatedAt = parseTime(updatedAt)
 	return &p, nil
 }
@@ -184,9 +189,12 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 	if policy.UpdatedAt.IsZero() {
 		policy.UpdatedAt = time.Now().UTC()
 	}
+	if policy.ComplianceBaseline == "" {
+		policy.ComplianceBaseline = models.BaselineStandard
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id) DO UPDATE SET
 			min_alert_severity = excluded.min_alert_severity,
 			alert_cooldown_minutes = excluded.alert_cooldown_minutes,
@@ -194,8 +202,10 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 			cert_high_days = excluded.cert_high_days,
 			heartbeat_offline_mins = excluded.heartbeat_offline_mins,
 			enable_osv = excluded.enable_osv,
+			fedramp_mode = excluded.fedramp_mode,
+			compliance_baseline = excluded.compliance_baseline,
 			updated_at = excluded.updated_at`,
-		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), formatTime(policy.UpdatedAt))
+		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), boolInt(policy.FedRAMPMode), policy.ComplianceBaseline, formatTime(policy.UpdatedAt))
 	return err
 }
 

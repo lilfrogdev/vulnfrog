@@ -109,12 +109,26 @@ func ComputePostureScore(findings []models.Finding) int {
 
 	var directCritical, directHigh, directMedium, directLow int
 	var cveExposedCritical, cveExposedHigh, cveExposedMedium, cveExposedLow int
+	var compCritical, compHigh, compMedium, compLow int
 	var toxic int
 	var unexposedRaw float64
 
 	for _, finding := range open {
 		if finding.Category == models.CategoryToxicCombo {
 			toxic++
+			continue
+		}
+		if finding.Category == models.CategoryCompliance {
+			switch finding.Severity {
+			case models.SeverityCritical:
+				compCritical++
+			case models.SeverityHigh:
+				compHigh++
+			case models.SeverityMedium:
+				compMedium++
+			case models.SeverityLow:
+				compLow++
+			}
 			continue
 		}
 		if finding.Category != models.CategoryCVE {
@@ -165,6 +179,10 @@ func ComputePostureScore(findings []models.Finding) int {
 	penalty += diminishingPenalty(cveExposedHigh, []int{8, 5}, 3, 22)
 	penalty += diminishingPenalty(cveExposedMedium, []int{3, 2}, 1, 8)
 	penalty += diminishingPenalty(cveExposedLow, []int{1}, 1, 3)
+	penalty += diminishingPenalty(compCritical, []int{15, 10}, 6, 25)
+	penalty += diminishingPenalty(compHigh, []int{7, 5}, 3, 14)
+	penalty += diminishingPenalty(compMedium, []int{3, 2}, 1, 8)
+	penalty += diminishingPenalty(compLow, []int{1}, 1, 3)
 	if unexposedRaw > 0 {
 		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-unexposedRaw/14.0))))
 	}
@@ -244,6 +262,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 			RemediationCmd: spec.RemediationCmd,
 			ToxicFactors:   spec.ToxicFactors,
 			CVEIDs:         spec.CVEIDs,
+			Controls:       ControlsForRule(spec.RuleID, string(spec.Category)),
 			Port:           spec.Port,
 			Service:        spec.Service,
 			FirstSeenAt:    now,
@@ -779,6 +798,10 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 			Service:          "ssh",
 			FingerprintParts: []string{"ssh-root-password"},
 		})
+	}
+
+	if facts.Compliance != nil {
+		findings = append(findings, EvaluateComplianceFindings(workspaceID, host, snap, policy, suppressions)...)
 	}
 
 	sort.SliceStable(findings, func(i, j int) bool {

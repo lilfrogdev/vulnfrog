@@ -117,8 +117,8 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if !result.Seeded {
 		t.Fatal("expected Seeded=true on first run")
 	}
-	if result.HostsCreated != 2 {
-		t.Fatalf("HostsCreated = %d, want 2", result.HostsCreated)
+	if result.HostsCreated != 4 {
+		t.Fatalf("HostsCreated = %d, want 4", result.HostsCreated)
 	}
 	if result.AdminEmail != DemoAdminEmail || result.AdminPass != DemoAdminPassword {
 		t.Fatalf("unexpected admin credentials: %s / %s", result.AdminEmail, result.AdminPass)
@@ -131,11 +131,13 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list hosts: %v", err)
 	}
-	if len(hosts) != 2 {
-		t.Fatalf("hosts = %d, want 2", len(hosts))
+	if len(hosts) != 4 {
+		t.Fatalf("hosts = %d, want 4", len(hosts))
 	}
 	apiHost := hostByName(t, hosts, "prod-api-1")
 	dbHost := hostByName(t, hosts, "prod-db-edge-2")
+	db01Host := hostByName(t, hosts, "db-01")
+	workerHost := hostByName(t, hosts, "worker-edge-3")
 
 	for _, host := range []models.Host{apiHost, dbHost} {
 		if host.Status != models.HostStatusOnline {
@@ -214,6 +216,56 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 		if !hasDrift(dbDrift, want.kind, want.detail) {
 			t.Fatalf("prod-db-edge-2 missing drift %s/%s: %+v", want.kind, want.detail, dbDrift)
 		}
+	}
+
+	for _, rule := range []string{
+		analyzer.RuleComplianceAuditdInactive,
+		analyzer.RuleComplianceSSHWeakCrypto,
+		analyzer.RuleComplianceFIPSDisabled,
+	} {
+		if !hasRule(apiFindings, rule) {
+			t.Fatalf("prod-api-1 missing compliance finding %s", rule)
+		}
+	}
+
+	var runcFirstSeen time.Time
+	for _, finding := range apiFindings {
+		for _, cve := range finding.CVEIDs {
+			if cve == "CVE-2024-21626" {
+				runcFirstSeen = finding.FirstSeenAt
+			}
+		}
+	}
+	if runcFirstSeen.IsZero() || runcFirstSeen.After(time.Now().Add(-30*24*time.Hour)) {
+		t.Fatalf("prod-api-1 runc first seen = %v, want more than 30 days ago", runcFirstSeen)
+	}
+
+	if db01Host.PostureScore != 100 {
+		t.Fatalf("db-01 posture = %d, want 100", db01Host.PostureScore)
+	}
+	if db01Host.Status != models.HostStatusOnline || db01Host.LatestSnapshotID == "" {
+		t.Fatalf("db-01 not online with snapshot metadata: %+v", db01Host)
+	}
+	db01Snap, err := st.GetLatestSnapshot(ctx, models.DefaultWorkspaceID, db01Host.ID)
+	if err != nil {
+		t.Fatalf("db-01 latest snapshot: %v", err)
+	}
+	if db01Snap.Facts.Compliance == nil {
+		t.Fatal("db-01 missing compliance posture")
+	}
+	if !db01Snap.Facts.Compliance.FIPSEnabled || !db01Snap.Facts.Compliance.AuditdActive {
+		t.Fatalf("db-01 compliance = %+v, want FIPS and auditd enabled", db01Snap.Facts.Compliance)
+	}
+	if db01Snap.Facts.Compliance.MACMode != "enforcing" {
+		t.Fatalf("db-01 MAC mode = %q, want enforcing", db01Snap.Facts.Compliance.MACMode)
+	}
+	if findings := findingsFor(t, st, db01Host.ID); len(findings) != 0 {
+		t.Fatalf("db-01 findings = %d, want 0", len(findings))
+	}
+
+	workerFindings := findingsFor(t, st, workerHost.ID)
+	if !hasCVE(workerFindings, "CVE-2024-21626") {
+		t.Fatal("worker-edge-3 missing CVE-2024-21626")
 	}
 
 	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
@@ -313,7 +365,7 @@ func TestSeedIsIdempotent(t *testing.T) {
 		driftAfter += len(driftEventsFor(t, st, host.ID))
 	}
 
-	if len(hostsAfter) != len(hostsBefore) || len(hostsAfter) != 2 {
+	if len(hostsAfter) != len(hostsBefore) || len(hostsAfter) != 4 {
 		t.Fatalf("hosts after = %d, want %d", len(hostsAfter), len(hostsBefore))
 	}
 	if len(findingsAfter) != len(findingsBefore) {

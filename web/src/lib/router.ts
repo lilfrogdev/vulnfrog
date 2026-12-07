@@ -18,6 +18,7 @@ export type Route =
   | { name: 'host-detail'; hostId: string }
   | { name: 'alerts' }
   | { name: 'mcp' }
+  | { name: 'compliance' }
 
 export function parseRoute(pathname: string, search = ''): Route {
   const clean = pathname.replace(/\/+$/, '') || '/'
@@ -51,6 +52,7 @@ export function parseRoute(pathname: string, search = ''): Route {
   }
   if (clean === '/alerts') return { name: 'alerts' }
   if (clean === '/mcp') return { name: 'mcp' }
+  if (clean === '/compliance') return { name: 'compliance' }
   return { name: 'overview' }
 }
 

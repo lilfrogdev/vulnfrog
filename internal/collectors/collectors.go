@@ -180,6 +180,15 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
+	record("compliance", func(ctx context.Context) error {
+		posture, err := CollectCompliance(ctx, facts.Services)
+		if err != nil {
+			return err
+		}
+		facts.Compliance = &posture
+		return nil
+	})
+
 	if full {
 		record("packages", func(ctx context.Context) error {
 			packages, err := CollectPackages(ctx)

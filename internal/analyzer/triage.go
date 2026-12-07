@@ -36,12 +36,13 @@ type TriageHostInput struct {
 }
 
 type TriageOptions struct {
-	OSV          AdvisoryFetcher
-	HTTPClient   *http.Client
-	KEVURL       string
-	EPSSBaseURL  string
-	DemoFixtures map[string]models.TriageAdvisory
-	OfflineOnly  bool
+	OSV           AdvisoryFetcher
+	HTTPClient    *http.Client
+	KEVURL        string
+	EPSSBaseURL   string
+	DemoFixtures  map[string]models.TriageAdvisory
+	OfflineOnly   bool
+	OfflineBundle *OfflineBundle
 }
 
 type TriageEngine struct {
@@ -51,6 +52,7 @@ type TriageEngine struct {
 	epssBaseURL string
 	demo        map[string]models.TriageAdvisory
 	offline     bool
+	bundle      *OfflineBundle
 
 	mu            sync.Mutex
 	kev           map[string]string
@@ -114,6 +116,7 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 		kevURL:      strings.TrimSpace(opts.KEVURL),
 		epssBaseURL: strings.TrimRight(strings.TrimSpace(opts.EPSSBaseURL), "/"),
 		offline:     opts.OfflineOnly,
+		bundle:      opts.OfflineBundle,
 		epss:        make(map[string]epssCacheEntry),
 	}
 	if engine.httpClient == nil {
@@ -168,7 +171,19 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		} else {
 			loaded := false
 			var loadErr error
-			if !e.offline && e.osv != nil {
+			if e.bundle != nil {
+				fetched, err := e.bundle.GetAdvisory(ctx, id)
+				switch {
+				case err != nil:
+					loadErr = err
+				case fetched != nil:
+					advisory = cloneTriageAdvisory(*fetched)
+					loaded = true
+				default:
+					loadErr = fmt.Errorf("advisory %s was not found", id)
+				}
+			}
+			if !loaded && !e.offline && e.osv != nil {
 				fetched, err := e.osv.GetAdvisory(ctx, id)
 				if err != nil {
 					loadErr = err
@@ -178,7 +193,8 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 				} else {
 					loadErr = fmt.Errorf("advisory %s was not found", id)
 				}
-			} else {
+			}
+			if !loaded && loadErr == nil {
 				loadErr = fmt.Errorf("advisory %s is unavailable in offline mode", id)
 			}
 			if !loaded {
@@ -198,8 +214,11 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		if advisory.AttackVector == "" {
 			advisory.AttackVector = attackVectorFromCVSS(advisory.CVSSVector)
 		}
-		if !fromDemo && !e.offline {
-			e.enrich(ctx, &advisory)
+		if !fromDemo {
+			e.enrichFromBundle(&advisory)
+			if !e.offline {
+				e.enrich(ctx, &advisory)
+			}
 		}
 		response.Advisory = &advisory
 	} else {
@@ -1095,6 +1114,50 @@ func (e *TriageEngine) enrich(ctx context.Context, advisory *models.TriageAdviso
 		advisory.EPSSScore = score
 		advisory.EPSSPercentile = percentile
 	}
+}
+
+func (e *TriageEngine) enrichFromBundle(advisory *models.TriageAdvisory) {
+	if e == nil || e.bundle == nil || advisory == nil {
+		return
+	}
+	cveID := advisoryCVEID(advisory)
+	if cveID == "" {
+		return
+	}
+	if date, ok := e.bundle.LookupKEV(cveID); ok {
+		advisory.KEV = true
+		if advisory.KEVDateAdded == "" {
+			advisory.KEVDateAdded = date
+		}
+	}
+	if score, percentile, ok := e.bundle.LookupEPSS(cveID); ok {
+		advisory.EPSSScore = score
+		advisory.EPSSPercentile = percentile
+	}
+}
+
+// IsKEV reports whether a CVE is known-exploited using only local data (bundle, demo fixtures, cache).
+func (e *TriageEngine) IsKEV(cveID string) bool {
+	if e == nil {
+		return false
+	}
+	cveID = strings.ToUpper(strings.TrimSpace(cveID))
+	if cveID == "" {
+		return false
+	}
+	if _, ok := e.bundle.LookupKEV(cveID); ok {
+		return true
+	}
+	if advisory, ok := e.demo[cveID]; ok && advisory.KEV {
+		return true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.kev == nil {
+		return false
+	}
+	_, ok := e.kev[cveID]
+	return ok
 }
 
 func advisoryCVEID(advisory *models.TriageAdvisory) string {

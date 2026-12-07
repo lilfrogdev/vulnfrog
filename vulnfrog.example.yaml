@@ -10,6 +10,8 @@ hub:
   demo: false
   cookie_secure: true
   enable_osv: true
+  offline_bundle_path: ""
+  airgap_mode: false
 
 agent:
   hub_url: "https://vulnfrog.example.com"

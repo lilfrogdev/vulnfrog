@@ -65,9 +65,13 @@ const MCP_TOOLS: { name: string; scope: 'read' | 'write' }[] = [
   { name: 'get_host_detail', scope: 'read' },
   { name: 'get_attack_surface', scope: 'read' },
   { name: 'list_findings', scope: 'read' },
+  { name: 'search_inventory', scope: 'read' },
+  { name: 'assess_cve', scope: 'read' },
   { name: 'get_host_drift', scope: 'read' },
   { name: 'list_alert_channels', scope: 'read' },
   { name: 'get_policy', scope: 'read' },
+  { name: 'get_compliance_summary', scope: 'read' },
+  { name: 'export_poam', scope: 'read' },
   { name: 'create_enrollment_token', scope: 'write' },
   { name: 'suppress_finding', scope: 'write' },
   { name: 'unsuppress_finding', scope: 'write' },
@@ -615,8 +619,8 @@ export function McpPage({ authStatus }: { authStatus: AuthStatus }): JSX.Element
               <Braces className="h-3.5 w-3.5" strokeWidth={1.75} />
             </span>
             <div>
-              <h3 className="text-[12.5px] font-semibold text-[var(--text)]">12 MCP tools</h3>
-              <p className="text-[10.5px] text-[var(--text-muted)]">7 read · 5 write</p>
+              <h3 className="text-[12.5px] font-semibold text-[var(--text)]">16 MCP tools</h3>
+              <p className="text-[10.5px] text-[var(--text-muted)]">11 read · 5 write</p>
             </div>
           </header>
 

@@ -245,6 +245,13 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_posture_history_ws_recorded ON posture_history(workspace_id, recorded_at ASC)`,
 		},
 	},
+	{
+		version: 3,
+		statements: []string{
+			`ALTER TABLE policies ADD COLUMN fedramp_mode INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE policies ADD COLUMN compliance_baseline TEXT NOT NULL DEFAULT 'standard'`,
+		},
+	},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

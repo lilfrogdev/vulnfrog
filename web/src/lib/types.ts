@@ -8,8 +8,11 @@ export type FindingCategory =
   | 'docker'
   | 'cve'
   | 'tls'
+  | 'compliance'
 export type HostStatus = 'online' | 'degraded' | 'offline'
 export type AlertChannelType = 'discord' | 'slack' | 'telegram' | 'email' | 'webhook'
+export type ComplianceBaseline = 'standard' | 'fedramp_moderate' | 'fedramp_high' | 'stig'
+export type SLAStatus = 'on_track' | 'due_soon' | 'overdue' | 'kev_urgent'
 
 export interface SeverityCounts {
   critical: number
@@ -183,6 +186,37 @@ export interface ContainerPackageInfo {
   manager: string
 }
 
+export interface SysctlHardening {
+  aslr?: number
+  ip_forward?: number
+  rp_filter?: number
+  accept_redirects?: number
+  tcp_syncookies?: number
+  suid_dumpable?: number
+  dmesg_restrict?: number
+}
+
+export interface CompliancePosture {
+  fips_enabled: boolean
+  crypto_policy?: string
+  weak_ssh_crypto?: string[]
+  auditd_active: boolean
+  audit_rule_count: number
+  audit_max_log_action?: string
+  audit_space_left_action?: string
+  mac_framework: string
+  mac_mode: string
+  sysctls: SysctlHardening
+  extra_uid0_accounts?: string[]
+  empty_password_accounts: number
+  pass_max_days?: number
+  pass_min_len?: number
+  time_sync_active: boolean
+  time_sync_service?: string
+  auto_updates_enabled: boolean
+  auto_updates_service?: string
+}
+
 export interface SnapshotFacts {
   host: {
     hostname: string
@@ -204,6 +238,7 @@ export interface SnapshotFacts {
   processes?: ProcessInfo[]
   services?: ServiceInfo[]
   container_packages?: ContainerPackageInfo[]
+  compliance?: CompliancePosture
   snapshot_mode?: string
   inventory_hash?: string
   collectors?: CollectorStatus[]
@@ -247,6 +282,11 @@ export interface Finding {
   remediation_cmd?: string
   toxic_factors?: string[]
   cve_ids?: string[]
+  controls?: string[]
+  sla_days?: number
+  sla_due_at?: string
+  sla_status?: SLAStatus | ''
+  kev?: boolean
   port?: number
   service?: string
   first_seen_at: string
@@ -366,6 +406,8 @@ export interface Policy {
   cert_high_days: number
   heartbeat_offline_mins: number
   enable_osv: boolean
+  fedramp_mode: boolean
+  compliance_baseline: ComplianceBaseline
   updated_at: string
 }
 
@@ -536,4 +578,83 @@ export interface TriageResponse {
   hosts: TriageHostResult[]
   evaluated_at: string
   warnings?: string[]
+}
+
+export interface ComplianceControlFamilySummary {
+  family: string
+  name: string
+  open_findings: number
+  critical: number
+  high: number
+  medium: number
+  low: number
+  info: number
+  status: 'pass' | 'warn' | 'fail'
+  controls: string[]
+}
+
+export interface ComplianceSLABreakdown {
+  total_open: number
+  overdue: number
+  due_soon: number
+  on_track: number
+  kev_open: number
+}
+
+export interface ComplianceSLAItem {
+  poam_id: string
+  finding_id: string
+  host_id: string
+  hostname: string
+  rule_id: string
+  category: FindingCategory
+  severity: Severity
+  status: FindingStatus
+  title: string
+  controls: string[]
+  kev: boolean
+  first_seen_at: string
+  sla_days: number
+  sla_due_at: string
+  days_remaining: number
+  sla_status: SLAStatus
+  remediation: string
+  deviation_note?: string
+}
+
+export interface ComplianceHostMatrixRow {
+  host_id: string
+  hostname: string
+  host_status: HostStatus
+  distro?: string
+  collected: boolean
+  fips_enabled: boolean
+  crypto_policy?: string
+  auditd_active: boolean
+  audit_rule_count: number
+  mac_framework: string
+  mac_mode: string
+  aslr?: number
+  time_sync_active: boolean
+  time_sync_service?: string
+  auto_updates_enabled: boolean
+  open_findings: number
+  overdue_findings: number
+  pass_count: number
+  total_checks: number
+}
+
+export interface ComplianceSummary {
+  baseline: ComplianceBaseline
+  fedramp_mode: boolean
+  readiness_score: number
+  control_pass_rate: number
+  fleet_fips_ready: number
+  fleet_auditd_ready: number
+  total_hosts: number
+  control_families: ComplianceControlFamilySummary[]
+  sla: ComplianceSLABreakdown
+  sla_items: ComplianceSLAItem[]
+  host_matrix: ComplianceHostMatrixRow[]
+  generated_at: string
 }

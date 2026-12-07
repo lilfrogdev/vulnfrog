@@ -7,7 +7,7 @@ PKG       := github.com/lilfrogdev/vulnfrog
 HUB_CMD   ?= ./cmd/hub
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.2.0})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.3.0})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -16,9 +16,12 @@ LDFLAGS := -s -w \
 	-X $(PKG)/internal/version.Commit=$(COMMIT) \
 	-X $(PKG)/internal/version.BuildDate=$(BUILD_DATE)
 
+FIPS_LDFLAGS := $(LDFLAGS) \
+	-X $(PKG)/internal/version.FIPSBuild=true
+
 GO_BUILD := CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)"
 
-.PHONY: all web-deps web-build build build-go build-linux test test-ui demo demo-start demo-stop clean
+.PHONY: all web-deps web-build build build-go build-linux build-fips build-linux-fips test test-ui demo demo-start demo-stop clean
 
 all: build
 
@@ -42,6 +45,18 @@ build-linux: web-build
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-amd64 $(AGENT_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-linux-arm64 $(HUB_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-arm64 $(AGENT_CMD)
+
+build-fips: web-build
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-fips $(HUB_CMD)
+	CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-fips $(AGENT_CMD)
+
+build-linux-fips: web-build
+	@mkdir -p $(BIN_DIR)
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-linux-amd64-fips $(HUB_CMD)
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-amd64-fips $(AGENT_CMD)
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-linux-arm64-fips $(HUB_CMD)
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=v1.0.0 $(GO) build -trimpath -buildvcs=false -ldflags "$(FIPS_LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-arm64-fips $(AGENT_CMD)
 
 test: web-build
 	$(GO) vet ./...

@@ -261,6 +261,64 @@ async function run() {
     await page.waitForURL('**/mcp')
     await page.getByText('demo-mcp-key').first().waitFor({ timeout: 10000 })
 
+    // 10. Compliance & ConMon
+    await page.getByRole('link', { name: 'Compliance', exact: true }).click()
+    await page.waitForURL('**/compliance')
+    await page.getByRole('heading', { name: 'Compliance & ConMon' }).waitFor({ timeout: 10000 })
+
+    const complianceMatrix = page.locator('section', {
+      has: page.getByRole('heading', { name: 'Host Compliance Matrix' }),
+    })
+    await complianceMatrix.getByText('prod-api-1').first().waitFor({ timeout: 10000 })
+    await complianceMatrix.getByText('db-01').first().waitFor({ timeout: 10000 })
+
+    const scFamily = page.getByRole('button', { name: 'Filter by SC controls' })
+    await scFamily.click()
+    assert.equal(await scFamily.getAttribute('aria-pressed'), 'true', 'SC family filter should activate')
+    await scFamily.click()
+    assert.equal(await scFamily.getAttribute('aria-pressed'), 'false', 'SC family filter should clear')
+
+    await page.getByRole('button', { name: 'KEV', exact: true }).click()
+    await page.getByRole('button', { name: 'Overdue', exact: true }).click()
+    await page.getByRole('button', { name: 'All', exact: true }).click()
+
+    const slaSection = page.locator('section', {
+      has: page.getByRole('heading', { name: /ConMon Remediation SLA/i }),
+    })
+    await slaSection.locator('tbody tr').first().click()
+    await page.getByText('Compliance & SLA').first().waitFor({ timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await page.getByText('Compliance & SLA').first().waitFor({ state: 'hidden', timeout: 5000 })
+
+    const poamResponse = await page.request.get(`${baseURL}/api/v1/compliance/poam.csv`)
+    assert.equal(poamResponse.status(), 200, 'GET /api/v1/compliance/poam.csv should return 200')
+    assert.match(
+      poamResponse.headers()['content-type'] || '',
+      /text\/csv/i,
+      'POA&M export should be served as text/csv',
+    )
+    assert.ok((await poamResponse.text()).includes('POA&M ID'), 'POA&M CSV should include a POA&M ID header')
+
+    const oscalResponse = await page.request.get(`${baseURL}/api/v1/compliance/oscal.json`)
+    assert.equal(oscalResponse.status(), 200, 'GET /api/v1/compliance/oscal.json should return 200')
+    assert.match(
+      oscalResponse.headers()['content-type'] || '',
+      /application\/json/i,
+      'OSCAL export should be served as application/json',
+    )
+    const oscal = await oscalResponse.json()
+    assert.equal(
+      oscal?.['assessment-results']?.metadata?.['oscal-version'],
+      '1.1.2',
+      'OSCAL assessment results should declare OSCAL 1.1.2',
+    )
+
+    const healthResponse = await page.request.get(`${baseURL}/api/v1/health`)
+    assert.equal(healthResponse.status(), 200, 'GET /api/v1/health should return 200')
+    const health = await healthResponse.json()
+    assert.equal(typeof health.fips_build, 'boolean', 'health.fips_build should be a boolean')
+    assert.equal(typeof health.airgap_mode, 'boolean', 'health.airgap_mode should be a boolean')
+
     const installScript = await fetch(`${baseURL}/install.sh`)
     assert.equal(installScript.status, 200, 'GET /install.sh should return 200')
     assert.match(
@@ -272,7 +330,7 @@ async function run() {
 
     assert.deepEqual(errors, [], `UI smoke test encountered runtime/network errors:\n${errors.join('\n')}`)
     console.log(
-      'UI smoke test passed: all 9 routes + interactive v0.2 flows (trends, inventory tabs/search, triage, enroll, drawers) with 0 errors.',
+      'UI smoke test passed: all 10 routes + interactive flows (trends, inventory tabs/search, triage, enroll, compliance exports, drawers) with 0 errors.',
     )
   } catch (err) {
     if (hubLogs.length > 0) {
