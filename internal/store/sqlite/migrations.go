@@ -449,6 +449,12 @@ var migrations = []migration{
 			`UPDATE oauth_tokens SET family_id = id WHERE family_id = '' AND refresh_token_hash IS NOT NULL AND refresh_token_hash != ''`,
 		},
 	},
+	{
+		version: 8,
+		statements: []string{
+			`ALTER TABLE policies ADD COLUMN fapolicyd_policy TEXT NOT NULL DEFAULT 'auto'`,
+		},
+	},
 }
 
 func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {

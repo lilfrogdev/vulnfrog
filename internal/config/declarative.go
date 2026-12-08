@@ -56,6 +56,7 @@ type DeclarativePolicy struct {
 	EnableOSV            *bool     `yaml:"enable_osv"`
 	FedRAMPMode          *bool     `yaml:"fedramp_mode"`
 	ComplianceBaseline   *string   `yaml:"compliance_baseline"`
+	FapolicydPolicy      *string   `yaml:"fapolicyd_policy"`
 	RuntimeAllowlist     *[]string `yaml:"runtime_allowlist"`
 	DefaultTriagePrompt  *string   `yaml:"default_triage_prompt"`
 	CanaryPaths          *[]string `yaml:"canary_paths"`
@@ -575,6 +576,13 @@ func applyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy) erro
 		}
 		policy.ComplianceBaseline = baseline
 	}
+	if spec.FapolicydPolicy != nil {
+		fapolicydPolicy := strings.ToLower(strings.TrimSpace(*spec.FapolicydPolicy))
+		if !models.ValidFapolicydPolicy(fapolicydPolicy) {
+			return fmt.Errorf("declarative policy: invalid fapolicyd_policy %q", *spec.FapolicydPolicy)
+		}
+		policy.FapolicydPolicy = fapolicydPolicy
+	}
 	if spec.RuntimeAllowlist != nil {
 		policy.RuntimeAllowlist = normalizeAllowlist(*spec.RuntimeAllowlist)
 	}
@@ -905,6 +913,10 @@ func expandDeclarative(d *DeclarativeConfig) {
 			if ws.Policy.ComplianceBaseline != nil {
 				v := ExpandEnvVars(*ws.Policy.ComplianceBaseline)
 				ws.Policy.ComplianceBaseline = &v
+			}
+			if ws.Policy.FapolicydPolicy != nil {
+				v := ExpandEnvVars(*ws.Policy.FapolicydPolicy)
+				ws.Policy.FapolicydPolicy = &v
 			}
 			if ws.Policy.RuntimeAllowlist != nil {
 				list := make([]string, len(*ws.Policy.RuntimeAllowlist))

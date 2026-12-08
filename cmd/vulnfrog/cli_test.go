@@ -680,6 +680,9 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		if req.ComplianceBaseline != nil {
 			policy.ComplianceBaseline = *req.ComplianceBaseline
 		}
+		if req.FapolicydPolicy != nil {
+			policy.FapolicydPolicy = *req.FapolicydPolicy
+		}
 		if req.RuntimeAllowlist != nil {
 			policy.RuntimeAllowlist = *req.RuntimeAllowlist
 		}
@@ -2878,7 +2881,7 @@ func TestPolicyCommands(t *testing.T) {
 	}
 	for _, key := range []string{"min_alert_severity", "alert_cooldown_minutes", "cert_warn_days",
 		"cert_high_days", "heartbeat_offline_mins", "enable_osv", "fedramp_mode",
-		"compliance_baseline", "runtime_allowlist"} {
+		"compliance_baseline", "fapolicyd_policy", "runtime_allowlist"} {
 		if _, ok := update[key]; ok {
 			t.Errorf("policy update sent unset field %q: %v", key, update)
 		}
@@ -2903,6 +2906,29 @@ func TestPolicyCommands(t *testing.T) {
 	code, _, errOut := h.run(append([]string{"policy", "set"}, base...)...)
 	requireCode(t, code, 2)
 	requireContains(t, errOut, "at least one policy flag")
+}
+
+func TestPolicyFapolicydFlag(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"policy", "set", "--fapolicyd-policy", " Required ", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+
+	var update map[string]any
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/policy"), &update); err != nil {
+		t.Fatalf("decode policy update: %v", err)
+	}
+	if update["fapolicyd_policy"] != models.FapolicydPolicyRequired {
+		t.Fatalf("fapolicyd_policy = %v, want %q", update["fapolicyd_policy"], models.FapolicydPolicyRequired)
+	}
+
+	code, out, _ = h.run(append([]string{"policy", "get"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Fapolicyd policy:")
+	requireContains(t, out, models.FapolicydPolicyRequired)
 }
 
 func TestWakeupRepeatMode(t *testing.T) {

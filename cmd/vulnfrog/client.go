@@ -125,6 +125,7 @@ type PolicyUpdateRequest struct {
 	EnableOSV            *bool     `json:"enable_osv,omitempty"`
 	FedRAMPMode          *bool     `json:"fedramp_mode,omitempty"`
 	ComplianceBaseline   *string   `json:"compliance_baseline,omitempty"`
+	FapolicydPolicy      *string   `json:"fapolicyd_policy,omitempty"`
 	RuntimeAllowlist     *[]string `json:"runtime_allowlist,omitempty"`
 	DefaultTriagePrompt  *string   `json:"default_triage_prompt,omitempty"`
 	CanaryPaths          *[]string `json:"canary_paths,omitempty"`

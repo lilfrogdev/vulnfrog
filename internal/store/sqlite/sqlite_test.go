@@ -82,6 +82,9 @@ func TestOpenMigrationsAndBootstrap(t *testing.T) {
 	if policy.FedRAMPMode || policy.ComplianceBaseline != models.BaselineStandard {
 		t.Fatalf("unexpected default compliance policy: %+v", policy)
 	}
+	if policy.FapolicydPolicy != models.FapolicydPolicyAuto {
+		t.Fatalf("default fapolicyd policy = %q, want %q", policy.FapolicydPolicy, models.FapolicydPolicyAuto)
+	}
 
 	var migrationCount int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
@@ -1600,5 +1603,89 @@ func TestPolicyMigrationV3OnPreV3Database(t *testing.T) {
 	}
 	if p.MinAlertSeverity != models.SeverityHigh || p.AlertCooldownMinutes != 60 || !p.EnableOSV {
 		t.Fatalf("legacy policy values lost = %+v", p)
+	}
+}
+
+func TestPolicyMigrationV8OnV7Database(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 8 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_v7", "V7", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v7 workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ws_v7", string(models.SeverityHigh), 60, 14, 7, 5, 1, now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v7 policy: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 8`).Scan(&applied); err != nil {
+		t.Fatalf("count v8 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v8 applied = %d, want 1", applied)
+	}
+
+	var migratedDefault string
+	if err := s.db.QueryRowContext(ctx, `SELECT fapolicyd_policy FROM policies WHERE workspace_id = ?`, "ws_v7").Scan(&migratedDefault); err != nil {
+		t.Fatalf("read migrated fapolicyd_policy: %v", err)
+	}
+	if migratedDefault != models.FapolicydPolicyAuto {
+		t.Fatalf("migrated fapolicyd_policy = %q, want %q", migratedDefault, models.FapolicydPolicyAuto)
+	}
+
+	for _, want := range []string{models.FapolicydPolicyOff, models.FapolicydPolicyAuto, models.FapolicydPolicyRequired} {
+		p, err := s.GetPolicy(ctx, "ws_v7")
+		if err != nil {
+			t.Fatalf("get policy: %v", err)
+		}
+		p.FapolicydPolicy = want
+		if err := s.UpsertPolicy(ctx, *p); err != nil {
+			t.Fatalf("upsert %q: %v", want, err)
+		}
+		got, err := s.GetPolicy(ctx, "ws_v7")
+		if err != nil {
+			t.Fatalf("reget %q: %v", want, err)
+		}
+		if got.FapolicydPolicy != want {
+			t.Fatalf("fapolicyd policy round-trip = %q, want %q", got.FapolicydPolicy, want)
+		}
 	}
 }

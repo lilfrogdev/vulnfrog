@@ -444,6 +444,7 @@ func (s *Server) registerTools() {
 			"enable_osv":             boolSchema("Enable OSV vulnerability lookups."),
 			"fedramp_mode":           boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
 			"compliance_baseline":    enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
+			"fapolicyd_policy":       enumSchema("Application allowlisting (fapolicyd) posture policy.", "off", "auto", "required"),
 			"runtime_allowlist":      stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
 			"default_triage_prompt":  stringSchema("Default prompt used when triaging findings."),
 			"canary_paths":           stringArraySchema("eBPF canary trap paths; normalized and replaced wholesale when provided."),
@@ -1678,6 +1679,9 @@ func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawM
 	if policy.CanaryPaths == nil {
 		policy.CanaryPaths = []string{}
 	}
+	if policy.FapolicydPolicy == "" {
+		policy.FapolicydPolicy = models.FapolicydPolicyAuto
+	}
 	return map[string]any{"policy": policy}, nil
 }
 
@@ -2135,6 +2139,7 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		EnableOSV            *bool     `json:"enable_osv"`
 		FedRAMPMode          *bool     `json:"fedramp_mode"`
 		ComplianceBaseline   *string   `json:"compliance_baseline"`
+		FapolicydPolicy      *string   `json:"fapolicyd_policy"`
 		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
 		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
 		CanaryPaths          *[]string `json:"canary_paths"`
@@ -2198,6 +2203,16 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		}
 		if policy.ComplianceBaseline != baseline {
 			policy.ComplianceBaseline = baseline
+			complianceChanged = true
+		}
+	}
+	if args.FapolicydPolicy != nil {
+		fapolicydPolicy := strings.ToLower(strings.TrimSpace(*args.FapolicydPolicy))
+		if !models.ValidFapolicydPolicy(fapolicydPolicy) {
+			return nil, fmt.Errorf("invalid fapolicyd_policy %q", *args.FapolicydPolicy)
+		}
+		if policy.FapolicydPolicy != fapolicydPolicy {
+			policy.FapolicydPolicy = fapolicydPolicy
 			complianceChanged = true
 		}
 	}

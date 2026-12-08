@@ -34,6 +34,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	enableOSV := p.fs.Bool("enable-osv", false, "enable OSV vulnerability lookups")
 	fedRAMPMode := p.fs.Bool("fedramp-mode", false, "enable FedRAMP mode")
 	complianceBaseline := p.fs.String("compliance-baseline", "", "compliance baseline")
+	fapolicydPolicy := p.fs.String("fapolicyd-policy", "", "fapolicyd enforcement policy (off|auto|required)")
 
 	pos, code, ok := p.parse(args)
 	if !ok {
@@ -110,6 +111,10 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 		v := strings.TrimSpace(*complianceBaseline)
 		req.ComplianceBaseline = &v
 	}
+	if visited["fapolicyd-policy"] {
+		v := strings.ToLower(strings.TrimSpace(*fapolicydPolicy))
+		req.FapolicydPolicy = &v
+	}
 	if visited["runtime-allowlist"] {
 		v := splitCSVList(*runtimeAllowlist)
 		req.RuntimeAllowlist = &v
@@ -157,6 +162,7 @@ func hasPolicyUpdates(req PolicyUpdateRequest) bool {
 		req.EnableOSV != nil ||
 		req.FedRAMPMode != nil ||
 		req.ComplianceBaseline != nil ||
+		req.FapolicydPolicy != nil ||
 		req.RuntimeAllowlist != nil ||
 		req.DefaultTriagePrompt != nil ||
 		req.CanaryPaths != nil
@@ -172,6 +178,11 @@ func opsPrintPolicy(w io.Writer, policy models.Policy) {
 	fmt.Fprintf(w, "  Enable OSV:           %s\n", opsYesNo(policy.EnableOSV))
 	fmt.Fprintf(w, "  FedRAMP mode:         %s\n", opsYesNo(policy.FedRAMPMode))
 	fmt.Fprintf(w, "  Compliance baseline:  %s\n", orDash(policy.ComplianceBaseline))
+	fapolicydPolicy := policy.FapolicydPolicy
+	if fapolicydPolicy == "" {
+		fapolicydPolicy = models.FapolicydPolicyAuto
+	}
+	fmt.Fprintf(w, "  Fapolicyd policy:     %s\n", fapolicydPolicy)
 	fmt.Fprintf(w, "  Runtime allowlist:    %s\n", joinOrDash(policy.RuntimeAllowlist))
 	fmt.Fprintf(w, "  Default triage prompt: %s\n", orDash(policy.DefaultTriagePrompt))
 	fmt.Fprintf(w, "  Canary paths:         %s\n", joinOrDash(policy.CanaryPaths))

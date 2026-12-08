@@ -277,6 +277,9 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if db01Snap.Facts.Compliance.MACMode != "enforcing" {
 		t.Fatalf("db-01 MAC mode = %q, want enforcing", db01Snap.Facts.Compliance.MACMode)
 	}
+	if db01Snap.Facts.Compliance.FapolicydMode != "enforcing" || db01Snap.Facts.Compliance.FapolicydIntegrity != "sha256" {
+		t.Fatalf("db-01 fapolicyd = %q/%q, want enforcing/sha256", db01Snap.Facts.Compliance.FapolicydMode, db01Snap.Facts.Compliance.FapolicydIntegrity)
+	}
 	if !db01Snap.Facts.Compliance.SSHPQCKex || len(db01Snap.Facts.Compliance.SSHKexAlgorithms) == 0 {
 		t.Fatalf("db-01 SSH KEX = %+v, want PQC hybrid algorithms", db01Snap.Facts.Compliance)
 	}

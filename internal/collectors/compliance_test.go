@@ -368,6 +368,86 @@ func TestDetectSSHKexAlgorithms(t *testing.T) {
 	}
 }
 
+func TestParseFapolicydConfig(t *testing.T) {
+	cases := []struct {
+		name           string
+		raw            string
+		wantPermissive bool
+		wantIntegrity  string
+	}{
+		{
+			name:           "enforcing sha256",
+			raw:            "# fapolicyd config\npermissive = 0\nintegrity = sha256\n",
+			wantPermissive: false,
+			wantIntegrity:  "sha256",
+		},
+		{
+			name:           "permissive true",
+			raw:            "  permissive = 1  \n  integrity = size  \n",
+			wantPermissive: true,
+			wantIntegrity:  "size",
+		},
+		{
+			name:           "case insensitive keys and values",
+			raw:            "PERMISSIVE = YES\nINTEGRITY = NONE\n",
+			wantPermissive: true,
+			wantIntegrity:  "none",
+		},
+		{
+			name:           "inline comments stripped",
+			raw:            "permissive = 0 # enforce\nintegrity = sha256 # digest\n",
+			wantPermissive: false,
+			wantIntegrity:  "sha256",
+		},
+		{
+			name:           "fully commented",
+			raw:            "# permissive = 1\n# integrity = sha256\n",
+			wantPermissive: false,
+			wantIntegrity:  "",
+		},
+		{
+			name:           "unknown integrity ignored",
+			raw:            "permissive = 0\nintegrity = md5\n",
+			wantPermissive: false,
+			wantIntegrity:  "",
+		},
+	}
+	for _, tc := range cases {
+		permissive, integrity := ParseFapolicydConfig(tc.raw)
+		if permissive != tc.wantPermissive || integrity != tc.wantIntegrity {
+			t.Errorf("%s: ParseFapolicydConfig = (%v, %q), want (%v, %q)",
+				tc.name, permissive, integrity, tc.wantPermissive, tc.wantIntegrity)
+		}
+	}
+}
+
+func TestResolveFapolicydPosture(t *testing.T) {
+	const conf = "permissive = 1\nintegrity = sha256\n"
+	cases := []struct {
+		name       string
+		confRaw    string
+		confExists bool
+		active     bool
+		unitKnown  bool
+		wantMode   string
+		wantIntegr string
+	}{
+		{"absent", "", false, false, false, "absent", ""},
+		{"disabled with config", conf, true, false, false, "disabled", "sha256"},
+		{"disabled unit known", "", false, false, true, "disabled", ""},
+		{"permissive when active and permissive config", conf, true, true, true, "permissive", "sha256"},
+		{"enforcing when active and permissive false", "permissive = 0\nintegrity = size\n", true, true, true, "enforcing", "size"},
+		{"enforcing when active without config", "", false, true, true, "enforcing", ""},
+	}
+	for _, tc := range cases {
+		mode, integrity := ResolveFapolicydPosture(tc.confRaw, tc.confExists, tc.active, tc.unitKnown)
+		if mode != tc.wantMode || integrity != tc.wantIntegr {
+			t.Errorf("%s: ResolveFapolicydPosture = (%q, %q), want (%q, %q)",
+				tc.name, mode, integrity, tc.wantMode, tc.wantIntegr)
+		}
+	}
+}
+
 func TestParseAutoUpdates(t *testing.T) {
 	cases := []struct {
 		name    string

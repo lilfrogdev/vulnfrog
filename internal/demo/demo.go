@@ -889,6 +889,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		TimeSyncActive:     true,
 		TimeSyncService:    "systemd-timesyncd.service",
 		AutoUpdatesEnabled: false,
+		FapolicydMode:      "absent",
 	}
 
 	host := models.Host{
@@ -1065,6 +1066,7 @@ func prodDBHost(now time.Time) hostPlan {
 		TimeSyncActive:       false,
 		AutoUpdatesEnabled:   true,
 		AutoUpdatesService:   "unattended-upgrades",
+		FapolicydMode:        "absent",
 	}
 
 	host := models.Host{
@@ -1188,6 +1190,8 @@ func db01Host(now time.Time) hostPlan {
 		TimeSyncService:      "chronyd.service",
 		AutoUpdatesEnabled:   true,
 		AutoUpdatesService:   "dnf-automatic",
+		FapolicydMode:        "enforcing",
+		FapolicydIntegrity:   "sha256",
 	}
 	processes := []models.ProcessInfo{
 		{PID: 811, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
@@ -1197,6 +1201,7 @@ func db01Host(now time.Time) hostPlan {
 		{Unit: "sshd.service", ActiveState: "active", SubState: "running", Description: "OpenSSH server daemon", PID: 811, Process: "sshd", User: "root"},
 		{Unit: "postgresql-15.service", ActiveState: "active", SubState: "running", Description: "PostgreSQL 15 database server", PID: 1604, Process: "postgres", User: "postgres"},
 		{Unit: "auditd.service", ActiveState: "active", SubState: "running", Description: "Security Auditing Service", PID: 704, Process: "auditd", User: "root"},
+		{Unit: "fapolicyd.service", ActiveState: "active", SubState: "running", Description: "File Access Policy Daemon", PID: 918, Process: "fapolicyd", User: "root"},
 	}
 	facts := models.SnapshotFacts{
 		Host:       meta,
@@ -1252,10 +1257,10 @@ func db01Host(now time.Time) hostPlan {
 }
 
 func demoDriftedAgentVersion() string {
-	if version.Version == "0.9.0" {
-		return "0.8.0"
+	if version.Version == "0.10.0" {
+		return "0.9.0"
 	}
-	return "0.9.0"
+	return "0.10.0"
 }
 
 func workerEdgeHost(now time.Time) hostPlan {
@@ -1321,6 +1326,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		TimeSyncActive:       true,
 		TimeSyncService:      "chronyd.service",
 		AutoUpdatesEnabled:   false,
+		FapolicydMode:        "absent",
 	}
 	processes := []models.ProcessInfo{
 		{PID: 688, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},

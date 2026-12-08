@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,1012 +15,22 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
-type fakeStore struct {
-	mu           sync.Mutex
-	users        map[string]models.User
-	apiKeys      map[string]models.APIKey
-	hosts        map[string]models.Host
-	workspaces   map[string]models.Workspace
-	roles        map[string]models.WorkspaceRole
-	members      map[string]models.WorkspaceMember
-	invites      map[string]models.WorkspaceInvite
-	oauthClients map[string]models.OAuthClient
-	oauthCodes   map[string]models.OAuthAuthCode
-	oauthDevices map[string]models.OAuthDeviceCode
-	oauthTokens  map[string]models.OAuthToken
-}
-
-func newFakeStore() *fakeStore {
-	return &fakeStore{
-		users:        make(map[string]models.User),
-		apiKeys:      make(map[string]models.APIKey),
-		hosts:        make(map[string]models.Host),
-		workspaces:   make(map[string]models.Workspace),
-		roles:        make(map[string]models.WorkspaceRole),
-		members:      make(map[string]models.WorkspaceMember),
-		invites:      make(map[string]models.WorkspaceInvite),
-		oauthClients: make(map[string]models.OAuthClient),
-		oauthCodes:   make(map[string]models.OAuthAuthCode),
-		oauthDevices: make(map[string]models.OAuthDeviceCode),
-		oauthTokens:  make(map[string]models.OAuthToken),
-	}
-}
-
-func (f *fakeStore) Close() error { return nil }
-
-func (f *fakeStore) EnsureWorkspace(_ context.Context, ws models.Workspace) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if ws.CreatedAt.IsZero() {
-		ws.CreatedAt = time.Now().UTC()
-	}
-	f.workspaces[ws.ID] = ws
-	return nil
-}
-
-func (f *fakeStore) GetWorkspace(_ context.Context, workspaceID string) (*models.Workspace, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	ws, ok := f.workspaces[workspaceID]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &ws, nil
-}
-
-func (f *fakeStore) GetPolicy(context.Context, string) (*models.Policy, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) UpsertPolicy(context.Context, models.Policy) error { return nil }
-
-func (f *fakeStore) CountUsers(_ context.Context, workspaceID string) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	count := 0
-	for _, u := range f.users {
-		if u.WorkspaceID == workspaceID {
-			count++
-		}
-	}
-	return count, nil
-}
-
-func (f *fakeStore) CreateUser(_ context.Context, user models.User) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, u := range f.users {
-		if u.WorkspaceID == user.WorkspaceID && u.Email == user.Email {
-			return store.ErrConflict
-		}
-	}
-	if _, ok := f.users[user.ID]; ok {
-		return store.ErrConflict
-	}
-	f.users[user.ID] = user
-	return nil
-}
-
-func (f *fakeStore) GetUserByEmail(_ context.Context, workspaceID, email string) (*models.User, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, u := range f.users {
-		if u.WorkspaceID == workspaceID && u.Email == email {
-			found := u
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) GetUserByID(_ context.Context, workspaceID, userID string) (*models.User, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	u, ok := f.users[userID]
-	if !ok || u.WorkspaceID != workspaceID {
-		return nil, store.ErrNotFound
-	}
-	return &u, nil
-}
-
-func (f *fakeStore) CreateAPIKey(_ context.Context, key models.APIKey) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.apiKeys[key.KeyHash]; ok {
-		return store.ErrConflict
-	}
-	f.apiKeys[key.KeyHash] = key
-	return nil
-}
-
-func (f *fakeStore) ListAPIKeys(_ context.Context, workspaceID string) ([]models.APIKey, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var keys []models.APIKey
-	for _, k := range f.apiKeys {
-		if k.WorkspaceID == workspaceID {
-			keys = append(keys, k)
-		}
-	}
-	return keys, nil
-}
-
-func (f *fakeStore) GetAPIKeyByHash(_ context.Context, keyHash string) (*models.APIKey, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k, ok := f.apiKeys[keyHash]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &k, nil
-}
-
-func (f *fakeStore) TouchAPIKey(_ context.Context, workspaceID, keyID string, usedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for hash, k := range f.apiKeys {
-		if k.WorkspaceID == workspaceID && k.ID == keyID {
-			k.LastUsedAt = &usedAt
-			f.apiKeys[hash] = k
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) DeleteAPIKey(_ context.Context, workspaceID, keyID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for hash, k := range f.apiKeys {
-		if k.WorkspaceID == workspaceID && k.ID == keyID {
-			delete(f.apiKeys, hash)
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) CreateEnrollmentToken(context.Context, models.EnrollmentToken) error {
-	return nil
-}
-
-func (f *fakeStore) ListEnrollmentTokens(context.Context, string) ([]models.EnrollmentToken, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) GetEnrollmentTokenByHash(context.Context, string) (*models.EnrollmentToken, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) MarkEnrollmentTokenUsed(context.Context, string, string, string, time.Time) error {
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) UpsertHost(_ context.Context, host models.Host) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	key := host.AgentTokenHash
-	if key == "" {
-		key = host.ID
-	}
-	f.hosts[key] = host
-	return nil
-}
-
-func (f *fakeStore) GetHost(_ context.Context, workspaceID, hostID string) (*models.Host, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, h := range f.hosts {
-		if h.WorkspaceID == workspaceID && h.ID == hostID {
-			found := h
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) GetHostByAgentTokenHash(_ context.Context, tokenHash string) (*models.Host, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	h, ok := f.hosts[tokenHash]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &h, nil
-}
-
-func (f *fakeStore) ListHosts(context.Context, string) ([]models.Host, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) UpdateHostHeartbeat(context.Context, string, string, time.Time, models.HostStatus) error {
-	return nil
-}
-
-func (f *fakeStore) DeleteHost(context.Context, string, string) error { return nil }
-
-func (f *fakeStore) CreateSnapshot(context.Context, models.Snapshot) error { return nil }
-
-func (f *fakeStore) GetSnapshot(context.Context, string, string) (*models.Snapshot, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) GetLatestSnapshot(context.Context, string, string) (*models.Snapshot, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ListHostSnapshots(context.Context, string, string, int) ([]models.Snapshot, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) ReplaceHostFindings(context.Context, string, string, []models.Finding, time.Time) ([]models.Finding, error) {
-	return nil, nil
-}
-func (f *fakeStore) UpsertFindings(context.Context, string, string, []models.Finding, time.Time) ([]models.Finding, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) ListFindings(context.Context, string, store.FindingFilter) ([]models.Finding, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) GetFinding(context.Context, string, string) (*models.Finding, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) GetFindingByFingerprint(context.Context, string, string) (*models.Finding, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) UpsertSuppression(context.Context, models.Suppression) error { return nil }
-
-func (f *fakeStore) ListSuppressions(context.Context, string) ([]models.Suppression, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) DeleteSuppressionByFingerprint(context.Context, string, string) error {
-	return nil
-}
-
-func (f *fakeStore) CreateDriftEvents(context.Context, []models.DriftEvent) error { return nil }
-
-func (f *fakeStore) ListDriftEvents(context.Context, string, string, int) ([]models.DriftEvent, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) UpsertAlertChannel(context.Context, models.AlertChannel) error { return nil }
-
-func (f *fakeStore) GetAlertChannel(context.Context, string, string) (*models.AlertChannel, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ListAlertChannels(context.Context, string) ([]models.AlertChannel, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) DeleteAlertChannel(context.Context, string, string) error { return nil }
-
-func (f *fakeStore) CreateAlertEvent(context.Context, models.AlertEvent) error { return nil }
-
-func (f *fakeStore) ListAlertEvents(context.Context, string, int) ([]models.AlertEvent, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) GetLastAlertSentAt(context.Context, string, string, string) (*time.Time, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) ReplaceHostInventory(context.Context, string, string, string, models.SnapshotFacts, time.Time) error {
-	return nil
-}
-
-func (f *fakeStore) SearchInventoryPackages(context.Context, string, store.InventoryFilter) ([]models.InventoryPackage, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) SearchInventoryContainers(context.Context, string, store.InventoryFilter) ([]models.InventoryContainer, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) SearchInventoryServices(context.Context, string, store.InventoryFilter) ([]models.InventoryService, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) RecordPostureHistory(context.Context, models.PosturePoint) error { return nil }
-
-func (f *fakeStore) ListPostureHistory(context.Context, string, time.Time, int) ([]models.PosturePoint, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) ListWorkspaces(context.Context) ([]models.Workspace, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]models.Workspace, 0, len(f.workspaces))
-	for _, ws := range f.workspaces {
-		out = append(out, ws)
-	}
-	return out, nil
-}
-
-func (f *fakeStore) GetWorkspaceByName(_ context.Context, name string) (*models.Workspace, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, ws := range f.workspaces {
-		if ws.Name == name {
-			found := ws
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) DeleteWorkspace(_ context.Context, workspaceID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.workspaces[workspaceID]; !ok {
-		return store.ErrNotFound
-	}
-	delete(f.workspaces, workspaceID)
-	for roleID, role := range f.roles {
-		if role.WorkspaceID == workspaceID {
-			delete(f.roles, roleID)
-		}
-	}
-	for key, member := range f.members {
-		if member.WorkspaceID == workspaceID {
-			delete(f.members, key)
-		}
-	}
-	return nil
-}
-
-func (f *fakeStore) CountWorkspaces(context.Context) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.workspaces), nil
-}
-
-func (f *fakeStore) GetUserByEmailGlobal(_ context.Context, email string) (*models.User, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, u := range f.users {
-		if u.Email == email {
-			found := u
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) GetUserByIDGlobal(_ context.Context, userID string) (*models.User, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	u, ok := f.users[userID]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &u, nil
-}
-
-func (f *fakeStore) MoveHost(_ context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, h := range f.hosts {
-		if h.WorkspaceID == fromWorkspaceID && h.ID == hostID {
-			h.WorkspaceID = toWorkspaceID
-			f.hosts[key] = h
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) EnsureSystemRoles(_ context.Context, workspaceID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	now := time.Now().UTC()
-	for _, spec := range models.SystemRoleSpecs() {
-		roleID := "role_" + workspaceID + "_" + spec.Name
-		if _, ok := f.roles[roleID]; ok {
-			continue
-		}
-		spec.ID = roleID
-		spec.WorkspaceID = workspaceID
-		spec.CreatedAt = now
-		spec.UpdatedAt = now
-		f.roles[roleID] = spec
-	}
-	return nil
-}
-
-func (f *fakeStore) CreateWorkspaceRole(_ context.Context, role models.WorkspaceRole) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if role.ID == "" {
-		role.ID = id.New("role")
-	}
-	if _, ok := f.roles[role.ID]; ok {
-		return store.ErrConflict
-	}
-	now := time.Now().UTC()
-	if role.CreatedAt.IsZero() {
-		role.CreatedAt = now
-	}
-	if role.UpdatedAt.IsZero() {
-		role.UpdatedAt = now
-	}
-	role.Permissions = append([]string(nil), role.Permissions...)
-	f.roles[role.ID] = role
-	return nil
-}
-
-func (f *fakeStore) UpdateWorkspaceRole(_ context.Context, role models.WorkspaceRole) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	existing, ok := f.roles[role.ID]
-	if !ok || existing.WorkspaceID != role.WorkspaceID {
-		return store.ErrNotFound
-	}
-	role.CreatedAt = existing.CreatedAt
-	role.UpdatedAt = time.Now().UTC()
-	role.Permissions = append([]string(nil), role.Permissions...)
-	f.roles[role.ID] = role
-	return nil
-}
-
-func (f *fakeStore) DeleteWorkspaceRole(_ context.Context, workspaceID, roleID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	role, ok := f.roles[roleID]
-	if !ok || role.WorkspaceID != workspaceID {
-		return store.ErrNotFound
-	}
-	if role.IsSystem {
-		return store.ErrSystemRole
-	}
-	delete(f.roles, roleID)
-	return nil
-}
-
-func (f *fakeStore) GetWorkspaceRole(_ context.Context, workspaceID, roleID string) (*models.WorkspaceRole, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	role, ok := f.roles[roleID]
-	if !ok || role.WorkspaceID != workspaceID {
-		return nil, store.ErrNotFound
-	}
-	return &role, nil
-}
-
-func (f *fakeStore) GetWorkspaceRoleByName(_ context.Context, workspaceID, name string) (*models.WorkspaceRole, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, role := range f.roles {
-		if role.WorkspaceID == workspaceID && role.Name == name {
-			found := role
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ListWorkspaceRoles(_ context.Context, workspaceID string) ([]models.WorkspaceRole, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]models.WorkspaceRole, 0, len(f.roles))
-	for _, role := range f.roles {
-		if role.WorkspaceID == workspaceID {
-			out = append(out, role)
-		}
-	}
-	return out, nil
-}
-
-func memberKey(workspaceID, userID string) string {
-	return workspaceID + "|" + userID
-}
-
-func (f *fakeStore) UpsertWorkspaceMember(_ context.Context, workspaceID, userID, roleID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	role, ok := f.roles[roleID]
-	if !ok || role.WorkspaceID != workspaceID {
-		return store.ErrNotFound
-	}
-	member := models.WorkspaceMember{
-		WorkspaceID: workspaceID,
-		UserID:      userID,
-		RoleID:      roleID,
-		RoleName:    role.Name,
-		Permissions: append([]string(nil), role.Permissions...),
-		CreatedAt:   time.Now().UTC(),
-	}
-	if u, ok := f.users[userID]; ok {
-		member.Email = u.Email
-	}
-	key := memberKey(workspaceID, userID)
-	if existing, ok := f.members[key]; ok {
-		member.CreatedAt = existing.CreatedAt
-	}
-	f.members[key] = member
-	return nil
-}
-
-func (f *fakeStore) GetWorkspaceMember(_ context.Context, workspaceID, userID string) (*models.WorkspaceMember, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	member, ok := f.members[memberKey(workspaceID, userID)]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	member.Permissions = append([]string(nil), member.Permissions...)
-	return &member, nil
-}
-
-func (f *fakeStore) ListWorkspaceMembers(_ context.Context, workspaceID string) ([]models.WorkspaceMember, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]models.WorkspaceMember, 0, len(f.members))
-	for _, member := range f.members {
-		if member.WorkspaceID == workspaceID {
-			member.Permissions = append([]string(nil), member.Permissions...)
-			out = append(out, member)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeStore) ListUserWorkspaces(_ context.Context, userID string) ([]models.WorkspaceSummary, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]models.WorkspaceSummary, 0, len(f.members))
-	for _, member := range f.members {
-		if member.UserID != userID {
-			continue
-		}
-		summary := models.WorkspaceSummary{
-			ID:          member.WorkspaceID,
-			RoleID:      member.RoleID,
-			RoleName:    member.RoleName,
-			Permissions: append([]string(nil), member.Permissions...),
-			CreatedAt:   member.CreatedAt,
-		}
-		if ws, ok := f.workspaces[member.WorkspaceID]; ok {
-			summary.Name = ws.Name
-			if summary.CreatedAt.IsZero() {
-				summary.CreatedAt = ws.CreatedAt
-			}
-		}
-		for _, h := range f.hosts {
-			if h.WorkspaceID == member.WorkspaceID {
-				summary.HostCount++
-			}
-		}
-		out = append(out, summary)
-	}
-	return out, nil
-}
-
-func (f *fakeStore) DeleteWorkspaceMember(_ context.Context, workspaceID, userID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	key := memberKey(workspaceID, userID)
-	if _, ok := f.members[key]; !ok {
-		return store.ErrNotFound
-	}
-	delete(f.members, key)
-	return nil
-}
-
-func (f *fakeStore) CreateWorkspaceInvite(_ context.Context, invite models.WorkspaceInvite) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if invite.ID == "" {
-		invite.ID = id.New("inv")
-	}
-	if invite.CreatedAt.IsZero() {
-		invite.CreatedAt = time.Now().UTC()
-	}
-	if role, ok := f.roles[invite.RoleID]; ok {
-		invite.RoleName = role.Name
-	}
-	f.invites[invite.ID] = invite
-	return nil
-}
-
-func (f *fakeStore) ListWorkspaceInvites(_ context.Context, workspaceID string) ([]models.WorkspaceInvite, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]models.WorkspaceInvite, 0, len(f.invites))
-	for _, invite := range f.invites {
-		if invite.WorkspaceID == workspaceID {
-			out = append(out, invite)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeStore) GetWorkspaceInviteByHash(_ context.Context, tokenHash string) (*models.WorkspaceInvite, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, invite := range f.invites {
-		if invite.TokenHash == tokenHash {
-			found := invite
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) DeleteWorkspaceInvite(_ context.Context, workspaceID, inviteID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	invite, ok := f.invites[inviteID]
-	if !ok || invite.WorkspaceID != workspaceID {
-		return store.ErrNotFound
-	}
-	delete(f.invites, inviteID)
-	return nil
-}
-
-func (f *fakeStore) MarkWorkspaceInviteAccepted(_ context.Context, inviteID, userID string, acceptedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	invite, ok := f.invites[inviteID]
-	if !ok {
-		return store.ErrNotFound
-	}
-	accepted := acceptedAt
-	invite.AcceptedAt = &accepted
-	invite.AcceptedBy = userID
-	f.invites[inviteID] = invite
-	return nil
-}
-
-func (f *fakeStore) AcceptWorkspaceInvite(_ context.Context, inviteID, workspaceID, userID, roleID string, acceptedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	invite, ok := f.invites[inviteID]
-	if !ok || invite.WorkspaceID != workspaceID {
-		return store.ErrNotFound
-	}
-	if invite.AcceptedAt != nil || !acceptedAt.Before(invite.ExpiresAt) || invite.RoleID != roleID {
-		return store.ErrConflict
-	}
-	accepted := acceptedAt
-	invite.AcceptedAt = &accepted
-	invite.AcceptedBy = userID
-	f.invites[inviteID] = invite
-	member := models.WorkspaceMember{WorkspaceID: workspaceID, UserID: userID, RoleID: roleID, CreatedAt: acceptedAt}
-	if role, ok := f.roles[roleID]; ok {
-		member.RoleName = role.Name
-		member.Permissions = append([]string(nil), role.Permissions...)
-	}
-	if u, ok := f.users[userID]; ok {
-		member.Email = u.Email
-	}
-	f.members[memberKey(workspaceID, userID)] = member
-	return nil
-}
-
-func (f *fakeStore) CreateOAuthClient(_ context.Context, client models.OAuthClient) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.oauthClients[client.ClientID]; ok {
-		return store.ErrConflict
-	}
-	f.oauthClients[client.ClientID] = client
-	return nil
-}
-
-func (f *fakeStore) GetOAuthClient(_ context.Context, clientID string) (*models.OAuthClient, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	client, ok := f.oauthClients[clientID]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &client, nil
-}
-
-func (f *fakeStore) CreateOAuthAuthCode(_ context.Context, code models.OAuthAuthCode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.oauthCodes[code.CodeHash]; ok {
-		return store.ErrConflict
-	}
-	f.oauthCodes[code.CodeHash] = code
-	return nil
-}
-
-func (f *fakeStore) GetOAuthAuthCode(_ context.Context, codeHash string) (*models.OAuthAuthCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	code, ok := f.oauthCodes[codeHash]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &code, nil
-}
-
-func (f *fakeStore) ConsumeOAuthAuthCode(_ context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	code, ok := f.oauthCodes[codeHash]
-	if !ok || code.UsedAt != nil || !usedAt.Before(code.ExpiresAt) {
-		return nil, store.ErrNotFound
-	}
-	used := usedAt
-	code.UsedAt = &used
-	f.oauthCodes[codeHash] = code
-	return &code, nil
-}
-
-func (f *fakeStore) ExchangeOAuthAuthCode(_ context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	code, ok := f.oauthCodes[codeHash]
-	if !ok || code.UsedAt != nil {
-		return store.ErrConflict
-	}
-	used := usedAt
-	code.UsedAt = &used
-	f.oauthCodes[codeHash] = code
-	if tok.CreatedAt.IsZero() {
-		tok.CreatedAt = time.Now().UTC()
-	}
-	tok.Permissions = append([]string(nil), tok.Permissions...)
-	f.oauthTokens[tok.TokenHash] = tok
-	return nil
-}
-
-func (f *fakeStore) CreateOAuthDeviceCode(_ context.Context, dc models.OAuthDeviceCode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.oauthDevices[dc.DeviceCodeHash]; ok {
-		return store.ErrConflict
-	}
-	f.oauthDevices[dc.DeviceCodeHash] = dc
-	return nil
-}
-
-func (f *fakeStore) GetOAuthDeviceCodeByHash(_ context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	dc, ok := f.oauthDevices[deviceCodeHash]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return &dc, nil
-}
-
-func (f *fakeStore) GetOAuthDeviceCodeByUserCode(_ context.Context, userCode string) (*models.OAuthDeviceCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, dc := range f.oauthDevices {
-		if dc.UserCode == userCode {
-			found := dc
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ApproveOAuthDeviceCode(_ context.Context, userCode, userID, workspaceID string, perms []string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, dc := range f.oauthDevices {
-		if dc.UserCode == userCode {
-			dc.UserID = userID
-			dc.WorkspaceID = workspaceID
-			dc.Permissions = append([]string(nil), perms...)
-			dc.Status = models.DeviceCodeStatusApproved
-			f.oauthDevices[key] = dc
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) DenyOAuthDeviceCode(_ context.Context, userCode string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, dc := range f.oauthDevices {
-		if dc.UserCode == userCode {
-			dc.Status = models.DeviceCodeStatusDenied
-			f.oauthDevices[key] = dc
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) ConsumeOAuthDeviceCode(_ context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	dc, ok := f.oauthDevices[deviceCodeHash]
-	if !ok || dc.Status != models.DeviceCodeStatusApproved {
-		return nil, store.ErrNotFound
-	}
-	dc.Status = models.DeviceCodeStatusConsumed
-	f.oauthDevices[deviceCodeHash] = dc
-	return &dc, nil
-}
-
-func (f *fakeStore) CreateOAuthToken(_ context.Context, tok models.OAuthToken) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.oauthTokens[tok.TokenHash]; ok {
-		return store.ErrConflict
-	}
-	if tok.CreatedAt.IsZero() {
-		tok.CreatedAt = time.Now().UTC()
-	}
-	tok.Permissions = append([]string(nil), tok.Permissions...)
-	f.oauthTokens[tok.TokenHash] = tok
-	return nil
-}
-
-func (f *fakeStore) GetOAuthTokenByAccessHash(_ context.Context, tokenHash string) (*models.OAuthToken, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	tok, ok := f.oauthTokens[tokenHash]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	tok.Permissions = append([]string(nil), tok.Permissions...)
-	return &tok, nil
-}
-
-func (f *fakeStore) GetOAuthTokenByRefreshHash(_ context.Context, refreshHash string) (*models.OAuthToken, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, tok := range f.oauthTokens {
-		if refreshHash != "" && tok.RefreshTokenHash == refreshHash {
-			found := tok
-			found.Permissions = append([]string(nil), tok.Permissions...)
-			return &found, nil
-		}
-	}
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) TouchOAuthToken(_ context.Context, tokenID string, usedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, tok := range f.oauthTokens {
-		if tok.ID == tokenID {
-			used := usedAt
-			tok.LastUsedAt = &used
-			f.oauthTokens[key] = tok
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) RevokeOAuthToken(_ context.Context, tokenID string, revokedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, tok := range f.oauthTokens {
-		if tok.ID == tokenID {
-			revoked := revokedAt
-			tok.RevokedAt = &revoked
-			f.oauthTokens[key] = tok
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func (f *fakeStore) RevokeOAuthTokenByHash(_ context.Context, hash string, revokedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	revoked := false
-	for key, tok := range f.oauthTokens {
-		if tok.TokenHash == hash || (tok.RefreshTokenHash != "" && tok.RefreshTokenHash == hash) {
-			at := revokedAt
-			tok.RevokedAt = &at
-			f.oauthTokens[key] = tok
-			revoked = true
-		}
-	}
-	if !revoked {
-		return store.ErrNotFound
-	}
-	return nil
-}
-
-func (f *fakeStore) RevokeOAuthTokenFamily(_ context.Context, familyID string, revokedAt time.Time) error {
-	if strings.TrimSpace(familyID) == "" {
-		return nil
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, tok := range f.oauthTokens {
-		if tok.FamilyID == familyID && tok.RevokedAt == nil {
-			at := revokedAt
-			tok.RevokedAt = &at
-			f.oauthTokens[key] = tok
-		}
-	}
-	return nil
-}
-
-func (f *fakeStore) RevokeOAuthTokensByAuthCodeHash(_ context.Context, authCodeHash string, revokedAt time.Time) error {
-	if strings.TrimSpace(authCodeHash) == "" {
-		return nil
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for key, tok := range f.oauthTokens {
-		if tok.AuthCodeHash == authCodeHash && tok.RevokedAt == nil {
-			at := revokedAt
-			tok.RevokedAt = &at
-			f.oauthTokens[key] = tok
-		}
-	}
-	return nil
-}
-
-func (f *fakeStore) PruneExpiredOAuthArtifacts(_ context.Context, now time.Time) error { return nil }
-
-func (f *fakeStore) CreateHostPairing(context.Context, models.HostPairing) error { return nil }
-
-func (f *fakeStore) GetHostPairing(context.Context, string) (*models.HostPairing, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ListHostPairings(context.Context, models.PairingStatus, int) ([]models.HostPairing, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) ApproveHostPairing(context.Context, string, string, string, time.Time) (*models.HostPairing, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) RejectHostPairing(context.Context, string, string, time.Time) (*models.HostPairing, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ConsumeHostPairing(context.Context, string, string, string, time.Time) (*models.HostPairing, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) PruneExpiredHostPairings(context.Context, time.Time) error { return nil }
-
-func (f *fakeStore) UpsertAgentWakeup(context.Context, models.AgentWakeup) error { return nil }
-
-func (f *fakeStore) GetAgentWakeup(context.Context, string, string) (*models.AgentWakeup, error) {
-	return nil, store.ErrNotFound
-}
-
-func (f *fakeStore) ListAgentWakeups(context.Context, string) ([]models.AgentWakeup, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) DeleteAgentWakeup(context.Context, string, string) error { return nil }
-
-func (f *fakeStore) CreateWakeupEvent(context.Context, models.WakeupEvent) error { return nil }
-
-func (f *fakeStore) ListWakeupEvents(context.Context, string, int) ([]models.WakeupEvent, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) GetLastWakeupSentAt(context.Context, string, string, string) (*time.Time, error) {
-	return nil, nil
-}
-
-func (f *fakeStore) CountWakeupEventsSince(context.Context, string, string, time.Time) (int, error) {
-	return 0, nil
-}
-
-func newTestAuth(t *testing.T) (*LocalAdminAuth, *fakeStore) {
+func newTestStore(t *testing.T) *sqlite.SQLiteStore {
 	t.Helper()
-	st := newFakeStore()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "auth.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func newTestAuth(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore) {
+	t.Helper()
+	st := newTestStore(t)
 	return NewLocalAdminAuth(st, "test-session-secret-16b", false), st
 }
 
@@ -1137,7 +147,7 @@ func TestSessionToken(t *testing.T) {
 		t.Fatalf("tampered token error = %v, want ErrInvalidToken", err)
 	}
 
-	other := NewLocalAdminAuth(newFakeStore(), "different-secret", false)
+	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
 	if _, err := other.VerifySessionToken(ctx, token); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("foreign secret error = %v, want ErrInvalidToken", err)
 	}
@@ -1156,8 +166,8 @@ func TestSessionToken(t *testing.T) {
 
 func TestEmptySecretStillSigns(t *testing.T) {
 	ctx := context.Background()
-	a := NewLocalAdminAuth(newFakeStore(), "", false)
-	other := NewLocalAdminAuth(newFakeStore(), "", false)
+	a := NewLocalAdminAuth(newTestStore(t), "", false)
+	other := NewLocalAdminAuth(newTestStore(t), "", false)
 
 	user := models.User{ID: "usr_1", WorkspaceID: models.DefaultWorkspaceID, Email: "a@b.c", Role: "admin"}
 	token, err := a.CreateSessionToken(user)
@@ -1170,7 +180,7 @@ func TestEmptySecretStillSigns(t *testing.T) {
 }
 
 func TestSessionCookieHelpers(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", true)
+	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", true)
 
 	rec := httptest.NewRecorder()
 	a.SetSessionCookie(rec, "token-value")
@@ -1198,7 +208,7 @@ func TestSessionCookieHelpers(t *testing.T) {
 }
 
 func TestGenerateTokenAndHashToken(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", false)
+	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", false)
 
 	raw, hash, shortPrefix, err := a.GenerateToken("vfk")
 	if err != nil {
@@ -1241,9 +251,25 @@ func TestSessionTokenScopesByRole(t *testing.T) {
 		{"", []string{ScopeRead}},
 	}
 	for _, tc := range cases {
+		roleName := "legacy-" + tc.role
+		if tc.role == "" {
+			roleName = "legacy-default"
+		}
+		role := models.WorkspaceRole{
+			ID:          id.New("rol"),
+			WorkspaceID: models.DefaultWorkspaceID,
+			Name:        roleName,
+			Permissions: models.PermissionsForLegacyRole(tc.role),
+		}
+		if err := st.CreateWorkspaceRole(ctx, role); err != nil {
+			t.Fatalf("create role %q: %v", tc.role, err)
+		}
 		user := models.User{ID: "usr_" + tc.role, WorkspaceID: models.DefaultWorkspaceID, Email: tc.role + "@example.com", Role: tc.role}
 		if err := st.CreateUser(ctx, user); err != nil {
 			t.Fatalf("create user %q: %v", tc.role, err)
+		}
+		if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID, role.ID); err != nil {
+			t.Fatalf("assign role %q: %v", tc.role, err)
 		}
 		token, err := a.CreateSessionToken(user)
 		if err != nil {
@@ -1263,6 +289,56 @@ func TestSessionTokenScopesByRole(t *testing.T) {
 		}
 		if tc.role != "admin" && principal.HasScope(ScopeAdmin) {
 			t.Fatalf("role %q unexpectedly has admin scope", tc.role)
+		}
+	}
+}
+
+type noRolesStore struct {
+	*sqlite.SQLiteStore
+}
+
+func (n *noRolesStore) ListWorkspaceRoles(context.Context, string) ([]models.WorkspaceRole, error) {
+	return nil, nil
+}
+
+func TestSessionTokenScopesLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	st := &noRolesStore{SQLiteStore: newTestStore(t)}
+	a := NewLocalAdminAuth(st, "test-session-secret-16b", false)
+
+	cases := []struct {
+		role   string
+		scopes []string
+	}{
+		{"admin", []string{ScopeRead, ScopeWrite, ScopeAdmin}},
+		{"editor", []string{ScopeRead, ScopeWrite}},
+		{"write", []string{ScopeRead, ScopeWrite}},
+		{"viewer", []string{ScopeRead}},
+		{"", []string{ScopeRead}},
+	}
+	for _, tc := range cases {
+		user := models.User{ID: "usr_legacy_" + tc.role, WorkspaceID: models.DefaultWorkspaceID, Email: "legacy-" + tc.role + "@example.com", Role: tc.role}
+		if err := st.CreateUser(ctx, user); err != nil {
+			t.Fatalf("create user %q: %v", tc.role, err)
+		}
+		token, err := a.CreateSessionToken(user)
+		if err != nil {
+			t.Fatalf("create token %q: %v", tc.role, err)
+		}
+		principal, err := a.VerifySessionToken(ctx, token)
+		if err != nil {
+			t.Fatalf("verify token %q: %v", tc.role, err)
+		}
+		if len(principal.Scopes) != len(tc.scopes) {
+			t.Fatalf("legacy role %q scopes = %v, want %v", tc.role, principal.Scopes, tc.scopes)
+		}
+		for _, scope := range tc.scopes {
+			if !principal.HasScope(scope) {
+				t.Fatalf("legacy role %q missing scope %q", tc.role, scope)
+			}
+		}
+		if tc.role != "admin" && principal.HasScope(ScopeAdmin) {
+			t.Fatalf("legacy role %q unexpectedly has admin scope", tc.role)
 		}
 	}
 }
@@ -1464,7 +540,7 @@ func TestPrincipalHasPermission(t *testing.T) {
 }
 
 func TestSignedValues(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", true)
+	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", true)
 	if !a.CookieSecure() {
 		t.Error("CookieSecure() = false, want true")
 	}
@@ -1479,7 +555,7 @@ func TestSignedValues(t *testing.T) {
 	if a.VerifySignedValue(value, "not base64!") {
 		t.Error("malformed signature accepted")
 	}
-	other := NewLocalAdminAuth(newFakeStore(), "different-secret", false)
+	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
 	if other.VerifySignedValue(value, sig) {
 		t.Error("signature accepted with a different secret")
 	}
@@ -1607,7 +683,7 @@ func TestLoginCrossWorkspace(t *testing.T) {
 	}
 }
 
-func setupMultiWorkspace(t *testing.T) (*LocalAdminAuth, *fakeStore, *models.User) {
+func setupMultiWorkspace(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore, *models.User) {
 	t.Helper()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
@@ -1644,7 +720,7 @@ func setupMultiWorkspace(t *testing.T) (*LocalAdminAuth, *fakeStore, *models.Use
 	return a, st, user
 }
 
-func seedOAuthToken(t *testing.T, a *LocalAdminAuth, st *fakeStore, tok models.OAuthToken) string {
+func seedOAuthToken(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStore, tok models.OAuthToken) string {
 	t.Helper()
 	raw, hash, _, err := a.GenerateToken("vfo")
 	if err != nil {

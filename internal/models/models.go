@@ -77,6 +77,21 @@ func ValidComplianceBaseline(baseline string) bool {
 }
 
 const (
+	FapolicydPolicyOff      = "off"
+	FapolicydPolicyAuto     = "auto"
+	FapolicydPolicyRequired = "required"
+)
+
+func ValidFapolicydPolicy(policy string) bool {
+	switch policy {
+	case FapolicydPolicyOff, FapolicydPolicyAuto, FapolicydPolicyRequired:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
 	SLAStatusOnTrack   = "on_track"
 	SLAStatusDueSoon   = "due_soon"
 	SLAStatusOverdue   = "overdue"
@@ -203,6 +218,8 @@ type CompliancePosture struct {
 	AutoUpdatesService    string          `json:"auto_updates_service,omitempty"`
 	SSHKexAlgorithms      []string        `json:"ssh_kex_algorithms,omitempty"`
 	SSHPQCKex             bool            `json:"ssh_pqc_kex,omitempty"`
+	FapolicydMode         string          `json:"fapolicyd_mode,omitempty"`
+	FapolicydIntegrity    string          `json:"fapolicyd_integrity,omitempty"`
 }
 
 type SysctlHardening struct {
@@ -499,6 +516,7 @@ type Policy struct {
 	EnableOSV            bool      `json:"enable_osv"`
 	FedRAMPMode          bool      `json:"fedramp_mode"`
 	ComplianceBaseline   string    `json:"compliance_baseline"`
+	FapolicydPolicy      string    `json:"fapolicyd_policy,omitempty"`
 	RuntimeAllowlist     []string  `json:"runtime_allowlist"`
 	DefaultTriagePrompt  string    `json:"default_triage_prompt"`
 	CanaryPaths          []string  `json:"canary_paths"`
@@ -516,6 +534,7 @@ func DefaultPolicy(workspaceID string) Policy {
 		EnableOSV:            true,
 		FedRAMPMode:          false,
 		ComplianceBaseline:   BaselineStandard,
+		FapolicydPolicy:      FapolicydPolicyAuto,
 		RuntimeAllowlist:     []string{},
 		CanaryPaths:          []string{},
 		UpdatedAt:            time.Now().UTC(),
@@ -739,6 +758,8 @@ type ComplianceHostMatrixRow struct {
 	TimeSyncActive     bool       `json:"time_sync_active"`
 	TimeSyncService    string     `json:"time_sync_service,omitempty"`
 	AutoUpdatesEnabled bool       `json:"auto_updates_enabled"`
+	FapolicydMode      string     `json:"fapolicyd_mode,omitempty"`
+	FapolicydIntegrity string     `json:"fapolicyd_integrity,omitempty"`
 	OpenFindings       int        `json:"open_findings"`
 	OverdueFindings    int        `json:"overdue_findings"`
 	PassCount          int        `json:"pass_count"`

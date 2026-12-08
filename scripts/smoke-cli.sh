@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.10.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
+# End-to-end smoke test for Vulnfrog v0.10.1 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
 # OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection,
 # canary traps, version drift visibility, universal tiered rate limiting & agent self-upgrade).
 set -euo pipefail
@@ -18,7 +18,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.1 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'hub ' || fail "vulnfrog help does not advertise the hub command group"
@@ -376,6 +376,33 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 policy = d.get("policy") or {}
 assert policy.get("default_triage_prompt") == "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}", policy
 assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/smoke-canary.txt"], policy.get("canary_paths")
+PY
+
+# --- v0.10.1 fapolicyd policy round-trip ---------------------------------------------
+"$CLI_BIN" policy get --json >"${WORK_DIR}/policy-fap-before.json" || fail "vulnfrog policy get --json failed (fapolicyd)"
+python3 - "${WORK_DIR}/policy-fap-before.json" <<'PY' || fail "initial fapolicyd policy is not auto"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("fapolicyd_policy") == "auto", policy
+PY
+
+"$CLI_BIN" policy set --fapolicyd-policy required --json >"${WORK_DIR}/policy-fap-req.json" \
+    || fail "vulnfrog policy set --fapolicyd-policy required failed"
+python3 - "${WORK_DIR}/policy-fap-req.json" <<'PY' || fail "fapolicyd policy did not update to required"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("fapolicyd_policy") == "required", policy
+PY
+
+"$CLI_BIN" policy set --fapolicyd-policy auto --json >"${WORK_DIR}/policy-fap-auto.json" \
+    || fail "vulnfrog policy set --fapolicyd-policy auto failed"
+python3 - "${WORK_DIR}/policy-fap-auto.json" <<'PY' || fail "fapolicyd policy did not restore to auto"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("fapolicyd_policy") == "auto", policy
 PY
 
 # --- v0.9.0 governance audit log (human + MCP + declarative sources) ------------------

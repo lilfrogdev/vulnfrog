@@ -2,7 +2,7 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.10.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
+`v0.10.1` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
@@ -65,9 +65,10 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
   `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, FIPS 140-3 mode) and flag OpenSSH
   `mlkem768x25519-sha256` / `sntrup761x25519-sha512` support.
 - **FedRAMP & NIST 800-53 Rev 5 ConMon.** Read-only collection of FIPS 140-3
-  mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
-  auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
-  ConMon remediation SLAs (15d KEV, 30d Critical/High, 90d Medium, 180d Low);
+  mode, auditd, AppArmor/SELinux, fapolicyd mode and integrity, sysctls, SSH
+  crypto, accounts, time sync, and auto-update state; deterministic NIST 800-53
+  Rev 5 control mapping; FedRAMP ConMon remediation SLAs (15d KEV, 30d
+  Critical/High, 90d Medium, 180d Low);
   auditor-ready POA&M CSV via the CLI, REST, or MCP (`export_poam`) and NIST
   OSCAL 1.1.2 JSON via the CLI or REST; native Go FIPS 140-3 builds; and
   air-gapped offline advisory/KEV/EPSS bundles.
@@ -324,7 +325,7 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog runtime` | eBPF runtime detection summary and active signatures |
 | `vulnfrog crypto [--host <id\|hostname>]` | Fleet cryptographic bill of materials, PQC readiness, legacy TLS, weak certificates, and SSH key-exchange posture |
 | `vulnfrog audit [--action <a>] [--actor <who>] [--q <text>] [--since <dur>]` | Query the workspace governance audit trail and delivery history |
-| `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, thresholds, and compliance baseline |
+| `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, fapolicyd policy, thresholds, and compliance baseline |
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
@@ -371,6 +372,18 @@ checksum or magic mismatch leaves the existing binary untouched. `--dry-run`
 stops after verification. The agent never upgrades itself on a timer; upgrades
 are always an explicit operator action.
 
+**fapolicyd-enforcing hosts.** fapolicyd identifies programs by path and hash, so
+a replaced binary is untrusted until the allowlist is refreshed. After initial
+install or any `vulnfrog-agent upgrade`, trust the new binary before restarting:
+
+```bash
+sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
+```
+
+Without this step the agent may fail to start while fapolicyd remains enforcing;
+`vulnfrog status` then shows the host as offline or version-drifted until the
+binary is trusted.
+
 ## Enroll a Linux Server
 
 The agent needs host visibility. Its systemd unit runs it as root with a
@@ -378,7 +391,7 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-v0.10.0 supports two gold-standard onboarding modes. **Mode A** is the default for
+v0.10.1 supports two gold-standard onboarding modes. **Mode A** is the default for
 interactive operators: no secret ever crosses the shell. **Mode B** uses a
 one-time, 15-minute enrollment token for automation and fleet tooling.
 
@@ -678,7 +691,7 @@ firewall changes without cutting the connection they are using.
 | File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only — file contents are never captured in the snapshot or sent to the hub. |
 | Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
 | Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation), plus behavioral ARTEX recon burst, exploitation loop, offensive tooling, five-minute kill-chain correlation, and canary trap file access. Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
-| Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
+| Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, fapolicyd mode and integrity, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
 
@@ -734,6 +747,33 @@ Findings call out `tls-legacy-protocol` (`high`, `SC-8`/`SC-13`), `tls-weak-key`
 exchange — `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`, with
 the NIST P-curves retained in FIPS 140-3 mode — and report OpenSSH
 `mlkem768x25519-sha256` / `sntrup761x25519-sha512` support as PQC-ready.
+
+## Application allowlisting (fapolicyd)
+
+fapolicyd application allowlisting supports NIST SP 800-53 `CM-7(5)`. The agent
+collects two read-only fields on `CompliancePosture` — `fapolicyd_mode`
+(`absent`, `disabled`, `permissive`, `enforcing`) and `fapolicyd_integrity`
+(`none`, `size`, `sha256`) — and the workspace `fapolicyd_policy` decides whether
+they produce findings:
+
+| `fapolicyd_policy` | Behavior |
+| --- | --- |
+| `off` | Telemetry only; no fapolicyd findings. |
+| `auto` (default) | Flags `compliance-fapolicyd-permissive` (`MEDIUM`) on any Linux host (regardless of baseline) when mode is `permissive`, or `enforcing` with `integrity` set to `none`. Flags `compliance-fapolicyd-inactive` (`MEDIUM` under `fedramp_moderate`, `HIGH` under `fedramp_high`) when fapolicyd is absent or disabled on RHEL-family hosts (`RHEL`, `Rocky`, `AlmaLinux`, `CentOS`, `Oracle Linux`) and `compliance_baseline` is `fedramp_moderate` or `fedramp_high`. `compliance-fapolicyd-inactive` stays silent on the `standard` baseline and on Ubuntu/Debian hosts without fapolicyd. |
+| `required` | Flags `compliance-fapolicyd-inactive` (`HIGH` under `fedramp_high`, `MEDIUM` otherwise) when absent or disabled, and `compliance-fapolicyd-permissive` (`MEDIUM`) when permissive or enforcing with `integrity=none`, on every Linux host. |
+
+Set it from any surface: `vulnfrog policy get`,
+`vulnfrog policy set --fapolicyd-policy off|auto|required`,
+`GET/PUT /api/v1/policy` (`fapolicyd_policy`), the `get_policy` /
+`update_policy` MCP tools, or
+`hub.declarative.workspaces[].policy.fapolicyd_policy` in `hub.yaml`.
+
+On hosts that enforce fapolicyd, trust the agent binary after install or
+`vulnfrog-agent upgrade` so the new build is allowed to run:
+
+```bash
+sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
+```
 
 ## Governance audit log
 
@@ -1101,6 +1141,7 @@ declarative:
       policy:
         fedramp_mode: true
         compliance_baseline: "fedramp_moderate"
+        fapolicyd_policy: "auto"          # off | auto | required
         runtime_allowlist: ["/usr/bin/curl"]
         default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{host}} before remediation."
         canary_paths: ["/etc/vulnfrog/canary-creds.txt", "/opt/vulnfrog/honeypot"]

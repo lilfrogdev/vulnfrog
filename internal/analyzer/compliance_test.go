@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,6 +54,8 @@ func TestControlsForRule(t *testing.T) {
 		{RuleComplianceEmptyPassword, "", []string{"IA-5"}},
 		{RuleComplianceSSHWeakCrypto, "", []string{"SC-13", "SC-8"}},
 		{RuleComplianceAutoUpdatesMissing, "", []string{"SI-2"}},
+		{RuleComplianceFapolicydInactive, "", []string{"CM-7(5)", "CM-7"}},
+		{RuleComplianceFapolicydPermissive, "", []string{"CM-7(5)", "CM-7"}},
 		{RuleRuntimeReverseShell, "", []string{"SI-4", "SC-7"}},
 		{RuleRuntimeContainerEscape, "", []string{"SI-4", "AC-6", "SC-39"}},
 		{RuleRuntimeMemfdExec, "", []string{"SI-4", "SI-7"}},
@@ -241,6 +244,146 @@ func TestEvaluateComplianceFindings(t *testing.T) {
 		if firstPrints[finding.RuleID] != finding.Fingerprint {
 			t.Fatalf("%s fingerprint not deterministic", finding.RuleID)
 		}
+	}
+}
+
+func fapolicydPolicy(fapolicy, baseline string) models.Policy {
+	policy := models.DefaultPolicy("ws")
+	policy.FapolicydPolicy = fapolicy
+	policy.ComplianceBaseline = baseline
+	return policy
+}
+
+func evaluateFapolicyd(t *testing.T, host models.Host, policy models.Policy, mode, integrity string) map[string]models.Finding {
+	t.Helper()
+	posture := hardenedCompliancePosture()
+	posture.FapolicydMode = mode
+	posture.FapolicydIntegrity = integrity
+	snap := models.Snapshot{ID: "snap", Facts: models.SnapshotFacts{Compliance: posture}}
+	out := make(map[string]models.Finding)
+	for _, finding := range EvaluateComplianceFindings("ws", host, snap, policy, nil) {
+		if strings.HasPrefix(finding.RuleID, "compliance-fapolicyd-") {
+			out[finding.RuleID] = finding
+		}
+	}
+	return out
+}
+
+func TestFapolicydHelpers(t *testing.T) {
+	if got := effectiveFapolicydPolicy(models.Policy{}); got != models.FapolicydPolicyAuto {
+		t.Fatalf("empty policy = %q, want auto", got)
+	}
+	if got := effectiveFapolicydPolicy(models.Policy{FapolicydPolicy: "  REQUIRED  "}); got != models.FapolicydPolicyRequired {
+		t.Fatalf("normalized policy = %q, want required", got)
+	}
+
+	if !isLinuxComplianceHost(models.Host{}, models.Snapshot{}) {
+		t.Fatal("unset OS should be treated as Linux")
+	}
+	if isLinuxComplianceHost(models.Host{OS: "darwin"}, models.Snapshot{}) {
+		t.Fatal("darwin host should not be Linux")
+	}
+	linuxSnap := models.Snapshot{Facts: models.SnapshotFacts{Host: models.HostMetadata{OS: "Linux"}}}
+	if !isLinuxComplianceHost(models.Host{OS: "darwin"}, linuxSnap) {
+		t.Fatal("snapshot Linux OS should override host OS")
+	}
+
+	for _, distro := range []string{"rhel", "Red Hat Enterprise Linux", "redhat", "rocky", "almalinux", "alma", "centos", "oracle", "ol", "ol8", "OL9"} {
+		if !isRHELFamilyHost(models.Host{Distro: distro}, models.Snapshot{}) {
+			t.Errorf("%q not recognized as RHEL family", distro)
+		}
+	}
+	for _, distro := range []string{"ubuntu", "debian", "solaris", "darwin", "windows"} {
+		if isRHELFamilyHost(models.Host{Distro: distro}, models.Snapshot{}) {
+			t.Errorf("%q incorrectly recognized as RHEL family", distro)
+		}
+	}
+}
+
+func TestEvaluateFapolicydFindings(t *testing.T) {
+	rhel := models.Host{ID: "h-rhel", Hostname: "rhel", OS: "linux", Distro: "rhel"}
+	ubuntu := models.Host{ID: "h-ubuntu", Hostname: "ubuntu", OS: "linux", Distro: "ubuntu"}
+	darwin := models.Host{ID: "h-mac", Hostname: "mac", OS: "darwin"}
+
+	cases := []struct {
+		name      string
+		host      models.Host
+		mode      string
+		integrity string
+		policy    models.Policy
+		wantRule  string
+		wantSev   models.Severity
+	}{
+		{"off suppresses inactive", rhel, "absent", "", fapolicydPolicy(models.FapolicydPolicyOff, models.BaselineFedRAMPHigh), "", ""},
+		{"off suppresses permissive", rhel, "permissive", "none", fapolicydPolicy(models.FapolicydPolicyOff, models.BaselineFedRAMPHigh), "", ""},
+
+		{"auto standard rhel absent", rhel, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineStandard), "", ""},
+		{"auto standard ubuntu absent", ubuntu, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineStandard), "", ""},
+
+		{"auto moderate rhel absent", rhel, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate rhel disabled", rhel, "disabled", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate rocky", models.Host{Distro: "rocky", OS: "linux"}, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate almalinux", models.Host{Distro: "almalinux", OS: "linux"}, "disabled", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate centos", models.Host{Distro: "centos", OS: "linux"}, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate oracle", models.Host{Distro: "oracle", OS: "linux"}, "", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto moderate ol8", models.Host{Distro: "ol8", OS: "linux"}, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"auto high rhel absent", rhel, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPHigh), RuleComplianceFapolicydInactive, models.SeverityHigh},
+		{"auto high rhel disabled", rhel, "disabled", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPHigh), RuleComplianceFapolicydInactive, models.SeverityHigh},
+
+		{"auto moderate ubuntu absent", ubuntu, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), "", ""},
+		{"auto moderate debian disabled", models.Host{Distro: "debian", OS: "linux"}, "disabled", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), "", ""},
+		{"auto high ubuntu absent", ubuntu, "absent", "", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPHigh), "", ""},
+
+		{"auto rhel enforcing sha256", rhel, "enforcing", "sha256", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), "", ""},
+		{"auto rhel enforcing size", rhel, "enforcing", "size", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPModerate), "", ""},
+
+		{"auto standard ubuntu permissive", ubuntu, "permissive", "sha256", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineStandard), RuleComplianceFapolicydPermissive, models.SeverityMedium},
+		{"auto high rhel permissive", rhel, "permissive", "sha256", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPHigh), RuleComplianceFapolicydPermissive, models.SeverityMedium},
+		{"auto high rhel enforcing none", rhel, "enforcing", "none", fapolicydPolicy(models.FapolicydPolicyAuto, models.BaselineFedRAMPHigh), RuleComplianceFapolicydPermissive, models.SeverityMedium},
+
+		{"required ubuntu absent", ubuntu, "absent", "", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineStandard), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"required ubuntu disabled", ubuntu, "disabled", "", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineStandard), RuleComplianceFapolicydInactive, models.SeverityMedium},
+		{"required ubuntu high absent", ubuntu, "absent", "", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineFedRAMPHigh), RuleComplianceFapolicydInactive, models.SeverityHigh},
+		{"required darwin absent", darwin, "absent", "", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineFedRAMPHigh), "", ""},
+		{"required rhel permissive", rhel, "permissive", "size", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineFedRAMPModerate), RuleComplianceFapolicydPermissive, models.SeverityMedium},
+		{"required rhel enforcing none", rhel, "enforcing", "none", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineFedRAMPModerate), RuleComplianceFapolicydPermissive, models.SeverityMedium},
+		{"required rhel enforcing sha256", rhel, "enforcing", "sha256", fapolicydPolicy(models.FapolicydPolicyRequired, models.BaselineFedRAMPHigh), "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateFapolicyd(t, tc.host, tc.policy, tc.mode, tc.integrity)
+			if tc.wantRule == "" {
+				if len(got) != 0 {
+					t.Fatalf("findings = %v, want none", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("findings = %v, want only %s", got, tc.wantRule)
+			}
+			finding, ok := got[tc.wantRule]
+			if !ok {
+				t.Fatalf("missing %s in %v", tc.wantRule, got)
+			}
+			if finding.Severity != tc.wantSev {
+				t.Errorf("severity = %q, want %q", finding.Severity, tc.wantSev)
+			}
+			if !reflect.DeepEqual(finding.Controls, []string{"CM-7(5)", "CM-7"}) {
+				t.Errorf("controls = %v, want CM-7(5)/CM-7", finding.Controls)
+			}
+			if finding.RemediationCmd != "" {
+				t.Errorf("remediation cmd = %q, want empty", finding.RemediationCmd)
+			}
+			for _, key := range []string{"fapolicyd_mode", "fapolicyd_integrity", "fapolicyd_policy", "baseline"} {
+				if _, ok := finding.Evidence[key]; !ok {
+					t.Errorf("evidence missing %q: %v", key, finding.Evidence)
+				}
+			}
+			if !strings.Contains(finding.Remediation, "fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && fapolicyd-cli --update") {
+				t.Errorf("remediation does not mention trusting the agent: %q", finding.Remediation)
+			}
+		})
 	}
 }
 

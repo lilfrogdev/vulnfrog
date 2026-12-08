@@ -22,6 +22,7 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 		ExtraUID0Accounts: []string{},
 		MACFramework:      "none",
 		MACMode:           "disabled",
+		FapolicydMode:     "absent",
 	}
 	collected := false
 
@@ -48,6 +49,13 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 		posture.AuditMaxLogAction, posture.AuditSpaceLeftAction = ParseAuditdConfig(raw)
 	}
 	posture.AuditRuleCount = collectAuditRuleCount(ctx)
+
+	fapConfRaw, fapConfOK := readComplianceFile("/etc/fapolicyd/fapolicyd.conf")
+	fapActive, fapUnitKnown := detectFapolicydStatus(ctx, services, fapConfOK)
+	posture.FapolicydMode, posture.FapolicydIntegrity = ResolveFapolicydPosture(fapConfRaw, fapConfOK, fapActive, fapUnitKnown)
+	if fapConfOK || fapActive {
+		collected = true
+	}
 
 	sysctls, sysctlsFound := collectSysctlHardening()
 	posture.Sysctls = sysctls
@@ -336,6 +344,93 @@ func detectAuditdActive(ctx context.Context, services []models.ServiceInfo) bool
 		}
 	}
 	for _, path := range []string{"/var/run/auditd.pid", "/run/auditd.pid"} {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func ParseFapolicydConfig(raw string) (bool, string) {
+	permissive := false
+	integrity := ""
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "permissive":
+			switch strings.ToLower(strings.TrimSpace(value)) {
+			case "1", "true", "yes":
+				permissive = true
+			case "0", "false", "no":
+				permissive = false
+			}
+		case "integrity":
+			switch v := strings.ToLower(strings.TrimSpace(value)); v {
+			case "none", "size", "sha256":
+				integrity = v
+			}
+		}
+	}
+	return permissive, integrity
+}
+
+func ResolveFapolicydPosture(confRaw string, confExists bool, active bool, unitKnown bool) (string, string) {
+	permissive := false
+	integrity := ""
+	if confExists {
+		permissive, integrity = ParseFapolicydConfig(confRaw)
+	}
+	if active {
+		if confExists && permissive {
+			return "permissive", integrity
+		}
+		return "enforcing", integrity
+	}
+	if confExists || unitKnown {
+		return "disabled", integrity
+	}
+	return "absent", ""
+}
+
+func detectFapolicydStatus(ctx context.Context, services []models.ServiceInfo, confExists bool) (bool, bool) {
+	unitKnown := false
+	for _, service := range services {
+		unit := strings.ToLower(strings.TrimSpace(service.Unit))
+		if unit != "fapolicyd.service" && unit != "fapolicyd" {
+			continue
+		}
+		unitKnown = true
+		if serviceIsActive(service) {
+			return true, true
+		}
+	}
+	pidPresent := fapolicydPidFileExists()
+	if !confExists && !unitKnown && !pidPresent {
+		return false, false
+	}
+	if out, err := runComplianceCommand(ctx, "systemctl", "is-active", "fapolicyd"); err == nil {
+		if strings.EqualFold(strings.TrimSpace(out), "active") {
+			return true, true
+		}
+	}
+	if pidPresent {
+		return true, true
+	}
+	return false, unitKnown
+}
+
+func fapolicydPidFileExists() bool {
+	for _, path := range []string{"/run/fapolicyd.pid", "/var/run/fapolicyd.pid"} {
 		if _, err := os.Stat(path); err == nil {
 			return true
 		}

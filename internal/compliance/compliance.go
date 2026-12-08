@@ -230,6 +230,8 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 			row.TimeSyncActive = c.TimeSyncActive
 			row.TimeSyncService = c.TimeSyncService
 			row.AutoUpdatesEnabled = c.AutoUpdatesEnabled
+			row.FapolicydMode = c.FapolicydMode
+			row.FapolicydIntegrity = c.FapolicydIntegrity
 			if c.FIPSEnabled {
 				row.PassCount++
 				fleetFIPSReady++
@@ -414,7 +416,7 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 
 		primary := "cm-6"
 		if len(finding.Controls) > 0 {
-			primary = strings.ToLower(finding.Controls[0])
+			primary = oscalControlID(finding.Controls[0])
 		}
 		findingProps := appendNonEmptyProps(
 			oscalProp{Name: "poam-id", Value: poamID(finding)},
@@ -591,6 +593,14 @@ func csvFormulaPrefix(value string) bool {
 		return true
 	}
 	return false
+}
+
+// oscalControlID converts NIST control enhancement notation (e.g. CM-7(5)) to OSCAL 1.1.2 dot syntax (cm-7.5).
+func oscalControlID(control string) string {
+	id := strings.ToLower(strings.TrimSpace(control))
+	id = strings.ReplaceAll(id, " ", "")
+	id = strings.ReplaceAll(id, "(", ".")
+	return strings.ReplaceAll(id, ")", "")
 }
 
 func appendNonEmptyProps(props ...oscalProp) []oscalProp {

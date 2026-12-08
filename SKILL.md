@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes, read-only file integrity (FIM) baselines, fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes, read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -151,6 +151,7 @@ vulnfrog audit --action policy.update --limit 50
 vulnfrog policy get
 vulnfrog policy set --default-triage-prompt "Investigate {{rule_id}} on {{host}}" \
   --canary-path /etc/vulnfrog/canary-creds.txt
+vulnfrog policy set --fapolicyd-policy auto         # off | auto | required
 vulnfrog enroll pending
 vulnfrog enroll approve PAIR-7K4M
 vulnfrog alert create --name pager --type pagerduty --routing-key "$PD_KEY" --min-severity high
@@ -167,8 +168,15 @@ with `vulnfrog-agent upgrade` (`--version latest` or `vX.Y.Z`, optional
 `--download-url`, `--sha256`, `--dry-run`). It verifies the SHA-256 digest and
 the ELF/Mach-O magic before atomically replacing the binary; a mismatch leaves
 the old binary in place. Never mass-upgrade production hosts without explicit
-approval, and verify the new version on the next heartbeat/snapshot. The
-invariant matrix and fixed counterexamples are in
+approval, and verify the new version on the next heartbeat/snapshot. On hosts
+that run fapolicyd in enforcing mode, trust the replacement binary before the
+service restarts, or the agent will be denied execution:
+
+```bash
+sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
+```
+
+The invariant matrix and fixed counterexamples are in
 [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
 
 **Rate limits.** The hub applies universal tiered token buckets before routing,
@@ -229,8 +237,8 @@ model to agents.
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
 | `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
-| `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, runtime allowlist, default triage prompt, and canary trap paths | none |
-| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
+| `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, fapolicyd policy, runtime allowlist, default triage prompt, and canary trap paths | none |
+| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `fapolicyd_policy?` (`off`, `auto`, `required`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
 | `list_pending_pairings` | `hosts:enroll` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
 | `approve_pairing` | `hosts:enroll` | Approve a zero-secret pairing request and register the host in the calling workspace | `code` (`PAIR-XXXX` or pairing ID) |
 | `reject_pairing` | `hosts:enroll` | Reject a pending pairing request | `code` |
@@ -360,6 +368,41 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 6. For air-gapped hubs, advisory and KEV/EPSS data comes from the offline
    bundle. Confirm the bundle is current before treating KEV flags or SLA
    urgency as authoritative.
+
+### Application allowlisting (fapolicyd)
+
+1. Read `fapolicyd_mode` (`absent`, `disabled`, `permissive`, `enforcing`) and
+   `fapolicyd_integrity` (`none`, `size`, `sha256`) from the host compliance
+   posture, and `fapolicyd_policy` (`off`, `auto`, `required`) from
+   `get_policy`. The policy selects the findings; the fields are always
+   collected.
+2. Under `auto` (default), `compliance-fapolicyd-permissive` (`MEDIUM`) fires
+   on any Linux host (regardless of baseline) when mode is `permissive`, or
+   `enforcing` with `integrity` set to `none`;
+   `compliance-fapolicyd-inactive` fires when fapolicyd is absent or disabled on
+   RHEL-family hosts (`RHEL`, `Rocky`, `AlmaLinux`, `CentOS`, `Oracle Linux`)
+   under `fedramp_moderate` (`MEDIUM`) or `fedramp_high` (`HIGH`).
+   `compliance-fapolicyd-inactive` stays silent on the `standard` baseline and
+   on Ubuntu/Debian hosts without fapolicyd; an empty result there is expected,
+   not a gap.
+3. Under `required`, every Linux host must report `enforcing` (and not
+   `integrity=none`, which triggers `compliance-fapolicyd-permissive`;
+   absent/disabled triggers `compliance-fapolicyd-inactive`, `HIGH` under
+   `fedramp_high` and `MEDIUM` otherwise). Do not lower the policy to clear
+   findings; fix or document the host instead.
+4. Change it only when asked: `update_policy` with `fapolicyd_policy`, or
+   `vulnfrog policy set --fapolicyd-policy off|auto|required`. `off` is
+   telemetry-only, so findings disappear while the posture data remains.
+5. On hosts enforcing fapolicyd, a fresh install or `vulnfrog-agent upgrade`
+   replaces the binary and invalidates its allowlist entry. Trust it before the
+   service restarts, or the agent will be denied execution:
+
+   ```bash
+   sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
+   ```
+
+   An agent that goes offline or stays version-drifted right after an upgrade
+   usually needs this step.
 
 ## Cryptographic posture & PQC
 

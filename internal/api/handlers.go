@@ -951,6 +951,9 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth
 	if policy.CanaryPaths == nil {
 		policy.CanaryPaths = []string{}
 	}
+	if policy.FapolicydPolicy == "" {
+		policy.FapolicydPolicy = models.FapolicydPolicyAuto
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
@@ -964,6 +967,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		EnableOSV            *bool     `json:"enable_osv"`
 		FedRAMPMode          *bool     `json:"fedramp_mode"`
 		ComplianceBaseline   *string   `json:"compliance_baseline"`
+		FapolicydPolicy      *string   `json:"fapolicyd_policy"`
 		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
 		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
 		CanaryPaths          *[]string `json:"canary_paths"`
@@ -1038,6 +1042,17 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			complianceChanged = true
 		}
 	}
+	if req.FapolicydPolicy != nil {
+		fapolicydPolicy := strings.ToLower(strings.TrimSpace(*req.FapolicydPolicy))
+		if !models.ValidFapolicydPolicy(fapolicydPolicy) {
+			writeError(w, http.StatusBadRequest, "invalid fapolicyd_policy")
+			return
+		}
+		if policy.FapolicydPolicy != fapolicydPolicy {
+			policy.FapolicydPolicy = fapolicydPolicy
+			complianceChanged = true
+		}
+	}
 	if req.RuntimeAllowlist != nil {
 		seen := make(map[string]struct{}, len(*req.RuntimeAllowlist))
 		allowlist := make([]string, 0, len(*req.RuntimeAllowlist))
@@ -1060,6 +1075,9 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	}
 	if req.CanaryPaths != nil {
 		policy.CanaryPaths = ebpf.NormalizeCanaryPaths(*req.CanaryPaths)
+	}
+	if policy.FapolicydPolicy == "" {
+		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()

@@ -306,6 +306,94 @@ func TestBuildSummaryEmpty(t *testing.T) {
 	}
 }
 
+func TestFapolicydFindingPropagation(t *testing.T) {
+	hosts := []models.Host{{
+		ID: "h-rhel", Hostname: "rhel-01", Status: models.HostStatusOnline, OS: "linux", Distro: "rhel",
+	}}
+	snapshots := map[string]*models.Snapshot{
+		"h-rhel": {
+			ID: "s-rhel", HostID: "h-rhel",
+			Facts: models.SnapshotFacts{
+				Host: models.HostMetadata{OS: "linux", Distro: "rhel"},
+				Compliance: &models.CompliancePosture{
+					FIPSEnabled: true, AuditdActive: true,
+					MACFramework: "selinux", MACMode: "enforcing",
+					Sysctls:        models.SysctlHardening{ASLR: testInt(2)},
+					TimeSyncActive: true, AutoUpdatesEnabled: true,
+					FapolicydMode: "disabled", FapolicydIntegrity: "none",
+				},
+			},
+		},
+	}
+	findings := []models.Finding{{
+		ID: "f-fapolicyd", HostID: "h-rhel", Fingerprint: "FAPO0001BBBB",
+		RuleID: analyzer.RuleComplianceFapolicydInactive, Category: models.CategoryCompliance,
+		Severity: models.SeverityMedium, Status: models.FindingStatusOpen,
+		Title:       "fapolicyd file access policy is inactive",
+		Description: "fapolicyd is disabled.",
+		Remediation: "Enable fapolicyd.",
+		Controls:    []string{"CM-7(5)", "CM-7"},
+		FirstSeenAt: testNow.Add(-24 * time.Hour),
+	}}
+
+	summary := BuildSummary(hosts, snapshots, findings, testPolicy(), testNow, nil)
+
+	var cm *models.ComplianceControlFamilySummary
+	for i := range summary.ControlFamilies {
+		if summary.ControlFamilies[i].Family == "CM" {
+			cm = &summary.ControlFamilies[i]
+		}
+	}
+	if cm == nil {
+		t.Fatal("CM family missing")
+	}
+	if cm.OpenFindings != 1 || cm.Medium != 1 || cm.Status != "warn" {
+		t.Errorf("CM family = %+v, want 1 open medium warn", *cm)
+	}
+	hasEnhancement := false
+	for _, control := range cm.Controls {
+		if control == "CM-7(5)" {
+			hasEnhancement = true
+		}
+	}
+	if !hasEnhancement {
+		t.Errorf("CM controls = %v, want CM-7(5)", cm.Controls)
+	}
+
+	if summary.ControlPassRate != 95 {
+		t.Errorf("control pass rate = %d, want 95 (CM-7 failed)", summary.ControlPassRate)
+	}
+
+	rows := BuildPOAMRows(hosts, findings, testNow, nil)
+	if len(rows) != 1 {
+		t.Fatalf("POA&M rows = %d, want 1", len(rows))
+	}
+	var buf bytes.Buffer
+	if err := RenderPOAMCSV(&buf, rows); err != nil {
+		t.Fatalf("render csv: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("parse csv: err=%v rows=%d", err, len(records))
+	}
+	if records[1][1] != "CM-7(5); CM-7" {
+		t.Errorf("POA&M controls = %q, want CM-7(5); CM-7", records[1][1])
+	}
+
+	data, err := RenderOSCALAssessmentResults(summary, hosts, findings, testNow)
+	if err != nil {
+		t.Fatalf("render oscal: %v", err)
+	}
+	if !strings.Contains(string(data), `"target-id": "cm-7.5_smt"`) {
+		t.Errorf("OSCAL missing normalized enhancement target-id cm-7.5_smt")
+	}
+
+	row := summary.HostMatrix[0]
+	if row.FapolicydMode != "disabled" || row.FapolicydIntegrity != "none" {
+		t.Errorf("host matrix fapolicyd = %q/%q, want disabled/none", row.FapolicydMode, row.FapolicydIntegrity)
+	}
+}
+
 func TestBuildPOAMRows(t *testing.T) {
 	rows := BuildPOAMRows(testHosts(), testFindings(), testNow, isKEV)
 	if len(rows) != 6 {

@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.1 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
 
 hub:
   listen_addr: ":8080"
@@ -68,6 +68,7 @@ hub:
           enable_osv: true
           fedramp_mode: true
           compliance_baseline: "fedramp_moderate"
+          fapolicyd_policy: "auto"  # off, auto (RHEL-family + FedRAMP), or required
           runtime_allowlist:
             - "/usr/bin/curl"
             - "/usr/lib/systemd/systemd"

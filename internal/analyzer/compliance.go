@@ -5,20 +5,23 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 const (
-	RuleComplianceFIPSDisabled       = "compliance-fips-disabled"
-	RuleComplianceAuditdInactive     = "compliance-auditd-inactive"
-	RuleComplianceASLRWeak           = "compliance-aslr-weak"
-	RuleComplianceMACDisabled        = "compliance-mac-disabled"
-	RuleComplianceTimeSyncMissing    = "compliance-time-sync-missing"
-	RuleComplianceUID0Extra          = "compliance-uid0-extra"
-	RuleComplianceEmptyPassword      = "compliance-empty-password"
-	RuleComplianceSSHWeakCrypto      = "compliance-ssh-weak-crypto"
-	RuleComplianceAutoUpdatesMissing = "compliance-auto-updates-missing"
+	RuleComplianceFIPSDisabled        = "compliance-fips-disabled"
+	RuleComplianceAuditdInactive      = "compliance-auditd-inactive"
+	RuleComplianceASLRWeak            = "compliance-aslr-weak"
+	RuleComplianceMACDisabled         = "compliance-mac-disabled"
+	RuleComplianceTimeSyncMissing     = "compliance-time-sync-missing"
+	RuleComplianceUID0Extra           = "compliance-uid0-extra"
+	RuleComplianceEmptyPassword       = "compliance-empty-password"
+	RuleComplianceSSHWeakCrypto       = "compliance-ssh-weak-crypto"
+	RuleComplianceAutoUpdatesMissing  = "compliance-auto-updates-missing"
+	RuleComplianceFapolicydInactive   = "compliance-fapolicyd-inactive"
+	RuleComplianceFapolicydPermissive = "compliance-fapolicyd-permissive"
 
 	RuleFIMCriticalFileChanged = "fim-critical-file-changed"
 	RuleFIMLdSoPreloadPresent  = "fim-ld-so-preload-present"
@@ -63,15 +66,17 @@ var ruleControls = map[string][]string{
 	RuleToxicPublicService:   {"RA-5", "SI-2", "SC-7"},
 	RuleToxicPublicSSH:       {"IA-2", "AC-6", "SC-7"},
 
-	RuleComplianceFIPSDisabled:       {"SC-13"},
-	RuleComplianceAuditdInactive:     {"AU-2", "AU-12"},
-	RuleComplianceASLRWeak:           {"SI-16", "CM-6"},
-	RuleComplianceMACDisabled:        {"AC-3", "CM-6"},
-	RuleComplianceTimeSyncMissing:    {"AU-8"},
-	RuleComplianceUID0Extra:          {"AC-2", "IA-2"},
-	RuleComplianceEmptyPassword:      {"IA-5"},
-	RuleComplianceSSHWeakCrypto:      {"SC-13", "SC-8"},
-	RuleComplianceAutoUpdatesMissing: {"SI-2"},
+	RuleComplianceFIPSDisabled:        {"SC-13"},
+	RuleComplianceAuditdInactive:      {"AU-2", "AU-12"},
+	RuleComplianceASLRWeak:            {"SI-16", "CM-6"},
+	RuleComplianceMACDisabled:         {"AC-3", "CM-6"},
+	RuleComplianceTimeSyncMissing:     {"AU-8"},
+	RuleComplianceUID0Extra:           {"AC-2", "IA-2"},
+	RuleComplianceEmptyPassword:       {"IA-5"},
+	RuleComplianceSSHWeakCrypto:       {"SC-13", "SC-8"},
+	RuleComplianceAutoUpdatesMissing:  {"SI-2"},
+	RuleComplianceFapolicydInactive:   {"CM-7(5)", "CM-7"},
+	RuleComplianceFapolicydPermissive: {"CM-7(5)", "CM-7"},
 
 	RuleFIMCriticalFileChanged: {"SI-7"},
 	RuleFIMLdSoPreloadPresent:  {"SI-7", "CM-6"},
@@ -208,6 +213,70 @@ func pqcKexSeverity(policy models.Policy) models.Severity {
 	return models.SeverityInfo
 }
 
+// effectiveFapolicydPolicy returns the normalized fapolicyd enforcement policy, defaulting unrecognized values to auto.
+func effectiveFapolicydPolicy(policy models.Policy) string {
+	value := strings.ToLower(strings.TrimSpace(policy.FapolicydPolicy))
+	if !models.ValidFapolicydPolicy(value) {
+		return models.FapolicydPolicyAuto
+	}
+	return value
+}
+
+// isLinuxComplianceHost treats an unset OS as Linux for partial or legacy snapshots.
+func isLinuxComplianceHost(host models.Host, snap models.Snapshot) bool {
+	os := strings.ToLower(strings.TrimSpace(snap.Facts.Host.OS))
+	if os == "" {
+		os = strings.ToLower(strings.TrimSpace(host.OS))
+	}
+	return os == "" || os == "linux"
+}
+
+func isRHELFamilyHost(host models.Host, snap models.Snapshot) bool {
+	candidates := []string{
+		snap.Facts.Host.Distro,
+		snap.Facts.Host.DistroVersion,
+		snap.Facts.Host.OS,
+		host.Distro,
+		host.DistroVersion,
+		host.OS,
+	}
+	substrings := []string{"rhel", "red hat", "redhat", "rocky", "almalinux", "alma", "centos", "oracle"}
+	for _, candidate := range candidates {
+		value := strings.ToLower(strings.TrimSpace(candidate))
+		if value == "" {
+			continue
+		}
+		for _, marker := range substrings {
+			if strings.Contains(value, marker) {
+				return true
+			}
+		}
+		for _, token := range strings.FieldsFunc(value, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}) {
+			if isOracleLinuxToken(token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isOracleLinuxToken(token string) bool {
+	if token == "ol" {
+		return true
+	}
+	if !strings.HasPrefix(token, "ol") {
+		return false
+	}
+	for _, r := range token[2:] {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func complianceFIPSSeverity(policy models.Policy) models.Severity {
 	switch {
 	case policy.ComplianceBaseline == models.BaselineFedRAMPHigh:
@@ -231,7 +300,7 @@ func EvaluateComplianceFindings(workspaceID string, host models.Host, snap model
 	}
 	strict := complianceStrict(policy)
 
-	findings := make([]models.Finding, 0, 9)
+	findings := make([]models.Finding, 0, 11)
 	add := func(ruleID string, severity models.Severity, title, description, remediation string, evidence map[string]any) {
 		findings = append(findings, models.Finding{
 			WorkspaceID: workspaceID,
@@ -389,6 +458,68 @@ func EvaluateComplianceFindings(workspaceID string, host models.Host, snap model
 				"auto_updates_service": c.AutoUpdatesService,
 			},
 		)
+	}
+
+	fapPolicy := effectiveFapolicydPolicy(policy)
+	if fapPolicy != models.FapolicydPolicyOff && isLinuxComplianceHost(host, snap) {
+		mode := strings.ToLower(strings.TrimSpace(c.FapolicydMode))
+		integrity := strings.ToLower(strings.TrimSpace(c.FapolicydIntegrity))
+		baseline := effectiveBaseline(policy)
+		inactive := mode == "" || mode == "absent" || mode == "disabled"
+		permissiveOrWeak := mode == "permissive" || (mode == "enforcing" && integrity == "none")
+		evidence := func() map[string]any {
+			return map[string]any{
+				"fapolicyd_mode":      mode,
+				"fapolicyd_integrity": integrity,
+				"fapolicyd_policy":    fapPolicy,
+				"baseline":            baseline,
+			}
+		}
+		addInactive := func(severity models.Severity) {
+			add(
+				RuleComplianceFapolicydInactive,
+				severity,
+				"fapolicyd file access policy is inactive",
+				"fapolicyd is absent or disabled, so application allow-listing is not enforced and untrusted binaries may execute on the host.",
+				"Install and enable fapolicyd in enforcing mode, then trust the agent binary: fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && fapolicyd-cli --update.",
+				evidence(),
+			)
+		}
+		addPermissive := func() {
+			add(
+				RuleComplianceFapolicydPermissive,
+				models.SeverityMedium,
+				"fapolicyd enforces a permissive or integrity-free policy",
+				"fapolicyd is permissive or enforcing without size/SHA-256 integrity checking, so untrusted binaries may still run without reliable measurement.",
+				"Set fapolicyd to enforcing mode with SHA-256 integrity checking, then trust the agent binary: fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && fapolicyd-cli --update.",
+				evidence(),
+			)
+		}
+
+		switch fapPolicy {
+		case models.FapolicydPolicyAuto:
+			switch {
+			case permissiveOrWeak:
+				addPermissive()
+			case inactive && (baseline == models.BaselineFedRAMPModerate || baseline == models.BaselineFedRAMPHigh) && isRHELFamilyHost(host, snap):
+				severity := models.SeverityMedium
+				if baseline == models.BaselineFedRAMPHigh {
+					severity = models.SeverityHigh
+				}
+				addInactive(severity)
+			}
+		case models.FapolicydPolicyRequired:
+			switch {
+			case inactive:
+				severity := models.SeverityMedium
+				if baseline == models.BaselineFedRAMPHigh {
+					severity = models.SeverityHigh
+				}
+				addInactive(severity)
+			case permissiveOrWeak:
+				addPermissive()
+			}
+		}
 	}
 
 	sort.SliceStable(findings, func(i, j int) bool {

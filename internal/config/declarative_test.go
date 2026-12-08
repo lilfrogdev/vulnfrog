@@ -551,6 +551,32 @@ declarative:
 	assertActionsHaveNoSecrets(t, report, "Acme Security")
 }
 
+func TestDeclarativeFapolicydPolicy(t *testing.T) {
+	t.Setenv("FAPOLICYD_STANCE", " Required ")
+
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{FapolicydPolicy: strPtr(" ${FAPOLICYD_STANCE} ")},
+		}},
+	}
+	expandDeclarative(&decl)
+
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := applyDeclarativePolicy(&policy, decl.Workspaces[0].Policy); err != nil {
+		t.Fatalf("apply valid fapolicyd_policy: %v", err)
+	}
+	if policy.FapolicydPolicy != models.FapolicydPolicyRequired {
+		t.Fatalf("fapolicyd_policy = %q, want %q", policy.FapolicydPolicy, models.FapolicydPolicyRequired)
+	}
+
+	policy = models.DefaultPolicy(models.DefaultWorkspaceID)
+	err := applyDeclarativePolicy(&policy, &DeclarativePolicy{FapolicydPolicy: strPtr("sometimes")})
+	if err == nil || !strings.Contains(err.Error(), "invalid fapolicyd_policy") {
+		t.Fatalf("invalid fapolicyd_policy error = %v", err)
+	}
+}
+
 func TestReconcileDeclarativeWakeupRepeatMode(t *testing.T) {
 	t.Setenv("WAKEUP_REPEAT_MODE", "ONCE")
 	body := `
