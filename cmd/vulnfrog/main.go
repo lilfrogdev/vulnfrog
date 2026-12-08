@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +31,15 @@ type cliApp struct {
 }
 
 func main() {
-	os.Exit(newApp(os.Stdout, os.Stderr).run(os.Args[1:]))
+	os.Exit(runBinary(os.Args[0], os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// runBinary routes to the hub entrypoint when invoked through the vulnfrog-hub name.
+func runBinary(argv0 string, args []string, stdout, stderr io.Writer) int {
+	if filepath.Base(argv0) == "vulnfrog-hub" {
+		return runHub(args, stdout, stderr)
+	}
+	return newApp(stdout, stderr).run(args)
 }
 
 func newApp(stdout, stderr io.Writer) *cliApp {
@@ -263,6 +272,10 @@ func (a *cliApp) run(args []string) int {
 	command := rest[0]
 	cmdArgs := rest[1:]
 	switch command {
+	case "serve":
+		return runHubServe(cmdArgs, a.stdout, a.stderr)
+	case "hub":
+		return runHubCommand(cmdArgs, a.stdout, a.stderr)
 	case "version":
 		return a.cmdVersion(cmdArgs, g)
 	case "login":
@@ -309,6 +322,10 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdRuntime(cmdArgs, g)
 	case "enroll":
 		return a.cmdEnroll(cmdArgs, g)
+	case "alert":
+		return a.cmdAlert(cmdArgs, g)
+	case "wakeup":
+		return a.cmdWakeup(cmdArgs, g)
 	case "mcp-config":
 		return a.cmdMCPConfig(cmdArgs, g)
 	case "report":
@@ -397,7 +414,12 @@ Commands:
     runtime       Show runtime sensor summary or events
 
   Administration
-    enroll        Create or list enrollment tokens
+    serve         Run the VulnFrog hub server in this process
+    hub           Hub administration (init, key, workspace, auth, version)
+    enroll        Create enrollment tokens or approve host pairings
+                  (create, list, pending, approve, reject)
+    alert         Manage alert channels and view alert history
+    wakeup        Manage agent wakeups and view wakeup history
     mcp-config    Print MCP client configuration
     report        Generate a fleet report
 

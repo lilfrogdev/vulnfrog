@@ -64,10 +64,13 @@ STATE_DIR=/var/lib/vulnfrog-agent
 TOKEN_FILE=/var/lib/vulnfrog-agent/agent.token
 BIN=/usr/local/bin/vulnfrog-agent
 UNIT=/etc/systemd/system/vulnfrog-agent.service
+DROPIN_DIR=/etc/systemd/system/vulnfrog-agent.service.d
+SENSORS_UNIT=/etc/systemd/system/vulnfrog-agent.service.d/sensors.conf
 
 NL=$(printf '\n_')
 NL=${NL%_}
 TMP_FILE=""
+CHECKSUM_TMP=""
 
 die() {
     printf 'vulnfrog-install: %s\n' "$*" >&2
@@ -77,6 +80,9 @@ die() {
 cleanup() {
     if [ -n "$TMP_FILE" ]; then
         rm -f "$TMP_FILE"
+    fi
+    if [ -n "$CHECKSUM_TMP" ]; then
+        rm -f "$CHECKSUM_TMP"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -104,36 +110,145 @@ download() {
     fi
 }
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "sha256sum or shasum is required to verify the agent download"
+    fi
+}
+
+verify_checksum() {
+    file=$1
+    if [ "$SKIP_CHECKSUM" -eq 1 ]; then
+        return 0
+    fi
+    if [ -n "$SHA256" ]; then
+        expected=$SHA256
+    else
+        CHECKSUM_TMP=$(mktemp)
+        download "$CHECKSUMS_URL" "$CHECKSUM_TMP" || die "unable to download checksums from $CHECKSUMS_URL"
+        expected=$(awk -v f="vulnfrog-agent-linux-${ARCH}" '$2 == f || $2 == ("*" f) {print $1; exit}' "$CHECKSUM_TMP")
+        rm -f "$CHECKSUM_TMP"
+        CHECKSUM_TMP=""
+        if [ -z "$expected" ]; then
+            die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $CHECKSUMS_URL"
+        fi
+    fi
+    actual=$(sha256_file "$file")
+    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
+    actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+    if [ "$actual" != "$expected" ]; then
+        die "checksum mismatch for vulnfrog-agent-linux-${ARCH}: expected $expected got $actual"
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Vulnfrog agent installer
 
 Usage:
-  curl -fsSL <hub>/install.sh | sudo sh -s -- --enroll <token> [options]
+  curl -fsSL <hub>/install.sh | sudo sh -s -- --pair
+  curl -fsSL <hub>/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
+  curl -fsSL <hub>/install.sh -o /tmp/install.sh && printf '%s\n' "$TOKEN" | sudo sh /tmp/install.sh --enroll-stdin && rm -f /tmp/install.sh
+
+Modes:
+  --pair                      Zero-secret pairing: runs "vulnfrog-agent pair" and
+                              waits for an operator to approve the PAIR-XXXX code
+                              in the hub before the service starts.
+  VULNFROG_ENROLL_TOKEN=...   Enrollment token from the hub, passed via env
+                              (preferred; never written to agent.yaml).
+  --enroll-stdin              Read the enrollment token from stdin.
+  --enroll <token>            Legacy token flag; warns because the token leaks
+                              into process listings and shell history.
 
 Options:
-  --enroll <token>            Enrollment token from the hub
-  --hub <url>                 Hub base URL
+  --hub <url>                 Hub base URL (default: @HUB_URL@)
   --interval <duration>       Fast scan interval (default: 5m)
   --inventory-interval <d>    Full inventory interval (default: 60m)
   --tag <key=value>           Host tag (repeatable)
+  --enable-logs              Enable the logs collector
+  --enable-ebpf              Enable the eBPF sensor (adds CAP_BPF/CAP_PERFMON)
+  --fim-path <path>          File integrity monitoring path (repeatable)
+  --sha256 <hex>              Expected SHA-256 of the downloaded agent binary
+  --checksums-url <url>       SHA256SUMS URL (default: <download-base>/SHA256SUMS)
+  --skip-checksum             Skip SHA-256 verification (not recommended)
   -h, --help                  Show this help
+
+Examples:
+  # Mode A: zero-secret, operator-approved pairing
+  curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --pair --enable-ebpf
+
+  # Mode B: enrollment token via environment, logs enabled
+  export VULNFROG_ENROLL_TOKEN=...
+  curl -fsSL https://hub.example.com/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
 EOF
 }
 
 HUB_URL=$DEFAULT_HUB_URL
 DOWNLOAD_BASE=$DEFAULT_DOWNLOAD_BASE
-ENROLL_TOKEN=""
+ENROLL_TOKEN=${VULNFROG_ENROLL_TOKEN:-${VULNFROG_ENROLLMENT_TOKEN:-}}
+PAIR_MODE=0
+ENABLE_LOGS=0
+ENABLE_EBPF=0
+FIM_BLOCK=""
+SHA256=""
+CHECKSUMS_URL=""
+SKIP_CHECKSUM=0
 INTERVAL="5m"
 INVENTORY_INTERVAL="60m"
 TAGS_BLOCK=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --pair)
+            PAIR_MODE=1
+            shift
+            ;;
         --enroll)
             [ $# -ge 2 ] || die "--enroll requires a token"
+            printf 'warning: --enroll exposes the token in process listings and shell history; prefer VULNFROG_ENROLL_TOKEN or --enroll-stdin\n' >&2
             ENROLL_TOKEN=$2
             shift 2
+            ;;
+        --enroll-stdin)
+            ENROLL_TOKEN=$(cat)
+            shift
+            ;;
+        --enable-logs)
+            ENABLE_LOGS=1
+            shift
+            ;;
+        --enable-ebpf)
+            ENABLE_EBPF=1
+            shift
+            ;;
+        --fim-path)
+            [ $# -ge 2 ] || die "--fim-path requires a path"
+            fim_path=$2
+            [ -n "$fim_path" ] || die "--fim-path must not be empty"
+            if has_newline "$fim_path"; then
+                die "--fim-path must not contain newlines"
+            fi
+            FIM_BLOCK="${FIM_BLOCK}  - $(yaml_quote "$fim_path")
+"
+            shift 2
+            ;;
+        --sha256)
+            [ $# -ge 2 ] || die "--sha256 requires a hex digest"
+            SHA256=$2
+            shift 2
+            ;;
+        --checksums-url)
+            [ $# -ge 2 ] || die "--checksums-url requires a URL"
+            CHECKSUMS_URL=$2
+            shift 2
+            ;;
+        --skip-checksum)
+            SKIP_CHECKSUM=1
+            shift
             ;;
         --hub)
             [ $# -ge 2 ] || die "--hub requires a URL"
@@ -182,8 +297,18 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -z "$CHECKSUMS_URL" ]; then
+    CHECKSUMS_URL="${DOWNLOAD_BASE}/SHA256SUMS"
+fi
+
 if has_newline "$HUB_URL"; then
     die "hub URL must not contain newlines"
+fi
+if has_newline "$DOWNLOAD_BASE"; then
+    die "download base URL must not contain newlines"
+fi
+if has_newline "$CHECKSUMS_URL"; then
+    die "checksums URL must not contain newlines"
 fi
 if has_newline "$INTERVAL"; then
     die "interval must not contain newlines"
@@ -204,8 +329,8 @@ if [ "$(id -u)" -ne 0 ]; then
     die "must be run as root (try: sudo sh)"
 fi
 
-if [ -z "$ENROLL_TOKEN" ] && [ ! -f "$TOKEN_FILE" ]; then
-    die "--enroll is required unless $TOKEN_FILE already exists"
+if [ "$PAIR_MODE" -eq 0 ] && [ -z "$ENROLL_TOKEN" ] && [ ! -f "$TOKEN_FILE" ]; then
+    die "an enrollment token or --pair is required unless $TOKEN_FILE already exists"
 fi
 
 ARCH=""
@@ -224,6 +349,7 @@ if [ ! -x "$BIN" ]; then
     if [ ! -s "$TMP_FILE" ]; then
         die "downloaded agent binary is empty"
     fi
+    verify_checksum "$TMP_FILE"
     install -m 0755 "$TMP_FILE" "$BIN"
     rm -f "$TMP_FILE"
     TMP_FILE=""
@@ -232,12 +358,18 @@ fi
 umask 077
 {
     printf 'hub_url: %s\n' "$(yaml_quote "$HUB_URL")"
-    if [ -n "$ENROLL_TOKEN" ]; then
-        printf 'enrollment_token: %s\n' "$(yaml_quote "$ENROLL_TOKEN")"
-    fi
     printf 'interval: %s\n' "$(yaml_quote "$INTERVAL")"
     printf 'inventory_interval: %s\n' "$(yaml_quote "$INVENTORY_INTERVAL")"
     printf 'heartbeat: "60s"\n'
+    if [ "$ENABLE_LOGS" -eq 1 ]; then
+        printf 'logs_enabled: true\n'
+    fi
+    if [ "$ENABLE_EBPF" -eq 1 ]; then
+        printf 'ebpf_enabled: true\n'
+    fi
+    if [ -n "$FIM_BLOCK" ]; then
+        printf 'fim_paths:\n%s' "$FIM_BLOCK"
+    fi
     if [ -n "$TAGS_BLOCK" ]; then
         printf 'tags:\n%s' "$TAGS_BLOCK"
     fi
@@ -285,21 +417,45 @@ WantedBy=multi-user.target
 UNIT
 chmod 0644 "$UNIT"
 
-systemctl daemon-reload
-systemctl enable --now vulnfrog-agent
+if [ "$ENABLE_EBPF" -eq 1 ]; then
+    install -d -m 0755 "$DROPIN_DIR"
+    {
+        printf '[Service]\n'
+        printf 'CapabilityBoundingSet=\n'
+        printf 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON\n'
+        printf 'Environment=VULNFROG_ENABLE_EBPF=true\n'
+        if [ "$ENABLE_LOGS" -eq 1 ]; then
+            printf 'Environment=VULNFROG_ENABLE_LOGS=true\n'
+        fi
+    } > "$SENSORS_UNIT"
+    chmod 0644 "$SENSORS_UNIT"
+fi
 
 remove_enrollment_token() {
     if grep -q '^enrollment_token:' "$CONFIG_FILE" 2>/dev/null; then
-        TMP_FILE=$(mktemp "/etc/vulnfrog/.agent.yaml.XXXXXX")
-        chmod 0600 "$TMP_FILE"
-        grep -v '^enrollment_token:' "$CONFIG_FILE" > "$TMP_FILE" || true
-        mv -f "$TMP_FILE" "$CONFIG_FILE"
-        TMP_FILE=""
+        SECRET_TMP=$(mktemp "/etc/vulnfrog/.agent.yaml.XXXXXX")
+        chmod 0600 "$SECRET_TMP"
+        grep -v '^enrollment_token:' "$CONFIG_FILE" > "$SECRET_TMP" || true
+        mv -f "$SECRET_TMP" "$CONFIG_FILE"
     fi
 }
+remove_enrollment_token
+
+if [ ! -f "$TOKEN_FILE" ]; then
+    if [ "$PAIR_MODE" -eq 1 ]; then
+        "$BIN" pair --hub "$HUB_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+    elif [ -n "$ENROLL_TOKEN" ]; then
+        VULNFROG_ENROLL_TOKEN="$ENROLL_TOKEN" "$BIN" enroll --hub "$HUB_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+    fi
+    if [ -f "$TOKEN_FILE" ]; then
+        chmod 0600 "$TOKEN_FILE"
+    fi
+fi
+
+systemctl daemon-reload
+systemctl enable --now vulnfrog-agent
 
 if [ -f "$TOKEN_FILE" ]; then
-    remove_enrollment_token
     printf 'Vulnfrog agent is enrolled and running.\n'
     exit 0
 fi
@@ -307,7 +463,6 @@ fi
 i=0
 while [ "$i" -lt 10 ]; do
     if [ -f "$TOKEN_FILE" ]; then
-        remove_enrollment_token
         printf 'Vulnfrog agent is enrolled and running.\n'
         exit 0
     fi

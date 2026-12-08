@@ -228,9 +228,13 @@ func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToke
 	if strings.TrimSpace(tok.RefreshTokenHash) != "" {
 		refreshHash = tok.RefreshTokenHash
 	}
+	var userID any
+	if strings.TrimSpace(tok.UserID) != "" {
+		userID = tok.UserID
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		tok.ID, tok.TokenHash, refreshHash, tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, encodeStrings(tok.Permissions),
+		tok.ID, tok.TokenHash, refreshHash, tok.ClientID, userID, tok.WorkspaceID, tok.Scope, encodeStrings(tok.Permissions),
 		formatTime(tok.ExpiresAt), timePtrParam(tok.RefreshExpiresAt), timePtrParam(tok.RevokedAt), formatTime(tok.CreatedAt), timePtrParam(tok.LastUsedAt))
 	return mapConflict(err)
 }
@@ -317,15 +321,18 @@ func scanOAuthDeviceCode(row rowScanner) (models.OAuthDeviceCode, error) {
 
 func scanOAuthToken(row rowScanner) (models.OAuthToken, error) {
 	var t models.OAuthToken
-	var refresh sql.NullString
+	var refresh, userID sql.NullString
 	var perms, expiresAt, createdAt string
 	var refreshExpires, revokedAt, lastUsed sql.NullString
-	if err := row.Scan(&t.ID, &t.TokenHash, &refresh, &t.ClientID, &t.UserID, &t.WorkspaceID, &t.Scope, &perms,
+	if err := row.Scan(&t.ID, &t.TokenHash, &refresh, &t.ClientID, &userID, &t.WorkspaceID, &t.Scope, &perms,
 		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed); err != nil {
 		return t, err
 	}
 	if refresh.Valid {
 		t.RefreshTokenHash = refresh.String
+	}
+	if userID.Valid {
+		t.UserID = userID.String
 	}
 	t.Permissions = decodeStrings(perms)
 	t.ExpiresAt = parseTime(expiresAt)

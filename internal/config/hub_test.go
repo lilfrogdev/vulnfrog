@@ -223,3 +223,67 @@ func TestLoadHubConfigMalformedWrapperErrors(t *testing.T) {
 		t.Fatal("malformed hub YAML should return an error instead of falling back")
 	}
 }
+
+func TestLoadHubConfigDeclarativeEnvExpansion(t *testing.T) {
+	t.Setenv("VULNFROG_TEST_HUB_SECRET", "s3cr3t")
+	t.Setenv("VULNFROG_TEST_CHANNEL_TOKEN", "chan-token")
+
+	cases := map[string]string{
+		"nested": `
+hub:
+  session_secret: "${VULNFROG_TEST_HUB_SECRET}"
+  declarative:
+    alert_channels:
+      - name: "Slack"
+        type: "slack"
+        config:
+          token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+          fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+`,
+		"top_level": `
+hub:
+  session_secret: "${VULNFROG_TEST_HUB_SECRET}"
+declarative:
+  alert_channels:
+    - name: "Slack"
+      type: "slack"
+      config:
+        token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+        fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+`,
+		"direct": `
+listen_addr: "${VULNFROG_TEST_LISTEN:-:9090}"
+declarative:
+  alert_channels:
+    - name: "Slack"
+      type: "slack"
+      config:
+        token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+        fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name != "direct" && cfg.SessionSecret != "s3cr3t" {
+				t.Errorf("SessionSecret = %q, want expanded value", cfg.SessionSecret)
+			}
+			if name == "direct" && cfg.ListenAddr != ":9090" {
+				t.Errorf("ListenAddr = %q, want expanded fallback", cfg.ListenAddr)
+			}
+			if len(cfg.Declarative.AlertChannels) != 1 {
+				t.Fatalf("alert channels = %d, want 1", len(cfg.Declarative.AlertChannels))
+			}
+			got := cfg.Declarative.AlertChannels[0].Config
+			if got["token"] != "chan-token" {
+				t.Errorf("token = %q, want chan-token", got["token"])
+			}
+			if got["fallback"] != "default-token" {
+				t.Errorf("fallback = %q, want default-token", got["fallback"])
+			}
+		})
+	}
+}

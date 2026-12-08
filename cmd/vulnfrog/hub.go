@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
+	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 const (
@@ -37,22 +37,15 @@ const (
 	logPruneInterval     = 24 * time.Hour
 )
 
-func main() {
-	os.Exit(run(os.Args[1:]))
-}
-
-func run(args []string) int {
-	return runWithIO(args, os.Stdout, os.Stderr)
-}
-
-func runWithIO(args []string, stdout, stderr io.Writer) int {
+// runHub is shared by the vulnfrog-hub binary and `vulnfrog hub`.
+func runHub(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "help", "-h", "--help":
 			printHubUsage(stdout)
 			return 0
 		case "serve":
-			return runServe(args[1:], stdout, stderr)
+			return runHubServe(args[1:], stdout, stderr)
 		case "init":
 			return runInit(args[1:], stdout, stderr)
 		case "key":
@@ -62,15 +55,24 @@ func runWithIO(args []string, stdout, stderr io.Writer) int {
 		case "auth":
 			return runAuth(args[1:], stdout, stderr)
 		case "version":
-			fmt.Fprintf(stdout, "vulnfrog-hub %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
+			fmt.Fprintf(stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
 			return 0
 		}
 	}
-	return runServe(args, stdout, stderr)
+	return runHubServe(args, stdout, stderr)
+}
+
+// runHubCommand is the `vulnfrog hub` entrypoint; a bare invocation prints usage.
+func runHubCommand(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printHubUsage(stdout)
+		return 0
+	}
+	return runHub(args, stdout, stderr)
 }
 
 func printHubUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: vulnfrog-hub <command> [flags]")
+	fmt.Fprintln(w, "usage: vulnfrog hub <command> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  serve      run the hub server (default)")
@@ -81,8 +83,8 @@ func printHubUsage(w io.Writer) {
 	fmt.Fprintln(w, "  version    print version and build info")
 }
 
-func runServe(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("vulnfrog-hub", flag.ContinueOnError)
+func runHubServe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog hub serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	listen := fs.String("listen", "", "listen address (e.g. :8080)")
@@ -104,12 +106,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "vulnfrog-hub: unknown command or argument %q\n", fs.Arg(0))
+		fmt.Fprintf(stderr, "vulnfrog hub: unknown command or argument %q\n", fs.Arg(0))
 		printHubUsage(stderr)
 		return 2
 	}
 	if *showVersion {
-		fmt.Fprintf(stdout, "vulnfrog-hub %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
+		fmt.Fprintf(stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
 		return 0
 	}
 
@@ -163,6 +165,16 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+
+	report, err := config.ReconcileDeclarative(ctx, st, cfg.Declarative)
+	if err != nil {
+		log.Printf("reconcile declarative config: %v", err)
+		return 1
+	}
+	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.AlertChannelsUpserted + report.WakeupsUpserted; n > 0 {
+		log.Printf("declarative config reconciled: %d workspaces, %d policies, %d roles, %d alert channels, %d wakeups",
+			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.AlertChannelsUpserted, report.WakeupsUpserted)
+	}
 
 	lsCfg := logstore.Config{
 		Driver:             cfg.LogStore.Driver,
@@ -251,6 +263,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		triageOpts.OfflineOnly = true
 	}
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
+	wakeupDispatcher := wakeups.NewDispatcher(st, authenticator, nil)
 
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:    st,
@@ -258,6 +271,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		Auth:     authenticator,
 		Triage:   triageEngine,
 		BaseURL:  cfg.BaseURL,
+		Wakeups:  wakeupDispatcher,
 	})
 
 	apiSrv := api.NewServer(api.Options{
@@ -272,6 +286,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		DemoMode:         cfg.Demo,
 		AirgapMode:       cfg.AirgapMode,
 		MCPHandler:       mcpSrv,
+		Wakeups:          wakeupDispatcher,
 	})
 
 	srv := &http.Server{
@@ -297,9 +312,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown: %v", err)
 		}
+		apiSrv.WaitBackground()
 	}()
 
-	log.Printf("vulnfrog-hub %s listening on %s (base URL %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, ls.Driver())
+	log.Printf("vulnfrog hub %s listening on %s (base URL %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, ls.Driver())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Printf("serve: %v", err)
 		return 1
@@ -320,12 +336,12 @@ func logDemoBanner(baseURL, dbPath, demoAPIKey string, seeded bool) {
 		log.Printf("            vulnfrog topology")
 	}
 	if !seeded {
-		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run 'vulnfrog-hub key create --db %s --name demo' to mint a key)", dbPath)
+		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run 'vulnfrog hub key create --db %s --name demo' to mint a key)", dbPath)
 	}
 }
 
 func runInit(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("vulnfrog-hub init", flag.ContinueOnError)
+	fs := flag.NewFlagSet("vulnfrog hub init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	dbPath := fs.String("db", "", "path to SQLite database")
@@ -345,7 +361,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := config.LoadHubConfig(*configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub init: load config: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub init: load config: %v\n", err)
 		return 1
 	}
 	if set["db"] {
@@ -360,7 +376,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 	// Validate before opening so a bad address cannot leave a stray database behind.
 	if email != "" && !strings.Contains(email, "@") {
-		fmt.Fprintf(stderr, "vulnfrog-hub init: invalid email %q\n", email)
+		fmt.Fprintf(stderr, "vulnfrog hub init: invalid email %q\n", email)
 		return 2
 	}
 	name := strings.TrimSpace(*keyName)
@@ -370,7 +386,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub init: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub init: open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
@@ -379,7 +395,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
 	needsSetup, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub init: read setup status: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub init: read setup status: %v\n", err)
 		return 1
 	}
 
@@ -391,20 +407,20 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	var adminUser *models.User
 	if needsSetup {
 		if email == "" {
-			fmt.Fprintln(stderr, "vulnfrog-hub init: --email is required (or set admin_email in the config file)")
+			fmt.Fprintln(stderr, "vulnfrog hub init: --email is required (or set admin_email in the config file)")
 			return 2
 		}
 		if password == "" {
 			generatedPassword, err := randomPassword()
 			if err != nil {
-				fmt.Fprintf(stderr, "vulnfrog-hub init: generate password: %v\n", err)
+				fmt.Fprintf(stderr, "vulnfrog hub init: generate password: %v\n", err)
 				return 1
 			}
 			password = generatedPassword
 			generated = true
 		}
 		if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, email, password); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub init: create admin: %v\n", err)
+			fmt.Fprintf(stderr, "vulnfrog hub init: create admin: %v\n", err)
 			return 1
 		}
 		adminUser, _ = st.GetUserByEmail(ctx, models.DefaultWorkspaceID, strings.ToLower(email))
@@ -425,7 +441,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	if wsRef := strings.TrimSpace(*workspaceFlag); wsRef != "" && !strings.EqualFold(wsRef, "Default") && wsRef != models.DefaultWorkspaceID {
 		target, err := resolveOrCreateWorkspace(ctx, st, wsRef)
 		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub init: resolve workspace %q: %v\n", wsRef, err)
+			fmt.Fprintf(stderr, "vulnfrog hub init: resolve workspace %q: %v\n", wsRef, err)
 			return 1
 		}
 		targetWSID = target.ID
@@ -433,16 +449,16 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 			adminUser = findDefaultAdmin(ctx, st, email)
 		}
 		if adminUser == nil {
-			fmt.Fprintln(stderr, "vulnfrog-hub init: could not identify the admin user to assign to the workspace")
+			fmt.Fprintln(stderr, "vulnfrog hub init: could not identify the admin user to assign to the workspace")
 			return 1
 		}
 		ownerRole, err := st.GetWorkspaceRoleByName(ctx, targetWSID, models.SystemRoleOwner)
 		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub init: find owner role: %v\n", err)
+			fmt.Fprintf(stderr, "vulnfrog hub init: find owner role: %v\n", err)
 			return 1
 		}
 		if err := st.UpsertWorkspaceMember(ctx, targetWSID, adminUser.ID, ownerRole.ID); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub init: add admin to workspace: %v\n", err)
+			fmt.Fprintf(stderr, "vulnfrog hub init: add admin to workspace: %v\n", err)
 			return 1
 		}
 		fmt.Fprintf(stdout, "workspace ready: %s (%s)\n\n", target.Name, target.ID)
@@ -451,7 +467,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	key, rawKey, err := authenticator.CreateAPIKey(ctx, targetWSID, name,
 		[]string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub init: create API key: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub init: create API key: %v\n", err)
 		return 1
 	}
 
@@ -491,14 +507,14 @@ func runKey(args []string, stdout, stderr io.Writer) int {
 	case "create":
 		return runKeyCreate(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "vulnfrog-hub key: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "vulnfrog hub key: unknown subcommand %q\n", args[0])
 		printKeyUsage(stderr)
 		return 2
 	}
 }
 
 func runKeyCreate(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("vulnfrog-hub key create", flag.ContinueOnError)
+	fs := flag.NewFlagSet("vulnfrog hub key create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	dbPath := fs.String("db", "", "path to SQLite database")
@@ -515,19 +531,19 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	if strings.TrimSpace(*name) == "" {
-		fmt.Fprintln(stderr, "vulnfrog-hub key create: --name is required")
+		fmt.Fprintln(stderr, "vulnfrog hub key create: --name is required")
 		return 2
 	}
 	// Validate scopes before opening the database so bad input leaves no file behind.
 	scopes, err := parseScopes(*scopesFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub key create: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub key create: %v\n", err)
 		return 2
 	}
 
 	cfg, err := config.LoadHubConfig(*configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub key create: load config: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub key create: load config: %v\n", err)
 		return 1
 	}
 	if set["db"] {
@@ -536,7 +552,7 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub key create: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub key create: open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
@@ -550,14 +566,14 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 			ws, err = st.GetWorkspaceByName(ctx, ref)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub key create: workspace %q not found\n", ref)
+			fmt.Fprintf(stderr, "vulnfrog hub key create: workspace %q not found\n", ref)
 			return 1
 		}
 		targetWSID = ws.ID
 	}
 	key, rawKey, err := authenticator.CreateAPIKey(ctx, targetWSID, *name, scopes, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub key create: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub key create: %v\n", err)
 		return 1
 	}
 
@@ -572,7 +588,7 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 }
 
 func printKeyUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: vulnfrog-hub key <command>")
+	fmt.Fprintln(w, "usage: vulnfrog hub key <command>")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  create   create an API key (--name required; --scopes read,write)")
@@ -592,14 +608,14 @@ func runWorkspace(args []string, stdout, stderr io.Writer) int {
 	case "list":
 		return runWorkspaceList(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "vulnfrog hub workspace: unknown subcommand %q\n", args[0])
 		printWorkspaceUsage(stderr)
 		return 2
 	}
 }
 
 func printWorkspaceUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: vulnfrog-hub workspace <command>")
+	fmt.Fprintln(w, "usage: vulnfrog hub workspace <command>")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  create   create a workspace (--name required; --slug optional)")
@@ -607,7 +623,7 @@ func printWorkspaceUsage(w io.Writer) {
 }
 
 func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("vulnfrog-hub workspace create", flag.ContinueOnError)
+	fs := flag.NewFlagSet("vulnfrog hub workspace create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	dbPath := fs.String("db", "", "path to SQLite database")
@@ -624,13 +640,13 @@ func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
 
 	trimmedName := strings.TrimSpace(*name)
 	if trimmedName == "" {
-		fmt.Fprintln(stderr, "vulnfrog-hub workspace create: --name is required")
+		fmt.Fprintln(stderr, "vulnfrog hub workspace create: --name is required")
 		return 2
 	}
 	wsID := ""
 	if slugRef := strings.ToLower(strings.TrimSpace(*slug)); slugRef != "" {
 		if !validSlug(slugRef) {
-			fmt.Fprintf(stderr, "vulnfrog-hub workspace create: invalid slug %q (use a-z, 0-9, _ and -)\n", slugRef)
+			fmt.Fprintf(stderr, "vulnfrog hub workspace create: invalid slug %q (use a-z, 0-9, _ and -)\n", slugRef)
 			return 2
 		}
 		wsID = "ws_" + slugRef
@@ -640,7 +656,7 @@ func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := config.LoadHubConfig(*configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: load config: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: load config: %v\n", err)
 		return 1
 	}
 	if set["db"] {
@@ -648,29 +664,29 @@ func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
 	}
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
 
 	ctx := context.Background()
 	if existing, err := st.GetWorkspaceByName(ctx, trimmedName); err == nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: workspace name %q already exists (%s)\n", trimmedName, existing.ID)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: workspace name %q already exists (%s)\n", trimmedName, existing.ID)
 		return 1
 	} else if !errors.Is(err, store.ErrNotFound) {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: check name: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: check name: %v\n", err)
 		return 1
 	}
 	if existing, err := st.GetWorkspace(ctx, wsID); err == nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: workspace ID %q already exists (%s)\n", wsID, existing.Name)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: workspace ID %q already exists (%s)\n", wsID, existing.Name)
 		return 1
 	} else if !errors.Is(err, store.ErrNotFound) {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: check ID: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: check ID: %v\n", err)
 		return 1
 	}
 
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: wsID, Name: trimmedName, CreatedAt: time.Now().UTC()}); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace create: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace create: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "workspace created\n")
@@ -680,7 +696,7 @@ func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWorkspaceList(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("vulnfrog-hub workspace list", flag.ContinueOnError)
+	fs := flag.NewFlagSet("vulnfrog hub workspace list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	dbPath := fs.String("db", "", "path to SQLite database")
@@ -695,7 +711,7 @@ func runWorkspaceList(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := config.LoadHubConfig(*configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: load config: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace list: load config: %v\n", err)
 		return 1
 	}
 	if set["db"] {
@@ -703,14 +719,14 @@ func runWorkspaceList(args []string, stdout, stderr io.Writer) int {
 	}
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace list: open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
 
 	workspaces, err := st.ListWorkspaces(context.Background())
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub workspace list: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub workspace list: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "%-24s %-28s %s\n", "ID", "NAME", "CREATED")
@@ -732,24 +748,24 @@ func runAuth(args []string, stdout, stderr io.Writer) int {
 	case "approve":
 		return runAuthApprove(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "vulnfrog-hub auth: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "vulnfrog hub auth: unknown subcommand %q\n", args[0])
 		printAuthUsage(stderr)
 		return 2
 	}
 }
 
 func printAuthUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: vulnfrog-hub auth <command>")
+	fmt.Fprintln(w, "usage: vulnfrog hub auth <command>")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
-	fmt.Fprintln(w, "  approve   approve a device-flow login (vulnfrog-hub auth approve <USER-CODE>)")
+	fmt.Fprintln(w, "  approve   approve a device-flow login (vulnfrog hub auth approve <USER-CODE>)")
 }
 
 func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	flagArgs, positional := splitFlagsAndPositionals(args, map[string]bool{
 		"config": true, "db": true, "email": true, "workspace": true,
 	})
-	fs := flag.NewFlagSet("vulnfrog-hub auth approve", flag.ContinueOnError)
+	fs := flag.NewFlagSet("vulnfrog hub auth approve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
 	dbPath := fs.String("db", "", "path to SQLite database")
@@ -765,18 +781,18 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	if len(positional) == 0 {
-		fmt.Fprintln(stderr, "vulnfrog-hub auth approve: <USER-CODE> is required")
+		fmt.Fprintln(stderr, "vulnfrog hub auth approve: <USER-CODE> is required")
 		return 2
 	}
 	if len(positional) > 1 {
-		fmt.Fprintln(stderr, "vulnfrog-hub auth approve: expected a single <USER-CODE>")
+		fmt.Fprintln(stderr, "vulnfrog hub auth approve: expected a single <USER-CODE>")
 		return 2
 	}
 	userCode := normalizeUserCode(positional[0])
 
 	cfg, err := config.LoadHubConfig(*configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: load config: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: load config: %v\n", err)
 		return 1
 	}
 	if set["db"] {
@@ -784,7 +800,7 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	}
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
@@ -793,25 +809,25 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	dc, err := st.GetOAuthDeviceCodeByUserCode(ctx, userCode)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: unknown user code %s\n", userCode)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: unknown user code %s\n", userCode)
 		} else {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: %v\n", err)
 		}
 		return 1
 	}
 	now := time.Now().UTC()
 	if !now.Before(dc.ExpiresAt) {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: user code %s expired at %s\n", dc.UserCode, dc.ExpiresAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: user code %s expired at %s\n", dc.UserCode, dc.ExpiresAt.UTC().Format(time.RFC3339))
 		return 1
 	}
 	if dc.Status != models.DeviceCodeStatusPending {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: user code %s is already %s\n", dc.UserCode, dc.Status)
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: user code %s is already %s\n", dc.UserCode, dc.Status)
 		return 1
 	}
 
 	user, err := resolveDeviceUser(ctx, st, strings.TrimSpace(*email))
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: %v\n", err)
 		return 1
 	}
 
@@ -823,11 +839,11 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 			ws, err = st.GetWorkspaceByName(ctx, ref)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: workspace %q not found\n", ref)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: workspace %q not found\n", ref)
 			return 1
 		}
 		if _, err := st.GetWorkspaceMember(ctx, ws.ID, user.ID); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %s is not a member of workspace %s\n", user.Email, ws.ID)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: %s is not a member of workspace %s\n", user.Email, ws.ID)
 			return 1
 		}
 		targetWSID = ws.ID
@@ -835,11 +851,11 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	} else {
 		list, err := st.ListUserWorkspaces(ctx, user.ID)
 		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: list user workspaces: %v\n", err)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: list user workspaces: %v\n", err)
 			return 1
 		}
 		if len(list) == 0 {
-			fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %s belongs to no workspaces\n", user.Email)
+			fmt.Fprintf(stderr, "vulnfrog hub auth approve: %s belongs to no workspaces\n", user.Email)
 			return 1
 		}
 	}
@@ -849,7 +865,7 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 		perms = models.PermissionsForScopes(strings.Fields(scope))
 	}
 	if err := st.ApproveOAuthDeviceCode(ctx, dc.UserCode, user.ID, targetWSID, perms); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog-hub auth approve: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog hub auth approve: %v\n", err)
 		return 1
 	}
 

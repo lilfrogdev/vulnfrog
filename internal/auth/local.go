@@ -29,11 +29,18 @@ const (
 	apiKeyPrefix = "vfk"
 )
 
+const (
+	WakeupOAuthClientID   = "vulnfrog-wakeup"
+	DefaultWakeupTokenTTL = 15 * time.Minute
+	MaxWakeupTokenTTL     = 15 * time.Minute
+)
+
 var (
-	ErrInvalidName  = errors.New("name is required")
-	ErrInvalidEmail = errors.New("valid email is required")
-	ErrWeakPassword = errors.New("password must be at least 8 characters")
-	ErrInvalidScope = errors.New("invalid scope")
+	ErrInvalidName      = errors.New("name is required")
+	ErrInvalidEmail     = errors.New("valid email is required")
+	ErrWeakPassword     = errors.New("password must be at least 8 characters")
+	ErrInvalidScope     = errors.New("invalid scope")
+	ErrInvalidWorkspace = errors.New("workspace ID is required")
 )
 
 const (
@@ -489,6 +496,40 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 	}, nil
 }
 
+// MintWakeupMCPToken mints a short-lived, read-only service token pinned to one workspace.
+func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return "", time.Time{}, ErrInvalidWorkspace
+	}
+	if ttl <= 0 {
+		ttl = DefaultWakeupTokenTTL
+	}
+	if ttl > MaxWakeupTokenTTL {
+		ttl = MaxWakeupTokenTTL
+	}
+	raw, hash, _, err := a.GenerateToken("vfo")
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := a.now().UTC()
+	expiresAt := now.Add(ttl)
+	tok := models.OAuthToken{
+		ID:          id.New("otok"),
+		TokenHash:   hash,
+		ClientID:    WakeupOAuthClientID,
+		WorkspaceID: workspaceID,
+		Scope:       ScopeRead,
+		Permissions: models.ReadOnlyPermissions(),
+		ExpiresAt:   expiresAt,
+		CreatedAt:   now,
+	}
+	if err := a.st.CreateOAuthToken(ctx, tok); err != nil {
+		return "", time.Time{}, err
+	}
+	return raw, expiresAt, nil
+}
+
 func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) (*Principal, error) {
 	tok, err := a.st.GetOAuthTokenByAccessHash(ctx, a.HashToken(rawToken))
 	if err != nil {
@@ -496,6 +537,27 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 	}
 	if tok.RevokedAt != nil || !a.now().Before(tok.ExpiresAt) {
 		return nil, ErrInvalidToken
+	}
+	if tok.UserID == "" {
+		if tok.ClientID != WakeupOAuthClientID || strings.TrimSpace(tok.WorkspaceID) == "" {
+			return nil, ErrInvalidToken
+		}
+		if !tok.CreatedAt.IsZero() && tok.ExpiresAt.Sub(tok.CreatedAt) > MaxWakeupTokenTTL {
+			return nil, ErrInvalidToken
+		}
+		_ = a.st.TouchOAuthToken(ctx, tok.ID, a.now().UTC())
+		effPerms := models.IntersectPermissions(models.ReadOnlyPermissions(), tok.Permissions)
+		return &Principal{
+			Kind:             PrincipalOAuth,
+			ID:               tok.ID,
+			WorkspaceID:      tok.WorkspaceID,
+			AllWorkspaces:    false,
+			Name:             "wakeup-agent",
+			Role:             models.SystemRoleViewer,
+			Scopes:           []string{ScopeRead},
+			Permissions:      effPerms,
+			TokenPermissions: effPerms,
+		}, nil
 	}
 	user, err := a.st.GetUserByIDGlobal(ctx, tok.UserID)
 	if err != nil {

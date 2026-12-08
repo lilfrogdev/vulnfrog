@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -23,8 +25,23 @@ import (
 )
 
 const (
-	usageText        = "usage: vulnfrog-agent <version|scan|run> [flags]"
-	defaultStateFile = "/var/lib/vulnfrog/agent.token"
+	usageText         = "usage: vulnfrog-agent <version|pair|enroll|scan|run> [flags]"
+	defaultStateFile  = "/var/lib/vulnfrog/agent.token"
+	enrollFlagWarning = "warning: passing enrollment token via --enroll exposes it in process listings; prefer VULNFROG_ENROLL_TOKEN or --enroll-stdin"
+)
+
+var (
+	pairDefaultInterval = 5 * time.Second
+	pairPollSleep       = func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 )
 
 func main() {
@@ -39,6 +56,10 @@ func runCLI(args []string) int {
 	switch args[0] {
 	case "version":
 		return cmdVersion(args[1:])
+	case "pair":
+		return cmdPair(args[1:])
+	case "enroll":
+		return cmdEnroll(args[1:])
 	case "scan":
 		return cmdScan(args[1:])
 	case "run":
@@ -61,20 +82,182 @@ func cmdVersion(args []string) int {
 	return 0
 }
 
-func cmdScan(args []string) int {
-	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+func cmdPair(args []string) int {
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	configPath := fs.String("config", "", "path to agent config file")
-	jsonOut := fs.Bool("json", false, "print collected facts as JSON")
-	submit := fs.Bool("submit", false, "submit the snapshot to the hub")
 	hub := fs.String("hub", "", "hub base URL")
-	token := fs.String("token", "", "agent token")
-	enroll := fs.String("enroll", "", "enrollment token")
-	dockerSocket := fs.String("docker-socket", "", "path to the Docker socket")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
-	enableEBPF := fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
-	var fimPaths stringList
-	fs.Var(&fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
+	timeout := fs.Duration("timeout", 15*time.Minute, "pairing approval timeout")
+	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
+	var tags tagFlags
+	fs.Var(&tags, "tag", "host tag k=v (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "pair: --timeout must be greater than zero")
+		return 2
+	}
+
+	cfg, err := config.LoadAgentConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	set := setFlags(fs)
+	if set["hub"] {
+		cfg.HubURL = *hub
+	}
+	if set["insecure-skip-tls"] {
+		cfg.InsecureSkipTLS = *insecureSkipTLS
+	}
+	mergeTagFlags(&cfg, &tags)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+
+	host, err := collectHostWithFallback(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
+		return 1
+	}
+	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	start, err := client.PairStart(ctx, pairStartRequest(host, cfg.Tags))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pair start: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("Pairing code: %s\n", start.PairingCode)
+	fmt.Printf("Approve on hub: vulnfrog enroll approve %s --workspace <workspace>\n", start.PairingCode)
+	fmt.Printf("Waiting for approval (expires %s)...\n", start.ExpiresAt.Format(time.RFC3339))
+
+	interval := pairInterval(start.IntervalSeconds)
+	for {
+		resp, status, err := client.PairPoll(ctx, PairPollRequest{
+			PairingID:  start.PairingID,
+			PollSecret: start.PollSecret,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				fmt.Fprintln(os.Stderr, "pair: timed out or canceled")
+				return 1
+			}
+			if !isRetryable(err) {
+				fmt.Fprintf(os.Stderr, "pair poll: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(os.Stderr, "pair: transient poll error, retrying: %v\n", err)
+		} else {
+			if resp.IntervalSeconds > 0 {
+				interval = pairInterval(resp.IntervalSeconds)
+			}
+			switch {
+			case status == http.StatusOK && (resp.Status == "" || resp.Status == string(models.PairingStatusApproved)):
+				if resp.AgentToken == "" {
+					fmt.Fprintln(os.Stderr, "pair: hub returned an empty agent token")
+					return 1
+				}
+				if *stateFile != "" {
+					if err := saveAgentToken(*stateFile, resp.AgentToken); err != nil {
+						fmt.Fprintf(os.Stderr, "pair: persist agent token to %s: %v\n", *stateFile, err)
+						return 1
+					}
+				}
+				if *stateFile != "" {
+					fmt.Printf("Paired host %s in workspace %s (token saved to %s)\n", resp.HostID, resp.WorkspaceID, *stateFile)
+				} else {
+					fmt.Printf("Paired host %s in workspace %s\n", resp.HostID, resp.WorkspaceID)
+				}
+				return 0
+			case status == http.StatusForbidden || resp.Status == string(models.PairingStatusRejected):
+				fmt.Fprintf(os.Stderr, "pair: pairing rejected%s\n", pairErrorSuffix(resp.Error))
+				return 1
+			case status == http.StatusGone || resp.Status == "expired" || resp.Status == string(models.PairingStatusConsumed):
+				state := resp.Status
+				if state == "" {
+					state = "expired"
+				}
+				fmt.Fprintf(os.Stderr, "pair: pairing %s%s\n", state, pairErrorSuffix(resp.Error))
+				return 1
+			}
+		}
+		if err := pairPollSleep(ctx, interval); err != nil {
+			fmt.Fprintln(os.Stderr, "pair: timed out or canceled")
+			return 1
+		}
+	}
+}
+
+func pairErrorSuffix(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	return ": " + msg
+}
+
+func pairInterval(seconds int) time.Duration {
+	if seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return pairDefaultInterval
+}
+
+func pairStartRequest(host models.HostMetadata, tags map[string]string) PairStartRequest {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	if host.IPs == nil {
+		host.IPs = []string{}
+	}
+	return PairStartRequest{
+		Hostname:      host.Hostname,
+		OS:            host.OS,
+		Distro:        host.Distro,
+		DistroVersion: host.DistroVersion,
+		Kernel:        host.Kernel,
+		Arch:          host.Arch,
+		IPs:           host.IPs,
+		AgentVersion:  version.Version,
+		Tags:          tags,
+	}
+}
+
+func collectHostWithFallback(ctx context.Context) (models.HostMetadata, error) {
+	host, err := collectors.CollectHost(ctx)
+	if err == nil {
+		return host, nil
+	}
+	name, nameErr := os.Hostname()
+	if nameErr != nil {
+		return models.HostMetadata{}, err
+	}
+	return models.HostMetadata{
+		Hostname:     name,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		IPs:          []string{},
+		AgentVersion: version.Version,
+	}, nil
+}
+
+func cmdEnroll(args []string) int {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configPath := fs.String("config", "", "path to agent config file")
+	hub := fs.String("hub", "", "hub base URL")
+	enroll := fs.String("enroll", "", "enrollment token")
+	enrollStdin := fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
+	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
+	var tags tagFlags
+	fs.Var(&tags, "tag", "host tag k=v (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -87,14 +270,129 @@ func cmdScan(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	overlayFlags(fs, &cfg, *hub, *token, *enroll, *dockerSocket, []string(fimPaths))
+	set := setFlags(fs)
+	if set["hub"] {
+		cfg.HubURL = *hub
+	}
+	if set["enroll"] {
+		fmt.Fprintln(os.Stderr, enrollFlagWarning)
+		cfg.EnrollmentToken = *enroll
+	}
+	if set["insecure-skip-tls"] {
+		cfg.InsecureSkipTLS = *insecureSkipTLS
+	}
+	if *enrollStdin {
+		token, err := readEnrollStdin()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll-stdin: %v\n", err)
+			return 1
+		}
+		cfg.EnrollmentToken = token
+	}
+	mergeTagFlags(&cfg, &tags)
+	if cfg.EnrollmentToken == "" {
+		fmt.Fprintln(os.Stderr, "enroll requires an enrollment token (--enroll, --enroll-stdin, or VULNFROG_ENROLL_TOKEN)")
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	host, err := collectHostWithFallback(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
+		return 1
+	}
+	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+		return 1
+	}
+	if resp.AgentToken == "" {
+		fmt.Fprintln(os.Stderr, "enroll: hub returned an empty agent token")
+		return 1
+	}
+	if *stateFile != "" {
+		if err := saveAgentToken(*stateFile, resp.AgentToken); err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: persist agent token to %s: %v\n", *stateFile, err)
+			return 1
+		}
+	}
+	fmt.Printf("Enrolled host %s in workspace %s\n", resp.HostID, resp.WorkspaceID)
+	return 0
+}
+
+type scanFlagValues struct {
+	configPath   *string
+	jsonOut      *bool
+	submit       *bool
+	hub          *string
+	token        *string
+	enroll       *string
+	enrollStdin  *bool
+	dockerSocket *string
+	stateFile    *string
+	enableEBPF   *bool
+	fimPaths     stringList
+	tags         tagFlags
+}
+
+func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	sv := &scanFlagValues{}
+	sv.configPath = fs.String("config", "", "path to agent config file")
+	sv.jsonOut = fs.Bool("json", false, "print collected facts as JSON")
+	sv.submit = fs.Bool("submit", false, "submit the snapshot to the hub")
+	sv.hub = fs.String("hub", "", "hub base URL")
+	sv.token = fs.String("token", "", "agent token")
+	sv.enroll = fs.String("enroll", "", "enrollment token")
+	sv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
+	sv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
+	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
+	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
+	fs.Var(&sv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
+	fs.Var(&sv.tags, "tag", "host tag k=v (repeatable)")
+	return fs, sv
+}
+
+func cmdScan(args []string) int {
+	fs, sv := newScanFlagSet()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	set := setFlags(fs)
+
+	cfg, err := config.LoadAgentConfig(*sv.configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
+	overlayFlags(set, &cfg, *sv.hub, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
+	if set["enroll"] {
+		fmt.Fprintln(os.Stderr, enrollFlagWarning)
+	}
+	if *sv.enrollStdin {
+		token, err := readEnrollStdin()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll-stdin: %v\n", err)
+			return 1
+		}
+		cfg.EnrollmentToken = token
+	}
+	mergeTagFlags(&cfg, &sv.tags)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	var sensor *ebpf.Sensor
-	if setFlags(fs)["enable-ebpf"] {
-		cfg.EBPFEnabled = *enableEBPF
+	if set["enable-ebpf"] {
+		cfg.EBPFEnabled = *sv.enableEBPF
 	}
 	if cfg.EBPFEnabled {
 		sensor = ebpf.NewSensor(ebpf.SensorOptions{Enabled: true})
@@ -106,14 +404,14 @@ func cmdScan(args []string) int {
 
 	facts := collectFacts(ctx, cfg, models.SnapshotModeFull, sensor)
 
-	if *jsonOut || !*submit {
+	if *sv.jsonOut || !*sv.submit {
 		if err := printJSON(facts); err != nil {
 			fmt.Fprintf(os.Stderr, "encode facts: %v\n", err)
 			return 1
 		}
 	}
 
-	if !*submit {
+	if !*sv.submit {
 		return 0
 	}
 
@@ -133,10 +431,10 @@ func cmdScan(args []string) int {
 			return 1
 		}
 		client.Token = enrolled.AgentToken
-		fmt.Fprintf(summaryWriter(*jsonOut), "enrolled host %s\n", enrolled.HostID)
-		if *stateFile != "" {
-			if err := saveAgentToken(*stateFile, enrolled.AgentToken); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: persist agent token to %s: %v\n", *stateFile, err)
+		fmt.Fprintf(summaryWriter(*sv.jsonOut), "enrolled host %s\n", enrolled.HostID)
+		if *sv.stateFile != "" {
+			if err := saveAgentToken(*sv.stateFile, enrolled.AgentToken); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: persist agent token to %s: %v\n", *sv.stateFile, err)
 			}
 		}
 	}
@@ -152,7 +450,7 @@ func cmdScan(args []string) int {
 		fmt.Fprintf(os.Stderr, "submit snapshot: %v\n", err)
 		return 1
 	}
-	printSnapshotSummary(summaryWriter(*jsonOut), resp)
+	printSnapshotSummary(summaryWriter(*sv.jsonOut), resp)
 	return 0
 }
 
@@ -171,6 +469,17 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	rv.apply(fs, &cfg)
+	if setFlags(fs)["enroll"] {
+		fmt.Fprintln(os.Stderr, enrollFlagWarning)
+	}
+	if *rv.enrollStdin {
+		token, err := readEnrollStdin()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll-stdin: %v\n", err)
+			return 1
+		}
+		cfg.EnrollmentToken = token
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -188,6 +497,7 @@ type runFlagValues struct {
 	hub               *string
 	token             *string
 	enroll            *string
+	enrollStdin       *bool
 	stateFile         *string
 	interval          *time.Duration
 	inventoryInterval *time.Duration
@@ -201,6 +511,7 @@ type runFlagValues struct {
 	logCursor         *string
 	enableEBPF        *bool
 	runtimeInterval   *time.Duration
+	tags              tagFlags
 }
 
 func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
@@ -211,6 +522,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.hub = fs.String("hub", "", "hub base URL")
 	rv.token = fs.String("token", "", "agent token")
 	rv.enroll = fs.String("enroll", "", "enrollment token")
+	rv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
 	rv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	rv.interval = fs.Duration("interval", 5*time.Minute, "scan interval")
 	rv.inventoryInterval = fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
@@ -224,6 +536,8 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	fs.Var(&rv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
 	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
+	fs.Var(&rv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
+	fs.Var(&rv.tags, "tag", "host tag k=v (repeatable)")
 	return fs, rv
 }
 
@@ -256,9 +570,10 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	if set["tls-endpoints"] {
 		cfg.TLSEndpoints = []string(rv.tlsEndpoints)
 	}
-	if set["fim-paths"] {
+	if set["fim-paths"] || set["fim-path"] {
 		cfg.FIMPaths = []string(rv.fimPaths)
 	}
+	mergeTagFlags(cfg, &rv.tags)
 	if set["enable-logs"] {
 		cfg.LogsEnabled = *rv.enableLogs
 	}
@@ -575,8 +890,7 @@ func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[st
 	}
 }
 
-func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string, fimPaths []string) {
-	set := setFlags(fs)
+func overlayFlags(set map[string]bool, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string, fimPaths []string) {
 	if set["hub"] {
 		cfg.HubURL = hub
 	}
@@ -589,7 +903,7 @@ func overlayFlags(fs *flag.FlagSet, cfg *config.AgentConfig, hub, token, enroll,
 	if set["docker-socket"] {
 		cfg.DockerSocket = dockerSocket
 	}
-	if set["fim-paths"] {
+	if set["fim-paths"] || set["fim-path"] {
 		cfg.FIMPaths = fimPaths
 	}
 }
@@ -626,6 +940,55 @@ func printSnapshotSummary(w io.Writer, resp SnapshotResponse) {
 		resp.FindingCounts.Info,
 	)
 	fmt.Fprintf(w, "drift events: %d\n", resp.DriftCount)
+}
+
+type tagFlags struct {
+	values map[string]string
+}
+
+func (t *tagFlags) String() string {
+	parts := make([]string, 0, len(t.values))
+	for k, v := range t.values {
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (t *tagFlags) Set(value string) error {
+	key, val, ok := strings.Cut(value, "=")
+	key = strings.TrimSpace(key)
+	if !ok || key == "" {
+		return fmt.Errorf("tag must be k=v: %q", value)
+	}
+	if t.values == nil {
+		t.values = map[string]string{}
+	}
+	t.values[key] = strings.TrimSpace(val)
+	return nil
+}
+
+func mergeTagFlags(cfg *config.AgentConfig, tags *tagFlags) {
+	if tags == nil || len(tags.values) == 0 {
+		return
+	}
+	if cfg.Tags == nil {
+		cfg.Tags = map[string]string{}
+	}
+	for k, v := range tags.values {
+		cfg.Tags[k] = v
+	}
+}
+
+func readEnrollStdin() (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", errors.New("empty enrollment token on stdin")
+	}
+	return token, nil
 }
 
 type stringList []string

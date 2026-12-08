@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"strings"
 	"time"
 
@@ -28,6 +29,9 @@ type notifier interface {
 type smtpSendFunc func(host, port, username, password, from string, to []string, msg []byte) error
 
 func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
+	if HasUnresolvedMask(ch.Config) {
+		return nil, errors.New("alert channel config contains an unresolved masked secret")
+	}
 	switch ch.Type {
 	case models.AlertChannelDiscord:
 		return newDiscordNotifier(ch.Config, r.httpClient)
@@ -37,6 +41,8 @@ func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
 		return newTelegramNotifier(ch.Config, r.httpClient)
 	case models.AlertChannelEmail:
 		return newEmailNotifier(ch.Config, r.smtpSend)
+	case models.AlertChannelPagerDuty:
+		return newPagerDutyNotifier(ch.Config, r.httpClient)
 	case models.AlertChannelWebhook:
 		return newWebhookNotifier(ch.Config, r.httpClient)
 	default:
@@ -58,7 +64,7 @@ func postRaw(ctx context.Context, client *http.Client, label, url string, body [
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("%s: build request: %w", label, err)
+		return fmt.Errorf("%s: build request: %w", label, redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -66,7 +72,7 @@ func postRaw(ctx context.Context, client *http.Client, label, url string, body [
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s: %w", label, err)
+		return fmt.Errorf("%s: %w", label, redactURLError(err))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -74,6 +80,17 @@ func postRaw(ctx context.Context, client *http.Client, label, url string, body [
 		return fmt.Errorf("%s: unexpected status %d", label, resp.StatusCode)
 	}
 	return nil
+}
+
+func redactURLError(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		if uerr.Err != nil {
+			return uerr.Err
+		}
+		return errors.New("request failed")
+	}
+	return err
 }
 
 func orNA(s string) string {
@@ -445,4 +462,186 @@ func (n *webhookNotifier) Notify(ctx context.Context, p AlertPayload) error {
 		headers["Authorization"] = n.authHeader
 	}
 	return postRaw(ctx, n.client, "webhook", n.url, body, headers)
+}
+
+// RedactedPlaceholder is shown wherever a channel secret is stored but not revealed.
+const RedactedPlaceholder = "********"
+
+var sensitiveConfigKeys = []string{"routing_key", "secret", "bot_token", "password", "auth_header", "webhook_url"}
+
+func maskSecret(val string) string {
+	runes := []rune(val)
+	if len(runes) > 8 {
+		return "****" + string(runes[len(runes)-4:])
+	}
+	return RedactedPlaceholder
+}
+
+func isMaskedSecret(val, existingVal string) bool {
+	if val == RedactedPlaceholder {
+		return true
+	}
+	return existingVal != "" && val == maskSecret(existingVal)
+}
+
+func isSensitiveKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, sensitive := range sensitiveConfigKeys {
+		if k == sensitive {
+			return true
+		}
+	}
+	return false
+}
+
+func HasUnresolvedMask(cfg map[string]string) bool {
+	for k, v := range cfg {
+		if isSensitiveKey(k) && v == RedactedPlaceholder {
+			return true
+		}
+	}
+	return false
+}
+
+func MaskChannelSecrets(ch models.AlertChannel) models.AlertChannel {
+	ch.Config = maskConfig(ch.Config)
+	return ch
+}
+
+func maskConfig(cfg map[string]string) map[string]string {
+	if cfg == nil {
+		return nil
+	}
+	out := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		out[k] = v
+	}
+	for _, k := range sensitiveConfigKeys {
+		if v := out[k]; v != "" {
+			out[k] = maskSecret(v)
+		}
+	}
+	return out
+}
+
+func MergeMaskedConfig(incoming, existing map[string]string) map[string]string {
+	if incoming == nil {
+		return nil
+	}
+	out := make(map[string]string, len(existing)+len(incoming))
+	for k, v := range existing {
+		out[k] = v
+	}
+	for k, v := range incoming {
+		if isSensitiveKey(k) && isMaskedSecret(v, existing[k]) {
+			out[k] = existing[k]
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+const defaultPagerDutyEndpoint = "https://events.pagerduty.com/v2/enqueue"
+
+type pagerDutyNotifier struct {
+	client     *http.Client
+	routingKey string
+	endpoint   string
+}
+
+type pagerDutyEvent struct {
+	RoutingKey  string           `json:"routing_key"`
+	EventAction string           `json:"event_action"`
+	DedupKey    string           `json:"dedup_key,omitempty"`
+	Payload     pagerDutyPayload `json:"payload"`
+	Links       []pagerDutyLink  `json:"links,omitempty"`
+}
+
+type pagerDutyPayload struct {
+	Summary       string         `json:"summary"`
+	Source        string         `json:"source"`
+	Severity      string         `json:"severity"`
+	Timestamp     string         `json:"timestamp"`
+	Component     string         `json:"component,omitempty"`
+	Group         string         `json:"group,omitempty"`
+	Class         string         `json:"class,omitempty"`
+	CustomDetails map[string]any `json:"custom_details,omitempty"`
+}
+
+type pagerDutyLink struct {
+	Href string `json:"href"`
+	Text string `json:"text"`
+}
+
+func newPagerDutyNotifier(cfg map[string]string, client *http.Client) (notifier, error) {
+	routingKey := strings.TrimSpace(cfg["routing_key"])
+	if routingKey == "" {
+		return nil, errors.New("pagerduty: routing_key is required")
+	}
+	endpoint := strings.TrimSpace(cfg["endpoint"])
+	if endpoint == "" {
+		endpoint = defaultPagerDutyEndpoint
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("pagerduty: invalid endpoint %q", endpoint)
+	}
+	return &pagerDutyNotifier{client: client, routingKey: routingKey, endpoint: u.String()}, nil
+}
+
+func (n *pagerDutyNotifier) Notify(ctx context.Context, p AlertPayload) error {
+	severity := pagerDutySeverity(p.Severity)
+	component := string(p.Category)
+	if component == "" {
+		component = "vulnfrog"
+	}
+	class := p.RuleID
+	if class == "" {
+		class = string(p.Category)
+	}
+	event := pagerDutyEvent{
+		RoutingKey:  n.routingKey,
+		EventAction: "trigger",
+		DedupKey:    truncateRunes(p.Fingerprint, 255),
+		Payload: pagerDutyPayload{
+			Summary:   truncateRunes(fmt.Sprintf("[%s] %s (%s)", strings.ToUpper(string(p.Severity)), p.Title, orNA(p.Hostname)), 1024),
+			Source:    truncateRunes(orNA(p.Hostname), 255),
+			Severity:  severity,
+			Timestamp: p.SentAt.UTC().Format(time.RFC3339),
+			Component: component,
+			Group:     p.WorkspaceID,
+			Class:     class,
+			CustomDetails: map[string]any{
+				"host":            p.Hostname,
+				"host_id":         p.HostID,
+				"workspace_id":    p.WorkspaceID,
+				"rule_id":         p.RuleID,
+				"category":        string(p.Category),
+				"fingerprint":     p.Fingerprint,
+				"description":     p.Description,
+				"controls":        p.Controls,
+				"remediation":     p.Remediation,
+				"remediation_cmd": p.RemediationCmd,
+				"toxic_factors":   p.ToxicFactors,
+			},
+		},
+	}
+	if p.URL != "" {
+		event.Links = []pagerDutyLink{{Href: p.URL, Text: "View in Vulnfrog"}}
+	}
+	return postJSON(ctx, n.client, "pagerduty", n.endpoint, event, nil)
+}
+
+func pagerDutySeverity(s models.Severity) string {
+	switch s {
+	case models.SeverityCritical:
+		return "critical"
+	case models.SeverityHigh:
+		return "error"
+	case models.SeverityMedium:
+		return "warning"
+	default:
+		return "info"
+	}
 }

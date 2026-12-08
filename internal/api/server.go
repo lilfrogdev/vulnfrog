@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -14,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
+	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 const (
@@ -33,6 +38,7 @@ type Options struct {
 	DemoMode         bool
 	AirgapMode       bool
 	MCPHandler       http.Handler
+	Wakeups          *wakeups.Dispatcher
 }
 
 type Server struct {
@@ -47,6 +53,9 @@ type Server struct {
 	demoMode         bool
 	airgapMode       bool
 	mcpHandler       http.Handler
+	wakeups          *wakeups.Dispatcher
+	bgWG             sync.WaitGroup
+	pairLimiter      *ipRateLimiter
 }
 
 func NewServer(opts Options) *Server {
@@ -83,8 +92,29 @@ func NewServer(opts Options) *Server {
 		demoMode:         opts.DemoMode,
 		airgapMode:       opts.AirgapMode,
 		mcpHandler:       opts.MCPHandler,
+		wakeups:          opts.Wakeups,
+		pairLimiter:      newIPRateLimiter(),
 	}
 	return s
+}
+
+// WaitBackground blocks until queued background work (wakeup dispatch) finishes.
+func (s *Server) WaitBackground() {
+	s.bgWG.Wait()
+}
+
+func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, baseURL string) {
+	if s.wakeups == nil || len(findings) == 0 {
+		return
+	}
+	copied := append([]models.Finding(nil), findings...)
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s.wakeups.DispatchFindings(ctx, workspaceID, host, copied, baseURL)
+	}()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -98,6 +128,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 
 	mux.HandleFunc("POST /api/v1/ingest/enroll", s.handleIngestEnroll)
+	mux.HandleFunc("POST /api/v1/agents/pair/start", s.handlePairStart)
+	mux.HandleFunc("POST /api/v1/agents/pair/poll", s.handlePairPoll)
 	mux.HandleFunc("POST /api/v1/ingest/heartbeat", s.withAgent(s.handleIngestHeartbeat))
 	mux.HandleFunc("POST /api/v1/ingest/snapshot", s.withAgent(s.handleIngestSnapshot))
 	mux.HandleFunc("POST /api/v1/agent/logs", s.withAgent(s.handleAgentLogs))
@@ -123,6 +155,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/findings/unsuppress", s.withPerm(models.PermFindingsSuppress, s.handleUnsuppressFinding))
 	mux.HandleFunc("GET /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleListEnrollmentTokens))
 	mux.HandleFunc("POST /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleCreateEnrollmentToken))
+	mux.HandleFunc("GET /api/v1/pairings", s.withPerm(models.PermHostsEnroll, s.handleListPairings))
+	mux.HandleFunc("POST /api/v1/pairings/{code}/approve", s.withPerm(models.PermHostsEnroll, s.handleApprovePairing))
+	mux.HandleFunc("POST /api/v1/pairings/{code}/reject", s.withPerm(models.PermHostsEnroll, s.handleRejectPairing))
+	mux.HandleFunc("GET /api/v1/wakeups", s.withPerm(models.PermAlertsRead, s.handleListWakeups))
+	mux.HandleFunc("POST /api/v1/wakeups", s.withPerm(models.PermAlertsWrite, s.handleUpsertWakeup))
+	mux.HandleFunc("PUT /api/v1/wakeups/{id}", s.withPerm(models.PermAlertsWrite, s.handleUpdateWakeup))
+	mux.HandleFunc("DELETE /api/v1/wakeups/{id}", s.withPerm(models.PermAlertsWrite, s.handleDeleteWakeup))
+	mux.HandleFunc("POST /api/v1/wakeups/{id}/test", s.withPerm(models.PermAlertsWrite, s.handleTestWakeup))
+	mux.HandleFunc("GET /api/v1/wakeups/events", s.withPerm(models.PermAlertsRead, s.handleListWakeupEvents))
 	mux.HandleFunc("GET /api/v1/alert-channels", s.withPerm(models.PermAlertsRead, s.handleListAlertChannels))
 	mux.HandleFunc("POST /api/v1/alert-channels", s.withPerm(models.PermAlertsWrite, s.handleUpsertAlertChannel))
 	mux.HandleFunc("DELETE /api/v1/alert-channels/{id}", s.withPerm(models.PermAlertsWrite, s.handleDeleteAlertChannel))
@@ -270,4 +311,20 @@ func nonNil[T any](values []T) []T {
 		return []T{}
 	}
 	return values
+}
+
+// parseLimitParam reads ?limit with a default and upper bound; invalid values report ok=false.
+func parseLimitParam(r *http.Request, fallback, max int) (int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if raw == "" {
+		return fallback, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	if n > max {
+		n = max
+	}
+	return n, true
 }

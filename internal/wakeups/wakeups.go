@@ -1,0 +1,960 @@
+// Package wakeups dispatches structured webhooks to external agent gateways.
+package wakeups
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+const (
+	DefaultCooldownMinutes = 30
+	DefaultMaxPerHour      = 10
+
+	maskedSecret       = "********"
+	maskedSecretPrefix = "****"
+
+	wakeupMCPTokenTTL = 15 * time.Minute
+
+	statusSent            = "sent"
+	statusFailed          = "failed"
+	statusCooldownSkipped = "cooldown_skipped"
+	statusRateLimited     = "rate_limited"
+)
+
+type TokenMinter interface {
+	MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error)
+}
+
+type Dispatcher struct {
+	st         store.Store
+	minter     TokenMinter
+	httpClient *http.Client
+	now        func() time.Time
+}
+
+func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
+	if httpClient == nil {
+		httpClient = newHardenedHTTPClient()
+	}
+	return &Dispatcher{
+		st:         st,
+		minter:     minter,
+		httpClient: httpClient,
+		now:        time.Now,
+	}
+}
+
+func newHardenedHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("wakeup: invalid dial address %q", addr)
+			}
+			if isBlockedHost(host) {
+				return nil, fmt.Errorf("wakeup: host %q is not allowed", host)
+			}
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+				resolved, ok := netip.AddrFromSlice(tcp.IP)
+				if !ok || blockedIP(resolved) {
+					_ = conn.Close()
+					return nil, fmt.Errorf("wakeup: resolved address %q is not allowed", tcp.IP)
+				}
+			}
+			return conn, nil
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func ValidTargetType(t models.WakeupTargetType) bool {
+	switch t {
+	case models.WakeupTargetOpenClaw, models.WakeupTargetHermes, models.WakeupTargetAgentWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidTriggerEvent(ev string) bool {
+	switch strings.ToLower(strings.TrimSpace(ev)) {
+	case models.WakeupEventRuntimeDetection,
+		models.WakeupEventAttackPath,
+		models.WakeupEventFIMChange,
+		models.WakeupEventKEVCVE,
+		models.WakeupEventFindingOpened:
+		return true
+	default:
+		return false
+	}
+}
+
+func DefaultEvents() []string {
+	return []string{
+		models.WakeupEventRuntimeDetection,
+		models.WakeupEventAttackPath,
+		models.WakeupEventFIMChange,
+		models.WakeupEventKEVCVE,
+		models.WakeupEventFindingOpened,
+	}
+}
+
+func validSeverity(s models.Severity) bool {
+	return models.SeverityRank(s) != 0
+}
+
+var (
+	blockedHostnames = []string{"metadata.google.internal", "metadata.goog", "metadata.tencentyun.com"}
+	blockedIPs       = map[string]bool{
+		"100.100.100.200": true,
+		"192.0.0.192":     true,
+		"fd00:ec2::254":   true,
+	}
+)
+
+func ValidateWakeup(w *models.AgentWakeup) error {
+	if w == nil {
+		return errors.New("wakeup is required")
+	}
+	w.Name = strings.TrimSpace(w.Name)
+	if w.Name == "" {
+		return errors.New("wakeup: name is required")
+	}
+
+	w.TargetType = models.WakeupTargetType(strings.ToLower(strings.TrimSpace(string(w.TargetType))))
+	if !ValidTargetType(w.TargetType) {
+		return fmt.Errorf("wakeup: invalid target_type %q", w.TargetType)
+	}
+
+	w.MinSeverity = models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
+	if w.MinSeverity == "" {
+		w.MinSeverity = models.SeverityHigh
+	}
+	if !validSeverity(w.MinSeverity) {
+		return fmt.Errorf("wakeup: invalid min_severity %q", w.MinSeverity)
+	}
+
+	if len(w.Events) == 0 {
+		w.Events = DefaultEvents()
+	} else {
+		seen := make(map[string]bool, len(w.Events))
+		events := make([]string, 0, len(w.Events))
+		for _, raw := range w.Events {
+			ev := strings.ToLower(strings.TrimSpace(raw))
+			if !ValidTriggerEvent(ev) {
+				return fmt.Errorf("wakeup: invalid event %q", raw)
+			}
+			if seen[ev] {
+				continue
+			}
+			seen[ev] = true
+			events = append(events, ev)
+		}
+		w.Events = events
+	}
+
+	if w.CooldownMinutes < 0 {
+		return errors.New("wakeup: cooldown_minutes must be >= 0")
+	}
+	if w.MaxPerHour < 0 {
+		return errors.New("wakeup: max_per_hour must be >= 0")
+	}
+
+	if w.Config == nil {
+		w.Config = map[string]string{}
+	}
+	if HasUnresolvedMask(w.Config) {
+		return errors.New("wakeup: config contains an unresolved masked secret")
+	}
+	rawURL := strings.TrimSpace(w.Config["url"])
+	if rawURL == "" {
+		return errors.New("wakeup: config.url is required")
+	}
+	parsed, err := validateTargetURL(rawURL)
+	if err != nil {
+		return err
+	}
+	w.Config["url"] = rawURL
+
+	if w.TargetType == models.WakeupTargetOpenClaw {
+		endpointMode := strings.ToLower(strings.TrimSpace(w.Config["endpoint_mode"]))
+		switch endpointMode {
+		case "", "agent", "wake":
+		default:
+			return fmt.Errorf("wakeup: invalid endpoint_mode %q", endpointMode)
+		}
+		wakeMode := strings.ToLower(strings.TrimSpace(w.Config["wake_mode"]))
+		switch wakeMode {
+		case "", "now", "next-heartbeat":
+		default:
+			return fmt.Errorf("wakeup: invalid wake_mode %q", wakeMode)
+		}
+		w.Config["url"] = normalizeOpenClawURL(parsed, endpointMode)
+	}
+
+	return nil
+}
+
+func validateTargetURL(raw string) (*url.URL, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return nil, errors.New("wakeup: config.url must not contain control characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("wakeup: invalid config.url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("wakeup: config.url scheme must be http or https")
+	}
+	if u.User != nil {
+		return nil, errors.New("wakeup: config.url must not contain userinfo")
+	}
+	host := u.Hostname()
+	if strings.TrimSpace(host) == "" {
+		return nil, errors.New("wakeup: config.url must have a host")
+	}
+	if isBlockedHost(host) {
+		return nil, fmt.Errorf("wakeup: config.url host %q is not allowed", host)
+	}
+	return u, nil
+}
+
+func isBlockedHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return true
+	}
+	for _, domain := range blockedHostnames {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return true
+		}
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	return blockedIP(addr)
+}
+
+func blockedIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return true
+	}
+	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return true
+	}
+	return blockedIPs[addr.String()]
+}
+
+func normalizeOpenClawURL(u *url.URL, endpointMode string) string {
+	if u == nil {
+		return ""
+	}
+	clone := *u
+	if clone.Path == "" || clone.Path == "/" {
+		if endpointMode == "wake" {
+			clone.Path = "/hooks/wake"
+		} else {
+			clone.Path = "/hooks/agent"
+		}
+	}
+	return clone.String()
+}
+
+func MaskWakeupSecrets(w models.AgentWakeup) models.AgentWakeup {
+	out := w
+	out.Config = make(map[string]string, len(w.Config))
+	for k, v := range w.Config {
+		if isSensitiveKey(k) && v != "" {
+			out.Config[k] = maskSecret(v)
+		} else {
+			out.Config[k] = v
+		}
+	}
+	return out
+}
+
+func MergeMaskedWakeupConfig(incoming, existing map[string]string) map[string]string {
+	merged := make(map[string]string, len(existing)+len(incoming))
+	for k, v := range existing {
+		merged[k] = v
+	}
+	for k, v := range incoming {
+		if isSensitiveKey(k) && isMaskedSecret(v, existing[k]) {
+			merged[k] = existing[k]
+			continue
+		}
+		merged[k] = v
+	}
+	return merged
+}
+
+func isSensitiveKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "token", "bearer_token", "secret", "webhook_secret", "auth_header":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMaskedSecret(v, existingVal string) bool {
+	if v == maskedSecret {
+		return true
+	}
+	return existingVal != "" && v == maskSecret(existingVal)
+}
+
+func HasUnresolvedMask(cfg map[string]string) bool {
+	for k, v := range cfg {
+		if isSensitiveKey(k) && v == maskedSecret {
+			return true
+		}
+	}
+	return false
+}
+
+func maskSecret(v string) string {
+	runes := []rune(v)
+	if len(runes) <= 4 {
+		return maskedSecret
+	}
+	return maskedSecretPrefix + string(runes[len(runes)-4:])
+}
+
+func findingTriggers(f models.Finding) []string {
+	if f.Status != models.FindingStatusOpen {
+		return nil
+	}
+	triggers := make([]string, 0, 2)
+	switch f.Category {
+	case models.CategoryRuntime:
+		triggers = append(triggers, models.WakeupEventRuntimeDetection)
+	case models.CategoryToxicCombo:
+		triggers = append(triggers, models.WakeupEventAttackPath)
+	case models.CategoryFIM:
+		triggers = append(triggers, models.WakeupEventFIMChange)
+	}
+	if f.KEV {
+		triggers = append(triggers, models.WakeupEventKEVCVE)
+	}
+	triggers = append(triggers, models.WakeupEventFindingOpened)
+	return triggers
+}
+
+func effectiveMinSeverity(w models.AgentWakeup) models.Severity {
+	s := models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
+	if s == "" {
+		return models.SeverityHigh
+	}
+	return s
+}
+
+func matchTrigger(w models.AgentWakeup, f models.Finding) (string, bool) {
+	triggers := findingTriggers(f)
+	if len(triggers) == 0 {
+		return "", false
+	}
+	subscribed := make(map[string]bool, len(w.Events))
+	for _, raw := range w.Events {
+		if ev := strings.ToLower(strings.TrimSpace(raw)); ev != "" {
+			subscribed[ev] = true
+		}
+	}
+	if len(subscribed) == 0 {
+		for _, ev := range DefaultEvents() {
+			subscribed[ev] = true
+		}
+	}
+	for _, ev := range triggers {
+		if subscribed[ev] {
+			return ev, true
+		}
+	}
+	return "", false
+}
+
+func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, host models.Host, findings []models.Finding, baseURL string) []models.WakeupEvent {
+	wakeups, err := d.st.ListAgentWakeups(ctx, workspaceID)
+	if err != nil {
+		return nil
+	}
+	now := d.now().UTC()
+	var events []models.WakeupEvent
+	for _, w := range wakeups {
+		if !w.Enabled {
+			continue
+		}
+		for _, f := range findings {
+			trigger, ok := matchTrigger(w, f)
+			if !ok {
+				continue
+			}
+			if models.SeverityRank(f.Severity) < models.SeverityRank(effectiveMinSeverity(w)) {
+				continue
+			}
+
+			ev := newWakeupEvent(workspaceID, w, host, f, trigger, now)
+
+			if w.CooldownMinutes > 0 {
+				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, f.Fingerprint)
+				if err == nil && last != nil && now.Sub(*last) < time.Duration(w.CooldownMinutes)*time.Minute {
+					ev.Status = statusCooldownSkipped
+					_ = d.st.CreateWakeupEvent(ctx, ev)
+					events = append(events, ev)
+					continue
+				}
+			}
+
+			if w.MaxPerHour > 0 {
+				count, err := d.st.CountWakeupEventsSince(ctx, workspaceID, w.ID, now.Add(-time.Hour))
+				if err == nil && count >= w.MaxPerHour {
+					ev.Status = statusRateLimited
+					_ = d.st.CreateWakeupEvent(ctx, ev)
+					events = append(events, ev)
+					continue
+				}
+			}
+
+			_ = d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, &ev)
+			_ = d.st.CreateWakeupEvent(ctx, ev)
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
+func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (*models.WakeupEvent, error) {
+	w.Config = cloneConfig(w.Config)
+	if err := ValidateWakeup(&w); err != nil {
+		return nil, err
+	}
+	now := d.now().UTC()
+	host := models.Host{
+		ID:          "host_test",
+		WorkspaceID: workspaceID,
+		Hostname:    "vulnfrog-test",
+		OS:          "test",
+	}
+	finding := models.Finding{
+		ID:          "finding_test",
+		WorkspaceID: workspaceID,
+		HostID:      host.ID,
+		Hostname:    host.Hostname,
+		Fingerprint: "test:" + w.ID,
+		RuleID:      "wakeup.test",
+		Category:    models.CategoryExposure,
+		Severity:    models.SeverityInfo,
+		Status:      models.FindingStatusOpen,
+		Title:       "Vulnfrog wakeup test",
+		Description: "This is a test wakeup from Vulnfrog. If you can read this, the wakeup target is configured correctly.",
+		Remediation: "No action required.",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}
+	ev := newWakeupEvent(workspaceID, w, host, finding, models.WakeupEventFindingOpened, now)
+	sendErr := d.deliver(ctx, workspaceID, w, host, finding, models.WakeupEventFindingOpened, baseURL, &ev)
+	_ = d.st.CreateWakeupEvent(ctx, ev)
+	return &ev, sendErr
+}
+
+func cloneConfig(cfg map[string]string) map[string]string {
+	out := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		out[k] = v
+	}
+	return out
+}
+
+func newWakeupEvent(workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger string, now time.Time) models.WakeupEvent {
+	return models.WakeupEvent{
+		ID:           id.New("wakeup"),
+		WorkspaceID:  workspaceID,
+		WakeupID:     w.ID,
+		WakeupName:   w.Name,
+		HostID:       host.ID,
+		Hostname:     hostLabel(host, f),
+		TriggerEvent: trigger,
+		Fingerprint:  f.Fingerprint,
+		Severity:     f.Severity,
+		Title:        f.Title,
+		SentAt:       now,
+	}
+}
+
+func hostLabel(host models.Host, f models.Finding) string {
+	if f.Hostname != "" {
+		return f.Hostname
+	}
+	if host.Hostname != "" {
+		return host.Hostname
+	}
+	return host.ID
+}
+
+func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL string, ev *models.WakeupEvent) error {
+	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, ev.ID, ev.SentAt)
+	if err != nil {
+		ev.Status = statusFailed
+		ev.Error = err.Error()
+		return err
+	}
+	status, responseID, err := d.post(ctx, target, body, headers)
+	ev.HTTPStatus = status
+	ev.ResponseID = responseID
+	if err != nil {
+		ev.Status = statusFailed
+		ev.Error = err.Error()
+		return err
+	}
+	ev.Status = statusSent
+	return nil
+}
+
+type incidentBrief struct {
+	Title          string
+	Severity       models.Severity
+	Category       models.FindingCategory
+	Event          string
+	Host           string
+	HostID         string
+	WorkspaceID    string
+	RuleID         string
+	Fingerprint    string
+	Description    string
+	Remediation    string
+	RemediationCmd string
+	CVEIDs         []string
+	KEV            bool
+	MCPURL         string
+	MCPToken       string
+	MCPExpiresAt   string
+}
+
+type wakeupMCPPayload struct {
+	URL            string `json:"url,omitempty"`
+	Token          string `json:"token,omitempty"`
+	TokenExpiresAt string `json:"token_expires_at,omitempty"`
+}
+
+type wakeupHostPayload struct {
+	ID       string   `json:"id"`
+	Hostname string   `json:"hostname"`
+	OS       string   `json:"os"`
+	Distro   string   `json:"distro"`
+	IPs      []string `json:"ips"`
+}
+
+type wakeupFindingPayload struct {
+	ID             string   `json:"id"`
+	Fingerprint    string   `json:"fingerprint"`
+	RuleID         string   `json:"rule_id"`
+	Category       string   `json:"category"`
+	Severity       string   `json:"severity"`
+	Title          string   `json:"title"`
+	Description    string   `json:"description"`
+	Remediation    string   `json:"remediation"`
+	RemediationCmd string   `json:"remediation_cmd"`
+	Controls       []string `json:"controls"`
+	CVEIDs         []string `json:"cve_ids"`
+	KEV            bool     `json:"kev"`
+}
+
+type incidentPayload struct {
+	EventID     string               `json:"event_id"`
+	Event       string               `json:"event"`
+	Severity    string               `json:"severity"`
+	WorkspaceID string               `json:"workspace_id"`
+	Host        wakeupHostPayload    `json:"host"`
+	Finding     wakeupFindingPayload `json:"finding"`
+	Prompt      string               `json:"prompt"`
+	MCP         wakeupMCPPayload     `json:"mcp"`
+	SentAt      string               `json:"sent_at"`
+}
+
+type openClawAgentPayload struct {
+	Message  string `json:"message"`
+	Name     string `json:"name"`
+	AgentID  string `json:"agentId"`
+	WakeMode string `json:"wakeMode"`
+	Deliver  bool   `json:"deliver"`
+}
+
+type openClawWakePayload struct {
+	Text string `json:"text"`
+	Mode string `json:"mode"`
+}
+
+func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, eventID string, sentAt time.Time) (string, []byte, map[string]string, error) {
+	cfg := w.Config
+	target := strings.TrimSpace(cfg["url"])
+	if target == "" {
+		return "", nil, nil, errors.New("wakeup: config.url is required")
+	}
+
+	mcpURL, mcpToken, mcpExpires := d.mcpAccess(ctx, workspaceID, w, baseURL)
+	brief := incidentBrief{
+		Title:          f.Title,
+		Severity:       f.Severity,
+		Category:       f.Category,
+		Event:          trigger,
+		Host:           hostLabel(host, f),
+		HostID:         host.ID,
+		WorkspaceID:    workspaceID,
+		RuleID:         f.RuleID,
+		Fingerprint:    f.Fingerprint,
+		Description:    f.Description,
+		Remediation:    f.Remediation,
+		RemediationCmd: f.RemediationCmd,
+		CVEIDs:         f.CVEIDs,
+		KEV:            f.KEV,
+		MCPURL:         mcpURL,
+		MCPToken:       mcpToken,
+		MCPExpiresAt:   mcpExpires,
+	}
+	prompt := renderPrompt(cfg["prompt_template"], brief)
+
+	headers := map[string]string{
+		"Content-Type":    "application/json",
+		"Idempotency-Key": eventID,
+	}
+	token := firstNonEmpty(cfg["bearer_token"], cfg["token"])
+
+	targetType := models.WakeupTargetType(strings.ToLower(strings.TrimSpace(string(w.TargetType))))
+	switch targetType {
+	case models.WakeupTargetOpenClaw:
+		endpointMode := strings.ToLower(strings.TrimSpace(cfg["endpoint_mode"]))
+		wakeMode := strings.ToLower(strings.TrimSpace(cfg["wake_mode"]))
+		if wakeMode == "" {
+			wakeMode = "now"
+		}
+		if parsed, err := url.Parse(target); err == nil {
+			target = normalizeOpenClawURL(parsed, endpointMode)
+		}
+		var body []byte
+		var err error
+		if endpointMode == "wake" {
+			body, err = json.Marshal(openClawWakePayload{
+				Text: fmt.Sprintf("[%s] %s on %s\n\n%s", strings.ToUpper(string(f.Severity)), f.Title, hostLabel(host, f), prompt),
+				Mode: wakeMode,
+			})
+		} else {
+			deliver := true
+			if raw, ok := cfg["deliver"]; ok {
+				if parsed, perr := strconv.ParseBool(strings.TrimSpace(raw)); perr == nil {
+					deliver = parsed
+				}
+			}
+			body, err = json.Marshal(openClawAgentPayload{
+				Message:  prompt,
+				Name:     "Vulnfrog",
+				AgentID:  firstNonEmpty(cfg["agent_id"], "main"),
+				WakeMode: wakeMode,
+				Deliver:  deliver,
+			})
+		}
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("wakeup: encode openclaw payload: %w", err)
+		}
+		if token != "" {
+			headers["Authorization"] = "Bearer " + token
+		}
+		return target, body, headers, nil
+
+	case models.WakeupTargetHermes, models.WakeupTargetAgentWebhook:
+		payload := incidentPayload{
+			EventID:     eventID,
+			Event:       trigger,
+			Severity:    string(f.Severity),
+			WorkspaceID: workspaceID,
+			Host: wakeupHostPayload{
+				ID:       host.ID,
+				Hostname: hostLabel(host, f),
+				OS:       host.OS,
+				Distro:   host.Distro,
+				IPs:      nonNilStrings(host.IPs),
+			},
+			Finding: wakeupFindingPayload{
+				ID:             f.ID,
+				Fingerprint:    f.Fingerprint,
+				RuleID:         f.RuleID,
+				Category:       string(f.Category),
+				Severity:       string(f.Severity),
+				Title:          f.Title,
+				Description:    f.Description,
+				Remediation:    f.Remediation,
+				RemediationCmd: f.RemediationCmd,
+				Controls:       nonNilStrings(f.Controls),
+				CVEIDs:         nonNilStrings(f.CVEIDs),
+				KEV:            f.KEV,
+			},
+			Prompt: prompt,
+			MCP: wakeupMCPPayload{
+				URL:            mcpURL,
+				Token:          mcpToken,
+				TokenExpiresAt: mcpExpires,
+			},
+			SentAt: sentAt.UTC().Format(time.RFC3339),
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("wakeup: encode payload: %w", err)
+		}
+		secret := firstNonEmpty(cfg["secret"], cfg["webhook_secret"])
+		if secret != "" {
+			sig := hmacSHA256(secret, body)
+			if targetType == models.WakeupTargetHermes {
+				headers["X-Hub-Signature-256"] = sig
+			}
+			headers["X-Vulnfrog-Signature"] = sig
+		}
+		if targetType == models.WakeupTargetAgentWebhook {
+			if authHeader := strings.TrimSpace(cfg["auth_header"]); authHeader != "" {
+				headers["Authorization"] = authHeader
+			} else if token != "" {
+				headers["Authorization"] = "Bearer " + token
+			}
+		} else if token != "" {
+			headers["Authorization"] = "Bearer " + token
+		}
+		return target, body, headers, nil
+
+	default:
+		return "", nil, nil, fmt.Errorf("wakeup: unsupported target_type %q", w.TargetType)
+	}
+}
+
+func (d *Dispatcher) mcpAccess(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (string, string, string) {
+	mcpURL := ""
+	if baseURL != "" {
+		mcpURL = strings.TrimRight(baseURL, "/") + "/mcp"
+	}
+	if !w.IncludeMCPToken || d.minter == nil {
+		return mcpURL, "", ""
+	}
+	token, expiresAt, err := d.minter.MintWakeupMCPToken(ctx, workspaceID, wakeupMCPTokenTTL)
+	if err != nil || token == "" {
+		return mcpURL, "", ""
+	}
+	return mcpURL, token, expiresAt.UTC().Format(time.RFC3339)
+}
+
+func renderPrompt(template string, b incidentBrief) string {
+	values := map[string]string{
+		"{{title}}":        b.Title,
+		"{{severity}}":     string(b.Severity),
+		"{{host}}":         b.Host,
+		"{{host_id}}":      b.HostID,
+		"{{workspace_id}}": b.WorkspaceID,
+		"{{event}}":        b.Event,
+		"{{rule_id}}":      b.RuleID,
+		"{{fingerprint}}":  b.Fingerprint,
+		"{{description}}":  b.Description,
+		"{{remediation}}":  b.Remediation,
+		"{{mcp_url}}":      b.MCPURL,
+		"{{mcp_token}}":    b.MCPToken,
+	}
+	if strings.TrimSpace(template) == "" {
+		return defaultPrompt(b)
+	}
+	pairs := make([]string, 0, len(values)*2)
+	for k, v := range values {
+		pairs = append(pairs, k, v)
+	}
+	out := strings.NewReplacer(pairs...).Replace(template)
+	hasMCPURL := strings.Contains(template, "{{mcp_url}}")
+	switch {
+	case b.MCPURL != "" && !hasMCPURL:
+		out = strings.TrimRight(out, "\n") + "\n\n" + mcpInstructions(b)
+	case b.MCPToken != "" && hasMCPURL && !strings.Contains(template, "{{mcp_token}}"):
+		out = strings.TrimRight(out, "\n") + "\n\n" + mcpTokenNotice(b)
+	}
+	return out
+}
+
+func mcpTokenNotice(b incidentBrief) string {
+	if b.MCPToken == "" {
+		return ""
+	}
+	if b.MCPExpiresAt != "" {
+		return fmt.Sprintf("MCP token (read-only, single workspace): Bearer %s (expires %s)", b.MCPToken, b.MCPExpiresAt)
+	}
+	return fmt.Sprintf("MCP token (read-only, single workspace): Bearer %s", b.MCPToken)
+}
+
+func defaultPrompt(b incidentBrief) string {
+	var sb strings.Builder
+	sb.WriteString("Vulnfrog incident brief\n\n")
+	fmt.Fprintf(&sb, "Title: %s\n", orNA(b.Title))
+	fmt.Fprintf(&sb, "Severity: %s\n", strings.ToUpper(orNA(string(b.Severity))))
+	fmt.Fprintf(&sb, "Trigger: %s\n", orNA(b.Event))
+	fmt.Fprintf(&sb, "Host: %s (id: %s)\n", orNA(b.Host), orNA(b.HostID))
+	fmt.Fprintf(&sb, "Workspace: %s\n", orNA(b.WorkspaceID))
+	fmt.Fprintf(&sb, "Rule: %s\n", orNA(b.RuleID))
+	fmt.Fprintf(&sb, "Fingerprint: %s\n", orNA(b.Fingerprint))
+	if b.Category != "" {
+		fmt.Fprintf(&sb, "Category: %s\n", b.Category)
+	}
+	if len(b.CVEIDs) > 0 {
+		fmt.Fprintf(&sb, "CVE IDs: %s\n", strings.Join(b.CVEIDs, ", "))
+	}
+	fmt.Fprintf(&sb, "Known exploited (KEV): %s\n", yesNo(b.KEV))
+	if b.Description != "" {
+		fmt.Fprintf(&sb, "\nDescription:\n%s\n", b.Description)
+	}
+	if b.Remediation != "" {
+		fmt.Fprintf(&sb, "\nRecommended remediation:\n%s\n", b.Remediation)
+	}
+	if b.RemediationCmd != "" {
+		fmt.Fprintf(&sb, "\nRemediation command:\n%s\n", b.RemediationCmd)
+	}
+	if mcp := mcpInstructions(b); mcp != "" {
+		fmt.Fprintf(&sb, "\n%s\n", mcp)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func mcpInstructions(b incidentBrief) string {
+	if b.MCPURL == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("MCP investigation access:\n")
+	fmt.Fprintf(&sb, "- Endpoint: %s\n", b.MCPURL)
+	if b.MCPToken != "" {
+		fmt.Fprintf(&sb, "- Authorization: Bearer %s\n", b.MCPToken)
+		if b.MCPExpiresAt != "" {
+			fmt.Fprintf(&sb, "- Token expires: %s (read-only, single workspace)\n", b.MCPExpiresAt)
+		}
+	} else {
+		sb.WriteString("- Use the credentials configured for this gateway.\n")
+	}
+	sb.WriteString("Use the MCP endpoint to inspect the finding, host posture, exposures, and related attack paths before recommending or applying remediation.")
+	return sb.String()
+}
+
+func hmacSHA256(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (d *Dispatcher) post(ctx context.Context, target string, body []byte, headers map[string]string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return 0, "", fmt.Errorf("wakeup: build request: %w", redactURLError(err))
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return 0, "", fmt.Errorf("wakeup: %w", redactURLError(err))
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	responseID := extractResponseID(data)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, responseID, fmt.Errorf("wakeup: unexpected status %d", resp.StatusCode)
+	}
+	return resp.StatusCode, responseID, nil
+}
+
+func redactURLError(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		if uerr.Err != nil {
+			return uerr.Err
+		}
+		return errors.New("request failed")
+	}
+	return err
+}
+
+func extractResponseID(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return ""
+	}
+	return lookupResponseID(decoded)
+}
+
+func lookupResponseID(m map[string]any) string {
+	for _, key := range []string{"id", "runId", "run_id", "job_id"} {
+		if v, ok := m[key].(string); ok && v != "" {
+			return v
+		}
+	}
+	for _, key := range []string{"result", "data"} {
+		if nested, ok := m[key].(map[string]any); ok {
+			if v := lookupResponseID(nested); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+func orNA(s string) string {
+	if s == "" {
+		return "n/a"
+	}
+	return s
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}

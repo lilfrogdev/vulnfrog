@@ -519,22 +519,35 @@ func opsRuntimeDetail(ev models.RuntimeEvent) string {
 func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 	p := a.newParser("enroll", &g)
 	label := p.fs.String("label", "", "token label")
-	ttl := p.fs.String("ttl", "24h", "token lifetime (e.g. 24h, 7d)")
+	ttl := p.fs.String("ttl", "15m", "token lifetime (e.g. 15m, 1h, 24h, 7d; max 168h)")
+	status := p.fs.String("status", "pending", "pairing status filter (pending, approved, rejected, consumed, all)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
-	if len(pos) == 0 || len(pos) > 1 {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|list> [--label l] [--ttl 24h]")
+	usage := func() int {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|list|pending|approve|reject> [flags]")
 		return 2
+	}
+	if len(pos) == 0 {
+		return usage()
 	}
 	sub := strings.ToLower(strings.TrimSpace(pos[0]))
 	switch sub {
-	case "create", "list":
+	case "create", "list", "pending", "approve", "reject":
 	default:
-		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|list> [--label l] [--ttl 24h]")
-		return 2
+		return usage()
 	}
+	if (sub == "create" || sub == "list") && len(pos) > 1 {
+		return usage()
+	}
+	if (sub == "approve" || sub == "reject") && len(pos) != 2 {
+		return usage()
+	}
+	if sub == "pending" && len(pos) > 1 {
+		return usage()
+	}
+
 	ttlExplicit := false
 	p.fs.Visit(func(f *flag.Flag) {
 		if f.Name == "ttl" {
@@ -542,7 +555,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		}
 	})
 	if sub == "create" && ttlExplicit && strings.TrimSpace(*ttl) == "" {
-		fmt.Fprintln(a.stderr, "--ttl requires a value such as 24h or 7d")
+		fmt.Fprintln(a.stderr, "--ttl requires a value such as 15m, 1h, or 7d")
 		return 2
 	}
 
@@ -554,11 +567,11 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 
 	switch sub {
 	case "create":
-		ttlHours, err := parseTTLHours(*ttl)
+		ttlMinutes, err := parseTTLMinutes(*ttl)
 		if err != nil {
 			return a.errf("%v", err)
 		}
-		resp, err := c.CreateEnrollmentToken(ctx, *label, ttlHours)
+		resp, err := c.CreateEnrollmentToken(ctx, *label, ttlMinutes)
 		if err != nil {
 			return a.errf("create enrollment token: %v", err)
 		}
@@ -568,10 +581,15 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 			}
 			return 0
 		}
+		hubURL := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
 		install := strings.TrimSpace(resp.InstallCommand)
 		if install == "" && strings.TrimSpace(resp.RawToken) != "" {
-			install = fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --enroll %s",
-				strings.TrimRight(cfg.HubURL, "/"), resp.RawToken)
+			install = fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
+				opsShellQuote(resp.RawToken), hubURL)
+		}
+		pair := strings.TrimSpace(resp.PairCommand)
+		if pair == "" {
+			pair = fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", hubURL)
 		}
 		fmt.Fprintln(a.stdout, "Enrollment token created")
 		fmt.Fprintf(a.stdout, "  Token ID:  %s\n", resp.Token.ID)
@@ -580,9 +598,14 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "  Expires:   %s\n", opsTime(resp.Token.ExpiresAt))
 		fmt.Fprintln(a.stdout)
 		if install != "" {
-			fmt.Fprintln(a.stdout, "Install command")
+			fmt.Fprintln(a.stdout, "Enroll with a one-time token (secure)")
 			fmt.Fprintf(a.stdout, "  %s\n", install)
 			fmt.Fprintln(a.stdout)
+		}
+		fmt.Fprintln(a.stdout, "Zero-secret pairing (approve the host in the hub)")
+		fmt.Fprintf(a.stdout, "  %s\n", pair)
+		fmt.Fprintln(a.stdout)
+		if install != "" {
 			fmt.Fprintln(a.stdout, "AI Agent Enrollment Prompt")
 			fmt.Fprintln(a.stdout, "  You are an AI coding agent with SSH access to the target Linux server.")
 			fmt.Fprintln(a.stdout, "  Enroll it with Vulnfrog by following these steps:")
@@ -632,10 +655,125 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		}
 		writeTable(a.stdout, []string{"ID", "LABEL", "PREFIX", "EXPIRES", "STATE"}, rows)
 		return 0
+	case "pending":
+		pairings, err := c.ListPairings(ctx, *status)
+		if err != nil {
+			return a.errf("list pairings: %v", err)
+		}
+		if g.JSON {
+			if err := writeJSONOut(a.stdout, map[string]any{"pairings": pairings}); err != nil {
+				return a.errf("encode pairings: %v", err)
+			}
+			return 0
+		}
+		rows := make([][]string, 0, len(pairings))
+		for _, pairing := range pairings {
+			rows = append(rows, []string{
+				pairing.PairingCode,
+				pairing.ID,
+				pairing.Hostname,
+				opsOSDistro(pairing.OS, pairing.Distro),
+				pairing.Arch,
+				string(pairing.Status),
+				opsTime(pairing.ExpiresAt),
+			})
+		}
+		writeTable(a.stdout, []string{"CODE", "ID", "HOSTNAME", "OS/DISTRO", "ARCH", "STATUS", "EXPIRES"}, rows)
+		return 0
+	case "approve":
+		pairing, err := c.ApprovePairing(ctx, pos[1], g.Workspace)
+		if err != nil {
+			return a.errf("approve pairing: %v", err)
+		}
+		if g.JSON {
+			if err := writeJSONOut(a.stdout, map[string]any{"pairing": pairing}); err != nil {
+				return a.errf("encode pairing: %v", err)
+			}
+			return 0
+		}
+		fmt.Fprintln(a.stdout, "Pairing approved")
+		opsPrintPairing(a.stdout, pairing)
+		return 0
+	case "reject":
+		pairing, err := c.RejectPairing(ctx, pos[1])
+		if err != nil {
+			return a.errf("reject pairing: %v", err)
+		}
+		if g.JSON {
+			if err := writeJSONOut(a.stdout, map[string]any{"pairing": pairing}); err != nil {
+				return a.errf("encode pairing: %v", err)
+			}
+			return 0
+		}
+		fmt.Fprintln(a.stdout, "Pairing rejected")
+		opsPrintPairing(a.stdout, pairing)
+		return 0
 	default:
-		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|list> [--label l] [--ttl 24h]")
-		return 2
+		return usage()
 	}
+}
+
+func opsOSDistro(osName, distro string) string {
+	osName = strings.TrimSpace(osName)
+	distro = strings.TrimSpace(distro)
+	switch {
+	case osName == "" && distro == "":
+		return "-"
+	case distro == "":
+		return osName
+	case osName == "":
+		return distro
+	default:
+		return osName + "/" + distro
+	}
+}
+
+func opsPrintPairing(w io.Writer, pairing models.HostPairing) {
+	fmt.Fprintf(w, "  Code:      %s\n", pairing.PairingCode)
+	fmt.Fprintf(w, "  Host:      %s (%s, %s)\n", pairing.Hostname, opsOSDistro(pairing.OS, pairing.Distro), pairing.Arch)
+	fmt.Fprintf(w, "  Status:    %s\n", pairing.Status)
+	if pairing.WorkspaceID != "" {
+		fmt.Fprintf(w, "  Workspace: %s\n", pairing.WorkspaceID)
+	}
+	if pairing.HostID != "" {
+		fmt.Fprintf(w, "  Host ID:   %s\n", pairing.HostID)
+	}
+}
+
+// parseTTLMinutes accepts m/h/d durations; a bare integer means hours for backwards compatibility.
+func parseTTLMinutes(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, fmt.Errorf("invalid TTL: a duration such as 15m, 1h, or 7d is required")
+	}
+	var minutes int
+	var err error
+	switch {
+	case strings.HasSuffix(s, "d"):
+		var days int
+		days, err = strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(s, "d")))
+		minutes = days * 24 * 60
+	case strings.HasSuffix(s, "h"):
+		var hours int
+		hours, err = strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(s, "h")))
+		minutes = hours * 60
+	case strings.HasSuffix(s, "m"):
+		minutes, err = strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(s, "m")))
+	default:
+		var hours int
+		hours, err = strconv.Atoi(s)
+		minutes = hours * 60
+	}
+	if err != nil {
+		return 0, fmt.Errorf("invalid TTL %q (use 15m, 1h, 24h, or 7d)", raw)
+	}
+	if minutes <= 0 {
+		return 0, fmt.Errorf("invalid TTL %q: duration must be positive", raw)
+	}
+	if minutes > 10080 {
+		return 0, fmt.Errorf("invalid TTL %q: must not exceed 168h", raw)
+	}
+	return minutes, nil
 }
 
 func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {

@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("record not found")
+	ErrNotFound      = models.ErrNotFound
 	ErrConflict      = errors.New("record already exists")
 	ErrInUse         = errors.New("record is in use")
 	ErrSystemRole    = errors.New("system role cannot be modified or deleted")
@@ -164,4 +164,22 @@ type Store interface {
 	TouchOAuthToken(ctx context.Context, tokenID string, usedAt time.Time) error
 	RevokeOAuthToken(ctx context.Context, tokenID string, revokedAt time.Time) error
 	RevokeOAuthTokenByHash(ctx context.Context, hash string, revokedAt time.Time) error
+
+	// Host Pairings
+	CreateHostPairing(ctx context.Context, pairing models.HostPairing) error
+	GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error)
+	ListHostPairings(ctx context.Context, status models.PairingStatus, limit int) ([]models.HostPairing, error)
+	ApproveHostPairing(ctx context.Context, idOrCode, workspaceID, approvedBy string, now time.Time) (*models.HostPairing, error)
+	RejectHostPairing(ctx context.Context, idOrCode, rejectedBy string, now time.Time) (*models.HostPairing, error)
+	ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error)
+
+	// External Agent Wakeups
+	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
+	GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error)
+	ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error)
+	DeleteAgentWakeup(ctx context.Context, workspaceID, wakeupID string) error
+	CreateWakeupEvent(ctx context.Context, ev models.WakeupEvent) error
+	ListWakeupEvents(ctx context.Context, workspaceID string, limit int) ([]models.WakeupEvent, error)
+	GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error)
+	CountWakeupEventsSince(ctx context.Context, workspaceID, wakeupID string, since time.Time) (int, error)
 }

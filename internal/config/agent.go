@@ -85,8 +85,93 @@ func LoadAgentConfig(path string) (AgentConfig, error) {
 			mergeAgentYAML(&cfg, direct)
 		}
 	}
+	expandAgentConfig(&cfg)
 	applyAgentEnv(&cfg)
 	return cfg, nil
+}
+
+// ExpandEnvVars expands ${VAR} and ${VAR:-default}; $$ stays a literal $.
+func ExpandEnvVars(s string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != '$' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '$' {
+			b.WriteByte('$')
+			i += 2
+			continue
+		}
+		if i+1 >= len(s) || s[i+1] != '{' {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		end := expandEnvVarEnd(s, i+2)
+		if end < 0 {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		expr := s[i+2 : end]
+		name, fallback, hasFallback := strings.Cut(expr, ":-")
+		value, ok := os.LookupEnv(name)
+		if !ok || (hasFallback && value == "") {
+			if hasFallback {
+				value = ExpandEnvVars(fallback)
+			} else {
+				value = ""
+			}
+		}
+		b.WriteString(value)
+		i = end + 1
+	}
+	return b.String()
+}
+
+func expandEnvVarEnd(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func expandAgentConfig(cfg *AgentConfig) {
+	cfg.HubURL = ExpandEnvVars(cfg.HubURL)
+	cfg.AgentToken = ExpandEnvVars(cfg.AgentToken)
+	cfg.EnrollmentToken = ExpandEnvVars(cfg.EnrollmentToken)
+	cfg.DockerSocket = ExpandEnvVars(cfg.DockerSocket)
+	cfg.LogCursorFile = ExpandEnvVars(cfg.LogCursorFile)
+	for i := range cfg.TLSPaths {
+		cfg.TLSPaths[i] = ExpandEnvVars(cfg.TLSPaths[i])
+	}
+	for i := range cfg.TLSEndpoints {
+		cfg.TLSEndpoints[i] = ExpandEnvVars(cfg.TLSEndpoints[i])
+	}
+	for i := range cfg.FIMPaths {
+		cfg.FIMPaths[i] = ExpandEnvVars(cfg.FIMPaths[i])
+	}
+	if len(cfg.Tags) > 0 {
+		tags := make(map[string]string, len(cfg.Tags))
+		for k, v := range cfg.Tags {
+			tags[ExpandEnvVars(k)] = ExpandEnvVars(v)
+		}
+		cfg.Tags = tags
+	}
 }
 
 func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
@@ -176,6 +261,12 @@ func applyAgentEnv(cfg *AgentConfig) {
 	if v := os.Getenv("VULNFROG_ENROLLMENT_TOKEN"); v != "" {
 		cfg.EnrollmentToken = v
 	}
+	if v := os.Getenv("VULNFROG_ENROLL_TOKEN"); v != "" {
+		cfg.EnrollmentToken = v
+	}
+	if v := os.Getenv("VULNFROG_TAGS"); v != "" {
+		mergeAgentTags(cfg, parseAgentTags(v))
+	}
 	if v := os.Getenv("VULNFROG_INTERVAL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.Interval = d
@@ -230,6 +321,38 @@ func applyAgentEnv(cfg *AgentConfig) {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.RuntimeInterval = d
 		}
+	}
+}
+
+func parseAgentTags(s string) map[string]string {
+	tags := map[string]string{}
+	for _, entry := range strings.Split(s, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		tags[key] = strings.TrimSpace(value)
+	}
+	return tags
+}
+
+func mergeAgentTags(cfg *AgentConfig, tags map[string]string) {
+	if len(tags) == 0 {
+		return
+	}
+	if cfg.Tags == nil {
+		cfg.Tags = map[string]string{}
+	}
+	for k, v := range tags {
+		cfg.Tags[k] = v
 	}
 }
 

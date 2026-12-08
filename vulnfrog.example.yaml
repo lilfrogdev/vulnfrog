@@ -1,11 +1,11 @@
-# Copy to /etc/vulnfrog/hub.yaml and /etc/vulnfrog/agent.yaml, keeping only the relevant block.
+# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.8.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
 
 hub:
   listen_addr: ":8080"
   base_url: "https://vulnfrog.example.com"
   db_path: "/var/lib/vulnfrog/vulnfrog.db"
   session_secret: ""  # set via openssl rand -hex 32 in production
-  admin_email: ""     # set via headless bootstrap: vulnfrog-hub init --email
+  admin_email: ""     # set via headless bootstrap: vulnfrog hub init --email
   admin_password: ""
   demo: false
   cookie_secure: true
@@ -28,10 +28,89 @@ hub:
     # s3_access_key: ""
     # s3_secret_key: ""
 
+  # Declarative IaC: idempotently reconciled on startup; ${ENV_VAR} and ${ENV_VAR:-default} expand in string values.
+  declarative:
+    workspaces:
+      - slug: "production"
+        name: "Production"
+        policy:
+          min_alert_severity: "high"
+          alert_cooldown_minutes: 30
+          cert_warn_days: 30
+          cert_high_days: 14
+          heartbeat_offline_mins: 10
+          enable_osv: true
+          fedramp_mode: true
+          compliance_baseline: "fedramp_moderate"
+          runtime_allowlist:
+            - "/usr/bin/curl"
+            - "/usr/lib/systemd/systemd"
+    roles:
+      - workspace: "production"
+        name: "decl-reader"
+        description: "Read-only production auditor"
+        permissions:
+          - "hosts:read"
+          - "findings:read"
+          - "logs:read"
+          - "compliance:export"
+    alert_channels:
+      - workspace: "production"
+        name: "pagerduty-primary"
+        type: "pagerduty"
+        enabled: true
+        min_severity: "high"
+        config:
+          routing_key: "${PAGERDUTY_ROUTING_KEY}"
+          endpoint: "https://events.pagerduty.com/v2/enqueue"
+      - workspace: "production"
+        name: "ops-discord"
+        type: "discord"
+        enabled: true
+        min_severity: "high"
+        config:
+          webhook_url: "${DISCORD_WEBHOOK_URL}"
+    wakeups:
+      - workspace: "production"
+        name: "openclaw-soc"
+        target_type: "openclaw"
+        enabled: true
+        min_severity: "high"
+        events:
+          - "runtime_detection"
+          - "attack_path"
+          - "kev_cve"
+        cooldown_minutes: 30
+        max_per_hour: 10
+        include_mcp_token: true   # 15-minute single-workspace read-only MCP token
+        config:
+          url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
+          token: "${OPENCLAW_HOOK_TOKEN}"
+          agent_id: "soc"
+          wake_mode: "now"
+          endpoint_mode: "agent"
+          deliver: true
+          prompt_template: |
+            Vulnfrog alert: {{title}} ({{severity}}) on {{host}}
+            Fingerprint: {{fingerprint}}
+            Investigate with the attached 15m read-only MCP token: {{mcp_url}}
+      - workspace: "production"
+        name: "hermes-responder"
+        target_type: "hermes"
+        enabled: true
+        min_severity: "critical"
+        cooldown_minutes: 15
+        max_per_hour: 6
+        include_mcp_token: true
+        config:
+          url: "${HERMES_WEBHOOK_URL:-https://hermes.example.com/hook}"
+          secret: "${HERMES_WEBHOOK_SECRET}"
+
 agent:
   hub_url: "https://vulnfrog.example.com"
-  agent_token: ""        # normally persisted under /var/lib/vulnfrog
-  enrollment_token: ""   # one-time token for first enrollment
+  agent_token: ""        # normally persisted under /var/lib/vulnfrog-agent/agent.token
+  # Mode B enrollment: pass the one-time token via VULNFROG_ENROLL_TOKEN / --enroll-stdin instead of writing it here.
+  enrollment_token: ""
   interval: 5m
   inventory_interval: 60m
   heartbeat: 60s
@@ -41,14 +120,16 @@ agent:
   tls_endpoints:
     - "vulnfrog.example.com:443"
   docker_socket: "/var/run/docker.sock"
-  tags:
+  tags:                  # or VULNFROG_TAGS="role=web,env=production" / --tag role=web
     role: "web"
     env: "production"
   insecure_skip_tls: false
-  fim_paths:
+  fim_paths:             # or VULNFROG_FIM_PATHS / --fim-path / install.sh --fim-path
     - "/var/www/**/*"
     - "/etc/nginx/**/*.conf"
-  logs_enabled: false     # opt-in log shipping
+  logs_enabled: false    # opt-in log shipping (VULNFROG_ENABLE_LOGS / --enable-logs)
   logs_interval: 60s
-  ebpf_enabled: false     # opt-in runtime detection (CAP_BPF + CAP_PERFMON)
+  ebpf_enabled: false    # opt-in runtime detection (VULNFROG_ENABLE_EBPF / --enable-ebpf)
   runtime_interval: 30s
+
+# Mode A pairing: run `vulnfrog-agent pair`, approve the PAIR-XXXX code with `vulnfrog enroll approve PAIR-XXXX`.

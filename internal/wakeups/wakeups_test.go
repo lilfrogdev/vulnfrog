@@ -1,0 +1,794 @@
+package wakeups
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+type fakeStore struct {
+	store.Store
+	wakeups  []models.AgentWakeup
+	events   []models.WakeupEvent
+	lastSent map[string]*time.Time
+	count    int
+	lastErr  error
+	countErr error
+}
+
+func (s *fakeStore) ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error) {
+	return s.wakeups, nil
+}
+
+func (s *fakeStore) CreateWakeupEvent(ctx context.Context, ev models.WakeupEvent) error {
+	s.events = append(s.events, ev)
+	return nil
+}
+
+func (s *fakeStore) GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error) {
+	if s.lastErr != nil {
+		return nil, s.lastErr
+	}
+	if s.lastSent == nil {
+		return nil, nil
+	}
+	return s.lastSent[wakeupID+"/"+fingerprint], nil
+}
+
+func (s *fakeStore) CountWakeupEventsSince(ctx context.Context, workspaceID, wakeupID string, since time.Time) (int, error) {
+	if s.countErr != nil {
+		return 0, s.countErr
+	}
+	return s.count, nil
+}
+
+type fakeMinter struct {
+	token string
+	calls int
+}
+
+func (m *fakeMinter) MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error) {
+	m.calls++
+	return m.token, fixedNow.Add(ttl), nil
+}
+
+type capturedRequest struct {
+	path    string
+	headers http.Header
+	body    []byte
+}
+
+func newCaptureServer(t *testing.T, status int, response string) (*httptest.Server, <-chan capturedRequest) {
+	t.Helper()
+	ch := make(chan capturedRequest, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ch <- capturedRequest{path: r.URL.Path, headers: r.Header.Clone(), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, response)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, ch
+}
+
+func requireCaptured(t *testing.T, ch <-chan capturedRequest) capturedRequest {
+	t.Helper()
+	select {
+	case req := <-ch:
+		return req
+	default:
+		t.Fatal("expected an HTTP request, got none")
+		return capturedRequest{}
+	}
+}
+
+func assertNoRequest(t *testing.T, ch <-chan capturedRequest) {
+	t.Helper()
+	select {
+	case req := <-ch:
+		t.Fatalf("expected no HTTP request, got %s", req.path)
+	default:
+	}
+}
+
+func baseWakeup(target models.WakeupTargetType, rawURL string) models.AgentWakeup {
+	return models.AgentWakeup{
+		ID:          "wk_1",
+		WorkspaceID: "ws_1",
+		Name:        "Primary gateway",
+		TargetType:  target,
+		Enabled:     true,
+		MinSeverity: models.SeverityHigh,
+		Events:      DefaultEvents(),
+		Config:      map[string]string{"url": rawURL},
+	}
+}
+
+func testHost() models.Host {
+	return models.Host{
+		ID:          "host_1",
+		WorkspaceID: "ws_1",
+		Hostname:    "web-1",
+		OS:          "linux",
+		Distro:      "ubuntu",
+		IPs:         []string{"10.0.0.5"},
+	}
+}
+
+func testFinding(category models.FindingCategory, severity models.Severity) models.Finding {
+	return models.Finding{
+		ID:             "fnd_1",
+		WorkspaceID:    "ws_1",
+		HostID:         "host_1",
+		Hostname:       "web-1",
+		Fingerprint:    "fp-1",
+		RuleID:         "rule.exec",
+		Category:       category,
+		Severity:       severity,
+		Status:         models.FindingStatusOpen,
+		Title:          "Suspicious process execution",
+		Description:    "curl piped to bash from a temp directory.",
+		Remediation:    "Kill the process and inspect the host.",
+		RemediationCmd: "kill -9 4242",
+		Controls:       []string{"AU-6"},
+		CVEIDs:         []string{"CVE-2026-0001"},
+		KEV:            true,
+	}
+}
+
+func newTestDispatcher(st store.Store, minter TokenMinter, client *http.Client) *Dispatcher {
+	d := NewDispatcher(st, minter, client)
+	d.now = func() time.Time { return fixedNow }
+	return d
+}
+
+func TestDispatchOpenClawAgentMode(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{"runId":"run_123"}`)
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetOpenClaw, srv.URL)
+	w.Config["token"] = "tok_123"
+	w.Config["agent_id"] = "ops"
+	w.Config["wake_mode"] = "next-heartbeat"
+	w.Config["deliver"] = "false"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryRuntime, models.SeverityCritical)}, "https://vulnfrog.example")
+
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	ev := events[0]
+	if ev.Status != "sent" || ev.HTTPStatus != http.StatusOK || ev.ResponseID != "run_123" {
+		t.Fatalf("event = %+v, want sent/200/run_123", ev)
+	}
+	if ev.TriggerEvent != models.WakeupEventRuntimeDetection {
+		t.Fatalf("trigger = %q, want runtime_detection", ev.TriggerEvent)
+	}
+
+	req := requireCaptured(t, requests)
+	if req.path != "/hooks/agent" {
+		t.Fatalf("path = %q, want /hooks/agent", req.path)
+	}
+	if got := req.headers.Get("Authorization"); got != "Bearer tok_123" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	if got := req.headers.Get("Idempotency-Key"); got != ev.ID {
+		t.Fatalf("Idempotency-Key = %q, want %q", got, ev.ID)
+	}
+	if got := req.headers.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+
+	var payload openClawAgentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.Name != "Vulnfrog" || payload.AgentID != "ops" || payload.WakeMode != "next-heartbeat" || payload.Deliver {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if !strings.Contains(payload.Message, "Vulnfrog incident brief") {
+		t.Fatalf("message missing brief: %q", payload.Message)
+	}
+	if !strings.Contains(payload.Message, "https://vulnfrog.example/mcp") {
+		t.Fatalf("message missing MCP endpoint: %q", payload.Message)
+	}
+	if len(st.events) != 1 || st.events[0].Status != "sent" {
+		t.Fatalf("stored events = %+v", st.events)
+	}
+}
+
+func TestDispatchOpenClawWakeMode(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{"id":"wake_1"}`)
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetOpenClaw, srv.URL+"/")
+	w.Config["endpoint_mode"] = "wake"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryFIM, models.SeverityHigh)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != "sent" || events[0].TriggerEvent != models.WakeupEventFIMChange {
+		t.Fatalf("events = %+v", events)
+	}
+
+	req := requireCaptured(t, requests)
+	if req.path != "/hooks/wake" {
+		t.Fatalf("path = %q, want /hooks/wake", req.path)
+	}
+	if got := req.headers.Get("Authorization"); got != "" {
+		t.Fatalf("unexpected Authorization %q", got)
+	}
+	var payload openClawWakePayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.Mode != "now" {
+		t.Fatalf("mode = %q, want now", payload.Mode)
+	}
+	if !strings.Contains(payload.Text, "[HIGH]") || !strings.Contains(payload.Text, "Suspicious process execution") {
+		t.Fatalf("text = %q", payload.Text)
+	}
+}
+
+func TestDispatchHermesSignsAndStructuresPayload(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{"job_id":"job_9"}`)
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+	w.Config["secret"] = "topsecret"
+	w.Config["token"] = "hermes-token"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryToxicCombo, models.SeverityCritical)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != "sent" || events[0].ResponseID != "job_9" {
+		t.Fatalf("events = %+v", events)
+	}
+	ev := events[0]
+	if ev.TriggerEvent != models.WakeupEventAttackPath {
+		t.Fatalf("trigger = %q, want attack_path", ev.TriggerEvent)
+	}
+
+	req := requireCaptured(t, requests)
+	mac := hmac.New(sha256.New, []byte("topsecret"))
+	_, _ = mac.Write(req.body)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if got := req.headers.Get("X-Hub-Signature-256"); got != wantSig {
+		t.Fatalf("X-Hub-Signature-256 = %q, want %q", got, wantSig)
+	}
+	if got := req.headers.Get("X-Vulnfrog-Signature"); got != wantSig {
+		t.Fatalf("X-Vulnfrog-Signature = %q, want %q", got, wantSig)
+	}
+	if got := req.headers.Get("Authorization"); got != "Bearer hermes-token" {
+		t.Fatalf("Authorization = %q", got)
+	}
+
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.EventID != ev.ID || payload.Event != models.WakeupEventAttackPath || payload.WorkspaceID != "ws_1" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if payload.Host.ID != "host_1" || payload.Host.Hostname != "web-1" || payload.Host.OS != "linux" {
+		t.Fatalf("host payload = %+v", payload.Host)
+	}
+	if payload.Finding.Fingerprint != "fp-1" || payload.Finding.RuleID != "rule.exec" || !payload.Finding.KEV {
+		t.Fatalf("finding payload = %+v", payload.Finding)
+	}
+	if payload.MCP.URL != "https://vulnfrog.example/mcp" || payload.MCP.Token != "" {
+		t.Fatalf("mcp payload = %+v", payload.MCP)
+	}
+	if !strings.Contains(payload.Prompt, "Suspicious process execution") {
+		t.Fatalf("prompt = %q", payload.Prompt)
+	}
+}
+
+func TestDispatchAgentWebhookWithMCPToken(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	st := &fakeStore{}
+	minter := &fakeMinter{token: "vfo_test_token"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.IncludeMCPToken = true
+	w.Config["secret"] = "hooksecret"
+	w.Config["token"] = "gw-token"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.KEV = false
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "https://vulnfrog.example/")
+	if len(events) != 1 || events[0].Status != "sent" {
+		t.Fatalf("events = %+v", events)
+	}
+	if minter.calls != 1 {
+		t.Fatalf("minter calls = %d, want 1", minter.calls)
+	}
+
+	req := requireCaptured(t, requests)
+	if got := req.headers.Get("Authorization"); got != "Bearer gw-token" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	mac := hmac.New(sha256.New, []byte("hooksecret"))
+	_, _ = mac.Write(req.body)
+	if got, want := req.headers.Get("X-Vulnfrog-Signature"), "sha256="+hex.EncodeToString(mac.Sum(nil)); got != want {
+		t.Fatalf("X-Vulnfrog-Signature = %q, want %q", got, want)
+	}
+	if got := req.headers.Get("X-Hub-Signature-256"); got != "" {
+		t.Fatalf("agent_webhook should not set X-Hub-Signature-256, got %q", got)
+	}
+
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.MCP.URL != "https://vulnfrog.example/mcp" {
+		t.Fatalf("mcp.url = %q", payload.MCP.URL)
+	}
+	if payload.MCP.Token != "vfo_test_token" {
+		t.Fatalf("mcp.token = %q", payload.MCP.Token)
+	}
+	if payload.MCP.TokenExpiresAt != fixedNow.Add(15*time.Minute).Format(time.RFC3339) {
+		t.Fatalf("mcp.token_expires_at = %q", payload.MCP.TokenExpiresAt)
+	}
+	if !strings.Contains(payload.Prompt, "vfo_test_token") {
+		t.Fatalf("prompt missing token: %q", payload.Prompt)
+	}
+	if payload.Event != models.WakeupEventFindingOpened {
+		t.Fatalf("event = %q, want finding_opened", payload.Event)
+	}
+}
+
+func TestDispatchAgentWebhookWithoutMCPToken(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	st := &fakeStore{}
+	minter := &fakeMinter{token: "vfo_test_token"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.Config["auth_header"] = "Bearer custom"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+	if len(events) != 1 || events[0].Status != "sent" {
+		t.Fatalf("events = %+v", events)
+	}
+	if minter.calls != 0 {
+		t.Fatalf("minter calls = %d, want 0", minter.calls)
+	}
+	req := requireCaptured(t, requests)
+	if got := req.headers.Get("Authorization"); got != "Bearer custom" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.MCP.URL != "" || payload.MCP.Token != "" || payload.MCP.TokenExpiresAt != "" {
+		t.Fatalf("mcp payload = %+v, want empty", payload.MCP)
+	}
+}
+
+func TestCooldownAndRateLimiting(t *testing.T) {
+	t.Run("cooldown skipped", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		recent := fixedNow.Add(-5 * time.Minute)
+		st := &fakeStore{lastSent: map[string]*time.Time{"wk_1/fp-1": &recent}}
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.CooldownMinutes = 30
+		st.wakeups = []models.AgentWakeup{w}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryCVE, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != "cooldown_skipped" {
+			t.Fatalf("events = %+v", events)
+		}
+		assertNoRequest(t, requests)
+		if len(st.events) != 1 || st.events[0].Status != "cooldown_skipped" {
+			t.Fatalf("stored events = %+v", st.events)
+		}
+	})
+
+	t.Run("hourly budget", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{count: 10}
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.MaxPerHour = 10
+		st.wakeups = []models.AgentWakeup{w}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryCVE, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != "rate_limited" {
+			t.Fatalf("events = %+v", events)
+		}
+		assertNoRequest(t, requests)
+	})
+
+	t.Run("explicit zero cooldown sends", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		recent := fixedNow.Add(-time.Minute)
+		st := &fakeStore{lastSent: map[string]*time.Time{"wk_1/fp-1": &recent}, count: 100}
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.CooldownMinutes = 0
+		w.MaxPerHour = 0
+		st.wakeups = []models.AgentWakeup{w}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryCVE, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != "sent" {
+			t.Fatalf("events = %+v", events)
+		}
+		requireCaptured(t, requests)
+	})
+
+	t.Run("disabled and severity filters", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		disabled := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		disabled.Enabled = false
+		low := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		low.ID = "wk_2"
+		st := &fakeStore{wakeups: []models.AgentWakeup{disabled, low}}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryCVE, models.SeverityMedium)}, "")
+		if len(events) != 0 {
+			t.Fatalf("events = %+v, want none", events)
+		}
+		assertNoRequest(t, requests)
+	})
+}
+
+func TestTriggerClassification(t *testing.T) {
+	cases := []struct {
+		name      string
+		finding   models.Finding
+		events    []string
+		want      string
+		wantMatch bool
+	}{
+		{"runtime wins", testFinding(models.CategoryRuntime, models.SeverityHigh), DefaultEvents(), models.WakeupEventRuntimeDetection, true},
+		{"attack path", testFinding(models.CategoryToxicCombo, models.SeverityHigh), DefaultEvents(), models.WakeupEventAttackPath, true},
+		{"fim change", testFinding(models.CategoryFIM, models.SeverityHigh), DefaultEvents(), models.WakeupEventFIMChange, true},
+		{"kev", testFinding(models.CategoryCVE, models.SeverityHigh), DefaultEvents(), models.WakeupEventKEVCVE, true},
+		{"generic open", func() models.Finding {
+			f := testFinding(models.CategoryCVE, models.SeverityHigh)
+			f.KEV = false
+			return f
+		}(), DefaultEvents(), models.WakeupEventFindingOpened, true},
+		{"only subscribed generic", testFinding(models.CategoryRuntime, models.SeverityHigh), []string{models.WakeupEventFindingOpened}, models.WakeupEventFindingOpened, true},
+		{"only subscribed kev", testFinding(models.CategoryRuntime, models.SeverityHigh), []string{models.WakeupEventKEVCVE}, models.WakeupEventKEVCVE, true},
+		{"not subscribed", testFinding(models.CategoryRuntime, models.SeverityHigh), []string{models.WakeupEventFIMChange}, "", false},
+		{"not open", func() models.Finding {
+			f := testFinding(models.CategoryRuntime, models.SeverityHigh)
+			f.Status = models.FindingStatusResolved
+			return f
+		}(), DefaultEvents(), "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := models.AgentWakeup{Events: tc.events}
+			got, ok := matchTrigger(w, tc.finding)
+			if ok != tc.wantMatch || got != tc.want {
+				t.Fatalf("matchTrigger = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.wantMatch)
+			}
+		})
+	}
+}
+
+func TestOneEventPerFinding(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryRuntime, models.SeverityCritical)}, "")
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want exactly 1", len(events))
+	}
+	requireCaptured(t, requests)
+	assertNoRequest(t, requests)
+}
+
+func TestValidateWakeup(t *testing.T) {
+	t.Run("normalizes fields", func(t *testing.T) {
+		w := models.AgentWakeup{
+			Name:       "  Primary gateway  ",
+			TargetType: models.WakeupTargetType("OPENCLAW"),
+			Events:     []string{"RUNTIME_DETECTION", "runtime_detection", "fim_change"},
+			Config:     map[string]string{"url": "http://127.0.0.1:8080"},
+		}
+		if err := ValidateWakeup(&w); err != nil {
+			t.Fatalf("ValidateWakeup: %v", err)
+		}
+		if w.Name != "Primary gateway" {
+			t.Fatalf("name = %q", w.Name)
+		}
+		if w.TargetType != models.WakeupTargetOpenClaw || w.MinSeverity != models.SeverityHigh {
+			t.Fatalf("target/min = %q/%q", w.TargetType, w.MinSeverity)
+		}
+		if len(w.Events) != 2 || w.Events[0] != models.WakeupEventRuntimeDetection || w.Events[1] != models.WakeupEventFIMChange {
+			t.Fatalf("events = %v", w.Events)
+		}
+		if w.CooldownMinutes != 0 || w.MaxPerHour != 0 {
+			t.Fatalf("cooldown/max = %d/%d", w.CooldownMinutes, w.MaxPerHour)
+		}
+		if w.Config["url"] != "http://127.0.0.1:8080/hooks/agent" {
+			t.Fatalf("url = %q", w.Config["url"])
+		}
+	})
+
+	t.Run("defaults events and wake path", func(t *testing.T) {
+		w := models.AgentWakeup{
+			Name:       "gw",
+			TargetType: models.WakeupTargetOpenClaw,
+			Config:     map[string]string{"url": "https://gw.example.com/", "endpoint_mode": "wake"},
+		}
+		if err := ValidateWakeup(&w); err != nil {
+			t.Fatalf("ValidateWakeup: %v", err)
+		}
+		if len(w.Events) != len(DefaultEvents()) {
+			t.Fatalf("events = %v", w.Events)
+		}
+		if w.Config["url"] != "https://gw.example.com/hooks/wake" {
+			t.Fatalf("url = %q", w.Config["url"])
+		}
+	})
+
+	t.Run("preserves explicit path", func(t *testing.T) {
+		for _, raw := range []string{"https://gw.local/hooks/agent", "http://127.0.0.1:9999/custom"} {
+			w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetOpenClaw, Config: map[string]string{"url": raw}}
+			if err := ValidateWakeup(&w); err != nil {
+				t.Fatalf("ValidateWakeup(%q): %v", raw, err)
+			}
+			if w.Config["url"] != raw {
+				t.Fatalf("url = %q, want %q", w.Config["url"], raw)
+			}
+		}
+	})
+
+	t.Run("rejects bad urls", func(t *testing.T) {
+		urls := []string{
+			"",
+			"file:///etc/passwd",
+			"http://",
+			"http://user:pass@example.com/hook",
+			"http://169.254.169.254/latest/meta-data",
+			"http://169.254.170.2/creds",
+			"http://[fd00:ec2::254]/",
+			"http://metadata.google.internal/computeMetadata/v1",
+			"http://metadata.goog/",
+			"http://0.0.0.0:8080/hook",
+			"http://[::]:8080/hook",
+			"http://exa\nmple.com/hook",
+		}
+		for _, raw := range urls {
+			w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": raw}}
+			if err := ValidateWakeup(&w); err == nil {
+				t.Fatalf("ValidateWakeup(%q) = nil, want error", raw)
+			}
+		}
+	})
+
+	t.Run("allows self-hosted and private urls", func(t *testing.T) {
+		urls := []string{
+			"http://127.0.0.1:8080",
+			"https://gw.example.com",
+			"http://192.168.1.10:9000/hooks/agent",
+			"http://100.64.0.5:8080/hooks/agent",
+			"http://localhost:8080/hooks/agent",
+		}
+		for _, raw := range urls {
+			w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetOpenClaw, Config: map[string]string{"url": raw}}
+			if err := ValidateWakeup(&w); err != nil {
+				t.Fatalf("ValidateWakeup(%q): %v", raw, err)
+			}
+		}
+	})
+
+	t.Run("rejects invalid fields", func(t *testing.T) {
+		cases := []models.AgentWakeup{
+			{Name: "", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetType("bad"), Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetHermes, MinSeverity: models.Severity("urgent"), Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetHermes, Events: []string{"bogus"}, Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetHermes, CooldownMinutes: -1, Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetHermes, MaxPerHour: -1, Config: map[string]string{"url": "https://gw.example.com"}},
+			{Name: "gw", TargetType: models.WakeupTargetOpenClaw, Config: map[string]string{"url": "https://gw.example.com", "endpoint_mode": "bad"}},
+			{Name: "gw", TargetType: models.WakeupTargetOpenClaw, Config: map[string]string{"url": "https://gw.example.com", "wake_mode": "later"}},
+		}
+		for i := range cases {
+			if err := ValidateWakeup(&cases[i]); err == nil {
+				t.Fatalf("case %d: ValidateWakeup = nil, want error", i)
+			}
+		}
+	})
+}
+
+func TestMasking(t *testing.T) {
+	w := models.AgentWakeup{
+		Config: map[string]string{
+			"url":         "https://gw.example.com/hooks/agent",
+			"agent_id":    "main",
+			"token":       "supersecret1234",
+			"secret":      "abcdef",
+			"auth_header": "Bearer abc",
+		},
+	}
+	masked := MaskWakeupSecrets(w)
+	if w.Config["token"] != "supersecret1234" || w.Config["secret"] != "abcdef" {
+		t.Fatalf("original config mutated: %+v", w.Config)
+	}
+	if masked.Config["token"] != "****1234" {
+		t.Fatalf("masked token = %q", masked.Config["token"])
+	}
+	if masked.Config["secret"] != "****cdef" {
+		t.Fatalf("masked secret = %q", masked.Config["secret"])
+	}
+	if masked.Config["url"] != w.Config["url"] || masked.Config["agent_id"] != "main" {
+		t.Fatalf("non-sensitive config changed: %+v", masked.Config)
+	}
+
+	existing := map[string]string{"token": "stored-token", "secret": "stored-secret", "url": "https://old.example.com"}
+	incoming := map[string]string{"token": "********", "secret": "****cret", "url": "https://new.example.com", "agent_id": "ops"}
+	merged := MergeMaskedWakeupConfig(incoming, existing)
+	if merged["token"] != "stored-token" || merged["secret"] != "stored-secret" {
+		t.Fatalf("masked secrets not preserved: %+v", merged)
+	}
+	if merged["url"] != "https://new.example.com" || merged["agent_id"] != "ops" {
+		t.Fatalf("merged config = %+v", merged)
+	}
+	if existing["token"] != "stored-token" || incoming["token"] != "********" {
+		t.Fatalf("inputs mutated: existing=%+v incoming=%+v", existing, incoming)
+	}
+
+	newToken := MergeMaskedWakeupConfig(map[string]string{"token": "brand-new"}, existing)
+	if newToken["token"] != "brand-new" {
+		t.Fatalf("real token not applied: %+v", newToken)
+	}
+}
+
+func TestMergeMaskedWakeupKeepsStarPrefixedSecret(t *testing.T) {
+	existing := map[string]string{"token": "old-secret"}
+	merged := MergeMaskedWakeupConfig(map[string]string{"token": "****new-secret"}, existing)
+	if merged["token"] != "****new-secret" {
+		t.Fatalf("token = %q, want genuine new secret to win", merged["token"])
+	}
+}
+
+func TestBlockedMetadataHosts(t *testing.T) {
+	for _, host := range []string{"::ffff:169.254.169.254", "100.100.100.200", "169.254.169.254", "fd00:ec2::254"} {
+		if !isBlockedHost(host) {
+			t.Fatalf("isBlockedHost(%q) = false, want true", host)
+		}
+	}
+	if isBlockedHost("not169.254.169.254") {
+		t.Fatal("isBlockedHost(not169.254.169.254) = true, want false")
+	}
+
+	for _, raw := range []string{"http://[::ffff:169.254.169.254]/", "http://100.100.100.200/"} {
+		w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": raw}}
+		if err := ValidateWakeup(&w); err == nil {
+			t.Fatalf("ValidateWakeup(%q) = nil, want error", raw)
+		}
+	}
+	w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": "http://not169.254.169.254:8080/hook"}}
+	if err := ValidateWakeup(&w); err != nil {
+		t.Fatalf("ValidateWakeup(not169.254.169.254): %v", err)
+	}
+}
+
+func TestDefaultClientDoesNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	var redirectHits atomic.Int32
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirect.Close)
+
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, redirect.URL)
+	w.Config["token"] = "secret-token"
+	st.wakeups = []models.AgentWakeup{w}
+
+	d := newTestDispatcher(st, nil, nil)
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	if events[0].Status != "failed" || events[0].HTTPStatus != http.StatusTemporaryRedirect {
+		t.Fatalf("event = %+v, want failed/307", events[0])
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target was hit %d times, want 0", targetHits.Load())
+	}
+	if redirectHits.Load() != 1 {
+		t.Fatalf("redirect source hits = %d, want 1", redirectHits.Load())
+	}
+	if strings.Contains(events[0].Error, "secret-token") {
+		t.Fatalf("error leaked token: %q", events[0].Error)
+	}
+}
+
+func TestCustomPromptWithMCPURLStillIncludesToken(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	minter := &fakeMinter{token: "vfo_custom_token"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.IncludeMCPToken = true
+	w.Config["prompt_template"] = "Investigate {{title}} using {{mcp_url}}"
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != "sent" {
+		t.Fatalf("events = %+v", events)
+	}
+
+	req := requireCaptured(t, requests)
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if !strings.Contains(payload.Prompt, "vfo_custom_token") {
+		t.Fatalf("prompt missing minted token: %q", payload.Prompt)
+	}
+	if !strings.Contains(payload.Prompt, fixedNow.Add(15*time.Minute).Format(time.RFC3339)) {
+		t.Fatalf("prompt missing token expiry: %q", payload.Prompt)
+	}
+}
+
+func TestTestWakeupBypassesRateLimits(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{"runId":"run_t"}`)
+	recent := fixedNow.Add(-time.Minute)
+	st := &fakeStore{lastSent: map[string]*time.Time{"wk_1/fp-1": &recent}, count: 100}
+	minter := &fakeMinter{token: "vfo_live_token"}
+	w := baseWakeup(models.WakeupTargetOpenClaw, srv.URL)
+	w.CooldownMinutes = 30
+	w.MaxPerHour = 1
+	w.IncludeMCPToken = true
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	ev, err := d.TestWakeup(context.Background(), "ws_1", w, "https://vulnfrog.example")
+	if err != nil {
+		t.Fatalf("TestWakeup: %v", err)
+	}
+	if ev.Status != "sent" || ev.HTTPStatus != http.StatusOK || ev.ResponseID != "run_t" {
+		t.Fatalf("event = %+v", ev)
+	}
+	req := requireCaptured(t, requests)
+	var payload openClawAgentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if !strings.Contains(payload.Message, "vfo_live_token") || !strings.Contains(payload.Message, "https://vulnfrog.example/mcp") {
+		t.Fatalf("message missing MCP access: %q", payload.Message)
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("stored events = %+v", st.events)
+	}
+
+	bad := baseWakeup(models.WakeupTargetHermes, "http://169.254.169.254/latest/meta-data")
+	if ev, err := d.TestWakeup(context.Background(), "ws_1", bad, ""); err == nil || ev != nil {
+		t.Fatalf("expected validation error, got ev=%+v err=%v", ev, err)
+	}
+}

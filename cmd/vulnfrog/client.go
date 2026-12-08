@@ -70,7 +70,53 @@ type CreateEnrollmentTokenResponse struct {
 	Token          models.EnrollmentToken `json:"token"`
 	RawToken       string                 `json:"raw_token"`
 	InstallCommand string                 `json:"install_command"`
+	PairCommand    string                 `json:"pair_command,omitempty"`
 	HubURL         string                 `json:"hub_url"`
+}
+
+type AlertChannelUpsertRequest struct {
+	ID          string            `json:"id,omitempty"`
+	Name        string            `json:"name"`
+	Type        string            `json:"type"`
+	Enabled     bool              `json:"enabled"`
+	MinSeverity string            `json:"min_severity,omitempty"`
+	Config      map[string]string `json:"config,omitempty"`
+}
+
+type TestResultResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+type WakeupUpsertRequest struct {
+	ID              string            `json:"id,omitempty"`
+	Name            string            `json:"name"`
+	TargetType      string            `json:"target_type"`
+	Enabled         *bool             `json:"enabled,omitempty"`
+	MinSeverity     string            `json:"min_severity,omitempty"`
+	Events          []string          `json:"events,omitempty"`
+	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
+	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
+	IncludeMCPToken bool              `json:"include_mcp_token"`
+	Config          map[string]string `json:"config,omitempty"`
+}
+
+type WakeupUpdateRequest struct {
+	Name            *string           `json:"name,omitempty"`
+	TargetType      *string           `json:"target_type,omitempty"`
+	Enabled         *bool             `json:"enabled,omitempty"`
+	MinSeverity     *string           `json:"min_severity,omitempty"`
+	Events          *[]string         `json:"events,omitempty"`
+	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
+	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
+	IncludeMCPToken *bool             `json:"include_mcp_token,omitempty"`
+	Config          map[string]string `json:"config,omitempty"`
+}
+
+type WakeupTestResponse struct {
+	OK    bool                `json:"ok"`
+	Event *models.WakeupEvent `json:"event,omitempty"`
+	Error string              `json:"error,omitempty"`
 }
 
 type DeviceAuthResponse struct {
@@ -409,12 +455,12 @@ func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, r
 	return out, err
 }
 
-func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlHours int) (CreateEnrollmentTokenResponse, error) {
+func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (CreateEnrollmentTokenResponse, error) {
 	var out CreateEnrollmentTokenResponse
 	body := struct {
-		Label    string `json:"label"`
-		TTLHours int    `json:"ttl_hours"`
-	}{Label: label, TTLHours: ttlHours}
+		Label      string `json:"label"`
+		TTLMinutes int    `json:"ttl_minutes,omitempty"`
+	}{Label: label, TTLMinutes: ttlMinutes}
 	err := c.postJSON(ctx, "/api/v1/enrollment-tokens", body, &out)
 	return out, err
 }
@@ -430,6 +476,143 @@ func (c *hubClient) ListEnrollmentTokens(ctx context.Context) ([]models.Enrollme
 		out.Tokens = []models.EnrollmentToken{}
 	}
 	return out.Tokens, nil
+}
+
+func (c *hubClient) ListPairings(ctx context.Context, status string) ([]models.HostPairing, error) {
+	params := url.Values{}
+	setQueryParam(params, "status", status)
+
+	var out struct {
+		Pairings []models.HostPairing `json:"pairings"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/pairings", params, &out, ""); err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Pairings), nil
+}
+
+func (c *hubClient) ApprovePairing(ctx context.Context, code, workspace string) (models.HostPairing, error) {
+	body := map[string]string{}
+	if ref := strings.TrimSpace(workspace); ref != "" {
+		body["workspace"] = ref
+	}
+	var out struct {
+		Pairing models.HostPairing `json:"pairing"`
+	}
+	err := c.postJSON(ctx, "/api/v1/pairings/"+url.PathEscape(code)+"/approve", body, &out)
+	return out.Pairing, err
+}
+
+func (c *hubClient) RejectPairing(ctx context.Context, code string) (models.HostPairing, error) {
+	var out struct {
+		Pairing models.HostPairing `json:"pairing"`
+	}
+	err := c.postJSON(ctx, "/api/v1/pairings/"+url.PathEscape(code)+"/reject", struct{}{}, &out)
+	return out.Pairing, err
+}
+
+func (c *hubClient) ListAlertChannels(ctx context.Context) ([]models.AlertChannel, error) {
+	var out struct {
+		Channels []models.AlertChannel `json:"channels"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/alert-channels", nil, &out, ""); err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Channels), nil
+}
+
+func (c *hubClient) UpsertAlertChannel(ctx context.Context, req AlertChannelUpsertRequest) (models.AlertChannel, error) {
+	var out struct {
+		Channel models.AlertChannel `json:"channel"`
+	}
+	if err := c.postJSON(ctx, "/api/v1/alert-channels", req, &out); err != nil {
+		return models.AlertChannel{}, err
+	}
+	return out.Channel, nil
+}
+
+func (c *hubClient) DeleteAlertChannel(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/alert-channels/"+url.PathEscape(id), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) TestAlertChannel(ctx context.Context, id string) (TestResultResponse, error) {
+	var out TestResultResponse
+	err := c.postJSON(ctx, "/api/v1/alert-channels/"+url.PathEscape(id)+"/test", struct{}{}, &out)
+	return out, err
+}
+
+func (c *hubClient) ListAlertEvents(ctx context.Context, limit int) ([]models.AlertEvent, error) {
+	params := url.Values{}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	var out struct {
+		Events []models.AlertEvent `json:"events"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/alert-events", params, &out, ""); err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Events), nil
+}
+
+func (c *hubClient) ListWakeups(ctx context.Context) ([]models.AgentWakeup, error) {
+	var out struct {
+		Wakeups []models.AgentWakeup `json:"wakeups"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/wakeups", nil, &out, ""); err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Wakeups), nil
+}
+
+func (c *hubClient) UpsertWakeup(ctx context.Context, req WakeupUpsertRequest) (models.AgentWakeup, error) {
+	var out struct {
+		Wakeup models.AgentWakeup `json:"wakeup"`
+	}
+	if err := c.postJSON(ctx, "/api/v1/wakeups", req, &out); err != nil {
+		return models.AgentWakeup{}, err
+	}
+	return out.Wakeup, nil
+}
+
+func (c *hubClient) UpdateWakeup(ctx context.Context, id string, req WakeupUpdateRequest) (models.AgentWakeup, error) {
+	var out struct {
+		Wakeup models.AgentWakeup `json:"wakeup"`
+	}
+	data, err := c.do(ctx, http.MethodPut, "/api/v1/wakeups/"+url.PathEscape(id), nil, req, "")
+	if err != nil {
+		return models.AgentWakeup{}, err
+	}
+	if err := decodeAPIResponse(data, &out); err != nil {
+		return models.AgentWakeup{}, err
+	}
+	return out.Wakeup, nil
+}
+
+func (c *hubClient) DeleteWakeup(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/wakeups/"+url.PathEscape(id), nil, nil, "")
+	return err
+}
+
+func (c *hubClient) TestWakeup(ctx context.Context, id string) (WakeupTestResponse, error) {
+	var out WakeupTestResponse
+	err := c.postJSON(ctx, "/api/v1/wakeups/"+url.PathEscape(id)+"/test", struct{}{}, &out)
+	return out, err
+}
+
+func (c *hubClient) ListWakeupEvents(ctx context.Context, limit int) ([]models.WakeupEvent, error) {
+	params := url.Values{}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	var out struct {
+		Events []models.WakeupEvent `json:"events"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/wakeups/events", params, &out, ""); err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Events), nil
 }
 
 func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, error) {

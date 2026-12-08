@@ -797,6 +797,481 @@ func TestRunFlagsRuntimeSensorOptIn(t *testing.T) {
 	}
 }
 
+func captureCLIOutput(t *testing.T, fn func() int) (int, string, string) {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	origOut, origErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+	code := fn()
+	os.Stdout, os.Stderr = origOut, origErr
+	_ = outW.Close()
+	_ = errW.Close()
+
+	var stdout, stderr bytes.Buffer
+	_, _ = io.Copy(&stdout, outR)
+	_, _ = io.Copy(&stderr, errR)
+	_ = outR.Close()
+	_ = errR.Close()
+	return code, stdout.String(), stderr.String()
+}
+
+func withStdin(t *testing.T, input string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	if _, err := io.WriteString(w, input); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_ = w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = orig
+		_ = r.Close()
+	})
+}
+
+func stubPairPollSleep(t *testing.T) {
+	t.Helper()
+	orig := pairPollSleep
+	pairPollSleep = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { pairPollSleep = orig })
+}
+
+func TestPairCommandApproved(t *testing.T) {
+	stubPairPollSleep(t)
+
+	var mu sync.Mutex
+	var startReq PairStartRequest
+	var pollReqs []PairPollRequest
+	var polls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case pairStartPath:
+			var req PairStartRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			startReq = req
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(PairStartResponse{
+				PairingID:       "pair-1",
+				PairingCode:     "PAIR-1234",
+				PollSecret:      "poll-secret",
+				ExpiresAt:       time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+				IntervalSeconds: 1,
+			})
+		case pairPollPath:
+			var req PairPollRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			pollReqs = append(pollReqs, req)
+			mu.Unlock()
+			if atomic.AddInt32(&polls, 1) == 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(PairPollResponse{Status: "pending", IntervalSeconds: 1})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(PairPollResponse{
+				Status:      "approved",
+				HostID:      "host-1",
+				WorkspaceID: "ws-1",
+				AgentToken:  "paired-token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile, "--tag", "env=prod"})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{
+		"Pairing code: PAIR-1234",
+		"Approve on hub: vulnfrog enroll approve PAIR-1234 --workspace <workspace>",
+		"Waiting for approval (expires 2026-12-07T12:00:00Z)...",
+		"Paired host host-1 in workspace ws-1 (token saved to " + stateFile + ")",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout missing %q:\n%s", want, stdout)
+		}
+	}
+
+	token, err := loadAgentToken(stateFile)
+	if err != nil {
+		t.Fatalf("loadAgentToken() error = %v", err)
+	}
+	if token != "paired-token" {
+		t.Errorf("saved token = %q, want paired-token", token)
+	}
+	info, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatalf("stat token file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("token file mode = %o, want 600", perm)
+	}
+
+	mu.Lock()
+	gotStart := startReq
+	gotPolls := append([]PairPollRequest(nil), pollReqs...)
+	mu.Unlock()
+	if gotStart.Tags["env"] != "prod" {
+		t.Errorf("pair start tags = %v, want env=prod", gotStart.Tags)
+	}
+	if gotStart.Hostname == "" || gotStart.Arch == "" {
+		t.Errorf("pair start missing host metadata: %+v", gotStart)
+	}
+	if len(gotPolls) != 2 {
+		t.Fatalf("poll calls = %d, want 2", len(gotPolls))
+	}
+	for _, poll := range gotPolls {
+		if poll.PairingID != "pair-1" || poll.PollSecret != "poll-secret" {
+			t.Errorf("poll request = %+v, want pairing id and secret", poll)
+		}
+	}
+}
+
+func TestPairPollUnexpectedStatusIsError(t *testing.T) {
+	srv, requests := captureServer(t, http.StatusInternalServerError, map[string]string{"error": "boom"})
+	client := NewClient(srv.URL, "", false)
+
+	resp, status, err := client.PairPoll(context.Background(), PairPollRequest{PairingID: "pair-1", PollSecret: "secret"})
+	if err == nil {
+		t.Fatalf("PairPoll() error = nil, want failure (resp %+v, status %d)", resp, status)
+	}
+	var statusErr *apiStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("error = %v, want *apiStatusError with status 500", err)
+	}
+	captured := <-requests
+	if captured.path != pairPollPath {
+		t.Errorf("path = %s, want %s", captured.path, pairPollPath)
+	}
+	if auth := captured.header.Get("Authorization"); auth != "" {
+		t.Errorf("Authorization = %q, want empty", auth)
+	}
+}
+
+func TestPairCommandRejectsNonPositiveTimeout(t *testing.T) {
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--timeout", "0"})
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stderr, "--timeout must be greater than zero") {
+		t.Errorf("stderr = %q, want timeout validation message", stderr)
+	}
+}
+
+func TestPairCommandRetriesTransientPollError(t *testing.T) {
+	stubPairPollSleep(t)
+
+	var polls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case pairStartPath:
+			_ = json.NewEncoder(w).Encode(PairStartResponse{
+				PairingID:       "pair-1",
+				PairingCode:     "PAIR-1234",
+				PollSecret:      "poll-secret",
+				ExpiresAt:       time.Now().Add(time.Minute),
+				IntervalSeconds: 1,
+			})
+		case pairPollPath:
+			if atomic.AddInt32(&polls, 1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "boom"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(PairPollResponse{
+				Status:      "approved",
+				HostID:      "host-1",
+				WorkspaceID: "ws-1",
+				AgentToken:  "paired-token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stderr, "transient poll error") {
+		t.Errorf("stderr = %q, want transient poll warning", stderr)
+	}
+	if !strings.Contains(stdout, "Paired host host-1 in workspace ws-1") {
+		t.Errorf("stdout = %q, want approval message", stdout)
+	}
+	if got := atomic.LoadInt32(&polls); got != 2 {
+		t.Errorf("poll calls = %d, want 2", got)
+	}
+	token, err := loadAgentToken(stateFile)
+	if err != nil {
+		t.Fatalf("loadAgentToken() error = %v", err)
+	}
+	if token != "paired-token" {
+		t.Errorf("saved token = %q, want paired-token", token)
+	}
+}
+
+func TestIsRetryableStatusCodes(t *testing.T) {
+	cases := map[int]bool{
+		http.StatusMovedPermanently:    false,
+		http.StatusNotModified:         false,
+		http.StatusBadRequest:          false,
+		http.StatusUnauthorized:        false,
+		http.StatusNotFound:            false,
+		http.StatusRequestTimeout:      true,
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusServiceUnavailable:  true,
+		http.StatusBadGateway:          true,
+	}
+	for status, want := range cases {
+		err := &apiStatusError{StatusCode: status}
+		if got := isRetryable(err); got != want {
+			t.Errorf("isRetryable(%d) = %v, want %v", status, got, want)
+		}
+	}
+	if !isRetryable(errors.New("network down")) {
+		t.Error("isRetryable(network error) = false, want true")
+	}
+}
+
+func TestPairCommandRejectedAndExpired(t *testing.T) {
+	stubPairPollSleep(t)
+
+	cases := []struct {
+		name       string
+		statusCode int
+		resp       PairPollResponse
+		wantErr    string
+	}{
+		{
+			name:       "rejected",
+			statusCode: http.StatusForbidden,
+			resp:       PairPollResponse{Status: "rejected", Error: "approval denied"},
+			wantErr:    "pairing rejected: approval denied",
+		},
+		{
+			name:       "expired",
+			statusCode: http.StatusGone,
+			resp:       PairPollResponse{Status: "expired"},
+			wantErr:    "pairing expired",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case pairStartPath:
+					_ = json.NewEncoder(w).Encode(PairStartResponse{
+						PairingID:   "pair-1",
+						PairingCode: "PAIR-1234",
+						PollSecret:  "poll-secret",
+						ExpiresAt:   time.Now().Add(time.Minute),
+					})
+				case pairPollPath:
+					w.WriteHeader(tc.statusCode)
+					_ = json.NewEncoder(w).Encode(tc.resp)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			stateFile := filepath.Join(t.TempDir(), "agent.token")
+			code, _, stderr := captureCLIOutput(t, func() int {
+				return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile})
+			})
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("stderr = %q, want %q", stderr, tc.wantErr)
+			}
+			if _, err := os.Stat(stateFile); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("state file err = %v, want not-exist", err)
+			}
+		})
+	}
+}
+
+func TestEnrollCommandFromEnvToken(t *testing.T) {
+	t.Setenv("VULNFROG_ENROLL_TOKEN", "env-token")
+	want := EnrollResponse{HostID: "host-1", AgentToken: "agent-token-1", WorkspaceID: "ws-1"}
+	srv, requests := captureServer(t, http.StatusOK, want)
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"enroll", "--hub", srv.URL, "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "Enrolled host host-1 in workspace ws-1") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if strings.Contains(stderr, "--enroll") {
+		t.Errorf("stderr = %q, want no --enroll warning", stderr)
+	}
+	assertSavedToken(t, stateFile, "agent-token-1")
+
+	captured := <-requests
+	var sent EnrollRequest
+	if err := json.Unmarshal(captured.body, &sent); err != nil {
+		t.Fatalf("decode enroll request: %v", err)
+	}
+	if sent.EnrollmentToken != "env-token" {
+		t.Errorf("enrollment token = %q, want env-token", sent.EnrollmentToken)
+	}
+	if auth := captured.header.Get("Authorization"); auth != "" {
+		t.Errorf("Authorization = %q, want empty", auth)
+	}
+}
+
+func TestEnrollCommandFromStdin(t *testing.T) {
+	want := EnrollResponse{HostID: "host-1", AgentToken: "stdin-token-1", WorkspaceID: "ws-1"}
+	srv, requests := captureServer(t, http.StatusOK, want)
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	withStdin(t, "  stdin-secret \n")
+
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"enroll", "--hub", srv.URL, "--enroll-stdin", "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "Enrolled host host-1 in workspace ws-1") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if strings.Contains(stderr, "--enroll") {
+		t.Errorf("stderr = %q, want no --enroll warning", stderr)
+	}
+	assertSavedToken(t, stateFile, "stdin-token-1")
+
+	captured := <-requests
+	var sent EnrollRequest
+	if err := json.Unmarshal(captured.body, &sent); err != nil {
+		t.Fatalf("decode enroll request: %v", err)
+	}
+	if sent.EnrollmentToken != "stdin-secret" {
+		t.Errorf("enrollment token = %q, want stdin-secret", sent.EnrollmentToken)
+	}
+}
+
+func TestEnrollCommandWarnsForInlineToken(t *testing.T) {
+	want := EnrollResponse{HostID: "host-1", AgentToken: "cli-token-1", WorkspaceID: "ws-1"}
+	srv, requests := captureServer(t, http.StatusOK, want)
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"enroll", "--hub", srv.URL, "--enroll", "cli-secret", "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stderr, enrollFlagWarning) {
+		t.Errorf("stderr = %q, want %q", stderr, enrollFlagWarning)
+	}
+	if !strings.Contains(stdout, "Enrolled host host-1 in workspace ws-1") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	assertSavedToken(t, stateFile, "cli-token-1")
+
+	captured := <-requests
+	var sent EnrollRequest
+	if err := json.Unmarshal(captured.body, &sent); err != nil {
+		t.Fatalf("decode enroll request: %v", err)
+	}
+	if sent.EnrollmentToken != "cli-secret" {
+		t.Errorf("enrollment token = %q, want cli-secret", sent.EnrollmentToken)
+	}
+}
+
+func assertSavedToken(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := loadAgentToken(path)
+	if err != nil {
+		t.Fatalf("loadAgentToken() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("saved token = %q, want %q", got, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat token file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("token file mode = %o, want 600", perm)
+	}
+}
+
+func TestScanFlagsFimPathAliasAndTags(t *testing.T) {
+	fs, sv := newScanFlagSet()
+	if err := fs.Parse([]string{
+		"--fim-paths", "/etc/a.conf",
+		"--fim-path", "/opt/b.conf",
+		"--tag", "env=prod",
+		"--tag", "role = web",
+	}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if want := []string{"/etc/a.conf", "/opt/b.conf"}; !reflect.DeepEqual([]string(sv.fimPaths), want) {
+		t.Errorf("FIM paths = %v, want %v", sv.fimPaths, want)
+	}
+	wantTags := map[string]string{"env": "prod", "role": "web"}
+	if !reflect.DeepEqual(sv.tags.values, wantTags) {
+		t.Errorf("tags = %v, want %v", sv.tags.values, wantTags)
+	}
+}
+
+func TestRunFlagsFimPathAliasAndTags(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse([]string{
+		"--fim-paths", "/etc/a.conf",
+		"--fim-path", "/opt/b.conf",
+		"--tag", "env=prod",
+		"--tag", "role=web",
+	}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.Tags = map[string]string{"region": "eu"}
+	rv.apply(fs, &cfg)
+	if want := []string{"/etc/a.conf", "/opt/b.conf"}; !reflect.DeepEqual(cfg.FIMPaths, want) {
+		t.Errorf("FIMPaths = %v, want %v", cfg.FIMPaths, want)
+	}
+	wantTags := map[string]string{"region": "eu", "env": "prod", "role": "web"}
+	if !reflect.DeepEqual(cfg.Tags, wantTags) {
+		t.Errorf("Tags = %v, want %v", cfg.Tags, wantTags)
+	}
+}
+
 func TestShipRuntimeEvents(t *testing.T) {
 	events := testRuntimeEvents()
 

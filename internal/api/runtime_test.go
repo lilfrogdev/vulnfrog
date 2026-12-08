@@ -162,11 +162,11 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 	}
 	sort.Strings(tables)
 	wantTables := []string{
-		"alert_channels", "alert_events", "api_keys", "drift_events", "enrollment_tokens",
-		"findings", "hosts", "inventory_containers", "inventory_packages", "inventory_services",
+		"agent_wakeups", "alert_channels", "alert_events", "api_keys", "drift_events", "enrollment_tokens",
+		"findings", "host_pairings", "hosts", "inventory_containers", "inventory_packages", "inventory_services",
 		"oauth_auth_codes", "oauth_clients", "oauth_device_codes", "oauth_tokens",
 		"policies", "posture_history", "schema_migrations", "snapshots", "suppressions",
-		"users", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
+		"users", "wakeup_events", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
 	}
 	if !reflect.DeepEqual(tables, wantTables) {
 		t.Fatalf("sqlite tables = %v, want %v", tables, wantTables)

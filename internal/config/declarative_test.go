@@ -1,0 +1,486 @@
+package config
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+)
+
+func openDeclarativeStore(t *testing.T) *sqlite.SQLiteStore {
+	t.Helper()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func assertReconcileReport(t *testing.T, report *ReconcileReport) {
+	t.Helper()
+	want := ReconcileReport{
+		WorkspacesEnsured:     1,
+		PoliciesApplied:       1,
+		RolesReconciled:       1,
+		AlertChannelsUpserted: 1,
+		WakeupsUpserted:       2,
+	}
+	if *report != want {
+		t.Fatalf("report = %+v, want %+v", *report, want)
+	}
+}
+
+func countWorkspaceName(t *testing.T, st *sqlite.SQLiteStore, name string) int {
+	t.Helper()
+	workspaces, err := st.ListWorkspaces(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ws := range workspaces {
+		if ws.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func TestReconcileDeclarativeEndToEnd(t *testing.T) {
+	t.Setenv("PAGERDUTY_ROUTING_KEY", "pd-routing-key")
+	t.Setenv("OPENCLAW_TOKEN", "openclaw-token")
+	t.Setenv("HERMES_SECRET", "hermes-secret")
+
+	body := `
+hub:
+  session_secret: "local-secret"
+declarative:
+  workspaces:
+    - name: "Acme"
+      policy:
+        min_alert_severity: "medium"
+        alert_cooldown_minutes: 15
+        cert_warn_days: 21
+        cert_high_days: 10
+        heartbeat_offline_mins: 7
+        enable_osv: false
+        fedramp_mode: true
+        compliance_baseline: "fedramp_moderate"
+        runtime_allowlist:
+          - " /usr/bin/bash "
+          - "/usr/bin/bash"
+          - ""
+          - "/usr/bin/curl"
+  roles:
+    - workspace: "Acme"
+      name: "responder"
+      description: "Incident responders"
+      permissions:
+        - "hosts:read"
+        - "findings:read"
+        - "hosts:read"
+  alert_channels:
+    - workspace: "Acme"
+      name: "PagerDuty"
+      type: "pagerduty"
+      min_severity: "critical"
+      config:
+        routing_key: "${PAGERDUTY_ROUTING_KEY}"
+  wakeups:
+    - workspace: "Acme"
+      name: "OpenClaw"
+      target_type: "openclaw"
+      include_mcp_token: true
+      min_severity: "high"
+      events: ["runtime_detection"]
+      config:
+        url: "https://openclaw.example.com/hooks/agent"
+        token: "${OPENCLAW_TOKEN}"
+    - workspace: "Acme"
+      name: "Hermes"
+      target_type: "hermes"
+      min_severity: "high"
+      config:
+        url: "https://hermes.example.com/hook"
+        secret: "${HERMES_SECRET}"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatalf("load hub config: %v", err)
+	}
+	if cfg.SessionSecret != "local-secret" {
+		t.Fatalf("SessionSecret = %q, want local-secret", cfg.SessionSecret)
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+
+	report, err := ReconcileDeclarative(ctx, st, cfg.Declarative)
+	if err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	assertReconcileReport(t, report)
+
+	ws, err := st.GetWorkspaceByName(ctx, "Acme")
+	if err != nil {
+		t.Fatalf("get workspace: %v", err)
+	}
+	if ws.ID != "ws_acme" {
+		t.Fatalf("workspace id = %q, want ws_acme", ws.ID)
+	}
+
+	policy, err := st.GetPolicy(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if policy.MinAlertSeverity != models.SeverityMedium ||
+		policy.AlertCooldownMinutes != 15 ||
+		policy.CertWarnDays != 21 ||
+		policy.CertHighDays != 10 ||
+		policy.HeartbeatOfflineMins != 7 ||
+		policy.EnableOSV ||
+		!policy.FedRAMPMode ||
+		policy.ComplianceBaseline != models.BaselineFedRAMPModerate {
+		t.Fatalf("unexpected policy: %+v", *policy)
+	}
+	if want := []string{"/usr/bin/bash", "/usr/bin/curl"}; !slices.Equal(policy.RuntimeAllowlist, want) {
+		t.Fatalf("runtime allowlist = %v, want %v", policy.RuntimeAllowlist, want)
+	}
+
+	role, err := st.GetWorkspaceRoleByName(ctx, ws.ID, "responder")
+	if err != nil {
+		t.Fatalf("get role: %v", err)
+	}
+	if role.Description != "Incident responders" {
+		t.Errorf("role description = %q", role.Description)
+	}
+	if want := []string{"findings:read", "hosts:read"}; !slices.Equal(role.Permissions, want) {
+		t.Errorf("role permissions = %v, want %v", role.Permissions, want)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("list alert channels: %v", err)
+	}
+	if len(channels) != 1 {
+		t.Fatalf("alert channels = %d, want 1", len(channels))
+	}
+	if channels[0].Type != models.AlertChannelPagerDuty ||
+		channels[0].MinSeverity != models.SeverityCritical ||
+		!channels[0].Enabled {
+		t.Errorf("unexpected alert channel: %+v", channels[0])
+	}
+	if got := channels[0].Config["routing_key"]; got != "pd-routing-key" {
+		t.Errorf("routing_key = %q, want expanded key", got)
+	}
+
+	wakeupList, err := st.ListAgentWakeups(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("list wakeups: %v", err)
+	}
+	if len(wakeupList) != 2 {
+		t.Fatalf("wakeups = %d, want 2", len(wakeupList))
+	}
+	openClaw := findWakeupByName(wakeupList, "OpenClaw")
+	if openClaw == nil {
+		t.Fatal("OpenClaw wakeup not found")
+	}
+	if openClaw.TargetType != models.WakeupTargetOpenClaw ||
+		!openClaw.IncludeMCPToken ||
+		openClaw.MinSeverity != models.SeverityHigh ||
+		openClaw.CooldownMinutes != 30 ||
+		openClaw.MaxPerHour != 10 ||
+		!openClaw.Enabled {
+		t.Errorf("unexpected OpenClaw wakeup: %+v", *openClaw)
+	}
+	if got := openClaw.Config["token"]; got != "openclaw-token" {
+		t.Errorf("OpenClaw token = %q, want expanded token", got)
+	}
+	if want := []string{models.WakeupEventRuntimeDetection}; !slices.Equal(openClaw.Events, want) {
+		t.Errorf("OpenClaw events = %v, want %v", openClaw.Events, want)
+	}
+
+	hermes := findWakeupByName(wakeupList, "Hermes")
+	if hermes == nil {
+		t.Fatal("Hermes wakeup not found")
+	}
+	if hermes.TargetType != models.WakeupTargetHermes || hermes.IncludeMCPToken {
+		t.Errorf("unexpected Hermes wakeup: %+v", *hermes)
+	}
+	if got := hermes.Config["secret"]; got != "hermes-secret" {
+		t.Errorf("Hermes secret = %q, want expanded secret", got)
+	}
+
+	firstRoleID := role.ID
+	firstChannelID := channels[0].ID
+	firstOpenClawID := openClaw.ID
+	firstHermesID := hermes.ID
+
+	report, err = ReconcileDeclarative(ctx, st, cfg.Declarative)
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	assertReconcileReport(t, report)
+
+	if got := countWorkspaceName(t, st, "Acme"); got != 1 {
+		t.Fatalf("Acme workspaces = %d, want 1", got)
+	}
+	ws2, err := st.GetWorkspaceByName(ctx, "Acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws2.ID != ws.ID {
+		t.Errorf("workspace id changed: %q -> %q", ws.ID, ws2.ID)
+	}
+
+	roles, err := st.ListWorkspaceRoles(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responderCount := 0
+	for _, r := range roles {
+		if r.Name == "responder" {
+			responderCount++
+		}
+	}
+	if responderCount != 1 {
+		t.Fatalf("responder roles = %d, want 1", responderCount)
+	}
+	role2, err := st.GetWorkspaceRoleByName(ctx, ws.ID, "responder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role2.ID != firstRoleID {
+		t.Errorf("role id changed: %q -> %q", firstRoleID, role2.ID)
+	}
+
+	channels2, err := st.ListAlertChannels(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(channels2) != 1 || channels2[0].ID != firstChannelID {
+		t.Fatalf("alert channel not idempotent: %+v", channels2)
+	}
+	if got := channels2[0].Config["routing_key"]; got != "pd-routing-key" {
+		t.Errorf("routing_key after second reconcile = %q", got)
+	}
+
+	wakeups2, err := st.ListAgentWakeups(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wakeups2) != 2 {
+		t.Fatalf("wakeups after second reconcile = %d, want 2", len(wakeups2))
+	}
+	if got := findWakeupByName(wakeups2, "OpenClaw"); got == nil || got.ID != firstOpenClawID {
+		t.Errorf("OpenClaw wakeup not idempotent: %+v", got)
+	}
+	if got := findWakeupByName(wakeups2, "Hermes"); got == nil || got.ID != firstHermesID {
+		t.Errorf("Hermes wakeup not idempotent: %+v", got)
+	}
+}
+
+func TestReconcileDeclarativeRoleUpdateIsIdempotent(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+
+	decl := DeclarativeConfig{
+		Roles: []DeclarativeRole{{
+			Name:        "responder",
+			Description: "Incident responders",
+			Permissions: []string{"hosts:read", "findings:read"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	role, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get role: %v", err)
+	}
+
+	decl.Roles[0].Description = "Updated responders"
+	decl.Roles[0].Permissions = []string{"findings:read"}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	updated, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get updated role: %v", err)
+	}
+	if updated.ID != role.ID {
+		t.Fatalf("role id changed: %q -> %q", role.ID, updated.ID)
+	}
+	if updated.Description != "Updated responders" {
+		t.Errorf("description = %q, want updated value", updated.Description)
+	}
+	if want := []string{"findings:read"}; !slices.Equal(updated.Permissions, want) {
+		t.Errorf("permissions = %v, want %v", updated.Permissions, want)
+	}
+
+	roles, err := st.ListWorkspaceRoles(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range roles {
+		if r.Name == "responder" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("responder roles = %d, want 1", n)
+	}
+}
+
+func TestReconcileDeclarativeValidationErrors(t *testing.T) {
+	cases := map[string]DeclarativeConfig{
+		"invalid_channel_type": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name: "Bad",
+				Type: "carrier_pigeon",
+			}},
+		},
+		"reserved_system_role": {
+			Roles: []DeclarativeRole{{
+				Name:        "admin",
+				Permissions: []string{"hosts:read"},
+			}},
+		},
+		"ssrf_metadata_wakeup": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "Bad",
+				TargetType: "hermes",
+				Config:     map[string]string{"url": "http://169.254.169.254/latest"},
+			}},
+		},
+	}
+	for name, decl := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openDeclarativeStore(t)
+			if _, err := ReconcileDeclarative(context.Background(), st, decl); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestReconcileDeclarativeValidationFailureWritesNothing(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")},
+		}},
+		Roles: []DeclarativeRole{{
+			Workspace:   "Acme",
+			Name:        "responder",
+			Permissions: []string{"hosts:read"},
+		}},
+		AlertChannels: []DeclarativeAlertChannel{{
+			Workspace: "Acme",
+			Name:      "PagerDuty",
+			Type:      "pagerduty",
+			Config:    map[string]string{"routing_key": "pd-key"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Workspace:  "Acme",
+			Name:       "Bad",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "http://169.254.169.254/latest"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
+		t.Fatal("expected validation error")
+	}
+
+	if got := countWorkspaceName(t, st, "Acme"); got != 0 {
+		t.Fatalf("Acme workspaces = %d, want 0", got)
+	}
+	if _, err := st.GetPolicy(ctx, "ws_acme"); !errors.Is(err, models.ErrNotFound) {
+		t.Fatalf("policy lookup error = %v, want ErrNotFound", err)
+	}
+	roles, err := st.ListWorkspaceRoles(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range roles {
+		if role.Name == "responder" {
+			t.Fatalf("role responder was written despite validation failure")
+		}
+	}
+	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(channels) != 0 {
+		t.Fatalf("alert channels = %d, want 0", len(channels))
+	}
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wakeups) != 0 {
+		t.Fatalf("wakeups = %d, want 0", len(wakeups))
+	}
+}
+
+func TestReconcileDeclarativePreservesSecretsWhenUnset(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "PagerDuty",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": "pd-secret"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Hermes",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+
+	decl.AlertChannels[0].Config = map[string]string{"routing_key": ""}
+	decl.Wakeups[0].Config = map[string]string{"url": "https://hermes.example.com/hook", "secret": ""}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := findAlertChannelByName(channels, "PagerDuty")
+	if channel == nil {
+		t.Fatal("PagerDuty channel not found")
+	}
+	if got := channel.Config["routing_key"]; got != "pd-secret" {
+		t.Errorf("routing_key = %q, want preserved secret", got)
+	}
+
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hermes := findWakeupByName(wakeups, "Hermes")
+	if hermes == nil {
+		t.Fatal("Hermes wakeup not found")
+	}
+	if got := hermes.Config["secret"]; got != "hermes-secret" {
+		t.Errorf("secret = %q, want preserved secret", got)
+	}
+}
+
+func strPtr(s string) *string {
+	return &s
+}

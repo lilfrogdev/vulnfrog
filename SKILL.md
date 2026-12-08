@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), read-only file integrity (FIM) baselines, and opt-in Linux CO-RE eBPF runtime detection telemetry (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections); export POA&M; manage suppressions, alert channels, policies, and one-time host enrollment tokens; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), read-only file integrity (FIM) baselines, and opt-in Linux CO-RE eBPF runtime detection telemetry (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -36,8 +36,8 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
-- **API-key fallback.** Mint a scoped key with `vulnfrog-hub init` or
-  `vulnfrog-hub key create --name <name> --scopes read,write` and send
+- **API-key fallback.** Mint a scoped key with `vulnfrog hub init` or
+  `vulnfrog hub key create --name <name> --scopes read,write` and send
   `Authorization: Bearer <API_KEY>`. `--scopes` accepts legacy scopes (`read`,
   `write`, `admin`) or granular permissions such as
   `hosts:read,findings:suppress,compliance:export`. Never use a host agent token.
@@ -114,13 +114,18 @@ history, logs, and committed files.
 
 ## Companion CLI
 
-`vulnfrog` is the first-class terminal client for the same headless hub. It signs
-in with the OAuth 2.1 device flow (or `--key` for CI), uses the authenticated
-REST API, saves config at `~/.config/vulnfrog/config.yaml` with `0600`
-permissions, supports a global `--workspace <id|name>` flag, and supports
-`--json` on read commands:
+`vulnfrog` is the single operator binary for both the headless hub and the
+terminal client. It signs in with the OAuth 2.1 device flow (or `--key` for CI),
+uses the authenticated REST API, saves config at `~/.config/vulnfrog/config.yaml`
+with `0600` permissions, supports a global `--workspace <id|name>` flag, and
+supports `--json` on read commands:
 
 ```bash
+vulnfrog serve --config /etc/vulnfrog/hub.yaml     # run the hub server
+vulnfrog hub init --email ops@example.com          # headless bootstrap
+vulnfrog hub key create --name ci-read --scopes read
+vulnfrog hub workspace create --name staging --slug staging
+vulnfrog hub auth approve <USER-CODE>              # headless device approval
 vulnfrog login https://vulnfrog.example.com        # OAuth 2.1 device flow
 vulnfrog status
 vulnfrog workspace list
@@ -134,13 +139,19 @@ vulnfrog triage CVE-2024-6387
 vulnfrog compliance summary
 vulnfrog compliance poam --out poam.csv
 vulnfrog compliance oscal --out oscal.json
+vulnfrog enroll pending
+vulnfrog enroll approve PAIR-7K4M
+vulnfrog alert create --name pager --type pagerduty --routing-key "$PD_KEY" --min-severity high
+vulnfrog wakeup create --name soc --type openclaw --target-url https://openclaw.example.com \
+  --token "$OPENCLAW_TOKEN" --agent-id soc --include-mcp-token --min-severity high
 vulnfrog report --out report.html
 ```
 
-For CI or a machine without browser access, save a scoped key instead
+The legacy `vulnfrog-hub` name still routes through the same binary via
+`argv[0]`. For CI or a machine without browser access, save a scoped key instead
 (`vulnfrog login --url https://vulnfrog.example.com --key "$VULNFROG_API_KEY"`)
 or approve the device code headlessly on the hub with
-`vulnfrog-hub auth approve <USER-CODE>`. Use the CLI for a fast human-readable
+`vulnfrog hub auth approve <USER-CODE>`. Use the CLI for a fast human-readable
 view or scripted evidence collection; the MCP tools below expose the same posture
 model to agents.
 
@@ -183,10 +194,17 @@ model to agents.
 | `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
 | `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
-| `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, and webhook channels | none |
+| `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
 | `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
 | `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, and runtime allowlist | none |
 | `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `runtime_allowlist?` (replaces the list) |
+| `list_pending_pairings` | `hosts:read` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
+| `approve_pairing` | `hosts:enroll` | Approve a zero-secret pairing request and register the host in the calling workspace | `code` (`PAIR-XXXX` or pairing ID) |
+| `reject_pairing` | `hosts:enroll` | Reject a pending pairing request | `code` |
+| `list_wakeups` | `alerts:read` | List OpenClaw, Hermes, and agent-webhook wakeups with secrets masked | none |
+| `upsert_wakeup` | `alerts:write` | Create or update an external agent wakeup | `id?`, `name`, `target_type`, `enabled?`, `min_severity?`, `events?`, `cooldown_minutes?`, `max_per_hour?`, `include_mcp_token?`, `config` |
+| `delete_wakeup` | `alerts:write` | Delete a wakeup by ID | `id` |
+| `test_wakeup` | `alerts:write` | Send a test wakeup and return the delivery result (mints a read-only MCP token when configured) | `id` |
 | `list_workspaces` | authenticated | Workspaces visible to the caller with role, permissions, and host counts | none |
 | `list_roles` | `members:read` | System and custom roles with their granular permissions | none |
 | `list_members` | `members:read` | Workspace members with roles and permissions | none |
@@ -199,11 +217,12 @@ Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 23 tools: 18 read-only and 5 write. `query_security_logs`,
-`get_fim_status`, `get_runtime_summary`, and `query_runtime_events` are
-read-only; the write surface is enrollment, suppressions, alert channels, and
-policy. Legacy `read`, `write`, and `admin` scopes are still accepted and expand
-to the granular permissions above (`write` includes read).
+The server exposes 30 tools: 20 read-only and 10 write. `query_security_logs`,
+`get_fim_status`, `get_runtime_summary`, `query_runtime_events`,
+`list_pending_pairings`, and `list_wakeups` are read-only; the write surface is
+enrollment/pairing approval, suppressions, alert channels, wakeups, and policy.
+Legacy `read`, `write`, and `admin` scopes are still accepted and expand to the
+granular permissions above (`write` includes read).
 
 ## Triage workflow
 
@@ -441,26 +460,56 @@ events, say so — never report "no compromise" from missing telemetry.
 - Do not mass-upgrade a production host without explicit approval; note
   no-fix findings as residual risk.
 
-## Enrollment
+## Enrollment and pairing
 
-Call `create_enrollment_token` only when the user explicitly wants to add a
-host. Use a descriptive `label` and the shortest practical TTL. It returns a
-one-time token plus an `install_command` of the form
-`curl -fsSL <hub>/install.sh | sudo sh -s -- --enroll <token>`; run it as root on
-the new host. The raw token is returned once; hand it to the user through a
-secure channel, do not print it in logs or commit it, and do not reuse it after
-enrollment.
+Onboard hosts with one of two gold-standard modes:
 
-A host agent token is scoped to one host and is not interchangeable with a
-user's API key. Never use an agent token for MCP access.
+- **Zero-secret pairing (default).** Ask the operator to run
+  `vulnfrog-agent pair --hub <url> --state-file <path>` on the host. The agent
+  prints a `PAIR-XXXX` code and polls. Call `list_pending_pairings` to show the
+  queue, then `approve_pairing` (or `reject_pairing`) with the code. Approving
+  registers the host in the calling workspace and the agent writes a `0600`
+  `vfa_` token. Pairing requests expire after 15 minutes. The operator can do
+  the same from the CLI with `vulnfrog enroll pending|approve|reject`.
+- **One-time enrollment token (automation).** Call `create_enrollment_token` only
+  when the user explicitly wants a token, with a descriptive `label` and the
+  shortest practical TTL (default 15 minutes, max 168 hours). It returns a
+  one-time token plus `/install.sh` commands for both
+  `VULNFROG_ENROLL_TOKEN` / `--enroll-stdin` and `--pair`. The raw token is
+  returned once; hand it to the user through a secure channel, do not print it
+  in logs or commit it, and do not reuse it after enrollment.
 
-## Alerts and policy
+The installer verifies the agent binary against `SHA256SUMS` by default, writes
+`agent.yaml` with `0600`, and supports `--enable-logs`, `--enable-ebpf`,
+`--fim-path`, and `--tag`. A host agent token is scoped to one host and is not
+interchangeable with a user's API key. Never use an agent token for MCP access.
+
+## Alerts, PagerDuty, and agent wakeups
 
 - Use `list_alert_channels` before creating a channel, and avoid duplicates.
 - For `upsert_alert_channel`, supply the required `name`, `type`, `enabled`,
-  `min_severity`, and channel-specific `config`; pass `id` to update.
+  `min_severity`, and channel-specific `config`; pass `id` to update. Types are
+  `discord`, `slack`, `telegram`, `email`, `pagerduty`, and `webhook`.
+- PagerDuty uses Events API v2: config needs `routing_key` and optionally
+  `endpoint` (default `https://events.pagerduty.com/v2/enqueue`). The hub sends
+  `event_action: "trigger"`, the finding fingerprint as `dedup_key`, and host,
+  rule, controls, and remediation in `payload.custom_details`. Pair it with
+  `vulnfrog alert create|list|delete|test|history` on the CLI.
+- External agent wakeups (`list_wakeups`, `upsert_wakeup`, `delete_wakeup`,
+  `test_wakeup`) deliver a structured brief to `openclaw`, `hermes`, or an
+  `agent_webhook`. The hub holds no LLM key. Set `cooldown_minutes` and
+  `max_per_hour` to prevent duplicate and storm deliveries; `include_mcp_token:
+  true` mints a 15-minute, single-workspace, read-only `vfo_` MCP token so the
+  woken agent can investigate but not mutate. `test_wakeup` sends a real test
+  delivery. The CLI equivalents are `vulnfrog wakeup
+  list|create|delete|test|history`.
+- Trigger events are `runtime_detection`, `attack_path`, `fim_change`,
+  `kev_cve`, and `finding_opened` (the default set). Wakeup `config` accepts
+  `url`, `token`/`secret`, OpenClaw `agent_id`/`wake_mode`/`endpoint_mode`/
+  `deliver`, and `prompt_template`.
 - Keep `min_alert_severity` at `high` or stricter unless the user asks for more
-  volume.
+  volume. A woken agent's MCP token is read-only and pinned to one workspace;
+  never treat it as an operator credential.
 - Keep OSV enabled if CVE correlation is part of the workflow. Changing policy
   affects the whole workspace; say so before calling `update_policy`.
 - `fedramp_mode` applies FedRAMP ConMon SLAs workspace-wide, and

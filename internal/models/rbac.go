@@ -127,6 +127,10 @@ func AllPermissions() []string {
 	return out
 }
 
+func ReadOnlyPermissions() []string {
+	return sortedCopy(readPermissions)
+}
+
 func ValidPermission(perm string) bool {
 	return contains(permissionCatalog, perm)
 }

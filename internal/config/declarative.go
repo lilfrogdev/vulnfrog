@@ -1,0 +1,868 @@
+package config
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+// DeclarativeStore is the subset of store.Store used by ReconcileDeclarative.
+type DeclarativeStore interface {
+	EnsureWorkspace(ctx context.Context, ws models.Workspace) error
+	GetWorkspace(ctx context.Context, workspaceID string) (*models.Workspace, error)
+	GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error)
+	GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error)
+	UpsertPolicy(ctx context.Context, policy models.Policy) error
+	CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
+	UpdateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
+	GetWorkspaceRoleByName(ctx context.Context, workspaceID, name string) (*models.WorkspaceRole, error)
+	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error
+	ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error)
+	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
+	ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error)
+}
+
+type DeclarativeConfig struct {
+	Workspaces    []DeclarativeWorkspace    `yaml:"workspaces"`
+	Roles         []DeclarativeRole         `yaml:"roles"`
+	AlertChannels []DeclarativeAlertChannel `yaml:"alert_channels"`
+	Wakeups       []DeclarativeWakeup       `yaml:"wakeups"`
+}
+
+type DeclarativeWorkspace struct {
+	ID     string             `yaml:"id"`
+	Slug   string             `yaml:"slug"`
+	Name   string             `yaml:"name"`
+	Policy *DeclarativePolicy `yaml:"policy"`
+}
+
+type DeclarativePolicy struct {
+	MinAlertSeverity     *string   `yaml:"min_alert_severity"`
+	AlertCooldownMinutes *int      `yaml:"alert_cooldown_minutes"`
+	CertWarnDays         *int      `yaml:"cert_warn_days"`
+	CertHighDays         *int      `yaml:"cert_high_days"`
+	HeartbeatOfflineMins *int      `yaml:"heartbeat_offline_mins"`
+	EnableOSV            *bool     `yaml:"enable_osv"`
+	FedRAMPMode          *bool     `yaml:"fedramp_mode"`
+	ComplianceBaseline   *string   `yaml:"compliance_baseline"`
+	RuntimeAllowlist     *[]string `yaml:"runtime_allowlist"`
+}
+
+type DeclarativeRole struct {
+	Workspace   string   `yaml:"workspace"`
+	Name        string   `yaml:"name"`
+	Description string   `yaml:"description"`
+	Permissions []string `yaml:"permissions"`
+}
+
+type DeclarativeAlertChannel struct {
+	Workspace   string            `yaml:"workspace"`
+	Name        string            `yaml:"name"`
+	Type        string            `yaml:"type"`
+	Enabled     *bool             `yaml:"enabled"`
+	MinSeverity string            `yaml:"min_severity"`
+	Config      map[string]string `yaml:"config"`
+}
+
+type DeclarativeWakeup struct {
+	Workspace       string            `yaml:"workspace"`
+	Name            string            `yaml:"name"`
+	TargetType      string            `yaml:"target_type"`
+	Enabled         *bool             `yaml:"enabled"`
+	MinSeverity     string            `yaml:"min_severity"`
+	Events          []string          `yaml:"events"`
+	CooldownMinutes *int              `yaml:"cooldown_minutes"`
+	MaxPerHour      *int              `yaml:"max_per_hour"`
+	IncludeMCPToken *bool             `yaml:"include_mcp_token"`
+	Config          map[string]string `yaml:"config"`
+}
+
+type ReconcileReport struct {
+	WorkspacesEnsured     int
+	PoliciesApplied       int
+	RolesReconciled       int
+	AlertChannelsUpserted int
+	WakeupsUpserted       int
+}
+
+var declarativeSlugRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+type plannedWorkspace struct {
+	id     string
+	name   string
+	policy *models.Policy
+}
+
+type plannedRole struct {
+	workspaceID string
+	name        string
+	description string
+	permissions []string
+	existing    *models.WorkspaceRole
+}
+
+type plannedChannel struct {
+	workspaceID string
+	name        string
+	channelType models.AlertChannelType
+	enabled     bool
+	minSeverity models.Severity
+	config      map[string]string
+	existing    *models.AlertChannel
+}
+
+type plannedWakeup struct {
+	model    models.AgentWakeup
+	existing *models.AgentWakeup
+}
+
+type reconcilePlan struct {
+	workspaces []plannedWorkspace
+	roles      []plannedRole
+	channels   []plannedChannel
+	wakeups    []plannedWakeup
+}
+
+func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig) (*ReconcileReport, error) {
+	plan, err := planDeclarative(ctx, st, decl)
+	if err != nil {
+		return &ReconcileReport{}, err
+	}
+
+	report := &ReconcileReport{}
+
+	for _, ws := range plan.workspaces {
+		if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws.id, Name: ws.name}); err != nil {
+			return report, err
+		}
+		report.WorkspacesEnsured++
+		if ws.policy != nil {
+			if err := st.UpsertPolicy(ctx, *ws.policy); err != nil {
+				return report, err
+			}
+			report.PoliciesApplied++
+		}
+	}
+
+	for _, role := range plan.roles {
+		now := time.Now().UTC()
+		var err error
+		if role.existing != nil {
+			err = st.UpdateWorkspaceRole(ctx, models.WorkspaceRole{
+				ID:          role.existing.ID,
+				WorkspaceID: role.workspaceID,
+				Name:        role.name,
+				Description: role.description,
+				Permissions: role.permissions,
+				CreatedAt:   role.existing.CreatedAt,
+				UpdatedAt:   now,
+			})
+		} else {
+			err = st.CreateWorkspaceRole(ctx, models.WorkspaceRole{
+				ID:          id.New("rol"),
+				WorkspaceID: role.workspaceID,
+				Name:        role.name,
+				Description: role.description,
+				Permissions: role.permissions,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			})
+		}
+		if err != nil {
+			return report, err
+		}
+		report.RolesReconciled++
+	}
+
+	for _, ch := range plan.channels {
+		chID := id.New("ach")
+		var createdAt time.Time
+		config := ch.config
+		if ch.existing != nil {
+			chID = ch.existing.ID
+			createdAt = ch.existing.CreatedAt
+			config = mergePreservingDeclarativeSecrets(config, ch.existing.Config)
+		}
+		if err := st.UpsertAlertChannel(ctx, models.AlertChannel{
+			ID:          chID,
+			WorkspaceID: ch.workspaceID,
+			Name:        ch.name,
+			Type:        ch.channelType,
+			Enabled:     ch.enabled,
+			MinSeverity: ch.minSeverity,
+			Config:      config,
+			CreatedAt:   createdAt,
+			UpdatedAt:   time.Now().UTC(),
+		}); err != nil {
+			return report, err
+		}
+		report.AlertChannelsUpserted++
+	}
+
+	for _, w := range plan.wakeups {
+		model := w.model
+		model.ID = id.New("wkp")
+		if w.existing != nil {
+			model.ID = w.existing.ID
+			model.CreatedAt = w.existing.CreatedAt
+			model.Config = mergePreservingDeclarativeSecrets(model.Config, w.existing.Config)
+		}
+		model.UpdatedAt = time.Now().UTC()
+		if err := st.UpsertAgentWakeup(ctx, model); err != nil {
+			return report, err
+		}
+		report.WakeupsUpserted++
+	}
+
+	return report, nil
+}
+
+func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig) (*reconcilePlan, error) {
+	plan := &reconcilePlan{}
+	declared := map[string]string{}
+
+	for _, ws := range decl.Workspaces {
+		wsID, name, err := resolveDeclarativeWorkspace(ctx, st, ws)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range []string{wsID, name, ws.Slug} {
+			key = strings.ToLower(strings.TrimSpace(key))
+			if key == "" {
+				continue
+			}
+			if _, ok := declared[key]; !ok {
+				declared[key] = wsID
+			}
+		}
+		planned := plannedWorkspace{id: wsID, name: name}
+		if ws.Policy != nil {
+			policy, err := loadPolicy(ctx, st, wsID)
+			if err != nil {
+				return nil, err
+			}
+			if err := applyDeclarativePolicy(&policy, ws.Policy); err != nil {
+				return nil, err
+			}
+			planned.policy = &policy
+		}
+		plan.workspaces = append(plan.workspaces, planned)
+	}
+
+	for _, role := range decl.Roles {
+		wsID, err := resolveDeclarativeWorkspaceRef(ctx, st, role.Workspace, declared)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(role.Name)
+		if name == "" {
+			return nil, errors.New("declarative role: name is required")
+		}
+		if _, reserved := models.SystemRolePermissions(name); reserved {
+			return nil, fmt.Errorf("declarative role: %q is a reserved system role", name)
+		}
+		perms, err := models.NormalizePermissions(role.Permissions)
+		if err != nil {
+			return nil, err
+		}
+		if len(perms) == 0 {
+			return nil, fmt.Errorf("declarative role %q: at least one permission is required", name)
+		}
+		existing, err := st.GetWorkspaceRoleByName(ctx, wsID, name)
+		if err != nil && !errors.Is(err, models.ErrNotFound) {
+			return nil, err
+		}
+		if errors.Is(err, models.ErrNotFound) {
+			existing = nil
+		}
+		plan.roles = append(plan.roles, plannedRole{
+			workspaceID: wsID,
+			name:        name,
+			description: role.Description,
+			permissions: perms,
+			existing:    existing,
+		})
+	}
+
+	for _, ch := range decl.AlertChannels {
+		wsID, err := resolveDeclarativeWorkspaceRef(ctx, st, ch.Workspace, declared)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(ch.Name)
+		if name == "" {
+			return nil, errors.New("declarative alert channel: name is required")
+		}
+		channelType := models.AlertChannelType(strings.ToLower(strings.TrimSpace(ch.Type)))
+		if !validAlertChannelType(channelType) {
+			return nil, fmt.Errorf("declarative alert channel %q: invalid type %q", name, ch.Type)
+		}
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(ch.MinSeverity)))
+		if severity == "" {
+			severity = models.SeverityHigh
+		}
+		if models.SeverityRank(severity) == 0 {
+			return nil, fmt.Errorf("declarative alert channel %q: invalid min_severity %q", name, ch.MinSeverity)
+		}
+		enabled := true
+		if ch.Enabled != nil {
+			enabled = *ch.Enabled
+		}
+		channels, err := st.ListAlertChannels(ctx, wsID)
+		if err != nil {
+			return nil, err
+		}
+		plan.channels = append(plan.channels, plannedChannel{
+			workspaceID: wsID,
+			name:        name,
+			channelType: channelType,
+			enabled:     enabled,
+			minSeverity: severity,
+			config:      cloneStringMap(ch.Config),
+			existing:    findAlertChannelByName(channels, name),
+		})
+	}
+
+	for _, w := range decl.Wakeups {
+		wsID, err := resolveDeclarativeWorkspaceRef(ctx, st, w.Workspace, declared)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(w.Name)
+		if name == "" {
+			return nil, errors.New("declarative wakeup: name is required")
+		}
+		enabled := true
+		if w.Enabled != nil {
+			enabled = *w.Enabled
+		}
+		minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(w.MinSeverity)))
+		if minSeverity == "" {
+			minSeverity = models.SeverityHigh
+		}
+		cooldown := declarativeDefaultCooldownMinutes
+		if w.CooldownMinutes != nil {
+			cooldown = *w.CooldownMinutes
+		}
+		maxPerHour := declarativeDefaultMaxPerHour
+		if w.MaxPerHour != nil {
+			maxPerHour = *w.MaxPerHour
+		}
+		includeMCPToken := false
+		if w.IncludeMCPToken != nil {
+			includeMCPToken = *w.IncludeMCPToken
+		}
+		model := models.AgentWakeup{
+			WorkspaceID:     wsID,
+			Name:            name,
+			TargetType:      models.WakeupTargetType(w.TargetType),
+			Enabled:         enabled,
+			MinSeverity:     minSeverity,
+			Events:          append([]string(nil), w.Events...),
+			CooldownMinutes: cooldown,
+			MaxPerHour:      maxPerHour,
+			IncludeMCPToken: includeMCPToken,
+			Config:          cloneStringMap(w.Config),
+		}
+		if err := validateDeclarativeWakeup(&model); err != nil {
+			return nil, err
+		}
+		existingWakeups, err := st.ListAgentWakeups(ctx, wsID)
+		if err != nil {
+			return nil, err
+		}
+		plan.wakeups = append(plan.wakeups, plannedWakeup{
+			model:    model,
+			existing: findWakeupByName(existingWakeups, model.Name),
+		})
+	}
+
+	return plan, nil
+}
+
+func resolveDeclarativeWorkspace(ctx context.Context, st DeclarativeStore, ws DeclarativeWorkspace) (string, string, error) {
+	name := strings.TrimSpace(ws.Name)
+	if id := strings.TrimSpace(ws.ID); id != "" {
+		if name == "" {
+			name = id
+		}
+		return id, name, nil
+	}
+	if slug := strings.TrimSpace(ws.Slug); slug != "" {
+		if !declarativeSlugRE.MatchString(slug) {
+			return "", "", fmt.Errorf("declarative workspace: invalid slug %q", slug)
+		}
+		if name == "" {
+			name = slug
+		}
+		return "ws_" + strings.ToLower(slug), name, nil
+	}
+	if name != "" {
+		existing, err := st.GetWorkspaceByName(ctx, name)
+		if err == nil && existing != nil {
+			return existing.ID, name, nil
+		}
+		if err != nil && !errors.Is(err, models.ErrNotFound) {
+			return "", "", err
+		}
+		if name == "Default" {
+			return models.DefaultWorkspaceID, name, nil
+		}
+		return "ws_" + slugify(name), name, nil
+	}
+	return "", "", errors.New("declarative workspace requires id, slug, or name")
+}
+
+func resolveDeclarativeWorkspaceRef(ctx context.Context, st DeclarativeStore, ref string, declared map[string]string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return models.DefaultWorkspaceID, nil
+	}
+	if wsID, ok := declared[strings.ToLower(ref)]; ok {
+		return wsID, nil
+	}
+	if ws, err := st.GetWorkspace(ctx, ref); err == nil && ws != nil {
+		return ws.ID, nil
+	} else if err != nil && !errors.Is(err, models.ErrNotFound) {
+		return "", err
+	}
+	if ws, err := st.GetWorkspaceByName(ctx, ref); err == nil && ws != nil {
+		return ws.ID, nil
+	} else if err != nil && !errors.Is(err, models.ErrNotFound) {
+		return "", err
+	}
+	slugID := "ws_" + strings.ToLower(ref)
+	if wsID, ok := declared[strings.ToLower(slugID)]; ok {
+		return wsID, nil
+	}
+	if ws, err := st.GetWorkspace(ctx, slugID); err == nil && ws != nil {
+		return ws.ID, nil
+	} else if err != nil && !errors.Is(err, models.ErrNotFound) {
+		return "", err
+	}
+	return "", fmt.Errorf("declarative: workspace %q not found", ref)
+}
+
+func loadPolicy(ctx context.Context, st DeclarativeStore, workspaceID string) (models.Policy, error) {
+	policy, err := st.GetPolicy(ctx, workspaceID)
+	if err == nil && policy != nil {
+		return *policy, nil
+	}
+	if err != nil && !errors.Is(err, models.ErrNotFound) {
+		return models.Policy{}, err
+	}
+	return models.DefaultPolicy(workspaceID), nil
+}
+
+func applyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy) error {
+	if spec.MinAlertSeverity != nil {
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(*spec.MinAlertSeverity)))
+		if models.SeverityRank(severity) == 0 {
+			return fmt.Errorf("declarative policy: invalid min_alert_severity %q", *spec.MinAlertSeverity)
+		}
+		policy.MinAlertSeverity = severity
+	}
+	if spec.AlertCooldownMinutes != nil {
+		if *spec.AlertCooldownMinutes < 0 {
+			return errors.New("declarative policy: alert_cooldown_minutes must be >= 0")
+		}
+		policy.AlertCooldownMinutes = *spec.AlertCooldownMinutes
+	}
+	if spec.CertWarnDays != nil {
+		if *spec.CertWarnDays < 0 {
+			return errors.New("declarative policy: cert_warn_days must be >= 0")
+		}
+		policy.CertWarnDays = *spec.CertWarnDays
+	}
+	if spec.CertHighDays != nil {
+		if *spec.CertHighDays < 0 {
+			return errors.New("declarative policy: cert_high_days must be >= 0")
+		}
+		policy.CertHighDays = *spec.CertHighDays
+	}
+	if spec.HeartbeatOfflineMins != nil {
+		if *spec.HeartbeatOfflineMins < 0 {
+			return errors.New("declarative policy: heartbeat_offline_mins must be >= 0")
+		}
+		policy.HeartbeatOfflineMins = *spec.HeartbeatOfflineMins
+	}
+	if spec.EnableOSV != nil {
+		policy.EnableOSV = *spec.EnableOSV
+	}
+	if spec.FedRAMPMode != nil {
+		policy.FedRAMPMode = *spec.FedRAMPMode
+	}
+	if spec.ComplianceBaseline != nil {
+		baseline := strings.ToLower(strings.TrimSpace(*spec.ComplianceBaseline))
+		if !models.ValidComplianceBaseline(baseline) {
+			return fmt.Errorf("declarative policy: invalid compliance_baseline %q", *spec.ComplianceBaseline)
+		}
+		policy.ComplianceBaseline = baseline
+	}
+	if spec.RuntimeAllowlist != nil {
+		policy.RuntimeAllowlist = normalizeAllowlist(*spec.RuntimeAllowlist)
+	}
+	policy.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func validAlertChannelType(t models.AlertChannelType) bool {
+	switch t {
+	case models.AlertChannelDiscord,
+		models.AlertChannelSlack,
+		models.AlertChannelTelegram,
+		models.AlertChannelEmail,
+		models.AlertChannelPagerDuty,
+		models.AlertChannelWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+func findAlertChannelByName(channels []models.AlertChannel, name string) *models.AlertChannel {
+	for i := range channels {
+		if strings.EqualFold(channels[i].Name, name) {
+			return &channels[i]
+		}
+	}
+	return nil
+}
+
+func findWakeupByName(items []models.AgentWakeup, name string) *models.AgentWakeup {
+	for i := range items {
+		if strings.EqualFold(items[i].Name, name) {
+			return &items[i]
+		}
+	}
+	return nil
+}
+
+var declarativeSecretKeys = map[string]bool{
+	"routing_key":    true,
+	"secret":         true,
+	"bot_token":      true,
+	"password":       true,
+	"auth_header":    true,
+	"webhook_url":    true,
+	"token":          true,
+	"bearer_token":   true,
+	"webhook_secret": true,
+}
+
+func mergePreservingDeclarativeSecrets(incoming, existing map[string]string) map[string]string {
+	out := cloneStringMap(incoming)
+	for k, v := range incoming {
+		if v != "" || !declarativeSecretKeys[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
+		if stored, ok := existing[k]; ok && stored != "" {
+			out[k] = stored
+		}
+	}
+	return out
+}
+
+const (
+	declarativeDefaultCooldownMinutes = 30
+	declarativeDefaultMaxPerHour      = 10
+)
+
+var declarativeBlockedHosts = map[string]bool{
+	"169.254.169.254":          true,
+	"169.254.170.2":            true,
+	"100.100.100.200":          true,
+	"192.0.0.192":              true,
+	"fd00:ec2::254":            true,
+	"metadata.google.internal": true,
+	"metadata.goog":            true,
+	"metadata.tencentyun.com":  true,
+	"0.0.0.0":                  true,
+	"::":                       true,
+}
+
+func declarativeDefaultEvents() []string {
+	return []string{
+		models.WakeupEventRuntimeDetection,
+		models.WakeupEventAttackPath,
+		models.WakeupEventFIMChange,
+		models.WakeupEventKEVCVE,
+		models.WakeupEventFindingOpened,
+	}
+}
+
+func declarativeValidTargetType(t models.WakeupTargetType) bool {
+	switch t {
+	case models.WakeupTargetOpenClaw, models.WakeupTargetHermes, models.WakeupTargetAgentWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+func declarativeValidTriggerEvent(ev string) bool {
+	switch strings.ToLower(strings.TrimSpace(ev)) {
+	case models.WakeupEventRuntimeDetection,
+		models.WakeupEventAttackPath,
+		models.WakeupEventFIMChange,
+		models.WakeupEventKEVCVE,
+		models.WakeupEventFindingOpened:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateDeclarativeWakeup(w *models.AgentWakeup) error {
+	if w == nil {
+		return errors.New("wakeup is required")
+	}
+	w.Name = strings.TrimSpace(w.Name)
+	if w.Name == "" {
+		return errors.New("wakeup: name is required")
+	}
+
+	w.TargetType = models.WakeupTargetType(strings.ToLower(strings.TrimSpace(string(w.TargetType))))
+	if !declarativeValidTargetType(w.TargetType) {
+		return fmt.Errorf("wakeup: invalid target_type %q", w.TargetType)
+	}
+
+	w.MinSeverity = models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
+	if w.MinSeverity == "" {
+		w.MinSeverity = models.SeverityHigh
+	}
+	if models.SeverityRank(w.MinSeverity) == 0 {
+		return fmt.Errorf("wakeup: invalid min_severity %q", w.MinSeverity)
+	}
+
+	if len(w.Events) == 0 {
+		w.Events = declarativeDefaultEvents()
+	} else {
+		seen := make(map[string]bool, len(w.Events))
+		events := make([]string, 0, len(w.Events))
+		for _, raw := range w.Events {
+			ev := strings.ToLower(strings.TrimSpace(raw))
+			if !declarativeValidTriggerEvent(ev) {
+				return fmt.Errorf("wakeup: invalid event %q", raw)
+			}
+			if seen[ev] {
+				continue
+			}
+			seen[ev] = true
+			events = append(events, ev)
+		}
+		w.Events = events
+	}
+
+	if w.CooldownMinutes < 0 {
+		return errors.New("wakeup: cooldown_minutes must be >= 0")
+	}
+	if w.MaxPerHour < 0 {
+		return errors.New("wakeup: max_per_hour must be >= 0")
+	}
+
+	if w.Config == nil {
+		w.Config = map[string]string{}
+	}
+	rawURL := strings.TrimSpace(w.Config["url"])
+	if rawURL == "" {
+		return errors.New("wakeup: config.url is required")
+	}
+	parsed, err := validateDeclarativeTargetURL(rawURL)
+	if err != nil {
+		return err
+	}
+	w.Config["url"] = rawURL
+
+	if w.TargetType == models.WakeupTargetOpenClaw {
+		endpointMode := strings.ToLower(strings.TrimSpace(w.Config["endpoint_mode"]))
+		switch endpointMode {
+		case "", "agent", "wake":
+		default:
+			return fmt.Errorf("wakeup: invalid endpoint_mode %q", endpointMode)
+		}
+		wakeMode := strings.ToLower(strings.TrimSpace(w.Config["wake_mode"]))
+		switch wakeMode {
+		case "", "now", "next-heartbeat":
+		default:
+			return fmt.Errorf("wakeup: invalid wake_mode %q", wakeMode)
+		}
+		w.Config["url"] = normalizeDeclarativeOpenClawURL(parsed, endpointMode)
+	}
+
+	return nil
+}
+
+func validateDeclarativeTargetURL(raw string) (*url.URL, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return nil, errors.New("wakeup: config.url must not contain control characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("wakeup: invalid config.url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("wakeup: config.url scheme must be http or https")
+	}
+	if u.User != nil {
+		return nil, errors.New("wakeup: config.url must not contain userinfo")
+	}
+	host := u.Hostname()
+	if strings.TrimSpace(host) == "" {
+		return nil, errors.New("wakeup: config.url must have a host")
+	}
+	if isDeclarativeBlockedHost(host) {
+		return nil, fmt.Errorf("wakeup: config.url host %q is not allowed", host)
+	}
+	return u, nil
+}
+
+func isDeclarativeBlockedHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if declarativeBlockedHosts[h] {
+		return true
+	}
+	return strings.HasSuffix(h, "169.254.169.254") || strings.HasSuffix(h, "169.254.170.2")
+}
+
+func normalizeDeclarativeOpenClawURL(u *url.URL, endpointMode string) string {
+	if u == nil {
+		return ""
+	}
+	clone := *u
+	if clone.Path == "" || clone.Path == "/" {
+		if endpointMode == "wake" {
+			clone.Path = "/hooks/wake"
+		} else {
+			clone.Path = "/hooks/agent"
+		}
+	}
+	return clone.String()
+}
+
+func normalizeAllowlist(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, entry := range in {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func slugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	dash := false
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+			dash = false
+		default:
+			if !dash && b.Len() > 0 {
+				b.WriteByte('-')
+				dash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "workspace"
+	}
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func declarativeEmpty(c DeclarativeConfig) bool {
+	return len(c.Workspaces) == 0 &&
+		len(c.Roles) == 0 &&
+		len(c.AlertChannels) == 0 &&
+		len(c.Wakeups) == 0
+}
+
+func expandDeclarative(d *DeclarativeConfig) {
+	for i := range d.Workspaces {
+		ws := &d.Workspaces[i]
+		ws.ID = ExpandEnvVars(ws.ID)
+		ws.Slug = ExpandEnvVars(ws.Slug)
+		ws.Name = ExpandEnvVars(ws.Name)
+		if ws.Policy != nil {
+			if ws.Policy.MinAlertSeverity != nil {
+				v := ExpandEnvVars(*ws.Policy.MinAlertSeverity)
+				ws.Policy.MinAlertSeverity = &v
+			}
+			if ws.Policy.ComplianceBaseline != nil {
+				v := ExpandEnvVars(*ws.Policy.ComplianceBaseline)
+				ws.Policy.ComplianceBaseline = &v
+			}
+			if ws.Policy.RuntimeAllowlist != nil {
+				list := make([]string, len(*ws.Policy.RuntimeAllowlist))
+				for j, entry := range *ws.Policy.RuntimeAllowlist {
+					list[j] = ExpandEnvVars(entry)
+				}
+				ws.Policy.RuntimeAllowlist = &list
+			}
+		}
+	}
+	for i := range d.Roles {
+		role := &d.Roles[i]
+		role.Workspace = ExpandEnvVars(role.Workspace)
+		role.Name = ExpandEnvVars(role.Name)
+		role.Description = ExpandEnvVars(role.Description)
+		for j := range role.Permissions {
+			role.Permissions[j] = ExpandEnvVars(role.Permissions[j])
+		}
+	}
+	for i := range d.AlertChannels {
+		channel := &d.AlertChannels[i]
+		channel.Workspace = ExpandEnvVars(channel.Workspace)
+		channel.Name = ExpandEnvVars(channel.Name)
+		channel.Type = ExpandEnvVars(channel.Type)
+		channel.MinSeverity = ExpandEnvVars(channel.MinSeverity)
+		channel.Config = expandStringMap(channel.Config)
+	}
+	for i := range d.Wakeups {
+		w := &d.Wakeups[i]
+		w.Workspace = ExpandEnvVars(w.Workspace)
+		w.Name = ExpandEnvVars(w.Name)
+		w.TargetType = ExpandEnvVars(w.TargetType)
+		w.MinSeverity = ExpandEnvVars(w.MinSeverity)
+		for j := range w.Events {
+			w.Events[j] = ExpandEnvVars(w.Events[j])
+		}
+		w.Config = expandStringMap(w.Config)
+	}
+}
+
+func expandStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[ExpandEnvVars(k)] = ExpandEnvVars(v)
+	}
+	return out
+}

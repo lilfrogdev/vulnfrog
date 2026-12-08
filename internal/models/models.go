@@ -1,6 +1,11 @@
 package models
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+var ErrNotFound = errors.New("record not found")
 
 const DefaultWorkspaceID = "ws_default"
 
@@ -428,11 +433,12 @@ type DriftEvent struct {
 type AlertChannelType string
 
 const (
-	AlertChannelDiscord  AlertChannelType = "discord"
-	AlertChannelSlack    AlertChannelType = "slack"
-	AlertChannelTelegram AlertChannelType = "telegram"
-	AlertChannelEmail    AlertChannelType = "email"
-	AlertChannelWebhook  AlertChannelType = "webhook"
+	AlertChannelDiscord   AlertChannelType = "discord"
+	AlertChannelSlack     AlertChannelType = "slack"
+	AlertChannelTelegram  AlertChannelType = "telegram"
+	AlertChannelEmail     AlertChannelType = "email"
+	AlertChannelPagerDuty AlertChannelType = "pagerduty"
+	AlertChannelWebhook   AlertChannelType = "webhook"
 )
 
 type AlertChannel struct {
@@ -924,4 +930,85 @@ type RuntimeEventsResponse struct {
 	Events []RuntimeEvent `json:"events"`
 	Total  int            `json:"total"`
 	Stats  LogStoreStats  `json:"stats"`
+}
+
+type PairingStatus string
+
+const (
+	PairingStatusPending  PairingStatus = "pending"
+	PairingStatusApproved PairingStatus = "approved"
+	PairingStatusRejected PairingStatus = "rejected"
+	PairingStatusConsumed PairingStatus = "consumed"
+)
+
+type HostPairing struct {
+	ID            string            `json:"id"`
+	PairingCode   string            `json:"pairing_code"`
+	SecretHash    string            `json:"-"`
+	Hostname      string            `json:"hostname"`
+	OS            string            `json:"os"`
+	Distro        string            `json:"distro"`
+	DistroVersion string            `json:"distro_version,omitempty"`
+	Kernel        string            `json:"kernel,omitempty"`
+	Arch          string            `json:"arch"`
+	IPs           []string          `json:"ips"`
+	AgentVersion  string            `json:"agent_version"`
+	Tags          map[string]string `json:"tags,omitempty"`
+	Status        PairingStatus     `json:"status"`
+	WorkspaceID   string            `json:"workspace_id,omitempty"`
+	ApprovedBy    string            `json:"approved_by,omitempty"`
+	HostID        string            `json:"host_id,omitempty"`
+	ExpiresAt     time.Time         `json:"expires_at"`
+	CreatedAt     time.Time         `json:"created_at"`
+	UpdatedAt     time.Time         `json:"updated_at"`
+}
+
+type WakeupTargetType string
+
+const (
+	WakeupTargetOpenClaw     WakeupTargetType = "openclaw"
+	WakeupTargetHermes       WakeupTargetType = "hermes"
+	WakeupTargetAgentWebhook WakeupTargetType = "agent_webhook"
+)
+
+const (
+	WakeupEventRuntimeDetection = "runtime_detection"
+	WakeupEventAttackPath       = "attack_path"
+	WakeupEventFIMChange        = "fim_change"
+	WakeupEventKEVCVE           = "kev_cve"
+	WakeupEventFindingOpened    = "finding_opened"
+)
+
+type AgentWakeup struct {
+	ID              string            `json:"id"`
+	WorkspaceID     string            `json:"workspace_id"`
+	Name            string            `json:"name"`
+	TargetType      WakeupTargetType  `json:"target_type"`
+	Enabled         bool              `json:"enabled"`
+	MinSeverity     Severity          `json:"min_severity"`
+	Events          []string          `json:"events"`
+	CooldownMinutes int               `json:"cooldown_minutes"`
+	MaxPerHour      int               `json:"max_per_hour"`
+	IncludeMCPToken bool              `json:"include_mcp_token"`
+	Config          map[string]string `json:"config"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+type WakeupEvent struct {
+	ID           string    `json:"id"`
+	WorkspaceID  string    `json:"workspace_id"`
+	WakeupID     string    `json:"wakeup_id"`
+	WakeupName   string    `json:"wakeup_name,omitempty"`
+	HostID       string    `json:"host_id,omitempty"`
+	Hostname     string    `json:"hostname,omitempty"`
+	TriggerEvent string    `json:"trigger_event"`
+	Fingerprint  string    `json:"fingerprint"`
+	Severity     Severity  `json:"severity"`
+	Title        string    `json:"title"`
+	Status       string    `json:"status"`
+	HTTPStatus   int       `json:"http_status,omitempty"`
+	ResponseID   string    `json:"response_id,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	SentAt       time.Time `json:"sent_at"`
 }

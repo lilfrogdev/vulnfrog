@@ -238,6 +238,137 @@ func TestLoadAgentConfigRuntimeEnvDisable(t *testing.T) {
 	}
 }
 
+func TestExpandEnvVars(t *testing.T) {
+	t.Setenv("VULNFROG_EXPAND_SET", "value")
+	t.Setenv("VULNFROG_EXPAND_EMPTY", "")
+	t.Setenv("VULNFROG_EXPAND_NESTED", "nested")
+
+	cases := map[string]string{
+		"plain":                        "literal",
+		"set":                          "${VULNFROG_EXPAND_SET}",
+		"unset":                        "${VULNFROG_EXPAND_MISSING}",
+		"default when unset":           "${VULNFROG_EXPAND_MISSING:-fallback}",
+		"default when empty":           "${VULNFROG_EXPAND_EMPTY:-fallback}",
+		"no default when set":          "${VULNFROG_EXPAND_SET:-fallback}",
+		"embedded":                     "pre-${VULNFROG_EXPAND_SET}-post",
+		"literal dollar":               "cost is $$5",
+		"unterminated variable":        "${VULNFROG_EXPAND_SET",
+		"nested default when set":      "${VULNFROG_EXPAND_SET:-${VULNFROG_EXPAND_NESTED}}",
+		"nested default when unset":    "${VULNFROG_EXPAND_MISSING:-${VULNFROG_EXPAND_NESTED}}",
+		"nested default both unset":    "${VULNFROG_EXPAND_MISSING:-${VULNFROG_EXPAND_OTHER}}",
+		"nested default deep fallback": "${VULNFROG_EXPAND_MISSING:-${VULNFROG_EXPAND_OTHER:-literal}}",
+		"nested embedded":              "pre-${VULNFROG_EXPAND_MISSING:-${VULNFROG_EXPAND_NESTED}}-post",
+	}
+	want := map[string]string{
+		"plain":                        "literal",
+		"set":                          "value",
+		"unset":                        "",
+		"default when unset":           "fallback",
+		"default when empty":           "fallback",
+		"no default when set":          "value",
+		"embedded":                     "pre-value-post",
+		"literal dollar":               "cost is $5",
+		"unterminated variable":        "${VULNFROG_EXPAND_SET",
+		"nested default when set":      "value",
+		"nested default when unset":    "nested",
+		"nested default both unset":    "",
+		"nested default deep fallback": "literal",
+		"nested embedded":              "pre-nested-post",
+	}
+	for name, input := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := ExpandEnvVars(input); got != want[name] {
+				t.Fatalf("ExpandEnvVars(%q) = %q, want %q", input, got, want[name])
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigExpandsEnvInYAML(t *testing.T) {
+	t.Setenv("VULNFROG_EXPAND_HUB", "https://hub.example")
+	t.Setenv("VULNFROG_EXPAND_ROOT", "/opt")
+	t.Setenv("VULNFROG_EXPAND_EMPTY_TAG", "")
+
+	body := `
+agent:
+  hub_url: "${VULNFROG_EXPAND_HUB}"
+  fim_paths:
+    - "${VULNFROG_EXPAND_ROOT:-/etc}/**/*.conf"
+    - "$${VULNFROG_EXPAND_HUB}"
+  tags:
+    env: "${VULNFROG_EXPAND_EMPTY_TAG:-prod}"
+    hub: "${VULNFROG_EXPAND_HUB}"
+`
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HubURL != "https://hub.example" {
+		t.Errorf("HubURL = %q, want expanded value", cfg.HubURL)
+	}
+	wantPaths := []string{"/opt/**/*.conf", "${VULNFROG_EXPAND_HUB}"}
+	if !reflect.DeepEqual(cfg.FIMPaths, wantPaths) {
+		t.Errorf("FIMPaths = %v, want %v", cfg.FIMPaths, wantPaths)
+	}
+	if cfg.Tags["env"] != "prod" {
+		t.Errorf("Tags[env] = %q, want prod", cfg.Tags["env"])
+	}
+	if cfg.Tags["hub"] != "https://hub.example" {
+		t.Errorf("Tags[hub] = %q, want expanded value", cfg.Tags["hub"])
+	}
+}
+
+func TestLoadAgentConfigEnrollTokenAlias(t *testing.T) {
+	t.Setenv("VULNFROG_ENROLLMENT_TOKEN", "canonical")
+	t.Setenv("VULNFROG_ENROLL_TOKEN", "alias")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnrollmentToken != "alias" {
+		t.Errorf("EnrollmentToken = %q, want alias to take precedence", cfg.EnrollmentToken)
+	}
+}
+
+func TestLoadAgentConfigEnrollTokenAliasOnly(t *testing.T) {
+	t.Setenv("VULNFROG_ENROLL_TOKEN", "alias-only")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnrollmentToken != "alias-only" {
+		t.Errorf("EnrollmentToken = %q, want alias value", cfg.EnrollmentToken)
+	}
+}
+
+func TestLoadAgentConfigTagsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_TAGS", "env=prod, role = web ,,broken,=empty")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "tags:\n  region: eu\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"region": "eu", "env": "prod", "role": "web"}
+	if !reflect.DeepEqual(cfg.Tags, want) {
+		t.Errorf("Tags = %v, want %v", cfg.Tags, want)
+	}
+}
+
+func TestLoadAgentConfigFIMPathsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_FIM_PATHS", "/etc/**/*.conf,/opt/app/**/*.log")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/etc/**/*.conf", "/opt/app/**/*.log"}
+	if !reflect.DeepEqual(cfg.FIMPaths, want) {
+		t.Errorf("FIMPaths = %v, want %v", cfg.FIMPaths, want)
+	}
+}
+
 func TestLoadAgentConfigMalformedYAMLErrors(t *testing.T) {
 	if _, err := LoadAgentConfig(writeAgentYAML(t, "fim_paths: [unclosed\n")); err == nil {
 		t.Fatal("malformed agent YAML should return an error")

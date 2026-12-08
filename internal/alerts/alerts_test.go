@@ -189,10 +189,6 @@ func TestSlackNotifier(t *testing.T) {
 	reqs := requests()
 	requireEqual(t, len(reqs), 1)
 
-	type slackText struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
 	var got struct {
 		Text   string `json:"text"`
 		Blocks []struct {
@@ -236,10 +232,6 @@ func TestSlackNotifierEscapesMrkdwn(t *testing.T) {
 	reqs := requests()
 	requireEqual(t, len(reqs), 1)
 
-	type slackText struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
 	var got struct {
 		Text   string `json:"text"`
 		Blocks []struct {
@@ -562,4 +554,307 @@ func TestEmailNotifier(t *testing.T) {
 	requireContains(t, msg, "Host: web-01")
 	requireContains(t, msg, "Fingerprint: fp-1")
 	requireContains(t, msg, "Details: https://vulnfrog.example/findings/finding_1")
+}
+
+type pagerDutyRequest struct {
+	RoutingKey  string `json:"routing_key"`
+	EventAction string `json:"event_action"`
+	DedupKey    string `json:"dedup_key"`
+	Payload     struct {
+		Summary       string         `json:"summary"`
+		Source        string         `json:"source"`
+		Severity      string         `json:"severity"`
+		Timestamp     string         `json:"timestamp"`
+		Component     string         `json:"component"`
+		Group         string         `json:"group"`
+		Class         string         `json:"class"`
+		CustomDetails map[string]any `json:"custom_details"`
+	} `json:"payload"`
+	Links []struct {
+		Href string `json:"href"`
+		Text string `json:"text"`
+	} `json:"links"`
+}
+
+func pagerDutyChannel(id string, srv *httptest.Server) models.AlertChannel {
+	return models.AlertChannel{
+		ID: id, Name: id, Type: models.AlertChannelPagerDuty, Enabled: true,
+		Config: map[string]string{"routing_key": "rk-test", "endpoint": srv.URL},
+	}
+}
+
+func TestPagerDutyNotifier(t *testing.T) {
+	srv, requests := newRecorder(t)
+	finding := testFinding(models.SeverityCritical)
+	finding.RuleID = "rule-ssh-exposed"
+	finding.Controls = []string{"AC-17", "SC-7"}
+	finding.RemediationCmd = "ufw deny 22/tcp"
+	finding.ToxicFactors = []string{"internet_exposed", "root_ssh"}
+
+	r := NewRouter(newFakeStore(pagerDutyChannel("ch_pd", srv)), nil)
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{finding}, testPolicy(), "https://vulnfrog.example")
+
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "sent")
+	reqs := requests()
+	requireEqual(t, len(reqs), 1)
+	requireEqual(t, reqs[0].path, "/")
+
+	var got pagerDutyRequest
+	if err := json.Unmarshal(reqs[0].body, &got); err != nil {
+		t.Fatalf("decode pagerduty payload: %v", err)
+	}
+	requireEqual(t, got.RoutingKey, "rk-test")
+	requireEqual(t, got.EventAction, "trigger")
+	requireEqual(t, got.DedupKey, "fp-1")
+	requireEqual(t, got.Payload.Severity, "critical")
+	requireEqual(t, got.Payload.Source, "web-01")
+	requireEqual(t, got.Payload.Component, "exposure")
+	requireEqual(t, got.Payload.Group, models.DefaultWorkspaceID)
+	requireEqual(t, got.Payload.Class, "rule-ssh-exposed")
+	requireContains(t, got.Payload.Summary, "[CRITICAL] Port 22 exposed (web-01)")
+	if got.Payload.Timestamp == "" {
+		t.Fatal("expected a timestamp")
+	}
+
+	details := got.Payload.CustomDetails
+	requireEqual(t, details["host"], "web-01")
+	requireEqual(t, details["host_id"], "host_1")
+	requireEqual(t, details["workspace_id"], models.DefaultWorkspaceID)
+	requireEqual(t, details["rule_id"], "rule-ssh-exposed")
+	requireEqual(t, details["category"], "exposure")
+	requireEqual(t, details["fingerprint"], "fp-1")
+	requireEqual(t, details["description"], "SSH is reachable from the internet.")
+	requireEqual(t, details["remediation"], "Restrict SSH with a firewall.")
+	requireEqual(t, details["remediation_cmd"], "ufw deny 22/tcp")
+	controls, err := json.Marshal(details["controls"])
+	if err != nil {
+		t.Fatalf("encode controls: %v", err)
+	}
+	requireEqual(t, string(controls), `["AC-17","SC-7"]`)
+	toxic, err := json.Marshal(details["toxic_factors"])
+	if err != nil {
+		t.Fatalf("encode toxic factors: %v", err)
+	}
+	requireEqual(t, string(toxic), `["internet_exposed","root_ssh"]`)
+
+	requireEqual(t, len(got.Links), 1)
+	requireEqual(t, got.Links[0].Href, "https://vulnfrog.example/findings/finding_1")
+	requireEqual(t, got.Links[0].Text, "View in Vulnfrog")
+}
+
+func TestPagerDutySeverityMapping(t *testing.T) {
+	cases := []struct {
+		severity models.Severity
+		want     string
+	}{
+		{models.SeverityCritical, "critical"},
+		{models.SeverityHigh, "error"},
+		{models.SeverityMedium, "warning"},
+		{models.SeverityLow, "info"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.severity), func(t *testing.T) {
+			srv, requests := newRecorder(t)
+			r := NewRouter(newFakeStore(pagerDutyChannel("ch_pd", srv)), nil)
+			policy := testPolicy()
+			policy.MinAlertSeverity = models.SeverityInfo
+			events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(tc.severity)}, policy, "")
+			requireEqual(t, len(events), 1)
+			requireEqual(t, events[0].Status, "sent")
+			reqs := requests()
+			requireEqual(t, len(reqs), 1)
+			var got pagerDutyRequest
+			if err := json.Unmarshal(reqs[0].body, &got); err != nil {
+				t.Fatalf("decode pagerduty payload: %v", err)
+			}
+			requireEqual(t, got.Payload.Severity, tc.want)
+		})
+	}
+}
+
+func TestPagerDutyNotifierRequiresRoutingKey(t *testing.T) {
+	r := NewRouter(newFakeStore(), nil)
+	_, err := r.notifierFor(models.AlertChannel{ID: "ch_pd", Type: models.AlertChannelPagerDuty})
+	if err == nil {
+		t.Fatal("expected routing_key error")
+	}
+	requireContains(t, err.Error(), "pagerduty: routing_key is required")
+}
+
+func TestPagerDutyNotifierRejectsBadEndpoint(t *testing.T) {
+	r := NewRouter(newFakeStore(), nil)
+	for _, endpoint := range []string{"ftp://example.com", "not a url", "https://"} {
+		ch := models.AlertChannel{
+			ID: "ch_pd", Type: models.AlertChannelPagerDuty,
+			Config: map[string]string{"routing_key": "rk", "endpoint": endpoint},
+		}
+		if _, err := r.notifierFor(ch); err == nil {
+			t.Fatalf("expected invalid endpoint error for %q", endpoint)
+		}
+	}
+}
+
+func TestPagerDutyNotifierRecordsFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+
+	st := newFakeStore(pagerDutyChannel("ch_pd", srv))
+	r := NewRouter(st, nil)
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "failed")
+	requireContains(t, events[0].Error, "unexpected status 503")
+	requireEqual(t, len(st.events), 1)
+}
+
+func TestMaskChannelSecrets(t *testing.T) {
+	src := map[string]string{
+		"routing_key": "abcdefghijkl",
+		"secret":      "shh",
+		"webhook_url": "https://hooks.example/very-secret",
+		"bot_token":   "1234567890:ABC",
+		"password":    "hunter2",
+		"auth_header": "Bearer token",
+		"url":         "https://example.com/hook",
+		"chat_id":     "-100",
+	}
+	masked := MaskChannelSecrets(models.AlertChannel{ID: "ch", Config: src})
+
+	requireEqual(t, masked.Config["routing_key"], "****ijkl")
+	requireEqual(t, masked.Config["secret"], RedactedPlaceholder)
+	requireEqual(t, masked.Config["webhook_url"], "****cret")
+	requireEqual(t, masked.Config["bot_token"], "****:ABC")
+	requireEqual(t, masked.Config["password"], RedactedPlaceholder)
+	requireEqual(t, masked.Config["auth_header"], "****oken")
+	requireEqual(t, masked.Config["url"], "https://example.com/hook")
+	requireEqual(t, masked.Config["chat_id"], "-100")
+
+	requireEqual(t, src["routing_key"], "abcdefghijkl")
+	requireEqual(t, src["secret"], "shh")
+	requireEqual(t, src["auth_header"], "Bearer token")
+
+	if got := MaskChannelSecrets(models.AlertChannel{}).Config; got != nil {
+		t.Fatalf("nil config should stay nil, got %v", got)
+	}
+}
+
+func TestMergeMaskedConfig(t *testing.T) {
+	existing := map[string]string{
+		"routing_key": "abcdefghijkl",
+		"secret":      "shh",
+		"password":    "hunter2",
+		"webhook_url": "https://hooks.example/very-secret",
+		"bot_token":   "1234567890:ABC",
+		"auth_header": "Bearer token",
+		"url":         "https://old.example",
+	}
+	masked := MaskChannelSecrets(models.AlertChannel{Config: existing})
+	incoming := map[string]string{
+		"routing_key": masked.Config["routing_key"],
+		"secret":      RedactedPlaceholder,
+		"password":    "newpass123",
+		"webhook_url": masked.Config["webhook_url"],
+		"bot_token":   masked.Config["bot_token"],
+		"auth_header": masked.Config["auth_header"],
+		"url":         "https://new.example",
+	}
+	merged := MergeMaskedConfig(incoming, existing)
+
+	requireEqual(t, merged["routing_key"], "abcdefghijkl")
+	requireEqual(t, merged["secret"], "shh")
+	requireEqual(t, merged["password"], "newpass123")
+	requireEqual(t, merged["webhook_url"], "https://hooks.example/very-secret")
+	requireEqual(t, merged["bot_token"], "1234567890:ABC")
+	requireEqual(t, merged["auth_header"], "Bearer token")
+	requireEqual(t, merged["url"], "https://new.example")
+
+	requireEqual(t, incoming["routing_key"], "****ijkl")
+	requireEqual(t, incoming["secret"], RedactedPlaceholder)
+	requireEqual(t, existing["password"], "hunter2")
+
+	if got := MergeMaskedConfig(nil, existing); got != nil {
+		t.Fatalf("nil incoming should stay nil, got %v", got)
+	}
+}
+
+func TestMergeMaskedConfigPreservesOmittedKeys(t *testing.T) {
+	existing := map[string]string{
+		"bot_token":   "real-bot-token",
+		"webhook_url": "https://hooks.example/secret",
+		"chat_id":     "-100",
+		"url":         "https://old.example",
+	}
+	merged := MergeMaskedConfig(map[string]string{"url": "https://new.example"}, existing)
+
+	requireEqual(t, merged["bot_token"], "real-bot-token")
+	requireEqual(t, merged["webhook_url"], "https://hooks.example/secret")
+	requireEqual(t, merged["chat_id"], "-100")
+	requireEqual(t, merged["url"], "https://new.example")
+
+	cleared := MergeMaskedConfig(map[string]string{"chat_id": ""}, existing)
+	requireEqual(t, cleared["chat_id"], "")
+	requireEqual(t, cleared["bot_token"], "real-bot-token")
+
+	fresh := MergeMaskedConfig(map[string]string{"secret": RedactedPlaceholder}, nil)
+	if fresh["secret"] == RedactedPlaceholder {
+		t.Fatalf("unresolved mask stored literally: %v", fresh)
+	}
+	if !HasUnresolvedMask(map[string]string{"secret": RedactedPlaceholder}) {
+		t.Fatal("HasUnresolvedMask should flag a literal redacted secret")
+	}
+	if HasUnresolvedMask(map[string]string{"secret": "****real-secret"}) {
+		t.Fatal("HasUnresolvedMask should not flag a genuine secret")
+	}
+}
+
+func closedServerURL(t *testing.T, suffix string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	raw := srv.URL + suffix
+	srv.Close()
+	return raw
+}
+
+func TestNotifierErrorsRedactSecrets(t *testing.T) {
+	t.Run("telegram bot token", func(t *testing.T) {
+		const token = "123456:SECRET-TELEGRAM-TOKEN"
+		ch := models.AlertChannel{
+			ID: "ch_tg", Name: "Telegram", Type: models.AlertChannelTelegram, Enabled: true,
+			Config: map[string]string{"bot_token": token, "chat_id": "-100", "api_base": closedServerURL(t, "")},
+		}
+		r := NewRouter(newFakeStore(ch), nil)
+		events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+
+		requireEqual(t, len(events), 1)
+		requireEqual(t, events[0].Status, "failed")
+		if events[0].Error == "" {
+			t.Fatal("expected a send error")
+		}
+		if strings.Contains(events[0].Error, token) {
+			t.Fatalf("error leaked bot_token: %q", events[0].Error)
+		}
+	})
+
+	t.Run("discord webhook path", func(t *testing.T) {
+		const secretPath = "SECRET-WEBHOOK-PATH"
+		ch := models.AlertChannel{
+			ID: "ch_dc", Name: "Discord", Type: models.AlertChannelDiscord, Enabled: true,
+			Config: map[string]string{"webhook_url": closedServerURL(t, "/api/webhooks/1/"+secretPath)},
+		}
+		r := NewRouter(newFakeStore(ch), nil)
+		events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+
+		requireEqual(t, len(events), 1)
+		requireEqual(t, events[0].Status, "failed")
+		if events[0].Error == "" {
+			t.Fatal("expected a send error")
+		}
+		if strings.Contains(events[0].Error, secretPath) {
+			t.Fatalf("error leaked webhook path: %q", events[0].Error)
+		}
+	})
 }

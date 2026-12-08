@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for the headless v0.7.0 CLI, REST discovery, OAuth 2.1 (PKCE + device flow),
-# MCP (including client config generation), multi-workspace RBAC, and bootstrap commands.
+# End-to-end smoke test for Vulnfrog v0.8.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP, RBAC).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HUB_BIN="${HUB_BIN:-$ROOT/bin/vulnfrog-hub}"
 CLI_BIN="${CLI_BIN:-$ROOT/bin/vulnfrog}"
+AGENT_BIN="${AGENT_BIN:-$ROOT/bin/vulnfrog-agent}"
 
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
@@ -15,25 +14,34 @@ fail() {
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
-[ -x "$HUB_BIN" ] || fail "missing hub binary: $HUB_BIN (run make build)"
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
+[ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.8.0 ships only vulnfrog + vulnfrog-agent"
+
+"$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
+"$CLI_BIN" help 2>&1 | grep -q 'hub ' || fail "vulnfrog help does not advertise the hub command group"
 
 WORK_DIR="$(mktemp -d)"
 HUB_PID=""
 BOOT_HUB_PID=""
+DECL_HUB_PID=""
+MOCK_PID=""
+AGENT_PID=""
 cleanup() {
-    for pid in "${HUB_PID}" "${BOOT_HUB_PID}"; do
+    for pid in "${HUB_PID}" "${BOOT_HUB_PID}" "${DECL_HUB_PID}" "${MOCK_PID}" "${AGENT_PID}"; do
         [ -n "${pid}" ] || continue
         if kill -0 "${pid}" 2>/dev/null; then
-            kill "${pid}" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10; do
-                kill -0 "${pid}" 2>/dev/null || break
-                sleep 0.1
-            done
-            if kill -0 "${pid}" 2>/dev/null; then
-                kill -9 "${pid}" 2>/dev/null || true
-            fi
-            wait "${pid}" 2>/dev/null || true
+            {
+                kill "${pid}" 2>/dev/null || true
+                for _ in 1 2 3 4 5 6 7 8 9 10; do
+                    kill -0 "${pid}" 2>/dev/null || break
+                    sleep 0.1
+                done
+                if kill -0 "${pid}" 2>/dev/null; then
+                    kill -9 "${pid}" 2>/dev/null || true
+                fi
+                wait "${pid}" 2>/dev/null || true
+            } 2>/dev/null
         fi
     done
     rm -rf "${WORK_DIR}"
@@ -43,18 +51,38 @@ trap cleanup EXIT
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true
 }
-PORT="$(free_port)"
-[ -n "${PORT}" ] || PORT=18080
-BOOT_PORT="$(free_port)"
-attempts=0
-while [ -z "${BOOT_PORT}" ] || [ "${BOOT_PORT}" = "${PORT}" ]; do
-    attempts=$((attempts + 1))
-    [ "${attempts}" -le 20 ] || fail "could not allocate a distinct bootstrap port"
-    BOOT_PORT="$(free_port)"
-done
-BASE_URL="http://127.0.0.1:${PORT}"
 
-"$HUB_BIN" --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
+alloc_port() {
+    local candidate="" attempts=0
+    while :; do
+        attempts=$((attempts + 1))
+        [ "${attempts}" -le 50 ] || return 1
+        candidate="$(free_port)"
+        [ -n "${candidate}" ] || continue
+        case " ${USED_PORTS:-} " in
+            *" ${candidate} "*) continue ;;
+        esac
+        printf '%s\n' "${candidate}"
+        return 0
+    done
+}
+
+USED_PORTS=""
+PORT="$(alloc_port)"
+USED_PORTS="${USED_PORTS} ${PORT}"
+BOOT_PORT="$(alloc_port)"
+USED_PORTS="${USED_PORTS} ${BOOT_PORT}"
+DECL_PORT="$(alloc_port)"
+USED_PORTS="${USED_PORTS} ${DECL_PORT}"
+MOCK_PORT="$(alloc_port)"
+USED_PORTS="${USED_PORTS} ${MOCK_PORT}"
+BASE_URL="http://127.0.0.1:${PORT}"
+BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
+DECL_URL="http://127.0.0.1:${DECL_PORT}"
+MOCK_BASE="http://127.0.0.1:${MOCK_PORT}"
+
+# --- v0.8.0 demo hub runs through `vulnfrog serve` -----------------------------------------
+"$CLI_BIN" serve --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
     --db "${WORK_DIR}/demo.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/hub.log" 2>&1 &
 HUB_PID=$!
 
@@ -133,9 +161,12 @@ CLI_VERSION_OUT="$("$CLI_BIN" version 2>&1)" || fail "vulnfrog version failed"
 printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips=${EXPECT_FIPS}" || fail "vulnfrog version does not report fips=${EXPECT_FIPS}"
 CLI_VERSION="$(printf '%s\n' "${CLI_VERSION_OUT}" | awk 'NR==1{print $2}')"
 [ "${CLI_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != hub discovery version ${ROOT_VERSION}"
-HUB_VERSION_OUT="$("$HUB_BIN" version 2>&1)" || fail "vulnfrog-hub version failed"
+HUB_VERSION_OUT="$("$CLI_BIN" hub version 2>&1)" || fail "vulnfrog hub version failed"
 HUB_VERSION="$(printf '%s\n' "${HUB_VERSION_OUT}" | awk 'NR==1{print $2}')"
-[ "${HUB_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog-hub version ${HUB_VERSION} != hub discovery version ${ROOT_VERSION}"
+[ "${HUB_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog hub version ${HUB_VERSION} != hub discovery version ${ROOT_VERSION}"
+AGENT_VERSION_OUT="$("$AGENT_BIN" version 2>&1)" || fail "vulnfrog-agent version failed"
+AGENT_VERSION="$(printf '%s\n' "${AGENT_VERSION_OUT}" | awk 'NR==1{print $2}')"
+[ "${AGENT_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog-agent version ${AGENT_VERSION} != hub discovery version ${ROOT_VERSION}"
 
 "$CLI_BIN" login --url "${BASE_URL}" --key "${API_KEY}" >/dev/null || fail "vulnfrog login failed"
 CONFIG_FILE="${XDG_CONFIG_HOME}/vulnfrog/config.yaml"
@@ -202,6 +233,7 @@ PY
 
 "$CLI_BIN" enroll create --label smoke-test --ttl 1h >/dev/null || fail "vulnfrog enroll create failed"
 "$CLI_BIN" enroll list >/dev/null || fail "vulnfrog enroll list failed"
+"$CLI_BIN" enroll pending >/dev/null || fail "vulnfrog enroll pending failed"
 
 # --- v0.7.0 MCP client configuration: OAuth default + api-key fallback -----------------------
 for client in claude codex opencode antigravity pi; do
@@ -272,9 +304,13 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 23, f"expected 23 tools, got {len(tools)}"
+assert len(tools) == 30, f"expected 30 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
-for want in ("list_workspaces", "list_roles", "list_members"):
+for want in (
+    "list_workspaces", "list_roles", "list_members",
+    "list_pending_pairings", "approve_pairing", "reject_pairing",
+    "list_wakeups", "upsert_wakeup", "delete_wakeup", "test_wakeup",
+):
     assert want in names, f"missing tool {want}: {sorted(names)}"
 PY
 
@@ -482,32 +518,31 @@ REVOKED_HOSTS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}
     -H "Authorization: Bearer ${ROTATED_ACCESS}" "${BASE_URL}/api/v1/hosts")" || fail "GET /api/v1/hosts with revoked token failed"
 [ "${REVOKED_HOSTS_CODE}" = "401" ] || fail "revoked access token returned HTTP ${REVOKED_HOSTS_CODE}, want 401"
 
-# --- v0.7.0 bootstrap hub: multi-workspace, custom RBAC, device flow, isolation -------------
-INIT_OUT="$("$HUB_BIN" init --db "${WORK_DIR}/bootstrap.db" --base-url "https://hub.example.test" --email "ops@example.test" 2>&1)" || fail "hub init failed"
+# --- v0.8.0 bootstrap hub: `vulnfrog hub ...` + `vulnfrog serve` ---------------------------
+INIT_OUT="$("$CLI_BIN" hub init --db "${WORK_DIR}/bootstrap.db" --base-url "https://hub.example.test" --email "ops@example.test" 2>&1)" || fail "hub init failed"
 BOOT_KEY="$(printf '%s\n' "${INIT_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
 [ -n "${BOOT_KEY}" ] || fail "hub init did not print a vfk_ key"
 
-READ_KEY_OUT="$("$HUB_BIN" key create --db "${WORK_DIR}/bootstrap.db" --name "ci-read" --scopes "read" 2>&1)" || fail "hub key create failed"
+READ_KEY_OUT="$("$CLI_BIN" hub key create --db "${WORK_DIR}/bootstrap.db" --name "ci-read" --scopes "read" 2>&1)" || fail "hub key create failed"
 READ_KEY="$(printf '%s\n' "${READ_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
 [ -n "${READ_KEY}" ] || fail "hub key create did not print a vfk_ key"
 
-WS_CREATE_OUT="$("$HUB_BIN" workspace create --db "${WORK_DIR}/bootstrap.db" --name "Staging" --slug "staging" 2>&1)" \
+WS_CREATE_OUT="$("$CLI_BIN" hub workspace create --db "${WORK_DIR}/bootstrap.db" --name "Staging" --slug "staging" 2>&1)" \
     || fail "hub workspace create failed"
 printf '%s\n' "${WS_CREATE_OUT}" | grep -q 'ws_staging' || fail "workspace create did not report ws_staging"
-WS_LIST_OUT="$("$HUB_BIN" workspace list --db "${WORK_DIR}/bootstrap.db" 2>&1)" || fail "hub workspace list failed"
+WS_LIST_OUT="$("$CLI_BIN" hub workspace list --db "${WORK_DIR}/bootstrap.db" 2>&1)" || fail "hub workspace list failed"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'ws_staging' || fail "workspace list missing ws_staging"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'Staging' || fail "workspace list missing Staging workspace"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'ws_default' || fail "workspace list missing ws_default"
 
-STAGE_KEY_OUT="$("$HUB_BIN" key create --db "${WORK_DIR}/bootstrap.db" --workspace "Staging" \
+STAGE_KEY_OUT="$("$CLI_BIN" hub key create --db "${WORK_DIR}/bootstrap.db" --workspace "Staging" \
     --name "staging-read" --scopes "hosts:read" 2>&1)" || fail "hub key create (Staging) failed"
 STAGE_KEY="$(printf '%s\n' "${STAGE_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
 [ -n "${STAGE_KEY}" ] || fail "hub key create (Staging) did not print a vfk_ key"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'workspace: ws_staging' || fail "staging key was not scoped to ws_staging"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'hosts:read' || fail "staging key missing hosts:read scope"
 
-BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
-"$HUB_BIN" --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
+"$CLI_BIN" serve --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
     --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-hub.log" 2>&1 &
 BOOT_HUB_PID=$!
 boot_ready=0
@@ -559,7 +594,7 @@ PY
 )" || fail "invite response missing invite_url"
 "$CLI_BIN" join "${INVITE_URL}" --password "auditor-secret-pass" >/dev/null || fail "vulnfrog join failed"
 
-# Headless device flow for the invited user, approved with the hub binary (no browser).
+# Headless device flow for the invited user, approved with `vulnfrog hub auth approve`.
 DEVICE_CODE_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/device.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/device" \
     --data-urlencode "client_id=vulnfrog-cli")" || fail "POST /oauth/device failed"
@@ -573,8 +608,8 @@ PY
 [ -n "${DEVICE_CODE}" ] || fail "device flow missing device_code"
 [ -n "${USER_CODE}" ] || fail "device flow missing user_code"
 
-"$HUB_BIN" auth approve "${USER_CODE}" --db "${WORK_DIR}/bootstrap.db" --email "auditor@example.test" >/dev/null \
-    || fail "vulnfrog-hub auth approve failed"
+"$CLI_BIN" hub auth approve "${USER_CODE}" --db "${WORK_DIR}/bootstrap.db" --email "auditor@example.test" >/dev/null \
+    || fail "vulnfrog hub auth approve failed"
 
 DEVICE_TOKEN_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/device-token.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/token" \
@@ -630,8 +665,533 @@ STAGE_CROSS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/s
     "${BOOT_URL}/api/v1/hosts")" || fail "GET /api/v1/hosts (staging key, ws_default) failed"
 [ "${STAGE_CROSS_CODE}" = "403" ] || fail "staging key cross-workspace request returned HTTP ${STAGE_CROSS_CODE}, want 403"
 
+# --- v0.8.0 zero-secret agent pairing: `vulnfrog-agent pair` + `vulnfrog enroll approve` -----
+"$AGENT_BIN" pair --hub "${BOOT_URL}" --state-file "${WORK_DIR}/paired.token" --tag env=smoke \
+    >"${WORK_DIR}/agent-pair.log" 2>&1 &
+AGENT_PID=$!
+
+PAIR_CODE=""
+i=0
+while [ "$i" -lt 150 ]; do
+    PAIR_CODE="$(grep -Eo 'PAIR-[A-Z0-9]{4,}' "${WORK_DIR}/agent-pair.log" | head -n 1 || true)"
+    [ -n "${PAIR_CODE}" ] && break
+    kill -0 "${AGENT_PID}" 2>/dev/null || break
+    sleep 0.2
+    i=$((i + 1))
+done
+if [ -z "${PAIR_CODE}" ]; then
+    cat "${WORK_DIR}/agent-pair.log" >&2 || true
+    fail "vulnfrog-agent pair did not print a PAIR-XXXX code"
+fi
+
+"$CLI_BIN" enroll pending --json >"${WORK_DIR}/pairings.json" || fail "vulnfrog enroll pending --json failed"
+python3 - "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY' || fail "enroll pending --json did not list the pairing code"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+want = sys.argv[2]
+found = []
+def walk(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k in ("pairing_code", "code", "pair_code") and isinstance(v, str) and v.startswith("PAIR-"):
+                found.append(v)
+            walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            walk(v)
+walk(d)
+assert want in found, f"{want} not in {found}"
+PY
+
+"$CLI_BIN" enroll approve "${PAIR_CODE}" >/dev/null || fail "vulnfrog enroll approve failed"
+
+i=0
+while [ "$i" -lt 150 ]; do
+    kill -0 "${AGENT_PID}" 2>/dev/null || break
+    sleep 0.2
+    i=$((i + 1))
+done
+if kill -0 "${AGENT_PID}" 2>/dev/null; then
+    cat "${WORK_DIR}/agent-pair.log" >&2 || true
+    fail "vulnfrog-agent pair did not exit after approval"
+fi
+wait "${AGENT_PID}" || { cat "${WORK_DIR}/agent-pair.log" >&2 || true; fail "vulnfrog-agent pair exited non-zero"; }
+AGENT_PID=""
+
+[ -f "${WORK_DIR}/paired.token" ] || fail "pair did not persist ${WORK_DIR}/paired.token"
+PAIR_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${WORK_DIR}/paired.token")" \
+    || fail "could not stat paired.token"
+[ "${PAIR_PERM}" = "600" ] || fail "paired token permissions are ${PAIR_PERM}, want 600"
+PAIRED_TOKEN="$(cat "${WORK_DIR}/paired.token")"
+printf '%s' "${PAIRED_TOKEN}" | grep -q '^vfa_' || fail "paired token missing vfa_ prefix"
+
+PAIR_HEARTBEAT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/pair-heartbeat.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
+    -d '{"agent_version":"smoke","uptime_seconds":42}' \
+    "${BOOT_URL}/api/v1/ingest/heartbeat")" || fail "paired agent heartbeat request failed"
+[ "${PAIR_HEARTBEAT_CODE}" = "200" ] || fail "paired agent heartbeat returned HTTP ${PAIR_HEARTBEAT_CODE}, want 200"
+
+# `enroll create` defaults to a short 15m TTL and prints env-token + pairing commands.
+ENROLL_CREATE_OUT="$("$CLI_BIN" enroll create --label "smoke-default-ttl" 2>&1)" || fail "enroll create (default TTL) failed"
+printf '%s\n' "${ENROLL_CREATE_OUT}" | grep -q 'VULNFROG_ENROLL_TOKEN=' \
+    || fail "enroll create did not print VULNFROG_ENROLL_TOKEN"
+printf '%s\n' "${ENROLL_CREATE_OUT}" | grep -q -- '--pair' \
+    || fail "enroll create did not print the --pair install command"
+"$CLI_BIN" enroll create --label "smoke-ttl-json" --json >"${WORK_DIR}/enroll-ttl.json" \
+    || fail "enroll create --json failed"
+python3 - "${WORK_DIR}/enroll-ttl.json" <<'PY' || fail "enroll create default TTL is not ~15m"
+import datetime, json, re, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+found = []
+def walk(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k in ("expires_at", "expiresAt") and isinstance(v, str):
+                found.append(v)
+            walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            walk(v)
+walk(d)
+assert found, "no expires_at in enroll create JSON"
+ts = found[0].replace("Z", "+00:00")
+ts = re.sub(r"(\.\d{6})\d+", r"\1", ts)
+expires = datetime.datetime.fromisoformat(ts)
+if expires.tzinfo is None:
+    expires = expires.replace(tzinfo=datetime.timezone.utc)
+minutes = (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 60
+assert 13 <= minutes <= 17, f"default TTL was {minutes:.1f} minutes, want ~15"
+PY
+
+# --- v0.8.0 mock listener for PagerDuty + OpenClaw + Hermes --------------------------------
+MOCK_LOG="${WORK_DIR}/mock-requests.jsonl"
+: >"${MOCK_LOG}"
+cat >"${WORK_DIR}/mock_server.py" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port = int(sys.argv[1])
+log_path = sys.argv[2]
+
+class Handler(BaseHTTPRequestHandler):
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+        record = {
+            "method": self.command,
+            "path": self.path,
+            "headers": {key.lower(): value for key, value in self.headers.items()},
+            "body": raw,
+        }
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"id":"evt_mock"}')
+
+    do_POST = _record
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def log_message(self, *args):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+python3 "${WORK_DIR}/mock_server.py" "${MOCK_PORT}" "${MOCK_LOG}" >"${WORK_DIR}/mock.log" 2>&1 &
+MOCK_PID=$!
+mock_ready=0
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -fsS --connect-timeout 1 --max-time 2 "${MOCK_BASE}/health" >/dev/null 2>&1; then
+        mock_ready=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+[ "${mock_ready}" -eq 1 ] || { cat "${WORK_DIR}/mock.log" >&2 || true; fail "mock listener did not start"; }
+
+# --- v0.8.0 PagerDuty alert channel + native Events API v2 --------------------------------
+"$CLI_BIN" alert create --name "pd-smoke" --type pagerduty \
+    --routing-key "smoke-pd-routing-key-1234" --endpoint "${MOCK_BASE}/pagerduty" \
+    --min-severity high >/dev/null || fail "vulnfrog alert create (pagerduty) failed"
+"$CLI_BIN" alert list --json >"${WORK_DIR}/alert-list.json" || fail "vulnfrog alert list --json failed"
+if grep -q 'smoke-pd-routing-key-1234' "${WORK_DIR}/alert-list.json"; then
+    fail "alert list --json leaked the PagerDuty routing key"
+fi
+PD_ID="$(python3 - "${WORK_DIR}/alert-list.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+name = "pd-smoke"
+def walk(o):
+    if isinstance(o, dict):
+        if o.get("name") == name and (o.get("id") or o.get("channel_id")):
+            return o.get("id") or o.get("channel_id")
+        for v in o.values():
+            found = walk(v)
+            if found:
+                return found
+    elif isinstance(o, list):
+        for v in o:
+            found = walk(v)
+            if found:
+                return found
+    return ""
+print(walk(d) or "")
+PY
+)"
+[ -n "${PD_ID}" ] || fail "could not find pd-smoke alert channel ID"
+"$CLI_BIN" alert test "${PD_ID}" >/dev/null || fail "vulnfrog alert test (pagerduty) failed"
+"$CLI_BIN" alert history >"${WORK_DIR}/alert-history.txt" || fail "vulnfrog alert history failed"
+grep -Eqi 'sent|delivered|success|ok' "${WORK_DIR}/alert-history.txt" || fail "alert history does not show a successful delivery"
+
+python3 - "${MOCK_LOG}" <<'PY' || fail "PagerDuty Events API v2 payload invalid"
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+reqs = [r for r in records if r["path"].split("?")[0] == "/pagerduty"]
+assert reqs, "no PagerDuty requests recorded"
+body = json.loads(reqs[-1]["body"])
+assert body.get("event_action") == "trigger", body
+assert body.get("dedup_key"), body
+assert body.get("routing_key") == "smoke-pd-routing-key-1234", body
+details = (body.get("payload") or {}).get("custom_details") or {}
+assert details, "missing PagerDuty custom_details"
+PY
+
+# --- v0.8.0 OpenClaw + Hermes wakeups with 15-minute read-only MCP tokens -------------------
+"$CLI_BIN" wakeup create --name "openclaw-smoke" --type openclaw \
+    --target-url "${MOCK_BASE}" --token "smoke-oc-token-9999" --agent-id soc \
+    --include-mcp-token --cooldown 30 --max-per-hour 1 --min-severity high \
+    >/dev/null || fail "vulnfrog wakeup create (openclaw) failed"
+"$CLI_BIN" wakeup create --name "hermes-smoke" --type hermes \
+    --target-url "${MOCK_BASE}/hermes" --secret "smoke-hermes-secret-8888" \
+    --include-mcp-token --cooldown 30 --max-per-hour 1 --min-severity high \
+    >/dev/null || fail "vulnfrog wakeup create (hermes) failed"
+"$CLI_BIN" wakeup list --json >"${WORK_DIR}/wakeup-list.json" || fail "vulnfrog wakeup list --json failed"
+if grep -q 'smoke-oc-token-9999' "${WORK_DIR}/wakeup-list.json"; then
+    fail "wakeup list --json leaked the OpenClaw token"
+fi
+if grep -q 'smoke-hermes-secret-8888' "${WORK_DIR}/wakeup-list.json"; then
+    fail "wakeup list --json leaked the Hermes secret"
+fi
+extract_wakeup_id() {
+    python3 - "${WORK_DIR}/wakeup-list.json" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+name = sys.argv[2]
+def walk(o):
+    if isinstance(o, dict):
+        if o.get("name") == name and (o.get("id") or o.get("wakeup_id")):
+            return o.get("id") or o.get("wakeup_id")
+        for v in o.values():
+            found = walk(v)
+            if found:
+                return found
+    elif isinstance(o, list):
+        for v in o:
+            found = walk(v)
+            if found:
+                return found
+    return ""
+print(walk(d) or "")
+PY
+}
+OC_ID="$(extract_wakeup_id openclaw-smoke)"
+HERMES_ID="$(extract_wakeup_id hermes-smoke)"
+[ -n "${OC_ID}" ] || fail "could not find openclaw-smoke wakeup ID"
+[ -n "${HERMES_ID}" ] || fail "could not find hermes-smoke wakeup ID"
+
+# Live snapshots with a high finding must dispatch once, then respect cooldown/budget.
+SNAP_PAYLOAD='{"facts":{"host":{"hostname":"paired-smoke"},"firewall":{"backend":"ufw","active":false,"default_inbound":"allow"},"ports":[],"ssh":{"port":22},"docker":{}}}'
+for attempt in 1 2; do
+    SNAP_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/snap-${attempt}.json" -w '%{http_code}' \
+        -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
+        -d "${SNAP_PAYLOAD}" "${BOOT_URL}/api/v1/ingest/snapshot")" || fail "POST /api/v1/ingest/snapshot failed"
+    [ "${SNAP_CODE}" = "200" ] || { cat "${WORK_DIR}/snap-${attempt}.json" >&2 || true; fail "snapshot ${attempt} returned HTTP ${SNAP_CODE}"; }
+    if [ "${attempt}" -eq 1 ]; then
+        # Wait for the first dispatch to be recorded so the second snapshot hits cooldown.
+        j=0
+        while [ "$j" -lt 75 ]; do
+            "$CLI_BIN" wakeup history >"${WORK_DIR}/wakeup-history.txt" 2>/dev/null || true
+            grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" && break
+            sleep 0.2
+            j=$((j + 1))
+        done
+        grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" \
+            || fail "first snapshot did not produce a sent wakeup"
+    fi
+done
+
+wakeup_history_ok=0
+i=0
+while [ "$i" -lt 75 ]; do
+    "$CLI_BIN" wakeup history >"${WORK_DIR}/wakeup-history.txt" 2>/dev/null || true
+    if grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" \
+        && grep -Eqi 'cooldown_skipped|rate_limited' "${WORK_DIR}/wakeup-history.txt"; then
+        wakeup_history_ok=1
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+if [ "${wakeup_history_ok}" -ne 1 ]; then
+    cat "${WORK_DIR}/wakeup-history.txt" >&2 || true
+    fail "wakeup history did not show sent followed by cooldown_skipped/rate_limited"
+fi
+
+"$CLI_BIN" wakeup test "${OC_ID}" >/dev/null || fail "vulnfrog wakeup test (openclaw) failed"
+"$CLI_BIN" wakeup test "${HERMES_ID}" >/dev/null || fail "vulnfrog wakeup test (hermes) failed"
+
+MCP_TOKEN="$(python3 - "${MOCK_LOG}" <<'PY'
+import hashlib, hmac, json, re, sys
+from datetime import datetime, timezone
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+
+oc = [r for r in records if r["path"].split("?")[0] == "/hooks/agent"]
+assert oc, "no OpenClaw /hooks/agent request recorded"
+req = oc[-1]
+assert req["headers"].get("authorization") == "Bearer smoke-oc-token-9999", req["headers"]
+assert req["headers"].get("idempotency-key"), "missing Idempotency-Key"
+body = json.loads(req["body"])
+assert body.get("agentId") == "soc", body
+tokens = re.findall(r"vfo_[A-Za-z0-9_-]+", body.get("message") or "")
+assert tokens, f"OpenClaw message has no MCP token: {body.get('message')!r}"
+
+hermes = [r for r in records if r["path"].split("?")[0] == "/hermes"]
+assert hermes, "no Hermes /hermes request recorded"
+req = hermes[-1]
+expected = "sha256=" + hmac.new(
+    b"smoke-hermes-secret-8888", req["body"].encode("utf-8"), hashlib.sha256
+).hexdigest()
+assert req["headers"].get("x-vulnfrog-signature") == expected, req["headers"]
+assert req["headers"].get("x-hub-signature-256") == expected, req["headers"]
+body = json.loads(req["body"])
+token = (body.get("mcp") or {}).get("token") or ""
+assert token.startswith("vfo_"), body.get("mcp")
+assert (body.get("mcp") or {}).get("url", "").endswith("/mcp"), body.get("mcp")
+expires_at = (body.get("mcp") or {}).get("token_expires_at") or ""
+assert expires_at, body.get("mcp")
+expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+if expires.tzinfo is None:
+    expires = expires.replace(tzinfo=timezone.utc)
+remaining = (expires - datetime.now(timezone.utc)).total_seconds()
+assert 600 <= remaining <= 960, remaining
+print(token)
+PY
+)" || fail "OpenClaw/Hermes wakeup payloads invalid"
+printf '%s' "${MCP_TOKEN}" | grep -q '^vfo_' || fail "could not extract minted MCP token"
+
+mcp_call_token() {
+    local token="$1" payload="$2" out="$3" label="$4" code
+    code="$(curl -sS --connect-timeout 2 --max-time 10 -o "${out}" -w '%{http_code}' \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json, text/event-stream" \
+        -d "${payload}" \
+        "${BOOT_URL}/mcp")" || fail "POST /mcp ${label} request failed"
+    printf '%s' "${code}"
+}
+
+TOKEN_HOSTS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \
+    "${WORK_DIR}/token-hosts.json" "wakeup token list_hosts")"
+[ "${TOKEN_HOSTS_CODE}" = "200" ] || fail "wakeup MCP token list_hosts returned HTTP ${TOKEN_HOSTS_CODE}"
+python3 - "${WORK_DIR}/token-hosts.json" <<'PY' || fail "wakeup MCP token list_hosts invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+payload = json.loads((result.get("content") or [{}])[0].get("text") or "{}")
+assert "hosts" in payload, payload
+PY
+
+TOKEN_SUPPRESS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"suppress_finding","arguments":{"fingerprint":"x","reason":"smoke"}}}' \
+    "${WORK_DIR}/token-suppress.json" "wakeup token suppress_finding")"
+[ "${TOKEN_SUPPRESS_CODE}" = "200" ] || fail "wakeup MCP token suppress_finding returned HTTP ${TOKEN_SUPPRESS_CODE}"
+python3 - "${WORK_DIR}/token-suppress.json" <<'PY' || fail "wakeup MCP token was allowed to suppress findings"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+result = d.get("result") or {}
+denied = bool(d.get("error")) or result.get("isError") is True
+assert denied, f"suppress_finding was not denied: {d}"
+PY
+
+TOKEN_CROSS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"list_hosts","arguments":{"workspace":"ws_staging"}}}' \
+    "${WORK_DIR}/token-cross.json" "wakeup token list_hosts ws_staging")"
+[ "${TOKEN_CROSS_CODE}" = "200" ] || fail "wakeup MCP token cross-workspace call returned HTTP ${TOKEN_CROSS_CODE}"
+python3 - "${WORK_DIR}/token-cross.json" <<'PY' || fail "wakeup MCP token escaped its single workspace"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+result = d.get("result") or {}
+denied = bool(d.get("error")) or result.get("isError") is True
+assert denied, f"cross-workspace list_hosts was not denied: {d}"
+PY
+
+# --- v0.8.0 declarative hub.yaml startup reconciliation ------------------------------------
+export DECL_PD_KEY="decl-pd-secret-7777"
+export DECL_OC_TOKEN="decl-oc-token-6666"
+cat >"${WORK_DIR}/decl-hub.yaml" <<EOF
+hub:
+  listen_addr: "127.0.0.1:${DECL_PORT}"
+  base_url: "${DECL_URL}"
+  db_path: "${WORK_DIR}/decl.db"
+  session_secret: "smoke-decl-session-secret"
+declarative:
+  workspaces:
+    - slug: "decl"
+      name: "Declarative Smoke"
+      policy:
+        min_alert_severity: "high"
+        fedramp_mode: true
+        compliance_baseline: "fedramp_moderate"
+  roles:
+    - workspace: "ws_decl"
+      name: "decl-reader"
+      description: "Declarative smoke reader"
+      permissions:
+        - "hosts:read"
+        - "findings:read"
+  alert_channels:
+    - workspace: "ws_decl"
+      name: "decl-pager"
+      type: "pagerduty"
+      enabled: true
+      min_severity: "high"
+      config:
+        routing_key: "\${DECL_PD_KEY}"
+  wakeups:
+    - workspace: "ws_decl"
+      name: "decl-openclaw"
+      target_type: "openclaw"
+      min_severity: "high"
+      include_mcp_token: true
+      config:
+        url: "https://openclaw.example.test/hooks/agent"
+        token: "\${DECL_OC_TOKEN}"
+EOF
+
+"$CLI_BIN" hub init --config "${WORK_DIR}/decl-hub.yaml" --email "decl@example.test" >/dev/null \
+    || fail "declarative hub init failed"
+DECL_WS_OUT="$("$CLI_BIN" hub workspace create --config "${WORK_DIR}/decl-hub.yaml" \
+    --name "Declarative Smoke" --slug "decl" 2>&1)" || fail "declarative workspace create failed"
+printf '%s\n' "${DECL_WS_OUT}" | grep -q 'ws_decl' || fail "declarative workspace create did not report ws_decl"
+DECL_KEY_OUT="$("$CLI_BIN" hub key create --config "${WORK_DIR}/decl-hub.yaml" \
+    --workspace "ws_decl" --name "decl-smoke" --scopes "read,write" 2>&1)" || fail "declarative key create failed"
+DECL_KEY="$(printf '%s\n' "${DECL_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
+[ -n "${DECL_KEY}" ] || fail "declarative key create did not print a vfk_ key"
+
+start_decl_hub() {
+    "$CLI_BIN" serve --config "${WORK_DIR}/decl-hub.yaml" >"${WORK_DIR}/decl-hub.log" 2>&1 &
+    DECL_HUB_PID=$!
+    local decl_ready=0 j=0
+    while [ "$j" -lt 75 ]; do
+        if ! kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
+            break
+        fi
+        if curl -fsS --connect-timeout 2 --max-time 10 "${DECL_URL}/api/v1/health" >/dev/null 2>&1; then
+            decl_ready=1
+            break
+        fi
+        sleep 0.2
+        j=$((j + 1))
+    done
+    if [ "${decl_ready}" -ne 1 ]; then
+        cat "${WORK_DIR}/decl-hub.log" >&2 || true
+        fail "declarative hub did not become healthy at ${DECL_URL}"
+    fi
+}
+
+stop_decl_hub() {
+    if [ -n "${DECL_HUB_PID}" ] && kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
+        kill "${DECL_HUB_PID}" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "${DECL_HUB_PID}" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
+            kill -9 "${DECL_HUB_PID}" 2>/dev/null || true
+        fi
+        wait "${DECL_HUB_PID}" 2>/dev/null || true
+    fi
+    DECL_HUB_PID=""
+}
+
+fetch_decl_state() {
+    local suffix="$1" name="${1#/}"
+    name="${name//\//_}"
+    curl -fsS --connect-timeout 2 --max-time 10 \
+        -H "Authorization: Bearer ${DECL_KEY}" "${DECL_URL}${suffix}" >"${WORK_DIR}/decl-${name}.json" \
+        || fail "declarative REST fetch ${suffix} failed"
+}
+
+verify_decl_state() {
+    local phase="$1"
+    fetch_decl_state "/api/v1/workspaces"
+    fetch_decl_state "/api/v1/policy"
+    fetch_decl_state "/api/v1/roles"
+    fetch_decl_state "/api/v1/alert-channels"
+    fetch_decl_state "/api/v1/wakeups"
+    python3 - "${phase}" "${WORK_DIR}" <<'PY' || fail "declarative ${phase} state invalid"
+import json, sys
+phase, work = sys.argv[1], sys.argv[2]
+
+def load(name):
+    return json.load(open(f"{work}/decl-{name}.json", encoding="utf-8"))
+
+def items(doc, *keys):
+    for key in keys:
+        if isinstance(doc, dict) and isinstance(doc.get(key), list):
+            return doc[key]
+    return doc if isinstance(doc, list) else []
+
+workspaces = items(load("api_v1_workspaces"), "workspaces")
+assert sum(1 for w in workspaces if w.get("name") == "Declarative Smoke") == 1, workspaces
+assert sum(1 for w in workspaces if w.get("id") == "ws_decl") == 1, workspaces
+
+policy_doc = load("api_v1_policy")
+policy = policy_doc.get("policy", policy_doc) if isinstance(policy_doc, dict) else {}
+assert policy.get("fedramp_mode") is True, policy
+assert policy.get("compliance_baseline") == "fedramp_moderate", policy
+
+roles = items(load("api_v1_roles"), "roles")
+assert sum(1 for r in roles if r.get("name") == "decl-reader") == 1, roles
+
+channels = items(load("api_v1_alert-channels"), "channels", "alert_channels")
+matches = [c for c in channels if c.get("name") == "decl-pager"]
+assert len(matches) == 1, channels
+routing = (matches[0].get("config") or {}).get("routing_key", "")
+assert routing != "decl-pd-secret-7777", "routing_key was not masked"
+assert routing == "****7777", routing
+
+wakeups = items(load("api_v1_wakeups"), "wakeups")
+matches = [w for w in wakeups if w.get("name") == "decl-openclaw"]
+assert len(matches) == 1, wakeups
+token = (matches[0].get("config") or {}).get("token", "")
+assert token != "decl-oc-token-6666", "wakeup token was not masked"
+assert token == "****6666", token
+PY
+}
+
+start_decl_hub
+verify_decl_state "initial"
+
+stop_decl_hub
+start_decl_hub
+verify_decl_state "restart"
+
+stop_decl_hub
+
 kill "${BOOT_HUB_PID}" 2>/dev/null || true
 wait "${BOOT_HUB_PID}" 2>/dev/null || true
 BOOT_HUB_PID=""
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} headless CLI, OAuth 2.1, MCP, and RBAC smoke checks passed"
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, and RBAC smoke checks passed"

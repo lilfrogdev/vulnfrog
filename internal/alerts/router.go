@@ -13,18 +13,21 @@ import (
 )
 
 type AlertPayload struct {
-	WorkspaceID  string                 `json:"workspace_id"`
-	HostID       string                 `json:"host_id"`
-	Hostname     string                 `json:"hostname"`
-	Fingerprint  string                 `json:"fingerprint"`
-	Title        string                 `json:"title"`
-	Description  string                 `json:"description"`
-	Remediation  string                 `json:"remediation,omitempty"`
-	URL          string                 `json:"url,omitempty"`
-	Severity     models.Severity        `json:"severity"`
-	Category     models.FindingCategory `json:"category,omitempty"`
-	ToxicFactors []string               `json:"toxic_factors,omitempty"`
-	SentAt       time.Time              `json:"sent_at"`
+	WorkspaceID    string                 `json:"workspace_id"`
+	HostID         string                 `json:"host_id"`
+	Hostname       string                 `json:"hostname"`
+	Fingerprint    string                 `json:"fingerprint"`
+	Title          string                 `json:"title"`
+	Description    string                 `json:"description"`
+	Remediation    string                 `json:"remediation,omitempty"`
+	URL            string                 `json:"url,omitempty"`
+	Severity       models.Severity        `json:"severity"`
+	Category       models.FindingCategory `json:"category,omitempty"`
+	ToxicFactors   []string               `json:"toxic_factors,omitempty"`
+	RuleID         string                 `json:"rule_id,omitempty"`
+	Controls       []string               `json:"controls,omitempty"`
+	RemediationCmd string                 `json:"remediation_cmd,omitempty"`
+	SentAt         time.Time              `json:"sent_at"`
 }
 
 type Router struct {
@@ -113,6 +116,7 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 		URL:         joinURL(baseURL, "/settings/alerts"),
 		Severity:    models.SeverityInfo,
 		Category:    models.CategoryExposure,
+		RuleID:      "test-alert",
 		SentAt:      r.now(),
 	}
 	event := models.AlertEvent{
@@ -187,18 +191,21 @@ func findingAlert(workspaceID string, host models.Host, f models.Finding, baseUR
 		hostname = host.Hostname
 	}
 	return AlertPayload{
-		WorkspaceID:  workspaceID,
-		HostID:       host.ID,
-		Hostname:     hostname,
-		Fingerprint:  f.Fingerprint,
-		Title:        f.Title,
-		Description:  f.Description,
-		Remediation:  f.Remediation,
-		URL:          joinURL(baseURL, "/findings/"+f.ID),
-		Severity:     f.Severity,
-		Category:     f.Category,
-		ToxicFactors: f.ToxicFactors,
-		SentAt:       sentAt,
+		WorkspaceID:    workspaceID,
+		HostID:         host.ID,
+		Hostname:       hostname,
+		Fingerprint:    f.Fingerprint,
+		Title:          f.Title,
+		Description:    f.Description,
+		Remediation:    f.Remediation,
+		URL:            joinURL(baseURL, "/findings/"+f.ID),
+		Severity:       f.Severity,
+		Category:       f.Category,
+		ToxicFactors:   f.ToxicFactors,
+		RuleID:         f.RuleID,
+		Controls:       f.Controls,
+		RemediationCmd: f.RemediationCmd,
+		SentAt:         sentAt,
 	}
 }
 

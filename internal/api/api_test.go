@@ -813,6 +813,19 @@ func TestInstallScriptEndpoint(t *testing.T) {
 		"DEFAULT_HUB_URL='https://hub.example.com'",
 		"DEFAULT_DOWNLOAD_BASE='https://dl.example.com/vulnfrog'",
 		"--enroll",
+		"--enroll-stdin",
+		"--pair",
+		"--enable-logs",
+		"--enable-ebpf",
+		"--fim-path",
+		"--sha256",
+		"--checksums-url",
+		"--skip-checksum",
+		"SHA256SUMS",
+		"sensors.conf",
+		"CAP_BPF",
+		"CAP_PERFMON",
+		"VULNFROG_ENROLL_TOKEN",
 		"StateDirectory=vulnfrog-agent",
 		"enrollment_token",
 		"${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}",
@@ -861,14 +874,38 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 	env.setupAdmin()
 
 	var out struct {
-		RawToken       string `json:"raw_token"`
-		InstallCommand string `json:"install_command"`
+		RawToken       string                 `json:"raw_token"`
+		InstallCommand string                 `json:"install_command"`
+		PairCommand    string                 `json:"pair_command"`
+		Token          models.EnrollmentToken `json:"token"`
 	}
 	resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, "", &out)
 	requireStatus(t, resp, http.StatusCreated)
-	want := "curl -fsSL http://hub.test/install.sh | sudo sh -s -- --enroll " + out.RawToken
+	want := "export VULNFROG_ENROLL_TOKEN='" + out.RawToken + "' && curl -fsSL http://hub.test/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
 	if out.InstallCommand != want {
 		t.Fatalf("install command = %q, want %q", out.InstallCommand, want)
+	}
+	if wantPair := "curl -fsSL http://hub.test/install.sh | sudo sh -s -- --pair"; out.PairCommand != wantPair {
+		t.Fatalf("pair command = %q, want %q", out.PairCommand, wantPair)
+	}
+	if strings.Contains(out.InstallCommand, "--enroll") {
+		t.Fatalf("install command still leaks the token via --enroll: %q", out.InstallCommand)
+	}
+	ttl := out.Token.ExpiresAt.Sub(out.Token.CreatedAt)
+	if ttl < 14*time.Minute+50*time.Second || ttl > 15*time.Minute+10*time.Second {
+		t.Fatalf("default ttl = %s, want ~15m", ttl)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "too-long", "ttl_hours": 169}, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+	resp = env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "too-long", "ttl_minutes": 10081}, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+
+	resp = env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "week", "ttl_hours": 168}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	ttl = out.Token.ExpiresAt.Sub(out.Token.CreatedAt)
+	if ttl < 167*time.Hour+59*time.Minute || ttl > 168*time.Hour+time.Minute {
+		t.Fatalf("max ttl = %s, want ~168h", ttl)
 	}
 }
 

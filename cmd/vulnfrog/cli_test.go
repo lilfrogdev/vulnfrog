@@ -46,6 +46,17 @@ type testHub struct {
 	fim           models.FIMStatusResponse
 	tokens        []models.EnrollmentToken
 	createToken   CreateEnrollmentTokenResponse
+	pairings      []models.HostPairing
+	approvedPair  models.HostPairing
+	rejectedPair  models.HostPairing
+	channels      []models.AlertChannel
+	upsertChannel models.AlertChannel
+	alertEvents   []models.AlertEvent
+	alertTest     TestResultResponse
+	wakeups       []models.AgentWakeup
+	upsertWakeup  models.AgentWakeup
+	wakeupEvents  []models.WakeupEvent
+	wakeupTest    WakeupTestResponse
 	poamCSV       []byte
 	oscalJSON     []byte
 	packages      InventoryPackagesResponse
@@ -245,6 +256,42 @@ func newTestHub(t *testing.T) *testHub {
 			ExpiresAt: now.Add(48 * time.Hour), CreatedAt: now},
 	}
 
+	pairings := []models.HostPairing{
+		{ID: "pair_edge", PairingCode: "PAIR-ABCD", Hostname: "edge-01", OS: "linux", Distro: "Ubuntu",
+			DistroVersion: "24.04", Arch: "amd64", Status: models.PairingStatusPending,
+			ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now.Add(-5 * time.Minute), UpdatedAt: now.Add(-5 * time.Minute)},
+	}
+	approvedPair := models.HostPairing{ID: "pair_edge", PairingCode: "PAIR-ABCD", Hostname: "edge-01", OS: "linux",
+		Distro: "Ubuntu", Arch: "amd64", Status: models.PairingStatusApproved, WorkspaceID: models.DefaultWorkspaceID,
+		ApprovedBy: "admin@example.com", ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now}
+	rejectedPair := models.HostPairing{ID: "pair_edge", PairingCode: "PAIR-ABCD", Hostname: "edge-01", OS: "linux",
+		Distro: "Ubuntu", Arch: "amd64", Status: models.PairingStatusRejected, ExpiresAt: now.Add(10 * time.Minute),
+		CreatedAt: now, UpdatedAt: now}
+
+	channels := []models.AlertChannel{
+		{ID: "ach_pager", WorkspaceID: models.DefaultWorkspaceID, Name: "PagerDuty", Type: models.AlertChannelPagerDuty,
+			Enabled: true, MinSeverity: models.SeverityCritical,
+			Config: map[string]string{"routing_key": "****cret", "endpoint": "https://events.pagerduty.com"}, CreatedAt: now, UpdatedAt: now},
+	}
+	alertEvents := []models.AlertEvent{
+		{ID: "ale_1", WorkspaceID: models.DefaultWorkspaceID, ChannelID: "ach_pager", ChannelName: "PagerDuty",
+			HostID: "hst_api1", Hostname: "prod-api-1", Fingerprint: "fp-ssh-root-001",
+			Severity: models.SeverityCritical, Title: "SSH root login enabled", Status: "sent", SentAt: now.Add(-5 * time.Minute)},
+	}
+	wakeups := []models.AgentWakeup{
+		{ID: "wkp_claw", WorkspaceID: models.DefaultWorkspaceID, Name: "claw", TargetType: models.WakeupTargetOpenClaw,
+			Enabled: true, MinSeverity: models.SeverityHigh,
+			Events:          []string{models.WakeupEventRuntimeDetection, models.WakeupEventFindingOpened},
+			CooldownMinutes: 30, MaxPerHour: 10, IncludeMCPToken: true,
+			Config: map[string]string{"url": "https://claw.example/hooks/agent", "token": "****cret"}, CreatedAt: now, UpdatedAt: now},
+	}
+	wakeupEvents := []models.WakeupEvent{
+		{ID: "wev_1", WorkspaceID: models.DefaultWorkspaceID, WakeupID: "wkp_claw", WakeupName: "claw",
+			HostID: "hst_api1", Hostname: "prod-api-1", TriggerEvent: models.WakeupEventRuntimeDetection,
+			Fingerprint: "runtime:reverse-shell", Severity: models.SeverityCritical, Title: "Reverse shell",
+			Status: "sent", HTTPStatus: 202, ResponseID: "run_123", SentAt: now.Add(-2 * time.Minute)},
+	}
+
 	hub := &testHub{
 		health: HealthResponse{
 			Status: "ok", Version: "0.6.0", Mode: "production", FIPSBuild: true, LogDriver: "parquet",
@@ -322,11 +369,23 @@ func newTestHub(t *testing.T) *testHub {
 			Token: models.EnrollmentToken{ID: "enr_new", Label: "web-prod", TokenPrefix: "vfe_new",
 				ExpiresAt: now.Add(12 * time.Hour), CreatedAt: now},
 			RawToken:       "vfe_secret_raw_token",
-			InstallCommand: "curl -fsSL https://hub.example/install.sh | sudo sh -s -- --enroll vfe_secret_raw_token",
+			InstallCommand: "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL https://hub.example/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
+			PairCommand:    "curl -fsSL https://hub.example/install.sh | sudo sh -s -- --pair",
 			HubURL:         "https://hub.example",
 		},
-		poamCSV:   []byte("POAM ID,Host,Severity\nPOAM-2024-001,prod-api-1,Critical\n"),
-		oscalJSON: []byte(`{"assessment-results":{"uuid":"test-oscal"}}`),
+		pairings:      pairings,
+		approvedPair:  approvedPair,
+		rejectedPair:  rejectedPair,
+		channels:      channels,
+		upsertChannel: channels[0],
+		alertEvents:   alertEvents,
+		alertTest:     TestResultResponse{OK: true},
+		wakeups:       wakeups,
+		upsertWakeup:  wakeups[0],
+		wakeupEvents:  wakeupEvents,
+		wakeupTest:    WakeupTestResponse{OK: true, Event: &wakeupEvents[0]},
+		poamCSV:       []byte("POAM ID,Host,Severity\nPOAM-2024-001,prod-api-1,Critical\n"),
+		oscalJSON:     []byte(`{"assessment-results":{"uuid":"test-oscal"}}`),
 		packages: InventoryPackagesResponse{
 			Type: "packages", Total: 1,
 			Items: []models.InventoryPackage{{HostID: "hst_api1", Hostname: "prod-api-1", Source: "host",
@@ -562,6 +621,34 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(map[string]any{"tokens": h.tokens})
 	case path == "/api/v1/enrollment-tokens" && r.Method == http.MethodPost:
 		writeJSON(h.createToken)
+	case path == "/api/v1/pairings" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"pairings": h.pairings})
+	case strings.HasPrefix(path, "/api/v1/pairings/") && strings.HasSuffix(path, "/approve") && r.Method == http.MethodPost:
+		writeJSON(map[string]any{"pairing": h.approvedPair})
+	case strings.HasPrefix(path, "/api/v1/pairings/") && strings.HasSuffix(path, "/reject") && r.Method == http.MethodPost:
+		writeJSON(map[string]any{"pairing": h.rejectedPair})
+	case path == "/api/v1/alert-channels" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"channels": h.channels})
+	case path == "/api/v1/alert-channels" && r.Method == http.MethodPost:
+		writeJSON(map[string]any{"channel": h.upsertChannel})
+	case strings.HasPrefix(path, "/api/v1/alert-channels/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost:
+		writeJSON(h.alertTest)
+	case strings.HasPrefix(path, "/api/v1/alert-channels/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
+	case path == "/api/v1/alert-events" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"events": h.alertEvents})
+	case path == "/api/v1/wakeups" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"wakeups": h.wakeups})
+	case path == "/api/v1/wakeups" && r.Method == http.MethodPost:
+		writeJSON(map[string]any{"wakeup": h.upsertWakeup})
+	case strings.HasPrefix(path, "/api/v1/wakeups/") && r.Method == http.MethodPut:
+		writeJSON(map[string]any{"wakeup": h.upsertWakeup})
+	case path == "/api/v1/wakeups/events" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"events": h.wakeupEvents})
+	case strings.HasPrefix(path, "/api/v1/wakeups/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost:
+		writeJSON(h.wakeupTest)
+	case strings.HasPrefix(path, "/api/v1/wakeups/") && r.Method == http.MethodDelete:
+		writeJSON(map[string]bool{"ok": true})
 	case path == "/api/v1/compliance/summary":
 		writeJSON(h.compliance)
 	case path == "/api/v1/compliance/poam.csv":
@@ -1042,17 +1129,20 @@ func TestOpsCommands(t *testing.T) {
 	requireContains(t, out, "enr_new")
 	requireContains(t, out, "web-prod")
 	requireContains(t, out, "vfe_new")
+	requireContains(t, out, "VULNFROG_ENROLL_TOKEN")
 	requireContains(t, out, "install.sh")
+	requireContains(t, out, "--pair")
 	requireContains(t, out, "systemctl status vulnfrog-agent")
 	requireContains(t, out, "AI Agent Enrollment Prompt")
 	var createBody struct {
-		Label    string `json:"label"`
-		TTLHours int    `json:"ttl_hours"`
+		Label      string `json:"label"`
+		TTLMinutes int    `json:"ttl_minutes"`
+		TTLHours   int    `json:"ttl_hours"`
 	}
 	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/enrollment-tokens"), &createBody); err != nil {
 		t.Fatalf("decode create token body: %v", err)
 	}
-	if createBody.Label != "web-prod" || createBody.TTLHours != 12 {
+	if createBody.Label != "web-prod" || createBody.TTLMinutes != 720 || createBody.TTLHours != 0 {
 		t.Fatalf("create token body = %+v", createBody)
 	}
 
@@ -1061,6 +1151,12 @@ func TestOpsCommands(t *testing.T) {
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireContains(t, out, `"raw_token": "vfe_secret_raw_token"`)
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/enrollment-tokens"), &createBody); err != nil {
+		t.Fatalf("decode default create token body: %v", err)
+	}
+	if createBody.TTLMinutes != 15 {
+		t.Fatalf("default ttl_minutes = %d, want 15", createBody.TTLMinutes)
+	}
 
 	args = append([]string{"enroll", "list"}, base...)
 	code, out, _ = h.run(args...)
@@ -1571,7 +1667,7 @@ func TestDeviceFlowLogin(t *testing.T) {
 		t.Fatalf("unexpected stderr: %s", errOut)
 	}
 	requireContains(t, out, "Open https://hub.example/device?code=ABCD-EFGH")
-	requireContains(t, out, "vulnfrog-hub auth approve ABCD-EFGH")
+	requireContains(t, out, "vulnfrog hub auth approve ABCD-EFGH")
 	requireContains(t, out, "Saved credentials to")
 
 	polls := hub.requestsFor("/oauth/token")
@@ -1618,9 +1714,9 @@ func TestDeviceFlowLoginJSONKeepsStdoutClean(t *testing.T) {
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireNotContains(t, out, "Open ")
-	requireNotContains(t, out, "vulnfrog-hub auth approve")
+	requireNotContains(t, out, "vulnfrog hub auth approve")
 	requireContains(t, errOut, "Open ")
-	requireContains(t, errOut, "vulnfrog-hub auth approve JSON-1234")
+	requireContains(t, errOut, "vulnfrog hub auth approve JSON-1234")
 
 	var loginOut struct {
 		OK     bool   `json:"ok"`
@@ -2078,4 +2174,401 @@ func TestHostMove(t *testing.T) {
 	code, out, _ = h.run("host", "--url", hub.url(), "--key", "key", "move", "prod-api-1", "--to", "ws_staging")
 	requireCode(t, code, 0)
 	requireContains(t, out, "Moved host hst_api1")
+}
+
+func TestEnrollPairingCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"enroll", "pending"}, base...)
+	code, out, _ := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "PAIR-ABCD")
+	requireContains(t, out, "edge-01")
+	requireContains(t, out, "linux/Ubuntu")
+	requireContains(t, out, "pending")
+
+	args = append([]string{"enroll", "pending", "--status", "all", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"pairings"`)
+	requireContains(t, out, `"pairing_code": "PAIR-ABCD"`)
+
+	args = append([]string{"enroll", "approve", "PAIR-ABCD"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Pairing approved")
+	requireContains(t, out, models.DefaultWorkspaceID)
+	approveReqs := hub.requestsFor("/api/v1/pairings/PAIR-ABCD/approve")
+	if len(approveReqs) != 1 || approveReqs[0].Method != http.MethodPost {
+		t.Fatalf("approve requests = %d", len(approveReqs))
+	}
+
+	args = append([]string{"enroll", "approve", "PAIR-ABCD", "--workspace", "ws_staging", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"pairing"`)
+	var approveBody struct {
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/pairings/PAIR-ABCD/approve"), &approveBody); err != nil {
+		t.Fatalf("decode approve body: %v", err)
+	}
+	if approveBody.Workspace != "ws_staging" {
+		t.Fatalf("approve body = %+v", approveBody)
+	}
+
+	args = append([]string{"enroll", "reject", "PAIR-ABCD"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Pairing rejected")
+	rejectReqs := hub.requestsFor("/api/v1/pairings/PAIR-ABCD/reject")
+	if len(rejectReqs) != 1 || rejectReqs[0].Method != http.MethodPost {
+		t.Fatalf("reject requests = %d", len(rejectReqs))
+	}
+
+	for _, tc := range [][]string{
+		{"enroll", "approve"},
+		{"enroll", "reject", "a", "b"},
+		{"enroll", "pending", "extra"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestEnrollCreateSecurityOutput(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	code, out, errOut := h.run("enroll", "create", "--label", "edge", "--ttl", "7d",
+		"--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+	requireContains(t, out, "VULNFROG_ENROLL_TOKEN=")
+	requireContains(t, out, "--preserve-env=VULNFROG_ENROLL_TOKEN")
+	requireContains(t, out, "--pair")
+	requireContains(t, out, "Zero-secret pairing")
+
+	var body struct {
+		TTLMinutes int `json:"ttl_minutes"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/enrollment-tokens"), &body); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	if body.TTLMinutes != 7*24*60 {
+		t.Fatalf("ttl_minutes = %d, want %d", body.TTLMinutes, 7*24*60)
+	}
+
+	code, _, _ = h.run("enroll", "create", "--ttl", "169h", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 1)
+	code, _, _ = h.run("enroll", "create", "--ttl", "soon", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 1)
+
+	if got := parseTTLMinutesForTest(t, "15m"); got != 15 {
+		t.Fatalf("15m = %d minutes", got)
+	}
+	if got := parseTTLMinutesForTest(t, "1h"); got != 60 {
+		t.Fatalf("1h = %d minutes", got)
+	}
+	if got := parseTTLMinutesForTest(t, "24h"); got != 1440 {
+		t.Fatalf("24h = %d minutes", got)
+	}
+	if got := parseTTLMinutesForTest(t, "7d"); got != 10080 {
+		t.Fatalf("7d = %d minutes", got)
+	}
+}
+
+func parseTTLMinutesForTest(t *testing.T, raw string) int {
+	t.Helper()
+	minutes, err := parseTTLMinutes(raw)
+	if err != nil {
+		t.Fatalf("parseTTLMinutes(%q): %v", raw, err)
+	}
+	return minutes
+}
+
+func TestAlertCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"alert", "list"}, base...)
+	code, out, _ := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "ach_pager")
+	requireContains(t, out, "PagerDuty")
+	requireContains(t, out, "pagerduty")
+	requireContains(t, out, "critical")
+
+	args = append([]string{"alert", "list", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"channels"`)
+
+	hub.upsertChannel = models.AlertChannel{ID: "ach_pager", Name: "PagerDuty", Type: models.AlertChannelPagerDuty,
+		Enabled: true, MinSeverity: models.SeverityCritical,
+		Config: map[string]string{"routing_key": "****cret", "endpoint": "https://events.pagerduty.com"}}
+	args = append([]string{"alert", "create", "--name", "PagerDuty", "--type", "pagerduty",
+		"--min-severity", "critical", "--routing-key", "rk_secret", "--endpoint", "https://events.pagerduty.com"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Alert channel created")
+	requireContains(t, out, "ach_pager")
+	var pagerBody struct {
+		Name        string            `json:"name"`
+		Type        string            `json:"type"`
+		Enabled     bool              `json:"enabled"`
+		MinSeverity string            `json:"min_severity"`
+		Config      map[string]string `json:"config"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/alert-channels"), &pagerBody); err != nil {
+		t.Fatalf("decode pagerduty body: %v", err)
+	}
+	if pagerBody.Name != "PagerDuty" || pagerBody.Type != "pagerduty" || !pagerBody.Enabled ||
+		pagerBody.MinSeverity != "critical" || pagerBody.Config["routing_key"] != "rk_secret" ||
+		pagerBody.Config["endpoint"] != "https://events.pagerduty.com" {
+		t.Fatalf("pagerduty body = %+v", pagerBody)
+	}
+
+	hub.upsertChannel = models.AlertChannel{ID: "ach_hook", Name: "custom hook", Type: models.AlertChannelWebhook,
+		Enabled: false, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": "https://hooks.example/x"}}
+	args = append([]string{"alert", "create", "--name", "custom hook", "--type", "webhook",
+		"--enabled=false", "--webhook-url", "https://hooks.example/x", "--secret", "s3cret",
+		"--auth-header", "Bearer abc", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"channel"`)
+	var hookBody struct {
+		Enabled bool              `json:"enabled"`
+		Config  map[string]string `json:"config"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/alert-channels"), &hookBody); err != nil {
+		t.Fatalf("decode webhook body: %v", err)
+	}
+	if hookBody.Enabled || hookBody.Config["url"] != "https://hooks.example/x" ||
+		hookBody.Config["secret"] != "s3cret" || hookBody.Config["auth_header"] != "Bearer abc" {
+		t.Fatalf("webhook body = %+v", hookBody)
+	}
+
+	args = append([]string{"alert", "delete", "ach_hook"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Deleted alert channel ach_hook")
+	deletes := hub.requestsFor("/api/v1/alert-channels/ach_hook")
+	if len(deletes) != 1 || deletes[0].Method != http.MethodDelete {
+		t.Fatalf("alert delete requests = %d", len(deletes))
+	}
+
+	args = append([]string{"alert", "test", "ach_pager"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "test succeeded")
+
+	hub.alertTest = TestResultResponse{OK: false, Error: "unexpected status 500"}
+	args = append([]string{"alert", "test", "ach_pager"}, base...)
+	code, _, errOut := h.run(args...)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "unexpected status 500")
+
+	args = append([]string{"alert", "history", "--limit", "10"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "PagerDuty")
+	requireContains(t, out, "prod-api-1")
+	requireContains(t, out, "SSH root login enabled")
+	if got := len(hub.requestsFor("/api/v1/alert-events")); got != 1 {
+		t.Fatalf("alert event requests = %d", got)
+	}
+	if reqs := hub.requestsFor("/api/v1/alert-events"); reqs[0].RawQuery != "limit=10" {
+		t.Fatalf("alert events query = %q", reqs[0].RawQuery)
+	}
+
+	args = append([]string{"alert", "history", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"events"`)
+
+	for _, tc := range [][]string{
+		{"alert"},
+		{"alert", "bogus"},
+		{"alert", "create", "--type", "pagerduty"},
+		{"alert", "create", "--name", "x"},
+		{"alert", "create", "--name", "x", "--type", "bogus"},
+		{"alert", "delete"},
+		{"alert", "test", "a", "b"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestWakeupCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"wakeup", "list"}, base...)
+	code, out, _ := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "wkp_claw")
+	requireContains(t, out, "claw")
+	requireContains(t, out, "openclaw")
+	requireContains(t, out, "30m")
+	requireContains(t, out, "runtime_detection")
+
+	args = append([]string{"wakeup", "list", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"wakeups"`)
+
+	hub.upsertWakeup = models.AgentWakeup{ID: "wkp_claw", Name: "claw", TargetType: models.WakeupTargetOpenClaw,
+		Enabled: true, MinSeverity: models.SeverityHigh,
+		Events: []string{models.WakeupEventRuntimeDetection}, CooldownMinutes: 45, MaxPerHour: 5,
+		IncludeMCPToken: true, Config: map[string]string{"url": "https://claw.example/hooks/agent"}}
+	args = append([]string{"wakeup", "create", "--name", "claw", "--type", "openclaw",
+		"--target-url", "https://claw.example", "--min-severity", "high",
+		"--events", "runtime_detection, finding_opened", "--cooldown", "45", "--max-per-hour", "5",
+		"--include-mcp-token", "--token", "claw-token", "--agent-id", "main",
+		"--wake-mode", "now", "--endpoint-mode", "agent"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Agent wakeup created")
+	requireContains(t, out, "wkp_claw")
+	var clawBody struct {
+		Name            string            `json:"name"`
+		TargetType      string            `json:"target_type"`
+		Enabled         *bool             `json:"enabled"`
+		Events          []string          `json:"events"`
+		CooldownMinutes *int              `json:"cooldown_minutes"`
+		MaxPerHour      *int              `json:"max_per_hour"`
+		IncludeMCPToken bool              `json:"include_mcp_token"`
+		Config          map[string]string `json:"config"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/wakeups"), &clawBody); err != nil {
+		t.Fatalf("decode openclaw body: %v", err)
+	}
+	if clawBody.Name != "claw" || clawBody.TargetType != "openclaw" || clawBody.Enabled == nil || !*clawBody.Enabled ||
+		!clawBody.IncludeMCPToken || clawBody.CooldownMinutes == nil || *clawBody.CooldownMinutes != 45 ||
+		clawBody.MaxPerHour == nil || *clawBody.MaxPerHour != 5 {
+		t.Fatalf("openclaw body = %+v", clawBody)
+	}
+	if len(clawBody.Events) != 2 || clawBody.Events[0] != "runtime_detection" || clawBody.Events[1] != "finding_opened" {
+		t.Fatalf("openclaw events = %v", clawBody.Events)
+	}
+	if clawBody.Config["url"] != "https://claw.example" || clawBody.Config["token"] != "claw-token" ||
+		clawBody.Config["agent_id"] != "main" || clawBody.Config["wake_mode"] != "now" ||
+		clawBody.Config["endpoint_mode"] != "agent" || clawBody.Config["deliver"] != "true" {
+		t.Fatalf("openclaw config = %+v", clawBody.Config)
+	}
+
+	hub.upsertWakeup = models.AgentWakeup{ID: "wkp_hermes", Name: "hermes", TargetType: models.WakeupTargetHermes,
+		Enabled: true, MinSeverity: models.SeverityCritical, CooldownMinutes: 30, MaxPerHour: 10,
+		IncludeMCPToken: true, Config: map[string]string{"url": "https://hermes.example/hook"}}
+	args = append([]string{"wakeup", "create", "--name", "hermes", "--type", "hermes",
+		"--webhook-url", "https://hermes.example/hook", "--include-mcp-token", "--secret", "hook-secret", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"wakeup"`)
+	var hermesBody struct {
+		TargetType      string            `json:"target_type"`
+		IncludeMCPToken bool              `json:"include_mcp_token"`
+		Events          []string          `json:"events"`
+		Config          map[string]string `json:"config"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/wakeups"), &hermesBody); err != nil {
+		t.Fatalf("decode hermes body: %v", err)
+	}
+	if hermesBody.TargetType != "hermes" || !hermesBody.IncludeMCPToken || len(hermesBody.Events) != 0 ||
+		hermesBody.Config["url"] != "https://hermes.example/hook" || hermesBody.Config["secret"] != "hook-secret" {
+		t.Fatalf("hermes body = %+v", hermesBody)
+	}
+
+	args = append([]string{"wakeup", "delete", "wkp_hermes"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Deleted wakeup wkp_hermes")
+	deletes := hub.requestsFor("/api/v1/wakeups/wkp_hermes")
+	if len(deletes) != 1 || deletes[0].Method != http.MethodDelete {
+		t.Fatalf("wakeup delete requests = %d", len(deletes))
+	}
+
+	args = append([]string{"wakeup", "test", "wkp_claw"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "test succeeded")
+	requireContains(t, out, "202")
+
+	hub.wakeupTest = WakeupTestResponse{OK: false, Error: "connection refused"}
+	args = append([]string{"wakeup", "test", "wkp_claw"}, base...)
+	code, _, errOut := h.run(args...)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "connection refused")
+
+	args = append([]string{"wakeup", "history"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "claw")
+	requireContains(t, out, "runtime_detection")
+	requireContains(t, out, "Reverse shell")
+	requireContains(t, out, "202")
+
+	args = append([]string{"wakeup", "history", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"events"`)
+
+	hub.upsertWakeup = models.AgentWakeup{ID: "wkp_1", Name: "renamed", TargetType: models.WakeupTargetHermes,
+		Enabled: true, MinSeverity: models.SeverityCritical, CooldownMinutes: 30, MaxPerHour: 10,
+		Config: map[string]string{"url": "https://hermes.example/hook"}}
+	args = append([]string{"wakeup", "create", "--id", "wkp_1", "--name", "renamed"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Agent wakeup updated")
+	updates := hub.requestsFor("/api/v1/wakeups/wkp_1")
+	if len(updates) != 1 || updates[0].Method != http.MethodPut {
+		t.Fatalf("wakeup update requests = %+v", updates)
+	}
+	var updateBody map[string]any
+	if err := json.Unmarshal(updates[0].Body, &updateBody); err != nil {
+		t.Fatalf("decode wakeup update body: %v", err)
+	}
+	if updateBody["name"] != "renamed" {
+		t.Fatalf("wakeup update name = %v", updateBody["name"])
+	}
+	for _, key := range []string{"target_type", "enabled", "min_severity", "events", "cooldown_minutes", "max_per_hour", "include_mcp_token", "config"} {
+		if _, ok := updateBody[key]; ok {
+			t.Errorf("wakeup update sent unset field %q: %s", key, updates[0].Body)
+		}
+	}
+
+	for _, tc := range [][]string{
+		{"wakeup"},
+		{"wakeup", "bogus"},
+		{"wakeup", "create", "--type", "openclaw", "--target-url", "https://x.example"},
+		{"wakeup", "create", "--name", "x", "--target-url", "https://x.example"},
+		{"wakeup", "create", "--name", "x", "--type", "openclaw"},
+		{"wakeup", "create", "--name", "x", "--type", "bogus", "--target-url", "https://x.example"},
+		{"wakeup", "delete"},
+		{"wakeup", "test", "a", "b"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
 }

@@ -168,7 +168,7 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 	} else {
 		fmt.Fprintf(prompt, "Open %s and enter code %s\n", dev.VerificationURI, dev.UserCode)
 	}
-	fmt.Fprintf(prompt, "Or approve headlessly on the hub: vulnfrog-hub auth approve %s\n", dev.UserCode)
+	fmt.Fprintf(prompt, "Or approve headlessly on the hub: vulnfrog hub auth approve %s\n", dev.UserCode)
 	fmt.Fprintln(prompt)
 
 	interval := dev.Interval

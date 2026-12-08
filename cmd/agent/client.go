@@ -22,6 +22,8 @@ const (
 	maxResponseBody = 64 << 10
 	logsPath        = "/api/v1/agent/logs"
 	runtimePath     = "/api/v1/agent/runtime"
+	pairStartPath   = "/api/v1/agents/pair/start"
+	pairPollPath    = "/api/v1/agents/pair/poll"
 )
 
 type Client struct {
@@ -68,7 +70,15 @@ func (e *apiStatusError) Error() string {
 func isRetryable(err error) bool {
 	var statusErr *apiStatusError
 	if errors.As(err, &statusErr) {
-		return statusErr.StatusCode < 400 || statusErr.StatusCode >= 500
+		switch {
+		case statusErr.StatusCode == http.StatusRequestTimeout,
+			statusErr.StatusCode == http.StatusTooManyRequests:
+			return true
+		case statusErr.StatusCode >= 500 && statusErr.StatusCode <= 599:
+			return true
+		default:
+			return false
+		}
 	}
 	return true
 }
@@ -90,6 +100,40 @@ type EnrollResponse struct {
 	HostID      string `json:"host_id"`
 	AgentToken  string `json:"agent_token"`
 	WorkspaceID string `json:"workspace_id"`
+}
+
+type PairStartRequest struct {
+	Hostname      string            `json:"hostname"`
+	OS            string            `json:"os"`
+	Distro        string            `json:"distro"`
+	DistroVersion string            `json:"distro_version,omitempty"`
+	Kernel        string            `json:"kernel,omitempty"`
+	Arch          string            `json:"arch"`
+	IPs           []string          `json:"ips"`
+	AgentVersion  string            `json:"agent_version"`
+	Tags          map[string]string `json:"tags,omitempty"`
+}
+
+type PairStartResponse struct {
+	PairingID       string    `json:"pairing_id"`
+	PairingCode     string    `json:"pairing_code"`
+	PollSecret      string    `json:"poll_secret"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	IntervalSeconds int       `json:"interval_seconds"`
+}
+
+type PairPollRequest struct {
+	PairingID  string `json:"pairing_id"`
+	PollSecret string `json:"poll_secret"`
+}
+
+type PairPollResponse struct {
+	Status          string `json:"status"`
+	HostID          string `json:"host_id,omitempty"`
+	WorkspaceID     string `json:"workspace_id,omitempty"`
+	AgentToken      string `json:"agent_token,omitempty"`
+	IntervalSeconds int    `json:"interval_seconds,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 type HeartbeatRequest struct {
@@ -141,6 +185,58 @@ func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (EnrollResponse,
 	var resp EnrollResponse
 	err := c.do(ctx, http.MethodPost, "/api/v1/ingest/enroll", false, req, &resp)
 	return resp, err
+}
+
+func (c *Client) PairStart(ctx context.Context, req PairStartRequest) (PairStartResponse, error) {
+	var resp PairStartResponse
+	err := c.do(ctx, http.MethodPost, pairStartPath, false, req, &resp)
+	return resp, err
+}
+
+// PairPoll returns the decoded body for the expected pairing states (200/202/403/410).
+func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollResponse, int, error) {
+	var resp PairPollResponse
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return resp, 0, fmt.Errorf("encode %s: %w", pairPollPath, err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.HubURL+pairPollPath, bytes.NewReader(raw))
+	if err != nil {
+		return resp, 0, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	httpResp, err := client.Do(httpReq)
+	if err != nil {
+		return resp, 0, err
+	}
+	defer httpResp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBody))
+	if err != nil {
+		return resp, httpResp.StatusCode, fmt.Errorf("read %s response: %w", pairPollPath, err)
+	}
+	switch httpResp.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusForbidden, http.StatusGone:
+		if len(bytes.TrimSpace(body)) > 0 {
+			if err := json.Unmarshal(body, &resp); err != nil {
+				return resp, httpResp.StatusCode, fmt.Errorf("decode %s: %w", pairPollPath, err)
+			}
+		}
+		return resp, httpResp.StatusCode, nil
+	default:
+		return resp, httpResp.StatusCode, &apiStatusError{
+			Method:     http.MethodPost,
+			Path:       pairPollPath,
+			StatusCode: httpResp.StatusCode,
+			Status:     httpResp.Status,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
 }
 
 func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (HeartbeatResponse, error) {
@@ -285,6 +381,10 @@ func saveAgentToken(path, token string) error {
 		return err
 	}
 	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
 	}

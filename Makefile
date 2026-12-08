@@ -4,10 +4,9 @@ BIN_DIR   ?= bin
 GO        ?= go
 PKG       := github.com/lilfrogdev/vulnfrog
 CLI_CMD   ?= ./cmd/vulnfrog
-HUB_CMD   ?= ./cmd/hub
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.7.0})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); echo $${v:-0.8.0})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -30,18 +29,18 @@ build: build-go
 
 build-go:
 	@mkdir -p $(BIN_DIR)
+	@rm -f $(BIN_DIR)/vulnfrog-hub $(BIN_DIR)/vulnfrog-hub-linux-amd64 $(BIN_DIR)/vulnfrog-hub-linux-arm64
 	$(GO_BUILD) -o $(BIN_DIR)/vulnfrog $(CLI_CMD)
-	$(GO_BUILD) -o $(BIN_DIR)/vulnfrog-hub $(HUB_CMD)
 	$(GO_BUILD) -o $(BIN_DIR)/vulnfrog-agent $(AGENT_CMD)
 
 build-linux:
 	@mkdir -p $(BIN_DIR)
+	@rm -f $(BIN_DIR)/vulnfrog-hub $(BIN_DIR)/vulnfrog-hub-linux-amd64 $(BIN_DIR)/vulnfrog-hub-linux-arm64
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-linux-amd64 $(CLI_CMD)
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-linux-amd64 $(HUB_CMD)
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-amd64 $(AGENT_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-linux-arm64 $(CLI_CMD)
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-hub-linux-arm64 $(HUB_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-arm64 $(AGENT_CMD)
+	cd $(BIN_DIR) && (sha256sum vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64 2>/dev/null || shasum -a 256 vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64) > SHA256SUMS
 
 test:
 	$(GO) vet ./...
@@ -52,11 +51,11 @@ test-cli: build
 
 demo: build
 	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
-	./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
+	./$(BIN_DIR)/vulnfrog serve --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
 
 demo-start: build demo-stop
 	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
-	@nohup ./$(BIN_DIR)/vulnfrog-hub --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080 </dev/null >/tmp/vulnfrog-demo.log 2>&1 & \
+	@nohup ./$(BIN_DIR)/vulnfrog serve --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080 </dev/null >/tmp/vulnfrog-demo.log 2>&1 & \
 		echo $$! > /tmp/vulnfrog-demo.pid
 	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
 		curl -fsS http://localhost:8080/api/v1/health >/dev/null 2>&1 && break; \

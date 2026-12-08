@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -702,20 +703,29 @@ func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		Label    string `json:"label"`
-		TTLHours int    `json:"ttl_hours"`
+		Label      string `json:"label"`
+		TTLMinutes int    `json:"ttl_minutes"`
+		TTLHours   int    `json:"ttl_hours"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if req.TTLHours > 8760 {
-		writeError(w, http.StatusBadRequest, "ttl_hours must not exceed 8760")
+	if req.TTLMinutes < 0 || req.TTLHours < 0 {
+		writeError(w, http.StatusBadRequest, "ttl must not be negative")
 		return
 	}
-	ttl := req.TTLHours
-	if ttl <= 0 {
-		ttl = 24
+	if req.TTLHours > 168 || req.TTLMinutes > 10080 {
+		writeError(w, http.StatusBadRequest, "ttl must not exceed 168 hours")
+		return
+	}
+	ttlMinutes := req.TTLMinutes + req.TTLHours*60
+	if ttlMinutes == 0 {
+		ttlMinutes = 15
+	}
+	if ttlMinutes > 10080 {
+		writeError(w, http.StatusBadRequest, "ttl must not exceed 168 hours")
+		return
 	}
 	raw, hash, prefix, err := s.auth.GenerateToken("vfe")
 	if err != nil {
@@ -729,7 +739,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		Label:       strings.TrimSpace(req.Label),
 		TokenHash:   hash,
 		TokenPrefix: prefix,
-		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
+		ExpiresAt:   now.Add(time.Duration(ttlMinutes) * time.Minute),
 		CreatedAt:   now,
 	}
 	if err := s.store.CreateEnrollmentToken(r.Context(), token); err != nil {
@@ -737,11 +747,13 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
-	command := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --enroll %s", hubURL, raw)
+	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", raw, hubURL)
+	pairCommand := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", hubURL)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":           token,
 		"raw_token":       raw,
 		"install_command": command,
+		"pair_command":    pairCommand,
 		"hub_url":         s.baseURL,
 	})
 }
@@ -752,7 +764,11 @@ func (s *Server) handleListAlertChannels(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusInternalServerError, "unable to list alert channels")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": nonNil(channels)})
+	masked := make([]models.AlertChannel, 0, len(channels))
+	for _, ch := range channels {
+		masked = append(masked, alerts.MaskChannelSecrets(ch))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": nonNil(masked)})
 }
 
 func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -807,15 +823,20 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		channel.ID = id.New("ach")
 	} else if existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, channel.ID); err == nil {
 		channel.CreatedAt = existing.CreatedAt
+		channel.Config = alerts.MergeMaskedConfig(config, existing.Config)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
 		return
 	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "alert channel id belongs to another workspace")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "unable to save alert channel")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channel": channel})
+	writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(channel)})
 }
 
 func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -853,7 +874,12 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	events, err := s.store.ListAlertEvents(r.Context(), p.WorkspaceID, 100)
+	limit, ok := parseLimitParam(r, 100, 500)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid limit")
+		return
+	}
+	events, err := s.store.ListAlertEvents(r.Context(), p.WorkspaceID, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list alert events")
 		return
@@ -1097,7 +1123,7 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request, p *a
 func validChannelType(value models.AlertChannelType) bool {
 	switch value {
 	case models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram,
-		models.AlertChannelEmail, models.AlertChannelWebhook:
+		models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook:
 		return true
 	}
 	return false

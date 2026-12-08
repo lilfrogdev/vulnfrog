@@ -24,35 +24,37 @@ type LogStoreConfig struct {
 }
 
 type HubConfig struct {
-	ListenAddr        string         `yaml:"listen_addr"`
-	BaseURL           string         `yaml:"base_url"`
-	DBPath            string         `yaml:"db_path"`
-	SessionSecret     string         `yaml:"session_secret"`
-	AdminEmail        string         `yaml:"admin_email"`
-	AdminPassword     string         `yaml:"admin_password"`
-	Demo              bool           `yaml:"demo"`
-	CookieSecure      bool           `yaml:"cookie_secure"`
-	EnableOSV         bool           `yaml:"enable_osv"`
-	AgentDownloadURL  string         `yaml:"agent_download_url"`
-	OfflineBundlePath string         `yaml:"offline_bundle_path"`
-	AirgapMode        bool           `yaml:"airgap_mode"`
-	LogStore          LogStoreConfig `yaml:"log_store"`
+	ListenAddr        string            `yaml:"listen_addr"`
+	BaseURL           string            `yaml:"base_url"`
+	DBPath            string            `yaml:"db_path"`
+	SessionSecret     string            `yaml:"session_secret"`
+	AdminEmail        string            `yaml:"admin_email"`
+	AdminPassword     string            `yaml:"admin_password"`
+	Demo              bool              `yaml:"demo"`
+	CookieSecure      bool              `yaml:"cookie_secure"`
+	EnableOSV         bool              `yaml:"enable_osv"`
+	AgentDownloadURL  string            `yaml:"agent_download_url"`
+	OfflineBundlePath string            `yaml:"offline_bundle_path"`
+	AirgapMode        bool              `yaml:"airgap_mode"`
+	LogStore          LogStoreConfig    `yaml:"log_store"`
+	Declarative       DeclarativeConfig `yaml:"declarative"`
 }
 
 type hubYAML struct {
-	ListenAddr        string        `yaml:"listen_addr"`
-	BaseURL           string        `yaml:"base_url"`
-	DBPath            string        `yaml:"db_path"`
-	SessionSecret     string        `yaml:"session_secret"`
-	AdminEmail        string        `yaml:"admin_email"`
-	AdminPassword     string        `yaml:"admin_password"`
-	Demo              *bool         `yaml:"demo"`
-	CookieSecure      *bool         `yaml:"cookie_secure"`
-	EnableOSV         *bool         `yaml:"enable_osv"`
-	AgentDownloadURL  string        `yaml:"agent_download_url"`
-	OfflineBundlePath string        `yaml:"offline_bundle_path"`
-	AirgapMode        *bool         `yaml:"airgap_mode"`
-	LogStore          *logStoreYAML `yaml:"log_store"`
+	ListenAddr        string            `yaml:"listen_addr"`
+	BaseURL           string            `yaml:"base_url"`
+	DBPath            string            `yaml:"db_path"`
+	SessionSecret     string            `yaml:"session_secret"`
+	AdminEmail        string            `yaml:"admin_email"`
+	AdminPassword     string            `yaml:"admin_password"`
+	Demo              *bool             `yaml:"demo"`
+	CookieSecure      *bool             `yaml:"cookie_secure"`
+	EnableOSV         *bool             `yaml:"enable_osv"`
+	AgentDownloadURL  string            `yaml:"agent_download_url"`
+	OfflineBundlePath string            `yaml:"offline_bundle_path"`
+	AirgapMode        *bool             `yaml:"airgap_mode"`
+	LogStore          *logStoreYAML     `yaml:"log_store"`
+	Declarative       DeclarativeConfig `yaml:"declarative"`
 }
 
 type logStoreYAML struct {
@@ -92,13 +94,17 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			return cfg, err
 		}
 		var wrapper struct {
-			Hub *hubYAML `yaml:"hub"`
+			Hub         *hubYAML           `yaml:"hub"`
+			Declarative *DeclarativeConfig `yaml:"declarative"`
 		}
 		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
 			return cfg, err
 		}
 		if wrapper.Hub != nil {
 			mergeHubYAML(&cfg, *wrapper.Hub)
+			if declarativeEmpty(cfg.Declarative) && wrapper.Declarative != nil {
+				cfg.Declarative = *wrapper.Declarative
+			}
 		} else {
 			var direct hubYAML
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
@@ -107,6 +113,7 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			mergeHubYAML(&cfg, direct)
 		}
 	}
+	expandHubConfig(&cfg)
 	applyHubEnv(&cfg)
 	return cfg, nil
 }
@@ -151,6 +158,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) {
 	if src.LogStore != nil {
 		mergeLogStore(dst, *src.LogStore)
 	}
+	if !declarativeEmpty(src.Declarative) {
+		dst.Declarative = src.Declarative
+	}
 }
 
 func mergeLogStore(dst *HubConfig, src logStoreYAML) {
@@ -193,6 +203,32 @@ func mergeLogStore(dst *HubConfig, src logStoreYAML) {
 	if src.S3SecretKey != "" {
 		dst.LogStore.S3SecretKey = src.S3SecretKey
 	}
+}
+
+func expandHubConfig(cfg *HubConfig) {
+	cfg.ListenAddr = ExpandEnvVars(cfg.ListenAddr)
+	cfg.BaseURL = ExpandEnvVars(cfg.BaseURL)
+	cfg.DBPath = ExpandEnvVars(cfg.DBPath)
+	cfg.SessionSecret = ExpandEnvVars(cfg.SessionSecret)
+	cfg.AdminEmail = ExpandEnvVars(cfg.AdminEmail)
+	cfg.AdminPassword = ExpandEnvVars(cfg.AdminPassword)
+	cfg.AgentDownloadURL = ExpandEnvVars(cfg.AgentDownloadURL)
+	cfg.OfflineBundlePath = ExpandEnvVars(cfg.OfflineBundlePath)
+
+	cfg.LogStore.Driver = ExpandEnvVars(cfg.LogStore.Driver)
+	cfg.LogStore.Dir = ExpandEnvVars(cfg.LogStore.Dir)
+	cfg.LogStore.ClickHouseURL = ExpandEnvVars(cfg.LogStore.ClickHouseURL)
+	cfg.LogStore.ClickHouseDB = ExpandEnvVars(cfg.LogStore.ClickHouseDB)
+	cfg.LogStore.ClickHouseUser = ExpandEnvVars(cfg.LogStore.ClickHouseUser)
+	cfg.LogStore.ClickHousePassword = ExpandEnvVars(cfg.LogStore.ClickHousePassword)
+	cfg.LogStore.S3Endpoint = ExpandEnvVars(cfg.LogStore.S3Endpoint)
+	cfg.LogStore.S3Region = ExpandEnvVars(cfg.LogStore.S3Region)
+	cfg.LogStore.S3Bucket = ExpandEnvVars(cfg.LogStore.S3Bucket)
+	cfg.LogStore.S3Prefix = ExpandEnvVars(cfg.LogStore.S3Prefix)
+	cfg.LogStore.S3AccessKey = ExpandEnvVars(cfg.LogStore.S3AccessKey)
+	cfg.LogStore.S3SecretKey = ExpandEnvVars(cfg.LogStore.S3SecretKey)
+
+	expandDeclarative(&cfg.Declarative)
 }
 
 func applyHubEnv(cfg *HubConfig) {

@@ -83,8 +83,8 @@ func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.MarkEnrollmentTokenUsed(ctx, token.WorkspaceID, token.ID, host.ID, now); err != nil {
+		_ = s.store.DeleteHost(ctx, host.WorkspaceID, host.ID)
 		if errors.Is(err, store.ErrConflict) {
-			_ = s.store.DeleteHost(ctx, host.WorkspaceID, host.ID)
 			writeError(w, http.StatusUnauthorized, "enrollment token already used")
 			return
 		}
@@ -293,6 +293,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
 		cancel()
 	}
+	s.dispatchWakeupsAsync(p.WorkspaceID, *host, persisted, s.effectiveBaseURL(r))
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"snapshot_id":    snap.ID,

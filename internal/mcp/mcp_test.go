@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
@@ -364,6 +366,13 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"get_fim_status":          true,
 		"get_runtime_summary":     true,
 		"query_runtime_events":    true,
+		"list_pending_pairings":   true,
+		"approve_pairing":         true,
+		"reject_pairing":          true,
+		"list_wakeups":            true,
+		"upsert_wakeup":           true,
+		"delete_wakeup":           true,
+		"test_wakeup":             true,
 		"list_workspaces":         true,
 		"list_roles":              true,
 		"list_members":            true,
@@ -927,8 +936,7 @@ func TestWriteTools(t *testing.T) {
 	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
 	result, text, isErr := callTool(t, s, token, "create_enrollment_token", map[string]any{
-		"label":     "vps-1",
-		"ttl_hours": 2,
+		"label": "vps-1",
 	})
 	if isErr {
 		t.Fatalf("create_enrollment_token error: %s", text)
@@ -938,8 +946,12 @@ func TestWriteTools(t *testing.T) {
 		t.Errorf("raw_token = %q, want vfe_ prefix", rawToken)
 	}
 	install, _ := result["install_command"].(string)
-	if !strings.HasPrefix(install, "curl -fsSL https://vulnfrog.test/install.sh | sudo sh -s -- --enroll ") || !strings.HasSuffix(install, rawToken) {
-		t.Errorf("install_command = %q", install)
+	wantInstall := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL https://vulnfrog.test/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", rawToken)
+	if install != wantInstall {
+		t.Errorf("install_command = %q, want %q", install, wantInstall)
+	}
+	if result["pair_command"] != "curl -fsSL https://vulnfrog.test/install.sh | sudo sh -s -- --pair" {
+		t.Errorf("pair_command = %v", result["pair_command"])
 	}
 	if result["hub_url"] != "https://vulnfrog.test" {
 		t.Errorf("hub_url = %v", result["hub_url"])
@@ -951,8 +963,19 @@ func TestWriteTools(t *testing.T) {
 	if len(tokens) != 1 || tokens[0].Label != "vps-1" {
 		t.Fatalf("stored enrollment tokens = %+v", tokens)
 	}
-	if remaining := time.Until(tokens[0].ExpiresAt); remaining < 90*time.Minute || remaining > 3*time.Hour {
-		t.Errorf("token lifetime = %v, want about 2h", remaining)
+	if remaining := time.Until(tokens[0].ExpiresAt); remaining < 13*time.Minute || remaining > 16*time.Minute {
+		t.Errorf("default token lifetime = %v, want about 15m", remaining)
+	}
+
+	for _, args := range []map[string]any{
+		{"label": "negative", "ttl_minutes": -1},
+		{"label": "negative", "ttl_hours": -1},
+		{"label": "too big", "ttl_hours": 169},
+		{"label": "too big", "ttl_minutes": 10081},
+	} {
+		if _, text, isErr = callTool(t, s, token, "create_enrollment_token", args); !isErr {
+			t.Errorf("create_enrollment_token(%v) accepted an invalid ttl", args)
+		}
 	}
 
 	result, text, isErr = callTool(t, s, token, "suppress_finding", map[string]any{
@@ -2196,9 +2219,16 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"query_runtime_events", models.PermRuntimeRead},
 		{"list_roles", models.PermMembersRead},
 		{"list_members", models.PermMembersRead},
+		{"list_pending_pairings", models.PermHostsRead},
+		{"approve_pairing", models.PermHostsEnroll},
+		{"reject_pairing", models.PermHostsEnroll},
+		{"list_wakeups", models.PermAlertsRead},
+		{"upsert_wakeup", models.PermAlertsWrite},
+		{"delete_wakeup", models.PermAlertsWrite},
+		{"test_wakeup", models.PermAlertsWrite},
 	}
-	if len(cases) != 22 {
-		t.Fatalf("permission-gated tool count = %d, want 22", len(cases))
+	if len(cases) != 29 {
+		t.Fatalf("permission-gated tool count = %d, want 29", len(cases))
 	}
 	for _, tc := range cases {
 		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
@@ -2371,5 +2401,349 @@ func TestMultiWorkspaceOAuthTokenSwitching(t *testing.T) {
 	_, text, isErr = callTool(t, s, pinnedToken, "list_hosts", map[string]any{"workspace": "ws_other"})
 	if !isErr || text != "forbidden: unauthorized workspace" {
 		t.Errorf("pinned oauth cross-workspace error = %q isError = %v", text, isErr)
+	}
+}
+
+func TestPagerDutyAlertChannelMasking(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
+
+	const routingKey = "pd-routing-key-1234"
+	result, text, isErr := callTool(t, s, token, "upsert_alert_channel", map[string]any{
+		"name":         "PagerDuty",
+		"type":         "pagerduty",
+		"enabled":      true,
+		"min_severity": "high",
+		"config": map[string]string{
+			"routing_key": routingKey,
+			"endpoint":    "https://events.pagerduty.com/v2/enqueue",
+		},
+	})
+	if isErr {
+		t.Fatalf("upsert_alert_channel pagerduty error: %s", text)
+	}
+	channel := asMap(t, result["channel"])
+	if channel["type"] != "pagerduty" {
+		t.Errorf("channel type = %v, want pagerduty", channel["type"])
+	}
+	if got := asMap(t, channel["config"])["routing_key"]; got != "****1234" {
+		t.Errorf("returned routing_key = %v, want masked", got)
+	}
+	channelID, _ := channel["id"].(string)
+
+	result, text, isErr = callTool(t, s, token, "list_alert_channels", map[string]any{})
+	if isErr {
+		t.Fatalf("list_alert_channels error: %s", text)
+	}
+	channels := asSlice(t, result["channels"])
+	if len(channels) != 1 {
+		t.Fatalf("channel count = %d, want 1", len(channels))
+	}
+	if got := asMap(t, asMap(t, channels[0])["config"])["routing_key"]; got != "****1234" {
+		t.Errorf("listed routing_key = %v, want masked", got)
+	}
+
+	stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
+	if err != nil {
+		t.Fatalf("get alert channel: %v", err)
+	}
+	if stored.Config["routing_key"] != routingKey {
+		t.Errorf("stored routing_key = %q, want raw secret", stored.Config["routing_key"])
+	}
+
+	result, text, isErr = callTool(t, s, token, "upsert_alert_channel", map[string]any{
+		"id":           channelID,
+		"name":         "PagerDuty v2",
+		"type":         "pagerduty",
+		"enabled":      true,
+		"min_severity": "critical",
+		"config": map[string]string{
+			"routing_key": "****1234",
+			"endpoint":    "https://events.pagerduty.com/v2/enqueue",
+		},
+	})
+	if isErr {
+		t.Fatalf("update alert channel error: %s", text)
+	}
+	if got := asMap(t, asMap(t, result["channel"])["config"])["routing_key"]; got != "****1234" {
+		t.Errorf("updated routing_key = %v, want masked", got)
+	}
+	stored, err = st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
+	if err != nil {
+		t.Fatalf("get alert channel after update: %v", err)
+	}
+	if stored.Config["routing_key"] != routingKey {
+		t.Errorf("routing_key after masked update = %q, want %q", stored.Config["routing_key"], routingKey)
+	}
+}
+
+func seedPairing(t *testing.T, st store.Store, id, code string, expiresAt time.Time) {
+	t.Helper()
+	if err := st.CreateHostPairing(context.Background(), models.HostPairing{
+		ID:          id,
+		PairingCode: code,
+		SecretHash:  "hash-" + id,
+		Hostname:    "new-host",
+		Status:      models.PairingStatusPending,
+		ExpiresAt:   expiresAt,
+	}); err != nil {
+		t.Fatalf("seed pairing %s: %v", id, err)
+	}
+}
+
+func TestPairingTools(t *testing.T) {
+	s, st, a := newTestServer(t)
+	now := time.Now().UTC()
+	seedPairing(t, st, "pair_live", "PAIR-LIVE", now.Add(time.Hour))
+	seedPairing(t, st, "pair_reject", "PAIR-REJECT", now.Add(time.Hour))
+	seedPairing(t, st, "pair_expired", "PAIR-EXPIRED", now.Add(-time.Minute))
+
+	reader := createKey(t, a, "pairing-reader", models.PermHostsRead)
+	result, text, isErr := callTool(t, s, reader, "list_pending_pairings", map[string]any{})
+	if isErr {
+		t.Fatalf("list_pending_pairings error: %s", text)
+	}
+	pairings := asSlice(t, result["pairings"])
+	if len(pairings) != 2 {
+		t.Fatalf("pending pairings = %d, want 2 (expired filtered)", len(pairings))
+	}
+	for _, raw := range pairings {
+		if asMap(t, raw)["pairing_code"] == "PAIR-EXPIRED" {
+			t.Error("expired pairing leaked into pending list")
+		}
+	}
+
+	for _, tool := range []string{"approve_pairing", "reject_pairing"} {
+		_, text, isErr = callTool(t, s, reader, tool, map[string]any{"code": "PAIR-LIVE"})
+		if !isErr || text != "forbidden: missing permission hosts:enroll" {
+			t.Errorf("%s with hosts:read error = %q isError = %v", tool, text, isErr)
+		}
+	}
+
+	enroller := createKey(t, a, "pairing-enroller", models.PermHostsEnroll)
+	result, text, isErr = callTool(t, s, enroller, "approve_pairing", map[string]any{"code": "PAIR-LIVE"})
+	if isErr {
+		t.Fatalf("approve_pairing error: %s", text)
+	}
+	approved := asMap(t, result["pairing"])
+	if approved["status"] != string(models.PairingStatusApproved) || approved["workspace_id"] != models.DefaultWorkspaceID {
+		t.Errorf("approved pairing = %+v", approved)
+	}
+
+	result, text, isErr = callTool(t, s, enroller, "reject_pairing", map[string]any{"code": "PAIR-REJECT"})
+	if isErr {
+		t.Fatalf("reject_pairing error: %s", text)
+	}
+	if rejected := asMap(t, result["pairing"]); rejected["status"] != string(models.PairingStatusRejected) {
+		t.Errorf("rejected pairing = %+v", rejected)
+	}
+
+	result, text, isErr = callTool(t, s, reader, "list_pending_pairings", map[string]any{"status": "pending"})
+	if isErr {
+		t.Fatalf("list_pending_pairings after transitions error: %s", text)
+	}
+	if pairings := asSlice(t, result["pairings"]); len(pairings) != 0 {
+		t.Errorf("pending pairings after transitions = %+v", pairings)
+	}
+
+	result, text, isErr = callTool(t, s, reader, "list_pending_pairings", map[string]any{"status": "all"})
+	if isErr {
+		t.Fatalf("list pairings all error: %s", text)
+	}
+	if pairings := asSlice(t, result["pairings"]); len(pairings) != 1 {
+		t.Errorf("all pairings = %d, want 1 (finished pairings are workspace-scoped)", len(pairings))
+	}
+}
+
+func newWakeupTarget(t *testing.T) (*httptest.Server, <-chan map[string]any) {
+	t.Helper()
+	received := make(chan map[string]any, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		received <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"run_123"}`))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, received
+}
+
+func TestWakeupTools(t *testing.T) {
+	s, st, a := newTestServer(t)
+	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	ctx := context.Background()
+	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	reader := createKey(t, a, "wakeup-reader", models.PermAlertsRead)
+	ts, received := newWakeupTarget(t)
+
+	const targetToken = "wakeup-token-secret-9876"
+	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name":              "SOC webhook",
+		"target_type":       "agent_webhook",
+		"min_severity":      "high",
+		"events":            []string{"runtime_detection", "finding_opened"},
+		"include_mcp_token": true,
+		"config":            map[string]string{"url": ts.URL, "token": targetToken},
+	})
+	if isErr {
+		t.Fatalf("upsert_wakeup error: %s", text)
+	}
+	wakeup := asMap(t, result["wakeup"])
+	if wakeup["enabled"] != true || wakeup["min_severity"] != "high" {
+		t.Errorf("wakeup defaults = %+v", wakeup)
+	}
+	if wakeup["cooldown_minutes"] != float64(30) || wakeup["max_per_hour"] != float64(10) {
+		t.Errorf("wakeup limits = %+v", wakeup)
+	}
+	if got := asMap(t, wakeup["config"])["token"]; got != "****9876" {
+		t.Errorf("returned wakeup token = %v, want masked", got)
+	}
+	wakeupID, _ := wakeup["id"].(string)
+	if wakeupID == "" {
+		t.Fatal("upsert_wakeup returned empty id")
+	}
+
+	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("get wakeup: %v", err)
+	}
+	if stored.Config["token"] != targetToken || !stored.IncludeMCPToken {
+		t.Errorf("stored wakeup = %+v", stored)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id":          wakeupID,
+		"name":        "SOC webhook v2",
+		"target_type": "agent_webhook",
+		"config":      map[string]string{"url": ts.URL, "token": "****9876"},
+	})
+	if isErr {
+		t.Fatalf("update wakeup error: %s", text)
+	}
+	if got := asMap(t, asMap(t, result["wakeup"])["config"])["token"]; got != "****9876" {
+		t.Errorf("updated wakeup token = %v, want masked", got)
+	}
+	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("get wakeup after update: %v", err)
+	}
+	if stored.Config["token"] != targetToken {
+		t.Errorf("wakeup token after masked update = %q, want raw", stored.Config["token"])
+	}
+
+	result, text, isErr = callTool(t, s, reader, "list_wakeups", map[string]any{})
+	if isErr {
+		t.Fatalf("list_wakeups error: %s", text)
+	}
+	list := asSlice(t, result["wakeups"])
+	if len(list) != 1 {
+		t.Fatalf("list_wakeups count = %d, want 1", len(list))
+	}
+	if got := asMap(t, asMap(t, list[0])["config"])["token"]; got != "****9876" {
+		t.Errorf("listed wakeup token = %v, want masked", got)
+	}
+
+	for _, tool := range []string{"upsert_wakeup", "delete_wakeup", "test_wakeup"} {
+		_, text, isErr = callTool(t, s, reader, tool, map[string]any{
+			"id":          wakeupID,
+			"name":        "x",
+			"target_type": "agent_webhook",
+			"config":      map[string]string{"url": ts.URL},
+		})
+		if !isErr || text != "forbidden: missing permission alerts:write" {
+			t.Errorf("%s with alerts:read error = %q isError = %v", tool, text, isErr)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, writer, "test_wakeup", map[string]any{"id": wakeupID})
+	if isErr {
+		t.Fatalf("test_wakeup error: %s", text)
+	}
+	if result["ok"] != true {
+		t.Errorf("test_wakeup ok = %v", result["ok"])
+	}
+	if ev := asMap(t, result["event"]); ev["status"] != "sent" {
+		t.Errorf("test_wakeup event = %+v", ev)
+	}
+	payload := <-received
+	if _, ok := asMap(t, payload)["mcp"]; !ok {
+		t.Errorf("wakeup payload missing mcp block: %+v", payload)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "delete_wakeup", map[string]any{"id": wakeupID})
+	if isErr {
+		t.Fatalf("delete_wakeup error: %s", text)
+	}
+	if result["ok"] != true || result["id"] != wakeupID {
+		t.Errorf("delete_wakeup result = %+v", result)
+	}
+	if _, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("get deleted wakeup error = %v, want not found", err)
+	}
+}
+
+func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
+	s, st, a := newTestServer(t)
+	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	host, _ := seedHost(t, st)
+	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	ts, received := newWakeupTarget(t)
+
+	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name":              "MCP wakeup",
+		"target_type":       "agent_webhook",
+		"include_mcp_token": true,
+		"config":            map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("upsert_wakeup error: %s", text)
+	}
+	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+
+	before := time.Now().UTC()
+	result, text, isErr = callTool(t, s, writer, "test_wakeup", map[string]any{"id": wakeupID})
+	if isErr {
+		t.Fatalf("test_wakeup error: %s", text)
+	}
+	if result["ok"] != true {
+		t.Errorf("test_wakeup ok = %v", result["ok"])
+	}
+	mcp := asMap(t, (<-received)["mcp"])
+	token, _ := mcp["token"].(string)
+	if !strings.HasPrefix(token, "vfo_") {
+		t.Fatalf("mcp token = %q, want vfo_ prefix", token)
+	}
+	expiresRaw, _ := mcp["token_expires_at"].(string)
+	expiresAt, err := time.Parse(time.RFC3339, expiresRaw)
+	if err != nil {
+		t.Fatalf("parse token expiry %q: %v", expiresRaw, err)
+	}
+	if ttl := expiresAt.Sub(before); ttl < 14*time.Minute || ttl > 16*time.Minute {
+		t.Errorf("wakeup mcp token ttl = %v, want about 15m", ttl)
+	}
+
+	result, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("wakeup token list_hosts error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["id"] != host.ID {
+		t.Errorf("wakeup token hosts = %+v", hosts)
+	}
+
+	_, text, isErr = callTool(t, s, token, "suppress_finding", map[string]any{"fingerprint": "fp-x", "reason": "nope"})
+	if !isErr || text != "forbidden: missing permission findings:suppress" {
+		t.Errorf("wakeup token suppress_finding error = %q isError = %v", text, isErr)
+	}
+
+	_, text, isErr = callTool(t, s, token, "approve_pairing", map[string]any{"code": "PAIR-X"})
+	if !isErr || text != "forbidden: missing permission hosts:enroll" {
+		t.Errorf("wakeup token approve_pairing error = %q isError = %v", text, isErr)
+	}
+
+	_, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "ws_other"})
+	if !isErr || text != "forbidden: unauthorized workspace" {
+		t.Errorf("wakeup token cross-workspace error = %q isError = %v", text, isErr)
 	}
 }
