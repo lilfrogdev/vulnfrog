@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.9.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
 
 hub:
   listen_addr: ":8080"
@@ -27,6 +27,32 @@ hub:
     # s3_prefix: "vulnfrog/logs"
     # s3_access_key: ""
     # s3_secret_key: ""
+
+  # Universal tiered HTTP rate limiting. Values shown are the shipped defaults.
+  # Env overrides: VULNFROG_RATE_LIMIT_ENABLED, VULNFROG_RATE_LIMIT_TRUSTED_PROXIES,
+  # VULNFROG_RATE_LIMIT_MAX_BUCKETS, and VULNFROG_RATE_LIMIT_<TIER>_PER_MINUTE / _BURST
+  # where <TIER> is AUTH, PAIRING, PUBLIC, AGENT, or API.
+  rate_limit:
+    enabled: true
+    # Trust forwarding headers only from these peers. Accepts IPs, CIDRs,
+    # and the keywords "loopback" and "private" (comma-separated in the env var).
+    trusted_proxies: []
+    max_buckets: 16384      # cap on in-memory token buckets; idle buckets are swept
+    auth:                   # login, setup, OAuth consent/token/device, invite accept
+      per_minute: 20
+      burst: 10
+    pairing:                # pair start/poll and legacy enroll endpoints
+      per_minute: 30
+      burst: 15
+    public:                 # health, root, install.sh, OAuth and invite GET pages
+      per_minute: 120
+      burst: 40
+    agent:                  # authenticated agent heartbeat/snapshot/log/runtime ingest
+      per_minute: 300
+      burst: 60
+    api:                    # authenticated REST and MCP fallback tier
+      per_minute: 240
+      burst: 80
 
   # Declarative IaC: idempotently reconciled on startup; ${ENV_VAR} and ${ENV_VAR:-default} expand in string values.
   declarative:
@@ -62,6 +88,7 @@ hub:
           - "findings:read"
           - "logs:read"
           - "compliance:export"
+    # ${ENV_VAR} secrets must be set in the environment before enabling these channels/wakeups.
     alert_channels:
       - workspace: "production"
         name: "pagerduty-primary"

@@ -352,7 +352,7 @@ func TestTelegramNotifier(t *testing.T) {
 
 func TestWebhookNotifier(t *testing.T) {
 	srv, requests := newRecorder(t)
-	secret := "s3cr3t"
+	secret := "s3cr3t-webhook-signing-key"
 	ch := models.AlertChannel{
 		ID: "ch_webhook", Name: "Webhook", Type: models.AlertChannelWebhook, Enabled: true,
 		Config: map[string]string{"url": srv.URL, "secret": secret, "auth_header": "Bearer token-123"},
@@ -806,7 +806,10 @@ func TestMergeMaskedConfigPreservesOmittedKeys(t *testing.T) {
 	if !HasUnresolvedMask(map[string]string{"secret": RedactedPlaceholder}) {
 		t.Fatal("HasUnresolvedMask should flag a literal redacted secret")
 	}
-	if HasUnresolvedMask(map[string]string{"secret": "****real-secret"}) {
+	if !HasUnresolvedMask(map[string]string{"secret": "****real-secret"}) {
+		t.Fatal("HasUnresolvedMask should flag a masked prefix sentinel")
+	}
+	if HasUnresolvedMask(map[string]string{"secret": "real-secret"}) {
 		t.Fatal("HasUnresolvedMask should not flag a genuine secret")
 	}
 }
@@ -857,4 +860,117 @@ func TestNotifierErrorsRedactSecrets(t *testing.T) {
 			t.Fatalf("error leaked webhook path: %q", events[0].Error)
 		}
 	})
+}
+
+var metadataEgressURLs = []string{
+	"http://169.254.169.254/latest/meta-data/",
+	"http://[::ffff:169.254.169.254]/",
+	"http://metadata.google.internal/",
+	"http://0.0.0.0/",
+	"http://168.63.129.16/",
+}
+
+func TestValidateChannelConfigRejectsMetadataEgress(t *testing.T) {
+	cases := []struct{ chType, field string }{
+		{"webhook", "url"},
+		{"discord", "webhook_url"},
+		{"slack", "webhook_url"},
+		{"telegram", "api_base"},
+		{"pagerduty", "endpoint"},
+	}
+	for _, tc := range cases {
+		for _, raw := range metadataEgressURLs {
+			if err := ValidateChannelConfig(tc.chType, map[string]string{tc.field: raw}); err == nil {
+				t.Fatalf("ValidateChannelConfig(%s, %s=%s) = nil, want error", tc.chType, tc.field, raw)
+			}
+		}
+	}
+
+	srv, _ := newRecorder(t)
+	if err := ValidateChannelConfig("webhook", map[string]string{"url": srv.URL}); err != nil {
+		t.Fatalf("loopback relay rejected: %v", err)
+	}
+	if err := ValidateChannelConfig("webhook", map[string]string{"url": RedactedPlaceholder}); err != nil {
+		t.Fatalf("masked sentinel should be skipped: %v", err)
+	}
+}
+
+func TestNotifiersRejectMetadataEgress(t *testing.T) {
+	r := NewRouter(newFakeStore(), nil)
+	build := func(raw string) []models.AlertChannel {
+		return []models.AlertChannel{
+			{Type: models.AlertChannelWebhook, Config: map[string]string{"url": raw}},
+			{Type: models.AlertChannelDiscord, Config: map[string]string{"webhook_url": raw}},
+			{Type: models.AlertChannelSlack, Config: map[string]string{"webhook_url": raw}},
+			{Type: models.AlertChannelTelegram, Config: map[string]string{"bot_token": "t", "chat_id": "1", "api_base": raw}},
+			{Type: models.AlertChannelPagerDuty, Config: map[string]string{"routing_key": "rk", "endpoint": raw}},
+		}
+	}
+	for _, raw := range metadataEgressURLs {
+		for _, ch := range build(raw) {
+			if _, err := r.notifierFor(ch); err == nil {
+				t.Fatalf("notifierFor(%s, %s) = nil, want error", ch.Type, raw)
+			}
+		}
+	}
+}
+
+func TestAlertRedirectToMetadataNotFollowed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	r := NewRouter(newFakeStore(webhookChannel("ch_redirect", srv, "")), nil)
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "failed")
+	requireContains(t, events[0].Error, "302")
+}
+
+func TestSMTPSendHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err := sendSMTPContext(ctx, "192.0.2.1", "25", "", "", "from@example.com", []string{"to@example.com"}, []byte("Subject: test\r\n\r\nbody"))
+	if err == nil {
+		t.Fatal("expected canceled context error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("sendSMTPContext took %v, want immediate return on canceled ctx", elapsed)
+	}
+
+	if err := sendSMTPContext(context.Background(), "169.254.169.254", "25", "", "", "a@b.c", []string{"d@e.f"}, nil); err == nil {
+		t.Fatal("expected blocked SMTP metadata host error")
+	}
+}
+
+func TestMaskChannelSecretsSanitizesURLSecrets(t *testing.T) {
+	masked := MaskChannelSecrets(models.AlertChannel{Config: map[string]string{
+		"url": "https://user:pass@example.com/hook?token=sekret&page=2",
+	}})
+	got := masked.Config["url"]
+	for _, leak := range []string{"pass", "sekret"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("url leaked %q: %s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "page=2") {
+		t.Fatalf("non-sensitive query lost: %s", got)
+	}
+
+	clean := "https://example.com/hook?page=2"
+	if got := MaskChannelSecrets(models.AlertChannel{Config: map[string]string{"url": clean}}).Config["url"]; got != clean {
+		t.Fatalf("clean url changed: %q", got)
+	}
+}
+
+func TestMergeMaskedConfigURLRoundTrip(t *testing.T) {
+	existing := map[string]string{"url": "https://user:pass@example.com/hook?token=sekret&page=2"}
+	masked := MaskChannelSecrets(models.AlertChannel{Config: existing}).Config
+	if merged := MergeMaskedConfig(masked, existing); merged["url"] != existing["url"] {
+		t.Fatalf("url = %q, want original secret url preserved", merged["url"])
+	}
 }

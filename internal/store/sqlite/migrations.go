@@ -439,6 +439,16 @@ var migrations = []migration{
 			`ALTER TABLE agent_wakeups ADD COLUMN repeat_mode TEXT NOT NULL DEFAULT 'cooldown'`,
 		},
 	},
+	{
+		version: 7,
+		statements: []string{
+			`ALTER TABLE oauth_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE oauth_tokens ADD COLUMN auth_code_hash TEXT NOT NULL DEFAULT ''`,
+			`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_auth_code ON oauth_tokens(auth_code_hash)`,
+			`UPDATE oauth_tokens SET family_id = id WHERE family_id = '' AND refresh_token_hash IS NOT NULL AND refresh_token_hash != ''`,
+		},
+	},
 }
 
 func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {

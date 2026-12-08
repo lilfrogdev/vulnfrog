@@ -51,12 +51,28 @@ func lookupSafeBinary(name string) (string, bool) {
 func safeCommandEnv() []string {
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "PATH=") {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "PATH" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(name), "VULNFROG_") {
 			continue
 		}
 		env = append(env, entry)
 	}
 	return append(env, safePathEnv)
+}
+
+// runCommandCapped runs name with a byte-capped stdout buffer so runaway output cannot exhaust memory.
+func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, error) {
+	var out cappedBuffer
+	out.remaining = maxBytes
+	cmd := commandContext(ctx, name, args...)
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return []byte(out.String()), nil
 }
 
 type Options struct {
@@ -115,7 +131,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		st.OK = err == nil
 		st.DurationMs = time.Since(start).Milliseconds()
 		if err != nil {
-			st.Error = err.Error()
+			st.Error = truncateRunes(err.Error(), 256)
 		}
 		facts.Collectors = append(facts.Collectors, st)
 	}

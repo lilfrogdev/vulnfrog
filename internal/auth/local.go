@@ -41,6 +41,7 @@ var (
 	ErrWeakPassword     = errors.New("password must be at least 8 characters")
 	ErrInvalidScope     = errors.New("invalid scope")
 	ErrInvalidWorkspace = errors.New("workspace ID is required")
+	ErrAuthBusy         = errors.New("authentication temporarily overloaded")
 )
 
 const (
@@ -49,6 +50,50 @@ const (
 	argonThreads = 4
 	argonKeyLen  = 32
 )
+
+const argonMaxConcurrent = 8
+
+var (
+	argonSem      = make(chan struct{}, argonMaxConcurrent)
+	argonSlotWait = 2 * time.Second
+)
+
+// acquireArgonSlot bounds concurrent Argon2id work so password verification cannot exhaust memory.
+func acquireArgonSlot(ctx context.Context) (func(), error) {
+	select {
+	case argonSem <- struct{}{}:
+		return func() { <-argonSem }, nil
+	default:
+	}
+	timer := time.NewTimer(argonSlotWait)
+	defer timer.Stop()
+	select {
+	case argonSem <- struct{}{}:
+		return func() { <-argonSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrAuthBusy
+	}
+}
+
+func verifyPasswordWithSlot(ctx context.Context, hash, password string) (bool, error) {
+	release, err := acquireArgonSlot(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return VerifyPassword(hash, password), nil
+}
+
+func hashPasswordWithSlot(ctx context.Context, password string) (string, error) {
+	release, err := acquireArgonSlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return HashPassword(password)
+}
 
 var dummyPasswordHash = func() string {
 	hash, err := HashPassword("vulnfrog-dummy-password")
@@ -154,7 +199,7 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 	if count != 0 {
 		return nil, ErrAlreadySetup
 	}
-	hash, err := HashPassword(password)
+	hash, err := hashPasswordWithSlot(ctx, password)
 	if err != nil {
 		return nil, err
 	}
@@ -183,10 +228,16 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 	if errors.Is(err, store.ErrNotFound) {
 		user, err = a.st.GetUserByEmailGlobal(ctx, email)
 		if err != nil || user == nil {
-			_ = VerifyPassword(dummyPasswordHash, password)
+			if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+				return nil, "", verr
+			}
 			return nil, "", ErrInvalidCreds
 		}
-		if !VerifyPassword(user.PasswordHash, password) {
+		ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+		if verr != nil {
+			return nil, "", verr
+		}
+		if !ok {
 			return nil, "", ErrInvalidCreds
 		}
 		sessionWS = user.WorkspaceID
@@ -202,10 +253,18 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 			}
 		}
 	} else if err != nil || user == nil {
-		_ = VerifyPassword(dummyPasswordHash, password)
+		if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+			return nil, "", verr
+		}
 		return nil, "", ErrInvalidCreds
-	} else if !VerifyPassword(user.PasswordHash, password) {
-		return nil, "", ErrInvalidCreds
+	} else {
+		ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+		if verr != nil {
+			return nil, "", verr
+		}
+		if !ok {
+			return nil, "", ErrInvalidCreds
+		}
 	}
 	if sessionWS == "" {
 		sessionWS = user.WorkspaceID
@@ -227,10 +286,16 @@ func (a *LocalAdminAuth) AuthenticateCredentials(ctx context.Context, email, pas
 		user, err = a.st.GetUserByEmail(ctx, models.DefaultWorkspaceID, email)
 	}
 	if err != nil || user == nil {
-		_ = VerifyPassword(dummyPasswordHash, password)
+		if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+			return nil, verr
+		}
 		return nil, ErrInvalidCreds
 	}
-	if !VerifyPassword(user.PasswordHash, password) {
+	ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+	if verr != nil {
+		return nil, verr
+	}
+	if !ok {
 		return nil, ErrInvalidCreds
 	}
 	return user, nil
@@ -245,7 +310,7 @@ func (a *LocalAdminAuth) CreateUserWithPassword(ctx context.Context, workspaceID
 	if len(password) < 8 {
 		return nil, ErrWeakPassword
 	}
-	hash, err := HashPassword(password)
+	hash, err := hashPasswordWithSlot(ctx, password)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +326,11 @@ func (a *LocalAdminAuth) CreateUserWithPassword(ctx context.Context, workspaceID
 		return nil, err
 	}
 	return &user, nil
+}
+
+// VerifyPasswordContext hashes off the hot path and respects the Argon2 concurrency cap.
+func (a *LocalAdminAuth) VerifyPasswordContext(ctx context.Context, hash, password string) (bool, error) {
+	return verifyPasswordWithSlot(ctx, hash, password)
 }
 
 type sessionPayload struct {

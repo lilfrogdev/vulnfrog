@@ -12,14 +12,7 @@ const defaultAgentDownloadBase = "https://github.com/lilfrogdev/vulnfrog/release
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
 	if hubURL == "" {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto == "http" || proto == "https" {
-			scheme = proto
-		}
-		hubURL = scheme + "://" + r.Host
+		hubURL = s.requestScheme(r) + "://" + r.Host
 	}
 
 	downloadBase := strings.TrimRight(strings.TrimSpace(s.agentDownloadURL), "/")

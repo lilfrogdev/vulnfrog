@@ -658,3 +658,69 @@ func TestWakeupEventsQueries(t *testing.T) {
 		t.Fatalf("other workspace events = %d, %v, want 1", otherWorkspace, err)
 	}
 }
+
+func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC()
+	const boundWS = "ws_bound"
+
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: boundWS, Name: "Bound"}); err != nil {
+		t.Fatalf("ensure bound workspace: %v", err)
+	}
+	if err := s.CreateHostPairing(ctx, models.HostPairing{
+		ID: "pair_bound", PairingCode: "BOUND-0001", SecretHash: "secret-bound",
+		WorkspaceID: boundWS, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create bound pairing: %v", err)
+	}
+
+	if _, err := s.ApproveHostPairing(ctx, "pair_bound", models.DefaultWorkspaceID, "usr_admin", now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-workspace approval error = %v, want ErrConflict", err)
+	}
+	pending, err := s.GetHostPairing(ctx, "pair_bound")
+	if err != nil || pending.Status != models.PairingStatusPending || pending.WorkspaceID != boundWS {
+		t.Fatalf("pairing after rejected approval = %+v, %v", pending, err)
+	}
+
+	approved, err := s.ApproveHostPairing(ctx, "pair_bound", boundWS, "usr_admin", now)
+	if err != nil {
+		t.Fatalf("approve in bound workspace: %v", err)
+	}
+	if approved.Status != models.PairingStatusApproved || approved.WorkspaceID != boundWS {
+		t.Fatalf("approved pairing = %+v", approved)
+	}
+}
+
+func TestPruneExpiredHostPairings(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC()
+
+	pairings := []models.HostPairing{
+		{ID: "pair_stale", PairingCode: "STAL-0001", SecretHash: "secret-stale", Status: models.PairingStatusPending, ExpiresAt: now.Add(-time.Minute)},
+		{ID: "pair_live", PairingCode: "LIVE-0001", SecretHash: "secret-live", Status: models.PairingStatusPending, ExpiresAt: now.Add(time.Hour)},
+		{ID: "pair_approved", PairingCode: "APPR-0001", SecretHash: "secret-approved", Status: models.PairingStatusApproved, ExpiresAt: now.Add(-time.Minute)},
+	}
+	for _, p := range pairings {
+		if err := s.CreateHostPairing(ctx, p); err != nil {
+			t.Fatalf("create pairing %s: %v", p.ID, err)
+		}
+	}
+
+	if err := s.PruneExpiredHostPairings(ctx, now); err != nil {
+		t.Fatalf("prune pairings: %v", err)
+	}
+
+	if _, err := s.GetHostPairing(ctx, "pair_stale"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired pending pairing still present: %v", err)
+	}
+	live, err := s.GetHostPairing(ctx, "pair_live")
+	if err != nil || live.Status != models.PairingStatusPending {
+		t.Fatalf("live pending pairing = %+v, %v", live, err)
+	}
+	approved, err := s.GetHostPairing(ctx, "pair_approved")
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired approved pairing still present: %+v, %v", approved, err)
+	}
+}

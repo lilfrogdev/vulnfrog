@@ -11,9 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"maps"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,15 +21,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
 	DefaultCooldownMinutes = 30
 	DefaultMaxPerHour      = 10
-
-	maskedSecret       = "********"
-	maskedSecretPrefix = "****"
 
 	wakeupMCPTokenTTL = 15 * time.Minute
 
@@ -54,49 +51,13 @@ type Dispatcher struct {
 
 func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
 	if httpClient == nil {
-		httpClient = newHardenedHTTPClient()
+		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, nil)
 	}
 	return &Dispatcher{
 		st:         st,
 		minter:     minter,
 		httpClient: httpClient,
 		now:        time.Now,
-	}
-}
-
-func newHardenedHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: netutil.ClientTLSConfig(),
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("wakeup: invalid dial address %q", addr)
-			}
-			if isBlockedHost(host) {
-				return nil, fmt.Errorf("wakeup: host %q is not allowed", host)
-			}
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-				resolved, ok := netip.AddrFromSlice(tcp.IP)
-				if !ok || blockedIP(resolved) {
-					_ = conn.Close()
-					return nil, fmt.Errorf("wakeup: resolved address %q is not allowed", tcp.IP)
-				}
-			}
-			return conn, nil
-		},
-	}
-	return &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
 	}
 }
 
@@ -153,15 +114,6 @@ func DefaultEvents() []string {
 func validSeverity(s models.Severity) bool {
 	return models.SeverityRank(s) != 0
 }
-
-var (
-	blockedHostnames = []string{"metadata.google.internal", "metadata.goog", "metadata.tencentyun.com"}
-	blockedIPs       = map[string]bool{
-		"100.100.100.200": true,
-		"192.0.0.192":     true,
-		"fd00:ec2::254":   true,
-	}
-)
 
 func ValidateWakeup(w *models.AgentWakeup) error {
 	if w == nil {
@@ -252,55 +204,15 @@ func ValidateWakeup(w *models.AgentWakeup) error {
 }
 
 func validateTargetURL(raw string) (*url.URL, error) {
-	if strings.ContainsAny(raw, "\r\n\x00") {
-		return nil, errors.New("wakeup: config.url must not contain control characters")
-	}
-	u, err := url.Parse(raw)
+	u, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(raw)
 	if err != nil {
-		return nil, fmt.Errorf("wakeup: invalid config.url: %w", err)
-	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("wakeup: config.url scheme must be http or https")
-	}
-	if u.User != nil {
-		return nil, errors.New("wakeup: config.url must not contain userinfo")
-	}
-	host := u.Hostname()
-	if strings.TrimSpace(host) == "" {
-		return nil, errors.New("wakeup: config.url must have a host")
-	}
-	if isBlockedHost(host) {
-		return nil, fmt.Errorf("wakeup: config.url host %q is not allowed", host)
+		return nil, fmt.Errorf("wakeup: %w", err)
 	}
 	return u, nil
 }
 
 func isBlockedHost(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" {
-		return true
-	}
-	for _, domain := range blockedHostnames {
-		if h == domain || strings.HasSuffix(h, "."+domain) {
-			return true
-		}
-	}
-	addr, err := netip.ParseAddr(h)
-	if err != nil {
-		return false
-	}
-	return blockedIP(addr)
-}
-
-func blockedIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsValid() {
-		return true
-	}
-	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return true
-	}
-	return blockedIPs[addr.String()]
+	return netutil.IsBlockedMetadataHost(host)
 }
 
 func normalizeOpenClawURL(u *url.URL, endpointMode string) string {
@@ -320,28 +232,23 @@ func normalizeOpenClawURL(u *url.URL, endpointMode string) string {
 
 func MaskWakeupSecrets(w models.AgentWakeup) models.AgentWakeup {
 	out := w
-	out.Config = make(map[string]string, len(w.Config))
-	for k, v := range w.Config {
-		if isSensitiveKey(k) && v != "" {
-			out.Config[k] = maskSecret(v)
-		} else {
-			out.Config[k] = v
-		}
+	out.Config = secret.MaskMap(w.Config, isSensitiveKey, 4, true)
+	if raw := out.Config["url"]; raw != "" {
+		out.Config["url"] = secret.SanitizeURLSecrets(raw)
 	}
 	return out
 }
 
 func MergeMaskedWakeupConfig(incoming, existing map[string]string) map[string]string {
-	merged := make(map[string]string, len(existing)+len(incoming))
-	for k, v := range existing {
-		merged[k] = v
-	}
-	for k, v := range incoming {
-		if isSensitiveKey(k) && isMaskedSecret(v, existing[k]) {
-			merged[k] = existing[k]
-			continue
+	merged := secret.MergeMasked(incoming, existing, isSensitiveKey, 4, true, false)
+	if merged == nil {
+		if incoming == nil {
+			return map[string]string{}
 		}
-		merged[k] = v
+		return merged
+	}
+	if existingURL := existing["url"]; existingURL != "" && incoming["url"] == secret.SanitizeURLSecrets(existingURL) {
+		merged["url"] = existingURL
 	}
 	return merged
 }
@@ -355,28 +262,8 @@ func isSensitiveKey(key string) bool {
 	}
 }
 
-func isMaskedSecret(v, existingVal string) bool {
-	if v == maskedSecret {
-		return true
-	}
-	return existingVal != "" && v == maskSecret(existingVal)
-}
-
 func HasUnresolvedMask(cfg map[string]string) bool {
-	for k, v := range cfg {
-		if isSensitiveKey(k) && v == maskedSecret {
-			return true
-		}
-	}
-	return false
-}
-
-func maskSecret(v string) string {
-	runes := []rune(v)
-	if len(runes) <= 4 {
-		return maskedSecret
-	}
-	return maskedSecretPrefix + string(runes[len(runes)-4:])
+	return secret.HasUnresolved(cfg, isSensitiveKey)
 }
 
 func findingTriggers(f models.Finding) []string {
@@ -502,7 +389,7 @@ func (d *Dispatcher) workspaceDefaultPrompt(ctx context.Context, workspaceID str
 }
 
 func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (*models.WakeupEvent, error) {
-	w.Config = cloneConfig(w.Config)
+	w.Config = maps.Clone(w.Config)
 	if err := ValidateWakeup(&w); err != nil {
 		return nil, err
 	}
@@ -534,14 +421,6 @@ func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w model
 	sendErr := d.deliver(ctx, workspaceID, w, host, finding, models.WakeupEventFindingOpened, baseURL, workspacePrompt, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
 	return &ev, sendErr
-}
-
-func cloneConfig(cfg map[string]string) map[string]string {
-	out := make(map[string]string, len(cfg))
-	for k, v := range cfg {
-		out[k] = v
-	}
-	return out
 }
 
 func newWakeupEvent(workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger string, now time.Time) models.WakeupEvent {
@@ -924,14 +803,14 @@ func hmacSHA256(secret string, body []byte) string {
 func (d *Dispatcher) post(ctx context.Context, target string, body []byte, headers map[string]string) (int, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return 0, "", fmt.Errorf("wakeup: build request: %w", redactURLError(err))
+		return 0, "", fmt.Errorf("wakeup: build request: %w", netutil.RedactURLError(err))
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return 0, "", fmt.Errorf("wakeup: %w", redactURLError(err))
+		return 0, "", fmt.Errorf("wakeup: %w", netutil.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -940,17 +819,6 @@ func (d *Dispatcher) post(ctx context.Context, target string, body []byte, heade
 		return resp.StatusCode, responseID, fmt.Errorf("wakeup: unexpected status %d", resp.StatusCode)
 	}
 	return resp.StatusCode, responseID, nil
-}
-
-func redactURLError(err error) error {
-	var uerr *url.Error
-	if errors.As(err, &uerr) {
-		if uerr.Err != nil {
-			return uerr.Err
-		}
-		return errors.New("request failed")
-	}
-	return err
 }
 
 func extractResponseID(data []byte) string {

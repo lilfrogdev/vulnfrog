@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -336,8 +338,8 @@ func RenderPOAMCSV(w io.Writer, rows []models.ComplianceSLAItem) error {
 			kev = "Yes"
 		}
 		record := []string{
-			row.POAMID,
-			strings.Join(row.Controls, "; "),
+			sanitizeCSVCell(row.POAMID),
+			sanitizeCSVCell(strings.Join(row.Controls, "; ")),
 			sanitizeCSVCell(row.Title),
 			sanitizeCSVCell(row.Hostname),
 			string(row.Severity),
@@ -569,11 +571,26 @@ func sanitizeCSVCell(value string) string {
 	if value == "" {
 		return value
 	}
-	switch value[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	// Invisible prefixes (spaces, NBSP, ZWSP, BOM, controls) can smuggle a formula past byte-0 checks.
+	trimmed := strings.TrimLeftFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\u200b' || r == '\ufeff' || r < 0x20
+	})
+	if csvFormulaPrefix(value) || csvFormulaPrefix(trimmed) {
 		return "'" + value
 	}
 	return value
+}
+
+func csvFormulaPrefix(value string) bool {
+	if value == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(value)
+	switch r {
+	case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f':
+		return true
+	}
+	return false
 }
 
 func appendNonEmptyProps(props ...oscalProp) []oscalProp {

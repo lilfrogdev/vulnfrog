@@ -25,6 +25,7 @@ const (
 	osvDetailWorkers   = 6
 	osvDetailLimit     = 100
 	osvMaxBodyBytes    = 8 << 20
+	osvMaxCacheEntries = 16384
 )
 
 type Vulnerability struct {
@@ -45,10 +46,11 @@ type OSVClient struct {
 	bundle     *OfflineBundle
 	airgap     bool
 
-	mu            sync.RWMutex
-	cache         map[string]osvCacheEntry
-	advisoryCache map[string]advisoryCacheEntry
-	rawDetails    map[string]osvDetailEntry
+	mu              sync.RWMutex
+	cache           map[string]osvCacheEntry
+	advisoryCache   map[string]advisoryCacheEntry
+	rawDetails      map[string]osvDetailEntry
+	maxCacheEntries int
 }
 
 type osvDetailEntry struct {
@@ -145,11 +147,12 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 		httpClient = &cp
 	}
 	return &OSVClient{
-		endpoint:      endpoint,
-		httpClient:    httpClient,
-		cache:         make(map[string]osvCacheEntry),
-		advisoryCache: make(map[string]advisoryCacheEntry),
-		rawDetails:    make(map[string]osvDetailEntry),
+		endpoint:        endpoint,
+		httpClient:      httpClient,
+		cache:           make(map[string]osvCacheEntry),
+		advisoryCache:   make(map[string]advisoryCacheEntry),
+		rawDetails:      make(map[string]osvDetailEntry),
+		maxCacheEntries: osvMaxCacheEntries,
 	}
 }
 
@@ -333,6 +336,9 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	if c.advisoryCache == nil {
 		c.advisoryCache = make(map[string]advisoryCacheEntry)
 	}
+	if _, exists := c.advisoryCache[key]; !exists {
+		evictCacheLocked(c.advisoryCache, c.cacheLimit(), now, func(entry advisoryCacheEntry) time.Time { return entry.expires })
+	}
 	c.advisoryCache[key] = advisoryCacheEntry{advisory: cloneTriageAdvisory(advisory), expires: now.Add(osvCacheTTL)}
 	c.mu.Unlock()
 	return &advisory, nil
@@ -432,6 +438,9 @@ func (c *OSVClient) storeDetail(id string, vuln osvVuln, now time.Time) {
 	if c.rawDetails == nil {
 		c.rawDetails = make(map[string]osvDetailEntry)
 	}
+	if _, exists := c.rawDetails[id]; !exists {
+		evictCacheLocked(c.rawDetails, c.cacheLimit(), now, func(entry osvDetailEntry) time.Time { return entry.expires })
+	}
 	c.rawDetails[id] = osvDetailEntry{vuln: vuln, expires: now.Add(osvCacheTTL)}
 }
 
@@ -475,9 +484,52 @@ func (c *OSVClient) store(ecosystem string, pkg models.PackageInfo, vulns []Vuln
 	if c.cache == nil {
 		c.cache = make(map[string]osvCacheEntry)
 	}
-	c.cache[c.cacheKey(ecosystem, pkg)] = osvCacheEntry{
+	key := c.cacheKey(ecosystem, pkg)
+	if _, exists := c.cache[key]; !exists {
+		evictCacheLocked(c.cache, c.cacheLimit(), now, func(entry osvCacheEntry) time.Time { return entry.expires })
+	}
+	c.cache[key] = osvCacheEntry{
 		vulns:   cloneVulnerabilities(vulns),
 		expires: now.Add(osvCacheTTL),
+	}
+}
+
+func (c *OSVClient) cacheLimit() int {
+	limit := c.maxCacheEntries
+	if limit <= 0 {
+		limit = osvMaxCacheEntries
+	}
+	return limit
+}
+
+// evictCacheLocked sweeps expired entries, then soonest-expiring ones, keeping maps strictly bounded.
+func evictCacheLocked[E any](entries map[string]E, limit int, now time.Time, expires func(E) time.Time) {
+	if limit <= 0 || len(entries) < limit {
+		return
+	}
+	for key, entry := range entries {
+		if !now.Before(expires(entry)) {
+			delete(entries, key)
+		}
+	}
+	if len(entries) < limit {
+		return
+	}
+	target := limit - limit/10
+	if target >= limit {
+		target = limit - 1
+	}
+	type candidate struct {
+		key     string
+		expires time.Time
+	}
+	live := make([]candidate, 0, len(entries))
+	for key, entry := range entries {
+		live = append(live, candidate{key: key, expires: expires(entry)})
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].expires.Before(live[j].expires) })
+	for i := 0; i < len(live)-target && i < len(live); i++ {
+		delete(entries, live[i].key)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -135,11 +136,7 @@ var ruleCatalog = map[string]DetectionMatch{
 	},
 }
 
-var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	broadcastIPv4   = netip.AddrFrom4([4]byte{255, 255, 255, 255})
-	nsenterTargetRe = regexp.MustCompile(`(^|[\s;|&])-t\s?1(\s|$|[;|&])|(^|[\s;|&])--target[= ]1(\s|$|[;|&])|/proc/1/ns/`)
-)
+var nsenterTargetRe = regexp.MustCompile(`(^|[\s;|&])-t\s?1(\s|$|[;|&])|(^|[\s;|&])--target[= ]1(\s|$|[;|&])|/proc/1/ns/`)
 
 var credentialTrustedBinaries = map[string]struct{}{
 	"sshd": {}, "sudo": {}, "su": {}, "passwd": {}, "login": {}, "chpasswd": {},
@@ -183,27 +180,7 @@ func RuleMetadata(ruleID string) (DetectionMatch, bool) {
 
 // IsPublicIP reports whether raw is a routable, non-private IP address.
 func IsPublicIP(raw string) bool {
-	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() {
-		return false
-	}
-	switch {
-	case addr.IsLoopback(),
-		addr.IsPrivate(),
-		addr.IsLinkLocalUnicast(),
-		addr.IsLinkLocalMulticast(),
-		addr.IsMulticast(),
-		addr.IsUnspecified():
-		return false
-	}
-	if cgnatPrefix.Contains(addr) || addr == broadcastIPv4 {
-		return false
-	}
-	return true
+	return netutil.IsPublicIP(raw)
 }
 
 // EvaluateEvent applies the runtime detection rules to evt in priority order.

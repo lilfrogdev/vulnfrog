@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	usageText         = "usage: vulnfrog-agent <version|pair|enroll|scan|run> [flags]"
+	usageText         = "usage: vulnfrog-agent <version|pair|enroll|scan|run|upgrade> [flags]"
 	defaultStateFile  = "/var/lib/vulnfrog/agent.token"
 	enrollFlagWarning = "warning: passing enrollment token via --enroll exposes it in process listings; prefer VULNFROG_ENROLL_TOKEN or --enroll-stdin"
 )
@@ -64,6 +64,8 @@ func runCLI(args []string) int {
 		return cmdScan(args[1:])
 	case "run":
 		return cmdRun(args[1:])
+	case "upgrade":
+		return runUpgrade(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		fmt.Println(usageText)
 		return 0
@@ -721,7 +723,9 @@ func collectAndShipLogs(ctx context.Context, cfg config.AgentConfig, client *Cli
 	if opts.CursorPath == "" {
 		opts.CursorPath = cfg.LogCursorFile
 	}
-	res, err := collectors.CollectLogs(ctx, opts)
+	logCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := collectors.CollectLogs(logCtx, opts)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -867,10 +868,6 @@ func TestParseCertPEMPublicKeyMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate rsa-2048: %v", err)
 	}
-	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
-	if err != nil {
-		t.Fatalf("generate rsa-1024: %v", err)
-	}
 	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ecdsa-256: %v", err)
@@ -888,9 +885,21 @@ func TestParseCertPEMPublicKeyMetadata(t *testing.T) {
 		wantSig  string
 	}{
 		{"rsa-2048", rsa2048, "RSA", 2048, "SHA256-RSA"},
-		{"rsa-1024", rsa1024, "RSA", 1024, "SHA256-RSA"},
 		{"ecdsa-256", ecdsaKey, "ECDSA", 256, "ECDSA-SHA256"},
 		{"ed25519", edKey, "Ed25519", 256, "Ed25519"},
+	}
+	if !fips140.Enforced() {
+		rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
+		if err != nil {
+			t.Fatalf("generate rsa-1024: %v", err)
+		}
+		cases = append(cases, struct {
+			name     string
+			key      crypto.Signer
+			wantAlgo string
+			wantBits int
+			wantSig  string
+		}{"rsa-1024", rsa1024, "RSA", 1024, "SHA256-RSA"})
 	}
 	for _, tc := range cases {
 		pemBytes := newCertPEMWithKey(t, tc.key, now.Add(-time.Hour), now.Add(time.Hour))
@@ -1458,4 +1467,50 @@ func findDockerPort(t *testing.T, ports []models.DockerPortBinding, hostPort int
 	}
 	t.Fatalf("host port %d not found in %+v", hostPort, ports)
 	return models.DockerPortBinding{}
+}
+
+func TestSafeCommandEnvStripsVulnfrogSecrets(t *testing.T) {
+	t.Setenv("VULNFROG_AGENT_TOKEN", "agent-secret")
+	t.Setenv("VULNFROG_ENROLL_TOKEN", "enroll-secret")
+	t.Setenv("vulnfrog_enrollment_token", "lower-secret")
+
+	env := safeCommandEnv()
+	joined := strings.Join(env, "\n")
+	for _, leaked := range []string{"agent-secret", "enroll-secret", "lower-secret"} {
+		if strings.Contains(joined, leaked) {
+			t.Fatalf("safeCommandEnv leaked %q: %v", leaked, env)
+		}
+	}
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(name), "VULNFROG_") {
+			t.Fatalf("safeCommandEnv kept %q", entry)
+		}
+	}
+	if !strings.Contains(joined, safePathEnv) {
+		t.Fatalf("safeCommandEnv dropped safe PATH: %v", env)
+	}
+}
+
+func TestRunCommandCappedCapsOutput(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "emit.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'abcdefghij'\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	out, err := runCommandCapped(context.Background(), 4, script)
+	if err != nil {
+		t.Fatalf("runCommandCapped: %v", err)
+	}
+	if string(out) != "abcd" {
+		t.Fatalf("runCommandCapped output = %q, want %q", out, "abcd")
+	}
+
+	full, err := runCommandCapped(context.Background(), 1024, script)
+	if err != nil {
+		t.Fatalf("runCommandCapped under cap: %v", err)
+	}
+	if string(full) != "abcdefghij" {
+		t.Fatalf("runCommandCapped under cap = %q", full)
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 const (
@@ -759,7 +760,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 1_382_400,
 		IPs:           []string{"203.0.113.41", "10.0.1.10"},
-		AgentVersion:  "0.9.0",
+		AgentVersion:  version.Version,
 	}
 	packages := []models.PackageInfo{
 		pkg("openssh-server", "1:9.6p1-3ubuntu13.2"),
@@ -956,7 +957,7 @@ func prodDBHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 2_419_200,
 		IPs:           []string{"198.51.100.22", "10.0.1.24"},
-		AgentVersion:  "0.9.0",
+		AgentVersion:  version.Version,
 	}
 	packages := []models.PackageInfo{
 		pkg("postgresql-15", "15.6-0ubuntu0.22.04.1"),
@@ -1131,7 +1132,7 @@ func db01Host(now time.Time) hostPlan {
 		Arch:          "x86_64",
 		UptimeSeconds: 1_762_800,
 		IPs:           []string{"10.20.4.11"},
-		AgentVersion:  "0.9.0",
+		AgentVersion:  version.Version,
 	}
 	packages := []models.PackageInfo{
 		rpmPkg("openssh-server", "9.6p1-1.el9"),
@@ -1250,6 +1251,13 @@ func db01Host(now time.Time) hostPlan {
 	}
 }
 
+func demoDriftedAgentVersion() string {
+	if version.Version == "0.9.0" {
+		return "0.8.0"
+	}
+	return "0.9.0"
+}
+
 func workerEdgeHost(now time.Time) hostPlan {
 	meta := models.HostMetadata{
 		Hostname:      "worker-edge-3",
@@ -1260,7 +1268,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 907_200,
 		IPs:           []string{"203.0.113.77", "10.0.3.30"},
-		AgentVersion:  "0.9.0",
+		AgentVersion:  demoDriftedAgentVersion(),
 	}
 	packages := []models.PackageInfo{
 		debPkg("runc", "1.1.11"),

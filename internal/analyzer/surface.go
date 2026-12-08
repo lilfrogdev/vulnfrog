@@ -2,12 +2,12 @@ package analyzer
 
 import (
 	"fmt"
-	"net"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -302,15 +302,7 @@ func hostIPMatchesSocket(hostIP string, socket models.ListeningSocket) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
+	return netutil.IsLoopbackHost(host)
 }
 
 func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding) []models.AttackSurfaceEntry {

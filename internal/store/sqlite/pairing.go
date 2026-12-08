@@ -85,6 +85,9 @@ func (s *SQLiteStore) ApproveHostPairing(ctx context.Context, idOrCode, workspac
 		return nil, errors.New("pairing: workspace is required")
 	}
 	return s.transitionHostPairing(ctx, idOrCode, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
+		if p.WorkspaceID != "" && p.WorkspaceID != workspaceID {
+			return store.ErrConflict
+		}
 		res, err := tx.ExecContext(ctx,
 			`UPDATE host_pairings SET status = ?, workspace_id = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ?`,
 			string(models.PairingStatusApproved), workspaceID, approvedBy, at, p.ID, string(models.PairingStatusPending))
@@ -180,6 +183,13 @@ func (s *SQLiteStore) ConsumeHostPairing(ctx context.Context, pairingID, secretH
 		return nil, err
 	}
 	return &updated, nil
+}
+
+func (s *SQLiteStore) PruneExpiredHostPairings(ctx context.Context, now time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM host_pairings WHERE status IN (?, ?) AND expires_at < ?`,
+		string(models.PairingStatusPending), string(models.PairingStatusApproved), formatTime(now.UTC()))
+	return err
 }
 
 func scanHostPairing(row rowScanner) (models.HostPairing, error) {

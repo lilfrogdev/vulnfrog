@@ -143,13 +143,16 @@ type Store interface {
 	GetWorkspaceInviteByHash(ctx context.Context, tokenHash string) (*models.WorkspaceInvite, error)
 	DeleteWorkspaceInvite(ctx context.Context, workspaceID, inviteID string) error
 	MarkWorkspaceInviteAccepted(ctx context.Context, inviteID, userID string, acceptedAt time.Time) error
+	AcceptWorkspaceInvite(ctx context.Context, inviteID, workspaceID, userID, roleID string, acceptedAt time.Time) error
 
 	// OAuth 2.1 & Device Flow
 	CreateOAuthClient(ctx context.Context, client models.OAuthClient) error
 	GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error)
 
 	CreateOAuthAuthCode(ctx context.Context, code models.OAuthAuthCode) error
+	GetOAuthAuthCode(ctx context.Context, codeHash string) (*models.OAuthAuthCode, error)
 	ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error)
+	ExchangeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error
 
 	CreateOAuthDeviceCode(ctx context.Context, dc models.OAuthDeviceCode) error
 	GetOAuthDeviceCodeByHash(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error)
@@ -164,6 +167,9 @@ type Store interface {
 	TouchOAuthToken(ctx context.Context, tokenID string, usedAt time.Time) error
 	RevokeOAuthToken(ctx context.Context, tokenID string, revokedAt time.Time) error
 	RevokeOAuthTokenByHash(ctx context.Context, hash string, revokedAt time.Time) error
+	RevokeOAuthTokenFamily(ctx context.Context, familyID string, revokedAt time.Time) error
+	RevokeOAuthTokensByAuthCodeHash(ctx context.Context, authCodeHash string, revokedAt time.Time) error
+	PruneExpiredOAuthArtifacts(ctx context.Context, now time.Time) error
 
 	// Host Pairings
 	CreateHostPairing(ctx context.Context, pairing models.HostPairing) error
@@ -172,6 +178,7 @@ type Store interface {
 	ApproveHostPairing(ctx context.Context, idOrCode, workspaceID, approvedBy string, now time.Time) (*models.HostPairing, error)
 	RejectHostPairing(ctx context.Context, idOrCode, rejectedBy string, now time.Time) (*models.HostPairing, error)
 	ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error)
+	PruneExpiredHostPairings(ctx context.Context, now time.Time) error
 
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error

@@ -10,48 +10,11 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 func IsPublicBind(addr string) bool {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return false
-	}
-	if idx := strings.Index(addr, "%"); idx >= 0 {
-		addr = addr[:idx]
-	}
-	addr = strings.Trim(addr, "[]")
-	if addr == "" {
-		return false
-	}
-
-	switch strings.ToLower(addr) {
-	case "*", "::", "0.0.0.0", "0:0:0:0:0:0:0:0":
-		return true
-	case "localhost", "::1", "0:0:0:0:0:0:0:1":
-		return false
-	}
-
-	ip := net.ParseIP(addr)
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-		return ip.IsUnspecified()
-	}
-	if isMeshOrULA(ip) {
-		return false
-	}
-	return true
-}
-
-func isMeshOrULA(ip net.IP) bool {
-	if v4 := ip.To4(); v4 != nil {
-		// RFC 6598 CGNAT (100.64.0.0/10), used by Tailscale and mesh VPNs.
-		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
-	}
-	// RFC 4193 IPv6 ULA (fc00::/7), including Tailscale fd7a:115c:a1e0::/48.
-	return len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc
+	return netutil.IsPublicBind(addr)
 }
 
 func ParseSSOutput(output string) []models.ListeningSocket {

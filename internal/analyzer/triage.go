@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,11 @@ const (
 	kevHTTPTimeout    = 6 * time.Second
 	kevFailureBackoff = 60 * time.Second
 	triageMaxBody     = 8 << 20
+	// triageMaxEPSSCacheEntries caps EPSS cache growth from unbounded advisory IDs.
+	triageMaxEPSSCacheEntries = 16384
 )
+
+var cveIDPattern = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
 
 type AdvisoryFetcher interface {
 	GetAdvisory(ctx context.Context, id string) (*models.TriageAdvisory, error)
@@ -54,11 +59,12 @@ type TriageEngine struct {
 	offline     bool
 	bundle      *OfflineBundle
 
-	mu            sync.Mutex
-	kev           map[string]string
-	kevExpires    time.Time
-	kevRetryAfter time.Time
-	epss          map[string]epssCacheEntry
+	mu                  sync.Mutex
+	kev                 map[string]string
+	kevExpires          time.Time
+	kevRetryAfter       time.Time
+	epss                map[string]epssCacheEntry
+	maxEPSSCacheEntries int
 
 	kevFetchMu sync.Mutex
 }
@@ -111,13 +117,14 @@ type hostEvaluation struct {
 
 func NewTriageEngine(opts TriageOptions) *TriageEngine {
 	engine := &TriageEngine{
-		osv:         opts.OSV,
-		httpClient:  opts.HTTPClient,
-		kevURL:      strings.TrimSpace(opts.KEVURL),
-		epssBaseURL: strings.TrimRight(strings.TrimSpace(opts.EPSSBaseURL), "/"),
-		offline:     opts.OfflineOnly,
-		bundle:      opts.OfflineBundle,
-		epss:        make(map[string]epssCacheEntry),
+		osv:                 opts.OSV,
+		httpClient:          opts.HTTPClient,
+		kevURL:              strings.TrimSpace(opts.KEVURL),
+		epssBaseURL:         strings.TrimRight(strings.TrimSpace(opts.EPSSBaseURL), "/"),
+		offline:             opts.OfflineOnly,
+		bundle:              opts.OfflineBundle,
+		epss:                make(map[string]epssCacheEntry),
+		maxEPSSCacheEntries: triageMaxEPSSCacheEntries,
 	}
 	if engine.httpClient == nil {
 		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout}
@@ -1257,10 +1264,14 @@ func (e *TriageEngine) fetchKEV(ctx context.Context) (map[string]string, error) 
 }
 
 func (e *TriageEngine) epssLookup(ctx context.Context, cveID string) (float64, float64, bool) {
-	if e == nil || cveID == "" {
+	if e == nil {
 		return 0, 0, false
 	}
-	cveID = strings.ToUpper(cveID)
+	// Only canonical CVE IDs may trigger outbound lookups or cache writes.
+	cveID, valid := normalizeCVEID(cveID)
+	if !valid {
+		return 0, 0, false
+	}
 	now := time.Now()
 	e.mu.Lock()
 	if entry, ok := e.epss[cveID]; ok && now.Before(entry.expires) {
@@ -1277,9 +1288,28 @@ func (e *TriageEngine) epssLookup(ctx context.Context, cveID string) (float64, f
 	if e.epss == nil {
 		e.epss = make(map[string]epssCacheEntry)
 	}
+	if _, exists := e.epss[cveID]; !exists {
+		evictCacheLocked(e.epss, e.epssCacheLimit(), now, func(entry epssCacheEntry) time.Time { return entry.expires })
+	}
 	e.epss[cveID] = epssCacheEntry{score: score, percentile: percentile, found: found, expires: now.Add(triageCacheTTL)}
 	e.mu.Unlock()
 	return score, percentile, found
+}
+
+func (e *TriageEngine) epssCacheLimit() int {
+	limit := e.maxEPSSCacheEntries
+	if limit <= 0 {
+		limit = triageMaxEPSSCacheEntries
+	}
+	return limit
+}
+
+func normalizeCVEID(cveID string) (string, bool) {
+	cveID = strings.ToUpper(strings.TrimSpace(cveID))
+	if !cveIDPattern.MatchString(cveID) {
+		return "", false
+	}
+	return cveID, true
 }
 
 func (e *TriageEngine) client() *http.Client {

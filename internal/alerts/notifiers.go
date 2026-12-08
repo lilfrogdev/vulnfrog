@@ -15,12 +15,12 @@ import (
 	"net"
 	"net/http"
 	"net/smtp"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
 type notifier interface {
@@ -51,15 +51,6 @@ func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
 	}
 }
 
-func defaultAlertTransport() http.RoundTripper {
-	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = base.Clone()
-	}
-	transport.TLSClientConfig = netutil.ClientTLSConfig()
-	return transport
-}
-
 func postJSON(ctx context.Context, client *http.Client, label, url string, payload any, headers map[string]string) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -70,11 +61,11 @@ func postJSON(ctx context.Context, client *http.Client, label, url string, paylo
 
 func postRaw(ctx context.Context, client *http.Client, label, url string, body []byte, headers map[string]string) error {
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second, Transport: defaultAlertTransport()}
+		client = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, nil)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("%s: build request: %w", label, redactURLError(err))
+		return fmt.Errorf("%s: build request: %w", label, netutil.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -82,7 +73,7 @@ func postRaw(ctx context.Context, client *http.Client, label, url string, body [
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s: %w", label, redactURLError(err))
+		return fmt.Errorf("%s: %w", label, netutil.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -92,15 +83,34 @@ func postRaw(ctx context.Context, client *http.Client, label, url string, body [
 	return nil
 }
 
-func redactURLError(err error) error {
-	var uerr *url.Error
-	if errors.As(err, &uerr) {
-		if uerr.Err != nil {
-			return uerr.Err
-		}
-		return errors.New("request failed")
+func isMaskedValue(v string) bool {
+	return v == secret.Masked || strings.HasPrefix(v, secret.MaskedPrefix)
+}
+
+// ValidateChannelConfig rejects alert channel endpoints that fail the webhook egress policy.
+func ValidateChannelConfig(chType string, cfg map[string]string) error {
+	policy := netutil.DefaultWebhookEgressPolicy()
+	var field string
+	switch strings.ToLower(strings.TrimSpace(chType)) {
+	case string(models.AlertChannelWebhook):
+		field = "url"
+	case string(models.AlertChannelDiscord), string(models.AlertChannelSlack):
+		field = "webhook_url"
+	case string(models.AlertChannelTelegram):
+		field = "api_base"
+	case string(models.AlertChannelPagerDuty):
+		field = "endpoint"
+	default:
+		return nil
 	}
-	return err
+	raw := strings.TrimSpace(cfg[field])
+	if raw == "" || isMaskedValue(raw) {
+		return nil
+	}
+	if _, err := policy.ValidateURL(raw); err != nil {
+		return fmt.Errorf("%s: invalid %s: %w", chType, field, err)
+	}
+	return nil
 }
 
 func orNA(s string) string {
@@ -178,6 +188,9 @@ func newDiscordNotifier(cfg map[string]string, client *http.Client) (notifier, e
 	if u == "" {
 		return nil, errors.New("discord: webhook_url is required")
 	}
+	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(u); err != nil {
+		return nil, fmt.Errorf("discord: invalid webhook_url: %w", err)
+	}
 	return &discordNotifier{client: client, webhookURL: u}, nil
 }
 
@@ -231,6 +244,9 @@ func newSlackNotifier(cfg map[string]string, client *http.Client) (notifier, err
 	u := strings.TrimSpace(cfg["webhook_url"])
 	if u == "" {
 		return nil, errors.New("slack: webhook_url is required")
+	}
+	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(u); err != nil {
+		return nil, fmt.Errorf("slack: invalid webhook_url: %w", err)
 	}
 	return &slackNotifier{client: client, webhookURL: u}, nil
 }
@@ -296,6 +312,9 @@ func newTelegramNotifier(cfg map[string]string, client *http.Client) (notifier, 
 	apiBase := strings.TrimSpace(cfg["api_base"])
 	if apiBase == "" {
 		apiBase = "https://api.telegram.org"
+	}
+	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(apiBase); err != nil {
+		return nil, fmt.Errorf("telegram: invalid api_base: %w", err)
 	}
 	return &telegramNotifier{
 		client: client,
@@ -369,9 +388,6 @@ func newEmailNotifier(cfg map[string]string, send smtpSendFunc) (notifier, error
 	if len(to) == 0 {
 		return nil, errors.New("email: to is required")
 	}
-	if send == nil {
-		return nil, errors.New("email: smtp sender is not configured")
-	}
 	return &emailNotifier{
 		send:     send,
 		host:     host,
@@ -388,7 +404,13 @@ func (n *emailNotifier) Notify(ctx context.Context, p AlertPayload) error {
 		return err
 	}
 	msg := buildEmailMessage(p, n.from, n.to)
-	if err := n.send(n.host, n.port, n.username, n.password, n.from, n.to, msg); err != nil {
+	if n.send != nil {
+		if err := n.send(n.host, n.port, n.username, n.password, n.from, n.to, msg); err != nil {
+			return fmt.Errorf("email: %w", err)
+		}
+		return nil
+	}
+	if err := sendSMTPContext(ctx, n.host, n.port, n.username, n.password, n.from, n.to, msg); err != nil {
 		return fmt.Errorf("email: %w", err)
 	}
 	return nil
@@ -428,13 +450,59 @@ func sanitizeHeader(v string) string {
 	return strings.NewReplacer("\r", " ", "\n", " ").Replace(v)
 }
 
-func defaultSMTPSend(host, port, username, password, from string, to []string, msg []byte) error {
-	addr := net.JoinHostPort(host, port)
-	var auth smtp.Auth
-	if username != "" {
-		auth = smtp.PlainAuth("", username, password, host)
+func sendSMTPContext(ctx context.Context, host, port, username, password, from string, to []string, msg []byte) error {
+	if netutil.IsBlockedMetadataHost(host) {
+		return fmt.Errorf("smtp host %q is not allowed", host)
 	}
-	return smtp.SendMail(addr, auth, from, to, msg)
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok {
+		deadline = d
+	}
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		tlsCfg := netutil.ClientTLSConfig()
+		tlsCfg.ServerName = host
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return err
+		}
+	}
+	if username != "" {
+		if err := client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
+			return err
+		}
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	for _, rcpt := range to {
+		if err := client.Rcpt(rcpt); err != nil {
+			return err
+		}
+	}
+	w, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(msg); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
 }
 
 type webhookNotifier struct {
@@ -448,6 +516,9 @@ func newWebhookNotifier(cfg map[string]string, client *http.Client) (notifier, e
 	u := strings.TrimSpace(cfg["url"])
 	if u == "" {
 		return nil, errors.New("webhook: url is required")
+	}
+	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(u); err != nil {
+		return nil, fmt.Errorf("webhook: invalid url: %w", err)
 	}
 	return &webhookNotifier{
 		client:     client,
@@ -475,24 +546,9 @@ func (n *webhookNotifier) Notify(ctx context.Context, p AlertPayload) error {
 }
 
 // RedactedPlaceholder is shown wherever a channel secret is stored but not revealed.
-const RedactedPlaceholder = "********"
+const RedactedPlaceholder = secret.Masked
 
 var sensitiveConfigKeys = []string{"routing_key", "secret", "bot_token", "password", "auth_header", "webhook_url"}
-
-func maskSecret(val string) string {
-	runes := []rune(val)
-	if len(runes) > 8 {
-		return "****" + string(runes[len(runes)-4:])
-	}
-	return RedactedPlaceholder
-}
-
-func isMaskedSecret(val, existingVal string) bool {
-	if val == RedactedPlaceholder {
-		return true
-	}
-	return existingVal != "" && val == maskSecret(existingVal)
-}
 
 func isSensitiveKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
@@ -505,12 +561,7 @@ func isSensitiveKey(key string) bool {
 }
 
 func HasUnresolvedMask(cfg map[string]string) bool {
-	for k, v := range cfg {
-		if isSensitiveKey(k) && v == RedactedPlaceholder {
-			return true
-		}
-	}
-	return false
+	return secret.HasUnresolved(cfg, isSensitiveKey)
 }
 
 func MaskChannelSecrets(ch models.AlertChannel) models.AlertChannel {
@@ -519,37 +570,25 @@ func MaskChannelSecrets(ch models.AlertChannel) models.AlertChannel {
 }
 
 func maskConfig(cfg map[string]string) map[string]string {
-	if cfg == nil {
+	out := secret.MaskMap(cfg, isSensitiveKey, 8, false)
+	if out == nil {
 		return nil
 	}
-	out := make(map[string]string, len(cfg))
-	for k, v := range cfg {
-		out[k] = v
-	}
-	for _, k := range sensitiveConfigKeys {
-		if v := out[k]; v != "" {
-			out[k] = maskSecret(v)
-		}
+	if raw := out["url"]; raw != "" {
+		out["url"] = secret.SanitizeURLSecrets(raw)
 	}
 	return out
 }
 
 func MergeMaskedConfig(incoming, existing map[string]string) map[string]string {
-	if incoming == nil {
+	merged := secret.MergeMasked(incoming, existing, isSensitiveKey, 8, false, false)
+	if merged == nil {
 		return nil
 	}
-	out := make(map[string]string, len(existing)+len(incoming))
-	for k, v := range existing {
-		out[k] = v
+	if existingURL := existing["url"]; existingURL != "" && incoming["url"] == secret.SanitizeURLSecrets(existingURL) {
+		merged["url"] = existingURL
 	}
-	for k, v := range incoming {
-		if isSensitiveKey(k) && isMaskedSecret(v, existing[k]) {
-			out[k] = existing[k]
-			continue
-		}
-		out[k] = v
-	}
-	return out
+	return merged
 }
 
 const defaultPagerDutyEndpoint = "https://events.pagerduty.com/v2/enqueue"
@@ -593,9 +632,9 @@ func newPagerDutyNotifier(cfg map[string]string, client *http.Client) (notifier,
 	if endpoint == "" {
 		endpoint = defaultPagerDutyEndpoint
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return nil, fmt.Errorf("pagerduty: invalid endpoint %q", endpoint)
+	u, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("pagerduty: invalid endpoint %q: %w", endpoint, err)
 	}
 	return &pagerDutyNotifier{client: client, routingKey: routingKey, endpoint: u.String()}, nil
 }

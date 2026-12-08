@@ -545,7 +545,7 @@ func (s *Server) registerTools() {
 			"status": enumSchema("Only include pairings with this status, default pending.", "pending", "approved", "rejected", "consumed", "all"),
 			"limit":  map[string]any{"type": "integer", "description": "Maximum number of pairings to return, default 100, max 500.", "minimum": 1, "maximum": 500, "default": 100},
 		}),
-		perm: models.PermHostsRead,
+		perm: models.PermHostsEnroll,
 		run:  s.listPendingPairings,
 	})
 	s.add(&tool{
@@ -1850,6 +1850,9 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 		channel.ID = id.New("chan")
 		channel.CreatedAt = now
 	}
+	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
+		return nil, fmt.Errorf("invalid channel config: %w", err)
+	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
 		return nil, err
 	}
@@ -1903,6 +1906,9 @@ func (s *Server) listPendingPairings(ctx context.Context, p *auth.Principal, raw
 			if !pairing.ExpiresAt.After(now) {
 				continue
 			}
+			if pairing.WorkspaceID != "" && pairing.WorkspaceID != p.WorkspaceID {
+				continue
+			}
 		} else if pairing.WorkspaceID != p.WorkspaceID {
 			continue
 		}
@@ -1921,9 +1927,17 @@ func (s *Server) approvePairing(ctx context.Context, p *auth.Principal, raw json
 	if err := requireValue("code", args.Code); err != nil {
 		return nil, err
 	}
-	pairing, err := s.store.ApproveHostPairing(ctx, strings.TrimSpace(args.Code), p.WorkspaceID, pairingActor(p), time.Now().UTC())
+	code := strings.TrimSpace(args.Code)
+	existing, err := s.store.GetHostPairing(ctx, code)
 	if err != nil {
-		return nil, pairingTransitionError(err, args.Code)
+		return nil, pairingTransitionError(err, code)
+	}
+	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
+		return nil, fmt.Errorf("pairing %q not found", code)
+	}
+	pairing, err := s.store.ApproveHostPairing(ctx, code, p.WorkspaceID, pairingActor(p), time.Now().UTC())
+	if err != nil {
+		return nil, pairingTransitionError(err, code)
 	}
 	s.recordAudit(ctx, p, "pairing.approve", "pairing", pairing.ID, "success", "approved pairing")
 	return map[string]any{"pairing": pairing}, nil
@@ -1939,9 +1953,17 @@ func (s *Server) rejectPairing(ctx context.Context, p *auth.Principal, raw json.
 	if err := requireValue("code", args.Code); err != nil {
 		return nil, err
 	}
-	pairing, err := s.store.RejectHostPairing(ctx, strings.TrimSpace(args.Code), pairingActor(p), time.Now().UTC())
+	code := strings.TrimSpace(args.Code)
+	existing, err := s.store.GetHostPairing(ctx, code)
 	if err != nil {
-		return nil, pairingTransitionError(err, args.Code)
+		return nil, pairingTransitionError(err, code)
+	}
+	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
+		return nil, fmt.Errorf("pairing %q not found", code)
+	}
+	pairing, err := s.store.RejectHostPairing(ctx, code, pairingActor(p), time.Now().UTC())
+	if err != nil {
+		return nil, pairingTransitionError(err, code)
 	}
 	s.recordAudit(ctx, p, "pairing.reject", "pairing", pairing.ID, "success", "rejected pairing")
 	return map[string]any{"pairing": pairing}, nil

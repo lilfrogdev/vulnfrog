@@ -551,7 +551,7 @@ func TestS3ParquetStoreUploadsSignedPartitions(t *testing.T) {
 		Bucket:    "vuln-logs",
 		Prefix:    "tenant",
 		AccessKey: "AKIDEXAMPLE",
-		SecretKey: "secretkey",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 	})
 	if err != nil {
 		t.Fatalf("NewS3ParquetStore: %v", err)
@@ -606,7 +606,7 @@ func TestS3ParquetStoreUploadsSignedPartitions(t *testing.T) {
 		t.Fatalf("content sha=%q, want %q", got.contentSHA, hex.EncodeToString(sum[:]))
 	}
 
-	wantSignature := expectedS3Signature(got, "secretkey", "eu-west-1")
+	wantSignature := expectedS3Signature(got, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "eu-west-1")
 	gotSignature := got.auth[idx+len("Signature="):]
 	if gotSignature != wantSignature {
 		t.Fatalf("signature mismatch: got %q want %q (escaped path %q)", gotSignature, wantSignature, got.escapedPath)

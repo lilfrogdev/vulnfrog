@@ -777,3 +777,89 @@ func containsFold(values []string, want string) bool {
 	}
 	return false
 }
+
+func TestTriageEPSSCacheStaysBounded(t *testing.T) {
+	const limit = 8
+	const inserts = 64
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/epss" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"epss":"0.52","percentile":"0.98"}]}`)
+	}))
+	defer server.Close()
+
+	engine := NewTriageEngine(TriageOptions{
+		HTTPClient:  server.Client(),
+		EPSSBaseURL: server.URL + "/epss",
+	})
+	engine.maxEPSSCacheEntries = limit
+	for i := 0; i < inserts; i++ {
+		cve := fmt.Sprintf("CVE-2026-%04d", 1000+i)
+		score, percentile, found := engine.epssLookup(context.Background(), cve)
+		if !found || score != 0.52 || percentile != 0.98 {
+			t.Fatalf("epssLookup(%s) = %v/%v/%v", cve, score, percentile, found)
+		}
+	}
+	if calls.Load() != inserts {
+		t.Errorf("epss calls = %d, want %d", calls.Load(), inserts)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.epss) > limit {
+		t.Errorf("epss entries = %d, want <= %d", len(engine.epss), limit)
+	}
+}
+
+func TestTriageEPSSRejectsInvalidCVEIDs(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"epss":"0.5","percentile":"0.9"}]}`)
+	}))
+	defer server.Close()
+
+	engine := NewTriageEngine(TriageOptions{
+		HTTPClient:  server.Client(),
+		EPSSBaseURL: server.URL + "/epss",
+	})
+	for _, id := range []string{
+		"NOT-A-CVE-123",
+		"CVE-2026-abc",
+		"CVE-2026-123",
+		"CVE-26-1234",
+		"GHSA-aaaa-bbbb",
+		"",
+	} {
+		if _, _, found := engine.epssLookup(context.Background(), id); found {
+			t.Errorf("epssLookup(%q) found a score, want rejected", id)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("epss calls = %d, want 0 for invalid CVE IDs", calls.Load())
+	}
+	engine.mu.Lock()
+	if len(engine.epss) != 0 {
+		t.Errorf("epss entries = %d, want 0", len(engine.epss))
+	}
+	engine.mu.Unlock()
+
+	score, _, found := engine.epssLookup(context.Background(), "cve-2026-1234")
+	if !found || score != 0.5 {
+		t.Fatalf("lowercase valid CVE lookup = %v/%v", score, found)
+	}
+	engine.epssLookup(context.Background(), "CVE-2026-1234")
+	if calls.Load() != 1 {
+		t.Errorf("epss calls = %d, want 1 (case-normalized cache hit)", calls.Load())
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if _, ok := engine.epss["CVE-2026-1234"]; !ok {
+		t.Error("normalized CVE ID was not cached")
+	}
+}

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -23,6 +24,22 @@ type LogStoreConfig struct {
 	S3SecretKey        string `yaml:"s3_secret_key"`
 }
 
+type RateLimitTierConfig struct {
+	PerMinute int `yaml:"per_minute"`
+	Burst     int `yaml:"burst"`
+}
+
+type RateLimitConfig struct {
+	Enabled        bool                `yaml:"enabled"`
+	TrustedProxies []string            `yaml:"trusted_proxies"`
+	MaxBuckets     int                 `yaml:"max_buckets"`
+	Auth           RateLimitTierConfig `yaml:"auth"`
+	Pairing        RateLimitTierConfig `yaml:"pairing"`
+	Public         RateLimitTierConfig `yaml:"public"`
+	Agent          RateLimitTierConfig `yaml:"agent"`
+	API            RateLimitTierConfig `yaml:"api"`
+}
+
 type HubConfig struct {
 	ListenAddr        string            `yaml:"listen_addr"`
 	BaseURL           string            `yaml:"base_url"`
@@ -38,6 +55,7 @@ type HubConfig struct {
 	AirgapMode        bool              `yaml:"airgap_mode"`
 	LogStore          LogStoreConfig    `yaml:"log_store"`
 	Declarative       DeclarativeConfig `yaml:"declarative"`
+	RateLimit         RateLimitConfig   `yaml:"rate_limit"`
 }
 
 type hubYAML struct {
@@ -55,6 +73,23 @@ type hubYAML struct {
 	AirgapMode        *bool             `yaml:"airgap_mode"`
 	LogStore          *logStoreYAML     `yaml:"log_store"`
 	Declarative       DeclarativeConfig `yaml:"declarative"`
+	RateLimit         *rateLimitYAML    `yaml:"rate_limit"`
+}
+
+type rateLimitYAML struct {
+	Enabled        *bool              `yaml:"enabled"`
+	TrustedProxies *[]string          `yaml:"trusted_proxies"`
+	MaxBuckets     *int               `yaml:"max_buckets"`
+	Auth           *rateLimitTierYAML `yaml:"auth"`
+	Pairing        *rateLimitTierYAML `yaml:"pairing"`
+	Public         *rateLimitTierYAML `yaml:"public"`
+	Agent          *rateLimitTierYAML `yaml:"agent"`
+	API            *rateLimitTierYAML `yaml:"api"`
+}
+
+type rateLimitTierYAML struct {
+	PerMinute *int `yaml:"per_minute"`
+	Burst     *int `yaml:"burst"`
 }
 
 type logStoreYAML struct {
@@ -82,6 +117,15 @@ func DefaultHubConfig() HubConfig {
 		LogStore: LogStoreConfig{
 			Driver:        "parquet",
 			RetentionDays: 30,
+		},
+		RateLimit: RateLimitConfig{
+			Enabled:    true,
+			MaxBuckets: 16384,
+			Auth:       RateLimitTierConfig{PerMinute: 20, Burst: 10},
+			Pairing:    RateLimitTierConfig{PerMinute: 30, Burst: 15},
+			Public:     RateLimitTierConfig{PerMinute: 120, Burst: 40},
+			Agent:      RateLimitTierConfig{PerMinute: 300, Burst: 60},
+			API:        RateLimitTierConfig{PerMinute: 240, Burst: 80},
 		},
 	}
 }
@@ -158,8 +202,47 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) {
 	if src.LogStore != nil {
 		mergeLogStore(dst, *src.LogStore)
 	}
+	if src.RateLimit != nil {
+		mergeRateLimit(dst, *src.RateLimit)
+	}
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
+	}
+}
+
+func mergeRateLimit(dst *HubConfig, src rateLimitYAML) {
+	if src.Enabled != nil {
+		dst.RateLimit.Enabled = *src.Enabled
+	}
+	if src.TrustedProxies != nil {
+		dst.RateLimit.TrustedProxies = append([]string(nil), (*src.TrustedProxies)...)
+	}
+	if src.MaxBuckets != nil {
+		dst.RateLimit.MaxBuckets = *src.MaxBuckets
+	}
+	if src.Auth != nil {
+		mergeRateLimitTier(&dst.RateLimit.Auth, *src.Auth)
+	}
+	if src.Pairing != nil {
+		mergeRateLimitTier(&dst.RateLimit.Pairing, *src.Pairing)
+	}
+	if src.Public != nil {
+		mergeRateLimitTier(&dst.RateLimit.Public, *src.Public)
+	}
+	if src.Agent != nil {
+		mergeRateLimitTier(&dst.RateLimit.Agent, *src.Agent)
+	}
+	if src.API != nil {
+		mergeRateLimitTier(&dst.RateLimit.API, *src.API)
+	}
+}
+
+func mergeRateLimitTier(dst *RateLimitTierConfig, src rateLimitTierYAML) {
+	if src.PerMinute != nil {
+		dst.PerMinute = *src.PerMinute
+	}
+	if src.Burst != nil {
+		dst.Burst = *src.Burst
 	}
 }
 
@@ -227,6 +310,10 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.LogStore.S3Prefix = ExpandEnvVars(cfg.LogStore.S3Prefix)
 	cfg.LogStore.S3AccessKey = ExpandEnvVars(cfg.LogStore.S3AccessKey)
 	cfg.LogStore.S3SecretKey = ExpandEnvVars(cfg.LogStore.S3SecretKey)
+
+	for i := range cfg.RateLimit.TrustedProxies {
+		cfg.RateLimit.TrustedProxies[i] = ExpandEnvVars(cfg.RateLimit.TrustedProxies[i])
+	}
 
 	expandDeclarative(&cfg.Declarative)
 }
@@ -317,4 +404,46 @@ func applyHubEnv(cfg *HubConfig) {
 	if v := os.Getenv("VULNFROG_S3_SECRET_KEY"); v != "" {
 		cfg.LogStore.S3SecretKey = v
 	}
+	if v := os.Getenv("VULNFROG_RATE_LIMIT_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.RateLimit.Enabled = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_RATE_LIMIT_TRUSTED_PROXIES"); v != "" {
+		cfg.RateLimit.TrustedProxies = splitCommaList(v)
+	}
+	if v := os.Getenv("VULNFROG_RATE_LIMIT_MAX_BUCKETS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.RateLimit.MaxBuckets = n
+		}
+	}
+	applyRateLimitTierEnv(&cfg.RateLimit.Auth, "AUTH")
+	applyRateLimitTierEnv(&cfg.RateLimit.Pairing, "PAIRING")
+	applyRateLimitTierEnv(&cfg.RateLimit.Public, "PUBLIC")
+	applyRateLimitTierEnv(&cfg.RateLimit.Agent, "AGENT")
+	applyRateLimitTierEnv(&cfg.RateLimit.API, "API")
+}
+
+func applyRateLimitTierEnv(tier *RateLimitTierConfig, prefix string) {
+	if v := os.Getenv("VULNFROG_RATE_LIMIT_" + prefix + "_PER_MINUTE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			tier.PerMinute = n
+		}
+	}
+	if v := os.Getenv("VULNFROG_RATE_LIMIT_" + prefix + "_BURST"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			tier.Burst = n
+		}
+	}
+}
+
+func splitCommaList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

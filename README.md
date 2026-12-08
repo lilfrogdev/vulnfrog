@@ -2,7 +2,7 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.9.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
+`v0.10.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
@@ -21,7 +21,7 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
 [Pair an agent](#zero-secret-agent-pairing) · [Alerts & wakeups](#alerts-pagerduty--agent-wakeups) ·
 [MCP](#connect-ai-agents-via-mcp) · [Runtime detection](#runtime-detection-ebpf) ·
 [Crypto & PQC](#cryptographic-posture--post-quantum-readiness) · [Audit log](#governance-audit-log) ·
-[Security](#security-model) · [Configuration](#configuration)
+[Security](#security-model) · [Security audit](docs/SECURITY_AUDIT.md) · [Configuration](#configuration)
 
 ## Why Vulnfrog
 
@@ -115,10 +115,10 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
 - **CLI-native.** `vulnfrog` is both the terminal client and the hub server, with
   OAuth 2.1 device-flow login, multi-workspace and RBAC commands, `--json` on
   every read command, and a self-contained offline HTML executive report.
-- **Declarative IaC.** A `declarative:` block in `hub.yaml` reconciles
-  workspaces, policies, roles, alert channels, and wakeups idempotently on every
-  `vulnfrog serve` startup, with `${ENV_VAR}` and `${ENV_VAR:-default}` expansion
-  so secrets stay out of the file.
+- **Declarative IaC.** A `declarative:` block in `hub.yaml` (top-level or nested
+  under `hub:`) reconciles workspaces, policies, roles, alert channels, and
+  wakeups idempotently on every `vulnfrog serve` startup, with `${ENV_VAR}` and
+  `${ENV_VAR:-default}` expansion so secrets stay out of the file.
 - **Read-only by design.** The agent reports state; it does not accept commands
   from the hub and does not mutate the host.
 - **Pure Go, zero CGo.** Two static binaries, pure-Go SQLite, and no runtime
@@ -307,8 +307,8 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog role list\|create\|update\|delete` | Manage the four system roles and custom roles over granular permissions |
 | `vulnfrog member list\|set-role\|remove` | Manage workspace members and their role assignments |
 | `vulnfrog invite create\|list\|revoke` | Invite teammates and manage pending invites |
-| `vulnfrog status` | Fleet posture summary, severity counts, offline hosts, and top risks |
-| `vulnfrog hosts [--filter public]` | List hosts, optionally only public-exposure hosts |
+| `vulnfrog status` | Fleet posture summary, severity counts, offline hosts, version drift, and top risks |
+| `vulnfrog hosts [--filter all\|public\|internal\|at_risk\|offline\|drift]` | List hosts, optionally only public-exposure, at-risk, offline, or agent-version-drifted hosts |
 | `vulnfrog host <id-or-hostname>` | Host detail, latest findings, attack surface, and drift |
 | `vulnfrog host move <host> --to <workspace>` | Move a host and its history to another workspace |
 | `vulnfrog topology` | Fleet attack-path and exposure topology |
@@ -345,6 +345,32 @@ and you approve it in a browser or headlessly on the hub with
 `vulnfrog hub auth approve <USER-CODE>`. An explicit `--key`, `--url`, or
 `VULNFROG_API_KEY` overrides saved tokens.
 
+Password entry never echoes to the terminal. `vulnfrog hub init` prompts for the
+admin password when stdin is a TTY (or with `--prompt-password`) and
+`vulnfrog join` prompts for the invite password when `--password` is omitted;
+both use a no-echo TTY read with a piped-input fallback for automation.
+
+### Agent upgrades and version drift
+
+`vulnfrog status` compares every host's reported `agent_version` with the hub
+version and prints a `Version Drift` line when they differ. Use
+`vulnfrog hosts --filter drift` (or `--json`) to list only drifted hosts, then
+upgrade them with the agent's opt-in, verified upgrade command:
+
+```bash
+sudo vulnfrog-agent upgrade --version latest
+sudo vulnfrog-agent upgrade --version v0.10.0 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
+sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
+```
+
+The command downloads `vulnfrog-agent-<os>-<arch>`, verifies the SHA-256 digest
+from `SHA256SUMS` (or `--sha256`), confirms the payload is an ELF (Linux) or
+Mach-O (macOS) executable, then atomically renames it over the target. A
+checksum or magic mismatch leaves the existing binary untouched. `--dry-run`
+stops after verification. The agent never upgrades itself on a timer; upgrades
+are always an explicit operator action.
+
 ## Enroll a Linux Server
 
 The agent needs host visibility. Its systemd unit runs it as root with a
@@ -352,7 +378,7 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-v0.9.0 supports two gold-standard onboarding modes. **Mode A** is the default for
+v0.10.0 supports two gold-standard onboarding modes. **Mode A** is the default for
 interactive operators: no secret ever crosses the shell. **Mode B** uses a
 one-time, 15-minute enrollment token for automation and fleet tooling.
 
@@ -911,6 +937,9 @@ record the health response as build evidence.
 
 ## Security model
 
+The full invariant matrix, counterexamples fixed in this release, and binary
+size accounting are in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
+
 **Agent isolation**
 
 - Read-only collectors. The agent does not accept commands from the hub, open an
@@ -975,6 +1004,30 @@ record the health response as build evidence.
   cookies back the browser consent, device-approval, and invite pages; API and
   MCP clients should use OAuth tokens or API keys.
 
+**HTTP rate limiting**
+
+Every request passes through one token-bucket limiter before routing, including
+`/mcp`. The limiter assigns a tier and returns `429 Too Many Requests` with
+`Retry-After` when the bucket is empty. Allowed responses carry
+`X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+
+| Tier | Default per minute / burst | Routes |
+| --- | --- | --- |
+| `auth` | 20 / 10 | login, setup, OAuth token/register/device/consent, invite accept |
+| `pairing` | 30 / 15 | agent pair start/poll and enrollment |
+| `public` | 120 / 40 | health, root, `install.sh`, OAuth/invite GET pages |
+| `agent` | 300 / 60 | authenticated heartbeat, snapshot, log, runtime ingest |
+| `api` | 240 / 80 | authenticated REST and MCP (fallback) |
+
+Buckets are keyed by hashed bearer token for `agent`/`api`, by hashed session
+cookie for `api`, and by client IP otherwise. Forwarding headers are trusted
+only when the direct peer is listed in `hub.rate_limit.trusted_proxies` (IPs,
+CIDRs, or `loopback`/`private`); `X-Forwarded-For` is walked right-to-left.
+The bucket map is capped by `max_buckets` and sweeps idle entries. Configure
+`hub.rate_limit` or the `VULNFROG_RATE_LIMIT_*` environment variables; see
+[`vulnfrog.example.yaml`](vulnfrog.example.yaml). Limits are per hub process, so
+independent replicas do not share buckets.
+
 **Data handling**
 
 - State lives in a local SQLite database. Vulnfrog has no telemetry and no
@@ -1011,8 +1064,8 @@ block in `/etc/vulnfrog/hub.yaml` or `/etc/vulnfrog/agent.yaml`.
 
 Hub keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
 `admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`,
-`offline_bundle_path`, `agent_download_url`, `airgap_mode`, `log_store`, and the
-top-level `declarative` block.
+`offline_bundle_path`, `agent_download_url`, `airgap_mode`, `log_store`,
+`rate_limit`, and the top-level `declarative` block.
 
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
 `inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
@@ -1027,6 +1080,7 @@ overridden with an environment variable:
 | --- | --- |
 | Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE` |
 | Hub log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| Hub rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
 | CLI | `VULNFROG_HUB_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
 | Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
@@ -1187,6 +1241,14 @@ make build      # FIPS-default vulnfrog and vulnfrog-agent
 make demo       # seeded fleet at http://localhost:8080 via vulnfrog serve --demo
 ```
 
+GitHub Actions keeps the release honest. [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+runs `gofmt`, `go vet`, the race-enabled FIPS test suite, a `go list -deps
+./cmd/agent` isolation gate, a SQLite raw-log/audit/runtime table gate, both
+Linux binaries with checksum verification, and the CLI smoke suite.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds eight FIPS 140-3 binaries
+across four platform targets (Linux/macOS `amd64`/`arm64`) plus `SHA256SUMS`, publishes the
+GitHub release, and pushes the multi-arch image to GHCR on `v*` tags.
+
 Layout:
 
 ```text
@@ -1203,10 +1265,13 @@ internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
 internal/mcp/              32 MCP tools over Streamable HTTP
 internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
+internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
+internal/secret/           shared secret masking, merging, and URL sanitization
 internal/store/            SQLite persistence
 internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets
 scripts/smoke-cli.sh       end-to-end two-binary, pairing, alert, wakeup, declarative smoke test
 deploy/systemd/            hardened production units
+docs/SECURITY_AUDIT.md     v0.10.0 invariant matrix, fixed counterexamples, binary accounting
 SKILL.md                   portable agent skill for MCP workflows
 ```
 

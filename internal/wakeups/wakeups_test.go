@@ -274,7 +274,7 @@ func TestDispatchHermesSignsAndStructuresPayload(t *testing.T) {
 	srv, requests := newCaptureServer(t, http.StatusOK, `{"job_id":"job_9"}`)
 	st := &fakeStore{}
 	w := baseWakeup(models.WakeupTargetHermes, srv.URL)
-	w.Config["secret"] = "topsecret"
+	w.Config["secret"] = "topsecret-hermes-key-16b"
 	w.Config["token"] = "hermes-token"
 	st.wakeups = []models.AgentWakeup{w}
 
@@ -289,7 +289,7 @@ func TestDispatchHermesSignsAndStructuresPayload(t *testing.T) {
 	}
 
 	req := requireCaptured(t, requests)
-	mac := hmac.New(sha256.New, []byte("topsecret"))
+	mac := hmac.New(sha256.New, []byte("topsecret-hermes-key-16b"))
 	_, _ = mac.Write(req.body)
 	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if got := req.headers.Get("X-Hub-Signature-256"); got != wantSig {
@@ -329,7 +329,7 @@ func TestDispatchAgentWebhookWithMCPToken(t *testing.T) {
 	minter := &fakeMinter{token: "vfo_test_token"}
 	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
 	w.IncludeMCPToken = true
-	w.Config["secret"] = "hooksecret"
+	w.Config["secret"] = "hooksecret-webhook-16b"
 	w.Config["token"] = "gw-token"
 	st.wakeups = []models.AgentWakeup{w}
 
@@ -348,7 +348,7 @@ func TestDispatchAgentWebhookWithMCPToken(t *testing.T) {
 	if got := req.headers.Get("Authorization"); got != "Bearer gw-token" {
 		t.Fatalf("Authorization = %q", got)
 	}
-	mac := hmac.New(sha256.New, []byte("hooksecret"))
+	mac := hmac.New(sha256.New, []byte("hooksecret-webhook-16b"))
 	_, _ = mac.Write(req.body)
 	if got, want := req.headers.Get("X-Vulnfrog-Signature"), "sha256="+hex.EncodeToString(mac.Sum(nil)); got != want {
 		t.Fatalf("X-Vulnfrog-Signature = %q, want %q", got, want)
@@ -993,5 +993,55 @@ func TestTestWakeupBypassesRateLimits(t *testing.T) {
 	bad := baseWakeup(models.WakeupTargetHermes, "http://169.254.169.254/latest/meta-data")
 	if ev, err := d.TestWakeup(context.Background(), "ws_1", bad, ""); err == nil || ev != nil {
 		t.Fatalf("expected validation error, got ev=%+v err=%v", ev, err)
+	}
+}
+
+func TestValidateWakeupRejectsExtendedMetadataTargets(t *testing.T) {
+	urls := []string{
+		"http://168.63.129.16/",
+		"http://224.0.0.1/",
+		"http://255.255.255.255/",
+		"http://[fd00:ec2::254%25eth0]/",
+	}
+	for _, raw := range urls {
+		w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": raw}}
+		if err := ValidateWakeup(&w); err == nil {
+			t.Fatalf("ValidateWakeup(%q) = nil, want error", raw)
+		}
+	}
+
+	for _, host := range []string{"168.63.129.16", "224.0.0.1", "255.255.255.255", "fd00:ec2::254"} {
+		if !isBlockedHost(host) {
+			t.Fatalf("isBlockedHost(%q) = false, want true", host)
+		}
+	}
+}
+
+func TestMaskWakeupSecretsSanitizesURL(t *testing.T) {
+	w := models.AgentWakeup{Config: map[string]string{
+		"url": "https://user:pass@gw.example.com/hook?token=sekret&page=2",
+	}}
+	masked := MaskWakeupSecrets(w)
+	got := masked.Config["url"]
+	for _, leak := range []string{"pass", "sekret"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("url leaked %q: %s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "page=2") {
+		t.Fatalf("non-sensitive query lost: %s", got)
+	}
+
+	clean := "https://gw.example.com/hooks/agent"
+	if got := MaskWakeupSecrets(models.AgentWakeup{Config: map[string]string{"url": clean}}).Config["url"]; got != clean {
+		t.Fatalf("clean url changed: %q", got)
+	}
+}
+
+func TestMergeMaskedWakeupConfigURLRoundTrip(t *testing.T) {
+	existing := map[string]string{"url": "https://user:pass@gw.example.com/hook?token=sekret&page=2"}
+	masked := MaskWakeupSecrets(models.AgentWakeup{Config: existing}).Config
+	if merged := MergeMaskedWakeupConfig(masked, existing); merged["url"] != existing["url"] {
+		t.Fatalf("url = %q, want original secret url preserved", merged["url"])
 	}
 }

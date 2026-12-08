@@ -1,11 +1,8 @@
 package api
 
 import (
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -30,36 +27,14 @@ const (
 )
 
 func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxLogBodyBytes)
-	var reader io.Reader = r.Body
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(r.Body)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid gzip body")
-			return
-		}
-		defer gz.Close()
-		reader = io.LimitReader(gz, maxLogBodyBytes+1)
-	}
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "log payload too large")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if len(body) > maxLogBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "log payload too large")
-		return
-	}
-
 	var req struct {
 		Events []models.SecurityLogEvent `json:"events"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := readMaybeGzipJSON(w, r, &req, maxLogBodyBytes, maxLogBodyBytes); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "log payload too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -126,22 +101,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 			writeError(w, http.StatusInternalServerError, "unable to save findings")
 			return
 		}
-		if err := s.recalculateHost(ctx, p.WorkspaceID, host.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
-			return
-		}
-		s.recordFleetPosture(ctx, p.WorkspaceID, now)
-		if s.alerts != nil {
-			policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-			if err != nil {
-				fallback := models.DefaultPolicy(p.WorkspaceID)
-				policy = &fallback
-			}
-			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
-			cancel()
-		}
-		s.dispatchWakeupsAsync(p.WorkspaceID, *host, persisted, s.effectiveBaseURL(r))
+		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, nil, r, true)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

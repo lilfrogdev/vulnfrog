@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -119,7 +118,11 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 
 	pw := strings.TrimSpace(*password)
 	if pw == "" {
-		pw = a.promptPassword()
+		pw, err = a.promptPassword("Password: ")
+		if err != nil {
+			return a.errf("read password: %v", err)
+		}
+		pw = strings.TrimSpace(pw)
 	}
 
 	ctx := context.Background()
@@ -185,11 +188,8 @@ func joinRefParts(ref string) (hubURL, token string, err error) {
 	return base, trimmed[idx+1:], nil
 }
 
-func (a *cliApp) promptPassword() string {
-	fmt.Fprint(a.stderr, "Password: ")
-	reader := bufio.NewReader(a.stdin)
-	line, _ := reader.ReadString('\n')
-	return strings.TrimSpace(line)
+func (a *cliApp) promptPassword(prompt string) (string, error) {
+	return readPasswordPrompt(a.stdin, a.stderr, prompt)
 }
 
 func mustConfigPath(a *cliApp) string {

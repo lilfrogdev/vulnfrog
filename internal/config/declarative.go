@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
 // DeclarativeStore is the subset of store.Store used by ReconcileDeclarative.
@@ -370,6 +373,9 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 		if ch.Enabled != nil {
 			enabled = *ch.Enabled
 		}
+		if err := validateDeclarativeAlertChannel(name, channelType, ch.Config); err != nil {
+			return nil, err
+		}
 		channels, err := st.ListAlertChannels(ctx, wsID)
 		if err != nil {
 			return nil, err
@@ -380,7 +386,7 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 			channelType: channelType,
 			enabled:     enabled,
 			minSeverity: severity,
-			config:      cloneStringMap(ch.Config),
+			config:      maps.Clone(ch.Config),
 			existing:    findAlertChannelByName(channels, name),
 		})
 	}
@@ -432,7 +438,7 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 			MaxPerHour:      maxPerHour,
 			IncludeMCPToken: includeMCPToken,
 			RepeatMode:      repeatMode,
-			Config:          cloneStringMap(w.Config),
+			Config:          maps.Clone(w.Config),
 		}
 		if err := validateDeclarativeWakeup(&model); err != nil {
 			return nil, err
@@ -648,35 +654,48 @@ var declarativeSecretKeys = map[string]bool{
 }
 
 func mergePreservingDeclarativeSecrets(incoming, existing map[string]string) map[string]string {
-	out := cloneStringMap(incoming)
-	for k, v := range incoming {
-		if v != "" || !declarativeSecretKeys[strings.ToLower(strings.TrimSpace(k))] {
-			continue
-		}
-		if stored, ok := existing[k]; ok && stored != "" {
-			out[k] = stored
-		}
+	return secret.MergeMasked(incoming, existing, isDeclarativeSecretKey, 4, true, true)
+}
+
+func isDeclarativeSecretKey(key string) bool {
+	return declarativeSecretKeys[strings.ToLower(strings.TrimSpace(key))]
+}
+
+func isDeclarativeMasked(v string) bool {
+	return v == secret.Masked || strings.HasPrefix(v, secret.MaskedPrefix)
+}
+
+func validateDeclarativeAlertChannel(name string, chType models.AlertChannelType, cfg map[string]string) error {
+	if secret.HasUnresolved(cfg, isDeclarativeSecretKey) {
+		return fmt.Errorf("declarative alert channel %q: config contains an unresolved masked secret", name)
 	}
-	return out
+	var field string
+	switch chType {
+	case models.AlertChannelWebhook:
+		field = "url"
+	case models.AlertChannelDiscord, models.AlertChannelSlack:
+		field = "webhook_url"
+	case models.AlertChannelTelegram:
+		field = "api_base"
+	case models.AlertChannelPagerDuty:
+		field = "endpoint"
+	default:
+		return nil
+	}
+	raw := strings.TrimSpace(cfg[field])
+	if raw == "" || isDeclarativeMasked(raw) {
+		return nil
+	}
+	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(raw); err != nil {
+		return fmt.Errorf("declarative alert channel %q: invalid %s: %w", name, field, err)
+	}
+	return nil
 }
 
 const (
 	declarativeDefaultCooldownMinutes = 30
 	declarativeDefaultMaxPerHour      = 10
 )
-
-var declarativeBlockedHosts = map[string]bool{
-	"169.254.169.254":          true,
-	"169.254.170.2":            true,
-	"100.100.100.200":          true,
-	"192.0.0.192":              true,
-	"fd00:ec2::254":            true,
-	"metadata.google.internal": true,
-	"metadata.goog":            true,
-	"metadata.tencentyun.com":  true,
-	"0.0.0.0":                  true,
-	"::":                       true,
-}
 
 func declarativeDefaultEvents() []string {
 	return []string{
@@ -761,10 +780,8 @@ func validateDeclarativeWakeup(w *models.AgentWakeup) error {
 	if w.Config == nil {
 		w.Config = map[string]string{}
 	}
-	for k, v := range w.Config {
-		if isDeclarativeWakeupSensitiveKey(k) && strings.TrimSpace(v) == "********" {
-			return errors.New("wakeup: config contains an unresolved masked secret")
-		}
+	if secret.HasUnresolved(w.Config, isDeclarativeWakeupSensitiveKey) {
+		return errors.New("wakeup: config contains an unresolved masked secret")
 	}
 	rawURL := strings.TrimSpace(w.Config["url"])
 	if rawURL == "" {
@@ -796,32 +813,11 @@ func validateDeclarativeWakeup(w *models.AgentWakeup) error {
 }
 
 func validateDeclarativeTargetURL(raw string) (*url.URL, error) {
-	if strings.ContainsAny(raw, "\r\n\x00") {
-		return nil, errors.New("wakeup: config.url must not contain control characters")
-	}
-	u, err := url.Parse(raw)
+	u, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(raw)
 	if err != nil {
-		return nil, fmt.Errorf("wakeup: invalid config.url: %w", err)
-	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("wakeup: config.url scheme must be http or https")
-	}
-	if u.User != nil {
-		return nil, errors.New("wakeup: config.url must not contain userinfo")
-	}
-	host := u.Hostname()
-	if strings.TrimSpace(host) == "" {
-		return nil, errors.New("wakeup: config.url must have a host")
-	}
-	if isDeclarativeBlockedHost(host) {
-		return nil, fmt.Errorf("wakeup: config.url host %q is not allowed", host)
+		return nil, fmt.Errorf("wakeup: %w", err)
 	}
 	return u, nil
-}
-
-func isDeclarativeBlockedHost(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return declarativeBlockedHosts[h]
 }
 
 func isDeclarativeWakeupSensitiveKey(key string) bool {
@@ -884,14 +880,6 @@ func slugify(s string) string {
 	out := strings.Trim(b.String(), "-")
 	if out == "" {
 		return "workspace"
-	}
-	return out
-}
-
-func cloneStringMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
 	}
 	return out
 }

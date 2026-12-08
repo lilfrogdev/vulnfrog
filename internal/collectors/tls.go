@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -112,11 +113,27 @@ func tlsDialAddress(endpoint string) string {
 	return net.JoinHostPort(strings.Trim(endpoint, "[]"), "443")
 }
 
+const (
+	maxTLSCertFiles = 128
+	maxTLSCertBytes = 256 << 10
+)
+
+func readCertFileCapped(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, maxTLSCertBytes))
+}
+
 func CollectTLS(ctx context.Context, paths []string, endpoints []string) ([]models.TLSCertInfo, error) {
 	now := time.Now().UTC()
 	certs := []models.TLSCertInfo{}
 
 	var firstErr error
+	scanned := 0
+patterns:
 	for _, pattern := range paths {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
@@ -127,7 +144,11 @@ func CollectTLS(ctx context.Context, paths []string, endpoints []string) ([]mode
 		}
 		sort.Strings(matches)
 		for _, path := range matches {
-			data, err := os.ReadFile(path)
+			if scanned >= maxTLSCertFiles {
+				break patterns
+			}
+			scanned++
+			data, err := readCertFileCapped(path)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err

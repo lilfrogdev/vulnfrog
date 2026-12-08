@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -21,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
@@ -29,6 +31,7 @@ const (
 	oauthRefreshTokenTTL = 30 * 24 * time.Hour
 	oauthDeviceCodeTTL   = 15 * time.Minute
 	oauthDeviceInterval  = 5
+	oauthReplayGrace     = 250 * time.Millisecond
 	oauthCSRFCookieName  = "vf_oauth_csrf"
 	oauthDeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 	oauthDefaultClientID = "vulnfrog-cli"
@@ -351,6 +354,7 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_scope", err.Error())
 			return
 		}
+		perms = models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), perms)
 		raw, hash, _, err := s.auth.GenerateToken("vfc")
 		if err != nil {
 			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete authorization", "The authorization code could not be created.", "")
@@ -502,7 +506,7 @@ func (s *Server) renderAuthorizeLogin(w http.ResponseWriter, r *http.Request, st
 		Email:        email,
 		Error:        errMsg,
 		HiddenFields: oauthHiddenFields(p),
-		CSRFToken:    s.issueCSRFToken(w),
+		CSRFToken:    s.issueCSRFToken(w, r),
 	}
 	renderOAuthTemplate(w, status, tplOAuthLogin, view)
 }
@@ -520,7 +524,7 @@ func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, 
 		Error:        errMsg,
 		Workspaces:   s.oauthWorkspaceOptions(r.Context(), user.ID),
 		HiddenFields: oauthHiddenFields(p),
-		CSRFToken:    s.issueCSRFToken(w),
+		CSRFToken:    s.issueCSRFToken(w, r),
 	}
 	renderOAuthTemplate(w, status, tplOAuthConsent, view)
 }
@@ -554,13 +558,13 @@ func (s *Server) redirectOAuthError(w http.ResponseWriter, r *http.Request, redi
 	s.redirectOAuth(w, r, redirectURI, params)
 }
 
-func (s *Server) issueCSRFToken(w http.ResponseWriter) string {
+func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return ""
 	}
 	value := base64.RawURLEncoding.EncodeToString(nonce)
-	token := value + "." + s.auth.SignValue(value)
+	token := value + "." + s.auth.SignValue(csrfSignedValue(value, w, r))
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthCSRFCookieName,
 		Value:    token,
@@ -588,7 +592,38 @@ func (s *Server) verifyCSRFToken(r *http.Request, formToken string) bool {
 	if !ok || nonce == "" || sig == "" {
 		return false
 	}
-	return s.auth.VerifySignedValue(nonce, sig)
+	return s.auth.VerifySignedValue(csrfSignedValue(nonce, nil, r), sig)
+}
+
+// csrfSignedValue binds the token to the current session so a pre-login token cannot be reused post-login.
+func csrfSignedValue(nonce string, w http.ResponseWriter, r *http.Request) string {
+	binding := "anon"
+	if w != nil {
+		if value := pendingSessionCookie(w); value != "" {
+			binding = hashRateKey("", value)
+		}
+	}
+	if binding == "anon" && r != nil {
+		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
+			binding = hashRateKey("", cookie.Value)
+		}
+	}
+	return nonce + "|" + binding
+}
+
+// pendingSessionCookie reads a session cookie set earlier in this response, before the browser sends it back.
+func pendingSessionCookie(w http.ResponseWriter) string {
+	prefix := auth.SessionCookieName + "="
+	for _, raw := range w.Header().Values("Set-Cookie") {
+		if !strings.HasPrefix(raw, prefix) {
+			continue
+		}
+		value, _, _ := strings.Cut(strings.TrimPrefix(raw, prefix), ";")
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleOAuthDeviceCreate(w http.ResponseWriter, r *http.Request) {
@@ -680,7 +715,7 @@ func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, s
 		Email:     email,
 		Error:     errMsg,
 		Scope:     "Workspace role permissions (or requested client scope)",
-		CSRFToken: s.issueCSRFToken(w),
+		CSRFToken: s.issueCSRFToken(w, r),
 	}
 	if userCode != "" {
 		if dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), normalizeOAuthUserCode(userCode)); err == nil && dc != nil {
@@ -723,12 +758,14 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		s.renderAuthorizeDevice(w, r, http.StatusUnauthorized, userCode, email, "Invalid email or password.")
 		return
 	}
-	if token, err := s.auth.CreateSessionToken(*user); err == nil {
-		s.auth.SetSessionCookie(w, token)
-	}
-	if strings.TrimSpace(form.Get("decision")) == "deny" {
+	switch strings.TrimSpace(form.Get("decision")) {
+	case "deny":
 		_ = s.store.DenyOAuthDeviceCode(r.Context(), dc.UserCode)
 		s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device login denied", "You can close this tab and return to your terminal.", "")
+		return
+	case "approve":
+	default:
+		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "A valid decision is required.")
 		return
 	}
 	wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
@@ -740,6 +777,10 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This device request has an invalid scope.")
 		return
+	}
+	perms = models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), perms)
+	if token, err := s.auth.CreateSessionToken(*user); err == nil {
+		s.auth.SetSessionCookie(w, token)
 	}
 	if err := s.store.ApproveOAuthDeviceCode(r.Context(), dc.UserCode, user.ID, wsID, perms); err != nil {
 		s.renderAuthorizeDevice(w, r, http.StatusConflict, userCode, email, "This code can no longer be approved.")
@@ -778,8 +819,17 @@ func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	now := time.Now().UTC()
-	ac, err := s.store.ConsumeOAuthAuthCode(r.Context(), s.auth.HashToken(code), now)
+	codeHash := s.auth.HashToken(code)
+	ac, err := s.store.GetOAuthAuthCode(r.Context(), codeHash)
 	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or already used")
+		return
+	}
+	if ac.UsedAt != nil {
+		// Concurrent duplicate exchanges race the winner; only delayed reuse revokes.
+		if ac.ClientID == clientID && now.Sub(*ac.UsedAt) > oauthReplayGrace {
+			s.revokeOAuthCodeTokens(r.Context(), ac.WorkspaceID, codeHash, now, "oauth.code_replay", "authorization code replay detected")
+		}
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or already used")
 		return
 	}
@@ -793,12 +843,25 @@ func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Requ
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
 	}
-	pair, err := s.mintOAuthToken(r.Context(), ac.ClientID, ac.UserID, ac.WorkspaceID, ac.Scope, ac.Permissions)
+	tok, pair, err := s.generateOAuthTokenPair(ac.ClientID, ac.UserID, ac.WorkspaceID, ac.Scope, ac.Permissions, id.New("fam"), codeHash)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
 		return
 	}
+	if err := s.store.ExchangeOAuthAuthCode(r.Context(), codeHash, now, tok); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or already used")
+			return
+		}
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		return
+	}
 	writeJSON(w, http.StatusOK, pair)
+}
+
+func (s *Server) revokeOAuthCodeTokens(ctx context.Context, workspaceID, codeHash string, now time.Time, action, message string) {
+	_ = s.store.RevokeOAuthTokensByAuthCodeHash(ctx, codeHash, now)
+	s.recordAudit(ctx, workspaceID, nil, action, "oauth_auth_code", codeHash, "failure", message)
 }
 
 func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, values url.Values) {
@@ -814,7 +877,18 @@ func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, value
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid")
 		return
 	}
-	if tok.RevokedAt != nil || tok.RefreshExpiresAt == nil || !now.Before(*tok.RefreshExpiresAt) {
+	if tok.RevokedAt != nil {
+		_ = s.store.RevokeOAuthTokenFamily(r.Context(), tok.FamilyID, now)
+		s.recordAudit(r.Context(), tok.WorkspaceID, &auth.Principal{
+			Kind:     auth.PrincipalOAuth,
+			ID:       tok.ID,
+			UserID:   tok.UserID,
+			ClientID: tok.ClientID,
+		}, "oauth.refresh_reuse", "oauth_token", tok.ID, "failure", "refresh token reuse detected")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is expired or revoked")
+		return
+	}
+	if tok.RefreshExpiresAt == nil || !now.Before(*tok.RefreshExpiresAt) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is expired or revoked")
 		return
 	}
@@ -840,7 +914,7 @@ func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, value
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token could not be rotated")
 		return
 	}
-	pair, err := s.mintOAuthToken(r.Context(), tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions)
+	pair, err := s.mintOAuthToken(r.Context(), tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions, tok.FamilyID, tok.AuthCodeHash)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
 		return
@@ -884,7 +958,7 @@ func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, va
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code could not be consumed")
 		return
 	}
-	pair, err := s.mintOAuthToken(r.Context(), consumed.ClientID, consumed.UserID, consumed.WorkspaceID, consumed.Scope, consumed.Permissions)
+	pair, err := s.mintOAuthToken(r.Context(), consumed.ClientID, consumed.UserID, consumed.WorkspaceID, consumed.Scope, consumed.Permissions, id.New("fam"), "")
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
 		return
@@ -900,14 +974,25 @@ type oauthTokenPair struct {
 	Scope        string `json:"scope,omitempty"`
 }
 
-func (s *Server) mintOAuthToken(ctx context.Context, clientID, userID, workspaceID, scope string, perms []string) (*oauthTokenPair, error) {
-	accessRaw, accessHash, _, err := s.auth.GenerateToken("vfo")
+func (s *Server) mintOAuthToken(ctx context.Context, clientID, userID, workspaceID, scope string, perms []string, familyID, authCodeHash string) (*oauthTokenPair, error) {
+	tok, pair, err := s.generateOAuthTokenPair(clientID, userID, workspaceID, scope, perms, familyID, authCodeHash)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.store.CreateOAuthToken(ctx, tok); err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+func (s *Server) generateOAuthTokenPair(clientID, userID, workspaceID, scope string, perms []string, familyID, authCodeHash string) (models.OAuthToken, *oauthTokenPair, error) {
+	accessRaw, accessHash, _, err := s.auth.GenerateToken("vfo")
+	if err != nil {
+		return models.OAuthToken{}, nil, err
+	}
 	refreshRaw, refreshHash, _, err := s.auth.GenerateToken("vfr")
 	if err != nil {
-		return nil, err
+		return models.OAuthToken{}, nil, err
 	}
 	now := time.Now().UTC()
 	refreshExpires := now.Add(oauthRefreshTokenTTL)
@@ -921,17 +1006,38 @@ func (s *Server) mintOAuthToken(ctx context.Context, clientID, userID, workspace
 		Permissions:      perms,
 		ExpiresAt:        now.Add(oauthAccessTokenTTL),
 		RefreshExpiresAt: &refreshExpires,
+		FamilyID:         familyID,
+		AuthCodeHash:     authCodeHash,
 	}
-	if err := s.store.CreateOAuthToken(ctx, tok); err != nil {
-		return nil, err
-	}
-	return &oauthTokenPair{
+	return tok, &oauthTokenPair{
 		AccessToken:  accessRaw,
 		TokenType:    "Bearer",
 		ExpiresIn:    int(oauthAccessTokenTTL / time.Second),
 		RefreshToken: refreshRaw,
 		Scope:        scope,
 	}, nil
+}
+
+// oauthEffectivePermissions returns the user's current role permissions in the resolved workspace.
+func (s *Server) oauthEffectivePermissions(ctx context.Context, user *models.User, workspaceID string) []string {
+	if user == nil {
+		return nil
+	}
+	if workspaceID != "" {
+		if member, err := s.store.GetWorkspaceMember(ctx, workspaceID, user.ID); err == nil && member != nil {
+			return member.Permissions
+		}
+		return nil
+	}
+	if user.WorkspaceID != "" {
+		if member, err := s.store.GetWorkspaceMember(ctx, user.WorkspaceID, user.ID); err == nil && member != nil {
+			return member.Permissions
+		}
+	}
+	if list, err := s.store.ListUserWorkspaces(ctx, user.ID); err == nil && len(list) > 0 {
+		return list[0].Permissions
+	}
+	return nil
 }
 
 func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
@@ -1045,7 +1151,7 @@ func (s *Server) renderInvitePage(w http.ResponseWriter, r *http.Request, status
 		Email:         invite.Email,
 		Role:          roleName,
 		Error:         errMsg,
-		CSRFToken:     s.issueCSRFToken(w),
+		CSRFToken:     s.issueCSRFToken(w, r),
 	}
 	renderOAuthTemplate(w, status, tplOAuthInvite, view)
 }

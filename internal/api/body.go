@@ -1,0 +1,93 @@
+package api
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+var ErrBodyTooLarge = errors.New("request body too large")
+
+// readMaybeGzipJSON bounds compressed and decompressed payloads, preserving gzip-bomb safety.
+func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompressed, maxDecompressed int64) error {
+	body := http.MaxBytesReader(w, r.Body, maxCompressed)
+	compressed, err := io.ReadAll(io.LimitReader(body, maxCompressed+1))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return ErrBodyTooLarge
+		}
+		return err
+	}
+	if int64(len(compressed)) > maxCompressed {
+		return ErrBodyTooLarge
+	}
+
+	var reader io.Reader = bytes.NewReader(compressed)
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		reader = io.LimitReader(gz, maxDecompressed+1)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > maxDecompressed {
+		return ErrBodyTooLarge
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// requestScheme only accepts http/https from X-Forwarded-Proto, blocking arbitrary scheme injection.
+func (s *Server) requestScheme(r *http.Request) string {
+	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
+		scheme := strings.ToLower(proto)
+		if scheme == "http" || scheme == "https" {
+			return scheme
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
+	if host == nil {
+		return
+	}
+	if recalcHost {
+		if err := s.recalculateHost(ctx, workspaceID, host.ID); err != nil {
+			log.Printf("api: recalculate host posture: %v", err)
+		}
+	}
+	now := time.Now().UTC()
+	s.recordFleetPosture(ctx, workspaceID, now)
+	if policy == nil {
+		loaded, err := s.store.GetPolicy(ctx, workspaceID)
+		if err != nil {
+			fallback := models.DefaultPolicy(workspaceID)
+			loaded = &fallback
+		}
+		policy = loaded
+	}
+	if s.alerts != nil {
+		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.baseURL)
+		cancel()
+	}
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, s.effectiveBaseURL(r))
+}

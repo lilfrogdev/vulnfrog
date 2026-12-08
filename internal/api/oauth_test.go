@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,6 +321,8 @@ func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
 	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, &hosts)
 	requireStatus(t, resp, http.StatusOK)
 
+	// A replay after the concurrent-duplicate window must revoke the minted pair.
+	time.Sleep(300 * time.Millisecond)
 	resp, replay := oauthTokenRequest(t, env, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
@@ -330,6 +333,18 @@ func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
 	requireStatus(t, resp, http.StatusBadRequest)
 	if replay["error"] != "invalid_grant" {
 		t.Fatalf("code replay error = %v, want invalid_grant", replay["error"])
+	}
+	// Replay detection must revoke the token pair minted from that code.
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, &hosts)
+	requireStatus(t, resp, http.StatusUnauthorized)
+	resp, replayedRefresh := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if replayedRefresh["error"] != "invalid_grant" {
+		t.Fatalf("replayed refresh error = %v, want invalid_grant", replayedRefresh["error"])
 	}
 
 	verifier2, challenge2 := oauthPKCE(t)
@@ -345,16 +360,26 @@ func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
 	if wrongPKCE["error"] != "invalid_grant" {
 		t.Fatalf("wrong PKCE error = %v, want invalid_grant", wrongPKCE["error"])
 	}
+	// A failed PKCE check must not burn the code.
+	resp, fresh := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code2},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier2},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	freshRefresh, _ := fresh["refresh_token"].(string)
 
 	resp, rotated := oauthTokenRequest(t, env, url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
+		"refresh_token": {freshRefresh},
 		"client_id":     {clientID},
 	})
 	requireStatus(t, resp, http.StatusOK)
 	rotatedAccess, _ := rotated["access_token"].(string)
 	rotatedRefresh, _ := rotated["refresh_token"].(string)
-	if rotatedAccess == "" || rotatedRefresh == "" || rotatedRefresh == refreshToken {
+	if rotatedAccess == "" || rotatedRefresh == "" || rotatedRefresh == freshRefresh {
 		t.Fatalf("refresh rotation did not issue a new pair: %+v", rotated)
 	}
 	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, rotatedAccess, &hosts)
@@ -362,7 +387,7 @@ func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
 
 	resp, oldRefresh := oauthTokenRequest(t, env, url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
+		"refresh_token": {freshRefresh},
 		"client_id":     {clientID},
 	})
 	requireStatus(t, resp, http.StatusBadRequest)
@@ -669,6 +694,330 @@ func TestOAuthRegisterRejectsUnsupportedMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOAuthRefreshReuseRevokesTokenFamily(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	registration := oauthRegisterClient(t, env, redirectURI)
+	clientID := registration["client_id"].(string)
+	browser := oauthBrowser(t)
+	verifier, challenge := oauthPKCE(t)
+	code := oauthAuthorizationCode(t, env, browser, clientID, redirectURI, "read", "", verifier, challenge)
+
+	resp, first := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	firstRefresh := first["refresh_token"].(string)
+
+	resp, rotated := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {firstRefresh},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	rotatedAccess := rotated["access_token"].(string)
+	rotatedRefresh := rotated["refresh_token"].(string)
+
+	resp, reuse := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {firstRefresh},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if reuse["error"] != "invalid_grant" {
+		t.Fatalf("refresh reuse error = %v, want invalid_grant", reuse["error"])
+	}
+
+	var hosts struct {
+		Hosts []models.Host `json:"hosts"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, rotatedAccess, &hosts)
+	requireStatus(t, resp, http.StatusUnauthorized)
+
+	resp, after := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {rotatedRefresh},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if after["error"] != "invalid_grant" {
+		t.Fatalf("family revocation error = %v, want invalid_grant", after["error"])
+	}
+}
+
+func TestOAuthAuthCodeReplayRevokesMintedTokens(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	registration := oauthRegisterClient(t, env, redirectURI)
+	clientID := registration["client_id"].(string)
+	browser := oauthBrowser(t)
+	verifier, challenge := oauthPKCE(t)
+	code := oauthAuthorizationCode(t, env, browser, clientID, redirectURI, "read", "", verifier, challenge)
+
+	values := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	}
+	resp, tokens := oauthTokenRequest(t, env, values)
+	requireStatus(t, resp, http.StatusOK)
+	accessToken := tokens["access_token"].(string)
+	refreshToken := tokens["refresh_token"].(string)
+
+	time.Sleep(300 * time.Millisecond)
+	resp, replay := oauthTokenRequest(t, env, values)
+	requireStatus(t, resp, http.StatusBadRequest)
+	if replay["error"] != "invalid_grant" {
+		t.Fatalf("code replay error = %v, want invalid_grant", replay["error"])
+	}
+
+	var hosts struct {
+		Hosts []models.Host `json:"hosts"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, &hosts)
+	requireStatus(t, resp, http.StatusUnauthorized)
+
+	resp, refresh := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if refresh["error"] != "invalid_grant" {
+		t.Fatalf("replayed code refresh error = %v, want invalid_grant", refresh["error"])
+	}
+}
+
+func TestOAuthBadPKCEDoesNotBurnAuthCode(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	registration := oauthRegisterClient(t, env, redirectURI)
+	clientID := registration["client_id"].(string)
+	browser := oauthBrowser(t)
+	verifier, challenge := oauthPKCE(t)
+	code := oauthAuthorizationCode(t, env, browser, clientID, redirectURI, "read", "", verifier, challenge)
+
+	resp, failed := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {strings.Repeat("x", len(verifier))},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if failed["error"] != "invalid_grant" {
+		t.Fatalf("bad PKCE error = %v, want invalid_grant", failed["error"])
+	}
+
+	resp, tokens := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	if tokens["access_token"] == nil {
+		t.Fatalf("legitimate exchange after bad PKCE failed: %+v", tokens)
+	}
+}
+
+func TestOAuthConcurrentAuthCodeExchangeSucceedsOnce(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	registration := oauthRegisterClient(t, env, redirectURI)
+	clientID := registration["client_id"].(string)
+	browser := oauthBrowser(t)
+	verifier, challenge := oauthPKCE(t)
+	code := oauthAuthorizationCode(t, env, browser, clientID, redirectURI, "read", "", verifier, challenge)
+
+	const attempts = 8
+	start := make(chan struct{})
+	type exchangeResult struct {
+		status int
+		token  string
+	}
+	results := make(chan exchangeResult, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := http.PostForm(env.server.URL+"/oauth/token", url.Values{
+				"grant_type":    {"authorization_code"},
+				"code":          {code},
+				"redirect_uri":  {redirectURI},
+				"client_id":     {clientID},
+				"code_verifier": {verifier},
+			})
+			if err != nil {
+				results <- exchangeResult{}
+				return
+			}
+			defer resp.Body.Close()
+			var payload struct {
+				AccessToken string `json:"access_token"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&payload)
+			results <- exchangeResult{status: resp.StatusCode, token: payload.AccessToken}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	successes := 0
+	winnerToken := ""
+	for result := range results {
+		switch result.status {
+		case http.StatusOK:
+			successes++
+			winnerToken = result.token
+		case http.StatusBadRequest:
+		default:
+			t.Errorf("concurrent exchange status = %d, want 200 or 400", result.status)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent exchanges succeeded %d times, want exactly 1", successes)
+	}
+	if winnerToken == "" {
+		t.Fatal("winning exchange did not return an access token")
+	}
+
+	var me struct {
+		Principal struct {
+			Kind string `json:"kind"`
+		} `json:"principal"`
+	}
+	requireStatus(t, env.request(http.MethodGet, "/api/v1/auth/me", nil, winnerToken, &me), http.StatusOK)
+	if me.Principal.Kind != string(auth.PrincipalOAuth) {
+		t.Fatalf("access token principal kind = %q, want %q", me.Principal.Kind, auth.PrincipalOAuth)
+	}
+}
+
+func TestOAuthDeviceApproveRequiresExplicitDecision(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	var device map[string]any
+	resp := env.request(http.MethodPost, "/oauth/device", map[string]any{
+		"client_id": "vulnfrog-cli",
+		"scope":     "read",
+	}, "", &device)
+	requireStatus(t, resp, http.StatusOK)
+	deviceCode := device["device_code"].(string)
+	userCode := device["user_code"].(string)
+
+	browser := oauthBrowser(t)
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/device?user_code="+url.QueryEscape(userCode))
+	requireStatus(t, resp, http.StatusOK)
+	csrf := oauthCSRF(t, body)
+
+	resp, _ = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", url.Values{
+		"csrf_token": {csrf},
+		"user_code":  {userCode},
+		"email":      {"admin@example.com"},
+		"password":   {"supersecret"},
+		"decision":   {""},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+
+	resp, pending := oauthTokenRequest(t, env, url.Values{
+		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+		"device_code": {deviceCode},
+	})
+	requireStatus(t, resp, http.StatusBadRequest)
+	if pending["error"] != "authorization_pending" {
+		t.Fatalf("device poll after missing decision = %v, want authorization_pending", pending["error"])
+	}
+}
+
+func TestOAuthViewerCannotEscalateToAdminScope(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	env.createWorkspaceUser(t, "ws_default", "viewer@example.com", models.SystemRoleViewer, "viewerpass123")
+
+	redirectURI := "http://127.0.0.1:43991/callback"
+	client := oauthRegisterClient(t, env, redirectURI)
+	clientID := client["client_id"].(string)
+	verifier, challenge := oauthPKCE(t)
+
+	browser := oauthBrowser(t)
+	params := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {"admin"},
+		"state":                 {"viewer-clamp-state"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
+	requireStatus(t, resp, http.StatusOK)
+
+	loginForm := url.Values{}
+	for k, v := range params {
+		loginForm[k] = append([]string(nil), v...)
+	}
+	loginForm.Set("csrf_token", oauthCSRF(t, body))
+	loginForm.Set("action", "login")
+	loginForm.Set("email", "viewer@example.com")
+	loginForm.Set("password", "viewerpass123")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", loginForm)
+	requireStatus(t, resp, http.StatusOK)
+
+	approveForm := url.Values{}
+	for k, v := range params {
+		approveForm[k] = append([]string(nil), v...)
+	}
+	approveForm.Set("csrf_token", oauthCSRF(t, body))
+	approveForm.Set("decision", "approve")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", approveForm)
+	requireStatus(t, resp, http.StatusFound)
+	u, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	code := u.Query().Get("code")
+	if code == "" {
+		t.Fatalf("missing auth code in redirect: %s", resp.Header.Get("Location"))
+	}
+
+	resp, tokens := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {clientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	accessToken, _ := tokens["access_token"].(string)
+	if accessToken == "" {
+		t.Fatalf("missing access_token: %+v", tokens)
+	}
+
+	requireStatus(t, env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, nil), http.StatusOK)
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "escalated",
+		"scopes": []string{"admin"},
+	}, accessToken, nil), http.StatusForbidden)
+	requireStatus(t, env.request(http.MethodPut, "/api/v1/policy", map[string]any{
+		"compliance_profile": "fedramp_high",
+	}, accessToken, nil), http.StatusForbidden)
 }
 
 func containsString(list []string, want string) bool {

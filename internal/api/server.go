@@ -40,6 +40,8 @@ type Options struct {
 	AirgapMode       bool
 	MCPHandler       http.Handler
 	Wakeups          *wakeups.Dispatcher
+	RateLimit        *RateLimitConfig
+	DisableRateLimit bool
 }
 
 type Server struct {
@@ -57,7 +59,7 @@ type Server struct {
 	wakeups          *wakeups.Dispatcher
 	behavioral       *ebpf.BehavioralEngine
 	bgWG             sync.WaitGroup
-	pairLimiter      *ipRateLimiter
+	rateLimiter      *rateLimiter
 }
 
 func NewServer(opts Options) *Server {
@@ -96,9 +98,44 @@ func NewServer(opts Options) *Server {
 		mcpHandler:       opts.MCPHandler,
 		wakeups:          opts.Wakeups,
 		behavioral:       ebpf.NewBehavioralEngine(),
-		pairLimiter:      newIPRateLimiter(),
+	}
+	if !opts.DisableRateLimit {
+		cfg := DefaultRateLimitConfig()
+		if opts.RateLimit != nil {
+			cfg = opts.RateLimit.withDefaults()
+		}
+		if cfg.Enabled {
+			s.rateLimiter = newRateLimiter(cfg)
+			s.rateLimiter.principalKey = s.rateLimitPrincipal
+		}
 	}
 	return s
+}
+
+// rateLimitPrincipal resolves verified credentials via cheap HMAC/indexed lookups only.
+func (s *Server) rateLimitPrincipal(r *http.Request) string {
+	if s.auth == nil {
+		return ""
+	}
+	switch classifyRateLimitTier(r) {
+	case "agent":
+		if r.Header.Get("Authorization") == "" {
+			return ""
+		}
+		if p, err := s.auth.AuthenticateAgentRequest(r); err == nil && p != nil && p.HostID != "" {
+			return "agt:" + p.HostID
+		}
+	case "api":
+		_, hasBearer := r.Header["Authorization"]
+		_, cookieErr := r.Cookie(auth.SessionCookieName)
+		if !hasBearer && cookieErr != nil {
+			return ""
+		}
+		if p, err := s.auth.AuthenticateRequest(r); err == nil && p != nil && p.ID != "" {
+			return "usr:" + p.ID
+		}
+	}
+	return ""
 }
 
 // WaitBackground blocks until queued background work (wakeup dispatch) finishes.
@@ -207,7 +244,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api", s.handleAPINotFound)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.HandleFunc("/", s.handleRoot)
-	return mux
+	return s.rateLimitMiddleware(mux)
 }
 
 type userHandler func(http.ResponseWriter, *http.Request, *auth.Principal)
@@ -261,15 +298,7 @@ func (s *Server) effectiveBaseURL(r *http.Request) string {
 	if base := strings.TrimRight(strings.TrimSpace(s.baseURL), "/"); base != "" {
 		return base
 	}
-	scheme := "http"
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
-		if scheme == "" {
-			scheme = "http"
-		}
-	} else if r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := s.requestScheme(r)
 	host := strings.TrimSpace(r.Host)
 	if host == "" {
 		host = "localhost"

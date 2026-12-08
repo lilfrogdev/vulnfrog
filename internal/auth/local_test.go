@@ -680,6 +680,32 @@ func (f *fakeStore) MarkWorkspaceInviteAccepted(_ context.Context, inviteID, use
 	return nil
 }
 
+func (f *fakeStore) AcceptWorkspaceInvite(_ context.Context, inviteID, workspaceID, userID, roleID string, acceptedAt time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	invite, ok := f.invites[inviteID]
+	if !ok || invite.WorkspaceID != workspaceID {
+		return store.ErrNotFound
+	}
+	if invite.AcceptedAt != nil || !acceptedAt.Before(invite.ExpiresAt) || invite.RoleID != roleID {
+		return store.ErrConflict
+	}
+	accepted := acceptedAt
+	invite.AcceptedAt = &accepted
+	invite.AcceptedBy = userID
+	f.invites[inviteID] = invite
+	member := models.WorkspaceMember{WorkspaceID: workspaceID, UserID: userID, RoleID: roleID, CreatedAt: acceptedAt}
+	if role, ok := f.roles[roleID]; ok {
+		member.RoleName = role.Name
+		member.Permissions = append([]string(nil), role.Permissions...)
+	}
+	if u, ok := f.users[userID]; ok {
+		member.Email = u.Email
+	}
+	f.members[memberKey(workspaceID, userID)] = member
+	return nil
+}
+
 func (f *fakeStore) CreateOAuthClient(_ context.Context, client models.OAuthClient) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -710,6 +736,16 @@ func (f *fakeStore) CreateOAuthAuthCode(_ context.Context, code models.OAuthAuth
 	return nil
 }
 
+func (f *fakeStore) GetOAuthAuthCode(_ context.Context, codeHash string) (*models.OAuthAuthCode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	code, ok := f.oauthCodes[codeHash]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return &code, nil
+}
+
 func (f *fakeStore) ConsumeOAuthAuthCode(_ context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -721,6 +757,24 @@ func (f *fakeStore) ConsumeOAuthAuthCode(_ context.Context, codeHash string, use
 	code.UsedAt = &used
 	f.oauthCodes[codeHash] = code
 	return &code, nil
+}
+
+func (f *fakeStore) ExchangeOAuthAuthCode(_ context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	code, ok := f.oauthCodes[codeHash]
+	if !ok || code.UsedAt != nil {
+		return store.ErrConflict
+	}
+	used := usedAt
+	code.UsedAt = &used
+	f.oauthCodes[codeHash] = code
+	if tok.CreatedAt.IsZero() {
+		tok.CreatedAt = time.Now().UTC()
+	}
+	tok.Permissions = append([]string(nil), tok.Permissions...)
+	f.oauthTokens[tok.TokenHash] = tok
+	return nil
 }
 
 func (f *fakeStore) CreateOAuthDeviceCode(_ context.Context, dc models.OAuthDeviceCode) error {
@@ -880,6 +934,40 @@ func (f *fakeStore) RevokeOAuthTokenByHash(_ context.Context, hash string, revok
 	return nil
 }
 
+func (f *fakeStore) RevokeOAuthTokenFamily(_ context.Context, familyID string, revokedAt time.Time) error {
+	if strings.TrimSpace(familyID) == "" {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key, tok := range f.oauthTokens {
+		if tok.FamilyID == familyID && tok.RevokedAt == nil {
+			at := revokedAt
+			tok.RevokedAt = &at
+			f.oauthTokens[key] = tok
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) RevokeOAuthTokensByAuthCodeHash(_ context.Context, authCodeHash string, revokedAt time.Time) error {
+	if strings.TrimSpace(authCodeHash) == "" {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key, tok := range f.oauthTokens {
+		if tok.AuthCodeHash == authCodeHash && tok.RevokedAt == nil {
+			at := revokedAt
+			tok.RevokedAt = &at
+			f.oauthTokens[key] = tok
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) PruneExpiredOAuthArtifacts(_ context.Context, now time.Time) error { return nil }
+
 func (f *fakeStore) CreateHostPairing(context.Context, models.HostPairing) error { return nil }
 
 func (f *fakeStore) GetHostPairing(context.Context, string) (*models.HostPairing, error) {
@@ -901,6 +989,8 @@ func (f *fakeStore) RejectHostPairing(context.Context, string, string, time.Time
 func (f *fakeStore) ConsumeHostPairing(context.Context, string, string, string, time.Time) (*models.HostPairing, error) {
 	return nil, store.ErrNotFound
 }
+
+func (f *fakeStore) PruneExpiredHostPairings(context.Context, time.Time) error { return nil }
 
 func (f *fakeStore) UpsertAgentWakeup(context.Context, models.AgentWakeup) error { return nil }
 
@@ -931,7 +1021,7 @@ func (f *fakeStore) CountWakeupEventsSince(context.Context, string, string, time
 func newTestAuth(t *testing.T) (*LocalAdminAuth, *fakeStore) {
 	t.Helper()
 	st := newFakeStore()
-	return NewLocalAdminAuth(st, "test-secret", false), st
+	return NewLocalAdminAuth(st, "test-session-secret-16b", false), st
 }
 
 func mustSetupAdmin(t *testing.T, a *LocalAdminAuth, workspaceID, email, password string) *models.User {
@@ -1080,7 +1170,7 @@ func TestEmptySecretStillSigns(t *testing.T) {
 }
 
 func TestSessionCookieHelpers(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "secret", true)
+	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", true)
 
 	rec := httptest.NewRecorder()
 	a.SetSessionCookie(rec, "token-value")
@@ -1108,7 +1198,7 @@ func TestSessionCookieHelpers(t *testing.T) {
 }
 
 func TestGenerateTokenAndHashToken(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "secret", false)
+	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", false)
 
 	raw, hash, shortPrefix, err := a.GenerateToken("vfk")
 	if err != nil {
@@ -1374,7 +1464,7 @@ func TestPrincipalHasPermission(t *testing.T) {
 }
 
 func TestSignedValues(t *testing.T) {
-	a := NewLocalAdminAuth(newFakeStore(), "secret", true)
+	a := NewLocalAdminAuth(newFakeStore(), "session-secret-key-16b", true)
 	if !a.CookieSecure() {
 		t.Error("CookieSecure() = false, want true")
 	}
@@ -1955,4 +2045,54 @@ func flipChar(c byte) byte {
 		return 'B'
 	}
 	return 'A'
+}
+
+func fillArgonSlots(t *testing.T) {
+	t.Helper()
+	for i := 0; i < cap(argonSem); i++ {
+		argonSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < cap(argonSem); i++ {
+			<-argonSem
+		}
+	})
+}
+
+func TestCanceledContextDoesNotWaitForArgonSlot(t *testing.T) {
+	a, _ := newTestAuth(t)
+	fillArgonSlots(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	if _, _, err := a.Login(ctx, models.DefaultWorkspaceID, "missing@example.com", "supersecret"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Login error = %v, want context.Canceled", err)
+	}
+	if _, err := a.AuthenticateCredentials(ctx, "missing@example.com", "supersecret"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AuthenticateCredentials error = %v, want context.Canceled", err)
+	}
+	if _, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "new@example.com", "supersecret", models.SystemRoleViewer); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateUserWithPassword error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("canceled requests took %s, want to return immediately", elapsed)
+	}
+}
+
+func TestSaturatedArgonSlotsReturnBusy(t *testing.T) {
+	a, _ := newTestAuth(t)
+	fillArgonSlots(t)
+
+	prev := argonSlotWait
+	argonSlotWait = 20 * time.Millisecond
+	t.Cleanup(func() { argonSlotWait = prev })
+
+	if _, _, err := a.Login(context.Background(), models.DefaultWorkspaceID, "missing@example.com", "supersecret"); !errors.Is(err, ErrAuthBusy) {
+		t.Fatalf("Login error = %v, want ErrAuthBusy", err)
+	}
+	if _, err := a.AuthenticateCredentials(context.Background(), "missing@example.com", "supersecret"); !errors.Is(err, ErrAuthBusy) {
+		t.Fatalf("AuthenticateCredentials error = %v, want ErrAuthBusy", err)
+	}
 }

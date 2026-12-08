@@ -2222,7 +2222,7 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"query_runtime_events", models.PermRuntimeRead},
 		{"list_roles", models.PermMembersRead},
 		{"list_members", models.PermMembersRead},
-		{"list_pending_pairings", models.PermHostsRead},
+		{"list_pending_pairings", models.PermHostsEnroll},
 		{"approve_pairing", models.PermHostsEnroll},
 		{"reject_pairing", models.PermHostsEnroll},
 		{"list_wakeups", models.PermAlertsRead},
@@ -2481,6 +2481,25 @@ func TestPagerDutyAlertChannelMasking(t *testing.T) {
 	}
 }
 
+func TestUpsertAlertChannelRejectsMetadataURL(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
+
+	_, text, isErr := callTool(t, s, token, "upsert_alert_channel", map[string]any{
+		"name":         "SSRF",
+		"type":         "webhook",
+		"enabled":      true,
+		"min_severity": "high",
+		"config":       map[string]string{"url": "http://169.254.169.254/latest/meta-data/"},
+	})
+	if !isErr {
+		t.Fatal("upsert_alert_channel accepted a cloud metadata URL")
+	}
+	if !strings.Contains(text, "invalid channel config") {
+		t.Errorf("error text = %q, want invalid channel config", text)
+	}
+}
+
 func seedPairing(t *testing.T, st store.Store, id, code string, expiresAt time.Time) {
 	t.Helper()
 	if err := st.CreateHostPairing(context.Background(), models.HostPairing{
@@ -2503,7 +2522,12 @@ func TestPairingTools(t *testing.T) {
 	seedPairing(t, st, "pair_expired", "PAIR-EXPIRED", now.Add(-time.Minute))
 
 	reader := createKey(t, a, "pairing-reader", models.PermHostsRead)
-	result, text, isErr := callTool(t, s, reader, "list_pending_pairings", map[string]any{})
+	if _, text, isErr := callTool(t, s, reader, "list_pending_pairings", map[string]any{}); !isErr || text != "forbidden: missing permission hosts:enroll" {
+		t.Errorf("list_pending_pairings with hosts:read error = %q isError = %v", text, isErr)
+	}
+
+	enroller := createKey(t, a, "pairing-enroller", models.PermHostsEnroll)
+	result, text, isErr := callTool(t, s, enroller, "list_pending_pairings", map[string]any{})
 	if isErr {
 		t.Fatalf("list_pending_pairings error: %s", text)
 	}
@@ -2524,7 +2548,6 @@ func TestPairingTools(t *testing.T) {
 		}
 	}
 
-	enroller := createKey(t, a, "pairing-enroller", models.PermHostsEnroll)
 	result, text, isErr = callTool(t, s, enroller, "approve_pairing", map[string]any{"code": "PAIR-LIVE"})
 	if isErr {
 		t.Fatalf("approve_pairing error: %s", text)
@@ -2542,7 +2565,7 @@ func TestPairingTools(t *testing.T) {
 		t.Errorf("rejected pairing = %+v", rejected)
 	}
 
-	result, text, isErr = callTool(t, s, reader, "list_pending_pairings", map[string]any{"status": "pending"})
+	result, text, isErr = callTool(t, s, enroller, "list_pending_pairings", map[string]any{"status": "pending"})
 	if isErr {
 		t.Fatalf("list_pending_pairings after transitions error: %s", text)
 	}
@@ -2550,7 +2573,7 @@ func TestPairingTools(t *testing.T) {
 		t.Errorf("pending pairings after transitions = %+v", pairings)
 	}
 
-	result, text, isErr = callTool(t, s, reader, "list_pending_pairings", map[string]any{"status": "all"})
+	result, text, isErr = callTool(t, s, enroller, "list_pending_pairings", map[string]any{"status": "all"})
 	if isErr {
 		t.Fatalf("list pairings all error: %s", text)
 	}

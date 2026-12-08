@@ -4,11 +4,8 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
-	"net"
 	"net/http"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -18,88 +15,10 @@ import (
 )
 
 const (
-	pairStartLimit  = 30
-	pairPollLimit   = 120
-	pairRateWindow  = time.Minute
 	pairingAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	pairingTTL      = 15 * time.Minute
 	pairPollSeconds = 5
 )
-
-// ipRateLimiter applies a fixed sliding window per client IP and scope.
-type ipRateLimiter struct {
-	mu      sync.Mutex
-	entries map[string][]time.Time
-}
-
-func newIPRateLimiter() *ipRateLimiter {
-	return &ipRateLimiter{entries: make(map[string][]time.Time)}
-}
-
-func (l *ipRateLimiter) allow(scope, ip string, limit int, now time.Time) bool {
-	key := scope + "|" + ip
-	cutoff := now.Add(-pairRateWindow)
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	recent := l.entries[key][:0]
-	for _, ts := range l.entries[key] {
-		if ts.After(cutoff) {
-			recent = append(recent, ts)
-		}
-	}
-	if len(recent) == 0 {
-		delete(l.entries, key)
-	}
-	if len(recent) >= limit {
-		if len(recent) > 0 {
-			l.entries[key] = recent
-		}
-		return false
-	}
-	l.entries[key] = append(recent, now)
-	if len(l.entries) > 1024 {
-		l.pruneStale(cutoff, key)
-	}
-	return true
-}
-
-func (l *ipRateLimiter) pruneStale(cutoff time.Time, keep string) {
-	type candidate struct {
-		key  string
-		last time.Time
-	}
-	fresh := make([]candidate, 0, len(l.entries))
-	for key, timestamps := range l.entries {
-		if key == keep {
-			continue
-		}
-		if len(timestamps) == 0 || !timestamps[len(timestamps)-1].After(cutoff) {
-			delete(l.entries, key)
-			continue
-		}
-		fresh = append(fresh, candidate{key: key, last: timestamps[len(timestamps)-1]})
-	}
-	if len(l.entries) <= 1024 {
-		return
-	}
-	sort.Slice(fresh, func(i, j int) bool { return fresh[i].last.Before(fresh[j].last) })
-	for _, entry := range fresh {
-		if len(l.entries) <= 1024 {
-			break
-		}
-		delete(l.entries, entry.key)
-	}
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
-}
 
 func generatePairingCode() (string, error) {
 	buf := make([]byte, 4)
@@ -123,14 +42,10 @@ type pairStartRequest struct {
 	IPs           []string          `json:"ips"`
 	AgentVersion  string            `json:"agent_version"`
 	Tags          map[string]string `json:"tags"`
+	WorkspaceID   string            `json:"workspace_id"`
 }
 
 func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
-	if s.pairLimiter != nil && !s.pairLimiter.allow("start", clientIP(r), pairStartLimit, time.Now()) {
-		writeError(w, http.StatusTooManyRequests, "too many pairing requests")
-		return
-	}
-
 	var req pairStartRequest
 	if err := decodeBody(w, r, &req, 64<<10); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -143,6 +58,17 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	workspaceID := strings.TrimSpace(req.WorkspaceID)
+	if workspaceID != "" {
+		if _, err := s.store.GetWorkspace(ctx, workspaceID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, "workspace not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to load workspace")
+			return
+		}
+	}
 	now := time.Now().UTC()
 	for attempt := 0; attempt < 5; attempt++ {
 		pollSecret, secretHash, _, err := s.auth.GenerateToken("vfp")
@@ -169,6 +95,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 			AgentVersion:  strings.TrimSpace(req.AgentVersion),
 			Tags:          req.Tags,
 			Status:        models.PairingStatusPending,
+			WorkspaceID:   workspaceID,
 			ExpiresAt:     now.Add(pairingTTL),
 			CreatedAt:     now,
 			UpdatedAt:     now,
@@ -193,11 +120,6 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePairPoll(w http.ResponseWriter, r *http.Request) {
-	if s.pairLimiter != nil && !s.pairLimiter.allow("poll", clientIP(r), pairPollLimit, time.Now()) {
-		writeError(w, http.StatusTooManyRequests, "too many pairing polls")
-		return
-	}
-
 	var req struct {
 		PairingID  string `json:"pairing_id"`
 		PollSecret string `json:"poll_secret"`
@@ -325,10 +247,11 @@ func (s *Server) handleListPairings(w http.ResponseWriter, r *http.Request, p *a
 	writeJSON(w, http.StatusOK, map[string]any{"pairings": nonNil(visible)})
 }
 
-// Pending pairings have no workspace yet; finished pairings are workspace-scoped.
+// Pending pairings are visible to their bound workspace (or any workspace when unbound).
 func pairingVisibleTo(pairing models.HostPairing, workspaceID string, now time.Time) bool {
 	if pairing.Status == models.PairingStatusPending {
-		return pairing.ExpiresAt.After(now)
+		return pairing.ExpiresAt.After(now) &&
+			(pairing.WorkspaceID == "" || pairing.WorkspaceID == workspaceID)
 	}
 	return pairing.WorkspaceID == workspaceID
 }
@@ -362,7 +285,7 @@ func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, p 
 		ws, err := s.lookupWorkspace(ctx, ref)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "workspace not found")
+				writeError(w, http.StatusForbidden, "forbidden")
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "unable to load workspace")
@@ -384,6 +307,10 @@ func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, p 
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "unable to load pairing")
+		return
+	}
+	if existing.WorkspaceID != "" && existing.WorkspaceID != targetWSID {
+		writeError(w, http.StatusNotFound, "pairing not found")
 		return
 	}
 	now := time.Now().UTC()
@@ -431,6 +358,10 @@ func (s *Server) handleRejectPairing(w http.ResponseWriter, r *http.Request, p *
 	}
 	if existing.Status != models.PairingStatusPending {
 		writeError(w, http.StatusConflict, "pairing is not pending")
+		return
+	}
+	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
+		writeError(w, http.StatusNotFound, "pairing not found")
 		return
 	}
 

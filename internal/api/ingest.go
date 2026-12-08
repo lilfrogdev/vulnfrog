@@ -149,6 +149,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if len(req.Facts.Packages) > 10000 || len(req.Facts.ContainerPackages) > 10000 {
+		writeError(w, http.StatusRequestEntityTooLarge, "too many packages in snapshot")
+		return
+	}
 	ctx := r.Context()
 	now := time.Now().UTC()
 
@@ -286,14 +290,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to update host")
 		return
 	}
-	s.recordFleetPosture(ctx, p.WorkspaceID, now)
-
-	if s.alerts != nil {
-		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
-		cancel()
-	}
-	s.dispatchWakeupsAsync(p.WorkspaceID, *host, persisted, s.effectiveBaseURL(r))
+	s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"snapshot_id":    snap.ID,

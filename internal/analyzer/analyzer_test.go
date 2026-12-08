@@ -1300,3 +1300,82 @@ func containsString(values []string, want string) bool {
 	}
 	return false
 }
+
+func TestOSVCachesStayBoundedUnderHighCardinality(t *testing.T) {
+	const limit = 8
+	const inserts = 64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch: %v", err)
+				return
+			}
+			results := make([]map[string]any, 0, len(payload.Queries))
+			for _, query := range payload.Queries {
+				results = append(results, map[string]any{
+					"vulns": []map[string]any{{"id": "GHSA-" + query.Package.Name}},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/vulns/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "summary": "detail " + id})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	client.maxCacheEntries = limit
+	for i := 0; i < inserts; i++ {
+		pkg := models.PackageInfo{Name: fmt.Sprintf("pkg-%02d", i), Version: "1.0.0", Ecosystem: "Go"}
+		if _, err := client.QueryBatch(context.Background(), []models.PackageInfo{pkg}); err != nil {
+			t.Fatalf("QueryBatch %d: %v", i, err)
+		}
+		if _, err := client.GetAdvisory(context.Background(), fmt.Sprintf("ADV-%02d", i)); err != nil {
+			t.Fatalf("GetAdvisory %d: %v", i, err)
+		}
+	}
+
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	if len(client.cache) > limit {
+		t.Errorf("cache entries = %d, want <= %d", len(client.cache), limit)
+	}
+	if len(client.rawDetails) > limit {
+		t.Errorf("rawDetails entries = %d, want <= %d", len(client.rawDetails), limit)
+	}
+	if len(client.advisoryCache) > limit {
+		t.Errorf("advisoryCache entries = %d, want <= %d", len(client.advisoryCache), limit)
+	}
+}
+
+func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
+	client := NewOSVClient("http://127.0.0.1:1", nil)
+	client.maxCacheEntries = 2
+	now := time.Now()
+	client.mu.Lock()
+	client.cache["go|stale@1.0.0"] = osvCacheEntry{expires: now.Add(-time.Hour)}
+	client.cache["go|live@1.0.0"] = osvCacheEntry{expires: now.Add(time.Hour)}
+	client.mu.Unlock()
+
+	client.store("Go", models.PackageInfo{Name: "fresh", Version: "1.0.0"}, nil, now)
+
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	if _, ok := client.cache["go|stale@1.0.0"]; ok {
+		t.Error("expired entry was not swept")
+	}
+	if _, ok := client.cache["go|live@1.0.0"]; !ok {
+		t.Error("live entry was evicted before the expired one")
+	}
+	if _, ok := client.cache["go|fresh@1.0.0"]; !ok {
+		t.Error("fresh entry was not stored")
+	}
+	if len(client.cache) > 2 {
+		t.Errorf("cache entries = %d, want <= 2", len(client.cache))
+	}
+}

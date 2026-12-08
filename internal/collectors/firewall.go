@@ -229,8 +229,10 @@ func ParseIPTablesSave(output string) models.FirewallPosture {
 	return firewall
 }
 
+const maxFirewallRulesetBytes = 4 << 20
+
 func CollectFirewall(ctx context.Context) (models.FirewallPosture, error) {
-	if out, err := commandContext(ctx, "ufw", "status", "verbose").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxFirewallRulesetBytes, "ufw", "status", "verbose"); err == nil {
 		posture := ParseUFWStatus(string(out))
 		if posture.Active {
 			return posture, nil
@@ -253,12 +255,12 @@ func CollectFirewall(ctx context.Context) (models.FirewallPosture, error) {
 }
 
 func collectFallbackFirewall(ctx context.Context) (models.FirewallPosture, bool) {
-	if out, err := commandContext(ctx, "nft", "list", "ruleset").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxFirewallRulesetBytes, "nft", "list", "ruleset"); err == nil {
 		if posture := ParseNftRuleset(string(out)); posture.Active {
 			return posture, true
 		}
 	}
-	if out, err := commandContext(ctx, "iptables", "-S").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxFirewallRulesetBytes, "iptables", "-S"); err == nil {
 		if posture := ParseIPTablesSave(string(out)); posture.Active {
 			return posture, true
 		}

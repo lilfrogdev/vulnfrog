@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -106,6 +107,9 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if rejectUnsafeAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -119,6 +123,9 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, auth.ErrAlreadySetup):
 			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, auth.ErrAuthBusy):
+			w.Header().Set("Retry-After", "2")
+			writeError(w, http.StatusTooManyRequests, err.Error())
 		case errors.Is(err, auth.ErrInvalidEmail), errors.Is(err, auth.ErrWeakPassword):
 			writeError(w, http.StatusBadRequest, err.Error())
 		default:
@@ -138,6 +145,9 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if rejectUnsafeAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -148,11 +158,15 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	user, token, err := s.auth.Login(r.Context(), models.DefaultWorkspaceID, req.Email, req.Password)
 	if err != nil {
-		if errors.Is(err, auth.ErrInvalidCreds) {
+		switch {
+		case errors.Is(err, auth.ErrInvalidCreds):
 			writeError(w, http.StatusUnauthorized, err.Error())
-			return
+		case errors.Is(err, auth.ErrAuthBusy):
+			w.Header().Set("Retry-After", "2")
+			writeError(w, http.StatusTooManyRequests, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to log in")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to log in")
 		return
 	}
 	s.auth.SetSessionCookie(w, token)
@@ -164,6 +178,26 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	s.auth.ClearSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// rejectUnsafeAuthRequest blocks browser CSRF simple requests while allowing non-browser JSON clients.
+func rejectUnsafeAuthRequest(w http.ResponseWriter, r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return true
+	}
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if contentType != "" {
+		if idx := strings.IndexByte(contentType, ';'); idx >= 0 {
+			contentType = strings.TrimSpace(contentType[:idx])
+		}
+		switch contentType {
+		case "text/plain", "application/x-www-form-urlencoded", "multipart/form-data":
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported media type")
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -834,6 +868,10 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
 		return
 	}
+	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid channel url")
+		return
+	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "alert channel id belongs to another workspace")
@@ -876,7 +914,7 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if err := s.alerts.TestChannel(r.Context(), p.WorkspaceID, *channel, s.baseURL); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": netutil.RedactURLError(err).Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

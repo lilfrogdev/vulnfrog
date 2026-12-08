@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+          cache: true
+
+      - name: Format check
+        run: |
+          if ! gofmt_output="$(gofmt -l cmd/ internal/)"; then
+            echo "gofmt failed" >&2
+            exit 1
+          fi
+          if [ -n "$gofmt_output" ]; then
+            echo "The following files need gofmt:" >&2
+            printf '%s\n' "$gofmt_output" >&2
+            exit 1
+          fi
+
+      - name: Vet (linux/amd64, linux/arm64, darwin/arm64)
+        run: |
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+      - name: Test (pure-Go FIPS 140-3)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
+
+      - name: Test (strict FIPS 140-only runtime)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+
+      - name: Test (race detector)
+        run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
+
+      - name: Agent dependency isolation
+        run: |
+          if GOOS=linux GOARCH=amd64 go list -deps ./cmd/agent | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog|golang\.org/x/term'; then
+            echo "Agent isolation violated!"
+            exit 1
+          fi
+
+      - name: SQLite zero raw-log/runtime/audit tables
+        run: |
+          if grep -Eiq 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' internal/store/sqlite/migrations.go; then
+            echo "Forbidden raw log/runtime/audit table in SQLite migrations!"
+            exit 1
+          fi
+
+      - name: Build native and Linux binaries with checksums
+        run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
+
+      - name: End-to-end CLI smoke suite
+        run: ./scripts/smoke-cli.sh

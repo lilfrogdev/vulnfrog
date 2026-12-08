@@ -1,13 +1,8 @@
 package api
 
 import (
-	"bytes"
-	"compress/gzip"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -33,38 +28,14 @@ const (
 )
 
 func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRuntimeBodyBytes+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if len(raw) > maxRuntimeBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "runtime payload too large")
-		return
-	}
-	body := raw
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid gzip body")
-			return
-		}
-		defer gz.Close()
-		body, err = io.ReadAll(io.LimitReader(gz, maxRuntimeBodyBytes+1))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid gzip body")
-			return
-		}
-		if len(body) > maxRuntimeBodyBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "runtime payload too large")
-			return
-		}
-	}
-
 	var req struct {
 		Events []models.RuntimeEvent `json:"events"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := readMaybeGzipJSON(w, r, &req, maxRuntimeBodyBytes, maxRuntimeBodyBytes); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "runtime payload too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -179,17 +150,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			writeError(w, http.StatusInternalServerError, "unable to save findings")
 			return
 		}
-		if err := s.recalculateHost(ctx, p.WorkspaceID, host.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
-			return
-		}
-		s.recordFleetPosture(ctx, p.WorkspaceID, now)
-		if s.alerts != nil {
-			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			s.alerts.DispatchFindings(alertCtx, p.WorkspaceID, *host, persisted, *policy, s.baseURL)
-			cancel()
-		}
-		s.dispatchWakeupsAsync(p.WorkspaceID, *host, persisted, s.effectiveBaseURL(r))
+		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, true)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

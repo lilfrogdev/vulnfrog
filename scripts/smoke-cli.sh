@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.9.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
-# OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection & canary traps).
+# End-to-end smoke test for Vulnfrog v0.10.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
+# OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection,
+# canary traps, version drift visibility, universal tiered rate limiting & agent self-upgrade).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,7 +18,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.8.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'hub ' || fail "vulnfrog help does not advertise the hub command group"
@@ -28,8 +29,9 @@ BOOT_HUB_PID=""
 DECL_HUB_PID=""
 MOCK_PID=""
 AGENT_PID=""
+UPG_PID=""
 cleanup() {
-    for pid in "${HUB_PID}" "${BOOT_HUB_PID}" "${DECL_HUB_PID}" "${MOCK_PID}" "${AGENT_PID}"; do
+    for pid in "${HUB_PID}" "${BOOT_HUB_PID}" "${DECL_HUB_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
         [ -n "${pid}" ] || continue
         if kill -0 "${pid}" 2>/dev/null; then
             {
@@ -69,14 +71,16 @@ alloc_port() {
 }
 
 USED_PORTS=""
-PORT="$(alloc_port)"
+PORT="$(alloc_port)" || fail "could not allocate a port"
 USED_PORTS="${USED_PORTS} ${PORT}"
-BOOT_PORT="$(alloc_port)"
+BOOT_PORT="$(alloc_port)" || fail "could not allocate a port"
 USED_PORTS="${USED_PORTS} ${BOOT_PORT}"
-DECL_PORT="$(alloc_port)"
+DECL_PORT="$(alloc_port)" || fail "could not allocate a port"
 USED_PORTS="${USED_PORTS} ${DECL_PORT}"
-MOCK_PORT="$(alloc_port)"
+MOCK_PORT="$(alloc_port)" || fail "could not allocate a port"
 USED_PORTS="${USED_PORTS} ${MOCK_PORT}"
+UPG_PORT="$(alloc_port)" || fail "could not allocate a port"
+USED_PORTS="${USED_PORTS} ${UPG_PORT}"
 BASE_URL="http://127.0.0.1:${PORT}"
 BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
 DECL_URL="http://127.0.0.1:${DECL_PORT}"
@@ -116,7 +120,12 @@ export XDG_CONFIG_HOME="${WORK_DIR}/xdg"
 export NO_COLOR=1
 
 EXPECT_FIPS=true
-if [ "${GOFIPS140:-}" = "off" ]; then
+if CLI_VERSION_OUT="$("$CLI_BIN" version 2>/dev/null)"; then
+    case "${CLI_VERSION_OUT}" in
+        *fips=false*) EXPECT_FIPS=false ;;
+        *fips=true*) EXPECT_FIPS=true ;;
+    esac
+elif [ "${GOFIPS140:-v1.0.0}" = "off" ]; then
     EXPECT_FIPS=false
 fi
 
@@ -184,6 +193,56 @@ unset VULNFROG_HUB_URL VULNFROG_API_KEY
 "$CLI_BIN" hosts --filter public >/dev/null || fail "vulnfrog hosts --filter public failed"
 "$CLI_BIN" host prod-api-1 >/dev/null || fail "vulnfrog host prod-api-1 failed"
 "$CLI_BIN" topology >/dev/null || fail "vulnfrog topology failed"
+
+# --- v0.10.0 version drift visibility (demo worker-edge-3 runs an older agent) ---------------
+STATUS_TEXT="$("$CLI_BIN" status 2>&1)" || fail "vulnfrog status failed (version drift check)"
+printf '%s\n' "${STATUS_TEXT}" | grep -q 'Version Drift' \
+    || fail "vulnfrog status does not surface version drift"
+printf '%s\n' "${STATUS_TEXT}" | grep -q 'worker-edge-3' \
+    || fail "vulnfrog status drift summary omits worker-edge-3"
+"$CLI_BIN" status --json >"${WORK_DIR}/status.json" || fail "vulnfrog status --json failed (version drift check)"
+python3 - "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift payload invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+drift = d.get("version_drift") or {}
+assert drift.get("hub_version"), drift
+assert drift.get("drifted_count", 0) >= 1, drift
+names = {h.get("hostname") for h in (drift.get("hosts") or []) if isinstance(h, dict)}
+assert "worker-edge-3" in names, names
+PY
+
+HOSTS_TEXT="$("$CLI_BIN" hosts 2>&1)" || fail "vulnfrog hosts failed (version drift check)"
+printf '%s\n' "${HOSTS_TEXT}" | grep -q 'AGENT' \
+    || fail "vulnfrog hosts table is missing the AGENT column"
+printf '%s\n' "${HOSTS_TEXT}" | grep -Fq '[DRIFT]' \
+    || fail "vulnfrog hosts table does not mark drifted agents with [DRIFT]"
+"$CLI_BIN" hosts --filter drift --json >"${WORK_DIR}/hosts-drift.json" \
+    || fail "vulnfrog hosts --filter drift --json failed"
+python3 - "${WORK_DIR}/hosts-drift.json" <<'PY' || fail "hosts --filter drift JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("count", 0) >= 1, d
+hosts = d.get("hosts") or []
+assert hosts, d
+assert all(h.get("version_drift") is True for h in hosts), hosts
+assert any((h.get("host") or {}).get("hostname") == "worker-edge-3" for h in hosts), hosts
+PY
+
+# --- v0.10.0 universal tiered rate limiting: headers + CSRF simple-request guard -------------
+HEALTH_RL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -D "${WORK_DIR}/health.headers" \
+    -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/health")" \
+    || fail "GET /api/v1/health (rate limit headers) failed"
+[ "${HEALTH_RL_CODE}" = "200" ] || fail "GET /api/v1/health returned HTTP ${HEALTH_RL_CODE} during rate limit header check"
+grep -Eiq '^x-ratelimit-limit:[[:space:]]*[0-9]+' "${WORK_DIR}/health.headers" \
+    || fail "health response is missing X-RateLimit-Limit"
+grep -Eiq '^x-ratelimit-remaining:[[:space:]]*[0-9]+' "${WORK_DIR}/health.headers" \
+    || fail "health response is missing X-RateLimit-Remaining"
+
+CSRF_RL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/auth-csrf.json" -w '%{http_code}' \
+    -X POST -H "Content-Type: text/plain" \
+    -d '{"email":"rl@smoke.test","password":"wrong"}' \
+    "${BASE_URL}/api/v1/auth/login")" || fail "POST /api/v1/auth/login (text/plain) failed"
+[ "${CSRF_RL_CODE}" = "415" ] || fail "POST /api/v1/auth/login with text/plain returned HTTP ${CSRF_RL_CODE}, want 415"
 
 "$CLI_BIN" findings >/dev/null || fail "vulnfrog findings failed"
 "$CLI_BIN" findings --json >"${WORK_DIR}/findings.json" || fail "vulnfrog findings --json failed"
@@ -1536,8 +1595,161 @@ verify_decl_state "restart"
 
 stop_decl_hub
 
-kill "${BOOT_HUB_PID}" 2>/dev/null || true
-wait "${BOOT_HUB_PID}" 2>/dev/null || true
+if [ -n "${BOOT_HUB_PID}" ] && kill -0 "${BOOT_HUB_PID}" 2>/dev/null; then
+    kill "${BOOT_HUB_PID}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "${BOOT_HUB_PID}" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "${BOOT_HUB_PID}" 2>/dev/null; then
+        kill -9 "${BOOT_HUB_PID}" 2>/dev/null || true
+    fi
+    wait "${BOOT_HUB_PID}" 2>/dev/null || true
+fi
 BOOT_HUB_PID=""
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, and canary trap smoke checks passed"
+# --- v0.10.0 agent self-upgrade: help, dry-run, checksum enforcement & atomic replace --------
+UPGRADE_HELP="$("$AGENT_BIN" upgrade --help 2>&1)" || fail "vulnfrog-agent upgrade --help failed"
+for flag in version download-url sha256 dry-run; do
+    printf '%s\n' "${UPGRADE_HELP}" | grep -Eq -- "-${flag}([ =]|$)" \
+        || fail "vulnfrog-agent upgrade --help does not document --${flag}"
+done
+
+case "$(uname -s)" in
+    Darwin) UPG_GOOS="darwin" ;;
+    Linux) UPG_GOOS="linux" ;;
+    *) fail "vulnfrog-agent upgrade smoke requires linux or darwin" ;;
+esac
+case "$(uname -m)" in
+    arm64|aarch64) UPG_GOARCH="arm64" ;;
+    x86_64|amd64) UPG_GOARCH="amd64" ;;
+    *) fail "vulnfrog-agent upgrade smoke requires amd64 or arm64" ;;
+esac
+UPG_ASSET="vulnfrog-agent-${UPG_GOOS}-${UPG_GOARCH}"
+UPG_DIR="${WORK_DIR}/upgrade-srv"
+mkdir -p "${UPG_DIR}"
+python3 - "${UPG_DIR}/${UPG_ASSET}" "${UPG_GOOS}" <<'PY'
+import sys
+path, goos = sys.argv[1], sys.argv[2]
+magic = b"\x7fELF" if goos == "linux" else b"\xcf\xfa\xed\xfe"
+with open(path, "wb") as handle:
+    handle.write(magic + bytes(range(256)))
+PY
+UPG_SHA="$(python3 - "${UPG_DIR}/${UPG_ASSET}" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+)" || fail "could not hash the fake upgrade asset"
+[ -n "${UPG_SHA}" ] || fail "fake upgrade asset hash is empty"
+printf '%s  %s\n' "${UPG_SHA}" "${UPG_ASSET}" >"${UPG_DIR}/SHA256SUMS"
+
+python3 - "${UPG_PORT}" "${UPG_DIR}" <<'PY' &
+import sys
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+port, directory = int(sys.argv[1]), sys.argv[2]
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=directory, **kwargs)
+
+    def log_message(self, *args):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+UPG_PID=$!
+upg_ready=0
+i=0
+while [ "$i" -lt 50 ]; do
+    if ! kill -0 "${UPG_PID}" 2>/dev/null; then
+        break
+    fi
+    if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${UPG_PORT}/SHA256SUMS" >/dev/null 2>&1; then
+        upg_ready=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+[ "${upg_ready}" -eq 1 ] || fail "fake upgrade HTTP server did not start on port ${UPG_PORT}"
+
+UPG_URL="http://127.0.0.1:${UPG_PORT}"
+FAKE_TARGET="${WORK_DIR}/fake-agent-bin"
+printf 'placeholder-agent-binary\n' >"${FAKE_TARGET}"
+chmod 700 "${FAKE_TARGET}"
+target_sha() {
+    python3 - "$1" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+}
+FAKE_ORIG_SHA="$(target_sha "${FAKE_TARGET}")" || fail "could not hash the placeholder agent binary"
+
+"$AGENT_BIN" upgrade --download-url "${UPG_URL}" --target "${FAKE_TARGET}" --dry-run \
+    >"${WORK_DIR}/upgrade-dry.log" 2>&1 \
+    || { cat "${WORK_DIR}/upgrade-dry.log" >&2 || true; fail "vulnfrog-agent upgrade --dry-run failed"; }
+grep -q 'dry-run: target not modified' "${WORK_DIR}/upgrade-dry.log" \
+    || fail "upgrade --dry-run did not report that the target stayed untouched"
+[ "$(target_sha "${FAKE_TARGET}")" = "${FAKE_ORIG_SHA}" ] || fail "upgrade --dry-run modified the target"
+
+if "$AGENT_BIN" upgrade --download-url "${UPG_URL}" --target "${FAKE_TARGET}" \
+    --sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
+    >"${WORK_DIR}/upgrade-badsha.log" 2>&1; then
+    fail "vulnfrog-agent upgrade accepted a mismatched SHA-256"
+fi
+grep -qi 'checksum mismatch' "${WORK_DIR}/upgrade-badsha.log" \
+    || fail "upgrade checksum failure did not report a checksum mismatch"
+[ "$(target_sha "${FAKE_TARGET}")" = "${FAKE_ORIG_SHA}" ] || fail "failed upgrade altered the target"
+
+"$AGENT_BIN" upgrade --download-url "${UPG_URL}" --target "${FAKE_TARGET}" \
+    >"${WORK_DIR}/upgrade-ok.log" 2>&1 \
+    || { cat "${WORK_DIR}/upgrade-ok.log" >&2 || true; fail "vulnfrog-agent upgrade failed"; }
+[ "$(target_sha "${FAKE_TARGET}")" = "${UPG_SHA}" ] || fail "upgrade did not install the downloaded bytes"
+UPG_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${FAKE_TARGET}")" \
+    || fail "could not stat the upgraded agent binary"
+[ "${UPG_PERM}" = "755" ] || fail "upgraded agent permissions are ${UPG_PERM}, want 755"
+
+if [ -n "${UPG_PID}" ] && kill -0 "${UPG_PID}" 2>/dev/null; then
+    kill "${UPG_PID}" 2>/dev/null || true
+    wait "${UPG_PID}" 2>/dev/null || true
+fi
+UPG_PID=""
+
+# --- v0.10.0 auth tier rate limiting: 429 + Retry-After + X-RateLimit-* ---------------------
+RL_HIT=0
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    RL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
+        -D "${WORK_DIR}/auth-rl-${attempt}.headers" \
+        -o "${WORK_DIR}/auth-rl-${attempt}.json" -w '%{http_code}' \
+        -X POST -H "Content-Type: application/json" \
+        -d '{"email":"rl@smoke.test","password":"wrong"}' \
+        "${BASE_URL}/api/v1/auth/login")" || fail "POST /api/v1/auth/login burst request ${attempt} failed"
+    case "${RL_CODE}" in
+        401) ;;
+        429)
+            RL_HIT="${attempt}"
+            cp "${WORK_DIR}/auth-rl-${attempt}.headers" "${WORK_DIR}/auth-rl.headers"
+            cp "${WORK_DIR}/auth-rl-${attempt}.json" "${WORK_DIR}/auth-rl.json"
+            break
+            ;;
+        *)
+            fail "auth login burst request ${attempt} returned HTTP ${RL_CODE}, want 401 or 429"
+            ;;
+    esac
+done
+[ "${RL_HIT}" -ge 1 ] || fail "auth login burst of 15 requests never returned HTTP 429"
+[ "${RL_HIT}" -le 15 ] || fail "auth login burst hit HTTP 429 after ${RL_HIT} requests, want <= 15"
+grep -Eiq '^retry-after:[[:space:]]*[0-9]+' "${WORK_DIR}/auth-rl.headers" \
+    || fail "429 response is missing Retry-After"
+grep -Eiq '^x-ratelimit-limit:[[:space:]]*[0-9]+' "${WORK_DIR}/auth-rl.headers" \
+    || fail "429 response is missing X-RateLimit-Limit"
+grep -Eiq '^x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$' "${WORK_DIR}/auth-rl.headers" \
+    || fail "429 response does not report X-RateLimit-Remaining: 0"
+python3 - "${WORK_DIR}/auth-rl.json" <<'PY' || fail "429 response body is not the rate limit error"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d == {"error": "rate limit exceeded"}, d
+PY
+
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, and agent self-upgrade smoke checks passed"

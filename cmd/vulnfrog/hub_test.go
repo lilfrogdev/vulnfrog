@@ -204,6 +204,151 @@ func TestInitReusesWorkspaceWithoutEmail(t *testing.T) {
 	}
 }
 
+func TestHubRateLimitConfigMapsEveryTier(t *testing.T) {
+	in := config.RateLimitConfig{
+		Enabled:        true,
+		TrustedProxies: []string{"10.0.0.0/8", "192.168.0.0/16"},
+		MaxBuckets:     4242,
+		Auth:           config.RateLimitTierConfig{PerMinute: 11, Burst: 12},
+		Pairing:        config.RateLimitTierConfig{PerMinute: 21, Burst: 22},
+		Public:         config.RateLimitTierConfig{PerMinute: 31, Burst: 32},
+		Agent:          config.RateLimitTierConfig{PerMinute: 41, Burst: 42},
+		API:            config.RateLimitTierConfig{PerMinute: 51, Burst: 52},
+	}
+	got := hubRateLimitConfig(in)
+	if got == nil {
+		t.Fatal("hubRateLimitConfig returned nil")
+	}
+	if !got.Enabled || got.MaxBuckets != in.MaxBuckets {
+		t.Fatalf("enabled/max buckets = %t/%d, want true/%d", got.Enabled, got.MaxBuckets, in.MaxBuckets)
+	}
+	if strings.Join(got.TrustedProxies, ",") != strings.Join(in.TrustedProxies, ",") {
+		t.Fatalf("trusted proxies = %v, want %v", got.TrustedProxies, in.TrustedProxies)
+	}
+	type tier struct{ perMinute, burst int }
+	gotTiers := map[string]tier{
+		"auth":    {got.Auth.PerMinute, got.Auth.Burst},
+		"pairing": {got.Pairing.PerMinute, got.Pairing.Burst},
+		"public":  {got.Public.PerMinute, got.Public.Burst},
+		"agent":   {got.Agent.PerMinute, got.Agent.Burst},
+		"api":     {got.API.PerMinute, got.API.Burst},
+	}
+	wantTiers := map[string]tier{
+		"auth":    {in.Auth.PerMinute, in.Auth.Burst},
+		"pairing": {in.Pairing.PerMinute, in.Pairing.Burst},
+		"public":  {in.Public.PerMinute, in.Public.Burst},
+		"agent":   {in.Agent.PerMinute, in.Agent.Burst},
+		"api":     {in.API.PerMinute, in.API.Burst},
+	}
+	for name, want := range wantTiers {
+		if gotTiers[name] != want {
+			t.Errorf("%s tier = %+v, want %+v", name, gotTiers[name], want)
+		}
+	}
+
+	in.TrustedProxies[0] = "203.0.113.0/24"
+	if got.TrustedProxies[0] != "10.0.0.0/8" {
+		t.Fatalf("trusted proxies aliased the config slice: %v", got.TrustedProxies)
+	}
+
+	disabled := hubRateLimitConfig(config.RateLimitConfig{Enabled: false})
+	if disabled.Enabled {
+		t.Fatal("disabled rate limiting mapped as enabled")
+	}
+}
+
+func TestInitPromptPasswordPipedInput(t *testing.T) {
+	clearHubEnv(t)
+	cases := []struct {
+		name          string
+		input         string
+		wantCode      int
+		wantGenerated bool
+		wantPassword  string
+	}{
+		{name: "matching", input: "s3cret-value\ns3cret-value\n", wantCode: 0, wantPassword: "s3cret-value"},
+		{name: "mismatch", input: "first\nsecond\n", wantCode: 2},
+		{name: "blank falls back to generated", input: "\n", wantCode: 0, wantGenerated: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "hub.db")
+			var out, errOut bytes.Buffer
+			code := runInitWithInput(
+				[]string{"--db", dbPath, "--email", "admin@example.com", "--prompt-password"},
+				strings.NewReader(tc.input), &out, &errOut,
+			)
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d (stderr: %s)", code, tc.wantCode, errOut.String())
+			}
+			if tc.wantCode != 0 {
+				if strings.Contains(out.String(), "  password: ") {
+					t.Fatalf("failed init printed a password:\n%s", out.String())
+				}
+				return
+			}
+
+			password := tc.wantPassword
+			if tc.wantGenerated {
+				password = extractPassword(t, out.String())
+				if password == "" {
+					t.Fatal("generated password was not printed")
+				}
+			} else if strings.Contains(out.String(), "  password: ") {
+				t.Fatalf("prompted password was echoed to stdout:\n%s", out.String())
+			}
+
+			st, err := sqlite.Open(dbPath)
+			if err != nil {
+				t.Fatalf("open database: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if _, err := auth.NewLocalAdminAuth(st, "", false).AuthenticateCredentials(context.Background(), "admin@example.com", password); err != nil {
+				t.Fatalf("admin password did not authenticate: %v", err)
+			}
+		})
+	}
+}
+
+func TestInitAutoGeneratesWithNonTTYStdout(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	var out, errOut bytes.Buffer
+	code := runInitWithInput(
+		[]string{"--db", dbPath, "--email", "admin@example.com"},
+		strings.NewReader(""), &out, &errOut,
+	)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr: %s", code, errOut.String())
+	}
+	if strings.Contains(errOut.String(), "Admin password") {
+		t.Fatalf("non-TTY stdout triggered a password prompt:\n%s", errOut.String())
+	}
+	password := extractPassword(t, out.String())
+	if password == "" {
+		t.Fatal("generated password was not printed")
+	}
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := auth.NewLocalAdminAuth(st, "", false).AuthenticateCredentials(context.Background(), "admin@example.com", password); err != nil {
+		t.Fatalf("admin password did not authenticate: %v", err)
+	}
+}
+
+func extractPassword(t *testing.T, output string) string {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(line, "  password: ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "  password: "))
+		}
+	}
+	return ""
+}
+
 func TestVersionReportsFIPS(t *testing.T) {
 	clearHubEnv(t)
 	for _, args := range [][]string{{"version"}, {"--version"}} {

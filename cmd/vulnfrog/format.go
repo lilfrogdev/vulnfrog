@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 type IPZone string
@@ -32,49 +32,23 @@ type ClassifiedIP struct {
 }
 
 func classifyIP(raw string) ClassifiedIP {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ClassifiedIP{Zone: ZoneUnknown}
+	scope, canonical, cidr := netutil.ClassifyIP(raw)
+	var zone IPZone
+	switch scope {
+	case netutil.ScopePublic:
+		zone = ZonePublic
+	case netutil.ScopeLoopback:
+		zone = ZoneLoopback
+	case netutil.ScopeMesh:
+		zone = ZoneMesh
+	case netutil.ScopeLAN:
+		zone = ZoneLAN
+	case netutil.ScopeDocker:
+		zone = ZoneDocker
+	default:
+		zone = ZoneUnknown
 	}
-	addr, err := netip.ParseAddr(trimmed)
-	if err != nil {
-		return ClassifiedIP{IP: trimmed, Zone: ZoneUnknown}
-	}
-	addr = addr.Unmap()
-
-	if addr.IsUnspecified() || addr.IsMulticast() ||
-		(addr.Is4() && addr == netip.AddrFrom4([4]byte{255, 255, 255, 255})) {
-		return ClassifiedIP{IP: addr.String(), Zone: ZoneUnknown}
-	}
-
-	if addr.IsLoopback() || addr.IsLinkLocalUnicast() {
-		return ClassifiedIP{IP: addr.String(), Zone: ZoneLoopback}
-	}
-
-	if addr.Is4() {
-		octets := addr.As4()
-		switch {
-		case octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127:
-			return ClassifiedIP{IP: addr.String(), Zone: ZoneMesh, CIDR: "100.64.0.0/10"}
-		case octets[0] == 172 && (octets[1] == 17 || octets[1] == 18):
-			return ClassifiedIP{IP: addr.String(), Zone: ZoneDocker}
-		case octets[0] == 10 ||
-			(octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
-			(octets[0] == 192 && octets[1] == 168):
-			return ClassifiedIP{
-				IP:   addr.String(),
-				Zone: ZoneLAN,
-				CIDR: fmt.Sprintf("%d.%d.%d.0/24", octets[0], octets[1], octets[2]),
-			}
-		}
-		return ClassifiedIP{IP: addr.String(), Zone: ZonePublic}
-	}
-
-	raw16 := addr.As16()
-	if raw16[0]&0xfe == 0xfc {
-		return ClassifiedIP{IP: addr.String(), Zone: ZoneLAN, CIDR: netip.PrefixFrom(addr, 64).Masked().String()}
-	}
-	return ClassifiedIP{IP: addr.String(), Zone: ZonePublic}
+	return ClassifiedIP{IP: canonical, Zone: zone, CIDR: cidr}
 }
 
 func formatHostIPs(ips []string) string {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -35,6 +37,7 @@ import (
 const (
 	offlineCheckInterval = 30 * time.Second
 	logPruneInterval     = 24 * time.Hour
+	authPruneInterval    = 15 * time.Minute
 )
 
 // runHub is shared by the vulnfrog-hub binary and `vulnfrog hub`.
@@ -289,6 +292,7 @@ func runHubServe(args []string, stdout, stderr io.Writer) int {
 		AirgapMode:       cfg.AirgapMode,
 		MCPHandler:       mcpSrv,
 		Wakeups:          wakeupDispatcher,
+		RateLimit:        hubRateLimitConfig(cfg.RateLimit),
 	})
 
 	srv := &http.Server{
@@ -298,10 +302,12 @@ func runHubServe(args []string, stdout, stderr io.Writer) int {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
+		go runAuthArtifactPruner(ctx, st)
 		if cfg.LogStore.RetentionDays > 0 {
 			go runLogPruner(ctx, ls, cfg.LogStore.RetentionDays)
 		}
@@ -342,7 +348,24 @@ func logDemoBanner(baseURL, dbPath, demoAPIKey string, seeded bool) {
 	}
 }
 
+func hubRateLimitConfig(cfg config.RateLimitConfig) *api.RateLimitConfig {
+	return &api.RateLimitConfig{
+		Enabled:        cfg.Enabled,
+		TrustedProxies: append([]string(nil), cfg.TrustedProxies...),
+		MaxBuckets:     cfg.MaxBuckets,
+		Auth:           api.RateLimitTier{PerMinute: cfg.Auth.PerMinute, Burst: cfg.Auth.Burst},
+		Pairing:        api.RateLimitTier{PerMinute: cfg.Pairing.PerMinute, Burst: cfg.Pairing.Burst},
+		Public:         api.RateLimitTier{PerMinute: cfg.Public.PerMinute, Burst: cfg.Public.Burst},
+		Agent:          api.RateLimitTier{PerMinute: cfg.Agent.PerMinute, Burst: cfg.Agent.Burst},
+		API:            api.RateLimitTier{PerMinute: cfg.API.PerMinute, Burst: cfg.API.Burst},
+	}
+}
+
 func runInit(args []string, stdout, stderr io.Writer) int {
+	return runInitWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runInitWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vulnfrog hub init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to hub config file")
@@ -352,6 +375,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	passwordFlag := fs.String("password", "", "bootstrap admin password")
 	keyName := fs.String("key-name", "", "API key name")
 	workspaceFlag := fs.String("workspace", "", "workspace name or ID for the bootstrap key (created if missing)")
+	promptPassword := fs.Bool("prompt-password", false, "prompt for the admin password instead of auto-generating one")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -411,6 +435,21 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		if email == "" {
 			fmt.Fprintln(stderr, "vulnfrog hub init: --email is required (or set admin_email in the config file)")
 			return 2
+		}
+		if password == "" {
+			_, stdinIsTTY := isTerminalReader(stdin)
+			if *promptPassword || (stdinIsTTY && isTerminalWriter(stdout)) {
+				entered, err := promptNewPassword(stdin, stderr)
+				switch {
+				case errors.Is(err, errPasswordMismatch):
+					fmt.Fprintln(stderr, "vulnfrog hub init: passwords do not match")
+					return 2
+				case err != nil:
+					fmt.Fprintf(stderr, "vulnfrog hub init: read password: %v\n", err)
+					return 1
+				}
+				password = entered
+			}
 		}
 		if password == "" {
 			generatedPassword, err := randomPassword()
@@ -1047,6 +1086,31 @@ func parseScopes(raw string) ([]string, error) {
 	return scopes, nil
 }
 
+var errPasswordMismatch = errors.New("passwords do not match")
+
+func promptNewPassword(stdin io.Reader, stderr io.Writer) (string, error) {
+	in := stdin
+	if _, isTTY := isTerminalReader(stdin); !isTTY {
+		// Buffer piped input so the confirmation read sees the line after the first.
+		in = bufio.NewReader(stdin)
+	}
+	password, err := readPasswordPrompt(in, stderr, "Admin password (leave blank to auto-generate): ")
+	if err != nil {
+		return "", err
+	}
+	if password == "" {
+		return "", nil
+	}
+	confirm, err := readPasswordPrompt(in, stderr, "Confirm admin password: ")
+	if err != nil {
+		return "", err
+	}
+	if confirm != password {
+		return "", errPasswordMismatch
+	}
+	return password, nil
+}
+
 func randomPassword() (string, error) {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
@@ -1064,6 +1128,25 @@ func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts
 			return
 		case <-ticker.C:
 			sweepOfflineHosts(ctx, st, alertRouter, baseURL)
+		}
+	}
+}
+
+func runAuthArtifactPruner(ctx context.Context, st store.Store) {
+	ticker := time.NewTicker(authPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := time.Now().UTC()
+			if err := st.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
+				log.Printf("prune oauth artifacts: %v", err)
+			}
+			if err := st.PruneExpiredHostPairings(ctx, now); err != nil {
+				log.Printf("prune host pairings: %v", err)
+			}
 		}
 	}
 }

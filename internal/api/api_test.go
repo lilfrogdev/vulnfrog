@@ -64,13 +64,14 @@ func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage
 	}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:      st,
-		Auth:       a,
-		Analyzer:   an,
-		Triage:     triage,
-		Alerts:     alerts.NewRouter(st, nil),
-		BaseURL:    "http://hub.test",
-		MCPHandler: mcpHandler,
+		Store:            st,
+		Auth:             a,
+		Analyzer:         an,
+		Triage:           triage,
+		Alerts:           alerts.NewRouter(st, nil),
+		BaseURL:          "http://hub.test",
+		MCPHandler:       mcpHandler,
+		DisableRateLimit: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -123,6 +124,23 @@ func (e *testEnv) rawRequestWithClient(client *http.Client, method, path string,
 	}
 	resp.Body.Close()
 	return resp, raw
+}
+
+func (e *testEnv) rawRequestHeaders(method, path string, body []byte, headers map[string]string) *http.Response {
+	e.t.Helper()
+	req, err := http.NewRequest(method, e.server.URL+path, bytes.NewReader(body))
+	if err != nil {
+		e.t.Fatalf("build %s %s: %v", method, path, err)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatalf("request %s %s: %v", method, path, err)
+	}
+	resp.Body.Close()
+	return resp
 }
 
 func (e *testEnv) request(method, path string, body any, token string, out any) *http.Response {
@@ -1344,4 +1362,79 @@ type staticOSV map[string][]analyzer.Vulnerability
 
 func (s staticOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
 	return s, nil
+}
+
+func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
+	env := newTestEnv(t)
+	credentials := []byte(`{"email":"admin@example.com","password":"supersecret"}`)
+
+	resp := env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/setup", credentials, map[string]string{
+		"Content-Type": "text/plain",
+	})
+	requireStatus(t, resp, http.StatusUnsupportedMediaType)
+
+	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/setup", credentials, map[string]string{
+		"Content-Type":   "application/json",
+		"Sec-Fetch-Site": "cross-site",
+	})
+	requireStatus(t, resp, http.StatusForbidden)
+
+	// The rejected requests must not have created the admin account.
+	env.setupAdmin()
+
+	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/login", credentials, map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	requireStatus(t, resp, http.StatusUnsupportedMediaType)
+
+	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/login", credentials, map[string]string{
+		"Content-Type":   "application/json",
+		"Sec-Fetch-Site": "cross-site",
+	})
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.request(http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"email":    "admin@example.com",
+		"password": "supersecret",
+	}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+}
+
+func TestIngestSnapshotRejectsOversizedPackageLists(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	_, agentToken := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts": models.SnapshotFacts{Packages: make([]models.PackageInfo, 10001)},
+	}, agentToken, nil)
+	requireStatus(t, resp, http.StatusRequestEntityTooLarge)
+
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts": models.SnapshotFacts{ContainerPackages: make([]models.ContainerPackageInfo, 10001)},
+	}, agentToken, nil)
+	requireStatus(t, resp, http.StatusRequestEntityTooLarge)
+}
+
+func TestAlertChannelRejectsSSRFURLsAtWrite(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	targets := []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://[::ffff:169.254.169.254]/latest/meta-data",
+		"http://metadata.google.internal/computeMetadata/v1",
+		"http://0.0.0.0/",
+	}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
+				"name":    "ssrf",
+				"type":    "webhook",
+				"enabled": true,
+				"config":  map[string]string{"url": target},
+			}, "", nil)
+			requireStatus(t, resp, http.StatusBadRequest)
+		})
+	}
 }

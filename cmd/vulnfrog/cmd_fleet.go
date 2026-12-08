@@ -251,6 +251,61 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResp
 	return 0
 }
 
+type versionDriftHost struct {
+	HostID       string `json:"host_id"`
+	Hostname     string `json:"hostname"`
+	AgentVersion string `json:"agent_version"`
+}
+
+type versionDriftSummary struct {
+	HubVersion   string             `json:"hub_version"`
+	DriftedCount int                `json:"drifted_count"`
+	Hosts        []versionDriftHost `json:"hosts"`
+}
+
+func normalizeVersion(v string) string {
+	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
+func hasVersionDrift(agentVersion, hubVersion string) bool {
+	agent, hub := normalizeVersion(agentVersion), normalizeVersion(hubVersion)
+	return agent != "" && hub != "" && agent != hub
+}
+
+func collectVersionDrift(hosts []models.Host, hubVersion string) []versionDriftHost {
+	drifted := make([]versionDriftHost, 0)
+	for _, h := range hosts {
+		if !hasVersionDrift(h.AgentVersion, hubVersion) {
+			continue
+		}
+		name := strings.TrimSpace(h.Hostname)
+		if name == "" {
+			name = h.ID
+		}
+		drifted = append(drifted, versionDriftHost{
+			HostID:       h.ID,
+			Hostname:     name,
+			AgentVersion: normalizeVersion(h.AgentVersion),
+		})
+	}
+	return drifted
+}
+
+func formatVersionDriftHosts(hosts []versionDriftHost, max int) string {
+	limit := len(hosts)
+	if limit > max {
+		limit = max
+	}
+	parts := make([]string, 0, limit+1)
+	for _, h := range hosts[:limit] {
+		parts = append(parts, h.Hostname+":"+h.AgentVersion)
+	}
+	if len(hosts) > max {
+		parts = append(parts, fmt.Sprintf("+%d more", len(hosts)-max))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	p := a.newParser("status", &g)
 	pos, code, ok := p.parse(args)
@@ -283,13 +338,24 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		rtPtr = &rt
 	}
 
+	drifted := collectVersionDrift(overview.Hosts, health.Version)
+	var driftPtr *versionDriftSummary
+	if len(drifted) > 0 {
+		driftPtr = &versionDriftSummary{
+			HubVersion:   normalizeVersion(health.Version),
+			DriftedCount: len(drifted),
+			Hosts:        drifted,
+		}
+	}
+
 	if g.JSON {
 		out := struct {
-			Health     HealthResponse                 `json:"health"`
-			Overview   models.FleetOverview           `json:"overview"`
-			Compliance *models.ComplianceSummary      `json:"compliance"`
-			Runtime    *models.RuntimeSummaryResponse `json:"runtime"`
-		}{health, overview, compPtr, rtPtr}
+			Health       HealthResponse                 `json:"health"`
+			Overview     models.FleetOverview           `json:"overview"`
+			Compliance   *models.ComplianceSummary      `json:"compliance"`
+			Runtime      *models.RuntimeSummaryResponse `json:"runtime"`
+			VersionDrift *versionDriftSummary           `json:"version_drift,omitempty"`
+		}{health, overview, compPtr, rtPtr, driftPtr}
 		if err := writeJSONOut(a.stdout, out); err != nil {
 			return a.errf("%v", err)
 		}
@@ -320,6 +386,10 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 
 	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
 	fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
+	if len(drifted) > 0 {
+		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from hub %s (%s) — run 'vulnfrog-agent upgrade'\n",
+			len(drifted), len(overview.Hosts), normalizeVersion(health.Version), formatVersionDriftHosts(drifted, 3))
+	}
 	fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
 	fmt.Fprintf(a.stdout, "Attack Paths       %d\n", overview.ToxicComboCount)
 	fmt.Fprintln(a.stdout)
@@ -372,6 +442,8 @@ type fleetHostRow struct {
 	ExposedPorts  []int       `json:"exposed_ports"`
 	HasAttackPath bool        `json:"has_attack_path"`
 	EBPFMode      string      `json:"ebpf_mode"`
+	AgentVersion  string      `json:"agent_version"`
+	VersionDrift  bool        `json:"version_drift"`
 
 	exposure  string
 	hasPublic bool
@@ -379,9 +451,10 @@ type fleetHostRow struct {
 }
 
 type fleetHostsReport struct {
-	Filter string         `json:"filter"`
-	Count  int            `json:"count"`
-	Hosts  []fleetHostRow `json:"hosts"`
+	Filter     string         `json:"filter"`
+	Count      int            `json:"count"`
+	HubVersion string         `json:"hub_version,omitempty"`
+	Hosts      []fleetHostRow `json:"hosts"`
 }
 
 func fleetHasPublicIP(ips []string) bool {
@@ -419,7 +492,7 @@ func joinPorts(ports []int) string {
 
 func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	p := a.newParser("hosts", &g)
-	filter := p.fs.String("filter", "all", "host filter: all|public|internal|at_risk|offline (at_risk: crit/high, attack path, or posture <70)")
+	filter := p.fs.String("filter", "all", "host filter: all|public|internal|at_risk|offline|drift (at_risk: crit/high, attack path, or posture <70)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -428,9 +501,9 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 		return a.usagef("hosts takes no arguments")
 	}
 	switch *filter {
-	case "all", "public", "internal", "at_risk", "offline":
+	case "all", "public", "internal", "at_risk", "offline", "drift":
 	default:
-		fmt.Fprintf(a.stderr, "unknown filter %q (want all, public, internal, at_risk, or offline)\n", *filter)
+		fmt.Fprintf(a.stderr, "unknown filter %q (want all, public, internal, at_risk, offline, or drift)\n", *filter)
 		return 2
 	}
 
@@ -453,6 +526,12 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			ebpfModes[h.HostID] = h.Sensor.Mode
 		}
 	}
+
+	hubVersion := version.Version
+	if health, err := c.Health(ctx); err == nil && normalizeVersion(health.Version) != "" {
+		hubVersion = health.Version
+	}
+	hubVersion = normalizeVersion(hubVersion)
 
 	byHost := map[string][]models.AttackSurfaceEntry{}
 	for _, e := range surface {
@@ -512,6 +591,8 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			ExposedPorts:  ports,
 			HasAttackPath: toxic,
 			EBPFMode:      ebpfModes[h.ID],
+			AgentVersion:  normalizeVersion(h.AgentVersion),
+			VersionDrift:  hasVersionDrift(h.AgentVersion, hubVersion),
 			exposure:      exposure,
 			hasPublic:     publicIP || publicEntry,
 			isAtRisk:      h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic || h.PostureScore < 70,
@@ -540,6 +621,10 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			if h.Status != models.HostStatusOffline {
 				continue
 			}
+		case "drift":
+			if !row.VersionDrift {
+				continue
+			}
 		}
 		out = append(out, row)
 	}
@@ -549,7 +634,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	})
 
 	if g.JSON {
-		report := fleetHostsReport{Filter: *filter, Count: len(out), Hosts: out}
+		report := fleetHostsReport{Filter: *filter, Count: len(out), HubVersion: hubVersion, Hosts: out}
 		if err := writeJSONOut(a.stdout, report); err != nil {
 			return a.errf("%v", err)
 		}
@@ -559,17 +644,25 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	color := a.useColor()
 	rows := make([][]string, 0, len(out))
 	for _, r := range out {
+		agent := r.AgentVersion
+		if agent == "" {
+			agent = "-"
+		}
+		if r.VersionDrift {
+			agent += " [DRIFT]"
+		}
 		rows = append(rows, []string{
 			hostDisplayName(r.Host),
 			fmt.Sprintf("%d/100", r.Host.PostureScore),
 			colorStatus(string(r.Host.Status), color),
+			agent,
 			r.Addresses,
 			r.exposure,
 			r.EBPFMode,
 			fmt.Sprintf("%d/%d", r.Host.FindingCounts.Critical, r.Host.FindingCounts.High),
 		})
 	}
-	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "ADDRESSES", "EXPOSURE", "EBPF", "CRIT/HIGH"}, rows)
+	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "CRIT/HIGH"}, rows)
 	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), *filter)
 	return 0
 }

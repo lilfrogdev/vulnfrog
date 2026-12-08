@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -81,13 +82,14 @@ func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	dispatcher := wakeups.NewDispatcher(st, a, nil)
 	server := api.NewServer(api.Options{
-		Store:    st,
-		Auth:     a,
-		Analyzer: analyzer.New(nil),
-		Alerts:   alerts.NewRouter(st, nil),
-		LogStore: logStore,
-		Wakeups:  dispatcher,
-		BaseURL:  "http://hub.test",
+		Store:            st,
+		Auth:             a,
+		Analyzer:         analyzer.New(nil),
+		Alerts:           alerts.NewRouter(st, nil),
+		LogStore:         logStore,
+		Wakeups:          dispatcher,
+		BaseURL:          "http://hub.test",
+		DisableRateLimit: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -153,6 +155,20 @@ func pollPairing(t *testing.T, env *testEnv, id, secret string, out any) *http.R
 		"pairing_id":  id,
 		"poll_secret": secret,
 	}, "", out)
+}
+
+func startPairingWithWorkspace(t *testing.T, env *testEnv, hostname, workspaceID string) pairStartResponse {
+	t.Helper()
+	var out pairStartResponse
+	resp := env.request(http.MethodPost, "/api/v1/agents/pair/start", map[string]any{
+		"hostname":     hostname,
+		"workspace_id": workspaceID,
+	}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	if out.PairingID == "" || out.PollSecret == "" {
+		t.Fatalf("pair start response missing credentials: %+v", out)
+	}
+	return out
 }
 
 func TestHostPairingEndToEnd(t *testing.T) {
@@ -613,4 +629,93 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 	}
 	resp = env.request(http.MethodGet, "/api/v1/wakeups/events?limit=bogus", nil, "", nil)
 	requireStatus(t, resp, http.StatusBadRequest)
+}
+
+func TestWorkspaceBoundPairingIsolationAndSingleConsume(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Bound A", "bound-a")
+	wsB := env.createWorkspace(t, "Bound B", "bound-b")
+	adminA, _ := env.createWorkspaceUser(t, wsA, "bound-a@example.com", "admin", "supersecret")
+	adminB, _ := env.createWorkspaceUser(t, wsB, "bound-b@example.com", "admin", "supersecret")
+
+	start := startPairingWithWorkspace(t, env, "bound-host", wsA)
+
+	var listA struct {
+		Pairings []models.HostPairing `json:"pairings"`
+	}
+	resp := env.wsRequest(adminA, http.MethodGet, "/api/v1/pairings", nil, "", wsA, &listA)
+	requireStatus(t, resp, http.StatusOK)
+	found := false
+	for _, pairing := range listA.Pairings {
+		if pairing.ID == start.PairingID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("workspace A cannot see its bound pairing: %+v", listA.Pairings)
+	}
+
+	var listB struct {
+		Pairings []models.HostPairing `json:"pairings"`
+	}
+	resp = env.wsRequest(adminB, http.MethodGet, "/api/v1/pairings", nil, "", wsB, &listB)
+	requireStatus(t, resp, http.StatusOK)
+	for _, pairing := range listB.Pairings {
+		if pairing.ID == start.PairingID {
+			t.Fatalf("workspace B can see workspace A's bound pairing")
+		}
+	}
+
+	resp = env.wsRequest(adminB, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/approve", map[string]any{
+		"workspace_id": wsB,
+	}, "", wsB, nil)
+	requireStatus(t, resp, http.StatusNotFound)
+
+	resp = env.wsRequest(adminB, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/reject", nil, "", wsB, nil)
+	requireStatus(t, resp, http.StatusNotFound)
+
+	resp = env.wsRequest(adminA, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/approve", map[string]any{
+		"workspace_id": wsA,
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	body, err := json.Marshal(map[string]string{"pairing_id": start.PairingID, "poll_secret": start.PollSecret})
+	if err != nil {
+		t.Fatalf("encode poll: %v", err)
+	}
+	begin := make(chan struct{})
+	statuses := make(chan int, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-begin
+			resp, err := http.Post(env.server.URL+"/api/v1/agents/pair/poll", "application/json", bytes.NewReader(body))
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	close(begin)
+	wg.Wait()
+	close(statuses)
+
+	successes := 0
+	for status := range statuses {
+		switch status {
+		case http.StatusOK:
+			successes++
+		case http.StatusGone:
+		default:
+			t.Errorf("concurrent poll status = %d, want 200 or 410", status)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent polls delivered the agent token %d times, want exactly 1", successes)
+	}
 }

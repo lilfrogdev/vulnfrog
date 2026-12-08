@@ -999,6 +999,110 @@ func TestFleetCommands(t *testing.T) {
 	requireContains(t, out, "100.64.0.0/10")
 }
 
+func TestReadPasswordPrompt(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"newline", "s3cret\n", "s3cret"},
+		{"crlf", "s3cret\r\n", "s3cret"},
+		{"eof_without_newline", "s3cret", "s3cret"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			got, err := readPasswordPrompt(strings.NewReader(tc.in), &out, "Password: ")
+			if err != nil {
+				t.Fatalf("readPasswordPrompt: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("password = %q, want %q", got, tc.want)
+			}
+			if out.String() != "Password: " {
+				t.Fatalf("prompt output = %q, want %q", out.String(), "Password: ")
+			}
+		})
+	}
+}
+
+func TestVersionDriftHelpers(t *testing.T) {
+	cases := []struct {
+		agent, hub string
+		want       bool
+	}{
+		{"0.6.0", "0.6.0", false},
+		{"v0.6.0", "0.6.0", false},
+		{" 0.6.0 ", "v0.6.0", false},
+		{"0.5.2", "0.6.0", true},
+		{"", "0.6.0", false},
+		{"0.6.0", "", false},
+	}
+	for _, tc := range cases {
+		if got := hasVersionDrift(tc.agent, tc.hub); got != tc.want {
+			t.Fatalf("hasVersionDrift(%q, %q) = %t, want %t", tc.agent, tc.hub, got, tc.want)
+		}
+	}
+	if got := normalizeVersion(" v0.10.0 "); got != "0.10.0" {
+		t.Fatalf("normalizeVersion = %q, want 0.10.0", got)
+	}
+}
+
+func TestStatusVersionDrift(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Version Drift      1/3 hosts differ from hub 0.6.0 (prod-api-2:0.5.2)")
+
+	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"version_drift"`)
+	requireContains(t, out, `"hub_version": "0.6.0"`)
+	requireContains(t, out, `"drifted_count": 1`)
+	requireContains(t, out, `"hostname": "prod-api-2"`)
+	requireContains(t, out, `"agent_version": "0.5.2"`)
+
+	hub.hosts[2].AgentVersion = "0.6.0"
+	hub.overview.Hosts = append([]models.Host{}, hub.hosts...)
+
+	code, out, _ = h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireNotContains(t, out, "Version Drift")
+
+	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireNotContains(t, out, `"version_drift"`)
+}
+
+func TestHostsVersionDrift(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"hosts"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "AGENT")
+	requireContains(t, out, "0.6.0")
+	requireContains(t, out, "0.5.2 [DRIFT]")
+
+	code, out, _ = h.run(append([]string{"hosts", "--filter", "drift"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "prod-api-2")
+	requireContains(t, out, "1 hosts (drift)")
+	requireNotContains(t, out, "db-internal")
+
+	code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"hub_version": "0.6.0"`)
+	requireContains(t, out, `"agent_version": "0.5.2"`)
+	requireContains(t, out, `"version_drift": true`)
+}
+
 func TestFindingsCommands(t *testing.T) {
 	hub := newTestHub(t)
 	h := newCLI(t)

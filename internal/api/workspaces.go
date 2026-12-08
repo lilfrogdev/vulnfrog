@@ -72,6 +72,10 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if !callerCanGrantPermissions(p, models.AllPermissions()) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		writeError(w, http.StatusBadRequest, "name is required")
@@ -178,7 +182,7 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 	target, err := s.lookupWorkspace(ctx, ref)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "target workspace not found")
+			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "unable to load target workspace")
@@ -575,6 +579,9 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	result, status, msg := s.acceptInvite(r.Context(), req.Token, req.Password, caller, s.effectiveBaseURL(r))
 	if msg != "" {
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "2")
+		}
 		writeError(w, status, msg)
 		return
 	}
@@ -638,6 +645,9 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 		}
 		user, err = s.auth.CreateUserWithPassword(ctx, inv.WorkspaceID, inv.Email, password, role.Name)
 		if err != nil {
+			if errors.Is(err, auth.ErrAuthBusy) {
+				return nil, http.StatusTooManyRequests, "authentication temporarily overloaded"
+			}
 			if errors.Is(err, auth.ErrInvalidEmail) || errors.Is(err, auth.ErrWeakPassword) {
 				return nil, http.StatusBadRequest, err.Error()
 			}
@@ -647,25 +657,27 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 	} else if user == nil {
 		return nil, http.StatusInternalServerError, "unable to load account"
 	} else if !(caller != nil && strings.EqualFold(caller.Email, inv.Email)) {
-		if password == "" || !auth.VerifyPassword(user.PasswordHash, password) {
+		if password == "" {
+			return nil, http.StatusUnauthorized, "existing account password required"
+		}
+		ok, verr := s.auth.VerifyPasswordContext(ctx, user.PasswordHash, password)
+		if verr != nil {
+			if errors.Is(verr, auth.ErrAuthBusy) {
+				return nil, http.StatusTooManyRequests, "authentication temporarily overloaded"
+			}
+			return nil, http.StatusInternalServerError, "unable to verify password"
+		}
+		if !ok {
 			return nil, http.StatusUnauthorized, "existing account password required"
 		}
 	}
 
-	if err := s.store.UpsertWorkspaceMember(ctx, inv.WorkspaceID, user.ID, inv.RoleID); err != nil {
-		switch {
-		case errors.Is(err, store.ErrLastOwner):
-			return nil, http.StatusConflict, "cannot demote the last workspace owner"
-		case errors.Is(err, store.ErrNotFound):
-			return nil, http.StatusNotFound, "role not found"
-		default:
-			return nil, http.StatusInternalServerError, "unable to add workspace member"
-		}
-	}
-	if err := s.store.MarkWorkspaceInviteAccepted(ctx, inv.ID, user.ID, now); err != nil {
+	if err := s.store.AcceptWorkspaceInvite(ctx, inv.ID, inv.WorkspaceID, user.ID, inv.RoleID, now); err != nil {
 		switch {
 		case errors.Is(err, store.ErrConflict):
 			return nil, http.StatusConflict, "invite already accepted"
+		case errors.Is(err, store.ErrLastOwner):
+			return nil, http.StatusConflict, "cannot demote the last workspace owner"
 		case errors.Is(err, store.ErrNotFound):
 			return nil, http.StatusNotFound, "invite not found"
 		default:

@@ -9,11 +9,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strconv"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	maxDockerContainers    = 200
+	maxDockerResponseBytes = 4 << 20
+	dockerInspectBatchSize = 25
 )
 
 type dockerInspectContainer struct {
@@ -236,6 +241,9 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 	if err != nil {
 		return nil, err
 	}
+	if len(containers) > maxDockerContainers {
+		containers = containers[:maxDockerContainers]
+	}
 
 	for i, container := range containers {
 		if container.ID == "" {
@@ -256,7 +264,7 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 }
 
 func dockerContainersViaCLI(ctx context.Context) ([]models.DockerContainer, error) {
-	out, err := exec.CommandContext(ctx, "docker", "ps", "-q").Output()
+	out, err := runCommandCapped(ctx, maxDockerResponseBytes, "docker", "ps", "-q")
 	if err != nil {
 		return nil, err
 	}
@@ -265,14 +273,28 @@ func dockerContainersViaCLI(ctx context.Context) ([]models.DockerContainer, erro
 	if len(ids) == 0 {
 		return []models.DockerContainer{}, nil
 	}
-
-	args := append([]string{"inspect"}, ids...)
-	out, err = exec.CommandContext(ctx, "docker", args...).Output()
-	if err != nil {
-		return nil, err
+	if len(ids) > maxDockerContainers {
+		ids = ids[:maxDockerContainers]
 	}
 
-	return ParseDockerInspectJSON(out)
+	containers := make([]models.DockerContainer, 0, len(ids))
+	for start := 0; start < len(ids); start += dockerInspectBatchSize {
+		end := start + dockerInspectBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		args := append([]string{"inspect"}, ids[start:end]...)
+		out, err = runCommandCapped(ctx, maxDockerResponseBytes, "docker", args...)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := ParseDockerInspectJSON(out)
+		if err != nil {
+			return nil, err
+		}
+		containers = append(containers, parsed...)
+	}
+	return containers, nil
 }
 
 func dockerGet(ctx context.Context, client *http.Client, target string) ([]byte, error) {
@@ -287,12 +309,12 @@ func dockerGet(ctx context.Context, client *http.Client, target string) ([]byte,
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDockerResponseBytes))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("docker api %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("docker api %s: %s", resp.Status, truncateRunes(strings.TrimSpace(string(body)), 256))
 	}
 
 	return body, nil

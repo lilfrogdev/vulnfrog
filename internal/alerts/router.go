@@ -9,6 +9,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -39,12 +40,11 @@ type Router struct {
 
 func NewRouter(st store.Store, httpClient *http.Client) *Router {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second, Transport: defaultAlertTransport()}
+		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, nil)
 	}
 	return &Router{
 		st:         st,
 		httpClient: httpClient,
-		smtpSend:   defaultSMTPSend,
 		now:        time.Now,
 	}
 }

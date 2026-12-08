@@ -121,7 +121,8 @@ history, logs, and committed files.
 terminal client. It signs in with the OAuth 2.1 device flow (or `--key` for CI),
 uses the authenticated REST API, saves config at `~/.config/vulnfrog/config.yaml`
 with `0600` permissions, supports a global `--workspace <id|name>` flag, and
-supports `--json` on read commands:
+supports `--json` on read commands. `vulnfrog hub init` and `vulnfrog join`
+prompt for passwords with a no-echo TTY read when the value is omitted:
 
 ```bash
 vulnfrog serve --config /etc/vulnfrog/hub.yaml     # run the hub server
@@ -130,7 +131,9 @@ vulnfrog hub key create --name ci-read --scopes read
 vulnfrog hub workspace create --name staging --slug staging
 vulnfrog hub auth approve <USER-CODE>              # headless device approval
 vulnfrog login https://vulnfrog.example.com        # OAuth 2.1 device flow
-vulnfrog status
+vulnfrog status                                    # includes agent version drift
+vulnfrog hosts --filter drift                      # hosts behind the hub version
+vulnfrog-agent upgrade --version latest            # opt-in verified self-upgrade
 vulnfrog workspace list
 vulnfrog workspace use production
 vulnfrog role list
@@ -156,6 +159,24 @@ vulnfrog wakeup create --name soc --type openclaw --target-url https://openclaw.
   --repeat-mode once
 vulnfrog report --out report.html
 ```
+
+**Version drift and agent upgrades.** `vulnfrog status` compares each host's
+reported `agent_version` with the hub version and prints `Version Drift` when
+they differ; `vulnfrog hosts --filter drift` lists only drifted hosts. Upgrade
+with `vulnfrog-agent upgrade` (`--version latest` or `vX.Y.Z`, optional
+`--download-url`, `--sha256`, `--dry-run`). It verifies the SHA-256 digest and
+the ELF/Mach-O magic before atomically replacing the binary; a mismatch leaves
+the old binary in place. Never mass-upgrade production hosts without explicit
+approval, and verify the new version on the next heartbeat/snapshot. The
+invariant matrix and fixed counterexamples are in
+[`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
+
+**Rate limits.** The hub applies universal tiered token buckets before routing,
+including `/mcp`. A `429` includes `Retry-After`; successful responses include
+`X-RateLimit-Limit` and `X-RateLimit-Remaining`. Back off for the advertised
+seconds instead of retrying immediately. Auth, pairing, public, agent, and API
+tiers are configurable under `hub.rate_limit`; forwarding headers are honored
+only from `trusted_proxies`.
 
 The legacy `vulnfrog-hub` name still routes through the same binary via
 `argv[0]`. For CI or a machine without browser access, save a scoped key instead
@@ -203,14 +224,14 @@ model to agents.
 | `get_fim_status` | `fim:read` | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
 | `get_runtime_summary` | `runtime:read` | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
 | `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
-| `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?` |
+| `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?`, `ttl_minutes?` |
 | `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
 | `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
 | `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, runtime allowlist, default triage prompt, and canary trap paths | none |
 | `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
-| `list_pending_pairings` | `hosts:read` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
+| `list_pending_pairings` | `hosts:enroll` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
 | `approve_pairing` | `hosts:enroll` | Approve a zero-secret pairing request and register the host in the calling workspace | `code` (`PAIR-XXXX` or pairing ID) |
 | `reject_pairing` | `hosts:enroll` | Reject a pending pairing request | `code` |
 | `list_wakeups` | `alerts:read` | List OpenClaw, Hermes, and agent-webhook wakeups with secrets masked | none |
@@ -543,8 +564,9 @@ Onboard hosts with one of two gold-standard modes:
 
 - **Zero-secret pairing (default).** Ask the operator to run
   `vulnfrog-agent pair --hub <url> --state-file <path>` on the host. The agent
-  prints a `PAIR-XXXX` code and polls. Call `list_pending_pairings` to show the
-  queue, then `approve_pairing` (or `reject_pairing`) with the code. Approving
+  prints a `PAIR-XXXX` code and polls. Call `list_pending_pairings` (requires
+  `hosts:enroll`, not `hosts:read`) to show the queue, then `approve_pairing` (or
+  `reject_pairing`) with the code. Approving
   registers the host in the calling workspace and the agent writes a `0600`
   `vfa_` token. Pairing requests expire after 15 minutes. The operator can do
   the same from the CLI with `vulnfrog enroll pending|approve|reject`.

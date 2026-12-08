@@ -629,3 +629,71 @@ func TestRenderPOAMCSVNeutralizesFormulas(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeCSVCellInvisibleFormulaPrefixes(t *testing.T) {
+	attacks := []string{
+		`=HYPERLINK("http://evil","x")`,
+		` =HYPERLINK("http://evil","x")`,
+		"\u00a0=cmd|' /C calc'!A0",
+		"\u200b+1+1",
+		"\n=SUM(A1:A2)",
+		"\ufeff=cmd",
+		"=cmd",
+		"+1+1",
+		"-2+3",
+		"@SUM(A1:A2)",
+		"\t=cmd",
+		"\r=cmd",
+		"\v=cmd",
+		"\f=cmd",
+	}
+	for _, attack := range attacks {
+		got := sanitizeCSVCell(attack)
+		if !strings.HasPrefix(got, "'") {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want formula prefix", attack, got)
+			continue
+		}
+		if strings.TrimPrefix(got, "'") != attack {
+			t.Errorf("sanitizeCSVCell(%q) mangled payload: %q", attack, got)
+		}
+	}
+
+	for _, benign := range []string{"", "prod-host", "Audit rules", "CVE-2024-1234", "a=b"} {
+		if got := sanitizeCSVCell(benign); got != benign {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want unchanged", benign, got)
+		}
+	}
+}
+
+func TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip(t *testing.T) {
+	hostname := "\u00a0=cmd|' /C calc'!A0"
+	rows := []models.ComplianceSLAItem{{
+		POAMID:        "=POAM-1",
+		Controls:      []string{"+SC-7"},
+		Title:         " =HYPERLINK(\"http://evil\",\"x\")",
+		Hostname:      hostname,
+		Severity:      models.SeverityHigh,
+		FirstSeenAt:   testNow,
+		SLADueAt:      testNow.Add(30 * 24 * time.Hour),
+		SLAStatus:     models.SLAStatusOnTrack,
+		Status:        models.FindingStatusOpen,
+		Remediation:   "\u200b+1+1",
+		DeviationNote: "\n=SUM(A1:A2)",
+	}}
+	var buf bytes.Buffer
+	if err := RenderPOAMCSV(&buf, rows); err != nil {
+		t.Fatalf("render csv: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("parse csv: err=%v rows=%d", err, len(records))
+	}
+	for _, idx := range []int{0, 1, 2, 3, 10, 11} {
+		if !strings.HasPrefix(records[1][idx], "'") {
+			t.Errorf("column %d = %q, want formula prefix", idx, records[1][idx])
+		}
+	}
+	if strings.TrimPrefix(records[1][3], "'") != hostname {
+		t.Errorf("hostname payload mangled: %q", records[1][3])
+	}
+}

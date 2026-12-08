@@ -1,0 +1,255 @@
+# Vulnfrog v0.10.0 Security Audit
+
+**Audit date:** 2026-12-08
+**Audited release:** `v0.10.0` (`internal/version.Version`)
+**Baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
+**Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
+**Scope:** hub (`cmd/vulnfrog`), agent (`cmd/agent`), REST/MCP/OAuth, SQLite schema,
+alert and wakeup egress, collector and log-store boundaries, CI gates.
+
+This document records what was verified in the code and test suite, the
+counterexamples fixed for v0.10.0, the de-duplication work, and the remaining
+gaps. It is intentionally specific: every file, symbol, and test named here was
+checked against the v0.10.0 tree.
+
+---
+
+## 1. Executive summary and architecture baseline
+
+v0.10.0 preserves four non-negotiable architectural properties introduced in the
+two-binary refactor:
+
+| Property | Verified evidence |
+| --- | --- |
+| **2-binary, pure-Go, headless hub + agent** | `cmd/vulnfrog` is the CLI and `vulnfrog serve` hub; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the hub (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
+| **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
+| **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v7 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+
+### Schema v7 surface
+
+`migrations.go` contains migrations 1–7. The resulting tables are:
+`workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
+`snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
+`alert_events`, `inventory_packages`, `inventory_containers`,
+`inventory_services`, `posture_history`, `workspace_roles`,
+`workspace_members`, `workspace_invites`, `oauth_clients`, `oauth_auth_codes`,
+`oauth_device_codes`, `oauth_tokens`, `host_pairings`, `agent_wakeups`, and
+`wakeup_events`. Migration 7 adds `oauth_tokens.family_id` and
+`oauth_tokens.auth_code_hash` plus their indexes. JSON columns in these tables
+hold structured posture payloads (snapshot facts, finding evidence, inventory
+metadata), not raw log, runtime-event, or audit streams.
+
+### Reproducing the baseline checks
+
+```bash
+CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
+CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
+
+CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent \
+  | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog'
+# no output = isolation holds
+
+grep -Ei 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' \
+  internal/store/sqlite/migrations.go
+# no output = no raw event tables
+
+make build-linux
+wc -c bin/vulnfrog-linux-amd64 bin/vulnfrog-agent-linux-amd64
+```
+
+---
+
+## 2. Formal invariant verification matrix
+
+All sub-properties below are **Verified**: enforcement code paths and regression tests have been inspected and pass under pure-Go FIPS 140-3 (`CGO_ENABLED=0 GOFIPS140=v1.0.0`), strict FIPS 140-only runtime (`GODEBUG=fips140=only`), and `-race` (`CGO_ENABLED=1`).
+
+### I1. Tenant and workspace isolation
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| API keys are bound to exactly one workspace | `auth.(*LocalAdminAuth).VerifyAPIKey` returns a `Principal` with `AllWorkspaces: false`; `ResolvePrincipalWorkspace` rejects a different target workspace. `handleCreateAPIKey` rejects requested scopes above the caller's permissions. | `internal/auth.TestAPIKeys`, `TestAPIKeyPermissions`, `TestAuthenticateRequestSeparation`; `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching`; `internal/api.TestWorkspaceAdminCannotEscalatePrivileges` |
+| Pinned OAuth tokens cannot cross workspaces | `VerifyOAuthToken` pins `Principal.WorkspaceID`; `ResolvePrincipalWorkspace` returns `ErrForbidden` when `AllWorkspaces` is false and the target differs. | `internal/auth.TestOAuthTokenPinnedWorkspace`; `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching` |
+| Multi-workspace OAuth tokens resolve membership per request | `ResolvePrincipalWorkspace` re-loads `GetWorkspaceMember` and intersects `member.Permissions` with `p.TokenPermissions`. | `internal/auth.TestOAuthTokenMultiWorkspace`; `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching`; `internal/api.TestWorkspaceCRUDAndIsolation` |
+| MCP `workspace` argument cannot escape the token | `mcp.(*Server).callTool` peeks the `workspace` argument and calls `auth.ResolvePrincipalWorkspace` before permission checks. Only `list_workspaces` omits the argument, enforced by the tools schema. | `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching`, `TestOAuthTokenAccessAndWorkspaceTools`, `TestInitializeAndToolsList` |
+| `host move` requires target-workspace permission and moves data atomically | `api.(*Server).handleMoveHost` resolves the target with `ResolvePrincipalWorkspace` and requires `hosts:move`; `sqlite.(*SQLiteStore).MoveHost` moves the host plus snapshots, findings, drift, inventory, alert events, and suppressions in one transaction. | `internal/api.TestHostMoveAcrossWorkspaces`, `TestMoveHostUnknownTargetWorkspaceIsForbidden`; `internal/store/sqlite.TestMoveHostTransfersData` |
+| Pairings are visible only to their bound workspace | `api.pairingVisibleTo` exposes pending pairings only when unbound or bound to the caller; finished pairings require an exact workspace match. `handleListPairings` filters every row. `ApproveHostPairing` rejects rebinding a pairing already bound elsewhere. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization`; `internal/store/sqlite.TestApproveHostPairingRejectsWorkspaceRebind` |
+| MCP `list_pending_pairings` is aligned with the REST permission | The tool is registered with `perm: models.PermHostsEnroll`; REST `GET /api/v1/pairings` uses `withPerm(models.PermHostsEnroll, ...)`. A `hosts:read` key is rejected. | `internal/mcp.TestPairingTools`, `TestEveryPermissionGatedToolRequiresItsPermission`; `internal/api.TestPairingAuthorization` |
+| Parquet paths cannot traverse out of the workspace root | `logstore.validateWorkspaceID` requires `^[a-zA-Z0-9_-]+$` and rejects `""`, `.`, and `..`; every `Append`, `Query`, and `Stats` call validates first. Partition names are parsed as dates and files must end in `.parquet`. | `internal/logstore.TestParquetStoreRejectsInvalidWorkspaceID`, `TestParquetStoreRoundTripIsolationAndFilters`, `TestParquetStoreSkipsCorruptPartitionFiles` |
+| S3 keys reuse the validated local path | `S3ParquetStore.Append` delegates to `s.local.appendAndListFiles`, then builds the key from the validated workspace ID and `filepath.Base(file.Path)`. | `internal/logstore.TestS3ParquetStoreUploadsSignedPartitions`, `TestS3ParquetStoreValidationAndDefaults` |
+| ClickHouse queries are parameterized | `ClickHouseStore.Query` binds `{ws:String}`, `{limit:UInt32}`, `{host_id:String}`, `{q:String}`, etc. through `param_*` URL values; no query value is string-concatenated. | `internal/logstore.TestClickHouseAppendQueryStatsAndInjectionSafety`, `TestClickHouseValidation` |
+| Agent tokens are host-bound and rejected by user/MCP auth | `VerifyAgentToken` looks up `GetHostByAgentTokenHash` and returns `Kind: PrincipalAgent`; `withAgent` requires that kind. `mcp.(*Server).authenticate` explicitly rejects agent principals. | `internal/auth.TestAgentTokenVerification`, `TestAuthenticateRequestSeparation`; `internal/api.TestAgentCannotForgeAuditSource`; `internal/mcp.TestRejectsUnauthenticatedAndAgentTokens` |
+
+### I2. RBAC privilege-escalation ceiling
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| Role create/update cannot grant permissions the caller lacks | `api.callerCanGrantPermissions` gates `handleCreateRole` and `handleUpdateRole`; `models.NormalizePermissions` rejects unknown permissions; system role names are reserved. | `internal/api.TestWorkspaceAdminCannotEscalatePrivileges`, `TestCustomRoleCRUD`; `internal/store/sqlite.TestWorkspaceRoleCRUD` |
+| Member `set-role` cannot promote above the caller | `handleUpdateMember` resolves the role and calls `callerCanGrantPermissions` before `UpsertWorkspaceMember`. | `internal/api.TestWorkspaceAdminCannotEscalatePrivileges`, `TestCustomRoleCRUD` |
+| Invite create cannot mint a role above the caller | `handleCreateInvite` resolves the role and applies `callerCanGrantPermissions`; `CreateWorkspaceInvite` also verifies the role belongs to the workspace. | `internal/api.TestWorkspaceInviteFlowAndPermissions`, `TestWorkspaceAdminCannotEscalatePrivileges`; `internal/store/sqlite.TestCreateWorkspaceInviteRejectsForeignRole` |
+| Invite accept cannot swap the role | `acceptInvite` re-loads the invite role; `AcceptWorkspaceInvite` requires `inviteRole == roleID` inside the transaction. | `internal/store/sqlite.TestAcceptWorkspaceInviteAtomicity`; `internal/api.TestWorkspaceInviteFlowAndPermissions` |
+| Key create cannot mint permissions above the caller | `handleCreateAPIKey` checks `models.PermissionsForScopes(targetScopes)` with `callerCanGrantPermissions`. | `internal/api.TestWorkspaceAdminCannotEscalatePrivileges`; `cmd/vulnfrog.TestKeyCreateScopedKey`, `TestKeyCreateRejectsInvalidScopesWithoutCreatingDatabase` |
+| OAuth issuance clamps requested scope to the user's actual role | `handleOAuthAuthorizePost` and `handleOAuthDeviceApprove` compute `perms = models.IntersectPermissions(s.oauthEffectivePermissions(...), requested)` before storing the code/device approval. | `internal/api.TestOAuthViewerCannotEscalateToAdminScope`, `TestOAuthAuthorizationCodePKCEFlow`, `TestOAuthDeviceFlow`; `internal/auth.TestOAuthTokenPinnedWorkspace`, `internal/mcp.TestOAuthTokenAccessAndWorkspaceTools` |
+| OAuth verification re-intersects token permissions with current membership | `VerifyOAuthToken` intersects `member.Permissions` with `tok.Permissions`; workspace-less tokens intersect the selected workspace. | `internal/auth.TestOAuthTokenPinnedWorkspace`, `TestOAuthTokenMultiWorkspace`, `TestWakeupTokenAuthentication` |
+| Workspace creation has an owner-level permission ceiling | `POST /api/v1/workspaces` requires `workspace:manage` **and** `handleCreateWorkspace` calls `callerCanGrantPermissions(p, models.AllPermissions())`, so a custom role holding only `workspace:manage` cannot create a workspace and become Owner. | `internal/api.TestWorkspaceManageOnlyRoleCannotCreateWorkspace`, `TestWorkspaceCreateAndList` |
+| System roles are immutable | `handleUpdateRole` rejects `existing.IsSystem`; `UpdateWorkspaceRole` and `DeleteWorkspaceRole` return `store.ErrSystemRole`; system role names are reserved on create/update. | `internal/api.TestCustomRoleCRUD`; `internal/store/sqlite.TestWorkspaceRoleCRUD` |
+| Last-owner protection | `UpsertWorkspaceMember` and `DeleteWorkspaceMember` return `store.ErrLastOwner`; `acceptInvite` refuses to demote the last owner; `DeleteWorkspace` refuses `ErrLastWorkspace`. | `internal/store/sqlite.TestWorkspaceMembersAndGuards`, `TestDeleteWorkspaceMemberRevokesPinnedTokens`; `internal/api.TestCustomRoleCRUD`, `TestLastOwnerInviteAcceptDoesNotBurnInvite` |
+
+### I3. Auth, OAuth 2.1, and pairing concurrency / state machines
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| Auth codes are validated before consume, then exchanged atomically | `oauthTokenAuthorizationCode` checks `UsedAt`, expiry, client, redirect URI, and PKCE before calling `ExchangeOAuthAuthCode`, which atomically executes `UPDATE oauth_auth_codes ... WHERE used_at IS NULL` (`RowsAffected == 1`) and `INSERT INTO oauth_tokens` in one SQLite transaction. A bad PKCE verifier does not burn the code. | `internal/api.TestOAuthBadPKCEDoesNotBurnAuthCode`, `TestOAuthConcurrentAuthCodeExchangeSucceedsOnce`; `internal/store/sqlite.TestGetOAuthAuthCodeReadDoesNotConsume`, `TestOAuthFlowSingleUseAndTokens` |
+| Auth-code replay revokes tokens minted from that code | On `UsedAt != nil` beyond `oauthReplayGrace` (with matching `client_id`), `revokeOAuthCodeTokens` calls `RevokeOAuthTokensByAuthCodeHash` and writes an audit record scoped to `ac.WorkspaceID`; migration 7 adds `auth_code_hash`. Concurrent losers fail cleanly without revoking the winner's token. | `internal/api.TestOAuthAuthCodeReplayRevokesMintedTokens`, `TestOAuthConcurrentAuthCodeExchangeSucceedsOnce`; `internal/store/sqlite.TestRevokeOAuthTokensByAuthCodeHash` |
+| Refresh rotation is single-use and reuses revoke the whole family | `oauthTokenRefresh` rejects a revoked token and calls `RevokeOAuthTokenFamily`; a successful refresh revokes the old row and mints a new pair with the same `FamilyID`. Migration 7 adds `family_id` and backfills pre-upgrade refresh-bearing rows. | `internal/api.TestOAuthRefreshReuseRevokesTokenFamily`; `internal/store/sqlite.TestRevokeOAuthTokenFamilyIsolatesFamilies`, `TestOAuthFlowSingleUseAndTokens` |
+| Invite acceptance is one transaction, including role match, last-owner guard, and expiry | `sqlite.(*SQLiteStore).AcceptWorkspaceInvite` reads the invite, checks `accepted_at`, workspace, expiry, `inviteRole == roleID`, and `ErrLastOwner` protection, claims the invite with a conditional update, verifies role/user existence, and upserts membership in one transaction. | `internal/store/sqlite.TestAcceptWorkspaceInviteAtomicity`; `internal/api.TestLastOwnerInviteAcceptDoesNotBurnInvite`, `TestWorkspaceInviteFlowAndPermissions` |
+| Pairing poll delivers exactly one agent token | `handlePairPoll` issues a token, upserts the host, then `ConsumeHostPairing` performs a conditional `UPDATE ... WHERE status = approved AND secret_hash = ?`; a losing concurrent poll deletes its orphan host and returns `410`. | `internal/api.TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestHostPairingEndToEnd`, `TestHostPairingRejectionAndPollSecret`; `internal/store/sqlite.TestHostPairingLifecycle` |
+| Wakeup MCP tokens are read-only and hard-capped at 15 minutes | `auth.MaxWakeupTokenTTL = 15 * time.Minute`; `MintWakeupMCPToken` clamps, and `VerifyOAuthToken` rejects a token whose `ExpiresAt - CreatedAt` exceeds the cap and intersects permissions with `models.ReadOnlyPermissions()`. | `internal/auth.TestMintWakeupMCPToken`, `TestWakeupTokenAuthentication`, `TestWakeupTokenRejectsExcessiveLifetime`; `internal/mcp.TestWakeupMCPTokenIsReadOnly` |
+| OAuth/invite CSRF is session-bound and fail-closed on device approval | `issueCSRFToken` signs the nonce bound to the pending or current session cookie hash; `verifyCSRFToken` requires the cookie and form token to match and verifies the signature. Device approval requires an explicit `approve`/`deny` decision and sets the session cookie only after validation passes. | `internal/api.TestOAuthCSRFIsRequired`, `TestOAuthDeviceApproveRequiresExplicitDecision`, `TestInviteAcceptancePage` |
+| JSON auth endpoints reject simple-request CSRF | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login, before body decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
+| Argon2id work is concurrency-capped across login, setup, and invite acceptance | `argonMaxConcurrent = 8`, `acquireArgonSlot` enforces a 2-second wait and returns `auth.ErrAuthBusy` in `Login`, `AuthenticateCredentials`, `SetupAdmin`, `CreateUserWithPassword`, and `VerifyPasswordContext`; handlers map `ErrAuthBusy` to `429` with `Retry-After: 2`. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`, `TestPasswordHashing` |
+| Universal tiered rate limiting with verified-principal isolation | `rateLimitMiddleware` wraps the entire mux across 5 tiers (`auth`, `pairing`, `public`, `agent`, `api`); unverified/forged `Authorization` headers and cookies always fall back to the single per-IP bucket (zero bypass or bucket spray); verified principals on `agent`/`api` get isolated buckets behind an outer 4x per-IP NAT ceiling; `429` carries `Retry-After` and every response carries `X-RateLimit-Limit` / `X-RateLimit-Remaining`. | `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders`, `TestClassifyRateLimitTierCoversRoutes`, `TestRateLimitForgedCredentialsCannotBypassIPLimit`, `TestRateLimitVerifiedPrincipalsGetIndependentBuckets`, `TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer`, `TestRateLimitBucketMapIsBounded`, `TestHandlerAppliesRateLimitMiddleware` |
+| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/hub.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/hub.go` (`runAuthArtifactPruner`) |
+
+### I4. SSRF, injection, XSS, and DoS resilience
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| One egress policy with DNS-rebinding-safe IP pinning | `netutil.EgressPolicy.DialContext` resolves the host, rejects any blocked candidate, dials a pinned IP, and `dialPinned` re-checks `conn.RemoteAddr()` after connect. | `internal/netutil.TestDialContextBlocksMetadata`, `TestEgressPolicyIsBlockedAddr`, `TestStrictPublicBlocksLoopback`, `TestDefaultWebhookAllowsLoopback` |
+| IPv4-mapped IPv6 and zone identifiers are normalized | `ParseAddr` strips brackets and `%zone` and calls `Unmap()`; `IsBlockedMetadataAddr` uses `WithZone("").Unmap()`. | `internal/netutil.TestParseAddr`, `TestIsBlockedMetadataAddr`, `TestValidateURL` (mapped IPv6, zone IPv6, NAT64) |
+| Metadata, Azure VIP, multicast, broadcast, and link-local targets are blocked | `metadataAddrSet` and `IsBlockedMetadataAddr` cover `169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `192.0.0.192`, `168.63.129.16`, `fd00:ec2::254`, and `fd20:ce::254`, plus unspecified/link-local/multicast/broadcast. | `internal/netutil.TestIsBlockedMetadataAddr`, `TestIsBlockedMetadataHost`; `internal/wakeups.TestValidateWakeupRejectsExtendedMetadataTargets` |
+| Redirects are not followed by default and are revalidated when enabled | `EgressPolicy.Client` sets `CheckRedirect` to `http.ErrUseLastResponse` when `FollowRedirects` is false; otherwise it re-runs `ValidateURL` and stops after 5 redirects. | `internal/netutil.TestClientRedirects`, `TestFollowRedirectsRevalidatesTarget`; `internal/alerts.TestAlertRedirectToMetadataNotFollowed`; `internal/wakeups.TestDefaultClientDoesNotFollowRedirects` |
+| Environment proxies cannot bypass the policy | `Transport` sets `Proxy = nil` unless `ProxyFromEnv` is explicitly true; `DefaultWebhookEgressPolicy` sets `ProxyFromEnv: false`. | `internal/netutil.TestTransportPreservesDefaults` |
+| Alerts, wakeups, and declarative config all use the policy | `alerts.ValidateChannelConfig` (wired into both REST and MCP save paths), `alerts.postRaw` / notifier constructors, `wakeups.validateTargetURL` / `Dispatcher`, and `config/declarative.go` all call `netutil.DefaultWebhookEgressPolicy().ValidateURL` or `.Client`. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestValidateChannelConfigRejectsMetadataEgress`; `internal/mcp.TestUpsertAlertChannelRejectsMetadataURL`; `internal/wakeups.TestValidateWakeup`, `TestValidateWakeupRejectsExtendedMetadataTargets`; `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress` |
+| SMTP has a context-aware deadline | `alerts.sendSMTPContext` dials with context, applies a 10-second (or caller) deadline, and closes the connection on context cancellation. | `internal/alerts.TestSMTPSendHonorsCanceledContext` |
+| POA&M CSV neutralizes formula injection, including invisible prefixes | `compliance.sanitizeCSVCell` trims Unicode space, ZWSP, BOM, and controls before checking `= + - @`, tab, CR, LF, VT, FF, and prefixes the original value with `'`. | `internal/compliance.TestRenderPOAMCSVNeutralizesFormulas`, `TestSanitizeCSVCellInvisibleFormulaPrefixes`, `TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip` |
+| OAuth pages and reports are XSS-safe | `internal/api/oauth_templates.go` uses `html/template` and sets `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`. `cmd/vulnfrog/report.go` uses `html/template`, emits no external URLs, and escapes injected payloads. | `internal/api.TestOAuthAuthorizeRejectsInvalidClientOrRedirect`, `TestOAuthCSRFIsRequired`; `cmd/vulnfrog.TestReportHTML`, `TestReportTemplateCaseInsensitiveFamilyStatus` |
+| Compressed and decompressed bodies are capped | `api.readMaybeGzipJSON` applies `http.MaxBytesReader` to the compressed body and a separate `io.LimitReader` to the gzip stream; logs and runtime ingest share the helper. | `internal/api.TestRuntimeCompressedBodyOverLimit`, `TestAgentLogsRejectsOversizedAndUnauthenticated` |
+| Server-side snapshot package cardinality is capped | `handleIngestSnapshot` rejects more than 10,000 packages or 10,000 container packages with `413`. | `internal/api.TestIngestSnapshotRejectsOversizedPackageLists` |
+| OSV, EPSS, behavioral, and rate-limiter caches are bounded | `OSVClient` uses `osvMaxCacheEntries` and `evictCacheLocked`; `TriageEngine` uses `maxEPSSCacheEntries`; `BehavioralEngine` prunes idle hosts and caps alert maps; `rateLimiter.makeRoom` sweeps/evicts above `max_buckets`. | `internal/analyzer.TestOSVCachesStayBoundedUnderHighCardinality`, `TestOSVCacheSweepsExpiredBeforeEvictingLive`, `TestTriageEPSSCacheStaysBounded`; `internal/ebpf.TestBehavioralEngineBoundedHosts`, `TestCapAlertTimesEvictsOldest`, `TestBehavioralEngineEventsCapped`; `internal/api.TestRateLimitBucketMapIsBounded` |
+| Arbitrary CVE IDs cannot amplify EPSS requests | `triage.cveIDPattern` requires `^CVE-\d{4}-\d{4,}$` before `fetchEPSS`; invalid IDs return without a request. | `internal/analyzer.TestTriageEPSSRejectsInvalidCVEIDs` |
+
+### I5. Agent read-only and lightweight guarantees
+
+| Sub-property | Enforcement | Regression tests / gates |
+| --- | --- | --- |
+| Writes are limited to the agent state directory | The binary's default `--state-file` is `/var/lib/vulnfrog/agent.token`; the shipped unit overrides it to `/var/lib/vulnfrog-agent/agent.token`. `saveAgentToken` creates a temp file beside it, `0600`, fsync, and atomic rename. The log cursor defaults to the same directory. The unit sets `StateDirectory=vulnfrog-agent`, `StateDirectoryMode=0750`, `ReadWritePaths=/var/lib/vulnfrog-agent`, and `ProtectSystem=strict`. | `deploy/systemd/vulnfrog-agent.service`; `cmd/agent.TestAgentTokenStateRoundTrip`, `TestLoadAgentTokenMissing`, `TestCollectAndShipLogsPersistsCursorOnSuccess`; code inspection of `saveAgentToken` |
+| Upgrade is opt-in and cannot install an unverified or partial binary | `vulnfrog-agent upgrade` is an explicit subcommand (no timer). `runUpgrade` rejects non-loopback plaintext `http://` unless `--sha256` is explicitly provided, blocks HTTPS→HTTP redirect downgrades, requires a SHA-256 digest from `SHA256SUMS` or `--sha256`, caps downloads at 128 MiB, verifies ELF/Mach-O magic, fsyncs, sets `chmod 0755` only after verification passes, and atomically renames. `--dry-run` stops before replacement. | `cmd/agent.TestUpgradeReplacesTargetAtomically`, `TestUpgradeChecksumMismatchLeavesTargetUntouched`, `TestUpgradeRejectsInvalidBinaryMagic`, `TestUpgradeDryRunLeavesTargetUntouched`, `TestUpgradeExplicitSHA256WithoutSumsEndpoint`, `TestUpgradePlaintextHTTPPolicy`, `TestUpgradeClientBlocksHTTPSDowngrade` |
+| `/etc/shadow` hashes and private keys never enter output | `CountEmptyPasswordAccounts` reads `/etc/shadow` only to count entries with an empty password field and retains no usernames or hashes. No collector emits private key material; TLS collection parses certificate metadata only, and FIM stores SHA-256 and metadata only. | `internal/collectors.TestCountEmptyPasswordAccounts`, `TestCollectFIMPathsHashesWithoutContents`, `TestCollectFIMPathsMaxSize` |
+| Collector subprocesses cannot inherit `VULNFROG_*` secrets | `collectors.safeCommandEnv` drops `VULNFROG_*` (case-insensitive) and resets `PATH` to `/usr/sbin:/usr/bin:/sbin:/bin`; `commandContext` resolves binaries from safe directories. | `internal/collectors.TestSafeCommandEnvStripsVulnfrogSecrets`, `TestRunCommandCappedCapsOutput` |
+| Collector stdout, Docker, TLS, and FIM reads are bounded | `runCommandCapped` uses `maxCommandOutputBytes` (4 MiB); Docker uses `maxDockerResponseBytes` (4 MiB); TLS cert reads use `maxTLSCertBytes` (256 KiB) and `maxTLSCertFiles` (128); FIM hashing stops at `MaxFIMFileSize` (4 MiB). | `internal/collectors.TestRunCommandCappedCapsOutput`, `TestCappedBufferTruncationTrimsToStanzaBoundary`, `TestParseProcessListCaps`, `TestCollectFIMPathsMaxSize` |
+| Log collection is bounded and time-limited by the agent | `CollectLogs` defaults to 512 KiB and 200 events per pass; `collectAndShipLogs` wraps it in `context.WithTimeout(ctx, 15*time.Second)`. | `internal/collectors.TestCollectLogsMaxBytesBound`, `TestCollectLogsMaxEventsBound`, `TestCollectLogsOversizedLineAdvances`; timeout is code-inspected in `cmd/agent/main.go` |
+| The agent links no hub, SQLite, or control-plane package | `go list -deps ./cmd/agent` is clean; CI enforces it. | `.github/workflows/ci.yml` "Agent dependency isolation" step |
+
+---
+
+## 3. Counterexamples discovered and fixed in v0.10.0
+
+All fixes below are present in the v0.10.0 tree and covered by the listed tests.
+
+| ID | Invariant | Severity | Counterexample / vulnerability | Fix location | Proof test |
+| --- | --- | --- | --- | --- | --- |
+| C-01 | I1 | High | A caller with `hosts:read` could list pending pairings bound to another workspace, harvesting host metadata and pairing codes. | `api.pairingVisibleTo`; `handleListPairings` filters by caller workspace; `handleApprovePairing` / `handleRejectPairing` return `404` for a foreign-bound pairing. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization` |
+| C-02 | I1 | High | MCP `list_pending_pairings` was readable with `hosts:read`, while REST listing required `hosts:enroll`. | Tool registration in `internal/mcp/server.go` now uses `perm: models.PermHostsEnroll`; REST route already used `withPerm(models.PermHostsEnroll, ...)`. | `internal/mcp.TestPairingTools`, `TestEveryPermissionGatedToolRequiresItsPermission` |
+| C-03 | I1 | High | Approving an already workspace-bound pairing from a different workspace could rebind or disclose it. | `handleApprovePairing` rejects `existing.WorkspaceID != targetWSID` with `404`; `sqlite.(*SQLiteStore).ApproveHostPairing` returns `ErrConflict` on a workspace change; `ConsumeHostPairing` requires the approved secret and status. | `internal/store/sqlite.TestApproveHostPairingRejectsWorkspaceRebind`; `internal/api.TestWorkspaceBoundPairingIsolationAndSingleConsume` |
+| C-04 | I1 | Medium | Unknown target workspaces in `host move` produced different responses than known-but-forbidden ones, creating a workspace-existence oracle. | `handleMoveHost` returns `403` for both `store.ErrNotFound` and authorization failure; `handleApprovePairing` returns `403` for an unknown target workspace. | `internal/api.TestMoveHostUnknownTargetWorkspaceIsForbidden` |
+| C-05 | I2 | Critical | A custom role holding only `workspace:manage` could create a workspace; creation assigned the caller the Owner role, escalating to every permission. | `handleCreateWorkspace` requires `callerCanGrantPermissions(p, models.AllPermissions())` in addition to the route's `workspace:manage` check. | `internal/api.TestWorkspaceManageOnlyRoleCannotCreateWorkspace` |
+| C-06 | I2 | High | OAuth consent issued the client's requested scopes without clamping to the user's actual role, allowing a viewer to obtain admin-scoped tokens. | `handleOAuthAuthorizePost` and `handleOAuthDeviceApprove` intersect requested permissions with `oauthEffectivePermissions`; `VerifyOAuthToken` intersects again with current membership. | `internal/api.TestOAuthViewerCannotEscalateToAdminScope`, `TestOAuthAuthorizationCodePKCEFlow`, `TestOAuthDeviceFlow`; `internal/auth.TestOAuthTokenPinnedWorkspace`, `TestOAuthTokenMultiWorkspace` |
+| C-07 | I3 | High | Refresh-token reuse revoked only the reused row, leaving sibling tokens from the same authorization alive. | `oauthTokenRefresh` calls `RevokeOAuthTokenFamily` on reuse; migration 7 adds `family_id`; `mintOAuthToken` reuses the family ID on rotation. | `internal/api.TestOAuthRefreshReuseRevokesTokenFamily`; `internal/store/sqlite.TestRevokeOAuthTokenFamilyIsolatesFamilies` |
+| C-08 | I3 | High | Authorization codes were consumed before full validation, so a malformed or wrong-PKCE request could burn a valid code (DoS). Replayed codes also left previously minted tokens valid. | `oauthTokenAuthorizationCode` validates `UsedAt`, expiry, client, redirect URI, and PKCE before atomic `ExchangeOAuthAuthCode` (single transaction consume + token insert); replays beyond `oauthReplayGrace` call `RevokeOAuthTokensByAuthCodeHash` and audit under `ac.WorkspaceID`; migration 7 adds `auth_code_hash`. | `internal/api.TestOAuthBadPKCEDoesNotBurnAuthCode`, `TestOAuthAuthCodeReplayRevokesMintedTokens`, `TestOAuthConcurrentAuthCodeExchangeSucceedsOnce`; `internal/store/sqlite.TestRevokeOAuthTokensByAuthCodeHash` |
+| C-09 | I3 | High | Invite accept/revoke had a TOCTOU window: an invite could be read, revoked, then accepted, and the accepted role could differ from the invited role. | `AcceptWorkspaceInvite` reads the invite, checks accepted/expiry/workspace/role, conditionally claims it, verifies role and user, and upserts membership in one transaction. | `internal/store/sqlite.TestAcceptWorkspaceInviteAtomicity`; `internal/api.TestRevokedInviteLeavesNoMembership`, `TestLastOwnerInviteAcceptDoesNotBurnInvite` |
+| C-10 | I3 | High | JSON auth endpoints accepted browser simple requests (`text/plain`, form encodings), enabling cross-site login/setup attempts. | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login before decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
+| C-11 | I3 | High | OAuth consent/device CSRF tokens were valid independent of the session, and an empty device decision could be treated as approval. | `csrfSignedValue` binds the nonce to the pending/current session cookie hash; `handleOAuthDeviceApprove` requires an explicit `approve` or `deny`. | `internal/api.TestOAuthCSRFIsRequired`, `TestOAuthDeviceApproveRequiresExplicitDecision` |
+| C-12 | I3 | High | Unauthenticated login attempts could trigger unlimited 64 MiB Argon2id hashes, exhausting memory. | `acquireArgonSlot` caps Argon2 work at 8 concurrent operations with a bounded wait; `rateLimitMiddleware` adds a universal auth tier (`20/min`, burst `10`) and returns `429` + `Retry-After` on saturation. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`; `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders` |
+| C-13 | I4 | Critical | Alert channels accepted metadata/link-local targets and followed redirects; SMTP dialing ignored context cancellation. | Notifier constructors and `ValidateChannelConfig` use `netutil.DefaultWebhookEgressPolicy().ValidateURL`; the client blocks redirects by default; `sendSMTPContext` applies a context deadline and closes on cancel. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestAlertRedirectToMetadataNotFollowed`, `TestSMTPSendHonorsCanceledContext` |
+| C-14 | I4 | High | Declarative config validated only literal host strings, missing IPv4-mapped IPv6 and link-local metadata targets; alert-channel URLs were not uniformly checked. | `validateDeclarativeTargetURL` and `validateDeclarativeAlertChannel` call the unified `EgressPolicy.ValidateURL`; `ParseAddr` unmaps and strips zones. | `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress`, `TestReconcileDeclarativeRejectsMaskedAlertSecrets` |
+| C-15 | I4 | High | Wakeup egress could inherit `HTTP_PROXY`/`HTTPS_PROXY` and bypass IP checks; multicast, broadcast, and the Azure metadata VIP (`168.63.129.16`) were not blocked. | `DefaultWebhookEgressPolicy` sets `ProxyFromEnv: false`; `Transport` leaves `Proxy` nil; `IsBlockedMetadataAddr` covers Azure VIP, multicast, broadcast, and link-local. | `internal/netutil.TestTransportPreservesDefaults`, `TestEgressPolicyIsBlockedAddr`; `internal/wakeups.TestValidateWakeupRejectsExtendedMetadataTargets`, `TestDefaultClientDoesNotFollowRedirects` |
+| C-16 | I4 | Medium | OSV and EPSS caches grew without bound, and arbitrary strings could be sent as EPSS CVE IDs, amplifying outbound requests. | `osvCacheLimit` / `evictCacheLocked`, `epssCacheLimit`, and `triage.cveIDPattern` before `fetchEPSS`. | `internal/analyzer.TestOSVCachesStayBoundedUnderHighCardinality`, `TestOSVCacheSweepsExpiredBeforeEvictingLive`, `TestTriageEPSSCacheStaysBounded`, `TestTriageEPSSRejectsInvalidCVEIDs` |
+| C-17 | I4 | Medium | A snapshot could contain an unbounded package or container-package list, driving CPU and memory during analysis. | `handleIngestSnapshot` returns `413` above 10,000 packages and 10,000 container packages. | `internal/api.TestIngestSnapshotRejectsOversizedPackageLists` |
+| C-18 | I4 | Medium | POA&M CSV cells beginning with `=`, `+`, `-`, or `@` could execute spreadsheet formulas; leading spaces, NBSP, ZWSP, BOM, and control characters bypassed byte-0 checks. | `compliance.sanitizeCSVCell` trims invisible prefixes before checking formula starters and prefixes the original value with `'`. | `internal/compliance.TestRenderPOAMCSVNeutralizesFormulas`, `TestSanitizeCSVCellInvisibleFormulaPrefixes`, `TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip` |
+| C-19 | I5 | High | Collector subprocesses inherited `VULNFROG_*` secrets (including agent and enrollment tokens); Docker/TLS/command reads could grow unbounded; `CollectLogs` had no deadline. | `safeCommandEnv` strips `VULNFROG_*`; `runCommandCapped`, `maxDockerResponseBytes`, `maxTLSCertBytes`, and `MaxFIMFileSize` cap reads; `collectAndShipLogs` wraps collection in a 15-second context. | `internal/collectors.TestSafeCommandEnvStripsVulnfrogSecrets`, `TestRunCommandCappedCapsOutput`, `TestCollectLogsMaxBytesBound`, `TestCollectLogsMaxEventsBound`; timeout is code-inspected |
+
+---
+
+## 4. Code de-duplications and binary size accounting
+
+### Unified modules
+
+| Unified module | Replaced / now shared by | Notes |
+| --- | --- | --- |
+| `internal/netutil/ip.go` | IP classifiers previously duplicated in `internal/ebpf` (`IsPublicIP`), `internal/collectors` (`IsPublicBind`), `internal/analyzer` (`isLoopbackHost`), and `cmd/vulnfrog/format.go` (`classifyIP`). Adds `ParseAddr`, metadata checks, `ParseTrustedProxies`, and `ClientIP`. | Thin wrappers remain where an exported API is part of a package contract. |
+| `internal/netutil/ssrf.go` | `internal/alerts`, `internal/wakeups`, `internal/config/declarative`. | One `EgressPolicy` with DNS pinning, post-connect `RemoteAddr` verification, redirect policy, and proxy policy. |
+| `internal/secret/secret.go` | Secret masking/merging and URL sanitization in alerts, wakeups, and declarative config. | Centralizes `Mask`, `IsMasked`, `MaskMap`, `MergeMasked`, `HasUnresolved`, and `SanitizeURLSecrets`. |
+| `internal/api/ratelimit.go` | Replaces the ad-hoc pairing limiter with a universal tiered token-bucket limiter. | Five tiers, bounded bucket map, trusted-proxy-aware client IP, standard headers. |
+| `internal/api/body.go` | Shared gzip/JSON body limits (`readMaybeGzipJSON`), scheme parsing (`requestScheme`), and post-ingest fan-out (`afterFindingsPersisted`). | Used by snapshot/log/runtime ingest and install/root URL generation. |
+
+### Binary sizes (`linux/amd64`, unified FIPS build)
+
+Built with the `Makefile` `build-linux` flags: `CGO_ENABLED=0`,
+`GOFIPS140=v1.0.0`, `-trimpath -buildvcs=false -ldflags "-s -w"`.
+
+| Artifact | v0.9.0 baseline | v0.10.0 current | Delta |
+| --- | ---: | ---: | ---: |
+| `vulnfrog-linux-amd64` | 26,206,370 bytes (~24.99 MiB) | 26,325,154 bytes (~25.11 MiB) | +118,784 bytes (+116 KiB) |
+| `vulnfrog-agent-linux-amd64` | 8,630,434 bytes (~8.23 MiB) | 8,675,490 bytes (~8.27 MiB) | +45,056 bytes (+44 KiB) |
+
+The v0.10.0 bytes were measured from `bin/` after `make clean && make build-linux`; the v0.9.0
+bytes are the recorded baseline from commit `850e50c`.
+
+---
+
+## 5. Residual risks and known gaps
+
+**G1 — rate limits are per process.** `rateLimiter` keeps buckets in memory.
+Multiple hub replicas behind a load balancer do not share counters; use sticky
+sessions, a shared edge limiter, or a single hub process when strict global
+limits are required.
+
+**G2 — webhook policy allows loopback and private targets by default.**
+`DefaultWebhookEgressPolicy` is intentionally permissive for self-hosted
+webhooks, while still blocking metadata, link-local, multicast, broadcast, and
+redirect-based bypasses. Operators who need public-only egress should use
+`StrictPublicEgressPolicy` in code or restrict destinations at the network edge;
+there is no hub YAML switch for strict egress yet.
+
+**G3 — S3 endpoints may use plain HTTP.** `NewS3ParquetStore` accepts `http://`
+for MinIO and local test endpoints. Production deployments should use HTTPS;
+the SigV4 uploader does not enforce TLS.
+
+**G4 — `CollectLogs` timeout is caller-supplied.** The agent wraps collection in
+15 seconds, but `collectors.CollectLogs` itself honors only the passed context.
+Any new caller must supply a deadline.
+
+**G5 — upgrade `--insecure` exists.** `vulnfrog-agent upgrade --insecure` skips
+TLS verification for the download. SHA-256 and binary-magic checks still run, but
+the flag is intended only for controlled mirrors with an explicit `--sha256`.
+
+---
+
+## 6. Test and gate index
+
+Run the full suite with:
+
+```bash
+CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
+CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
+```
+
+The most relevant packages for this audit:
+
+- `internal/netutil` — IP parsing, metadata blocking, trusted proxies, egress client.
+- `internal/secret` — masking, merging, URL sanitization.
+- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps.
+- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap.
+- `internal/store/sqlite` — migrations, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
+- `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets.
+- `internal/config` — declarative SSRF and secret-mask validation.
+- `internal/analyzer`, `internal/ebpf` — bounded caches and behavioral state.
+- `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds.
+- `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
+- `cmd/vulnfrog` — password prompt, version drift, report escaping.
+- `internal/compliance` — POA&M CSV formula neutralization.
+- `internal/mcp` — 32-tool permission matrix, workspace isolation, wakeup token read-only.
+- `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.

@@ -573,6 +573,101 @@ func (s *SQLiteStore) MarkWorkspaceInviteAccepted(ctx context.Context, inviteID,
 	return store.ErrConflict
 }
 
+// AcceptWorkspaceInvite claims the invite and inserts the member in one transaction.
+func (s *SQLiteStore) AcceptWorkspaceInvite(ctx context.Context, inviteID, workspaceID, userID, roleID string, acceptedAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var inviteWorkspace, inviteRole, expiresRaw string
+	var acceptedRaw sql.NullString
+	err = tx.QueryRowContext(ctx,
+		`SELECT workspace_id, role_id, accepted_at, expires_at FROM workspace_invites WHERE id = ?`, inviteID).
+		Scan(&inviteWorkspace, &inviteRole, &acceptedRaw, &expiresRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if acceptedRaw.Valid {
+		return store.ErrConflict
+	}
+	if inviteWorkspace != workspaceID {
+		return store.ErrNotFound
+	}
+	if !parseTime(expiresRaw).After(acceptedAt.UTC()) {
+		return store.ErrConflict
+	}
+	if inviteRole != roleID {
+		return store.ErrConflict
+	}
+
+	var currentRoleName string
+	err = tx.QueryRowContext(ctx,
+		`SELECT wr.name FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).Scan(&currentRoleName)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if currentRoleName == models.SystemRoleOwner {
+		var newRoleName string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT name FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&newRoleName); err != nil {
+			return err
+		}
+		if newRoleName != models.SystemRoleOwner {
+			var owners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+				 WHERE wm.workspace_id = ? AND wr.name = ?`, workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+				return err
+			}
+			if owners <= 1 {
+				return store.ErrLastOwner
+			}
+		}
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE workspace_invites SET accepted_at = ?, accepted_by = ? WHERE id = ? AND workspace_id = ? AND accepted_at IS NULL`,
+		formatTime(acceptedAt), userID, inviteID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return store.ErrConflict
+	}
+
+	var roleExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&roleExists); err != nil {
+		return err
+	}
+	if roleExists == 0 {
+		return store.ErrNotFound
+	}
+
+	var userExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&userExists); err != nil {
+		return err
+	}
+	if userExists == 0 {
+		return store.ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
+		workspaceID, userID, roleID, formatTime(acceptedAt)); err != nil {
+		return mapConflict(err)
+	}
+	return tx.Commit()
+}
+
 func scanWorkspaceRole(row rowScanner) (models.WorkspaceRole, error) {
 	var role models.WorkspaceRole
 	var perms, createdAt, updatedAt string

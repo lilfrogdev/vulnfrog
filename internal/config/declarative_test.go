@@ -626,3 +626,109 @@ func TestReconcileDeclarativeInvalidRepeatMode(t *testing.T) {
 		t.Fatalf("error = %v, want invalid repeat_mode error", err)
 	}
 }
+
+func TestReconcileDeclarativeRejectsMappedMetadataEgress(t *testing.T) {
+	const mapped = "http://[::ffff:169.254.169.254]/"
+	cases := map[string]DeclarativeConfig{
+		"wakeup": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "Bad",
+				TargetType: "hermes",
+				Config:     map[string]string{"url": mapped},
+			}},
+		},
+		"webhook": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:   "Hook",
+				Type:   "webhook",
+				Config: map[string]string{"url": mapped},
+			}},
+		},
+		"discord": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:   "Discord",
+				Type:   "discord",
+				Config: map[string]string{"webhook_url": mapped},
+			}},
+		},
+		"telegram": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:   "Telegram",
+				Type:   "telegram",
+				Config: map[string]string{"bot_token": "t", "chat_id": "1", "api_base": mapped},
+			}},
+		},
+		"pagerduty": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:   "PagerDuty",
+				Type:   "pagerduty",
+				Config: map[string]string{"routing_key": "rk", "endpoint": mapped},
+			}},
+		},
+	}
+	for name, decl := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openDeclarativeStore(t)
+			if _, err := ReconcileDeclarative(context.Background(), st, decl); err == nil {
+				t.Fatal("expected metadata egress rejection")
+			}
+		})
+	}
+}
+
+func TestReconcileDeclarativeRejectsMaskedAlertSecrets(t *testing.T) {
+	st := openDeclarativeStore(t)
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "PagerDuty",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": "********"},
+		}},
+	}
+	_, err := ReconcileDeclarative(context.Background(), st, decl)
+	if err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("error = %v, want unresolved masked secret", err)
+	}
+}
+
+func TestReconcileDeclarativeRejectsMaskedWakeupSecrets(t *testing.T) {
+	st := openDeclarativeStore(t)
+	decl := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Masked",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": "****oken"},
+		}},
+	}
+	_, err := ReconcileDeclarative(context.Background(), st, decl)
+	if err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("error = %v, want unresolved masked secret", err)
+	}
+}
+
+func TestMergePreservingDeclarativeSecretsSentinels(t *testing.T) {
+	existing := map[string]string{
+		"routing_key": "real-routing-key",
+		"secret":      "real-secret",
+		"token":       "real-token",
+	}
+	merged := mergePreservingDeclarativeSecrets(map[string]string{
+		"routing_key": "",
+		"secret":      "********",
+		"token":       "****oken",
+	}, existing)
+	if merged["routing_key"] != "real-routing-key" {
+		t.Errorf("routing_key = %q, want preserved", merged["routing_key"])
+	}
+	if merged["secret"] != "real-secret" {
+		t.Errorf("secret = %q, want preserved", merged["secret"])
+	}
+	if merged["token"] != "real-token" {
+		t.Errorf("token = %q, want preserved", merged["token"])
+	}
+
+	cleared := mergePreservingDeclarativeSecrets(map[string]string{"url": ""}, map[string]string{"url": "https://old.example"})
+	if cleared["url"] != "" {
+		t.Errorf("non-secret url = %q, want cleared", cleared["url"])
+	}
+}

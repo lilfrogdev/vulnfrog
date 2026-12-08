@@ -82,14 +82,16 @@ func ParseRpmQuery(output string) []models.PackageInfo {
 	return packages
 }
 
+const maxPackageListBytes = 8 << 20
+
 func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
-	if out, err := commandContext(ctx, "dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxPackageListBytes, "dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n"); err == nil {
 		return ParseDpkgQuery(string(out)), nil
 	}
-	if out, err := commandContext(ctx, "apk", "info", "-v").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxPackageListBytes, "apk", "info", "-v"); err == nil {
 		return ParseApkList(string(out)), nil
 	}
-	if out, err := commandContext(ctx, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n").Output(); err == nil {
+	if out, err := runCommandCapped(ctx, maxPackageListBytes, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"); err == nil {
 		return ParseRpmQuery(string(out)), nil
 	}
 	return []models.PackageInfo{}, nil

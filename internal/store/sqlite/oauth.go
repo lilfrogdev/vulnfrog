@@ -18,7 +18,7 @@ const oauthAuthCodeColumns = `code_hash, client_id, user_id, workspace_id, redir
 
 const oauthDeviceCodeColumns = `device_code_hash, user_code, client_id, scope, workspace_id, user_id, permissions_json, status, interval_seconds, expires_at, created_at`
 
-const oauthTokenColumns = `id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at`
+const oauthTokenColumns = `id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash`
 
 func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuthClient) error {
 	if client.CreatedAt.IsZero() {
@@ -58,6 +58,19 @@ func (s *SQLiteStore) CreateOAuthAuthCode(ctx context.Context, code models.OAuth
 		code.CodeHash, code.ClientID, code.UserID, code.WorkspaceID, code.RedirectURI, code.Scope, encodeStrings(code.Permissions),
 		code.CodeChallenge, code.CodeChallengeMethod, formatTime(code.ExpiresAt), timePtrParam(code.UsedAt), formatTime(code.CreatedAt))
 	return mapConflict(err)
+}
+
+func (s *SQLiteStore) GetOAuthAuthCode(ctx context.Context, codeHash string) (*models.OAuthAuthCode, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+oauthAuthCodeColumns+` FROM oauth_auth_codes WHERE code_hash = ?`, codeHash)
+	code, err := scanOAuthAuthCode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &code, nil
 }
 
 func (s *SQLiteStore) ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error) {
@@ -218,6 +231,41 @@ func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash
 }
 
 func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error {
+	return insertOAuthToken(ctx, s.db, tok)
+}
+
+// ExchangeOAuthAuthCode claims the code and inserts its token in one transaction.
+func (s *SQLiteStore) ExchangeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
+		formatTime(usedAt), codeHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return store.ErrConflict
+	}
+	if err := insertOAuthToken(ctx, tx, tok); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type tokenExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertOAuthToken(ctx context.Context, db tokenExecer, tok models.OAuthToken) error {
 	if tok.ID == "" {
 		tok.ID = id.New("otok")
 	}
@@ -232,10 +280,11 @@ func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToke
 	if strings.TrimSpace(tok.UserID) != "" {
 		userID = tok.UserID
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := db.ExecContext(ctx,
+		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tok.ID, tok.TokenHash, refreshHash, tok.ClientID, userID, tok.WorkspaceID, tok.Scope, encodeStrings(tok.Permissions),
-		formatTime(tok.ExpiresAt), timePtrParam(tok.RefreshExpiresAt), timePtrParam(tok.RevokedAt), formatTime(tok.CreatedAt), timePtrParam(tok.LastUsedAt))
+		formatTime(tok.ExpiresAt), timePtrParam(tok.RefreshExpiresAt), timePtrParam(tok.RevokedAt), formatTime(tok.CreatedAt), timePtrParam(tok.LastUsedAt),
+		tok.FamilyID, tok.AuthCodeHash)
 	return mapConflict(err)
 }
 
@@ -266,6 +315,57 @@ func (s *SQLiteStore) RevokeOAuthTokenByHash(ctx context.Context, hash string, r
 		`UPDATE oauth_tokens SET revoked_at = ? WHERE (token_hash = ? OR refresh_token_hash = ?) AND revoked_at IS NULL`,
 		formatTime(revokedAt), hash, hash)
 	return notFoundIfEmpty(res, err)
+}
+
+func (s *SQLiteStore) RevokeOAuthTokenFamily(ctx context.Context, familyID string, revokedAt time.Time) error {
+	if strings.TrimSpace(familyID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL`,
+		formatTime(revokedAt), familyID)
+	return err
+}
+
+func (s *SQLiteStore) RevokeOAuthTokensByAuthCodeHash(ctx context.Context, authCodeHash string, revokedAt time.Time) error {
+	if strings.TrimSpace(authCodeHash) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE auth_code_hash = ? AND revoked_at IS NULL`,
+		formatTime(revokedAt), authCodeHash)
+	return err
+}
+
+// Keep recently revoked tokens so refresh-token reuse detection still works.
+const oauthRevokedRetention = 7 * 24 * time.Hour
+
+func (s *SQLiteStore) PruneExpiredOAuthArtifacts(ctx context.Context, now time.Time) error {
+	now = now.UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_device_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
+		formatTime(now.Add(-oauthRevokedRetention))); err != nil {
+		return err
+	}
+	expiredBefore := formatTime(now.Add(-oauthRevokedRetention))
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM oauth_tokens WHERE (refresh_expires_at IS NULL AND expires_at < ?) OR (refresh_expires_at IS NOT NULL AND refresh_expires_at < ?)`,
+		expiredBefore, expiredBefore); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func tokenOrNotFound(row *sql.Row) (*models.OAuthToken, error) {
@@ -325,7 +425,7 @@ func scanOAuthToken(row rowScanner) (models.OAuthToken, error) {
 	var perms, expiresAt, createdAt string
 	var refreshExpires, revokedAt, lastUsed sql.NullString
 	if err := row.Scan(&t.ID, &t.TokenHash, &refresh, &t.ClientID, &userID, &t.WorkspaceID, &t.Scope, &perms,
-		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed); err != nil {
+		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed, &t.FamilyID, &t.AuthCodeHash); err != nil {
 		return t, err
 	}
 	if refresh.Valid {

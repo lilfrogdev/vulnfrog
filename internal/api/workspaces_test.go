@@ -2,9 +2,11 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 type workspaceJSON struct {
@@ -837,4 +840,68 @@ func TestHostMoveAcrossWorkspaces(t *testing.T) {
 		"target_workspace_id": wsA,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusNotFound)
+}
+
+func TestWorkspaceManageOnlyRoleCannotCreateWorkspace(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Manage Only", "manage-only")
+	env.createRole(t, wsA, "manager", []string{models.PermWorkspaceManage})
+	manager, _ := env.createWorkspaceUser(t, wsA, "manager@example.com", "manager", "supersecret")
+
+	resp := env.wsRequest(manager, http.MethodPost, "/api/v1/workspaces", map[string]string{
+		"name": "Escalated",
+		"slug": "escalated",
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+}
+
+func TestRevokedInviteLeavesNoMembership(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Revoked Invite", "revoked-invite")
+
+	var created struct {
+		Invite   inviteJSON `json:"invite"`
+		RawToken string     `json:"raw_token"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "revoked@example.com",
+		"role_name": models.SystemRoleMember,
+	}, "", wsA, &created)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.wsRequest(env.client, http.MethodDelete, "/api/v1/invites/"+created.Invite.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	resp = env.wsRequest(newJarClient(t), http.MethodPost, "/api/v1/invites/accept", map[string]any{
+		"token":    created.RawToken,
+		"password": "supersecret",
+	}, "", "", nil)
+	requireStatus(t, resp, http.StatusNotFound)
+
+	ctx := context.Background()
+	members, err := env.store.ListWorkspaceMembers(ctx, wsA)
+	if err != nil {
+		t.Fatalf("list members: %v", err)
+	}
+	for _, member := range members {
+		if member.Email == "revoked@example.com" {
+			t.Fatalf("revoked invite created a member row: %+v", member)
+		}
+	}
+	if _, err := env.store.GetUserByEmailGlobal(ctx, "revoked@example.com"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revoked invite created a user: %v", err)
+	}
+}
+
+func TestMoveHostUnknownTargetWorkspaceIsForbidden(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	hostID, _ := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/hosts/"+hostID+"/move", map[string]any{
+		"target_workspace_id": "ws_missing",
+	}, "", nil)
+	requireStatus(t, resp, http.StatusForbidden)
 }

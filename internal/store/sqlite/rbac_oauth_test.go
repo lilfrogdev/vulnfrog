@@ -709,3 +709,342 @@ func TestDeleteWorkspaceMemberRevokesPinnedTokens(t *testing.T) {
 		t.Fatalf("other-workspace token = %+v, %v, want not revoked", otherTok, err)
 	}
 }
+
+func TestRevokeOAuthTokenFamilyIsolatesFamilies(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC()
+
+	for _, tok := range []models.OAuthToken{
+		{ID: "tok_a1", TokenHash: "a1-access", FamilyID: "fam_a", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_a2", TokenHash: "a2-access", FamilyID: "fam_a", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_b1", TokenHash: "b1-access", FamilyID: "fam_b", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_free", TokenHash: "free-access", ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := s.CreateOAuthToken(ctx, tok); err != nil {
+			t.Fatalf("create token %s: %v", tok.ID, err)
+		}
+	}
+
+	if err := s.RevokeOAuthTokenFamily(ctx, "fam_a", now); err != nil {
+		t.Fatalf("revoke family: %v", err)
+	}
+	for _, hash := range []string{"a1-access", "a2-access"} {
+		tok, err := s.GetOAuthTokenByAccessHash(ctx, hash)
+		if err != nil || tok.RevokedAt == nil {
+			t.Fatalf("family a token %s = %+v, %v, want revoked", hash, tok, err)
+		}
+	}
+	for _, hash := range []string{"b1-access", "free-access"} {
+		tok, err := s.GetOAuthTokenByAccessHash(ctx, hash)
+		if err != nil || tok.RevokedAt != nil {
+			t.Fatalf("unrelated token %s = %+v, %v, want active", hash, tok, err)
+		}
+	}
+
+	if err := s.RevokeOAuthTokenFamily(ctx, "  ", now); err != nil {
+		t.Fatalf("blank family should be a no-op: %v", err)
+	}
+}
+
+func TestRevokeOAuthTokensByAuthCodeHash(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC()
+
+	for _, tok := range []models.OAuthToken{
+		{ID: "tok_ac1", TokenHash: "ac1-access", AuthCodeHash: "code-hash-1", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_ac2", TokenHash: "ac2-access", AuthCodeHash: "code-hash-1", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_ac3", TokenHash: "ac3-access", AuthCodeHash: "code-hash-2", ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := s.CreateOAuthToken(ctx, tok); err != nil {
+			t.Fatalf("create token %s: %v", tok.ID, err)
+		}
+	}
+
+	if err := s.RevokeOAuthTokensByAuthCodeHash(ctx, "code-hash-1", now); err != nil {
+		t.Fatalf("revoke by auth code hash: %v", err)
+	}
+	for _, hash := range []string{"ac1-access", "ac2-access"} {
+		tok, err := s.GetOAuthTokenByAccessHash(ctx, hash)
+		if err != nil || tok.RevokedAt == nil {
+			t.Fatalf("replayed-code token %s = %+v, %v, want revoked", hash, tok, err)
+		}
+	}
+	other, err := s.GetOAuthTokenByAccessHash(ctx, "ac3-access")
+	if err != nil || other.RevokedAt != nil {
+		t.Fatalf("unrelated code token = %+v, %v, want active", other, err)
+	}
+
+	if err := s.RevokeOAuthTokensByAuthCodeHash(ctx, "", now); err != nil {
+		t.Fatalf("blank auth code hash should be a no-op: %v", err)
+	}
+}
+
+func TestGetOAuthAuthCodeReadDoesNotConsume(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC()
+	mustUser(t, s, ws, "usr_peek", "peek@example.com")
+
+	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+		CodeHash: "peek-hash", ClientID: "client_peek", UserID: "usr_peek", WorkspaceID: ws,
+		RedirectURI: "http://localhost/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("create auth code: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		code, err := s.GetOAuthAuthCode(ctx, "peek-hash")
+		if err != nil {
+			t.Fatalf("peek %d: %v", i, err)
+		}
+		if code.UsedAt != nil {
+			t.Fatalf("peek %d consumed the code: %+v", i, code)
+		}
+	}
+
+	consumed, err := s.ConsumeOAuthAuthCode(ctx, "peek-hash", now)
+	if err != nil || consumed.UsedAt == nil {
+		t.Fatalf("consume after peek = %+v, %v", consumed, err)
+	}
+	if _, err := s.ConsumeOAuthAuthCode(ctx, "peek-hash", now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second consume error = %v, want ErrConflict", err)
+	}
+	replayed, err := s.GetOAuthAuthCode(ctx, "peek-hash")
+	if err != nil || replayed.UsedAt == nil {
+		t.Fatalf("replay peek = %+v, %v, want used_at visible for replay detection", replayed, err)
+	}
+	if _, err := s.GetOAuthAuthCode(ctx, "peek-missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing code error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestAcceptWorkspaceInviteAtomicity(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	memberRole := mustRoleID(t, s, ws, models.SystemRoleMember)
+	ownerRole := mustRoleID(t, s, ws, models.SystemRoleOwner)
+	now := time.Now().UTC()
+
+	for _, userID := range []string{"usr_accept", "usr_escalate", "usr_deleted", "usr_expired"} {
+		mustUser(t, s, ws, userID, userID+"@example.com")
+	}
+
+	newInvite := func(hash string, roleID string, expiresAt time.Time) string {
+		t.Helper()
+		if err := s.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+			WorkspaceID: ws, Email: "invitee@example.com", RoleID: roleID,
+			TokenHash: hash, TokenPrefix: "vf_inv", ExpiresAt: expiresAt,
+		}); err != nil {
+			t.Fatalf("create invite %s: %v", hash, err)
+		}
+		inv, err := s.GetWorkspaceInviteByHash(ctx, hash)
+		if err != nil {
+			t.Fatalf("get invite %s: %v", hash, err)
+		}
+		return inv.ID
+	}
+
+	inviteID := newInvite("accept-hash", memberRole, now.Add(time.Hour))
+	if err := s.AcceptWorkspaceInvite(ctx, inviteID, ws, "usr_accept", memberRole, now); err != nil {
+		t.Fatalf("accept invite: %v", err)
+	}
+	member, err := s.GetWorkspaceMember(ctx, ws, "usr_accept")
+	if err != nil || member.RoleID != memberRole {
+		t.Fatalf("accepted member = %+v, %v", member, err)
+	}
+	accepted, err := s.GetWorkspaceInviteByHash(ctx, "accept-hash")
+	if err != nil || accepted.AcceptedAt == nil || accepted.AcceptedBy != "usr_accept" {
+		t.Fatalf("accepted invite record = %+v, %v", accepted, err)
+	}
+	if err := s.AcceptWorkspaceInvite(ctx, inviteID, ws, "usr_accept", memberRole, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second accept error = %v, want ErrConflict", err)
+	}
+
+	escalateID := newInvite("escalate-hash", memberRole, now.Add(time.Hour))
+	if err := s.AcceptWorkspaceInvite(ctx, escalateID, ws, "usr_escalate", ownerRole, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("role-swapped accept error = %v, want ErrConflict", err)
+	}
+	if _, err := s.GetWorkspaceMember(ctx, ws, "usr_escalate"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("role-swapped accept created a member: %v", err)
+	}
+	unchanged, err := s.GetWorkspaceInviteByHash(ctx, "escalate-hash")
+	if err != nil || unchanged.AcceptedAt != nil {
+		t.Fatalf("rejected accept mutated invite = %+v, %v", unchanged, err)
+	}
+
+	deletedID := newInvite("deleted-hash", memberRole, now.Add(time.Hour))
+	if err := s.DeleteWorkspaceInvite(ctx, ws, deletedID); err != nil {
+		t.Fatalf("delete invite: %v", err)
+	}
+	if err := s.AcceptWorkspaceInvite(ctx, deletedID, ws, "usr_deleted", memberRole, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("accept deleted invite error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetWorkspaceMember(ctx, ws, "usr_deleted"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted invite created a member: %v", err)
+	}
+
+	expiredID := newInvite("expired-hash", memberRole, now.Add(-time.Minute))
+	if err := s.AcceptWorkspaceInvite(ctx, expiredID, ws, "usr_expired", memberRole, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("accept expired invite error = %v, want ErrConflict", err)
+	}
+	if _, err := s.GetWorkspaceMember(ctx, ws, "usr_expired"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired invite created a member: %v", err)
+	}
+
+	const otherWS = "ws_other_accept"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: otherWS, Name: "Other"}); err != nil {
+		t.Fatalf("ensure other workspace: %v", err)
+	}
+	otherInviteID := newInvite("other-ws-hash", memberRole, now.Add(time.Hour))
+	if err := s.AcceptWorkspaceInvite(ctx, otherInviteID, otherWS, "usr_accept", memberRole, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace accept error = %v, want ErrNotFound", err)
+	}
+
+	mustUser(t, s, ws, "usr_owner", "owner@example.com")
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_owner", ownerRole); err != nil {
+		t.Fatalf("add owner: %v", err)
+	}
+	demoteID := newInvite("demote-hash", memberRole, now.Add(time.Hour))
+	if err := s.AcceptWorkspaceInvite(ctx, demoteID, ws, "usr_owner", memberRole, now); !errors.Is(err, store.ErrLastOwner) {
+		t.Fatalf("last-owner demote error = %v, want ErrLastOwner", err)
+	}
+	owner, err := s.GetWorkspaceMember(ctx, ws, "usr_owner")
+	if err != nil || owner.RoleID != ownerRole {
+		t.Fatalf("last owner role after rejected accept = %+v, %v", owner, err)
+	}
+	unclaimed, err := s.GetWorkspaceInviteByHash(ctx, "demote-hash")
+	if err != nil || unclaimed.AcceptedAt != nil {
+		t.Fatalf("last-owner reject mutated invite = %+v, %v", unclaimed, err)
+	}
+
+	mustUser(t, s, ws, "usr_owner2", "owner2@example.com")
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_owner2", ownerRole); err != nil {
+		t.Fatalf("add second owner: %v", err)
+	}
+	if err := s.AcceptWorkspaceInvite(ctx, demoteID, ws, "usr_owner", memberRole, now); err != nil {
+		t.Fatalf("demote with another owner present: %v", err)
+	}
+}
+
+func TestExchangeOAuthAuthCodeIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC()
+	mustUser(t, s, ws, "usr_exchange", "exchange@example.com")
+
+	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+		CodeHash: "exchange-hash", ClientID: "c", UserID: "usr_exchange", WorkspaceID: ws,
+		RedirectURI: "http://localhost/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("create auth code: %v", err)
+	}
+
+	winner := models.OAuthToken{ID: "tok_winner", TokenHash: "winner-access", ClientID: "c", UserID: "usr_exchange", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour), FamilyID: "fam_1", AuthCodeHash: "exchange-hash"}
+	if err := s.ExchangeOAuthAuthCode(ctx, "exchange-hash", now, winner); err != nil {
+		t.Fatalf("exchange auth code: %v", err)
+	}
+	code, err := s.GetOAuthAuthCode(ctx, "exchange-hash")
+	if err != nil || code.UsedAt == nil {
+		t.Fatalf("exchanged code = %+v, %v, want used", code, err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "winner-access"); err != nil {
+		t.Fatalf("winner token missing: %v", err)
+	}
+
+	loser := models.OAuthToken{ID: "tok_loser", TokenHash: "loser-access", ClientID: "c", UserID: "usr_exchange", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}
+	if err := s.ExchangeOAuthAuthCode(ctx, "exchange-hash", now, loser); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("replayed exchange error = %v, want ErrConflict", err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "loser-access"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("losing exchange inserted a token: %v", err)
+	}
+	if err := s.ExchangeOAuthAuthCode(ctx, "missing-hash", now, loser); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("missing code exchange error = %v, want ErrConflict", err)
+	}
+}
+
+func TestPruneExpiredOAuthArtifacts(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC()
+	mustUser(t, s, ws, "usr_prune", "prune@example.com")
+
+	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+		CodeHash: "auth-expired", ClientID: "c", UserID: "usr_prune", WorkspaceID: ws,
+		RedirectURI: "http://localhost/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("create expired auth code: %v", err)
+	}
+	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+		CodeHash: "auth-active", ClientID: "c", UserID: "usr_prune", WorkspaceID: ws,
+		RedirectURI: "http://localhost/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create active auth code: %v", err)
+	}
+
+	for _, dc := range []models.OAuthDeviceCode{
+		{DeviceCodeHash: "device-expired", UserCode: "EXPR-0001", ClientID: "c", ExpiresAt: now.Add(-time.Hour)},
+		{DeviceCodeHash: "device-active", UserCode: "ACTV-0001", ClientID: "c", ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := s.CreateOAuthDeviceCode(ctx, dc); err != nil {
+			t.Fatalf("create device code %s: %v", dc.DeviceCodeHash, err)
+		}
+	}
+
+	oldRevoked := now.Add(-8 * 24 * time.Hour)
+	recentRevoked := now.Add(-24 * time.Hour)
+	oldRefreshExpiry := now.Add(-8 * 24 * time.Hour)
+	for _, tok := range []models.OAuthToken{
+		{ID: "tok_old", TokenHash: "old-access", RevokedAt: &oldRevoked, ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_recent", TokenHash: "recent-access", RevokedAt: &recentRevoked, ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_active", TokenHash: "active-access", ExpiresAt: now.Add(time.Hour)},
+		{ID: "tok_expired_access", TokenHash: "expired-access", ExpiresAt: now.Add(-8 * 24 * time.Hour)},
+		{ID: "tok_expired_refresh", TokenHash: "expired-refresh", ExpiresAt: now.Add(-time.Hour), RefreshExpiresAt: &oldRefreshExpiry},
+		{ID: "tok_recent_expiry", TokenHash: "recent-expiry", ExpiresAt: now.Add(-2 * time.Hour)},
+	} {
+		if err := s.CreateOAuthToken(ctx, tok); err != nil {
+			t.Fatalf("create token %s: %v", tok.ID, err)
+		}
+	}
+
+	if err := s.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+
+	if _, err := s.GetOAuthAuthCode(ctx, "auth-expired"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired auth code still present: %v", err)
+	}
+	if _, err := s.GetOAuthAuthCode(ctx, "auth-active"); err != nil {
+		t.Fatalf("active auth code pruned: %v", err)
+	}
+	if _, err := s.GetOAuthDeviceCodeByHash(ctx, "device-expired"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired device code still present: %v", err)
+	}
+	if _, err := s.GetOAuthDeviceCodeByHash(ctx, "device-active"); err != nil {
+		t.Fatalf("active device code pruned: %v", err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "old-access"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("long-revoked token still present: %v", err)
+	}
+	recent, err := s.GetOAuthTokenByAccessHash(ctx, "recent-access")
+	if err != nil || recent.RevokedAt == nil {
+		t.Fatalf("recently revoked token = %+v, %v, want retained for replay detection", recent, err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "active-access"); err != nil {
+		t.Fatalf("active token pruned: %v", err)
+	}
+	for _, hash := range []string{"expired-access", "expired-refresh"} {
+		if _, err := s.GetOAuthTokenByAccessHash(ctx, hash); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expired token %s still present: %v", hash, err)
+		}
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "recent-expiry"); err != nil {
+		t.Fatalf("recently expired access token pruned: %v", err)
+	}
+}
