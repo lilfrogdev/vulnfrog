@@ -335,6 +335,7 @@ type scanFlagValues struct {
 	stateFile    *string
 	enableEBPF   *bool
 	fimPaths     stringList
+	canaryPaths  stringList
 	tags         tagFlags
 }
 
@@ -354,6 +355,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&sv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
+	fs.Var(&sv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
 	fs.Var(&sv.tags, "tag", "host tag k=v (repeatable)")
 	return fs, sv
 }
@@ -374,6 +376,7 @@ func cmdScan(args []string) int {
 		return 1
 	}
 	overlayFlags(set, &cfg, *sv.hub, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
+	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
 	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
 	}
@@ -395,7 +398,7 @@ func cmdScan(args []string) int {
 		cfg.EBPFEnabled = *sv.enableEBPF
 	}
 	if cfg.EBPFEnabled {
-		sensor = ebpf.NewSensor(ebpf.SensorOptions{Enabled: true})
+		sensor = ebpf.NewSensor(ebpf.SensorOptions{Enabled: true, CanaryPaths: cfg.CanaryPaths})
 		if err := sensor.Start(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: ebpf sensor: %v\n", err)
 		}
@@ -506,6 +509,7 @@ type runFlagValues struct {
 	tlsPaths          stringList
 	tlsEndpoints      stringList
 	fimPaths          stringList
+	canaryPaths       stringList
 	enableLogs        *bool
 	logsInterval      *time.Duration
 	logCursor         *string
@@ -537,6 +541,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
+	fs.Var(&rv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
 	fs.Var(&rv.tags, "tag", "host tag k=v (repeatable)")
 	return fs, rv
 }
@@ -573,6 +578,7 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	if set["fim-paths"] || set["fim-path"] {
 		cfg.FIMPaths = []string(rv.fimPaths)
 	}
+	mergeCanaryPaths(cfg, set, rv.canaryPaths)
 	mergeTagFlags(cfg, &rv.tags)
 	if set["enable-logs"] {
 		cfg.LogsEnabled = *rv.enableLogs
@@ -616,7 +622,7 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	if cfg.LogsEnabled {
 		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
 	}
-	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled})
+	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled, CanaryPaths: cfg.CanaryPaths})
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
 	}
@@ -965,6 +971,13 @@ func (t *tagFlags) Set(value string) error {
 	}
 	t.values[key] = strings.TrimSpace(val)
 	return nil
+}
+
+func mergeCanaryPaths(cfg *config.AgentConfig, set map[string]bool, paths []string) {
+	if !set["canary-path"] || len(paths) == 0 {
+		return
+	}
+	cfg.CanaryPaths = ebpf.NormalizeCanaryPaths(append(append([]string(nil), cfg.CanaryPaths...), paths...))
 }
 
 func mergeTagFlags(cfg *config.AgentConfig, tags *tagFlags) {

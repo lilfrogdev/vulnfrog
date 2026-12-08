@@ -120,6 +120,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "workspace.create", "workspace", ws.ID, "success", "created workspace")
 	writeJSON(w, http.StatusCreated, map[string]any{"workspace": ws})
 }
 
@@ -150,6 +151,11 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 		}
 		return
 	}
+	auditWS := p.WorkspaceID
+	if target.ID == p.WorkspaceID {
+		auditWS = models.DefaultWorkspaceID
+	}
+	s.recordAudit(ctx, auditWS, p, "workspace.delete", "workspace", target.ID, "success", "deleted workspace")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -195,6 +201,7 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 	now := time.Now().UTC()
 	s.recordFleetPosture(ctx, p.WorkspaceID, now)
 	s.recordFleetPosture(ctx, target.ID, now)
+	s.recordAudit(ctx, p.WorkspaceID, p, "host.move", "host", hostID, "success", "moved host to another workspace")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"host_id":           hostID,
@@ -270,6 +277,7 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to create role")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "role.create", "role", role.ID, "success", "created role")
 	writeJSON(w, http.StatusCreated, map[string]any{"role": role})
 }
 
@@ -344,11 +352,13 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 		}
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "role.update", "role", updated.ID, "success", "updated role")
 	writeJSON(w, http.StatusOK, map[string]any{"role": updated})
 }
 
 func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteWorkspaceRole(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	roleID := r.PathValue("id")
+	err := s.store.DeleteWorkspaceRole(r.Context(), p.WorkspaceID, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -362,6 +372,7 @@ func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request, p *aut
 		}
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "role.delete", "role", roleID, "success", "deleted role")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -422,11 +433,13 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to load member")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "member.update", "member", userID, "success", "updated workspace member")
 	writeJSON(w, http.StatusOK, map[string]any{"member": member})
 }
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteWorkspaceMember(r.Context(), p.WorkspaceID, r.PathValue("user_id"))
+	userID := r.PathValue("user_id")
+	err := s.store.DeleteWorkspaceMember(r.Context(), p.WorkspaceID, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -438,6 +451,7 @@ func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request, p *a
 		}
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "member.delete", "member", userID, "success", "removed workspace member")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -523,6 +537,7 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	baseURL := s.effectiveBaseURL(r)
+	s.recordAudit(ctx, p.WorkspaceID, p, "invite.create", "invite", invite.ID, "success", "created workspace invite")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"invite":     invite,
 		"raw_token":  raw,
@@ -531,7 +546,8 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 }
 
 func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteWorkspaceInvite(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	inviteID := r.PathValue("id")
+	err := s.store.DeleteWorkspaceInvite(r.Context(), p.WorkspaceID, inviteID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "invite not found")
@@ -540,6 +556,7 @@ func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to delete invite")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "invite.revoke", "invite", inviteID, "success", "revoked workspace invite")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -560,6 +577,18 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	if msg != "" {
 		writeError(w, status, msg)
 		return
+	}
+	if result != nil {
+		if inv, err := s.store.GetWorkspaceInviteByHash(r.Context(), s.auth.HashToken(strings.TrimSpace(req.Token))); err == nil {
+			acceptedP := &auth.Principal{
+				Kind:        auth.PrincipalUser,
+				ID:          result.UserID,
+				UserID:      result.UserID,
+				Email:       result.Email,
+				WorkspaceID: result.Workspace.ID,
+			}
+			s.recordAudit(r.Context(), result.Workspace.ID, acceptedP, "invite.accept", "invite", inv.ID, "success", "accepted workspace invite")
+		}
 	}
 	writeJSON(w, status, result)
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -98,6 +99,7 @@ type WakeupUpsertRequest struct {
 	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
 	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
 	IncludeMCPToken bool              `json:"include_mcp_token"`
+	RepeatMode      string            `json:"repeat_mode,omitempty"`
 	Config          map[string]string `json:"config,omitempty"`
 }
 
@@ -110,7 +112,22 @@ type WakeupUpdateRequest struct {
 	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
 	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
 	IncludeMCPToken *bool             `json:"include_mcp_token,omitempty"`
+	RepeatMode      *string           `json:"repeat_mode,omitempty"`
 	Config          map[string]string `json:"config,omitempty"`
+}
+
+type PolicyUpdateRequest struct {
+	MinAlertSeverity     *string   `json:"min_alert_severity,omitempty"`
+	AlertCooldownMinutes *int      `json:"alert_cooldown_minutes,omitempty"`
+	CertWarnDays         *int      `json:"cert_warn_days,omitempty"`
+	CertHighDays         *int      `json:"cert_high_days,omitempty"`
+	HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins,omitempty"`
+	EnableOSV            *bool     `json:"enable_osv,omitempty"`
+	FedRAMPMode          *bool     `json:"fedramp_mode,omitempty"`
+	ComplianceBaseline   *string   `json:"compliance_baseline,omitempty"`
+	RuntimeAllowlist     *[]string `json:"runtime_allowlist,omitempty"`
+	DefaultTriagePrompt  *string   `json:"default_triage_prompt,omitempty"`
+	CanaryPaths          *[]string `json:"canary_paths,omitempty"`
 }
 
 type WakeupTestResponse struct {
@@ -185,7 +202,12 @@ func validateHubURL(raw string) error {
 
 func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		transport := &http.Transport{}
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = base.Clone()
+		}
+		transport.TLSClientConfig = netutil.ClientTLSConfig()
+		httpClient = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	}
 	return &hubClient{
 		baseURL:    normalizeHubURL(baseURL),
@@ -421,6 +443,46 @@ func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, sev
 	}
 	err := c.getJSON(ctx, "/api/v1/logs", params, &out, "")
 	return out, err
+}
+
+func (c *hubClient) CryptoPosture(ctx context.Context, host string) (models.CryptoPostureResponse, error) {
+	var out models.CryptoPostureResponse
+	params := url.Values{}
+	setQueryParam(params, "host", host)
+	err := c.getJSON(ctx, "/api/v1/crypto", params, &out, "")
+	return out, err
+}
+
+func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, since string, limit int) (models.LogQueryResult, error) {
+	var out models.LogQueryResult
+	params := url.Values{}
+	setQueryParam(params, "action", action)
+	setQueryParam(params, "actor", actor)
+	setQueryParam(params, "q", query)
+	setQueryParam(params, "since", since)
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	err := c.getJSON(ctx, "/api/v1/audit", params, &out, "")
+	return out, err
+}
+
+func (c *hubClient) GetPolicy(ctx context.Context) (models.Policy, error) {
+	var out struct {
+		Policy models.Policy `json:"policy"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/policy", nil, &out, ""); err != nil {
+		return models.Policy{}, err
+	}
+	return out.Policy, nil
+}
+
+func (c *hubClient) UpdatePolicy(ctx context.Context, req PolicyUpdateRequest) (models.Policy, error) {
+	data, err := c.do(ctx, http.MethodPut, "/api/v1/policy", nil, req, "")
+	if err != nil {
+		return models.Policy{}, err
+	}
+	return decodeObject[models.Policy](data, "policy")
 }
 
 func (c *hubClient) FIMStatus(ctx context.Context, hostID string) (models.FIMStatusResponse, error) {

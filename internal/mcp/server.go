@@ -34,6 +34,7 @@ const (
 	fimLdSoPreloadPath   = "/etc/ld.so.preload"
 	maxLogQueryLimit     = 500
 	defaultLogQueryLimit = 100
+	defaultAuditLimit    = 50
 	runtimeRecentCap     = 25
 )
 
@@ -62,6 +63,7 @@ type tool struct {
 	description string
 	inputSchema map[string]any
 	perm        string
+	anyPerms    []string
 	run         func(ctx context.Context, p *auth.Principal, args json.RawMessage) (any, error)
 }
 
@@ -213,12 +215,69 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 	if t.perm != "" && !effPrincipal.HasPermission(t.perm) {
 		return textResult(fmt.Sprintf("forbidden: missing permission %s", t.perm), true), nil
 	}
+	if len(t.anyPerms) > 0 {
+		allowed := false
+		for _, perm := range t.anyPerms {
+			if effPrincipal.HasPermission(perm) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return textResult(fmt.Sprintf("forbidden: missing permission %s", strings.Join(t.anyPerms, " or ")), true), nil
+		}
+	}
 
 	result, err := t.run(ctx, effPrincipal, params.Arguments)
 	if err != nil {
 		return textResult(err.Error(), true), nil
 	}
 	return textResultValue(result), nil
+}
+
+// recordAudit appends a governance audit event; it never records secrets.
+func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, resourceType, resourceID, outcome, message string) {
+	if s.logStore == nil || p == nil {
+		return
+	}
+	actor := "system"
+	switch {
+	case strings.TrimSpace(p.Email) != "":
+		actor = strings.TrimSpace(p.Email)
+	case strings.TrimSpace(p.Name) != "":
+		actor = strings.TrimSpace(p.Name)
+	case strings.TrimSpace(p.ClientID) != "":
+		actor = strings.TrimSpace(p.ClientID)
+	case strings.TrimSpace(p.ID) != "":
+		actor = strings.TrimSpace(p.ID)
+	}
+	actorID := p.UserID
+	if actorID == "" {
+		actorID = p.ID
+	}
+	if err := s.logStore.Append(ctx, p.WorkspaceID, []models.SecurityLogEvent{{
+		ID:          id.New("aud"),
+		WorkspaceID: p.WorkspaceID,
+		Hostname:    "hub",
+		Timestamp:   time.Now().UTC(),
+		Source:      "audit",
+		Category:    action,
+		Severity:    models.SeverityInfo,
+		Actor:       actor,
+		Process:     "mcp",
+		Message:     message,
+		Fields: map[string]string{
+			"actor_type":    string(p.Kind),
+			"actor_id":      actorID,
+			"client_id":     p.ClientID,
+			"transport":     "mcp",
+			"resource_type": resourceType,
+			"resource_id":   resourceID,
+			"outcome":       outcome,
+		},
+	}}); err != nil {
+		log.Printf("mcp: append audit %s failed: %v", action, err)
+	}
 }
 
 func (s *Server) toolList() []map[string]any {
@@ -386,6 +445,8 @@ func (s *Server) registerTools() {
 			"fedramp_mode":           boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
 			"compliance_baseline":    enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
 			"runtime_allowlist":      stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
+			"default_triage_prompt":  stringSchema("Default prompt used when triaging findings."),
+			"canary_paths":           stringArraySchema("eBPF canary trap paths; normalized and replaced wholesale when provided."),
 		}),
 		perm: models.PermCompliancePolicy,
 		run:  s.updatePolicy,
@@ -396,6 +457,15 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{}),
 		perm:        models.PermComplianceRead,
 		run:         s.getComplianceSummary,
+	})
+	s.add(&tool{
+		name:        "get_crypto_posture",
+		description: "Return the fleet cryptographic bill of materials: PQC readiness, TLS version and endpoint exposure, weak certificates, legacy TLS, and SSH key exchange posture, optionally scoped to one host.",
+		inputSchema: objectSchema(map[string]any{
+			"host": stringSchema("Optional host ID or hostname to scope the posture to a single host."),
+		}),
+		anyPerms: []string{models.PermComplianceRead, models.PermHostsRead},
+		run:      s.getCryptoPosture,
 	})
 	s.add(&tool{
 		name:        "export_poam",
@@ -421,6 +491,19 @@ func (s *Server) registerTools() {
 		}),
 		perm: models.PermLogsRead,
 		run:  s.querySecurityLogs,
+	})
+	s.add(&tool{
+		name:        "query_audit_log",
+		description: "Query the hub governance audit trail of MCP write actions with optional action, actor, text, and time filters.",
+		inputSchema: objectSchema(map[string]any{
+			"action": stringSchema("Only include audit events for this action, e.g. policy.update."),
+			"actor":  stringSchema("Only include audit events from this actor (email, name, actor ID, or client ID)."),
+			"query":  stringSchema("Case-insensitive text matched against message, actor, process, hostname, and structured fields."),
+			"since":  stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
+			"limit":  map[string]any{"type": "integer", "description": "Maximum number of events to return, default 50, max 500.", "minimum": 1, "maximum": 500, "default": 50},
+		}),
+		perm: models.PermLogsRead,
+		run:  s.queryAuditLog,
 	})
 	s.add(&tool{
 		name:        "get_fim_status",
@@ -502,6 +585,7 @@ func (s *Server) registerTools() {
 			"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, finding_opened."),
 			"cooldown_minutes":  map[string]any{"type": "integer", "description": "Minutes between repeat wakeups for the same fingerprint, default 30.", "minimum": 0, "default": 30},
 			"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum wakeups per hour, default 10.", "minimum": 0, "default": 10},
+			"repeat_mode":       enumSchema("Whether repeat wakeups follow the cooldown window or fire once per fingerprint.", "cooldown", "once"),
 			"include_mcp_token": boolSchema("When true, mint a 15-minute single-workspace read-only MCP OAuth token for the woken agent."),
 			"config":            configSchema("Target config including url, token/secret, OpenClaw agent_id/wake_mode/endpoint_mode/deliver, or prompt_template."),
 		}, "name", "target_type", "config"),
@@ -956,6 +1040,9 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 		Category: strings.TrimSpace(args.Category),
 		Query:    query,
 	}
+	if q.Source == "" {
+		q.ExcludeSource = "audit"
+	}
 	if args.Severity != "" {
 		severity, err := parseSeverity(args.Severity)
 		if err != nil {
@@ -983,6 +1070,62 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 	if err != nil {
 		return nil, err
 	}
+	if res.Events == nil {
+		res.Events = []models.SecurityLogEvent{}
+	}
+	return res, nil
+}
+
+func (s *Server) queryAuditLog(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Action string `json:"action"`
+		Actor  string `json:"actor"`
+		Query  string `json:"query"`
+		Since  string `json:"since"`
+		Limit  int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if s.logStore == nil {
+		return models.LogQueryResult{
+			Events: []models.SecurityLogEvent{},
+			Total:  0,
+			Stats:  models.LogStoreStats{Driver: "none"},
+		}, nil
+	}
+
+	q := models.LogQuery{
+		Source:   "audit",
+		Category: strings.TrimSpace(args.Action),
+		Actor:    strings.TrimSpace(args.Actor),
+		Query:    strings.TrimSpace(args.Query),
+	}
+	if rawSince := strings.TrimSpace(args.Since); rawSince != "" {
+		since, err := parseLogSince(rawSince, time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
+		q.Since = since
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultAuditLimit
+	}
+	if limit > maxLogQueryLimit {
+		limit = maxLogQueryLimit
+	}
+	q.Limit = limit
+
+	res, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := s.logStore.Stats(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	res.Stats = stats
 	if res.Events == nil {
 		res.Events = []models.SecurityLogEvent{}
 	}
@@ -1526,10 +1669,14 @@ func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawM
 	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
 	if errors.Is(err, store.ErrNotFound) {
 		fallback := models.DefaultPolicy(p.WorkspaceID)
+		fallback.CanaryPaths = []string{}
 		return map[string]any{"policy": fallback}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if policy.CanaryPaths == nil {
+		policy.CanaryPaths = []string{}
 	}
 	return map[string]any{"policy": policy}, nil
 }
@@ -1575,6 +1722,7 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 	if err := s.store.CreateEnrollmentToken(ctx, token); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
 
 	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", rawToken, s.baseURL)
 	return map[string]any{
@@ -1627,6 +1775,7 @@ func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw jso
 	if err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "finding.suppress", "finding", args.Fingerprint, "success", "suppressed finding")
 	return map[string]any{"suppression": suppression, "hosts": hosts}, nil
 }
 
@@ -1648,6 +1797,7 @@ func (s *Server) unsuppressFinding(ctx context.Context, p *auth.Principal, raw j
 	if err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "finding.unsuppress", "finding", args.Fingerprint, "success", "unsuppressed finding")
 	return map[string]any{"fingerprint": args.Fingerprint, "hosts": hosts}, nil
 }
 
@@ -1703,6 +1853,7 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "alert.upsert", "alert_channel", channel.ID, "success", "upserted alert channel")
 	return map[string]any{"channel": alerts.MaskChannelSecrets(channel)}, nil
 }
 
@@ -1774,6 +1925,7 @@ func (s *Server) approvePairing(ctx context.Context, p *auth.Principal, raw json
 	if err != nil {
 		return nil, pairingTransitionError(err, args.Code)
 	}
+	s.recordAudit(ctx, p, "pairing.approve", "pairing", pairing.ID, "success", "approved pairing")
 	return map[string]any{"pairing": pairing}, nil
 }
 
@@ -1791,6 +1943,7 @@ func (s *Server) rejectPairing(ctx context.Context, p *auth.Principal, raw json.
 	if err != nil {
 		return nil, pairingTransitionError(err, args.Code)
 	}
+	s.recordAudit(ctx, p, "pairing.reject", "pairing", pairing.ID, "success", "rejected pairing")
 	return map[string]any{"pairing": pairing}, nil
 }
 
@@ -1839,6 +1992,7 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 		Events          []string          `json:"events"`
 		CooldownMinutes *int              `json:"cooldown_minutes"`
 		MaxPerHour      *int              `json:"max_per_hour"`
+		RepeatMode      *string           `json:"repeat_mode"`
 		IncludeMCPToken bool              `json:"include_mcp_token"`
 		Config          map[string]string `json:"config"`
 	}
@@ -1887,8 +2041,12 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 		}
 		w.CreatedAt = existing.CreatedAt
 		w.Config = wakeups.MergeMaskedWakeupConfig(args.Config, existing.Config)
+		w.RepeatMode = existing.RepeatMode
 	} else {
 		w.ID = id.New("wkp")
+	}
+	if args.RepeatMode != nil {
+		w.RepeatMode = *args.RepeatMode
 	}
 	if err := wakeups.ValidateWakeup(&w); err != nil {
 		return nil, err
@@ -1896,6 +2054,7 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if err := s.store.UpsertAgentWakeup(ctx, w); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "wakeup.upsert", "wakeup", w.ID, "success", "upserted wakeup")
 	return map[string]any{"wakeup": wakeups.MaskWakeupSecrets(w)}, nil
 }
 
@@ -1912,6 +2071,7 @@ func (s *Server) deleteWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if err := s.store.DeleteAgentWakeup(ctx, p.WorkspaceID, args.ID); err != nil {
 		return nil, notFoundError(err, "wakeup", args.ID)
 	}
+	s.recordAudit(ctx, p, "wakeup.delete", "wakeup", args.ID, "success", "deleted wakeup")
 	return map[string]any{"ok": true, "id": args.ID}, nil
 }
 
@@ -1927,15 +2087,19 @@ func (s *Server) testWakeup(ctx context.Context, p *auth.Principal, raw json.Raw
 	}
 	w, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, args.ID)
 	if err != nil {
+		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup not found")
 		return nil, notFoundError(err, "wakeup", args.ID)
 	}
 	if s.wakeups == nil {
+		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup dispatcher not configured")
 		return nil, errors.New("wakeup dispatcher is not configured")
 	}
 	ev, err := s.wakeups.TestWakeup(ctx, p.WorkspaceID, *w, s.baseURL)
 	if err != nil {
+		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup test delivery failed")
 		return nil, err
 	}
+	s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "success", "sent test wakeup")
 	return map[string]any{"ok": true, "event": ev}, nil
 }
 
@@ -1950,6 +2114,8 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		FedRAMPMode          *bool     `json:"fedramp_mode"`
 		ComplianceBaseline   *string   `json:"compliance_baseline"`
 		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
+		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
+		CanaryPaths          *[]string `json:"canary_paths"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -2016,6 +2182,12 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 	if args.RuntimeAllowlist != nil {
 		policy.RuntimeAllowlist = normalizeAllowlist(*args.RuntimeAllowlist)
 	}
+	if args.DefaultTriagePrompt != nil {
+		policy.DefaultTriagePrompt = strings.TrimSpace(*args.DefaultTriagePrompt)
+	}
+	if args.CanaryPaths != nil {
+		policy.CanaryPaths = ebpf.NormalizeCanaryPaths(*args.CanaryPaths)
+	}
 	policy.UpdatedAt = time.Now().UTC()
 
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
@@ -2027,6 +2199,7 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 			return nil, err
 		}
 	}
+	s.recordAudit(ctx, p, "policy.update", "policy", p.WorkspaceID, "success", "updated policy")
 	return map[string]any{"policy": policy}, nil
 }
 
@@ -2085,6 +2258,31 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 		return nil, err
 	}
 	return compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV), nil
+}
+
+func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Host string `json:"host"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	snapshots := make(map[string]*models.Snapshot, len(hosts))
+	for _, host := range hosts {
+		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		snapshots[host.ID] = snapshot
+	}
+	return compliance.BuildCryptoPosture(hosts, snapshots, args.Host), nil
 }
 
 func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {

@@ -3,6 +3,7 @@ package analyzer
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -30,6 +31,12 @@ const (
 	RuleRuntimeCredentialAccess   = "runtime-credential-access"
 	RuleRuntimeUnexpectedPrivEsc  = "runtime-unexpected-privesc"
 	RuleRuntimeSuspiciousOutbound = "runtime-suspicious-outbound"
+
+	RuleRuntimeAgenticReconBurst  = "runtime-agentic-recon-burst"
+	RuleRuntimeAgenticExploitLoop = "runtime-agentic-exploit-loop"
+	RuleRuntimeOffensiveTooling   = "runtime-offensive-tooling"
+	RuleRuntimeAgenticAttackChain = "runtime-agentic-attack-chain"
+	RuleRuntimeCanaryAccess       = "runtime-canary-access"
 )
 
 var ruleControls = map[string][]string{
@@ -48,6 +55,9 @@ var ruleControls = map[string][]string{
 	RuleTLSExpired:           {"SC-8", "SC-12"},
 	RuleTLSExpiringSoon:      {"SC-12", "SC-8"},
 	RuleTLSSelfSigned:        {"SC-12", "IA-3"},
+	RuleTLSLegacyProtocol:    {"SC-8", "SC-13"},
+	RuleTLSWeakKey:           {"SC-12", "SC-13"},
+	RuleCryptoNoPQCKex:       {"SC-13", "SC-8"},
 	RuleCVEPackage:           {"RA-5", "SI-2"},
 	RuleToxicPublicDocker:    {"AC-6", "SC-7", "SC-39", "RA-5"},
 	RuleToxicPublicService:   {"RA-5", "SI-2", "SC-7"},
@@ -74,6 +84,12 @@ var ruleControls = map[string][]string{
 	RuleRuntimeCredentialAccess:   {"SI-4", "IA-5", "AC-6"},
 	RuleRuntimeUnexpectedPrivEsc:  {"SI-4", "AC-6"},
 	RuleRuntimeSuspiciousOutbound: {"SI-4", "SC-7"},
+
+	RuleRuntimeAgenticReconBurst:  {"SI-4", "AU-6"},
+	RuleRuntimeAgenticExploitLoop: {"SI-4", "IR-4"},
+	RuleRuntimeOffensiveTooling:   {"SI-4", "IR-4"},
+	RuleRuntimeAgenticAttackChain: {"SI-4", "IR-4", "AU-6"},
+	RuleRuntimeCanaryAccess:       {"SI-4", "AC-6", "IR-4"},
 }
 
 var categoryControls = map[string][]string{
@@ -174,6 +190,22 @@ func complianceStrict(policy models.Policy) bool {
 		policy.ComplianceBaseline == models.BaselineFedRAMPModerate ||
 		policy.ComplianceBaseline == models.BaselineFedRAMPHigh ||
 		policy.ComplianceBaseline == models.BaselineSTIG
+}
+
+// effectiveBaseline returns the configured baseline, defaulting to standard.
+func effectiveBaseline(policy models.Policy) string {
+	if baseline := strings.TrimSpace(policy.ComplianceBaseline); baseline != "" {
+		return baseline
+	}
+	return models.BaselineStandard
+}
+
+// pqcKexSeverity keeps the post-quantum readiness advisory low-impact.
+func pqcKexSeverity(policy models.Policy) models.Severity {
+	if effectiveBaseline(policy) == models.BaselineFedRAMPHigh {
+		return models.SeverityLow
+	}
+	return models.SeverityInfo
 }
 
 func complianceFIPSSeverity(policy models.Policy) models.Severity {

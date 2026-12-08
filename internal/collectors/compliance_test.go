@@ -316,6 +316,58 @@ func TestDetectTimeSync(t *testing.T) {
 	}
 }
 
+func TestDetectSSHKexAlgorithms(t *testing.T) {
+	cases := []struct {
+		name    string
+		output  string
+		files   map[string]string
+		ordered []string
+		want    []string
+		wantPQC bool
+	}{
+		{
+			name:    "sshd -T mlkem",
+			output:  "kexalgorithms mlkem768x25519-sha256,curve25519-sha256\n",
+			want:    []string{"mlkem768x25519-sha256", "curve25519-sha256"},
+			wantPQC: true,
+		},
+		{
+			name:    "sshd -T sntrup",
+			output:  "kexalgorithms sntrup761x25519-sha512,curve25519-sha256\n",
+			want:    []string{"sntrup761x25519-sha512", "curve25519-sha256"},
+			wantPQC: true,
+		},
+		{
+			name:    "sshd -T classical only",
+			output:  "kexalgorithms curve25519-sha256,diffie-hellman-group14-sha256\n",
+			want:    []string{"curve25519-sha256", "diffie-hellman-group14-sha256"},
+			wantPQC: false,
+		},
+		{
+			name:    "sshd_config fallback",
+			files:   map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms +mlkem768x25519-sha256,curve25519-sha256\n"},
+			ordered: []string{"/etc/ssh/sshd_config"},
+			want:    []string{"mlkem768x25519-sha256", "curve25519-sha256"},
+			wantPQC: true,
+		},
+		{
+			name:    "negated and duplicate entries",
+			output:  "kexalgorithms -diffie-hellman-group1-sha1,curve25519-sha256,MLKEM768X25519-SHA256\n",
+			want:    []string{"curve25519-sha256", "mlkem768x25519-sha256"},
+			wantPQC: true,
+		},
+	}
+	for _, tc := range cases {
+		got, pqc := DetectSSHKexAlgorithms(tc.files, tc.ordered, tc.output)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: algorithms = %v, want %v", tc.name, got, tc.want)
+		}
+		if pqc != tc.wantPQC {
+			t.Errorf("%s: pqc = %v, want %v", tc.name, pqc, tc.wantPQC)
+		}
+	}
+}
+
 func TestParseAutoUpdates(t *testing.T) {
 	cases := []struct {
 		name    string

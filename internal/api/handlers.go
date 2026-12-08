@@ -13,6 +13,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -341,7 +342,8 @@ func (s *Server) handleHostDrift(w http.ResponseWriter, r *http.Request, p *auth
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteHost(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	hostID := r.PathValue("id")
+	err := s.store.DeleteHost(r.Context(), p.WorkspaceID, hostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
@@ -350,6 +352,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to delete host")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.delete", "host", hostID, "success", "deleted host")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -632,6 +635,7 @@ func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "finding.suppress", "finding", fingerprint, "success", "suppressed finding")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -657,6 +661,7 @@ func (s *Server) handleUnsuppressFinding(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "finding.unsuppress", "finding", fingerprint, "success", "removed finding suppression")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -746,6 +751,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "unable to save enrollment token")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
 	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
 	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", raw, hubURL)
 	pairCommand := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", hubURL)
@@ -836,11 +842,13 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "unable to save alert channel")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "alert.upsert", "alert_channel", channel.ID, "success", "saved alert channel")
 	writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(channel)})
 }
 
 func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	channelID := r.PathValue("id")
+	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, channelID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "alert channel not found")
@@ -849,6 +857,7 @@ func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "unable to delete alert channel")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "alert.delete", "alert_channel", channelID, "success", "deleted alert channel")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -901,6 +910,9 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth
 	if policy.RuntimeAllowlist == nil {
 		policy.RuntimeAllowlist = []string{}
 	}
+	if policy.CanaryPaths == nil {
+		policy.CanaryPaths = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
@@ -915,6 +927,8 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		FedRAMPMode          *bool     `json:"fedramp_mode"`
 		ComplianceBaseline   *string   `json:"compliance_baseline"`
 		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
+		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
+		CanaryPaths          *[]string `json:"canary_paths"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1003,6 +1017,12 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		}
 		policy.RuntimeAllowlist = allowlist
 	}
+	if req.DefaultTriagePrompt != nil {
+		policy.DefaultTriagePrompt = strings.TrimSpace(*req.DefaultTriagePrompt)
+	}
+	if req.CanaryPaths != nil {
+		policy.CanaryPaths = ebpf.NormalizeCanaryPaths(*req.CanaryPaths)
+	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
@@ -1016,6 +1036,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			return
 		}
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "policy.update", "policy", p.WorkspaceID, "success", "updated workspace policy")
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
@@ -1104,11 +1125,15 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to create API key")
 		return
 	}
+	if key != nil {
+		s.recordAudit(r.Context(), p.WorkspaceID, p, "key.create", "api_key", key.ID, "success", "created API key")
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"api_key": key, "raw_key": raw})
 }
 
 func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteAPIKey(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	keyID := r.PathValue("id")
+	err := s.store.DeleteAPIKey(r.Context(), p.WorkspaceID, keyID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "API key not found")
@@ -1117,6 +1142,7 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to delete API key")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "key.delete", "api_key", keyID, "success", "deleted API key")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

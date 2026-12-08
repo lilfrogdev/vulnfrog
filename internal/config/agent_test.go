@@ -380,3 +380,89 @@ func TestLoadAgentConfigInvalidWrappedValueErrors(t *testing.T) {
 		t.Fatal("invalid wrapped agent value should return an error")
 	}
 }
+
+func TestLoadAgentConfigCanaryPathsTopLevel(t *testing.T) {
+	cases := map[string]string{
+		"wrapped": `
+agent:
+  canary_paths:
+    - "/etc/passwd"
+    - "/var/www/*/web.config"
+`,
+		"direct": `
+canary_paths:
+  - "/etc/passwd"
+  - "/var/www/*/web.config"
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"/etc/passwd", "/var/www/*/web.config"}
+			if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+				t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigCanaryPathsNestedRuntime(t *testing.T) {
+	cases := map[string]string{
+		"wrapped": `
+agent:
+  runtime:
+    canary_paths:
+      - "/etc/passwd"
+`,
+		"direct": `
+runtime:
+  canary_paths:
+    - "/etc/passwd"
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"/etc/passwd"}
+			if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+				t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigCanaryPathsExpandsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_CANARY_ROOT", "/srv/canary")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, `
+canary_paths:
+  - "${VULNFROG_CANARY_ROOT}/etc/passwd"
+  - "$${VULNFROG_CANARY_ROOT}/literal"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/srv/canary/etc/passwd", "${VULNFROG_CANARY_ROOT}/literal"}
+	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+	}
+}
+
+func TestLoadAgentConfigCanaryPathsEnvOverride(t *testing.T) {
+	t.Setenv("VULNFROG_CANARY_PATHS", " /etc/passwd , ,/var/www/web.config ")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "canary_paths:\n  - \"/from/yaml\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/etc/passwd", "/var/www/web.config"}
+	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+	}
+}

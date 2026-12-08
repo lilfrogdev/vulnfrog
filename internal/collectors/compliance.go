@@ -40,6 +40,7 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 	}
 	sshdT, _ := runComplianceCommand(ctx, "sshd", "-T")
 	posture.WeakSSHCrypto = DetectWeakSSHCrypto(sshFiles, sshOrdered, sshdT)
+	posture.SSHKexAlgorithms, posture.SSHPQCKex = DetectSSHKexAlgorithms(sshFiles, sshOrdered, sshdT)
 
 	posture.AuditdActive = detectAuditdActive(ctx, services)
 	if raw, ok := readComplianceFile("/etc/audit/auditd.conf"); ok {
@@ -195,6 +196,38 @@ func DetectWeakSSHCrypto(files map[string]string, orderedPaths []string, sshdTOu
 	}
 	sort.Strings(weak)
 	return weak
+}
+
+// DetectSSHKexAlgorithms prefers `sshd -T` output and falls back to sshd_config plus included drop-ins.
+func DetectSSHKexAlgorithms(files map[string]string, orderedPaths []string, sshdTOutput string) ([]string, bool) {
+	value := ""
+	if strings.TrimSpace(sshdTOutput) != "" {
+		for _, raw := range strings.Split(sshdTOutput, "\n") {
+			key, val := splitSSHDirective(strings.TrimSpace(raw))
+			if key == "kexalgorithms" {
+				value = val
+				break
+			}
+		}
+	}
+	if value == "" {
+		value = sshCryptoFromConfig(files, orderedPaths)["kexalgorithms"]
+	}
+
+	seen := map[string]bool{}
+	algorithms := []string{}
+	pqc := false
+	for _, alg := range splitSSHAlgorithms(value) {
+		if !seen[alg] {
+			seen[alg] = true
+			algorithms = append(algorithms, alg)
+		}
+		if alg == "mlkem768x25519-sha256" || alg == "sntrup761x25519-sha512" ||
+			strings.HasPrefix(alg, "mlkem") || strings.HasPrefix(alg, "sntrup761") {
+			pqc = true
+		}
+	}
+	return algorithms, pqc
 }
 
 func sshCryptoFromConfig(files map[string]string, orderedPaths []string) map[string]string {

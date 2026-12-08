@@ -14,6 +14,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -54,6 +55,7 @@ type Server struct {
 	airgapMode       bool
 	mcpHandler       http.Handler
 	wakeups          *wakeups.Dispatcher
+	behavioral       *ebpf.BehavioralEngine
 	bgWG             sync.WaitGroup
 	pairLimiter      *ipRateLimiter
 }
@@ -93,6 +95,7 @@ func NewServer(opts Options) *Server {
 		airgapMode:       opts.AirgapMode,
 		mcpHandler:       opts.MCPHandler,
 		wakeups:          opts.Wakeups,
+		behavioral:       ebpf.NewBehavioralEngine(),
 		pairLimiter:      newIPRateLimiter(),
 	}
 	return s
@@ -145,6 +148,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/attack-surface", s.withPerm(models.PermHostsRead, s.handleAttackSurface))
 	mux.HandleFunc("GET /api/v1/findings", s.withPerm(models.PermFindingsRead, s.handleListFindings))
 	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
+	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))
+	mux.HandleFunc("GET /api/v1/crypto", s.withAnyPerm([]string{models.PermComplianceRead, models.PermHostsRead}, s.handleCryptoPosture))
 	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))
 	mux.HandleFunc("GET /api/v1/runtime/events", s.withPerm(models.PermRuntimeRead, s.handleRuntimeEvents))
@@ -220,6 +225,32 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 		}
 		if perm != "" && !p.HasPermission(perm) {
 			writeError(w, http.StatusForbidden, "forbidden: missing permission "+perm)
+			return
+		}
+		next(w, r, p)
+	}
+}
+
+func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.auth.AuthenticateRequest(r)
+		if err != nil {
+			if errors.Is(err, auth.ErrForbidden) {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		allowed := false
+		for _, perm := range perms {
+			if perm == "" || p.HasPermission(perm) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "forbidden: missing required permission")
 			return
 		}
 		next(w, r, p)

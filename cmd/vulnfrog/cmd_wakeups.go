@@ -31,6 +31,7 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	endpointMode := p.fs.String("endpoint-mode", "", "OpenClaw endpoint mode (agent, wake)")
 	deliver := p.fs.Bool("deliver", true, "OpenClaw deliver flag")
 	promptTemplate := p.fs.String("prompt-template", "", "custom prompt template")
+	repeatMode := p.fs.String("repeat-mode", "cooldown", "repeat mode (cooldown, once)")
 	id := p.fs.String("id", "", "wakeup ID to update")
 	limit := p.fs.Int("limit", 50, "maximum history events")
 	pos, code, ok := p.parse(args)
@@ -66,6 +67,14 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	idRef := strings.TrimSpace(*id)
 	visited := map[string]bool{}
 	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	repeat := strings.ToLower(strings.TrimSpace(*repeatMode))
+	switch repeat {
+	case models.WakeupRepeatCooldown, models.WakeupRepeatOnce:
+	default:
+		fmt.Fprintf(a.stderr, "vulnfrog wakeup: invalid --repeat-mode %q (valid: cooldown, once)\n", *repeatMode)
+		return 2
+	}
 
 	if sub == "create" && idRef == "" {
 		if strings.TrimSpace(*name) == "" {
@@ -106,6 +115,10 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 			if events == "" {
 				events = "all"
 			}
+			repeat := wk.RepeatMode
+			if repeat == "" {
+				repeat = models.WakeupRepeatCooldown
+			}
 			rows = append(rows, []string{
 				wk.ID,
 				wk.Name,
@@ -114,18 +127,19 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 				string(wk.MinSeverity),
 				fmt.Sprintf("%dm", wk.CooldownMinutes),
 				strconv.Itoa(wk.MaxPerHour),
+				repeat,
 				opsYesNo(wk.IncludeMCPToken),
 				events,
 			})
 		}
-		writeTable(a.stdout, []string{"ID", "NAME", "TYPE", "ENABLED", "MIN SEV", "COOLDOWN", "MAX/HR", "MCP TOKEN", "EVENTS"}, rows)
+		writeTable(a.stdout, []string{"ID", "NAME", "TYPE", "ENABLED", "MIN SEV", "COOLDOWN", "MAX/HR", "REPEAT", "MCP TOKEN", "EVENTS"}, rows)
 		return 0
 	case "create":
 		var wakeup models.AgentWakeup
 		if idRef != "" {
 			req, err := opsWakeupUpdateRequest(visited, *name, *targetType, *targetURL, *webhookURL,
 				*minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled,
-				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate)
+				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate, repeat)
 			if err != nil {
 				fmt.Fprintf(a.stderr, "vulnfrog wakeup create: %v\n", err)
 				return 2
@@ -137,7 +151,7 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		} else {
 			req, err := opsWakeupRequest(*id, *name, *targetType, *targetURL, *webhookURL,
 				*minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled,
-				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate)
+				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate, repeat)
 			if err != nil {
 				fmt.Fprintf(a.stderr, "vulnfrog wakeup create: %v\n", err)
 				return 2
@@ -246,7 +260,7 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 
 func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, eventsFlag string,
 	cooldown, maxPerHour int, includeMCPToken, enabled bool,
-	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate string,
+	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate, repeatMode string,
 ) (WakeupUpsertRequest, error) {
 	t := strings.ToLower(strings.TrimSpace(targetType))
 	switch t {
@@ -296,6 +310,7 @@ func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, 
 		CooldownMinutes: &cooldownCopy,
 		MaxPerHour:      &maxPerHourCopy,
 		IncludeMCPToken: includeMCPToken,
+		RepeatMode:      repeatMode,
 		Config:          cfg,
 	}
 	if req.MinSeverity == "" {
@@ -306,7 +321,7 @@ func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, 
 
 func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL, webhookURL, minSeverity, eventsFlag string,
 	cooldown, maxPerHour int, includeMCPToken, enabled bool,
-	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate string,
+	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate, repeatMode string,
 ) (WakeupUpdateRequest, error) {
 	var req WakeupUpdateRequest
 	if visited["name"] {
@@ -384,6 +399,10 @@ func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL
 		v := includeMCPToken
 		req.IncludeMCPToken = &v
 	}
+	if visited["repeat-mode"] {
+		v := repeatMode
+		req.RepeatMode = &v
+	}
 	if visited["enabled"] {
 		v := enabled
 		req.Enabled = &v
@@ -404,6 +423,11 @@ func opsPrintWakeup(w io.Writer, wk models.AgentWakeup) {
 	fmt.Fprintf(w, "  Events:          %s\n", events)
 	fmt.Fprintf(w, "  Cooldown:        %dm\n", wk.CooldownMinutes)
 	fmt.Fprintf(w, "  Max per hour:    %d\n", wk.MaxPerHour)
+	repeat := wk.RepeatMode
+	if repeat == "" {
+		repeat = models.WakeupRepeatCooldown
+	}
+	fmt.Fprintf(w, "  Repeat:          %s\n", repeat)
 	fmt.Fprintf(w, "  Include MCP token: %s\n", opsYesNo(wk.IncludeMCPToken))
 	if summary := opsConfigSummary(wk.Config); summary != "" {
 		fmt.Fprintf(w, "  Config:          %s\n", summary)

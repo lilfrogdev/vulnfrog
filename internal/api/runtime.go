@@ -128,7 +128,14 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.SensorMode = models.RuntimeModeCoreEBPF
 		}
 
-		match, matched := ebpf.EvaluateEventWithAllowlist(evt, policy.RuntimeAllowlist)
+		canaryMatch, matchedCanary, isCanary := ebpf.EvaluateCanaryAccess(evt, policy.CanaryPaths)
+		var match ebpf.DetectionMatch
+		var matched bool
+		if isCanary {
+			match, matched = canaryMatch, true
+		} else {
+			match, matched = ebpf.EvaluateEventWithAllowlist(evt, policy.RuntimeAllowlist)
+		}
 		if !matched {
 			evt.RuleID = ""
 			evt.RuleTitle = ""
@@ -145,7 +152,19 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 
 		logEvents = append(logEvents, ebpf.EventToLogEvent(*evt))
 		if matched && models.SeverityRank(match.Severity) >= models.SeverityRank(models.SeverityHigh) {
-			findings = append(findings, runtimeFinding(p.WorkspaceID, *host, *evt, match, now))
+			finding := runtimeFinding(p.WorkspaceID, *host, *evt, match, now)
+			if isCanary && matchedCanary != "" {
+				finding.Evidence["canary_path"] = matchedCanary
+			}
+			findings = append(findings, finding)
+		}
+
+		if s.behavioral != nil {
+			for _, alert := range s.behavioral.ObserveRuntime(host.ID, *evt, policy.RuntimeAllowlist, policy.CanaryPaths, now) {
+				alert.Event = behavioralAlertEvent(alert.Event, p.WorkspaceID, *host, now)
+				logEvents = append(logEvents, ebpf.EventToLogEvent(alert.Event))
+				findings = append(findings, runtimeBehavioralFinding(p.WorkspaceID, *host, alert, now))
+			}
 		}
 	}
 
@@ -220,6 +239,42 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 		FirstSeenAt: now,
 		LastSeenAt:  now,
 	}
+}
+
+func behavioralAlertEvent(evt models.RuntimeEvent, workspaceID string, host models.Host, now time.Time) models.RuntimeEvent {
+	evt.ID = id.New("rte")
+	evt.WorkspaceID = workspaceID
+	evt.HostID = host.ID
+	evt.Hostname = host.Hostname
+	if evt.Timestamp.IsZero() {
+		evt.Timestamp = now
+	}
+	return evt
+}
+
+// runtimeBehavioralFinding keeps one stable fingerprint per host, rule, and target.
+func runtimeBehavioralFinding(workspaceID string, host models.Host, alert ebpf.BehavioralAlert, now time.Time) models.Finding {
+	evt := alert.Event
+	finding := runtimeFinding(workspaceID, host, evt, alert.Match, now)
+	target := runtimeFingerprintTarget(evt)
+	switch alert.Match.RuleID {
+	case ebpf.RuleAgenticReconBurst, ebpf.RuleAgenticExploitLoop:
+		target = fmt.Sprintf("uid:%d", evt.UID)
+	case ebpf.RuleAgenticAttackChain:
+		target = "chain"
+	case ebpf.RuleCanaryAccess:
+		if evt.FilePath != "" {
+			target = evt.FilePath
+		}
+	}
+	finding.Fingerprint = analyzer.Fingerprint(host.ID, alert.Match.RuleID, target)
+	if finding.Evidence == nil {
+		finding.Evidence = map[string]any{}
+	}
+	for key, value := range alert.Evidence {
+		finding.Evidence[key] = value
+	}
+	return finding
 }
 
 func runtimeEvidence(evt models.RuntimeEvent, match ebpf.DetectionMatch) map[string]any {

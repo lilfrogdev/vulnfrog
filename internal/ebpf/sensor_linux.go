@@ -22,6 +22,8 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+const behavioralBurstPerSecond = 30
+
 type platformState struct {
 	mu            sync.Mutex
 	wg            sync.WaitGroup
@@ -30,6 +32,8 @@ type platformState struct {
 	links         []link.Link
 	reader        *ringbuf.Reader
 	lastTelemetry time.Time
+	burstWindow   time.Time
+	burstCount    int
 }
 
 type probeDef struct {
@@ -188,11 +192,12 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		s.eventsCaptured.Add(1)
 		switch evt.Kind {
 		case models.RuntimeKindFileOpen:
-			if !securityRelevantPath(evt.FilePath) {
+			_, isCanary := MatchesCanaryPath(evt.FilePath, s.opts.CanaryPaths)
+			if !securityRelevantPath(evt.FilePath) && !isCanary && !isPasswdPath(evt.FilePath) {
 				continue
 			}
 		case models.RuntimeKindNetConnect:
-			if !IsPublicIP(evt.DestIP) {
+			if !IsPublicIP(evt.DestIP) && !IsBehavioralCandidate(&evt) {
 				continue
 			}
 		case models.RuntimeKindExec, models.RuntimeKindPrivEsc:
@@ -200,9 +205,21 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			continue
 		}
 		EnrichFromProc(s.opts.ProcRoot, &evt)
+		if _, _, canaryMatched := EvaluateCanaryAccess(&evt, s.opts.CanaryPaths); canaryMatched {
+			s.Enqueue(evt)
+			continue
+		}
 		_, matched := EvaluateEvent(&evt)
 		if matched {
 			s.Enqueue(evt)
+			continue
+		}
+		if IsBehavioralCandidate(&evt) {
+			if s.allowBehavioralBurst() {
+				s.Enqueue(evt)
+			} else {
+				s.eventsDropped.Add(1)
+			}
 			continue
 		}
 		if evt.Kind == models.RuntimeKindExec && s.allowBaseline() {
@@ -229,6 +246,22 @@ func (s *Sensor) allowBaseline() bool {
 		return false
 	}
 	s.plat.lastTelemetry = now
+	return true
+}
+
+// allowBehavioralBurst permits a higher, still bounded, rate for recon/exploit tooling.
+func (s *Sensor) allowBehavioralBurst() bool {
+	s.plat.mu.Lock()
+	defer s.plat.mu.Unlock()
+	now := time.Now()
+	if s.plat.burstWindow.IsZero() || now.Sub(s.plat.burstWindow) >= time.Second {
+		s.plat.burstWindow = now
+		s.plat.burstCount = 0
+	}
+	if s.plat.burstCount >= behavioralBurstPerSecond {
+		return false
+	}
+	s.plat.burstCount++
 	return true
 }
 

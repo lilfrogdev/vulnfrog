@@ -21,6 +21,11 @@ func TestRuleMetadata(t *testing.T) {
 		RuleCredentialAccess:   {models.SeverityHigh, "T1003.008", "Unauthorized credential store access"},
 		RuleUnexpectedPrivEsc:  {models.SeverityHigh, "T1548", "Unexpected privilege escalation to root"},
 		RuleSuspiciousOutbound: {models.SeverityHigh, "T1071", "Unexpected outbound public connection from service daemon"},
+		RuleAgenticReconBurst:  {models.SeverityHigh, "T1082", "Agentic reconnaissance burst detected"},
+		RuleAgenticExploitLoop: {models.SeverityHigh, "T1059", "Agentic exploitation loop detected"},
+		RuleOffensiveTooling:   {models.SeverityCritical, "T1588.002", "Offensive security tooling execution detected"},
+		RuleAgenticAttackChain: {models.SeverityCritical, "T1059", "Correlated agentic attack chain detected"},
+		RuleCanaryAccess:       {models.SeverityCritical, "T1083", "Canary trap file access detected"},
 	}
 	for id, exp := range want {
 		got, ok := RuleMetadata(id)
@@ -640,5 +645,174 @@ func TestEventToLogEventFallbacks(t *testing.T) {
 	}
 	if empty.Message == "" {
 		t.Error("empty event message must not be blank")
+	}
+}
+
+func TestEvaluateOffensiveTooling(t *testing.T) {
+	positives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "artex"},
+		{Kind: models.RuntimeKindExec, Comm: "linpeas.sh"},
+		{Kind: models.RuntimeKindExec, Comm: "nmap", Args: "-sV 10.0.0.5"},
+		{Kind: models.RuntimeKindExec, Comm: "chisel", Args: "client 1.2.3.4:8080"},
+		{Kind: models.RuntimeKindExec, Comm: "msfconsole", Args: "-q"},
+		{Kind: models.RuntimeKindExec, Comm: "bash", Exe: "/tmp/artex", Args: "/tmp/artex"},
+		{Kind: models.RuntimeKindExec, Comm: "bash", Args: "/tmp/linpeas.sh"},
+		{Kind: models.RuntimeKindExec, Comm: "root", Args: "./pspy64 -pf"},
+		{Kind: models.RuntimeKindExec, Comm: "ligolo-ng", Args: "proxy"},
+		{Kind: models.RuntimeKindExec, Comm: "python3", Args: "sqlmap.py -u http://x"},
+		{Kind: models.RuntimeKindExec, Comm: "python3", Args: "/opt/tools/sqlmap.py"},
+		{Kind: models.RuntimeKindNetConnect, Comm: "nmap", DestIP: "8.8.8.8"},
+		{Kind: "", Comm: "masscan"},
+	}
+	for _, evt := range positives {
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RuleOffensiveTooling {
+			t.Errorf("expected offensive tooling for comm=%q exe=%q args=%q, got %q ok=%v", evt.Comm, evt.Exe, evt.Args, got.RuleID, ok)
+		}
+		if got.Severity != models.SeverityCritical || got.MITRETechnique != "T1588.002" {
+			t.Errorf("wrong metadata for %q: %+v", evt.Comm, got)
+		}
+	}
+
+	negatives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "ls", Args: "-la"},
+		{Kind: models.RuntimeKindExec, Comm: "nginx"},
+		{Kind: models.RuntimeKindExec, Comm: "xpspy"},
+		{Kind: models.RuntimeKindExec, Comm: "nmapfoo"},
+		{Kind: models.RuntimeKindFileOpen, Comm: "cat", Args: "nmap"},
+		{Kind: models.RuntimeKindPrivEsc, Comm: "nmap"},
+	}
+	for _, evt := range negatives {
+		if got, ok := EvaluateEvent(&evt); ok && got.RuleID == RuleOffensiveTooling {
+			t.Errorf("unexpected offensive tooling for comm=%q exe=%q args=%q", evt.Comm, evt.Exe, evt.Args)
+		}
+	}
+}
+
+func TestEvaluateOffensiveToolingIgnoresArguments(t *testing.T) {
+	negatives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "systemctl", Args: "systemctl status nmap"},
+		{Kind: models.RuntimeKindExec, Comm: "journalctl", Args: "journalctl -u nmap"},
+		{Kind: models.RuntimeKindExec, Comm: "man", Args: "man sliver"},
+		{Kind: models.RuntimeKindExec, Comm: "vim", Args: "vim /var/log/nmap.log"},
+		{Kind: models.RuntimeKindExec, Comm: "cat", Args: "cat hydra.yml"},
+	}
+	for _, evt := range negatives {
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("unexpected offensive tooling for comm=%q args=%q: %s", evt.Comm, evt.Args, got.RuleID)
+		}
+	}
+}
+
+func TestEvaluateOffensiveToolingLauncherArguments(t *testing.T) {
+	positives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "bash", Args: "bash /tmp/linpeas.sh"},
+		{Kind: models.RuntimeKindExec, Comm: "python3", Args: "python3 sqlmap.py"},
+		{Kind: models.RuntimeKindExec, Comm: "sh", Args: `sh -c "nmap -sV 10.0.0.1"`},
+		{Kind: models.RuntimeKindExec, Comm: "sudo", Args: "sudo nmap -sS 10.0.0.1"},
+		{Kind: models.RuntimeKindExec, Comm: "bash", Args: "bash -c /tmp/artex"},
+	}
+	for _, evt := range positives {
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RuleOffensiveTooling {
+			t.Errorf("expected offensive tooling for comm=%q args=%q, got %q ok=%v", evt.Comm, evt.Args, got.RuleID, ok)
+		}
+	}
+}
+
+func TestNormalizeCanaryPathsRejectsRelativePaths(t *testing.T) {
+	got := NormalizeCanaryPaths([]string{"..", "foo/bar", "etc/passwd", "/var/traps/../traps"})
+	want := []string{"/var/traps"}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("NormalizeCanaryPaths = %#v, want %#v", got, want)
+	}
+}
+
+func TestNormalizeCanaryPaths(t *testing.T) {
+	got := NormalizeCanaryPaths([]string{
+		" /etc/vulnfrog/canary/ ",
+		"",
+		"/",
+		"   ",
+		"/etc/vulnfrog/canary",
+		"/etc/vulnfrog/../vulnfrog/canary",
+	})
+	want := []string{"/etc/vulnfrog/canary"}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("NormalizeCanaryPaths = %#v, want %#v", got, want)
+	}
+	if got := NormalizeCanaryPaths(nil); len(got) != 0 {
+		t.Fatalf("NormalizeCanaryPaths(nil) = %#v", got)
+	}
+}
+
+func TestMatchesCanaryPath(t *testing.T) {
+	canaries := NormalizeCanaryPaths([]string{"/etc/vulnfrog/canary", "/opt/traps"})
+	cases := []struct {
+		file string
+		want string
+		ok   bool
+	}{
+		{"/etc/vulnfrog/canary", "/etc/vulnfrog/canary", true},
+		{"/etc/vulnfrog/canary/", "/etc/vulnfrog/canary", true},
+		{"/etc/vulnfrog/canary/loot.txt", "/etc/vulnfrog/canary", true},
+		{"/opt/traps/deep/nested", "/opt/traps", true},
+		{"/etc/vulnfrog/canary2", "", false},
+		{"/etc/vulnfrog/canary/../canary2", "", false},
+		{"/etc/vulnfrog/canary/../canary", "/etc/vulnfrog/canary", true},
+		{"/etc/vulnfrog", "", false},
+		{"/", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := MatchesCanaryPath(tc.file, canaries)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("MatchesCanaryPath(%q) = (%q, %v), want (%q, %v)", tc.file, got, ok, tc.want, tc.ok)
+		}
+	}
+	if _, ok := MatchesCanaryPath("/", []string{"/"}); ok {
+		t.Error("root canary path must never match")
+	}
+}
+
+func TestEvaluateCanaryAccess(t *testing.T) {
+	canaries := []string{"/etc/vulnfrog/canary"}
+
+	if _, _, ok := EvaluateCanaryAccess(nil, canaries); ok {
+		t.Fatal("nil event matched")
+	}
+	if _, _, ok := EvaluateCanaryAccess(&models.RuntimeEvent{Kind: models.RuntimeKindExec, FilePath: "/etc/vulnfrog/canary"}, canaries); ok {
+		t.Fatal("non file_open event matched")
+	}
+	if _, _, ok := EvaluateCanaryAccess(&models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, FilePath: "/etc/vulnfrog/canary"}, nil); ok {
+		t.Fatal("empty canary list matched")
+	}
+
+	exact := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "cat", FilePath: "/etc/vulnfrog/canary"}
+	match, path, ok := EvaluateCanaryAccess(&exact, canaries)
+	if !ok || match.RuleID != RuleCanaryAccess || path != "/etc/vulnfrog/canary" {
+		t.Fatalf("exact match failed: match=%+v path=%q ok=%v", match, path, ok)
+	}
+	if exact.RuleID != RuleCanaryAccess || exact.Severity != models.SeverityCritical || exact.MITRETechnique != "T1083" {
+		t.Errorf("event not populated on match: %+v", exact)
+	}
+
+	prefix := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "find", FilePath: "/etc/vulnfrog/canary/sub/loot"}
+	if _, path, ok := EvaluateCanaryAccess(&prefix, canaries); !ok || path != "/etc/vulnfrog/canary" {
+		t.Errorf("directory prefix match failed: path=%q ok=%v", path, ok)
+	}
+
+	for _, agent := range []models.RuntimeEvent{
+		{Kind: models.RuntimeKindFileOpen, Comm: "vulnfrog-agent", FilePath: "/etc/vulnfrog/canary"},
+		{Kind: models.RuntimeKindFileOpen, Comm: "collector", Exe: "/usr/local/bin/vulnfrog-agent", FilePath: "/etc/vulnfrog/canary"},
+	} {
+		if _, _, ok := EvaluateCanaryAccess(&agent, canaries); ok {
+			t.Errorf("vulnfrog-agent must be excluded: %+v", agent)
+		}
+	}
+
+	sibling := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "cat", FilePath: "/etc/vulnfrog/canary2"}
+	if _, _, ok := EvaluateCanaryAccess(&sibling, canaries); ok {
+		t.Error("sibling prefix must not match")
 	}
 }

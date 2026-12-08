@@ -17,7 +17,11 @@ import (
 const (
 	DemoAdminEmail    = "admin@vulnfrog.local"
 	DemoAdminPassword = "vulnfrog-demo"
+
+	demoDefaultTriagePrompt = `Investigate {{rule_id}} ({{severity}}) on {{hostname}}. Before proposing remediation, call get_host_detail for current posture, query_runtime_events for the last 24h of process/network activity, and get_crypto_posture to confirm the affected TLS/SSH surface. Cite concrete evidence and keep the blast radius minimal.`
 )
+
+var demoCanaryPaths = []string{"/etc/vulnfrog/canary-creds.txt", "/opt/vulnfrog/honeypot"}
 
 type Result struct {
 	Seeded       bool
@@ -67,6 +71,12 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 	now := time.Now().UTC()
 	an := analyzer.New(demoOSVQuerier{})
 	policy := models.DefaultPolicy(wid)
+	policy.DefaultTriagePrompt = demoDefaultTriagePrompt
+	policy.CanaryPaths = append([]string(nil), demoCanaryPaths...)
+	policy.UpdatedAt = now
+	if err := st.UpsertPolicy(ctx, policy); err != nil {
+		return nil, err
+	}
 	plans := demoHostPlans(now)
 
 	var primaryHost *models.Host
@@ -105,6 +115,7 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 			}
 		}
 		logEvents = append(logEvents, securityLogs...)
+		logEvents = append(logEvents, seedAuditLogEvents(now)...)
 		runtimeEvents := seedRuntimeEvents(now, seeded)
 		for _, event := range runtimeEvents {
 			logEvents = append(logEvents, ebpf.EventToLogEvent(event))
@@ -486,9 +497,77 @@ func seedSecurityLogs(now time.Time, hosts map[string]*models.Host) []models.Sec
 	return events
 }
 
+func seedAuditLogEvents(now time.Time) []models.SecurityLogEvent {
+	specs := []struct {
+		category string
+		at       time.Time
+		actor    string
+		message  string
+		fields   map[string]string
+	}{
+		{
+			category: "policy.update",
+			at:       now.Add(-2 * time.Hour),
+			actor:    DemoAdminEmail,
+			message:  "Workspace policy updated: default triage prompt and canary paths",
+			fields: map[string]string{
+				"actor_type": "user", "actor_id": DemoAdminEmail, "transport": "rest",
+				"resource_type": "policy", "resource_id": models.DefaultWorkspaceID, "outcome": "success",
+			},
+		},
+		{
+			category: "finding.suppress",
+			at:       now.Add(-95 * time.Minute),
+			actor:    "demo-mcp-key",
+			message:  "Finding suppressed through MCP tooling after triage review",
+			fields: map[string]string{
+				"actor_type": "api_key", "actor_id": "demo-mcp-key", "transport": "mcp",
+				"resource_type": "finding", "resource_id": "fnd_demo_suppressed", "outcome": "success",
+			},
+		},
+		{
+			category: "wakeup.upsert",
+			at:       now.Add(-70 * time.Minute),
+			actor:    "declarative",
+			message:  "Wakeup schedule applied from declarative configuration",
+			fields: map[string]string{
+				"actor_type": "system", "actor_id": "declarative", "transport": "declarative",
+				"resource_type": "wakeup", "resource_id": "wkp_demo_nightly_triage", "outcome": "success",
+			},
+		},
+		{
+			category: "policy.update",
+			at:       now.Add(-28 * time.Minute),
+			actor:    DemoAdminEmail,
+			message:  "Canary trap paths rotated for credential-honeypot coverage",
+			fields: map[string]string{
+				"actor_type": "user", "actor_id": DemoAdminEmail, "transport": "rest",
+				"resource_type": "policy", "resource_id": models.DefaultWorkspaceID, "outcome": "success",
+			},
+		},
+	}
+
+	events := make([]models.SecurityLogEvent, 0, len(specs))
+	for i, spec := range specs {
+		events = append(events, models.SecurityLogEvent{
+			ID:          fmt.Sprintf("log_demo_audit_%02d", i+1),
+			WorkspaceID: models.DefaultWorkspaceID,
+			Timestamp:   spec.at.UTC(),
+			Source:      "audit",
+			Category:    spec.category,
+			Severity:    models.SeverityInfo,
+			Actor:       spec.actor,
+			Message:     spec.message,
+			Fields:      spec.fields,
+		})
+	}
+	return events
+}
+
 func seedRuntimeEvents(now time.Time, hosts map[string]*models.Host) []models.RuntimeEvent {
 	specs := []struct {
 		hostname string
+		rule     string
 		event    models.RuntimeEvent
 	}{
 		{
@@ -506,6 +585,25 @@ func seedRuntimeEvents(now time.Time, hosts map[string]*models.Host) []models.Ru
 				Kind: models.RuntimeKindFileOpen, Comm: "curl", Exe: "/usr/bin/curl",
 				FilePath: "/etc/shadow", PID: 4829, PPID: 4812, UID: 0,
 				Timestamp: now.Add(-9 * time.Minute),
+			},
+		},
+		{
+			hostname: "prod-api-1",
+			rule:     ebpf.RuleAgenticReconBurst,
+			event: models.RuntimeEvent{
+				Kind: models.RuntimeKindExec, Comm: "bash", Exe: "/usr/bin/bash",
+				Args: "bash -c 'uname -a; id; whoami; hostname; ip addr; ss -lntup'",
+				PID:  4890, PPID: 4812, UID: 0,
+				Timestamp: now.Add(-8 * time.Minute),
+			},
+		},
+		{
+			hostname: "prod-api-1",
+			rule:     ebpf.RuleCanaryAccess,
+			event: models.RuntimeEvent{
+				Kind: models.RuntimeKindFileOpen, Comm: "cat", Exe: "/usr/bin/cat",
+				FilePath: "/etc/vulnfrog/canary-creds.txt", PID: 4901, PPID: 4812, UID: 0,
+				Timestamp: now.Add(-7 * time.Minute),
 			},
 		},
 		{
@@ -539,6 +637,14 @@ func seedRuntimeEvents(now time.Time, hosts map[string]*models.Host) []models.Ru
 		event.Hostname = host.Hostname
 		event.SensorMode = models.RuntimeModeCoreEBPF
 		ebpf.EvaluateEvent(&event)
+		if spec.rule != "" {
+			if match, ok := ebpf.RuleMetadata(spec.rule); ok {
+				event.RuleID = match.RuleID
+				event.RuleTitle = match.Title
+				event.MITRETechnique = match.MITRETechnique
+				event.Severity = match.Severity
+			}
+		}
 		events = append(events, event)
 	}
 	return events
@@ -653,7 +759,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 1_382_400,
 		IPs:           []string{"203.0.113.41", "10.0.1.10"},
-		AgentVersion:  "0.8.0",
+		AgentVersion:  "0.9.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("openssh-server", "1:9.6p1-3ubuntu13.2"),
@@ -678,14 +784,21 @@ func prodAPIHost(now time.Time) hostPlan {
 		ConfigFiles:            []string{"/etc/ssh/sshd_config"},
 	}
 	cert := models.TLSCertInfo{
-		Source:        "file",
-		Target:        "api.acme-prod.dev:443",
-		Subject:       "CN=api.acme-prod.dev",
-		Issuer:        "Let's Encrypt R3",
-		SANs:          []string{"api.acme-prod.dev"},
-		NotBefore:     now.Add(-85 * 24 * time.Hour),
-		NotAfter:      now.Add(5 * 24 * time.Hour),
-		DaysRemaining: 5,
+		Source:         "probe",
+		Target:         "api.acme-prod.dev:443",
+		Subject:        "CN=api.acme-prod.dev",
+		Issuer:         "Let's Encrypt R3",
+		SANs:           []string{"api.acme-prod.dev"},
+		NotBefore:      now.Add(-85 * 24 * time.Hour),
+		NotAfter:       now.Add(5 * 24 * time.Hour),
+		DaysRemaining:  5,
+		TLSVersion:     "TLS 1.3",
+		CipherSuite:    "TLS_AES_256_GCM_SHA384",
+		KeyExchange:    "X25519MLKEM768",
+		PQCKeyExchange: true,
+		PublicKeyAlgo:  "ECDSA",
+		PublicKeyBits:  256,
+		SignatureAlgo:  "ECDSA-SHA256",
 	}
 
 	gateway := models.DockerContainer{
@@ -763,6 +876,8 @@ func prodAPIHost(now time.Time) hostPlan {
 		FIPSEnabled:        false,
 		CryptoPolicy:       "DEFAULT",
 		WeakSSHCrypto:      []string{"cipher:aes128-cbc", "mac:hmac-sha1"},
+		SSHKexAlgorithms:   []string{"mlkem768x25519-sha256", "curve25519-sha256"},
+		SSHPQCKex:          true,
 		AuditdActive:       false,
 		AuditRuleCount:     0,
 		MACFramework:       "apparmor",
@@ -841,7 +956,7 @@ func prodDBHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 2_419_200,
 		IPs:           []string{"198.51.100.22", "10.0.1.24"},
-		AgentVersion:  "0.8.0",
+		AgentVersion:  "0.9.0",
 	}
 	packages := []models.PackageInfo{
 		pkg("postgresql-15", "15.6-0ubuntu0.22.04.1"),
@@ -867,6 +982,23 @@ func prodDBHost(now time.Time) hostPlan {
 	}
 	prevCert := dbCert(now, 12)
 	currCert := dbCert(now, 11)
+	legacyCert := models.TLSCertInfo{
+		Source:         "probe",
+		Target:         "prod-db-edge-2:8443",
+		Subject:        "CN=prod-db-edge-2",
+		Issuer:         "CN=legacy-edge-ca",
+		SANs:           []string{"prod-db-edge-2"},
+		NotBefore:      now.Add(-800 * 24 * time.Hour),
+		NotAfter:       now.Add(200 * 24 * time.Hour),
+		DaysRemaining:  200,
+		TLSVersion:     "TLS 1.1",
+		CipherSuite:    "TLS_RSA_WITH_AES_128_CBC_SHA",
+		KeyExchange:    "P-256",
+		PQCKeyExchange: false,
+		PublicKeyAlgo:  "RSA",
+		PublicKeyBits:  1024,
+		SignatureAlgo:  "SHA1-RSA",
+	}
 
 	exporter := models.DockerContainer{
 		ID:            "ctr-pg-exporter",
@@ -918,6 +1050,8 @@ func prodDBHost(now time.Time) hostPlan {
 	compliance := &models.CompliancePosture{
 		FIPSEnabled:          false,
 		CryptoPolicy:         "DEFAULT",
+		SSHKexAlgorithms:     []string{"curve25519-sha256", "diffie-hellman-group14-sha256"},
+		SSHPQCKex:            false,
 		AuditdActive:         true,
 		AuditRuleCount:       18,
 		AuditMaxLogAction:    "rotate",
@@ -957,7 +1091,7 @@ func prodDBHost(now time.Time) hostPlan {
 			SSH:           ssh,
 			Docker:        models.DockerPosture{Available: true, Containers: []models.DockerContainer{}},
 			Packages:      packages,
-			TLSCerts:      []models.TLSCertInfo{prevCert},
+			TLSCerts:      []models.TLSCertInfo{prevCert, legacyCert},
 			Processes:     prevProcesses,
 			Services:      prevServices,
 			Compliance:    compliance,
@@ -972,7 +1106,7 @@ func prodDBHost(now time.Time) hostPlan {
 			SSH:               ssh,
 			Docker:            models.DockerPosture{Available: true, Containers: []models.DockerContainer{exporter}},
 			Packages:          packages,
-			TLSCerts:          []models.TLSCertInfo{currCert},
+			TLSCerts:          []models.TLSCertInfo{currCert, legacyCert},
 			Processes:         currProcesses,
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
@@ -997,7 +1131,7 @@ func db01Host(now time.Time) hostPlan {
 		Arch:          "x86_64",
 		UptimeSeconds: 1_762_800,
 		IPs:           []string{"10.20.4.11"},
-		AgentVersion:  "0.8.0",
+		AgentVersion:  "0.9.0",
 	}
 	packages := []models.PackageInfo{
 		rpmPkg("openssh-server", "9.6p1-1.el9"),
@@ -1019,18 +1153,27 @@ func db01Host(now time.Time) hostPlan {
 	sshSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 811, Process: "sshd", User: "root", Public: true}
 	pgSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 5432, PID: 1604, Process: "postgres", User: "postgres", Public: false}
 	cert := models.TLSCertInfo{
-		Source:        "file",
-		Target:        "db-01:5432",
-		Subject:       "CN=db-01",
-		Issuer:        "CN=Vulnfrog Internal CA",
-		SANs:          []string{"db-01", "10.20.4.11"},
-		NotBefore:     now.Add(-275 * 24 * time.Hour),
-		NotAfter:      now.Add(90 * 24 * time.Hour),
-		DaysRemaining: 90,
+		Source:         "file",
+		Target:         "db-01:5432",
+		Subject:        "CN=db-01",
+		Issuer:         "CN=Vulnfrog Internal CA",
+		SANs:           []string{"db-01", "10.20.4.11"},
+		NotBefore:      now.Add(-275 * 24 * time.Hour),
+		NotAfter:       now.Add(90 * 24 * time.Hour),
+		DaysRemaining:  90,
+		TLSVersion:     "TLS 1.3",
+		CipherSuite:    "TLS_AES_256_GCM_SHA384",
+		KeyExchange:    "SecP256r1MLKEM768",
+		PQCKeyExchange: true,
+		PublicKeyAlgo:  "ECDSA",
+		PublicKeyBits:  256,
+		SignatureAlgo:  "ECDSA-SHA256",
 	}
 	compliance := &models.CompliancePosture{
 		FIPSEnabled:          true,
 		CryptoPolicy:         "FIPS",
+		SSHKexAlgorithms:     []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512"},
+		SSHPQCKex:            true,
 		AuditdActive:         true,
 		AuditRuleCount:       42,
 		AuditMaxLogAction:    "syslog",
@@ -1117,7 +1260,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		Arch:          "amd64",
 		UptimeSeconds: 907_200,
 		IPs:           []string{"203.0.113.77", "10.0.3.30"},
-		AgentVersion:  "0.8.0",
+		AgentVersion:  "0.9.0",
 	}
 	packages := []models.PackageInfo{
 		debPkg("runc", "1.1.11"),
@@ -1136,9 +1279,28 @@ func workerEdgeHost(now time.Time) hostPlan {
 		ConfigFiles:            []string{"/etc/ssh/sshd_config"},
 	}
 	sshSocket := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 688, Process: "sshd", User: "root", Public: true}
+	cert := models.TLSCertInfo{
+		Source:         "probe",
+		Target:         "worker-edge-3:443",
+		Subject:        "CN=worker-edge-3",
+		Issuer:         "CN=Acme Edge CA",
+		SANs:           []string{"worker-edge-3"},
+		NotBefore:      now.Add(-120 * 24 * time.Hour),
+		NotAfter:       now.Add(60 * 24 * time.Hour),
+		DaysRemaining:  60,
+		TLSVersion:     "TLS 1.3",
+		CipherSuite:    "TLS_AES_256_GCM_SHA384",
+		KeyExchange:    "X25519",
+		PQCKeyExchange: false,
+		PublicKeyAlgo:  "RSA",
+		PublicKeyBits:  2048,
+		SignatureAlgo:  "SHA256-RSA",
+	}
 	compliance := &models.CompliancePosture{
 		FIPSEnabled:          false,
 		CryptoPolicy:         "DEFAULT",
+		SSHKexAlgorithms:     []string{"curve25519-sha256"},
+		SSHPQCKex:            false,
 		AuditdActive:         true,
 		AuditRuleCount:       12,
 		AuditMaxLogAction:    "rotate",
@@ -1167,6 +1329,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		SSH:           ssh,
 		Docker:        models.DockerPosture{Available: false, Containers: []models.DockerContainer{}},
 		Packages:      packages,
+		TLSCerts:      []models.TLSCertInfo{cert},
 		Processes:     processes,
 		Services:      services,
 		Compliance:    compliance,

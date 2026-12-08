@@ -201,6 +201,8 @@ type CompliancePosture struct {
 	TimeSyncService       string          `json:"time_sync_service,omitempty"`
 	AutoUpdatesEnabled    bool            `json:"auto_updates_enabled"`
 	AutoUpdatesService    string          `json:"auto_updates_service,omitempty"`
+	SSHKexAlgorithms      []string        `json:"ssh_kex_algorithms,omitempty"`
+	SSHPQCKex             bool            `json:"ssh_pqc_kex,omitempty"`
 }
 
 type SysctlHardening struct {
@@ -340,17 +342,24 @@ type PackageInfo struct {
 }
 
 type TLSCertInfo struct {
-	Source        string    `json:"source"`
-	Target        string    `json:"target"`
-	Subject       string    `json:"subject"`
-	Issuer        string    `json:"issuer"`
-	SANs          []string  `json:"sans,omitempty"`
-	NotBefore     time.Time `json:"not_before"`
-	NotAfter      time.Time `json:"not_after"`
-	DaysRemaining int       `json:"days_remaining"`
-	SelfSigned    bool      `json:"self_signed"`
-	Expired       bool      `json:"expired"`
-	Error         string    `json:"error,omitempty"`
+	Source         string    `json:"source"`
+	Target         string    `json:"target"`
+	Subject        string    `json:"subject"`
+	Issuer         string    `json:"issuer"`
+	SANs           []string  `json:"sans,omitempty"`
+	NotBefore      time.Time `json:"not_before"`
+	NotAfter       time.Time `json:"not_after"`
+	DaysRemaining  int       `json:"days_remaining"`
+	SelfSigned     bool      `json:"self_signed"`
+	Expired        bool      `json:"expired"`
+	Error          string    `json:"error,omitempty"`
+	TLSVersion     string    `json:"tls_version,omitempty"`
+	CipherSuite    string    `json:"cipher_suite,omitempty"`
+	KeyExchange    string    `json:"key_exchange,omitempty"`
+	PQCKeyExchange bool      `json:"pqc_key_exchange,omitempty"`
+	PublicKeyAlgo  string    `json:"public_key_algo,omitempty"`
+	PublicKeyBits  int       `json:"public_key_bits,omitempty"`
+	SignatureAlgo  string    `json:"signature_algo,omitempty"`
 }
 
 type Finding struct {
@@ -491,6 +500,8 @@ type Policy struct {
 	FedRAMPMode          bool      `json:"fedramp_mode"`
 	ComplianceBaseline   string    `json:"compliance_baseline"`
 	RuntimeAllowlist     []string  `json:"runtime_allowlist"`
+	DefaultTriagePrompt  string    `json:"default_triage_prompt"`
+	CanaryPaths          []string  `json:"canary_paths"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
@@ -506,6 +517,7 @@ func DefaultPolicy(workspaceID string) Policy {
 		FedRAMPMode:          false,
 		ComplianceBaseline:   BaselineStandard,
 		RuntimeAllowlist:     []string{},
+		CanaryPaths:          []string{},
 		UpdatedAt:            time.Now().UTC(),
 	}
 }
@@ -777,14 +789,16 @@ type SecurityLogEvent struct {
 }
 
 type LogQuery struct {
-	HostID   string    `json:"host_id,omitempty"`
-	Source   string    `json:"source,omitempty"`
-	Category string    `json:"category,omitempty"`
-	Severity Severity  `json:"severity,omitempty"`
-	Query    string    `json:"q,omitempty"`
-	Since    time.Time `json:"since,omitempty"`
-	Until    time.Time `json:"until,omitempty"`
-	Limit    int       `json:"limit,omitempty"`
+	HostID        string    `json:"host_id,omitempty"`
+	Source        string    `json:"source,omitempty"`
+	ExcludeSource string    `json:"exclude_source,omitempty"`
+	Category      string    `json:"category,omitempty"`
+	Severity      Severity  `json:"severity,omitempty"`
+	Actor         string    `json:"actor,omitempty"`
+	Query         string    `json:"q,omitempty"`
+	Since         time.Time `json:"since,omitempty"`
+	Until         time.Time `json:"until,omitempty"`
+	Limit         int       `json:"limit,omitempty"`
 }
 
 type LogStoreStats struct {
@@ -979,6 +993,11 @@ const (
 	WakeupEventFindingOpened    = "finding_opened"
 )
 
+const (
+	WakeupRepeatCooldown = "cooldown"
+	WakeupRepeatOnce     = "once"
+)
+
 type AgentWakeup struct {
 	ID              string            `json:"id"`
 	WorkspaceID     string            `json:"workspace_id"`
@@ -990,6 +1009,7 @@ type AgentWakeup struct {
 	CooldownMinutes int               `json:"cooldown_minutes"`
 	MaxPerHour      int               `json:"max_per_hour"`
 	IncludeMCPToken bool              `json:"include_mcp_token"`
+	RepeatMode      string            `json:"repeat_mode"`
 	Config          map[string]string `json:"config"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
@@ -1011,4 +1031,50 @@ type WakeupEvent struct {
 	ResponseID   string    `json:"response_id,omitempty"`
 	Error        string    `json:"error,omitempty"`
 	SentAt       time.Time `json:"sent_at"`
+}
+
+type CryptoEndpointSummary struct {
+	HostID         string `json:"host_id"`
+	Hostname       string `json:"hostname"`
+	Source         string `json:"source"`
+	Target         string `json:"target"`
+	Subject        string `json:"subject,omitempty"`
+	TLSVersion     string `json:"tls_version,omitempty"`
+	CipherSuite    string `json:"cipher_suite,omitempty"`
+	KeyExchange    string `json:"key_exchange,omitempty"`
+	PQCKeyExchange bool   `json:"pqc_key_exchange"`
+	PublicKeyAlgo  string `json:"public_key_algo,omitempty"`
+	PublicKeyBits  int    `json:"public_key_bits,omitempty"`
+	SignatureAlgo  string `json:"signature_algo,omitempty"`
+	LegacyTLS      bool   `json:"legacy_tls,omitempty"`
+	WeakKey        bool   `json:"weak_key,omitempty"`
+	DaysRemaining  int    `json:"days_remaining"`
+	Expired        bool   `json:"expired,omitempty"`
+}
+
+type HostCryptoSummary struct {
+	HostID           string     `json:"host_id"`
+	Hostname         string     `json:"hostname"`
+	HostStatus       HostStatus `json:"host_status"`
+	FIPSEnabled      bool       `json:"fips_enabled"`
+	CryptoPolicy     string     `json:"crypto_policy,omitempty"`
+	TLSEndpoints     int        `json:"tls_endpoints"`
+	TLSPQCEnabled    int        `json:"tls_pqc_enabled"`
+	TLSLegacyCount   int        `json:"tls_legacy_count"`
+	WeakCertCount    int        `json:"weak_cert_count"`
+	SSHKexAlgorithms []string   `json:"ssh_kex_algorithms,omitempty"`
+	SSHPQCKex        bool       `json:"ssh_pqc_kex"`
+}
+
+type CryptoPostureResponse struct {
+	PQCReadinessPct   float64                 `json:"pqc_readiness_pct"`
+	TLSEndpointsTotal int                     `json:"tls_endpoints_total"`
+	TLSPQCEnabled     int                     `json:"tls_pqc_enabled"`
+	TLSLegacyCount    int                     `json:"tls_legacy_count"`
+	WeakCertCount     int                     `json:"weak_cert_count"`
+	SSHPQCHosts       int                     `json:"ssh_pqc_hosts"`
+	SSHTotalHosts     int                     `json:"ssh_total_hosts"`
+	TLSVersionCounts  map[string]int          `json:"tls_version_counts"`
+	Hosts             []HostCryptoSummary     `json:"hosts"`
+	Endpoints         []CryptoEndpointSummary `json:"endpoints"`
 }

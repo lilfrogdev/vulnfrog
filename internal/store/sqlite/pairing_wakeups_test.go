@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -184,6 +185,178 @@ func TestMigrationV5Upgrade(t *testing.T) {
 	}
 	if !migratedLastUsedAt.Valid || migratedLastUsedAt.String != lastUsedAt {
 		t.Errorf("last_used_at = %+v, want %q", migratedLastUsedAt, lastUsedAt)
+	}
+}
+
+func TestMigrationV6UpgradePreservesDataAndDefaults(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version > 5 {
+			break
+		}
+		tx, err := raw.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin v%d: %v", m.version, err)
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				tx.Rollback()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if m.postMigrate != nil {
+			if err := m.postMigrate(ctx, tx); err != nil {
+				tx.Rollback()
+				t.Fatalf("v%d post-migrate: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			tx.Rollback()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit v%d: %v", m.version, err)
+		}
+	}
+
+	now := time.Now().UTC()
+	nowStr := formatTime(now)
+	expires := formatTime(now.Add(time.Hour))
+	inserts := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"workspace", `INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, []any{"ws_legacy", "Legacy", nowStr}},
+		{"policy", `INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, []any{"ws_legacy", "high", 60, 14, 7, 5, 1, 0, "standard", `["/tmp/exec"]`, nowStr}},
+		{"user", `INSERT INTO users(id, workspace_id, email, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?, ?)`, []any{"usr_legacy", "ws_legacy", "legacy@example.com", "hash", "admin", nowStr}},
+		{"role", `INSERT INTO workspace_roles(id, workspace_id, name, description, permissions_json, is_system, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`, []any{"role_legacy", "ws_legacy", "Owner", "legacy role", `["*"]`, 1, nowStr, nowStr}},
+		{"member", `INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)`, []any{"ws_legacy", "usr_legacy", "role_legacy", nowStr}},
+		{"host", `INSERT INTO hosts(id, workspace_id, hostname, status, created_at) VALUES(?, ?, ?, ?, ?)`, []any{"host_legacy", "ws_legacy", "legacy-host", "online", nowStr}},
+		{"oauth token", `INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, []any{"otok_legacy", "legacy-access", "legacy-refresh", "client_legacy", "usr_legacy", "ws_legacy", "read", `["hosts:read"]`, expires, nowStr}},
+		{"alert channel", `INSERT INTO alert_channels(id, workspace_id, name, channel_type, enabled, min_severity, config_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`, []any{"chan_legacy", "ws_legacy", "legacy channel", "webhook", 1, "high", `{"url":"https://example.invalid"}`, nowStr, nowStr}},
+		{"wakeup", `INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, config_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, []any{"wkp_legacy", "ws_legacy", "legacy wakeup", "openclaw", 1, "high", `["attack_path"]`, 30, 10, 0, `{}`, nowStr, nowStr}},
+	}
+	for _, ins := range inserts {
+		if _, err := raw.Exec(ins.sql, ins.args...); err != nil {
+			t.Fatalf("insert %s: %v", ins.name, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open upgraded store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&applied); err != nil {
+		t.Fatalf("count v6 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v6 applied = %d, want 1", applied)
+	}
+
+	ws, err := s.GetWorkspace(ctx, "ws_legacy")
+	if err != nil || ws.Name != "Legacy" {
+		t.Fatalf("legacy workspace = %+v, %v", ws, err)
+	}
+	user, err := s.GetUserByIDGlobal(ctx, "usr_legacy")
+	if err != nil || user.Email != "legacy@example.com" {
+		t.Fatalf("legacy user = %+v, %v", user, err)
+	}
+	host, err := s.GetHost(ctx, "ws_legacy", "host_legacy")
+	if err != nil || host.Hostname != "legacy-host" {
+		t.Fatalf("legacy host = %+v, %v", host, err)
+	}
+	var roleName string
+	if err := s.db.QueryRowContext(ctx, `SELECT name FROM workspace_roles WHERE id = 'role_legacy'`).Scan(&roleName); err != nil || roleName != "Owner" {
+		t.Fatalf("legacy role = %q, %v", roleName, err)
+	}
+	var memberCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = 'ws_legacy' AND user_id = 'usr_legacy'`).Scan(&memberCount); err != nil || memberCount != 1 {
+		t.Fatalf("legacy member count = %d, %v", memberCount, err)
+	}
+	channel, err := s.GetAlertChannel(ctx, "ws_legacy", "chan_legacy")
+	if err != nil || channel.Name != "legacy channel" {
+		t.Fatalf("legacy alert channel = %+v, %v", channel, err)
+	}
+	tok, err := s.GetOAuthTokenByAccessHash(ctx, "legacy-access")
+	if err != nil || tok.UserID != "usr_legacy" || tok.WorkspaceID != "ws_legacy" {
+		t.Fatalf("legacy oauth token = %+v, %v", tok, err)
+	}
+
+	policy, err := s.GetPolicy(ctx, "ws_legacy")
+	if err != nil {
+		t.Fatalf("get legacy policy: %v", err)
+	}
+	if policy.DefaultTriagePrompt != "" || policy.CanaryPaths == nil || len(policy.CanaryPaths) != 0 {
+		t.Fatalf("legacy policy v6 defaults = %+v", policy)
+	}
+	if policy.MinAlertSeverity != models.SeverityHigh || policy.AlertCooldownMinutes != 60 || !policy.EnableOSV {
+		t.Fatalf("legacy policy values lost = %+v", policy)
+	}
+	wakeup, err := s.GetAgentWakeup(ctx, "ws_legacy", "wkp_legacy")
+	if err != nil {
+		t.Fatalf("get legacy wakeup: %v", err)
+	}
+	if wakeup.RepeatMode != models.WakeupRepeatCooldown {
+		t.Fatalf("legacy wakeup repeat_mode = %q, want %q", wakeup.RepeatMode, models.WakeupRepeatCooldown)
+	}
+
+	policy.DefaultTriagePrompt = "Investigate the canary hit"
+	policy.CanaryPaths = []string{"/etc/vulnfrog/canary", "/opt/traps"}
+	if err := s.UpsertPolicy(ctx, *policy); err != nil {
+		t.Fatalf("upsert policy v6 fields: %v", err)
+	}
+	gotPolicy, err := s.GetPolicy(ctx, "ws_legacy")
+	if err != nil {
+		t.Fatalf("reget policy: %v", err)
+	}
+	if gotPolicy.DefaultTriagePrompt != "Investigate the canary hit" || len(gotPolicy.CanaryPaths) != 2 || gotPolicy.CanaryPaths[1] != "/opt/traps" {
+		t.Fatalf("policy v6 fields not persisted: %+v", gotPolicy)
+	}
+
+	wakeup.RepeatMode = models.WakeupRepeatOnce
+	if err := s.UpsertAgentWakeup(ctx, *wakeup); err != nil {
+		t.Fatalf("upsert wakeup repeat_mode: %v", err)
+	}
+	gotWakeup, err := s.GetAgentWakeup(ctx, "ws_legacy", "wkp_legacy")
+	if err != nil || gotWakeup.RepeatMode != models.WakeupRepeatOnce {
+		t.Fatalf("wakeup repeat_mode = %q, %v", gotWakeup.RepeatMode, err)
+	}
+
+	tableRows, err := s.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("list sqlite tables: %v", err)
+	}
+	defer tableRows.Close()
+	for tableRows.Next() {
+		var name string
+		if err := tableRows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		lower := strings.ToLower(name)
+		if strings.Contains(lower, "audit") || strings.Contains(lower, "log") {
+			t.Fatalf("unexpected raw log/audit table %q", name)
+		}
+	}
+	if err := tableRows.Err(); err != nil {
+		t.Fatalf("iterate sqlite tables: %v", err)
 	}
 }
 

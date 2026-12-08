@@ -2,13 +2,15 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.8.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · CLI + MCP-native
+`v0.9.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
-baselines, optionally detects runtime threats via eBPF, sends alerts, wakes
-external AI agents, and exposes the whole model to a first-class terminal CLI,
-Claude Code, Codex, Antigravity, OpenCode, Pi, and any other MCP client.
+baselines, optionally detects runtime threats and behavioral agentic attacks via
+eBPF, audits fleet cryptography for post-quantum readiness, keeps a governance
+audit trail, sends alerts, wakes external AI agents, and exposes the whole model
+to a first-class terminal CLI, Claude Code, Codex, Antigravity, OpenCode, Pi, and
+any other MCP client.
 
 No SaaS control plane. No inbound port on monitored hosts. No remote shell. No
 Node.js toolchain and no JavaScript single-page app — just a small read-only
@@ -18,6 +20,7 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
 [Quickstart](#quickstart) · [CLI](#cli) · [Enroll a server](#enroll-a-linux-server) ·
 [Pair an agent](#zero-secret-agent-pairing) · [Alerts & wakeups](#alerts-pagerduty--agent-wakeups) ·
 [MCP](#connect-ai-agents-via-mcp) · [Runtime detection](#runtime-detection-ebpf) ·
+[Crypto & PQC](#cryptographic-posture--post-quantum-readiness) · [Audit log](#governance-audit-log) ·
 [Security](#security-model) · [Configuration](#configuration)
 
 ## Why Vulnfrog
@@ -40,15 +43,27 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
   digests and metadata are stored or sent — never file contents.
 - **Opt-in runtime detection.** A pure-Go Linux CO-RE eBPF sensor watches
   process execution, network connections, and privileged container activity,
-  matching seven threat signatures — reverse shells, container escapes, fileless
+  matching threat signatures — reverse shells, container escapes, fileless
   `memfd` execution, credential access, crypto miners, suspicious daemon
   outbound connections, and unexpected privilege escalation — mapped to MITRE
-  ATT&CK and NIST 800-53 `SI-4`. Raw runtime events go to the external log store
-  under `source: "ebpf"`, never into SQLite. Trusted system helpers (including
-  the `(systemd)` PAM session workers Ubuntu 24.04 uses) are allowlisted, and a
+  ATT&CK and NIST 800-53 `SI-4`. **Behavioral detection** then correlates
+  per-host activity windows into ARTEX reconnaissance bursts, exploitation
+  loops, offensive-tooling execution, and a five-minute cross-signal kill-chain
+  alert, while **eBPF canary file traps** flag reads of decoy credential or
+  honeypot paths. Raw runtime events go to the external log store under
+  `source: "ebpf"`, never into SQLite. Trusted system helpers (including the
+  `(systemd)` PAM session workers Ubuntu 24.04 uses) are allowlisted, and a
   workspace `policy.runtime_allowlist` suppresses known-good events. Built on
   `cilium/ebpf` with zero CGo, no clang/llvm toolchain, a BTF preflight check,
   and graceful fallback when eBPF or BTF is unavailable.
+- **Fleet CBOM & post-quantum readiness.** A cryptographic bill of materials
+  aggregates TLS endpoints, certificate keys and signatures, legacy TLS, weak
+  keys, and SSH key-exchange posture into a PQC readiness score. Inspect it with
+  `vulnfrog crypto`, `GET /api/v1/crypto`, or the `get_crypto_posture` MCP tool;
+  detect `tls-legacy-protocol`, `tls-weak-key`, and `crypto-no-pqc-kex` findings.
+  The hub and agent prefer hybrid ML-KEM groups (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, FIPS 140-3 mode) and flag OpenSSH
+  `mlkem768x25519-sha256` / `sntrup761x25519-sha512` support.
 - **FedRAMP & NIST 800-53 Rev 5 ConMon.** Read-only collection of FIPS 140-3
   mode, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync, and
   auto-update state; deterministic NIST 800-53 Rev 5 control mapping; FedRAMP
@@ -72,18 +87,31 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
   every request is pinned to one workspace by the `--workspace` flag,
   `X-Workspace-ID` header, or the token itself. API keys and pinned OAuth tokens
   are locked to their bound workspace.
-- **MCP-native.** All 30 tools — hosts, findings, drift, security logs, file
-  integrity, runtime telemetry, compliance exports, suppressions, alert
-  channels, agent wakeups, pairing, policy, workspaces, roles, and members — are
-  available to AI agents through a Streamable HTTP MCP server that enforces
-  granular permissions.
+- **MCP-native.** All 32 tools — hosts, findings, drift, security logs, audit
+  trail, file integrity, runtime telemetry, cryptographic posture, compliance
+  exports, suppressions, alert channels, agent wakeups, pairing, policy,
+  workspaces, roles, and members — are available to AI agents through a
+  Streamable HTTP MCP server that enforces granular permissions.
 - **Alerts that page humans.** Native PagerDuty Events API v2 joins Discord,
   Slack, Telegram, email, and generic webhooks. Manage every channel from the
   terminal with `vulnfrog alert create|list|delete|test|history`.
 - **Wake external agents, not just humans.** OpenClaw, Hermes, and generic agent
   webhooks receive a structured incident brief with cooldown and hourly storm
-  budgets. No LLM keys live in the hub, and an opt-in 15-minute, single-workspace,
-  read-only MCP token lets the woken agent investigate immediately.
+  budgets. Choose `repeat_mode: cooldown` for recurring reminders or
+  `repeat_mode: once` to skip duplicate open findings without re-sending or
+  burning hourly quota. No LLM keys live in the hub, and an opt-in 15-minute,
+  single-workspace, read-only MCP token lets the woken agent investigate
+  immediately.
+- **Workspace triage defaults.** A workspace `default_triage_prompt` is inherited
+  by every wakeup that omits its own `config.prompt_template`, so one policy
+  change steers all external agents. Manage it with `vulnfrog policy get|set`,
+  `GET/PUT /api/v1/policy`, or the `get_policy` / `update_policy` MCP tools;
+  canary trap paths live in the same policy.
+- **Governance audit log.** Every REST, MCP, and declarative write appends an
+  audit event (`source: "audit"`, with action, actor, transport, resource, and
+  outcome) to the external Parquet/S3/ClickHouse log store — zero raw audit
+  tables in SQLite. Query it with `vulnfrog audit`, `GET /api/v1/audit`, or the
+  `query_audit_log` MCP tool.
 - **CLI-native.** `vulnfrog` is both the terminal client and the hub server, with
   OAuth 2.1 device-flow login, multi-workspace and RBAC commands, `--json` on
   every read command, and a self-contained offline HTML executive report.
@@ -250,7 +278,7 @@ make build
 | `make build` | `bin/vulnfrog` and `bin/vulnfrog-agent` for the current platform, built with `CGO_ENABLED=0 GOFIPS140=v1.0.0` and `FIPSBuild=true` |
 | `make build-linux` | `linux/amd64` and `linux/arm64` builds of both binaries plus `bin/SHA256SUMS` covering all four files, with the same unified FIPS 140-3 defaults |
 | `make test` | `go vet` and Go tests |
-| `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`hub`, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, and bootstrap smoke test |
+| `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`hub`, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
 | `make demo` | Builds both binaries and runs `vulnfrog serve --demo` with demo data |
 | `make demo-start` / `make demo-stop` | Start or stop the demo hub in the background |
 | `make clean` | Removes `bin/` |
@@ -294,13 +322,16 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog logs [--limit N]` | Query the archived security log store |
 | `vulnfrog fim` | File integrity summary, monitored paths, and recent changes |
 | `vulnfrog runtime` | eBPF runtime detection summary and active signatures |
+| `vulnfrog crypto [--host <id\|hostname>]` | Fleet cryptographic bill of materials, PQC readiness, legacy TLS, weak certificates, and SSH key-exchange posture |
+| `vulnfrog audit [--action <a>] [--actor <who>] [--q <text>] [--since <dur>]` | Query the workspace governance audit trail and delivery history |
+| `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, thresholds, and compliance baseline |
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
 | `vulnfrog enroll approve <PAIR-CODE> [--workspace <ws>]` | Approve a pairing request and register the host |
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels |
-| `vulnfrog wakeup list\|create\|delete\|test\|history` | Manage OpenClaw, Hermes, and generic agent wakeups |
+| `vulnfrog wakeup list\|create\|delete\|test\|history` | Manage OpenClaw, Hermes, and generic agent wakeups, including `--repeat-mode cooldown\|once` |
 | `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi> [--auth oauth\|api-key]` | Print a ready-to-paste MCP client config (OAuth 2.1 by default) |
 | `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report |
 
@@ -321,7 +352,7 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-v0.8.0 supports two gold-standard onboarding modes. **Mode A** is the default for
+v0.9.0 supports two gold-standard onboarding modes. **Mode A** is the default for
 interactive operators: no secret ever crosses the shell. **Mode B** uses a
 one-time, 15-minute enrollment token for automation and fleet tooling.
 
@@ -386,7 +417,8 @@ history.
 
    ```bash
    ... | sudo sh -s -- --enable-logs --enable-ebpf \
-     --fim-path '/var/www/**/*' --tag role=web --sha256 <hex>
+     --fim-path '/var/www/**/*' --canary-path /etc/vulnfrog/canary-creds.txt \
+     --tag role=web --sha256 <hex>
    ```
 
    `--sha256` or `--checksums-url` pin the expected binary; `--skip-checksum` is
@@ -420,9 +452,10 @@ history.
    The unit grants write access only to `/var/lib/vulnfrog-agent`.
 
 Agent configuration is honored equally from `agent.yaml`, environment variables
-(`VULNFROG_ENROLL_TOKEN`, `VULNFROG_FIM_PATHS`, `VULNFROG_TAGS`,
-`VULNFROG_ENABLE_LOGS`, `VULNFROG_ENABLE_EBPF`), command-line flags
-(`--fim-path`, `--tag`, `--enable-logs`, `--enable-ebpf`), and installer flags.
+(`VULNFROG_ENROLL_TOKEN`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`,
+`VULNFROG_TAGS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_ENABLE_EBPF`), command-line
+flags (`--fim-path`, `--canary-path`, `--tag`, `--enable-logs`, `--enable-ebpf`),
+and installer flags.
 
 Runtime detection is opt-in and needs kernel eBPF capabilities. Install
 `deploy/systemd/vulnfrog-agent-ebpf.conf` as a unit drop-in to add
@@ -538,16 +571,17 @@ url = "https://vulnfrog.example.com/mcp"
 bearer_token_env_var = "VULNFROG_API_KEY"
 ```
 
-The server exposes 30 tools:
+The server exposes 32 tools:
 
 `list_hosts`, `get_host_detail`, `get_attack_surface`, `search_inventory`,
 `assess_cve`, `list_findings`, `get_host_drift`, `get_compliance_summary`,
-`export_poam`, `query_security_logs`, `get_fim_status`, `get_runtime_summary`,
-`query_runtime_events`, `create_enrollment_token`, `suppress_finding`,
-`unsuppress_finding`, `list_alert_channels`, `upsert_alert_channel`,
-`get_policy`, `update_policy`, `list_pending_pairings`, `approve_pairing`,
-`reject_pairing`, `list_wakeups`, `upsert_wakeup`, `delete_wakeup`,
-`test_wakeup`, `list_workspaces`, `list_roles`, `list_members`.
+`get_crypto_posture`, `export_poam`, `query_security_logs`, `query_audit_log`,
+`get_fim_status`, `get_runtime_summary`, `query_runtime_events`,
+`create_enrollment_token`, `suppress_finding`, `unsuppress_finding`,
+`list_alert_channels`, `upsert_alert_channel`, `get_policy`, `update_policy`,
+`list_pending_pairings`, `approve_pairing`, `reject_pairing`, `list_wakeups`,
+`upsert_wakeup`, `delete_wakeup`, `test_wakeup`, `list_workspaces`,
+`list_roles`, `list_members`.
 
 Every tool except `list_workspaces` accepts an optional `workspace` argument.
 Multi-workspace OAuth tokens can use it to target another workspace; API keys and
@@ -573,6 +607,8 @@ authenticated REST API:
 | `/api/v1/fim` | `GET` | File integrity summary, per-host rollup, monitored paths, and recent changes |
 | `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
 | `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
+| `/api/v1/crypto` | `GET` | Fleet cryptographic bill of materials and PQC readiness, scoped by optional `host` |
+| `/api/v1/audit` | `GET` | Query the governance audit trail by `action`, `actor`, `q`, `since`, and `limit` |
 
 Alerting, wakeups, and pairing over the same authenticated REST API:
 
@@ -615,7 +651,7 @@ firewall changes without cutting the connection they are using.
 | Packages | Installed packages and OSV CVE matches when `enable_osv` is on |
 | File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only — file contents are never captured in the snapshot or sent to the hub. |
 | Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
-| Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against seven threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation). Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
+| Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation), plus behavioral ARTEX recon burst, exploitation loop, offensive tooling, five-minute kill-chain correlation, and canary trap file access. Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
 | Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
@@ -643,8 +679,10 @@ pluggable `log_store`:
 | `clickhouse` | ClickHouse over HTTP | For teams that already run ClickHouse |
 
 SQLite keeps posture metadata only: hosts, snapshots, findings, drift, policy,
-and FIM baselines. Query archived events with `vulnfrog logs`, over REST at
-`/api/v1/logs`, or through the `query_security_logs` MCP tool.
+and FIM baselines — never raw log, runtime, or audit events. Query archived
+events with `vulnfrog logs`, over REST at `/api/v1/logs`, or through the
+`query_security_logs` MCP tool; query governance actions with `vulnfrog audit`,
+`/api/v1/audit`, or `query_audit_log`.
 
 **FIM is hash-only.** The agent records SHA-256 plus size, mode, UID/GID, and
 modified time for each monitored path. File contents are never captured in the
@@ -653,6 +691,43 @@ than hashed. `/etc/ld.so.preload` is flagged whenever it exists, because it is a
 common rootkit and credential-interception technique. Changes produce drift
 events, findings, and `fim_change` security log events. Inspect current state
 with `vulnfrog fim` or the `get_fim_status` MCP tool.
+
+## Cryptographic posture & post-quantum readiness
+
+Vulnfrog builds a fleet cryptographic bill of materials (CBOM) from every
+endpoint's TLS probe and SSH compliance facts. `vulnfrog crypto`,
+`GET /api/v1/crypto`, and `get_crypto_posture` return the PQC readiness
+percentage, TLS endpoint and PQC-enabled counts, legacy TLS and weak certificate
+counts, SSH PQC host coverage, TLS version counts, per-host summaries, and
+per-endpoint detail (target, TLS version, cipher suite, key exchange, public-key
+algorithm and size, signature algorithm, expiry).
+
+Findings call out `tls-legacy-protocol` (`high`, `SC-8`/`SC-13`), `tls-weak-key`
+(`high`, `SC-12`/`SC-13`), and `crypto-no-pqc-kex` (`info`, raised to `low` under
+`fedramp_high`, `SC-13`/`SC-8`). The hub and agent prefer hybrid ML-KEM key
+exchange — `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`, with
+the NIST P-curves retained in FIPS 140-3 mode — and report OpenSSH
+`mlkem768x25519-sha256` / `sntrup761x25519-sha512` support as PQC-ready.
+
+## Governance audit log
+
+Every write through the REST API, MCP server, or declarative reconciliation
+appends a structured audit event to the external log store — there are **zero
+raw audit tables in SQLite**. Events carry `source: "audit"`, the action
+(`category`), actor, message, and structured `fields` (`actor_type`, `actor_id`,
+`transport`, `resource_type`, `resource_id`, `outcome`). The `transport` is
+`rest`, `mcp`, or `declarative`, so you can separate human, agent, and
+configuration-driven changes.
+
+```bash
+vulnfrog audit --action policy.update --limit 50 --json
+vulnfrog audit --actor ops@example.com --since 24h
+```
+
+Query the same trail over REST at `/api/v1/audit` or through the
+`query_audit_log` MCP tool. Audit events flow through the same Parquet, S3, or
+ClickHouse store as security logs and runtime telemetry, so retention, backup,
+and air-gap handling are identical.
 
 ## Runtime detection (eBPF)
 
@@ -664,14 +739,35 @@ BTF is unavailable it logs the reason and the rest of the agent keeps reporting.
 Process and network collection is unaffected.
 
 When enabled, the sensor observes process execution, outbound connections, and
-container activity and matches seven threat signatures, including reverse
-shells, container escapes, fileless `memfd` execution, credential access, crypto
-miners, suspicious daemon outbound connections, and unexpected privilege
-escalation. Matches are mapped to MITRE ATT&CK techniques and NIST 800-53
-`SI-4`, and reported as findings and archived events. Raw runtime events are
-written to the external `log_store` under `source: "ebpf"` and are **never**
-stored in SQLite. Summarize them with `vulnfrog runtime` or the
-`get_runtime_summary` MCP tool.
+container activity and matches threat signatures, including reverse shells,
+container escapes, fileless `memfd` execution, credential access, crypto miners,
+suspicious daemon outbound connections, and unexpected privilege escalation.
+Matches are mapped to MITRE ATT&CK techniques and NIST 800-53 `SI-4`, and
+reported as findings and archived events. Raw runtime events are written to the
+external `log_store` under `source: "ebpf"` and are **never** stored in SQLite.
+Summarize them with `vulnfrog runtime` or the `get_runtime_summary` MCP tool.
+
+**Behavioral agentic-attack detection.** Beyond single-signature matching, a
+stateful per-host engine correlates short activity windows:
+
+- `runtime-agentic-recon-burst` (`high`, `T1082`): one UID runs six or more
+  distinct host-discovery probes (`whoami`, `id`, `uname`, `ps`, `env`, `ss`,
+  and similar) within 30 seconds.
+- `runtime-agentic-exploit-loop` (`high`, `T1059`): one UID repeatedly launches
+  download, interpreter, or shell tooling in a 30-second window.
+- `runtime-offensive-tooling` (`critical`, `T1588.002`): execution of known
+  offensive or post-exploitation binaries.
+- `runtime-agentic-attack-chain` (`critical`, `T1059`): two or more kill-chain
+  stages — auth burst, recon, exploit loop, offensive tooling, credential access,
+  canary access, outbound C2, reverse shell, container escape, or privilege
+  escalation — observed on the same host within a rolling five-minute window.
+
+**eBPF canary file traps.** Set workspace `policy.canary_paths` (or agent
+`canary_paths`, `--canary-path`, or `VULNFROG_CANARY_PATHS`) to decoy credential
+files or honeypot directories that normal workloads never touch. Any `file_open`
+against a canary path raises `runtime-canary-access` (`critical`, `T1083`) and
+also counts as a kill-chain stage. Canary paths match exactly or by directory
+prefix and never match `/`.
 
 The default `deploy/systemd/vulnfrog-agent.service` stays hardened with
 `CAP_DAC_READ_SEARCH CAP_NET_ADMIN`. Enable runtime detection with the optional
@@ -736,8 +832,16 @@ incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
 
 - **Cooldown** (`--cooldown`, minutes) deduplicates repeat wakeups for the same
   finding fingerprint.
+- **Repeat policy** (`--repeat-mode cooldown|once`). `cooldown` (the default)
+  re-sends after the cooldown window. `once` sends the first time a finding is
+  seen and then records `once_skipped` for every duplicate open finding, without
+  re-sending or consuming hourly quota.
 - **Hourly storm budget** (`--max-per-hour`) caps total deliveries per wakeup so
   a scan burst cannot flood the agent.
+- **Prompt inheritance.** If a wakeup omits `config.prompt_template`, it inherits
+  the workspace `policy.default_triage_prompt`, so one policy change steers every
+  external agent. The hierarchy is wakeup `prompt_template` → workspace
+  `default_triage_prompt` → built-in incident brief.
 - **15-minute read-only MCP token** (`--include-mcp-token`) mints a `vfo_` OAuth
   token pinned to the finding's workspace with read-only permissions. The woken
   agent can immediately call `list_hosts`, `get_host_detail`, `list_findings`,
@@ -761,16 +865,29 @@ vulnfrog wakeup create --name hermes-responder --type hermes \
 
 vulnfrog wakeup list
 vulnfrog wakeup test <wakeup-id>
-vulnfrog wakeup history        # sent, cooldown_skipped, rate_limited, failed
+vulnfrog wakeup history        # sent, cooldown_skipped, once_skipped, rate_limited, failed
 vulnfrog wakeup delete <wakeup-id>
 ```
 
 Trigger events: `runtime_detection`, `attack_path`, `fim_change`, `kev_cve`,
 and `finding_opened` (the default set). A custom `--prompt-template` can use
-`{{title}}`, `{{severity}}`, `{{host}}`, `{{fingerprint}}`, `{{rule_id}}`,
-`{{remediation}}`, `{{mcp_url}}`, and `{{mcp_token}}`. Delivery history is also
-available over REST at `/api/v1/wakeups/events` and through the `list_wakeups`,
-`upsert_wakeup`, `delete_wakeup`, and `test_wakeup` MCP tools.
+`{{title}}`, `{{severity}}`, `{{host}}`, `{{host_id}}`, `{{fingerprint}}`,
+`{{rule_id}}`, `{{remediation}}`, `{{mcp_url}}`, and `{{mcp_token}}`. Delivery
+history is also available over REST at `/api/v1/wakeups/events` and through the
+`list_wakeups`, `upsert_wakeup`, `delete_wakeup`, and `test_wakeup` MCP tools.
+
+Set one workspace prompt and inherit it everywhere; use `once` for page-once
+behavior:
+
+```bash
+vulnfrog policy set \
+  --default-triage-prompt "Investigate {{rule_id}} ({{severity}}) on {{host}}. Confirm with get_host_detail and get_crypto_posture." \
+  --canary-path /etc/vulnfrog/canary-creds.txt
+
+vulnfrog wakeup create --name page-once --type agent_webhook \
+  --target-url https://agents.example.com/hook --min-severity high \
+  --events runtime_detection --repeat-mode once
+```
 
 ## FIPS 140-3 builds
 
@@ -899,8 +1016,9 @@ top-level `declarative` block.
 
 Agent keys: `hub_url`, `agent_token`, `enrollment_token`, `interval`,
 `inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
-`docker_socket`, `tags`, `insecure_skip_tls`, `fim_paths`, `logs_enabled`,
-`logs_interval`, `log_cursor_file`, `ebpf_enabled`, `runtime_interval`.
+`docker_socket`, `tags`, `insecure_skip_tls`, `fim_paths`, `canary_paths`,
+`logs_enabled`, `logs_interval`, `log_cursor_file`, `ebpf_enabled`,
+`runtime_interval`.
 
 Durations are Go duration strings such as `5m` and `60s`. Most settings can be
 overridden with an environment variable:
@@ -910,7 +1028,7 @@ overridden with an environment variable:
 | Hub | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE` |
 | Hub log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
 | CLI | `VULNFROG_HUB_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
-| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
+| Agent | `VULNFROG_HUB_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### Declarative IaC (`declarative:`)
 
@@ -930,6 +1048,8 @@ declarative:
         fedramp_mode: true
         compliance_baseline: "fedramp_moderate"
         runtime_allowlist: ["/usr/bin/curl"]
+        default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{host}} before remediation."
+        canary_paths: ["/etc/vulnfrog/canary-creds.txt", "/opt/vulnfrog/honeypot"]
   roles:
     - workspace: "production"
       name: "decl-reader"
@@ -947,6 +1067,7 @@ declarative:
       target_type: "openclaw"
       include_mcp_token: true
       min_severity: "high"
+      repeat_mode: "once"          # send once per open finding, then once_skipped
       config:
         url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
         token: "${OPENCLAW_HOOK_TOKEN}"
@@ -1077,10 +1198,10 @@ internal/api/              REST API, OAuth 2.1, pairing, wakeups, /install.sh, M
 internal/auth/             API keys, agent tokens, OAuth 2.1, sessions, permissions
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
 internal/config/           hub/agent YAML, env config, declarative reconciliation
-internal/ebpf/             CO-RE eBPF runtime sensor, threat signatures, BTF preflight
-internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, POA&M/OSCAL export
+internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
+internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
-internal/mcp/              30 MCP tools over Streamable HTTP
+internal/mcp/              32 MCP tools over Streamable HTTP
 internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
 internal/store/            SQLite persistence
 internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets

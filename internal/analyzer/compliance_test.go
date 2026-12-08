@@ -37,6 +37,9 @@ func TestControlsForRule(t *testing.T) {
 		{RuleTLSExpired, "", []string{"SC-8", "SC-12"}},
 		{RuleTLSExpiringSoon, "", []string{"SC-12", "SC-8"}},
 		{RuleTLSSelfSigned, "", []string{"SC-12", "IA-3"}},
+		{RuleTLSLegacyProtocol, "", []string{"SC-8", "SC-13"}},
+		{RuleTLSWeakKey, "", []string{"SC-12", "SC-13"}},
+		{RuleCryptoNoPQCKex, "", []string{"SC-13", "SC-8"}},
 		{RuleCVEPackage, "", []string{"RA-5", "SI-2"}},
 		{RuleToxicPublicDocker, "", []string{"AC-6", "SC-7", "SC-39", "RA-5"}},
 		{RuleToxicPublicService, "", []string{"RA-5", "SI-2", "SC-7"}},
@@ -57,6 +60,11 @@ func TestControlsForRule(t *testing.T) {
 		{RuleRuntimeCredentialAccess, "", []string{"SI-4", "IA-5", "AC-6"}},
 		{RuleRuntimeUnexpectedPrivEsc, "", []string{"SI-4", "AC-6"}},
 		{RuleRuntimeSuspiciousOutbound, "", []string{"SI-4", "SC-7"}},
+		{RuleRuntimeAgenticReconBurst, "", []string{"SI-4", "AU-6"}},
+		{RuleRuntimeAgenticExploitLoop, "", []string{"SI-4", "IR-4"}},
+		{RuleRuntimeOffensiveTooling, "", []string{"SI-4", "IR-4"}},
+		{RuleRuntimeAgenticAttackChain, "", []string{"SI-4", "IR-4", "AU-6"}},
+		{RuleRuntimeCanaryAccess, "", []string{"SI-4", "AC-6", "IR-4"}},
 	}
 	for _, tc := range cases {
 		if got := ControlsForRule(tc.rule, tc.category); !reflect.DeepEqual(got, tc.want) {

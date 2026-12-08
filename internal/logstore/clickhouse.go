@@ -204,6 +204,10 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 		conditions = append(conditions, "lower(source) = lower({source:String})")
 		params.Set("param_source", q.Source)
 	}
+	if q.ExcludeSource != "" {
+		conditions = append(conditions, "lower(source) != lower({exclude_source:String})")
+		params.Set("param_exclude_source", q.ExcludeSource)
+	}
 	if q.Category != "" {
 		conditions = append(conditions, "lower(category) = lower({category:String})")
 		params.Set("param_category", q.Category)
@@ -211,6 +215,10 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 	if q.Severity != "" {
 		conditions = append(conditions, "lower(severity) = lower({severity:String})")
 		params.Set("param_severity", string(q.Severity))
+	}
+	if actor := strings.TrimSpace(q.Actor); actor != "" {
+		conditions = append(conditions, "(positionCaseInsensitive(actor, {actor:String}) > 0 OR positionCaseInsensitive(JSONExtractString(fields_json, 'client_id'), {actor:String}) > 0 OR positionCaseInsensitive(JSONExtractString(fields_json, 'actor_id'), {actor:String}) > 0)")
+		params.Set("param_actor", actor)
 	}
 	if !q.Since.IsZero() {
 		conditions = append(conditions, "timestamp >= toDateTime64({since:String}, 3, 'UTC')")

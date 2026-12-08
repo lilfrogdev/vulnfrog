@@ -214,6 +214,12 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if !hasCVE(dbFindings, "CVE-2024-7348") {
 		t.Fatal("prod-db-edge-2 missing CVE-2024-7348")
 	}
+	if !hasRule(dbFindings, analyzer.RuleTLSLegacyProtocol) {
+		t.Fatal("prod-db-edge-2 missing legacy TLS protocol finding")
+	}
+	if !hasRule(dbFindings, analyzer.RuleTLSWeakKey) {
+		t.Fatal("prod-db-edge-2 missing weak TLS key finding")
+	}
 	if countCategory(dbFindings, models.CategoryToxicCombo) == 0 {
 		t.Fatal("prod-db-edge-2 missing toxic combos")
 	}
@@ -271,8 +277,31 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if db01Snap.Facts.Compliance.MACMode != "enforcing" {
 		t.Fatalf("db-01 MAC mode = %q, want enforcing", db01Snap.Facts.Compliance.MACMode)
 	}
+	if !db01Snap.Facts.Compliance.SSHPQCKex || len(db01Snap.Facts.Compliance.SSHKexAlgorithms) == 0 {
+		t.Fatalf("db-01 SSH KEX = %+v, want PQC hybrid algorithms", db01Snap.Facts.Compliance)
+	}
+	var db01PQCTLS bool
+	for _, cert := range db01Snap.Facts.TLSCerts {
+		if cert.TLSVersion == "TLS 1.3" && cert.PQCKeyExchange && cert.KeyExchange == "SecP256r1MLKEM768" {
+			db01PQCTLS = cert.PublicKeyAlgo == "ECDSA" && cert.PublicKeyBits == 256 && cert.SignatureAlgo == "ECDSA-SHA256"
+		}
+	}
+	if !db01PQCTLS {
+		t.Fatalf("db-01 TLS certs = %+v, want PQC TLS 1.3 ECDSA-256", db01Snap.Facts.TLSCerts)
+	}
 	if findings := findingsFor(t, st, db01Host.ID); len(findings) != 0 {
 		t.Fatalf("db-01 findings = %d, want 0", len(findings))
+	}
+
+	policy, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if strings.TrimSpace(policy.DefaultTriagePrompt) == "" {
+		t.Fatal("workspace policy missing default triage prompt")
+	}
+	if len(policy.CanaryPaths) == 0 {
+		t.Fatal("workspace policy missing canary paths")
 	}
 
 	workerFindings := findingsFor(t, st, workerHost.ID)
@@ -517,6 +546,12 @@ func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
 	if apiRuntime.Service != "bash" || apiRuntime.SnapshotID != apiHost.LatestSnapshotID {
 		t.Fatalf("prod-api-1 runtime finding service/snapshot = %+v", apiRuntime)
 	}
+	if !hasOpenCategoryRule(apiFindings, models.CategoryRuntime, ebpf.RuleCanaryAccess) {
+		t.Fatalf("prod-api-1 missing open %s runtime finding: %+v", ebpf.RuleCanaryAccess, apiFindings)
+	}
+	if !hasOpenCategoryRule(apiFindings, models.CategoryRuntime, ebpf.RuleAgenticReconBurst) {
+		t.Fatalf("prod-api-1 missing open %s runtime finding: %+v", ebpf.RuleAgenticReconBurst, apiFindings)
+	}
 
 	var dbRuntime *models.Finding
 	for i := range dbFindings {
@@ -582,9 +617,24 @@ func TestSeedPopulatesFIMAndExternalLogStore(t *testing.T) {
 	for _, event := range query.Events {
 		sources[event.Source] = true
 	}
-	for _, want := range []string{"auth", "firewall", "auditd", "fim", "ebpf"} {
+	for _, want := range []string{"auth", "firewall", "auditd", "fim", "ebpf", "audit"} {
 		if !sources[want] {
 			t.Fatalf("log store missing %q events, sources = %v", want, sources)
+		}
+	}
+
+	auditQuery, err := logs.Query(ctx, models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 100})
+	if err != nil {
+		t.Fatalf("query audit events: %v", err)
+	}
+	if auditQuery.Total < 3 {
+		t.Fatalf("audit log events = %d, want at least 3", auditQuery.Total)
+	}
+	for _, event := range auditQuery.Events {
+		for _, field := range []string{"actor_type", "actor_id", "transport", "resource_type", "resource_id", "outcome"} {
+			if event.Fields[field] == "" {
+				t.Fatalf("audit event %s missing field %q: %+v", event.ID, field, event.Fields)
+			}
 		}
 	}
 

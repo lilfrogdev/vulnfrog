@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -84,6 +86,10 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	for i := range req.Events {
 		event := &req.Events[i]
+		if strings.EqualFold(strings.TrimSpace(event.Source), "audit") {
+			writeError(w, http.StatusBadRequest, "reserved log source: audit")
+			return
+		}
 		if event.ID == "" {
 			event.ID = id.New("log")
 		}
@@ -113,6 +119,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 	}
 
 	anomalies := analyzer.DetectLogAnomalies(p.WorkspaceID, *host, req.Events, now)
+	anomalies = s.correlateAuthBurst(ctx, p.WorkspaceID, *host, anomalies, now)
 	if len(anomalies) > 0 {
 		persisted, err := s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, anomalies, now)
 		if err != nil {
@@ -141,6 +148,46 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 		"accepted":         len(req.Events),
 		"findings_created": len(anomalies),
 	})
+}
+
+func (s *Server) correlateAuthBurst(ctx context.Context, workspaceID string, host models.Host, anomalies []models.Finding, now time.Time) []models.Finding {
+	if s.behavioral == nil || s.logStore == nil {
+		return anomalies
+	}
+	alerts := make([]ebpf.BehavioralAlert, 0)
+	for _, finding := range anomalies {
+		if finding.RuleID != analyzer.RuleLogsSSHBruteforce {
+			continue
+		}
+		srcIP, _ := finding.Evidence["src_ip"].(string)
+		failedCount := evidenceInt(finding.Evidence["failed_count"])
+		alerts = append(alerts, s.behavioral.ObserveAuthBurst(host.ID, host.Hostname, srcIP, failedCount, now)...)
+	}
+	if len(alerts) == 0 {
+		return anomalies
+	}
+	out := anomalies
+	for _, alert := range alerts {
+		alert.Event = behavioralAlertEvent(alert.Event, workspaceID, host, now)
+		if err := s.logStore.Append(ctx, workspaceID, []models.SecurityLogEvent{ebpf.EventToLogEvent(alert.Event)}); err != nil {
+			log.Printf("api: append auth-burst chain event: %v", err)
+		}
+		out = append(out, runtimeBehavioralFinding(workspaceID, host, alert, now))
+	}
+	return out
+}
+
+func evidenceInt(value any) int {
+	switch v := value.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
 }
 
 func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -177,6 +224,10 @@ func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth
 			return
 		}
 		q.Limit = limit
+	}
+
+	if q.Source == "" {
+		q.ExcludeSource = "audit"
 	}
 
 	res, err := s.logStore.Query(r.Context(), p.WorkspaceID, q)

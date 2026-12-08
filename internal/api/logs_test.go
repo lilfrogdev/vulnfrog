@@ -182,7 +182,7 @@ func TestAgentLogsIngestAndQuery(t *testing.T) {
 	if result.Total != len(events) || len(result.Events) != len(events) {
 		t.Fatalf("unexpected query result: total=%d events=%d", result.Total, len(result.Events))
 	}
-	if result.Stats.Driver != "parquet" || result.Stats.TotalEvents != int64(len(events)) {
+	if result.Stats.Driver != "parquet" || result.Stats.TotalEvents != int64(len(events)+1) {
 		t.Fatalf("unexpected log stats: %+v", result.Stats)
 	}
 	for _, event := range result.Events {
@@ -315,8 +315,8 @@ func TestAgentLogsSSHBruteforceFinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("log stats: %v", err)
 	}
-	if stats.TotalEvents != 10 {
-		t.Fatalf("parquet store holds %d events, want 10", stats.TotalEvents)
+	if stats.TotalEvents != 11 {
+		t.Fatalf("parquet store holds %d events, want 11 (10 ssh + 1 enrollment audit)", stats.TotalEvents)
 	}
 
 	// Raw security logs must never land in SQLite.
@@ -335,8 +335,8 @@ func TestAgentLogsSSHBruteforceFinding(t *testing.T) {
 		if err := rows.Scan(&name); err != nil {
 			t.Fatalf("scan table name: %v", err)
 		}
-		if strings.Contains(name, "log") {
-			t.Fatalf("raw log table %q exists in sqlite", name)
+		if strings.Contains(name, "log") || strings.Contains(name, "audit") {
+			t.Fatalf("raw log or audit table %q exists in sqlite", name)
 		}
 	}
 	if err := rows.Err(); err != nil {

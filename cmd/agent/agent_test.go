@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 type capturedRequest struct {
@@ -409,6 +411,44 @@ func TestNewClientHandlesNonTransportDefault(t *testing.T) {
 	if transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
 		t.Error("insecure TLS config not applied to cloned transport")
 	}
+}
+
+func TestNewClientTLSConfig(t *testing.T) {
+	for _, insecure := range []bool{false, true} {
+		client := NewClient("https://example.test", "token", insecure)
+		transport, ok := client.HTTP.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("insecure=%v: transport = %T, want *http.Transport", insecure, client.HTTP.Transport)
+		}
+		cfg := transport.TLSClientConfig
+		if cfg == nil {
+			t.Fatalf("insecure=%v: TLSClientConfig = nil", insecure)
+		}
+		if cfg.MinVersion != tls.VersionTLS12 {
+			t.Errorf("insecure=%v: MinVersion = %#x, want TLS 1.2", insecure, cfg.MinVersion)
+		}
+		if !reflect.DeepEqual(cfg.CurvePreferences, netutil.PreferredCurves()) {
+			t.Errorf("insecure=%v: CurvePreferences = %v, want %v", insecure, cfg.CurvePreferences, netutil.PreferredCurves())
+		}
+		if !hasPQCCurve(cfg.CurvePreferences) {
+			t.Errorf("insecure=%v: CurvePreferences = %v, want an ML-KEM hybrid", insecure, cfg.CurvePreferences)
+		}
+		if cfg.InsecureSkipVerify != insecure {
+			t.Errorf("insecure=%v: InsecureSkipVerify = %v", insecure, cfg.InsecureSkipVerify)
+		}
+		if client.HTTP.Timeout != 15*time.Second {
+			t.Errorf("insecure=%v: Timeout = %s, want 15s", insecure, client.HTTP.Timeout)
+		}
+	}
+}
+
+func hasPQCCurve(curves []tls.CurveID) bool {
+	for _, curve := range curves {
+		if netutil.IsPQCCurve(curve) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestClientSubmitLogs(t *testing.T) {
@@ -1247,6 +1287,41 @@ func TestScanFlagsFimPathAliasAndTags(t *testing.T) {
 	wantTags := map[string]string{"env": "prod", "role": "web"}
 	if !reflect.DeepEqual(sv.tags.values, wantTags) {
 		t.Errorf("tags = %v, want %v", sv.tags.values, wantTags)
+	}
+}
+
+func TestScanFlagsCanaryPathMerge(t *testing.T) {
+	fs, sv := newScanFlagSet()
+	if err := fs.Parse([]string{
+		"--canary-path", "/etc/vulnfrog/canary",
+		"--canary-path", "/opt/traps/, /opt/traps",
+		"--canary-path", "/",
+	}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.CanaryPaths = []string{"/etc/from-config", "/opt/traps"}
+	mergeCanaryPaths(&cfg, setFlags(fs), sv.canaryPaths)
+	want := []string{"/etc/from-config", "/opt/traps", "/etc/vulnfrog/canary"}
+	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+	}
+}
+
+func TestRunFlagsCanaryPathMerge(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse([]string{
+		"--canary-path", "/etc/canary-a",
+		"--canary-path", "/etc/canary-b,/etc/canary-a",
+	}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.CanaryPaths = []string{"/etc/from-config"}
+	rv.apply(fs, &cfg)
+	want := []string{"/etc/from-config", "/etc/canary-a", "/etc/canary-b"}
+	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
+		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
 	}
 }
 

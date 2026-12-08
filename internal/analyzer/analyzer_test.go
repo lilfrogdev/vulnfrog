@@ -946,6 +946,226 @@ func TestTLSZeroDaysRemainingIsExpiringSoon(t *testing.T) {
 	assertSeverity(t, mustRule(t, result.Findings, RuleTLSExpiringSoon), models.SeverityHigh)
 }
 
+func TestIsLegacyTLSVersion(t *testing.T) {
+	cases := map[string]bool{
+		"TLS 1.0":   true,
+		"tls 1.1":   true,
+		" TLS 1.0 ": true,
+		"TLS 1.2":   false,
+		"TLS 1.3":   false,
+		"":          false,
+	}
+	for version, want := range cases {
+		if got := IsLegacyTLSVersion(version); got != want {
+			t.Fatalf("IsLegacyTLSVersion(%q) = %v, want %v", version, got, want)
+		}
+	}
+}
+
+func TestWeakKeyReason(t *testing.T) {
+	weak := []models.TLSCertInfo{
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 1024},
+		{PublicKeyAlgo: "rsa", PublicKeyBits: 1023},
+		{PublicKeyAlgo: "ECDSA", PublicKeyBits: 192},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "SHA1-RSA"},
+		{PublicKeyAlgo: "ECDSA", PublicKeyBits: 256, SignatureAlgo: "ECDSA-SHA1"},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "MD5-RSA"},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "MD2-RSA"},
+	}
+	for _, cert := range weak {
+		if reason := WeakKeyReason(cert); reason == "" {
+			t.Fatalf("WeakKeyReason(%+v) = empty, want a reason", cert)
+		}
+	}
+	strong := []models.TLSCertInfo{
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "SHA256-RSA"},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 4096, SignatureAlgo: "SHA256-RSA"},
+		{PublicKeyAlgo: "ECDSA", PublicKeyBits: 256, SignatureAlgo: "ECDSA-SHA256"},
+		{PublicKeyAlgo: "Ed25519", PublicKeyBits: 256, SignatureAlgo: "Ed25519"},
+	}
+	for _, cert := range strong {
+		if reason := WeakKeyReason(cert); reason != "" {
+			t.Fatalf("WeakKeyReason(%+v) = %q, want empty", cert, reason)
+		}
+	}
+}
+
+func TestAnalyzeLegacyTLSProtocol(t *testing.T) {
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"TLS 1.0", true},
+		{"TLS 1.1", true},
+		{"TLS 1.2", false},
+		{"TLS 1.3", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			snap := models.Snapshot{
+				ID: "snap_1",
+				Facts: models.SnapshotFacts{
+					TLSCerts: []models.TLSCertInfo{{
+						Source:         "probe",
+						Target:         "203.0.113.10:443",
+						DaysRemaining:  90,
+						TLSVersion:     tc.version,
+						CipherSuite:    "TLS_AES_128_GCM_SHA256",
+						PQCKeyExchange: true,
+					}},
+				},
+			}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			if !tc.want {
+				assertNoRule(t, result.Findings, RuleTLSLegacyProtocol)
+				return
+			}
+			finding := mustRule(t, result.Findings, RuleTLSLegacyProtocol)
+			assertSeverity(t, finding, models.SeverityHigh)
+			if finding.Category != models.CategoryTLS {
+				t.Fatalf("category = %q, want tls", finding.Category)
+			}
+			if got := finding.Evidence["tls_version"]; got != tc.version {
+				t.Fatalf("evidence tls_version = %v, want %q", got, tc.version)
+			}
+		})
+	}
+}
+
+func TestAnalyzeWeakTLSKey(t *testing.T) {
+	weakCerts := []models.TLSCertInfo{
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 1024},
+		{PublicKeyAlgo: "ECDSA", PublicKeyBits: 192},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "SHA1-RSA"},
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "MD5-RSA"},
+	}
+	for i, cert := range weakCerts {
+		t.Run(fmt.Sprintf("weak-%d", i), func(t *testing.T) {
+			cert.Source = "file"
+			cert.Target = fmt.Sprintf("cert-%d", i)
+			cert.DaysRemaining = 90
+			snap := models.Snapshot{ID: "snap_1", Facts: models.SnapshotFacts{TLSCerts: []models.TLSCertInfo{cert}}}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			finding := mustRule(t, result.Findings, RuleTLSWeakKey)
+			assertSeverity(t, finding, models.SeverityHigh)
+			if finding.Evidence["reason"] == "" || finding.Evidence["reason"] == nil {
+				t.Fatalf("weak key evidence reason = %v, want non-empty", finding.Evidence["reason"])
+			}
+		})
+	}
+
+	strongCerts := []models.TLSCertInfo{
+		{PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "SHA256-RSA"},
+		{PublicKeyAlgo: "ECDSA", PublicKeyBits: 256, SignatureAlgo: "ECDSA-SHA256"},
+		{PublicKeyAlgo: "Ed25519", PublicKeyBits: 256, SignatureAlgo: "Ed25519"},
+	}
+	for i, cert := range strongCerts {
+		cert.Source = "file"
+		cert.Target = fmt.Sprintf("strong-%d", i)
+		cert.DaysRemaining = 90
+		snap := models.Snapshot{ID: "snap_1", Facts: models.SnapshotFacts{TLSCerts: []models.TLSCertInfo{cert}}}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+		assertNoRule(t, result.Findings, RuleTLSWeakKey)
+	}
+}
+
+func TestAnalyzeCryptoNoPQCKex(t *testing.T) {
+	baselines := []struct {
+		name     string
+		baseline string
+		want     models.Severity
+	}{
+		{"standard", models.BaselineStandard, models.SeverityInfo},
+		{"fedramp_moderate", models.BaselineFedRAMPModerate, models.SeverityInfo},
+		{"fedramp_high", models.BaselineFedRAMPHigh, models.SeverityLow},
+	}
+	tlsCert := models.TLSCertInfo{
+		Source:        "probe",
+		Target:        "203.0.113.10:443",
+		TLSVersion:    "TLS 1.3",
+		KeyExchange:   "X25519",
+		CipherSuite:   "TLS_AES_128_GCM_SHA256",
+		DaysRemaining: 90,
+	}
+	sshPosture := func() *models.CompliancePosture {
+		posture := hardenedCompliancePosture()
+		posture.SSHKexAlgorithms = []string{"curve25519-sha256", "diffie-hellman-group14-sha256"}
+		return posture
+	}
+
+	for _, tc := range baselines {
+		t.Run("tls/"+tc.name, func(t *testing.T) {
+			policy := models.DefaultPolicy("ws_1")
+			policy.ComplianceBaseline = tc.baseline
+			snap := models.Snapshot{ID: "snap_1", Facts: models.SnapshotFacts{TLSCerts: []models.TLSCertInfo{tlsCert}}}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+			finding := mustRule(t, result.Findings, RuleCryptoNoPQCKex)
+			assertSeverity(t, finding, tc.want)
+			if got := finding.Evidence["protocol"]; got != "tls" {
+				t.Fatalf("evidence protocol = %v, want tls", got)
+			}
+		})
+		t.Run("ssh/"+tc.name, func(t *testing.T) {
+			policy := models.DefaultPolicy("ws_1")
+			policy.ComplianceBaseline = tc.baseline
+			snap := models.Snapshot{ID: "snap_1", Facts: models.SnapshotFacts{Compliance: sshPosture()}}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+			finding := mustRule(t, result.Findings, RuleCryptoNoPQCKex)
+			assertSeverity(t, finding, tc.want)
+			if finding.Category != models.CategorySSH {
+				t.Fatalf("category = %q, want ssh", finding.Category)
+			}
+			if got := finding.Evidence["protocol"]; got != "ssh" {
+				t.Fatalf("evidence protocol = %v, want ssh", got)
+			}
+		})
+	}
+
+	negative := []struct {
+		name  string
+		facts models.SnapshotFacts
+	}{
+		{
+			name: "pqc tls",
+			facts: models.SnapshotFacts{TLSCerts: []models.TLSCertInfo{{
+				Source:         "probe",
+				Target:         "203.0.113.10:443",
+				TLSVersion:     "TLS 1.3",
+				PQCKeyExchange: true,
+				DaysRemaining:  90,
+			}}},
+		},
+		{
+			name: "file only tls",
+			facts: models.SnapshotFacts{TLSCerts: []models.TLSCertInfo{{
+				Source:        "file",
+				Target:        "/etc/ssl/private/site.pem",
+				TLSVersion:    "TLS 1.3",
+				DaysRemaining: 90,
+			}}},
+		},
+		{
+			name: "pqc ssh",
+			facts: func() models.SnapshotFacts {
+				posture := sshPosture()
+				posture.SSHPQCKex = true
+				return models.SnapshotFacts{Compliance: posture}
+			}(),
+		},
+		{
+			name:  "uncollected ssh kex",
+			facts: models.SnapshotFacts{Compliance: hardenedCompliancePosture()},
+		},
+	}
+	for _, tc := range negative {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := models.Snapshot{ID: "snap_1", Facts: tc.facts}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			assertNoRule(t, result.Findings, RuleCryptoNoPQCKex)
+		})
+	}
+}
+
 func TestContainerForSocketHostIPAndProtocol(t *testing.T) {
 	loopbackContainers := []models.DockerContainer{{
 		ID: "c1", Name: "redis", Ports: []models.DockerPortBinding{{HostIP: "127.0.0.1", HostPort: 6379, Protocol: "tcp"}},

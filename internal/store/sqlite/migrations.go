@@ -431,6 +431,14 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_tokens(user_id)`,
 		},
 	},
+	{
+		version: 6,
+		statements: []string{
+			`ALTER TABLE policies ADD COLUMN default_triage_prompt TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE policies ADD COLUMN canary_paths_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE agent_wakeups ADD COLUMN repeat_mode TEXT NOT NULL DEFAULT 'cooldown'`,
+		},
+	},
 }
 
 func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {

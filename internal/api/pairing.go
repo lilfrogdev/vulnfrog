@@ -408,6 +408,7 @@ func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, p 
 		}
 		return
 	}
+	s.recordAudit(ctx, targetWSID, p, "pairing.approve", "pairing", code, "success", "approved host pairing")
 	writeJSON(w, http.StatusOK, map[string]any{"pairing": updated})
 }
 
@@ -445,5 +446,6 @@ func (s *Server) handleRejectPairing(w http.ResponseWriter, r *http.Request, p *
 		}
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "pairing.reject", "pairing", code, "success", "rejected host pairing")
 	writeJSON(w, http.StatusOK, map[string]any{"pairing": updated})
 }

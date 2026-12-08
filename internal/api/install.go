@@ -69,6 +69,7 @@ SENSORS_UNIT=/etc/systemd/system/vulnfrog-agent.service.d/sensors.conf
 
 NL=$(printf '\n_')
 NL=${NL%_}
+CR=$(printf '\r')
 TMP_FILE=""
 CHECKSUM_TMP=""
 
@@ -89,7 +90,7 @@ trap cleanup EXIT INT TERM
 
 has_newline() {
     case "$1" in
-        *"$NL"*) return 0 ;;
+        *"$NL"*|*"$CR"*) return 0 ;;
     esac
     return 1
 }
@@ -172,6 +173,7 @@ Options:
   --enable-logs              Enable the logs collector
   --enable-ebpf              Enable the eBPF sensor (adds CAP_BPF/CAP_PERFMON)
   --fim-path <path>          File integrity monitoring path (repeatable)
+  --canary-path <path>       Canary trap file or directory to monitor (repeatable)
   --sha256 <hex>              Expected SHA-256 of the downloaded agent binary
   --checksums-url <url>       SHA256SUMS URL (default: <download-base>/SHA256SUMS)
   --skip-checksum             Skip SHA-256 verification (not recommended)
@@ -194,6 +196,7 @@ PAIR_MODE=0
 ENABLE_LOGS=0
 ENABLE_EBPF=0
 FIM_BLOCK=""
+CANARY_BLOCK=""
 SHA256=""
 CHECKSUMS_URL=""
 SKIP_CHECKSUM=0
@@ -233,6 +236,17 @@ while [ $# -gt 0 ]; do
                 die "--fim-path must not contain newlines"
             fi
             FIM_BLOCK="${FIM_BLOCK}  - $(yaml_quote "$fim_path")
+"
+            shift 2
+            ;;
+        --canary-path)
+            [ $# -ge 2 ] || die "--canary-path requires a path"
+            canary_path=$2
+            [ -n "$canary_path" ] || die "--canary-path must not be empty"
+            if has_newline "$canary_path"; then
+                die "--canary-path must not contain newlines"
+            fi
+            CANARY_BLOCK="${CANARY_BLOCK}  - $(yaml_quote "$canary_path")
 "
             shift 2
             ;;
@@ -369,6 +383,9 @@ umask 077
     fi
     if [ -n "$FIM_BLOCK" ]; then
         printf 'fim_paths:\n%s' "$FIM_BLOCK"
+    fi
+    if [ -n "$CANARY_BLOCK" ]; then
+        printf 'canary_paths:\n%s' "$CANARY_BLOCK"
     fi
     if [ -n "$TAGS_BLOCK" ]; then
         printf 'tags:\n%s' "$TAGS_BLOCK"

@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
-const agentWakeupColumns = `id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, config_json, created_at, updated_at`
+const agentWakeupColumns = `id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, created_at, updated_at`
 
 const wakeupEventColumns = `e.id, e.workspace_id, e.wakeup_id, COALESCE(w.name, ''), e.host_id, e.hostname, COALESCE(h.hostname, ''), e.trigger_event, e.fingerprint, e.severity, e.title, e.status, e.http_status, e.response_id, e.error, e.sent_at`
 
@@ -41,6 +41,9 @@ func (s *SQLiteStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeu
 	if w.MinSeverity == "" {
 		w.MinSeverity = models.SeverityHigh
 	}
+	if w.RepeatMode == "" {
+		w.RepeatMode = models.WakeupRepeatCooldown
+	}
 
 	var existingWorkspace string
 	err := s.db.QueryRowContext(ctx, `SELECT workspace_id FROM agent_wakeups WHERE id = ?`, w.ID).Scan(&existingWorkspace)
@@ -52,8 +55,8 @@ func (s *SQLiteStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeu
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, config_json, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			target_type = excluded.target_type,
@@ -63,11 +66,12 @@ func (s *SQLiteStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeu
 			cooldown_minutes = excluded.cooldown_minutes,
 			max_per_hour = excluded.max_per_hour,
 			include_mcp_token = excluded.include_mcp_token,
+			repeat_mode = excluded.repeat_mode,
 			config_json = excluded.config_json,
 			updated_at = excluded.updated_at
 		 WHERE agent_wakeups.workspace_id = excluded.workspace_id`,
 		w.ID, w.WorkspaceID, w.Name, string(w.TargetType), boolInt(w.Enabled), string(w.MinSeverity), encodeStrings(w.Events),
-		w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), encodeStringMap(w.Config), formatTime(w.CreatedAt), formatTime(w.UpdatedAt))
+		w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), w.RepeatMode, encodeStringMap(w.Config), formatTime(w.CreatedAt), formatTime(w.UpdatedAt))
 	if err != nil {
 		return mapConflict(err)
 	}
@@ -179,10 +183,10 @@ func (s *SQLiteStore) CountWakeupEventsSince(ctx context.Context, workspaceID, w
 
 func scanAgentWakeup(row rowScanner) (models.AgentWakeup, error) {
 	var w models.AgentWakeup
-	var targetType, severity, events, config, createdAt, updatedAt string
+	var targetType, severity, events, repeatMode, config, createdAt, updatedAt string
 	var enabled, includeMCPToken int
 	err := row.Scan(&w.ID, &w.WorkspaceID, &w.Name, &targetType, &enabled, &severity, &events, &w.CooldownMinutes,
-		&w.MaxPerHour, &includeMCPToken, &config, &createdAt, &updatedAt)
+		&w.MaxPerHour, &includeMCPToken, &repeatMode, &config, &createdAt, &updatedAt)
 	if err != nil {
 		return w, err
 	}
@@ -191,6 +195,10 @@ func scanAgentWakeup(row rowScanner) (models.AgentWakeup, error) {
 	w.MinSeverity = models.Severity(severity)
 	w.Events = decodeStrings(events)
 	w.IncludeMCPToken = includeMCPToken != 0
+	w.RepeatMode = repeatMode
+	if w.RepeatMode == "" {
+		w.RepeatMode = models.WakeupRepeatCooldown
+	}
 	w.Config = decodeStringMap(config)
 	w.CreatedAt = parseTime(createdAt)
 	w.UpdatedAt = parseTime(updatedAt)

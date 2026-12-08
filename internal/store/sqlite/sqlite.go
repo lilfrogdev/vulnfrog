@@ -110,8 +110,8 @@ func (s *SQLiteStore) bootstrap(ctx context.Context) error {
 	}
 	p := models.DefaultPolicy(models.DefaultWorkspaceID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, encodeStrings(p.RuntimeAllowlist), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	if err := seedSystemRolesTx(ctx, tx, models.DefaultWorkspaceID, now); err != nil {
@@ -144,8 +144,8 @@ func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) 
 	}
 	p := models.DefaultPolicy(ws.ID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, encodeStrings(p.RuntimeAllowlist), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	if err := seedSystemRolesTx(ctx, tx, ws.ID, time.Now().UTC()); err != nil {
@@ -171,12 +171,12 @@ func (s *SQLiteStore) GetWorkspace(ctx context.Context, workspaceID string) (*mo
 
 func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
 	var p models.Policy
-	var severity, baseline, allowlist, updatedAt string
+	var severity, baseline, allowlist, canaryPaths, updatedAt string
 	var osv, fedramp int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, updated_at FROM policies WHERE workspace_id = ?`,
+		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at FROM policies WHERE workspace_id = ?`,
 		workspaceID).
-		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &allowlist, &updatedAt)
+		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &allowlist, &p.DefaultTriagePrompt, &canaryPaths, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -191,6 +191,7 @@ func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*model
 	}
 	p.ComplianceBaseline = baseline
 	p.RuntimeAllowlist = decodeStrings(allowlist)
+	p.CanaryPaths = decodeStrings(canaryPaths)
 	p.UpdatedAt = parseTime(updatedAt)
 	return &p, nil
 }
@@ -203,8 +204,8 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 		policy.ComplianceBaseline = models.BaselineStandard
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id) DO UPDATE SET
 			min_alert_severity = excluded.min_alert_severity,
 			alert_cooldown_minutes = excluded.alert_cooldown_minutes,
@@ -215,8 +216,10 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 			fedramp_mode = excluded.fedramp_mode,
 			compliance_baseline = excluded.compliance_baseline,
 			runtime_allowlist_json = excluded.runtime_allowlist_json,
+			default_triage_prompt = excluded.default_triage_prompt,
+			canary_paths_json = excluded.canary_paths_json,
 			updated_at = excluded.updated_at`,
-		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), boolInt(policy.FedRAMPMode), policy.ComplianceBaseline, encodeStrings(policy.RuntimeAllowlist), formatTime(policy.UpdatedAt))
+		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), boolInt(policy.FedRAMPMode), policy.ComplianceBaseline, encodeStrings(policy.RuntimeAllowlist), policy.DefaultTriagePrompt, encodeStrings(policy.CanaryPaths), formatTime(policy.UpdatedAt))
 	return err
 }
 
@@ -679,7 +682,11 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 
 		if ex, ok := existing[f.Fingerprint]; ok {
 			f.ID = ex.id
-			f.FirstSeenAt = ex.firstSeen
+			if ex.status == models.FindingStatusResolved {
+				f.FirstSeenAt = now
+			} else {
+				f.FirstSeenAt = ex.firstSeen
+			}
 		} else {
 			if f.ID == "" {
 				f.ID = id.New("fnd")
@@ -1274,10 +1281,10 @@ func insertFinding(ctx context.Context, q execer, f models.Finding) error {
 
 func updateFinding(ctx context.Context, q execer, f models.Finding) error {
 	_, err := q.ExecContext(ctx,
-		`UPDATE findings SET snapshot_id = ?, rule_id = ?, category = ?, severity = ?, status = ?, title = ?, description = ?, evidence_json = ?, remediation = ?, remediation_cmd = ?, toxic_factors_json = ?, cve_ids_json = ?, port = ?, service = ?, last_seen_at = ?, resolved_at = ? WHERE id = ? AND workspace_id = ? AND host_id = ?`,
+		`UPDATE findings SET snapshot_id = ?, rule_id = ?, category = ?, severity = ?, status = ?, title = ?, description = ?, evidence_json = ?, remediation = ?, remediation_cmd = ?, toxic_factors_json = ?, cve_ids_json = ?, port = ?, service = ?, first_seen_at = ?, last_seen_at = ?, resolved_at = ? WHERE id = ? AND workspace_id = ? AND host_id = ?`,
 		f.SnapshotID, f.RuleID, string(f.Category), string(f.Severity), string(f.Status), f.Title, f.Description, encodeAnyMap(f.Evidence),
 		f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs), f.Port, f.Service,
-		formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt), f.ID, f.WorkspaceID, f.HostID)
+		formatTime(f.FirstSeenAt), formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt), f.ID, f.WorkspaceID, f.HostID)
 	return err
 }
 

@@ -20,6 +20,11 @@ const (
 	RuleCredentialAccess   = "runtime-credential-access"
 	RuleUnexpectedPrivEsc  = "runtime-unexpected-privesc"
 	RuleSuspiciousOutbound = "runtime-suspicious-outbound"
+	RuleAgenticReconBurst  = "runtime-agentic-recon-burst"
+	RuleAgenticExploitLoop = "runtime-agentic-exploit-loop"
+	RuleOffensiveTooling   = "runtime-offensive-tooling"
+	RuleAgenticAttackChain = "runtime-agentic-attack-chain"
+	RuleCanaryAccess       = "runtime-canary-access"
 )
 
 type DetectionMatch struct {
@@ -88,6 +93,46 @@ var ruleCatalog = map[string]DetectionMatch{
 		Description:    "A service daemon initiated a connection to a public IP address, which may indicate compromise.",
 		Remediation:    "Validate the destination, review the daemon configuration, and restrict egress to required endpoints.",
 	},
+	RuleAgenticReconBurst: {
+		RuleID:         RuleAgenticReconBurst,
+		Title:          "Agentic reconnaissance burst detected",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1082",
+		Description:    "A single UID rapidly executed multiple distinct host-discovery commands, consistent with automated reconnaissance.",
+		Remediation:    "Review the process tree, identify the parent agent, and restrict host enumeration tooling.",
+	},
+	RuleAgenticExploitLoop: {
+		RuleID:         RuleAgenticExploitLoop,
+		Title:          "Agentic exploitation loop detected",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1059",
+		Description:    "A single UID repeatedly launched download, interpreter, or shell tools in a short window, consistent with an automated exploitation loop.",
+		Remediation:    "Terminate the offending process tree, isolate the host, and review egress and command history.",
+	},
+	RuleOffensiveTooling: {
+		RuleID:         RuleOffensiveTooling,
+		Title:          "Offensive security tooling execution detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1588.002",
+		Description:    "A known offensive security, exploitation, or post-exploitation binary was executed on the host.",
+		Remediation:    "Terminate the tool, isolate the host, and investigate how it was delivered and what it targeted.",
+	},
+	RuleAgenticAttackChain: {
+		RuleID:         RuleAgenticAttackChain,
+		Title:          "Correlated agentic attack chain detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1059",
+		Description:    "Multiple kill-chain stages were observed on the same host within a five-minute window, indicating a coordinated attack.",
+		Remediation:    "Isolate the host immediately, capture the process tree and network state, and begin incident response.",
+	},
+	RuleCanaryAccess: {
+		RuleID:         RuleCanaryAccess,
+		Title:          "Canary trap file access detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1083",
+		Description:    "A process accessed a canary trap file, which should never be read during normal operation.",
+		Remediation:    "Isolate the host, identify the accessing process and its parent, and preserve the canary file for forensics.",
+	},
 }
 
 var (
@@ -122,6 +167,12 @@ var suspiciousOutboundDaemons = map[string]struct{}{
 var cryptoMinerMarkers = []string{
 	"xmrig", "ethminer", "cpuminer", "nbminer", "kdevtmpfsi", "kinsing",
 	"stratum+tcp://", "stratum+ssl://", "stratum2+tcp://", "--donate-level",
+}
+
+var offensiveToolingBinaries = map[string]struct{}{
+	"artex": {}, "nmap": {}, "masscan": {}, "linpeas": {}, "pspy": {},
+	"chisel": {}, "ligolo": {}, "sliver": {}, "hydra": {}, "sqlmap": {},
+	"nikto": {}, "gobuster": {}, "ffuf": {}, "msfconsole": {},
 }
 
 // RuleMetadata returns the static metadata for a runtime detection rule.
@@ -265,6 +316,9 @@ func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
 	if isMemfdExec(evt) {
 		return ruleCatalog[RuleMemfdExec], true
 	}
+	if isOffensiveTooling(evt) {
+		return ruleCatalog[RuleOffensiveTooling], true
+	}
 	if isCryptoMiner(evt) {
 		return ruleCatalog[RuleCryptoMiner], true
 	}
@@ -396,6 +450,180 @@ func isSuspiciousOutbound(evt *models.RuntimeEvent) bool {
 		}
 	}
 	return false
+}
+
+// argsLauncherCommands can run another program named in their arguments.
+var argsLauncherCommands = map[string]struct{}{
+	"sh": {}, "bash": {}, "dash": {}, "zsh": {}, "ash": {}, "ksh": {},
+	"python": {}, "python3": {}, "perl": {}, "ruby": {}, "php": {},
+	"env": {}, "sudo": {}, "nohup": {}, "timeout": {}, "nice": {},
+	"setsid": {}, "strace": {}, "xargs": {},
+}
+
+func isOffensiveTooling(evt *models.RuntimeEvent) bool {
+	if evt == nil {
+		return false
+	}
+	switch evt.Kind {
+	case "", models.RuntimeKindExec, models.RuntimeKindNetConnect, models.RuntimeKindFileOpen:
+	default:
+		return false
+	}
+	if offensiveToolMatch(evt.Comm) != "" || offensiveToolMatch(evt.Exe) != "" {
+		return true
+	}
+	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+		return false
+	}
+	fields := strings.Fields(evt.Args)
+	if len(fields) == 0 {
+		return false
+	}
+	if offensiveToolMatch(fields[0]) != "" {
+		return true
+	}
+	if _, ok := argsLauncherCommands[baseName(fields[0])]; !ok {
+		return false
+	}
+	for _, field := range fields[1:] {
+		if offensiveToolMatch(field) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// offensiveToolMatch reports the canonical tool name for a basename, allowing suffixes like "pspy64" or "ligolo-ng".
+func offensiveToolMatch(raw string) string {
+	name := normalizeToolName(raw)
+	if name == "" {
+		return ""
+	}
+	if _, ok := offensiveToolingBinaries[name]; ok {
+		return name
+	}
+	for tool := range offensiveToolingBinaries {
+		if !strings.HasPrefix(name, tool) {
+			continue
+		}
+		rest := name[len(tool):]
+		if rest == "" || !isASCIILetter(rest[0]) {
+			return tool
+		}
+	}
+	return ""
+}
+
+// nonExecutableExtensions are argument file types that never indicate an executed tool.
+var nonExecutableExtensions = map[string]struct{}{
+	".log": {}, ".txt": {}, ".md": {}, ".yml": {}, ".yaml": {}, ".json": {},
+	".conf": {}, ".cfg": {}, ".ini": {}, ".gz": {}, ".tar": {}, ".zip": {},
+	".service": {}, ".unit": {}, ".1": {}, ".8": {},
+}
+
+func normalizeToolName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	raw = strings.Trim(raw, "\"'`()[]{}<>,;|&")
+	if raw == "" {
+		return ""
+	}
+	raw = strings.TrimSuffix(raw, " (deleted)")
+	raw = strings.ToLower(filepath.Base(raw))
+	if ext := filepath.Ext(raw); ext != "" {
+		if _, blocked := nonExecutableExtensions[ext]; blocked {
+			return ""
+		}
+	}
+	for _, suffix := range []string{".sh", ".py", ".pl", ".rb", ".elf", ".exe", ".bin"} {
+		raw = strings.TrimSuffix(raw, suffix)
+	}
+	return raw
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// NormalizeCanaryPaths cleans, deduplicates, and rejects empty, relative, or root canary paths.
+func NormalizeCanaryPaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		clean := cleanCanaryPath(raw)
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// cleanCanaryPath returns a cleaned absolute POSIX path, or "" when invalid.
+func cleanCanaryPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if !strings.HasPrefix(clean, "/") || clean == "/" {
+		return ""
+	}
+	return clean
+}
+
+// MatchesCanaryPath reports the canary path matched by filePath on an exact or directory-prefix basis.
+func MatchesCanaryPath(filePath string, canaryPaths []string) (string, bool) {
+	cleanFile := filepath.Clean(strings.TrimSpace(filePath))
+	if cleanFile == "/" || cleanFile == "." {
+		return "", false
+	}
+	for _, raw := range canaryPaths {
+		cleanCanary := cleanCanaryPath(raw)
+		if cleanCanary == "" {
+			continue
+		}
+		if cleanFile == cleanCanary || strings.HasPrefix(cleanFile, cleanCanary+"/") {
+			return cleanCanary, true
+		}
+	}
+	return "", false
+}
+
+// EvaluateCanaryAccess flags file_open events that touch a configured canary trap.
+func EvaluateCanaryAccess(evt *models.RuntimeEvent, canaryPaths []string) (DetectionMatch, string, bool) {
+	if evt == nil || evt.Kind != models.RuntimeKindFileOpen || len(canaryPaths) == 0 {
+		return DetectionMatch{}, "", false
+	}
+	if baseName(evt.Comm) == "vulnfrog-agent" || baseName(evt.Exe) == "vulnfrog-agent" {
+		return DetectionMatch{}, "", false
+	}
+	matched, ok := MatchesCanaryPath(evt.FilePath, canaryPaths)
+	if !ok {
+		return DetectionMatch{}, "", false
+	}
+	match := ruleCatalog[RuleCanaryAccess]
+	evt.RuleID = match.RuleID
+	evt.RuleTitle = match.Title
+	evt.MITRETechnique = match.MITRETechnique
+	evt.Severity = models.SeverityCritical
+	return match, matched, true
+}
+
+func baseName(raw string) string {
+	raw = strings.TrimSuffix(strings.TrimSpace(raw), " (deleted)")
+	if raw == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Base(raw))
+}
+
+// isPasswdPath reports whether raw resolves to /etc/passwd.
+func isPasswdPath(raw string) bool {
+	return cleanCanaryPath(raw) == "/etc/passwd"
 }
 
 func lowerAll(parts ...string) string {

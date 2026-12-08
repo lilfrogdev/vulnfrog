@@ -39,6 +39,7 @@ type Principal struct {
 	Kind             PrincipalKind `json:"kind"`
 	ID               string        `json:"id"`
 	UserID           string        `json:"user_id,omitempty"`
+	ClientID         string        `json:"client_id,omitempty"`
 	WorkspaceID      string        `json:"workspace_id"`
 	AllWorkspaces    bool          `json:"all_workspaces,omitempty"`
 	Email            string        `json:"email,omitempty"`

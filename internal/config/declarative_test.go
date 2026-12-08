@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -22,15 +23,21 @@ func openDeclarativeStore(t *testing.T) *sqlite.SQLiteStore {
 
 func assertReconcileReport(t *testing.T, report *ReconcileReport) {
 	t.Helper()
-	want := ReconcileReport{
-		WorkspacesEnsured:     1,
-		PoliciesApplied:       1,
-		RolesReconciled:       1,
-		AlertChannelsUpserted: 1,
-		WakeupsUpserted:       2,
+	if report.WorkspacesEnsured != 1 ||
+		report.PoliciesApplied != 1 ||
+		report.RolesReconciled != 1 ||
+		report.AlertChannelsUpserted != 1 ||
+		report.WakeupsUpserted != 2 {
+		t.Fatalf("unexpected report counts: %+v", *report)
 	}
-	if *report != want {
-		t.Fatalf("report = %+v, want %+v", *report, want)
+	if len(report.Actions) != 6 {
+		t.Fatalf("actions = %d, want 6: %+v", len(report.Actions), report.Actions)
+	}
+	for _, action := range report.Actions {
+		if action.WorkspaceID == "" || action.Action == "" ||
+			action.ResourceType == "" || action.ResourceID == "" || action.Message == "" {
+			t.Fatalf("incomplete audit action: %+v", action)
+		}
 	}
 }
 
@@ -123,6 +130,7 @@ declarative:
 		t.Fatalf("first reconcile: %v", err)
 	}
 	assertReconcileReport(t, report)
+	assertActionsHaveNoSecrets(t, report, "pd-routing-key", "openclaw-token", "hermes-secret")
 
 	ws, err := st.GetWorkspaceByName(ctx, "Acme")
 	if err != nil {
@@ -483,4 +491,138 @@ func TestReconcileDeclarativePreservesSecretsWhenUnset(t *testing.T) {
 
 func strPtr(s string) *string {
 	return &s
+}
+
+func assertActionsHaveNoSecrets(t *testing.T, report *ReconcileReport, secrets ...string) {
+	t.Helper()
+	for _, action := range report.Actions {
+		for _, secret := range secrets {
+			if strings.Contains(action.Message, secret) {
+				t.Fatalf("audit action message leaked secret %q: %+v", secret, action)
+			}
+		}
+	}
+}
+
+func TestReconcileDeclarativeTriagePromptAndCanaryPaths(t *testing.T) {
+	t.Setenv("TRIAGE_ORG", "Acme Security")
+	t.Setenv("CANARY_ROOT", "/srv/canary")
+
+	body := `
+declarative:
+  workspaces:
+    - name: "Acme"
+      policy:
+        default_triage_prompt: |
+          You are the triage agent for ${TRIAGE_ORG}.
+          Keep responses concise.
+        canary_paths:
+          - " ${CANARY_ROOT}//etc/passwd "
+          - "/srv/canary/etc/passwd"
+          - "/srv/canary/../canary/var/log/app.log"
+          - ""
+          - "/"
+          - "/srv/canary/etc/shadow"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatalf("load hub config: %v", err)
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	report, err := ReconcileDeclarative(ctx, st, cfg.Declarative)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	policy, err := st.GetPolicy(ctx, "ws_acme")
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	wantPrompt := "You are the triage agent for Acme Security.\nKeep responses concise."
+	if policy.DefaultTriagePrompt != wantPrompt {
+		t.Errorf("DefaultTriagePrompt = %q, want %q", policy.DefaultTriagePrompt, wantPrompt)
+	}
+	wantPaths := []string{"/srv/canary/etc/passwd", "/srv/canary/var/log/app.log", "/srv/canary/etc/shadow"}
+	if !slices.Equal(policy.CanaryPaths, wantPaths) {
+		t.Errorf("CanaryPaths = %v, want %v", policy.CanaryPaths, wantPaths)
+	}
+	assertActionsHaveNoSecrets(t, report, "Acme Security")
+}
+
+func TestReconcileDeclarativeWakeupRepeatMode(t *testing.T) {
+	t.Setenv("WAKEUP_REPEAT_MODE", "ONCE")
+	body := `
+declarative:
+  wakeups:
+    - name: "Once"
+      target_type: "hermes"
+      repeat_mode: "${WAKEUP_REPEAT_MODE}"
+      config:
+        url: "https://hermes.example.com/hook"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatalf("load hub config: %v", err)
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	if _, err := ReconcileDeclarative(ctx, st, cfg.Declarative); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list wakeups: %v", err)
+	}
+	wakeup := findWakeupByName(wakeups, "Once")
+	if wakeup == nil {
+		t.Fatal("Once wakeup not found")
+	}
+	if wakeup.RepeatMode != models.WakeupRepeatOnce {
+		t.Errorf("RepeatMode = %q, want %q", wakeup.RepeatMode, models.WakeupRepeatOnce)
+	}
+}
+
+func TestReconcileDeclarativeWakeupRepeatModeDefaultsToCooldown(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	decl := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Default",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list wakeups: %v", err)
+	}
+	wakeup := findWakeupByName(wakeups, "Default")
+	if wakeup == nil {
+		t.Fatal("Default wakeup not found")
+	}
+	if wakeup.RepeatMode != models.WakeupRepeatCooldown {
+		t.Errorf("RepeatMode = %q, want %q", wakeup.RepeatMode, models.WakeupRepeatCooldown)
+	}
+}
+
+func TestReconcileDeclarativeInvalidRepeatMode(t *testing.T) {
+	st := openDeclarativeStore(t)
+	decl := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Bad",
+			TargetType: "hermes",
+			RepeatMode: "sometimes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		}},
+	}
+	_, err := ReconcileDeclarative(context.Background(), st, decl)
+	if err == nil || !strings.Contains(err.Error(), "repeat_mode") {
+		t.Fatalf("error = %v, want invalid repeat_mode error", err)
+	}
 }

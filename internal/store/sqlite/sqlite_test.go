@@ -418,7 +418,7 @@ func TestReplaceHostFindings(t *testing.T) {
 	if reopened.Status != models.FindingStatusOpen || reopened.ResolvedAt != nil {
 		t.Fatalf("finding did not reopen: %+v", reopened)
 	}
-	assertTime(t, "reopened first seen", reopened.FirstSeenAt, t0)
+	assertTime(t, "reopened first seen", reopened.FirstSeenAt, t2)
 	assertTime(t, "reopened last seen", reopened.LastSeenAt, t2)
 
 	got, err := s.GetFindingByFingerprint(ctx, ws, "fp-1")

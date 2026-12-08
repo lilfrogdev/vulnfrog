@@ -2,9 +2,13 @@ package collectors
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -20,6 +24,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 func TestParseOSRelease(t *testing.T) {
@@ -855,6 +860,53 @@ func TestParseCertPEM(t *testing.T) {
 	}
 }
 
+func TestParseCertPEMPublicKeyMetadata(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa-2048: %v", err)
+	}
+	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate rsa-1024: %v", err)
+	}
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa-256: %v", err)
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		key      crypto.Signer
+		wantAlgo string
+		wantBits int
+		wantSig  string
+	}{
+		{"rsa-2048", rsa2048, "RSA", 2048, "SHA256-RSA"},
+		{"rsa-1024", rsa1024, "RSA", 1024, "SHA256-RSA"},
+		{"ecdsa-256", ecdsaKey, "ECDSA", 256, "ECDSA-SHA256"},
+		{"ed25519", edKey, "Ed25519", 256, "Ed25519"},
+	}
+	for _, tc := range cases {
+		pemBytes := newCertPEMWithKey(t, tc.key, now.Add(-time.Hour), now.Add(time.Hour))
+		certs, err := ParseCertPEM(pemBytes, tc.name+".pem", now)
+		if err != nil {
+			t.Fatalf("%s: ParseCertPEM: %v", tc.name, err)
+		}
+		cert := certs[0]
+		if cert.PublicKeyAlgo != tc.wantAlgo || cert.PublicKeyBits != tc.wantBits || cert.SignatureAlgo != tc.wantSig {
+			t.Errorf("%s: got algo=%q bits=%d sig=%q, want algo=%q bits=%d sig=%q",
+				tc.name, cert.PublicKeyAlgo, cert.PublicKeyBits, cert.SignatureAlgo,
+				tc.wantAlgo, tc.wantBits, tc.wantSig)
+		}
+	}
+}
+
 func TestTLSDialAddress(t *testing.T) {
 	cases := []struct {
 		endpoint string
@@ -893,6 +945,56 @@ func TestProbeTLSEndpoint(t *testing.T) {
 	if !info.NotAfter.After(now) {
 		t.Errorf("NotAfter = %v, want after %v", info.NotAfter, now)
 	}
+}
+
+func TestProbeTLSEndpointPQCMetadata(t *testing.T) {
+	endpoint := startTLSProbeServer(t, netutil.ServerTLSConfig())
+
+	info := ProbeTLSEndpoint(context.Background(), endpoint, time.Now().UTC())
+	if info.Error != "" {
+		t.Fatalf("probe error: %s", info.Error)
+	}
+	if info.TLSVersion != "TLS 1.3" {
+		t.Errorf("TLSVersion = %q, want TLS 1.3", info.TLSVersion)
+	}
+	if info.CipherSuite == "" {
+		t.Error("CipherSuite is empty")
+	}
+	if !info.PQCKeyExchange {
+		t.Errorf("PQCKeyExchange = false, want true for %q", info.KeyExchange)
+	}
+	if !strings.Contains(strings.ToUpper(info.KeyExchange), "MLKEM") {
+		t.Errorf("KeyExchange = %q, want an ML-KEM hybrid", info.KeyExchange)
+	}
+	if info.PublicKeyAlgo == "" || info.PublicKeyBits == 0 || info.SignatureAlgo == "" {
+		t.Errorf("incomplete public key metadata: %+v", info)
+	}
+}
+
+func TestProbeTLSEndpointClassicalKeyExchange(t *testing.T) {
+	cfg := netutil.ServerTLSConfig()
+	cfg.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	endpoint := startTLSProbeServer(t, cfg)
+
+	info := ProbeTLSEndpoint(context.Background(), endpoint, time.Now().UTC())
+	if info.Error != "" {
+		t.Fatalf("probe error: %s", info.Error)
+	}
+	if info.PQCKeyExchange {
+		t.Errorf("PQCKeyExchange = true, want false for %q", info.KeyExchange)
+	}
+	if info.KeyExchange != "P-256" {
+		t.Errorf("KeyExchange = %q, want P-256", info.KeyExchange)
+	}
+}
+
+func startTLSProbeServer(t *testing.T, cfg *tls.Config) string {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server.TLS = cfg
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return strings.TrimPrefix(server.URL, "https://")
 }
 
 func TestCollectAllNonNilSlices(t *testing.T) {
@@ -1255,6 +1357,26 @@ func newSelfSignedCert(t *testing.T, notBefore, notAfter time.Time, dnsNames ...
 		IsCA:                  true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func newCertPEMWithKey(t *testing.T, key crypto.Signer, notBefore, notAfter time.Time) []byte {
+	t.Helper()
+
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "key.example.test"},
+		DNSNames:              []string{"key.example.test"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 	if err != nil {
 		t.Fatalf("create certificate: %v", err)
 	}

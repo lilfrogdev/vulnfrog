@@ -22,12 +22,14 @@ var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
 type fakeStore struct {
 	store.Store
-	wakeups  []models.AgentWakeup
-	events   []models.WakeupEvent
-	lastSent map[string]*time.Time
-	count    int
-	lastErr  error
-	countErr error
+	wakeups   []models.AgentWakeup
+	events    []models.WakeupEvent
+	lastSent  map[string]*time.Time
+	policies  map[string]*models.Policy
+	count     int
+	lastErr   error
+	countErr  error
+	policyErr error
 }
 
 func (s *fakeStore) ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error) {
@@ -36,7 +38,24 @@ func (s *fakeStore) ListAgentWakeups(ctx context.Context, workspaceID string) ([
 
 func (s *fakeStore) CreateWakeupEvent(ctx context.Context, ev models.WakeupEvent) error {
 	s.events = append(s.events, ev)
+	if ev.Status == statusSent {
+		if s.lastSent == nil {
+			s.lastSent = map[string]*time.Time{}
+		}
+		sentAt := ev.SentAt
+		s.lastSent[ev.WakeupID+"/"+ev.Fingerprint] = &sentAt
+	}
 	return nil
+}
+
+func (s *fakeStore) GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
+	if s.policyErr != nil {
+		return nil, s.policyErr
+	}
+	if s.policies == nil {
+		return nil, nil
+	}
+	return s.policies[workspaceID], nil
 }
 
 func (s *fakeStore) GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error) {
@@ -53,7 +72,13 @@ func (s *fakeStore) CountWakeupEventsSince(ctx context.Context, workspaceID, wak
 	if s.countErr != nil {
 		return 0, s.countErr
 	}
-	return s.count, nil
+	count := s.count
+	for _, ev := range s.events {
+		if ev.WakeupID == wakeupID && ev.Status == statusSent && !ev.SentAt.Before(since) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 type fakeMinter struct {
@@ -451,6 +476,140 @@ func TestCooldownAndRateLimiting(t *testing.T) {
 	})
 }
 
+func TestRepeatModeOnce(t *testing.T) {
+	t.Run("skips unchanged finding without burning quota", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.RepeatMode = models.WakeupRepeatOnce
+		w.MaxPerHour = 2
+		st.wakeups = []models.AgentWakeup{w}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		finding := testFinding(models.CategoryRuntime, models.SeverityCritical)
+		finding.FirstSeenAt = fixedNow.Add(-time.Hour)
+
+		first := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "")
+		if len(first) != 1 || first[0].Status != statusSent {
+			t.Fatalf("first dispatch = %+v, want sent", first)
+		}
+		requireCaptured(t, requests)
+
+		second := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "")
+		if len(second) != 1 || second[0].Status != statusOnceSkipped {
+			t.Fatalf("second dispatch = %+v, want once_skipped", second)
+		}
+		assertNoRequest(t, requests)
+
+		other := finding
+		other.ID = "fnd_2"
+		other.Fingerprint = "fp-2"
+		third := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{other}, "")
+		if len(third) != 1 || third[0].Status != statusSent {
+			t.Fatalf("third dispatch = %+v, want sent (skips must not consume quota)", third)
+		}
+		requireCaptured(t, requests)
+
+		if len(st.events) != 3 || st.events[0].Status != statusSent || st.events[1].Status != statusOnceSkipped || st.events[2].Status != statusSent {
+			t.Fatalf("stored events = %+v", st.events)
+		}
+	})
+
+	t.Run("reopen after first_seen advances sends again", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.RepeatMode = models.WakeupRepeatOnce
+		st.wakeups = []models.AgentWakeup{w}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		finding := testFinding(models.CategoryRuntime, models.SeverityCritical)
+		finding.FirstSeenAt = fixedNow.Add(-2 * time.Hour)
+
+		first := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "")
+		if len(first) != 1 || first[0].Status != statusSent {
+			t.Fatalf("first dispatch = %+v, want sent", first)
+		}
+		requireCaptured(t, requests)
+
+		reopened := finding
+		reopened.FirstSeenAt = fixedNow.Add(time.Minute)
+		second := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{reopened}, "")
+		if len(second) != 1 || second[0].Status != statusSent {
+			t.Fatalf("reopened dispatch = %+v, want sent", second)
+		}
+		requireCaptured(t, requests)
+	})
+}
+
+func TestWorkspaceDefaultTriagePromptInheritance(t *testing.T) {
+	t.Run("built-in default when unset", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{wakeups: []models.AgentWakeup{baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)}}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != statusSent {
+			t.Fatalf("events = %+v", events)
+		}
+		req := requireCaptured(t, requests)
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if !strings.HasPrefix(payload.Prompt, "Vulnfrog incident brief") {
+			t.Fatalf("prompt = %q, want built-in brief", payload.Prompt)
+		}
+	})
+
+	t.Run("workspace policy prompt with template rendering", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)},
+			policies: map[string]*models.Policy{"ws_1": {DefaultTriagePrompt: "Workspace brief: {{title}} on {{host}} ({{severity}})"}},
+		}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != statusSent {
+			t.Fatalf("events = %+v", events)
+		}
+		req := requireCaptured(t, requests)
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		want := "Workspace brief: Suspicious process execution on web-1 (high)"
+		if payload.Prompt != want {
+			t.Fatalf("prompt = %q, want %q", payload.Prompt, want)
+		}
+	})
+
+	t.Run("per-wakeup prompt overrides workspace policy", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.Config["prompt_template"] = "Wakeup brief: {{rule_id}}"
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{w},
+			policies: map[string]*models.Policy{"ws_1": {DefaultTriagePrompt: "Workspace brief: {{title}}"}},
+		}
+
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != statusSent {
+			t.Fatalf("events = %+v", events)
+		}
+		req := requireCaptured(t, requests)
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if payload.Prompt != "Wakeup brief: rule.exec" {
+			t.Fatalf("prompt = %q, want per-wakeup template", payload.Prompt)
+		}
+	})
+}
+
 func TestTriggerClassification(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -616,6 +775,50 @@ func TestValidateWakeup(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("repeat mode defaults and validation", func(t *testing.T) {
+		w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": "https://gw.example.com"}}
+		if err := ValidateWakeup(&w); err != nil {
+			t.Fatalf("ValidateWakeup: %v", err)
+		}
+		if w.RepeatMode != models.WakeupRepeatCooldown {
+			t.Fatalf("repeat_mode = %q, want cooldown", w.RepeatMode)
+		}
+
+		for _, mode := range []string{"once", "ONCE", " cooldown "} {
+			w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, RepeatMode: mode, Config: map[string]string{"url": "https://gw.example.com"}}
+			if err := ValidateWakeup(&w); err != nil {
+				t.Fatalf("ValidateWakeup(repeat_mode=%q): %v", mode, err)
+			}
+			if w.RepeatMode != NormalizeRepeatMode(mode) {
+				t.Fatalf("repeat_mode = %q, want %q", w.RepeatMode, NormalizeRepeatMode(mode))
+			}
+		}
+
+		bad := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, RepeatMode: "always", Config: map[string]string{"url": "https://gw.example.com"}}
+		if err := ValidateWakeup(&bad); err == nil {
+			t.Fatal("ValidateWakeup(repeat_mode=always) = nil, want error")
+		}
+	})
+}
+
+func TestRepeatModeHelpers(t *testing.T) {
+	for _, mode := range []string{"cooldown", "once", " ONCE ", "Cooldown"} {
+		if !ValidRepeatMode(mode) {
+			t.Fatalf("ValidRepeatMode(%q) = false, want true", mode)
+		}
+	}
+	for _, mode := range []string{"", "always", "repeat"} {
+		if ValidRepeatMode(mode) {
+			t.Fatalf("ValidRepeatMode(%q) = true, want false", mode)
+		}
+	}
+	if got := NormalizeRepeatMode("  ONCE "); got != models.WakeupRepeatOnce {
+		t.Fatalf("NormalizeRepeatMode(  ONCE ) = %q, want once", got)
+	}
+	if got := NormalizeRepeatMode(""); got != models.WakeupRepeatCooldown {
+		t.Fatalf("NormalizeRepeatMode(empty) = %q, want cooldown", got)
+	}
 }
 
 func TestMasking(t *testing.T) {

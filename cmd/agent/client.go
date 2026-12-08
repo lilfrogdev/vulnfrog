@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -37,9 +37,11 @@ func NewClient(hubURL, token string, insecureSkipTLS bool) *Client {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 	}
+	tlsCfg := netutil.ClientTLSConfig()
 	if insecureSkipTLS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		tlsCfg.InsecureSkipVerify = true
 	}
+	transport.TLSClientConfig = tlsCfg
 	return &Client{
 		HubURL: strings.TrimRight(hubURL, "/"),
 		Token:  token,

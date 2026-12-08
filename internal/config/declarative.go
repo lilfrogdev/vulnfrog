@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -53,6 +54,8 @@ type DeclarativePolicy struct {
 	FedRAMPMode          *bool     `yaml:"fedramp_mode"`
 	ComplianceBaseline   *string   `yaml:"compliance_baseline"`
 	RuntimeAllowlist     *[]string `yaml:"runtime_allowlist"`
+	DefaultTriagePrompt  *string   `yaml:"default_triage_prompt"`
+	CanaryPaths          *[]string `yaml:"canary_paths"`
 }
 
 type DeclarativeRole struct {
@@ -81,7 +84,16 @@ type DeclarativeWakeup struct {
 	CooldownMinutes *int              `yaml:"cooldown_minutes"`
 	MaxPerHour      *int              `yaml:"max_per_hour"`
 	IncludeMCPToken *bool             `yaml:"include_mcp_token"`
+	RepeatMode      string            `yaml:"repeat_mode"`
 	Config          map[string]string `yaml:"config"`
+}
+
+type DeclarativeAuditAction struct {
+	WorkspaceID  string
+	Action       string
+	ResourceType string
+	ResourceID   string
+	Message      string
 }
 
 type ReconcileReport struct {
@@ -90,6 +102,7 @@ type ReconcileReport struct {
 	RolesReconciled       int
 	AlertChannelsUpserted int
 	WakeupsUpserted       int
+	Actions               []DeclarativeAuditAction
 }
 
 var declarativeSlugRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
@@ -143,18 +156,36 @@ func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl Declara
 			return report, err
 		}
 		report.WorkspacesEnsured++
+		report.Actions = append(report.Actions, DeclarativeAuditAction{
+			WorkspaceID:  ws.id,
+			Action:       "workspace.ensure",
+			ResourceType: "workspace",
+			ResourceID:   ws.id,
+			Message:      fmt.Sprintf("ensured workspace %q", ws.name),
+		})
 		if ws.policy != nil {
 			if err := st.UpsertPolicy(ctx, *ws.policy); err != nil {
 				return report, err
 			}
 			report.PoliciesApplied++
+			report.Actions = append(report.Actions, DeclarativeAuditAction{
+				WorkspaceID:  ws.id,
+				Action:       "policy.update",
+				ResourceType: "policy",
+				ResourceID:   ws.id,
+				Message:      fmt.Sprintf("applied policy for workspace %q", ws.name),
+			})
 		}
 	}
 
 	for _, role := range plan.roles {
 		now := time.Now().UTC()
 		var err error
+		roleID := id.New("rol")
+		action := "role.create"
 		if role.existing != nil {
+			roleID = role.existing.ID
+			action = "role.update"
 			err = st.UpdateWorkspaceRole(ctx, models.WorkspaceRole{
 				ID:          role.existing.ID,
 				WorkspaceID: role.workspaceID,
@@ -166,7 +197,7 @@ func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl Declara
 			})
 		} else {
 			err = st.CreateWorkspaceRole(ctx, models.WorkspaceRole{
-				ID:          id.New("rol"),
+				ID:          roleID,
 				WorkspaceID: role.workspaceID,
 				Name:        role.name,
 				Description: role.description,
@@ -179,16 +210,25 @@ func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl Declara
 			return report, err
 		}
 		report.RolesReconciled++
+		report.Actions = append(report.Actions, DeclarativeAuditAction{
+			WorkspaceID:  role.workspaceID,
+			Action:       action,
+			ResourceType: "role",
+			ResourceID:   roleID,
+			Message:      fmt.Sprintf("%s role %q", action, role.name),
+		})
 	}
 
 	for _, ch := range plan.channels {
-		chID := id.New("ach")
+		var chID string
 		var createdAt time.Time
 		config := ch.config
 		if ch.existing != nil {
 			chID = ch.existing.ID
 			createdAt = ch.existing.CreatedAt
 			config = mergePreservingDeclarativeSecrets(config, ch.existing.Config)
+		} else {
+			chID = id.New("ach")
 		}
 		if err := st.UpsertAlertChannel(ctx, models.AlertChannel{
 			ID:          chID,
@@ -204,21 +244,36 @@ func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl Declara
 			return report, err
 		}
 		report.AlertChannelsUpserted++
+		report.Actions = append(report.Actions, DeclarativeAuditAction{
+			WorkspaceID:  ch.workspaceID,
+			Action:       "alert.upsert",
+			ResourceType: "alert_channel",
+			ResourceID:   chID,
+			Message:      fmt.Sprintf("upserted alert channel %q", ch.name),
+		})
 	}
 
 	for _, w := range plan.wakeups {
 		model := w.model
-		model.ID = id.New("wkp")
 		if w.existing != nil {
 			model.ID = w.existing.ID
 			model.CreatedAt = w.existing.CreatedAt
 			model.Config = mergePreservingDeclarativeSecrets(model.Config, w.existing.Config)
+		} else {
+			model.ID = id.New("wkp")
 		}
 		model.UpdatedAt = time.Now().UTC()
 		if err := st.UpsertAgentWakeup(ctx, model); err != nil {
 			return report, err
 		}
 		report.WakeupsUpserted++
+		report.Actions = append(report.Actions, DeclarativeAuditAction{
+			WorkspaceID:  model.WorkspaceID,
+			Action:       "wakeup.upsert",
+			ResourceType: "wakeup",
+			ResourceID:   model.ID,
+			Message:      fmt.Sprintf("upserted wakeup %q", model.Name),
+		})
 	}
 
 	return report, nil
@@ -359,6 +414,13 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 		if w.IncludeMCPToken != nil {
 			includeMCPToken = *w.IncludeMCPToken
 		}
+		repeatMode := strings.ToLower(strings.TrimSpace(w.RepeatMode))
+		if repeatMode == "" {
+			repeatMode = models.WakeupRepeatCooldown
+		}
+		if repeatMode != models.WakeupRepeatCooldown && repeatMode != models.WakeupRepeatOnce {
+			return nil, fmt.Errorf("declarative wakeup %q: invalid repeat_mode %q", name, w.RepeatMode)
+		}
 		model := models.AgentWakeup{
 			WorkspaceID:     wsID,
 			Name:            name,
@@ -369,6 +431,7 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 			CooldownMinutes: cooldown,
 			MaxPerHour:      maxPerHour,
 			IncludeMCPToken: includeMCPToken,
+			RepeatMode:      repeatMode,
 			Config:          cloneStringMap(w.Config),
 		}
 		if err := validateDeclarativeWakeup(&model); err != nil {
@@ -509,8 +572,35 @@ func applyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy) erro
 	if spec.RuntimeAllowlist != nil {
 		policy.RuntimeAllowlist = normalizeAllowlist(*spec.RuntimeAllowlist)
 	}
+	if spec.DefaultTriagePrompt != nil {
+		policy.DefaultTriagePrompt = strings.TrimSpace(*spec.DefaultTriagePrompt)
+	}
+	if spec.CanaryPaths != nil {
+		policy.CanaryPaths = normalizeCanaryPaths(*spec.CanaryPaths)
+	}
 	policy.UpdatedAt = time.Now().UTC()
 	return nil
+}
+
+func normalizeCanaryPaths(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, entry := range in {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		entry = filepath.Clean(entry)
+		if entry == "/" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func validAlertChannelType(t models.AlertChannelType) bool {
@@ -671,6 +761,11 @@ func validateDeclarativeWakeup(w *models.AgentWakeup) error {
 	if w.Config == nil {
 		w.Config = map[string]string{}
 	}
+	for k, v := range w.Config {
+		if isDeclarativeWakeupSensitiveKey(k) && strings.TrimSpace(v) == "********" {
+			return errors.New("wakeup: config contains an unresolved masked secret")
+		}
+	}
 	rawURL := strings.TrimSpace(w.Config["url"])
 	if rawURL == "" {
 		return errors.New("wakeup: config.url is required")
@@ -726,10 +821,16 @@ func validateDeclarativeTargetURL(raw string) (*url.URL, error) {
 
 func isDeclarativeBlockedHost(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if declarativeBlockedHosts[h] {
+	return declarativeBlockedHosts[h]
+}
+
+func isDeclarativeWakeupSensitiveKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "token", "bearer_token", "secret", "webhook_secret", "auth_header":
 		return true
+	default:
+		return false
 	}
-	return strings.HasSuffix(h, "169.254.169.254") || strings.HasSuffix(h, "169.254.170.2")
 }
 
 func normalizeDeclarativeOpenClawURL(u *url.URL, endpointMode string) string {
@@ -824,6 +925,17 @@ func expandDeclarative(d *DeclarativeConfig) {
 				}
 				ws.Policy.RuntimeAllowlist = &list
 			}
+			if ws.Policy.DefaultTriagePrompt != nil {
+				v := ExpandEnvVars(*ws.Policy.DefaultTriagePrompt)
+				ws.Policy.DefaultTriagePrompt = &v
+			}
+			if ws.Policy.CanaryPaths != nil {
+				list := make([]string, len(*ws.Policy.CanaryPaths))
+				for j, entry := range *ws.Policy.CanaryPaths {
+					list[j] = ExpandEnvVars(entry)
+				}
+				ws.Policy.CanaryPaths = &list
+			}
 		}
 	}
 	for i := range d.Roles {
@@ -849,6 +961,7 @@ func expandDeclarative(d *DeclarativeConfig) {
 		w.Name = ExpandEnvVars(w.Name)
 		w.TargetType = ExpandEnvVars(w.TargetType)
 		w.MinSeverity = ExpandEnvVars(w.MinSeverity)
+		w.RepeatMode = ExpandEnvVars(w.RepeatMode)
 		for j := range w.Events {
 			w.Events[j] = ExpandEnvVars(w.Events[j])
 		}

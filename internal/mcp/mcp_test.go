@@ -361,8 +361,10 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"get_policy":              true,
 		"update_policy":           true,
 		"get_compliance_summary":  true,
+		"get_crypto_posture":      true,
 		"export_poam":             true,
 		"query_security_logs":     true,
+		"query_audit_log":         true,
 		"get_fim_status":          true,
 		"get_runtime_summary":     true,
 		"query_runtime_events":    true,
@@ -2214,6 +2216,7 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"get_compliance_summary", models.PermComplianceRead},
 		{"export_poam", models.PermComplianceExport},
 		{"query_security_logs", models.PermLogsRead},
+		{"query_audit_log", models.PermLogsRead},
 		{"get_fim_status", models.PermFIMRead},
 		{"get_runtime_summary", models.PermRuntimeRead},
 		{"query_runtime_events", models.PermRuntimeRead},
@@ -2227,8 +2230,8 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"delete_wakeup", models.PermAlertsWrite},
 		{"test_wakeup", models.PermAlertsWrite},
 	}
-	if len(cases) != 29 {
-		t.Fatalf("permission-gated tool count = %d, want 29", len(cases))
+	if len(cases) != 30 {
+		t.Fatalf("permission-gated tool count = %d, want 30", len(cases))
 	}
 	for _, tc := range cases {
 		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
@@ -2745,5 +2748,353 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	_, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "ws_other"})
 	if !isErr || text != "forbidden: unauthorized workspace" {
 		t.Errorf("wakeup token cross-workspace error = %q isError = %v", text, isErr)
+	}
+}
+
+func TestGetCryptoPosture(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	seed := func(id, hostname string, facts models.SnapshotFacts) {
+		host := models.Host{
+			ID: id, WorkspaceID: models.DefaultWorkspaceID, Hostname: hostname,
+			Status: models.HostStatusOnline, CreatedAt: now,
+		}
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("seed crypto host: %v", err)
+		}
+		snap := models.Snapshot{
+			ID: "snap_" + id, WorkspaceID: models.DefaultWorkspaceID, HostID: id,
+			CollectedAt: now, Facts: facts,
+		}
+		if err := st.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatalf("seed crypto snapshot: %v", err)
+		}
+		host.LatestSnapshotID = snap.ID
+		host.LastSnapshotAt = &snap.CollectedAt
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("update crypto host: %v", err)
+		}
+	}
+	seed("hst_legacy", "web-legacy", models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "web-legacy"},
+		TLSCerts: []models.TLSCertInfo{{
+			Source: "probe", Target: "web-legacy:443", TLSVersion: "TLS 1.0", KeyExchange: "RSA",
+			PublicKeyAlgo: "RSA", PublicKeyBits: 1024, SignatureAlgo: "SHA1-RSA",
+		}},
+		Compliance: &models.CompliancePosture{
+			FIPSEnabled: true, CryptoPolicy: "FIPS",
+			SSHKexAlgorithms: []string{"diffie-hellman-group14-sha1"},
+		},
+	})
+	seed("hst_modern", "web-modern", models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "web-modern"},
+		TLSCerts: []models.TLSCertInfo{{
+			Source: "probe", Target: "web-modern:443", TLSVersion: "TLS 1.3", KeyExchange: "X25519MLKEM768",
+			PQCKeyExchange: true, PublicKeyAlgo: "ECDSA", PublicKeyBits: 256, SignatureAlgo: "SHA256-ECDSA",
+		}},
+		Compliance: &models.CompliancePosture{
+			SSHKexAlgorithms: []string{"mlkem768x25519-sha256"}, SSHPQCKex: true,
+		},
+	})
+
+	complianceReader := createKey(t, a, "compliance-reader", models.PermComplianceRead)
+	result, text, isErr := callTool(t, s, complianceReader, "get_crypto_posture", map[string]any{})
+	if isErr {
+		t.Fatalf("get_crypto_posture error: %s", text)
+	}
+	hosts := asSlice(t, result["hosts"])
+	if len(hosts) != 2 || asMap(t, hosts[0])["hostname"] != "web-legacy" || asMap(t, hosts[1])["hostname"] != "web-modern" {
+		t.Fatalf("crypto hosts = %+v", hosts)
+	}
+	if result["tls_legacy_count"] != float64(1) || result["weak_cert_count"] != float64(1) {
+		t.Errorf("crypto legacy/weak counts = %v/%v", result["tls_legacy_count"], result["weak_cert_count"])
+	}
+	if result["pqc_readiness_pct"] != float64(50) {
+		t.Errorf("pqc_readiness_pct = %v, want 50", result["pqc_readiness_pct"])
+	}
+	versions := asMap(t, result["tls_version_counts"])
+	if versions["TLS 1.0"] != float64(1) || versions["TLS 1.3"] != float64(1) {
+		t.Errorf("tls_version_counts = %+v", versions)
+	}
+	endpoints := asSlice(t, result["endpoints"])
+	if len(endpoints) != 2 || asMap(t, endpoints[0])["legacy_tls"] != true {
+		t.Errorf("crypto endpoints = %+v", endpoints)
+	}
+
+	result, text, isErr = callTool(t, s, complianceReader, "get_crypto_posture", map[string]any{"host": "web-modern"})
+	if isErr {
+		t.Fatalf("get_crypto_posture hostname filter error: %s", text)
+	}
+	hosts = asSlice(t, result["hosts"])
+	if len(hosts) != 1 || asMap(t, hosts[0])["host_id"] != "hst_modern" {
+		t.Fatalf("filtered crypto hosts = %+v", hosts)
+	}
+	if result["pqc_readiness_pct"] != float64(100) {
+		t.Errorf("filtered pqc_readiness_pct = %v, want 100", result["pqc_readiness_pct"])
+	}
+
+	hostsReader := createKey(t, a, "hosts-reader", models.PermHostsRead)
+	result, text, isErr = callTool(t, s, hostsReader, "get_crypto_posture", map[string]any{"host": "hst_legacy"})
+	if isErr {
+		t.Fatalf("get_crypto_posture hosts:read error: %s", text)
+	}
+	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["host_id"] != "hst_legacy" {
+		t.Errorf("host-filtered crypto hosts = %+v", hosts)
+	}
+
+	denied := createKey(t, a, "findings-reader", models.PermFindingsRead)
+	_, text, isErr = callTool(t, s, denied, "get_crypto_posture", map[string]any{})
+	if !isErr || text != "forbidden: missing permission compliance:read or hosts:read" {
+		t.Errorf("get_crypto_posture denied error = %q isError = %v", text, isErr)
+	}
+}
+
+func TestUpdatePolicyTriageAndCanary(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"default_triage_prompt": "  Investigate exploitability first.  ",
+		"canary_paths":          []string{" /etc/vulnfrog-canary ", "", "/etc/vulnfrog-canary", "/opt/traps/"},
+	})
+	if isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+	policy := asMap(t, result["policy"])
+	if policy["default_triage_prompt"] != "Investigate exploitability first." {
+		t.Errorf("default_triage_prompt = %q", policy["default_triage_prompt"])
+	}
+	wantCanaries := []string{"/etc/vulnfrog-canary", "/opt/traps"}
+	gotCanaries := asStrings(t, policy["canary_paths"])
+	if len(gotCanaries) != len(wantCanaries) {
+		t.Fatalf("canary_paths = %v, want %v", gotCanaries, wantCanaries)
+	}
+	for i, want := range wantCanaries {
+		if gotCanaries[i] != want {
+			t.Errorf("canary_paths[%d] = %q, want %q", i, gotCanaries[i], want)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("get_policy error: %s", text)
+	}
+	stored := asMap(t, result["policy"])
+	if stored["default_triage_prompt"] != "Investigate exploitability first." {
+		t.Errorf("stored default_triage_prompt = %q", stored["default_triage_prompt"])
+	}
+	if storedCanaries := asStrings(t, stored["canary_paths"]); len(storedCanaries) != len(wantCanaries) {
+		t.Errorf("stored canary_paths = %v", storedCanaries)
+	}
+
+	fresh, _, freshAuth := newTestServer(t)
+	freshToken := createKey(t, freshAuth, "reader", auth.ScopeRead)
+	result, text, isErr = callTool(t, fresh, freshToken, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("fresh get_policy error: %s", text)
+	}
+	if canaries := asSlice(t, asMap(t, result["policy"])["canary_paths"]); len(canaries) != 0 {
+		t.Errorf("default canary_paths = %v, want empty slice", canaries)
+	}
+}
+
+func TestWakeupRepeatMode(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	config := map[string]string{"url": "https://hooks.example.com/wake"}
+
+	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name": "fire-once", "target_type": "agent_webhook", "repeat_mode": "once", "config": config,
+	})
+	if isErr {
+		t.Fatalf("upsert_wakeup error: %s", text)
+	}
+	wakeup := asMap(t, result["wakeup"])
+	if wakeup["repeat_mode"] != models.WakeupRepeatOnce {
+		t.Errorf("repeat_mode = %v, want once", wakeup["repeat_mode"])
+	}
+	wakeupID, _ := wakeup["id"].(string)
+	if wakeupID == "" {
+		t.Fatal("upsert_wakeup returned empty id")
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "fire-once v2", "target_type": "agent_webhook", "config": config,
+	})
+	if isErr {
+		t.Fatalf("update wakeup error: %s", text)
+	}
+	if got := asMap(t, result["wakeup"])["repeat_mode"]; got != models.WakeupRepeatOnce {
+		t.Errorf("preserved repeat_mode = %v, want once", got)
+	}
+	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("get wakeup: %v", err)
+	}
+	if stored.RepeatMode != models.WakeupRepeatOnce {
+		t.Errorf("stored repeat_mode = %q, want once", stored.RepeatMode)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "fire-once v3", "target_type": "agent_webhook", "repeat_mode": "cooldown", "config": config,
+	})
+	if isErr {
+		t.Fatalf("update wakeup repeat_mode error: %s", text)
+	}
+	if got := asMap(t, result["wakeup"])["repeat_mode"]; got != models.WakeupRepeatCooldown {
+		t.Errorf("updated repeat_mode = %v, want cooldown", got)
+	}
+
+	_, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "fire-once v4", "target_type": "agent_webhook", "repeat_mode": "always", "config": config,
+	})
+	if !isErr || !strings.Contains(text, "invalid repeat_mode") {
+		t.Errorf("invalid repeat_mode error = %q isError = %v", text, isErr)
+	}
+}
+
+func TestQueryAuditLog(t *testing.T) {
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ls.Close()
+	})
+
+	s, st, a := newTestServerWithLogStore(t, ls)
+	_, finding := seedHost(t, st)
+	writer := createKey(t, a, "auditor", auth.ScopeRead, auth.ScopeWrite)
+	reader := createKey(t, a, "audit-reader", models.PermLogsRead)
+
+	const wakeupSecret = "wakeup-token-secret-audit-42"
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"default_triage_prompt": "triage everything",
+		"canary_paths":          []string{"/etc/vulnfrog-canary"},
+	}); isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+	if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name": "audit webhook", "target_type": "agent_webhook", "repeat_mode": "once",
+		"config": map[string]string{"url": "https://hooks.example.com/audit", "token": wakeupSecret},
+	}); isErr {
+		t.Fatalf("upsert_wakeup error: %s", text)
+	}
+	result, text, isErr := callTool(t, s, writer, "create_enrollment_token", map[string]any{"label": "audit-host"})
+	if isErr {
+		t.Fatalf("create_enrollment_token error: %s", text)
+	}
+	rawToken, _ := result["raw_token"].(string)
+	if rawToken == "" {
+		t.Fatal("create_enrollment_token returned empty raw token")
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint": finding.Fingerprint, "reason": "accepted risk",
+	}); isErr {
+		t.Fatalf("suppress_finding error: %s", text)
+	}
+
+	result, text, isErr = callTool(t, s, reader, "query_audit_log", map[string]any{})
+	if isErr {
+		t.Fatalf("query_audit_log error: %s", text)
+	}
+	if result["total"] != float64(4) {
+		t.Errorf("audit total = %v, want 4", result["total"])
+	}
+	events := asSlice(t, result["events"])
+	if len(events) != 4 {
+		t.Fatalf("audit event count = %d, want 4", len(events))
+	}
+	for _, raw := range events {
+		event := asMap(t, raw)
+		fields := asMap(t, event["fields"])
+		if event["source"] != "audit" || event["process"] != "mcp" || event["hostname"] != "hub" {
+			t.Errorf("audit event envelope = %+v", event)
+		}
+		if event["severity"] != string(models.SeverityInfo) || fields["transport"] != "mcp" {
+			t.Errorf("audit event metadata = %+v", event)
+		}
+	}
+	if strings.Contains(text, wakeupSecret) || strings.Contains(text, rawToken) {
+		t.Errorf("audit query leaked a secret: %s", text)
+	}
+	for _, action := range []string{"policy.update", "wakeup.upsert", "enrollment_token.create", "finding.suppress"} {
+		if strings.Count(text, action) < 1 {
+			t.Errorf("audit query missing action %q", action)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, reader, "query_audit_log", map[string]any{"action": "policy.update"})
+	if isErr {
+		t.Fatalf("query_audit_log action filter error: %s", text)
+	}
+	events = asSlice(t, result["events"])
+	if len(events) != 1 {
+		t.Fatalf("policy.update events = %d, want 1", len(events))
+	}
+	event := asMap(t, events[0])
+	fields := asMap(t, event["fields"])
+	if event["category"] != "policy.update" || event["actor"] != "auditor" {
+		t.Errorf("policy.update event = %+v", event)
+	}
+	if fields["resource_type"] != "policy" || fields["resource_id"] != models.DefaultWorkspaceID || fields["outcome"] != "success" {
+		t.Errorf("policy.update fields = %+v", fields)
+	}
+	if fields["actor_type"] != string(auth.PrincipalAPIKey) || fields["actor_id"] == "" {
+		t.Errorf("policy.update actor fields = %+v", fields)
+	}
+
+	result, text, isErr = callTool(t, s, reader, "query_audit_log", map[string]any{"actor": "auditor"})
+	if isErr {
+		t.Fatalf("query_audit_log actor filter error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 4 {
+		t.Errorf("actor-filtered events = %d, want 4", len(events))
+	}
+
+	result, text, isErr = callTool(t, s, reader, "query_audit_log", map[string]any{"limit": 1})
+	if isErr {
+		t.Fatalf("query_audit_log limit error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 1 {
+		t.Errorf("limited audit events = %d, want 1", len(events))
+	}
+	if result["total"] != float64(4) {
+		t.Errorf("limited audit total = %v, want 4", result["total"])
+	}
+	if stats := asMap(t, result["stats"]); stats["driver"] != logstore.DriverParquet {
+		t.Errorf("audit stats driver = %v, want %s", stats["driver"], logstore.DriverParquet)
+	}
+
+	_, text, isErr = callTool(t, s, reader, "query_audit_log", map[string]any{"since": "bogus"})
+	if !isErr || !strings.Contains(text, "invalid since") {
+		t.Errorf("invalid audit since error = %q isError = %v", text, isErr)
+	}
+
+	_, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{"cert_warn_days": 10})
+	if isErr {
+		t.Fatalf("second update_policy error: %s", text)
+	}
+
+	denied := createKey(t, a, "findings-reader", models.PermFindingsRead)
+	_, text, isErr = callTool(t, s, denied, "query_audit_log", map[string]any{})
+	if !isErr || text != "forbidden: missing permission logs:read" {
+		t.Errorf("query_audit_log denied error = %q isError = %v", text, isErr)
+	}
+
+	noStore, _, noStoreAuth := newTestServer(t)
+	noStoreToken := createKey(t, noStoreAuth, "audit-reader", models.PermLogsRead)
+	result, text, isErr = callTool(t, noStore, noStoreToken, "query_audit_log", map[string]any{})
+	if isErr {
+		t.Fatalf("query_audit_log without store error: %s", text)
+	}
+	if events := asSlice(t, result["events"]); len(events) != 0 {
+		t.Errorf("no-store audit event count = %d, want 0", len(events))
+	}
+	if stats := asMap(t, result["stats"]); stats["driver"] != "none" {
+		t.Errorf("no-store audit driver = %v, want none", stats["driver"])
 	}
 }

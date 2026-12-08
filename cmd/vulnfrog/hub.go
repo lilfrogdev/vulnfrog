@@ -201,6 +201,8 @@ func runHubServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer ls.Close()
 
+	persistDeclarativeAudit(ctx, ls, report.Actions)
+
 	if cfg.Demo && cfg.SessionSecret == "" {
 		// Keep demo cookies valid across local restarts; production always uses random or configured secrets.
 		cfg.SessionSecret = "vulnfrog-demo-session-secret-v1"
@@ -1123,6 +1125,41 @@ func runLogPruner(ctx context.Context, ls logstore.LogStore, retentionDays int) 
 			} else if pruned > 0 {
 				log.Printf("pruned %d expired log partition(s)", pruned)
 			}
+		}
+	}
+}
+
+func persistDeclarativeAudit(ctx context.Context, ls logstore.LogStore, actions []config.DeclarativeAuditAction) {
+	if ls == nil || len(actions) == 0 {
+		return
+	}
+	grouped := make(map[string][]models.SecurityLogEvent)
+	now := time.Now().UTC()
+	for _, act := range actions {
+		grouped[act.WorkspaceID] = append(grouped[act.WorkspaceID], models.SecurityLogEvent{
+			ID:          id.New("aud"),
+			WorkspaceID: act.WorkspaceID,
+			Hostname:    "hub",
+			Timestamp:   now,
+			Source:      "audit",
+			Category:    act.Action,
+			Severity:    models.SeverityInfo,
+			Actor:       "declarative",
+			Process:     "declarative",
+			Message:     act.Message,
+			Fields: map[string]string{
+				"actor_type":    "declarative",
+				"actor_id":      "declarative",
+				"transport":     "declarative",
+				"resource_type": act.ResourceType,
+				"resource_id":   act.ResourceID,
+				"outcome":       "success",
+			},
+		})
+	}
+	for workspaceID, events := range grouped {
+		if err := ls.Append(ctx, workspaceID, events); err != nil {
+			log.Printf("record declarative audit events: %v", err)
 		}
 	}
 }

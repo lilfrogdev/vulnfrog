@@ -183,6 +183,96 @@ func TestParquetStoreRoundTripIsolationAndFilters(t *testing.T) {
 	}
 }
 
+func TestParquetStoreGovernanceAuditFilters(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	t1 := time.Date(2024, 7, 1, 8, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	t3 := t1.Add(2 * time.Hour)
+
+	events := []models.SecurityLogEvent{
+		{
+			ID: "audit-login", Timestamp: t1, Source: "audit", Category: "auth.login",
+			Severity: models.SeverityInfo, Actor: "admin@example.com", Message: "admin signed in",
+			Fields: map[string]string{
+				"actor_type": "user", "actor_id": "u-admin", "client_id": "web-console",
+				"transport": "https", "resource_type": "session", "resource_id": "sess-1", "outcome": "success",
+			},
+		},
+		{
+			ID: "audit-role", Timestamp: t2, Source: "audit", Category: "rbac.role.update",
+			Severity: models.SeverityMedium, Actor: "ops@example.com", Message: "role updated",
+			Fields: map[string]string{
+				"actor_type": "user", "actor_id": "u-ops", "client_id": "vulnfrog-cli",
+				"transport": "grpc", "resource_type": "role", "resource_id": "role-admin", "outcome": "success",
+			},
+		},
+		{
+			ID: "audit-token-denied", Timestamp: t3, Source: "audit", Category: "token.create",
+			Severity: models.SeverityHigh, Actor: "vulnfrog-wakeup", Message: "token request denied",
+			Fields: map[string]string{
+				"actor_type": "service", "actor_id": "svc-wakeup", "client_id": "wakeup-worker",
+				"transport": "http", "resource_type": "token", "resource_id": "tok-9", "outcome": "denied",
+			},
+		},
+		{
+			ID: "sshd-1", Timestamp: t2, Source: "sshd", Category: "ssh",
+			Severity: models.SeverityHigh, Actor: "root", Message: "root login",
+		},
+	}
+	if err := store.Append(ctx, "ws_audit", events); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		q    models.LogQuery
+		want []string
+	}{
+		{"source", models.LogQuery{Source: "audit"}, []string{"audit-token-denied", "audit-role", "audit-login"}},
+		{"category", models.LogQuery{Source: "audit", Category: "RBAC.ROLE.UPDATE"}, []string{"audit-role"}},
+		{"actor email", models.LogQuery{Source: "audit", Actor: "ADMIN@EXAMPLE.COM"}, []string{"audit-login"}},
+		{"actor email padded", models.LogQuery{Source: "audit", Actor: "  Ops@Example.com "}, []string{"audit-role"}},
+		{"actor value", models.LogQuery{Source: "audit", Actor: "vulnfrog-wakeup"}, []string{"audit-token-denied"}},
+		{"actor client id", models.LogQuery{Source: "audit", Actor: "VULNFROG-CLI"}, []string{"audit-role"}},
+		{"actor id", models.LogQuery{Source: "audit", Actor: "svc-wakeup"}, []string{"audit-token-denied"}},
+		{"actor no match", models.LogQuery{Source: "audit", Actor: "nobody@example.com"}, nil},
+		{"query actor", models.LogQuery{Query: "admin@example.com"}, []string{"audit-login"}},
+		{"query field value", models.LogQuery{Query: "wakeup-worker"}, []string{"audit-token-denied"}},
+		{"since", models.LogQuery{Source: "audit", Since: t2}, []string{"audit-token-denied", "audit-role"}},
+		{"combined", models.LogQuery{Source: "audit", Category: "token.create", Actor: "wakeup", Since: t3}, []string{"audit-token-denied"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := mustQuery(t, store, "ws_audit", tc.q)
+			ids := make([]string, 0, len(res.Events))
+			for _, evt := range res.Events {
+				ids = append(ids, evt.ID)
+			}
+			if fmt.Sprint(ids) != fmt.Sprint(tc.want) {
+				t.Fatalf("ids=%v, want %v", ids, tc.want)
+			}
+			if res.Total != len(tc.want) {
+				t.Fatalf("total=%d, want %d", res.Total, len(tc.want))
+			}
+		})
+	}
+
+	res := mustQuery(t, store, "ws_audit", models.LogQuery{Source: "audit", Category: "token.create"})
+	if len(res.Events) != 1 {
+		t.Fatalf("token.create events=%d", len(res.Events))
+	}
+	got := res.Events[0].Fields
+	if got["actor_type"] != "service" || got["actor_id"] != "svc-wakeup" || got["client_id"] != "wakeup-worker" ||
+		got["transport"] != "http" || got["resource_type"] != "token" || got["resource_id"] != "tok-9" || got["outcome"] != "denied" {
+		t.Fatalf("audit fields=%v", got)
+	}
+}
+
 func TestParquetStoreStatsAndPrune(t *testing.T) {
 	ctx := context.Background()
 	store, err := NewParquetStore(t.TempDir())
@@ -764,6 +854,7 @@ func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
 		Source:   "sshd",
 		Category: "ssh",
 		Severity: models.SeverityHigh,
+		Actor:    "ROOT",
 		Query:    maliciousQuery,
 		Since:    time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC),
 		Until:    time.Date(2024, 5, 2, 0, 0, 0, 0, time.UTC),
@@ -784,6 +875,7 @@ func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
 		!strings.Contains(selectReq.sql, "lower(source) = lower({source:String})") ||
 		!strings.Contains(selectReq.sql, "lower(category) = lower({category:String})") ||
 		!strings.Contains(selectReq.sql, "lower(severity) = lower({severity:String})") ||
+		!strings.Contains(selectReq.sql, "positionCaseInsensitive(actor, {actor:String})") ||
 		!strings.Contains(selectReq.sql, "{q:String}") ||
 		!strings.Contains(selectReq.sql, "positionCaseInsensitive") ||
 		!strings.Contains(selectReq.sql, "LIMIT {limit:UInt64}") {
@@ -796,6 +888,7 @@ func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
 		"param_source":   "sshd",
 		"param_category": "ssh",
 		"param_severity": "high",
+		"param_actor":    "ROOT",
 		"param_since":    "2024-05-01 00:00:00.000",
 		"param_until":    "2024-05-02 00:00:00.000",
 		"param_limit":    "5",

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.8.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP, RBAC).
+# End-to-end smoke test for Vulnfrog v0.9.0 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
+# OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection & canary traps).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -277,6 +278,79 @@ assert not re.search(r'<script[^>]+src=["\']https?://', html, re.I), "external s
 assert not re.search(r'<link[^>]+href=["\']https?://', html, re.I), "external stylesheet reference"
 PY
 
+# --- v0.9.0 fleet CBOM / PQC readiness -----------------------------------------------
+"$CLI_BIN" crypto >/dev/null || fail "vulnfrog crypto failed"
+"$CLI_BIN" crypto --json >"${WORK_DIR}/crypto.json" || fail "vulnfrog crypto --json failed"
+python3 - "${WORK_DIR}/crypto.json" <<'PY' || fail "crypto posture JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for key in ("pqc_readiness_pct", "tls_endpoints_total", "tls_pqc_enabled", "tls_legacy_count",
+            "weak_cert_count", "ssh_pqc_hosts", "ssh_total_hosts", "tls_version_counts", "hosts", "endpoints"):
+    assert key in d, (key, sorted(d))
+assert d["pqc_readiness_pct"] > 0, d["pqc_readiness_pct"]
+assert d["tls_pqc_enabled"] >= 1, d["tls_pqc_enabled"]
+assert d["tls_legacy_count"] >= 1, d["tls_legacy_count"]
+assert d["weak_cert_count"] >= 1, d["weak_cert_count"]
+assert d["ssh_pqc_hosts"] >= 1, d["ssh_pqc_hosts"]
+assert isinstance(d["endpoints"], list) and d["endpoints"], d["endpoints"]
+PY
+
+# --- v0.9.0 workspace policy: default triage prompt + canary paths -------------------
+"$CLI_BIN" policy get >/dev/null || fail "vulnfrog policy get failed"
+"$CLI_BIN" policy get --json >"${WORK_DIR}/policy-before.json" || fail "vulnfrog policy get --json failed"
+python3 - "${WORK_DIR}/policy-before.json" <<'PY' || fail "demo policy is missing the seeded triage prompt/canary paths"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert (policy.get("default_triage_prompt") or "").strip(), policy
+assert policy.get("canary_paths"), policy
+PY
+
+"$CLI_BIN" policy set \
+    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}" \
+    --canary-paths "/etc/vulnfrog/canary-creds.txt,/tmp/smoke-canary.txt" \
+    --json >"${WORK_DIR}/policy-set.json" || fail "vulnfrog policy set failed"
+"$CLI_BIN" policy get --json >"${WORK_DIR}/policy-after.json" || fail "vulnfrog policy get --json failed after update"
+python3 - "${WORK_DIR}/policy-after.json" <<'PY' || fail "policy update did not round-trip"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("default_triage_prompt") == "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}", policy
+assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/smoke-canary.txt"], policy.get("canary_paths")
+PY
+
+# --- v0.9.0 governance audit log (human + MCP + declarative sources) ------------------
+"$CLI_BIN" audit >/dev/null || fail "vulnfrog audit failed"
+"$CLI_BIN" audit --action policy.update --limit 50 --json >"${WORK_DIR}/audit-policy.json" \
+    || fail "vulnfrog audit --action policy.update failed"
+python3 - "${WORK_DIR}/audit-policy.json" <<'PY' || fail "policy.update audit event invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+events = d.get("events") or []
+assert events, "no policy.update audit events"
+for ev in events:
+    assert ev.get("source") == "audit", ev
+    assert ev.get("category") == "policy.update", ev
+matches = [e for e in events
+           if (e.get("fields") or {}).get("transport") == "rest"
+           and (e.get("fields") or {}).get("outcome") == "success"]
+assert matches, events
+PY
+"$CLI_BIN" audit --limit 500 --json >"${WORK_DIR}/audit-all.json" || fail "vulnfrog audit --json failed"
+python3 - "${WORK_DIR}/audit-all.json" <<'PY' || fail "seeded demo audit events missing"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+events = d.get("events") or []
+assert events, "audit log is empty"
+assert all(e.get("source") == "audit" for e in events), events
+categories = {e.get("category") for e in events}
+for want in ("policy.update", "finding.suppress", "wakeup.upsert"):
+    assert want in categories, (want, sorted(categories))
+transports = {(e.get("fields") or {}).get("transport") for e in events}
+for want in ("rest", "mcp", "declarative"):
+    assert want in transports, (want, sorted(t for t in transports if t))
+PY
+
 mcp_post() {
     local payload="$1" out="$2" label="$3" code
     code="$(curl -sS --connect-timeout 2 --max-time 10 -o "${out}" -w '%{http_code}' \
@@ -304,12 +378,13 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 30, f"expected 30 tools, got {len(tools)}"
+assert len(tools) == 32, f"expected 32 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
 for want in (
     "list_workspaces", "list_roles", "list_members",
     "list_pending_pairings", "approve_pairing", "reject_pairing",
     "list_wakeups", "upsert_wakeup", "delete_wakeup", "test_wakeup",
+    "get_crypto_posture", "query_audit_log",
 ):
     assert want in names, f"missing tool {want}: {sorted(names)}"
 PY
@@ -326,6 +401,38 @@ content = result.get("content") or []
 assert content, "empty tool content"
 payload = json.loads(content[0]["text"])
 assert "hosts" in payload, payload.keys()
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_crypto_posture","arguments":{}}}' \
+    "${WORK_DIR}/mcp-crypto.json" "tools/call get_crypto_posture"
+python3 - "${WORK_DIR}/mcp-crypto.json" <<'PY' || fail "MCP tools/call get_crypto_posture invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d["error"]
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+for key in ("pqc_readiness_pct", "tls_pqc_enabled", "ssh_pqc_hosts", "endpoints"):
+    assert key in payload, (key, sorted(payload))
+assert payload["pqc_readiness_pct"] > 0, payload["pqc_readiness_pct"]
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"query_audit_log","arguments":{"action":"policy.update","limit":50}}}' \
+    "${WORK_DIR}/mcp-audit.json" "tools/call query_audit_log"
+python3 - "${WORK_DIR}/mcp-audit.json" <<'PY' || fail "MCP tools/call query_audit_log invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d["error"]
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert "events" in payload and "total" in payload, sorted(payload)
+assert payload["events"], "no audit events returned"
+assert all(e.get("source") == "audit" for e in payload["events"]), payload["events"]
 PY
 
 # --- v0.7.0 unauthenticated MCP advertises OAuth discovery ---------------------------------
@@ -1036,6 +1143,222 @@ denied = bool(d.get("error")) or result.get("isError") is True
 assert denied, f"cross-workspace list_hosts was not denied: {d}"
 PY
 
+# --- v0.9.0 behavioral agentic-attack detection, eBPF canary traps, wakeup once --------
+# The enrolled hub policy provides the inherited triage prompt and the canary trap path.
+"$CLI_BIN" policy set \
+    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}" \
+    --canary-paths "/tmp/smoke-canary.txt" \
+    --json >"${WORK_DIR}/boot-policy.json" || fail "vulnfrog policy set (enrolled hub) failed"
+
+"$CLI_BIN" wakeup create --name smoke-once-wakeup --type agent_webhook \
+    --target-url "${MOCK_BASE}/hook" --min-severity high --events runtime_detection \
+    --repeat-mode once --json >"${WORK_DIR}/wakeup-once.json" \
+    || fail "vulnfrog wakeup create (repeat_mode once) failed"
+python3 - "${WORK_DIR}/wakeup-once.json" <<'PY' || fail "wakeup create (repeat_mode once) JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+w = d.get("wakeup") or {}
+assert w.get("name") == "smoke-once-wakeup", w
+assert w.get("id"), w
+assert w.get("repeat_mode") == "once", w
+PY
+
+hook_count() {
+    python3 - "${MOCK_LOG}" <<'PY'
+import json, sys
+count = 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        rec = json.loads(line)
+    except Exception:
+        continue
+    if rec.get("path", "").split("?")[0] == "/hook":
+        count += 1
+print(count)
+PY
+}
+
+hook_marker_count() {
+    python3 - "${MOCK_LOG}" <<'PY'
+import json, sys
+count = 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        rec = json.loads(line)
+    except Exception:
+        continue
+    if rec.get("path", "").split("?")[0] != "/hook":
+        continue
+    try:
+        body = json.loads(rec.get("body") or "{}")
+    except Exception:
+        continue
+    if "SMOKE_TRIAGE_DEFAULT" in (body.get("prompt") or ""):
+        count += 1
+print(count)
+PY
+}
+
+history_has_once_skipped() {
+    python3 - "$1" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+events = d.get("events") or []
+ok = any(e.get("wakeup_name") == "smoke-once-wakeup" and e.get("status") == "once_skipped" for e in events)
+raise SystemExit(0 if ok else 1)
+PY
+}
+
+post_runtime_file() {
+    local payload_file="$1" out="$2" label="$3" code
+    code="$(curl -sS --connect-timeout 2 --max-time 20 -o "${out}" -w '%{http_code}' \
+        -H "Authorization: Bearer ${PAIRED_TOKEN}" \
+        -H "Content-Type: application/json" \
+        --data-binary @"${payload_file}" \
+        "${BOOT_URL}/api/v1/agent/runtime")" || fail "POST /api/v1/agent/runtime ${label} request failed"
+    [ "${code}" = "200" ] || { cat "${out}" >&2 || true; fail "POST /api/v1/agent/runtime ${label} returned HTTP ${code}"; }
+}
+
+# Six distinct host-discovery probes from one UID in a single batch trigger ARTEX recon burst.
+cat >"${WORK_DIR}/recon-payload.json" <<'JSON'
+{"events":[
+  {"kind":"exec","comm":"whoami","uid":1000,"pid":6101,"ppid":6000},
+  {"kind":"exec","comm":"id","uid":1000,"pid":6102,"ppid":6000},
+  {"kind":"exec","comm":"uname","uid":1000,"pid":6103,"ppid":6000},
+  {"kind":"exec","comm":"ps","uid":1000,"pid":6104,"ppid":6000},
+  {"kind":"exec","comm":"env","uid":1000,"pid":6105,"ppid":6000},
+  {"kind":"exec","comm":"ss","uid":1000,"pid":6106,"ppid":6000}
+]}
+JSON
+post_runtime_file "${WORK_DIR}/recon-payload.json" "${WORK_DIR}/recon.json" "recon burst"
+python3 - "${WORK_DIR}/recon.json" <<'PY' || fail "recon burst batch created no findings"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("accepted") == 6, d
+assert d.get("findings_created", 0) >= 1, d
+PY
+"$CLI_BIN" findings --category runtime --status open --limit 500 --json >"${WORK_DIR}/runtime-findings.json" \
+    || fail "vulnfrog findings --category runtime failed"
+python3 - "${WORK_DIR}/runtime-findings.json" <<'PY' || fail "runtime-agentic-recon-burst finding missing"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+rules = {f.get("rule_id") for f in (d.get("findings") or [])}
+assert "runtime-agentic-recon-burst" in rules, sorted(rules)
+PY
+
+# A canary trap file read adds a canary stage; with recon still hot it completes the kill chain.
+cat >"${WORK_DIR}/canary-payload.json" <<'JSON'
+{"events":[
+  {"kind":"file_open","comm":"cat","exe":"/usr/bin/cat","file_path":"/tmp/smoke-canary.txt","uid":1000,"pid":6200,"ppid":6100}
+]}
+JSON
+post_runtime_file "${WORK_DIR}/canary-payload.json" "${WORK_DIR}/canary.json" "canary trap"
+python3 - "${WORK_DIR}/canary.json" <<'PY' || fail "canary trap batch created no findings"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("accepted") == 1, d
+assert d.get("findings_created", 0) >= 2, d
+PY
+"$CLI_BIN" findings --category runtime --status open --limit 500 --json >"${WORK_DIR}/runtime-findings2.json" \
+    || fail "vulnfrog findings --category runtime failed after canary"
+python3 - "${WORK_DIR}/runtime-findings2.json" <<'PY' || fail "canary/attack-chain runtime findings missing"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+findings = d.get("findings") or []
+by_rule = {}
+for f in findings:
+    by_rule.setdefault(f.get("rule_id"), []).append(f)
+for rule in ("runtime-canary-access", "runtime-agentic-attack-chain"):
+    assert rule in by_rule, (rule, sorted(by_rule))
+    assert any(str(f.get("severity")) == "critical" for f in by_rule[rule]), by_rule[rule]
+assert any(f.get("rule_id") == "runtime-agentic-recon-burst" for f in findings), sorted(by_rule)
+PY
+
+# Wakeups deliver asynchronously; wait for the inherited-prompt deliveries to settle.
+hook_ready=0
+prev_count=""
+stable=0
+i=0
+while [ "$i" -lt 60 ]; do
+    n="$(hook_count)"
+    if [ "${n}" -gt 0 ] && [ "$(hook_marker_count)" -gt 0 ]; then
+        if [ "${n}" = "${prev_count}" ]; then
+            stable=$((stable + 1))
+        else
+            stable=0
+            prev_count="${n}"
+        fi
+        if [ "${stable}" -ge 5 ]; then
+            hook_ready=1
+            break
+        fi
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ "${hook_ready}" -ne 1 ]; then
+    tail -n 20 "${MOCK_LOG}" >&2 || true
+    fail "canary wakeups did not reach the webhook receiver with the inherited triage prompt"
+fi
+N1="$(hook_count)"
+python3 - "${MOCK_LOG}" <<'PY' || fail "canary wakeup payload did not inherit the workspace triage prompt"
+import json, sys
+hooks = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        rec = json.loads(line)
+    except Exception:
+        continue
+    if rec.get("path", "").split("?")[0] != "/hook":
+        continue
+    try:
+        hooks.append(json.loads(rec.get("body") or "{}"))
+    except Exception:
+        continue
+assert hooks, "no /hook deliveries recorded"
+prompts = [h.get("prompt") or "" for h in hooks]
+assert any("SMOKE_TRIAGE_DEFAULT" in p for p in prompts), prompts
+rules = [(h.get("finding") or {}).get("rule_id") for h in hooks]
+assert "runtime-canary-access" in rules, rules
+PY
+
+# Replaying the exact same canary finding must be skipped by repeat_mode: once.
+post_runtime_file "${WORK_DIR}/canary-payload.json" "${WORK_DIR}/canary-dup.json" "canary duplicate"
+once_ok=0
+i=0
+while [ "$i" -lt 50 ]; do
+    "$CLI_BIN" wakeup history --json >"${WORK_DIR}/wakeup-history-once.json" 2>/dev/null || true
+    if history_has_once_skipped "${WORK_DIR}/wakeup-history-once.json"; then
+        once_ok=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ "${once_ok}" -ne 1 ]; then
+    cat "${WORK_DIR}/wakeup-history-once.json" >&2 || true
+    fail "wakeup history did not record once_skipped for smoke-once-wakeup"
+fi
+sleep 1
+N2="$(hook_count)"
+[ "${N2}" = "${N1}" ] || fail "repeat_mode once re-sent a duplicate canary wakeup (${N1} -> ${N2})"
+
+# The installer advertises the new canary trap flag.
+INSTALL_SCRIPT="$(curl -fsS --connect-timeout 2 --max-time 10 "${BOOT_URL}/install.sh")" || fail "GET /install.sh failed"
+printf '%s\n' "${INSTALL_SCRIPT}" | grep -q -- '--canary-path' || fail "GET /install.sh does not mention --canary-path"
+
 # --- v0.8.0 declarative hub.yaml startup reconciliation ------------------------------------
 export DECL_PD_KEY="decl-pd-secret-7777"
 export DECL_OC_TOKEN="decl-oc-token-6666"
@@ -1053,6 +1376,10 @@ declarative:
         min_alert_severity: "high"
         fedramp_mode: true
         compliance_baseline: "fedramp_moderate"
+        default_triage_prompt: "DECL_TRIAGE_DEFAULT investigate {{rule_id}} on host"
+        canary_paths:
+          - "/etc/vulnfrog/canary-creds.txt"
+          - "/tmp/decl-canary.txt"
   roles:
     - workspace: "ws_decl"
       name: "decl-reader"
@@ -1074,6 +1401,7 @@ declarative:
       target_type: "openclaw"
       min_severity: "high"
       include_mcp_token: true
+      repeat_mode: "once"
       config:
         url: "https://openclaw.example.test/hooks/agent"
         token: "\${DECL_OC_TOKEN}"
@@ -1140,6 +1468,10 @@ verify_decl_state() {
     fetch_decl_state "/api/v1/roles"
     fetch_decl_state "/api/v1/alert-channels"
     fetch_decl_state "/api/v1/wakeups"
+    curl -fsS --connect-timeout 2 --max-time 10 \
+        -H "Authorization: Bearer ${DECL_KEY}" \
+        "${DECL_URL}/api/v1/audit?action=policy.update&limit=50" >"${WORK_DIR}/decl-audit-policy.json" \
+        || fail "declarative audit fetch failed"
     python3 - "${phase}" "${WORK_DIR}" <<'PY' || fail "declarative ${phase} state invalid"
 import json, sys
 phase, work = sys.argv[1], sys.argv[2]
@@ -1161,6 +1493,8 @@ policy_doc = load("api_v1_policy")
 policy = policy_doc.get("policy", policy_doc) if isinstance(policy_doc, dict) else {}
 assert policy.get("fedramp_mode") is True, policy
 assert policy.get("compliance_baseline") == "fedramp_moderate", policy
+assert policy.get("default_triage_prompt") == "DECL_TRIAGE_DEFAULT investigate {{rule_id}} on host", policy
+assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/decl-canary.txt"], policy.get("canary_paths")
 
 roles = items(load("api_v1_roles"), "roles")
 assert sum(1 for r in roles if r.get("name") == "decl-reader") == 1, roles
@@ -1175,9 +1509,21 @@ assert routing == "****7777", routing
 wakeups = items(load("api_v1_wakeups"), "wakeups")
 matches = [w for w in wakeups if w.get("name") == "decl-openclaw"]
 assert len(matches) == 1, wakeups
+assert matches[0].get("repeat_mode") == "once", matches[0]
 token = (matches[0].get("config") or {}).get("token", "")
 assert token != "decl-oc-token-6666", "wakeup token was not masked"
 assert token == "****6666", token
+
+audit = load("audit-policy")
+events = audit.get("events") or []
+assert events, "no declarative policy.update audit events"
+assert any(
+    e.get("source") == "audit"
+    and e.get("category") == "policy.update"
+    and (e.get("fields") or {}).get("transport") == "declarative"
+    and (e.get("fields") or {}).get("outcome") == "success"
+    for e in events
+), events
 PY
 }
 
@@ -1194,4 +1540,4 @@ kill "${BOOT_HUB_PID}" 2>/dev/null || true
 wait "${BOOT_HUB_PID}" 2>/dev/null || true
 BOOT_HUB_PID=""
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, and RBAC smoke checks passed"
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, and canary trap smoke checks passed"

@@ -31,6 +31,9 @@ const (
 	RuleTLSExpired           = "tls-expired"
 	RuleTLSExpiringSoon      = "tls-expiring-soon"
 	RuleTLSSelfSigned        = "tls-self-signed"
+	RuleTLSLegacyProtocol    = "tls-legacy-protocol"
+	RuleTLSWeakKey           = "tls-weak-key"
+	RuleCryptoNoPQCKex       = "crypto-no-pqc-kex"
 	RuleCVEPackage           = "cve-pkg"
 	RuleToxicPublicDocker    = "toxic-public-docker-root-or-priv"
 	RuleToxicPublicService   = "toxic-public-service-cve"
@@ -653,6 +656,81 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 				FingerprintParts: certParts,
 			})
 		}
+		if IsLegacyTLSVersion(cert.TLSVersion) {
+			add(findingSpec{
+				RuleID:      RuleTLSLegacyProtocol,
+				Category:    models.CategoryTLS,
+				Severity:    models.SeverityHigh,
+				Title:       fmt.Sprintf("TLS listener %s negotiates a legacy protocol", certLabel(cert)),
+				Description: fmt.Sprintf("The endpoint %s completed a handshake using %s, which is deprecated and no longer considered secure.", certLabel(cert), cert.TLSVersion),
+				Evidence: map[string]any{
+					"target":       cert.Target,
+					"tls_version":  cert.TLSVersion,
+					"cipher_suite": cert.CipherSuite,
+					"source":       cert.Source,
+				},
+				Remediation:      "Disable TLS 1.0 and TLS 1.1 and require TLS 1.2 or later.",
+				Service:          cert.Target,
+				FingerprintParts: []string{"tls-legacy-protocol", cert.Target},
+			})
+		}
+		if reason := WeakKeyReason(cert); reason != "" {
+			add(findingSpec{
+				RuleID:      RuleTLSWeakKey,
+				Category:    models.CategoryTLS,
+				Severity:    models.SeverityHigh,
+				Title:       fmt.Sprintf("TLS certificate for %s uses weak cryptography", certLabel(cert)),
+				Description: fmt.Sprintf("The certificate for %s uses cryptography that is below current minimum strength: %s.", certLabel(cert), reason),
+				Evidence: map[string]any{
+					"target":          cert.Target,
+					"public_key_algo": cert.PublicKeyAlgo,
+					"public_key_bits": cert.PublicKeyBits,
+					"signature_algo":  cert.SignatureAlgo,
+					"reason":          reason,
+					"source":          cert.Source,
+				},
+				Remediation:      "Reissue the certificate with at least a 2048-bit RSA or 256-bit ECDSA key and a SHA-256 or stronger signature.",
+				Service:          cert.Target,
+				FingerprintParts: []string{"tls-weak-key", cert.Target},
+			})
+		}
+		liveHandshake := cert.Source == "probe" && (cert.TLSVersion != "" || cert.KeyExchange != "")
+		if liveHandshake && !cert.PQCKeyExchange {
+			add(findingSpec{
+				RuleID:      RuleCryptoNoPQCKex,
+				Category:    models.CategoryTLS,
+				Severity:    pqcKexSeverity(policy),
+				Title:       fmt.Sprintf("TLS listener %s does not negotiate post-quantum key exchange", certLabel(cert)),
+				Description: fmt.Sprintf("The endpoint %s completed a classical key exchange, so recorded traffic could be decrypted by a future quantum computer.", certLabel(cert)),
+				Evidence: map[string]any{
+					"protocol":     "tls",
+					"target":       cert.Target,
+					"tls_version":  cert.TLSVersion,
+					"key_exchange": cert.KeyExchange,
+					"cipher_suite": cert.CipherSuite,
+				},
+				Remediation:      "Enable a post-quantum hybrid key exchange group (for example X25519MLKEM768) on the TLS listener.",
+				Service:          cert.Target,
+				FingerprintParts: []string{"crypto-no-pqc-kex", "tls", cert.Target},
+			})
+		}
+	}
+
+	if facts.Compliance != nil && len(facts.Compliance.SSHKexAlgorithms) > 0 && !facts.Compliance.SSHPQCKex {
+		add(findingSpec{
+			RuleID:      RuleCryptoNoPQCKex,
+			Category:    models.CategorySSH,
+			Severity:    pqcKexSeverity(policy),
+			Title:       "SSH does not negotiate post-quantum key exchange",
+			Description: "The SSH daemon offers no post-quantum hybrid key exchange, so recorded sessions could be decrypted by a future quantum computer.",
+			Evidence: map[string]any{
+				"protocol":           "ssh",
+				"ssh_kex_algorithms": append([]string(nil), facts.Compliance.SSHKexAlgorithms...),
+			},
+			Remediation:      "Enable a post-quantum hybrid key exchange algorithm in the SSH daemon configuration and reload sshd.",
+			Service:          "ssh",
+			FingerprintParts: []string{"crypto-no-pqc-kex", "ssh"},
+		})
 	}
 
 	var cveFindings []models.Finding
@@ -960,6 +1038,34 @@ func certLabel(cert models.TLSCertInfo) string {
 	default:
 		return cert.Source
 	}
+}
+
+// IsLegacyTLSVersion reports whether version is a deprecated TLS protocol.
+func IsLegacyTLSVersion(version string) bool {
+	switch strings.ToUpper(strings.TrimSpace(version)) {
+	case "TLS 1.0", "TLS 1.1":
+		return true
+	}
+	return false
+}
+
+// WeakKeyReason returns a human-readable reason when the certificate key or
+// signature algorithm is below current minimum strength, or "" when it is not.
+func WeakKeyReason(cert models.TLSCertInfo) string {
+	algo := strings.ToUpper(strings.TrimSpace(cert.PublicKeyAlgo))
+	if strings.Contains(algo, "RSA") && cert.PublicKeyBits > 0 && cert.PublicKeyBits < 2048 {
+		return fmt.Sprintf("RSA key size %d bits is below 2048-bit minimum", cert.PublicKeyBits)
+	}
+	if strings.Contains(algo, "ECDSA") && cert.PublicKeyBits > 0 && cert.PublicKeyBits < 256 {
+		return fmt.Sprintf("ECDSA key size %d bits is below 256-bit minimum", cert.PublicKeyBits)
+	}
+	signature := strings.ToUpper(cert.SignatureAlgo)
+	for _, weak := range []string{"SHA1", "MD5", "MD2"} {
+		if strings.Contains(signature, weak) {
+			return fmt.Sprintf("signature algorithm %s uses the weak %s hash", cert.SignatureAlgo, weak)
+		}
+	}
+	return ""
 }
 
 func isYes(value string) bool {

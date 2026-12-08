@@ -21,6 +21,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -36,6 +37,7 @@ const (
 	statusSent            = "sent"
 	statusFailed          = "failed"
 	statusCooldownSkipped = "cooldown_skipped"
+	statusOnceSkipped     = "once_skipped"
 	statusRateLimited     = "rate_limited"
 )
 
@@ -65,7 +67,8 @@ func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) 
 func newHardenedHTTPClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy:           http.ProxyFromEnvironment,
+		TLSClientConfig: netutil.ClientTLSConfig(),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -117,6 +120,24 @@ func ValidTriggerEvent(ev string) bool {
 	default:
 		return false
 	}
+}
+
+func ValidRepeatMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case models.WakeupRepeatCooldown, models.WakeupRepeatOnce:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeRepeatMode lowercases/trims mode and defaults empty values to cooldown.
+func NormalizeRepeatMode(mode string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return models.WakeupRepeatCooldown
+	}
+	return m
 }
 
 func DefaultEvents() []string {
@@ -188,6 +209,11 @@ func ValidateWakeup(w *models.AgentWakeup) error {
 	}
 	if w.MaxPerHour < 0 {
 		return errors.New("wakeup: max_per_hour must be >= 0")
+	}
+
+	w.RepeatMode = NormalizeRepeatMode(w.RepeatMode)
+	if !ValidRepeatMode(w.RepeatMode) {
+		return fmt.Errorf("wakeup: invalid repeat_mode %q", w.RepeatMode)
 	}
 
 	if w.Config == nil {
@@ -410,6 +436,7 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 	if err != nil {
 		return nil
 	}
+	workspacePrompt := d.workspaceDefaultPrompt(ctx, workspaceID)
 	now := d.now().UTC()
 	var events []models.WakeupEvent
 	for _, w := range wakeups {
@@ -427,7 +454,15 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 
 			ev := newWakeupEvent(workspaceID, w, host, f, trigger, now)
 
-			if w.CooldownMinutes > 0 {
+			if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
+				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, f.Fingerprint)
+				if err == nil && last != nil && (f.FirstSeenAt.IsZero() || !last.Before(f.FirstSeenAt)) {
+					ev.Status = statusOnceSkipped
+					_ = d.st.CreateWakeupEvent(ctx, ev)
+					events = append(events, ev)
+					continue
+				}
+			} else if w.CooldownMinutes > 0 {
 				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, f.Fingerprint)
 				if err == nil && last != nil && now.Sub(*last) < time.Duration(w.CooldownMinutes)*time.Minute {
 					ev.Status = statusCooldownSkipped
@@ -447,12 +482,23 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 				}
 			}
 
-			_ = d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, &ev)
+			_ = d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, &ev)
 			_ = d.st.CreateWakeupEvent(ctx, ev)
 			events = append(events, ev)
 		}
 	}
 	return events
+}
+
+func (d *Dispatcher) workspaceDefaultPrompt(ctx context.Context, workspaceID string) string {
+	if d.st == nil {
+		return ""
+	}
+	policy, err := d.st.GetPolicy(ctx, workspaceID)
+	if err != nil || policy == nil {
+		return ""
+	}
+	return strings.TrimSpace(policy.DefaultTriagePrompt)
 }
 
 func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (*models.WakeupEvent, error) {
@@ -484,7 +530,8 @@ func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w model
 		LastSeenAt:  now,
 	}
 	ev := newWakeupEvent(workspaceID, w, host, finding, models.WakeupEventFindingOpened, now)
-	sendErr := d.deliver(ctx, workspaceID, w, host, finding, models.WakeupEventFindingOpened, baseURL, &ev)
+	workspacePrompt := d.workspaceDefaultPrompt(ctx, workspaceID)
+	sendErr := d.deliver(ctx, workspaceID, w, host, finding, models.WakeupEventFindingOpened, baseURL, workspacePrompt, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
 	return &ev, sendErr
 }
@@ -523,8 +570,8 @@ func hostLabel(host models.Host, f models.Finding) string {
 	return host.ID
 }
 
-func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL string, ev *models.WakeupEvent) error {
-	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, ev.ID, ev.SentAt)
+func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, workspacePrompt string, ev *models.WakeupEvent) error {
+	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, ev.ID, ev.SentAt)
 	if err != nil {
 		ev.Status = statusFailed
 		ev.Error = err.Error()
@@ -616,7 +663,7 @@ type openClawWakePayload struct {
 	Mode string `json:"mode"`
 }
 
-func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, eventID string, sentAt time.Time) (string, []byte, map[string]string, error) {
+func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, workspacePrompt, eventID string, sentAt time.Time) (string, []byte, map[string]string, error) {
 	cfg := w.Config
 	target := strings.TrimSpace(cfg["url"])
 	if target == "" {
@@ -643,7 +690,11 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 		MCPToken:       mcpToken,
 		MCPExpiresAt:   mcpExpires,
 	}
-	prompt := renderPrompt(cfg["prompt_template"], brief)
+	template := strings.TrimSpace(cfg["prompt_template"])
+	if template == "" {
+		template = workspacePrompt
+	}
+	prompt := renderPrompt(template, brief)
 
 	headers := map[string]string{
 		"Content-Type":    "application/json",

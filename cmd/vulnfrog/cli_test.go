@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,6 +45,9 @@ type testHub struct {
 	runtime       models.RuntimeSummaryResponse
 	runtimeEvents models.RuntimeEventsResponse
 	logs          models.LogQueryResult
+	crypto        models.CryptoPostureResponse
+	audit         models.LogQueryResult
+	policy        models.Policy
 	fim           models.FIMStatusResponse
 	tokens        []models.EnrollmentToken
 	createToken   CreateEnrollmentTokenResponse
@@ -343,6 +348,36 @@ func newTestHub(t *testing.T) *testHub {
 			Total: 42,
 			Stats: models.LogStoreStats{Driver: "parquet", TotalEvents: 42, PartitionCount: 3, DiskBytes: 2048},
 		},
+		crypto: models.CryptoPostureResponse{
+			PQCReadinessPct: 50, TLSEndpointsTotal: 2, TLSPQCEnabled: 1, TLSLegacyCount: 1, WeakCertCount: 1,
+			SSHPQCHosts: 1, SSHTotalHosts: 2,
+			TLSVersionCounts: map[string]int{"TLS 1.3": 1, "TLS 1.0": 1},
+			Hosts: []models.HostCryptoSummary{
+				{HostID: "hst_api1", Hostname: "prod-api-1", HostStatus: models.HostStatusOnline,
+					TLSEndpoints: 1, TLSPQCEnabled: 1, SSHPQCKex: true},
+			},
+			Endpoints: []models.CryptoEndpointSummary{
+				{HostID: "hst_api1", Hostname: "prod-api-1", Target: "api.example.com:443",
+					TLSVersion: "TLS 1.3", KeyExchange: "X25519MLKEM768", PQCKeyExchange: true,
+					PublicKeyAlgo: "ECDSA", PublicKeyBits: 256, SignatureAlgo: "ECDSA-SHA256"},
+				{HostID: "hst_db1", Hostname: "db-internal", Target: "db.example.com:5432",
+					TLSVersion: "TLS 1.0", KeyExchange: "X25519", PQCKeyExchange: false,
+					PublicKeyAlgo: "RSA", PublicKeyBits: 2048, SignatureAlgo: "SHA256-RSA",
+					LegacyTLS: true, WeakKey: true},
+			},
+		},
+		audit: models.LogQueryResult{
+			Events: []models.SecurityLogEvent{
+				{ID: "aud_1", Hostname: "hub", Timestamp: now.Add(-5 * time.Minute), Source: "audit",
+					Category: "policy.update", Severity: models.SeverityInfo, Actor: "admin@example.com",
+					Process: "rest", Message: "Updated workspace policy",
+					Fields: map[string]string{"transport": "rest", "resource_type": "policy",
+						"resource_id": models.DefaultWorkspaceID, "outcome": "success"}},
+			},
+			Total: 1,
+			Stats: models.LogStoreStats{Driver: "parquet"},
+		},
+		policy: models.DefaultPolicy(models.DefaultWorkspaceID),
 		fim: models.FIMStatusResponse{
 			Summary: models.FIMSummary{TotalHosts: 2, MonitoredFiles: 4, VerifiedFiles: 2, ChangedFiles: 1, AlertFiles: 1, RecentChanges: 1},
 			Hosts: []models.FIMHostSummary{
@@ -611,6 +646,53 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	case path == "/api/v1/logs":
 		writeJSON(h.logs)
+	case path == "/api/v1/crypto":
+		writeJSON(h.crypto)
+	case path == "/api/v1/audit":
+		writeJSON(h.audit)
+	case path == "/api/v1/policy" && r.Method == http.MethodGet:
+		writeJSON(map[string]any{"policy": h.policy})
+	case path == "/api/v1/policy" && r.Method == http.MethodPut:
+		var req PolicyUpdateRequest
+		_ = json.Unmarshal(body, &req)
+		policy := h.policy
+		if req.MinAlertSeverity != nil {
+			policy.MinAlertSeverity = models.Severity(*req.MinAlertSeverity)
+		}
+		if req.AlertCooldownMinutes != nil {
+			policy.AlertCooldownMinutes = *req.AlertCooldownMinutes
+		}
+		if req.CertWarnDays != nil {
+			policy.CertWarnDays = *req.CertWarnDays
+		}
+		if req.CertHighDays != nil {
+			policy.CertHighDays = *req.CertHighDays
+		}
+		if req.HeartbeatOfflineMins != nil {
+			policy.HeartbeatOfflineMins = *req.HeartbeatOfflineMins
+		}
+		if req.EnableOSV != nil {
+			policy.EnableOSV = *req.EnableOSV
+		}
+		if req.FedRAMPMode != nil {
+			policy.FedRAMPMode = *req.FedRAMPMode
+		}
+		if req.ComplianceBaseline != nil {
+			policy.ComplianceBaseline = *req.ComplianceBaseline
+		}
+		if req.RuntimeAllowlist != nil {
+			policy.RuntimeAllowlist = *req.RuntimeAllowlist
+		}
+		if req.DefaultTriagePrompt != nil {
+			policy.DefaultTriagePrompt = *req.DefaultTriagePrompt
+		}
+		if req.CanaryPaths != nil {
+			policy.CanaryPaths = *req.CanaryPaths
+		}
+		h.mu.Lock()
+		h.policy = policy
+		h.mu.Unlock()
+		writeJSON(map[string]any{"policy": policy})
 	case path == "/api/v1/fim":
 		writeJSON(h.fim)
 	case path == "/api/v1/runtime/summary":
@@ -2570,5 +2652,216 @@ func TestWakeupCommands(t *testing.T) {
 		if code != 2 {
 			t.Errorf("%v exit code = %d, want 2", tc, code)
 		}
+	}
+}
+
+func TestCryptoCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"crypto"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "PQC readiness")
+	requireContains(t, out, "TLS endpoints")
+	for _, header := range []string{"HOST", "TARGET", "TLS", "KEX", "PQC", "KEY", "SIGNATURE", "ISSUES"} {
+		requireContains(t, out, header)
+	}
+	requireContains(t, out, "prod-api-1")
+	requireContains(t, out, "X25519MLKEM768")
+	requireContains(t, out, "legacy TLS")
+
+	code, out, _ = h.run(append([]string{"crypto", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"pqc_readiness_pct"`)
+
+	code, out, _ = h.run(append([]string{"crypto", "--host", "prod-api-1", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	reqs := hub.requestsFor("/api/v1/crypto")
+	if len(reqs) != 3 {
+		t.Fatalf("crypto requests = %d, want 3", len(reqs))
+	}
+	if got := reqs[2].RawQuery; got != "host=prod-api-1" {
+		t.Fatalf("crypto host query = %q, want host=prod-api-1", got)
+	}
+}
+
+func TestAuditCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"audit"}, base...)...)
+	requireCode(t, code, 0)
+	for _, header := range []string{"TIME", "ACTION", "ACTOR", "TRANSPORT", "RESOURCE", "OUTCOME", "MESSAGE"} {
+		requireContains(t, out, header)
+	}
+	requireContains(t, out, "policy.update")
+	requireContains(t, out, "admin@example.com")
+	requireContains(t, out, "policy/"+models.DefaultWorkspaceID)
+	requireContains(t, out, "success")
+	requireContains(t, out, "Audit events: 1 (total 1)")
+
+	code, out, _ = h.run(append([]string{"audit", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"events"`)
+
+	code, out, _ = h.run(append([]string{"audit",
+		"--action", "policy.update", "--actor", "admin@example.com",
+		"--q", "policy", "--limit", "7", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	reqs := hub.requestsFor("/api/v1/audit")
+	if len(reqs) != 3 {
+		t.Fatalf("audit requests = %d, want 3", len(reqs))
+	}
+	params, err := url.ParseQuery(reqs[2].RawQuery)
+	if err != nil {
+		t.Fatalf("parse audit query: %v", err)
+	}
+	for key, want := range map[string]string{
+		"action": "policy.update", "actor": "admin@example.com", "q": "policy", "limit": "7",
+	} {
+		if got := params.Get(key); got != want {
+			t.Errorf("audit query %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestPolicyCommands(t *testing.T) {
+	hub := newTestHub(t)
+	hub.policy.DefaultTriagePrompt = "Investigate the finding."
+	hub.policy.CanaryPaths = []string{"/etc/passwd"}
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"policy"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Policy")
+	requireContains(t, out, "Min alert severity")
+	requireContains(t, out, "Default triage prompt")
+	requireContains(t, out, "Investigate the finding.")
+	requireContains(t, out, "/etc/passwd")
+
+	code, out, _ = h.run(append([]string{"policy", "get", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"policy"`)
+	requireContains(t, out, `"default_triage_prompt"`)
+
+	code, out, _ = h.run(append([]string{"policy", "set",
+		"--default-triage-prompt", "Follow the runbook.",
+		"--canary-paths", "/etc/passwd,/etc/shadow",
+		"--canary-path", "/root/.ssh/authorized_keys", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"policy"`)
+	requireContains(t, out, "Follow the runbook.")
+
+	var update map[string]any
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/policy"), &update); err != nil {
+		t.Fatalf("decode policy update: %v", err)
+	}
+	if update["default_triage_prompt"] != "Follow the runbook." {
+		t.Fatalf("default_triage_prompt = %v", update["default_triage_prompt"])
+	}
+	paths, ok := update["canary_paths"].([]any)
+	if !ok || len(paths) != 3 {
+		t.Fatalf("canary_paths = %#v, want 3 entries", update["canary_paths"])
+	}
+	for _, key := range []string{"min_alert_severity", "alert_cooldown_minutes", "cert_warn_days",
+		"cert_high_days", "heartbeat_offline_mins", "enable_osv", "fedramp_mode",
+		"compliance_baseline", "runtime_allowlist"} {
+		if _, ok := update[key]; ok {
+			t.Errorf("policy update sent unset field %q: %v", key, update)
+		}
+	}
+
+	code, out, _ = h.run(append([]string{"policy", "set", "--canary-paths", "", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/policy"), &update); err != nil {
+		t.Fatalf("decode clearing policy update: %v", err)
+	}
+	if cleared, ok := update["canary_paths"].([]any); !ok || len(cleared) != 0 {
+		t.Fatalf("canary_paths clear = %#v, want empty array", update["canary_paths"])
+	}
+
+	code, out, _ = h.run(append([]string{"policy", "set",
+		"--min-alert-severity", "medium", "--enable-osv=false"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Policy updated")
+	requireContains(t, out, "Canary paths")
+
+	code, _, errOut := h.run(append([]string{"policy", "set"}, base...)...)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "at least one policy flag")
+}
+
+func TestWakeupRepeatMode(t *testing.T) {
+	hub := newTestHub(t)
+	hub.upsertWakeup = models.AgentWakeup{ID: "wkp_once", Name: "once", TargetType: models.WakeupTargetHermes,
+		Enabled: true, MinSeverity: models.SeverityHigh, RepeatMode: models.WakeupRepeatOnce,
+		Config: map[string]string{"url": "https://hermes.example/hook"}}
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"wakeup", "create", "--name", "once", "--type", "hermes",
+		"--target-url", "https://hermes.example/hook", "--repeat-mode", "once"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Repeat:")
+	requireContains(t, out, "once")
+
+	var body struct {
+		RepeatMode string `json:"repeat_mode"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/wakeups"), &body); err != nil {
+		t.Fatalf("decode wakeup body: %v", err)
+	}
+	if body.RepeatMode != models.WakeupRepeatOnce {
+		t.Fatalf("repeat_mode = %q, want once", body.RepeatMode)
+	}
+
+	code, out, _ = h.run(append([]string{"wakeup", "list"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "REPEAT")
+	requireContains(t, out, models.WakeupRepeatCooldown)
+
+	code, _, errOut := h.run(append([]string{"wakeup", "create", "--name", "bad", "--type", "hermes",
+		"--target-url", "https://hermes.example/hook", "--repeat-mode", "always"}, base...)...)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "invalid --repeat-mode")
+}
+
+func TestNewHubClientConfiguresPQCTLS(t *testing.T) {
+	c := newHubClient("https://hub.example", "key", nil)
+	transport, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", c.httpClient.Transport)
+	}
+	if transport.TLSClientConfig == nil {
+		t.Fatal("TLSClientConfig is nil")
+	}
+	want := map[tls.CurveID]bool{
+		tls.X25519MLKEM768:     true,
+		tls.SecP256r1MLKEM768:  true,
+		tls.SecP384r1MLKEM1024: true,
+	}
+	found := false
+	for _, curve := range transport.TLSClientConfig.CurvePreferences {
+		if want[curve] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("curve preferences %v contain no ML-KEM hybrid", transport.TLSClientConfig.CurvePreferences)
+	}
+
+	custom := &http.Client{}
+	if got := newHubClient("https://hub.example", "key", custom); got.httpClient != custom {
+		t.Fatal("newHubClient replaced a caller-supplied client")
 	}
 }

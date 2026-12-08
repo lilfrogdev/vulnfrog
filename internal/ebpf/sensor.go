@@ -21,9 +21,10 @@ type KernelInfo struct {
 }
 
 type SensorOptions struct {
-	Enabled   bool
-	MaxBuffer int
-	ProcRoot  string
+	Enabled     bool
+	MaxBuffer   int
+	ProcRoot    string
+	CanaryPaths []string
 }
 
 // Sensor captures runtime events from the kernel and exposes a bounded queue.
@@ -55,6 +56,7 @@ func NewSensor(opts SensorOptions) *Sensor {
 	if opts.ProcRoot == "" {
 		opts.ProcRoot = "/proc"
 	}
+	opts.CanaryPaths = NormalizeCanaryPaths(opts.CanaryPaths)
 	s := &Sensor{opts: opts}
 	s.status = models.RuntimeSensorStatus{
 		Enabled:   opts.Enabled,

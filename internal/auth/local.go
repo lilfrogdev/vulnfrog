@@ -550,6 +550,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		return &Principal{
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
+			ClientID:         tok.ClientID,
 			WorkspaceID:      tok.WorkspaceID,
 			AllWorkspaces:    false,
 			Name:             "wakeup-agent",
@@ -575,6 +576,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
 			UserID:           user.ID,
+			ClientID:         tok.ClientID,
 			WorkspaceID:      tok.WorkspaceID,
 			AllWorkspaces:    false,
 			Email:            user.Email,
@@ -600,6 +602,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		Kind:             PrincipalOAuth,
 		ID:               tok.ID,
 		UserID:           user.ID,
+		ClientID:         tok.ClientID,
 		WorkspaceID:      chosen.ID,
 		AllWorkspaces:    true,
 		Email:            user.Email,

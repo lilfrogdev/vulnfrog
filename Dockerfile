@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 FROM golang:1.26.2-alpine AS build
-ARG VERSION=0.8.0
+ARG VERSION=0.9.0
 ARG COMMIT=dev
 ARG BUILD_DATE=unknown
 ARG GOFIPS140=v1.0.0

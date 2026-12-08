@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.8.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.9.0 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
 
 hub:
   listen_addr: ":8080"
@@ -45,6 +45,14 @@ hub:
           runtime_allowlist:
             - "/usr/bin/curl"
             - "/usr/lib/systemd/systemd"
+          # Inherited by wakeups that omit config.prompt_template; defaults to the built-in brief.
+          default_triage_prompt: |
+            Investigate {{rule_id}} ({{severity}}) on {{host}}. Confirm with get_host_detail
+            and get_crypto_posture, then propose the smallest reversible fix.
+          # eBPF canary trap files/directories; any file_open raises runtime-canary-access.
+          canary_paths:
+            - "/etc/vulnfrog/canary-creds.txt"
+            - "/opt/vulnfrog/honeypot"
     roles:
       - workspace: "production"
         name: "decl-reader"
@@ -83,6 +91,7 @@ hub:
         cooldown_minutes: 30
         max_per_hour: 10
         include_mcp_token: true   # 15-minute single-workspace read-only MCP token
+        repeat_mode: "cooldown"   # cooldown (default) or once (page once, then once_skipped)
         config:
           url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
           token: "${OPENCLAW_HOOK_TOKEN}"
@@ -102,6 +111,7 @@ hub:
         cooldown_minutes: 15
         max_per_hour: 6
         include_mcp_token: true
+        repeat_mode: "once"       # skip duplicate open findings without re-sending
         config:
           url: "${HERMES_WEBHOOK_URL:-https://hermes.example.com/hook}"
           secret: "${HERMES_WEBHOOK_SECRET}"
@@ -127,6 +137,9 @@ agent:
   fim_paths:             # or VULNFROG_FIM_PATHS / --fim-path / install.sh --fim-path
     - "/var/www/**/*"
     - "/etc/nginx/**/*.conf"
+  canary_paths:          # or VULNFROG_CANARY_PATHS / --canary-path / install.sh --canary-path
+    - "/etc/vulnfrog/canary-creds.txt"
+    - "/opt/vulnfrog/honeypot"
   logs_enabled: false    # opt-in log shipping (VULNFROG_ENABLE_LOGS / --enable-logs)
   logs_interval: 60s
   ebpf_enabled: false    # opt-in runtime detection (VULNFROG_ENABLE_EBPF / --enable-ebpf)

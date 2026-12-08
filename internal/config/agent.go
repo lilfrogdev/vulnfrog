@@ -22,6 +22,7 @@ type AgentConfig struct {
 	Tags              map[string]string `yaml:"tags"`
 	InsecureSkipTLS   bool              `yaml:"insecure_skip_tls"`
 	FIMPaths          []string          `yaml:"fim_paths"`
+	CanaryPaths       []string          `yaml:"canary_paths"`
 	LogsEnabled       bool              `yaml:"logs_enabled"`
 	LogsInterval      time.Duration     `yaml:"logs_interval"`
 	LogCursorFile     string            `yaml:"log_cursor_file"`
@@ -42,8 +43,9 @@ type agentLogsYAML struct {
 }
 
 type agentRuntimeYAML struct {
-	Enabled  *bool          `yaml:"enabled"`
-	Interval *time.Duration `yaml:"interval"`
+	Enabled     *bool          `yaml:"enabled"`
+	Interval    *time.Duration `yaml:"interval"`
+	CanaryPaths []string       `yaml:"canary_paths"`
 }
 
 func DefaultAgentConfig() AgentConfig {
@@ -165,6 +167,9 @@ func expandAgentConfig(cfg *AgentConfig) {
 	for i := range cfg.FIMPaths {
 		cfg.FIMPaths[i] = ExpandEnvVars(cfg.FIMPaths[i])
 	}
+	for i := range cfg.CanaryPaths {
+		cfg.CanaryPaths[i] = ExpandEnvVars(cfg.CanaryPaths[i])
+	}
 	if len(cfg.Tags) > 0 {
 		tags := make(map[string]string, len(cfg.Tags))
 		for k, v := range cfg.Tags {
@@ -193,6 +198,9 @@ func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
 		}
 		if runtime.Interval != nil && *runtime.Interval > 0 {
 			dst.RuntimeInterval = *runtime.Interval
+		}
+		if len(runtime.CanaryPaths) > 0 {
+			dst.CanaryPaths = runtime.CanaryPaths
 		}
 	}
 }
@@ -233,6 +241,9 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	}
 	if len(src.FIMPaths) > 0 {
 		dst.FIMPaths = src.FIMPaths
+	}
+	if len(src.CanaryPaths) > 0 {
+		dst.CanaryPaths = src.CanaryPaths
 	}
 	if src.LogsEnabled {
 		dst.LogsEnabled = true
@@ -298,6 +309,9 @@ func applyAgentEnv(cfg *AgentConfig) {
 	}
 	if v := os.Getenv("VULNFROG_FIM_PATHS"); v != "" {
 		cfg.FIMPaths = splitCSV(v)
+	}
+	if v := os.Getenv("VULNFROG_CANARY_PATHS"); v != "" {
+		cfg.CanaryPaths = splitCSV(v)
 	}
 	if v := os.Getenv("VULNFROG_ENABLE_LOGS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

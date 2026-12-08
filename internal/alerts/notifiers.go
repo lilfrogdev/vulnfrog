@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 type notifier interface {
@@ -50,6 +51,15 @@ func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
 	}
 }
 
+func defaultAlertTransport() http.RoundTripper {
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+	transport.TLSClientConfig = netutil.ClientTLSConfig()
+	return transport
+}
+
 func postJSON(ctx context.Context, client *http.Client, label, url string, payload any, headers map[string]string) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -60,7 +70,7 @@ func postJSON(ctx context.Context, client *http.Client, label, url string, paylo
 
 func postRaw(ctx context.Context, client *http.Client, label, url string, body []byte, headers map[string]string) error {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 8 * time.Second, Transport: defaultAlertTransport()}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

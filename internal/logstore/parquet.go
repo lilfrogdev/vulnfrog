@@ -359,10 +359,16 @@ func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
 	if q.Source != "" && !strings.EqualFold(row.Source, q.Source) {
 		return false
 	}
+	if q.ExcludeSource != "" && strings.EqualFold(row.Source, q.ExcludeSource) {
+		return false
+	}
 	if q.Category != "" && !strings.EqualFold(row.Category, q.Category) {
 		return false
 	}
 	if q.Severity != "" && !strings.EqualFold(row.Severity, string(q.Severity)) {
+		return false
+	}
+	if actor := strings.ToLower(strings.TrimSpace(q.Actor)); actor != "" && !rowActorMatches(row, actor) {
 		return false
 	}
 	ts := time.Unix(0, row.Timestamp).UTC()
@@ -390,6 +396,25 @@ func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
 	}
 	for _, value := range fields {
 		if strings.Contains(strings.ToLower(value), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func rowActorMatches(row parquetRow, needle string) bool {
+	if strings.Contains(strings.ToLower(row.Actor), needle) {
+		return true
+	}
+	if row.FieldsJSON == "" || row.FieldsJSON == "null" {
+		return false
+	}
+	var fields map[string]string
+	if err := json.Unmarshal([]byte(row.FieldsJSON), &fields); err != nil {
+		return false
+	}
+	for _, key := range []string{"client_id", "actor_id"} {
+		if strings.Contains(strings.ToLower(fields[key]), needle) {
 			return true
 		}
 	}

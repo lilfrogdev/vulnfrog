@@ -35,6 +35,7 @@ type wakeupRequest struct {
 	CooldownMinutes *int              `json:"cooldown_minutes"`
 	MaxPerHour      *int              `json:"max_per_hour"`
 	IncludeMCPToken *bool             `json:"include_mcp_token"`
+	RepeatMode      *string           `json:"repeat_mode"`
 	Config          map[string]string `json:"config"`
 }
 
@@ -71,6 +72,9 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 	if req.MaxPerHour != nil {
 		wakeup.MaxPerHour = *req.MaxPerHour
 	}
+	if req.RepeatMode != nil {
+		wakeup.RepeatMode = *req.RepeatMode
+	}
 
 	created := true
 	if wakeup.ID != "" {
@@ -100,6 +104,7 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to save wakeup")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "wakeup.upsert", "wakeup", wakeup.ID, "success", "saved agent wakeup")
 
 	status := http.StatusOK
 	if created {
@@ -151,6 +156,9 @@ func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *a
 	if req.IncludeMCPToken != nil {
 		updated.IncludeMCPToken = *req.IncludeMCPToken
 	}
+	if req.RepeatMode != nil {
+		updated.RepeatMode = *req.RepeatMode
+	}
 	if req.Config != nil {
 		updated.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
 	}
@@ -164,11 +172,13 @@ func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to save wakeup")
 		return
 	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "wakeup.upsert", "wakeup", updated.ID, "success", "updated agent wakeup")
 	writeJSON(w, http.StatusOK, map[string]any{"wakeup": wakeups.MaskWakeupSecrets(updated)})
 }
 
 func (s *Server) handleDeleteWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	err := s.store.DeleteAgentWakeup(r.Context(), p.WorkspaceID, r.PathValue("id"))
+	wakeupID := r.PathValue("id")
+	err := s.store.DeleteAgentWakeup(r.Context(), p.WorkspaceID, wakeupID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "wakeup not found")
@@ -177,6 +187,7 @@ func (s *Server) handleDeleteWakeup(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusInternalServerError, "unable to delete wakeup")
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.delete", "wakeup", wakeupID, "success", "deleted agent wakeup")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -191,14 +202,17 @@ func (s *Server) handleTestWakeup(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	if s.wakeups == nil {
+		s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.test", "wakeup", wakeup.ID, "failure", "wakeup dispatcher is not configured")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "wakeup dispatcher is not configured"})
 		return
 	}
 	ev, err := s.wakeups.TestWakeup(r.Context(), p.WorkspaceID, *wakeup, s.baseURL)
 	if err != nil {
+		s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.test", "wakeup", wakeup.ID, "failure", "wakeup test dispatch failed")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "event": ev, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.test", "wakeup", wakeup.ID, "success", "dispatched wakeup test")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev})
 }
 

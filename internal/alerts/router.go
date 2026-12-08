@@ -39,7 +39,7 @@ type Router struct {
 
 func NewRouter(st store.Store, httpClient *http.Client) *Router {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second}
+		httpClient = &http.Client{Timeout: 8 * time.Second, Transport: defaultAlertTransport()}
 	}
 	return &Router{
 		st:         st,

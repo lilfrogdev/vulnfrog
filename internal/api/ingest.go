@@ -372,6 +372,7 @@ func cloneCompliancePosture(src *models.CompliancePosture) *models.CompliancePos
 	cp := *src
 	cp.WeakSSHCrypto = append([]string(nil), src.WeakSSHCrypto...)
 	cp.ExtraUID0Accounts = append([]string(nil), src.ExtraUID0Accounts...)
+	cp.SSHKexAlgorithms = append([]string(nil), src.SSHKexAlgorithms...)
 	cp.Sysctls = models.SysctlHardening{
 		ASLR:            cloneIntPtr(src.Sysctls.ASLR),
 		IPForward:       cloneIntPtr(src.Sysctls.IPForward),

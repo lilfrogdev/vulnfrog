@@ -2,6 +2,10 @@ package collectors
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/fips140"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -14,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 func ParseCertPEM(pemBytes []byte, target string, now time.Time) ([]models.TLSCertInfo, error) {
@@ -57,7 +62,7 @@ func ProbeTLSEndpoint(ctx context.Context, endpoint string, now time.Time) model
 
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{},
-		Config:    &tls.Config{InsecureSkipVerify: true},
+		Config:    probeTLSConfig(),
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
@@ -78,7 +83,25 @@ func ProbeTLSEndpoint(ctx context.Context, endpoint string, now time.Time) model
 		return info
 	}
 
-	return certInfo(state.PeerCertificates[0], "probe", endpoint, now)
+	info = certInfo(state.PeerCertificates[0], "probe", endpoint, now)
+	info.TLSVersion = netutil.TLSVersionName(state.Version)
+	info.CipherSuite = tls.CipherSuiteName(state.CipherSuite)
+	info.KeyExchange = netutil.CurveName(state.CurveID)
+	info.PQCKeyExchange = netutil.IsPQCCurve(state.CurveID)
+	return info
+}
+
+func probeTLSConfig() *tls.Config {
+	// Probe legacy endpoints so tls-legacy-protocol can report TLS 1.0/1.1 accurately.
+	minVersion := uint16(tls.VersionTLS10)
+	if fips140.Enforced() {
+		minVersion = tls.VersionTLS12
+	}
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         minVersion,
+		CurvePreferences:   netutil.PreferredCurves(),
+	}
 }
 
 func tlsDialAddress(endpoint string) string {
@@ -140,6 +163,8 @@ func certInfo(cert *x509.Certificate, source, target string, now time.Time) mode
 	}
 	sans = append(sans, cert.EmailAddresses...)
 
+	publicKeyAlgo, publicKeyBits := publicKeyDetails(cert)
+
 	return models.TLSCertInfo{
 		Source:        source,
 		Target:        target,
@@ -151,5 +176,21 @@ func certInfo(cert *x509.Certificate, source, target string, now time.Time) mode
 		DaysRemaining: int(cert.NotAfter.Sub(now).Hours() / 24),
 		SelfSigned:    cert.Issuer.String() == cert.Subject.String(),
 		Expired:       now.After(cert.NotAfter),
+		PublicKeyAlgo: publicKeyAlgo,
+		PublicKeyBits: publicKeyBits,
+		SignatureAlgo: cert.SignatureAlgorithm.String(),
+	}
+}
+
+func publicKeyDetails(cert *x509.Certificate) (string, int) {
+	switch key := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return "RSA", key.N.BitLen()
+	case *ecdsa.PublicKey:
+		return "ECDSA", key.Curve.Params().BitSize
+	case ed25519.PublicKey:
+		return "Ed25519", 256
+	default:
+		return cert.PublicKeyAlgorithm.String(), 0
 	}
 }

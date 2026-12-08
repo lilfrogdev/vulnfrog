@@ -314,6 +314,12 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdInventory(cmdArgs, g)
 	case "compliance":
 		return a.cmdCompliance(cmdArgs, g)
+	case "crypto":
+		return a.cmdCrypto(cmdArgs, g)
+	case "audit":
+		return a.cmdAudit(cmdArgs, g)
+	case "policy":
+		return a.cmdPolicy(cmdArgs, g)
 	case "logs":
 		return a.cmdLogs(cmdArgs, g)
 	case "fim":
@@ -407,9 +413,12 @@ Commands:
   Inventory and compliance
     inventory     Query packages, containers, or services
     compliance    Show compliance summary or export POA&M/OSCAL
+    crypto        Show post-quantum and TLS/SSH crypto posture
+    policy        Show or update workspace policy
 
   Telemetry
     logs          Query security logs
+    audit         Query the audit log
     fim           Show file integrity status
     runtime       Show runtime sensor summary or events
 

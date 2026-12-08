@@ -11,6 +11,8 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -613,5 +615,49 @@ func TestHubBinarySymlinkRouting(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "unknown command or argument") {
 		t.Fatalf("hub bogus stderr missing message:\n%s", errOut.String())
+	}
+}
+
+func TestPersistDeclarativeAudit(t *testing.T) {
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	actions := []config.DeclarativeAuditAction{
+		{
+			WorkspaceID:  models.DefaultWorkspaceID,
+			Action:       "policy.update",
+			ResourceType: "policy",
+			ResourceID:   models.DefaultWorkspaceID,
+			Message:      "applied declarative policy",
+		},
+		{
+			WorkspaceID:  "ws_prod",
+			Action:       "wakeup.upsert",
+			ResourceType: "wakeup",
+			ResourceID:   "wkp_123",
+			Message:      `upserted wakeup "prod-triage"`,
+		},
+	}
+	persistDeclarativeAudit(context.Background(), ls, actions)
+
+	res, err := ls.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit"})
+	if err != nil {
+		t.Fatalf("query default audit: %v", err)
+	}
+	if len(res.Events) != 1 {
+		t.Fatalf("default audit events = %d, want 1", len(res.Events))
+	}
+	ev := res.Events[0]
+	if ev.Category != "policy.update" || ev.Actor != "declarative" || ev.Fields["transport"] != "declarative" || ev.Fields["outcome"] != "success" || ev.Fields["resource_type"] != "policy" {
+		t.Fatalf("unexpected default audit event: %+v", ev)
+	}
+
+	prodRes, err := ls.Query(context.Background(), "ws_prod", models.LogQuery{Source: "audit"})
+	if err != nil {
+		t.Fatalf("query prod audit: %v", err)
+	}
+	if len(prodRes.Events) != 1 || prodRes.Events[0].Fields["resource_id"] != "wkp_123" {
+		t.Fatalf("unexpected prod audit events: %+v", prodRes.Events)
 	}
 }
