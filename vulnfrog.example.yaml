@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.2 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.3 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
 
 server:
   listen_addr: ":8080"
@@ -13,6 +13,35 @@ server:
   offline_bundle_path: ""
   agent_download_url: ""   # defaults to <base_url>; set for an external release mirror
   airgap_mode: false
+
+  # OIDC single sign-on. Works with any standards-compliant OpenID Provider,
+  # including Okta, Microsoft Entra ID, Google Workspace, Keycloak, and Authentik.
+  # Env overrides (comma-separated for lists, group=role pairs for group_role_map):
+  #   VULNFROG_OIDC_ENABLED, VULNFROG_OIDC_DISPLAY_NAME, VULNFROG_OIDC_ISSUER_URL,
+  #   VULNFROG_OIDC_CLIENT_ID, VULNFROG_OIDC_CLIENT_SECRET, VULNFROG_OIDC_SCOPES,
+  #   VULNFROG_OIDC_ALLOWED_DOMAINS, VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED,
+  #   VULNFROG_OIDC_GROUP_CLAIM, VULNFROG_OIDC_GROUP_ROLE_MAP,
+  #   VULNFROG_OIDC_DEFAULT_ROLE, VULNFROG_OIDC_AUTO_PROVISION,
+  #   VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN, VULNFROG_OIDC_ALLOW_INSECURE_HTTP
+  oidc:
+    enabled: false
+    display_name: "SSO"                  # label shown on the login button
+    issuer_url: "https://idp.example.com" # discovery via /.well-known/openid-configuration
+    client_id: ""
+    client_secret: "${VULNFROG_OIDC_CLIENT_SECRET}"
+    scopes: ["openid", "email", "profile"]
+    allowed_domains: ["example.com"]     # empty allows any verified email domain
+    email_verified_required: true
+    group_claim: "groups"                # claim carrying IdP group membership
+    group_role_map:                      # IdP group -> Vulnfrog role (admin/operator/viewer)
+      security-admins: "admin"
+      sre-ops: "operator"
+      auditors: "viewer"
+    default_role: ""                     # fallback role when no group matches; empty = no fallback
+    auto_provision: true                 # create the user on first successful login
+    disable_password_login: false        # true makes SSO the only interactive login
+    # allow_insecure_http: false         # only for local development; never in production
+
   log_store:
     driver: "parquet"
     dir: ""                # defaults to <db_dir>/logs

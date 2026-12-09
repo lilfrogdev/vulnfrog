@@ -2,13 +2,19 @@ package api_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -16,8 +22,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/alerts"
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 var oauthCSRFTokenPattern = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
@@ -1027,4 +1039,837 @@ func containsString(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// --- OIDC SSO end-to-end tests (mock identity provider) ---
+
+const oidcTestClientID = "vulnfrog-oidc-test-client"
+const oidcTestClientSecret = "oidc-test-client-secret-value"
+
+type oidcMockAuthRequest struct {
+	ClientID      string
+	RedirectURI   string
+	State         string
+	Nonce         string
+	CodeChallenge string
+}
+
+type oidcMockIdP struct {
+	t           *testing.T
+	srv         *httptest.Server
+	key         *rsa.PrivateKey
+	kid         string
+	clientID    string
+	mu          sync.Mutex
+	codes       map[string]oidcMockAuthRequest
+	email       string
+	verified    bool
+	sub         string
+	name        string
+	lastIDToken string
+}
+
+func newOIDCMockIdP(t *testing.T, clientID string) *oidcMockIdP {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate idp RSA key: %v", err)
+	}
+	m := &oidcMockIdP{
+		t:        t,
+		key:      key,
+		kid:      "test-key-1",
+		clientID: clientID,
+		codes:    make(map[string]oidcMockAuthRequest),
+		email:    "sso@example.com",
+		verified: true,
+		sub:      "oidc-subject-123",
+		name:     "SSO Test User",
+	}
+	m.srv = httptest.NewTLSServer(http.HandlerFunc(m.handle))
+	t.Cleanup(m.srv.Close)
+	return m
+}
+
+func (m *oidcMockIdP) setIdentity(email string, verified bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.email = email
+	m.verified = verified
+}
+
+func (m *oidcMockIdP) tlsConfig() *tls.Config {
+	pool := x509.NewCertPool()
+	pool.AddCert(m.srv.Certificate())
+	cfg := netutil.ClientTLSConfig()
+	cfg.RootCAs = pool
+	return cfg
+}
+
+func (m *oidcMockIdP) httpClient() *http.Client {
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: m.tlsConfig()},
+	}
+}
+
+func (m *oidcMockIdP) browserClient() *http.Client {
+	client := &http.Client{
+		Jar:       mustCookieJar(m.t),
+		Transport: &http.Transport{TLSClientConfig: m.tlsConfig()},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client
+}
+
+func mustCookieJar(t *testing.T) http.CookieJar {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	return jar
+}
+
+func (m *oidcMockIdP) handle(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/.well-known/openid-configuration":
+		oidcWriteJSON(w, map[string]any{
+			"issuer":                 m.srv.URL,
+			"authorization_endpoint": m.srv.URL + "/authorize",
+			"token_endpoint":         m.srv.URL + "/token",
+			"jwks_uri":               m.srv.URL + "/jwks",
+		})
+	case "/jwks":
+		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(m.key.E)).Bytes())
+		oidcWriteJSON(w, map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA",
+				"kid": m.kid,
+				"use": "sig",
+				"alg": "RS256",
+				"n":   base64.RawURLEncoding.EncodeToString(m.key.N.Bytes()),
+				"e":   e,
+			}},
+		})
+	case "/authorize":
+		q := r.URL.Query()
+		code := "oidc-code-" + randomOIDCTestString(m.t)
+		m.mu.Lock()
+		m.codes[code] = oidcMockAuthRequest{
+			ClientID:      q.Get("client_id"),
+			RedirectURI:   q.Get("redirect_uri"),
+			State:         q.Get("state"),
+			Nonce:         q.Get("nonce"),
+			CodeChallenge: q.Get("code_challenge"),
+		}
+		m.mu.Unlock()
+		redirect, err := url.Parse(q.Get("redirect_uri"))
+		if err != nil {
+			http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+			return
+		}
+		values := redirect.Query()
+		values.Set("code", code)
+		values.Set("state", q.Get("state"))
+		redirect.RawQuery = values.Encode()
+		http.Redirect(w, r, redirect.String(), http.StatusFound)
+	case "/token":
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form", http.StatusBadRequest)
+			return
+		}
+		code := r.PostForm.Get("code")
+		m.mu.Lock()
+		req, ok := m.codes[code]
+		delete(m.codes, code)
+		email, verified, sub, name := m.email, m.verified, m.sub, m.name
+		m.mu.Unlock()
+		if !ok {
+			oidcWriteJSON(w, map[string]any{"error": "invalid_grant"})
+			return
+		}
+		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+		if base64.RawURLEncoding.EncodeToString(sum[:]) != req.CodeChallenge {
+			oidcWriteJSON(w, map[string]any{"error": "invalid_grant", "error_description": "pkce mismatch"})
+			return
+		}
+		claims := map[string]any{
+			"iss":            m.srv.URL,
+			"sub":            sub,
+			"aud":            m.clientID,
+			"exp":            time.Now().Add(5 * time.Minute).Unix(),
+			"iat":            time.Now().Add(-time.Minute).Unix(),
+			"nonce":          req.Nonce,
+			"email":          email,
+			"email_verified": verified,
+			"name":           name,
+		}
+		token := m.signJWT(claims)
+		m.mu.Lock()
+		m.lastIDToken = token
+		m.mu.Unlock()
+		oidcWriteJSON(w, map[string]any{
+			"access_token": "mock-access-token-value",
+			"token_type":   "Bearer",
+			"expires_in":   300,
+			"id_token":     token,
+		})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (m *oidcMockIdP) signJWT(claims map[string]any) string {
+	header, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": m.kid})
+	payload, _ := json.Marshal(claims)
+	signingInput := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	digest := sha256.Sum256([]byte(signingInput))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, m.key, crypto.SHA256, digest[:])
+	if err != nil {
+		m.t.Fatalf("sign id token: %v", err)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
+}
+
+func oidcWriteJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func randomOIDCTestString(t *testing.T) string {
+	t.Helper()
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		t.Fatalf("generate random string: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
+type oidcTestEnv struct {
+	*testEnv
+	idp      *oidcMockIdP
+	logStore *logstore.ParquetStore
+}
+
+func newOIDCTestEnv(t *testing.T, mutate func(*auth.OIDCConfig)) *oidcTestEnv {
+	t.Helper()
+	idp := newOIDCMockIdP(t, oidcTestClientID)
+	cfg := auth.OIDCConfig{
+		DisplayName:       "Acme SSO",
+		IssuerURL:         idp.srv.URL,
+		ClientID:          oidcTestClientID,
+		ClientSecret:      oidcTestClientSecret,
+		DefaultRole:       "member",
+		AutoProvision:     true,
+		AllowInsecureHTTP: true,
+		HTTPClient:        idp.httpClient(),
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	oidcClient, err := auth.NewOIDCClient(cfg)
+	if err != nil {
+		t.Fatalf("create OIDC client: %v", err)
+	}
+
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	logStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:            st,
+		Auth:             a,
+		Analyzer:         analyzer.New(nil),
+		Alerts:           alerts.NewRouter(st, nil),
+		BaseURL:          "",
+		LogStore:         logStore,
+		OIDC:             oidcClient,
+		DisableRateLimit: true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	return &oidcTestEnv{
+		testEnv: &testEnv{
+			t:      t,
+			server: ts,
+			client: idp.browserClient(),
+			store:  st,
+		},
+		idp:      idp,
+		logStore: logStore,
+	}
+}
+
+func (e *oidcTestEnv) beginLogin(t *testing.T, browser *http.Client, returnTo string) (string, string) {
+	t.Helper()
+	resp, body := oauthGet(t, browser, e.server.URL+"/auth/oidc/login?return_to="+url.QueryEscape(returnTo))
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("oidc login status = %d: %s", resp.StatusCode, body)
+	}
+	authURL := resp.Header.Get("Location")
+	if !strings.HasPrefix(authURL, e.idp.srv.URL+"/authorize") {
+		t.Fatalf("oidc login redirected to %q", authURL)
+	}
+	txCookie := ""
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == "vf_oidc_tx" {
+			txCookie = cookie.Value
+		}
+	}
+	if txCookie == "" {
+		t.Fatalf("oidc login did not set vf_oidc_tx cookie")
+	}
+	return authURL, txCookie
+}
+
+func (e *oidcTestEnv) idpAuthorize(t *testing.T, browser *http.Client, authURL string) string {
+	t.Helper()
+	resp, body := oauthGet(t, browser, authURL)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("idp authorize status = %d: %s", resp.StatusCode, body)
+	}
+	return resp.Header.Get("Location")
+}
+
+func (e *oidcTestEnv) commitLogin(t *testing.T, browser *http.Client, callbackURL string) (*http.Response, string) {
+	t.Helper()
+	return oauthGet(t, browser, callbackURL)
+}
+
+func (e *oidcTestEnv) login(t *testing.T, browser *http.Client, returnTo string) (*http.Response, string) {
+	t.Helper()
+	authURL, _ := e.beginLogin(t, browser, returnTo)
+	callbackURL := e.idpAuthorize(t, browser, authURL)
+	return e.commitLogin(t, browser, callbackURL)
+}
+
+func (e *oidcTestEnv) auditEvents(t *testing.T, category string) []models.SecurityLogEvent {
+	t.Helper()
+	result, err := e.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{
+		Source:   "audit",
+		Category: category,
+		Limit:    100,
+	})
+	if err != nil {
+		t.Fatalf("query audit events %q: %v", category, err)
+	}
+	return result.Events
+}
+
+func oidcAuthorizeParams(clientID, redirectURI, scope, state, challenge string) url.Values {
+	return url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {scope},
+		"state":                 {state},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+}
+
+func oidcRequestWithCookie(t *testing.T, client *http.Client, rawURL, cookieValue string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("build callback request: %v", err)
+	}
+	req.AddCookie(&http.Cookie{Name: "vf_oidc_tx", Value: cookieValue})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("callback request: %v", err)
+	}
+	return resp, oauthReadBody(t, resp)
+}
+
+func oidcTestLocationPath(t *testing.T, location string) string {
+	t.Helper()
+	u, err := url.Parse(location)
+	if err != nil {
+		t.Fatalf("parse location %q: %v", location, err)
+	}
+	return u.RequestURI()
+}
+
+func TestOIDCSSOLoginResumesAuthorizeAndDeviceFlows(t *testing.T) {
+	env := newOIDCTestEnv(t, nil)
+
+	client := oauthRegisterClient(t, env.testEnv, "http://127.0.0.1:9876/callback")
+	clientID := client["client_id"].(string)
+	verifier, challenge := oauthPKCE(t)
+	params := oidcAuthorizeParams(clientID, "http://127.0.0.1:9876/callback", "read", "state-authorize", challenge)
+	authorizePath := "/oauth/authorize?" + params.Encode()
+
+	browser := env.idp.browserClient()
+	resp, body := oauthGet(t, browser, env.server.URL+authorizePath)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authorize GET status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "Continue with Acme SSO") {
+		t.Fatalf("login page missing SSO button: %s", body)
+	}
+	if !strings.Contains(body, `/auth/oidc/login?return_to=`) {
+		t.Fatalf("login page missing OIDC login link: %s", body)
+	}
+
+	resp, body = env.login(t, browser, authorizePath)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("oidc callback status = %d: %s", resp.StatusCode, body)
+	}
+	if got := oidcTestLocationPath(t, resp.Header.Get("Location")); got != authorizePath {
+		t.Fatalf("oidc callback redirected to %q, want %q", got, authorizePath)
+	}
+
+	resp, body = oauthGet(t, browser, env.server.URL+authorizePath)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Approve") {
+		t.Fatalf("authorize after SSO status = %d, body = %s", resp.StatusCode, body)
+	}
+	csrf := oauthCSRF(t, body)
+	form := url.Values{}
+	for key, values := range params {
+		form[key] = append([]string(nil), values...)
+	}
+	form.Set("csrf_token", csrf)
+	form.Set("decision", "approve")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", form)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("authorize approve status = %d: %s", resp.StatusCode, body)
+	}
+	code := ""
+	if u, err := url.Parse(resp.Header.Get("Location")); err == nil {
+		code = u.Query().Get("code")
+	}
+	if code == "" {
+		t.Fatalf("authorize approval missing code: %q", resp.Header.Get("Location"))
+	}
+	tokenResp, tokens := oauthTokenRequest(t, env.testEnv, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:9876/callback"},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	})
+	requireStatus(t, tokenResp, http.StatusOK)
+	if tokens["access_token"] == "" {
+		t.Fatalf("token exchange missing access token: %+v", tokens)
+	}
+
+	deviceResp, rawDevice := env.rawRequest(http.MethodPost, "/oauth/device", map[string]any{
+		"client_id": clientID,
+		"scope":     "read",
+	}, "")
+	requireStatus(t, deviceResp, http.StatusOK)
+	var device map[string]any
+	if err := json.Unmarshal(rawDevice, &device); err != nil {
+		t.Fatalf("decode device response: %v", err)
+	}
+	userCode, _ := device["user_code"].(string)
+	if userCode == "" {
+		t.Fatalf("device response missing user_code: %s", rawDevice)
+	}
+
+	deviceBrowser := env.idp.browserClient()
+	deviceReturn := "/oauth/device?user_code=" + url.QueryEscape(userCode)
+	resp, body = env.login(t, deviceBrowser, deviceReturn)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("device oidc callback status = %d: %s", resp.StatusCode, body)
+	}
+	if got := oidcTestLocationPath(t, resp.Header.Get("Location")); got != deviceReturn {
+		t.Fatalf("device oidc redirect = %q, want %q", got, deviceReturn)
+	}
+
+	resp, body = oauthGet(t, deviceBrowser, env.server.URL+deviceReturn)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("device page status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "sso@example.com") || !strings.Contains(body, "Approve") {
+		t.Fatalf("device page not signed in via SSO: %s", body)
+	}
+	csrf = oauthCSRF(t, body)
+	resp, body = oauthPostForm(t, deviceBrowser, env.server.URL+"/oauth/device/approve", url.Values{
+		"csrf_token": {csrf},
+		"user_code":  {userCode},
+		"decision":   {"approve"},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Device approved") {
+		t.Fatalf("device approve status = %d: %s", resp.StatusCode, body)
+	}
+
+	events := env.auditEvents(t, "auth.sso.login")
+	if len(events) < 2 {
+		t.Fatalf("expected at least 2 auth.sso.login events, got %d", len(events))
+	}
+	provisioned := false
+	for _, event := range events {
+		if event.Source != "audit" || event.Process != "oidc" || event.Hostname != "server" {
+			t.Fatalf("unexpected SSO audit event: %+v", event)
+		}
+		if event.Actor != "sso@example.com" {
+			t.Fatalf("audit actor = %q", event.Actor)
+		}
+		if event.Fields["transport"] != "oidc" || event.Fields["outcome"] != "success" {
+			t.Fatalf("unexpected SSO audit fields: %+v", event.Fields)
+		}
+		if event.Fields["issuer"] != env.idp.srv.URL || event.Fields["subject"] != "oidc-subject-123" {
+			t.Fatalf("missing identity fields: %+v", event.Fields)
+		}
+		if event.Fields["role"] != "member" {
+			t.Fatalf("missing role field: %+v", event.Fields)
+		}
+		if event.Fields["provisioned"] == "true" {
+			provisioned = true
+		}
+	}
+	if !provisioned {
+		t.Fatalf("expected at least one event with provisioned=true")
+	}
+	encoded, err := json.Marshal(events)
+	if err != nil {
+		t.Fatalf("marshal audit events: %v", err)
+	}
+	for _, secret := range []string{oidcTestClientSecret, "mock-access-token-value", env.idp.lastIDToken} {
+		if secret != "" && strings.Contains(string(encoded), secret) {
+			t.Fatalf("audit events leaked secret %q", secret)
+		}
+	}
+}
+
+func TestOIDCOpenRedirectReturnToBlocked(t *testing.T) {
+	env := newOIDCTestEnv(t, nil)
+	browser := env.idp.browserClient()
+	for _, returnTo := range []string{"//evil.com", "https://evil.com", `/\evil.com`, "javascript:alert(1)", "/%5cevil.com", "/%00", "/%0d%0a"} {
+		resp, body := oauthGet(t, browser, env.server.URL+"/auth/oidc/login?return_to="+url.QueryEscape(returnTo))
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("return_to %q status = %d, want 400: %s", returnTo, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, "Invalid redirect") {
+			t.Fatalf("return_to %q missing rejection message: %s", returnTo, body)
+		}
+		if location := resp.Header.Get("Location"); location != "" {
+			t.Fatalf("return_to %q unexpectedly redirected to %q", returnTo, location)
+		}
+	}
+	resp, body := oauthGet(t, browser, env.server.URL+"/auth/oidc/login?return_to=%2F")
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("valid return_to status = %d: %s", resp.StatusCode, body)
+	}
+}
+
+func TestOIDCStateAndTransactionCookieValidation(t *testing.T) {
+	env := newOIDCTestEnv(t, nil)
+	browser := env.idp.browserClient()
+
+	authURL, _ := env.beginLogin(t, browser, "/")
+	callbackURL := env.idpAuthorize(t, browser, authURL)
+	tampered, err := url.Parse(callbackURL)
+	if err != nil {
+		t.Fatalf("parse callback: %v", err)
+	}
+	values := tampered.Query()
+	values.Set("state", "wrong-state")
+	tampered.RawQuery = values.Encode()
+	resp, body := oauthGet(t, browser, tampered.String())
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong state status = %d, want 401: %s", resp.StatusCode, body)
+	}
+
+	authURL, _ = env.beginLogin(t, browser, "/")
+	callbackURL = env.idpAuthorize(t, browser, authURL)
+	noCookieClient := &http.Client{Transport: &http.Transport{TLSClientConfig: env.idp.tlsConfig()}}
+	resp, body = oauthGet(t, noCookieClient, callbackURL)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing tx cookie status = %d, want 401: %s", resp.StatusCode, body)
+	}
+
+	rawClient := &http.Client{Transport: &http.Transport{TLSClientConfig: env.idp.tlsConfig()}}
+	resp, body = oidcRequestWithCookie(t, rawClient, callbackURL, "tampered-cookie-value")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered tx cookie status = %d, want 401: %s", resp.StatusCode, body)
+	}
+
+	authURL, txCookie := env.beginLogin(t, browser, "/")
+	callbackURL = env.idpAuthorize(t, browser, authURL)
+	resp, body = env.commitLogin(t, browser, callbackURL)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("initial oidc login status = %d: %s", resp.StatusCode, body)
+	}
+	replayClient := &http.Client{Transport: &http.Transport{TLSClientConfig: env.idp.tlsConfig()}}
+	resp, body = oidcRequestWithCookie(t, replayClient, callbackURL, txCookie)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed tx cookie status = %d, want 401: %s", resp.StatusCode, body)
+	}
+
+	events := env.auditEvents(t, "auth.sso.denied")
+	if len(events) < 4 {
+		t.Fatalf("expected at least 4 denied audit events, got %d", len(events))
+	}
+	for _, event := range events {
+		if event.Fields["reason"] != "invalid_state" || event.Fields["outcome"] != "denied" {
+			t.Fatalf("unexpected denied audit event: %+v", event)
+		}
+		if event.Severity != models.SeverityMedium {
+			t.Fatalf("denied audit severity = %q", event.Severity)
+		}
+		if event.Actor != "anonymous" {
+			t.Fatalf("denied audit actor = %q", event.Actor)
+		}
+	}
+}
+
+func TestOIDCDomainAndAutoProvisionDenials(t *testing.T) {
+	t.Run("domain not allowed", func(t *testing.T) {
+		env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
+			cfg.AllowedDomains = []string{"allowed.example"}
+		})
+		env.idp.setIdentity("user@evil.example", true)
+		browser := env.idp.browserClient()
+		resp, body := env.login(t, browser, "/")
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("domain denial status = %d, want 403: %s", resp.StatusCode, body)
+		}
+		events := env.auditEvents(t, "auth.sso.denied")
+		if len(events) == 0 {
+			t.Fatalf("expected auth.sso.denied audit event")
+		}
+		event := events[0]
+		if event.Fields["reason"] != "domain_not_allowed" {
+			t.Fatalf("denial reason = %q", event.Fields["reason"])
+		}
+		if event.Fields["email"] != "user@evil.example" || event.Fields["subject"] != "oidc-subject-123" {
+			t.Fatalf("denial event missing identity: %+v", event.Fields)
+		}
+	})
+
+	t.Run("auto provision disabled", func(t *testing.T) {
+		env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
+			cfg.AutoProvision = false
+		})
+		browser := env.idp.browserClient()
+		resp, body := env.login(t, browser, "/")
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("provision denial status = %d, want 403: %s", resp.StatusCode, body)
+		}
+		events := env.auditEvents(t, "auth.sso.denied")
+		if len(events) == 0 {
+			t.Fatalf("expected auth.sso.denied audit event")
+		}
+		if got := events[0].Fields["reason"]; got != "user_not_provisioned" {
+			t.Fatalf("denial reason = %q", got)
+		}
+	})
+}
+
+func TestOIDCDisablePasswordLogin(t *testing.T) {
+	env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
+		cfg.DisablePasswordLogin = true
+	})
+	client := oauthRegisterClient(t, env.testEnv, "http://127.0.0.1:9877/callback")
+	clientID := client["client_id"].(string)
+	_, challenge := oauthPKCE(t)
+	params := oidcAuthorizeParams(clientID, "http://127.0.0.1:9877/callback", "read", "state-disabled", challenge)
+	authorizePath := "/oauth/authorize?" + params.Encode()
+
+	browser := env.idp.browserClient()
+	resp, body := oauthGet(t, browser, env.server.URL+authorizePath)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authorize GET status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "Continue with Acme SSO") {
+		t.Fatalf("SSO-only page missing SSO button: %s", body)
+	}
+	if strings.Contains(body, `type="password"`) || strings.Contains(body, `name="password"`) {
+		t.Fatalf("SSO-only page still renders password form: %s", body)
+	}
+
+	loginForm := url.Values{}
+	for key, values := range params {
+		loginForm[key] = append([]string(nil), values...)
+	}
+	loginForm.Set("action", "login")
+	loginForm.Set("email", "sso@example.com")
+	loginForm.Set("password", "irrelevant")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", loginForm)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "Password login is disabled; use SSO.") {
+		t.Fatalf("password authorize status = %d: %s", resp.StatusCode, body)
+	}
+
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", url.Values{
+		"user_code": {"ABCD-EFGH"},
+		"decision":  {"approve"},
+	})
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "Password login is disabled; use SSO.") {
+		t.Fatalf("password device approve status = %d: %s", resp.StatusCode, body)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"email":    "sso@example.com",
+		"password": "irrelevant",
+	}, "", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("password api login status = %d, want 403", resp.StatusCode)
+	}
+	resp = env.request(http.MethodPost, "/api/v1/auth/setup", map[string]string{
+		"email":    "attacker@example.com",
+		"password": "password1234",
+	}, "", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("password api setup status = %d, want 403", resp.StatusCode)
+	}
+
+	resp, body = env.login(t, browser, authorizePath)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("SSO login status = %d: %s", resp.StatusCode, body)
+	}
+	resp, body = oauthGet(t, browser, env.server.URL+authorizePath)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Approve") {
+		t.Fatalf("consent after SSO status = %d: %s", resp.StatusCode, body)
+	}
+	form := url.Values{}
+	for key, values := range params {
+		form[key] = append([]string(nil), values...)
+	}
+	form.Set("csrf_token", oauthCSRF(t, body))
+	form.Set("decision", "approve")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", form)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("SSO session authorize approve status = %d: %s", resp.StatusCode, body)
+	}
+
+	_, rawDevice := env.rawRequest(http.MethodPost, "/oauth/device", map[string]any{
+		"client_id": clientID,
+		"scope":     "read",
+	}, "")
+	var device map[string]any
+	if err := json.Unmarshal(rawDevice, &device); err != nil {
+		t.Fatalf("decode device response: %v", err)
+	}
+	userCode, _ := device["user_code"].(string)
+	if userCode == "" {
+		t.Fatalf("device response missing user_code: %s", rawDevice)
+	}
+	deviceBrowser := env.idp.browserClient()
+	devicePath := "/oauth/device?user_code=" + url.QueryEscape(userCode)
+	resp, body = env.login(t, deviceBrowser, devicePath)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("device SSO login status = %d: %s", resp.StatusCode, body)
+	}
+	resp, body = oauthGet(t, deviceBrowser, env.server.URL+devicePath)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "sso@example.com") {
+		t.Fatalf("device page after SSO status = %d: %s", resp.StatusCode, body)
+	}
+	resp, body = oauthPostForm(t, deviceBrowser, env.server.URL+"/oauth/device/approve", url.Values{
+		"csrf_token": {oauthCSRF(t, body)},
+		"user_code":  {userCode},
+		"decision":   {"approve"},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Device approved") {
+		t.Fatalf("device approve after SSO status = %d: %s", resp.StatusCode, body)
+	}
+}
+
+func TestOIDCPasswordlessUserCannotUsePasswordLogin(t *testing.T) {
+	env := newOIDCTestEnv(t, nil)
+	browser := env.idp.browserClient()
+	resp, body := env.login(t, browser, "/")
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("SSO provision login status = %d: %s", resp.StatusCode, body)
+	}
+	resp = env.request(http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"email":    "sso@example.com",
+		"password": "not-the-password",
+	}, "", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("passwordless login status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestOIDCDiscoverySurfaceExposesNoSecrets(t *testing.T) {
+	env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
+		cfg.DisablePasswordLogin = true
+	})
+
+	rootResp, rootBody := oauthGet(t, env.client, env.server.URL+"/")
+	if rootResp.StatusCode != http.StatusOK {
+		t.Fatalf("root status = %d: %s", rootResp.StatusCode, rootBody)
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(rootBody), &root); err != nil {
+		t.Fatalf("decode root: %v: %s", err, rootBody)
+	}
+	if root["oidc_enabled"] != true || root["oidc_display_name"] != "Acme SSO" {
+		t.Fatalf("root OIDC fields = %+v", root)
+	}
+	endpoints, _ := root["endpoints"].(map[string]any)
+	if endpoints["oidc_login"] != "/auth/oidc/login" {
+		t.Fatalf("root endpoints missing oidc_login: %+v", endpoints)
+	}
+
+	healthResp, healthBody := oauthGet(t, env.client, env.server.URL+"/api/v1/health")
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d: %s", healthResp.StatusCode, healthBody)
+	}
+	var health map[string]any
+	if err := json.Unmarshal([]byte(healthBody), &health); err != nil {
+		t.Fatalf("decode health: %v: %s", err, healthBody)
+	}
+	if health["oidc_enabled"] != true || health["oidc_display_name"] != "Acme SSO" {
+		t.Fatalf("health OIDC fields = %+v", health)
+	}
+
+	statusResp, statusBody := oauthGet(t, env.client, env.server.URL+"/api/v1/auth/status")
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth status = %d: %s", statusResp.StatusCode, statusBody)
+	}
+	var status map[string]any
+	if err := json.Unmarshal([]byte(statusBody), &status); err != nil {
+		t.Fatalf("decode auth status: %v: %s", err, statusBody)
+	}
+	if status["oidc_enabled"] != true || status["oidc_display_name"] != "Acme SSO" || status["disable_password_login"] != true {
+		t.Fatalf("auth status OIDC fields = %+v", status)
+	}
+
+	for name, body := range map[string]string{"root": rootBody, "health": healthBody, "status": statusBody} {
+		if strings.Contains(body, "client_secret") || strings.Contains(body, oidcTestClientSecret) {
+			t.Fatalf("%s response leaked OIDC secrets: %s", name, body)
+		}
+	}
+}
+
+func TestOIDCRateLimitTiers(t *testing.T) {
+	for _, path := range []string{"/auth/oidc/login", "/auth/oidc/callback"} {
+		t.Run(path, func(t *testing.T) {
+			server := api.NewServer(api.Options{
+				Auth: auth.NewLocalAdminAuth(nil, "test-session-secret", false),
+				RateLimit: &api.RateLimitConfig{
+					Enabled: true,
+					Auth:    api.RateLimitTier{PerMinute: 1, Burst: 1},
+					Public:  api.RateLimitTier{PerMinute: 1000, Burst: 1000},
+				},
+			})
+			ts := httptest.NewServer(server.Handler())
+			t.Cleanup(ts.Close)
+
+			client := &http.Client{}
+			resp, body := oauthGet(t, client, ts.URL+path)
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s first status = %d: %s", path, resp.StatusCode, body)
+			}
+			resp, body = oauthGet(t, client, ts.URL+path)
+			if resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("%s second status = %d, want 429 (auth tier): %s", path, resp.StatusCode, body)
+			}
+		})
+	}
 }

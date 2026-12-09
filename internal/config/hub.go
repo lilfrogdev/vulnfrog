@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,6 +44,23 @@ type RateLimitConfig struct {
 	API            RateLimitTierConfig `yaml:"api"`
 }
 
+type OIDCConfig struct {
+	Enabled               bool              `yaml:"enabled"`
+	DisplayName           string            `yaml:"display_name"`
+	IssuerURL             string            `yaml:"issuer_url"`
+	ClientID              string            `yaml:"client_id"`
+	ClientSecret          string            `yaml:"client_secret"`
+	Scopes                []string          `yaml:"scopes"`
+	AllowedDomains        []string          `yaml:"allowed_domains"`
+	EmailVerifiedRequired bool              `yaml:"email_verified_required"`
+	GroupClaim            string            `yaml:"group_claim"`
+	GroupRoleMap          map[string]string `yaml:"group_role_map"`
+	DefaultRole           string            `yaml:"default_role"`
+	AutoProvision         bool              `yaml:"auto_provision"`
+	DisablePasswordLogin  bool              `yaml:"disable_password_login"`
+	AllowInsecureHTTP     bool              `yaml:"allow_insecure_http"`
+}
+
 type HubConfig struct {
 	ListenAddr        string            `yaml:"listen_addr"`
 	BaseURL           string            `yaml:"base_url"`
@@ -57,6 +77,7 @@ type HubConfig struct {
 	LogStore          LogStoreConfig    `yaml:"log_store"`
 	Declarative       DeclarativeConfig `yaml:"declarative"`
 	RateLimit         RateLimitConfig   `yaml:"rate_limit"`
+	OIDC              OIDCConfig        `yaml:"oidc"`
 }
 
 type hubYAML struct {
@@ -75,6 +96,7 @@ type hubYAML struct {
 	LogStore          *logStoreYAML     `yaml:"log_store"`
 	Declarative       DeclarativeConfig `yaml:"declarative"`
 	RateLimit         *rateLimitYAML    `yaml:"rate_limit"`
+	OIDC              *oidcYAML         `yaml:"oidc"`
 }
 
 type rateLimitYAML struct {
@@ -91,6 +113,23 @@ type rateLimitYAML struct {
 type rateLimitTierYAML struct {
 	PerMinute *int `yaml:"per_minute"`
 	Burst     *int `yaml:"burst"`
+}
+
+type oidcYAML struct {
+	Enabled               *bool             `yaml:"enabled"`
+	DisplayName           string            `yaml:"display_name"`
+	IssuerURL             string            `yaml:"issuer_url"`
+	ClientID              string            `yaml:"client_id"`
+	ClientSecret          string            `yaml:"client_secret"`
+	Scopes                *[]string         `yaml:"scopes"`
+	AllowedDomains        *[]string         `yaml:"allowed_domains"`
+	EmailVerifiedRequired *bool             `yaml:"email_verified_required"`
+	GroupClaim            string            `yaml:"group_claim"`
+	GroupRoleMap          map[string]string `yaml:"group_role_map"`
+	DefaultRole           string            `yaml:"default_role"`
+	AutoProvision         *bool             `yaml:"auto_provision"`
+	DisablePasswordLogin  *bool             `yaml:"disable_password_login"`
+	AllowInsecureHTTP     *bool             `yaml:"allow_insecure_http"`
 }
 
 type logStoreYAML struct {
@@ -128,6 +167,12 @@ func DefaultHubConfig() HubConfig {
 			Agent:      RateLimitTierConfig{PerMinute: 300, Burst: 60},
 			API:        RateLimitTierConfig{PerMinute: 240, Burst: 80},
 		},
+		OIDC: OIDCConfig{
+			DisplayName:           "SSO",
+			Scopes:                []string{"openid", "email", "profile"},
+			EmailVerifiedRequired: true,
+			AutoProvision:         true,
+		},
 	}
 }
 
@@ -164,6 +209,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	}
 	expandHubConfig(&cfg)
 	applyHubEnv(&cfg)
+	if err := ValidateOIDCConfig(&cfg.OIDC); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -210,8 +258,59 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) {
 	if src.RateLimit != nil {
 		mergeRateLimit(dst, *src.RateLimit)
 	}
+	if src.OIDC != nil {
+		mergeOIDC(&dst.OIDC, *src.OIDC)
+	}
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
+	}
+}
+
+func mergeOIDC(dst *OIDCConfig, src oidcYAML) {
+	if src.Enabled != nil {
+		dst.Enabled = *src.Enabled
+	}
+	if src.DisplayName != "" {
+		dst.DisplayName = src.DisplayName
+	}
+	if src.IssuerURL != "" {
+		dst.IssuerURL = src.IssuerURL
+	}
+	if src.ClientID != "" {
+		dst.ClientID = src.ClientID
+	}
+	if src.ClientSecret != "" {
+		dst.ClientSecret = src.ClientSecret
+	}
+	if src.Scopes != nil {
+		dst.Scopes = append([]string(nil), (*src.Scopes)...)
+	}
+	if src.AllowedDomains != nil {
+		dst.AllowedDomains = append([]string(nil), (*src.AllowedDomains)...)
+	}
+	if src.EmailVerifiedRequired != nil {
+		dst.EmailVerifiedRequired = *src.EmailVerifiedRequired
+	}
+	if src.GroupClaim != "" {
+		dst.GroupClaim = src.GroupClaim
+	}
+	if src.GroupRoleMap != nil {
+		dst.GroupRoleMap = make(map[string]string, len(src.GroupRoleMap))
+		for k, v := range src.GroupRoleMap {
+			dst.GroupRoleMap[k] = v
+		}
+	}
+	if src.DefaultRole != "" {
+		dst.DefaultRole = src.DefaultRole
+	}
+	if src.AutoProvision != nil {
+		dst.AutoProvision = *src.AutoProvision
+	}
+	if src.DisablePasswordLogin != nil {
+		dst.DisablePasswordLogin = *src.DisablePasswordLogin
+	}
+	if src.AllowInsecureHTTP != nil {
+		dst.AllowInsecureHTTP = *src.AllowInsecureHTTP
 	}
 }
 
@@ -318,6 +417,22 @@ func expandHubConfig(cfg *HubConfig) {
 
 	for i := range cfg.RateLimit.TrustedProxies {
 		cfg.RateLimit.TrustedProxies[i] = ExpandEnvVars(cfg.RateLimit.TrustedProxies[i])
+	}
+
+	cfg.OIDC.DisplayName = ExpandEnvVars(cfg.OIDC.DisplayName)
+	cfg.OIDC.IssuerURL = ExpandEnvVars(cfg.OIDC.IssuerURL)
+	cfg.OIDC.ClientID = ExpandEnvVars(cfg.OIDC.ClientID)
+	cfg.OIDC.ClientSecret = ExpandEnvVars(cfg.OIDC.ClientSecret)
+	cfg.OIDC.GroupClaim = ExpandEnvVars(cfg.OIDC.GroupClaim)
+	cfg.OIDC.DefaultRole = ExpandEnvVars(cfg.OIDC.DefaultRole)
+	for i := range cfg.OIDC.Scopes {
+		cfg.OIDC.Scopes[i] = ExpandEnvVars(cfg.OIDC.Scopes[i])
+	}
+	for i := range cfg.OIDC.AllowedDomains {
+		cfg.OIDC.AllowedDomains[i] = ExpandEnvVars(cfg.OIDC.AllowedDomains[i])
+	}
+	for group, role := range cfg.OIDC.GroupRoleMap {
+		cfg.OIDC.GroupRoleMap[group] = ExpandEnvVars(role)
 	}
 
 	expandDeclarative(&cfg.Declarative)
@@ -427,6 +542,91 @@ func applyHubEnv(cfg *HubConfig) {
 	applyRateLimitTierEnv(&cfg.RateLimit.Public, "PUBLIC")
 	applyRateLimitTierEnv(&cfg.RateLimit.Agent, "AGENT")
 	applyRateLimitTierEnv(&cfg.RateLimit.API, "API")
+	applyOIDCEnv(&cfg.OIDC)
+}
+
+func applyOIDCEnv(cfg *OIDCConfig) {
+	if v := os.Getenv("VULNFROG_OIDC_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Enabled = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_OIDC_DISPLAY_NAME"); v != "" {
+		cfg.DisplayName = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_ISSUER_URL"); v != "" {
+		cfg.IssuerURL = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_CLIENT_ID"); v != "" {
+		cfg.ClientID = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_CLIENT_SECRET"); v != "" {
+		cfg.ClientSecret = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_SCOPES"); v != "" {
+		cfg.Scopes = splitCommaList(v)
+	}
+	if v := os.Getenv("VULNFROG_OIDC_ALLOWED_DOMAINS"); v != "" {
+		cfg.AllowedDomains = splitCommaList(v)
+	}
+	if v := os.Getenv("VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.EmailVerifiedRequired = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_OIDC_GROUP_CLAIM"); v != "" {
+		cfg.GroupClaim = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_GROUP_ROLE_MAP"); v != "" {
+		if m, ok := parseGroupRoleMap(v); ok {
+			cfg.GroupRoleMap = m
+		}
+	}
+	if v := os.Getenv("VULNFROG_OIDC_DEFAULT_ROLE"); v != "" {
+		cfg.DefaultRole = v
+	}
+	if v := os.Getenv("VULNFROG_OIDC_AUTO_PROVISION"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.AutoProvision = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.DisablePasswordLogin = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_OIDC_ALLOW_INSECURE_HTTP"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.AllowInsecureHTTP = b
+		}
+	}
+}
+
+func parseGroupRoleMap(raw string) (map[string]string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var out map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+	out := make(map[string]string)
+	for _, pair := range splitCommaList(trimmed) {
+		group, role, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		group = strings.TrimSpace(group)
+		role = strings.TrimSpace(role)
+		if group != "" && role != "" {
+			out[group] = role
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 func applyRateLimitTierEnv(tier *RateLimitTierConfig, prefix string) {
@@ -451,4 +651,119 @@ func splitCommaList(raw string) []string {
 		}
 	}
 	return out
+}
+
+var oidcRoles = map[string]struct{}{
+	"admin":    {},
+	"operator": {},
+	"member":   {},
+	"viewer":   {},
+}
+
+func ValidateOIDCConfig(cfg *OIDCConfig) error {
+	cfg.DisplayName = strings.TrimSpace(cfg.DisplayName)
+	if cfg.DisplayName == "" {
+		cfg.DisplayName = "SSO"
+	}
+	cfg.IssuerURL = strings.TrimSpace(cfg.IssuerURL)
+	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
+	cfg.GroupClaim = strings.TrimSpace(cfg.GroupClaim)
+	cfg.DefaultRole = strings.ToLower(strings.TrimSpace(cfg.DefaultRole))
+
+	var domains []string
+	for _, domain := range cfg.AllowedDomains {
+		domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "@"))
+		if domain == "" {
+			continue
+		}
+		if strings.ContainsAny(domain, " \t\r\n/:@*") || strings.HasPrefix(domain, ".") {
+			return fmt.Errorf("oidc: invalid allowed_domains entry %q", domain)
+		}
+		domains = append(domains, domain)
+	}
+	cfg.AllowedDomains = domains
+
+	scopes := make([]string, 0, len(cfg.Scopes))
+	for _, scope := range cfg.Scopes {
+		if scope = strings.TrimSpace(scope); scope != "" {
+			scopes = append(scopes, scope)
+		}
+	}
+	defaultScopes := len(scopes) == 0
+	if defaultScopes {
+		scopes = []string{"openid", "email", "profile"}
+	}
+	if strings.EqualFold(cfg.GroupClaim, "groups") && (defaultScopes || isDefaultOIDCScopes(scopes)) && !containsFold(scopes, "groups") {
+		scopes = append(scopes, "groups")
+	}
+	if cfg.Enabled && !containsFold(scopes, "openid") {
+		scopes = append([]string{"openid"}, scopes...)
+	}
+	cfg.Scopes = scopes
+
+	if cfg.DefaultRole != "" {
+		if _, ok := oidcRoles[cfg.DefaultRole]; !ok {
+			return fmt.Errorf("oidc: invalid default_role %q", cfg.DefaultRole)
+		}
+	}
+
+	if cfg.GroupRoleMap != nil {
+		normalized := make(map[string]string, len(cfg.GroupRoleMap))
+		for group, role := range cfg.GroupRoleMap {
+			group = strings.TrimSpace(group)
+			role = strings.ToLower(strings.TrimSpace(role))
+			if group == "" {
+				return errors.New("oidc: group_role_map contains an empty group name")
+			}
+			if _, ok := oidcRoles[role]; !ok {
+				return fmt.Errorf("oidc: invalid role %q for group %q in group_role_map", role, group)
+			}
+			normalized[group] = role
+		}
+		cfg.GroupRoleMap = normalized
+	}
+
+	if cfg.DisablePasswordLogin && !cfg.Enabled {
+		return errors.New("oidc: disable_password_login requires oidc.enabled")
+	}
+
+	if !cfg.Enabled {
+		return nil
+	}
+
+	if cfg.IssuerURL == "" {
+		return errors.New("oidc: issuer_url is required when oidc.enabled")
+	}
+	issuer, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(cfg.IssuerURL)
+	if err != nil {
+		return fmt.Errorf("oidc: invalid issuer_url: %w", err)
+	}
+	if strings.EqualFold(issuer.Scheme, "http") && !cfg.AllowInsecureHTTP && !netutil.IsLoopbackHost(issuer.Hostname()) {
+		return errors.New("oidc: issuer_url must use https unless the host is loopback or oidc.allow_insecure_http is set")
+	}
+	if cfg.ClientID == "" {
+		return errors.New("oidc: client_id is required when oidc.enabled")
+	}
+	return nil
+}
+
+func isDefaultOIDCScopes(scopes []string) bool {
+	if len(scopes) != 3 {
+		return false
+	}
+	for i, want := range []string{"openid", "email", "profile"} {
+		if !strings.EqualFold(scopes[i], want) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFold(values []string, want string) bool {
+	for _, value := range values {
+		if strings.EqualFold(value, want) {
+			return true
+		}
+	}
+	return false
 }

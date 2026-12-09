@@ -122,6 +122,9 @@ type User struct {
 	Email        string    `json:"email"`
 	PasswordHash string    `json:"-"`
 	Role         string    `json:"role"`
+	AuthProvider string    `json:"auth_provider,omitempty"`
+	OIDCIssuer   string    `json:"oidc_issuer,omitempty"`
+	OIDCSubject  string    `json:"oidc_subject,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 

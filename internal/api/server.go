@@ -42,6 +42,7 @@ type Options struct {
 	Wakeups          *wakeups.Dispatcher
 	RateLimit        *RateLimitConfig
 	DisableRateLimit bool
+	OIDC             *auth.OIDCClient
 }
 
 type Server struct {
@@ -60,6 +61,10 @@ type Server struct {
 	behavioral       *ebpf.BehavioralEngine
 	bgWG             sync.WaitGroup
 	rateLimiter      *rateLimiter
+	oidc             *auth.OIDCClient
+
+	oidcMu     sync.Mutex
+	oidcUsedTx map[string]time.Time
 }
 
 func NewServer(opts Options) *Server {
@@ -98,6 +103,7 @@ func NewServer(opts Options) *Server {
 		mcpHandler:       opts.MCPHandler,
 		wakeups:          opts.Wakeups,
 		behavioral:       ebpf.NewBehavioralEngine(),
+		oidc:             opts.OIDC,
 	}
 	if !opts.DisableRateLimit {
 		cfg := DefaultRateLimitConfig()
@@ -331,20 +337,27 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"name":       "vulnfrog-server",
-		"version":    version.Version,
-		"mode":       "headless",
-		"fips_build": version.IsFIPS(),
-		"endpoints": map[string]string{
-			"health":  "/api/v1/health",
-			"api":     "/api/v1",
-			"mcp":     "/mcp",
-			"install": "/install.sh",
-			"oauth":   "/.well-known/oauth-authorization-server",
-		},
-		"docs": "https://github.com/lilfrogdev/vulnfrog",
-	})
+	endpoints := map[string]string{
+		"health":  "/api/v1/health",
+		"api":     "/api/v1",
+		"mcp":     "/mcp",
+		"install": "/install.sh",
+		"oauth":   "/.well-known/oauth-authorization-server",
+	}
+	response := map[string]any{
+		"name":         "vulnfrog-server",
+		"version":      version.Version,
+		"mode":         "headless",
+		"fips_build":   version.IsFIPS(),
+		"endpoints":    endpoints,
+		"docs":         "https://github.com/lilfrogdev/vulnfrog",
+		"oidc_enabled": s.oidc != nil,
+	}
+	if s.oidc != nil {
+		endpoints["oidc_login"] = "/auth/oidc/login"
+		response["oidc_display_name"] = s.oidc.DisplayName()
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

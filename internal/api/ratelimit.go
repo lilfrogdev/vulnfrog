@@ -115,7 +115,8 @@ func classifyRateLimitTier(r *http.Request) string {
 	switch {
 	case path == "/api/v1/auth/login", path == "/api/v1/auth/setup",
 		path == "/oauth/token", path == "/oauth/register", path == "/oauth/device/verify",
-		path == "/oauth/device/approve", path == "/api/v1/invites/accept":
+		path == "/oauth/device/approve", path == "/api/v1/invites/accept",
+		path == "/auth/oidc/login", path == "/auth/oidc/callback":
 		return "auth"
 	case path == "/oauth/authorize" && method == http.MethodPost:
 		return "auth"

@@ -1091,6 +1091,41 @@ func TestFleetCommands(t *testing.T) {
 	requireContains(t, out, "100.64.0.0/10")
 }
 
+func TestDoctorReportsOIDCStatus(t *testing.T) {
+	hub := newTestHub(t)
+	hub.health.OIDCEnabled = true
+	hub.health.OIDCDisplayName = "Okta"
+
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"doctor"}, base...)
+	code, out, _ := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "sso: Okta")
+	requireNotContains(t, out, "test-key")
+
+	args = append([]string{"doctor", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"oidc_enabled": true`)
+	requireContains(t, out, `"oidc_display_name": "Okta"`)
+	requireNotContains(t, out, "test-key")
+
+	args = append([]string{"doctor", "--bundle"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "- sso: enabled (Okta)")
+	requireNotContains(t, out, "test-key")
+
+	hub.health.OIDCEnabled = false
+	hub.health.OIDCDisplayName = ""
+	code, out, _ = h.run(append([]string{"doctor", "--bundle"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "- sso: disabled")
+}
+
 func TestReadPasswordPrompt(t *testing.T) {
 	cases := []struct {
 		name string

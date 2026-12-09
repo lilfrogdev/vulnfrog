@@ -1,12 +1,12 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1 or a scoped API key, using the built-in onboarding prompts and host asset tags. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes, read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1, OIDC single sign-on, or a scoped API key, using the built-in onboarding prompts and host asset tags. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes (including `auth.sso.login` / `auth.sso.denied` SSO events), read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; verify OIDC SSO state with `vulnfrog doctor`; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
 
-Vulnfrog is a self-hosted Linux server security posture platform with OAuth 2.1
-and multi-workspace RBAC. Monitored hosts run a
+Vulnfrog is a self-hosted Linux server security posture platform with OAuth 2.1,
+optional OIDC single sign-on, and multi-workspace RBAC. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
 active services, running processes, TLS certificates, compliance posture
@@ -39,6 +39,12 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
+- **OIDC SSO (v0.10.3).** If the server has `server.oidc` enabled, the same
+  consent and device pages also show a **Continue with \<DisplayName\>** button.
+  SSO minted tokens use the same OAuth 2.1 flows, workspace pinning, and RBAC
+  intersection as password login; no client-side change is needed. The CLI's
+  `vulnfrog login` picks the button up automatically, and `vulnfrog doctor`
+  reports whether SSO is enabled and the configured display name.
 - **API-key fallback.** Mint a scoped key with `vulnfrog server init` or
   `vulnfrog server key create --name <name> --scopes read,write` and send
   `Authorization: Bearer <API_KEY>`. `--scopes` accepts legacy scopes (`read`,
@@ -164,6 +170,8 @@ vulnfrog crypto
 vulnfrog crypto --tag env=prod --json
 vulnfrog crypto --host prod-api-1 --json
 vulnfrog audit --action policy.update --limit 50
+vulnfrog audit --action auth.sso.login --since 24h
+vulnfrog audit --action auth.sso.denied --since 24h
 vulnfrog policy get
 vulnfrog policy set --default-triage-prompt "Investigate {{rule_id}} on {{host}}" \
   --canary-path /etc/vulnfrog/canary-creds.txt
@@ -208,6 +216,42 @@ or approve the device code headlessly on the server with
 `vulnfrog server auth approve <USER-CODE>`. Use the CLI for a fast human-readable
 view or scripted evidence collection; the MCP tools below expose the same posture
 model to agents.
+
+## OIDC SSO
+
+Vulnfrog v0.10.3 adds pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
+dependencies, no SAML, FIPS 140-3 compatible) for `vulnfrog login` and MCP OAuth.
+It works with Okta, Microsoft Entra ID, Google Workspace, Keycloak, Authentik,
+and any compliant provider.
+
+- **Endpoints.** Authorization starts at `<base_url>/auth/oidc/login`; register
+  `<base_url>/auth/oidc/callback` with the provider. The flow uses PKCE `S256`
+  plus `state` and `nonce`.
+- **Automatic UI.** The device page opened by `vulnfrog login` (device flow on
+  `/oauth/device`) and the MCP consent page (`/oauth/authorize`) show
+  **Continue with \<DisplayName\>** when `oidc.enabled: true`; no CLI flags or
+  client config change. Headless approval with
+  `vulnfrog server auth approve <USER-CODE>` still works.
+- **Access policy.** `email_verified_required` defaults to `true`;
+  `allowed_domains` restricts verified email domains; `group_role_map` grants the
+  strongest matching role (`admin` > `operator` > `viewer`, with `operator`
+  mapping to workspace `member`); `default_role` is fail-closed when empty;
+  `auto_provision` creates users JIT and links them by `(oidc_issuer,
+  oidc_subject)` so email renames or a second IdP cannot take over an account.
+- **Password login.** `disable_password_login` disables interactive password
+  login (HTTP `403`) but preserves API keys and local CLI/bootstrap recovery.
+- **Audit.** `auth.sso.login` and `auth.sso.denied` are secret-free audit events
+  in the external log store. Query them with `vulnfrog audit --action
+  auth.sso.login` / `--action auth.sso.denied`, or `query_audit_log`. SSO does
+  not add MCP tools: the surface remains exactly 35 tools.
+- **Visibility.** `vulnfrog doctor` reports SSO enablement and the configured
+  display name; `vulnfrog doctor --bundle` redacts the OIDC client secret.
+
+Server config lives under `server.oidc` in `server.yaml`, with
+`VULNFROG_OIDC_*` environment overrides (`ENABLED`, `DISPLAY_NAME`,
+`ISSUER_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPES`, `ALLOWED_DOMAINS`,
+`EMAIL_VERIFIED_REQUIRED`, `GROUP_CLAIM`, `GROUP_ROLE_MAP`, `DEFAULT_ROLE`,
+`AUTO_PROVISION`, `DISABLE_PASSWORD_LOGIN`, `ALLOW_INSECURE_HTTP`).
 
 ## Operating rules
 
@@ -497,13 +541,17 @@ suppressed a finding.
 1. Call `query_audit_log` with `action`, `actor`, `query`, `since`, or `limit`.
    Events carry `source: "audit"`, `category` (action), `actor`, `message`, and
    `fields` (`actor_type`, `actor_id`, `transport`, `resource_type`,
-   `resource_id`, `outcome`).
-2. Separate `transport: "rest"` (human/CLI), `transport: "mcp"` (AI agent), and
-   `transport: "declarative"` (IaC reconciliation) to attribute changes.
+   `resource_id`, `outcome`). SSO attempts appear as `auth.sso.login` and
+   `auth.sso.denied` with no tokens, codes, assertions, or secrets.
+2. Separate `transport: "rest"` (human/CLI), `transport: "mcp"` (AI agent),
+   `transport: "declarative"` (IaC reconciliation), and `transport: "oidc"`
+   (SSO login) to attribute changes.
 3. Audit events live in the external log store, never SQLite. If the query is
    empty, say retention or collection may exclude the window; do not assert that
    no action occurred.
 4. Use `vulnfrog audit` for the terminal view and `GET /api/v1/audit` for scripts.
+   For SSO investigations, filter `--action auth.sso.login` for success and
+   `--action auth.sso.denied` for domain, verification, or role-policy rejections.
 
 ## Security logs, runtime detection & file integrity
 

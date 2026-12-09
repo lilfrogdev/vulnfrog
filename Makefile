@@ -6,7 +6,7 @@ PKG       := github.com/lilfrogdev/vulnfrog
 CLI_CMD   ?= ./cmd/vulnfrog
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.10.2})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.10.3})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 

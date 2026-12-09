@@ -152,6 +152,31 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		cfg.LogStore.RetentionDays = *logRetentionDays
 	}
 
+	var oidcClient *auth.OIDCClient
+	if cfg.OIDC.Enabled {
+		oidcClient, err = auth.NewOIDCClient(auth.OIDCConfig{
+			DisplayName:           cfg.OIDC.DisplayName,
+			IssuerURL:             cfg.OIDC.IssuerURL,
+			ClientID:              cfg.OIDC.ClientID,
+			ClientSecret:          cfg.OIDC.ClientSecret,
+			Scopes:                cfg.OIDC.Scopes,
+			AllowedDomains:        cfg.OIDC.AllowedDomains,
+			EmailVerifiedRequired: cfg.OIDC.EmailVerifiedRequired,
+			GroupClaim:            cfg.OIDC.GroupClaim,
+			GroupRoleMap:          cfg.OIDC.GroupRoleMap,
+			DefaultRole:           cfg.OIDC.DefaultRole,
+			AutoProvision:         cfg.OIDC.AutoProvision,
+			DisablePasswordLogin:  cfg.OIDC.DisablePasswordLogin,
+			AllowInsecureHTTP:     cfg.OIDC.AllowInsecureHTTP,
+		})
+		if err != nil {
+			log.Printf("configure OIDC SSO: %v", err)
+			return 1
+		}
+		log.Printf("OIDC SSO enabled (provider=%s, issuer=%s, disable_password_login=%t)",
+			oidcClient.DisplayName(), oidcClient.IssuerURL(), oidcClient.DisablePasswordLogin())
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -286,6 +311,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		MCPHandler:       mcpSrv,
 		Wakeups:          wakeupDispatcher,
 		RateLimit:        hubRateLimitConfig(cfg.RateLimit),
+		OIDC:             oidcClient,
 	})
 
 	srv := &http.Server{

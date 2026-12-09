@@ -1258,6 +1258,8 @@ func db01Host(now time.Time) hostPlan {
 
 func demoDriftedAgentVersion() string {
 	switch version.Version {
+	case "0.10.3":
+		return "0.10.2"
 	case "0.10.2":
 		return "0.10.1"
 	case "0.10.1":
@@ -1265,7 +1267,7 @@ func demoDriftedAgentVersion() string {
 	case "0.10.0":
 		return "0.9.0"
 	default:
-		return "0.10.1"
+		return "0.10.2"
 	}
 }
 

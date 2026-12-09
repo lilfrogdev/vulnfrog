@@ -15,12 +15,16 @@ const (
 )
 
 type oauthLoginView struct {
-	Title        string
-	ClientName   string
-	Email        string
-	Error        string
-	HiddenFields []oauthHiddenField
-	CSRFToken    string
+	Title                string
+	ClientName           string
+	Email                string
+	Error                string
+	HiddenFields         []oauthHiddenField
+	CSRFToken            string
+	OIDCEnabled          bool
+	OIDCDisplayName      string
+	OIDCLoginURL         string
+	DisablePasswordLogin bool
 }
 
 type oauthConsentView struct {
@@ -35,14 +39,18 @@ type oauthConsentView struct {
 }
 
 type oauthDeviceView struct {
-	Title      string
-	UserCode   string
-	Email      string
-	Error      string
-	Scope      string
-	LoggedIn   bool
-	Workspaces []oauthWorkspaceOption
-	CSRFToken  string
+	Title                string
+	UserCode             string
+	Email                string
+	Error                string
+	Scope                string
+	LoggedIn             bool
+	Workspaces           []oauthWorkspaceOption
+	CSRFToken            string
+	OIDCEnabled          bool
+	OIDCDisplayName      string
+	OIDCLoginURL         string
+	DisablePasswordLogin bool
 }
 
 type oauthInviteView struct {
@@ -105,6 +113,9 @@ button{flex:1;padding:11px 14px;border-radius:9px;border:1px solid transparent;f
 button.primary{background:var(--accent);color:var(--accent-fg)}
 button.ghost{background:transparent;border-color:var(--border);color:inherit}
 button:hover{opacity:.92}
+.btn-sso{display:block;width:100%;padding:11px 14px;border-radius:9px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
+.btn-sso:hover{opacity:.92}
+.divider{margin:18px 0;border:0;border-top:1px solid var(--border)}
 pre.detail{margin:18px 0 0;padding:12px 14px;border-radius:9px;border:1px solid var(--border);background:var(--bg);font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 .hint{color:var(--muted);font-size:13px;margin-top:-4px}
 </style>`
@@ -126,6 +137,9 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   <h1>Sign in to Vulnfrog</h1>
   <p class="muted"><strong>{{.ClientName}}</strong> wants to access your Vulnfrog account.</p>
   {{if .Error}}<div class="banner" role="alert">{{.Error}}</div>{{end}}
+  {{if .OIDCEnabled}}<a class="btn-sso" href="{{.OIDCLoginURL}}">Continue with {{.OIDCDisplayName}}</a>{{end}}
+  {{if not .DisablePasswordLogin}}
+  {{if .OIDCEnabled}}<hr class="divider">{{end}}
   <form method="post">
     {{range .HiddenFields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
     {{end}}<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -134,6 +148,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
     <div class="actions"><button class="primary" type="submit">Continue</button></div>
   </form>
+  {{end}}
 </main>
 </body>
 </html>
@@ -170,6 +185,9 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   <p class="muted">Enter the code shown in your terminal to connect this device.</p>
   {{if .Error}}<div class="banner" role="alert">{{.Error}}</div>{{end}}
   <p>Requested access: <span class="chip">{{.Scope}}</span></p>
+  {{if not .LoggedIn}}{{if .OIDCEnabled}}<a class="btn-sso" href="{{.OIDCLoginURL}}">Continue with {{.OIDCDisplayName}}</a>{{end}}{{end}}
+  {{if or .LoggedIn (not .DisablePasswordLogin)}}
+  {{if and .OIDCEnabled (not .LoggedIn)}}<hr class="divider">{{end}}
   <form method="post" action="/oauth/device/approve">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <label>Code<input name="user_code" value="{{.UserCode}}" placeholder="XXXX-XXXX" required autocapitalize="characters" spellcheck="false" autofocus></label>
@@ -186,6 +204,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
   </form>
+  {{end}}
 </main>
 </body>
 </html>

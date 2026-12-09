@@ -64,15 +64,17 @@ type doctorRateLimitInfo struct {
 }
 
 type doctorServerInfo struct {
-	URL        string               `json:"url"`
-	Version    string               `json:"version,omitempty"`
-	Mode       string               `json:"mode,omitempty"`
-	LogDriver  string               `json:"log_driver,omitempty"`
-	FIPSBuild  bool                 `json:"fips_build"`
-	DemoMode   bool                 `json:"demo_mode"`
-	AirgapMode bool                 `json:"airgap_mode"`
-	TLS        *doctorTLSInfo       `json:"tls,omitempty"`
-	RateLimit  *doctorRateLimitInfo `json:"rate_limit,omitempty"`
+	URL             string               `json:"url"`
+	Version         string               `json:"version,omitempty"`
+	Mode            string               `json:"mode,omitempty"`
+	LogDriver       string               `json:"log_driver,omitempty"`
+	FIPSBuild       bool                 `json:"fips_build"`
+	DemoMode        bool                 `json:"demo_mode"`
+	AirgapMode      bool                 `json:"airgap_mode"`
+	OIDCEnabled     bool                 `json:"oidc_enabled,omitempty"`
+	OIDCDisplayName string               `json:"oidc_display_name,omitempty"`
+	TLS             *doctorTLSInfo       `json:"tls,omitempty"`
+	RateLimit       *doctorRateLimitInfo `json:"rate_limit,omitempty"`
 }
 
 type doctorAuthInfo struct {
@@ -188,7 +190,7 @@ func (a *cliApp) doctorConfigCheck(g globalFlags, r *doctorReport) CLIConfig {
 	if err != nil {
 		check.Status = "fail"
 		check.Summary = "cannot resolve config path"
-		check.Detail = err.Error()
+		check.Detail = redactURLCredentials(err.Error())
 		check.Hint = "set XDG_CONFIG_HOME or HOME so Vulnfrog can locate its config"
 		r.Checks = append(r.Checks, check)
 		return CLIConfig{}
@@ -213,7 +215,7 @@ func (a *cliApp) doctorConfigCheck(g globalFlags, r *doctorReport) CLIConfig {
 	if resolveErr != nil {
 		check.Status = "fail"
 		check.Summary = "cannot load CLI config"
-		check.Detail = resolveErr.Error()
+		check.Detail = redactURLCredentials(resolveErr.Error())
 		check.Hint = fmt.Sprintf("fix or remove %s", path)
 		r.Checks = append(r.Checks, check)
 		return CLIConfig{}
@@ -316,7 +318,7 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	if err := json.Unmarshal(body, &health); err != nil {
 		check.Status = "fail"
 		check.Summary = "server returned an invalid health payload"
-		check.Detail = err.Error()
+		check.Detail = redactURLCredentials(err.Error())
 		r.Checks = append(r.Checks, check)
 		return false, HealthResponse{}
 	}
@@ -327,6 +329,8 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.FIPSBuild = health.FIPSBuild
 	info.DemoMode = health.DemoMode
 	info.AirgapMode = health.AirgapMode
+	info.OIDCEnabled = health.OIDCEnabled
+	info.OIDCDisplayName = health.OIDCDisplayName
 	info.RateLimit = &doctorRateLimitInfo{
 		Limit:     strings.TrimSpace(resp.Header.Get("X-RateLimit-Limit")),
 		Remaining: strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")),
@@ -359,6 +363,9 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 	if health.AirgapMode {
 		details = append(details, "airgap_mode: true")
+	}
+	if health.OIDCEnabled {
+		details = append(details, fmt.Sprintf("sso: %s", valueOrDash(health.OIDCDisplayName)))
 	}
 	if rl := info.RateLimit; rl != nil && (rl.Limit != "" || rl.Remaining != "" || rl.Reset != "") {
 		rlText := fmt.Sprintf("rate limit: %s/%s remaining", valueOrDash(rl.Remaining), valueOrDash(rl.Limit))
@@ -453,7 +460,7 @@ func (a *cliApp) doctorFleetCheck(client *hubClient, health HealthResponse, r *d
 	if err != nil {
 		check.Status = "warn"
 		check.Summary = "cannot load the fleet overview"
-		check.Detail = err.Error()
+		check.Detail = redactURLCredentials(err.Error())
 		check.Hint = "ensure the credential has host read permission"
 		r.Checks = append(r.Checks, check)
 		return
@@ -605,6 +612,11 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		fmt.Fprintf(w, "- fips_build: %t\n", report.Server.FIPSBuild)
 		fmt.Fprintf(w, "- demo_mode: %t\n", report.Server.DemoMode)
 		fmt.Fprintf(w, "- airgap_mode: %t\n", report.Server.AirgapMode)
+		if report.Server.OIDCEnabled {
+			fmt.Fprintf(w, "- sso: enabled (%s)\n", valueOrDash(report.Server.OIDCDisplayName))
+		} else {
+			fmt.Fprintln(w, "- sso: disabled")
+		}
 		if tlsInfo := report.Server.TLS; tlsInfo != nil {
 			fmt.Fprintf(w, "- tls: %s (%s, PQC=%t)\n", tlsInfo.Version, tlsInfo.Curve, tlsInfo.PQC)
 		} else {

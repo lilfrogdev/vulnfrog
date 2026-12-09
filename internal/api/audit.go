@@ -70,6 +70,68 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 	}
 }
 
+// recordSSOAudit appends one OIDC SSO audit event; callers must never pass secrets.
+func (s *Server) recordSSOAudit(ctx context.Context, workspaceID, action, outcome, email, userID, role, issuer, subject, reason string, provisioned bool) {
+	if s.logStore == nil {
+		return
+	}
+	severity := models.SeverityInfo
+	actor := strings.TrimSpace(email)
+	actorType := "user"
+	if actor == "" {
+		actor = "anonymous"
+		actorType = "anonymous"
+	}
+	if action == "auth.sso.denied" || outcome == "denied" || outcome == "failure" {
+		severity = models.SeverityMedium
+	}
+	fields := map[string]string{
+		"actor_type": actorType,
+		"actor_id":   userID,
+		"transport":  "oidc",
+		"outcome":    outcome,
+		"issuer":     issuer,
+	}
+	if strings.TrimSpace(email) != "" {
+		fields["email"] = email
+	}
+	if strings.TrimSpace(role) != "" {
+		fields["role"] = role
+	}
+	if strings.TrimSpace(subject) != "" {
+		fields["subject"] = subject
+	}
+	if strings.TrimSpace(reason) != "" {
+		fields["reason"] = reason
+	}
+	if provisioned {
+		fields["provisioned"] = "true"
+	}
+	message := "OIDC SSO login succeeded"
+	if action == "auth.sso.denied" {
+		message = "OIDC SSO login denied"
+		if strings.TrimSpace(reason) != "" {
+			message += ": " + reason
+		}
+	}
+	event := models.SecurityLogEvent{
+		ID:          id.New("aud"),
+		WorkspaceID: workspaceID,
+		Hostname:    "server",
+		Timestamp:   time.Now().UTC(),
+		Source:      "audit",
+		Category:    action,
+		Severity:    severity,
+		Actor:       actor,
+		Process:     "oidc",
+		Message:     message,
+		Fields:      fields,
+	}
+	if err := s.logStore.Append(ctx, workspaceID, []models.SecurityLogEvent{event}); err != nil {
+		log.Printf("audit: append %s failed: %v", action, err)
+	}
+}
+
 func (s *Server) handleQueryAudit(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	if s.logStore == nil {
 		writeJSON(w, http.StatusOK, models.LogQueryResult{

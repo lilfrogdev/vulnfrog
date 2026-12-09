@@ -125,6 +125,8 @@ type Store interface {
 	// Users (extended)
 	GetUserByEmailGlobal(ctx context.Context, email string) (*models.User, error)
 	GetUserByIDGlobal(ctx context.Context, userID string) (*models.User, error)
+	GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*models.User, error)
+	LinkUserOIDCIdentity(ctx context.Context, userID, issuer, subject string) error
 
 	// Hosts (extended)
 	MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error

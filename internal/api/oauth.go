@@ -66,6 +66,8 @@ func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/device", s.handleOAuthDeviceCreate)
 	mux.HandleFunc("GET /oauth/device", s.handleOAuthDeviceGet)
 	mux.HandleFunc("POST /oauth/device/approve", s.handleOAuthDeviceApprove)
+	mux.HandleFunc("GET /auth/oidc/login", s.handleOIDCLogin)
+	mux.HandleFunc("GET /auth/oidc/callback", s.handleOIDCCallback)
 	mux.HandleFunc("POST /oauth/revoke", s.handleOAuthRevoke)
 	mux.HandleFunc("GET /invite/{token}", s.handleInvitePageGet)
 	mux.HandleFunc("POST /invite/{token}", s.handleInvitePagePost)
@@ -73,6 +75,21 @@ func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
 
 func (s *Server) oauthBaseURL(r *http.Request) string {
 	return strings.TrimRight(s.effectiveBaseURL(r), "/")
+}
+
+func (s *Server) oidcLoginURL(returnTo string) string {
+	return "/auth/oidc/login?return_to=" + url.QueryEscape(returnTo)
+}
+
+func (s *Server) oidcDisplayName() string {
+	if s.oidc == nil {
+		return ""
+	}
+	return s.oidc.DisplayName()
+}
+
+func (s *Server) oidcDisablesPasswordLogin() bool {
+	return s.oidc != nil && s.oidc.DisablePasswordLogin()
 }
 
 func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
@@ -303,6 +320,15 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		s.renderOAuthMessage(w, http.StatusBadRequest, "Authorization error", "Invalid authorization request", "The client or redirect URI is not valid.", "")
 		return
 	}
+	action := strings.TrimSpace(form.Get("action"))
+	decision := strings.TrimSpace(form.Get("decision"))
+	email := strings.TrimSpace(form.Get("email"))
+
+	if s.oidcDisablesPasswordLogin() && (action == "login" || s.oauthSessionUser(r) == nil) {
+		s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Password login is disabled; use SSO.")
+		return
+	}
+
 	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
 		s.renderOAuthMessage(w, http.StatusForbidden, "Authorization error", "Request rejected", "The security token was missing or invalid. Reload the page and try again.", "")
 		return
@@ -311,10 +337,6 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_request", msg)
 		return
 	}
-
-	action := strings.TrimSpace(form.Get("action"))
-	decision := strings.TrimSpace(form.Get("decision"))
-	email := strings.TrimSpace(form.Get("email"))
 
 	if action == "login" {
 		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
@@ -501,12 +523,16 @@ func (s *Server) oauthWorkspaceOptions(ctx context.Context, userID string) []oau
 
 func (s *Server) renderAuthorizeLogin(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, email, errMsg string) {
 	view := oauthLoginView{
-		Title:        "Sign in · Vulnfrog",
-		ClientName:   client.ClientName,
-		Email:        email,
-		Error:        errMsg,
-		HiddenFields: oauthHiddenFields(p),
-		CSRFToken:    s.issueCSRFToken(w, r),
+		Title:                "Sign in · Vulnfrog",
+		ClientName:           client.ClientName,
+		Email:                email,
+		Error:                errMsg,
+		HiddenFields:         oauthHiddenFields(p),
+		CSRFToken:            s.issueCSRFToken(w, r),
+		OIDCEnabled:          s.oidc != nil,
+		OIDCDisplayName:      s.oidcDisplayName(),
+		OIDCLoginURL:         s.oidcLoginURL(r.URL.RequestURI()),
+		DisablePasswordLogin: s.oidcDisablesPasswordLogin(),
 	}
 	renderOAuthTemplate(w, status, tplOAuthLogin, view)
 }
@@ -709,13 +735,21 @@ func (s *Server) handleOAuthDeviceGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, status int, userCode, email, errMsg string) {
+	returnTo := "/oauth/device"
+	if userCode != "" {
+		returnTo = "/oauth/device?user_code=" + url.QueryEscape(userCode)
+	}
 	view := oauthDeviceView{
-		Title:     "Device login · Vulnfrog",
-		UserCode:  userCode,
-		Email:     email,
-		Error:     errMsg,
-		Scope:     "Workspace role permissions (or requested client scope)",
-		CSRFToken: s.issueCSRFToken(w, r),
+		Title:                "Device login · Vulnfrog",
+		UserCode:             userCode,
+		Email:                email,
+		Error:                errMsg,
+		Scope:                "Workspace role permissions (or requested client scope)",
+		CSRFToken:            s.issueCSRFToken(w, r),
+		OIDCEnabled:          s.oidc != nil,
+		OIDCDisplayName:      s.oidcDisplayName(),
+		OIDCLoginURL:         s.oidcLoginURL(returnTo),
+		DisablePasswordLogin: s.oidcDisablesPasswordLogin(),
 	}
 	if userCode != "" {
 		if dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), normalizeOAuthUserCode(userCode)); err == nil && dc != nil {
@@ -741,12 +775,16 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		return
 	}
 	form := r.PostForm
+	userCode := normalizeOAuthUserCode(form.Get("user_code"))
+	email := strings.TrimSpace(form.Get("email"))
+	if s.oidcDisablesPasswordLogin() && s.oauthSessionUser(r) == nil {
+		s.renderAuthorizeDevice(w, r, http.StatusForbidden, userCode, "", "Password login is disabled; use SSO.")
+		return
+	}
 	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
 		s.renderOAuthMessage(w, http.StatusForbidden, "Device login", "Request rejected", "The security token was missing or invalid. Reload the page and try again.", "")
 		return
 	}
-	userCode := normalizeOAuthUserCode(form.Get("user_code"))
-	email := strings.TrimSpace(form.Get("email"))
 	dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), userCode)
 	now := time.Now().UTC()
 	if err != nil || dc == nil || !now.Before(dc.ExpiresAt) || dc.Status != models.DeviceCodeStatusPending {

@@ -411,3 +411,286 @@ func TestLoadHubConfigRejectsRemovedHubSection(t *testing.T) {
 		t.Fatal("expected error for removed top-level hub: section")
 	}
 }
+
+var oidcEnvVars = []string{
+	"VULNFROG_OIDC_ENABLED",
+	"VULNFROG_OIDC_DISPLAY_NAME",
+	"VULNFROG_OIDC_ISSUER_URL",
+	"VULNFROG_OIDC_CLIENT_ID",
+	"VULNFROG_OIDC_CLIENT_SECRET",
+	"VULNFROG_OIDC_SCOPES",
+	"VULNFROG_OIDC_ALLOWED_DOMAINS",
+	"VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED",
+	"VULNFROG_OIDC_GROUP_CLAIM",
+	"VULNFROG_OIDC_GROUP_ROLE_MAP",
+	"VULNFROG_OIDC_DEFAULT_ROLE",
+	"VULNFROG_OIDC_AUTO_PROVISION",
+	"VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN",
+	"VULNFROG_OIDC_ALLOW_INSECURE_HTTP",
+}
+
+func clearOIDCEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range oidcEnvVars {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLoadHubConfigOIDCDefaults(t *testing.T) {
+	clearOIDCEnv(t)
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := OIDCConfig{
+		DisplayName:           "SSO",
+		Scopes:                []string{"openid", "email", "profile"},
+		EmailVerifiedRequired: true,
+		AutoProvision:         true,
+	}
+	if !reflect.DeepEqual(cfg.OIDC, want) {
+		t.Fatalf("OIDC = %+v, want %+v", cfg.OIDC, want)
+	}
+}
+
+func TestLoadHubConfigOIDCYAML(t *testing.T) {
+	clearOIDCEnv(t)
+
+	body := `
+server:
+  oidc:
+    enabled: true
+    display_name: "Acme SSO"
+    issuer_url: "https://id.example.com"
+    client_id: "vulnfrog"
+    scopes: ["openid", "email"]
+    allowed_domains: ["@Example.COM", " Sub.Example.COM ", ""]
+    group_claim: "groups"
+    group_role_map:
+      admins: "Admin"
+    default_role: "Viewer"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidc := cfg.OIDC
+	if !oidc.Enabled || oidc.DisplayName != "Acme SSO" || oidc.IssuerURL != "https://id.example.com" || oidc.ClientID != "vulnfrog" {
+		t.Errorf("unexpected identity fields: %+v", oidc)
+	}
+	if !slices.Equal(oidc.Scopes, []string{"openid", "email"}) {
+		t.Errorf("Scopes = %v", oidc.Scopes)
+	}
+	if !slices.Equal(oidc.AllowedDomains, []string{"example.com", "sub.example.com"}) {
+		t.Errorf("AllowedDomains = %v", oidc.AllowedDomains)
+	}
+	if oidc.GroupClaim != "groups" {
+		t.Errorf("GroupClaim = %q", oidc.GroupClaim)
+	}
+	if !reflect.DeepEqual(oidc.GroupRoleMap, map[string]string{"admins": "admin"}) {
+		t.Errorf("GroupRoleMap = %v", oidc.GroupRoleMap)
+	}
+	if oidc.DefaultRole != "viewer" {
+		t.Errorf("DefaultRole = %q, want viewer", oidc.DefaultRole)
+	}
+	if !oidc.EmailVerifiedRequired || !oidc.AutoProvision {
+		t.Error("default booleans should stay true when omitted")
+	}
+}
+
+func TestLoadHubConfigOIDCBooleanFalseOverridesDefault(t *testing.T) {
+	clearOIDCEnv(t)
+
+	body := `
+server:
+  oidc:
+    email_verified_required: false
+    auto_provision: false
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDC.EmailVerifiedRequired {
+		t.Error("EmailVerifiedRequired = true, want explicit false")
+	}
+	if cfg.OIDC.AutoProvision {
+		t.Error("AutoProvision = true, want explicit false")
+	}
+}
+
+func TestLoadHubConfigOIDCClientSecretEnvExpansion(t *testing.T) {
+	clearOIDCEnv(t)
+	t.Setenv("VULNFROG_TEST_OIDC_SECRET", "shh-secret")
+
+	body := `
+server:
+  oidc:
+    enabled: true
+    issuer_url: "https://id.example.com"
+    client_id: "vulnfrog"
+    client_secret: "${VULNFROG_TEST_OIDC_SECRET}"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDC.ClientSecret != "shh-secret" {
+		t.Errorf("ClientSecret = %q, want expanded value", cfg.OIDC.ClientSecret)
+	}
+}
+
+func TestLoadHubConfigOIDCEnvOverrides(t *testing.T) {
+	clearOIDCEnv(t)
+	t.Setenv("VULNFROG_OIDC_ENABLED", "true")
+	t.Setenv("VULNFROG_OIDC_DISPLAY_NAME", "Env SSO")
+	t.Setenv("VULNFROG_OIDC_ISSUER_URL", "https://env.example.com")
+	t.Setenv("VULNFROG_OIDC_CLIENT_ID", "env-client")
+	t.Setenv("VULNFROG_OIDC_CLIENT_SECRET", "env-secret")
+	t.Setenv("VULNFROG_OIDC_SCOPES", "openid, email ,groups")
+	t.Setenv("VULNFROG_OIDC_ALLOWED_DOMAINS", "One.COM,@two.com")
+	t.Setenv("VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED", "false")
+	t.Setenv("VULNFROG_OIDC_GROUP_CLAIM", "groups")
+	t.Setenv("VULNFROG_OIDC_GROUP_ROLE_MAP", `{"admins":"ADMIN","devs":"viewer"}`)
+	t.Setenv("VULNFROG_OIDC_DEFAULT_ROLE", "Member")
+	t.Setenv("VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN", "true")
+	t.Setenv("VULNFROG_OIDC_ALLOW_INSECURE_HTTP", "true")
+	t.Setenv("VULNFROG_OIDC_AUTO_PROVISION", "false")
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidc := cfg.OIDC
+	if !oidc.Enabled || oidc.DisplayName != "Env SSO" || oidc.IssuerURL != "https://env.example.com" {
+		t.Errorf("unexpected identity fields: %+v", oidc)
+	}
+	if oidc.ClientID != "env-client" || oidc.ClientSecret != "env-secret" {
+		t.Errorf("unexpected client fields: %+v", oidc)
+	}
+	if !slices.Equal(oidc.Scopes, []string{"openid", "email", "groups"}) {
+		t.Errorf("Scopes = %v", oidc.Scopes)
+	}
+	if !slices.Equal(oidc.AllowedDomains, []string{"one.com", "two.com"}) {
+		t.Errorf("AllowedDomains = %v", oidc.AllowedDomains)
+	}
+	if oidc.EmailVerifiedRequired || oidc.AutoProvision {
+		t.Errorf("booleans not overridden: %+v", oidc)
+	}
+	if !oidc.DisablePasswordLogin || !oidc.AllowInsecureHTTP {
+		t.Errorf("boolean overrides missing: %+v", oidc)
+	}
+	if !reflect.DeepEqual(oidc.GroupRoleMap, map[string]string{"admins": "admin", "devs": "viewer"}) {
+		t.Errorf("GroupRoleMap = %v", oidc.GroupRoleMap)
+	}
+	if oidc.DefaultRole != "member" {
+		t.Errorf("DefaultRole = %q, want member", oidc.DefaultRole)
+	}
+}
+
+func TestLoadHubConfigOIDCGroupRoleMapCSV(t *testing.T) {
+	clearOIDCEnv(t)
+	t.Setenv("VULNFROG_OIDC_ENABLED", "true")
+	t.Setenv("VULNFROG_OIDC_ISSUER_URL", "https://id.example.com")
+	t.Setenv("VULNFROG_OIDC_CLIENT_ID", "vulnfrog")
+	t.Setenv("VULNFROG_OIDC_GROUP_ROLE_MAP", "admins=Admin, devs = viewer ,broken")
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.OIDC.GroupRoleMap, map[string]string{"admins": "admin", "devs": "viewer"}) {
+		t.Errorf("GroupRoleMap = %v", cfg.OIDC.GroupRoleMap)
+	}
+}
+
+func TestLoadHubConfigOIDCValidationRejectsDisableWithoutEnable(t *testing.T) {
+	clearOIDCEnv(t)
+
+	path := writeHubYAML(t, "server:\n  oidc:\n    disable_password_login: true\n")
+	if _, err := LoadHubConfig(path); err == nil {
+		t.Fatal("disable_password_login without enabled should be rejected")
+	}
+}
+
+func TestLoadHubConfigOIDCValidationRejectsPlainHTTPIssuer(t *testing.T) {
+	clearOIDCEnv(t)
+
+	for _, issuer := range []string{
+		"http://id.example.com",
+		"http://169.254.169.254/latest/meta-data",
+		"https://metadata.google.internal",
+	} {
+		body := "server:\n  oidc:\n    enabled: true\n    issuer_url: " + issuer + "\n    client_id: vulnfrog\n"
+		if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+			t.Fatalf("issuer_url %q should be rejected", issuer)
+		}
+	}
+}
+
+func TestLoadHubConfigOIDCValidationAllowsLoopbackHTTP(t *testing.T) {
+	clearOIDCEnv(t)
+
+	body := `
+server:
+  oidc:
+    enabled: true
+    issuer_url: "http://localhost:9000"
+    client_id: "vulnfrog"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDC.IssuerURL != "http://localhost:9000" {
+		t.Errorf("IssuerURL = %q", cfg.OIDC.IssuerURL)
+	}
+}
+
+func TestLoadHubConfigOIDCValidationRequiresIssuerAndClient(t *testing.T) {
+	clearOIDCEnv(t)
+
+	missingIssuer := `
+server:
+  oidc:
+    enabled: true
+    client_id: "vulnfrog"
+`
+	if _, err := LoadHubConfig(writeHubYAML(t, missingIssuer)); err == nil {
+		t.Fatal("missing issuer_url should be rejected")
+	}
+
+	missingClient := `
+server:
+  oidc:
+    enabled: true
+    issuer_url: "https://id.example.com"
+`
+	if _, err := LoadHubConfig(writeHubYAML(t, missingClient)); err == nil {
+		t.Fatal("missing client_id should be rejected")
+	}
+}
+
+func TestLoadHubConfigOIDCValidationRejectsInvalidRoles(t *testing.T) {
+	clearOIDCEnv(t)
+
+	badDefault := "server:\n  oidc:\n    default_role: \"superuser\"\n"
+	if _, err := LoadHubConfig(writeHubYAML(t, badDefault)); err == nil {
+		t.Fatal("invalid default_role should be rejected")
+	}
+
+	badGroup := "server:\n  oidc:\n    group_role_map:\n      admins: \"root\"\n"
+	if _, err := LoadHubConfig(writeHubYAML(t, badGroup)); err == nil {
+		t.Fatal("invalid group_role_map role should be rejected")
+	}
+}
+
+func TestLoadHubConfigOIDCValidationRejectsInvalidDomain(t *testing.T) {
+	clearOIDCEnv(t)
+
+	body := "server:\n  oidc:\n    allowed_domains: [\"bad/domain.com\"]\n"
+	if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+		t.Fatal("allowed_domains entry with invalid characters should be rejected")
+	}
+}

@@ -242,35 +242,65 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, user models.User) error {
 	if user.ID == "" {
 		user.ID = id.New("usr")
 	}
+	if user.AuthProvider == "" {
+		user.AuthProvider = "local"
+	}
 	if user.CreatedAt.IsZero() {
 		user.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO users(id, workspace_id, email, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
-		user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, formatTime(user.CreatedAt))
+		`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, user.AuthProvider, user.OIDCIssuer, user.OIDCSubject, formatTime(user.CreatedAt))
 	return mapConflict(err)
 }
 
 func (s *SQLiteStore) GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error) {
-	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE workspace_id = ? AND email = ?`, workspaceID, email)
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at FROM users WHERE workspace_id = ? AND email = ?`, workspaceID, email)
 }
 
 func (s *SQLiteStore) GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error) {
-	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE workspace_id = ? AND id = ?`, workspaceID, userID)
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at FROM users WHERE workspace_id = ? AND id = ?`, workspaceID, userID)
 }
 
 func (s *SQLiteStore) GetUserByEmailGlobal(ctx context.Context, email string) (*models.User, error) {
-	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE lower(email) = lower(?) ORDER BY created_at ASC LIMIT 1`, email)
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at FROM users WHERE lower(email) = lower(?) ORDER BY created_at ASC LIMIT 1`, email)
 }
 
 func (s *SQLiteStore) GetUserByIDGlobal(ctx context.Context, userID string) (*models.User, error) {
-	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, created_at FROM users WHERE id = ?`, userID)
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at FROM users WHERE id = ?`, userID)
+}
+
+func (s *SQLiteStore) GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*models.User, error) {
+	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+		return nil, store.ErrNotFound
+	}
+	return s.getUser(ctx, `SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at FROM users WHERE oidc_issuer = ? AND oidc_subject = ?`, issuer, subject)
+}
+
+func (s *SQLiteStore) LinkUserOIDCIdentity(ctx context.Context, userID, issuer, subject string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET oidc_issuer = ?, oidc_subject = ? WHERE id = ? AND (oidc_subject = '' OR (oidc_issuer = ? AND oidc_subject = ?))`,
+		issuer, subject, userID, issuer, subject)
+	if err != nil {
+		return mapConflict(err)
+	}
+	if n, nErr := res.RowsAffected(); nErr == nil && n > 0 {
+		return nil
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return store.ErrNotFound
+	}
+	return store.ErrConflict
 }
 
 func (s *SQLiteStore) getUser(ctx context.Context, query string, args ...any) (*models.User, error) {
 	var u models.User
 	var createdAt string
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &createdAt)
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &u.AuthProvider, &u.OIDCIssuer, &u.OIDCSubject, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}

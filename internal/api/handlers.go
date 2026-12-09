@@ -29,12 +29,15 @@ type userView struct {
 }
 
 type authStatusResponse struct {
-	NeedsSetup    bool      `json:"needs_setup"`
-	Authenticated bool      `json:"authenticated"`
-	DemoMode      bool      `json:"demo_mode"`
-	BaseURL       string    `json:"base_url"`
-	Version       string    `json:"version"`
-	User          *userView `json:"user,omitempty"`
+	NeedsSetup           bool      `json:"needs_setup"`
+	Authenticated        bool      `json:"authenticated"`
+	DemoMode             bool      `json:"demo_mode"`
+	BaseURL              string    `json:"base_url"`
+	Version              string    `json:"version"`
+	User                 *userView `json:"user,omitempty"`
+	OIDCEnabled          bool      `json:"oidc_enabled"`
+	OIDCDisplayName      string    `json:"oidc_display_name,omitempty"`
+	DisablePasswordLogin bool      `json:"disable_password_login,omitempty"`
 }
 
 type HostDetailResponse struct {
@@ -47,15 +50,20 @@ type HostDetailResponse struct {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"version":     version.Version,
-		"mode":        "headless",
-		"demo_mode":   s.demoMode,
-		"fips_build":  version.IsFIPS(),
-		"airgap_mode": s.airgapMode,
-		"log_driver":  s.logDriver(),
-	})
+	response := map[string]any{
+		"status":       "ok",
+		"version":      version.Version,
+		"mode":         "headless",
+		"demo_mode":    s.demoMode,
+		"fips_build":   version.IsFIPS(),
+		"airgap_mode":  s.airgapMode,
+		"log_driver":   s.logDriver(),
+		"oidc_enabled": s.oidc != nil,
+	}
+	if s.oidc != nil {
+		response["oidc_display_name"] = s.oidc.DisplayName()
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) logDriver() string {
@@ -83,10 +91,15 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := authStatusResponse{
-		NeedsSetup: needsSetup,
-		DemoMode:   s.demoMode,
-		BaseURL:    s.baseURL,
-		Version:    version.Version,
+		NeedsSetup:  needsSetup,
+		DemoMode:    s.demoMode,
+		BaseURL:     s.baseURL,
+		Version:     version.Version,
+		OIDCEnabled: s.oidc != nil,
+	}
+	if s.oidc != nil {
+		resp.OIDCDisplayName = s.oidc.DisplayName()
+		resp.DisablePasswordLogin = s.oidc.DisablePasswordLogin()
 	}
 	if p, err := s.auth.AuthenticateRequest(r); err == nil {
 		resp.Authenticated = true
@@ -108,6 +121,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if rejectUnsafeAuthRequest(w, r) {
+		return
+	}
+	if s.oidcDisablesPasswordLogin() {
+		writeError(w, http.StatusForbidden, "password login disabled; use SSO")
 		return
 	}
 	var req struct {
@@ -146,6 +163,10 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if rejectUnsafeAuthRequest(w, r) {
+		return
+	}
+	if s.oidcDisablesPasswordLogin() {
+		writeError(w, http.StatusForbidden, "password login disabled; use SSO")
 		return
 	}
 	var req struct {

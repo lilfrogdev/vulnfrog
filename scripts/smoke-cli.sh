@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.10.2 (CLI, server, agent, host tagging, pairing, alerts, wakeups,
+# End-to-end smoke test for Vulnfrog v0.10.3 (CLI, server, agent, host tagging, pairing, alerts, wakeups,
 # declarative IaC, OAuth 2.1, MCP onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance
 # audit, behavioral agentic detection, canary traps, version drift visibility, universal tiered rate limiting,
 # agent self-upgrade, `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/`enroll command`, and installer dry-run).
@@ -19,7 +19,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.2 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.3 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -171,6 +171,20 @@ expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("mode") == "headless", d
 assert d.get("fips_build") is expected_fips, d
 PY
+
+# --- v0.10.3 OIDC SSO is advertised and stays disabled by default -------------------------
+AUTH_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/auth-status.json" -w '%{http_code}' \
+    "${BASE_URL}/api/v1/auth/status")" || fail "GET /api/v1/auth/status request failed"
+[ "${AUTH_STATUS_CODE}" = "200" ] || fail "GET /api/v1/auth/status returned HTTP ${AUTH_STATUS_CODE}"
+python3 - "${WORK_DIR}/auth-status.json" <<'PY' || fail "auth status JSON does not report OIDC disabled"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("oidc_enabled") is False, d
+PY
+
+OIDC_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oidc-login.json" -w '%{http_code}' \
+    "${BASE_URL}/auth/oidc/login")" || fail "GET /auth/oidc/login request failed"
+[ "${OIDC_LOGIN_CODE}" = "404" ] || fail "GET /auth/oidc/login returned HTTP ${OIDC_LOGIN_CODE}, want 404 when OIDC is disabled"
 
 CLI_VERSION_OUT="$("$CLI_BIN" version 2>&1)" || fail "vulnfrog version failed"
 printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips=${EXPECT_FIPS}" || fail "vulnfrog version does not report fips=${EXPECT_FIPS}"

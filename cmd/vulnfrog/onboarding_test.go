@@ -222,7 +222,7 @@ func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
 		w.Header().Set("X-RateLimit-Reset", "1700000000")
 		writeJSON(w, HealthResponse{
 			Status:    "ok",
-			Version:   "0.10.2",
+			Version:   "0.10.3",
 			Mode:      "production",
 			LogDriver: "parquet",
 			FIPSBuild: true,
@@ -243,7 +243,7 @@ func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
 			OnlineHosts:  1,
 			OfflineHosts: 1,
 			Hosts: []models.Host{
-				{Hostname: "alpha", AgentVersion: "0.10.2", Status: models.HostStatusOnline},
+				{Hostname: "alpha", AgentVersion: "0.10.3", Status: models.HostStatusOnline},
 				{Hostname: "beta", AgentVersion: "0.9.0", Status: models.HostStatusOffline},
 			},
 		})

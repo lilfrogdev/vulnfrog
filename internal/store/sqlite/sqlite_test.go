@@ -2157,6 +2157,152 @@ func TestDeleteHostCascadesTags(t *testing.T) {
 	}
 }
 
+func TestIdentityLinkingMigrationV10(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 10 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_v9", "V9", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v9 workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO users(id, workspace_id, email, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		"usr_v9", "ws_v9", "legacy@example.com", "hash-legacy", "admin", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v9 user: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 10`).Scan(&applied); err != nil {
+		t.Fatalf("count v10 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v10 applied = %d, want 1", applied)
+	}
+
+	u, err := s.GetUserByIDGlobal(ctx, "usr_v9")
+	if err != nil {
+		t.Fatalf("get migrated user: %v", err)
+	}
+	if u.AuthProvider != "local" || u.OIDCIssuer != "" || u.OIDCSubject != "" {
+		t.Fatalf("migrated identity fields = %+v", u)
+	}
+	if u.PasswordHash != "hash-legacy" {
+		t.Fatalf("migrated password hash = %q, want preserved", u.PasswordHash)
+	}
+}
+
+func TestOIDCIdentityLinking(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	for _, u := range []models.User{
+		{ID: "usr_local_1", WorkspaceID: ws, Email: "local1@example.com", PasswordHash: "hash-1", Role: "admin"},
+		{ID: "usr_local_2", WorkspaceID: ws, Email: "local2@example.com", PasswordHash: "hash-2", Role: "viewer"},
+	} {
+		if err := s.CreateUser(ctx, u); err != nil {
+			t.Fatalf("create local user %s: %v", u.ID, err)
+		}
+	}
+
+	local, err := s.GetUserByID(ctx, ws, "usr_local_1")
+	if err != nil {
+		t.Fatalf("get local user: %v", err)
+	}
+	if local.AuthProvider != "local" || local.OIDCIssuer != "" || local.OIDCSubject != "" {
+		t.Fatalf("local user identity fields = %+v", local)
+	}
+
+	oidcUser := models.User{
+		ID: "usr_oidc", WorkspaceID: ws, Email: "oidc@example.com", Role: "viewer",
+		AuthProvider: "oidc", OIDCIssuer: "https://issuer.example.com", OIDCSubject: "sub-1",
+	}
+	if err := s.CreateUser(ctx, oidcUser); err != nil {
+		t.Fatalf("create oidc user: %v", err)
+	}
+	got, err := s.GetUserByOIDCIdentity(ctx, "https://issuer.example.com", "sub-1")
+	if err != nil {
+		t.Fatalf("get user by oidc identity: %v", err)
+	}
+	if got.ID != "usr_oidc" || got.AuthProvider != "oidc" || got.OIDCSubject != "sub-1" {
+		t.Fatalf("oidc user round-trip = %+v", got)
+	}
+
+	if _, err := s.GetUserByOIDCIdentity(ctx, " ", "sub-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("blank issuer error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetUserByOIDCIdentity(ctx, "https://issuer.example.com", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("blank subject error = %v, want ErrNotFound", err)
+	}
+
+	dup := models.User{
+		ID: "usr_dup", WorkspaceID: ws, Email: "dup@example.com", Role: "viewer",
+		AuthProvider: "oidc", OIDCIssuer: "https://issuer.example.com", OIDCSubject: "sub-1",
+	}
+	if err := s.CreateUser(ctx, dup); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate oidc identity error = %v, want ErrConflict", err)
+	}
+
+	if err := s.LinkUserOIDCIdentity(ctx, "usr_local_1", "https://issuer.example.com", "sub-linked"); err != nil {
+		t.Fatalf("link oidc identity: %v", err)
+	}
+	linked, err := s.GetUserByID(ctx, ws, "usr_local_1")
+	if err != nil {
+		t.Fatalf("get linked user: %v", err)
+	}
+	if linked.PasswordHash != "hash-1" || linked.AuthProvider != "local" {
+		t.Fatalf("link clobbered credentials: %+v", linked)
+	}
+	if linked.OIDCIssuer != "https://issuer.example.com" || linked.OIDCSubject != "sub-linked" {
+		t.Fatalf("linked identity fields = %+v", linked)
+	}
+	if found, err := s.GetUserByOIDCIdentity(ctx, "https://issuer.example.com", "sub-linked"); err != nil || found.ID != "usr_local_1" {
+		t.Fatalf("get linked user by identity = %+v, %v", found, err)
+	}
+
+	if err := s.LinkUserOIDCIdentity(ctx, "usr_local_2", "https://issuer.example.com", "sub-linked"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("link duplicate identity error = %v, want ErrConflict", err)
+	}
+	if err := s.LinkUserOIDCIdentity(ctx, "usr_missing", "https://issuer.example.com", "sub-x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("link missing user error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestHostTagsSyncCapsExcessAgentKeys(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

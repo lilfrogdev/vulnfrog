@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -1170,5 +1171,303 @@ func TestSaturatedArgonSlotsReturnBusy(t *testing.T) {
 	}
 	if _, err := a.AuthenticateCredentials(context.Background(), "missing@example.com", "supersecret"); !errors.Is(err, ErrAuthBusy) {
 		t.Fatalf("AuthenticateCredentials error = %v, want ErrAuthBusy", err)
+	}
+}
+
+func TestSealValueRoundTripAndTamper(t *testing.T) {
+	a, _ := newTestAuth(t)
+	plaintext := []byte("oauth-state-and-pkce-verifier")
+
+	sealed, err := a.SealValue(plaintext)
+	if err != nil {
+		t.Fatalf("SealValue: %v", err)
+	}
+	opened, err := a.OpenValue(sealed)
+	if err != nil {
+		t.Fatalf("OpenValue: %v", err)
+	}
+	if string(opened) != string(plaintext) {
+		t.Fatalf("opened = %q, want %q", opened, plaintext)
+	}
+
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		t.Fatalf("decode sealed: %v", err)
+	}
+	raw[len(raw)-1] ^= 0x01
+	tampered := base64.RawURLEncoding.EncodeToString(raw)
+	if _, err := a.OpenValue(tampered); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("tampered value error = %v, want ErrInvalidToken", err)
+	}
+
+	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
+	if _, err := other.OpenValue(sealed); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("wrong secret error = %v, want ErrInvalidToken", err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"not-base64!",
+		base64.RawURLEncoding.EncodeToString(make([]byte, 8)),
+	} {
+		if _, err := a.OpenValue(bad); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("invalid sealed value %q error = %v, want ErrInvalidToken", bad, err)
+		}
+	}
+}
+
+func TestVerifyPasswordRejectsEmptyHash(t *testing.T) {
+	if VerifyPassword("", "") {
+		t.Fatal("empty hash verified an empty password")
+	}
+	if VerifyPassword("", "anything") {
+		t.Fatal("empty hash verified a password")
+	}
+}
+
+func TestLoginOrProvisionOIDCJITProvisioning(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		role string
+		want string
+	}{
+		{"admin", models.SystemRoleAdmin},
+		{"Operator", models.SystemRoleMember},
+		{" viewer ", models.SystemRoleViewer},
+	}
+	for _, tc := range cases {
+		t.Run(strings.TrimSpace(tc.role), func(t *testing.T) {
+			a, st := newTestAuth(t)
+			claims := OIDCClaims{
+				Issuer:        " https://idp.example.com/ ",
+				Subject:       " sub-1 ",
+				Email:         " Alice@Example.com ",
+				EmailVerified: true,
+			}
+			user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, "", claims, tc.role, true)
+			if err != nil {
+				t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+			}
+			if !provisioned {
+				t.Fatal("expected JIT provisioning")
+			}
+			if user.WorkspaceID != models.DefaultWorkspaceID {
+				t.Errorf("workspace = %q, want default", user.WorkspaceID)
+			}
+			if user.Email != "alice@example.com" || user.PasswordHash != "" {
+				t.Errorf("unexpected user: email=%q hash=%q", user.Email, user.PasswordHash)
+			}
+			if user.AuthProvider != "oidc" || user.OIDCIssuer != "https://idp.example.com" || user.OIDCSubject != "sub-1" {
+				t.Errorf("unexpected OIDC identity: %+v", user)
+			}
+			member, err := st.GetWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID)
+			if err != nil {
+				t.Fatalf("GetWorkspaceMember: %v", err)
+			}
+			if member.RoleName != tc.want {
+				t.Errorf("role = %q, want %q", member.RoleName, tc.want)
+			}
+			principal, err := a.VerifySessionToken(ctx, token)
+			if err != nil {
+				t.Fatalf("VerifySessionToken: %v", err)
+			}
+			if principal.UserID != user.ID || principal.Role != tc.want {
+				t.Errorf("unexpected principal: %+v", principal)
+			}
+
+			for _, password := range []string{"", "hunter2"} {
+				if _, _, err := a.Login(ctx, models.DefaultWorkspaceID, user.Email, password); !errors.Is(err, ErrInvalidCreds) {
+					t.Errorf("Login(%q) error = %v, want ErrInvalidCreds", password, err)
+				}
+				if _, err := a.AuthenticateCredentials(ctx, user.Email, password); !errors.Is(err, ErrInvalidCreds) {
+					t.Errorf("AuthenticateCredentials(%q) error = %v, want ErrInvalidCreds", password, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoginOrProvisionOIDCValidation(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAuth(t)
+	valid := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-1", Email: "a@example.com", EmailVerified: true}
+
+	if _, _, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, OIDCClaims{Subject: "sub-1", Email: "a@example.com"}, "viewer", true); !errors.Is(err, ErrOIDCInvalidToken) {
+		t.Errorf("missing issuer error = %v, want ErrOIDCInvalidToken", err)
+	}
+	if _, _, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, OIDCClaims{Issuer: "https://idp.example.com", Email: "a@example.com"}, "viewer", true); !errors.Is(err, ErrOIDCInvalidToken) {
+		t.Errorf("missing subject error = %v, want ErrOIDCInvalidToken", err)
+	}
+	if _, _, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-1", Email: "not-an-email"}, "viewer", true); !errors.Is(err, ErrInvalidEmail) {
+		t.Errorf("invalid email error = %v, want ErrInvalidEmail", err)
+	}
+	if _, _, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, valid, "viewer", false); !errors.Is(err, ErrOIDCUserNotProvisioned) {
+		t.Errorf("auto-provision disabled error = %v, want ErrOIDCUserNotProvisioned", err)
+	}
+}
+
+func TestLoginOrProvisionOIDCReusesIdentity(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	claims := OIDCClaims{Issuer: "https://idp.example.com/", Subject: "sub-1", Email: "first@example.com", EmailVerified: true}
+	user, _, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "admin", true)
+	if err != nil || !provisioned {
+		t.Fatalf("initial login: provisioned=%v err=%v", provisioned, err)
+	}
+
+	changed := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-1", Email: "changed@example.com", EmailVerified: false}
+	again, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, changed, "viewer", false)
+	if err != nil {
+		t.Fatalf("repeat login: %v", err)
+	}
+	if provisioned {
+		t.Fatal("repeat login provisioned a new user")
+	}
+	if again.ID != user.ID || token == "" {
+		t.Fatalf("identity not reused: got %q want %q", again.ID, user.ID)
+	}
+	stored, err := st.GetUserByIDGlobal(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetUserByIDGlobal: %v", err)
+	}
+	if stored.Email != "first@example.com" {
+		t.Errorf("stored email = %q, want original", stored.Email)
+	}
+}
+
+func TestLoginOrProvisionOIDCLinksVerifiedEmail(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	local, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "local@example.com", "supersecret", models.SystemRoleViewer)
+	if err != nil {
+		t.Fatalf("CreateUserWithPassword: %v", err)
+	}
+	viewerRole, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, models.SystemRoleViewer)
+	if err != nil {
+		t.Fatalf("GetWorkspaceRoleByName: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, local.ID, viewerRole.ID); err != nil {
+		t.Fatalf("UpsertWorkspaceMember: %v", err)
+	}
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-link", Email: " LOCAL@example.com ", EmailVerified: true}
+	user, _, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "admin", true)
+	if err != nil {
+		t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+	}
+	if provisioned || user.ID != local.ID {
+		t.Fatalf("expected link to existing user, provisioned=%v id=%q want %q", provisioned, user.ID, local.ID)
+	}
+	if user.PasswordHash != local.PasswordHash || user.PasswordHash == "" {
+		t.Error("password hash was clobbered while linking")
+	}
+	if _, _, err := a.Login(ctx, models.DefaultWorkspaceID, "local@example.com", "supersecret"); err != nil {
+		t.Fatalf("password login after linking: %v", err)
+	}
+	stored, err := st.GetUserByIDGlobal(ctx, local.ID)
+	if err != nil {
+		t.Fatalf("GetUserByIDGlobal: %v", err)
+	}
+	if stored.OIDCIssuer != "https://idp.example.com" || stored.OIDCSubject != "sub-link" {
+		t.Errorf("identity not linked: %+v", stored)
+	}
+	member, err := st.GetWorkspaceMember(ctx, models.DefaultWorkspaceID, local.ID)
+	if err != nil {
+		t.Fatalf("GetWorkspaceMember: %v", err)
+	}
+	if member.RoleName != models.SystemRoleAdmin {
+		t.Errorf("role = %q, want admin", member.RoleName)
+	}
+}
+
+func TestLoginOrProvisionOIDCUnverifiedEmailDoesNotLink(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	const otherWS = "ws_oidc_unverified"
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: otherWS, Name: "Other"}); err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	local, err := a.CreateUserWithPassword(ctx, otherWS, "shared@example.com", "supersecret", models.SystemRoleViewer)
+	if err != nil {
+		t.Fatalf("CreateUserWithPassword: %v", err)
+	}
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-unverified", Email: "shared@example.com", EmailVerified: false}
+	user, _, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true)
+	if err != nil {
+		t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+	}
+	if !provisioned || user.ID == local.ID {
+		t.Fatalf("expected a separate provisioned user, provisioned=%v id=%q", provisioned, user.ID)
+	}
+	stored, err := st.GetUserByIDGlobal(ctx, local.ID)
+	if err != nil {
+		t.Fatalf("GetUserByIDGlobal: %v", err)
+	}
+	if stored.OIDCSubject != "" || stored.OIDCIssuer != "" {
+		t.Errorf("unverified email was linked: %+v", stored)
+	}
+	if stored.PasswordHash != local.PasswordHash {
+		t.Error("local password hash changed")
+	}
+}
+
+func TestLoginOrProvisionOIDCIdentityConflict(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAuth(t)
+	local, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "linked@example.com", "supersecret", models.SystemRoleViewer)
+	if err != nil {
+		t.Fatalf("CreateUserWithPassword: %v", err)
+	}
+	if err := a.st.LinkUserOIDCIdentity(ctx, local.ID, "https://idp.example.com", "sub-1"); err != nil {
+		t.Fatalf("LinkUserOIDCIdentity: %v", err)
+	}
+
+	for _, claims := range []OIDCClaims{
+		{Issuer: "https://idp.example.com", Subject: "sub-2", Email: "linked@example.com", EmailVerified: true},
+		{Issuer: "https://other-idp.example.com", Subject: "sub-1", Email: "linked@example.com", EmailVerified: true},
+	} {
+		if _, _, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true); !errors.Is(err, ErrOIDCIdentityConflict) {
+			t.Errorf("conflicting identity error = %v, want ErrOIDCIdentityConflict", err)
+		}
+	}
+}
+
+func TestLoginOrProvisionOIDCPreservesLastOwner(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	owner, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "owner@example.com", "supersecret", models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("CreateUserWithPassword: %v", err)
+	}
+	ownerRole, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("GetWorkspaceRoleByName: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, owner.ID, ownerRole.ID); err != nil {
+		t.Fatalf("UpsertWorkspaceMember: %v", err)
+	}
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-owner", Email: "owner@example.com", EmailVerified: true}
+	user, token, _, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true)
+	if err != nil {
+		t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+	}
+	if user.ID != owner.ID {
+		t.Fatalf("user = %q, want existing owner %q", user.ID, owner.ID)
+	}
+	member, err := st.GetWorkspaceMember(ctx, models.DefaultWorkspaceID, owner.ID)
+	if err != nil {
+		t.Fatalf("GetWorkspaceMember: %v", err)
+	}
+	if member.RoleName != models.SystemRoleOwner {
+		t.Errorf("role = %q, want owner preserved", member.RoleName)
+	}
+	principal, err := a.VerifySessionToken(ctx, token)
+	if err != nil {
+		t.Fatalf("VerifySessionToken: %v", err)
+	}
+	if principal.Role != models.SystemRoleOwner {
+		t.Errorf("session role = %q, want owner", principal.Role)
 	}
 }

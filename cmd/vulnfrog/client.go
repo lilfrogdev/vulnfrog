@@ -35,13 +35,15 @@ func (e *APIError) Error() string {
 }
 
 type HealthResponse struct {
-	Status     string `json:"status"`
-	Version    string `json:"version"`
-	Mode       string `json:"mode"`
-	DemoMode   bool   `json:"demo_mode"`
-	FIPSBuild  bool   `json:"fips_build"`
-	AirgapMode bool   `json:"airgap_mode"`
-	LogDriver  string `json:"log_driver"`
+	Status          string `json:"status"`
+	Version         string `json:"version"`
+	Mode            string `json:"mode"`
+	DemoMode        bool   `json:"demo_mode"`
+	FIPSBuild       bool   `json:"fips_build"`
+	AirgapMode      bool   `json:"airgap_mode"`
+	LogDriver       string `json:"log_driver"`
+	OIDCEnabled     bool   `json:"oidc_enabled,omitempty"`
+	OIDCDisplayName string `json:"oidc_display_name,omitempty"`
 }
 
 type HostDetailResponse struct {

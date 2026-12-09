@@ -2,7 +2,7 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.10.2` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · PQC-ready · CLI + MCP-native
+`v0.10.3` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
@@ -20,7 +20,8 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
 [Quickstart](#quickstart) · [CLI](#cli) · [Enroll Linux hosts](#enroll-linux-hosts) ·
 [Host tags](#host-asset-tags) · [Pair an agent](#zero-secret-agent-pairing) ·
 [Alerts & wakeups](#alerts-pagerduty--agent-wakeups) ·
-[MCP](#connect-ai-agents-via-mcp) · [Runtime detection](#runtime-detection-ebpf) ·
+[MCP](#connect-ai-agents-via-mcp) · [OIDC SSO](#oidc-sso-v0103) ·
+[Runtime detection](#runtime-detection-ebpf) ·
 [Crypto & PQC](#cryptographic-posture--post-quantum-readiness) · [Audit log](#governance-audit-log) ·
 [Security](#security-model) · [Security audit](docs/SECURITY_AUDIT.md) · [Configuration](#configuration)
 
@@ -81,6 +82,13 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
   Consent, device-approval, and invite pages are pure-Go zero-JS HTML:
   `vulnfrog login <server-url>` starts device flow, and an operator can approve a
   user code headlessly over SSH with `vulnfrog server auth approve <USER-CODE>`.
+- **OIDC SSO, standards-only.** Pure-Go, stdlib-only OpenID Connect single
+  sign-on for Okta, Microsoft Entra ID, Google Workspace, Keycloak, Authentik,
+  and any compliant provider — with zero new `go.mod` dependencies and no SAML.
+  When enabled, the sign-in pages for `vulnfrog login` and MCP OAuth automatically
+  show a **Continue with \<DisplayName\>** button; group-to-role mapping, domain
+  allowlists, JIT provisioning, and password-login lockdown are configuration,
+  not code.
 - **Multi-workspace RBAC.** Workspaces are many-to-many: a user belongs to any
   number of workspaces with a different role in each. Four built-in system roles
   (`owner`, `admin`, `member`, `viewer`) cover the common cases, and custom roles
@@ -153,7 +161,7 @@ of an enterprise security platform.
 ┌──────────────────────────┐  HTTPS   ┌──────────────────────────────────────┐
 │ vulnfrog-agent           │ ───────► │ vulnfrog (Vulnfrog Server)           │
 │ read-only collectors     │ snapshot │ REST API · Streamable HTTP MCP       │
-│ FIM SHA-256 baselines    │ + events │ OAuth 2.1 · RBAC · workspaces        │
+│ FIM SHA-256 baselines    │ + events │ OAuth 2.1 · OIDC SSO · RBAC          │
 │ opt-in logs · eBPF       │          │ /install.sh · zero-JS OAuth/invite   │
 └──────────────────────────┘          │ SQLite: posture + FIM + RBAC         │
                              alerts ◄─┴──┬──────────────────┬───────────────┘
@@ -170,7 +178,7 @@ of an enterprise security platform.
 
 | Component | What it does |
 | --- | --- |
-| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, alerts, wakeups, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite; serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
+| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, alerts, wakeups, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite; serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with OIDC SSO and zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
 | `vulnfrog-agent` | Lean static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when opted in, tails auth, audit, firewall, and journald logs and runs a CO-RE eBPF runtime sensor. Supports zero-secret pairing (`pair`) and one-time-token enrollment (`enroll`). Sends snapshots, heartbeats, and events outbound over HTTPS. |
 | Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
 
@@ -201,7 +209,7 @@ digest aborts the install and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.10.2` | Install a specific release (default: latest stable) |
+| `--version v0.10.3` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -443,7 +451,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.10.2 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.10.3 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 ```
@@ -474,7 +482,7 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-v0.10.2 supports two gold-standard onboarding modes. **Mode A** is the default for
+v0.10.3 supports two gold-standard onboarding modes. **Mode A** is the default for
 interactive operators: no secret ever crosses the shell. **Mode B** uses a
 one-time, 15-minute enrollment token for automation and fleet tooling. Both modes
 accept repeatable `--tag k=v` baseline tags, and either can be started from the
@@ -838,6 +846,129 @@ triage workflow, attack-path checks, suppression policy, and lockout-safe
 remediation rules. The skill deliberately teaches agents to plan SSH and
 firewall changes without cutting the connection they are using.
 
+## OIDC SSO (v0.10.3)
+
+Vulnfrog Server ships native OpenID Connect single sign-on for the terminal CLI
+and MCP OAuth. It is **pure Go and stdlib-only** — `crypto/rsa`, `crypto/ecdsa`,
+`crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/aes` + `crypto/cipher`, and
+the shared `internal/netutil` egress policy — with **zero new `go.mod`
+dependencies**, and it is FIPS 140-3 compatible. There is no SAML, no bundled
+identity provider, and no external auth service. Any standards-compliant OpenID
+Provider works.
+
+**Endpoints.** Register `<base_url>/auth/oidc/callback` as the redirect URI.
+Sign-in starts at `<base_url>/auth/oidc/login` with authorization code + PKCE
+`S256` and a per-attempt `state` and `nonce`. Both routes are live only while
+`oidc.enabled: true`.
+
+**No extra CLI flags.** When SSO is enabled, the device page opened by
+`vulnfrog login` (RFC 8628 device flow on `/oauth/device`) and the MCP OAuth
+consent page (`/oauth/authorize`) automatically render a
+**Continue with \<DisplayName\>** button alongside password login. Operators keep
+headless approval with `vulnfrog server auth approve <USER-CODE>`, and existing
+API keys are unchanged.
+`vulnfrog doctor` reports whether SSO is enabled and the configured button
+label, and the CLI, REST, and MCP surfaces all use the same session and token
+model.
+
+### Configure `server.yaml`
+
+```yaml
+server:
+  oidc:
+    enabled: true
+    display_name: "Acme SSO"              # label on the login button
+    issuer_url: "https://acme.okta.com"   # discovery via /.well-known/openid-configuration
+    client_id: "0oa..."
+    client_secret: "${VULNFROG_OIDC_CLIENT_SECRET}"
+    scopes: ["openid", "email", "profile", "groups"]
+    allowed_domains: ["acme.com"]         # empty allows any verified email domain
+    email_verified_required: true
+    group_claim: "groups"
+    group_role_map:                       # IdP group -> Vulnfrog role
+      vulnfrog-admins: "admin"
+      vulnfrog-ops: "operator"
+      vulnfrog-auditors: "viewer"
+    default_role: ""                      # fallback role; empty = fail closed
+    auto_provision: true                  # create the user on first login
+    disable_password_login: false         # true makes SSO the only interactive login
+    # allow_insecure_http: false          # loopback development only
+```
+
+Every key has an environment override. Lists are comma-separated; `group_role_map`
+accepts `group=role` pairs.
+
+| Variable | Purpose |
+| --- | --- |
+| `VULNFROG_OIDC_ENABLED` | Master switch (`true`/`false`). |
+| `VULNFROG_OIDC_DISPLAY_NAME` | Button label; defaults to `SSO`. |
+| `VULNFROG_OIDC_ISSUER_URL` | Provider issuer; discovery is `<issuer>/.well-known/openid-configuration`. |
+| `VULNFROG_OIDC_CLIENT_ID` | OIDC client ID. |
+| `VULNFROG_OIDC_CLIENT_SECRET` | Client secret for confidential clients (may be empty for public PKCE clients). |
+| `VULNFROG_OIDC_SCOPES` | Requested scopes, default `openid,email,profile`. |
+| `VULNFROG_OIDC_ALLOWED_DOMAINS` | Verified email domains to accept, e.g. `acme.com,subsidiary.com`. |
+| `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED` | Require `email_verified: true` (default `true`). |
+| `VULNFROG_OIDC_GROUP_CLAIM` | Claim carrying group membership (supports nested claims such as `realm_access.roles`). |
+| `VULNFROG_OIDC_GROUP_ROLE_MAP` | `group=role` pairs, e.g. `vulnfrog-admins=admin,vulnfrog-ops=operator`. |
+| `VULNFROG_OIDC_DEFAULT_ROLE` | Fallback role when no group matches; empty denies access. |
+| `VULNFROG_OIDC_AUTO_PROVISION` | Create users on first successful login (default `true`). |
+| `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN` | Disable interactive password login while keeping API keys and local CLI bootstrap. |
+| `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` | Permit non-loopback plaintext HTTP for local development only; never in production. |
+
+### Provider setup
+
+- **Okta.** Create an OIDC **Web Application** integration, set the sign-in
+  redirect URI to `<base_url>/auth/oidc/callback`, and assign the groups that
+  should map to roles. Add a `groups` claim to the ID token (or request the
+  `groups` scope) so `group_claim: "groups"` resolves. Use your Okta org URL,
+  `https://<org>.okta.com`, as `issuer_url`; for a custom authorization server,
+  use its issuer URL instead.
+- **Microsoft Entra ID.** In **App registrations**, add a **Web** platform with
+  redirect URI `<base_url>/auth/oidc/callback`, create a client secret, and set
+  `issuer_url` to `https://login.microsoftonline.com/<tenant-id>/v2.0`. Under
+  **Token configuration**, add a `groups` claim for the security groups you map.
+  Restrict `allowed_domains` to your tenant's verified domains.
+- **Google Workspace.** Create an **OAuth client ID** of type **Web
+  application**, add `<base_url>/auth/oidc/callback` as an authorized redirect
+  URI, and use `https://accounts.google.com` as `issuer_url`. Google does not
+  emit group membership in the ID token by default, so use `allowed_domains` for
+  workspace restriction and `default_role` (or a separate groups source) for
+  roles.
+- **Keycloak / Authentik.** Create a confidential client with client
+  authentication enabled and the same redirect URI, then add a group-membership
+  mapper that emits a `groups` claim. Keycloak issuers look like
+  `https://<host>/realms/<realm>`; Authentik issuers look like
+  `https://<host>/application/o/<slug>/`.
+
+### Access policy semantics
+
+- **`email_verified_required`** defaults to `true`. The ID token's
+  `email_verified` must be a JSON boolean `true`; a string, a missing claim, or
+  `false` is rejected before any user is created or linked.
+- **`allowed_domains`** is an exact, case-insensitive match against the verified
+  email domain. An empty list accepts any domain the provider vouches for; set it
+  whenever the provider can issue identities outside your organization.
+- **`group_role_map`** grants the highest matching privilege: `admin` >
+  `operator` > `viewer`. `operator` maps to the built-in workspace `member` role,
+  and `member` is accepted as an alias. A user matching several groups gets the
+  strongest one, never a union of permissions.
+- **`default_role`** applies only when no mapped group matches. Leaving it empty
+  is fail-closed: the login is denied rather than silently granted `viewer`.
+- **`auto_provision`** creates the user on the first successful login (JIT) and
+  links subsequent logins by the immutable `(oidc_issuer, oidc_subject)` pair,
+  not by email. An email rename or a second IdP therefore cannot take over an
+  existing account.
+- **`disable_password_login`** makes SSO the only interactive login and returns
+  HTTP `403` on password endpoints. API keys continue to work, and local
+  bootstrap (`vulnfrog server init`, `vulnfrog server auth approve`) still works
+  over SSH so an operator cannot lock the deployment out.
+- **Audit.** Every attempt appends a secret-free `auth.sso.login` or
+  `auth.sso.denied` event to the external log store: action, actor, transport,
+  issuer/subject, mapped role, and outcome — never tokens, authorization codes,
+  assertions, or client secrets. Query them with
+  `vulnfrog audit --action auth.sso.login` or
+  `vulnfrog audit --action auth.sso.denied`; there are no SQLite auth tables.
+
 ## What the agent collects
 
 | Area | Examples |
@@ -942,8 +1073,8 @@ appends a structured audit event to the external log store — there are **zero
 raw audit tables in SQLite**. Events carry `source: "audit"`, the action
 (`category`), actor, message, and structured `fields` (`actor_type`, `actor_id`,
 `transport`, `resource_type`, `resource_id`, `outcome`). The `transport` is
-`rest`, `mcp`, or `declarative`, so you can separate human, agent, and
-configuration-driven changes.
+`rest`, `mcp`, `oidc`, or `declarative`, so you can separate human, agent, SSO,
+and configuration-driven changes.
 
 ```bash
 vulnfrog audit --action policy.update --limit 50 --json
@@ -1133,7 +1264,10 @@ GODEBUG=fips140=only vulnfrog-agent run
 ```
 
 Run agents and the server with the same discipline in regulated environments, and
-record the health response as build evidence.
+record the health response as build evidence. Under `GODEBUG=fips140=only`,
+OIDC rejects `EdDSA`/Ed25519 ID tokens and keys while retaining the approved RSA
+and ECDSA families, so an SSO deployment inherits the same fail-closed crypto
+policy as the rest of the server.
 
 ## Security model
 
@@ -1189,6 +1323,13 @@ controls, supply-chain gates, and binary size accounting are in
 - **Device flow.** `vulnfrog login <server-url>` and headless MCP clients use RFC
   8628 device authorization. Approve in the zero-JS browser page or on the server
   with `vulnfrog server auth approve <USER-CODE>` over SSH.
+- **OIDC SSO.** Optional standards-only OpenID Connect login for the CLI and MCP
+  OAuth, configured under `server.oidc`. Discovery is issuer-matched and HTTPS-only
+  (loopback excepted for development), ID tokens are verified with a strict
+  algorithm allowlist and nonce check, and transaction state is held in an
+  encrypted single-use `HttpOnly` cookie. Group mapping, domain allowlists, JIT
+  provisioning, and password-login lockdown are covered in
+  [OIDC SSO](#oidc-sso-v0103).
 - **Multi-workspace RBAC.** Membership is many-to-many. The system roles are
   `owner`, `admin`, `member`, and `viewer`; custom roles compose any of 19
   granular permissions. Roles, members, and invites are workspace-scoped.
@@ -1301,7 +1442,7 @@ agent:
 Server keys: `listen_addr`, `base_url`, `db_path`, `session_secret`,
 `admin_email`, `admin_password`, `demo`, `cookie_secure`, `enable_osv`,
 `offline_bundle_path`, `agent_download_url`, `airgap_mode`, `log_store`,
-`rate_limit`, and the top-level `declarative` block.
+`rate_limit`, `oidc`, and the top-level `declarative` block.
 
 Agent keys: `server_url`, `agent_token`, `enrollment_token`, `interval`,
 `inventory_interval`, `heartbeat`, `tls_paths`, `tls_endpoints`,
@@ -1316,6 +1457,7 @@ overridden with an environment variable:
 | --- | --- |
 | Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
 | CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
 | Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
@@ -1511,7 +1653,7 @@ internal/store/            SQLite persistence
 internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets
 scripts/smoke-cli.sh       end-to-end two-binary, pairing, alert, wakeup, declarative smoke test
 deploy/systemd/            hardened production units
-docs/SECURITY_AUDIT.md     v0.10.2 invariant matrix, fixed counterexamples, binary accounting
+docs/SECURITY_AUDIT.md     v0.10.3 invariant matrix, fixed counterexamples, binary accounting
 SKILL.md                   portable agent skill for MCP workflows
 ```
 

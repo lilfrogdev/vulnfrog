@@ -472,6 +472,15 @@ var migrations = []migration{
 		},
 		postMigrate: backfillHostTagsTx,
 	},
+	{
+		version: 10,
+		statements: []string{
+			`ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'`,
+			`ALTER TABLE users ADD COLUMN oidc_issuer TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE users ADD COLUMN oidc_subject TEXT NOT NULL DEFAULT ''`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS ux_users_oidc_identity ON users(oidc_issuer, oidc_subject) WHERE oidc_subject != ''`,
+		},
+	},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

@@ -1,25 +1,26 @@
-# Vulnfrog v0.10.2 Security Audit
+# Vulnfrog v0.10.3 Security Audit
 
-**Audit date:** 2026-12-08
-**Audited release:** `v0.10.2` (`internal/version.Version`)
-**Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 says otherwise
+**Audit date:** 2026-12-09
+**Audited release:** `v0.10.3` (`internal/version.Version`)
+**Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
 **Scope:** Vulnfrog Server (`cmd/vulnfrog`), Vulnfrog Agent (`cmd/agent`),
-REST/MCP/OAuth, SQLite schema, alert and wakeup egress, collector and log-store
-boundaries, host-tag governance, CI gates, and release provenance.
+REST/MCP/OAuth, OIDC SSO, SQLite schema, alert and wakeup egress, collector and
+log-store boundaries, host-tag governance, CI gates, and release provenance.
 
 This document records what was verified in the code and test suite, the
 counterexamples fixed for v0.10.0, the de-duplication work, the v0.10.2 host-tag,
-MCP-prompt, and supply-chain delta, and the remaining gaps. It is intentionally
-specific: every file, symbol, and test named here was checked against the
-v0.10.0 tree, and the v0.10.2 additions are enumerated in I6 and §3.5.
+MCP-prompt, and supply-chain delta, the v0.10.3 pure-Go OIDC SSO delta, and the
+remaining gaps. It is intentionally specific: every file, symbol, and test named
+here was checked against the tree, the v0.10.2 additions are enumerated in I6 and
+§3.5, and the v0.10.3 additions are enumerated in I7 and §3.6.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.10.2 tree preserves four non-negotiable architectural properties
+The v0.10.3 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -27,7 +28,14 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v9 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v10 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+
+v0.10.3 adds a fifth security boundary without changing those four: pure-Go OIDC
+SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
+verification with only the Go standard library (`crypto/rsa`, `crypto/ecdsa`,
+`crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`)
+plus the shared `internal/netutil` egress and TLS policy, so `go.mod` gains no
+dependencies and the agent's dependency isolation is untouched.
 
 Configuration and deployment naming are part of the security boundary: the
 server reads `/etc/vulnfrog/server.yaml` (top-level `server:` block), the
@@ -36,9 +44,9 @@ production unit is `deploy/systemd/vulnfrog-server.service` and runs
 agent reads `server_url` / `VULNFROG_SERVER_URL` from
 `/etc/vulnfrog/agent.yaml`.
 
-### Schema v9 surface
+### Schema v10 surface
 
-`migrations.go` contains migrations 1–9. The resulting tables are:
+`migrations.go` contains migrations 1–10. The resulting tables are:
 `workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
 `snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
 `alert_events`, `inventory_packages`, `inventory_containers`,
@@ -50,7 +58,11 @@ agent reads `server_url` / `VULNFROG_SERVER_URL` from
 `policies.fapolicyd_policy`; migration 9 adds the `host_tags` current-state
 table keyed by `(host_id, key)` with a `source` column (`agent` or `server`)
 and an index on `(workspace_id, key, value)`, then backfills valid legacy
-`hosts.tags_json` entries as agent-sourced tags. `host_tags` stores current
+`hosts.tags_json` entries as agent-sourced tags. Migration 10 adds
+`users.auth_provider` (`local` or `oidc`), `users.oidc_issuer`,
+`users.oidc_subject`, and the partial unique index
+`ux_users_oidc_identity ON users(oidc_issuer, oidc_subject) WHERE oidc_subject != ''`,
+which enforces one IdP identity per account. `host_tags` stores current
 label state only — not tag history. JSON columns in these tables hold
 structured posture payloads (snapshot facts, finding evidence, inventory
 metadata), not raw log, runtime-event, or audit streams. Tag mutations are
@@ -127,7 +139,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | JSON auth endpoints reject simple-request CSRF | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login, before body decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
 | Argon2id work is concurrency-capped across login, setup, and invite acceptance | `argonMaxConcurrent = 8`, `acquireArgonSlot` enforces a 2-second wait and returns `auth.ErrAuthBusy` in `Login`, `AuthenticateCredentials`, `SetupAdmin`, `CreateUserWithPassword`, and `VerifyPasswordContext`; handlers map `ErrAuthBusy` to `429` with `Retry-After: 2`. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`, `TestPasswordHashing` |
 | Universal tiered rate limiting with verified-principal isolation | `rateLimitMiddleware` wraps the entire mux across 5 tiers (`auth`, `pairing`, `public`, `agent`, `api`); unverified/forged `Authorization` headers and cookies always fall back to the single per-IP bucket (zero bypass or bucket spray); verified principals on `agent`/`api` get isolated buckets behind an outer 4x per-IP NAT ceiling; `429` carries `Retry-After` and every response carries `X-RateLimit-Limit` / `X-RateLimit-Remaining`. | `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders`, `TestClassifyRateLimitTierCoversRoutes`, `TestRateLimitForgedCredentialsCannotBypassIPLimit`, `TestRateLimitVerifiedPrincipalsGetIndependentBuckets`, `TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer`, `TestRateLimitBucketMapIsBounded`, `TestHandlerAppliesRateLimitMiddleware` |
-| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/server.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/server.go` (`runAuthArtifactPruner`) |
+| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/hub.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/hub.go` (`runAuthArtifactPruner`) |
 
 ### I4. SSRF, injection, XSS, and DoS resilience
 
@@ -173,6 +185,21 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | MCP prompts are advisory and unprivileged | `prompts/list` and `prompts/get` return static/templated plan text only; they never execute a tool or mint a credential on their own. Every subsequent tool call runs through the normal permission and workspace checks. Prompt arguments are plain strings and are not concatenated into SQL or shell. | `internal/mcp.TestMCPPrompts` |
 | Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read`, with `id-token: write` and `attestations: write` only on the release jobs `binaries` and `docker`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
 | Release artifacts carry SLSA Build Provenance | The release jobs (`binaries` and `docker`) generate provenance with `actions/attest-build-provenance` for the eight FIPS 140-3 binaries and the multi-arch GHCR image, and publish `SHA256SUMS` alongside them. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5 |
+
+### I7. Pure-Go OIDC SSO (v0.10.3 delta)
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| Zero new module dependencies; stdlib-only OIDC crypto | `internal/auth/oidc.go` imports `crypto/rsa`, `crypto/ecdsa`, `crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`, `net/http`, and `net/url`, plus `internal/netutil`; `go.mod` is unchanged, so `go mod tidy` would be a no-op and the agent dependency-isolation gate still passes. | `internal/auth.TestOIDCConstructor`, `TestOIDCVerifyAlgorithms`; `go list -deps ./cmd/agent` CI gate |
+| FIPS 140-3 strict enforcement under `GODEBUG=fips140=only` | `fips140.Enforced()` rejects `alg: EdDSA` in `VerifyIDToken` and refuses Ed25519 JWKs in `parseOIDCJWK`/`verifyOIDCSignature`, leaving only the RSA and ECDSA families the Go FIPS 140-3 module approves. The shared `netutil.ClientTLSConfig()` supplies the PQC/FIPS curve set for IdP TLS, and the transaction cookie uses AES-256-GCM through `cipher.NewGCMWithRandomNonce`. | `internal/auth.TestOIDCEdDSA`, `TestOIDCVerifyAlgorithms`; `GODEBUG=fips140=only` suite gate |
+| Discovery issuer exact-match and HTTPS enforcement | `NewOIDCClient` and `validateOIDCEndpoint` require `https` unless the host is loopback or `allow_insecure_http` is explicitly set; `fetchDiscovery` requires `doc.Issuer` to match `issuer_url` exactly (trailing slash normalized) and validates `authorization_endpoint`, `token_endpoint`, `jwks_uri`, and `userinfo_endpoint` before use. | `internal/auth.TestOIDCDiscovery`, `TestOIDCDiscoveryIssuerMismatch`, `TestOIDCDiscoveryInsecureEndpoint`, `TestOIDCDiscoveryMissingEndpoints`; `internal/config.TestLoadHubConfigOIDCValidationRejectsPlainHTTPIssuer`, `TestLoadHubConfigOIDCValidationAllowsLoopbackHTTP` |
+| SSRF/metadata egress protection and bounded reads | The default client is `netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfig())`: metadata, link-local, multicast, broadcast, and Azure VIP targets are blocked, DNS results are pinned to the vetted IP, redirects are not followed, and environment proxies are ignored. Every discovery, JWKS, token, and userinfo read is capped at `oidcMaxBody` (256 KiB) with `io.LimitReader` plus an explicit length check. | `internal/auth.TestOIDCDiscoveryOversizedBody`; `internal/netutil` egress suite; `internal/config.TestLoadHubConfigOIDCDefaults` |
+| JWKS singleflight coalescing and rate-limited `kid`-miss rotation | `discInflight` and `keysInflight` channels coalesce concurrent discovery/JWKS fetches; a successful set is cached for `oidcJWKSTTL` (1 hour); an unknown `kid` triggers at most one forced refresh per `oidcJWKSMinRefresh` (30 seconds), so forged tokens cannot hammer the IdP into a DoS. | `internal/auth.TestOIDCKeyRotation`, `TestOIDCConcurrentKidMissCoalesces` |
+| Strict ID token verification | `supportedOIDCAlg` allows only `RS256/384/512`, `PS256/384/512`, `ES256/384/512`, and `EdDSA`; `alg=none` and HMAC downgrades are rejected. `iss` must equal discovery, `aud` must contain `client_id` (multi-audience tokens require `azp`), `exp` is mandatory, `nbf`/`iat` tolerate at most 60 seconds of skew, `nonce` is compared with `subtle.ConstantTimeCompare`, `email_verified` must be a JSON boolean, and a `userinfo` fallback must return the same `sub`. | `internal/auth.TestOIDCVerifyAlgorithms`, `TestOIDCRejections`, `TestOIDCPKCERejectedByTokenEndpoint`, `TestOIDCUserInfoFallback`, `TestOIDCStartAuth` |
+| Encrypted single-use `vf_oidc_tx` cookie and open-redirect blocking | The transaction cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` behind HTTPS, sealed with AES-256-GCM (`cipher.NewGCMWithRandomNonce`), and cleared immediately on callback. `return_to` rejects protocol-relative `//`, backslash `/\` forms, absolute URLs to other hosts, and control characters, so a successful login cannot be steered to an attacker origin. | v0.10.3 `internal/api` OIDC callback, cookie-tamper, and `return_to` tests |
+| Identity linking and takeover prevention | Migration 10 adds `auth_provider`, `oidc_issuer`, and `oidc_subject`, plus the partial unique index `ux_users_oidc_identity` on `(oidc_issuer, oidc_subject) WHERE oidc_subject != ''`. `GetUserByOIDCIdentity` and `LinkUserOIDCIdentity` bind by issuer+subject, not email, so a rename at one IdP or a second IdP cannot claim an existing account; linking is allowed only to a verified email and preserves the local `password_hash` and `auth_provider = 'local'`. | `internal/store/sqlite.TestIdentityLinkingMigrationV10`, `TestOIDCIdentityLinking` |
+| Password-login lockdown and auth-tier rate limiting | OIDC-provisioned users carry no local password hash and are rejected by password login. `disable_password_login: true` returns HTTP `403` on password endpoints while API keys and local CLI bootstrap (`server init`, `server auth approve`) still work. OIDC login/callback/device routes are classified in the existing `auth` rate-limit tier (20/min, burst 10). | `internal/auth.TestOIDCResolveAccess`; v0.10.3 `internal/api` password-lockdown tests; `internal/api.TestClassifyRateLimitTierCoversRoutes` |
+| Secret-free SSO audit events | Each attempt appends `auth.sso.login` or `auth.sso.denied` to the external `logstore.LogStore` with action, actor, `transport: "oidc"`, issuer, subject, mapped role, and outcome; tokens, authorization codes, ID-token assertions, and client secrets are never recorded. There are still zero raw audit tables in SQLite (CI gate). | v0.10.3 `internal/api` SSO audit tests; `.github/workflows/ci.yml` raw-audit-table gate |
 
 ---
 
@@ -238,6 +265,64 @@ SLSA Build Provenance attestations for the binaries and the GHCR image, in
 addition to `SHA256SUMS`. Provenance is verifiable offline with
 `gh attestation verify`; the container flow is documented in the README.
 
+### 3.6 v0.10.3 hardening additions
+
+**Pure-Go, FIPS-safe OIDC SSO.** `internal/auth/oidc.go` implements the relying
+party without a new dependency: discovery, JWKS parsing, JWT verification, and
+claim validation use `crypto/rsa`, `crypto/ecdsa`, `crypto/ed25519`,
+`crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`, and the existing
+`internal/netutil` package. `go.mod` is unchanged, so the agent and server
+dependency surface does not grow. Under `GODEBUG=fips140=only`, `EdDSA` headers
+and Ed25519 JWKs are rejected at verification and key parsing, and the shared
+`netutil.ClientTLSConfig()` keeps IdP TLS on the PQC/FIPS curve set.
+
+**Discovery and egress.** The issuer URL must be HTTPS unless it is loopback or
+`allow_insecure_http` is explicitly enabled for development, and the discovery
+document's `issuer` must exactly match the configured value. Every advertised
+endpoint is revalidated, so a compromised or misconfigured discovery document
+cannot point the server at a metadata service or plaintext endpoint. The HTTP
+client is the webhook egress policy (metadata/link-local/multicast/broadcast
+blocked, DNS result pinned, redirects disabled, environment proxies ignored),
+and every response body is bounded to 256 KiB. Discovery and JWKS fetches are
+singleflighted through in-flight channels, and an unknown `kid` can force at most
+one JWKS refresh per 30 seconds, preventing an attacker from using bogus tokens
+to exhaust the IdP or the server.
+
+**Token and session verification.** The `alg` allowlist is
+`RS256/384/512`, `PS256/384/512`, `ES256/384/512`, and `EdDSA` (the latter only
+outside strict FIPS mode); `alg=none` and HMAC algorithms are rejected. The
+verifier checks exact `iss`, `aud` membership with `azp` for multi-audience
+tokens, mandatory `exp`, `nbf`/`iat` within 60 seconds of skew, a constant-time
+`nonce`, a strict JSON boolean `email_verified`, and a `userinfo` `sub` that
+matches the ID token before any account is created or linked. The PKCE `S256`
+exchange is sent to the token endpoint with the expected verifier, and a token
+endpoint rejection never falls back to a weaker path. Login state lives in a
+single-use `vf_oidc_tx` cookie that is `HttpOnly`, `SameSite=Lax`, and `Secure`,
+sealed with AES-256-GCM using `cipher.NewGCMWithRandomNonce`, and cleared as soon
+as the callback consumes it. `return_to` values are constrained to local paths:
+protocol-relative `//`, backslash `/\`, absolute external URLs, and control
+characters are refused, closing the open-redirect surface.
+
+**Identity, roles, and lockdown.** Migration 10 extends `users` with
+`auth_provider`, `oidc_issuer`, and `oidc_subject` and adds a partial unique
+index on `(oidc_issuer, oidc_subject)`, so one IdP identity maps to one account
+and a second IdP or an email rename cannot take over an existing user. Linking is
+performed only for a verified email and preserves the local password hash, so an
+existing password login keeps working after an SSO link. Group mapping selects
+the highest privilege among `admin` > `operator` > `viewer` (`operator` maps to
+the workspace `member` role), `email_verified_required` defaults to `true`, and
+an empty `default_role` fails closed instead of granting viewer. OIDC-created
+users have no password hash and are rejected by password login;
+`disable_password_login` returns `403` on password endpoints while API keys and
+the local `server init` / `server auth approve` recovery path remain available.
+OIDC routes run under the existing `auth` token bucket.
+
+**Audit.** Successful and denied SSO attempts append `auth.sso.login` and
+`auth.sso.denied` to the external log store with action, actor,
+`transport: "oidc"`, issuer, subject, mapped role, and outcome. The events never
+contain tokens, authorization codes, ID-token assertions, or the client secret,
+and the SQLite schema remains free of raw audit tables.
+
 ---
 
 ## 4. Code de-duplications and binary size accounting
@@ -264,9 +349,12 @@ Built with the `Makefile` `build-linux` flags: `CGO_ENABLED=0`,
 
 The v0.10.0 bytes were measured from `bin/` after `make clean && make build-linux`;
 the v0.9.0 bytes are the recorded baseline from commit `850e50c`. The v0.10.2
-release adds the host-tag, prompt, and install-command surfaces; its sizes are
-recorded from the same reproducible `make build-linux` output at release time
-rather than estimated here.
+release adds the host-tag, prompt, and install-command surfaces, and the v0.10.3
+release adds OIDC SSO (`internal/auth/oidc.go`) with no new module dependencies.
+Both deltas are measured from the same reproducible `make build-linux` output
+(`CGO_ENABLED=0 GOFIPS140=v1.0.0 -trimpath -buildvcs=false -ldflags "-s -w"`);
+the v0.10.3 byte counts are re-measured by the Tier 2 build gate rather than
+estimated here.
 
 ---
 
@@ -302,6 +390,12 @@ filter by any tag, and anyone with `hosts:enroll` can rewrite tags. Do not treat
 tag such as `env=prod` or `critical=true` as a security boundary; use workspaces
 and RBAC for that.
 
+**G7 — OIDC `allow_insecure_http` exists.** The switch permits a non-loopback
+plaintext issuer explicitly for local development. Production deployments must
+leave it `false`; the server does not otherwise downgrade an `https` issuer, and
+a plaintext issuer is rejected during config validation unless the switch or a
+loopback host is present.
+
 ---
 
 ## 6. Test and gate index
@@ -318,11 +412,11 @@ The most relevant packages for this audit:
 
 - `internal/netutil` — IP parsing, metadata blocking, trusted proxies, egress client.
 - `internal/secret` — masking, merging, URL sanitization.
-- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit.
-- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap.
-- `internal/store/sqlite` — migrations, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
+- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
+- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution.
+- `internal/store/sqlite` — migrations 1–10, OIDC identity linking, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
 - `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets.
-- `internal/config` — declarative SSRF and secret-mask validation.
+- `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation.
 - `internal/analyzer`, `internal/ebpf` — bounded caches and behavioral state.
 - `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds.
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.

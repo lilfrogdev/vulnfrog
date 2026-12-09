@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -42,6 +44,9 @@ var (
 	ErrInvalidScope     = errors.New("invalid scope")
 	ErrInvalidWorkspace = errors.New("workspace ID is required")
 	ErrAuthBusy         = errors.New("authentication temporarily overloaded")
+
+	ErrOIDCUserNotProvisioned = errors.New("sso user does not exist and auto-provisioning is disabled")
+	ErrOIDCIdentityConflict   = errors.New("email is already linked to a different SSO identity")
 )
 
 const (
@@ -86,6 +91,17 @@ func verifyPasswordWithSlot(ctx context.Context, hash, password string) (bool, e
 	return VerifyPassword(hash, password), nil
 }
 
+// verifyPasswordHash burns dummy hash work for passwordless users so timing stays uniform.
+func verifyPasswordHash(ctx context.Context, hash, password string) (bool, error) {
+	if hash == "" {
+		if _, err := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return verifyPasswordWithSlot(ctx, hash, password)
+}
+
 func hashPasswordWithSlot(ctx context.Context, password string) (string, error) {
 	release, err := acquireArgonSlot(ctx)
 	if err != nil {
@@ -119,6 +135,9 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword verifies Argon2id hashes, falling back to bcrypt for legacy users.
 func VerifyPassword(hash, password string) bool {
+	if hash == "" {
+		return false
+	}
 	if strings.HasPrefix(hash, "$argon2id$") {
 		return verifyArgon2id(hash, password)
 	}
@@ -233,7 +252,7 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 			}
 			return nil, "", ErrInvalidCreds
 		}
-		ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+		ok, verr := verifyPasswordHash(ctx, user.PasswordHash, password)
 		if verr != nil {
 			return nil, "", verr
 		}
@@ -258,7 +277,7 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 		}
 		return nil, "", ErrInvalidCreds
 	} else {
-		ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+		ok, verr := verifyPasswordHash(ctx, user.PasswordHash, password)
 		if verr != nil {
 			return nil, "", verr
 		}
@@ -291,7 +310,7 @@ func (a *LocalAdminAuth) AuthenticateCredentials(ctx context.Context, email, pas
 		}
 		return nil, ErrInvalidCreds
 	}
-	ok, verr := verifyPasswordWithSlot(ctx, user.PasswordHash, password)
+	ok, verr := verifyPasswordHash(ctx, user.PasswordHash, password)
 	if verr != nil {
 		return nil, verr
 	}
@@ -326,6 +345,103 @@ func (a *LocalAdminAuth) CreateUserWithPassword(ctx context.Context, workspaceID
 		return nil, err
 	}
 	return &user, nil
+}
+
+// LoginOrProvisionOIDCUser maps a verified OIDC identity to a user, optionally provisioning one.
+func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspaceID string, claims OIDCClaims, roleName string, autoProvision bool) (*models.User, string, bool, error) {
+	issuer := strings.TrimRight(strings.TrimSpace(claims.Issuer), "/")
+	subject := strings.TrimSpace(claims.Subject)
+	email := normalizeEmail(claims.Email)
+	roleName = strings.ToLower(strings.TrimSpace(roleName))
+	if issuer == "" || subject == "" {
+		return nil, "", false, ErrOIDCInvalidToken
+	}
+	if !strings.Contains(email, "@") {
+		return nil, "", false, ErrInvalidEmail
+	}
+	if workspaceID == "" {
+		workspaceID = models.DefaultWorkspaceID
+	}
+
+	user, err := a.st.GetUserByOIDCIdentity(ctx, issuer, subject)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, "", false, err
+		}
+		user = nil
+	}
+
+	if user == nil && claims.EmailVerified {
+		existing, lookupErr := a.st.GetUserByEmailGlobal(ctx, email)
+		switch {
+		case lookupErr == nil && existing != nil:
+			if existing.OIDCSubject != "" && (existing.OIDCIssuer != issuer || existing.OIDCSubject != subject) {
+				return nil, "", false, ErrOIDCIdentityConflict
+			}
+			if err := a.st.LinkUserOIDCIdentity(ctx, existing.ID, issuer, subject); err != nil {
+				return nil, "", false, err
+			}
+			existing.OIDCIssuer = issuer
+			existing.OIDCSubject = subject
+			user = existing
+		case lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound):
+			return nil, "", false, lookupErr
+		}
+	}
+
+	provisioned := false
+	if user == nil {
+		if !autoProvision {
+			return nil, "", false, ErrOIDCUserNotProvisioned
+		}
+		newUser := models.User{
+			ID:           id.New("usr"),
+			WorkspaceID:  workspaceID,
+			Email:        email,
+			PasswordHash: "",
+			Role:         roleName,
+			AuthProvider: "oidc",
+			OIDCIssuer:   issuer,
+			OIDCSubject:  subject,
+			CreatedAt:    a.now().UTC(),
+		}
+		if err := a.st.CreateUser(ctx, newUser); err != nil {
+			return nil, "", false, err
+		}
+		user = &newUser
+		provisioned = true
+	}
+
+	_ = a.st.EnsureSystemRoles(ctx, workspaceID)
+
+	if roleName != "" {
+		existingMember, merr := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID)
+		if merr == nil && existingMember != nil && existingMember.RoleName == models.SystemRoleOwner {
+			// Preserve existing workspace owners across SSO group role sync.
+		} else {
+			wsRole, err := a.st.GetWorkspaceRoleByName(ctx, workspaceID, roleName)
+			if errors.Is(err, store.ErrNotFound) && roleName == "operator" {
+				wsRole, err = a.st.GetWorkspaceRoleByName(ctx, workspaceID, models.SystemRoleMember)
+			}
+			if err == nil && wsRole != nil {
+				if err := a.st.UpsertWorkspaceMember(ctx, workspaceID, user.ID, wsRole.ID); err != nil && !errors.Is(err, store.ErrLastOwner) {
+					return nil, "", false, err
+				}
+			}
+		}
+	}
+
+	sessionUser := *user
+	if sessionUser.WorkspaceID != workspaceID {
+		if _, err := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID); err == nil {
+			sessionUser.WorkspaceID = workspaceID
+		}
+	}
+	token, err := a.CreateSessionToken(sessionUser)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return &sessionUser, token, provisioned, nil
 }
 
 // VerifyPasswordContext hashes off the hot path and respects the Argon2 concurrency cap.
@@ -463,6 +579,41 @@ func (a *LocalAdminAuth) VerifySignedValue(value, sig string) bool {
 		return false
 	}
 	return hmac.Equal(actual, expected)
+}
+
+func (a *LocalAdminAuth) sealAEAD() (cipher.AEAD, error) {
+	key := sha256.Sum256(append([]byte("vf-seal-v1|"), a.secret...))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+// SealValue encrypts a value with AES-256-GCM using a random nonce prepended to the ciphertext.
+func (a *LocalAdminAuth) SealValue(plaintext []byte) (string, error) {
+	gcm, err := a.sealAEAD()
+	if err != nil {
+		return "", err
+	}
+	ct := gcm.Seal(nil, nil, plaintext, nil)
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (a *LocalAdminAuth) OpenValue(sealed string) ([]byte, error) {
+	gcm, err := a.sealAEAD()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil || len(raw) <= gcm.Overhead() {
+		return nil, ErrInvalidToken
+	}
+	plaintext, err := gcm.Open(nil, nil, raw, nil)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	return plaintext, nil
 }
 
 func (a *LocalAdminAuth) SetSessionCookie(w http.ResponseWriter, token string) {
