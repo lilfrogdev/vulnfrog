@@ -27,12 +27,12 @@ const (
 )
 
 type Client struct {
-	HubURL string
-	Token  string
-	HTTP   *http.Client
+	ServerURL string
+	Token     string
+	HTTP      *http.Client
 }
 
-func NewClient(hubURL, token string, insecureSkipTLS bool) *Client {
+func NewClient(serverURL, token string, insecureSkipTLS bool) *Client {
 	transport := &http.Transport{}
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
@@ -43,9 +43,9 @@ func NewClient(hubURL, token string, insecureSkipTLS bool) *Client {
 	}
 	transport.TLSClientConfig = tlsCfg
 	return &Client{
-		HubURL: strings.TrimRight(hubURL, "/"),
-		Token:  token,
-		HTTP:   &http.Client{Timeout: 15 * time.Second, Transport: transport},
+		ServerURL: strings.TrimRight(serverURL, "/"),
+		Token:     token,
+		HTTP:      &http.Client{Timeout: 15 * time.Second, Transport: transport},
 	}
 }
 
@@ -202,7 +202,7 @@ func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollRes
 	if err != nil {
 		return resp, 0, fmt.Errorf("encode %s: %w", pairPollPath, err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.HubURL+pairPollPath, bytes.NewReader(raw))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ServerURL+pairPollPath, bytes.NewReader(raw))
 	if err != nil {
 		return resp, 0, err
 	}
@@ -302,7 +302,7 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, payload
 }
 
 func (c *Client) send(ctx context.Context, method, path string, auth bool, body io.Reader, contentEncoding string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.HubURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.ServerURL+path, body)
 	if err != nil {
 		return err
 	}

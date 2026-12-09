@@ -99,6 +99,7 @@ func newTestHub(t *testing.T) *testHub {
 			ID: "hst_api1", WorkspaceID: models.DefaultWorkspaceID, Hostname: "prod-api-1",
 			OS: "linux", Distro: "Ubuntu", DistroVersion: "24.04", Kernel: "6.8.0-45-generic", Arch: "amd64",
 			IPs: []string{"203.0.113.10", "100.64.0.7", "10.0.0.5"}, AgentVersion: "0.6.0",
+			Tags:   map[string]string{"env": "prod", "role": "api"},
 			Status: models.HostStatusOnline, PostureScore: 68,
 			FindingCounts:   models.SeverityCounts{Critical: 1, High: 2},
 			LastHeartbeatAt: now.Add(-time.Minute), CreatedAt: now.Add(-72 * time.Hour),
@@ -107,6 +108,7 @@ func newTestHub(t *testing.T) *testHub {
 			ID: "hst_db1", WorkspaceID: models.DefaultWorkspaceID, Hostname: "db-internal",
 			OS: "linux", Distro: "Debian", DistroVersion: "12", Kernel: "6.1.0-26-amd64", Arch: "amd64",
 			IPs: []string{"10.0.0.8"}, AgentVersion: "0.6.0",
+			Tags:   map[string]string{"env": "dev"},
 			Status: models.HostStatusOnline, PostureScore: 94,
 			FindingCounts:   models.SeverityCounts{Low: 1},
 			LastHeartbeatAt: now.Add(-2 * time.Minute), CreatedAt: now.Add(-72 * time.Hour),
@@ -115,6 +117,7 @@ func newTestHub(t *testing.T) *testHub {
 			ID: "hst_api2", WorkspaceID: models.DefaultWorkspaceID, Hostname: "prod-api-2",
 			OS: "linux", Distro: "Ubuntu", DistroVersion: "22.04", Kernel: "5.15.0-118-generic", Arch: "amd64",
 			IPs: []string{"198.51.100.20"}, AgentVersion: "0.5.2",
+			Tags:   map[string]string{"edge": ""},
 			Status: models.HostStatusOffline, PostureScore: 81,
 			LastHeartbeatAt: now.Add(-4 * time.Hour), CreatedAt: now.Add(-72 * time.Hour),
 		},
@@ -406,7 +409,7 @@ func newTestHub(t *testing.T) *testHub {
 			RawToken:       "vfe_secret_raw_token",
 			InstallCommand: "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL https://hub.example/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
 			PairCommand:    "curl -fsSL https://hub.example/install.sh | sudo sh -s -- --pair",
-			HubURL:         "https://hub.example",
+			ServerURL:      "https://hub.example",
 		},
 		pairings:      pairings,
 		approvedPair:  approvedPair,
@@ -514,7 +517,11 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(h.overview)
 	case path == "/api/v1/auth/me":
 		writeJSON(map[string]any{
-			"user_id": "usr_1", "email": "admin@example.com", "workspace_id": models.DefaultWorkspaceID,
+			"principal": map[string]any{
+				"kind": "api_key", "id": "key_1", "user_id": "usr_1", "email": "admin@example.com",
+				"name": "Admin", "workspace_id": models.DefaultWorkspaceID, "role": "owner",
+				"permissions": []string{"hosts:read", "hosts:write"}, "all_workspaces": false,
+			},
 		})
 	case path == "/oauth/device" && r.Method == http.MethodPost:
 		writeJSON(h.device)
@@ -580,8 +587,90 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(map[string]bool{"ok": true})
 	case strings.HasPrefix(path, "/api/v1/hosts/") && strings.HasSuffix(path, "/move") && r.Method == http.MethodPost:
 		writeJSON(h.moveHost)
+	case strings.HasPrefix(path, "/api/v1/hosts/") && strings.Contains(path, "/tags"):
+		rest := strings.TrimPrefix(path, "/api/v1/hosts/")
+		idx := strings.Index(rest, "/tags")
+		hostID := rest[:idx]
+		tail := strings.TrimPrefix(rest[idx+len("/tags"):], "/")
+		h.mu.Lock()
+		var target *models.Host
+		for i := range h.hosts {
+			if h.hosts[i].ID == hostID {
+				target = &h.hosts[i]
+				break
+			}
+		}
+		if target == nil {
+			h.mu.Unlock()
+			notFound()
+			return
+		}
+		if target.Tags == nil {
+			target.Tags = map[string]string{}
+		}
+		switch {
+		case r.Method == http.MethodGet && tail == "":
+			writeJSON(map[string]any{"tags": target.Tags})
+		case r.Method == http.MethodPut && tail == "":
+			var req struct {
+				Tags map[string]string `json:"tags"`
+			}
+			_ = json.Unmarshal(body, &req)
+			if req.Tags == nil {
+				req.Tags = map[string]string{}
+			}
+			if err := models.ValidateHostTags(req.Tags); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				break
+			}
+			target.Tags = req.Tags
+			writeJSON(map[string]any{"tags": target.Tags})
+		case r.Method == http.MethodPatch && tail == "":
+			var req struct {
+				Set   map[string]string `json:"set"`
+				Unset []string          `json:"unset"`
+			}
+			_ = json.Unmarshal(body, &req)
+			for k, v := range req.Set {
+				target.Tags[k] = v
+			}
+			for _, k := range req.Unset {
+				delete(target.Tags, k)
+			}
+			if err := models.ValidateHostTags(target.Tags); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				break
+			}
+			writeJSON(map[string]any{"tags": target.Tags})
+		case r.Method == http.MethodDelete && tail != "":
+			delete(target.Tags, tail)
+			writeJSON(map[string]any{"tags": target.Tags})
+		default:
+			notFound()
+		}
+		h.mu.Unlock()
 	case path == "/api/v1/hosts" && r.Method == http.MethodGet:
-		writeJSON(map[string]any{"hosts": h.hosts})
+		h.mu.Lock()
+		hosts := append([]models.Host{}, h.hosts...)
+		h.mu.Unlock()
+		if rawTags := query["tag"]; len(rawTags) > 0 {
+			filter, err := models.ParseTagPairs(rawTags)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+			filtered := make([]models.Host, 0, len(hosts))
+			for _, host := range hosts {
+				if models.MatchHostTags(host.Tags, filter) {
+					filtered = append(filtered, host)
+				}
+			}
+			hosts = filtered
+		}
+		writeJSON(map[string]any{"hosts": hosts})
 	case strings.HasPrefix(path, "/api/v1/hosts/"):
 		id := strings.TrimPrefix(path, "/api/v1/hosts/")
 		detail, ok := h.detail[id]
@@ -769,7 +858,7 @@ type cliHarness struct {
 
 func newCLI(t *testing.T) *cliHarness {
 	t.Helper()
-	t.Setenv("VULNFROG_HUB_URL", "")
+	t.Setenv("VULNFROG_URL", "")
 	t.Setenv("VULNFROG_API_KEY", "")
 	h := &cliHarness{configPath: filepath.Join(t.TempDir(), "config.yaml")}
 	h.app = newApp(&h.out, &h.errOut)
@@ -818,10 +907,10 @@ func TestConfigPrecedenceAndLogin(t *testing.T) {
 	fileHub := newTestHub(t)
 
 	h := newCLI(t)
-	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: fileHub.url(), APIKey: "key-file"}); err != nil {
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: fileHub.url(), APIKey: "key-file"}); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
-	t.Setenv("VULNFROG_HUB_URL", envHub.url())
+	t.Setenv("VULNFROG_URL", envHub.url())
 	t.Setenv("VULNFROG_API_KEY", "key-env")
 
 	// Flags beat environment and config file.
@@ -855,7 +944,7 @@ func TestConfigPrecedenceAndLogin(t *testing.T) {
 	}
 
 	// Config file is the last resort.
-	t.Setenv("VULNFROG_HUB_URL", "")
+	t.Setenv("VULNFROG_URL", "")
 	t.Setenv("VULNFROG_API_KEY", "")
 	code, out, _ = h.run("status", "--json")
 	requireCode(t, code, 0)
@@ -898,7 +987,7 @@ func TestConfigPrecedenceAndLogin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if saved.HubURL != loginHub.url() || saved.APIKey != "login-secret" {
+	if saved.ServerURL != loginHub.url() || saved.APIKey != "login-secret" {
 		t.Fatalf("saved config = %+v, want url %s key login-secret", saved, loginHub.url())
 	}
 }
@@ -1058,13 +1147,13 @@ func TestStatusVersionDrift(t *testing.T) {
 
 	code, out, _ := h.run(append([]string{"status"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "Version Drift      1/3 hosts differ from hub 0.6.0 (prod-api-2:0.5.2)")
+	requireContains(t, out, "Version Drift      1/3 hosts differ from server 0.6.0 (prod-api-2:0.5.2)")
 
 	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireContains(t, out, `"version_drift"`)
-	requireContains(t, out, `"hub_version": "0.6.0"`)
+	requireContains(t, out, `"server_version": "0.6.0"`)
 	requireContains(t, out, `"drifted_count": 1`)
 	requireContains(t, out, `"hostname": "prod-api-2"`)
 	requireContains(t, out, `"agent_version": "0.5.2"`)
@@ -1101,7 +1190,7 @@ func TestHostsVersionDrift(t *testing.T) {
 	code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
-	requireContains(t, out, `"hub_version": "0.6.0"`)
+	requireContains(t, out, `"server_version": "0.6.0"`)
 	requireContains(t, out, `"agent_version": "0.5.2"`)
 	requireContains(t, out, `"version_drift": true`)
 }
@@ -1528,7 +1617,7 @@ func TestReportHTML(t *testing.T) {
 	if err := json.Unmarshal(bundleRaw, &bundle); err != nil {
 		t.Fatalf("decode report bundle: %v", err)
 	}
-	for _, key := range []string{"generated_at", "health", "overview", "hosts", "attack_surface", "findings", "compliance", "runtime"} {
+	for _, key := range []string{"generated_at", "health", "overview", "hosts", "attack_surface", "findings", "compliance", "runtime", "crypto"} {
 		if _, ok := bundle[key]; !ok {
 			t.Fatalf("report bundle missing key %q", key)
 		}
@@ -1539,6 +1628,7 @@ func TestReportHTML(t *testing.T) {
 	partial.failPaths = map[string]bool{
 		"/api/v1/compliance/summary": true,
 		"/api/v1/runtime/summary":    true,
+		"/api/v1/crypto":             true,
 	}
 	h2 := newCLI(t)
 	args = []string{"report", "--url", partial.url(), "--key", "test-key"}
@@ -1546,6 +1636,7 @@ func TestReportHTML(t *testing.T) {
 	requireCode(t, code, 0)
 	requireContains(t, out, "Compliance summary was unavailable")
 	requireContains(t, out, "Runtime summary was unavailable")
+	requireContains(t, out, "Crypto posture was unavailable")
 }
 
 func TestSaveConfigFileTightensPermissions(t *testing.T) {
@@ -1554,10 +1645,10 @@ func TestSaveConfigFileTightensPermissions(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("hub_url: https://old.example\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("server_url: https://old.example\n"), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
-	if err := saveConfigFile(path, CLIConfig{HubURL: "https://hub.example", APIKey: "key"}); err != nil {
+	if err := saveConfigFile(path, CLIConfig{ServerURL: "https://hub.example", APIKey: "key"}); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
 	fileInfo, err := os.Stat(path)
@@ -1676,7 +1767,7 @@ func TestMCPConfigSnippetsEscapeSpecialChars(t *testing.T) {
 
 func TestMCPConfigWarnsOnBrokenConfig(t *testing.T) {
 	h := newCLI(t)
-	if err := os.WriteFile(h.configPath, []byte("hub_url: [broken\n"), 0o600); err != nil {
+	if err := os.WriteFile(h.configPath, []byte("server_url: [broken\n"), 0o600); err != nil {
 		t.Fatalf("write broken config: %v", err)
 	}
 	code, out, errOut := h.run("mcp-config", "--client", "claude")
@@ -1799,7 +1890,7 @@ func TestReportFindingsCapAnnotation(t *testing.T) {
 	data := reportBuildData(
 		HealthResponse{},
 		models.FleetOverview{FindingCounts: models.SeverityCounts{Critical: 1, High: 99, Medium: 300, Low: 200}},
-		nil, nil, findings, nil, nil, time.Now().UTC(),
+		nil, nil, findings, nil, nil, nil, time.Now().UTC(),
 	)
 	requireContains(t, data.FindingsNote, "showing 500 of 600 open")
 }
@@ -1830,7 +1921,7 @@ func TestLoginRequiresURL(t *testing.T) {
 	h := newCLI(t)
 	code, _, errOut := h.run("login")
 	requireCode(t, code, 2)
-	requireContains(t, errOut, "vulnfrog login <hub-url>")
+	requireContains(t, errOut, "vulnfrog login <server-url>")
 }
 
 func TestDeviceFlowLogin(t *testing.T) {
@@ -1856,7 +1947,7 @@ func TestDeviceFlowLogin(t *testing.T) {
 		t.Fatalf("unexpected stderr: %s", errOut)
 	}
 	requireContains(t, out, "Open https://hub.example/device?code=ABCD-EFGH")
-	requireContains(t, out, "vulnfrog hub auth approve ABCD-EFGH")
+	requireContains(t, out, "vulnfrog server auth approve ABCD-EFGH")
 	requireContains(t, out, "Saved credentials to")
 
 	polls := hub.requestsFor("/oauth/token")
@@ -1875,7 +1966,7 @@ func TestDeviceFlowLogin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if saved.HubURL != hub.url() || saved.AccessToken != "at_login" || saved.RefreshToken != "rt_login" {
+	if saved.ServerURL != hub.url() || saved.AccessToken != "at_login" || saved.RefreshToken != "rt_login" {
 		t.Fatalf("saved config = %+v", saved)
 	}
 	if strings.TrimSpace(saved.TokenExpiresAt) == "" {
@@ -1903,18 +1994,18 @@ func TestDeviceFlowLoginJSONKeepsStdoutClean(t *testing.T) {
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireNotContains(t, out, "Open ")
-	requireNotContains(t, out, "vulnfrog hub auth approve")
+	requireNotContains(t, out, "vulnfrog server auth approve")
 	requireContains(t, errOut, "Open ")
-	requireContains(t, errOut, "vulnfrog hub auth approve JSON-1234")
+	requireContains(t, errOut, "vulnfrog server auth approve JSON-1234")
 
 	var loginOut struct {
-		OK     bool   `json:"ok"`
-		HubURL string `json:"hub_url"`
+		OK        bool   `json:"ok"`
+		ServerURL string `json:"server_url"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &loginOut); err != nil {
 		t.Fatalf("decode login json: %v", err)
 	}
-	if !loginOut.OK || loginOut.HubURL != hub.url() {
+	if !loginOut.OK || loginOut.ServerURL != hub.url() {
 		t.Fatalf("login json = %+v", loginOut)
 	}
 
@@ -1934,7 +2025,7 @@ func TestAutomaticTokenRefreshPersistsRotatedTokens(t *testing.T) {
 	h := newCLI(t)
 	expires := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
 	if err := saveConfigFile(h.configPath, CLIConfig{
-		HubURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old",
+		ServerURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old",
 		TokenExpiresAt: expires, Workspace: "ws_alpha",
 	}); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -1979,7 +2070,7 @@ func TestAutomaticTokenRefreshPersistsRotatedTokens(t *testing.T) {
 	if saved.AccessToken != "at_new" || saved.RefreshToken != "rt_new" {
 		t.Fatalf("rotated tokens not persisted: %+v", saved)
 	}
-	if saved.Workspace != "ws_alpha" || saved.HubURL != hub.url() {
+	if saved.Workspace != "ws_alpha" || saved.ServerURL != hub.url() {
 		t.Fatalf("config lost fields during refresh: %+v", saved)
 	}
 }
@@ -1992,7 +2083,7 @@ func TestUnauthorizedRetryRefreshesTransparently(t *testing.T) {
 	h := newCLI(t)
 	expires := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
 	if err := saveConfigFile(h.configPath, CLIConfig{
-		HubURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old", TokenExpiresAt: expires,
+		ServerURL: hub.url(), AccessToken: "at_old", RefreshToken: "rt_old", TokenExpiresAt: expires,
 	}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
@@ -2043,7 +2134,7 @@ func TestLogoutRevokesAndClearsTokens(t *testing.T) {
 	hub := newTestHub(t)
 	h := newCLI(t)
 	if err := saveConfigFile(h.configPath, CLIConfig{
-		HubURL: hub.url(), AccessToken: "at_1", RefreshToken: "rt_1",
+		ServerURL: hub.url(), AccessToken: "at_1", RefreshToken: "rt_1",
 		TokenExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), Workspace: "ws_a",
 	}); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -2078,7 +2169,7 @@ func TestLogoutRevokesAndClearsTokens(t *testing.T) {
 	if saved.APIKey != "" || saved.AccessToken != "" || saved.RefreshToken != "" || saved.TokenExpiresAt != "" {
 		t.Fatalf("credentials not cleared: %+v", saved)
 	}
-	if saved.HubURL != hub.url() || saved.Workspace != "ws_a" {
+	if saved.ServerURL != hub.url() || saved.Workspace != "ws_a" {
 		t.Fatalf("logout clobbered hub/workspace: %+v", saved)
 	}
 }
@@ -2128,7 +2219,7 @@ func TestWorkspaceCommands(t *testing.T) {
 	hub.createdWS = models.Workspace{ID: "ws_gamma", Name: "Gamma"}
 
 	h := newCLI(t)
-	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key", Workspace: "ws_alpha"}); err != nil {
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: hub.url(), APIKey: "key", Workspace: "ws_alpha"}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -2196,7 +2287,7 @@ func TestRoleCommands(t *testing.T) {
 	hub.updatedRole = models.WorkspaceRole{ID: "rol_aud", Name: "auditor", Permissions: []string{"hosts:read"}}
 
 	h := newCLI(t)
-	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: hub.url(), APIKey: "key"}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -2252,7 +2343,7 @@ func TestMemberCommands(t *testing.T) {
 	hub.updatedMember = models.WorkspaceMember{UserID: "usr_2", Email: "dev@example.com", RoleName: "viewer"}
 
 	h := newCLI(t)
-	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: hub.url(), APIKey: "key"}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -2303,7 +2394,7 @@ func TestInviteCommands(t *testing.T) {
 	}
 
 	h := newCLI(t)
-	if err := saveConfigFile(h.configPath, CLIConfig{HubURL: hub.url(), APIKey: "key"}); err != nil {
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: hub.url(), APIKey: "key"}); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
 
@@ -2964,6 +3055,435 @@ func TestWakeupRepeatMode(t *testing.T) {
 		"--target-url", "https://hermes.example/hook", "--repeat-mode", "always"}, base...)...)
 	requireCode(t, code, 2)
 	requireContains(t, errOut, "invalid --repeat-mode")
+}
+
+func TestHostTagCommandsAndFilters(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"hosts", "--tag", "env=prod"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "prod-api-1")
+	requireContains(t, out, "env=prod")
+	requireContains(t, out, "TAGS")
+	requireNotContains(t, out, "db-internal")
+	reqs := hub.requestsFor("/api/v1/hosts")
+	params, err := url.ParseQuery(reqs[len(reqs)-1].RawQuery)
+	if err != nil {
+		t.Fatalf("parse hosts query: %v", err)
+	}
+	if got := params["tag"]; len(got) != 1 || got[0] != "env=prod" {
+		t.Fatalf("hosts tag filter = %v, want [env=prod]", got)
+	}
+
+	code, out, _ = h.run(append([]string{"hosts", "--tag", "role"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "prod-api-1")
+	requireNotContains(t, out, "db-internal")
+
+	code, out, _ = h.run(append([]string{"host", "tag", "prod-api-1", "env=staging", "owner=sec"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Tags updated for prod-api-1")
+	requireContains(t, out, "env=staging")
+	requireContains(t, out, "owner=sec")
+	var patchBody struct {
+		Set   map[string]string `json:"set"`
+		Unset []string          `json:"unset"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/hosts/hst_api1/tags"), &patchBody); err != nil {
+		t.Fatalf("decode host tag body: %v", err)
+	}
+	if patchBody.Set["env"] != "staging" || patchBody.Set["owner"] != "sec" || patchBody.Unset != nil {
+		t.Fatalf("host tag body = %+v", patchBody)
+	}
+
+	code, out, _ = h.run("host", "--url", hub.url(), "--key", "test-key", "tag", "prod-api-1", "tier=web", "--json")
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"tier": "web"`)
+
+	code, out, untagErr := h.run(append([]string{"host", "untag", "prod-api-1", "owner", "tier", "--json"}, base...)...)
+	if code != 0 {
+		t.Fatalf("untag exit code = %d, stderr: %s", code, untagErr)
+	}
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var untagBody struct {
+		Unset []string          `json:"unset"`
+		Tags  map[string]string `json:"tags"`
+	}
+	if err := json.Unmarshal([]byte(out), &untagBody); err != nil {
+		t.Fatalf("decode untag output: %v", err)
+	}
+	if len(untagBody.Unset) != 2 || untagBody.Unset[0] != "owner" || untagBody.Unset[1] != "tier" {
+		t.Fatalf("untag keys = %v", untagBody.Unset)
+	}
+	if _, ok := untagBody.Tags["owner"]; ok {
+		t.Fatalf("owner tag was not removed: %v", untagBody.Tags)
+	}
+
+	code, out, _ = h.run(append([]string{"host", "prod-api-1"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Tags:")
+	requireContains(t, out, "env=staging")
+
+	for _, tc := range [][]string{
+		{"host", "tag", "prod-api-1", "bad key=x"},
+		{"host", "tag", "prod-api-1"},
+		{"host", "untag", "prod-api-1", "bad key"},
+		{"host", "untag", "prod-api-1"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestTagFiltersOnFindingsComplianceCrypto(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"findings", "--tag", "env=prod", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+
+	code, out, _ = h.run(append([]string{"compliance", "summary", "--tag", "env=prod", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+
+	code, _, _ = h.run(append([]string{"compliance", "poam", "--tag", "env=prod"}, base...)...)
+	requireCode(t, code, 0)
+
+	code, _, _ = h.run(append([]string{"crypto", "--tag", "env=prod", "--json"}, base...)...)
+	requireCode(t, code, 0)
+
+	for _, tc := range []struct {
+		path string
+		run  []string
+	}{
+		{"/api/v1/findings", []string{"findings", "--tag", "env=prod"}},
+		{"/api/v1/compliance/summary", []string{"compliance", "summary", "--tag", "env=prod"}},
+		{"/api/v1/compliance/poam.csv", []string{"compliance", "poam", "--tag", "env=prod"}},
+		{"/api/v1/crypto", []string{"crypto", "--tag", "env=prod"}},
+	} {
+		reqs := hub.requestsFor(tc.path)
+		if len(reqs) == 0 {
+			t.Fatalf("%v made no request to %s", tc.run, tc.path)
+		}
+		params, err := url.ParseQuery(reqs[len(reqs)-1].RawQuery)
+		if err != nil {
+			t.Fatalf("parse %s query: %v", tc.path, err)
+		}
+		if got := params["tag"]; len(got) != 1 || got[0] != "env=prod" {
+			t.Errorf("%s tag query = %v, want [env=prod]", tc.path, got)
+		}
+	}
+
+	for _, tc := range [][]string{
+		{"findings", "--tag", "bad key=x"},
+		{"compliance", "--tag", "bad key=x"},
+		{"crypto", "--tag", "bad key=x"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestEnrollCommandGeneration(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"enroll", "command", "--enable-logs", "--enable-ebpf",
+		"--canary-path", "/etc/a b", "--fim-path", "/etc/passwd", "--tag", "env=prod", "--tag", "edge"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "curl -fsSL '"+hub.url()+"/install.sh' | sudo sh -s -- --pair")
+	requireContains(t, out, "--enable-logs")
+	requireContains(t, out, "--enable-ebpf")
+	requireContains(t, out, "--canary-path '/etc/a b'")
+	requireContains(t, out, "--fim-path '/etc/passwd'")
+	requireContains(t, out, "--tag 'edge' --tag 'env=prod'")
+	if got := len(hub.requestsFor("/api/v1/enrollment-tokens")); got != 0 {
+		t.Fatalf("enroll command minted %d tokens, want 0", got)
+	}
+
+	code, out, _ = h.run(append([]string{"enroll", "command", "--tag", "env=prod", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"mode": "pair"`)
+	requireContains(t, out, `"server_url": `)
+	requireContains(t, out, `"command": `)
+	requireContains(t, out, `"tags"`)
+
+	code, out, _ = h.run(append([]string{"enroll", "command", "--token", "--label", "edge", "--ttl", "1h",
+		"--tag", "env=prod"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --pair")
+	var tokenBody struct {
+		Label      string `json:"label"`
+		TTLMinutes int    `json:"ttl_minutes"`
+	}
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/enrollment-tokens"), &tokenBody); err != nil {
+		t.Fatalf("decode enroll token body: %v", err)
+	}
+	if tokenBody.Label != "edge" || tokenBody.TTLMinutes != 60 {
+		t.Fatalf("enroll token body = %+v", tokenBody)
+	}
+
+	for _, tc := range [][]string{
+		{"enroll", "command", "--fim-path", "/etc/a\nb"},
+		{"enroll", "command", "extra"},
+		{"enroll", "command", "--tag", "bad key=x"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestMCPConfigWriteJSONClients(t *testing.T) {
+	h := newCLI(t)
+	dir := t.TempDir()
+	claudePath := filepath.Join(dir, "claude.json")
+	original := `{"theme":"dark","mcpServers":{"other":{"url":"https://other.example/mcp"}}}`
+	if err := os.WriteFile(claudePath, []byte(original), 0o644); err != nil {
+		t.Fatalf("seed claude config: %v", err)
+	}
+
+	code, out, _ := h.run("mcp-config", "--client", "claude", "--auth", "api-key",
+		"--url", "https://hub.example", "--key", "secret", "--write", "--path", claudePath, "--json")
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var writeOut struct {
+		Path       string `json:"path"`
+		BackupPath string `json:"backup_path"`
+		Written    bool   `json:"written"`
+	}
+	if err := json.Unmarshal([]byte(out), &writeOut); err != nil {
+		t.Fatalf("decode write output: %v", err)
+	}
+	if !writeOut.Written || writeOut.Path != claudePath || writeOut.BackupPath != claudePath+".bak" {
+		t.Fatalf("write output = %+v", writeOut)
+	}
+	backup, err := os.ReadFile(claudePath + ".bak")
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if string(backup) != original {
+		t.Fatalf("backup did not preserve the original file: %s", backup)
+	}
+	backupInfo, err := os.Stat(claudePath + ".bak")
+	if err != nil {
+		t.Fatalf("stat backup: %v", err)
+	}
+	if perm := backupInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup permissions = %o, want 600", perm)
+	}
+
+	var claude map[string]any
+	raw, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatalf("read claude config: %v", err)
+	}
+	if err := json.Unmarshal(raw, &claude); err != nil {
+		t.Fatalf("decode merged claude config: %v", err)
+	}
+	if claude["theme"] != "dark" {
+		t.Fatalf("unrelated top-level key was not preserved: %v", claude)
+	}
+	servers := claude["mcpServers"].(map[string]any)
+	if _, ok := servers["other"]; !ok {
+		t.Fatalf("unrelated MCP server was not preserved: %v", servers)
+	}
+	vulnfrog := servers["vulnfrog"].(map[string]any)
+	if vulnfrog["type"] != "http" || vulnfrog["url"] != "https://hub.example/mcp" {
+		t.Fatalf("claude vulnfrog entry = %v", vulnfrog)
+	}
+	headers := vulnfrog["headers"].(map[string]any)
+	if headers["Authorization"] != "Bearer secret" {
+		t.Fatalf("claude auth header = %v", headers)
+	}
+
+	openPath := filepath.Join(dir, "opencode.json")
+	if err := os.WriteFile(openPath, []byte(`{"theme":"dark","mcp":{"other":{"type":"remote","url":"https://other.example/mcp"}}}`), 0o600); err != nil {
+		t.Fatalf("seed opencode config: %v", err)
+	}
+	code, _, _ = h.run("mcp-config", "--client", "opencode", "--url", "https://hub.example", "--write", "--path", openPath)
+	requireCode(t, code, 0)
+	var openConfig map[string]any
+	raw, err = os.ReadFile(openPath)
+	if err != nil {
+		t.Fatalf("read opencode config: %v", err)
+	}
+	if err := json.Unmarshal(raw, &openConfig); err != nil {
+		t.Fatalf("decode merged opencode config: %v", err)
+	}
+	if openConfig["theme"] != "dark" {
+		t.Fatalf("opencode theme was not preserved: %v", openConfig)
+	}
+	mcpServers := openConfig["mcp"].(map[string]any)
+	if _, ok := mcpServers["other"]; !ok {
+		t.Fatalf("opencode unrelated server was not preserved: %v", mcpServers)
+	}
+	entry := mcpServers["vulnfrog"].(map[string]any)
+	if entry["type"] != "remote" || entry["enabled"] != true || entry["url"] != "https://hub.example/mcp" {
+		t.Fatalf("opencode vulnfrog entry = %v", entry)
+	}
+
+	invalidPath := filepath.Join(dir, "invalid.json")
+	if err := os.WriteFile(invalidPath, []byte(`{broken`), 0o600); err != nil {
+		t.Fatalf("seed invalid config: %v", err)
+	}
+	code, _, errOut := h.run("mcp-config", "--client", "claude", "--url", "https://hub.example", "--write", "--path", invalidPath)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "invalid JSON")
+	raw, err = os.ReadFile(invalidPath)
+	if err != nil {
+		t.Fatalf("read invalid config: %v", err)
+	}
+	if string(raw) != `{broken` {
+		t.Fatalf("invalid config was overwritten: %s", raw)
+	}
+	if _, err := os.Stat(invalidPath + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("backup should not be created for invalid JSON (err=%v)", err)
+	}
+
+	nonObjPath := filepath.Join(dir, "nonobj.json")
+	if err := os.WriteFile(nonObjPath, []byte(`{"mcpServers":["bad"]}`), 0o600); err != nil {
+		t.Fatalf("seed non-object config: %v", err)
+	}
+	code, _, errOut = h.run("mcp-config", "--client", "claude", "--url", "https://hub.example", "--write", "--path", nonObjPath)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "not a JSON object")
+}
+
+func TestMCPConfigWriteCodexTOML(t *testing.T) {
+	h := newCLI(t)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	original := "model = \"gpt-5\"\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n\n[profiles.default]\nreasoning = \"high\"\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatalf("seed codex config: %v", err)
+	}
+
+	code, _, _ := h.run("mcp-config", "--client", "codex", "--url", "https://hub.example", "--write", "--path", path)
+	requireCode(t, code, 0)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read codex config: %v", err)
+	}
+	merged := string(raw)
+	for _, want := range []string{`model = "gpt-5"`, "[mcp_servers.other]", "[profiles.default]", `reasoning = "high"`, "[mcp_servers.vulnfrog]", `url = "https://hub.example/mcp"`} {
+		requireContains(t, merged, want)
+	}
+	if n := strings.Count(merged, "[mcp_servers.vulnfrog]"); n != 1 {
+		t.Fatalf("vulnfrog block appears %d times, want 1:\n%s", n, merged)
+	}
+	requireNotContains(t, merged, "bearer_token_env_var")
+
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("read codex backup: %v", err)
+	}
+	if string(backup) != original {
+		t.Fatalf("codex backup did not preserve the original:\n%s", backup)
+	}
+
+	code, _, _ = h.run("mcp-config", "--client", "codex", "--auth", "api-key", "--url", "https://hub.example", "--write", "--path", path)
+	requireCode(t, code, 0)
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read rewritten codex config: %v", err)
+	}
+	merged = string(raw)
+	if n := strings.Count(merged, "[mcp_servers.vulnfrog]"); n != 1 {
+		t.Fatalf("vulnfrog block appears %d times after rewrite, want 1:\n%s", n, merged)
+	}
+	requireContains(t, merged, `bearer_token_env_var = "VULNFROG_API_KEY"`)
+	requireContains(t, merged, "[mcp_servers.other]")
+	requireContains(t, merged, "[profiles.default]")
+
+	// Duplicate or quoted [mcp_servers.vulnfrog] tables collapse to a single section.
+	dupPath := filepath.Join(t.TempDir(), "dup.toml")
+	dupSeed := "[ mcp_servers.\"vulnfrog\" ]\nurl = \"https://old1\"\n\n[mcp_servers.other]\nurl = \"https://other\"\n\n[mcp_servers.vulnfrog]\nurl = \"https://old2\"\n"
+	if err := os.WriteFile(dupPath, []byte(dupSeed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = h.run("mcp-config", "--client", "codex", "--url", "https://hub.example", "--write", "--path", dupPath)
+	requireCode(t, code, 0)
+	raw, err = os.ReadFile(dupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "[mcp_servers.vulnfrog]"); n != 1 {
+		t.Fatalf("expected 1 [mcp_servers.vulnfrog] header, got %d:\n%s", n, raw)
+	}
+	if strings.Contains(string(raw), "old1") || strings.Contains(string(raw), "old2") {
+		t.Fatalf("stale duplicate codex entries survived:\n%s", raw)
+	}
+	requireContains(t, string(raw), "[mcp_servers.other]")
+}
+
+func TestReportCryptoFapolicydAndTags(t *testing.T) {
+	hub := newTestHub(t)
+	hub.compliance.HostMatrix[0].FapolicydMode = "enforcing"
+	hub.compliance.HostMatrix[0].FapolicydIntegrity = "sha256"
+	hub.compliance.HostMatrix[1].FapolicydMode = "off"
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"report"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Fleet CBOM &amp; PQC Readiness")
+	requireContains(t, out, "PQC readiness")
+	requireContains(t, out, "TLS PQC endpoints")
+	requireContains(t, out, "X25519MLKEM768")
+	requireContains(t, out, "fapolicyd")
+	requireContains(t, out, "enforcing (sha256)")
+	requireContains(t, out, "env=prod")
+	requireContains(t, out, "Tags")
+
+	code, out, _ = h.run(append([]string{"report", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var bundle struct {
+		Crypto *models.CryptoPostureResponse `json:"crypto"`
+	}
+	if err := json.Unmarshal([]byte(out), &bundle); err != nil {
+		t.Fatalf("decode report bundle: %v", err)
+	}
+	if bundle.Crypto == nil || bundle.Crypto.TLSPQCEnabled != 1 {
+		t.Fatalf("report crypto bundle = %+v", bundle.Crypto)
+	}
+	requireContains(t, out, `"fapolicyd_mode": "enforcing"`)
+	requireContains(t, out, `"tags": {`)
+}
+
+func TestServerCommandRenameAndNoShim(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := runBinary("vulnfrog", []string{"hub"}, &out, &errOut); code != 2 {
+		t.Fatalf("vulnfrog hub exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+	}
+	requireContains(t, errOut.String(), `unknown command "hub"`)
+
+	out.Reset()
+	errOut.Reset()
+	if code := runBinary("/usr/local/bin/vulnfrog-hub", []string{"init", "--db", filepath.Join(t.TempDir(), "hub.db")}, &out, &errOut); code != 2 {
+		t.Fatalf("vulnfrog-hub init exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+	}
+	requireContains(t, errOut.String(), `unknown command "init"`)
+
+	out.Reset()
+	errOut.Reset()
+	if code := runServerCommand(nil, &out, &errOut); code != 0 {
+		t.Fatalf("bare server usage exit code = %d", code)
+	}
+	requireContains(t, out.String(), "vulnfrog server <command>")
 }
 
 func TestNewHubClientConfiguresPQCTLS(t *testing.T) {

@@ -15,7 +15,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
-	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 func clearHubEnv(t *testing.T) {
@@ -36,7 +35,7 @@ func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {
 	clearHubEnv(t)
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	var out, errOut bytes.Buffer
-	code := runHub([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut)
+	code := runServerCommand([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
 	}
@@ -76,12 +75,12 @@ func TestInitReusesExistingWorkspace(t *testing.T) {
 	dir := []string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}
 
 	var firstOut, firstErr bytes.Buffer
-	if code := runHub(dir, &firstOut, &firstErr); code != 0 {
+	if code := runServerCommand(dir, &firstOut, &firstErr); code != 0 {
 		t.Fatalf("first init exit code = %d, stderr: %s", code, firstErr.String())
 	}
 
 	var secondOut, secondErr bytes.Buffer
-	if code := runHub(dir, &secondOut, &secondErr); code != 0 {
+	if code := runServerCommand(dir, &secondOut, &secondErr); code != 0 {
 		t.Fatalf("second init exit code = %d, stderr: %s", code, secondErr.String())
 	}
 	if !strings.Contains(secondOut.String(), "reused existing workspace admin") {
@@ -114,12 +113,12 @@ func TestKeyCreateScopedKey(t *testing.T) {
 	clearHubEnv(t)
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	var initOut, initErr bytes.Buffer
-	if code := runHub([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
 	}
 
 	var out, errOut bytes.Buffer
-	code := runHub([]string{"key", "create", "--db", dbPath, "--name", "ci", "--scopes", "read,write"}, &out, &errOut)
+	code := runServerCommand([]string{"key", "create", "--db", dbPath, "--name", "ci", "--scopes", "read,write"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("key create exit code = %d, stderr: %s", code, errOut.String())
 	}
@@ -143,12 +142,12 @@ func TestKeyCreateScopedKey(t *testing.T) {
 	}
 
 	var badScopeOut, badScopeErr bytes.Buffer
-	if code := runHub([]string{"key", "create", "--db", dbPath, "--name", "bad", "--scopes", "root"}, &badScopeOut, &badScopeErr); code == 0 {
+	if code := runServerCommand([]string{"key", "create", "--db", dbPath, "--name", "bad", "--scopes", "root"}, &badScopeOut, &badScopeErr); code == 0 {
 		t.Fatal("key create accepted an invalid scope")
 	}
 
 	var noNameOut, noNameErr bytes.Buffer
-	if code := runHub([]string{"key", "create", "--db", dbPath}, &noNameOut, &noNameErr); code == 0 {
+	if code := runServerCommand([]string{"key", "create", "--db", dbPath}, &noNameOut, &noNameErr); code == 0 {
 		t.Fatal("key create accepted a missing --name")
 	}
 }
@@ -158,7 +157,7 @@ func TestKeyCreateRejectsInvalidScopesWithoutCreatingDatabase(t *testing.T) {
 	for _, scopes := range []string{"", ",", "root"} {
 		dbPath := filepath.Join(t.TempDir(), "hub.db")
 		var out, errOut bytes.Buffer
-		code := runHub([]string{"key", "create", "--db", dbPath, "--name", "ci", "--scopes", scopes}, &out, &errOut)
+		code := runServerCommand([]string{"key", "create", "--db", dbPath, "--name", "ci", "--scopes", scopes}, &out, &errOut)
 		if code == 0 {
 			t.Fatalf("key create accepted scopes %q\nstdout: %s", scopes, out.String())
 		}
@@ -173,12 +172,12 @@ func TestInitReusesWorkspaceWithoutEmail(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var initOut, initErr bytes.Buffer
-	if code := runHub([]string{"init", "--db", dbPath, "--email", "admin@example.com", "--password", "original"}, &initOut, &initErr); code != 0 {
+	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com", "--password", "original"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
 	}
 
 	var out, errOut bytes.Buffer
-	code := runHub([]string{"init", "--db", dbPath, "--password", "replacement"}, &out, &errOut)
+	code := runServerCommand([]string{"init", "--db", dbPath, "--password", "replacement"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("reuse init exit code = %d, stderr: %s", code, errOut.String())
 	}
@@ -353,7 +352,7 @@ func TestVersionReportsFIPS(t *testing.T) {
 	clearHubEnv(t)
 	for _, args := range [][]string{{"version"}, {"--version"}} {
 		var out, errOut bytes.Buffer
-		if code := runHub(args, &out, &errOut); code != 0 {
+		if code := runServerCommand(args, &out, &errOut); code != 0 {
 			t.Fatalf("%v exit code = %d, stderr: %s", args, code, errOut.String())
 		}
 		if !strings.Contains(out.String(), "fips=") {
@@ -367,12 +366,12 @@ func TestWorkspaceCreateAndList(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var initOut, initErr bytes.Buffer
-	if code := runHub([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
 	}
 
 	var out, errOut bytes.Buffer
-	if code := runHub([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &out, &errOut); code != 0 {
+	if code := runServerCommand([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &out, &errOut); code != 0 {
 		t.Fatalf("workspace create exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "ws_staging") || !strings.Contains(out.String(), "Staging") {
@@ -380,17 +379,17 @@ func TestWorkspaceCreateAndList(t *testing.T) {
 	}
 
 	var dupNameOut, dupNameErr bytes.Buffer
-	if code := runHub([]string{"workspace", "create", "--db", dbPath, "--name", "staging", "--slug", "staging-2"}, &dupNameOut, &dupNameErr); code == 0 {
+	if code := runServerCommand([]string{"workspace", "create", "--db", dbPath, "--name", "staging", "--slug", "staging-2"}, &dupNameOut, &dupNameErr); code == 0 {
 		t.Fatalf("workspace create accepted a duplicate name:\n%s", dupNameOut.String())
 	}
 
 	var dupSlugOut, dupSlugErr bytes.Buffer
-	if code := runHub([]string{"workspace", "create", "--db", dbPath, "--name", "Other", "--slug", "staging"}, &dupSlugOut, &dupSlugErr); code == 0 {
+	if code := runServerCommand([]string{"workspace", "create", "--db", dbPath, "--name", "Other", "--slug", "staging"}, &dupSlugOut, &dupSlugErr); code == 0 {
 		t.Fatalf("workspace create accepted a duplicate slug:\n%s", dupSlugOut.String())
 	}
 
 	var listOut, listErr bytes.Buffer
-	if code := runHub([]string{"workspace", "list", "--db", dbPath}, &listOut, &listErr); code != 0 {
+	if code := runServerCommand([]string{"workspace", "list", "--db", dbPath}, &listOut, &listErr); code != 0 {
 		t.Fatalf("workspace list exit code = %d, stderr: %s", code, listErr.String())
 	}
 	for _, want := range []string{models.DefaultWorkspaceID, "ws_staging", "Staging"} {
@@ -401,7 +400,7 @@ func TestWorkspaceCreateAndList(t *testing.T) {
 
 	missingDB := filepath.Join(t.TempDir(), "missing.db")
 	var noNameOut, noNameErr bytes.Buffer
-	if code := runHub([]string{"workspace", "create", "--db", missingDB}, &noNameOut, &noNameErr); code != 2 {
+	if code := runServerCommand([]string{"workspace", "create", "--db", missingDB}, &noNameOut, &noNameErr); code != 2 {
 		t.Fatalf("workspace create without --name exit code = %d, stderr: %s", code, noNameErr.String())
 	}
 	if _, err := os.Stat(missingDB); !os.IsNotExist(err) {
@@ -414,16 +413,16 @@ func TestKeyCreateGranularScopesInNamedWorkspace(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var initOut, initErr bytes.Buffer
-	if code := runHub([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
 	}
 	var wsOut, wsErr bytes.Buffer
-	if code := runHub([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &wsOut, &wsErr); code != 0 {
+	if code := runServerCommand([]string{"workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &wsOut, &wsErr); code != 0 {
 		t.Fatalf("workspace create exit code = %d, stderr: %s", code, wsErr.String())
 	}
 
 	var out, errOut bytes.Buffer
-	code := runHub([]string{"key", "create", "--db", dbPath, "--name", "ci", "--workspace", "Staging", "--scopes", "hosts:read,compliance:export"}, &out, &errOut)
+	code := runServerCommand([]string{"key", "create", "--db", dbPath, "--name", "ci", "--workspace", "Staging", "--scopes", "hosts:read,compliance:export"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("key create exit code = %d, stderr: %s", code, errOut.String())
 	}
@@ -455,7 +454,7 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var initOut, initErr bytes.Buffer
-	if code := runHub([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
 	}
 
@@ -482,7 +481,7 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 
 	// Positional user code first, no --email, all workspaces.
 	var out, errOut bytes.Buffer
-	if code := runHub([]string{"auth", "approve", "abcd1234", "--db", dbPath}, &out, &errOut); code != 0 {
+	if code := runServerCommand([]string{"auth", "approve", "abcd1234", "--db", dbPath}, &out, &errOut); code != 0 {
 		t.Fatalf("positional approve exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "admin@example.com") || !strings.Contains(out.String(), "workspace: all") {
@@ -491,7 +490,7 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 
 	// Flags before the positional user code, explicit email and workspace.
 	var flagsOut, flagsErr bytes.Buffer
-	if code := runHub([]string{"auth", "approve", "--db", dbPath, "--email", "admin@example.com", "--workspace", models.DefaultWorkspaceID, "efgh5678"}, &flagsOut, &flagsErr); code != 0 {
+	if code := runServerCommand([]string{"auth", "approve", "--db", dbPath, "--email", "admin@example.com", "--workspace", models.DefaultWorkspaceID, "efgh5678"}, &flagsOut, &flagsErr); code != 0 {
 		t.Fatalf("flags-first approve exit code = %d, stderr: %s", code, flagsErr.String())
 	}
 	if !strings.Contains(flagsOut.String(), "workspace: "+models.DefaultWorkspaceID) {
@@ -530,7 +529,7 @@ func TestInitCreatesWorkspaceWithOwnerAndKey(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var out, errOut bytes.Buffer
-	code := runHub([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com", "--workspace", "staging"}, &out, &errOut)
+	code := runServerCommand([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com", "--workspace", "staging"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
 	}
@@ -578,7 +577,7 @@ func TestHelpAndUnknownCommand(t *testing.T) {
 	clearHubEnv(t)
 	for _, arg := range []string{"help", "-h", "--help"} {
 		var out, errOut bytes.Buffer
-		if code := runHub([]string{arg}, &out, &errOut); code != 0 {
+		if code := runServerCommand([]string{arg}, &out, &errOut); code != 0 {
 			t.Fatalf("%q exit code = %d, stderr: %s", arg, code, errOut.String())
 		}
 		for _, want := range []string{"serve", "init", "workspace", "key", "auth", "version"} {
@@ -589,7 +588,7 @@ func TestHelpAndUnknownCommand(t *testing.T) {
 	}
 
 	var out, errOut bytes.Buffer
-	if code := runHub([]string{"bogus"}, &out, &errOut); code != 2 {
+	if code := runServerCommand([]string{"bogus"}, &out, &errOut); code != 2 {
 		t.Fatalf("bogus exit code = %d, want 2 (stderr: %s)", code, errOut.String())
 	}
 	if !strings.Contains(errOut.String(), "unknown command or argument") {
@@ -672,94 +671,94 @@ func extractKey(t *testing.T, output string) string {
 	return ""
 }
 
-func TestHubCommandBareInvocationPrintsUsage(t *testing.T) {
+func TestServerCommandBareInvocationPrintsUsage(t *testing.T) {
 	clearHubEnv(t)
 	var out, errOut bytes.Buffer
-	if code := runHubCommand(nil, &out, &errOut); code != 0 {
-		t.Fatalf("bare hub command exit code = %d, stderr: %s", code, errOut.String())
+	if code := runServerCommand(nil, &out, &errOut); code != 0 {
+		t.Fatalf("bare server command exit code = %d, stderr: %s", code, errOut.String())
 	}
 	for _, want := range []string{"serve", "init", "key", "workspace", "auth", "version"} {
 		if !strings.Contains(out.String(), want) {
-			t.Fatalf("bare hub usage missing %q:\n%s", want, out.String())
+			t.Fatalf("bare server usage missing %q:\n%s", want, out.String())
 		}
 	}
 }
 
-func TestHubCommandRoutesAllSubcommands(t *testing.T) {
+func TestServerCommandRoutesAllSubcommands(t *testing.T) {
 	clearHubEnv(t)
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 
 	var out, errOut bytes.Buffer
-	if code := runBinary("vulnfrog", []string{"hub", "init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut); code != 0 {
-		t.Fatalf("hub init exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("vulnfrog", []string{"server", "init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut); code != 0 {
+		t.Fatalf("server init exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "vulnfrog login --url http://hub.test --key ") {
-		t.Fatalf("hub init output missing login command:\n%s", out.String())
+		t.Fatalf("server init output missing login command:\n%s", out.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"hub", "key", "create", "--db", dbPath, "--name", "ci"}, &out, &errOut); code != 0 {
-		t.Fatalf("hub key create exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("vulnfrog", []string{"server", "key", "create", "--db", dbPath, "--name", "ci"}, &out, &errOut); code != 0 {
+		t.Fatalf("server key create exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "api key created") {
-		t.Fatalf("hub key create output missing confirmation:\n%s", out.String())
+		t.Fatalf("server key create output missing confirmation:\n%s", out.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"hub", "workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &out, &errOut); code != 0 {
-		t.Fatalf("hub workspace create exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("vulnfrog", []string{"server", "workspace", "create", "--db", dbPath, "--name", "Staging", "--slug", "staging"}, &out, &errOut); code != 0 {
+		t.Fatalf("server workspace create exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "ws_staging") {
-		t.Fatalf("hub workspace create output missing id:\n%s", out.String())
+		t.Fatalf("server workspace create output missing id:\n%s", out.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"hub", "workspace", "list", "--db", dbPath}, &out, &errOut); code != 0 {
-		t.Fatalf("hub workspace list exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("vulnfrog", []string{"server", "workspace", "list", "--db", dbPath}, &out, &errOut); code != 0 {
+		t.Fatalf("server workspace list exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "ws_staging") {
-		t.Fatalf("hub workspace list missing workspace:\n%s", out.String())
+		t.Fatalf("server workspace list missing workspace:\n%s", out.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"hub", "auth", "--help"}, &out, &errOut); code != 0 {
-		t.Fatalf("hub auth help exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("vulnfrog", []string{"server", "auth", "--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("server auth help exit code = %d, stderr: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "approve") {
-		t.Fatalf("hub auth usage missing approve:\n%s", out.String())
+		t.Fatalf("server auth usage missing approve:\n%s", out.String())
 	}
 }
 
-func TestHubBinarySymlinkRouting(t *testing.T) {
+func TestLegacyHubNameDoesNotDispatchServer(t *testing.T) {
 	clearHubEnv(t)
 	var out, errOut bytes.Buffer
-	if code := runBinary("/usr/local/bin/vulnfrog-hub", []string{"version"}, &out, &errOut); code != 0 {
-		t.Fatalf("symlink version exit code = %d, stderr: %s", code, errOut.String())
+	if code := runBinary("/usr/local/bin/vulnfrog-hub", []string{"init", "--db", filepath.Join(t.TempDir(), "hub.db")}, &out, &errOut); code != 2 {
+		t.Fatalf("vulnfrog-hub init exit code = %d, want 2 (stderr: %s)", code, errOut.String())
 	}
-	if !strings.HasPrefix(out.String(), "vulnfrog ") || !strings.Contains(out.String(), "fips=") {
-		t.Fatalf("symlink version output = %q", out.String())
-	}
-
-	out.Reset()
-	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"version"}, &out, &errOut); code != 0 {
-		t.Fatalf("cli version exit code = %d, stderr: %s", code, errOut.String())
-	}
-	if !strings.Contains(out.String(), version.Version) {
-		t.Fatalf("cli version output = %q", out.String())
+	if !strings.Contains(errOut.String(), `unknown command "init"`) {
+		t.Fatalf("vulnfrog-hub stderr missing unknown command:\n%s", errOut.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
-	if code := runBinary("vulnfrog", []string{"hub", "bogus"}, &out, &errOut); code != 2 {
-		t.Fatalf("hub bogus exit code = %d, want 2", code)
+	if code := runBinary("vulnfrog", []string{"hub"}, &out, &errOut); code != 2 {
+		t.Fatalf("vulnfrog hub exit code = %d, want 2", code)
+	}
+	if !strings.Contains(errOut.String(), `unknown command "hub"`) {
+		t.Fatalf("vulnfrog hub stderr missing unknown command:\n%s", errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runBinary("vulnfrog", []string{"server", "bogus"}, &out, &errOut); code != 2 {
+		t.Fatalf("server bogus exit code = %d, want 2", code)
 	}
 	if !strings.Contains(errOut.String(), "unknown command or argument") {
-		t.Fatalf("hub bogus stderr missing message:\n%s", errOut.String())
+		t.Fatalf("server bogus stderr missing message:\n%s", errOut.String())
 	}
 }
 

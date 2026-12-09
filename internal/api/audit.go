@@ -55,7 +55,7 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 	event := models.SecurityLogEvent{
 		ID:          id.New("aud"),
 		WorkspaceID: workspaceID,
-		Hostname:    "hub",
+		Hostname:    "server",
 		Timestamp:   time.Now().UTC(),
 		Source:      "audit",
 		Category:    action,

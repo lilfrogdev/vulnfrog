@@ -13,11 +13,12 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
-func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
+func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, tagFilter map[string]string) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
 	hosts, err := s.store.ListHosts(ctx, workspaceID)
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
+	hosts = filterHostsByTags(hosts, tagFilter)
 	latest := make(map[string]*models.Snapshot, len(hosts))
 	for _, host := range hosts {
 		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
@@ -29,7 +30,7 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string) 
 		}
 		latest[host.ID] = snap
 	}
-	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{Tags: tagFilter})
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
@@ -43,7 +44,12 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string) 
 }
 
 func (s *Server) handleComplianceSummary(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	hosts, latest, findings, policy, err := s.loadComplianceContext(r.Context(), p.WorkspaceID)
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
+	hosts, latest, findings, policy, err := s.loadComplianceContext(r.Context(), p.WorkspaceID, tagFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 		return
@@ -53,7 +59,12 @@ func (s *Server) handleComplianceSummary(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	hosts, _, findings, _, err := s.loadComplianceContext(r.Context(), p.WorkspaceID)
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
+	hosts, _, findings, _, err := s.loadComplianceContext(r.Context(), p.WorkspaceID, tagFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 		return
@@ -71,7 +82,12 @@ func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleComplianceOSCAL(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	hosts, latest, findings, policy, err := s.loadComplianceContext(r.Context(), p.WorkspaceID)
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
+	hosts, latest, findings, policy, err := s.loadComplianceContext(r.Context(), p.WorkspaceID, tagFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 		return

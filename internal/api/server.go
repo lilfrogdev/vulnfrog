@@ -179,6 +179,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/overview", s.withPerm(models.PermHostsRead, s.handleOverview))
 	mux.HandleFunc("GET /api/v1/hosts", s.withPerm(models.PermHostsRead, s.handleListHosts))
 	mux.HandleFunc("GET /api/v1/hosts/{id}", s.withPerm(models.PermHostsRead, s.handleHostDetail))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/tags", s.withPerm(models.PermHostsRead, s.handleGetHostTags))
+	mux.HandleFunc("PUT /api/v1/hosts/{id}/tags", s.withPerm(models.PermHostsEnroll, s.handlePutHostTags))
+	mux.HandleFunc("PATCH /api/v1/hosts/{id}/tags", s.withPerm(models.PermHostsEnroll, s.handlePatchHostTags))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/tags/{key...}", s.withPerm(models.PermHostsEnroll, s.handleDeleteHostTag))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/drift", s.withPerm(models.PermHostsRead, s.handleHostDrift))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withPerm(models.PermHostsDelete, s.handleDeleteHost))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/move", s.withPerm(models.PermHostsMove, s.handleMoveHost))
@@ -213,6 +217,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/alert-events", s.withPerm(models.PermAlertsRead, s.handleListAlertEvents))
 	mux.HandleFunc("GET /api/v1/policy", s.withPerm(models.PermComplianceRead, s.handleGetPolicy))
 	mux.HandleFunc("PUT /api/v1/policy", s.withPerm(models.PermCompliancePolicy, s.handleUpdatePolicy))
+	mux.HandleFunc("GET /api/v1/compliance", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
 	mux.HandleFunc("GET /api/v1/compliance/summary", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
 	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withPerm(models.PermComplianceExport, s.handleCompliancePOAMCSV))
 	mux.HandleFunc("GET /api/v1/compliance/oscal.json", s.withPerm(models.PermComplianceExport, s.handleComplianceOSCAL))
@@ -327,7 +332,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"name":       "vulnfrog-hub",
+		"name":       "vulnfrog-server",
 		"version":    version.Version,
 		"mode":       "headless",
 		"fips_build": version.IsFIPS(),

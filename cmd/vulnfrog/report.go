@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +59,10 @@ func (a *cliApp) cmdReport(args []string, g globalFlags) int {
 	if summary, err := c.RuntimeSummary(ctx, ""); err == nil {
 		runtime = &summary
 	}
+	var crypto *models.CryptoPostureResponse
+	if posture, err := c.CryptoPosture(ctx, ""); err == nil {
+		crypto = &posture
+	}
 
 	now := time.Now().UTC()
 
@@ -71,6 +76,7 @@ func (a *cliApp) cmdReport(args []string, g globalFlags) int {
 			Findings:      findings,
 			Compliance:    compliance,
 			Runtime:       runtime,
+			Crypto:        crypto,
 		}
 		var buf bytes.Buffer
 		if err := writeJSONOut(&buf, bundle); err != nil {
@@ -92,7 +98,7 @@ func (a *cliApp) cmdReport(args []string, g globalFlags) int {
 		return 0
 	}
 
-	data := reportBuildData(health, overview, hosts, surface, findings, compliance, runtime, now)
+	data := reportBuildData(health, overview, hosts, surface, findings, compliance, runtime, crypto, now)
 	tmpl, err := reportParseTemplate()
 	if err != nil {
 		return a.errf("parse report template: %v", err)
@@ -134,6 +140,7 @@ type reportBundle struct {
 	Findings      []models.Finding               `json:"findings"`
 	Compliance    *models.ComplianceSummary      `json:"compliance"`
 	Runtime       *models.RuntimeSummaryResponse `json:"runtime"`
+	Crypto        *models.CryptoPostureResponse  `json:"crypto,omitempty"`
 }
 
 type reportHostRow struct {
@@ -144,6 +151,7 @@ type reportHostRow struct {
 	Exposure    string
 	CritHigh    string
 	RuntimeMode string
+	Tags        string
 }
 
 type reportSurfaceRow struct {
@@ -168,13 +176,25 @@ type reportFindingRow struct {
 }
 
 type reportMatrixRow struct {
-	Host    string
-	FIPS    string
-	Auditd  string
-	MAC     string
-	Time    string
-	Updates string
-	Pass    string
+	Host      string
+	FIPS      string
+	Auditd    string
+	MAC       string
+	Fapolicyd string
+	Time      string
+	Updates   string
+	Pass      string
+}
+
+type reportCryptoRow struct {
+	Host      string
+	Target    string
+	TLS       string
+	KEX       string
+	PQC       string
+	Key       string
+	Signature string
+	Issues    string
 }
 
 type reportSensorRow struct {
@@ -209,11 +229,11 @@ type reportDetectionRow struct {
 }
 
 type reportHTMLData struct {
-	GeneratedAt string
-	HubVersion  string
-	FIPS        bool
-	FIPSBadge   string
-	DemoMode    bool
+	GeneratedAt   string
+	ServerVersion string
+	FIPS          bool
+	FIPSBadge     string
+	DemoMode      bool
 
 	PostureScore        string
 	HostsOnline         string
@@ -221,6 +241,7 @@ type reportHTMLData struct {
 	ExposedSurface      string
 	ComplianceReadiness string
 	ActiveSensors       string
+	PQCReadiness        string
 
 	Baseline          string
 	FedRAMPMode       bool
@@ -233,6 +254,13 @@ type reportHTMLData struct {
 	MITRE             []reportMitreRow
 	Detections        []reportDetectionRow
 	RuntimeActiveNote string
+
+	HasCrypto          bool
+	CryptoPQCEndpoints string
+	CryptoLegacyTLS    string
+	CryptoWeakCerts    string
+	CryptoSSH          string
+	CryptoEndpoints    []reportCryptoRow
 
 	Hosts    []reportHostRow
 	Surface  []reportSurfaceRow
@@ -249,20 +277,21 @@ func reportBuildData(
 	findings []models.Finding,
 	compliance *models.ComplianceSummary,
 	runtime *models.RuntimeSummaryResponse,
+	crypto *models.CryptoPostureResponse,
 	now time.Time,
 ) reportHTMLData {
 	data := reportHTMLData{
-		GeneratedAt: now.Format("2006-01-02 15:04:05 UTC"),
-		HubVersion:  strings.TrimSpace(health.Version),
-		FIPS:        health.FIPSBuild,
-		FIPSBadge:   "FIPS 140-3: disabled",
-		DemoMode:    health.DemoMode,
+		GeneratedAt:   now.Format("2006-01-02 15:04:05 UTC"),
+		ServerVersion: strings.TrimSpace(health.Version),
+		FIPS:          health.FIPSBuild,
+		FIPSBadge:     "FIPS 140-3: disabled",
+		DemoMode:      health.DemoMode,
 	}
 	if data.FIPS {
 		data.FIPSBadge = "FIPS 140-3: enabled"
 	}
-	if data.HubVersion == "" {
-		data.HubVersion = "unknown"
+	if data.ServerVersion == "" {
+		data.ServerVersion = "unknown"
 	}
 
 	data.PostureScore = fmt.Sprintf("%d/100", overview.PostureScore)
@@ -271,6 +300,7 @@ func reportBuildData(
 	data.ExposedSurface = fmt.Sprintf("%d / %d", overview.ExposedPortCount, overview.ToxicComboCount)
 	data.ComplianceReadiness = "n/a"
 	data.ActiveSensors = "n/a"
+	data.PQCReadiness = "n/a"
 
 	publicByHost := make(map[string]int, len(surface))
 	for _, entry := range surface {
@@ -300,6 +330,10 @@ func reportBuildData(
 				mode = models.RuntimeModeDisabled
 			}
 		}
+		tags := formatHostTags(host.Tags)
+		if tags == "-" {
+			tags = "—"
+		}
 		data.Hosts = append(data.Hosts, reportHostRow{
 			Hostname:    host.Hostname,
 			Status:      string(host.Status),
@@ -308,6 +342,7 @@ func reportBuildData(
 			Exposure:    exposure,
 			CritHigh:    fmt.Sprintf("%d / %d", host.FindingCounts.Critical, host.FindingCounts.High),
 			RuntimeMode: mode,
+			Tags:        tags,
 		})
 	}
 
@@ -379,13 +414,43 @@ func reportBuildData(
 				mac = "-"
 			}
 			data.Matrix = append(data.Matrix, reportMatrixRow{
-				Host:    row.Hostname,
-				FIPS:    opsYesNo(row.FIPSEnabled),
-				Auditd:  opsYesNo(row.AuditdActive),
-				MAC:     mac,
-				Time:    opsYesNo(row.TimeSyncActive),
-				Updates: opsYesNo(row.AutoUpdatesEnabled),
-				Pass:    fmt.Sprintf("%d/%d", row.PassCount, row.TotalChecks),
+				Host:      row.Hostname,
+				FIPS:      opsYesNo(row.FIPSEnabled),
+				Auditd:    opsYesNo(row.AuditdActive),
+				MAC:       mac,
+				Fapolicyd: reportFapolicyd(row.FapolicydMode, row.FapolicydIntegrity),
+				Time:      opsYesNo(row.TimeSyncActive),
+				Updates:   opsYesNo(row.AutoUpdatesEnabled),
+				Pass:      fmt.Sprintf("%d/%d", row.PassCount, row.TotalChecks),
+			})
+		}
+	}
+
+	if crypto != nil {
+		data.HasCrypto = true
+		data.PQCReadiness = fmt.Sprintf("%.1f%%", crypto.PQCReadinessPct)
+		data.CryptoPQCEndpoints = fmt.Sprintf("%d/%d", crypto.TLSPQCEnabled, crypto.TLSEndpointsTotal)
+		data.CryptoLegacyTLS = fmt.Sprintf("%d", crypto.TLSLegacyCount)
+		data.CryptoWeakCerts = fmt.Sprintf("%d", crypto.WeakCertCount)
+		data.CryptoSSH = fmt.Sprintf("%d/%d", crypto.SSHPQCHosts, crypto.SSHTotalHosts)
+		for _, ep := range crypto.Endpoints {
+			hostname := ep.Hostname
+			if hostname == "" {
+				hostname = ep.HostID
+			}
+			key := strings.TrimSpace(ep.PublicKeyAlgo)
+			if ep.PublicKeyBits > 0 {
+				key = strings.TrimSpace(key + " " + strconv.Itoa(ep.PublicKeyBits))
+			}
+			data.CryptoEndpoints = append(data.CryptoEndpoints, reportCryptoRow{
+				Host:      hostname,
+				Target:    ep.Target,
+				TLS:       orDash(ep.TLSVersion),
+				KEX:       orDash(ep.KeyExchange),
+				PQC:       opsYesNo(ep.PQCKeyExchange),
+				Key:       orDash(key),
+				Signature: orDash(ep.SignatureAlgo),
+				Issues:    cryptoIssues(ep),
 			})
 		}
 	}
@@ -438,6 +503,17 @@ func reportBuildData(
 		}
 	}
 	return data
+}
+
+func reportFapolicyd(mode, integrity string) string {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return "-"
+	}
+	if integrity = strings.TrimSpace(integrity); integrity != "" {
+		return mode + " (" + integrity + ")"
+	}
+	return mode
 }
 
 func reportSevClass(sev models.Severity) string {
@@ -575,7 +651,7 @@ td,th{border-color:#ccc}
 <p class="sub">
 <span>Generated {{.GeneratedAt}}</span>
 <span>·</span>
-<span>Hub {{.HubVersion}}</span>
+<span>Server {{.ServerVersion}}</span>
 <span>·</span>
 <span class="badge {{if .FIPS}}ok{{else}}warn{{end}}">{{.FIPSBadge}}</span>
 {{if .DemoMode}}<span class="badge neutral">demo mode</span>{{end}}
@@ -592,6 +668,7 @@ td,th{border-color:#ccc}
 <div class="metric"><span class="metric-label">Exposed Ports / Attack Paths</span><span class="metric-value">{{.ExposedSurface}}</span></div>
 <div class="metric"><span class="metric-label">Compliance Readiness · Overdue SLAs</span><span class="metric-value">{{.ComplianceReadiness}}</span></div>
 <div class="metric"><span class="metric-label">Active eBPF Sensors</span><span class="metric-value">{{.ActiveSensors}}</span></div>
+<div class="metric"><span class="metric-label">PQC Readiness</span><span class="metric-value">{{.PQCReadiness}}</span></div>
 </div>
 </section>
 
@@ -600,7 +677,7 @@ td,th{border-color:#ccc}
 <div class="card">
 {{if .Hosts}}
 <div class="table-wrap"><table>
-<thead><tr><th>Hostname</th><th>Status</th><th>Posture</th><th>Trust-Zone IPs</th><th>Public Exposure</th><th>Crit / High</th><th>eBPF Mode</th></tr></thead>
+<thead><tr><th>Hostname</th><th>Status</th><th>Posture</th><th>Trust-Zone IPs</th><th>Public Exposure</th><th>Crit / High</th><th>eBPF Mode</th><th>Tags</th></tr></thead>
 <tbody>
 {{range .Hosts}}<tr>
 <td><strong>{{.Hostname}}</strong></td>
@@ -610,11 +687,46 @@ td,th{border-color:#ccc}
 <td>{{.Exposure}}</td>
 <td class="num">{{.CritHigh}}</td>
 <td class="mono">{{.RuntimeMode}}</td>
+<td class="mono">{{.Tags}}</td>
 </tr>{{end}}
 </tbody>
 </table></div>
 {{else}}<p class="empty">No hosts enrolled.</p>{{end}}
 </div>
+</section>
+
+<section>
+<div class="section-head"><h2>Fleet CBOM &amp; PQC Readiness</h2><p class="section-note">{{if .HasCrypto}}{{.CryptoPQCEndpoints}} TLS endpoints PQC-enabled{{else}}crypto data unavailable{{end}}</p></div>
+{{if .HasCrypto}}
+<div class="compliance-head">
+<span class="stat">PQC readiness <b>{{.PQCReadiness}}</b></span>
+<span class="stat">TLS PQC endpoints <b>{{.CryptoPQCEndpoints}}</b></span>
+<span class="stat">Legacy TLS <b>{{.CryptoLegacyTLS}}</b></span>
+<span class="stat">Weak certs <b>{{.CryptoWeakCerts}}</b></span>
+<span class="stat">SSH PQC hosts <b>{{.CryptoSSH}}</b></span>
+</div>
+<div class="card">
+{{if .CryptoEndpoints}}
+<div class="table-wrap"><table>
+<thead><tr><th>Host</th><th>Target</th><th>TLS</th><th>Key exchange</th><th>PQC</th><th>Key</th><th>Signature</th><th>Issues</th></tr></thead>
+<tbody>
+{{range .CryptoEndpoints}}<tr>
+<td>{{.Host}}</td>
+<td class="mono">{{.Target}}</td>
+<td class="mono">{{.TLS}}</td>
+<td class="mono">{{.KEX}}</td>
+<td>{{.PQC}}</td>
+<td class="mono">{{.Key}}</td>
+<td class="mono">{{.Signature}}</td>
+<td>{{.Issues}}</td>
+</tr>{{end}}
+</tbody>
+</table></div>
+{{else}}<p class="empty">No cryptographic endpoints detected.</p>{{end}}
+</div>
+{{else}}
+<div class="card"><p class="empty">Crypto posture was unavailable from the server.</p></div>
+{{end}}
 </section>
 
 <section>
@@ -696,10 +808,11 @@ td,th{border-color:#ccc}
 <div class="card">
 {{if .Matrix}}
 <div class="table-wrap"><table>
-<thead><tr><th>Host</th><th>FIPS</th><th>auditd</th><th>MAC</th><th>Time sync</th><th>Auto updates</th><th>Checks passing</th></tr></thead>
+<thead><tr><th>Host</th><th>FIPS</th><th>auditd</th><th>MAC</th><th>fapolicyd</th><th>Time sync</th><th>Auto updates</th><th>Checks passing</th></tr></thead>
 <tbody>
 {{range .Matrix}}<tr>
 <td>{{.Host}}</td><td>{{.FIPS}}</td><td>{{.Auditd}}</td><td class="mono">{{.MAC}}</td>
+<td class="mono">{{.Fapolicyd}}</td>
 <td>{{.Time}}</td><td>{{.Updates}}</td><td class="num">{{.Pass}}</td>
 </tr>{{end}}
 </tbody>
@@ -707,7 +820,7 @@ td,th{border-color:#ccc}
 {{else}}<p class="empty">No host compliance data.</p>{{end}}
 </div>
 {{else}}
-<div class="card"><p class="empty">Compliance summary was unavailable from the hub.</p></div>
+<div class="card"><p class="empty">Compliance summary was unavailable from the server.</p></div>
 {{end}}
 </section>
 
@@ -761,12 +874,12 @@ td,th{border-color:#ccc}
 </div>
 {{end}}
 {{else}}
-<div class="card"><p class="empty">Runtime summary was unavailable from the hub.</p></div>
+<div class="card"><p class="empty">Runtime summary was unavailable from the server.</p></div>
 {{end}}
 </section>
 </main>
 <footer>
-<p>Generated by the Vulnfrog CLI from your self-hosted hub. This report is a point-in-time snapshot and contains no external references or remote assets.</p>
+<p>Generated by the Vulnfrog CLI from your self-hosted server. This report is a point-in-time snapshot and contains no external references or remote assets.</p>
 </footer>
 <script>
 (function () {

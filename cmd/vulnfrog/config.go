@@ -11,7 +11,7 @@ import (
 )
 
 type CLIConfig struct {
-	HubURL         string `yaml:"hub_url"`
+	ServerURL      string `yaml:"server_url"`
 	APIKey         string `yaml:"api_key,omitempty"`
 	AccessToken    string `yaml:"access_token,omitempty"`
 	RefreshToken   string `yaml:"refresh_token,omitempty"`
@@ -42,7 +42,7 @@ func loadConfigFile(path string) (CLIConfig, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return CLIConfig{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.HubURL = normalizeHubURL(cfg.HubURL)
+	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
 	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
@@ -52,7 +52,7 @@ func loadConfigFile(path string) (CLIConfig, error) {
 }
 
 func saveConfigFile(path string, cfg CLIConfig) error {
-	cfg.HubURL = normalizeHubURL(cfg.HubURL)
+	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
 	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
@@ -117,8 +117,8 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 	}
 
 	explicitKey := false
-	if v := strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL")); v != "" {
-		cfg.HubURL = v
+	if v := strings.TrimSpace(os.Getenv("VULNFROG_URL")); v != "" {
+		cfg.ServerURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("VULNFROG_API_KEY")); v != "" {
 		cfg.APIKey = v
@@ -128,7 +128,7 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 		cfg.Workspace = v
 	}
 	if v := strings.TrimSpace(flagURL); v != "" {
-		cfg.HubURL = v
+		cfg.ServerURL = v
 	}
 	if v := strings.TrimSpace(flagKey); v != "" {
 		cfg.APIKey = v
@@ -145,7 +145,7 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 		cfg.TokenExpiresAt = ""
 	}
 
-	cfg.HubURL = normalizeHubURL(cfg.HubURL)
+	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
 	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
@@ -154,6 +154,6 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 	return cfg, nil
 }
 
-func normalizeHubURL(raw string) string {
+func normalizeServerURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }

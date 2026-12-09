@@ -2,7 +2,11 @@ package models
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var ErrNotFound = errors.New("record not found")
@@ -165,12 +169,106 @@ type EnrollmentToken struct {
 }
 
 type Snapshot struct {
-	ID          string        `json:"id"`
-	WorkspaceID string        `json:"workspace_id"`
-	HostID      string        `json:"host_id"`
-	CollectedAt time.Time     `json:"collected_at"`
-	CreatedAt   time.Time     `json:"created_at"`
-	Facts       SnapshotFacts `json:"facts"`
+	ID          string            `json:"id"`
+	WorkspaceID string            `json:"workspace_id"`
+	HostID      string            `json:"host_id"`
+	CollectedAt time.Time         `json:"collected_at"`
+	CreatedAt   time.Time         `json:"created_at"`
+	Tags        map[string]string `json:"tags,omitempty"`
+	Facts       SnapshotFacts     `json:"facts"`
+}
+
+const (
+	MaxHostTags        = 32
+	MaxHostTagKeyLen   = 64
+	MaxHostTagValueLen = 128
+	TagSourceAgent     = "agent"
+	TagSourceServer    = "server"
+)
+
+func ValidateHostTagKey(key string) error {
+	if key == "" {
+		return errors.New("host tag key is required")
+	}
+	if len(key) > MaxHostTagKeyLen {
+		return fmt.Errorf("host tag key exceeds %d characters", MaxHostTagKeyLen)
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '.', '_', ':', '/', '+', '-':
+			continue
+		}
+		return fmt.Errorf("host tag key %q contains invalid character %q", key, c)
+	}
+	return nil
+}
+
+func ValidateHostTagValue(value string) error {
+	if !utf8.ValidString(value) {
+		return errors.New("host tag value is not valid UTF-8")
+	}
+	if utf8.RuneCountInString(value) > MaxHostTagValueLen {
+		return fmt.Errorf("host tag value exceeds %d characters", MaxHostTagValueLen)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return errors.New("host tag value contains control characters")
+		}
+	}
+	return nil
+}
+
+func ValidateHostTags(tags map[string]string) error {
+	if len(tags) > MaxHostTags {
+		return fmt.Errorf("host has %d tags, maximum is %d", len(tags), MaxHostTags)
+	}
+	for k, v := range tags {
+		if err := ValidateHostTagKey(k); err != nil {
+			return err
+		}
+		if err := ValidateHostTagValue(v); err != nil {
+			return fmt.Errorf("host tag %q: %w", k, err)
+		}
+	}
+	return nil
+}
+
+func ParseTagPairs(pairs []string) (map[string]string, error) {
+	tags := map[string]string{}
+	for _, pair := range pairs {
+		key, value, _ := strings.Cut(pair, "=")
+		if err := ValidateHostTagKey(key); err != nil {
+			return nil, err
+		}
+		if err := ValidateHostTagValue(value); err != nil {
+			return nil, fmt.Errorf("host tag %q: %w", key, err)
+		}
+		tags[key] = value
+	}
+	if err := ValidateHostTags(tags); err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
+func MatchHostTags(hostTags, filter map[string]string) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	for key, value := range filter {
+		hostValue, ok := hostTags[key]
+		if !ok {
+			return false
+		}
+		if value != "" && hostValue != value {
+			return false
+		}
+	}
+	return true
 }
 
 const (

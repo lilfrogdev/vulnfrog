@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.10.1 (CLI, hub, agent, pairing, alerts, wakeups, declarative IaC,
-# OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection,
-# canary traps, version drift visibility, universal tiered rate limiting & agent self-upgrade).
+# End-to-end smoke test for Vulnfrog v0.10.2 (CLI, server, agent, host tagging, pairing, alerts, wakeups,
+# declarative IaC, OAuth 2.1, MCP onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance
+# audit, behavioral agentic detection, canary traps, version drift visibility, universal tiered rate limiting,
+# agent self-upgrade, `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/`enroll command`, and installer dry-run).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,20 +19,23 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.1 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.2 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
-"$CLI_BIN" help 2>&1 | grep -q 'hub ' || fail "vulnfrog help does not advertise the hub command group"
+"$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
+if "$CLI_BIN" hub >/dev/null 2>&1; then
+    fail "the removed hub subcommand still succeeds"
+fi
 
 WORK_DIR="$(mktemp -d)"
-HUB_PID=""
-BOOT_HUB_PID=""
-DECL_HUB_PID=""
+SERVER_PID=""
+BOOT_SERVER_PID=""
+DECL_SERVER_PID=""
 MOCK_PID=""
 AGENT_PID=""
 UPG_PID=""
 cleanup() {
-    for pid in "${HUB_PID}" "${BOOT_HUB_PID}" "${DECL_HUB_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
+    for pid in "${SERVER_PID}" "${BOOT_SERVER_PID}" "${DECL_SERVER_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
         [ -n "${pid}" ] || continue
         if kill -0 "${pid}" 2>/dev/null; then
             {
@@ -86,15 +90,16 @@ BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
 DECL_URL="http://127.0.0.1:${DECL_PORT}"
 MOCK_BASE="http://127.0.0.1:${MOCK_PORT}"
 
-# --- v0.8.0 demo hub runs through `vulnfrog serve` -----------------------------------------
-"$CLI_BIN" serve --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
-    --db "${WORK_DIR}/demo.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/hub.log" 2>&1 &
-HUB_PID=$!
+# --- demo server runs through `vulnfrog serve` ----------------------------------------------
+VULNFROG_RATE_LIMIT_API_BURST=300 VULNFROG_RATE_LIMIT_API_PER_MINUTE=600 \
+    "$CLI_BIN" serve --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
+    --db "${WORK_DIR}/demo.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/server.log" 2>&1 &
+SERVER_PID=$!
 
 ready=0
 i=0
 while [ "$i" -lt 75 ]; do
-    if ! kill -0 "${HUB_PID}" 2>/dev/null; then
+    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
         break
     fi
     if curl -fsS --connect-timeout 2 --max-time 10 "${BASE_URL}/api/v1/health" >/dev/null 2>&1; then
@@ -105,15 +110,15 @@ while [ "$i" -lt 75 ]; do
     i=$((i + 1))
 done
 if [ "${ready}" -ne 1 ]; then
-    printf '%s\n' "--- hub.log ---" >&2
-    cat "${WORK_DIR}/hub.log" >&2 || true
-    fail "hub did not become healthy at ${BASE_URL}"
+    printf '%s\n' "--- server.log ---" >&2
+    cat "${WORK_DIR}/server.log" >&2 || true
+    fail "server did not become healthy at ${BASE_URL}"
 fi
 
-API_KEY="$(grep -Eo 'vfk_[A-Za-z0-9_-]+' "${WORK_DIR}/hub.log" | head -n 1 || true)"
+API_KEY="$(grep -Eo 'vfk_[A-Za-z0-9_-]+' "${WORK_DIR}/server.log" | head -n 1 || true)"
 if [ -z "${API_KEY}" ]; then
-    cat "${WORK_DIR}/hub.log" >&2 || true
-    fail "demo API key not found in hub.log"
+    cat "${WORK_DIR}/server.log" >&2 || true
+    fail "demo API key not found in server.log"
 fi
 
 export XDG_CONFIG_HOME="${WORK_DIR}/xdg"
@@ -135,7 +140,7 @@ ROOT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/root.jso
 ROOT_VERSION="$(EXPECT_FIPS="${EXPECT_FIPS}" python3 - "${WORK_DIR}/root.json" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d.get("name") == "vulnfrog-hub", d
+assert d.get("name") == "vulnfrog-server", d
 assert d.get("mode") == "headless", d
 expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("fips_build") is expected_fips, d
@@ -170,13 +175,13 @@ PY
 CLI_VERSION_OUT="$("$CLI_BIN" version 2>&1)" || fail "vulnfrog version failed"
 printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips=${EXPECT_FIPS}" || fail "vulnfrog version does not report fips=${EXPECT_FIPS}"
 CLI_VERSION="$(printf '%s\n' "${CLI_VERSION_OUT}" | awk 'NR==1{print $2}')"
-[ "${CLI_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != hub discovery version ${ROOT_VERSION}"
-HUB_VERSION_OUT="$("$CLI_BIN" hub version 2>&1)" || fail "vulnfrog hub version failed"
-HUB_VERSION="$(printf '%s\n' "${HUB_VERSION_OUT}" | awk 'NR==1{print $2}')"
-[ "${HUB_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog hub version ${HUB_VERSION} != hub discovery version ${ROOT_VERSION}"
+[ "${CLI_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != server discovery version ${ROOT_VERSION}"
+SERVER_VERSION_OUT="$("$CLI_BIN" server version 2>&1)" || fail "vulnfrog server version failed"
+SERVER_VERSION="$(printf '%s\n' "${SERVER_VERSION_OUT}" | awk 'NR==1{print $2}')"
+[ "${SERVER_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog server version ${SERVER_VERSION} != server discovery version ${ROOT_VERSION}"
 AGENT_VERSION_OUT="$("$AGENT_BIN" version 2>&1)" || fail "vulnfrog-agent version failed"
 AGENT_VERSION="$(printf '%s\n' "${AGENT_VERSION_OUT}" | awk 'NR==1{print $2}')"
-[ "${AGENT_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog-agent version ${AGENT_VERSION} != hub discovery version ${ROOT_VERSION}"
+[ "${AGENT_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog-agent version ${AGENT_VERSION} != server discovery version ${ROOT_VERSION}"
 
 "$CLI_BIN" login --url "${BASE_URL}" --key "${API_KEY}" >/dev/null || fail "vulnfrog login failed"
 CONFIG_FILE="${XDG_CONFIG_HOME}/vulnfrog/config.yaml"
@@ -185,7 +190,7 @@ PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 
     || fail "could not stat ${CONFIG_FILE}"
 [ "${PERM}" = "600" ] || fail "config permissions are ${PERM:-unknown}, want 600"
 
-unset VULNFROG_HUB_URL VULNFROG_API_KEY
+unset VULNFROG_URL VULNFROG_SERVER_URL VULNFROG_API_KEY
 
 "$CLI_BIN" status >/dev/null || fail "vulnfrog status failed"
 "$CLI_BIN" status --json >/dev/null || fail "vulnfrog status --json failed"
@@ -193,6 +198,73 @@ unset VULNFROG_HUB_URL VULNFROG_API_KEY
 "$CLI_BIN" hosts --filter public >/dev/null || fail "vulnfrog hosts --filter public failed"
 "$CLI_BIN" host prod-api-1 >/dev/null || fail "vulnfrog host prod-api-1 failed"
 "$CLI_BIN" topology >/dev/null || fail "vulnfrog topology failed"
+
+# --- v0.10.2 CLI host tagging + repeatable AND tag filters ----------------------------------
+"$CLI_BIN" host tag prod-api-1 smoke_tier=gold smoke_flag >/dev/null || fail "vulnfrog host tag failed"
+HOST_TAG_TEXT="$("$CLI_BIN" host prod-api-1 2>&1)" || fail "vulnfrog host prod-api-1 failed after tagging"
+printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'smoke_tier' || fail "host detail missing the smoke_tier tag"
+printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'gold' || fail "host detail missing the smoke_tier value"
+printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'smoke_flag' || fail "host detail missing the smoke_flag tag"
+
+"$CLI_BIN" hosts --tag smoke_tier=gold --json >"${WORK_DIR}/hosts-tag.json" \
+    || fail "vulnfrog hosts --tag smoke_tier=gold failed"
+python3 - "${WORK_DIR}/hosts-tag.json" <<'PY' || fail "hosts --tag smoke_tier=gold JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("count") == 1, d.get("count")
+hosts = d.get("hosts") or []
+assert len(hosts) == 1, hosts
+host = hosts[0]
+assert (host.get("hostname") or (host.get("host") or {}).get("hostname")) == "prod-api-1", host
+tags = host.get("tags") or (host.get("host") or {}).get("tags") or {}
+assert tags.get("smoke_tier") == "gold", tags
+PY
+
+"$CLI_BIN" hosts --tag smoke_tier=gold --tag smoke_flag --json >"${WORK_DIR}/hosts-tag-and.json" \
+    || fail "vulnfrog hosts with repeated --tag failed"
+python3 - "${WORK_DIR}/hosts-tag-and.json" <<'PY' || fail "hosts repeated --tag AND filter invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("count") == 1, d.get("count")
+hosts = d.get("hosts") or []
+names = {(h.get("hostname") or (h.get("host") or {}).get("hostname")) for h in hosts if isinstance(h, dict)}
+assert names == {"prod-api-1"}, names
+PY
+
+"$CLI_BIN" findings --tag smoke_tier=gold --json >"${WORK_DIR}/findings-tag.json" \
+    || fail "vulnfrog findings --tag smoke_tier=gold failed"
+python3 - "${WORK_DIR}/findings-tag.json" <<'PY' || fail "findings --tag filter returned foreign hosts"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+items = d.get("findings") if isinstance(d, dict) else d
+assert items, "no findings matched the host tag"
+assert all(f.get("host_id") == "hst_demo_prod_api_1" for f in items), sorted({f.get("host_id") for f in items})
+PY
+
+"$CLI_BIN" compliance --tag smoke_tier=gold --json >"${WORK_DIR}/compliance-tag.json" \
+    || fail "vulnfrog compliance --tag smoke_tier=gold failed"
+python3 - "${WORK_DIR}/compliance-tag.json" <<'PY' || fail "compliance --tag JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d, "compliance --tag returned an empty document"
+PY
+
+"$CLI_BIN" crypto --tag smoke_tier=gold --json >"${WORK_DIR}/crypto-tag.json" \
+    || fail "vulnfrog crypto --tag smoke_tier=gold failed"
+python3 - "${WORK_DIR}/crypto-tag.json" <<'PY' || fail "crypto --tag filter returned foreign hosts"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+hosts = d.get("hosts") or []
+assert hosts, "crypto --tag returned no hosts"
+names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
+assert names == {"prod-api-1"}, names
+PY
+
+"$CLI_BIN" host untag prod-api-1 smoke_tier smoke_flag >/dev/null || fail "vulnfrog host untag failed"
+HOST_TAG_TEXT="$("$CLI_BIN" host prod-api-1 2>&1)" || fail "vulnfrog host prod-api-1 failed after untagging"
+if printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'smoke_tier'; then
+    fail "host detail still shows the smoke_tier tag after untag"
+fi
 
 # --- v0.10.0 version drift visibility (demo worker-edge-3 runs an older agent) ---------------
 STATUS_TEXT="$("$CLI_BIN" status 2>&1)" || fail "vulnfrog status failed (version drift check)"
@@ -205,7 +277,7 @@ python3 - "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift 
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 drift = d.get("version_drift") or {}
-assert drift.get("hub_version"), drift
+assert drift.get("server_version"), drift
 assert drift.get("drifted_count", 0) >= 1, drift
 names = {h.get("hostname") for h in (drift.get("hosts") or []) if isinstance(h, dict)}
 assert "worker-edge-3" in names, names
@@ -295,6 +367,14 @@ PY
 "$CLI_BIN" enroll list >/dev/null || fail "vulnfrog enroll list failed"
 "$CLI_BIN" enroll pending >/dev/null || fail "vulnfrog enroll pending failed"
 
+# --- v0.10.2 `enroll command` prints a zero-secret pairing install command -----------------
+ENROLL_CMD_OUT="$("$CLI_BIN" enroll command --enable-logs --enable-ebpf \
+    --canary-path /etc/vulnfrog/canary.txt --tag env=prod 2>&1)" || fail "vulnfrog enroll command failed"
+for needle in '/install.sh' '--pair' '--enable-logs' '--enable-ebpf' '--canary-path' '--tag'; do
+    printf '%s\n' "${ENROLL_CMD_OUT}" | grep -Fq -- "${needle}" \
+        || fail "enroll command output missing ${needle}"
+done
+
 # --- v0.7.0 MCP client configuration: OAuth default + api-key fallback -----------------------
 for client in claude codex opencode antigravity pi; do
     OAUTH_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth oauth 2>&1)" \
@@ -326,6 +406,48 @@ for client in claude codex opencode antigravity pi; do
     esac
 done
 
+# --- v0.10.2 `mcp-config --write`: back up, preserve unrelated entries, never leak a secret ---
+cat >"${WORK_DIR}/mcp-test.json" <<'JSON'
+{"mcpServers":{"other":{"serverUrl":"https://other.example/mcp"}}}
+JSON
+"$CLI_BIN" mcp-config --client antigravity --auth oauth --write --path "${WORK_DIR}/mcp-test.json" >/dev/null \
+    || fail "vulnfrog mcp-config --write (json) failed"
+[ -f "${WORK_DIR}/mcp-test.json.bak" ] || fail "mcp-config --write did not create a JSON backup"
+python3 - "${WORK_DIR}/mcp-test.json" "${API_KEY}" <<'PY' || fail "mcp-config --write JSON merge invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+servers = d.get("mcpServers") or {}
+assert "other" in servers, sorted(servers)
+assert "vulnfrog" in servers, sorted(servers)
+assert servers["other"].get("serverUrl") == "https://other.example/mcp", servers["other"]
+raw = open(sys.argv[1], encoding="utf-8").read()
+secret = sys.argv[2]
+assert secret and secret not in raw, "mcp-config --write leaked the API key"
+assert "vfk_" not in raw, "mcp-config --write wrote an API key placeholder/secret"
+PY
+
+printf '[mcp_servers.other]\nurl = "https://other.example/mcp"\n' >"${WORK_DIR}/codex-test.toml"
+"$CLI_BIN" mcp-config --client codex --auth oauth --write --path "${WORK_DIR}/codex-test.toml" >/dev/null \
+    || fail "vulnfrog mcp-config --write (toml) failed"
+[ -f "${WORK_DIR}/codex-test.toml.bak" ] || fail "mcp-config --write did not create a TOML backup"
+grep -Fq '[mcp_servers.other]' "${WORK_DIR}/codex-test.toml" || fail "mcp-config --write dropped mcp_servers.other"
+grep -Fq '[mcp_servers.vulnfrog]' "${WORK_DIR}/codex-test.toml" || fail "mcp-config --write did not add mcp_servers.vulnfrog"
+if grep -Fq -- "${API_KEY}" "${WORK_DIR}/codex-test.toml"; then
+    fail "mcp-config --write TOML leaked the API key"
+fi
+
+# --- v0.10.2 shell completion ----------------------------------------------------------------
+for shell in bash zsh fish; do
+    COMPLETION_OUT="$("$CLI_BIN" completion "${shell}" 2>&1)" || fail "vulnfrog completion ${shell} failed"
+    [ -n "${COMPLETION_OUT}" ] || fail "vulnfrog completion ${shell} produced no output"
+    printf '%s\n' "${COMPLETION_OUT}" | grep -q 'doctor' || fail "completion ${shell} does not mention doctor"
+    printf '%s\n' "${COMPLETION_OUT}" | grep -q 'server' || fail "completion ${shell} does not mention server"
+done
+
+# --- v0.10.2 installer dry-run (no network, prints the release asset URL) --------------------
+INSTALLER_OUT="$("$ROOT/scripts/install.sh" --dry-run 2>&1)" || fail "scripts/install.sh --dry-run failed"
+printf '%s\n' "${INSTALLER_OUT}" | grep -q 'vulnfrog-' || fail "install.sh --dry-run did not print a vulnfrog- asset URL"
+
 "$CLI_BIN" report --out "${WORK_DIR}/report.html" >/dev/null || fail "vulnfrog report failed"
 python3 - "${WORK_DIR}/report.html" <<'PY' || fail "HTML report invalid"
 import re, sys
@@ -333,9 +455,21 @@ html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 assert html.strip(), "empty report"
 assert "<!DOCTYPE html>" in html, "missing doctype"
 assert "Vulnfrog" in html, "missing Vulnfrog branding"
+assert "PQC" in html, "missing fleet CBOM/PQC readiness"
+assert re.search(r'fapolicyd', html, re.I), "missing fapolicyd compliance status"
+assert "platform-team" in html or "owner=platform-team" in html, "missing host tags"
 assert not re.search(r'<script[^>]+src=["\']https?://', html, re.I), "external script reference"
 assert not re.search(r'<link[^>]+href=["\']https?://', html, re.I), "external stylesheet reference"
 PY
+
+# --- v0.10.2 `doctor` and secret-redacted `doctor --bundle` ---------------------------------
+"$CLI_BIN" doctor >/dev/null || fail "vulnfrog doctor failed against the demo server"
+"$CLI_BIN" doctor --bundle >"${WORK_DIR}/doctor-bundle.txt" 2>&1 || fail "vulnfrog doctor --bundle failed"
+grep -Eiq 'zero[- ]telemetry|no telemetry|telemetry: *(none|off|disabled)' "${WORK_DIR}/doctor-bundle.txt" \
+    || fail "doctor --bundle missing the zero-telemetry notice"
+if grep -Fq -- "${API_KEY}" "${WORK_DIR}/doctor-bundle.txt"; then
+    fail "doctor --bundle leaked the API key"
+fi
 
 # --- v0.9.0 fleet CBOM / PQC readiness -----------------------------------------------
 "$CLI_BIN" crypto >/dev/null || fail "vulnfrog crypto failed"
@@ -456,6 +590,7 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 result = d.get("result") or {}
 assert result.get("protocolVersion"), d
 assert (result.get("serverInfo") or {}).get("name") == "vulnfrog", d
+assert ((result.get("capabilities") or {}).get("prompts")) is not None, result.get("capabilities")
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "${WORK_DIR}/mcp-tools.json" "tools/list"
@@ -464,13 +599,14 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 32, f"expected 32 tools, got {len(tools)}"
+assert len(tools) == 35, f"expected 35 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
 for want in (
     "list_workspaces", "list_roles", "list_members",
     "list_pending_pairings", "approve_pairing", "reject_pairing",
     "list_wakeups", "upsert_wakeup", "delete_wakeup", "test_wakeup",
     "get_crypto_posture", "query_audit_log",
+    "set_host_tags", "get_fleet_overview", "get_agent_install_command",
 ):
     assert want in names, f"missing tool {want}: {sorted(names)}"
 PY
@@ -519,6 +655,151 @@ payload = json.loads(content[0]["text"])
 assert "events" in payload and "total" in payload, sorted(payload)
 assert payload["events"], "no audit events returned"
 assert all(e.get("source") == "audit" for e in payload["events"]), payload["events"]
+PY
+
+# --- v0.10.2 MCP onboarding prompts ---------------------------------------------------------
+mcp_post '{"jsonrpc":"2.0","id":6,"method":"prompts/list"}' "${WORK_DIR}/mcp-prompts.json" "prompts/list"
+python3 - "${WORK_DIR}/mcp-prompts.json" <<'PY' || fail "MCP prompts/list invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+result = d.get("result") or {}
+prompts = result.get("prompts")
+assert prompts is not None, sorted(result)
+names = {p.get("name") for p in prompts if isinstance(p, dict)}
+for want in ("onboard_workspace", "add_server", "setup_alerts_and_wakeups", "triage_fleet"):
+    assert want in names, f"missing prompt {want}: {sorted(names)}"
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"onboard_workspace","arguments":{}}}' \
+    "${WORK_DIR}/mcp-prompt-onboard.json" "prompts/get onboard_workspace"
+python3 - "${WORK_DIR}/mcp-prompt-onboard.json" <<'PY' || fail "MCP prompts/get onboard_workspace invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+messages = result.get("messages") or []
+assert messages, result
+text = " ".join(
+    (m.get("content") or {}).get("text", "") if isinstance(m.get("content"), dict) else str(m.get("content") or "")
+    for m in messages
+)
+assert text.strip(), "empty onboard_workspace prompt text"
+for want in ("Operator Workstation", "Server", "Remote Linux"):
+    assert want in text, (want, text[:2000])
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"add_server","arguments":{"hostname":"app-01","tags":"env=prod,role=web"}}}' \
+    "${WORK_DIR}/mcp-prompt-add-server.json" "prompts/get add_server"
+python3 - "${WORK_DIR}/mcp-prompt-add-server.json" <<'PY' || fail "MCP prompts/get add_server invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+messages = result.get("messages") or []
+assert messages, result
+text = " ".join(
+    (m.get("content") or {}).get("text", "") if isinstance(m.get("content"), dict) else str(m.get("content") or "")
+    for m in messages
+)
+assert text.strip(), "empty add_server prompt text"
+PY
+
+# --- v0.10.2 MCP install command generation -------------------------------------------------
+mcp_post '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_agent_install_command","arguments":{"enable_logs":true,"enable_ebpf":true,"canary_paths":["/etc/vulnfrog/canary.txt"],"tags":{"env":"prod","tier":"edge"}}}}' \
+    "${WORK_DIR}/mcp-install-command.json" "tools/call get_agent_install_command"
+python3 - "${WORK_DIR}/mcp-install-command.json" <<'PY' || fail "MCP get_agent_install_command invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert payload.get("mode") == "pair", payload
+command = payload.get("install_command") or ""
+assert command.strip(), payload
+for needle in ("--pair", "--enable-logs", "--enable-ebpf", "--canary-path", "--tag"):
+    assert needle in command, (needle, command)
+PY
+
+# --- v0.10.2 MCP host tags: set, replace, and tag-scoped fleet reads ------------------------
+mcp_post '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_host_tags","arguments":{"host_id":"hst_demo_prod_api_1","tags":{"owner":"smoke-team","pci":""}}}}' \
+    "${WORK_DIR}/mcp-set-tags.json" "tools/call set_host_tags"
+python3 - "${WORK_DIR}/mcp-set-tags.json" <<'PY' || fail "MCP set_host_tags invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert isinstance(payload, dict) and payload, payload
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_fleet_overview","arguments":{"tags":{"owner":"smoke-team"}}}}' \
+    "${WORK_DIR}/mcp-fleet-overview.json" "tools/call get_fleet_overview"
+python3 - "${WORK_DIR}/mcp-fleet-overview.json" <<'PY' || fail "MCP get_fleet_overview tag filter invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert payload.get("host_count") == 1, payload
+hosts = payload.get("hosts") or []
+assert len(hosts) == 1, hosts
+host = hosts[0]
+name = host.get("hostname") or (host.get("host") or {}).get("hostname")
+assert name == "prod-api-1", host
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"list_hosts","arguments":{"tags":{"pci":""}}}}' \
+    "${WORK_DIR}/mcp-tag-hosts.json" "tools/call list_hosts (key-only tag)"
+python3 - "${WORK_DIR}/mcp-tag-hosts.json" <<'PY' || fail "MCP list_hosts key-only tag filter invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+payload = json.loads(content[0]["text"])
+names = {(h.get("hostname") or (h.get("host") or {}).get("hostname")) for h in (payload.get("hosts") or []) if isinstance(h, dict)}
+assert names == {"prod-api-1"}, names
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_findings","arguments":{"tags":{"owner":"smoke-team"}}}}' \
+    "${WORK_DIR}/mcp-tag-findings.json" "tools/call list_findings (tag filter)"
+python3 - "${WORK_DIR}/mcp-tag-findings.json" <<'PY' || fail "MCP list_findings tag filter invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+payload = json.loads(content[0]["text"])
+findings = payload.get("findings") or []
+assert findings, "no findings matched owner=smoke-team"
+assert all(f.get("host_id") == "hst_demo_prod_api_1" for f in findings), sorted({f.get("host_id") for f in findings})
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_crypto_posture","arguments":{"tags":{"owner":"smoke-team"}}}}' \
+    "${WORK_DIR}/mcp-tag-crypto.json" "tools/call get_crypto_posture (tag filter)"
+python3 - "${WORK_DIR}/mcp-tag-crypto.json" <<'PY' || fail "MCP get_crypto_posture tag filter invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+payload = json.loads(content[0]["text"])
+hosts = payload.get("hosts") or []
+assert hosts, "crypto posture returned no hosts"
+names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
+assert names == {"prod-api-1"}, names
 PY
 
 # --- v0.7.0 unauthenticated MCP advertises OAuth discovery ---------------------------------
@@ -711,37 +992,37 @@ REVOKED_HOSTS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}
     -H "Authorization: Bearer ${ROTATED_ACCESS}" "${BASE_URL}/api/v1/hosts")" || fail "GET /api/v1/hosts with revoked token failed"
 [ "${REVOKED_HOSTS_CODE}" = "401" ] || fail "revoked access token returned HTTP ${REVOKED_HOSTS_CODE}, want 401"
 
-# --- v0.8.0 bootstrap hub: `vulnfrog hub ...` + `vulnfrog serve` ---------------------------
-INIT_OUT="$("$CLI_BIN" hub init --db "${WORK_DIR}/bootstrap.db" --base-url "https://hub.example.test" --email "ops@example.test" 2>&1)" || fail "hub init failed"
+# --- v0.8.0 bootstrap server: `vulnfrog server ...` + `vulnfrog serve` ----------------------
+INIT_OUT="$("$CLI_BIN" server init --db "${WORK_DIR}/bootstrap.db" --base-url "https://server.example.test" --email "ops@example.test" 2>&1)" || fail "server init failed"
 BOOT_KEY="$(printf '%s\n' "${INIT_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
-[ -n "${BOOT_KEY}" ] || fail "hub init did not print a vfk_ key"
+[ -n "${BOOT_KEY}" ] || fail "server init did not print a vfk_ key"
 
-READ_KEY_OUT="$("$CLI_BIN" hub key create --db "${WORK_DIR}/bootstrap.db" --name "ci-read" --scopes "read" 2>&1)" || fail "hub key create failed"
+READ_KEY_OUT="$("$CLI_BIN" server key create --db "${WORK_DIR}/bootstrap.db" --name "ci-read" --scopes "read" 2>&1)" || fail "server key create failed"
 READ_KEY="$(printf '%s\n' "${READ_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
-[ -n "${READ_KEY}" ] || fail "hub key create did not print a vfk_ key"
+[ -n "${READ_KEY}" ] || fail "server key create did not print a vfk_ key"
 
-WS_CREATE_OUT="$("$CLI_BIN" hub workspace create --db "${WORK_DIR}/bootstrap.db" --name "Staging" --slug "staging" 2>&1)" \
-    || fail "hub workspace create failed"
+WS_CREATE_OUT="$("$CLI_BIN" server workspace create --db "${WORK_DIR}/bootstrap.db" --name "Staging" --slug "staging" 2>&1)" \
+    || fail "server workspace create failed"
 printf '%s\n' "${WS_CREATE_OUT}" | grep -q 'ws_staging' || fail "workspace create did not report ws_staging"
-WS_LIST_OUT="$("$CLI_BIN" hub workspace list --db "${WORK_DIR}/bootstrap.db" 2>&1)" || fail "hub workspace list failed"
+WS_LIST_OUT="$("$CLI_BIN" server workspace list --db "${WORK_DIR}/bootstrap.db" 2>&1)" || fail "server workspace list failed"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'ws_staging' || fail "workspace list missing ws_staging"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'Staging' || fail "workspace list missing Staging workspace"
 printf '%s\n' "${WS_LIST_OUT}" | grep -q 'ws_default' || fail "workspace list missing ws_default"
 
-STAGE_KEY_OUT="$("$CLI_BIN" hub key create --db "${WORK_DIR}/bootstrap.db" --workspace "Staging" \
-    --name "staging-read" --scopes "hosts:read" 2>&1)" || fail "hub key create (Staging) failed"
+STAGE_KEY_OUT="$("$CLI_BIN" server key create --db "${WORK_DIR}/bootstrap.db" --workspace "Staging" \
+    --name "staging-read" --scopes "hosts:read" 2>&1)" || fail "server key create (Staging) failed"
 STAGE_KEY="$(printf '%s\n' "${STAGE_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
-[ -n "${STAGE_KEY}" ] || fail "hub key create (Staging) did not print a vfk_ key"
+[ -n "${STAGE_KEY}" ] || fail "server key create (Staging) did not print a vfk_ key"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'workspace: ws_staging' || fail "staging key was not scoped to ws_staging"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'hosts:read' || fail "staging key missing hosts:read scope"
 
 "$CLI_BIN" serve --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
-    --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-hub.log" 2>&1 &
-BOOT_HUB_PID=$!
+    --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-server.log" 2>&1 &
+BOOT_SERVER_PID=$!
 boot_ready=0
 i=0
 while [ "$i" -lt 75 ]; do
-    if ! kill -0 "${BOOT_HUB_PID}" 2>/dev/null; then
+    if ! kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
         break
     fi
     if curl -fsS --connect-timeout 2 --max-time 10 "${BOOT_URL}/api/v1/health" >/dev/null 2>&1; then
@@ -752,12 +1033,12 @@ while [ "$i" -lt 75 ]; do
     i=$((i + 1))
 done
 if [ "${boot_ready}" -ne 1 ]; then
-    cat "${WORK_DIR}/bootstrap-hub.log" >&2 || true
-    fail "bootstrap hub did not become healthy at ${BOOT_URL}"
+    cat "${WORK_DIR}/bootstrap-server.log" >&2 || true
+    fail "bootstrap server did not become healthy at ${BOOT_URL}"
 fi
 
 "$CLI_BIN" login --url "${BOOT_URL}" --key "${BOOT_KEY}" >/dev/null || fail "login with bootstrap key failed"
-"$CLI_BIN" status --url "${BOOT_URL}" --key "${READ_KEY}" >/dev/null || fail "read-scoped key failed against bootstrap hub"
+"$CLI_BIN" status --url "${BOOT_URL}" --key "${READ_KEY}" >/dev/null || fail "read-scoped key failed against the bootstrap server"
 
 # Custom RBAC role with granular permissions.
 "$CLI_BIN" role create --name "auditor" --permissions "hosts:read,compliance:export" >/dev/null \
@@ -787,7 +1068,7 @@ PY
 )" || fail "invite response missing invite_url"
 "$CLI_BIN" join "${INVITE_URL}" --password "auditor-secret-pass" >/dev/null || fail "vulnfrog join failed"
 
-# Headless device flow for the invited user, approved with `vulnfrog hub auth approve`.
+# Headless device flow for the invited user, approved with `vulnfrog server auth approve`.
 DEVICE_CODE_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/device.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/device" \
     --data-urlencode "client_id=vulnfrog-cli")" || fail "POST /oauth/device failed"
@@ -801,8 +1082,8 @@ PY
 [ -n "${DEVICE_CODE}" ] || fail "device flow missing device_code"
 [ -n "${USER_CODE}" ] || fail "device flow missing user_code"
 
-"$CLI_BIN" hub auth approve "${USER_CODE}" --db "${WORK_DIR}/bootstrap.db" --email "auditor@example.test" >/dev/null \
-    || fail "vulnfrog hub auth approve failed"
+"$CLI_BIN" server auth approve "${USER_CODE}" --db "${WORK_DIR}/bootstrap.db" --email "auditor@example.test" >/dev/null \
+    || fail "vulnfrog server auth approve failed"
 
 DEVICE_TOKEN_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/device-token.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/token" \
@@ -859,7 +1140,8 @@ STAGE_CROSS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/s
 [ "${STAGE_CROSS_CODE}" = "403" ] || fail "staging key cross-workspace request returned HTTP ${STAGE_CROSS_CODE}, want 403"
 
 # --- v0.8.0 zero-secret agent pairing: `vulnfrog-agent pair` + `vulnfrog enroll approve` -----
-"$AGENT_BIN" pair --hub "${BOOT_URL}" --state-file "${WORK_DIR}/paired.token" --tag env=smoke \
+"$AGENT_BIN" pair --server "${BOOT_URL}" --state-file "${WORK_DIR}/paired.token" \
+    --tag env=agent-val --tag ephemeral=yes \
     >"${WORK_DIR}/agent-pair.log" 2>&1 &
 AGENT_PID=$!
 
@@ -896,6 +1178,27 @@ walk(d)
 assert want in found, f"{want} not in {found}"
 PY
 
+PAIRED_HOSTNAME="$(python3 - "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+want = sys.argv[2]
+result = ""
+def walk(o):
+    global result
+    if isinstance(o, dict):
+        if (o.get("pairing_code") or o.get("code") or o.get("pair_code")) == want and o.get("hostname"):
+            result = o["hostname"]
+        for v in o.values():
+            walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            walk(v)
+walk(d)
+print(result)
+PY
+)" || fail "could not extract the paired hostname"
+[ -n "${PAIRED_HOSTNAME}" ] || fail "pairing payload did not include the hostname"
+
 "$CLI_BIN" enroll approve "${PAIR_CODE}" >/dev/null || fail "vulnfrog enroll approve failed"
 
 i=0
@@ -923,6 +1226,40 @@ PAIR_HEARTBEAT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR
     -d '{"agent_version":"smoke","uptime_seconds":42}' \
     "${BOOT_URL}/api/v1/ingest/heartbeat")" || fail "paired agent heartbeat request failed"
 [ "${PAIR_HEARTBEAT_CODE}" = "200" ] || fail "paired agent heartbeat returned HTTP ${PAIR_HEARTBEAT_CODE}, want 200"
+
+# --- v0.10.2 agent tag baseline: server overrides win and stale agent tags are pruned --------
+"$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-initial.json" \
+    || fail "vulnfrog host (paired) --json failed"
+python3 - "${WORK_DIR}/paired-host-initial.json" <<'PY' || fail "paired agent baseline tags missing"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+host = d.get("host") if isinstance(d.get("host"), dict) else d
+tags = host.get("tags") or {}
+assert tags.get("env") == "agent-val", tags
+assert tags.get("ephemeral") == "yes", tags
+PY
+
+"$AGENT_BIN" scan --submit --server "${BOOT_URL}" --token "${PAIRED_TOKEN}" \
+    --tag env=agent-val --tag ephemeral=yes >"${WORK_DIR}/agent-scan-1.log" 2>&1 \
+    || { cat "${WORK_DIR}/agent-scan-1.log" >&2 || true; fail "vulnfrog-agent scan --submit (first snapshot) failed"; }
+
+"$CLI_BIN" host tag "${PAIRED_HOSTNAME}" env=server-override >/dev/null \
+    || fail "vulnfrog host tag (server override) failed"
+
+"$AGENT_BIN" scan --submit --server "${BOOT_URL}" --token "${PAIRED_TOKEN}" \
+    --tag env=agent-new >"${WORK_DIR}/agent-scan-2.log" 2>&1 \
+    || { cat "${WORK_DIR}/agent-scan-2.log" >&2 || true; fail "vulnfrog-agent scan --submit (second snapshot) failed"; }
+
+"$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-merged.json" \
+    || fail "vulnfrog host (paired) --json failed after re-tagging"
+python3 - "${WORK_DIR}/paired-host-merged.json" <<'PY' || fail "agent tag merge/server-override semantics invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+host = d.get("host") if isinstance(d.get("host"), dict) else d
+tags = host.get("tags") or {}
+assert tags.get("env") == "server-override", tags
+assert "ephemeral" not in tags, tags
+PY
 
 # `enroll create` defaults to a short 15m TTL and prints env-token + pairing commands.
 ENROLL_CREATE_OUT="$("$CLI_BIN" enroll create --label "smoke-default-ttl" 2>&1)" || fail "enroll create (default TTL) failed"
@@ -1230,11 +1567,11 @@ assert denied, f"cross-workspace list_hosts was not denied: {d}"
 PY
 
 # --- v0.9.0 behavioral agentic-attack detection, eBPF canary traps, wakeup once --------
-# The enrolled hub policy provides the inherited triage prompt and the canary trap path.
+# The enrolled server policy provides the inherited triage prompt and the canary trap path.
 "$CLI_BIN" policy set \
     --default-triage-prompt "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}" \
     --canary-paths "/tmp/smoke-canary.txt" \
-    --json >"${WORK_DIR}/boot-policy.json" || fail "vulnfrog policy set (enrolled hub) failed"
+    --json >"${WORK_DIR}/boot-policy.json" || fail "vulnfrog policy set (enrolled server) failed"
 
 "$CLI_BIN" wakeup create --name smoke-once-wakeup --type agent_webhook \
     --target-url "${MOCK_BASE}/hook" --min-severity high --events runtime_detection \
@@ -1441,15 +1778,17 @@ sleep 1
 N2="$(hook_count)"
 [ "${N2}" = "${N1}" ] || fail "repeat_mode once re-sent a duplicate canary wakeup (${N1} -> ${N2})"
 
-# The installer advertises the new canary trap flag.
+# The installer advertises the new canary trap flag plus server URLs and the `--server` flag.
 INSTALL_SCRIPT="$(curl -fsS --connect-timeout 2 --max-time 10 "${BOOT_URL}/install.sh")" || fail "GET /install.sh failed"
 printf '%s\n' "${INSTALL_SCRIPT}" | grep -q -- '--canary-path' || fail "GET /install.sh does not mention --canary-path"
+printf '%s\n' "${INSTALL_SCRIPT}" | grep -q -- '--server' || fail "GET /install.sh does not mention --server"
+printf '%s\n' "${INSTALL_SCRIPT}" | grep -q 'server_url:' || fail "GET /install.sh does not write server_url:"
 
-# --- v0.8.0 declarative hub.yaml startup reconciliation ------------------------------------
+# --- v0.8.0 declarative server.yaml startup reconciliation ----------------------------------
 export DECL_PD_KEY="decl-pd-secret-7777"
 export DECL_OC_TOKEN="decl-oc-token-6666"
-cat >"${WORK_DIR}/decl-hub.yaml" <<EOF
-hub:
+cat >"${WORK_DIR}/decl-server.yaml" <<EOF
+server:
   listen_addr: "127.0.0.1:${DECL_PORT}"
   base_url: "${DECL_URL}"
   db_path: "${WORK_DIR}/decl.db"
@@ -1493,22 +1832,22 @@ declarative:
         token: "\${DECL_OC_TOKEN}"
 EOF
 
-"$CLI_BIN" hub init --config "${WORK_DIR}/decl-hub.yaml" --email "decl@example.test" >/dev/null \
-    || fail "declarative hub init failed"
-DECL_WS_OUT="$("$CLI_BIN" hub workspace create --config "${WORK_DIR}/decl-hub.yaml" \
+"$CLI_BIN" server init --config "${WORK_DIR}/decl-server.yaml" --email "decl@example.test" >/dev/null \
+    || fail "declarative server init failed"
+DECL_WS_OUT="$("$CLI_BIN" server workspace create --config "${WORK_DIR}/decl-server.yaml" \
     --name "Declarative Smoke" --slug "decl" 2>&1)" || fail "declarative workspace create failed"
 printf '%s\n' "${DECL_WS_OUT}" | grep -q 'ws_decl' || fail "declarative workspace create did not report ws_decl"
-DECL_KEY_OUT="$("$CLI_BIN" hub key create --config "${WORK_DIR}/decl-hub.yaml" \
+DECL_KEY_OUT="$("$CLI_BIN" server key create --config "${WORK_DIR}/decl-server.yaml" \
     --workspace "ws_decl" --name "decl-smoke" --scopes "read,write" 2>&1)" || fail "declarative key create failed"
 DECL_KEY="$(printf '%s\n' "${DECL_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
 [ -n "${DECL_KEY}" ] || fail "declarative key create did not print a vfk_ key"
 
-start_decl_hub() {
-    "$CLI_BIN" serve --config "${WORK_DIR}/decl-hub.yaml" >"${WORK_DIR}/decl-hub.log" 2>&1 &
-    DECL_HUB_PID=$!
+start_decl_server() {
+    "$CLI_BIN" serve --config "${WORK_DIR}/decl-server.yaml" >"${WORK_DIR}/decl-server.log" 2>&1 &
+    DECL_SERVER_PID=$!
     local decl_ready=0 j=0
     while [ "$j" -lt 75 ]; do
-        if ! kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
+        if ! kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
             break
         fi
         if curl -fsS --connect-timeout 2 --max-time 10 "${DECL_URL}/api/v1/health" >/dev/null 2>&1; then
@@ -1519,24 +1858,24 @@ start_decl_hub() {
         j=$((j + 1))
     done
     if [ "${decl_ready}" -ne 1 ]; then
-        cat "${WORK_DIR}/decl-hub.log" >&2 || true
-        fail "declarative hub did not become healthy at ${DECL_URL}"
+        cat "${WORK_DIR}/decl-server.log" >&2 || true
+        fail "declarative server did not become healthy at ${DECL_URL}"
     fi
 }
 
-stop_decl_hub() {
-    if [ -n "${DECL_HUB_PID}" ] && kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
-        kill "${DECL_HUB_PID}" 2>/dev/null || true
+stop_decl_server() {
+    if [ -n "${DECL_SERVER_PID}" ] && kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
+        kill "${DECL_SERVER_PID}" 2>/dev/null || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            kill -0 "${DECL_HUB_PID}" 2>/dev/null || break
+            kill -0 "${DECL_SERVER_PID}" 2>/dev/null || break
             sleep 0.1
         done
-        if kill -0 "${DECL_HUB_PID}" 2>/dev/null; then
-            kill -9 "${DECL_HUB_PID}" 2>/dev/null || true
+        if kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
+            kill -9 "${DECL_SERVER_PID}" 2>/dev/null || true
         fi
-        wait "${DECL_HUB_PID}" 2>/dev/null || true
+        wait "${DECL_SERVER_PID}" 2>/dev/null || true
     fi
-    DECL_HUB_PID=""
+    DECL_SERVER_PID=""
 }
 
 fetch_decl_state() {
@@ -1613,27 +1952,27 @@ assert any(
 PY
 }
 
-start_decl_hub
+start_decl_server
 verify_decl_state "initial"
 
-stop_decl_hub
-start_decl_hub
+stop_decl_server
+start_decl_server
 verify_decl_state "restart"
 
-stop_decl_hub
+stop_decl_server
 
-if [ -n "${BOOT_HUB_PID}" ] && kill -0 "${BOOT_HUB_PID}" 2>/dev/null; then
-    kill "${BOOT_HUB_PID}" 2>/dev/null || true
+if [ -n "${BOOT_SERVER_PID}" ] && kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
+    kill "${BOOT_SERVER_PID}" 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "${BOOT_HUB_PID}" 2>/dev/null || break
+        kill -0 "${BOOT_SERVER_PID}" 2>/dev/null || break
         sleep 0.1
     done
-    if kill -0 "${BOOT_HUB_PID}" 2>/dev/null; then
-        kill -9 "${BOOT_HUB_PID}" 2>/dev/null || true
+    if kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
+        kill -9 "${BOOT_SERVER_PID}" 2>/dev/null || true
     fi
-    wait "${BOOT_HUB_PID}" 2>/dev/null || true
+    wait "${BOOT_SERVER_PID}" 2>/dev/null || true
 fi
-BOOT_HUB_PID=""
+BOOT_SERVER_PID=""
 
 # --- v0.10.0 agent self-upgrade: help, dry-run, checksum enforcement & atomic replace --------
 UPGRADE_HELP="$("$AGENT_BIN" upgrade --help 2>&1)" || fail "vulnfrog-agent upgrade --help failed"
@@ -1779,4 +2118,19 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert d == {"error": "rate limit exceeded"}, d
 PY
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/hub, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, and agent self-upgrade smoke checks passed"
+# --- v0.10.2 `setup --non-interactive --mode remote` renders a deploy bundle ----------------
+SETUP_DIR="${WORK_DIR}/remote-bundle"
+"$CLI_BIN" setup --non-interactive --mode remote --dir "${SETUP_DIR}" \
+    --base-url "https://vf.example.test" >"${WORK_DIR}/setup-remote.log" 2>&1 \
+    || { cat "${WORK_DIR}/setup-remote.log" >&2 || true; fail "vulnfrog setup --mode remote failed"; }
+[ -f "${SETUP_DIR}/server.yaml" ] || fail "setup remote did not write server.yaml"
+[ -f "${SETUP_DIR}/docker-compose.yml" ] || fail "setup remote did not write docker-compose.yml"
+[ -f "${SETUP_DIR}/vulnfrog-server.service" ] || fail "setup remote did not write vulnfrog-server.service"
+SETUP_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${SETUP_DIR}/server.yaml")" \
+    || fail "could not stat ${SETUP_DIR}/server.yaml"
+[ "${SETUP_PERM}" = "600" ] || fail "server.yaml permissions are ${SETUP_PERM}, want 600"
+if find "${SETUP_DIR}" -name '*.db' -print -quit | grep -q .; then
+    fail "setup remote created a SQLite .db file instead of a remote bundle"
+fi
+
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, and installer dry-run smoke checks passed"

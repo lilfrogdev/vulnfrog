@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -431,7 +432,18 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 	if host.CreatedAt.IsZero() {
 		host.CreatedAt = time.Now().UTC()
 	}
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts WHERE id = ?`, host.ID).Scan(&exists); err != nil {
+		return err
+	}
+
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, last_heartbeat_at, last_snapshot_at, created_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -459,7 +471,25 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 	if err != nil {
 		return mapConflict(err)
 	}
-	return conflictIfUnchanged(res)
+	if err := conflictIfUnchanged(res); err != nil {
+		return err
+	}
+
+	if len(host.Tags) > 0 {
+		if err := upsertAgentHostTagsTx(ctx, tx, host.WorkspaceID, host.ID, host.Tags); err != nil {
+			return err
+		}
+	}
+	merged, err := loadHostTags(ctx, tx, host.WorkspaceID, host.ID)
+	if err != nil {
+		return err
+	}
+	if exists == 0 || len(host.Tags) > 0 || len(merged) > 0 {
+		if err := updateHostTagsJSONTx(ctx, tx, host.WorkspaceID, host.ID, merged); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error) {
@@ -470,6 +500,9 @@ func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := s.attachHostTags(ctx, &h); err != nil {
 		return nil, err
 	}
 	return &h, nil
@@ -483,6 +516,9 @@ func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash str
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := s.attachHostTags(ctx, &h); err != nil {
 		return nil, err
 	}
 	return &h, nil
@@ -505,7 +541,342 @@ func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]mode
 		}
 		hosts = append(hosts, h)
 	}
-	return hosts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	byHost, err := loadWorkspaceHostTags(ctx, s.db, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range hosts {
+		if tags, ok := byHost[hosts[i].ID]; ok && tags != nil {
+			hosts[i].Tags = tags
+		} else {
+			hosts[i].Tags = map[string]string{}
+		}
+	}
+	return hosts, nil
+}
+
+func (s *SQLiteStore) attachHostTags(ctx context.Context, h *models.Host) error {
+	tags, err := loadHostTags(ctx, s.db, h.WorkspaceID, h.ID)
+	if err != nil {
+		return err
+	}
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	h.Tags = tags
+	return nil
+}
+
+func (s *SQLiteStore) GetHostTags(ctx context.Context, workspaceID, hostID string) (map[string]string, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if exists == 0 {
+		return nil, store.ErrNotFound
+	}
+	return loadHostTags(ctx, s.db, workspaceID, hostID)
+}
+
+func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
+	if err := models.ValidateHostTags(tags); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
+
+	deleteSQL := `DELETE FROM host_tags WHERE workspace_id = ? AND host_id = ? AND source = ?`
+	deleteArgs := []any{workspaceID, hostID, models.TagSourceAgent}
+	keys := sortedTagKeys(tags)
+	if len(keys) > 0 {
+		placeholders := make([]string, len(keys))
+		for i, key := range keys {
+			placeholders[i] = "?"
+			deleteArgs = append(deleteArgs, key)
+		}
+		deleteSQL += ` AND key NOT IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	if _, err := tx.ExecContext(ctx, deleteSQL, deleteArgs...); err != nil {
+		return nil, err
+	}
+
+	var total int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM host_tags WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID).Scan(&total); err != nil {
+		return nil, err
+	}
+
+	updatedAt := formatTime(now.UTC())
+	for _, key := range keys {
+		var source string
+		err := tx.QueryRowContext(ctx,
+			`SELECT source FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`, workspaceID, hostID, key).Scan(&source)
+		isNew := false
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// Cap excess agent tags so server overrides never break snapshot ingestion.
+			if total >= models.MaxHostTags {
+				continue
+			}
+			isNew = true
+		case err != nil:
+			return nil, err
+		case source != models.TagSourceAgent:
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(host_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE host_tags.source = ?`,
+			hostID, workspaceID, key, tags[key], models.TagSourceAgent, updatedAt, models.TagSourceAgent); err != nil {
+			return nil, err
+		}
+		if isNew {
+			total++
+		}
+	}
+	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
+}
+
+func (s *SQLiteStore) SetHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
+	if err := models.ValidateHostTags(tags); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM host_tags WHERE workspace_id = ? AND host_id = ? AND source = ?`,
+		workspaceID, hostID, models.TagSourceServer); err != nil {
+		return nil, err
+	}
+
+	updatedAt := formatTime(now.UTC())
+	for _, key := range sortedTagKeys(tags) {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(host_id, key) DO UPDATE SET value = excluded.value, source = excluded.source, updated_at = excluded.updated_at`,
+			hostID, workspaceID, key, tags[key], models.TagSourceServer, updatedAt); err != nil {
+			return nil, err
+		}
+	}
+	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
+}
+
+func (s *SQLiteStore) UpdateHostTags(ctx context.Context, workspaceID, hostID string, set map[string]string, unset []string, now time.Time) (map[string]string, error) {
+	for key, value := range set {
+		if err := models.ValidateHostTagKey(key); err != nil {
+			return nil, err
+		}
+		if err := models.ValidateHostTagValue(value); err != nil {
+			return nil, fmt.Errorf("host tag %q: %w", key, err)
+		}
+	}
+	for _, key := range unset {
+		if err := models.ValidateHostTagKey(key); err != nil {
+			return nil, err
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
+	for _, key := range unset {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`,
+			workspaceID, hostID, key); err != nil {
+			return nil, err
+		}
+	}
+
+	updatedAt := formatTime(now.UTC())
+	for _, key := range sortedTagKeys(set) {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(host_id, key) DO UPDATE SET value = excluded.value, source = excluded.source, updated_at = excluded.updated_at`,
+			hostID, workspaceID, key, set[key], models.TagSourceServer, updatedAt); err != nil {
+			return nil, err
+		}
+	}
+	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
+}
+
+func (s *SQLiteStore) DeleteHostTag(ctx context.Context, workspaceID, hostID, key string) (map[string]string, error) {
+	if err := models.ValidateHostTagKey(key); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`,
+		workspaceID, hostID, key)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, store.ErrNotFound
+	}
+	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
+}
+
+func ensureHostExistsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) error {
+	var exists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func upsertAgentHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, tags map[string]string) error {
+	updatedAt := formatTime(time.Now().UTC())
+	var total int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM host_tags WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID).Scan(&total); err != nil {
+		return err
+	}
+	for _, key := range sortedTagKeys(tags) {
+		value := tags[key]
+		if models.ValidateHostTagKey(key) != nil || models.ValidateHostTagValue(value) != nil {
+			continue
+		}
+		var source string
+		err := tx.QueryRowContext(ctx,
+			`SELECT source FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`, workspaceID, hostID, key).Scan(&source)
+		isNew := false
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if total >= models.MaxHostTags {
+				continue
+			}
+			isNew = true
+		case err != nil:
+			return err
+		case source != models.TagSourceAgent:
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(host_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE host_tags.source = ?`,
+			hostID, workspaceID, key, value, models.TagSourceAgent, updatedAt, models.TagSourceAgent); err != nil {
+			return err
+		}
+		if isNew {
+			total++
+		}
+	}
+	return nil
+}
+
+func finalizeHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) (map[string]string, error) {
+	merged, err := loadHostTags(ctx, tx, workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) > models.MaxHostTags {
+		return nil, fmt.Errorf("host has %d tags, maximum is %d", len(merged), models.MaxHostTags)
+	}
+	if err := updateHostTagsJSONTx(ctx, tx, workspaceID, hostID, merged); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return merged, nil
+}
+
+func updateHostTagsJSONTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, tags map[string]string) error {
+	_, err := tx.ExecContext(ctx,
+		`UPDATE hosts SET tags_json = ? WHERE workspace_id = ? AND id = ?`,
+		encodeStringMap(tags), workspaceID, hostID)
+	return err
+}
+
+func sortedTagKeys(tags map[string]string) []string {
+	keys := make([]string, 0, len(tags))
+	for key := range tags {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func loadHostTags(ctx context.Context, q querier, workspaceID, hostID string) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT key, value FROM host_tags WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tags := map[string]string{}
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		tags[key] = value
+	}
+	return tags, rows.Err()
+}
+
+func loadWorkspaceHostTags(ctx context.Context, q querier, workspaceID string) (map[string]map[string]string, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT host_id, key, value FROM host_tags WHERE workspace_id = ?`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]map[string]string{}
+	for rows.Next() {
+		var hostID, key, value string
+		if err := rows.Scan(&hostID, &key, &value); err != nil {
+			return nil, err
+		}
+		if out[hostID] == nil {
+			out[hostID] = map[string]string{}
+		}
+		out[hostID][key] = value
+	}
+	return out, rows.Err()
 }
 
 func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error {
@@ -772,6 +1143,15 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 		q := strings.ToLower(filter.Query)
 		query += ` AND (instr(lower(f.title), ?) > 0 OR instr(lower(f.description), ?) > 0 OR instr(lower(f.rule_id), ?) > 0 OR instr(lower(f.service), ?) > 0 OR instr(lower(f.fingerprint), ?) > 0 OR instr(lower(f.cve_ids_json), ?) > 0)`
 		args = append(args, q, q, q, q, q, q)
+	}
+	for _, key := range sortedTagKeys(filter.Tags) {
+		if value := filter.Tags[key]; value == "" {
+			query += ` AND EXISTS (SELECT 1 FROM host_tags ht WHERE ht.workspace_id = f.workspace_id AND ht.host_id = f.host_id AND ht.key = ?)`
+			args = append(args, key)
+		} else {
+			query += ` AND EXISTS (SELECT 1 FROM host_tags ht WHERE ht.workspace_id = f.workspace_id AND ht.host_id = f.host_id AND ht.key = ? AND ht.value = ?)`
+			args = append(args, key, value)
+		}
 	}
 
 	query += ` ORDER BY CASE f.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END DESC, f.last_seen_at DESC`

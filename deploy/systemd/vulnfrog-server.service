@@ -1,5 +1,5 @@
 [Unit]
-Description=Vulnfrog hub
+Description=Vulnfrog server
 Documentation=https://github.com/lilfrogdev/vulnfrog
 After=network-online.target
 Wants=network-online.target
@@ -9,7 +9,7 @@ Type=simple
 User=vulnfrog
 Group=vulnfrog
 WorkingDirectory=/var/lib/vulnfrog
-ExecStart=/usr/local/bin/vulnfrog serve --config /etc/vulnfrog/hub.yaml
+ExecStart=/usr/local/bin/vulnfrog serve --config /etc/vulnfrog/server.yaml
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

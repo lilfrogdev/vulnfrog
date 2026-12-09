@@ -26,6 +26,8 @@ func (a *cliApp) cmdFindings(args []string, g globalFlags) int {
 	status := p.fs.String("status", "open", "filter by status (open, suppressed, resolved, all)")
 	q := p.fs.String("q", "", "search query")
 	limit := p.fs.Int("limit", 100, "maximum findings to return")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -57,7 +59,7 @@ func (a *cliApp) cmdFindings(args []string, g globalFlags) int {
 	}
 
 	findings, err := c.ListFindings(ctx, hostID, strings.ToLower(strings.TrimSpace(*severity)),
-		strings.ToLower(strings.TrimSpace(*category)), statusFilter, *q, *limit)
+		strings.ToLower(strings.TrimSpace(*category)), statusFilter, *q, *limit, tagFilters...)
 	if err != nil {
 		return a.errf("cannot list findings: %v", err)
 	}

@@ -10,9 +10,9 @@ import (
 const defaultAgentDownloadBase = "https://github.com/lilfrogdev/vulnfrog/releases/latest/download"
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
-	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
-	if hubURL == "" {
-		hubURL = s.requestScheme(r) + "://" + r.Host
+	serverURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
+	if serverURL == "" {
+		serverURL = s.requestScheme(r) + "://" + r.Host
 	}
 
 	downloadBase := strings.TrimRight(strings.TrimSpace(s.agentDownloadURL), "/")
@@ -23,7 +23,7 @@ func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 		downloadBase = defaultAgentDownloadBase
 	}
 
-	script := strings.ReplaceAll(installScriptTemplate, "@HUB_URL@", shellSingleQuote(hubURL))
+	script := strings.ReplaceAll(installScriptTemplate, "@SERVER_URL@", shellSingleQuote(serverURL))
 	script = strings.ReplaceAll(script, "@DOWNLOAD_BASE@", shellSingleQuote(downloadBase))
 
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
@@ -49,7 +49,7 @@ const installScriptTemplate = `#!/bin/sh
 # Vulnfrog one-command agent installer.
 set -eu
 
-DEFAULT_HUB_URL=@HUB_URL@
+DEFAULT_SERVER_URL=@SERVER_URL@
 DEFAULT_DOWNLOAD_BASE=@DOWNLOAD_BASE@
 CONFIG_DIR=/etc/vulnfrog
 CONFIG_FILE=/etc/vulnfrog/agent.yaml
@@ -144,25 +144,25 @@ usage() {
 Vulnfrog agent installer
 
 Usage:
-  curl -fsSL <hub>/install.sh | sudo sh -s -- --pair
-  curl -fsSL <hub>/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
-  curl -fsSL <hub>/install.sh -o /tmp/install.sh && printf '%s\n' "$TOKEN" | sudo sh /tmp/install.sh --enroll-stdin && rm -f /tmp/install.sh
+  curl -fsSL <server>/install.sh | sudo sh -s -- --pair
+  curl -fsSL <server>/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
+  curl -fsSL <server>/install.sh -o /tmp/install.sh && printf '%s\n' "$TOKEN" | sudo sh /tmp/install.sh --enroll-stdin && rm -f /tmp/install.sh
 
 Modes:
   --pair                      Zero-secret pairing: runs "vulnfrog-agent pair" and
                               waits for an operator to approve the PAIR-XXXX code
-                              in the hub before the service starts.
-  VULNFROG_ENROLL_TOKEN=...   Enrollment token from the hub, passed via env
+                              in the server before the service starts.
+  VULNFROG_ENROLL_TOKEN=...   Enrollment token from the server, passed via env
                               (preferred; never written to agent.yaml).
   --enroll-stdin              Read the enrollment token from stdin.
   --enroll <token>            Legacy token flag; warns because the token leaks
                               into process listings and shell history.
 
 Options:
-  --hub <url>                 Hub base URL (default: @HUB_URL@)
+  --server <url>              Server base URL (default: @SERVER_URL@)
   --interval <duration>       Fast scan interval (default: 5m)
   --inventory-interval <d>    Full inventory interval (default: 60m)
-  --tag <key=value>           Host tag (repeatable)
+  --tag <key[=value]>         Host tag (repeatable; key-only sets an empty value)
   --enable-logs              Enable the logs collector
   --enable-ebpf              Enable the eBPF sensor (adds CAP_BPF/CAP_PERFMON)
   --fim-path <path>          File integrity monitoring path (repeatable)
@@ -174,15 +174,15 @@ Options:
 
 Examples:
   # Mode A: zero-secret, operator-approved pairing
-  curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --pair --enable-ebpf
+  curl -fsSL https://server.example.com/install.sh | sudo sh -s -- --pair --enable-ebpf
 
   # Mode B: enrollment token via environment, logs enabled
   export VULNFROG_ENROLL_TOKEN=...
-  curl -fsSL https://hub.example.com/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
+  curl -fsSL https://server.example.com/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
 EOF
 }
 
-HUB_URL=$DEFAULT_HUB_URL
+SERVER_URL=$DEFAULT_SERVER_URL
 DOWNLOAD_BASE=$DEFAULT_DOWNLOAD_BASE
 ENROLL_TOKEN=${VULNFROG_ENROLL_TOKEN:-${VULNFROG_ENROLLMENT_TOKEN:-}}
 PAIR_MODE=0
@@ -257,9 +257,9 @@ while [ $# -gt 0 ]; do
             SKIP_CHECKSUM=1
             shift
             ;;
-        --hub)
-            [ $# -ge 2 ] || die "--hub requires a URL"
-            HUB_URL=$2
+        --server)
+            [ $# -ge 2 ] || die "--server requires a URL"
+            SERVER_URL=$2
             shift 2
             ;;
         --interval)
@@ -273,16 +273,19 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --tag)
-            [ $# -ge 2 ] || die "--tag requires key=value"
+            [ $# -ge 2 ] || die "--tag requires a key or key=value"
             tag_arg=$2
             case "$tag_arg" in
-                *=*) ;;
-                *) die "--tag must be key=value" ;;
+                *=*)
+                    tag_key=${tag_arg%%=*}
+                    tag_value=${tag_arg#*=}
+                    ;;
+                *)
+                    tag_key=$tag_arg
+                    tag_value=""
+                    ;;
             esac
-            tag_key=${tag_arg%%=*}
-            tag_value=${tag_arg#*=}
             [ -n "$tag_key" ] || die "--tag key must not be empty"
-            [ -n "$tag_value" ] || die "--tag value must not be empty"
             if has_newline "$tag_key"; then
                 die "--tag key must not contain newlines"
             fi
@@ -308,8 +311,8 @@ if [ -z "$CHECKSUMS_URL" ]; then
     CHECKSUMS_URL="${DOWNLOAD_BASE}/SHA256SUMS"
 fi
 
-if has_newline "$HUB_URL"; then
-    die "hub URL must not contain newlines"
+if has_newline "$SERVER_URL"; then
+    die "server URL must not contain newlines"
 fi
 if has_newline "$DOWNLOAD_BASE"; then
     die "download base URL must not contain newlines"
@@ -327,8 +330,8 @@ if has_newline "$ENROLL_TOKEN"; then
     die "enrollment token must not contain newlines"
 fi
 
-HUB_URL=${HUB_URL%/}
-[ -n "$HUB_URL" ] || die "hub URL must not be empty"
+SERVER_URL=${SERVER_URL%/}
+[ -n "$SERVER_URL" ] || die "server URL must not be empty"
 [ -n "$INTERVAL" ] || die "interval must not be empty"
 [ -n "$INVENTORY_INTERVAL" ] || die "inventory interval must not be empty"
 
@@ -364,7 +367,7 @@ fi
 
 umask 077
 {
-    printf 'hub_url: %s\n' "$(yaml_quote "$HUB_URL")"
+    printf 'server_url: %s\n' "$(yaml_quote "$SERVER_URL")"
     printf 'interval: %s\n' "$(yaml_quote "$INTERVAL")"
     printf 'inventory_interval: %s\n' "$(yaml_quote "$INVENTORY_INTERVAL")"
     printf 'heartbeat: "60s"\n'
@@ -453,9 +456,9 @@ remove_enrollment_token
 
 if [ ! -f "$TOKEN_FILE" ]; then
     if [ "$PAIR_MODE" -eq 1 ]; then
-        "$BIN" pair --hub "$HUB_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+        "$BIN" pair --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
     elif [ -n "$ENROLL_TOKEN" ]; then
-        VULNFROG_ENROLL_TOKEN="$ENROLL_TOKEN" "$BIN" enroll --hub "$HUB_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+        VULNFROG_ENROLL_TOKEN="$ENROLL_TOKEN" "$BIN" enroll --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
     fi
     if [ -f "$TOKEN_FILE" ]; then
         chmod 0600 "$TOKEN_FILE"

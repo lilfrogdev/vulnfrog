@@ -742,7 +742,7 @@ func TestClientSubmitRuntimeEvents(t *testing.T) {
 	}
 }
 
-func TestShipRuntimeEventsRequeuesOnHubFailure(t *testing.T) {
+func TestShipRuntimeEventsRequeuesOnServerFailure(t *testing.T) {
 	events := testRuntimeEvents()
 	var fail int32 = 1
 	var shipped int32
@@ -784,7 +784,7 @@ func TestShipRuntimeEventsRequeuesOnHubFailure(t *testing.T) {
 	}
 
 	if err := shipRuntimeEvents(context.Background(), sensor, client); err == nil {
-		t.Fatal("shipRuntimeEvents() error = nil, want hub failure")
+		t.Fatal("shipRuntimeEvents() error = nil, want server failure")
 	}
 	atomic.StoreInt32(&fail, 0)
 	if err := shipRuntimeEvents(context.Background(), sensor, client); err != nil {
@@ -935,14 +935,14 @@ func TestPairCommandApproved(t *testing.T) {
 
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 	code, stdout, stderr := captureCLIOutput(t, func() int {
-		return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile, "--tag", "env=prod"})
+		return runCLI([]string{"pair", "--server", srv.URL, "--state-file", stateFile, "--tag", "env=prod", "--tag", "pci"})
 	})
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	for _, want := range []string{
 		"Pairing code: PAIR-1234",
-		"Approve on hub: vulnfrog enroll approve PAIR-1234 --workspace <workspace>",
+		"Approve on server: vulnfrog enroll approve PAIR-1234 --workspace <workspace>",
 		"Waiting for approval (expires 2026-12-07T12:00:00Z)...",
 		"Paired host host-1 in workspace ws-1 (token saved to " + stateFile + ")",
 	} {
@@ -970,8 +970,11 @@ func TestPairCommandApproved(t *testing.T) {
 	gotStart := startReq
 	gotPolls := append([]PairPollRequest(nil), pollReqs...)
 	mu.Unlock()
-	if gotStart.Tags["env"] != "prod" {
-		t.Errorf("pair start tags = %v, want env=prod", gotStart.Tags)
+	if gotStart.Tags["env"] != "prod" || gotStart.Tags["pci"] != "" {
+		t.Errorf("pair start tags = %v, want env=prod and key-only pci", gotStart.Tags)
+	}
+	if gotStart.Tags == nil {
+		t.Error("pair start tags = nil, want empty map when unset")
 	}
 	if gotStart.Hostname == "" || gotStart.Arch == "" {
 		t.Errorf("pair start missing host metadata: %+v", gotStart)
@@ -1054,7 +1057,7 @@ func TestPairCommandRetriesTransientPollError(t *testing.T) {
 
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 	code, stdout, stderr := captureCLIOutput(t, func() int {
-		return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile})
+		return runCLI([]string{"pair", "--server", srv.URL, "--state-file", stateFile})
 	})
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
@@ -1146,7 +1149,7 @@ func TestPairCommandRejectedAndExpired(t *testing.T) {
 
 			stateFile := filepath.Join(t.TempDir(), "agent.token")
 			code, _, stderr := captureCLIOutput(t, func() int {
-				return runCLI([]string{"pair", "--hub", srv.URL, "--state-file", stateFile})
+				return runCLI([]string{"pair", "--server", srv.URL, "--state-file", stateFile})
 			})
 			if code != 1 {
 				t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr)
@@ -1168,7 +1171,7 @@ func TestEnrollCommandFromEnvToken(t *testing.T) {
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 
 	code, stdout, stderr := captureCLIOutput(t, func() int {
-		return runCLI([]string{"enroll", "--hub", srv.URL, "--state-file", stateFile})
+		return runCLI([]string{"enroll", "--server", srv.URL, "--state-file", stateFile, "--tag", "env=prod", "--tag", "pci"})
 	})
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
@@ -1189,6 +1192,9 @@ func TestEnrollCommandFromEnvToken(t *testing.T) {
 	if sent.EnrollmentToken != "env-token" {
 		t.Errorf("enrollment token = %q, want env-token", sent.EnrollmentToken)
 	}
+	if want := map[string]string{"env": "prod", "pci": ""}; !reflect.DeepEqual(sent.Tags, want) {
+		t.Errorf("enroll tags = %v, want %v", sent.Tags, want)
+	}
 	if auth := captured.header.Get("Authorization"); auth != "" {
 		t.Errorf("Authorization = %q, want empty", auth)
 	}
@@ -1201,7 +1207,7 @@ func TestEnrollCommandFromStdin(t *testing.T) {
 	withStdin(t, "  stdin-secret \n")
 
 	code, stdout, stderr := captureCLIOutput(t, func() int {
-		return runCLI([]string{"enroll", "--hub", srv.URL, "--enroll-stdin", "--state-file", stateFile})
+		return runCLI([]string{"enroll", "--server", srv.URL, "--enroll-stdin", "--state-file", stateFile})
 	})
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
@@ -1230,7 +1236,7 @@ func TestEnrollCommandWarnsForInlineToken(t *testing.T) {
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 
 	code, stdout, stderr := captureCLIOutput(t, func() int {
-		return runCLI([]string{"enroll", "--hub", srv.URL, "--enroll", "cli-secret", "--state-file", stateFile})
+		return runCLI([]string{"enroll", "--server", srv.URL, "--enroll", "cli-secret", "--state-file", stateFile})
 	})
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
@@ -1277,7 +1283,7 @@ func TestScanFlagsFimPathAliasAndTags(t *testing.T) {
 		"--fim-paths", "/etc/a.conf",
 		"--fim-path", "/opt/b.conf",
 		"--tag", "env=prod",
-		"--tag", "role = web",
+		"--tag", "role=web",
 	}); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -1453,4 +1459,165 @@ func TestShipRuntimeEvents(t *testing.T) {
 			t.Fatalf("batch sizes = %v, want %v", got, want)
 		}
 	})
+}
+
+func TestServerFlagOverridesConfig(t *testing.T) {
+	scanFs, sv := newScanFlagSet()
+	if err := scanFs.Parse([]string{"--server", "http://scan.example:9000"}); err != nil {
+		t.Fatalf("parse scan --server: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	overlayFlags(setFlags(scanFs), &cfg, *sv.server, "", "", "", nil)
+	if cfg.ServerURL != "http://scan.example:9000" {
+		t.Errorf("scan ServerURL = %q, want http://scan.example:9000", cfg.ServerURL)
+	}
+
+	runFs, rv := newRunFlagSet()
+	if err := runFs.Parse([]string{"--server", "http://run.example:9000"}); err != nil {
+		t.Fatalf("parse run --server: %v", err)
+	}
+	runCfg := config.DefaultAgentConfig()
+	rv.apply(runFs, &runCfg)
+	if runCfg.ServerURL != "http://run.example:9000" {
+		t.Errorf("run ServerURL = %q, want http://run.example:9000", runCfg.ServerURL)
+	}
+}
+
+func TestHubFlagRejected(t *testing.T) {
+	for _, cmd := range []string{"pair", "enroll", "scan", "run"} {
+		t.Run(cmd, func(t *testing.T) {
+			code, _, stderr := captureCLIOutput(t, func() int {
+				return runCLI([]string{cmd, "--hub", "http://127.0.0.1:1"})
+			})
+			if code != 2 {
+				t.Fatalf("exit = %d, want 2 (stderr: %s)", code, stderr)
+			}
+			if !strings.Contains(stderr, "flag provided but not defined: -hub") {
+				t.Errorf("stderr = %q, want unknown --hub flag error", stderr)
+			}
+		})
+	}
+}
+
+func TestTagFlagsAWSStyle(t *testing.T) {
+	fs, sv := newScanFlagSet()
+	if err := fs.Parse([]string{"--tag", "env=prod", "--tag", "pci", "--tag", "empty="}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if want := map[string]string{"env": "prod", "pci": "", "empty": ""}; !reflect.DeepEqual(sv.tags.values, want) {
+		t.Errorf("tag values = %v, want %v", sv.tags.values, want)
+	}
+
+	cfg := config.DefaultAgentConfig()
+	cfg.Tags = map[string]string{"region": "eu"}
+	mergeTagFlags(&cfg, &sv.tags)
+	tags, err := validatedTags(cfg.Tags)
+	if err != nil {
+		t.Fatalf("validatedTags() error = %v", err)
+	}
+	want := map[string]string{"region": "eu", "env": "prod", "pci": "", "empty": ""}
+	if !reflect.DeepEqual(tags, want) {
+		t.Errorf("validated tags = %v, want %v", tags, want)
+	}
+
+	empty, err := validatedTags(nil)
+	if err != nil {
+		t.Fatalf("validatedTags(nil) error = %v", err)
+	}
+	if empty == nil {
+		t.Fatal("validatedTags(nil) = nil, want non-nil empty map")
+	}
+}
+
+func TestInvalidTagFlagsFailBeforeNetwork(t *testing.T) {
+	cases := []struct {
+		name    string
+		tag     string
+		wantErr string
+	}{
+		{"invalid key", "bad key=v", "invalid character"},
+		{"control character value", "env=bad\nvalue", "control characters"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, stderr := captureCLIOutput(t, func() int {
+				return runCLI([]string{"enroll", "--server", "http://127.0.0.1:1", "--enroll", "token", "--tag", tc.tag})
+			})
+			if code != 2 {
+				t.Fatalf("exit = %d, want 2 (stderr: %s)", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("stderr = %q, want %q", stderr, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfigTagValidationFailsBeforeNetwork(t *testing.T) {
+	tooMany := make([]string, 0, models.MaxHostTags+1)
+	for i := 0; i <= models.MaxHostTags; i++ {
+		tooMany = append(tooMany, "k"+strconv.Itoa(i)+"=v")
+	}
+	cases := []struct {
+		name    string
+		tags    string
+		wantErr string
+	}{
+		{"too many tags", strings.Join(tooMany, ","), "maximum"},
+		{"invalid key", "bad key=v", "invalid character"},
+		{"invalid value", "env=bad\nvalue", "control characters"},
+	}
+	for _, cmd := range []string{"pair", "enroll", "scan", "run"} {
+		for _, tc := range cases {
+			t.Run(cmd+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("VULNFROG_TAGS", tc.tags)
+				args := []string{cmd, "--server", "http://127.0.0.1:1"}
+				if cmd == "enroll" {
+					args = append(args, "--enroll", "token")
+				}
+				code, _, stderr := captureCLIOutput(t, func() int {
+					return runCLI(args)
+				})
+				if code != 2 {
+					t.Fatalf("exit = %d, want 2 (stderr: %s)", code, stderr)
+				}
+				if !strings.Contains(stderr, tc.wantErr) {
+					t.Errorf("stderr = %q, want %q", stderr, tc.wantErr)
+				}
+			})
+		}
+	}
+}
+
+func TestScanSubmitSendsValidatedTags(t *testing.T) {
+	srv, requests := captureServer(t, http.StatusOK, SnapshotResponse{SnapshotID: "snap-1", HostID: "host-1"})
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+
+	code, stdout, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{
+			"scan", "--server", srv.URL, "--submit", "--token", "agent-token",
+			"--state-file", stateFile, "--tag", "env=prod", "--tag", "pci",
+		})
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "snapshot snap-1 submitted") {
+		t.Errorf("stdout = %q, want snapshot summary", stdout)
+	}
+
+	captured := <-requests
+	if captured.path != "/api/v1/ingest/snapshot" {
+		t.Errorf("path = %s, want /api/v1/ingest/snapshot", captured.path)
+	}
+	if auth := captured.header.Get("Authorization"); auth != "Bearer agent-token" {
+		t.Errorf("Authorization = %q, want Bearer agent-token", auth)
+	}
+	var sent SnapshotRequest
+	if err := json.Unmarshal(captured.body, &sent); err != nil {
+		t.Fatalf("decode snapshot request: %v", err)
+	}
+	if want := map[string]string{"env": "prod", "pci": ""}; !reflect.DeepEqual(sent.Tags, want) {
+		t.Errorf("snapshot tags = %v, want %v", sent.Tags, want)
+	}
 }

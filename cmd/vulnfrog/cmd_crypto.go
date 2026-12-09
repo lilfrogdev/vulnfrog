@@ -13,19 +13,21 @@ import (
 func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
 	p := a.newParser("crypto", &g)
 	host := p.fs.String("host", "", "filter by host ID or hostname")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog crypto [--host h]")
+		return a.errf("usage: vulnfrog crypto [--host h] [--tag k=v]")
 	}
 
 	c, _, err := a.client(g)
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	res, err := c.CryptoPosture(context.Background(), *host)
+	res, err := c.CryptoPosture(context.Background(), *host, tagFilters...)
 	if err != nil {
 		return a.errf("crypto posture: %v", err)
 	}

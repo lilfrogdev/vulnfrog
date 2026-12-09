@@ -23,6 +23,7 @@ type FindingFilter struct {
 	Status   models.FindingStatus
 	Category models.FindingCategory
 	Query    string
+	Tags     map[string]string
 	Limit    int
 }
 
@@ -68,6 +69,13 @@ type Store interface {
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
+
+	// Host Tags
+	GetHostTags(ctx context.Context, workspaceID, hostID string) (map[string]string, error)
+	SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error)
+	SetHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error)
+	UpdateHostTags(ctx context.Context, workspaceID, hostID string, set map[string]string, unset []string, now time.Time) (map[string]string, error)
+	DeleteHostTag(ctx context.Context, workspaceID, hostID, key string) (map[string]string, error)
 
 	// Snapshots
 	CreateSnapshot(ctx context.Context, snap models.Snapshot) error

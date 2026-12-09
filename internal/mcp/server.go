@@ -172,8 +172,11 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 	case "initialize":
 		return map[string]any{
 			"protocolVersion": protocolVersion,
-			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "vulnfrog", "version": version.Version},
+			"capabilities": map[string]any{
+				"tools":   map[string]any{"listChanged": false},
+				"prompts": map[string]any{},
+			},
+			"serverInfo": map[string]any{"name": "vulnfrog", "version": version.Version},
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -181,6 +184,10 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		return map[string]any{"tools": s.toolList()}, nil
 	case "tools/call":
 		return s.callTool(ctx, principal, req.Params)
+	case "prompts/list":
+		return map[string]any{"prompts": s.promptList()}, nil
+	case "prompts/get":
+		return s.getPrompt(req.Params)
 	default:
 		return nil, &rpcError{Code: -32601, Message: "Method not found"}
 	}
@@ -258,7 +265,7 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 	if err := s.logStore.Append(ctx, p.WorkspaceID, []models.SecurityLogEvent{{
 		ID:          id.New("aud"),
 		WorkspaceID: p.WorkspaceID,
-		Hostname:    "hub",
+		Hostname:    "server",
 		Timestamp:   time.Now().UTC(),
 		Source:      "audit",
 		Category:    action,
@@ -296,10 +303,12 @@ func (s *Server) toolList() []map[string]any {
 func (s *Server) registerTools() {
 	s.add(&tool{
 		name:        "list_hosts",
-		description: "List every host in the workspace with status, posture score, finding counts, and heartbeat timestamps.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermHostsRead,
-		run:         s.listHosts,
+		description: "List hosts in the workspace with status, posture score, finding counts, and heartbeat timestamps, optionally filtered by AWS-style host tags.",
+		inputSchema: objectSchema(map[string]any{
+			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+		}),
+		perm: models.PermHostsRead,
+		run:  s.listHosts,
 	})
 	s.add(&tool{
 		name:        "get_host_detail",
@@ -323,7 +332,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "list_findings",
-		description: "List findings, optionally filtered by host, severity, status, category, text, or result limit.",
+		description: "List findings, optionally filtered by host, severity, status, category, text, host tags, or result limit.",
 		inputSchema: objectSchema(map[string]any{
 			"host_id":  stringSchema("Only include findings for this host ID."),
 			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
@@ -331,6 +340,7 @@ func (s *Server) registerTools() {
 			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs", "runtime"),
 			"query":    stringSchema("Case-insensitive text matched against finding fields."),
 			"limit":    integerSchema("Maximum number of findings to return.", 1),
+			"tags":     configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
 		}),
 		perm: models.PermFindingsRead,
 		run:  s.listFindings,
@@ -382,6 +392,43 @@ func (s *Server) registerTools() {
 		}),
 		perm: models.PermHostsEnroll,
 		run:  s.createEnrollmentToken,
+	})
+	s.add(&tool{
+		name:        "get_agent_install_command",
+		description: "Build a copy-paste install command for enrolling a remote Linux host, with tailored /install.sh flags, AWS-style tags, and zero-secret pairing or a one-time enrollment token.",
+		inputSchema: objectSchema(map[string]any{
+			"enable_logs":      boolSchema("Enable security log shipping (--enable-logs)."),
+			"enable_ebpf":      boolSchema("Enable the Linux CO-RE eBPF runtime sensor (--enable-ebpf)."),
+			"canary_paths":     stringArraySchema("Canary trap paths to monitor (--canary-path)."),
+			"fim_paths":        stringArraySchema("Additional file integrity monitoring paths (--fim-path)."),
+			"tags":             configSchema("Baseline host tags emitted as --tag k=v flags."),
+			"use_enroll_token": boolSchema("When false (default) generate a zero-secret --pair command; when true mint a one-time enrollment token."),
+			"label":            stringSchema("Human-readable label for the token when use_enroll_token is true."),
+			"ttl_minutes":      map[string]any{"type": "integer", "description": "Token lifetime in minutes when use_enroll_token is true, default 15, max 10080.", "minimum": 1, "maximum": 10080},
+		}),
+		perm: models.PermHostsEnroll,
+		run:  s.getAgentInstallCommand,
+	})
+	s.add(&tool{
+		name:        "set_host_tags",
+		description: "Replace or patch the server-managed AWS-style tags on a host.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Host ID to tag."),
+			"tags":    configSchema("Replace all server-managed tags on the host; cannot be combined with set/unset."),
+			"set":     configSchema("Add or override server-managed tags."),
+			"unset":   stringArraySchema("Tag keys to remove."),
+		}, "host_id"),
+		perm: models.PermHostsEnroll,
+		run:  s.setHostTags,
+	})
+	s.add(&tool{
+		name:        "get_fleet_overview",
+		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, top toxic findings, and recent drift.",
+		inputSchema: objectSchema(map[string]any{
+			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+		}),
+		perm: models.PermHostsRead,
+		run:  s.getFleetOverview,
 	})
 	s.add(&tool{
 		name:        "suppress_finding",
@@ -454,16 +501,19 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_compliance_summary",
-		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermComplianceRead,
-		run:         s.getComplianceSummary,
+		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags.",
+		inputSchema: objectSchema(map[string]any{
+			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+		}),
+		perm: models.PermComplianceRead,
+		run:  s.getComplianceSummary,
 	})
 	s.add(&tool{
 		name:        "get_crypto_posture",
 		description: "Return the fleet cryptographic bill of materials: PQC readiness, TLS version and endpoint exposure, weak certificates, legacy TLS, and SSH key exchange posture, optionally scoped to one host.",
 		inputSchema: objectSchema(map[string]any{
 			"host": stringSchema("Optional host ID or hostname to scope the posture to a single host."),
+			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
 		}),
 		anyPerms: []string{models.PermComplianceRead, models.PermHostsRead},
 		run:      s.getCryptoPosture,
@@ -495,7 +545,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "query_audit_log",
-		description: "Query the hub governance audit trail of MCP write actions with optional action, actor, text, and time filters.",
+		description: "Query the server governance audit trail of MCP write actions with optional action, actor, text, and time filters.",
 		inputSchema: objectSchema(map[string]any{
 			"action": stringSchema("Only include audit events for this action, e.g. policy.update."),
 			"actor":  stringSchema("Only include audit events from this actor (email, name, actor ID, or client ID)."),
@@ -644,9 +694,27 @@ func (s *Server) add(t *tool) {
 }
 
 func (s *Server) listHosts(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Tags map[string]string `json:"tags"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	if len(args.Tags) > 0 {
+		filtered := make([]models.Host, 0, len(hosts))
+		for _, host := range hosts {
+			if models.MatchHostTags(host.Tags, args.Tags) {
+				filtered = append(filtered, host)
+			}
+		}
+		hosts = filtered
 	}
 	return map[string]any{"hosts": hosts}, nil
 }
@@ -967,18 +1035,22 @@ func (s *Server) assessCVE(ctx context.Context, p *auth.Principal, raw json.RawM
 
 func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		HostID   string `json:"host_id"`
-		Severity string `json:"severity"`
-		Status   string `json:"status"`
-		Category string `json:"category"`
-		Query    string `json:"query"`
-		Limit    int    `json:"limit"`
+		HostID   string            `json:"host_id"`
+		Severity string            `json:"severity"`
+		Status   string            `json:"status"`
+		Category string            `json:"category"`
+		Query    string            `json:"query"`
+		Limit    int               `json:"limit"`
+		Tags     map[string]string `json:"tags"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
 
-	filter := store.FindingFilter{HostID: args.HostID, Query: args.Query, Limit: args.Limit}
+	filter := store.FindingFilter{HostID: args.HostID, Query: args.Query, Limit: args.Limit, Tags: args.Tags}
 	if args.Severity != "" {
 		severity, err := parseSeverity(args.Severity)
 		if err != nil {
@@ -1728,14 +1800,297 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 	}
 	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
 
-	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", rawToken, s.baseURL)
+	installURL := shellQuote(strings.TrimRight(s.baseURL, "/") + "/install.sh")
+	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", shellQuote(rawToken), installURL)
 	return map[string]any{
 		"token":           token,
 		"raw_token":       rawToken,
 		"install_command": install,
-		"pair_command":    fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", s.baseURL),
-		"hub_url":         s.baseURL,
+		"pair_command":    fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --pair", installURL),
+		"server_url":      s.baseURL,
 	}, nil
+}
+
+func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		EnableLogs     bool              `json:"enable_logs"`
+		EnableEBPF     bool              `json:"enable_ebpf"`
+		CanaryPaths    []string          `json:"canary_paths"`
+		FIMPaths       []string          `json:"fim_paths"`
+		Tags           map[string]string `json:"tags"`
+		UseEnrollToken bool              `json:"use_enroll_token"`
+		Label          string            `json:"label"`
+		TTLMinutes     int               `json:"ttl_minutes"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := models.ValidateHostTags(args.Tags); err != nil {
+		return nil, err
+	}
+	canaryPaths, err := cleanInstallPaths("--canary-path", args.CanaryPaths)
+	if err != nil {
+		return nil, err
+	}
+	fimPaths, err := cleanInstallPaths("--fim-path", args.FIMPaths)
+	if err != nil {
+		return nil, err
+	}
+
+	flags := make([]string, 0, 2+len(args.Tags)+len(canaryPaths)+len(fimPaths))
+	if args.EnableLogs {
+		flags = append(flags, "--enable-logs")
+	}
+	if args.EnableEBPF {
+		flags = append(flags, "--enable-ebpf")
+	}
+	keys := make([]string, 0, len(args.Tags))
+	for key := range args.Tags {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if args.Tags[key] == "" {
+			flags = append(flags, "--tag "+shellQuote(key))
+		} else {
+			flags = append(flags, "--tag "+shellQuote(key+"="+args.Tags[key]))
+		}
+	}
+	for _, path := range canaryPaths {
+		flags = append(flags, "--canary-path "+shellQuote(path))
+	}
+	for _, path := range fimPaths {
+		flags = append(flags, "--fim-path "+shellQuote(path))
+	}
+
+	result := map[string]any{"server_url": s.baseURL}
+	if len(args.Tags) > 0 {
+		result["tags"] = args.Tags
+	}
+	installURL := shellQuote(s.baseURL + "/install.sh")
+	if !args.UseEnrollToken {
+		command := append([]string{"--pair"}, flags...)
+		result["mode"] = "pair"
+		result["install_command"] = "curl -fsSL " + installURL + " | sudo sh -s -- " + strings.Join(command, " ")
+		result["next_steps"] = []string{
+			"Run the command on the remote Linux host; never enroll the operator laptop or the server host.",
+			"Read the printed PAIR-XXXX code, then approve it with approve_pairing (list_pending_pairings lists pending codes).",
+			"Confirm enrollment with list_hosts, then review get_fleet_overview and get_compliance_summary.",
+		}
+		return result, nil
+	}
+
+	if args.TTLMinutes < 0 {
+		return nil, errors.New("ttl_minutes must not be negative")
+	}
+	if args.TTLMinutes > 10080 {
+		return nil, errors.New("token lifetime must not exceed 168 hours")
+	}
+	ttlMinutes := args.TTLMinutes
+	if ttlMinutes == 0 {
+		ttlMinutes = 15
+	}
+	rawToken, hash, prefix, err := s.auth.GenerateToken("vfe")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	token := models.EnrollmentToken{
+		ID:          id.New("enr"),
+		WorkspaceID: p.WorkspaceID,
+		Label:       strings.TrimSpace(args.Label),
+		TokenHash:   hash,
+		TokenPrefix: prefix,
+		ExpiresAt:   now.Add(time.Duration(ttlMinutes) * time.Minute),
+		CreatedAt:   now,
+	}
+	if err := s.store.CreateEnrollmentToken(ctx, token); err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
+
+	command := "export VULNFROG_ENROLL_TOKEN=" + shellQuote(rawToken) + " && curl -fsSL " + installURL + " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
+	if len(flags) > 0 {
+		command += " -s -- " + strings.Join(flags, " ")
+	}
+	result["mode"] = "enroll_token"
+	result["install_command"] = command
+	result["token"] = token
+	result["raw_token"] = rawToken
+	result["next_steps"] = []string{
+		"Run the command on the remote Linux host before the token expires; it is single-use.",
+		"Confirm enrollment with list_hosts, then review get_fleet_overview and get_compliance_summary.",
+	}
+	return result, nil
+}
+
+func (s *Server) setHostTags(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string            `json:"host_id"`
+		Tags   map[string]string `json:"tags"`
+		Set    map[string]string `json:"set"`
+		Unset  []string          `json:"unset"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("host_id", args.HostID); err != nil {
+		return nil, err
+	}
+	if args.Tags != nil && (len(args.Set) > 0 || len(args.Unset) > 0) {
+		return nil, errors.New("specify either tags (replace) or set/unset (patch), not both")
+	}
+
+	now := time.Now().UTC()
+	var updated map[string]string
+	var err error
+	if args.Tags != nil {
+		if err := models.ValidateHostTags(args.Tags); err != nil {
+			return nil, err
+		}
+		updated, err = s.store.SetHostTags(ctx, p.WorkspaceID, args.HostID, args.Tags, now)
+	} else {
+		if len(args.Set) == 0 && len(args.Unset) == 0 {
+			return nil, errors.New("specify tags (replace) or at least one of set/unset (patch)")
+		}
+		if err := models.ValidateHostTags(args.Set); err != nil {
+			return nil, err
+		}
+		for _, key := range args.Unset {
+			if err := models.ValidateHostTagKey(key); err != nil {
+				return nil, err
+			}
+		}
+		updated, err = s.store.UpdateHostTags(ctx, p.WorkspaceID, args.HostID, args.Set, args.Unset, now)
+	}
+	if err != nil {
+		return nil, notFoundError(err, "host", args.HostID)
+	}
+
+	s.recordAudit(ctx, p, "host.tags.update", "host", args.HostID, "success", "updated host tags")
+	return map[string]any{"host_id": args.HostID, "tags": updated}, nil
+}
+
+func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Tags map[string]string `json:"tags"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
+
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if len(args.Tags) > 0 {
+		filtered := make([]models.Host, 0, len(hosts))
+		for _, host := range hosts {
+			if models.MatchHostTags(host.Tags, args.Tags) {
+				filtered = append(filtered, host)
+			}
+		}
+		hosts = filtered
+	}
+
+	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: args.Tags})
+	if err != nil {
+		return nil, err
+	}
+
+	overview := models.FleetOverview{
+		HostCount:        len(hosts),
+		Hosts:            hosts,
+		FindingCounts:    analyzer.CountOpenFindings(open),
+		TopToxicFindings: []models.Finding{},
+		RecentDrift:      []models.DriftEvent{},
+	}
+	if overview.Hosts == nil {
+		overview.Hosts = []models.Host{}
+	}
+	scoreTotal := 0
+	for _, host := range hosts {
+		scoreTotal += host.PostureScore
+		switch host.Status {
+		case models.HostStatusOnline:
+			overview.OnlineHosts++
+		case models.HostStatusOffline:
+			overview.OfflineHosts++
+		}
+	}
+	if len(hosts) == 0 {
+		overview.PostureScore = 100
+	} else {
+		overview.PostureScore = scoreTotal / len(hosts)
+	}
+
+	top := make([]models.Finding, 0)
+	for _, finding := range open {
+		if finding.Category == models.CategoryToxicCombo {
+			overview.ToxicComboCount++
+		}
+		if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
+			top = append(top, finding)
+		}
+	}
+	sort.SliceStable(top, func(i, j int) bool {
+		leftToxic := top[i].Category == models.CategoryToxicCombo
+		rightToxic := top[j].Category == models.CategoryToxicCombo
+		if leftToxic != rightToxic {
+			return leftToxic
+		}
+		left := models.SeverityRank(top[i].Severity)
+		right := models.SeverityRank(top[j].Severity)
+		if left != right {
+			return left > right
+		}
+		return top[i].LastSeenAt.After(top[j].LastSeenAt)
+	})
+	if len(top) > 8 {
+		top = top[:8]
+	}
+	analyzer.EnrichFindingsCompliance(top, time.Now().UTC(), s.isKEV)
+	overview.TopToxicFindings = top
+
+	for _, host := range hosts {
+		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
+			if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
+				overview.ExposedPortCount++
+			}
+		}
+	}
+
+	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
+	if err != nil {
+		return nil, err
+	}
+	if len(args.Tags) > 0 {
+		allowed := make(map[string]struct{}, len(hosts))
+		for _, host := range hosts {
+			allowed[host.ID] = struct{}{}
+		}
+		scoped := make([]models.DriftEvent, 0, len(drift))
+		for _, event := range drift {
+			if _, ok := allowed[event.HostID]; ok {
+				scoped = append(scoped, event)
+			}
+		}
+		drift = scoped
+	}
+	if drift != nil {
+		overview.RecentDrift = drift
+	}
+	return overview, nil
 }
 
 func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2290,23 +2645,70 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 }
 
 func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Tags map[string]string `json:"tags"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
 	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	if len(args.Tags) > 0 {
+		matched := make([]models.Host, 0, len(hosts))
+		allowed := make(map[string]bool, len(hosts))
+		for _, host := range hosts {
+			if models.MatchHostTags(host.Tags, args.Tags) {
+				matched = append(matched, host)
+				allowed[host.ID] = true
+			}
+		}
+		filteredSnapshots := make(map[string]*models.Snapshot, len(matched))
+		for hostID, snap := range snapshots {
+			if allowed[hostID] {
+				filteredSnapshots[hostID] = snap
+			}
+		}
+		filteredFindings := make([]models.Finding, 0, len(findings))
+		for _, finding := range findings {
+			if allowed[finding.HostID] {
+				filteredFindings = append(filteredFindings, finding)
+			}
+		}
+		hosts = matched
+		snapshots = filteredSnapshots
+		findings = filteredFindings
 	}
 	return compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV), nil
 }
 
 func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		Host string `json:"host"`
+		Host string            `json:"host"`
+		Tags map[string]string `json:"tags"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	if len(args.Tags) > 0 {
+		filtered := make([]models.Host, 0, len(hosts))
+		for _, host := range hosts {
+			if models.MatchHostTags(host.Tags, args.Tags) {
+				filtered = append(filtered, host)
+			}
+		}
+		hosts = filtered
 	}
 	snapshots := make(map[string]*models.Snapshot, len(hosts))
 	for _, host := range hosts {
@@ -2520,6 +2922,32 @@ func requireValue(name, value string) error {
 		return fmt.Errorf("%s is required", name)
 	}
 	return nil
+}
+
+func validateTagFilter(tags map[string]string) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	return models.ValidateHostTags(tags)
+}
+
+func cleanInstallPaths(flag string, paths []string) ([]string, error) {
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return nil, fmt.Errorf("%s must not be empty", flag)
+		}
+		if strings.ContainsAny(path, "\n\r\x00") {
+			return nil, fmt.Errorf("%s must not contain newlines or null bytes", flag)
+		}
+		out = append(out, path)
+	}
+	return out, nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 func notFoundError(err error, kind, id string) error {

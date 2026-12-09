@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -1687,5 +1688,503 @@ func TestPolicyMigrationV8OnV7Database(t *testing.T) {
 		if got.FapolicydPolicy != want {
 			t.Fatalf("fapolicyd policy round-trip = %q, want %q", got.FapolicydPolicy, want)
 		}
+	}
+}
+
+func TestHostTagsMigrationV9Backfill(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 9 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_v8", "V8", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v8 workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO hosts(id, workspace_id, hostname, tags_json, created_at) VALUES(?, ?, ?, ?, ?)`,
+		"host_v8", "ws_v8", "legacy", `{"env":"prod","owner":"ops","bad key":"x","other":"bad\nvalue"}`, now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v8 host: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9`).Scan(&applied); err != nil {
+		t.Fatalf("count v9 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v9 applied = %d, want 1", applied)
+	}
+
+	tags, err := s.GetHostTags(ctx, "ws_v8", "host_v8")
+	if err != nil {
+		t.Fatalf("get backfilled tags: %v", err)
+	}
+	if len(tags) != 2 || tags["env"] != "prod" || tags["owner"] != "ops" {
+		t.Fatalf("backfilled tags = %+v, want env=prod owner=ops", tags)
+	}
+
+	host, err := s.GetHost(ctx, "ws_v8", "host_v8")
+	if err != nil {
+		t.Fatalf("get backfilled host: %v", err)
+	}
+	if len(host.Tags) != 2 || host.Tags["env"] != "prod" || host.Tags["owner"] != "ops" {
+		t.Fatalf("host tags = %+v, want backfilled agent tags", host.Tags)
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT workspace_id, source FROM host_tags WHERE host_id = ?`, "host_v8")
+	if err != nil {
+		t.Fatalf("query backfilled rows: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var workspaceID, source string
+		if err := rows.Scan(&workspaceID, &source); err != nil {
+			t.Fatalf("scan backfilled row: %v", err)
+		}
+		count++
+		if workspaceID != "ws_v8" || source != models.TagSourceAgent {
+			t.Fatalf("backfilled row = %q/%q, want ws_v8/agent", workspaceID, source)
+		}
+	}
+	if err := rows.Err(); err != nil || count != 2 {
+		t.Fatalf("backfilled rows = %d, err = %v; want 2", count, err)
+	}
+}
+
+func TestUpsertHostSyncsAgentTagsWithoutClobberingServer(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 9, 1, 0, 0, 0)
+
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_1", WorkspaceID: ws, Hostname: "alpha", Status: models.HostStatusOnline,
+		Tags: map[string]string{"env": "prod", "owner": "platform", "team": "core"},
+	}); err != nil {
+		t.Fatalf("insert host: %v", err)
+	}
+	tags, err := s.GetHostTags(ctx, ws, "host_1")
+	if err != nil || len(tags) != 3 || tags["env"] != "prod" || tags["owner"] != "platform" || tags["team"] != "core" {
+		t.Fatalf("seeded tags = %+v, %v; want env=prod owner=platform team=core", tags, err)
+	}
+
+	if _, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"owner": "sec"}, now); err != nil {
+		t.Fatalf("set server override: %v", err)
+	}
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_1", WorkspaceID: ws, Hostname: "alpha-renamed", Status: models.HostStatusOnline, CreatedAt: now,
+		Tags: map[string]string{"env": "stage", "owner": "agent", "role": "api"},
+	}); err != nil {
+		t.Fatalf("update host: %v", err)
+	}
+
+	tags, err = s.GetHostTags(ctx, ws, "host_1")
+	if err != nil {
+		t.Fatalf("get tags after host update: %v", err)
+	}
+	want := map[string]string{"env": "stage", "owner": "sec", "role": "api", "team": "core"}
+	if len(tags) != len(want) {
+		t.Fatalf("tags after host update = %+v, want %+v", tags, want)
+	}
+	for k, v := range want {
+		if tags[k] != v {
+			t.Fatalf("tags after host update = %+v, want %+v", tags, want)
+		}
+	}
+	host, err := s.GetHost(ctx, ws, "host_1")
+	if err != nil {
+		t.Fatalf("get host: %v", err)
+	}
+	if host.Hostname != "alpha-renamed" || len(host.Tags) != len(want) || host.Tags["owner"] != "sec" {
+		t.Fatalf("updated host tags = %+v, hostname = %q", host.Tags, host.Hostname)
+	}
+}
+
+func TestHostTagsAgentSyncAndServerOverrides(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	now := ts(2026, 9, 2, 0, 0, 0)
+
+	merged, err := s.SyncAgentHostTags(ctx, ws, "host_1", map[string]string{"env": "prod", "role": "api"}, now)
+	if err != nil {
+		t.Fatalf("sync agent tags: %v", err)
+	}
+	if len(merged) != 2 || merged["env"] != "prod" || merged["role"] != "api" {
+		t.Fatalf("merged after sync = %+v", merged)
+	}
+
+	merged, err = s.SetHostTags(ctx, ws, "host_1", map[string]string{"owner": "sec"}, now)
+	if err != nil {
+		t.Fatalf("set server tags: %v", err)
+	}
+	if len(merged) != 3 || merged["owner"] != "sec" || merged["env"] != "prod" {
+		t.Fatalf("merged after server override = %+v", merged)
+	}
+
+	merged, err = s.SyncAgentHostTags(ctx, ws, "host_1", map[string]string{"env": "stage", "owner": "agent", "team": "core"}, now)
+	if err != nil {
+		t.Fatalf("resync agent tags: %v", err)
+	}
+	if merged["env"] != "stage" || merged["team"] != "core" {
+		t.Fatalf("stale agent tags not updated: %+v", merged)
+	}
+	if merged["owner"] != "sec" {
+		t.Fatalf("server override clobbered by agent sync: %+v", merged)
+	}
+	if _, ok := merged["role"]; ok {
+		t.Fatalf("stale agent key not pruned: %+v", merged)
+	}
+
+	merged, err = s.SyncAgentHostTags(ctx, ws, "host_1", map[string]string{"env": "stage"}, now)
+	if err != nil {
+		t.Fatalf("final agent sync: %v", err)
+	}
+	if len(merged) != 2 || merged["env"] != "stage" || merged["owner"] != "sec" {
+		t.Fatalf("merged after pruning = %+v, want env=stage owner=sec", merged)
+	}
+
+	host, err := s.GetHost(ctx, ws, "host_1")
+	if err != nil {
+		t.Fatalf("get host tags: %v", err)
+	}
+	if host.Tags["env"] != "stage" || host.Tags["owner"] != "sec" || len(host.Tags) != 2 {
+		t.Fatalf("host tags = %+v, want merged tags", host.Tags)
+	}
+
+	var ownerSource string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT source FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`, ws, "host_1", "owner").
+		Scan(&ownerSource); err != nil {
+		t.Fatalf("query owner source: %v", err)
+	}
+	if ownerSource != models.TagSourceServer {
+		t.Fatalf("owner source = %q, want server", ownerSource)
+	}
+	var envSource string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT source FROM host_tags WHERE workspace_id = ? AND host_id = ? AND key = ?`, ws, "host_1", "env").
+		Scan(&envSource); err != nil {
+		t.Fatalf("query env source: %v", err)
+	}
+	if envSource != models.TagSourceAgent {
+		t.Fatalf("env source = %q, want agent", envSource)
+	}
+
+	if _, err := s.SyncAgentHostTags(ctx, ws, "host_1", map[string]string{"bad key": "v"}, now); err == nil {
+		t.Fatal("sync invalid agent tag = nil error, want error")
+	}
+	if _, err := s.SyncAgentHostTags(ctx, "ws_missing", "host_1", nil, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("sync missing host error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSetHostTagsReplacesServerTags(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	now := ts(2026, 9, 3, 0, 0, 0)
+
+	if _, err := s.SyncAgentHostTags(ctx, ws, "host_1", map[string]string{"agentkey": "agentval"}, now); err != nil {
+		t.Fatalf("sync agent tags: %v", err)
+	}
+	if _, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"env": "prod", "role": "api"}, now); err != nil {
+		t.Fatalf("set server tags: %v", err)
+	}
+
+	merged, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"env": "staging"}, now)
+	if err != nil {
+		t.Fatalf("replace server tags: %v", err)
+	}
+	if len(merged) != 2 || merged["env"] != "staging" || merged["agentkey"] != "agentval" {
+		t.Fatalf("merged after server replace = %+v, want env=staging plus agent tag", merged)
+	}
+	if _, ok := merged["role"]; ok {
+		t.Fatalf("old server tag not removed: %+v", merged)
+	}
+
+	if _, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"env": "bad\nvalue"}, now); err == nil {
+		t.Fatal("set invalid server tag = nil error, want error")
+	}
+	if _, err := s.SetHostTags(ctx, "ws_missing", "host_1", map[string]string{"env": "prod"}, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("set tags missing host error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestUpdateHostTagsSetUnsetAndLimit(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	now := ts(2026, 9, 4, 0, 0, 0)
+
+	merged, err := s.UpdateHostTags(ctx, ws, "host_1", map[string]string{"env": "prod", "tier": "web"}, nil, now)
+	if err != nil {
+		t.Fatalf("update tags: %v", err)
+	}
+	if len(merged) != 2 || merged["env"] != "prod" || merged["tier"] != "web" {
+		t.Fatalf("merged after set = %+v", merged)
+	}
+
+	merged, err = s.UpdateHostTags(ctx, ws, "host_1", map[string]string{"owner": "ops"}, []string{"env"}, now)
+	if err != nil {
+		t.Fatalf("update tags with unset: %v", err)
+	}
+	if len(merged) != 2 || merged["owner"] != "ops" || merged["tier"] != "web" {
+		t.Fatalf("merged after unset = %+v", merged)
+	}
+	if _, ok := merged["env"]; ok {
+		t.Fatalf("unset key still present: %+v", merged)
+	}
+
+	full := make(map[string]string, models.MaxHostTags)
+	for i := 0; i < models.MaxHostTags; i++ {
+		full[fmt.Sprintf("k%d", i)] = "v"
+	}
+	mustHost(t, s, ws, "host_2", "beta")
+	if _, err := s.SyncAgentHostTags(ctx, ws, "host_2", full, now); err != nil {
+		t.Fatalf("sync max tags: %v", err)
+	}
+	if _, err := s.UpdateHostTags(ctx, ws, "host_2", map[string]string{"overflow": "x"}, nil, now); err == nil {
+		t.Fatal("update beyond max tags = nil error, want error")
+	}
+	tags, err := s.GetHostTags(ctx, ws, "host_2")
+	if err != nil {
+		t.Fatalf("get tags after overflow: %v", err)
+	}
+	if len(tags) != models.MaxHostTags {
+		t.Fatalf("tags after rejected overflow = %d, want %d", len(tags), models.MaxHostTags)
+	}
+	if _, ok := tags["overflow"]; ok {
+		t.Fatalf("overflow tag persisted despite rollback: %+v", tags)
+	}
+
+	if _, err := s.DeleteHostTag(ctx, ws, "host_2", "k0"); err != nil {
+		t.Fatalf("delete tag before retry: %v", err)
+	}
+	if _, err := s.UpdateHostTags(ctx, ws, "host_2", map[string]string{"overflow": "x"}, nil, now); err != nil {
+		t.Fatalf("update at max boundary: %v", err)
+	}
+
+	if _, err := s.UpdateHostTags(ctx, ws, "host_1", map[string]string{"ok": "bad\nvalue"}, nil, now); err == nil {
+		t.Fatal("update invalid value = nil error, want error")
+	}
+	if _, err := s.UpdateHostTags(ctx, ws, "host_1", nil, []string{"bad key"}, now); err == nil {
+		t.Fatal("update invalid unset key = nil error, want error")
+	}
+	if _, err := s.UpdateHostTags(ctx, "ws_missing", "host_1", map[string]string{"env": "prod"}, nil, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("update missing host error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteHostTag(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	now := ts(2026, 9, 5, 0, 0, 0)
+
+	if _, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"env": "prod", "role": "api"}, now); err != nil {
+		t.Fatalf("set tags: %v", err)
+	}
+	merged, err := s.DeleteHostTag(ctx, ws, "host_1", "env")
+	if err != nil {
+		t.Fatalf("delete tag: %v", err)
+	}
+	if len(merged) != 1 || merged["role"] != "api" {
+		t.Fatalf("remaining tags = %+v, want role=api", merged)
+	}
+	if _, err := s.DeleteHostTag(ctx, ws, "host_1", "env"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete missing tag error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.DeleteHostTag(ctx, ws, "host_1", "bad key"); err == nil {
+		t.Fatal("delete invalid key = nil error, want error")
+	}
+	if _, err := s.DeleteHostTag(ctx, "ws_missing", "host_1", "role"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete cross-workspace tag error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListFindingsTagFilters(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_1", "alpha")
+	mustHost(t, s, ws, "host_2", "beta")
+	now := ts(2026, 9, 6, 0, 0, 0)
+
+	if _, err := s.SetHostTags(ctx, ws, "host_1", map[string]string{"env": "prod", "role": "api", "owner": "platform"}, now); err != nil {
+		t.Fatalf("set host_1 tags: %v", err)
+	}
+	if _, err := s.SetHostTags(ctx, ws, "host_2", map[string]string{"env": "prod", "role": "db"}, now); err != nil {
+		t.Fatalf("set host_2 tags: %v", err)
+	}
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_1", []models.Finding{
+		{Fingerprint: "fp-api", Title: "api finding", Severity: models.SeverityHigh},
+	}, now); err != nil {
+		t.Fatalf("replace host_1 findings: %v", err)
+	}
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_2", []models.Finding{
+		{Fingerprint: "fp-db", Title: "db finding", Severity: models.SeverityLow},
+	}, now); err != nil {
+		t.Fatalf("replace host_2 findings: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		filter map[string]string
+		want   []string
+	}{
+		{"key only", map[string]string{"env": ""}, []string{"fp-api", "fp-db"}},
+		{"exact value", map[string]string{"role": "api"}, []string{"fp-api"}},
+		{"and match", map[string]string{"env": "prod", "role": "db"}, []string{"fp-db"}},
+		{"and mismatch", map[string]string{"env": "prod", "owner": "platform", "role": "db"}, nil},
+		{"missing", map[string]string{"team": ""}, nil},
+		{"value mismatch", map[string]string{"env": "staging"}, nil},
+	}
+	for _, tc := range cases {
+		findings, err := s.ListFindings(ctx, ws, store.FindingFilter{Tags: tc.filter})
+		if err != nil {
+			t.Fatalf("%s: list findings: %v", tc.name, err)
+		}
+		if len(findings) != len(tc.want) {
+			t.Fatalf("%s: findings = %+v, want %v", tc.name, findings, tc.want)
+		}
+		for i, want := range tc.want {
+			if findings[i].Fingerprint != want {
+				t.Fatalf("%s: findings[%d] = %q, want %q", tc.name, i, findings[i].Fingerprint, want)
+			}
+		}
+	}
+}
+
+func TestMoveHostMovesTags(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws1 = models.DefaultWorkspaceID
+	const ws2 = "ws_second"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
+		t.Fatalf("ensure second workspace: %v", err)
+	}
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_1", WorkspaceID: ws1, Hostname: "alpha", Status: models.HostStatusOnline,
+		Tags: map[string]string{"env": "prod", "owner": "ops"},
+	}); err != nil {
+		t.Fatalf("insert host: %v", err)
+	}
+
+	if err := s.MoveHost(ctx, ws1, ws2, "host_1"); err != nil {
+		t.Fatalf("move host: %v", err)
+	}
+	tags, err := s.GetHostTags(ctx, ws2, "host_1")
+	if err != nil || len(tags) != 2 || tags["env"] != "prod" || tags["owner"] != "ops" {
+		t.Fatalf("tags after move = %+v, %v", tags, err)
+	}
+	if _, err := s.GetHostTags(ctx, ws1, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("tags left in source workspace: %v", err)
+	}
+	var moved int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM host_tags WHERE workspace_id = ? AND host_id = ?`, ws2, "host_1").Scan(&moved); err != nil {
+		t.Fatalf("count moved tags: %v", err)
+	}
+	if moved != 2 {
+		t.Fatalf("moved tag rows = %d, want 2", moved)
+	}
+}
+
+func TestDeleteHostCascadesTags(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_1", WorkspaceID: ws, Hostname: "alpha", Status: models.HostStatusOnline,
+		Tags: map[string]string{"env": "prod"},
+	}); err != nil {
+		t.Fatalf("insert host: %v", err)
+	}
+
+	if err := s.DeleteHost(ctx, ws, "host_1"); err != nil {
+		t.Fatalf("delete host: %v", err)
+	}
+	var remaining int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM host_tags WHERE workspace_id = ? AND host_id = ?`, ws, "host_1").Scan(&remaining); err != nil {
+		t.Fatalf("count tags after delete: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("tag rows after host delete = %d, want 0", remaining)
+	}
+	if _, err := s.GetHostTags(ctx, ws, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("get tags after host delete error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestHostTagsSyncCapsExcessAgentKeys(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC()
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_cap", WorkspaceID: ws, Hostname: "cap-1", Status: models.HostStatusOnline,
+	}); err != nil {
+		t.Fatalf("insert host: %v", err)
+	}
+	if _, err := s.SetHostTags(ctx, ws, "host_cap", map[string]string{
+		"srv-1": "keep1",
+		"srv-2": "keep2",
+	}, now); err != nil {
+		t.Fatalf("set server tags: %v", err)
+	}
+	agentTags := make(map[string]string, models.MaxHostTags)
+	for i := 0; i < models.MaxHostTags; i++ {
+		agentTags[fmt.Sprintf("agent-%02d", i)] = "v"
+	}
+	merged, err := s.SyncAgentHostTags(ctx, ws, "host_cap", agentTags, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("SyncAgentHostTags failed under server+agent cap: %v", err)
+	}
+	if len(merged) != models.MaxHostTags {
+		t.Fatalf("merged tag count = %d, want %d", len(merged), models.MaxHostTags)
+	}
+	if merged["srv-1"] != "keep1" || merged["srv-2"] != "keep2" {
+		t.Fatalf("server overrides lost under cap: %+v", merged)
 	}
 }

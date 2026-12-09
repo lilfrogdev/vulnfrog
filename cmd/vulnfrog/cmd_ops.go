@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,8 @@ import (
 func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 	p := a.newParser("compliance", &g)
 	out := p.fs.String("out", "", "write output to a file")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -30,11 +34,11 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 	switch mode {
 	case "summary", "poam", "oscal":
 	default:
-		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path]")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path] [--tag k=v]")
 		return 2
 	}
 	if len(pos) > 1 {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path]")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path] [--tag k=v]")
 		return 2
 	}
 
@@ -46,7 +50,7 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 
 	switch mode {
 	case "summary":
-		summary, err := c.ComplianceSummary(ctx)
+		summary, err := c.ComplianceSummary(ctx, tagFilters...)
 		if err != nil {
 			return a.errf("compliance summary: %v", err)
 		}
@@ -64,10 +68,10 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 		var data []byte
 		var format string
 		if mode == "poam" {
-			data, err = c.CompliancePOAMCSV(ctx)
+			data, err = c.CompliancePOAMCSV(ctx, tagFilters...)
 			format = "poam_csv"
 		} else {
-			data, err = c.ComplianceOSCAL(ctx)
+			data, err = c.ComplianceOSCAL(ctx, tagFilters...)
 			format = "oscal"
 		}
 		if err != nil {
@@ -99,7 +103,7 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "Wrote %s to %s (%s)\n", format, *out, formatBytes(int64(len(data))))
 		return 0
 	default:
-		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path]")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path] [--tag k=v]")
 		return 2
 	}
 }
@@ -521,12 +525,20 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 	label := p.fs.String("label", "", "token label")
 	ttl := p.fs.String("ttl", "15m", "token lifetime (e.g. 15m, 1h, 24h, 7d; max 168h)")
 	status := p.fs.String("status", "pending", "pairing status filter (pending, approved, rejected, consumed, all)")
+	enableLogs := p.fs.Bool("enable-logs", false, "enable the logs collector in the generated command")
+	enableEBPF := p.fs.Bool("enable-ebpf", false, "enable the eBPF sensor in the generated command")
+	useToken := p.fs.Bool("token", false, "mint a one-time enrollment token for the generated command")
+	var canaryPaths, fimPaths opsPathFlags
+	p.fs.Var(&canaryPaths, "canary-path", "canary path for the generated command (repeatable)")
+	p.fs.Var(&fimPaths, "fim-path", "FIM path for the generated command (repeatable)")
+	var commandTags cliTagFlags
+	p.fs.Var(&commandTags, "tag", "host tag for the generated command (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	usage := func() int {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|list|pending|approve|reject> [flags]")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|command|list|pending|approve|reject> [flags]")
 		return 2
 	}
 	if len(pos) == 0 {
@@ -534,11 +546,11 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 	}
 	sub := strings.ToLower(strings.TrimSpace(pos[0]))
 	switch sub {
-	case "create", "list", "pending", "approve", "reject":
+	case "create", "command", "list", "pending", "approve", "reject":
 	default:
 		return usage()
 	}
-	if (sub == "create" || sub == "list") && len(pos) > 1 {
+	if (sub == "create" || sub == "command" || sub == "list") && len(pos) > 1 {
 		return usage()
 	}
 	if (sub == "approve" || sub == "reject") && len(pos) != 2 {
@@ -581,15 +593,16 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 			}
 			return 0
 		}
-		hubURL := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+		serverURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+		installURL := opsShellQuote(serverURL + "/install.sh")
 		install := strings.TrimSpace(resp.InstallCommand)
 		if install == "" && strings.TrimSpace(resp.RawToken) != "" {
-			install = fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
-				opsShellQuote(resp.RawToken), hubURL)
+			install = fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
+				opsShellQuote(resp.RawToken), installURL)
 		}
 		pair := strings.TrimSpace(resp.PairCommand)
 		if pair == "" {
-			pair = fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", hubURL)
+			pair = fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --pair", installURL)
 		}
 		fmt.Fprintln(a.stdout, "Enrollment token created")
 		fmt.Fprintf(a.stdout, "  Token ID:  %s\n", resp.Token.ID)
@@ -602,7 +615,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 			fmt.Fprintf(a.stdout, "  %s\n", install)
 			fmt.Fprintln(a.stdout)
 		}
-		fmt.Fprintln(a.stdout, "Zero-secret pairing (approve the host in the hub)")
+		fmt.Fprintln(a.stdout, "Zero-secret pairing (approve the host in the server)")
 		fmt.Fprintf(a.stdout, "  %s\n", pair)
 		fmt.Fprintln(a.stdout)
 		if install != "" {
@@ -611,16 +624,71 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 			fmt.Fprintln(a.stdout, "  Enroll it with Vulnfrog by following these steps:")
 			fmt.Fprintf(a.stdout, "  1. Run: %s\n", install)
 		} else {
-			fmt.Fprintln(a.stdout, "Install command unavailable: the hub did not return a raw token.")
+			fmt.Fprintln(a.stdout, "Install command unavailable: the server did not return a raw token.")
 			fmt.Fprintln(a.stdout)
 			fmt.Fprintln(a.stdout, "AI Agent Enrollment Prompt")
 			fmt.Fprintln(a.stdout, "  You are an AI coding agent with SSH access to the target Linux server.")
 			fmt.Fprintln(a.stdout, "  Enroll it with Vulnfrog by following these steps:")
-			fmt.Fprintln(a.stdout, "  1. Obtain the one-time enrollment token from the hub operator.")
+			fmt.Fprintln(a.stdout, "  1. Obtain the one-time enrollment token from the server operator.")
 		}
 		fmt.Fprintln(a.stdout, "  2. Verify the agent service: systemctl status vulnfrog-agent")
-		fmt.Fprintln(a.stdout, "  3. Confirm the host is registered in the Vulnfrog hub (vulnfrog hosts).")
+		fmt.Fprintln(a.stdout, "  3. Confirm the host is registered in the VulnFrog server (vulnfrog hosts).")
 		fmt.Fprintln(a.stdout, "  Do not change any other system state.")
+		return 0
+	case "command":
+		tags, err := models.ParseTagPairs(commandTags)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		for _, path := range append(append([]string{}, canaryPaths...), fimPaths...) {
+			if strings.TrimSpace(path) == "" {
+				return a.usagef("enrollment paths must not be empty")
+			}
+			if strings.ContainsAny(path, "\r\n") {
+				return a.usagef("enrollment paths must not contain newlines")
+			}
+		}
+		serverURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+		if serverURL == "" {
+			return a.errf("server URL not configured: run 'vulnfrog login <server-url>' or set VULNFROG_URL")
+		}
+		setup := opsEnrollSetupParts(*enableLogs, *enableEBPF, canaryPaths, fimPaths, tags)
+		install := "curl -fsSL " + opsShellQuote(serverURL+"/install.sh")
+		result := map[string]any{"mode": "pair", "server_url": serverURL, "tags": tags}
+		var command string
+		if *useToken {
+			ttlMinutes, err := parseTTLMinutes(*ttl)
+			if err != nil {
+				return a.errf("%v", err)
+			}
+			resp, err := c.CreateEnrollmentToken(ctx, *label, ttlMinutes)
+			if err != nil {
+				return a.errf("create enrollment token: %v", err)
+			}
+			raw := strings.TrimSpace(resp.RawToken)
+			if raw == "" {
+				return a.errf("server did not return a raw enrollment token")
+			}
+			shell := "sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
+			if len(setup) > 0 {
+				shell += " -s -- " + strings.Join(setup, " ")
+			}
+			command = "export VULNFROG_ENROLL_TOKEN=" + opsShellQuote(raw) + " && " + install + " | " + shell
+			result["mode"] = "token"
+			result["token_id"] = resp.Token.ID
+			result["label"] = resp.Token.Label
+			result["expires_at"] = opsTime(resp.Token.ExpiresAt)
+		} else {
+			command = install + " | sudo sh -s -- " + strings.Join(setup, " ")
+		}
+		result["command"] = command
+		if g.JSON {
+			if err := writeJSONOut(a.stdout, result); err != nil {
+				return a.errf("%v", err)
+			}
+			return 0
+		}
+		fmt.Fprintln(a.stdout, command)
 		return 0
 	case "list":
 		tokens, err := c.ListEnrollmentTokens(ctx)
@@ -693,6 +761,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		}
 		fmt.Fprintln(a.stdout, "Pairing approved")
 		opsPrintPairing(a.stdout, pairing)
+		fmt.Fprintln(a.stdout, "Next: wait a moment for the agent's initial snapshot, then run 'vulnfrog hosts' or 'vulnfrog host <hostname>'")
 		return 0
 	case "reject":
 		pairing, err := c.RejectPairing(ctx, pos[1])
@@ -780,12 +849,14 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	p := a.newParser("mcp-config", &g)
 	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi)")
 	auth := p.fs.String("auth", "oauth", "authentication mode (oauth, api-key)")
+	write := p.fs.Bool("write", false, "write the configuration to the client's config file")
+	pathFlag := p.fs.String("path", "", "target config path (overrides the client default)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi] [--auth oauth|api-key]")
+		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi] [--auth oauth|api-key] [--write] [--path file]")
 	}
 	name := strings.ToLower(strings.TrimSpace(*client))
 	switch name {
@@ -802,22 +873,31 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		return 2
 	}
 
-	hubURL := "https://vulnfrog.example.com"
+	serverURL := "https://vulnfrog.example.com"
 	apiKey := "YOUR_API_KEY"
 	if cfg, err := a.resolve(g); err != nil {
+		if *write {
+			return a.errf("cannot write MCP config: %v", err)
+		}
 		fmt.Fprintf(a.stderr, "vulnfrog: warning: %v (using placeholder values)\n", err)
 	} else {
-		if strings.TrimSpace(cfg.HubURL) != "" {
-			hubURL = strings.TrimSpace(cfg.HubURL)
+		if strings.TrimSpace(cfg.ServerURL) != "" {
+			serverURL = strings.TrimSpace(cfg.ServerURL)
+		} else if *write {
+			return a.errf("server URL not configured: run 'vulnfrog login <server-url>' or set VULNFROG_URL")
 		}
 		if strings.TrimSpace(cfg.APIKey) != "" {
 			apiKey = strings.TrimSpace(cfg.APIKey)
 		}
 	}
-	mcpURL := strings.TrimRight(hubURL, "/") + "/mcp"
+	mcpURL := strings.TrimRight(serverURL, "/") + "/mcp"
 	snippet, err := opsMCPConfigSnippet(name, mcpURL, apiKey, authMode)
 	if err != nil {
 		return a.errf("encode mcp config: %v", err)
+	}
+
+	if *write {
+		return a.opsWriteMCPConfig(name, authMode, strings.TrimSpace(*pathFlag), mcpURL, apiKey, snippet, g)
 	}
 
 	if g.JSON {
@@ -923,6 +1003,35 @@ func opsMCPConfigSnippet(name, mcpURL, apiKey, authMode string) (string, error) 
 	}
 }
 
+type opsPathFlags []string
+
+func (p *opsPathFlags) String() string { return strings.Join(*p, ",") }
+
+func (p *opsPathFlags) Set(v string) error {
+	*p = append(*p, v)
+	return nil
+}
+
+func opsEnrollSetupParts(enableLogs, enableEBPF bool, canaryPaths, fimPaths []string, tags map[string]string) []string {
+	parts := []string{"--pair"}
+	if enableLogs {
+		parts = append(parts, "--enable-logs")
+	}
+	if enableEBPF {
+		parts = append(parts, "--enable-ebpf")
+	}
+	for _, path := range canaryPaths {
+		parts = append(parts, "--canary-path", opsShellQuote(path))
+	}
+	for _, path := range fimPaths {
+		parts = append(parts, "--fim-path", opsShellQuote(path))
+	}
+	for _, tag := range hostTagPairs(tags) {
+		parts = append(parts, "--tag", opsShellQuote(tag))
+	}
+	return parts
+}
+
 func opsShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -933,6 +1042,241 @@ func opsJSONSnippet(v any) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+func opsDefaultMCPConfigPath(client string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch client {
+	case "claude":
+		return filepath.Join(home, ".claude.json"), nil
+	case "codex":
+		return filepath.Join(home, ".codex", "config.toml"), nil
+	case "opencode":
+		if _, err := os.Stat("opencode.json"); err == nil {
+			return "opencode.json", nil
+		}
+		return filepath.Join(home, ".config", "opencode", "opencode.json"), nil
+	case "antigravity":
+		return filepath.Join(home, ".gemini", "config", "mcp_config.json"), nil
+	case "pi":
+		return filepath.Join(home, ".pi", "agent", "mcp.json"), nil
+	default:
+		return "", fmt.Errorf("unknown client %q", client)
+	}
+}
+
+func opsExpandHome(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, path[2:]), nil
+}
+
+func opsMCPJSONEntry(name, mcpURL, apiKey, authMode string) map[string]any {
+	entry := map[string]any{}
+	switch name {
+	case "claude":
+		entry["type"] = "http"
+		entry["url"] = mcpURL
+	case "opencode":
+		entry["type"] = "remote"
+		entry["url"] = mcpURL
+		entry["enabled"] = true
+	case "antigravity":
+		entry["serverUrl"] = mcpURL
+	default:
+		entry["url"] = mcpURL
+	}
+	if authMode == "api-key" {
+		entry["headers"] = map[string]string{"Authorization": "Bearer " + apiKey}
+	}
+	return entry
+}
+
+func isCodexVulnfrogHeader(line string) bool {
+	s := strings.TrimSpace(line)
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
+		return false
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	parts := strings.Split(inner, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	left := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
+	right := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+	return left == "mcp_servers" && right == "vulnfrog"
+}
+
+func mergeCodexTOML(existing, block string) string {
+	lines := strings.Split(existing, "\n")
+	blockLines := strings.Split(block, "\n")
+	out := make([]string, 0, len(lines)+len(blockLines))
+	replaced := false
+	for i := 0; i < len(lines); {
+		if isCodexVulnfrogHeader(lines[i]) {
+			if !replaced {
+				out = append(out, blockLines...)
+				replaced = true
+			}
+			i++
+			for i < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[i]), "[") {
+				i++
+			}
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	if !replaced {
+		trimmed := strings.TrimRight(existing, "\n")
+		if trimmed == "" {
+			return block + "\n"
+		}
+		return trimmed + "\n\n" + block + "\n"
+	}
+	res := strings.Join(out, "\n")
+	if !strings.HasSuffix(res, "\n") {
+		res += "\n"
+	}
+	return res
+}
+
+func opsWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".vulnfrog-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, mcpURL, apiKey, snippet string, g globalFlags) int {
+	target := pathOverride
+	if target == "" {
+		resolved, err := opsDefaultMCPConfigPath(name)
+		if err != nil {
+			return a.errf("resolve MCP config path: %v", err)
+		}
+		target = resolved
+	}
+	target, err := opsExpandHome(target)
+	if err != nil {
+		return a.errf("resolve MCP config path: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return a.errf("create config directory: %v", err)
+	}
+
+	var existing []byte
+	exists := false
+	if data, err := os.ReadFile(target); err == nil {
+		existing = data
+		exists = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.errf("read %s: %v", target, err)
+	}
+
+	var out []byte
+	if name == "codex" {
+		out = []byte(mergeCodexTOML(string(existing), snippet))
+	} else {
+		config := map[string]any{}
+		if len(bytes.TrimSpace(existing)) > 0 {
+			if err := json.Unmarshal(existing, &config); err != nil {
+				return a.errf("refusing to overwrite %s: invalid JSON: %v", target, err)
+			}
+		}
+		key := "mcpServers"
+		if name == "opencode" {
+			key = "mcp"
+		}
+		var servers map[string]any
+		if rawVal, present := config[key]; present && rawVal != nil {
+			var ok bool
+			servers, ok = rawVal.(map[string]any)
+			if !ok {
+				return a.errf("refusing to overwrite %s: %q is not a JSON object", target, key)
+			}
+		} else {
+			servers = map[string]any{}
+		}
+		servers["vulnfrog"] = opsMCPJSONEntry(name, mcpURL, apiKey, authMode)
+		config[key] = servers
+		encoded, err := json.MarshalIndent(config, "", "  ")
+		if err != nil {
+			return a.errf("encode MCP config: %v", err)
+		}
+		out = append(encoded, '\n')
+	}
+
+	backup := ""
+	if exists {
+		backup = target + ".bak"
+		if err := opsWriteFileAtomic(backup, existing, 0o600); err != nil {
+			return a.errf("back up %s: %v", target, err)
+		}
+	}
+
+	if err := opsWriteFileAtomic(target, out, 0o600); err != nil {
+		return a.errf("write %s: %v", target, err)
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, map[string]any{
+			"client":      name,
+			"auth":        authMode,
+			"mcp_url":     mcpURL,
+			"path":        target,
+			"backup_path": backup,
+			"written":     true,
+			"snippet":     snippet,
+		}); err != nil {
+			return a.errf("encode mcp config: %v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Wrote %s MCP configuration to %s\n", opsMCPClientTitle(name), target)
+	if backup != "" {
+		fmt.Fprintf(a.stdout, "Backup: %s\n", backup)
+	}
+	return 0
 }
 
 func (a *cliApp) opsEmitBytes(name string, data []byte, out string) int {

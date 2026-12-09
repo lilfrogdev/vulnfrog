@@ -13,6 +13,50 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
+// cliTagFlags collects repeatable --tag values validated as host tag pairs.
+type cliTagFlags []string
+
+func (t *cliTagFlags) String() string { return strings.Join(*t, ",") }
+
+func (t *cliTagFlags) Set(v string) error {
+	if _, err := models.ParseTagPairs([]string{v}); err != nil {
+		return err
+	}
+	*t = append(*t, v)
+	return nil
+}
+
+func hostTagPairs(tags map[string]string) []string {
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if strings.TrimSpace(tags[k]) == "" {
+			pairs = append(pairs, k)
+			continue
+		}
+		pairs = append(pairs, k+"="+tags[k])
+	}
+	return pairs
+}
+
+func formatHostTags(tags map[string]string) string {
+	if len(tags) == 0 {
+		return "-"
+	}
+	return strings.Join(hostTagPairs(tags), ", ")
+}
+
+func formatHostTagsShort(tags map[string]string, max int) string {
+	if len(tags) == 0 {
+		return "-"
+	}
+	return truncateText(strings.Join(hostTagPairs(tags), ", "), max)
+}
+
 func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 	p := a.newParser("version", &g)
 	pos, code, ok := p.parse(args)
@@ -72,19 +116,19 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 		url = strings.TrimSpace(g.URL)
 	}
 	if url == "" {
-		url = strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL"))
+		url = strings.TrimSpace(os.Getenv("VULNFROG_URL"))
 	}
 	if url == "" {
-		url = saved.HubURL
+		url = saved.ServerURL
 	}
 	if url == "" {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog login <hub-url>")
-		fmt.Fprintln(a.stderr, "       vulnfrog login --url <hub-url> --key <api-key>")
-		fmt.Fprintln(a.stderr, "       (or set VULNFROG_HUB_URL and VULNFROG_API_KEY)")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog login <server-url>")
+		fmt.Fprintln(a.stderr, "       vulnfrog login --url <server-url> --key <api-key>")
+		fmt.Fprintln(a.stderr, "       (or set VULNFROG_URL and VULNFROG_API_KEY)")
 		return 2
 	}
-	url = normalizeHubURL(url)
-	if err := validateHubURL(url); err != nil {
+	url = normalizeServerURL(url)
+	if err := validateServerURL(url); err != nil {
 		return a.errf("%v", err)
 	}
 
@@ -112,21 +156,21 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 	c := newHubClient(url, key, a.httpClient)
 	health, err := c.Health(ctx)
 	if err != nil {
-		return a.errf("cannot reach hub at %s: %v", url, err)
+		return a.errf("cannot reach server at %s: %v", url, err)
 	}
 	overview, err := c.Overview(ctx)
 	if err != nil {
-		return a.errf("hub reachable but API key was rejected: %v", err)
+		return a.errf("server reachable but API key was rejected: %v", err)
 	}
 
-	if err := saveConfigFile(path, CLIConfig{HubURL: url, APIKey: key, Workspace: workspace}); err != nil {
+	if err := saveConfigFile(path, CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace}); err != nil {
 		return a.errf("cannot save config: %v", err)
 	}
 
 	if g.JSON {
 		out := struct {
 			OK         bool           `json:"ok"`
-			HubURL     string         `json:"hub_url"`
+			ServerURL  string         `json:"server_url"`
 			ConfigPath string         `json:"config_path"`
 			Health     HealthResponse `json:"health"`
 			Hosts      int            `json:"hosts"`
@@ -142,17 +186,27 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 		fips = "enabled"
 	}
 	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
-	fmt.Fprintf(a.stdout, "Hub: %s\n", url)
-	fmt.Fprintf(a.stdout, "Hub version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, fips)
+	fmt.Fprintf(a.stdout, "Server: %s\n", url)
+	fmt.Fprintf(a.stdout, "Server version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, fips)
 	fmt.Fprintf(a.stdout, "Fleet: %d servers\n", overview.HostCount)
+	a.printLoginNextSteps()
 	return 0
+}
+
+func (a *cliApp) printLoginNextSteps() {
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintln(a.stdout, "Next steps:")
+	fmt.Fprintln(a.stdout, "  vulnfrog status")
+	fmt.Fprintln(a.stdout, "  vulnfrog doctor")
+	fmt.Fprintln(a.stdout, "  vulnfrog mcp-config --write")
+	fmt.Fprintln(a.stdout, "  vulnfrog enroll command")
 }
 
 func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags) int {
 	ctx := context.Background()
 	c := newHubClient(url, "", a.httpClient)
 	if _, err := c.Health(ctx); err != nil {
-		return a.errf("cannot reach hub at %s: %v", url, err)
+		return a.errf("cannot reach server at %s: %v", url, err)
 	}
 
 	dev, err := c.StartDeviceAuth(ctx, loginClientID, loginScope)
@@ -168,7 +222,7 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 	} else {
 		fmt.Fprintf(prompt, "Open %s and enter code %s\n", dev.VerificationURI, dev.UserCode)
 	}
-	fmt.Fprintf(prompt, "Or approve headlessly on the hub: vulnfrog hub auth approve %s\n", dev.UserCode)
+	fmt.Fprintf(prompt, "Or approve headlessly on the server: vulnfrog server auth approve %s\n", dev.UserCode)
 	fmt.Fprintln(prompt)
 
 	interval := dev.Interval
@@ -190,7 +244,7 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 				return a.errf("authorization failed: %v", err)
 			}
 			if strings.TrimSpace(tok.AccessToken) == "" {
-				return a.errf("authorization failed: hub returned an empty access token")
+				return a.errf("authorization failed: server returned an empty access token")
 			}
 			return a.saveDeviceLogin(url, workspace, path, tok, g)
 		case "authorization_pending":
@@ -212,7 +266,7 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 
 func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResponse, g globalFlags) int {
 	cfg := CLIConfig{
-		HubURL:       url,
+		ServerURL:    url,
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		Workspace:    workspace,
@@ -227,7 +281,7 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResp
 	if g.JSON {
 		out := struct {
 			OK             bool   `json:"ok"`
-			HubURL         string `json:"hub_url"`
+			ServerURL      string `json:"server_url"`
 			ConfigPath     string `json:"config_path"`
 			TokenExpiresAt string `json:"token_expires_at,omitempty"`
 			Workspace      string `json:"workspace,omitempty"`
@@ -239,7 +293,7 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResp
 	}
 
 	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
-	fmt.Fprintf(a.stdout, "Hub: %s\n", url)
+	fmt.Fprintf(a.stdout, "Server: %s\n", url)
 	if cfg.TokenExpiresAt != "" {
 		fmt.Fprintf(a.stdout, "Signed in with OAuth device flow (token expires %s)\n", cfg.TokenExpiresAt)
 	} else {
@@ -248,6 +302,7 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResp
 	if cfg.Workspace != "" {
 		fmt.Fprintf(a.stdout, "Workspace: %s\n", cfg.Workspace)
 	}
+	a.printLoginNextSteps()
 	return 0
 }
 
@@ -258,24 +313,24 @@ type versionDriftHost struct {
 }
 
 type versionDriftSummary struct {
-	HubVersion   string             `json:"hub_version"`
-	DriftedCount int                `json:"drifted_count"`
-	Hosts        []versionDriftHost `json:"hosts"`
+	ServerVersion string             `json:"server_version"`
+	DriftedCount  int                `json:"drifted_count"`
+	Hosts         []versionDriftHost `json:"hosts"`
 }
 
 func normalizeVersion(v string) string {
 	return strings.TrimPrefix(strings.TrimSpace(v), "v")
 }
 
-func hasVersionDrift(agentVersion, hubVersion string) bool {
-	agent, hub := normalizeVersion(agentVersion), normalizeVersion(hubVersion)
-	return agent != "" && hub != "" && agent != hub
+func hasVersionDrift(agentVersion, serverVersion string) bool {
+	agent, srv := normalizeVersion(agentVersion), normalizeVersion(serverVersion)
+	return agent != "" && srv != "" && agent != srv
 }
 
-func collectVersionDrift(hosts []models.Host, hubVersion string) []versionDriftHost {
+func collectVersionDrift(hosts []models.Host, serverVersion string) []versionDriftHost {
 	drifted := make([]versionDriftHost, 0)
 	for _, h := range hosts {
-		if !hasVersionDrift(h.AgentVersion, hubVersion) {
+		if !hasVersionDrift(h.AgentVersion, serverVersion) {
 			continue
 		}
 		name := strings.TrimSpace(h.Hostname)
@@ -322,7 +377,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	ctx := context.Background()
 	health, err := c.Health(ctx)
 	if err != nil {
-		return a.errf("cannot reach hub: %v", err)
+		return a.errf("cannot reach server: %v", err)
 	}
 	overview, err := c.Overview(ctx)
 	if err != nil {
@@ -342,9 +397,9 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	var driftPtr *versionDriftSummary
 	if len(drifted) > 0 {
 		driftPtr = &versionDriftSummary{
-			HubVersion:   normalizeVersion(health.Version),
-			DriftedCount: len(drifted),
-			Hosts:        drifted,
+			ServerVersion: normalizeVersion(health.Version),
+			DriftedCount:  len(drifted),
+			Hosts:         drifted,
 		}
 	}
 
@@ -368,7 +423,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		fips = "enabled"
 	}
 	fmt.Fprintln(a.stdout, "Vulnfrog Fleet Security Overview")
-	fmt.Fprintf(a.stdout, "  Hub:        %s\n", cfg.HubURL)
+	fmt.Fprintf(a.stdout, "  Server:     %s\n", cfg.ServerURL)
 	fmt.Fprintf(a.stdout, "  Version:    %s (mode %s)\n", health.Version, health.Mode)
 	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", fips)
 	fmt.Fprintf(a.stdout, "  Log driver: %s\n", health.LogDriver)
@@ -387,7 +442,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
 	fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
 	if len(drifted) > 0 {
-		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from hub %s (%s) — run 'vulnfrog-agent upgrade'\n",
+		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) — run 'vulnfrog-agent upgrade'\n",
 			len(drifted), len(overview.Hosts), normalizeVersion(health.Version), formatVersionDriftHosts(drifted, 3))
 	}
 	fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
@@ -451,10 +506,10 @@ type fleetHostRow struct {
 }
 
 type fleetHostsReport struct {
-	Filter     string         `json:"filter"`
-	Count      int            `json:"count"`
-	HubVersion string         `json:"hub_version,omitempty"`
-	Hosts      []fleetHostRow `json:"hosts"`
+	Filter        string         `json:"filter"`
+	Count         int            `json:"count"`
+	ServerVersion string         `json:"server_version,omitempty"`
+	Hosts         []fleetHostRow `json:"hosts"`
 }
 
 func fleetHasPublicIP(ips []string) bool {
@@ -493,6 +548,8 @@ func joinPorts(ports []int) string {
 func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	p := a.newParser("hosts", &g)
 	filter := p.fs.String("filter", "all", "host filter: all|public|internal|at_risk|offline|drift (at_risk: crit/high, attack path, or posture <70)")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -512,7 +569,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 	ctx := context.Background()
-	hosts, err := c.ListHosts(ctx)
+	hosts, err := c.ListHosts(ctx, tagFilters...)
 	if err != nil {
 		return a.errf("cannot list hosts: %v", err)
 	}
@@ -527,11 +584,11 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 		}
 	}
 
-	hubVersion := version.Version
+	serverVersion := version.Version
 	if health, err := c.Health(ctx); err == nil && normalizeVersion(health.Version) != "" {
-		hubVersion = health.Version
+		serverVersion = health.Version
 	}
-	hubVersion = normalizeVersion(hubVersion)
+	serverVersion = normalizeVersion(serverVersion)
 
 	byHost := map[string][]models.AttackSurfaceEntry{}
 	for _, e := range surface {
@@ -592,7 +649,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			HasAttackPath: toxic,
 			EBPFMode:      ebpfModes[h.ID],
 			AgentVersion:  normalizeVersion(h.AgentVersion),
-			VersionDrift:  hasVersionDrift(h.AgentVersion, hubVersion),
+			VersionDrift:  hasVersionDrift(h.AgentVersion, serverVersion),
 			exposure:      exposure,
 			hasPublic:     publicIP || publicEntry,
 			isAtRisk:      h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic || h.PostureScore < 70,
@@ -634,7 +691,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	})
 
 	if g.JSON {
-		report := fleetHostsReport{Filter: *filter, Count: len(out), HubVersion: hubVersion, Hosts: out}
+		report := fleetHostsReport{Filter: *filter, Count: len(out), ServerVersion: serverVersion, Hosts: out}
 		if err := writeJSONOut(a.stdout, report); err != nil {
 			return a.errf("%v", err)
 		}
@@ -659,20 +716,28 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			r.Addresses,
 			r.exposure,
 			r.EBPFMode,
+			formatHostTagsShort(r.Host.Tags, 40),
 			fmt.Sprintf("%d/%d", r.Host.FindingCounts.Critical, r.Host.FindingCounts.High),
 		})
 	}
-	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "CRIT/HIGH"}, rows)
+	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "TAGS", "CRIT/HIGH"}, rows)
 	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), *filter)
 	return 0
 }
 
 func (a *cliApp) cmdHost(args []string, g globalFlags) int {
-	if idx := hostMoveArgIndex(args); idx >= 0 {
+	if idx, sub := hostSubcommandIndex(args); idx >= 0 {
 		rest := make([]string, 0, len(args)-1)
 		rest = append(rest, args[:idx]...)
 		rest = append(rest, args[idx+1:]...)
-		return a.cmdHostMove(rest, g)
+		switch sub {
+		case "move":
+			return a.cmdHostMove(rest, g)
+		case "tag":
+			return a.cmdHostTag(rest, g)
+		case "untag":
+			return a.cmdHostUntag(rest, g)
+		}
 	}
 	p := a.newParser("host", &g)
 	pos, code, ok := p.parse(args)
@@ -730,12 +795,7 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "  Last heartbeat: %s (%s)\n", h.LastHeartbeatAt.Format(time.RFC3339), formatAgo(h.LastHeartbeatAt, now))
 	}
 	if len(h.Tags) > 0 {
-		tags := make([]string, 0, len(h.Tags))
-		for k, v := range h.Tags {
-			tags = append(tags, k+"="+v)
-		}
-		sort.Strings(tags)
-		fmt.Fprintf(a.stdout, "  Tags:           %s\n", strings.Join(tags, ", "))
+		fmt.Fprintf(a.stdout, "  Tags:           %s\n", formatHostTags(h.Tags))
 	}
 	fmt.Fprintln(a.stdout)
 
@@ -858,15 +918,15 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 	return 0
 }
 
-func hostMoveArgIndex(args []string) int {
+func hostSubcommandIndex(args []string) (int, string) {
 	valueFlags := map[string]bool{"url": true, "key": true, "workspace": true}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			if i+1 < len(args) && args[i+1] == "move" {
-				return i + 1
+			if i+1 < len(args) && isHostSubcommand(args[i+1]) {
+				return i + 1, args[i+1]
 			}
-			return -1
+			return -1, ""
 		}
 		if len(arg) > 1 && arg[0] == '-' {
 			name, inline := flagTokenName(arg)
@@ -875,12 +935,106 @@ func hostMoveArgIndex(args []string) int {
 			}
 			continue
 		}
-		if arg == "move" {
-			return i
+		if isHostSubcommand(arg) {
+			return i, arg
 		}
-		return -1
+		return -1, ""
 	}
-	return -1
+	return -1, ""
+}
+
+func isHostSubcommand(arg string) bool {
+	switch arg {
+	case "move", "tag", "untag":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *cliApp) cmdHostTag(args []string, g globalFlags) int {
+	p := a.newParser("host tag", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) < 2 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog host tag <host> k=v [k2=v2 ...]")
+		return 2
+	}
+	tags, err := models.ParseTagPairs(pos[1:])
+	if err != nil {
+		return a.usagef("%v", err)
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hostID, err := c.ResolveHostID(ctx, pos[0])
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	if hostID == "" {
+		return a.errf("host %q not found", pos[0])
+	}
+	updated, err := c.UpdateHostTags(ctx, hostID, tags, nil)
+	if err != nil {
+		return a.errf("update host tags: %v", err)
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, map[string]any{"host_id": hostID, "tags": updated}); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Tags updated for %s: %s\n", pos[0], formatHostTags(updated))
+	return 0
+}
+
+func (a *cliApp) cmdHostUntag(args []string, g globalFlags) int {
+	p := a.newParser("host untag", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) < 2 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog host untag <host> <key> [<key2> ...]")
+		return 2
+	}
+	keys := pos[1:]
+	for _, key := range keys {
+		if err := models.ValidateHostTagKey(key); err != nil {
+			return a.usagef("%v", err)
+		}
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hostID, err := c.ResolveHostID(ctx, pos[0])
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	if hostID == "" {
+		return a.errf("host %q not found", pos[0])
+	}
+	updated, err := c.UpdateHostTags(ctx, hostID, nil, keys)
+	if err != nil {
+		return a.errf("update host tags: %v", err)
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, map[string]any{"host_id": hostID, "unset": keys, "tags": updated}); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Removed tags from %s: %s\n", pos[0], strings.Join(keys, ", "))
+	fmt.Fprintf(a.stdout, "  Remaining: %s\n", formatHostTags(updated))
+	return 0
 }
 
 type topoPortView struct {

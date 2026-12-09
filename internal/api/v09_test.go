@@ -357,7 +357,7 @@ func TestAuditQueryFiltersAndSecretRedaction(t *testing.T) {
 		t.Fatalf("unexpected audit query result: %+v", audit)
 	}
 	for _, event := range audit.Events {
-		if event.Source != "audit" || event.Process != "rest" || event.Hostname != "hub" {
+		if event.Source != "audit" || event.Process != "rest" || event.Hostname != "server" {
 			t.Fatalf("unexpected audit event shape: %+v", event)
 		}
 	}

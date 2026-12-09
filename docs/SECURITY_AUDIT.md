@@ -1,44 +1,61 @@
-# Vulnfrog v0.10.0 Security Audit
+# Vulnfrog v0.10.2 Security Audit
 
 **Audit date:** 2026-12-08
-**Audited release:** `v0.10.0` (`internal/version.Version`)
-**Baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
+**Audited release:** `v0.10.2` (`internal/version.Version`)
+**Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 says otherwise
+**Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
-**Scope:** hub (`cmd/vulnfrog`), agent (`cmd/agent`), REST/MCP/OAuth, SQLite schema,
-alert and wakeup egress, collector and log-store boundaries, CI gates.
+**Scope:** Vulnfrog Server (`cmd/vulnfrog`), Vulnfrog Agent (`cmd/agent`),
+REST/MCP/OAuth, SQLite schema, alert and wakeup egress, collector and log-store
+boundaries, host-tag governance, CI gates, and release provenance.
 
 This document records what was verified in the code and test suite, the
-counterexamples fixed for v0.10.0, the de-duplication work, and the remaining
-gaps. It is intentionally specific: every file, symbol, and test named here was
-checked against the v0.10.0 tree.
+counterexamples fixed for v0.10.0, the de-duplication work, the v0.10.2 host-tag,
+MCP-prompt, and supply-chain delta, and the remaining gaps. It is intentionally
+specific: every file, symbol, and test named here was checked against the
+v0.10.0 tree, and the v0.10.2 additions are enumerated in I6 and §3.5.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-v0.10.0 preserves four non-negotiable architectural properties introduced in the
-two-binary refactor:
+The v0.10.2 tree preserves four non-negotiable architectural properties
+introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
 | --- | --- |
-| **2-binary, pure-Go, headless hub + agent** | `cmd/vulnfrog` is the CLI and `vulnfrog serve` hub; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the hub (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
+| **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v7 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v9 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
-### Schema v7 surface
+Configuration and deployment naming are part of the security boundary: the
+server reads `/etc/vulnfrog/server.yaml` (top-level `server:` block), the
+production unit is `deploy/systemd/vulnfrog-server.service` and runs
+`/usr/local/bin/vulnfrog serve --config /etc/vulnfrog/server.yaml`, and the
+agent reads `server_url` / `VULNFROG_SERVER_URL` from
+`/etc/vulnfrog/agent.yaml`.
 
-`migrations.go` contains migrations 1–7. The resulting tables are:
+### Schema v9 surface
+
+`migrations.go` contains migrations 1–9. The resulting tables are:
 `workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
 `snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
 `alert_events`, `inventory_packages`, `inventory_containers`,
 `inventory_services`, `posture_history`, `workspace_roles`,
 `workspace_members`, `workspace_invites`, `oauth_clients`, `oauth_auth_codes`,
-`oauth_device_codes`, `oauth_tokens`, `host_pairings`, `agent_wakeups`, and
-`wakeup_events`. Migration 7 adds `oauth_tokens.family_id` and
-`oauth_tokens.auth_code_hash` plus their indexes. JSON columns in these tables
-hold structured posture payloads (snapshot facts, finding evidence, inventory
-metadata), not raw log, runtime-event, or audit streams.
+`oauth_device_codes`, `oauth_tokens`, `host_pairings`, `agent_wakeups`,
+`wakeup_events`, and `host_tags`. Migration 7 adds `oauth_tokens.family_id` and
+`oauth_tokens.auth_code_hash` plus their indexes; migration 8 adds
+`policies.fapolicyd_policy`; migration 9 adds the `host_tags` current-state
+table keyed by `(host_id, key)` with a `source` column (`agent` or `server`)
+and an index on `(workspace_id, key, value)`, then backfills valid legacy
+`hosts.tags_json` entries as agent-sourced tags. `host_tags` stores current
+label state only — not tag history. JSON columns in these tables hold
+structured posture payloads (snapshot facts, finding evidence, inventory
+metadata), not raw log, runtime-event, or audit streams. Tag mutations are
+written to the external governance audit stream, so the SQLite schema remains
+free of raw audit data.
 
 ### Reproducing the baseline checks
 
@@ -110,7 +127,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | JSON auth endpoints reject simple-request CSRF | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login, before body decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
 | Argon2id work is concurrency-capped across login, setup, and invite acceptance | `argonMaxConcurrent = 8`, `acquireArgonSlot` enforces a 2-second wait and returns `auth.ErrAuthBusy` in `Login`, `AuthenticateCredentials`, `SetupAdmin`, `CreateUserWithPassword`, and `VerifyPasswordContext`; handlers map `ErrAuthBusy` to `429` with `Retry-After: 2`. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`, `TestPasswordHashing` |
 | Universal tiered rate limiting with verified-principal isolation | `rateLimitMiddleware` wraps the entire mux across 5 tiers (`auth`, `pairing`, `public`, `agent`, `api`); unverified/forged `Authorization` headers and cookies always fall back to the single per-IP bucket (zero bypass or bucket spray); verified principals on `agent`/`api` get isolated buckets behind an outer 4x per-IP NAT ceiling; `429` carries `Retry-After` and every response carries `X-RateLimit-Limit` / `X-RateLimit-Remaining`. | `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders`, `TestClassifyRateLimitTierCoversRoutes`, `TestRateLimitForgedCredentialsCannotBypassIPLimit`, `TestRateLimitVerifiedPrincipalsGetIndependentBuckets`, `TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer`, `TestRateLimitBucketMapIsBounded`, `TestHandlerAppliesRateLimitMiddleware` |
-| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/hub.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/hub.go` (`runAuthArtifactPruner`) |
+| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/server.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/server.go` (`runAuthArtifactPruner`) |
 
 ### I4. SSRF, injection, XSS, and DoS resilience
 
@@ -140,7 +157,22 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Collector subprocesses cannot inherit `VULNFROG_*` secrets | `collectors.safeCommandEnv` drops `VULNFROG_*` (case-insensitive) and resets `PATH` to `/usr/sbin:/usr/bin:/sbin:/bin`; `commandContext` resolves binaries from safe directories. | `internal/collectors.TestSafeCommandEnvStripsVulnfrogSecrets`, `TestRunCommandCappedCapsOutput` |
 | Collector stdout, Docker, TLS, and FIM reads are bounded | `runCommandCapped` uses `maxCommandOutputBytes` (4 MiB); Docker uses `maxDockerResponseBytes` (4 MiB); TLS cert reads use `maxTLSCertBytes` (256 KiB) and `maxTLSCertFiles` (128); FIM hashing stops at `MaxFIMFileSize` (4 MiB). | `internal/collectors.TestRunCommandCappedCapsOutput`, `TestCappedBufferTruncationTrimsToStanzaBoundary`, `TestParseProcessListCaps`, `TestCollectFIMPathsMaxSize` |
 | Log collection is bounded and time-limited by the agent | `CollectLogs` defaults to 512 KiB and 200 events per pass; `collectAndShipLogs` wraps it in `context.WithTimeout(ctx, 15*time.Second)`. | `internal/collectors.TestCollectLogsMaxBytesBound`, `TestCollectLogsMaxEventsBound`, `TestCollectLogsOversizedLineAdvances`; timeout is code-inspected in `cmd/agent/main.go` |
-| The agent links no hub, SQLite, or control-plane package | `go list -deps ./cmd/agent` is clean; CI enforces it. | `.github/workflows/ci.yml` "Agent dependency isolation" step |
+| The agent links no server, SQLite, or control-plane package | `go list -deps ./cmd/agent` is clean; CI enforces it. | `.github/workflows/ci.yml` "Agent dependency isolation" step |
+
+### I6. Host tags, MCP prompts, and supply-chain gates (v0.10.2 delta)
+
+| Sub-property | Enforcement | Regression tests / gates |
+| --- | --- | --- |
+| Host tags are workspace-scoped posture data, never cross-tenant | Tag reads/writes resolve the host through the caller's workspace before mutation; the REST handler under `/api/v1/hosts/{id}/tags` reuses the same `ResolvePrincipalWorkspace` path as host detail. Findings tag filters run in SQL inside the workspace query; `hosts`, `overview`, `compliance`, `crypto`, and MCP read tools filter post-query within the workspace-scoped host list (never cross-tenant). | `internal/api.TestHostTagPermissions`, `TestTagFiltersAcrossEndpoints`; `internal/mcp.TestTagFiltering`; `internal/store/sqlite.TestListFindingsTagFilters`, `TestHostTagsAgentSyncAndServerOverrides` |
+| Tag keys and values are validated and bounded | `models.ValidateHostTagKey` requires a 1–64 byte key from `[A-Za-z0-9_.:/+-]`; `ValidateHostTagValue` allows up to 128 runes, valid UTF-8, and no control characters; `ValidateHostTags` caps a host at 32 tags. Agent-reported `tags:` / `VULNFROG_AGENT_TAGS` / `--tag` values pass through `ParseTagPairs` / `ValidateHostTags` on ingest, and migration 9's backfill skips invalid pairs and caps at 32 tags. | `internal/models.TestValidateHostTagKey`, `TestValidateHostTagValue`, `TestValidateHostTagsLimits`, `TestParseTagPairs`; `internal/api.TestHostTagEndpointsAndAudit`, `TestAgentSnapshotTagMergeSemantics` |
+| Server overrides are protected from agent sync | `host_tags.source` separates agent rows from server rows. Agent snapshot sync (`SyncAgentHostTags`) updates/prunes only `source = 'agent'` rows and caps excess agent keys so server overrides survive and never break snapshot ingestion. `DeleteHostTag` / `untag` removes the key from `host_tags` (if the agent still reports that key, its baseline reappears on the next snapshot). `GET /api/v1/hosts/{id}/tags` and host detail expose the merged effective tag map. | `internal/store/sqlite.TestHostTagsAgentSyncAndServerOverrides`, `TestHostTagsSyncCapsExcessAgentKeys`, `TestUpsertHostSyncsAgentTagsWithoutClobberingServer`, `TestSetHostTagsReplacesServerTags`, `TestUpdateHostTagsSetUnsetAndLimit`, `TestDeleteHostTag`; `internal/api.TestAgentSnapshotTagMergeSemantics` |
+| Tags survive moves and cascade with host deletion | `MoveHost` carries `host_tags` into the target workspace in the same transaction; `DeleteHost` removes tag rows through the foreign-key cascade, so no orphan labels survive a moved or deleted host. | `internal/store/sqlite.TestMoveHostMovesTags`, `TestDeleteHostCascadesTags` |
+| Legacy tags migrate without widening trust | Migration 9 backfills only tags that pass current key/value validation (clamped to 32 per host) and marks them `source = agent`; invalid legacy keys or values are dropped rather than normalized into an unexpected form. | `internal/store/sqlite.TestHostTagsMigrationV9Backfill` |
+| Every tag mutation is audited | `PUT`, `PATCH`, and `DELETE` on `/api/v1/hosts/{id}/tags`, `vulnfrog host tag\|untag`, and the `set_host_tags` MCP tool append a governance audit event (`source: "audit"`, `category: "host.tags.update"`) carrying actor, transport, resource type/id, and outcome. | `internal/api.TestHostTagEndpointsAndAudit`; `internal/mcp.TestSetHostTags` |
+| Tag mutation requires the host-management permission | The REST mutation routes and `set_host_tags` require `hosts:enroll`; a `hosts:read` key is rejected with `403`. Read filters need only the read permission of the endpoint they refine (`hosts:read`, `findings:read`, `compliance:read`). | `internal/api.TestHostTagPermissions`; `internal/mcp.TestEveryPermissionGatedToolRequiresItsPermission` |
+| MCP prompts are advisory and unprivileged | `prompts/list` and `prompts/get` return static/templated plan text only; they never execute a tool or mint a credential on their own. Every subsequent tool call runs through the normal permission and workspace checks. Prompt arguments are plain strings and are not concatenated into SQL or shell. | `internal/mcp.TestMCPPrompts` |
+| Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read`, with `id-token: write` and `attestations: write` only on the release jobs `binaries` and `docker`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
+| Release artifacts carry SLSA Build Provenance | The release jobs (`binaries` and `docker`) generate provenance with `actions/attest-build-provenance` for the eight FIPS 140-3 binaries and the multi-arch GHCR image, and publish `SHA256SUMS` alongside them. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5 |
 
 ---
 
@@ -170,6 +202,42 @@ All fixes below are present in the v0.10.0 tree and covered by the listed tests.
 | C-18 | I4 | Medium | POA&M CSV cells beginning with `=`, `+`, `-`, or `@` could execute spreadsheet formulas; leading spaces, NBSP, ZWSP, BOM, and control characters bypassed byte-0 checks. | `compliance.sanitizeCSVCell` trims invisible prefixes before checking formula starters and prefixes the original value with `'`. | `internal/compliance.TestRenderPOAMCSVNeutralizesFormulas`, `TestSanitizeCSVCellInvisibleFormulaPrefixes`, `TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip` |
 | C-19 | I5 | High | Collector subprocesses inherited `VULNFROG_*` secrets (including agent and enrollment tokens); Docker/TLS/command reads could grow unbounded; `CollectLogs` had no deadline. | `safeCommandEnv` strips `VULNFROG_*`; `runCommandCapped`, `maxDockerResponseBytes`, `maxTLSCertBytes`, and `MaxFIMFileSize` cap reads; `collectAndShipLogs` wraps collection in a 15-second context. | `internal/collectors.TestSafeCommandEnvStripsVulnfrogSecrets`, `TestRunCommandCappedCapsOutput`, `TestCollectLogsMaxBytesBound`, `TestCollectLogsMaxEventsBound`; timeout is code-inspected |
 
+### 3.5 v0.10.2 hardening additions
+
+**Host tags.** Host tags are posture metadata, so they inherit the same
+workspace and permission boundaries as host records:
+
+- Reads return the merged `host_tags` table combining the agent baseline
+  (reported with snapshots) and server-side overrides. Writes validate keys and
+  values (non-empty key in `[A-Za-z0-9_.:/+-]`, no control characters, bounded
+  length, max 32 tags) in one validator shared by the agent ingest path, REST,
+  CLI, and MCP; agent sync caps excess agent keys so server overrides never fail
+  telemetry ingestion.
+- `PUT/PATCH/DELETE /api/v1/hosts/{id}/tags`, `vulnfrog host tag|untag`, and
+  `set_host_tags` require `hosts:enroll`; a `hosts:read` key can filter (`GET`)
+  but not mutate (`403`). Every mutation writes a `host.tags.update` audit event
+  with actor, transport, resource type/id, and outcome.
+- Repeatable tag filters (AND semantics, key-only matches presence) run inside
+  the workspace-scoped query for `findings` and post-query within the caller's
+  workspace for `hosts`, `overview`, `compliance`, `crypto`, and the MCP read
+  tools, so a filter cannot be used as a cross-tenant probe or existence oracle.
+
+**MCP prompts and tools.** `prompts/list` and `prompts/get` serve four fixed,
+versioned plans (`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`,
+`triage_fleet`). Prompt content is static text plus caller-supplied arguments;
+it never executes a tool, mints a token, or bypasses a permission check. The
+three new tools extend the v0.10.1 32-tool matrix to 35: `get_fleet_overview`
+is read-only (`hosts:read`), `get_agent_install_command` is gated on
+`hosts:enroll` (read-only in default `pair` mode; mints an enrollment token when
+`use_enroll_token: true`), and `set_host_tags` requires `hosts:enroll`.
+
+**Supply chain.** CI and release workflows pin every third-party action to a
+commit SHA, so a moved tag cannot execute new code with release credentials. The
+release jobs (`binaries` and `docker`) have least-privilege permissions and emit
+SLSA Build Provenance attestations for the binaries and the GHCR image, in
+addition to `SHA256SUMS`. Provenance is verifiable offline with
+`gh attestation verify`; the container flow is documented in the README.
+
 ---
 
 ## 4. Code de-duplications and binary size accounting
@@ -189,21 +257,24 @@ All fixes below are present in the v0.10.0 tree and covered by the listed tests.
 Built with the `Makefile` `build-linux` flags: `CGO_ENABLED=0`,
 `GOFIPS140=v1.0.0`, `-trimpath -buildvcs=false -ldflags "-s -w"`.
 
-| Artifact | v0.9.0 baseline | v0.10.0 current | Delta |
+| Artifact | v0.9.0 baseline | v0.10.0 measured | Delta |
 | --- | ---: | ---: | ---: |
 | `vulnfrog-linux-amd64` | 26,206,370 bytes (~24.99 MiB) | 26,325,154 bytes (~25.11 MiB) | +118,784 bytes (+116 KiB) |
 | `vulnfrog-agent-linux-amd64` | 8,630,434 bytes (~8.23 MiB) | 8,675,490 bytes (~8.27 MiB) | +45,056 bytes (+44 KiB) |
 
-The v0.10.0 bytes were measured from `bin/` after `make clean && make build-linux`; the v0.9.0
-bytes are the recorded baseline from commit `850e50c`.
+The v0.10.0 bytes were measured from `bin/` after `make clean && make build-linux`;
+the v0.9.0 bytes are the recorded baseline from commit `850e50c`. The v0.10.2
+release adds the host-tag, prompt, and install-command surfaces; its sizes are
+recorded from the same reproducible `make build-linux` output at release time
+rather than estimated here.
 
 ---
 
 ## 5. Residual risks and known gaps
 
 **G1 — rate limits are per process.** `rateLimiter` keeps buckets in memory.
-Multiple hub replicas behind a load balancer do not share counters; use sticky
-sessions, a shared edge limiter, or a single hub process when strict global
+Multiple server replicas behind a load balancer do not share counters; use sticky
+sessions, a shared edge limiter, or a single server process when strict global
 limits are required.
 
 **G2 — webhook policy allows loopback and private targets by default.**
@@ -211,7 +282,7 @@ limits are required.
 webhooks, while still blocking metadata, link-local, multicast, broadcast, and
 redirect-based bypasses. Operators who need public-only egress should use
 `StrictPublicEgressPolicy` in code or restrict destinations at the network edge;
-there is no hub YAML switch for strict egress yet.
+there is no server YAML switch for strict egress yet.
 
 **G3 — S3 endpoints may use plain HTTP.** `NewS3ParquetStore` accepts `http://`
 for MinIO and local test endpoints. Production deployments should use HTTPS;
@@ -224,6 +295,12 @@ Any new caller must supply a deadline.
 **G5 — upgrade `--insecure` exists.** `vulnfrog-agent upgrade --insecure` skips
 TLS verification for the download. SHA-256 and binary-magic checks still run, but
 the flag is intended only for controlled mirrors with an explicit `--sha256`.
+
+**G6 — tags are labeling, not authorization.** Host tags refine queries but do
+not grant or restrict access. Anyone with the endpoint's read permission can
+filter by any tag, and anyone with `hosts:enroll` can rewrite tags. Do not treat a
+tag such as `env=prod` or `critical=true` as a security boundary; use workspaces
+and RBAC for that.
 
 ---
 
@@ -241,7 +318,7 @@ The most relevant packages for this audit:
 
 - `internal/netutil` — IP parsing, metadata blocking, trusted proxies, egress client.
 - `internal/secret` — masking, merging, URL sanitization.
-- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps.
+- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit.
 - `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap.
 - `internal/store/sqlite` — migrations, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
 - `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets.
@@ -251,5 +328,6 @@ The most relevant packages for this audit:
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
 - `cmd/vulnfrog` — password prompt, version drift, report escaping.
 - `internal/compliance` — POA&M CSV formula neutralization.
-- `internal/mcp` — 32-tool permission matrix, workspace isolation, wakeup token read-only.
+- `internal/mcp` — 35-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
 - `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
+- `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA provenance attestations.

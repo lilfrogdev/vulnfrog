@@ -903,7 +903,7 @@ func prodAPIHost(now time.Time) hostPlan {
 		UptimeSeconds: meta.UptimeSeconds,
 		IPs:           meta.IPs,
 		AgentVersion:  meta.AgentVersion,
-		Tags:          map[string]string{"env": "prod", "role": "api", "region": "eu-central"},
+		Tags:          map[string]string{"env": "prod", "role": "api", "region": "eu-central", "owner": "platform-team", "tier": "web", "compliance": "fedramp_moderate"},
 		Status:        models.HostStatusOnline,
 		CreatedAt:     now.Add(-45 * 24 * time.Hour),
 	}
@@ -1080,7 +1080,7 @@ func prodDBHost(now time.Time) hostPlan {
 		UptimeSeconds: meta.UptimeSeconds,
 		IPs:           meta.IPs,
 		AgentVersion:  meta.AgentVersion,
-		Tags:          map[string]string{"env": "prod", "role": "database", "region": "us-east"},
+		Tags:          map[string]string{"env": "prod", "role": "database", "region": "us-east", "owner": "data-platform", "tier": "critical", "compliance": "pci_dss"},
 		Status:        models.HostStatusOnline,
 		CreatedAt:     now.Add(-63 * 24 * time.Hour),
 	}
@@ -1242,7 +1242,7 @@ func db01Host(now time.Time) hostPlan {
 		UptimeSeconds: meta.UptimeSeconds,
 		IPs:           meta.IPs,
 		AgentVersion:  meta.AgentVersion,
-		Tags:          map[string]string{"env": "prod", "role": "database", "region": "us-gov-east", "tier": "fedramp"},
+		Tags:          map[string]string{"env": "prod", "role": "database", "region": "us-gov-east", "tier": "fedramp", "owner": "data-platform", "compliance": "fedramp_high"},
 		Status:        models.HostStatusOnline,
 		CreatedAt:     now.Add(-120 * 24 * time.Hour),
 	}
@@ -1257,10 +1257,16 @@ func db01Host(now time.Time) hostPlan {
 }
 
 func demoDriftedAgentVersion() string {
-	if version.Version == "0.10.0" {
+	switch version.Version {
+	case "0.10.2":
+		return "0.10.1"
+	case "0.10.1":
+		return "0.10.0"
+	case "0.10.0":
 		return "0.9.0"
+	default:
+		return "0.10.1"
 	}
-	return "0.10.0"
 }
 
 func workerEdgeHost(now time.Time) hostPlan {
@@ -1364,7 +1370,7 @@ func workerEdgeHost(now time.Time) hostPlan {
 		UptimeSeconds: meta.UptimeSeconds,
 		IPs:           meta.IPs,
 		AgentVersion:  meta.AgentVersion,
-		Tags:          map[string]string{"env": "prod", "role": "worker", "region": "us-west"},
+		Tags:          map[string]string{"env": "prod", "role": "worker", "region": "us-west", "owner": "edge-team", "tier": "batch", "compliance": "soc2"},
 		Status:        models.HostStatusOnline,
 		CreatedAt:     now.Add(-45 * 24 * time.Hour),
 	}

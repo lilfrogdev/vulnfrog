@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -10,7 +11,7 @@ import (
 )
 
 type AgentConfig struct {
-	HubURL            string            `yaml:"hub_url"`
+	ServerURL         string            `yaml:"server_url"`
 	AgentToken        string            `yaml:"agent_token"`
 	EnrollmentToken   string            `yaml:"enrollment_token"`
 	Interval          time.Duration     `yaml:"interval"`
@@ -31,9 +32,10 @@ type AgentConfig struct {
 }
 
 type agentYAML struct {
-	AgentConfig `yaml:",inline"`
-	Logs        *agentLogsYAML    `yaml:"logs"`
-	Runtime     *agentRuntimeYAML `yaml:"runtime"`
+	AgentConfig  `yaml:",inline"`
+	LegacyHubURL string            `yaml:"hub_url"`
+	Logs         *agentLogsYAML    `yaml:"logs"`
+	Runtime      *agentRuntimeYAML `yaml:"runtime"`
 }
 
 type agentLogsYAML struct {
@@ -50,7 +52,7 @@ type agentRuntimeYAML struct {
 
 func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
-		HubURL:            "http://127.0.0.1:8080",
+		ServerURL:         "http://127.0.0.1:8080",
 		Interval:          5 * time.Minute,
 		InventoryInterval: 60 * time.Minute,
 		Heartbeat:         60 * time.Second,
@@ -78,11 +80,17 @@ func LoadAgentConfig(path string) (AgentConfig, error) {
 			return cfg, err
 		}
 		if wrapper.Agent != nil {
+			if strings.TrimSpace(wrapper.Agent.LegacyHubURL) != "" {
+				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
+			}
 			mergeAgentYAML(&cfg, *wrapper.Agent)
 		} else {
 			var direct agentYAML
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
 				return cfg, err
+			}
+			if strings.TrimSpace(direct.LegacyHubURL) != "" {
+				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
 			}
 			mergeAgentYAML(&cfg, direct)
 		}
@@ -153,7 +161,7 @@ func expandEnvVarEnd(s string, start int) int {
 }
 
 func expandAgentConfig(cfg *AgentConfig) {
-	cfg.HubURL = ExpandEnvVars(cfg.HubURL)
+	cfg.ServerURL = ExpandEnvVars(cfg.ServerURL)
 	cfg.AgentToken = ExpandEnvVars(cfg.AgentToken)
 	cfg.EnrollmentToken = ExpandEnvVars(cfg.EnrollmentToken)
 	cfg.DockerSocket = ExpandEnvVars(cfg.DockerSocket)
@@ -206,8 +214,8 @@ func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
 }
 
 func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
-	if src.HubURL != "" {
-		dst.HubURL = src.HubURL
+	if src.ServerURL != "" {
+		dst.ServerURL = src.ServerURL
 	}
 	if src.AgentToken != "" {
 		dst.AgentToken = src.AgentToken
@@ -263,8 +271,8 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 }
 
 func applyAgentEnv(cfg *AgentConfig) {
-	if v := os.Getenv("VULNFROG_HUB_URL"); v != "" {
-		cfg.HubURL = v
+	if v := os.Getenv("VULNFROG_SERVER_URL"); v != "" {
+		cfg.ServerURL = v
 	}
 	if v := os.Getenv("VULNFROG_AGENT_TOKEN"); v != "" {
 		cfg.AgentToken = v
@@ -276,6 +284,9 @@ func applyAgentEnv(cfg *AgentConfig) {
 		cfg.EnrollmentToken = v
 	}
 	if v := os.Getenv("VULNFROG_TAGS"); v != "" {
+		mergeAgentTags(cfg, parseAgentTags(v))
+	}
+	if v := os.Getenv("VULNFROG_AGENT_TAGS"); v != "" {
 		mergeAgentTags(cfg, parseAgentTags(v))
 	}
 	if v := os.Getenv("VULNFROG_INTERVAL"); v != "" {
@@ -345,10 +356,7 @@ func parseAgentTags(s string) map[string]string {
 		if entry == "" {
 			continue
 		}
-		key, value, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
+		key, value, _ := strings.Cut(entry, "=")
 		key = strings.TrimSpace(key)
 		if key == "" {
 			continue

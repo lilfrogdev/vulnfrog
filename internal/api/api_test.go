@@ -356,14 +356,14 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 		Token          models.EnrollmentToken `json:"token"`
 		RawToken       string                 `json:"raw_token"`
 		InstallCommand string                 `json:"install_command"`
-		HubURL         string                 `json:"hub_url"`
+		ServerURL      string                 `json:"server_url"`
 	}
 	resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{
 		"label":     "prod",
 		"ttl_hours": 24,
 	}, "", &tokenResp)
 	requireStatus(t, resp, http.StatusCreated)
-	if tokenResp.RawToken == "" || tokenResp.HubURL != "http://hub.test" {
+	if tokenResp.RawToken == "" || tokenResp.ServerURL != "http://hub.test" {
 		t.Fatalf("unexpected enrollment token response: %+v", tokenResp)
 	}
 	if !tokenResp.Token.ExpiresAt.After(time.Now().UTC()) {
@@ -647,7 +647,7 @@ func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("root content type = %q, want application/json", ct)
 	}
-	if discovery.Name != "vulnfrog-hub" || discovery.Mode != "headless" || discovery.Version == "" {
+	if discovery.Name != "vulnfrog-server" || discovery.Mode != "headless" || discovery.Version == "" {
 		t.Fatalf("unexpected discovery document: %+v", discovery)
 	}
 	for _, key := range []string{"health", "api", "mcp", "install"} {
@@ -828,11 +828,14 @@ func TestInstallScriptEndpoint(t *testing.T) {
 		t.Fatalf("unexpected cache control: %q", resp.Header.Get("Cache-Control"))
 	}
 	for _, want := range []string{
-		"DEFAULT_HUB_URL='https://hub.example.com'",
+		"DEFAULT_SERVER_URL='https://hub.example.com'",
 		"DEFAULT_DOWNLOAD_BASE='https://dl.example.com/vulnfrog'",
 		"--enroll",
 		"--enroll-stdin",
 		"--pair",
+		"--server",
+		"server_url:",
+		"--tag",
 		"--enable-logs",
 		"--enable-ebpf",
 		"--fim-path",
@@ -881,9 +884,9 @@ func TestInstallScriptEndpoint(t *testing.T) {
 		t.Fatalf("read derived install script: %v", err)
 	}
 	requireStatus(t, dresp, http.StatusOK)
-	wantHub := "DEFAULT_HUB_URL='https://" + strings.TrimPrefix(dts.URL, "http://") + "'"
-	if !strings.Contains(string(dbody), wantHub) {
-		t.Fatalf("derived hub URL %q missing from script", wantHub)
+	wantServer := "DEFAULT_SERVER_URL='https://" + strings.TrimPrefix(dts.URL, "http://") + "'"
+	if !strings.Contains(string(dbody), wantServer) {
+		t.Fatalf("derived server URL %q missing from script", wantServer)
 	}
 }
 

@@ -88,12 +88,12 @@ func cmdPair(args []string) int {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	configPath := fs.String("config", "", "path to agent config file")
-	hub := fs.String("hub", "", "hub base URL")
+	server := fs.String("server", "", "server base URL")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	timeout := fs.Duration("timeout", 15*time.Minute, "pairing approval timeout")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
 	var tags tagFlags
-	fs.Var(&tags, "tag", "host tag k=v (repeatable)")
+	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -111,13 +111,18 @@ func cmdPair(args []string) int {
 		return 1
 	}
 	set := setFlags(fs)
-	if set["hub"] {
-		cfg.HubURL = *hub
+	if set["server"] {
+		cfg.ServerURL = *server
 	}
 	if set["insecure-skip-tls"] {
 		cfg.InsecureSkipTLS = *insecureSkipTLS
 	}
 	mergeTagFlags(&cfg, &tags)
+	cfg.Tags, err = validatedTags(cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pair: %v\n", err)
+		return 2
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -129,7 +134,7 @@ func cmdPair(args []string) int {
 		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
 		return 1
 	}
-	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
 	start, err := client.PairStart(ctx, pairStartRequest(host, cfg.Tags))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pair start: %v\n", err)
@@ -137,7 +142,7 @@ func cmdPair(args []string) int {
 	}
 
 	fmt.Printf("Pairing code: %s\n", start.PairingCode)
-	fmt.Printf("Approve on hub: vulnfrog enroll approve %s --workspace <workspace>\n", start.PairingCode)
+	fmt.Printf("Approve on server: vulnfrog enroll approve %s --workspace <workspace>\n", start.PairingCode)
 	fmt.Printf("Waiting for approval (expires %s)...\n", start.ExpiresAt.Format(time.RFC3339))
 
 	interval := pairInterval(start.IntervalSeconds)
@@ -163,7 +168,7 @@ func cmdPair(args []string) int {
 			switch {
 			case status == http.StatusOK && (resp.Status == "" || resp.Status == string(models.PairingStatusApproved)):
 				if resp.AgentToken == "" {
-					fmt.Fprintln(os.Stderr, "pair: hub returned an empty agent token")
+					fmt.Fprintln(os.Stderr, "pair: server returned an empty agent token")
 					return 1
 				}
 				if *stateFile != "" {
@@ -253,13 +258,13 @@ func cmdEnroll(args []string) int {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	configPath := fs.String("config", "", "path to agent config file")
-	hub := fs.String("hub", "", "hub base URL")
+	server := fs.String("server", "", "server base URL")
 	enroll := fs.String("enroll", "", "enrollment token")
 	enrollStdin := fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
 	var tags tagFlags
-	fs.Var(&tags, "tag", "host tag k=v (repeatable)")
+	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -273,8 +278,8 @@ func cmdEnroll(args []string) int {
 		return 1
 	}
 	set := setFlags(fs)
-	if set["hub"] {
-		cfg.HubURL = *hub
+	if set["server"] {
+		cfg.ServerURL = *server
 	}
 	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
@@ -292,6 +297,11 @@ func cmdEnroll(args []string) int {
 		cfg.EnrollmentToken = token
 	}
 	mergeTagFlags(&cfg, &tags)
+	cfg.Tags, err = validatedTags(cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+		return 2
+	}
 	if cfg.EnrollmentToken == "" {
 		fmt.Fprintln(os.Stderr, "enroll requires an enrollment token (--enroll, --enroll-stdin, or VULNFROG_ENROLL_TOKEN)")
 		return 1
@@ -305,14 +315,14 @@ func cmdEnroll(args []string) int {
 		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
 		return 1
 	}
-	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
 	resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
 		return 1
 	}
 	if resp.AgentToken == "" {
-		fmt.Fprintln(os.Stderr, "enroll: hub returned an empty agent token")
+		fmt.Fprintln(os.Stderr, "enroll: server returned an empty agent token")
 		return 1
 	}
 	if *stateFile != "" {
@@ -329,7 +339,7 @@ type scanFlagValues struct {
 	configPath   *string
 	jsonOut      *bool
 	submit       *bool
-	hub          *string
+	server       *string
 	token        *string
 	enroll       *string
 	enrollStdin  *bool
@@ -347,8 +357,8 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv := &scanFlagValues{}
 	sv.configPath = fs.String("config", "", "path to agent config file")
 	sv.jsonOut = fs.Bool("json", false, "print collected facts as JSON")
-	sv.submit = fs.Bool("submit", false, "submit the snapshot to the hub")
-	sv.hub = fs.String("hub", "", "hub base URL")
+	sv.submit = fs.Bool("submit", false, "submit the snapshot to the server")
+	sv.server = fs.String("server", "", "server base URL")
 	sv.token = fs.String("token", "", "agent token")
 	sv.enroll = fs.String("enroll", "", "enrollment token")
 	sv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
@@ -358,7 +368,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&sv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
 	fs.Var(&sv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
-	fs.Var(&sv.tags, "tag", "host tag k=v (repeatable)")
+	fs.Var(&sv.tags, "tag", "host tag k=v or k (repeatable)")
 	return fs, sv
 }
 
@@ -377,7 +387,7 @@ func cmdScan(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	overlayFlags(set, &cfg, *sv.hub, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
+	overlayFlags(set, &cfg, *sv.server, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
 	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
 	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
@@ -391,6 +401,11 @@ func cmdScan(args []string) int {
 		cfg.EnrollmentToken = token
 	}
 	mergeTagFlags(&cfg, &sv.tags)
+	cfg.Tags, err = validatedTags(cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "scan: %v\n", err)
+		return 2
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -420,7 +435,7 @@ func cmdScan(args []string) int {
 		return 0
 	}
 
-	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	if client.Token == "" {
 		if cfg.EnrollmentToken == "" {
 			fmt.Fprintln(os.Stderr, "submit requires an agent token (--token or agent_token in config) or --enroll")
@@ -432,7 +447,7 @@ func cmdScan(args []string) int {
 			return 1
 		}
 		if enrolled.AgentToken == "" {
-			fmt.Fprintln(os.Stderr, "enroll: hub returned an empty agent token")
+			fmt.Fprintln(os.Stderr, "enroll: server returned an empty agent token")
 			return 1
 		}
 		client.Token = enrolled.AgentToken
@@ -474,6 +489,11 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	rv.apply(fs, &cfg)
+	cfg.Tags, err = validatedTags(cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return 2
+	}
 	if setFlags(fs)["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
 	}
@@ -499,7 +519,7 @@ func cmdRun(args []string) int {
 
 type runFlagValues struct {
 	configPath        *string
-	hub               *string
+	server            *string
 	token             *string
 	enroll            *string
 	enrollStdin       *bool
@@ -525,7 +545,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	fs.SetOutput(os.Stderr)
 	rv := &runFlagValues{}
 	rv.configPath = fs.String("config", "", "path to agent config file")
-	rv.hub = fs.String("hub", "", "hub base URL")
+	rv.server = fs.String("server", "", "server base URL")
 	rv.token = fs.String("token", "", "agent token")
 	rv.enroll = fs.String("enroll", "", "enrollment token")
 	rv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
@@ -544,14 +564,14 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
 	fs.Var(&rv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
-	fs.Var(&rv.tags, "tag", "host tag k=v (repeatable)")
+	fs.Var(&rv.tags, "tag", "host tag k=v or k (repeatable)")
 	return fs, rv
 }
 
 func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	set := setFlags(fs)
-	if set["hub"] {
-		cfg.HubURL = *rv.hub
+	if set["server"] {
+		cfg.ServerURL = *rv.server
 	}
 	if set["token"] {
 		cfg.AgentToken = *rv.token
@@ -618,7 +638,7 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 }
 
 func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
-	client := NewClient(cfg.HubURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	start := time.Now()
 	logsState := "disabled"
 	if cfg.LogsEnabled {
@@ -630,7 +650,7 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	}
 	defer func() { _ = sensor.Stop() }()
 	sensorStatus := sensor.Status()
-	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s, ebpf %s)", version.Version, cfg.HubURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState, sensorStatus.Mode)
+	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s, ebpf %s)", version.Version, cfg.ServerURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState, sensorStatus.Mode)
 	if sensorStatus.Enabled && !sensorStatus.Active {
 		log.Printf("ebpf sensor inactive: %s", sensorStatus.Reason)
 	}
@@ -772,7 +792,7 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 	if err != nil {
 		return fmt.Errorf("collect host metadata: %w", err)
 	}
-	client := NewClient(cfg.HubURL, "", cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
 	var enrolled EnrollResponse
 	if err := withRetry(ctx, func() error {
 		resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
@@ -785,7 +805,7 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 		return fmt.Errorf("enroll: %w", err)
 	}
 	if enrolled.AgentToken == "" {
-		return errors.New("enroll: hub returned an empty agent token")
+		return errors.New("enroll: server returned an empty agent token")
 	}
 	cfg.AgentToken = enrolled.AgentToken
 	log.Printf("enrolled host %s", enrolled.HostID)
@@ -900,9 +920,9 @@ func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[st
 	}
 }
 
-func overlayFlags(set map[string]bool, cfg *config.AgentConfig, hub, token, enroll, dockerSocket string, fimPaths []string) {
-	if set["hub"] {
-		cfg.HubURL = hub
+func overlayFlags(set map[string]bool, cfg *config.AgentConfig, server, token, enroll, dockerSocket string, fimPaths []string) {
+	if set["server"] {
+		cfg.ServerURL = server
 	}
 	if set["token"] {
 		cfg.AgentToken = token
@@ -965,16 +985,27 @@ func (t *tagFlags) String() string {
 }
 
 func (t *tagFlags) Set(value string) error {
-	key, val, ok := strings.Cut(value, "=")
-	key = strings.TrimSpace(key)
-	if !ok || key == "" {
-		return fmt.Errorf("tag must be k=v: %q", value)
+	tags, err := models.ParseTagPairs([]string{value})
+	if err != nil {
+		return err
 	}
 	if t.values == nil {
 		t.values = map[string]string{}
 	}
-	t.values[key] = strings.TrimSpace(val)
+	for k, v := range tags {
+		t.values[k] = v
+	}
 	return nil
+}
+
+func validatedTags(tags map[string]string) (map[string]string, error) {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	if err := models.ValidateHostTags(tags); err != nil {
+		return nil, fmt.Errorf("invalid tags: %w", err)
+	}
+	return tags, nil
 }
 
 func mergeCanaryPaths(cfg *config.AgentConfig, set map[string]bool, paths []string) {

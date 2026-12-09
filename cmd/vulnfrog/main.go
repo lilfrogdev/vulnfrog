@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -34,11 +33,7 @@ func main() {
 	os.Exit(runBinary(os.Args[0], os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// runBinary routes to the hub entrypoint when invoked through the vulnfrog-hub name.
 func runBinary(argv0 string, args []string, stdout, stderr io.Writer) int {
-	if filepath.Base(argv0) == "vulnfrog-hub" {
-		return runHub(args, stdout, stderr)
-	}
 	return newApp(stdout, stderr).run(args)
 }
 
@@ -92,10 +87,10 @@ func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
 	if err != nil {
 		return nil, CLIConfig{}, err
 	}
-	if strings.TrimSpace(cfg.HubURL) == "" {
-		return nil, cfg, fmt.Errorf("hub URL not configured: run 'vulnfrog login' or set VULNFROG_HUB_URL")
+	if strings.TrimSpace(cfg.ServerURL) == "" {
+		return nil, cfg, fmt.Errorf("server URL not configured: run 'vulnfrog login <server-url>' or set VULNFROG_URL")
 	}
-	if err := validateHubURL(cfg.HubURL); err != nil {
+	if err := validateServerURL(cfg.ServerURL); err != nil {
 		return nil, cfg, err
 	}
 	return newHubClientFromConfig(cfg, path, a.httpClient), cfg, nil
@@ -126,7 +121,7 @@ func (a *cliApp) newParser(name string, g *globalFlags) *flagParser {
 	return &flagParser{
 		fs:        fs,
 		g:         g,
-		url:       fs.String("url", "", "hub URL (default: config file or VULNFROG_HUB_URL)"),
+		url:       fs.String("url", "", "server URL (default: config file or VULNFROG_URL)"),
 		key:       fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
 		workspace: fs.String("workspace", "", "workspace ID (default: config file or VULNFROG_WORKSPACE)"),
 		json:      fs.Bool("json", false, "emit JSON instead of a table"),
@@ -273,9 +268,15 @@ func (a *cliApp) run(args []string) int {
 	cmdArgs := rest[1:]
 	switch command {
 	case "serve":
-		return runHubServe(cmdArgs, a.stdout, a.stderr)
-	case "hub":
-		return runHubCommand(cmdArgs, a.stdout, a.stderr)
+		return runServerServe(cmdArgs, a.stdout, a.stderr)
+	case "server":
+		return runServerCommand(cmdArgs, a.stdout, a.stderr)
+	case "setup":
+		return a.cmdSetup(cmdArgs, g)
+	case "doctor":
+		return a.cmdDoctor(cmdArgs, g)
+	case "completion":
+		return a.cmdCompletion(cmdArgs, g)
 	case "version":
 		return a.cmdVersion(cmdArgs, g)
 	case "login":
@@ -371,13 +372,13 @@ func (a *cliApp) printUsage() {
 	fmt.Fprint(a.stdout, usageText)
 }
 
-const usageText = `vulnfrog - command line client for the VulnFrog hub
+const usageText = `vulnfrog - command line client for the VulnFrog server
 
 Usage:
   vulnfrog [global flags] <command> [flags] [args]
 
 Global flags:
-  --url string        Hub base URL (overrides config and VULNFROG_HUB_URL)
+  --url string        Server base URL (overrides config and VULNFROG_URL)
   --key string        API key (overrides config and VULNFROG_API_KEY)
   --workspace string  Workspace ID (overrides config and VULNFROG_WORKSPACE)
   --json              Emit JSON instead of tables
@@ -385,11 +386,14 @@ Global flags:
 
 Commands:
   Setup
+    setup         Interactive first-run setup
     version       Print CLI version and build info
     login         Sign in with OAuth device flow (or --key for an API key)
     logout        Revoke tokens and clear saved credentials
-    join          Accept a workspace invite and join the hub
-    status        Show hub health and fleet overview
+    join          Accept a workspace invite and join the server
+    status        Show server health and fleet overview
+    doctor        Diagnose configuration and connectivity
+    completion    Print shell completion scripts
 
   Workspace administration
     workspace     List, create, use, or delete workspaces
@@ -398,13 +402,15 @@ Commands:
     invite        Create, list, or revoke invites
 
   Fleet
-    hosts         List hosts
+    hosts         List hosts (repeatable --tag filters)
     host <host>   Show host detail, findings, and attack surface
     host move <host> --to <workspace>
+    host tag <host> k=v [k2=v2 ...]
+    host untag <host> <key> [<key2> ...]
     topology      Show attack surface across the fleet
 
   Findings
-    findings      List findings
+    findings      List findings (repeatable --tag filters)
     finding <id>  Show a finding
     suppress      Suppress a finding
     unsuppress    Remove a suppression
@@ -423,17 +429,17 @@ Commands:
     runtime       Show runtime sensor summary or events
 
   Administration
-    serve         Run the VulnFrog hub server in this process
-    hub           Hub administration (init, key, workspace, auth, version)
-    enroll        Create enrollment tokens or approve host pairings
-                  (create, list, pending, approve, reject)
+    serve         Run the VulnFrog server in this process
+    server        Server administration (init, key, workspace, auth, version)
+    enroll        Create enrollment tokens, approve pairings, or print commands
+                  (create, command, list, pending, approve, reject)
     alert         Manage alert channels and view alert history
     wakeup        Manage agent wakeups and view wakeup history
-    mcp-config    Print MCP client configuration
+    mcp-config    Print or write MCP client configuration
     report        Generate a fleet report
 
 Environment:
-  VULNFROG_HUB_URL     Hub base URL
+  VULNFROG_URL         Server base URL
   VULNFROG_API_KEY     API key (overrides saved OAuth tokens)
   VULNFROG_WORKSPACE   Workspace ID
   NO_COLOR             Disable colored output

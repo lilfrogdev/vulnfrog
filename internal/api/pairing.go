@@ -51,6 +51,10 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if err := models.ValidateHostTags(req.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	hostname := strings.TrimSpace(req.Hostname)
 	if hostname == "" {
 		writeError(w, http.StatusBadRequest, "hostname is required")

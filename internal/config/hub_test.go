@@ -10,7 +10,7 @@ import (
 
 func writeHubYAML(t *testing.T, body string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "hub.yaml")
+	path := filepath.Join(t.TempDir(), "server.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +20,7 @@ func writeHubYAML(t *testing.T, body string) string {
 func TestLoadHubConfigOfflineFields(t *testing.T) {
 	cases := map[string]string{
 		"wrapped": `
-hub:
+server:
   offline_bundle_path: "/srv/bundles/vulnfrog.tar.gz"
   airgap_mode: true
 `,
@@ -93,7 +93,7 @@ func TestLoadHubConfigLogStoreDefaults(t *testing.T) {
 func TestLoadHubConfigLogStoreYAML(t *testing.T) {
 	cases := map[string]string{
 		"wrapped": `
-hub:
+server:
   log_store:
     driver: "s3"
     dir: "/var/log/vulnfrog"
@@ -220,9 +220,9 @@ func TestLoadHubConfigLogStoreEnvRetentionZero(t *testing.T) {
 }
 
 func TestLoadHubConfigMalformedWrapperErrors(t *testing.T) {
-	path := writeHubYAML(t, "hub:\n  airgap_mode: \"not-a-bool\"\n")
+	path := writeHubYAML(t, "server:\n  airgap_mode: \"not-a-bool\"\n")
 	if _, err := LoadHubConfig(path); err == nil {
-		t.Fatal("malformed hub YAML should return an error instead of falling back")
+		t.Fatal("malformed server YAML should return an error instead of falling back")
 	}
 }
 
@@ -232,7 +232,7 @@ func TestLoadHubConfigDeclarativeEnvExpansion(t *testing.T) {
 
 	cases := map[string]string{
 		"nested": `
-hub:
+server:
   session_secret: "${VULNFROG_TEST_HUB_SECRET}"
   declarative:
     alert_channels:
@@ -243,7 +243,7 @@ hub:
           fallback: "${VULNFROG_TEST_MISSING:-default-token}"
 `,
 		"top_level": `
-hub:
+server:
   session_secret: "${VULNFROG_TEST_HUB_SECRET}"
 declarative:
   alert_channels:
@@ -338,7 +338,7 @@ func TestLoadHubConfigRateLimitPartialYAML(t *testing.T) {
 	clearRateLimitEnv(t)
 
 	body := `
-hub:
+server:
   rate_limit:
     enabled: false
     trusted_proxies: ["10.0.0.0/8", "loopback"]
@@ -402,5 +402,12 @@ func TestLoadHubConfigRateLimitEnv(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.RateLimit, want) {
 		t.Fatalf("RateLimit = %+v, want %+v", cfg.RateLimit, want)
+	}
+}
+
+func TestLoadHubConfigRejectsRemovedHubSection(t *testing.T) {
+	path := writeHubYAML(t, "hub:\n  listen_addr: \":8080\"\n")
+	if _, err := LoadHubConfig(path); err == nil {
+		t.Fatal("expected error for removed top-level hub: section")
 	}
 }

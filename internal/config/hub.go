@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -138,14 +139,18 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			return cfg, err
 		}
 		var wrapper struct {
-			Hub         *hubYAML           `yaml:"hub"`
+			Server      *hubYAML           `yaml:"server"`
+			LegacyHub   *yaml.Node         `yaml:"hub"`
 			Declarative *DeclarativeConfig `yaml:"declarative"`
 		}
 		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
 			return cfg, err
 		}
-		if wrapper.Hub != nil {
-			mergeHubYAML(&cfg, *wrapper.Hub)
+		if wrapper.LegacyHub != nil && wrapper.Server == nil {
+			return cfg, errors.New("config uses removed top-level 'hub:' section; rename it to 'server:'")
+		}
+		if wrapper.Server != nil {
+			mergeHubYAML(&cfg, *wrapper.Server)
 			if declarativeEmpty(cfg.Declarative) && wrapper.Declarative != nil {
 				cfg.Declarative = *wrapper.Declarative
 			}

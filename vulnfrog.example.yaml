@@ -1,11 +1,11 @@
-# Copy to /etc/vulnfrog/hub.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.1 ships vulnfrog (CLI + serve/hub) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.2 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
 
-hub:
+server:
   listen_addr: ":8080"
   base_url: "https://vulnfrog.example.com"
   db_path: "/var/lib/vulnfrog/vulnfrog.db"
   session_secret: ""  # set via openssl rand -hex 32 in production
-  admin_email: ""     # set via headless bootstrap: vulnfrog hub init --email
+  admin_email: ""     # set via headless bootstrap: vulnfrog server init --email
   admin_password: ""
   demo: false
   cookie_secure: true
@@ -145,7 +145,7 @@ hub:
           secret: "${HERMES_WEBHOOK_SECRET}"
 
 agent:
-  hub_url: "https://vulnfrog.example.com"
+  server_url: "https://vulnfrog.example.com"
   agent_token: ""        # normally persisted under /var/lib/vulnfrog-agent/agent.token
   # Mode B enrollment: pass the one-time token via VULNFROG_ENROLL_TOKEN / --enroll-stdin instead of writing it here.
   enrollment_token: ""
@@ -158,7 +158,7 @@ agent:
   tls_endpoints:
     - "vulnfrog.example.com:443"
   docker_socket: "/var/run/docker.sock"
-  tags:                  # or VULNFROG_TAGS="role=web,env=production" / --tag role=web
+  tags:                  # or VULNFROG_AGENT_TAGS="role=web,env=production" / --tag role=web
     role: "web"
     env: "production"
   insecure_skip_tls: false

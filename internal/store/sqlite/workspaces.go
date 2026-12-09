@@ -167,7 +167,7 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET workspace_id = ? WHERE workspace_id = ? AND id = ?`, toWorkspaceID, fromWorkspaceID, hostID); err != nil {
 		return err
 	}
-	for _, table := range []string{"snapshots", "findings", "drift_events", "inventory_packages", "inventory_containers", "inventory_services", "alert_events"} {
+	for _, table := range []string{"snapshots", "findings", "drift_events", "inventory_packages", "inventory_containers", "inventory_services", "alert_events", "host_tags"} {
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET workspace_id = ? WHERE workspace_id = ? AND host_id = ?`, toWorkspaceID, fromWorkspaceID, hostID); err != nil {
 			return err
 		}

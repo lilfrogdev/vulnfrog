@@ -1,0 +1,27 @@
+services:
+  vulnfrog:
+    image: ghcr.io/lilfrogdev/vulnfrog:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - "vulnfrog-data:/data"
+      # - "./server.yaml:/data/server.yaml:ro"
+    # command: ["--config", "/data/server.yaml"]
+    environment:
+      VULNFROG_LISTEN_ADDR: ":8080"
+      VULNFROG_BASE_URL: "${VULNFROG_BASE_URL:-http://localhost:8080}"
+      VULNFROG_DB_PATH: "/data/vulnfrog.db"
+      VULNFROG_SESSION_SECRET: "${VULNFROG_SESSION_SECRET:?set VULNFROG_SESSION_SECRET (openssl rand -hex 32)}"
+      # Set true behind an HTTPS reverse proxy.
+      VULNFROG_COOKIE_SECURE: "${VULNFROG_COOKIE_SECURE:-false}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+
+volumes:
+  vulnfrog-data: {}

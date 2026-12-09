@@ -285,36 +285,36 @@ func TestExpandEnvVars(t *testing.T) {
 }
 
 func TestLoadAgentConfigExpandsEnvInYAML(t *testing.T) {
-	t.Setenv("VULNFROG_EXPAND_HUB", "https://hub.example")
+	t.Setenv("VULNFROG_EXPAND_SERVER", "https://server.example")
 	t.Setenv("VULNFROG_EXPAND_ROOT", "/opt")
 	t.Setenv("VULNFROG_EXPAND_EMPTY_TAG", "")
 
 	body := `
 agent:
-  hub_url: "${VULNFROG_EXPAND_HUB}"
+  server_url: "${VULNFROG_EXPAND_SERVER}"
   fim_paths:
     - "${VULNFROG_EXPAND_ROOT:-/etc}/**/*.conf"
-    - "$${VULNFROG_EXPAND_HUB}"
+    - "$${VULNFROG_EXPAND_SERVER}"
   tags:
     env: "${VULNFROG_EXPAND_EMPTY_TAG:-prod}"
-    hub: "${VULNFROG_EXPAND_HUB}"
+    server: "${VULNFROG_EXPAND_SERVER}"
 `
 	cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HubURL != "https://hub.example" {
-		t.Errorf("HubURL = %q, want expanded value", cfg.HubURL)
+	if cfg.ServerURL != "https://server.example" {
+		t.Errorf("ServerURL = %q, want expanded value", cfg.ServerURL)
 	}
-	wantPaths := []string{"/opt/**/*.conf", "${VULNFROG_EXPAND_HUB}"}
+	wantPaths := []string{"/opt/**/*.conf", "${VULNFROG_EXPAND_SERVER}"}
 	if !reflect.DeepEqual(cfg.FIMPaths, wantPaths) {
 		t.Errorf("FIMPaths = %v, want %v", cfg.FIMPaths, wantPaths)
 	}
 	if cfg.Tags["env"] != "prod" {
 		t.Errorf("Tags[env] = %q, want prod", cfg.Tags["env"])
 	}
-	if cfg.Tags["hub"] != "https://hub.example" {
-		t.Errorf("Tags[hub] = %q, want expanded value", cfg.Tags["hub"])
+	if cfg.Tags["server"] != "https://server.example" {
+		t.Errorf("Tags[server] = %q, want expanded value", cfg.Tags["server"])
 	}
 }
 
@@ -350,7 +350,58 @@ func TestLoadAgentConfigTagsEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"region": "eu", "env": "prod", "role": "web"}
+	want := map[string]string{"region": "eu", "env": "prod", "role": "web", "broken": ""}
+	if !reflect.DeepEqual(cfg.Tags, want) {
+		t.Errorf("Tags = %v, want %v", cfg.Tags, want)
+	}
+}
+
+func TestLoadAgentConfigServerURLEnv(t *testing.T) {
+	t.Setenv("VULNFROG_SERVER_URL", "https://server.example")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "server_url: \"https://yaml.example\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ServerURL != "https://server.example" {
+		t.Errorf("ServerURL = %q, want env override", cfg.ServerURL)
+	}
+}
+
+func TestLoadAgentConfigIgnoresLegacyHubURLEnv(t *testing.T) {
+	t.Setenv("VULNFROG_HUB_URL", "https://legacy.example")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ServerURL != "http://127.0.0.1:8080" {
+		t.Errorf("ServerURL = %q, want default; legacy VULNFROG_HUB_URL must be ignored", cfg.ServerURL)
+	}
+}
+
+func TestLoadAgentConfigAgentTagsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_AGENT_TAGS", " env = prod ,role=web,pci,tier=,=empty,,")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "tags:\n  region: eu\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"region": "eu", "env": "prod", "role": "web", "pci": "", "tier": ""}
+	if !reflect.DeepEqual(cfg.Tags, want) {
+		t.Errorf("Tags = %v, want %v", cfg.Tags, want)
+	}
+}
+
+func TestLoadAgentConfigAgentTagsEnvOverridesTagsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_TAGS", "env=staging,role=db")
+	t.Setenv("VULNFROG_AGENT_TAGS", "env=prod,pci")
+
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"env": "prod", "role": "db", "pci": ""}
 	if !reflect.DeepEqual(cfg.Tags, want) {
 		t.Errorf("Tags = %v, want %v", cfg.Tags, want)
 	}
@@ -464,5 +515,18 @@ func TestLoadAgentConfigCanaryPathsEnvOverride(t *testing.T) {
 	want := []string{"/etc/passwd", "/var/www/web.config"}
 	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
 		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
+	}
+}
+
+func TestLoadAgentConfigRejectsRemovedHubURLKey(t *testing.T) {
+	for name, body := range map[string]string{
+		"direct":  "hub_url: https://frog.example.com\n",
+		"wrapped": "agent:\n  hub_url: https://frog.example.com\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadAgentConfig(writeAgentYAML(t, body)); err == nil {
+				t.Fatal("expected error for removed hub_url key")
+			}
+		})
 	}
 }

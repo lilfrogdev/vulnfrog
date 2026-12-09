@@ -1,0 +1,712 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type setupOptions struct {
+	Mode           string
+	NonInteractive bool
+	Dir            string
+	BaseURL        string
+	Listen         string
+	DBPath         string
+	Email          string
+	Password       string
+	Systemd        bool
+	Force          bool
+}
+
+type setupResult struct {
+	Mode      string   `json:"mode"`
+	Dir       string   `json:"dir"`
+	BaseURL   string   `json:"base_url"`
+	Files     []string `json:"files"`
+	NextSteps []string `json:"next_steps"`
+}
+
+func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
+	p := a.newParser("setup", &g)
+	mode := p.fs.String("mode", "", "deployment mode: local, remote, or docker")
+	nonInteractive := p.fs.Bool("non-interactive", false, "do not prompt; use flags and defaults")
+	dir := p.fs.String("dir", "", "output directory")
+	baseURL := p.fs.String("base-url", "", "public server URL")
+	listen := p.fs.String("listen", "", "listen address")
+	dbPath := p.fs.String("db", "", "SQLite database path")
+	email := p.fs.String("email", "", "bootstrap admin email")
+	password := p.fs.String("password", "", "bootstrap admin password")
+	systemd := p.fs.Bool("systemd", false, "local mode: also write vulnfrog-server.service")
+	force := p.fs.Bool("force", false, "overwrite existing files")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("setup takes no arguments")
+	}
+
+	opts := setupOptions{
+		Mode:           strings.ToLower(strings.TrimSpace(*mode)),
+		NonInteractive: *nonInteractive,
+		Dir:            strings.TrimSpace(*dir),
+		BaseURL:        strings.TrimSpace(*baseURL),
+		Listen:         strings.TrimSpace(*listen),
+		DBPath:         strings.TrimSpace(*dbPath),
+		Email:          strings.TrimSpace(*email),
+		Password:       *password,
+		Systemd:        *systemd,
+		Force:          *force,
+	}
+	if opts.Mode != "" && !validSetupMode(opts.Mode) {
+		return a.usagef("invalid --mode %q (use local, remote, or docker)", *mode)
+	}
+	if !opts.NonInteractive {
+		if err := a.setupWizard(&opts, g); err != nil {
+			return a.errf("%v", err)
+		}
+	}
+	if opts.Mode == "" {
+		opts.Mode = "local"
+	}
+	applySetupDefaults(&opts)
+	if err := validateServerURL(opts.BaseURL); err != nil {
+		return a.usagef("%v", err)
+	}
+
+	dirAbs, err := filepath.Abs(opts.Dir)
+	if err != nil {
+		return a.errf("resolve output directory: %v", err)
+	}
+	if opts.Mode == "local" && opts.Systemd {
+		dbAbs, err := filepath.Abs(opts.DBPath)
+		if err != nil {
+			return a.errf("resolve database path: %v", err)
+		}
+		opts.DBPath = dbAbs
+	}
+	if err := os.MkdirAll(dirAbs, 0o750); err != nil {
+		return a.errf("create output directory: %v", err)
+	}
+	serverPath := filepath.Join(opts.Dir, "server.yaml")
+	if !opts.Force {
+		for _, path := range plannedSetupFiles(opts) {
+			if _, err := os.Stat(path); err == nil {
+				return a.errf("%s already exists (use --force to overwrite)", path)
+			}
+		}
+	}
+
+	secret, err := generateSessionSecret()
+	if err != nil {
+		return a.errf("generate session secret: %v", err)
+	}
+
+	result := setupResult{Mode: opts.Mode, Dir: opts.Dir, BaseURL: opts.BaseURL}
+	sessionYAML, err := renderSetupServerYAML(opts, secret)
+	if err != nil {
+		return a.errf("render %s: %v", serverPath, err)
+	}
+	if err := writeSetupFile(serverPath, sessionYAML, 0o600); err != nil {
+		return a.errf("write %s: %v", serverPath, err)
+	}
+	result.Files = append(result.Files, serverPath)
+
+	switch opts.Mode {
+	case "local":
+		return a.setupLocal(opts, g, serverPath, dirAbs, result)
+	case "remote":
+		return a.setupRemote(opts, g, secret, result)
+	case "docker":
+		return a.setupDocker(opts, g, secret, result)
+	default:
+		return a.usagef("invalid --mode %q (use local, remote, or docker)", opts.Mode)
+	}
+}
+
+func validSetupMode(mode string) bool {
+	switch mode {
+	case "local", "remote", "docker":
+		return true
+	default:
+		return false
+	}
+}
+
+type setupModeDefaults struct {
+	Dir     string
+	BaseURL string
+	Listen  string
+	DBPath  string
+}
+
+func setupDefaultsFor(mode string) setupModeDefaults {
+	switch mode {
+	case "remote":
+		return setupModeDefaults{
+			Dir:     "./vulnfrog-deploy",
+			BaseURL: "https://vulnfrog.example.com",
+			Listen:  ":8080",
+			DBPath:  "/var/lib/vulnfrog/vulnfrog.db",
+		}
+	case "docker":
+		return setupModeDefaults{
+			Dir:     "./vulnfrog-docker",
+			BaseURL: "http://127.0.0.1:8080",
+			Listen:  ":8080",
+			DBPath:  "/data/vulnfrog.db",
+		}
+	default:
+		return setupModeDefaults{
+			Dir:     "./vulnfrog-local",
+			BaseURL: "http://127.0.0.1:8080",
+			Listen:  "127.0.0.1:8080",
+		}
+	}
+}
+
+func applySetupDefaults(opts *setupOptions) {
+	d := setupDefaultsFor(opts.Mode)
+	if opts.Dir == "" {
+		opts.Dir = d.Dir
+	}
+	if opts.BaseURL == "" {
+		opts.BaseURL = d.BaseURL
+	}
+	if opts.Listen == "" {
+		opts.Listen = d.Listen
+	}
+	if opts.DBPath == "" {
+		if opts.Mode == "local" {
+			opts.DBPath = filepath.Join(opts.Dir, "vulnfrog.db")
+		} else {
+			opts.DBPath = d.DBPath
+		}
+	}
+	if opts.Email == "" {
+		opts.Email = "admin@vulnfrog.local"
+	}
+}
+
+func (a *cliApp) setupWizard(opts *setupOptions, g globalFlags) error {
+	out := io.Writer(a.stdout)
+	if g.JSON {
+		out = a.stderr
+	}
+	scanner := bufio.NewScanner(a.stdin)
+	ask := func(label, def string) (string, error) {
+		suffix := ""
+		if def != "" {
+			suffix = " [" + def + "]"
+		}
+		if _, err := fmt.Fprintf(out, "%s%s: ", label, suffix); err != nil {
+			return "", err
+		}
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("setup aborted: no input")
+		}
+		value := strings.TrimSpace(scanner.Text())
+		if value == "" {
+			return def, nil
+		}
+		return value, nil
+	}
+
+	defMode := opts.Mode
+	if defMode == "" {
+		defMode = "local"
+	}
+	for {
+		mode, err := ask("Deployment mode (local/remote/docker)", defMode)
+		if err != nil {
+			return err
+		}
+		mode = strings.ToLower(mode)
+		if validSetupMode(mode) {
+			opts.Mode = mode
+			break
+		}
+		if _, err := fmt.Fprintf(out, "  invalid mode %q; choose local, remote, or docker\n", mode); err != nil {
+			return err
+		}
+	}
+
+	d := setupDefaultsFor(opts.Mode)
+	defDir := opts.Dir
+	if defDir == "" {
+		defDir = d.Dir
+	}
+	defURL := opts.BaseURL
+	if defURL == "" {
+		defURL = d.BaseURL
+	}
+	defEmail := opts.Email
+	if defEmail == "" {
+		defEmail = "admin@vulnfrog.local"
+	}
+
+	value, err := ask("Public base URL", defURL)
+	if err != nil {
+		return err
+	}
+	opts.BaseURL = value
+
+	value, err = ask("Output directory", defDir)
+	if err != nil {
+		return err
+	}
+	opts.Dir = value
+
+	value, err = ask("Admin email", defEmail)
+	if err != nil {
+		return err
+	}
+	opts.Email = value
+
+	if opts.Mode == "local" {
+		def := "N"
+		if opts.Systemd {
+			def = "y"
+		}
+		answer, err := ask("Install a systemd unit file? (y/N)", def)
+		if err != nil {
+			return err
+		}
+		opts.Systemd = strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes")
+	}
+	return nil
+}
+
+func generateSessionSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+type setupServerYAML struct {
+	Server setupServerSection `yaml:"server"`
+}
+
+type setupServerSection struct {
+	ListenAddr    string `yaml:"listen_addr"`
+	BaseURL       string `yaml:"base_url"`
+	DBPath        string `yaml:"db_path"`
+	SessionSecret string `yaml:"session_secret"`
+	CookieSecure  bool   `yaml:"cookie_secure"`
+}
+
+func renderSetupServerYAML(opts setupOptions, secret string) (string, error) {
+	doc := setupServerYAML{Server: setupServerSection{
+		ListenAddr:    opts.Listen,
+		BaseURL:       opts.BaseURL,
+		DBPath:        opts.DBPath,
+		SessionSecret: secret,
+		CookieSecure:  strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://"),
+	}}
+	data, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func writeSetupFile(path, content string, mode os.FileMode) error {
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs string, result setupResult) int {
+	if opts.Systemd {
+		unitPath := filepath.Join(opts.Dir, "vulnfrog-server.service")
+		if err := writeSetupFile(unitPath, localSystemdUnit(dirAbs, serverPath, opts.DBPath), 0o644); err != nil {
+			return a.errf("write %s: %v", unitPath, err)
+		}
+		result.Files = append(result.Files, unitPath)
+	}
+
+	initArgs := []string{
+		"--config", serverPath,
+		"--db", opts.DBPath,
+		"--base-url", opts.BaseURL,
+		"--email", opts.Email,
+	}
+	if opts.Password != "" {
+		initArgs = append(initArgs, "--password", opts.Password)
+	}
+	var initOut, initErr strings.Builder
+	initCode := runInitWithInput(initArgs, strings.NewReader(""), &initOut, &initErr)
+	if initCode != 0 {
+		fmt.Fprint(a.stderr, initErr.String())
+		fmt.Fprint(a.stderr, initOut.String())
+		return initCode
+	}
+
+	nextSteps := []string{
+		fmt.Sprintf("vulnfrog serve --config %s", serverPath),
+		fmt.Sprintf("vulnfrog login %s", opts.BaseURL),
+		"vulnfrog doctor",
+	}
+	if opts.Systemd {
+		nextSteps = append([]string{
+			fmt.Sprintf("sudo cp %s /etc/systemd/system/vulnfrog-server.service", filepath.Join(opts.Dir, "vulnfrog-server.service")),
+			"sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-server",
+		}, nextSteps...)
+	}
+	result.NextSteps = nextSteps
+
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, result); err != nil {
+			return a.errf("%v", err)
+		}
+		fmt.Fprint(a.stderr, initOut.String())
+		return 0
+	}
+
+	fmt.Fprint(a.stdout, initOut.String())
+	printSetupSummary(a.stdout, result)
+	return 0
+}
+
+func (a *cliApp) setupRemote(opts setupOptions, g globalFlags, secret string, result setupResult) int {
+	composePath := filepath.Join(opts.Dir, "docker-compose.yml")
+	if err := writeSetupFile(composePath, remoteComposeFile(opts.BaseURL), 0o644); err != nil {
+		return a.errf("write %s: %v", composePath, err)
+	}
+	unitPath := filepath.Join(opts.Dir, "vulnfrog-server.service")
+	if err := writeSetupFile(unitPath, remoteSystemdUnit(), 0o644); err != nil {
+		return a.errf("write %s: %v", unitPath, err)
+	}
+	envPath := filepath.Join(opts.Dir, ".env")
+	if err := writeSetupFile(envPath, setupEnvFile(opts, secret), 0o600); err != nil {
+		return a.errf("write %s: %v", envPath, err)
+	}
+	result.Files = append(result.Files, composePath, unitPath, envPath)
+
+	serverYAML := filepath.Join(opts.Dir, "server.yaml")
+	nextSteps := []string{
+		fmt.Sprintf("scp -r %s ops@vps:/tmp/vulnfrog-deploy", opts.Dir),
+		"curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh | sudo sh -s -- --dir /usr/local/bin",
+		"sudo useradd --system --home /var/lib/vulnfrog --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true",
+		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 /var/lib/vulnfrog && sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog && sudo install -o root -g vulnfrog -m 0640 /tmp/vulnfrog-deploy/server.yaml /etc/vulnfrog/server.yaml",
+		fmt.Sprintf("sudo -u vulnfrog /usr/local/bin/vulnfrog server init --config /etc/vulnfrog/server.yaml --email %s", opts.Email),
+		"sudo cp /tmp/vulnfrog-deploy/vulnfrog-server.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-server",
+		fmt.Sprintf("vulnfrog login %s", opts.BaseURL),
+		"vulnfrog mcp-config --write",
+		"vulnfrog doctor",
+	}
+	result.NextSteps = nextSteps
+
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, result); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	printSetupSummary(a.stdout, result)
+	fmt.Fprintln(a.stdout, "Remote deploy bundle (no local database was created)")
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintln(a.stdout, "Copy the bundle to your VPS and bootstrap it there:")
+	for i, step := range nextSteps {
+		fmt.Fprintf(a.stdout, "  %d. %s\n", i+1, step)
+	}
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintf(a.stdout, "Or run it with Docker on the VPS (from the copied bundle):\n")
+	fmt.Fprintf(a.stdout, "  cd /tmp/vulnfrog-deploy && docker compose up -d\n")
+	fmt.Fprintf(a.stdout, "  docker compose run --rm --entrypoint /vulnfrog vulnfrog server init --db /data/vulnfrog.db --email %s\n", opts.Email)
+	fmt.Fprintf(a.stdout, "\nServer config: %s\n", serverYAML)
+	return 0
+}
+
+func (a *cliApp) setupDocker(opts setupOptions, g globalFlags, secret string, result setupResult) int {
+	dataDir := filepath.Join(opts.Dir, "data")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		return a.errf("create data directory: %v", err)
+	}
+	composePath := filepath.Join(opts.Dir, "docker-compose.yml")
+	if err := writeSetupFile(composePath, dockerComposeFile(), 0o644); err != nil {
+		return a.errf("write %s: %v", composePath, err)
+	}
+	envPath := filepath.Join(opts.Dir, ".env")
+	if err := writeSetupFile(envPath, setupEnvFile(opts, secret), 0o600); err != nil {
+		return a.errf("write %s: %v", envPath, err)
+	}
+	result.Files = append(result.Files, composePath, envPath)
+
+	nextSteps := []string{
+		fmt.Sprintf("cd %s", opts.Dir),
+		"sudo chown -R 65532:65532 data server.yaml",
+		fmt.Sprintf("docker compose run --rm --entrypoint /vulnfrog vulnfrog server init --config /data/server.yaml --email %s", opts.Email),
+		"docker compose up -d",
+		fmt.Sprintf("vulnfrog login %s", opts.BaseURL),
+		"vulnfrog doctor",
+	}
+	result.NextSteps = nextSteps
+
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, result); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+
+	printSetupSummary(a.stdout, result)
+	fmt.Fprintln(a.stdout, "Docker deploy bundle")
+	fmt.Fprintln(a.stdout)
+	for i, step := range nextSteps {
+		fmt.Fprintf(a.stdout, "  %d. %s\n", i+1, step)
+	}
+	return 0
+}
+
+func printSetupSummary(w io.Writer, result setupResult) {
+	fmt.Fprintf(w, "Vulnfrog setup complete (mode: %s)\n", result.Mode)
+	fmt.Fprintf(w, "  directory: %s\n", result.Dir)
+	fmt.Fprintf(w, "  base URL:  %s\n", result.BaseURL)
+	fmt.Fprintln(w, "  files:")
+	for _, file := range result.Files {
+		fmt.Fprintf(w, "    - %s\n", file)
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Next steps:")
+	for i, step := range result.NextSteps {
+		fmt.Fprintf(w, "  %d. %s\n", i+1, step)
+	}
+	fmt.Fprintln(w)
+}
+
+func setupEnvFile(opts setupOptions, secret string) string {
+	cookieSecure := strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://")
+	return fmt.Sprintf("VULNFROG_SESSION_SECRET=%s\nVULNFROG_BASE_URL=%s\nVULNFROG_COOKIE_SECURE=%t\n", secret, opts.BaseURL, cookieSecure)
+}
+
+func plannedSetupFiles(opts setupOptions) []string {
+	files := []string{filepath.Join(opts.Dir, "server.yaml")}
+	switch opts.Mode {
+	case "local":
+		if opts.Systemd {
+			files = append(files, filepath.Join(opts.Dir, "vulnfrog-server.service"))
+		}
+	case "remote":
+		files = append(files,
+			filepath.Join(opts.Dir, "docker-compose.yml"),
+			filepath.Join(opts.Dir, "vulnfrog-server.service"),
+			filepath.Join(opts.Dir, ".env"),
+		)
+	case "docker":
+		files = append(files,
+			filepath.Join(opts.Dir, "docker-compose.yml"),
+			filepath.Join(opts.Dir, ".env"),
+		)
+	}
+	return files
+}
+
+func systemdQuotePath(p string) string {
+	if !strings.ContainsAny(p, " \t\"\\") {
+		return p
+	}
+	escaped := strings.ReplaceAll(p, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `"` + escaped + `"`
+}
+
+func isHomePath(p string) bool {
+	clean := filepath.Clean(p)
+	for _, prefix := range []string{"/home", "/root", "/Users"} {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = filepath.Clean(home)
+		if clean == home || strings.HasPrefix(clean, home+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func localSystemdUnit(dirAbs, serverPath, dbPathAbs string) string {
+	absServer, err := filepath.Abs(serverPath)
+	if err != nil {
+		absServer = serverPath
+	}
+	dbDir := dirAbs
+	if dbPathAbs != "" {
+		if absDB, err := filepath.Abs(dbPathAbs); err == nil {
+			dbDir = filepath.Dir(absDB)
+		}
+	}
+	rwPaths := []string{systemdQuotePath(dirAbs)}
+	if dbDir != dirAbs {
+		rwPaths = append(rwPaths, systemdQuotePath(dbDir))
+	}
+	userLines := ""
+	if cur, err := user.Current(); err == nil && cur.Username != "" {
+		userLines = "User=" + cur.Username + "\n"
+		if grp, err := user.LookupGroupId(cur.Gid); err == nil && grp.Name != "" {
+			userLines += "Group=" + grp.Name + "\n"
+		}
+	}
+	protectHome := "ProtectHome=true"
+	if isHomePath(dirAbs) || isHomePath(dbDir) {
+		protectHome = "ProtectHome=false"
+	}
+	return fmt.Sprintf(`[Unit]
+Description=Vulnfrog server
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+%sWorkingDirectory=%s
+ExecStart=/usr/local/bin/vulnfrog serve --config %s
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+%s
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=%s
+
+[Install]
+WantedBy=multi-user.target
+`, userLines, systemdQuotePath(dirAbs), systemdQuotePath(absServer), protectHome, strings.Join(rwPaths, " "))
+}
+
+func remoteSystemdUnit() string {
+	return `[Unit]
+Description=Vulnfrog server
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vulnfrog
+Group=vulnfrog
+WorkingDirectory=/var/lib/vulnfrog
+ExecStart=/usr/local/bin/vulnfrog serve --config /etc/vulnfrog/server.yaml
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+StateDirectory=vulnfrog
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+`
+}
+
+func remoteComposeFile(baseURL string) string {
+	return fmt.Sprintf(`services:
+  vulnfrog:
+    image: ghcr.io/lilfrogdev/vulnfrog:latest
+    restart: unless-stopped
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - "vulnfrog-data:/data"
+    environment:
+      VULNFROG_LISTEN_ADDR: ":8080"
+      VULNFROG_BASE_URL: "${VULNFROG_BASE_URL:-%s}"
+      VULNFROG_DB_PATH: "/data/vulnfrog.db"
+      VULNFROG_SESSION_SECRET: "${VULNFROG_SESSION_SECRET:?set VULNFROG_SESSION_SECRET in .env}"
+      VULNFROG_COOKIE_SECURE: "${VULNFROG_COOKIE_SECURE:-true}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+
+volumes:
+  vulnfrog-data: {}
+`, baseURL)
+}
+
+func dockerComposeFile() string {
+	return `services:
+  vulnfrog:
+    image: ghcr.io/lilfrogdev/vulnfrog:latest
+    restart: unless-stopped
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - "./data:/data"
+      - "./server.yaml:/data/server.yaml:ro"
+    entrypoint: ["/vulnfrog"]
+    command: ["serve", "--config", "/data/server.yaml"]
+    environment:
+      VULNFROG_SESSION_SECRET: "${VULNFROG_SESSION_SECRET:?set VULNFROG_SESSION_SECRET in .env}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+`
+}

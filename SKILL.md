@@ -1,12 +1,12 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog security hub over Streamable HTTP MCP with OAuth 2.1 or a scoped API key. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes, read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1 or a scoped API key, using the built-in onboarding prompts and host asset tags. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes, read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
 
-Vulnfrog is a self-hosted Linux server security posture hub with OAuth 2.1 and
-multi-workspace RBAC. Monitored hosts run a
+Vulnfrog is a self-hosted Linux server security posture platform with OAuth 2.1
+and multi-workspace RBAC. Monitored hosts run a
 read-only `vulnfrog-agent` that reports listening sockets, firewall state, SSH
 configuration, Docker posture, host packages, container-interior packages,
 active services, running processes, TLS certificates, compliance posture
@@ -18,7 +18,7 @@ events. Runtime telemetry covers reverse shells, container escapes, fileless
 escalation, suspicious daemon outbound connections, behavioral agentic attack
 patterns (ARTEX recon bursts, exploitation loops, offensive tooling, five-minute
 kill-chain correlation), and canary trap file access, mapped to MITRE ATT&CK and
-NIST 800-53 `SI-4`. The hub correlates that data into findings, attack paths,
+NIST 800-53 `SI-4`. The server correlates that data into findings, attack paths,
 drift events, alerts, CVE triage, a fleet cryptographic bill of materials with
 post-quantum readiness, NIST SP 800-53 Rev 5 control status with FedRAMP ConMon
 SLAs, POA&M exports, a queryable security log / runtime event / governance audit
@@ -30,7 +30,7 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
 
 ## Connect
 
-- Endpoint: `https://<your-hub>/mcp` (local demo: `http://127.0.0.1:8080/mcp`)
+- Endpoint: `https://<your-server>/mcp` (local demo: `http://127.0.0.1:8080/mcp`)
 - Transport: Streamable HTTP
 - **Default auth: OAuth 2.1, URL-only.** Connect without a key. The first request
   returns `401` with `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource"`;
@@ -39,8 +39,8 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
-- **API-key fallback.** Mint a scoped key with `vulnfrog hub init` or
-  `vulnfrog hub key create --name <name> --scopes read,write` and send
+- **API-key fallback.** Mint a scoped key with `vulnfrog server init` or
+  `vulnfrog server key create --name <name> --scopes read,write` and send
   `Authorization: Bearer <API_KEY>`. `--scopes` accepts legacy scopes (`read`,
   `write`, `admin`) or granular permissions such as
   `hosts:read,findings:suppress,compliance:export`. Never use a host agent token.
@@ -52,11 +52,13 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   approved at consent, unless approved for all of a user's workspaces; only those
   multi-workspace tokens can target another workspace with the optional
   `workspace` tool argument.
-- The hub is headless: `GET /` returns JSON discovery (`mode: "headless"`,
+- The server is headless: `GET /` returns JSON discovery (`mode: "headless"`,
   `fips_build: true`) and `GET /api/v1/health` reports `mode: "headless"` plus
   `fips_build`.
-- Call `tools/list` once before constructing a call. It is the authoritative
-  JSON schema; parameter names below are the common contract.
+- Call `tools/list` and `prompts/list` once before constructing a call. The tool
+  schemas are authoritative; parameter names below are the common contract.
+  Prefer the `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and
+  `triage_fleet` prompts when they match the task.
 
 Generate a ready-to-paste config with
 `vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi`. OAuth 2.1
@@ -117,22 +119,34 @@ history, logs, and committed files.
 
 ## Companion CLI
 
-`vulnfrog` is the single operator binary for both the headless hub and the
+`vulnfrog` is the single operator binary for both the headless server and the
 terminal client. It signs in with the OAuth 2.1 device flow (or `--key` for CI),
 uses the authenticated REST API, saves config at `~/.config/vulnfrog/config.yaml`
-with `0600` permissions, supports a global `--workspace <id|name>` flag, and
-supports `--json` on read commands. `vulnfrog hub init` and `vulnfrog join`
+with `0600` permissions, reads the server URL from `VULNFROG_URL` when no saved
+config is present, supports a global `--workspace <id|name>` flag, and supports
+`--json` on read commands. The agent reads `server_url` in `agent.yaml` or
+`VULNFROG_SERVER_URL`; `vulnfrog-agent pair|enroll|run` accept `--server <url>`.
+`vulnfrog server init` and `vulnfrog join`
 prompt for passwords with a no-echo TTY read when the value is omitted:
 
 ```bash
-vulnfrog serve --config /etc/vulnfrog/hub.yaml     # run the hub server
-vulnfrog hub init --email ops@example.com          # headless bootstrap
-vulnfrog hub key create --name ci-read --scopes read
-vulnfrog hub workspace create --name staging --slug staging
-vulnfrog hub auth approve <USER-CODE>              # headless device approval
+vulnfrog setup --mode local                        # guided server bootstrap
+vulnfrog serve --config /etc/vulnfrog/server.yaml  # run the Vulnfrog Server
+vulnfrog server init --email ops@example.com       # headless bootstrap
+vulnfrog server key create --name ci-read --scopes read
+vulnfrog server workspace create --name staging --slug staging
+vulnfrog server auth approve <USER-CODE>           # headless device approval
 vulnfrog login https://vulnfrog.example.com        # OAuth 2.1 device flow
+vulnfrog doctor                                    # connectivity/auth/version checks
+vulnfrog doctor --bundle                           # redacted diagnostics archive
+vulnfrog mcp-config --write --client claude        # update client config in place
+vulnfrog completion zsh                            # bash | zsh | fish
 vulnfrog status                                    # includes agent version drift
-vulnfrog hosts --filter drift                      # hosts behind the hub version
+vulnfrog hosts --filter drift                      # hosts behind the server version
+vulnfrog hosts --tag env=prod --tag team=platform  # AND-filtered fleet view
+vulnfrog host tag prod-api-1 env=prod owned_by=platform
+vulnfrog host untag prod-api-1 owned_by
+vulnfrog enroll command --enable-logs --enable-ebpf --tag env=prod
 vulnfrog-agent upgrade --version latest            # opt-in verified self-upgrade
 vulnfrog workspace list
 vulnfrog workspace use production
@@ -142,10 +156,12 @@ vulnfrog join https://vulnfrog.example.com/invite/<token>
 vulnfrog hosts
 vulnfrog topology
 vulnfrog triage CVE-2024-6387
-vulnfrog compliance summary
+vulnfrog findings --tag env=prod --severity high
+vulnfrog compliance summary --tag env=prod
 vulnfrog compliance poam --out poam.csv
 vulnfrog compliance oscal --out oscal.json
 vulnfrog crypto
+vulnfrog crypto --tag env=prod --json
 vulnfrog crypto --host prod-api-1 --json
 vulnfrog audit --action policy.update --limit 50
 vulnfrog policy get
@@ -162,7 +178,7 @@ vulnfrog report --out report.html
 ```
 
 **Version drift and agent upgrades.** `vulnfrog status` compares each host's
-reported `agent_version` with the hub version and prints `Version Drift` when
+reported `agent_version` with the server version and prints `Version Drift` when
 they differ; `vulnfrog hosts --filter drift` lists only drifted hosts. Upgrade
 with `vulnfrog-agent upgrade` (`--version latest` or `vX.Y.Z`, optional
 `--download-url`, `--sha256`, `--dry-run`). It verifies the SHA-256 digest and
@@ -179,18 +195,17 @@ sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cl
 The invariant matrix and fixed counterexamples are in
 [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
 
-**Rate limits.** The hub applies universal tiered token buckets before routing,
+**Rate limits.** The server applies universal tiered token buckets before routing,
 including `/mcp`. A `429` includes `Retry-After`; successful responses include
 `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Back off for the advertised
 seconds instead of retrying immediately. Auth, pairing, public, agent, and API
-tiers are configurable under `hub.rate_limit`; forwarding headers are honored
+tiers are configurable under `server.rate_limit`; forwarding headers are honored
 only from `trusted_proxies`.
 
-The legacy `vulnfrog-hub` name still routes through the same binary via
-`argv[0]`. For CI or a machine without browser access, save a scoped key instead
+For CI or a machine without browser access, save a scoped key instead
 (`vulnfrog login --url https://vulnfrog.example.com --key "$VULNFROG_API_KEY"`)
-or approve the device code headlessly on the hub with
-`vulnfrog hub auth approve <USER-CODE>`. Use the CLI for a fast human-readable
+or approve the device code headlessly on the server with
+`vulnfrog server auth approve <USER-CODE>`. Use the CLI for a fast human-readable
 view or scripted evidence collection; the MCP tools below expose the same posture
 model to agents.
 
@@ -217,22 +232,25 @@ model to agents.
 
 | Tool | Permission | Use | Key arguments |
 | --- | --- | --- | --- |
-| `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts | none |
-| `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift | `host_id` |
+| `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts, tags | `tags?` (map of `key: value`; empty value `""` matches any value for key, ANDed) |
+| `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags | `host_id` |
+| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, and tag groups | `tags?`, `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
 | `search_inventory` | `hosts:read` | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
-| `list_findings` | `findings:read` | Filter findings by host, severity, status, category, or text | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `limit?` |
+| `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |
 | `get_host_drift` | `hosts:read` | Recent changes between snapshots | `host_id`, `limit?` |
-| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | none |
-| `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and PQC readiness: TLS endpoints, PQC-enabled and legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?` |
+| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | `tags?` |
+| `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and PQC readiness: TLS endpoints, PQC-enabled and legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?`, `tags?` |
 | `export_poam` | `compliance:export` | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
 | `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
 | `query_audit_log` | `logs:read` | Query the governance audit trail of REST, MCP, and declarative write actions by action, actor, text, time window, or limit | `action?`, `actor?`, `query?`, `since?`, `limit?` |
 | `get_fim_status` | `fim:read` | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
 | `get_runtime_summary` | `runtime:read` | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
 | `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
+| `get_agent_install_command` | `hosts:enroll` | Return a copy-paste `/install.sh` pairing or enrollment-token command with collectors and baseline tags preconfigured | `enable_logs?`, `enable_ebpf?`, `canary_paths?`, `fim_paths?`, `tags?`, `use_enroll_token?`, `label?`, `ttl_minutes?` |
 | `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?`, `ttl_minutes?` |
+| `set_host_tags` | `hosts:enroll` | Replace (`tags`) or patch (`set`/`unset`) server-managed host tags; every change is audited (`host.tags.update`) | `host_id`, `tags?`, `set?`, `unset?` |
 | `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
@@ -258,13 +276,59 @@ Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 32 tools: 22 read-only and 10 write. `query_security_logs`,
-`query_audit_log`, `get_crypto_posture`, `get_fim_status`,
-`get_runtime_summary`, `query_runtime_events`, `list_pending_pairings`, and
-`list_wakeups` are read-only; the write surface is enrollment/pairing approval,
-suppressions, alert channels, wakeups, and policy.
-Legacy `read`, `write`, and `admin` scopes are still accepted and expand to the
-granular permissions above (`write` includes read).
+The server exposes 35 tools: 23 read-only, 11 write, plus `get_agent_install_command`
+(read-only in default `pair` mode; mints an enrollment token when `use_enroll_token: true`).
+`query_security_logs`, `query_audit_log`, `get_crypto_posture`, `get_fim_status`,
+`get_runtime_summary`, `query_runtime_events`, `get_fleet_overview`,
+`list_pending_pairings`, and `list_wakeups` are read-only; the write surface is
+enrollment/pairing approval, host tags, suppressions, alert channels, wakeups,
+and policy. Legacy `read`, `write`, and `admin` scopes are still accepted and
+expand to the granular permissions above (`write` includes read).
+
+## MCP prompts
+
+Call `prompts/list` to discover four named workflows, then `prompts/get` with the
+prompt name and optional arguments. Prefer a prompt over free-form tool
+orchestration for these tasks — it encodes the safe ordering and verification
+steps.
+
+| Prompt | Use | Arguments |
+| --- | --- | --- |
+| `onboard_workspace` | Six-question onboarding interview modeling Operator Workstation → Server Host → Remote Linux Hosts | `workspace?` |
+| `add_server` | Guided remote Linux host enrollment with `/install.sh` flags, `--tag`, and `PAIR-XXXX` approval | `hostname?`, `tags?`, `enable_ebpf?`, `enable_logs?` |
+| `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`), then test delivery | `workspace?` |
+| `triage_fleet` | Prioritized fleet triage across posture, findings, exposure, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |
+
+The prompts are advisory plans, not privileged operations: every tool call they
+suggest still runs through the caller's normal permission checks.
+
+## Host tags
+
+Tags are AWS-style `key=value` metadata that follow a host through findings,
+compliance, crypto, and reports.
+
+- **Agent baseline:** `--tag k=v` on `pair`/`enroll`/`scan`/`run`, `tags:` in
+  `agent.yaml`, `VULNFROG_AGENT_TAGS=env=prod,role=web`, or `/install.sh --tag`.
+- **Server override:** `vulnfrog host tag <host> k=v ...` and
+  `vulnfrog host untag <host> <key> ...`, REST
+  `GET/PUT/PATCH/DELETE /api/v1/hosts/{id}/tags`, or the `set_host_tags` MCP tool.
+  An override wins for the same key; removing a tag deletes the key (if the agent
+  still reports it, the baseline reappears on the next snapshot). Server-side
+  changes are validated and recorded in the governance audit log (`host.tags.update`).
+- **Filtering:** pass a `tags` object map in MCP (empty value `""` matches key
+  presence) or repeatable `--tag` / `?tag=` in CLI/REST; multiple keys are ANDed.
+  Supported by `list_hosts`, `list_findings`, `get_fleet_overview`,
+  `get_compliance_summary`, and `get_crypto_posture`, and by the CLI on `hosts`,
+  `findings`, `compliance`, and `crypto`.
+
+```json
+{"name": "list_hosts", "arguments": {"tags": {"env": "prod", "team": "platform"}}}
+{"name": "set_host_tags", "arguments": {"host_id": "hst_...", "set": {"env": "prod", "tier": "web"}}}
+```
+
+Use tags to scope any advice: confirm the tag convention (`env`, `role`, `team`,
+`tier`) before recommending fleet-wide changes, and say when a filter may hide
+hosts. `set_host_tags` is metadata only; it does not touch the host itself.
 
 ## Triage workflow
 
@@ -365,7 +429,7 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 5. A suppression is a documented deviation, not a met control. It still carries
    an SLA and appears in POA&M with its rationale; never suppress to clear a
    ConMon clock.
-6. For air-gapped hubs, advisory and KEV/EPSS data comes from the offline
+6. For air-gapped servers, advisory and KEV/EPSS data comes from the offline
    bundle. Confirm the bundle is current before treating KEV flags or SLA
    urgency as authoritative.
 
@@ -606,7 +670,7 @@ and its parent. The CLI equivalents are `vulnfrog runtime`, `vulnfrog findings
 Onboard hosts with one of two gold-standard modes:
 
 - **Zero-secret pairing (default).** Ask the operator to run
-  `vulnfrog-agent pair --hub <url> --state-file <path>` on the host. The agent
+  `vulnfrog-agent pair --server <url> --state-file <path>` on the host. The agent
   prints a `PAIR-XXXX` code and polls. Call `list_pending_pairings` (requires
   `hosts:enroll`, not `hosts:read`) to show the queue, then `approve_pairing` (or
   `reject_pairing`) with the code. Approving
@@ -620,12 +684,17 @@ Onboard hosts with one of two gold-standard modes:
   `VULNFROG_ENROLL_TOKEN` / `--enroll-stdin` and `--pair`. The raw token is
   returned once; hand it to the user through a secure channel, do not print it
   in logs or commit it, and do not reuse it after enrollment.
+- **Generated install command.** Call `get_agent_install_command` for a
+  ready-to-run command with `--enable-logs`, `--enable-ebpf`, and baseline
+  `tags`; it is the MCP equivalent of `vulnfrog enroll command`. It does not
+  create a token or secret by itself — pairing still requires approval.
 
 The installer verifies the agent binary against `SHA256SUMS` by default, writes
 `agent.yaml` with `0600`, and supports `--enable-logs`, `--enable-ebpf`,
-`--fim-path`, `--canary-path`, and `--tag`. A host agent token is scoped to one
-host and is not interchangeable with a user's API key. Never use an agent token
-for MCP access.
+`--fim-path`, `--canary-path`, and repeatable `--tag k=v`. Agent baseline tags
+can be overridden later with `set_host_tags` or `vulnfrog host tag` without
+reinstalling the agent. A host agent token is scoped to one host and is not
+interchangeable with a user's API key. Never use an agent token for MCP access.
 
 ## Alerts, PagerDuty, and agent wakeups
 
@@ -634,13 +703,13 @@ for MCP access.
   `min_severity`, and channel-specific `config`; pass `id` to update. Types are
   `discord`, `slack`, `telegram`, `email`, `pagerduty`, and `webhook`.
 - PagerDuty uses Events API v2: config needs `routing_key` and optionally
-  `endpoint` (default `https://events.pagerduty.com/v2/enqueue`). The hub sends
+  `endpoint` (default `https://events.pagerduty.com/v2/enqueue`). The server sends
   `event_action: "trigger"`, the finding fingerprint as `dedup_key`, and host,
   rule, controls, and remediation in `payload.custom_details`. Pair it with
   `vulnfrog alert create|list|delete|test|history` on the CLI.
 - External agent wakeups (`list_wakeups`, `upsert_wakeup`, `delete_wakeup`,
   `test_wakeup`) deliver a structured brief to `openclaw`, `hermes`, or an
-  `agent_webhook`. The hub holds no LLM key. Set `cooldown_minutes` and
+  `agent_webhook`. The server holds no LLM key. Set `cooldown_minutes` and
   `max_per_hour` to prevent duplicate and storm deliveries, and set
   `repeat_mode` to `cooldown` (default) or `once`; `once` sends the first time a
   finding is seen and then records `once_skipped` for duplicates without
@@ -652,7 +721,7 @@ for MCP access.
   `kev_cve`, and `finding_opened` (the default set). Wakeup `config` accepts
   `url`, `token`/`secret`, OpenClaw `agent_id`/`wake_mode`/`endpoint_mode`/
   `deliver`, and `prompt_template`.
-- **Prompt inheritance:** if a wakeup omits `config.prompt_template`, the hub
+- **Prompt inheritance:** if a wakeup omits `config.prompt_template`, the server
   uses the workspace `policy.default_triage_prompt`, then falls back to the
   built-in incident brief. Read it with `get_policy`; change it with
   `update_policy` (`default_triage_prompt`) or `vulnfrog policy set`. Say so

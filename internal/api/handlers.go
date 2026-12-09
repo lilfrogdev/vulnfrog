@@ -206,12 +206,18 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request, p *auth.Pr
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
-	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen})
+	hosts = filterHostsByTags(hosts, tagFilter)
+	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: tagFilter})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
@@ -292,17 +298,35 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 		writeError(w, http.StatusInternalServerError, "unable to list drift events")
 		return
 	}
+	if len(tagFilter) > 0 {
+		allowed := make(map[string]bool, len(hosts))
+		for _, host := range hosts {
+			allowed[host.ID] = true
+		}
+		filtered := make([]models.DriftEvent, 0, len(drift))
+		for _, ev := range drift {
+			if allowed[ev.HostID] {
+				filtered = append(filtered, ev)
+			}
+		}
+		drift = filtered
+	}
 	overview.RecentDrift = nonNil(drift)
 	writeJSON(w, http.StatusOK, overview)
 }
 
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
 	hosts, err := s.store.ListHosts(r.Context(), p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hosts": nonNil(hosts)})
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": nonNil(filterHostsByTags(hosts, tagFilter))})
 }
 
 func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -467,12 +491,18 @@ func surfaceMatches(entry models.AttackSurfaceEntry, query string) bool {
 
 func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	query := r.URL.Query()
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
 	filter := store.FindingFilter{
 		HostID:   query.Get("host_id"),
 		Severity: models.Severity(strings.ToLower(strings.TrimSpace(query.Get("severity")))),
 		Status:   models.FindingStatus(strings.ToLower(strings.TrimSpace(query.Get("status")))),
 		Category: models.FindingCategory(strings.ToLower(strings.TrimSpace(query.Get("category")))),
 		Query:    strings.TrimSpace(query.Get("q")),
+		Tags:     tagFilter,
 	}
 	if raw := query.Get("limit"); raw != "" {
 		if limit, err := strconv.Atoi(raw); err == nil && limit > 0 {
@@ -786,15 +816,15 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
-	hubURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
-	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", raw, hubURL)
-	pairCommand := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", hubURL)
+	serverURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
+	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", raw, serverURL)
+	pairCommand := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", serverURL)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":           token,
 		"raw_token":       raw,
 		"install_command": command,
 		"pair_command":    pairCommand,
-		"hub_url":         s.baseURL,
+		"server_url":      s.baseURL,
 	})
 }
 

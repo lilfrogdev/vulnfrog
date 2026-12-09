@@ -455,6 +455,72 @@ var migrations = []migration{
 			`ALTER TABLE policies ADD COLUMN fapolicyd_policy TEXT NOT NULL DEFAULT 'auto'`,
 		},
 	},
+	{
+		version: 9,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS host_tags (
+				host_id TEXT NOT NULL,
+				workspace_id TEXT NOT NULL,
+				key TEXT NOT NULL,
+				value TEXT NOT NULL,
+				source TEXT NOT NULL DEFAULT 'server',
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (host_id, key),
+				FOREIGN KEY (host_id) REFERENCES hosts(id) ON DELETE CASCADE
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_host_tags_ws_kv ON host_tags(workspace_id, key, value)`,
+		},
+		postMigrate: backfillHostTagsTx,
+	},
+}
+
+func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
+	now := formatTime(time.Now().UTC())
+	rows, err := tx.QueryContext(ctx, `SELECT id, workspace_id, tags_json FROM hosts`)
+	if err != nil {
+		return err
+	}
+	type legacyHostTags struct {
+		id          string
+		workspaceID string
+		tags        map[string]string
+	}
+	hosts := []legacyHostTags{}
+	for rows.Next() {
+		var id, workspaceID, tagsJSON string
+		if err := rows.Scan(&id, &workspaceID, &tagsJSON); err != nil {
+			rows.Close()
+			return err
+		}
+		hosts = append(hosts, legacyHostTags{id: id, workspaceID: workspaceID, tags: decodeStringMap(tagsJSON)})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, h := range hosts {
+		inserted := 0
+		for _, key := range sortedTagKeys(h.tags) {
+			if inserted >= models.MaxHostTags {
+				break
+			}
+			value := h.tags[key]
+			if models.ValidateHostTagKey(key) != nil || models.ValidateHostTagValue(value) != nil {
+				continue
+			}
+			res, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)`,
+				h.id, h.workspaceID, key, value, models.TagSourceAgent, now)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err == nil && n > 0 {
+				inserted++
+			}
+		}
+	}
+	return nil
 }
 
 func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {

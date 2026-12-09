@@ -6,7 +6,7 @@ PKG       := github.com/lilfrogdev/vulnfrog
 CLI_CMD   ?= ./cmd/vulnfrog
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.10.1})
+VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.10.2})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -29,13 +29,11 @@ build: build-go
 
 build-go:
 	@mkdir -p $(BIN_DIR)
-	@rm -f $(BIN_DIR)/vulnfrog-hub $(BIN_DIR)/vulnfrog-hub-linux-amd64 $(BIN_DIR)/vulnfrog-hub-linux-arm64
 	$(GO_BUILD) -o $(BIN_DIR)/vulnfrog $(CLI_CMD)
 	$(GO_BUILD) -o $(BIN_DIR)/vulnfrog-agent $(AGENT_CMD)
 
 build-linux:
 	@mkdir -p $(BIN_DIR)
-	@rm -f $(BIN_DIR)/vulnfrog-hub $(BIN_DIR)/vulnfrog-hub-linux-amd64 $(BIN_DIR)/vulnfrog-hub-linux-arm64
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-linux-amd64 $(CLI_CMD)
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-amd64 $(AGENT_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-linux-arm64 $(CLI_CMD)

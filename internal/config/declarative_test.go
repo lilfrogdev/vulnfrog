@@ -62,7 +62,7 @@ func TestReconcileDeclarativeEndToEnd(t *testing.T) {
 	t.Setenv("HERMES_SECRET", "hermes-secret")
 
 	body := `
-hub:
+server:
   session_secret: "local-secret"
 declarative:
   workspaces:

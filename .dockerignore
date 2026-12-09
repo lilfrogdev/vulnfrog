@@ -1,0 +1,14 @@
+.git/
+.github/
+bin/
+dist/
+/vulnfrog
+site/
+docs/
+deploy/
+scripts/
+tmp/
+*.db
+*.db-wal
+*.db-shm
+*.db*

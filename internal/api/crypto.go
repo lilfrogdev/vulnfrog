@@ -14,12 +14,18 @@ import (
 func (s *Server) handleCryptoPosture(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
 	hostFilter := strings.TrimSpace(r.URL.Query().Get("host"))
+	tagFilter, err := parseTagFilterQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tag filter")
+		return
+	}
 
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
+	hosts = filterHostsByTags(hosts, tagFilter)
 	snapshots := make(map[string]*models.Snapshot, len(hosts))
 	for _, host := range hosts {
 		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)

@@ -32,18 +32,18 @@ func (a *cliApp) cmdLogout(args []string, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 
-	hubURL := strings.TrimSpace(g.URL)
-	if hubURL == "" {
-		hubURL = strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL"))
+	serverURL := strings.TrimSpace(g.URL)
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(os.Getenv("VULNFROG_URL"))
 	}
-	if hubURL == "" {
-		hubURL = saved.HubURL
+	if serverURL == "" {
+		serverURL = saved.ServerURL
 	}
-	hubURL = normalizeHubURL(hubURL)
+	serverURL = normalizeServerURL(serverURL)
 
-	if hubURL != "" {
+	if serverURL != "" {
 		ctx := context.Background()
-		c := newHubClient(hubURL, "", a.httpClient)
+		c := newHubClient(serverURL, "", a.httpClient)
 		if saved.RefreshToken != "" {
 			_ = c.RevokeOAuthToken(ctx, saved.RefreshToken)
 		}
@@ -63,7 +63,7 @@ func (a *cliApp) cmdLogout(args []string, g globalFlags) int {
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, map[string]any{
 			"ok":          true,
-			"hub_url":     hubURL,
+			"server_url":  serverURL,
 			"config_path": path,
 		}); err != nil {
 			return a.errf("%v", err)
@@ -87,32 +87,32 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 		return 2
 	}
 
-	hubURL, token, err := joinRefParts(strings.TrimSpace(pos[0]))
+	serverURL, token, err := joinRefParts(strings.TrimSpace(pos[0]))
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	if hubURL == "" {
-		hubURL = strings.TrimSpace(g.URL)
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(g.URL)
 	}
-	if hubURL == "" {
-		hubURL = strings.TrimSpace(os.Getenv("VULNFROG_HUB_URL"))
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(os.Getenv("VULNFROG_URL"))
 	}
-	if hubURL == "" {
+	if serverURL == "" {
 		path, err := a.effectiveConfigPath()
 		if err == nil {
 			if saved, lerr := loadConfigFile(path); lerr == nil {
-				hubURL = saved.HubURL
+				serverURL = saved.ServerURL
 			}
 		}
 	}
 	if strings.TrimSpace(token) == "" {
 		return a.errf("invite token is missing")
 	}
-	if hubURL == "" {
-		return a.errf("hub URL not configured: pass a full invite URL or set VULNFROG_HUB_URL")
+	if serverURL == "" {
+		return a.errf("server URL not configured: pass a full invite URL or set VULNFROG_URL")
 	}
-	hubURL = normalizeHubURL(hubURL)
-	if err := validateHubURL(hubURL); err != nil {
+	serverURL = normalizeServerURL(serverURL)
+	if err := validateServerURL(serverURL); err != nil {
 		return a.errf("%v", err)
 	}
 
@@ -126,7 +126,7 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	}
 
 	ctx := context.Background()
-	c := newHubClient(hubURL, "", a.httpClient)
+	c := newHubClient(serverURL, "", a.httpClient)
 	resp, err := c.AcceptInvite(ctx, token, pw)
 	if err != nil {
 		return a.errf("accept invite: %v", err)
@@ -135,7 +135,7 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, map[string]any{
 			"ok":         true,
-			"hub_url":    hubURL,
+			"server_url": serverURL,
 			"membership": resp,
 		}); err != nil {
 			return a.errf("%v", err)
@@ -149,23 +149,23 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 		if resp.Email != "" {
 			fmt.Fprintf(a.stdout, "Signed in as %s\n", resp.Email)
 		}
-		fmt.Fprintf(a.stdout, "Next: %s\n", joinLoginHint(hubURL, resp.LoginCommand))
+		fmt.Fprintf(a.stdout, "Next: %s\n", joinLoginHint(serverURL, resp.LoginCommand))
 	}
 
 	if *doLogin {
-		return a.loginWithDeviceFlow(hubURL, resp.Workspace.ID, mustConfigPath(a), g)
+		return a.loginWithDeviceFlow(serverURL, resp.Workspace.ID, mustConfigPath(a), g)
 	}
 	return 0
 }
 
-func joinLoginHint(hubURL, loginCommand string) string {
+func joinLoginHint(serverURL, loginCommand string) string {
 	if cmd := strings.TrimSpace(loginCommand); cmd != "" {
 		return cmd
 	}
-	return "vulnfrog login " + hubURL
+	return "vulnfrog login " + serverURL
 }
 
-func joinRefParts(ref string) (hubURL, token string, err error) {
+func joinRefParts(ref string) (serverURL, token string, err error) {
 	if !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://") {
 		return "", ref, nil
 	}
@@ -294,8 +294,8 @@ func (a *cliApp) cmdWorkspace(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("%v", err)
 		}
-		if latest.HubURL == "" {
-			latest.HubURL = cfg.HubURL
+		if latest.ServerURL == "" {
+			latest.ServerURL = cfg.ServerURL
 		}
 		latest.Workspace = ws.ID
 		if err := saveConfigFile(path, latest); err != nil {
@@ -782,7 +782,7 @@ func (a *cliApp) cmdInvite(args []string, g globalFlags) int {
 		}
 		inviteURL := strings.TrimSpace(resp.InviteURL)
 		if inviteURL == "" && resp.RawToken != "" {
-			inviteURL = strings.TrimRight(cfg.HubURL, "/") + "/invite/" + resp.RawToken
+			inviteURL = strings.TrimRight(cfg.ServerURL, "/") + "/invite/" + resp.RawToken
 		}
 		resp.InviteURL = inviteURL
 		if g.JSON {

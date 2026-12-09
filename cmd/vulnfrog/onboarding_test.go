@@ -1,0 +1,364 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+)
+
+type onboardingHarness struct {
+	app        *cliApp
+	out        bytes.Buffer
+	errOut     bytes.Buffer
+	configPath string
+}
+
+func newOnboardingHarness(t *testing.T) *onboardingHarness {
+	t.Helper()
+	for _, key := range []string{
+		"VULNFROG_URL", "VULNFROG_API_KEY", "VULNFROG_WORKSPACE",
+		"VULNFROG_DB_PATH", "VULNFROG_SESSION_SECRET", "VULNFROG_BASE_URL", "VULNFROG_LISTEN_ADDR",
+	} {
+		t.Setenv(key, "")
+	}
+	h := &onboardingHarness{configPath: filepath.Join(t.TempDir(), "config.yaml")}
+	h.app = newApp(&h.out, &h.errOut)
+	h.app.configPath = h.configPath
+	return h
+}
+
+func (h *onboardingHarness) run(args ...string) (int, string, string) {
+	h.out.Reset()
+	h.errOut.Reset()
+	code := h.app.run(args)
+	return code, h.out.String(), h.errOut.String()
+}
+
+func requireOnboardingFile(t *testing.T, path string, perm os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != perm {
+		t.Fatalf("%s mode = %04o, want %04o", path, got, perm)
+	}
+}
+
+func requireOnboardingContains(t *testing.T, got, want string) {
+	t.Helper()
+	if !strings.Contains(got, want) {
+		t.Fatalf("output missing %q\n--- output ---\n%s", want, got)
+	}
+}
+
+func requireOnboardingNotContains(t *testing.T, got, want string) {
+	t.Helper()
+	if strings.Contains(got, want) {
+		t.Fatalf("output unexpectedly contains %q\n--- output ---\n%s", want, got)
+	}
+}
+
+func setupSessionSecret(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "session_secret:") {
+			secret := strings.TrimSpace(strings.TrimPrefix(line, "session_secret:"))
+			return strings.Trim(secret, `"'`)
+		}
+	}
+	t.Fatalf("no session_secret in %s\n%s", path, data)
+	return ""
+}
+
+func requireHexSecret(t *testing.T, secret string) {
+	t.Helper()
+	if len(secret) != 64 {
+		t.Fatalf("session_secret length = %d, want 64 hex chars", len(secret))
+	}
+	if _, err := hex.DecodeString(secret); err != nil {
+		t.Fatalf("session_secret is not hex: %v", err)
+	}
+}
+
+func TestSetupNonInteractiveRemote(t *testing.T) {
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "deploy")
+
+	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "remote",
+		"--dir", dir, "--base-url", "https://frog.example.com", "--email", "ops@example.com")
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+
+	serverYAML := filepath.Join(dir, "server.yaml")
+	requireOnboardingFile(t, serverYAML, 0o600)
+	requireOnboardingFile(t, filepath.Join(dir, "docker-compose.yml"), 0o644)
+	requireOnboardingFile(t, filepath.Join(dir, "vulnfrog-server.service"), 0o644)
+	requireHexSecret(t, setupSessionSecret(t, serverYAML))
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".db") || strings.HasSuffix(entry.Name(), ".db-wal") {
+			t.Fatalf("remote setup created a local database: %s", entry.Name())
+		}
+	}
+
+	requireOnboardingContains(t, out, "useradd --system")
+	requireOnboardingContains(t, out, "install -o root -g vulnfrog -m 0640")
+	requireOnboardingContains(t, out, "/usr/local/bin/vulnfrog server init --config /etc/vulnfrog/server.yaml")
+	requireOnboardingContains(t, out, "vulnfrog login https://frog.example.com")
+	requireOnboardingContains(t, out, "vulnfrog mcp-config --write")
+
+	// Removing server.yaml alone must not overwrite .env/compose without --force.
+	if err := os.Remove(serverYAML); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := h.run("setup", "--non-interactive", "--mode", "remote", "--dir", dir); code == 0 {
+		t.Fatal("setup overwrote existing remote files without --force")
+	}
+	if code, _, errOut := h.run("setup", "--non-interactive", "--mode", "remote", "--dir", dir, "--force"); code != 0 {
+		t.Fatalf("setup --force failed: code=%d stderr=%s", code, errOut)
+	}
+}
+
+func TestSetupNonInteractiveDocker(t *testing.T) {
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "docker")
+
+	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "docker", "--dir", dir)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	requireOnboardingContains(t, out, "chown -R 65532:65532 data server.yaml")
+
+	serverYAML := filepath.Join(dir, "server.yaml")
+	requireOnboardingFile(t, serverYAML, 0o600)
+	requireOnboardingFile(t, filepath.Join(dir, "docker-compose.yml"), 0o644)
+	envPath := filepath.Join(dir, ".env")
+	requireOnboardingFile(t, envPath, 0o600)
+
+	secret := setupSessionSecret(t, serverYAML)
+	requireHexSecret(t, secret)
+	envData, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .env: %v", err)
+	}
+	requireOnboardingContains(t, string(envData), "VULNFROG_SESSION_SECRET="+secret)
+
+	if _, err := os.Stat(filepath.Join(dir, "vulnfrog.db")); !os.IsNotExist(err) {
+		t.Fatalf("docker setup must not create a local database (err = %v)", err)
+	}
+}
+
+func TestSetupNonInteractiveLocal(t *testing.T) {
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "local")
+
+	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "local",
+		"--dir", dir, "--email", "admin@example.com", "--systemd")
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+
+	serverYAML := filepath.Join(dir, "server.yaml")
+	requireOnboardingFile(t, serverYAML, 0o600)
+	requireHexSecret(t, setupSessionSecret(t, serverYAML))
+	dbPath := filepath.Join(dir, "vulnfrog.db")
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("local setup did not initialize the SQLite database: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatalf("local database is empty")
+	}
+	unitPath := filepath.Join(dir, "vulnfrog-server.service")
+	requireOnboardingFile(t, unitPath, 0o644)
+	unitBytes, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireOnboardingContains(t, string(unitBytes), "User=")
+	serverBytes, err := os.ReadFile(serverYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absDB, _ := filepath.Abs(dbPath)
+	requireOnboardingContains(t, string(serverBytes), absDB)
+
+	requireOnboardingContains(t, out, "created admin admin@example.com")
+	requireOnboardingContains(t, out, "api key created")
+	requireOnboardingContains(t, out, "vfk_")
+}
+
+func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
+	t.Helper()
+	mux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Limit", "240")
+		w.Header().Set("X-RateLimit-Remaining", "239")
+		w.Header().Set("X-RateLimit-Reset", "1700000000")
+		writeJSON(w, HealthResponse{
+			Status:    "ok",
+			Version:   "0.10.2",
+			Mode:      "production",
+			LogDriver: "parquet",
+			FIPSBuild: true,
+		})
+	})
+	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"principal": map[string]any{
+			"kind":         "api_key",
+			"id":           "key_1",
+			"workspace_id": models.DefaultWorkspaceID,
+			"role":         "owner",
+			"permissions":  []string{"hosts:read", "findings:read"},
+		}})
+	})
+	mux.HandleFunc("/api/v1/overview", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, models.FleetOverview{
+			HostCount:    2,
+			OnlineHosts:  1,
+			OfflineHosts: 1,
+			Hosts: []models.Host{
+				{Hostname: "alpha", AgentVersion: "0.10.2", Status: models.HostStatusOnline},
+				{Hostname: "beta", AgentVersion: "0.9.0", Status: models.HostStatusOffline},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/runtime/summary", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, models.RuntimeSummaryResponse{TotalHosts: 2, ActiveSensors: 1, LogDriver: "parquet"})
+	})
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = netutil.ServerTLSConfig()
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	tlsConfig := netutil.ClientTLSConfig()
+	tlsConfig.InsecureSkipVerify = true
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsConfig}}
+	return srv, client
+}
+
+func TestDoctorAndBundle(t *testing.T) {
+	srv, client := newDoctorTestServer(t)
+	h := newOnboardingHarness(t)
+	h.app.httpClient = client
+
+	const (
+		rawKey  = "vfk_super_secret_api_key_value"
+		access  = "oauth-access-token-secret-value"
+		refresh = "oauth-refresh-token-secret-value"
+	)
+	if err := saveConfigFile(h.configPath, CLIConfig{
+		ServerURL:    srv.URL,
+		APIKey:       rawKey,
+		AccessToken:  access,
+		RefreshToken: refresh,
+		Workspace:    models.DefaultWorkspaceID,
+	}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	code, out, errOut := h.run("doctor")
+	if code != 0 {
+		t.Fatalf("doctor exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"TLS 1.3", "PQC=true", "239", "authenticated as api_key", "vulnfrog-agent upgrade"} {
+		requireOnboardingContains(t, out, want)
+	}
+
+	code, bundleText, errOut := h.run("doctor", "--bundle")
+	if code != 0 {
+		t.Fatalf("bundle exit = %d, stderr = %s", code, errOut)
+	}
+	requireOnboardingContains(t, bundleText, doctorBundleNotice)
+	requireOnboardingContains(t, bundleText, "TLS 1.3")
+	requireOnboardingContains(t, bundleText, "PQC=true")
+	requireOnboardingContains(t, bundleText, "limit=240 remaining=239 reset=1700000000")
+	requireOnboardingContains(t, bundleText, "drifted")
+	for _, secret := range []string{rawKey, access, refresh} {
+		requireOnboardingNotContains(t, bundleText, secret)
+	}
+
+	code, bundleJSON, errOut := h.run("doctor", "--bundle", "--json")
+	if code != 0 {
+		t.Fatalf("bundle json exit = %d, stderr = %s", code, errOut)
+	}
+	if !json.Valid([]byte(strings.TrimSpace(bundleJSON))) {
+		t.Fatalf("bundle --json is not valid JSON:\n%s", bundleJSON)
+	}
+	for _, secret := range []string{rawKey, access, refresh} {
+		requireOnboardingNotContains(t, bundleJSON, secret)
+	}
+	requireOnboardingContains(t, bundleJSON, `"pqc": true`)
+
+	// Credentials embedded in invalid or unreachable server URLs must not leak into bundle output.
+	hBad := newOnboardingHarness(t)
+	if err := saveConfigFile(hBad.configPath, CLIConfig{ServerURL: "ftp://alice:s3cr3tpass@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	code, badBundle, _ := hBad.run("doctor", "--bundle")
+	if code != 0 {
+		t.Fatalf("bundle exit = %d, want 0", code)
+	}
+	requireOnboardingNotContains(t, badBundle, "s3cr3tpass")
+	requireOnboardingNotContains(t, badBundle, "alice")
+	code, badJSON, _ := hBad.run("doctor", "--json")
+	if code != 1 {
+		t.Fatalf("doctor --json with invalid URL exit = %d, want 1", code)
+	}
+	if !json.Valid([]byte(strings.TrimSpace(badJSON))) {
+		t.Fatalf("doctor --json invalid JSON:\n%s", badJSON)
+	}
+	requireOnboardingNotContains(t, badJSON, "s3cr3tpass")
+}
+
+func TestCompletionScripts(t *testing.T) {
+	h := newOnboardingHarness(t)
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		code, out, errOut := h.run("completion", shell)
+		if code != 0 {
+			t.Fatalf("%s completion exit = %d, stderr = %s", shell, code, errOut)
+		}
+		_, out2, _ := h.run("completion", shell)
+		if out != out2 {
+			t.Fatalf("%s completion output is nondeterministic", shell)
+		}
+		if strings.TrimSpace(out) == "" {
+			t.Fatalf("%s completion is empty", shell)
+		}
+		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp-config", "unsuppress", "enroll", "approve", "oscal"} {
+			requireOnboardingContains(t, out, want)
+		}
+	}
+	if code, _, _ := h.run("completion", "powershell"); code != 2 {
+		t.Fatalf("invalid shell exit = %d, want 2", code)
+	}
+	if code, _, _ := h.run("completion"); code != 2 {
+		t.Fatalf("missing shell exit = %d, want 2", code)
+	}
+}

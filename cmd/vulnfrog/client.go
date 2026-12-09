@@ -24,10 +24,14 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	if e.Message == "" {
-		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	msg := fmt.Sprintf("HTTP %d", e.StatusCode)
+	if e.Message != "" {
+		msg += ": " + e.Message
 	}
-	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
+	if e.StatusCode == http.StatusUnauthorized {
+		msg += " (hint: run 'vulnfrog login <server-url>' or set VULNFROG_URL and VULNFROG_API_KEY)"
+	}
+	return msg
 }
 
 type HealthResponse struct {
@@ -72,7 +76,21 @@ type CreateEnrollmentTokenResponse struct {
 	RawToken       string                 `json:"raw_token"`
 	InstallCommand string                 `json:"install_command"`
 	PairCommand    string                 `json:"pair_command,omitempty"`
-	HubURL         string                 `json:"hub_url"`
+	ServerURL      string                 `json:"server_url"`
+}
+
+type AuthMeResponse struct {
+	Principal struct {
+		Kind          string   `json:"kind"`
+		ID            string   `json:"id"`
+		UserID        string   `json:"user_id"`
+		Email         string   `json:"email"`
+		Name          string   `json:"name"`
+		WorkspaceID   string   `json:"workspace_id"`
+		Role          string   `json:"role"`
+		Permissions   []string `json:"permissions"`
+		AllWorkspaces bool     `json:"all_workspaces"`
+	} `json:"principal"`
 }
 
 type AlertChannelUpsertRequest struct {
@@ -186,17 +204,17 @@ type hubClient struct {
 	httpClient     *http.Client
 }
 
-// maxResponseBytes caps response bodies to bound memory use on hostile hubs.
+// maxResponseBytes caps response bodies to bound memory use on hostile servers.
 const maxResponseBytes = 64 << 20
 
-func validateHubURL(raw string) error {
+func validateServerURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return fmt.Errorf("invalid hub URL %q: %w", raw, err)
+		return fmt.Errorf("invalid server URL %q: %v", redactURLCredentials(raw), redactURLCredentials(err.Error()))
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if (scheme != "http" && scheme != "https") || u.Host == "" {
-		return fmt.Errorf("invalid hub URL %q: must start with http:// or https://", raw)
+		return fmt.Errorf("invalid server URL %q: must start with http:// or https://", redactURLCredentials(raw))
 	}
 	return nil
 }
@@ -211,14 +229,14 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 		httpClient = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	}
 	return &hubClient{
-		baseURL:    normalizeHubURL(baseURL),
+		baseURL:    normalizeServerURL(baseURL),
 		apiKey:     strings.TrimSpace(apiKey),
 		httpClient: httpClient,
 	}
 }
 
 func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.Client) *hubClient {
-	c := newHubClient(cfg.HubURL, cfg.APIKey, httpClient)
+	c := newHubClient(cfg.ServerURL, cfg.APIKey, httpClient)
 	c.bearerToken = strings.TrimSpace(cfg.AccessToken)
 	c.refreshToken = strings.TrimSpace(cfg.RefreshToken)
 	c.workspace = strings.TrimSpace(cfg.Workspace)
@@ -277,23 +295,86 @@ func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
 	return out, err
 }
 
+func (c *hubClient) AuthMe(ctx context.Context) (AuthMeResponse, error) {
+	var out AuthMeResponse
+	err := c.getJSON(ctx, "/api/v1/auth/me", nil, &out, "")
+	return out, err
+}
+
 func (c *hubClient) Overview(ctx context.Context) (models.FleetOverview, error) {
 	var out models.FleetOverview
 	err := c.getJSON(ctx, "/api/v1/overview", nil, &out, "")
 	return out, err
 }
 
-func (c *hubClient) ListHosts(ctx context.Context) ([]models.Host, error) {
+func (c *hubClient) ListHosts(ctx context.Context, tags ...string) ([]models.Host, error) {
 	var out struct {
 		Hosts []models.Host `json:"hosts"`
 	}
-	if err := c.getJSON(ctx, "/api/v1/hosts", nil, &out, ""); err != nil {
+	params := url.Values{}
+	addTagParams(params, tags)
+	if err := c.getJSON(ctx, "/api/v1/hosts", params, &out, ""); err != nil {
 		return nil, err
 	}
 	if out.Hosts == nil {
 		out.Hosts = []models.Host{}
 	}
 	return out.Hosts, nil
+}
+
+func (c *hubClient) GetHostTags(ctx context.Context, hostID string) (map[string]string, error) {
+	data, err := c.do(ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeTags(data)
+}
+
+func (c *hubClient) SetHostTags(ctx context.Context, hostID string, tags map[string]string) (map[string]string, error) {
+	body := map[string]any{"tags": tags}
+	data, err := c.do(ctx, http.MethodPut, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, body, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeTags(data)
+}
+
+func (c *hubClient) UpdateHostTags(ctx context.Context, hostID string, set map[string]string, unset []string) (map[string]string, error) {
+	body := map[string]any{"set": set, "unset": unset}
+	data, err := c.do(ctx, http.MethodPatch, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, body, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeTags(data)
+}
+
+func (c *hubClient) DeleteHostTag(ctx context.Context, hostID, key string) (map[string]string, error) {
+	data, err := c.do(ctx, http.MethodDelete, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags/"+url.PathEscape(key), nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeTags(data)
+}
+
+func decodeTags(data []byte) (map[string]string, error) {
+	var out struct {
+		Tags map[string]string `json:"tags"`
+	}
+	if err := decodeAPIResponse(data, &out); err != nil {
+		return nil, err
+	}
+	if out.Tags == nil {
+		out.Tags = map[string]string{}
+	}
+	return out.Tags, nil
+}
+
+func addTagParams(params url.Values, tags []string) {
+	for _, t := range tags {
+		if v := strings.TrimSpace(t); v != "" {
+			params.Add("tag", v)
+		}
+	}
 }
 
 func (c *hubClient) HostDetail(ctx context.Context, hostID string) (HostDetailResponse, error) {
@@ -320,13 +401,14 @@ func (c *hubClient) AttackSurface(ctx context.Context, hostID, severity, q strin
 	return out.Entries, nil
 }
 
-func (c *hubClient) ListFindings(ctx context.Context, hostID, severity, category, status, q string, limit int) ([]models.Finding, error) {
+func (c *hubClient) ListFindings(ctx context.Context, hostID, severity, category, status, q string, limit int, tags ...string) ([]models.Finding, error) {
 	params := url.Values{}
 	setQueryParam(params, "host_id", hostID)
 	setQueryParam(params, "severity", severity)
 	setQueryParam(params, "category", category)
 	setQueryParam(params, "status", status)
 	setQueryParam(params, "q", q)
+	addTagParams(params, tags)
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
 	}
@@ -416,18 +498,24 @@ func (c *hubClient) InventoryServices(ctx context.Context, hostID, q string, pub
 	return out, err
 }
 
-func (c *hubClient) ComplianceSummary(ctx context.Context) (models.ComplianceSummary, error) {
+func (c *hubClient) ComplianceSummary(ctx context.Context, tags ...string) (models.ComplianceSummary, error) {
 	var out models.ComplianceSummary
-	err := c.getJSON(ctx, "/api/v1/compliance/summary", nil, &out, "")
+	params := url.Values{}
+	addTagParams(params, tags)
+	err := c.getJSON(ctx, "/api/v1/compliance/summary", params, &out, "")
 	return out, err
 }
 
-func (c *hubClient) CompliancePOAMCSV(ctx context.Context) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, "/api/v1/compliance/poam.csv", nil, nil, "text/csv")
+func (c *hubClient) CompliancePOAMCSV(ctx context.Context, tags ...string) ([]byte, error) {
+	params := url.Values{}
+	addTagParams(params, tags)
+	return c.do(ctx, http.MethodGet, "/api/v1/compliance/poam.csv", params, nil, "text/csv")
 }
 
-func (c *hubClient) ComplianceOSCAL(ctx context.Context) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, "/api/v1/compliance/oscal.json", nil, nil, "application/json")
+func (c *hubClient) ComplianceOSCAL(ctx context.Context, tags ...string) ([]byte, error) {
+	params := url.Values{}
+	addTagParams(params, tags)
+	return c.do(ctx, http.MethodGet, "/api/v1/compliance/oscal.json", params, nil, "application/json")
 }
 
 func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, severity, q, since string, limit int) (models.LogQueryResult, error) {
@@ -446,10 +534,11 @@ func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, sev
 	return out, err
 }
 
-func (c *hubClient) CryptoPosture(ctx context.Context, host string) (models.CryptoPostureResponse, error) {
+func (c *hubClient) CryptoPosture(ctx context.Context, host string, tags ...string) (models.CryptoPostureResponse, error) {
 	var out models.CryptoPostureResponse
 	params := url.Values{}
 	setQueryParam(params, "host", host)
+	addTagParams(params, tags)
 	err := c.getJSON(ctx, "/api/v1/crypto", params, &out, "")
 	return out, err
 }
@@ -955,7 +1044,7 @@ func (c *hubClient) postJSON(ctx context.Context, path string, body, out any) er
 }
 
 func (c *hubClient) do(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, error) {
-	if err := validateHubURL(c.baseURL); err != nil {
+	if err := validateServerURL(c.baseURL); err != nil {
 		return nil, err
 	}
 

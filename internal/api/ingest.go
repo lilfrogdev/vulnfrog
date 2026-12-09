@@ -32,6 +32,10 @@ func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if err := models.ValidateHostTags(req.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	rawToken := strings.TrimSpace(req.EnrollmentToken)
 	if rawToken == "" {
 		rawToken = bearerValue(r)
@@ -153,6 +157,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusRequestEntityTooLarge, "too many packages in snapshot")
 		return
 	}
+	if err := models.ValidateHostTags(req.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	ctx := r.Context()
 	now := time.Now().UTC()
 
@@ -178,6 +186,18 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		}
 		writeError(w, http.StatusInternalServerError, "unable to load host")
 		return
+	}
+	if req.Tags != nil {
+		mergedTags, err := s.store.SyncAgentHostTags(ctx, p.WorkspaceID, host.ID, req.Tags, now)
+		if err != nil {
+			if isTagLimitOrValidationError(err) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to sync host tags")
+			return
+		}
+		host.Tags = mergedTags
 	}
 	var prev *models.Snapshot
 	prev, err = s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
@@ -226,6 +246,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		HostID:      host.ID,
 		CollectedAt: collectedAt,
 		CreatedAt:   now,
+		Tags:        req.Tags,
 		Facts:       req.Facts,
 	}
 	if err := s.store.CreateSnapshot(ctx, snap); err != nil {
@@ -256,7 +277,6 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	host.UptimeSeconds = factsHost.UptimeSeconds
 	host.IPs = nonNil(factsHost.IPs)
 	host.AgentVersion = factsHost.AgentVersion
-	host.Tags = mergeTags(host.Tags, req.Tags)
 
 	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *host, snap, prev, *policy, suppressions)
 	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
@@ -397,20 +417,6 @@ func cloneRuntimeSensorStatus(src *models.RuntimeSensorStatus) *models.RuntimeSe
 	cp := *src
 	cp.ProbesAttached = append([]string(nil), src.ProbesAttached...)
 	return &cp
-}
-
-func mergeTags(existing, incoming map[string]string) map[string]string {
-	if len(existing) == 0 && len(incoming) == 0 {
-		return nil
-	}
-	merged := make(map[string]string, len(existing)+len(incoming))
-	for key, value := range existing {
-		merged[key] = value
-	}
-	for key, value := range incoming {
-		merged[key] = value
-	}
-	return merged
 }
 
 func bearerValue(r *http.Request) string {
