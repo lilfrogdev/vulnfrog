@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
@@ -62,41 +64,46 @@ type OIDCConfig struct {
 }
 
 type HubConfig struct {
-	ListenAddr        string            `yaml:"listen_addr"`
-	BaseURL           string            `yaml:"base_url"`
-	DBPath            string            `yaml:"db_path"`
-	SessionSecret     string            `yaml:"session_secret"`
-	AdminEmail        string            `yaml:"admin_email"`
-	AdminPassword     string            `yaml:"admin_password"`
-	Demo              bool              `yaml:"demo"`
-	CookieSecure      bool              `yaml:"cookie_secure"`
-	EnableOSV         bool              `yaml:"enable_osv"`
-	AgentDownloadURL  string            `yaml:"agent_download_url"`
-	OfflineBundlePath string            `yaml:"offline_bundle_path"`
-	AirgapMode        bool              `yaml:"airgap_mode"`
-	LogStore          LogStoreConfig    `yaml:"log_store"`
-	Declarative       DeclarativeConfig `yaml:"declarative"`
-	RateLimit         RateLimitConfig   `yaml:"rate_limit"`
-	OIDC              OIDCConfig        `yaml:"oidc"`
+	ListenAddr        string `yaml:"listen_addr"`
+	BaseURL           string `yaml:"base_url"`
+	DBPath            string `yaml:"db_path"`
+	SessionSecret     string `yaml:"session_secret"`
+	AdminEmail        string `yaml:"admin_email"`
+	AdminPassword     string `yaml:"admin_password"`
+	Demo              bool   `yaml:"demo"`
+	CookieSecure      bool   `yaml:"cookie_secure"`
+	EnableOSV         bool   `yaml:"enable_osv"`
+	AgentDownloadURL  string `yaml:"agent_download_url"`
+	OfflineBundlePath string `yaml:"offline_bundle_path"`
+	AirgapMode        bool   `yaml:"airgap_mode"`
+	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
+	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
+	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
+	LogStore                LogStoreConfig    `yaml:"log_store"`
+	Declarative             DeclarativeConfig `yaml:"declarative"`
+	RateLimit               RateLimitConfig   `yaml:"rate_limit"`
+	OIDC                    OIDCConfig        `yaml:"oidc"`
 }
 
 type hubYAML struct {
-	ListenAddr        string            `yaml:"listen_addr"`
-	BaseURL           string            `yaml:"base_url"`
-	DBPath            string            `yaml:"db_path"`
-	SessionSecret     string            `yaml:"session_secret"`
-	AdminEmail        string            `yaml:"admin_email"`
-	AdminPassword     string            `yaml:"admin_password"`
-	Demo              *bool             `yaml:"demo"`
-	CookieSecure      *bool             `yaml:"cookie_secure"`
-	EnableOSV         *bool             `yaml:"enable_osv"`
-	AgentDownloadURL  string            `yaml:"agent_download_url"`
-	OfflineBundlePath string            `yaml:"offline_bundle_path"`
-	AirgapMode        *bool             `yaml:"airgap_mode"`
-	LogStore          *logStoreYAML     `yaml:"log_store"`
-	Declarative       DeclarativeConfig `yaml:"declarative"`
-	RateLimit         *rateLimitYAML    `yaml:"rate_limit"`
-	OIDC              *oidcYAML         `yaml:"oidc"`
+	ListenAddr              string            `yaml:"listen_addr"`
+	BaseURL                 string            `yaml:"base_url"`
+	DBPath                  string            `yaml:"db_path"`
+	SessionSecret           string            `yaml:"session_secret"`
+	AdminEmail              string            `yaml:"admin_email"`
+	AdminPassword           string            `yaml:"admin_password"`
+	Demo                    *bool             `yaml:"demo"`
+	CookieSecure            *bool             `yaml:"cookie_secure"`
+	EnableOSV               *bool             `yaml:"enable_osv"`
+	AgentDownloadURL        string            `yaml:"agent_download_url"`
+	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
+	AirgapMode              *bool             `yaml:"airgap_mode"`
+	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
+	EPSSSpikeThreshold      *float64          `yaml:"epss_spike_threshold"`
+	LogStore                *logStoreYAML     `yaml:"log_store"`
+	Declarative             DeclarativeConfig `yaml:"declarative"`
+	RateLimit               *rateLimitYAML    `yaml:"rate_limit"`
+	OIDC                    *oidcYAML         `yaml:"oidc"`
 }
 
 type rateLimitYAML struct {
@@ -150,10 +157,12 @@ type logStoreYAML struct {
 
 func DefaultHubConfig() HubConfig {
 	return HubConfig{
-		ListenAddr: ":8080",
-		BaseURL:    "http://localhost:8080",
-		DBPath:     "./vulnfrog.db",
-		EnableOSV:  true,
+		ListenAddr:              ":8080",
+		BaseURL:                 "http://localhost:8080",
+		DBPath:                  "./vulnfrog.db",
+		EnableOSV:               true,
+		AdvisoryRefreshInterval: 30 * time.Minute,
+		EPSSSpikeThreshold:      0.20,
 		LogStore: LogStoreConfig{
 			Driver:        "parquet",
 			RetentionDays: 30,
@@ -195,7 +204,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			return cfg, errors.New("config uses removed top-level 'hub:' section; rename it to 'server:'")
 		}
 		if wrapper.Server != nil {
-			mergeHubYAML(&cfg, *wrapper.Server)
+			if err := mergeHubYAML(&cfg, *wrapper.Server); err != nil {
+				return cfg, err
+			}
 			if declarativeEmpty(cfg.Declarative) && wrapper.Declarative != nil {
 				cfg.Declarative = *wrapper.Declarative
 			}
@@ -204,18 +215,43 @@ func LoadHubConfig(path string) (HubConfig, error) {
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
 				return cfg, err
 			}
-			mergeHubYAML(&cfg, direct)
+			if err := mergeHubYAML(&cfg, direct); err != nil {
+				return cfg, err
+			}
 		}
 	}
 	expandHubConfig(&cfg)
-	applyHubEnv(&cfg)
+	if err := applyHubEnv(&cfg); err != nil {
+		return cfg, err
+	}
+	if cfg.AdvisoryRefreshInterval < 0 {
+		return cfg, fmt.Errorf("server: advisory_refresh_interval must be >= 0, got %s", cfg.AdvisoryRefreshInterval)
+	}
+	if math.IsNaN(cfg.EPSSSpikeThreshold) || math.IsInf(cfg.EPSSSpikeThreshold, 0) || cfg.EPSSSpikeThreshold <= 0 || cfg.EPSSSpikeThreshold > 1 {
+		return cfg, fmt.Errorf("server: epss_spike_threshold must be > 0 and <= 1, got %v", cfg.EPSSSpikeThreshold)
+	}
 	if err := ValidateOIDCConfig(&cfg.OIDC); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
-func mergeHubYAML(dst *HubConfig, src hubYAML) {
+func parseAdvisoryRefreshInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must be >= 0, got %q", raw)
+	}
+	return d, nil
+}
+
+func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.ListenAddr != "" {
 		dst.ListenAddr = src.ListenAddr
 	}
@@ -252,6 +288,16 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) {
 	if src.AirgapMode != nil {
 		dst.AirgapMode = *src.AirgapMode
 	}
+	if src.AdvisoryRefreshInterval != nil {
+		interval, err := parseAdvisoryRefreshInterval(ExpandEnvVars(*src.AdvisoryRefreshInterval))
+		if err != nil {
+			return fmt.Errorf("server: advisory_refresh_interval: %w", err)
+		}
+		dst.AdvisoryRefreshInterval = interval
+	}
+	if src.EPSSSpikeThreshold != nil {
+		dst.EPSSSpikeThreshold = *src.EPSSSpikeThreshold
+	}
 	if src.LogStore != nil {
 		mergeLogStore(dst, *src.LogStore)
 	}
@@ -264,6 +310,7 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) {
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
 	}
+	return nil
 }
 
 func mergeOIDC(dst *OIDCConfig, src oidcYAML) {
@@ -438,7 +485,7 @@ func expandHubConfig(cfg *HubConfig) {
 	expandDeclarative(&cfg.Declarative)
 }
 
-func applyHubEnv(cfg *HubConfig) {
+func applyHubEnv(cfg *HubConfig) error {
 	if v := os.Getenv("VULNFROG_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
 	}
@@ -482,6 +529,23 @@ func applyHubEnv(cfg *HubConfig) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.AirgapMode = b
 		}
+	}
+	if v := os.Getenv("VULNFROG_ADVISORY_REFRESH_INTERVAL"); v != "" {
+		interval, err := parseAdvisoryRefreshInterval(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_ADVISORY_REFRESH_INTERVAL: %w", err)
+		}
+		cfg.AdvisoryRefreshInterval = interval
+	}
+	if v := os.Getenv("VULNFROG_EPSS_SPIKE_THRESHOLD"); v != "" {
+		threshold, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_EPSS_SPIKE_THRESHOLD: invalid float %q", v)
+		}
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 1 {
+			return fmt.Errorf("VULNFROG_EPSS_SPIKE_THRESHOLD: must be > 0 and <= 1, got %q", v)
+		}
+		cfg.EPSSSpikeThreshold = threshold
 	}
 	if v := os.Getenv("VULNFROG_LOG_DRIVER"); v != "" {
 		cfg.LogStore.Driver = v
@@ -543,6 +607,7 @@ func applyHubEnv(cfg *HubConfig) {
 	applyRateLimitTierEnv(&cfg.RateLimit.Agent, "AGENT")
 	applyRateLimitTierEnv(&cfg.RateLimit.API, "API")
 	applyOIDCEnv(&cfg.OIDC)
+	return nil
 }
 
 func applyOIDCEnv(cfg *OIDCConfig) {

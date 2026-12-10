@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.10.3 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.11.0 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
 
 server:
   listen_addr: ":8080"
@@ -13,6 +13,13 @@ server:
   offline_bundle_path: ""
   agent_download_url: ""   # defaults to <base_url>; set for an external release mirror
   airgap_mode: false
+
+  # Background advisory refresh and fleet re-evaluation. Refreshes CISA KEV and
+  # EPSS on a cadence (CISA KEV uses ETag/If-None-Match so 304s are cheap).
+  # Env overrides: VULNFROG_ADVISORY_REFRESH_INTERVAL (e.g. "30m", "0" disables)
+  # and VULNFROG_EPSS_SPIKE_THRESHOLD (0.0-1.0).
+  advisory_refresh_interval: "30m"   # set "0" to disable the background loop
+  epss_spike_threshold: 0.20         # range (0.0, 1.0]; epss_spike fires when EPSS crosses this score or rises >= 0.10 while at/above it
 
   # OIDC single sign-on. Works with any standards-compliant OpenID Provider,
   # including Okta, Microsoft Entra ID, Google Workspace, Keycloak, and Authentik.
@@ -90,6 +97,9 @@ server:
         name: "Production"
         policy:
           min_alert_severity: "high"
+          # Workspace default reused for alert channels and wakeups that omit
+          # min_severity. Valid: critical, high, medium, low.
+          default_alert_severity: "high"
           alert_cooldown_minutes: 30
           cert_warn_days: 30
           cert_high_days: 14
@@ -145,6 +155,8 @@ server:
           - "runtime_detection"
           - "attack_path"
           - "kev_cve"
+          - "kev_promoted"   # CVE newly added to CISA KEV after prior evaluation
+          - "epss_spike"     # EPSS score/delta crossed epss_spike_threshold
         cooldown_minutes: 30
         max_per_hour: 10
         include_mcp_token: true   # 15-minute single-workspace read-only MCP token

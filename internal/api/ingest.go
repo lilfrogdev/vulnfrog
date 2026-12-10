@@ -230,6 +230,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		if len(req.Facts.FIM) == 0 && len(prev.Facts.FIM) > 0 && collectorFailed(req.Facts.Collectors, "fim") {
 			req.Facts.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
 		}
+		if len(req.Facts.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 &&
+			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "stale_libraries")) {
+			req.Facts.StaleLibraries = append([]models.StaleLibraryProcess(nil), prev.Facts.StaleLibraries...)
+		}
 		if req.Facts.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil &&
 			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "runtime")) {
 			req.Facts.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
@@ -279,11 +283,21 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	host.AgentVersion = factsHost.AgentVersion
 
 	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *host, snap, prev, *policy, suppressions)
+	if res.OSVFailed {
+		if existing, listErr := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen}); listErr == nil && len(existing) > 0 {
+			openByFP := make(map[string]models.Finding, len(existing))
+			for _, f := range existing {
+				openByFP[f.Fingerprint] = f
+			}
+			carryForwardFindings(&res, openByFP, false, true)
+		}
+	}
 	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
 		if err := s.logStore.Append(ctx, p.WorkspaceID, res.FIMLogEvents); err != nil {
 			log.Printf("api: append FIM log events: %v", err)
 		}
 	}
+	s.stampLocalAdvisoryEvidence(res.Findings)
 	persisted, err := s.store.ReplaceHostFindings(ctx, p.WorkspaceID, host.ID, res.Findings, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to save findings")

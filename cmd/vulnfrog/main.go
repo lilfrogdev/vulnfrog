@@ -301,6 +301,10 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdHost(cmdArgs, g)
 	case "topology":
 		return a.cmdTopology(cmdArgs, g)
+	case "paths":
+		return a.cmdPaths(cmdArgs, g)
+	case "advisories":
+		return a.cmdAdvisories(cmdArgs, g)
 	case "findings":
 		return a.cmdFindings(cmdArgs, g)
 	case "finding":
@@ -408,6 +412,8 @@ Commands:
     host tag <host> k=v [k2=v2 ...]
     host untag <host> <key> [<key2> ...]
     topology      Show attack surface across the fleet
+    paths         Show correlated attack paths (repeatable --tag filters)
+    paths explain <host>  Explain a host's risk graph
 
   Findings
     findings      List findings (repeatable --tag filters)
@@ -421,6 +427,7 @@ Commands:
     compliance    Show compliance summary or export POA&M/OSCAL
     crypto        Show post-quantum and TLS/SSH crypto posture
     policy        Show or update workspace policy
+    advisories    Refresh advisory intel (KEV/EPSS)
 
   Telemetry
     logs          Query security logs

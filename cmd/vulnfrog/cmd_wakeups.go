@@ -17,8 +17,8 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	targetType := p.fs.String("type", "", "target type (openclaw, hermes, agent_webhook)")
 	targetURL := p.fs.String("target-url", "", "target webhook URL")
 	webhookURL := p.fs.String("webhook-url", "", "alias for --target-url")
-	minSeverity := p.fs.String("min-severity", "high", "minimum severity (critical, high, medium, low, info)")
-	eventsFlag := p.fs.String("events", "", "comma-separated trigger events (default: all)")
+	minSeverity := p.fs.String("min-severity", "", "minimum severity (critical, high, medium, low, info; default: workspace default)")
+	eventsFlag := p.fs.String("events", "", "comma-separated trigger events such as runtime_detection, attack_path, kev_promoted, epss_spike (default: all)")
 	cooldown := p.fs.Int("cooldown", 30, "cooldown in minutes per finding")
 	maxPerHour := p.fs.Int("max-per-hour", 10, "maximum wakeups per hour")
 	includeMCPToken := p.fs.Bool("include-mcp-token", false, "include a short-lived read-only MCP token")
@@ -313,8 +313,8 @@ func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, 
 		RepeatMode:      repeatMode,
 		Config:          cfg,
 	}
-	if req.MinSeverity == "" {
-		req.MinSeverity = string(models.SeverityHigh)
+	if req.MinSeverity != "" && models.SeverityRank(models.Severity(req.MinSeverity)) == 0 {
+		return WakeupUpsertRequest{}, fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", minSeverity)
 	}
 	return req, nil
 }
@@ -376,6 +376,9 @@ func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL
 	}
 	if visited["min-severity"] {
 		v := strings.ToLower(strings.TrimSpace(minSeverity))
+		if v != "" && models.SeverityRank(models.Severity(v)) == 0 {
+			return WakeupUpdateRequest{}, fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", minSeverity)
+		}
 		req.MinSeverity = &v
 	}
 	if visited["events"] {

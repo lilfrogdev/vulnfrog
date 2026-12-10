@@ -1,0 +1,589 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
+)
+
+var findingCVEPattern = regexp.MustCompile(`(?i)CVE-\d{4}-\d{4,}`)
+
+// RunAdvisoryReevalLoop refreshes advisories and re-evaluates the fleet on an interval.
+func (s *Server) RunAdvisoryReevalLoop(ctx context.Context) {
+	if s.advisoryRefreshInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(s.advisoryRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			results, err := s.ReevaluateAllWorkspaces(ctx)
+			if err != nil {
+				log.Printf("api: advisory reeval: %v", err)
+			}
+			for _, result := range results {
+				log.Printf("api: advisory reeval workspace=%s hosts=%d new=%d kev_promotions=%d epss_spikes=%d kev_modified=%t",
+					result.WorkspaceID, result.HostsEvaluated, result.NewFindings, result.KEVPromotions,
+					result.EPSSSpikes, result.KEVModified)
+			}
+		}
+	}
+}
+
+func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.AdvisoryRefreshResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workspaces, err := s.store.ListWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]models.AdvisoryRefreshResult, 0, len(workspaces))
+	var errs []error
+	for _, workspace := range workspaces {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		result, err := s.ReevaluateWorkspace(ctx, workspace.ID)
+		result.WorkspacesScanned = len(workspaces)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		results = append(results, result)
+	}
+	return results, errors.Join(errs...)
+}
+
+type advisorySnapshot struct {
+	host     models.Host
+	snapshot *models.Snapshot
+	open     map[string]models.Finding
+}
+
+// acquireReevalLock serializes advisory refresh per workspace without blocking other workspaces.
+func (s *Server) acquireReevalLock(ctx context.Context, workspaceID string) (func(), error) {
+	s.reevalLocksMu.Lock()
+	if s.reevalLocks == nil {
+		s.reevalLocks = make(map[string]chan struct{})
+	}
+	ch, ok := s.reevalLocks[workspaceID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.reevalLocks[workspaceID] = ch
+	}
+	s.reevalLocksMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// ReevaluateWorkspace refreshes advisory feeds and re-analyzes every host without new agent uploads.
+func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (models.AdvisoryRefreshResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	release, err := s.acquireReevalLock(ctx, workspaceID)
+	if err != nil {
+		return models.AdvisoryRefreshResult{WorkspaceID: workspaceID, RefreshedAt: time.Now().UTC(), WorkspacesScanned: 1}, err
+	}
+	defer release()
+
+	now := time.Now().UTC()
+	res := models.AdvisoryRefreshResult{
+		WorkspaceID:       workspaceID,
+		RefreshedAt:       now,
+		WorkspacesScanned: 1,
+	}
+
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if err != nil {
+		fallback := models.DefaultPolicy(workspaceID)
+		policy = &fallback
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		return res, err
+	}
+	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return res, err
+	}
+
+	loaded := make([]advisorySnapshot, 0, len(hosts))
+	for _, host := range hosts {
+		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return res, err
+		}
+		findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
+		if err != nil {
+			return res, err
+		}
+		open := make(map[string]models.Finding)
+		for _, finding := range findings {
+			if finding.Status == models.FindingStatusOpen {
+				open[finding.Fingerprint] = finding
+			}
+		}
+		loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open})
+		res.HostsEvaluated++
+	}
+
+	if s.demoMode {
+		res.SkippedReason = "demo mode"
+		return res, nil
+	}
+	if s.airgapMode && s.offlineBundlePath == "" {
+		res.SkippedReason = "airgap mode without offline bundle"
+		return res, nil
+	}
+
+	if s.offlineBundlePath != "" {
+		bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
+		if err != nil {
+			log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
+		} else if bundle != nil {
+			res.OfflineBundleUsed = true
+			if s.osvClient != nil {
+				s.osvClient.SetOfflineBundle(bundle, s.airgapMode || !policy.EnableOSV)
+			}
+			if s.triage != nil {
+				s.triage.SetOfflineBundle(bundle)
+			}
+		}
+	}
+
+	osvFailed := false
+	packages := refreshPackages(loaded)
+	if s.osvClient != nil && policy.EnableOSV && len(packages) > 0 {
+		if _, err := s.osvClient.RefreshBatch(ctx, packages); err != nil {
+			log.Printf("api: advisory reeval OSV refresh: %v", err)
+			osvFailed = true
+		} else {
+			res.PackagesQueried = len(packages)
+		}
+	}
+	if s.triage != nil {
+		modified, err := s.triage.RefreshKEV(ctx)
+		if err != nil {
+			log.Printf("api: advisory reeval KEV refresh: %v", err)
+		} else {
+			res.KEVModified = modified
+		}
+	}
+
+	type analyzedHost struct {
+		item     advisorySnapshot
+		analyzed analyzer.AnalysisResult
+	}
+	analyzedHosts := make([]analyzedHost, 0, len(loaded))
+	cveSet := make(map[string]struct{})
+	for _, item := range loaded {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
+		carryForwardFindings(&analyzed, item.open, true, osvFailed || analyzed.OSVFailed)
+		for _, finding := range analyzed.Findings {
+			for _, cve := range findingCVEIDsForRefresh(finding) {
+				cveSet[cve] = struct{}{}
+			}
+		}
+		analyzedHosts = append(analyzedHosts, analyzedHost{item: item, analyzed: analyzed})
+	}
+
+	cveIDs := make([]string, 0, len(cveSet))
+	for cve := range cveSet {
+		cveIDs = append(cveIDs, cve)
+	}
+	sort.Strings(cveIDs)
+	epssScores := make(map[string]analyzer.EPSSScore)
+	if s.triage != nil && len(cveIDs) > 0 {
+		epssScores = s.triage.LookupEPSSBatch(ctx, cveIDs, !s.airgapMode)
+	}
+
+	for _, entry := range analyzedHosts {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		currentHost, err := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return res, err
+		}
+		// Skip write-back if a newer snapshot arrived while feeds were refreshing.
+		if currentHost.LatestSnapshotID != "" && currentHost.LatestSnapshotID != entry.item.snapshot.ID {
+			continue
+		}
+		host := *currentHost
+		s.stampAdvisoryEvidence(entry.analyzed.Findings, epssScores)
+		preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
+
+		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, entry.analyzed.Findings, now)
+		if err != nil {
+			return res, err
+		}
+		all := persisted
+		if listed, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
+			all = listed
+		}
+		host.FindingCounts = analyzer.CountOpenFindings(all)
+		host.PostureScore = analyzer.ComputePostureScore(all)
+		if err := s.store.UpsertHost(ctx, host); err != nil {
+			return res, err
+		}
+
+		dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
+		if len(dispatch) == 0 {
+			continue
+		}
+		if s.alerts != nil {
+			events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.baseURL)
+			res.AlertsDispatched += len(events)
+		}
+		if s.wakeups != nil {
+			events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.baseURL)
+			res.WakeupsDispatched += len(events)
+		}
+	}
+
+	if res.HostsEvaluated > 0 {
+		s.recordFleetPosture(ctx, workspaceID, now)
+	}
+	return res, nil
+}
+
+// carryForwardFindings keeps findings a pass cannot re-derive (FIM) or could not re-query (OSV outage).
+func carryForwardFindings(analyzed *analyzer.AnalysisResult, previous map[string]models.Finding, includeFIM, osvFailed bool) {
+	present := make(map[string]struct{}, len(analyzed.Findings))
+	for _, finding := range analyzed.Findings {
+		present[finding.Fingerprint] = struct{}{}
+	}
+	fingerprints := make([]string, 0, len(previous))
+	for fingerprint := range previous {
+		if _, ok := present[fingerprint]; ok {
+			continue
+		}
+		category := previous[fingerprint].Category
+		if (includeFIM && category == models.CategoryFIM) ||
+			(osvFailed && (category == models.CategoryCVE || category == models.CategoryToxicCombo)) {
+			fingerprints = append(fingerprints, fingerprint)
+		}
+	}
+	sort.Strings(fingerprints)
+	for _, fingerprint := range fingerprints {
+		analyzed.Findings = append(analyzed.Findings, previous[fingerprint])
+	}
+}
+
+// preservePriorAdvisoryEvidence restores KEV/EPSS stamps lost to a failed or empty refresh lookup.
+func preservePriorAdvisoryEvidence(findings []models.Finding, previous map[string]models.Finding) {
+	for i := range findings {
+		finding := &findings[i]
+		prev, ok := previous[finding.Fingerprint]
+		if !ok {
+			continue
+		}
+		restoreKEV := evidenceBool(prev.Evidence, "kev") && !evidenceBool(finding.Evidence, "kev")
+		priorScore := evidenceFloat(prev.Evidence, "epss_score")
+		restoreEPSS := priorScore > 0 && evidenceFloat(finding.Evidence, "epss_score") == 0
+		if !restoreKEV && !restoreEPSS {
+			continue
+		}
+		evidence := cloneEvidenceMap(finding.Evidence)
+		if restoreKEV {
+			evidence["kev"] = true
+			finding.KEV = true
+		}
+		if restoreEPSS {
+			evidence["epss_score"] = priorScore
+			if percentile := evidenceFloat(prev.Evidence, "epss_percentile"); percentile > 0 {
+				evidence["epss_percentile"] = percentile
+			}
+		}
+		finding.Evidence = evidence
+	}
+}
+
+// classifyAdvisoryFindings flags newly opened, newly KEV-listed, and spiking findings for dispatch.
+func (s *Server) classifyAdvisoryFindings(previous map[string]models.Finding, persisted []models.Finding, res *models.AdvisoryRefreshResult) []models.Finding {
+	threshold := s.epssSpikeThreshold
+	if threshold <= 0 {
+		threshold = 0.20
+	}
+	dispatch := make([]models.Finding, 0)
+	for _, finding := range persisted {
+		if finding.Status != models.FindingStatusOpen {
+			continue
+		}
+		prev, existed := previous[finding.Fingerprint]
+		if !existed {
+			res.NewFindings++
+			dispatch = append(dispatch, finding)
+			continue
+		}
+		nowKEV := evidenceBool(finding.Evidence, "kev")
+		if !evidenceBool(prev.Evidence, "kev") && nowKEV {
+			res.KEVPromotions++
+			dispatch = append(dispatch, withTransientEvidence(finding, "kev_promoted"))
+		}
+		nowEPSS := evidenceFloat(finding.Evidence, "epss_score")
+		prevEPSS := evidenceFloat(prev.Evidence, "epss_score")
+		if nowEPSS >= threshold && (prevEPSS < threshold || nowEPSS-prevEPSS >= 0.10) {
+			res.EPSSSpikes++
+			dispatch = append(dispatch, withTransientEvidence(finding, "epss_spike"))
+		}
+	}
+	return dispatch
+}
+
+func refreshPackages(loaded []advisorySnapshot) []models.PackageInfo {
+	seen := make(map[string]struct{})
+	out := make([]models.PackageInfo, 0)
+	for _, item := range loaded {
+		for _, pkg := range analyzer.OSVPackagesForHost(item.snapshot.Facts.Packages, item.host, item.snapshot.Facts) {
+			key := strings.ToLower(pkg.Ecosystem) + "\x00" + strings.ToLower(pkg.Name) + "\x00" + pkg.Version
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, pkg)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out
+}
+
+// stampLocalAdvisoryEvidence marks KEV/EPSS from local caches only, avoiding network calls during ingest.
+func (s *Server) stampLocalAdvisoryEvidence(findings []models.Finding) {
+	for i := range findings {
+		finding := &findings[i]
+		cves := findingCVEIDsForRefresh(*finding)
+		if len(cves) == 0 {
+			continue
+		}
+		kev := false
+		bestEPSS := 0.0
+		for _, cve := range cves {
+			if s.isKEV(cve) {
+				kev = true
+			}
+			if s.triage != nil {
+				if score, ok := s.triage.EPSSScore(cve); ok && score > bestEPSS {
+					bestEPSS = score
+				}
+			}
+		}
+		if !kev && bestEPSS == 0 {
+			continue
+		}
+		evidence := cloneEvidenceMap(finding.Evidence)
+		if kev {
+			evidence["kev"] = true
+			finding.KEV = true
+		}
+		if bestEPSS > 0 {
+			evidence["epss_score"] = bestEPSS
+		}
+		finding.Evidence = evidence
+	}
+}
+
+func (s *Server) stampAdvisoryEvidence(findings []models.Finding, epssScores map[string]analyzer.EPSSScore) {
+	for i := range findings {
+		finding := &findings[i]
+		cves := findingCVEIDsForRefresh(*finding)
+		if len(cves) == 0 {
+			continue
+		}
+		kev := false
+		bestScore := 0.0
+		bestPercentile := 0.0
+		for _, cve := range cves {
+			if s.isKEV(cve) {
+				kev = true
+			}
+			if score, ok := epssScores[cve]; ok {
+				if score.Score > bestScore {
+					bestScore = score.Score
+					bestPercentile = score.Percentile
+				} else if score.Score == bestScore && score.Percentile > bestPercentile {
+					bestPercentile = score.Percentile
+				}
+			}
+		}
+		if !kev && bestScore == 0 {
+			continue
+		}
+		evidence := cloneEvidenceMap(finding.Evidence)
+		if kev {
+			evidence["kev"] = true
+			finding.KEV = true
+		}
+		if bestScore > 0 {
+			evidence["epss_score"] = bestScore
+			if bestPercentile > 0 {
+				evidence["epss_percentile"] = bestPercentile
+			}
+		}
+		finding.Evidence = evidence
+	}
+}
+
+func findingCVEIDsForRefresh(finding models.Finding) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(finding.CVEIDs))
+	add := func(raw string) {
+		for _, match := range findingCVEPattern.FindAllString(raw, -1) {
+			cve := strings.ToUpper(strings.TrimSpace(match))
+			if _, ok := seen[cve]; ok {
+				continue
+			}
+			seen[cve] = struct{}{}
+			out = append(out, cve)
+		}
+	}
+	for _, cve := range finding.CVEIDs {
+		add(cve)
+	}
+	for _, key := range []string{"cve_ids", "aliases"} {
+		addEvidenceStrings(finding.Evidence, key, add)
+	}
+	add(finding.Title)
+	add(finding.Description)
+	for _, value := range finding.Evidence {
+		switch typed := value.(type) {
+		case string:
+			add(typed)
+		case []string:
+			for _, entry := range typed {
+				add(entry)
+			}
+		case []any:
+			for _, entry := range typed {
+				if text, ok := entry.(string); ok {
+					add(text)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func addEvidenceStrings(evidence map[string]any, key string, add func(string)) {
+	if evidence == nil {
+		return
+	}
+	switch values := evidence[key].(type) {
+	case []string:
+		for _, value := range values {
+			add(value)
+		}
+	case []any:
+		for _, value := range values {
+			if text, ok := value.(string); ok {
+				add(text)
+			}
+		}
+	case string:
+		add(values)
+	}
+}
+
+func cloneEvidenceMap(evidence map[string]any) map[string]any {
+	out := make(map[string]any, len(evidence)+1)
+	for key, value := range evidence {
+		out[key] = value
+	}
+	return out
+}
+
+func withTransientEvidence(finding models.Finding, key string) models.Finding {
+	finding.Evidence = cloneEvidenceMap(finding.Evidence)
+	finding.Evidence[key] = true
+	return finding
+}
+
+func evidenceBool(evidence map[string]any, key string) bool {
+	if evidence == nil {
+		return false
+	}
+	switch typed := evidence[key].(type) {
+	case bool:
+		return typed
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true", "yes", "1":
+			return true
+		}
+	case float64:
+		return typed != 0
+	case int:
+		return typed != 0
+	}
+	return false
+}
+
+func evidenceFloat(evidence map[string]any, key string) float64 {
+	if evidence == nil {
+		return 0
+	}
+	switch typed := evidence[key].(type) {
+	case float64:
+		return typed
+	case float32:
+		return float64(typed)
+	case int:
+		return float64(typed)
+	case int64:
+		return float64(typed)
+	case string:
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(typed), 64); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func (s *Server) handleAdvisoriesRefresh(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	result, err := s.ReevaluateWorkspace(r.Context(), p.WorkspaceID)
+	if err != nil {
+		s.recordAudit(r.Context(), p.WorkspaceID, p, "advisories.refresh", "advisories", p.WorkspaceID, "failure", "advisory refresh failed")
+		writeError(w, http.StatusInternalServerError, "unable to refresh advisories")
+		return
+	}
+	detail := fmt.Sprintf("hosts=%d packages=%d new=%d kev_promotions=%d epss_spikes=%d",
+		result.HostsEvaluated, result.PackagesQueried, result.NewFindings, result.KEVPromotions, result.EPSSSpikes)
+	s.recordAudit(r.Context(), p.WorkspaceID, p, "advisories.refresh", "advisories", p.WorkspaceID, "success", detail)
+	writeJSON(w, http.StatusOK, result)
+}

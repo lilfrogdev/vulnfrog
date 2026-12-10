@@ -100,7 +100,7 @@ type AlertChannelUpsertRequest struct {
 	Name        string            `json:"name"`
 	Type        string            `json:"type"`
 	Enabled     bool              `json:"enabled"`
-	MinSeverity string            `json:"min_severity,omitempty"`
+	MinSeverity string            `json:"min_severity"`
 	Config      map[string]string `json:"config,omitempty"`
 }
 
@@ -114,7 +114,7 @@ type WakeupUpsertRequest struct {
 	Name            string            `json:"name"`
 	TargetType      string            `json:"target_type"`
 	Enabled         *bool             `json:"enabled,omitempty"`
-	MinSeverity     string            `json:"min_severity,omitempty"`
+	MinSeverity     string            `json:"min_severity"`
 	Events          []string          `json:"events,omitempty"`
 	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
 	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
@@ -138,6 +138,7 @@ type WakeupUpdateRequest struct {
 
 type PolicyUpdateRequest struct {
 	MinAlertSeverity     *string   `json:"min_alert_severity,omitempty"`
+	DefaultAlertSeverity *string   `json:"default_alert_severity,omitempty"`
 	AlertCooldownMinutes *int      `json:"alert_cooldown_minutes,omitempty"`
 	CertWarnDays         *int      `json:"cert_warn_days,omitempty"`
 	CertHighDays         *int      `json:"cert_high_days,omitempty"`
@@ -425,6 +426,34 @@ func (c *hubClient) ListFindings(ctx context.Context, hostID, severity, category
 		out.Findings = []models.Finding{}
 	}
 	return out.Findings, nil
+}
+
+func (c *hubClient) AttackPaths(ctx context.Context, hostID, severity string, limit int, tags ...string) (models.AttackPathsResponse, error) {
+	var out models.AttackPathsResponse
+	params := url.Values{}
+	setQueryParam(params, "host_id", hostID)
+	setQueryParam(params, "severity", severity)
+	addTagParams(params, tags)
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	err := c.getJSON(ctx, "/api/v1/attack-paths", params, &out, "")
+	if out.Paths == nil {
+		out.Paths = []models.AttackPath{}
+	}
+	return out, err
+}
+
+func (c *hubClient) HostRiskGraph(ctx context.Context, hostID string) (models.HostRiskExplanation, error) {
+	var out models.HostRiskExplanation
+	err := c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID)+"/risk-graph", nil, &out, "")
+	return out, err
+}
+
+func (c *hubClient) RefreshAdvisories(ctx context.Context) (models.AdvisoryRefreshResult, error) {
+	var out models.AdvisoryRefreshResult
+	err := c.postJSON(ctx, "/api/v1/advisories/refresh", struct{}{}, &out)
+	return out, err
 }
 
 func (c *hubClient) SuppressFinding(ctx context.Context, fingerprint, reason, hostID string, expiresHours int) error {

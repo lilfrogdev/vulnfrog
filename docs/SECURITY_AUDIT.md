@@ -28,7 +28,7 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v10 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v11 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 v0.10.3 adds a fifth security boundary without changing those four: pure-Go OIDC
 SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
@@ -44,9 +44,9 @@ production unit is `deploy/systemd/vulnfrog-server.service` and runs
 agent reads `server_url` / `VULNFROG_SERVER_URL` from
 `/etc/vulnfrog/agent.yaml`.
 
-### Schema v10 surface
+### Schema v11 surface
 
-`migrations.go` contains migrations 1–10. The resulting tables are:
+`migrations.go` contains migrations 1–11. The resulting tables are:
 `workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
 `snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
 `alert_events`, `inventory_packages`, `inventory_containers`,
@@ -414,7 +414,7 @@ The most relevant packages for this audit:
 - `internal/secret` — masking, merging, URL sanitization.
 - `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution.
-- `internal/store/sqlite` — migrations 1–10, OIDC identity linking, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
+- `internal/store/sqlite` — migrations 1–11, OIDC identity linking, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
 - `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets.
 - `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation.
 - `internal/analyzer`, `internal/ebpf` — bounded caches and behavioral state.
@@ -422,6 +422,51 @@ The most relevant packages for this audit:
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
 - `cmd/vulnfrog` — password prompt, version drift, report escaping.
 - `internal/compliance` — POA&M CSV formula neutralization.
-- `internal/mcp` — 35-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
+- `internal/mcp` — 37-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
 - `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
 - `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA provenance attestations.
+
+---
+
+## 7. v0.11.0 addendum
+
+**Zero new dependencies; Pure-Go FIPS 140-3 preserved.** The Security Context
+Graph (`internal/analyzer/graph.go`), server-side advisory refresh, stale-library
+collector, and default alert severity add nothing to `go.mod` and no CGo. The
+OSV, CISA KEV, and EPSS HTTP clients all use `netutil.ClientTLSConfig()`, so
+advisory egress enforces the same FIPS 140-3 TLS 1.2+ / hybrid ML-KEM PQC curve
+set and bounded HTTP timeouts as the rest of the server. `CGO_ENABLED=0 GOFIPS140=v1.0.0` and
+`GODEBUG=fips140=only` remain green, and the `cmd/agent` dependency-isolation gate
+is unchanged. CISA KEV refresh sends `If-None-Match` and treats `304 Not
+Modified` as no change, so repeated refreshes do not re-download or re-parse an
+unchanged feed.
+
+**Read-only `/proc/<pid>/maps` stale-library bounds.**
+`internal/collectors/stale_libs_linux.go` opens each target `maps` file
+read-only and reads no file contents or environment. The collector is bounded at
+1 MiB per PID (64 KiB per line), 64 processes (128 raw candidates), and 16
+deleted libraries per process, and it skips its own PID and the agent's own
+process names. `ParseDeletedSharedLibs` keeps only deleted `.so`/`.so.N`
+mappings, deduplicates paths, and `CorrelateStaleLibraries` enriches results only
+from already-collected processes, systemd units, and listening sockets. The rule
+emits one finding per daemon (`service-needs-restart`, NIST `SI-2`/`RA-5`);
+`stale_libs_other.go` is a no-op outside Linux, adding zero new agent
+dependencies.
+
+**SQLite migration v11.** Migration 11 adds only
+`policies.default_alert_severity TEXT NOT NULL DEFAULT 'high'`. There are still
+zero raw-log, runtime-event, or audit tables in SQLite (CI gate); the field is
+validated to `critical`, `high`, `medium`, or `low` before write, inherited by
+alert channels and wakeups that omit `min_severity`, and enforced by declarative
+reconciliation.
+
+**RBAC and audit coverage for the new API surface.**
+`GET /api/v1/attack-paths` requires `findings:read`,
+`GET /api/v1/hosts/{id}/risk-graph` requires `hosts:read`, and
+`POST /api/v1/advisories/refresh` requires `compliance:policy`. Mutating
+`default_alert_severity` requires `compliance:policy`. On-demand advisory refresh
+appends an `advisories.refresh` audit event (actor, transport, outcome, and
+`hosts`, `packages`, `new`, `kev_promotions`, `epss_spikes` counts — never tokens
+or feed contents) to the external log store, and a failed refresh records a
+`failure` outcome. Invalid
+`default_alert_severity` values are rejected before any policy or channel write.

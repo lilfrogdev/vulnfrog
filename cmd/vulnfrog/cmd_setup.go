@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,9 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 type setupOptions struct {
@@ -23,16 +27,18 @@ type setupOptions struct {
 	DBPath         string
 	Email          string
 	Password       string
+	AlertSeverity  string
 	Systemd        bool
 	Force          bool
 }
 
 type setupResult struct {
-	Mode      string   `json:"mode"`
-	Dir       string   `json:"dir"`
-	BaseURL   string   `json:"base_url"`
-	Files     []string `json:"files"`
-	NextSteps []string `json:"next_steps"`
+	Mode                 string   `json:"mode"`
+	Dir                  string   `json:"dir"`
+	BaseURL              string   `json:"base_url"`
+	DefaultAlertSeverity string   `json:"default_alert_severity"`
+	Files                []string `json:"files"`
+	NextSteps            []string `json:"next_steps"`
 }
 
 func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
@@ -45,6 +51,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	dbPath := p.fs.String("db", "", "SQLite database path")
 	email := p.fs.String("email", "", "bootstrap admin email")
 	password := p.fs.String("password", "", "bootstrap admin password")
+	alertSeverity := p.fs.String("alert-severity", "", "default alert severity threshold for alerts and wakeups: critical, high, medium, or low")
 	systemd := p.fs.Bool("systemd", false, "local mode: also write vulnfrog-server.service")
 	force := p.fs.Bool("force", false, "overwrite existing files")
 	pos, code, ok := p.parse(args)
@@ -64,11 +71,15 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		DBPath:         strings.TrimSpace(*dbPath),
 		Email:          strings.TrimSpace(*email),
 		Password:       *password,
+		AlertSeverity:  strings.ToLower(strings.TrimSpace(*alertSeverity)),
 		Systemd:        *systemd,
 		Force:          *force,
 	}
 	if opts.Mode != "" && !validSetupMode(opts.Mode) {
 		return a.usagef("invalid --mode %q (use local, remote, or docker)", *mode)
+	}
+	if opts.AlertSeverity != "" && !models.ValidAlertSeverity(models.Severity(opts.AlertSeverity)) {
+		return a.usagef("invalid --alert-severity %q (use critical, high, medium, or low)", *alertSeverity)
 	}
 	if !opts.NonInteractive {
 		if err := a.setupWizard(&opts, g); err != nil {
@@ -111,7 +122,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		return a.errf("generate session secret: %v", err)
 	}
 
-	result := setupResult{Mode: opts.Mode, Dir: opts.Dir, BaseURL: opts.BaseURL}
+	result := setupResult{Mode: opts.Mode, Dir: opts.Dir, BaseURL: opts.BaseURL, DefaultAlertSeverity: opts.AlertSeverity}
 	sessionYAML, err := renderSetupServerYAML(opts, secret)
 	if err != nil {
 		return a.errf("render %s: %v", serverPath, err)
@@ -195,6 +206,9 @@ func applySetupDefaults(opts *setupOptions) {
 	if opts.Email == "" {
 		opts.Email = "admin@vulnfrog.local"
 	}
+	if opts.AlertSeverity == "" {
+		opts.AlertSeverity = string(models.SeverityHigh)
+	}
 }
 
 func (a *cliApp) setupWizard(opts *setupOptions, g globalFlags) error {
@@ -275,6 +289,25 @@ func (a *cliApp) setupWizard(opts *setupOptions, g globalFlags) error {
 	}
 	opts.Email = value
 
+	defSeverity := opts.AlertSeverity
+	if defSeverity == "" {
+		defSeverity = string(models.SeverityHigh)
+	}
+	for {
+		value, err = ask("Default alert severity (critical/high/medium/low)", defSeverity)
+		if err != nil {
+			return err
+		}
+		value = strings.ToLower(strings.TrimSpace(value))
+		if models.ValidAlertSeverity(models.Severity(value)) {
+			opts.AlertSeverity = value
+			break
+		}
+		if _, err := fmt.Fprintf(out, "  invalid severity %q; choose critical, high, medium, or low\n", value); err != nil {
+			return err
+		}
+	}
+
 	if opts.Mode == "local" {
 		def := "N"
 		if opts.Systemd {
@@ -298,7 +331,8 @@ func generateSessionSecret() (string, error) {
 }
 
 type setupServerYAML struct {
-	Server setupServerSection `yaml:"server"`
+	Server      setupServerSection       `yaml:"server"`
+	Declarative *setupDeclarativeSection `yaml:"declarative,omitempty"`
 }
 
 type setupServerSection struct {
@@ -309,6 +343,20 @@ type setupServerSection struct {
 	CookieSecure  bool   `yaml:"cookie_secure"`
 }
 
+type setupDeclarativeSection struct {
+	Workspaces []setupDeclarativeWorkspace `yaml:"workspaces"`
+}
+
+type setupDeclarativeWorkspace struct {
+	ID     string                  `yaml:"id"`
+	Name   string                  `yaml:"name"`
+	Policy *setupDeclarativePolicy `yaml:"policy,omitempty"`
+}
+
+type setupDeclarativePolicy struct {
+	DefaultAlertSeverity string `yaml:"default_alert_severity"`
+}
+
 func renderSetupServerYAML(opts setupOptions, secret string) (string, error) {
 	doc := setupServerYAML{Server: setupServerSection{
 		ListenAddr:    opts.Listen,
@@ -317,6 +365,15 @@ func renderSetupServerYAML(opts setupOptions, secret string) (string, error) {
 		SessionSecret: secret,
 		CookieSecure:  strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://"),
 	}}
+	if opts.AlertSeverity != "" {
+		doc.Declarative = &setupDeclarativeSection{
+			Workspaces: []setupDeclarativeWorkspace{{
+				ID:     models.DefaultWorkspaceID,
+				Name:   "Default",
+				Policy: &setupDeclarativePolicy{DefaultAlertSeverity: opts.AlertSeverity},
+			}},
+		}
+	}
 	data, err := yaml.Marshal(doc)
 	if err != nil {
 		return "", err
@@ -355,6 +412,9 @@ func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs
 		fmt.Fprint(a.stderr, initErr.String())
 		fmt.Fprint(a.stderr, initOut.String())
 		return initCode
+	}
+	if err := applySetupDefaultAlertSeverity(opts.DBPath, opts.AlertSeverity); err != nil {
+		return a.errf("apply default alert severity: %v", err)
 	}
 
 	nextSteps := []string{
@@ -475,10 +535,30 @@ func (a *cliApp) setupDocker(opts setupOptions, g globalFlags, secret string, re
 	return 0
 }
 
+func applySetupDefaultAlertSeverity(dbPath, severity string) error {
+	severity = strings.ToLower(strings.TrimSpace(severity))
+	if severity == "" {
+		return nil
+	}
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	policy, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		return err
+	}
+	policy.DefaultAlertSeverity = models.Severity(severity)
+	return st.UpsertPolicy(ctx, *policy)
+}
+
 func printSetupSummary(w io.Writer, result setupResult) {
 	fmt.Fprintf(w, "Vulnfrog setup complete (mode: %s)\n", result.Mode)
 	fmt.Fprintf(w, "  directory: %s\n", result.Dir)
 	fmt.Fprintf(w, "  base URL:  %s\n", result.BaseURL)
+	fmt.Fprintf(w, "  Default alert severity: %s\n", orDash(result.DefaultAlertSeverity))
 	fmt.Fprintln(w, "  files:")
 	for _, file := range result.Files {
 		fmt.Fprintf(w, "    - %s\n", file)

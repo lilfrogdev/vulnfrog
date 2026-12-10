@@ -481,6 +481,12 @@ var migrations = []migration{
 			`CREATE UNIQUE INDEX IF NOT EXISTS ux_users_oidc_identity ON users(oidc_issuer, oidc_subject) WHERE oidc_subject != ''`,
 		},
 	},
+	{
+		version: 11,
+		statements: []string{
+			`ALTER TABLE policies ADD COLUMN default_alert_severity TEXT NOT NULL DEFAULT 'high'`,
+		},
+	},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

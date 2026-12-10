@@ -1,0 +1,442 @@
+package analyzer
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+func graphTestNow() time.Time {
+	return time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+}
+
+func graphTestHost(id, name string, tags map[string]string) models.Host {
+	return models.Host{ID: id, WorkspaceID: "ws_1", Hostname: name, Tags: tags, Status: models.HostStatusOnline}
+}
+
+func graphTestSnapshot(id string, ports []models.ListeningSocket, firewall models.FirewallPosture) *models.Snapshot {
+	return &models.Snapshot{ID: id, WorkspaceID: "ws_1", Facts: models.SnapshotFacts{Ports: ports, Firewall: firewall}}
+}
+
+func graphTestFinding(id, rule string, category models.FindingCategory, severity models.Severity, service string, port int) models.Finding {
+	return models.Finding{
+		ID:          id,
+		WorkspaceID: "ws_1",
+		Fingerprint: id,
+		RuleID:      rule,
+		Category:    category,
+		Severity:    severity,
+		Status:      models.FindingStatusOpen,
+		Title:       rule,
+		Service:     service,
+		Port:        port,
+		Remediation: "remediate " + rule,
+		Evidence:    map[string]any{},
+		FirstSeenAt: graphTestNow(),
+		LastSeenAt:  graphTestNow(),
+	}
+}
+
+func graphPathByKind(paths []models.AttackPath, kind string) (models.AttackPath, bool) {
+	for _, path := range paths {
+		if path.Kind == kind {
+			return path, true
+		}
+	}
+	return models.AttackPath{}, false
+}
+
+func graphCountEdges(path models.AttackPath, relation string) int {
+	count := 0
+	for _, edge := range path.Edges {
+		if edge.Relation == relation {
+			count++
+		}
+	}
+	return count
+}
+
+func graphNodeByKind(path models.AttackPath, kind string) (models.GraphNode, bool) {
+	for _, node := range path.Nodes {
+		if node.Kind == kind {
+			return node, true
+		}
+	}
+	return models.GraphNode{}, false
+}
+
+func TestGraphInternetCVEChainDeduplicatesPackage(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_web", "web1", map[string]string{"env": "prod"})
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+
+	first := graphTestFinding("f1", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+	first.CVEIDs = []string{"CVE-2024-1111"}
+	first.KEV = true
+	first.Evidence["exposed"] = true
+	second := graphTestFinding("f2", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "nginx", 443)
+	second.CVEIDs = []string{"CVE-2024-2222"}
+	second.Evidence["exposed"] = true
+
+	opts := GraphOptions{
+		IsKEV:     func(cve string) bool { return cve == "CVE-2024-1111" },
+		EPSSScore: func(cve string) float64 { return 0.42 },
+		Now:       now,
+	}
+	response := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{first, second}}}, AttackPathFilter{}, opts)
+	if response.TotalPaths != 1 || len(response.Paths) != 1 {
+		t.Fatalf("paths = %d/%d, want one deduplicated package path", response.TotalPaths, len(response.Paths))
+	}
+	path := response.Paths[0]
+	if path.Kind != models.AttackPathInternetCVE {
+		t.Fatalf("kind = %s", path.Kind)
+	}
+	if path.Severity != models.SeverityCritical || path.Score < 80 {
+		t.Fatalf("severity/score = %s/%d", path.Severity, path.Score)
+	}
+	if len(path.FindingIDs) != 2 || path.FindingIDs[0] != "f1" || path.FindingIDs[1] != "f2" {
+		t.Fatalf("finding ids = %v", path.FindingIDs)
+	}
+	cves := 0
+	for _, node := range path.Nodes {
+		if node.Kind == models.GraphNodeCVE {
+			cves++
+		}
+	}
+	if cves != 2 {
+		t.Fatalf("cve nodes = %d, want 2", cves)
+	}
+	if graphCountEdges(path, models.GraphEdgeExposes) != 1 ||
+		graphCountEdges(path, models.GraphEdgeBinds) != 1 ||
+		graphCountEdges(path, models.GraphEdgeRuns) != 1 ||
+		graphCountEdges(path, models.GraphEdgeDependsOn) != 1 ||
+		graphCountEdges(path, models.GraphEdgeVulnerableTo) != 2 {
+		t.Fatalf("unexpected edges: %+v", path.Edges)
+	}
+
+	repeat := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{first, second}}}, AttackPathFilter{}, opts)
+	if repeat.Paths[0].ID != path.ID {
+		t.Fatalf("path id not deterministic: %s != %s", repeat.Paths[0].ID, path.ID)
+	}
+}
+
+func TestGraphStaleLibraryChain(t *testing.T) {
+	host := graphTestHost("host_stale", "web1", nil)
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	finding := graphTestFinding("f_stale", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 443)
+	finding.Evidence["public_exposed"] = true
+	finding.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"}
+	finding.Evidence["security_critical_libs"] = []string{"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"}
+	finding.Evidence["pids"] = []int{10, 11}
+
+	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
+	if len(explanation.AttackPaths) != 1 {
+		t.Fatalf("paths = %d, want 1", len(explanation.AttackPaths))
+	}
+	path := explanation.AttackPaths[0]
+	if path.Kind != models.AttackPathStaleLibrary || path.Score != 50 {
+		t.Fatalf("kind/score = %s/%d", path.Kind, path.Score)
+	}
+	if graphCountEdges(path, models.GraphEdgeExposes) != 1 || graphCountEdges(path, models.GraphEdgeBinds) != 1 {
+		t.Fatalf("stale path missing internet/port edges: %+v", path.Edges)
+	}
+	hostNode, ok := graphNodeByKind(path, models.GraphNodeHost)
+	if !ok {
+		t.Fatal("missing host node")
+	}
+	misconfig, ok := graphNodeByKind(path, models.GraphNodeMisconfig)
+	if !ok {
+		t.Fatal("missing misconfig node")
+	}
+	if misconfig.Metadata["rule_id"] != RuleServiceNeedsRestart {
+		t.Fatalf("misconfig metadata = %v", misconfig.Metadata)
+	}
+	if libs, _ := misconfig.Metadata["deleted_libs"].([]string); len(libs) != 2 {
+		t.Fatalf("deleted libs metadata = %v", misconfig.Metadata["deleted_libs"])
+	}
+	linked := false
+	for _, edge := range path.Edges {
+		if edge.From == hostNode.ID && edge.To == misconfig.ID && edge.Relation == models.GraphEdgeWeakenedBy {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatalf("service not linked to misconfig: %+v", path.Edges)
+	}
+}
+
+func TestGraphExposedMisconfigAndRuntimeChains(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_ssh", "web1", nil)
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	snap.Facts.SSH = models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"}
+	root := graphTestFinding("f_root", RuleSSHRootLogin, models.CategorySSH, models.SeverityHigh, "ssh", 22)
+	password := graphTestFinding("f_password", RuleSSHPasswordAuth, models.CategorySSH, models.SeverityMedium, "ssh", 22)
+
+	exposed := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{root, password}}}, AttackPathFilter{}, GraphOptions{Now: now})
+	if exposed.TotalPaths != 1 {
+		t.Fatalf("exposed paths = %d, want 1 deduplicated ssh path", exposed.TotalPaths)
+	}
+	path := exposed.Paths[0]
+	if path.Kind != models.AttackPathExposedMisconfig {
+		t.Fatalf("kind = %s", path.Kind)
+	}
+	misconfigs := 0
+	for _, node := range path.Nodes {
+		if node.Kind == models.GraphNodeMisconfig {
+			misconfigs++
+		}
+	}
+	if misconfigs != 2 {
+		t.Fatalf("misconfig nodes = %d, want 2", misconfigs)
+	}
+	if graphCountEdges(path, models.GraphEdgeWeakenedBy) != 2 {
+		t.Fatalf("weakened_by edges = %d", graphCountEdges(path, models.GraphEdgeWeakenedBy))
+	}
+
+	event := models.RuntimeEvent{
+		ID: "ev_ssh", HostID: host.ID, Timestamp: now.Add(-time.Hour),
+		RuleID: RuleLogsSSHBruteforce, RuleTitle: "SSH brute force", Severity: models.SeverityHigh,
+		Comm: "sshd", MITRETechnique: "T1110",
+	}
+	runtime := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{root, password}, RuntimeEvents: []models.RuntimeEvent{event}}}, AttackPathFilter{}, GraphOptions{Now: now})
+	if runtime.TotalPaths != 1 {
+		t.Fatalf("runtime paths = %d, want 1", runtime.TotalPaths)
+	}
+	runtimePath := runtime.Paths[0]
+	if runtimePath.Kind != models.AttackPathInternetRuntime {
+		t.Fatalf("kind = %s", runtimePath.Kind)
+	}
+	if graphCountEdges(runtimePath, models.GraphEdgeProbedBy) != 1 {
+		t.Fatalf("probed_by edges = %d", graphCountEdges(runtimePath, models.GraphEdgeProbedBy))
+	}
+	if _, ok := graphNodeByKind(runtimePath, models.GraphNodeRuntimeSignal); !ok {
+		t.Fatal("missing runtime signal node")
+	}
+}
+
+func TestGraphActiveIntrusionChain(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_intrusion", "web1", nil)
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	canary := graphTestFinding("f_canary", RuleRuntimeCanaryAccess, models.CategoryRuntime, models.SeverityCritical, "", 0)
+	canary.Evidence["mitre_technique"] = "T1078"
+
+	response := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{canary}}}, AttackPathFilter{}, GraphOptions{Now: now})
+	if response.TotalPaths != 1 {
+		t.Fatalf("paths = %d, want 1", response.TotalPaths)
+	}
+	path := response.Paths[0]
+	if path.Kind != models.AttackPathActiveIntrusion || path.Severity != models.SeverityCritical {
+		t.Fatalf("kind/severity = %s/%s", path.Kind, path.Severity)
+	}
+	signal, ok := graphNodeByKind(path, models.GraphNodeRuntimeSignal)
+	if !ok {
+		t.Fatal("missing runtime signal node")
+	}
+	if signal.Metadata["mitre_technique"] != "T1078" {
+		t.Fatalf("signal metadata = %v", signal.Metadata)
+	}
+	if graphCountEdges(path, models.GraphEdgeTriggeredBy) != 1 {
+		t.Fatalf("triggered_by edges = %d", graphCountEdges(path, models.GraphEdgeTriggeredBy))
+	}
+}
+
+func TestGraphScoringKEVEPSSRuntimeAndDeterminism(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_score", "web1", nil)
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	cve := graphTestFinding("f_cve", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+	cve.CVEIDs = []string{"CVE-2024-9999"}
+	cve.KEV = true
+	cve.Evidence["exposed"] = true
+	uid0 := graphTestFinding("f_uid0", RuleComplianceUID0Extra, models.CategoryCompliance, models.SeverityHigh, "", 0)
+	auditd := graphTestFinding("f_audit", RuleComplianceAuditdInactive, models.CategoryCompliance, models.SeverityMedium, "", 0)
+	event := models.RuntimeEvent{
+		ID: "ev_canary", HostID: host.ID, Timestamp: now.Add(-2 * time.Hour),
+		RuleID: RuleRuntimeCanaryAccess, RuleTitle: "Canary token access", Severity: models.SeverityCritical,
+		Comm: "curl", MITRETechnique: "T1078",
+	}
+	input := GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{cve, uid0, auditd}, RuntimeEvents: []models.RuntimeEvent{event}}
+	opts := GraphOptions{
+		IsKEV:     func(cve string) bool { return true },
+		EPSSScore: func(cve string) float64 { return 0.5 },
+		Now:       now,
+	}
+
+	explanation := BuildHostRiskExplanation(input, opts)
+	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	}
+	if path.Score != 100 || path.Severity != models.SeverityCritical {
+		t.Fatalf("score/severity = %d/%s, want 100/critical", path.Score, path.Severity)
+	}
+
+	first := BuildAttackPaths("ws_1", []GraphHostInput{input}, AttackPathFilter{}, opts)
+	second := BuildAttackPaths("ws_1", []GraphHostInput{input}, AttackPathFilter{}, opts)
+	if fmt.Sprint(first.Paths) != fmt.Sprint(second.Paths) {
+		t.Fatal("attack paths are not deterministic")
+	}
+	if first.GeneratedAt != now {
+		t.Fatalf("generated at = %s, want %s", first.GeneratedAt, now)
+	}
+}
+
+func TestGraphFiltersLimitAndCleanHost(t *testing.T) {
+	now := graphTestNow()
+	web1 := graphTestHost("host_web1", "web1", map[string]string{"env": "prod", "tier": "web"})
+	web2 := graphTestHost("host_web2", "web2", map[string]string{"env": "prod", "tier": "web"})
+	db1 := graphTestHost("host_db1", "db-01", map[string]string{"env": "dev"})
+
+	web1Snap := graphTestSnapshot("snap_web1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	cve := graphTestFinding("f_cve", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+	cve.CVEIDs = []string{"CVE-2024-9999"}
+	cve.KEV = true
+	cve.Evidence["exposed"] = true
+
+	web2Snap := graphTestSnapshot("snap_web2", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 80, Process: "nginx", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	stale := graphTestFinding("f_stale", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 80)
+	stale.Evidence["public_exposed"] = true
+	stale.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3"}
+	uid0 := graphTestFinding("f_uid0", RuleComplianceUID0Extra, models.CategoryCompliance, models.SeverityHigh, "", 0)
+	auditd := graphTestFinding("f_audit", RuleComplianceAuditdInactive, models.CategoryCompliance, models.SeverityMedium, "", 0)
+
+	dbSnap := graphTestSnapshot("snap_db", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 5432, Process: "postgres", Public: false},
+	}, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"})
+
+	inputs := []GraphHostInput{
+		{Host: web1, Snapshot: web1Snap, Findings: []models.Finding{cve}},
+		{Host: web2, Snapshot: web2Snap, Findings: []models.Finding{stale, uid0, auditd}},
+		{Host: db1, Snapshot: dbSnap},
+	}
+	opts := GraphOptions{Now: now}
+
+	all := BuildAttackPaths("ws_1", inputs, AttackPathFilter{}, opts)
+	if all.TotalHosts != 3 || all.AffectedHosts != 2 || all.TotalPaths != 2 || all.CriticalPaths != 1 || all.HighPaths != 1 {
+		t.Fatalf("totals = hosts:%d affected:%d paths:%d critical:%d high:%d", all.TotalHosts, all.AffectedHosts, all.TotalPaths, all.CriticalPaths, all.HighPaths)
+	}
+	if all.Paths[0].Severity != models.SeverityCritical || all.Paths[1].Severity != models.SeverityHigh {
+		t.Fatalf("ranking = %s then %s", all.Paths[0].Severity, all.Paths[1].Severity)
+	}
+
+	tagged := BuildAttackPaths("ws_1", inputs, AttackPathFilter{Tags: map[string]string{"env": "prod", "tier": "web"}}, opts)
+	if tagged.TotalHosts != 2 || tagged.AffectedHosts != 2 || tagged.TotalPaths != 2 {
+		t.Fatalf("tag filter totals = %d/%d/%d", tagged.TotalHosts, tagged.AffectedHosts, tagged.TotalPaths)
+	}
+
+	byHost := BuildAttackPaths("ws_1", inputs, AttackPathFilter{HostID: "WEB1"}, opts)
+	if byHost.TotalHosts != 1 || byHost.TotalPaths != 1 || byHost.Paths[0].Hostname != "web1" {
+		t.Fatalf("host filter = %+v", byHost)
+	}
+
+	highOnly := BuildAttackPaths("ws_1", inputs, AttackPathFilter{Severity: models.SeverityHigh}, opts)
+	if highOnly.TotalHosts != 3 || highOnly.TotalPaths != 1 || highOnly.HighPaths != 1 || highOnly.CriticalPaths != 0 {
+		t.Fatalf("severity filter = %+v", highOnly)
+	}
+
+	limited := BuildAttackPaths("ws_1", inputs, AttackPathFilter{Limit: 1}, opts)
+	if limited.TotalPaths != 2 || len(limited.Paths) != 1 || limited.Paths[0].Severity != models.SeverityCritical {
+		t.Fatalf("limit = totals:%d len:%d", limited.TotalPaths, len(limited.Paths))
+	}
+
+	clean := BuildHostRiskExplanation(inputs[2], opts)
+	if len(clean.AttackPaths) != 0 || clean.RiskLevel != models.SeverityInfo {
+		t.Fatalf("clean host = %d paths / %s", len(clean.AttackPaths), clean.RiskLevel)
+	}
+	if clean.AttackPaths == nil || clean.Nodes == nil || clean.Edges == nil || clean.TopRemediation == nil {
+		t.Fatal("clean host slices must be non-nil")
+	}
+	if len(clean.Nodes) != 1 || clean.Nodes[0].Kind != models.GraphNodeHost {
+		t.Fatalf("clean host nodes = %+v", clean.Nodes)
+	}
+}
+
+func TestGraphStaleServicesKeepDistinctMisconfigNodes(t *testing.T) {
+	host := graphTestHost("host_stale_multi", "web1", nil)
+	snap := graphTestSnapshot("snap_multi", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
+		{Protocol: "tcp", Port: 6379, Process: "redis-server", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+
+	nginx := graphTestFinding("f_nginx", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 443)
+	nginx.Evidence["public_exposed"] = true
+	nginx.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3"}
+	redis := graphTestFinding("f_redis", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "redis-server", 6379)
+	redis.Evidence["public_exposed"] = true
+	redis.Evidence["deleted_libs"] = []string{"/usr/lib/libcrypto.so.3"}
+
+	explanation := BuildHostRiskExplanation(
+		GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{nginx, redis}},
+		GraphOptions{Now: graphTestNow()},
+	)
+	if len(explanation.AttackPaths) != 2 {
+		t.Fatalf("paths = %d, want 2", len(explanation.AttackPaths))
+	}
+	ids := map[string]struct{}{}
+	for _, node := range explanation.Nodes {
+		if node.Kind == models.GraphNodeMisconfig && strings.HasPrefix(node.ID, "misconfig:"+RuleServiceNeedsRestart+":") {
+			ids[node.ID] = struct{}{}
+		}
+	}
+	for _, want := range []string{
+		"misconfig:" + RuleServiceNeedsRestart + ":nginx",
+		"misconfig:" + RuleServiceNeedsRestart + ":redis-server",
+	} {
+		if _, ok := ids[want]; !ok {
+			t.Fatalf("misconfig nodes = %v, missing %q", ids, want)
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("misconfig nodes = %v, want two distinct nodes", ids)
+	}
+}
+
+func TestGraphInternetCVEHostFallbackHasNoBindsEdge(t *testing.T) {
+	host := graphTestHost("host_openssl", "web1", nil)
+	snap := graphTestSnapshot("snap_openssl", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+
+	finding := graphTestFinding("f_openssl", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "openssl", 0)
+	finding.CVEIDs = []string{"CVE-2024-3131"}
+	finding.KEV = true
+
+	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
+	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	}
+	if graphCountEdges(path, models.GraphEdgeBinds) != 0 {
+		t.Fatalf("fallback path fabricated a binds edge: %+v", path.Edges)
+	}
+	if got := graphCountEdges(path, models.GraphEdgeExposes); got != 2 {
+		t.Fatalf("exposes edges = %d, want internet->port and port->host", got)
+	}
+	if !strings.Contains(path.Summary, "internet-exposed") {
+		t.Fatalf("summary = %q, want host-level exposure wording", path.Summary)
+	}
+	for _, node := range path.Nodes {
+		if node.Kind == models.GraphNodeService && strings.EqualFold(node.Label, "openssl") {
+			t.Fatalf("fabricated service node for non-listening package: %+v", node)
+		}
+	}
+}

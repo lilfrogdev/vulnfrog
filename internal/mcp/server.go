@@ -331,6 +331,27 @@ func (s *Server) registerTools() {
 		run:  s.getAttackSurface,
 	})
 	s.add(&tool{
+		name:        "get_attack_paths",
+		description: "Return ranked multi-layer security context graph attack paths across the fleet (combining internet exposure, CVEs/KEV/EPSS, misconfigurations, stale loaded libraries, and recent eBPF runtime signals), optionally filtered by host tags, host_id, severity, or limit.",
+		inputSchema: objectSchema(map[string]any{
+			"tags":     configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"host_id":  stringSchema("Optional host ID or hostname to restrict attack paths to a single host."),
+			"severity": enumSchema("Optional minimum or exact severity filter.", "critical", "high", "medium", "low"),
+			"limit":    integerSchema("Maximum number of attack paths to return.", 1),
+		}),
+		perm: models.PermFindingsRead,
+		run:  s.getAttackPaths,
+	})
+	s.add(&tool{
+		name:        "explain_host_risk",
+		description: "Return a single host's security context graph, ranked attack paths, risk level summary, and prioritized remediation steps.",
+		inputSchema: objectSchema(map[string]any{
+			"host_id": stringSchema("Host ID or hostname to explain."),
+		}, "host_id"),
+		perm: models.PermHostsRead,
+		run:  s.explainHostRisk,
+	})
+	s.add(&tool{
 		name:        "list_findings",
 		description: "List findings, optionally filtered by host, severity, status, category, text, host tags, or result limit.",
 		inputSchema: objectSchema(map[string]any{
@@ -466,9 +487,9 @@ func (s *Server) registerTools() {
 			"name":         stringSchema("Display name for the channel."),
 			"type":         enumSchema("Delivery type.", "discord", "slack", "telegram", "email", "pagerduty", "webhook"),
 			"enabled":      boolSchema("Whether the channel is active."),
-			"min_severity": enumSchema("Minimum severity that triggers an alert.", "critical", "high", "medium", "low", "info"),
+			"min_severity": enumSchema("Minimum severity that triggers an alert. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
 			"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, routing keys, or SMTP settings."),
-		}, "name", "type", "enabled", "min_severity", "config"),
+		}, "name", "type", "enabled", "config"),
 		perm: models.PermAlertsWrite,
 		run:  s.upsertAlertChannel,
 	})
@@ -484,6 +505,7 @@ func (s *Server) registerTools() {
 		description: "Merge fields onto the current policy and return the saved policy.",
 		inputSchema: objectSchema(map[string]any{
 			"min_alert_severity":     enumSchema("Minimum severity that triggers alerts.", "critical", "high", "medium", "low", "info"),
+			"default_alert_severity": enumSchema("Default minimum severity inherited by new alert channels and agent wakeups when min_severity is omitted.", "critical", "high", "medium", "low"),
 			"alert_cooldown_minutes": integerSchema("Minutes between repeat alerts for the same fingerprint.", 0),
 			"cert_warn_days":         integerSchema("Days before certificate expiry to warn.", 0),
 			"cert_high_days":         integerSchema("Days before certificate expiry to raise a high finding.", 0),
@@ -632,8 +654,8 @@ func (s *Server) registerTools() {
 			"name":              stringSchema("Display name for the wakeup."),
 			"target_type":       enumSchema("Wakeup target type.", "openclaw", "hermes", "agent_webhook"),
 			"enabled":           map[string]any{"type": "boolean", "description": "Whether the wakeup is active, default true.", "default": true},
-			"min_severity":      enumSchema("Minimum severity that triggers a wakeup, default high.", "critical", "high", "medium", "low", "info"),
-			"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, finding_opened."),
+			"min_severity":      enumSchema("Minimum severity that triggers a wakeup. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
+			"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, kev_promoted, epss_spike, finding_opened."),
 			"cooldown_minutes":  map[string]any{"type": "integer", "description": "Minutes between repeat wakeups for the same fingerprint, default 30.", "minimum": 0, "default": 30},
 			"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum wakeups per hour, default 10.", "minimum": 0, "default": 10},
 			"repeat_mode":       enumSchema("Whether repeat wakeups follow the cooldown window or fire once per fingerprint.", "cooldown", "once"),
@@ -876,6 +898,176 @@ func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw js
 		}
 	}
 	return map[string]any{"entries": entries}, nil
+}
+
+func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Tags     map[string]string `json:"tags"`
+		HostID   string            `json:"host_id"`
+		Severity string            `json:"severity"`
+		Limit    int               `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
+	filter := analyzer.AttackPathFilter{
+		HostID: strings.TrimSpace(args.HostID),
+		Tags:   args.Tags,
+		Limit:  args.Limit,
+	}
+	if strings.TrimSpace(args.Severity) != "" {
+		severity, err := parseSeverity(args.Severity)
+		if err != nil {
+			return nil, err
+		}
+		filter.Severity = severity
+	}
+	if filter.HostID != "" {
+		hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+		if err != nil {
+			return nil, err
+		}
+		host, ok := lookupHostReference(hosts, filter.HostID)
+		if !ok {
+			return analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()), nil
+		}
+		filter.HostID = host.ID
+	}
+	inputs, err := s.loadGraphHostInputs(ctx, p.WorkspaceID, filter.HostID, filter.Tags)
+	if err != nil {
+		return nil, err
+	}
+	return analyzer.BuildAttackPaths(p.WorkspaceID, inputs, filter, s.graphOptions()), nil
+}
+
+func (s *Server) explainHostRisk(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		HostID string `json:"host_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if err := requireValue("host_id", args.HostID); err != nil {
+		return nil, err
+	}
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	host, ok := lookupHostReference(hosts, strings.TrimSpace(args.HostID))
+	if !ok {
+		return nil, fmt.Errorf("host not found: %s", args.HostID)
+	}
+	inputs, err := s.loadGraphHostInputs(ctx, p.WorkspaceID, host.ID, nil)
+	if err != nil {
+		return nil, err
+	}
+	input := analyzer.GraphHostInput{Host: host}
+	if len(inputs) > 0 {
+		input = inputs[0]
+	}
+	return analyzer.BuildHostRiskExplanation(input, s.graphOptions()), nil
+}
+
+func lookupHostReference(hosts []models.Host, ref string) (models.Host, bool) {
+	for _, host := range hosts {
+		if host.ID == ref {
+			return host, true
+		}
+	}
+	for _, host := range hosts {
+		if strings.EqualFold(strings.TrimSpace(host.Hostname), ref) {
+			return host, true
+		}
+	}
+	return models.Host{}, false
+}
+
+func (s *Server) graphOptions() analyzer.GraphOptions {
+	return analyzer.GraphOptions{
+		IsKEV: s.isKEV,
+		EPSSScore: func(cveID string) float64 {
+			if s.triage == nil {
+				return 0
+			}
+			score, ok := s.triage.EPSSScore(cveID)
+			if !ok {
+				return 0
+			}
+			return score
+		},
+		Now: time.Now().UTC(),
+	}
+}
+
+func (s *Server) loadGraphHostInputs(ctx context.Context, workspaceID, hostID string, tags map[string]string) ([]analyzer.GraphHostInput, error) {
+	now := time.Now().UTC()
+	allHosts, err := s.store.ListHosts(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	hosts := make([]models.Host, 0, len(allHosts))
+	for _, host := range allHosts {
+		if hostID != "" && host.ID != hostID {
+			continue
+		}
+		if len(tags) > 0 && !models.MatchHostTags(host.Tags, tags) {
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return nil, nil
+	}
+	findingFilter := store.FindingFilter{Status: models.FindingStatusOpen}
+	if hostID != "" {
+		findingFilter.HostID = hostID
+	}
+	findings, err := s.store.ListFindings(ctx, workspaceID, findingFilter)
+	if err != nil {
+		return nil, err
+	}
+	analyzer.EnrichFindingsCompliance(findings, now, s.isKEV)
+	findingsByHost := make(map[string][]models.Finding, len(hosts))
+	for _, finding := range findings {
+		findingsByHost[finding.HostID] = append(findingsByHost[finding.HostID], finding)
+	}
+	runtimeByHost := make(map[string][]models.RuntimeEvent)
+	if s.logStore != nil {
+		result, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{
+			HostID: hostID,
+			Source: "ebpf",
+			Since:  now.Add(-24 * time.Hour),
+			Limit:  maxLogQueryLimit,
+		})
+		if err != nil {
+			log.Printf("mcp: query runtime events for attack paths: %v", err)
+		} else {
+			for _, stored := range result.Events {
+				event := ebpf.LogEventToRuntimeEvent(stored)
+				runtimeByHost[event.HostID] = append(runtimeByHost[event.HostID], event)
+			}
+		}
+	}
+	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			snapshot = nil
+		} else if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, analyzer.GraphHostInput{
+			Host:          host,
+			Snapshot:      snapshot,
+			Findings:      findingsByHost[host.ID],
+			RuntimeEvents: runtimeByHost[host.ID],
+		})
+	}
+	return inputs, nil
 }
 
 func (s *Server) searchInventory(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -1754,6 +1946,9 @@ func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawM
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
+	if policy.DefaultAlertSeverity == "" {
+		policy.DefaultAlertSeverity = models.SeverityHigh
+	}
 	return map[string]any{"policy": policy}, nil
 }
 
@@ -2179,12 +2374,35 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 	if err != nil {
 		return nil, err
 	}
-	minSeverity, err := parseSeverity(args.MinSeverity)
-	if err != nil {
-		return nil, fmt.Errorf("min_severity: %w", err)
-	}
 	if args.Config == nil {
 		return nil, errors.New("config is required")
+	}
+	var existing *models.AlertChannel
+	if args.ID != "" {
+		found, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, args.ID)
+		if err != nil {
+			return nil, notFoundError(err, "alert channel", args.ID)
+		}
+		existing = found
+	}
+	var minSeverity models.Severity
+	if strings.TrimSpace(args.MinSeverity) != "" {
+		parsed, err := parseSeverity(args.MinSeverity)
+		if err != nil {
+			return nil, fmt.Errorf("min_severity: %w", err)
+		}
+		minSeverity = parsed
+	} else if existing != nil && strings.TrimSpace(string(existing.MinSeverity)) != "" {
+		minSeverity = existing.MinSeverity
+	} else {
+		policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+		if errors.Is(err, store.ErrNotFound) {
+			minSeverity = models.SeverityHigh
+		} else if err != nil {
+			return nil, err
+		} else {
+			minSeverity = policy.EffectiveDefaultAlertSeverity()
+		}
 	}
 
 	now := time.Now().UTC()
@@ -2199,10 +2417,6 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 		UpdatedAt:   now,
 	}
 	if channel.ID != "" {
-		existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, channel.ID)
-		if err != nil {
-			return nil, notFoundError(err, "alert channel", channel.ID)
-		}
 		channel.CreatedAt = existing.CreatedAt
 		channel.Config = alerts.MergeMaskedConfig(args.Config, existing.Config)
 	} else {
@@ -2423,13 +2637,23 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 		w.CreatedAt = existing.CreatedAt
 		w.Config = wakeups.MergeMaskedWakeupConfig(args.Config, existing.Config)
 		w.RepeatMode = existing.RepeatMode
+		if strings.TrimSpace(args.MinSeverity) == "" && strings.TrimSpace(string(existing.MinSeverity)) != "" {
+			w.MinSeverity = existing.MinSeverity
+		}
 	} else {
 		w.ID = id.New("wkp")
 	}
 	if args.RepeatMode != nil {
 		w.RepeatMode = *args.RepeatMode
 	}
-	if err := wakeups.ValidateWakeup(&w); err != nil {
+	defaultSeverity := models.SeverityHigh
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if err == nil {
+		defaultSeverity = policy.EffectiveDefaultAlertSeverity()
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if err := wakeups.ValidateWakeupWithDefault(&w, defaultSeverity); err != nil {
 		return nil, err
 	}
 	if err := s.store.UpsertAgentWakeup(ctx, w); err != nil {
@@ -2487,6 +2711,7 @@ func (s *Server) testWakeup(ctx context.Context, p *auth.Principal, raw json.Raw
 func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		MinAlertSeverity     *string   `json:"min_alert_severity"`
+		DefaultAlertSeverity *string   `json:"default_alert_severity"`
 		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
 		CertWarnDays         *int      `json:"cert_warn_days"`
 		CertHighDays         *int      `json:"cert_high_days"`
@@ -2519,6 +2744,13 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 			return nil, err
 		}
 		policy.MinAlertSeverity = severity
+	}
+	if args.DefaultAlertSeverity != nil {
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(*args.DefaultAlertSeverity)))
+		if !models.ValidAlertSeverity(severity) {
+			return nil, fmt.Errorf("invalid default_alert_severity %q", *args.DefaultAlertSeverity)
+		}
+		policy.DefaultAlertSeverity = severity
 	}
 	if args.AlertCooldownMinutes != nil {
 		if *args.AlertCooldownMinutes < 0 {

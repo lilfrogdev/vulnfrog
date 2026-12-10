@@ -28,21 +28,25 @@ const (
 )
 
 type Options struct {
-	Store            store.Store
-	Auth             *auth.LocalAdminAuth
-	Analyzer         *analyzer.Analyzer
-	Triage           *analyzer.TriageEngine
-	Alerts           *alerts.Router
-	LogStore         logstore.LogStore
-	BaseURL          string
-	AgentDownloadURL string
-	DemoMode         bool
-	AirgapMode       bool
-	MCPHandler       http.Handler
-	Wakeups          *wakeups.Dispatcher
-	RateLimit        *RateLimitConfig
-	DisableRateLimit bool
-	OIDC             *auth.OIDCClient
+	Store                   store.Store
+	Auth                    *auth.LocalAdminAuth
+	Analyzer                *analyzer.Analyzer
+	Triage                  *analyzer.TriageEngine
+	Alerts                  *alerts.Router
+	LogStore                logstore.LogStore
+	BaseURL                 string
+	AgentDownloadURL        string
+	DemoMode                bool
+	AirgapMode              bool
+	MCPHandler              http.Handler
+	Wakeups                 *wakeups.Dispatcher
+	RateLimit               *RateLimitConfig
+	DisableRateLimit        bool
+	OIDC                    *auth.OIDCClient
+	OSVClient               *analyzer.OSVClient
+	OfflineBundlePath       string
+	EPSSSpikeThreshold      float64
+	AdvisoryRefreshInterval time.Duration
 }
 
 type Server struct {
@@ -62,6 +66,13 @@ type Server struct {
 	bgWG             sync.WaitGroup
 	rateLimiter      *rateLimiter
 	oidc             *auth.OIDCClient
+
+	osvClient               *analyzer.OSVClient
+	offlineBundlePath       string
+	epssSpikeThreshold      float64
+	advisoryRefreshInterval time.Duration
+	reevalLocksMu           sync.Mutex
+	reevalLocks             map[string]chan struct{}
 
 	oidcMu     sync.Mutex
 	oidcUsedTx map[string]time.Time
@@ -104,6 +115,14 @@ func NewServer(opts Options) *Server {
 		wakeups:          opts.Wakeups,
 		behavioral:       ebpf.NewBehavioralEngine(),
 		oidc:             opts.OIDC,
+
+		osvClient:               opts.OSVClient,
+		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
+		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
+		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
+	}
+	if s.epssSpikeThreshold <= 0 {
+		s.epssSpikeThreshold = 0.20
 	}
 	if !opts.DisableRateLimit {
 		cfg := DefaultRateLimitConfig()
@@ -193,6 +212,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withPerm(models.PermHostsDelete, s.handleDeleteHost))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/move", s.withPerm(models.PermHostsMove, s.handleMoveHost))
 	mux.HandleFunc("GET /api/v1/attack-surface", s.withPerm(models.PermHostsRead, s.handleAttackSurface))
+	mux.HandleFunc("GET /api/v1/attack-paths", s.withPerm(models.PermFindingsRead, s.handleAttackPaths))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/risk-graph", s.withPerm(models.PermHostsRead, s.handleHostRiskGraph))
+	mux.HandleFunc("POST /api/v1/advisories/refresh", s.withPerm(models.PermCompliancePolicy, s.handleAdvisoriesRefresh))
 	mux.HandleFunc("GET /api/v1/findings", s.withPerm(models.PermFindingsRead, s.handleListFindings))
 	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
 	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))

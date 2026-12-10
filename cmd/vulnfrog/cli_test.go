@@ -64,6 +64,9 @@ type testHub struct {
 	wakeupTest    WakeupTestResponse
 	poamCSV       []byte
 	oscalJSON     []byte
+	attackPaths   models.AttackPathsResponse
+	riskGraphs    map[string]models.HostRiskExplanation
+	advisories    models.AdvisoryRefreshResult
 	packages      InventoryPackagesResponse
 	containers    InventoryContainersResponse
 	services      InventoryServicesResponse
@@ -381,6 +384,45 @@ func newTestHub(t *testing.T) *testHub {
 			Stats: models.LogStoreStats{Driver: "parquet"},
 		},
 		policy: models.DefaultPolicy(models.DefaultWorkspaceID),
+		attackPaths: models.AttackPathsResponse{
+			WorkspaceID: models.DefaultWorkspaceID, GeneratedAt: now, TotalHosts: 3, AffectedHosts: 1,
+			TotalPaths: 1, HighPaths: 1,
+			Paths: []models.AttackPath{{
+				ID: "ap_1", HostID: "hst_api1", Hostname: "prod-api-1",
+				Severity: models.SeverityHigh, Score: 78, Kind: models.AttackPathInternetCVE,
+				Title: "Internet-exposed CVE chain", Summary: "Public HTTPS listener reaches a vulnerable service",
+				BlastRadius: "Public service to root",
+				Nodes: []models.GraphNode{
+					{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+					{ID: "hst_api1", Kind: models.GraphNodeHost, Label: "prod-api-1"},
+					{ID: "cve_1", Kind: models.GraphNodeCVE, Label: "CVE-2024-6387"},
+				},
+				FindingIDs:  []string{"fp-tls-weak-002"},
+				Remediation: []string{"Upgrade openssh-server to 9.8p1", "Restrict port 443 to the load balancer"},
+			}},
+		},
+		riskGraphs: map[string]models.HostRiskExplanation{
+			"hst_api1": {
+				HostID: "hst_api1", Hostname: "prod-api-1", PostureScore: 68, RiskLevel: models.SeverityHigh,
+				Summary: "Externally reachable service with a known CVE.",
+				AttackPaths: []models.AttackPath{{
+					ID: "ap_1", HostID: "hst_api1", Hostname: "prod-api-1",
+					Severity: models.SeverityHigh, Score: 78, Kind: models.AttackPathInternetCVE,
+					Title: "Internet-exposed CVE chain",
+					Nodes: []models.GraphNode{
+						{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+						{ID: "hst_api1", Kind: models.GraphNodeHost, Label: "prod-api-1"},
+						{ID: "cve_1", Kind: models.GraphNodeCVE, Label: "CVE-2024-6387"},
+					},
+					Remediation: []string{"Upgrade openssh-server to 9.8p1"},
+				}},
+				TopRemediation: []string{"Upgrade openssh-server to 9.8p1", "Restrict port 443 to the load balancer"},
+			},
+		},
+		advisories: models.AdvisoryRefreshResult{
+			WorkspaceID: models.DefaultWorkspaceID, RefreshedAt: now, HostsEvaluated: 3, PackagesQueried: 42,
+			NewFindings: 2, KEVPromotions: 1, EPSSSpikes: 1, AlertsDispatched: 4, WakeupsDispatched: 2, KEVModified: true,
+		},
 		fim: models.FIMStatusResponse{
 			Summary: models.FIMSummary{TotalHosts: 2, MonitoredFiles: 4, VerifiedFiles: 2, ChangedFiles: 1, AlertFiles: 1, RecentChanges: 1},
 			Hosts: []models.FIMHostSummary{
@@ -671,6 +713,14 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 			hosts = filtered
 		}
 		writeJSON(map[string]any{"hosts": hosts})
+	case strings.HasPrefix(path, "/api/v1/hosts/") && strings.HasSuffix(path, "/risk-graph") && r.Method == http.MethodGet:
+		hostID := strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/hosts/"), "/risk-graph")
+		graph, ok := h.riskGraphs[hostID]
+		if !ok {
+			notFound()
+			return
+		}
+		writeJSON(graph)
 	case strings.HasPrefix(path, "/api/v1/hosts/"):
 		id := strings.TrimPrefix(path, "/api/v1/hosts/")
 		detail, ok := h.detail[id]
@@ -691,6 +741,23 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 			entries = append(entries, entry)
 		}
 		writeJSON(map[string]any{"entries": entries})
+	case path == "/api/v1/attack-paths" && r.Method == http.MethodGet:
+		resp := h.attackPaths
+		paths := make([]models.AttackPath, 0, len(resp.Paths))
+		for _, p := range resp.Paths {
+			if ref := query.Get("host_id"); ref != "" && p.HostID != ref && !strings.EqualFold(p.Hostname, ref) {
+				continue
+			}
+			if v := query.Get("severity"); v != "" && !strings.EqualFold(string(p.Severity), v) {
+				continue
+			}
+			paths = append(paths, p)
+		}
+		resp.Paths = paths
+		resp.TotalPaths = len(paths)
+		writeJSON(resp)
+	case path == "/api/v1/advisories/refresh" && r.Method == http.MethodPost:
+		writeJSON(h.advisories)
 	case path == "/api/v1/findings/suppress" && r.Method == http.MethodPost:
 		writeJSON(map[string]bool{"ok": true})
 	case path == "/api/v1/findings/unsuppress" && r.Method == http.MethodPost:
@@ -747,6 +814,9 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		policy := h.policy
 		if req.MinAlertSeverity != nil {
 			policy.MinAlertSeverity = models.Severity(*req.MinAlertSeverity)
+		}
+		if req.DefaultAlertSeverity != nil {
+			policy.DefaultAlertSeverity = models.Severity(*req.DefaultAlertSeverity)
 		}
 		if req.AlertCooldownMinutes != nil {
 			policy.AlertCooldownMinutes = *req.AlertCooldownMinutes
@@ -3055,6 +3125,164 @@ func TestPolicyFapolicydFlag(t *testing.T) {
 	requireCode(t, code, 0)
 	requireContains(t, out, "Fapolicyd policy:")
 	requireContains(t, out, models.FapolicydPolicyRequired)
+}
+
+func TestPathsCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"paths"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Attack Paths (total=1, critical=0, high=1, affected_hosts=1/3)")
+	requireContains(t, out, "Internet-exposed CVE chain")
+	requireContains(t, out, "prod-api-1")
+	requireContains(t, out, "Internet -> prod-api-1 -> CVE-2024-6387")
+	requireContains(t, out, "Public service to root")
+	requireContains(t, out, "Upgrade openssh-server to 9.8p1")
+
+	code, out, _ = h.run(append([]string{"paths", "--tag", "env=prod", "--severity", "high",
+		"--limit", "5", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"paths"`)
+	reqs := hub.requestsFor("/api/v1/attack-paths")
+	if len(reqs) == 0 {
+		t.Fatal("no attack-paths request recorded")
+	}
+	query := reqs[len(reqs)-1].RawQuery
+	for _, want := range []string{"limit=5", "severity=high", "tag=env%3Dprod"} {
+		requireContains(t, query, want)
+	}
+
+	code, out, _ = h.run(append([]string{"paths", "explain", "prod-api-1"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "prod-api-1")
+	requireContains(t, out, "Posture Score: 68")
+	requireContains(t, out, "Risk Level:")
+	requireContains(t, out, "Externally reachable service with a known CVE.")
+	requireContains(t, out, "Upgrade openssh-server to 9.8p1")
+	requireContains(t, out, "Restrict port 443 to the load balancer")
+
+	code, out, _ = h.run(append([]string{"paths", "explain", "prod-api-1", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"attack_paths"`)
+	requireContains(t, out, `"top_remediation"`)
+
+	if reqs := hub.requestsFor("/api/v1/hosts/hst_api1/risk-graph"); len(reqs) != 2 {
+		t.Fatalf("risk-graph requests = %d, want 2", len(reqs))
+	}
+
+	for _, tc := range [][]string{
+		{"paths", "explain"},
+		{"paths", "explain", "a", "b"},
+		{"paths", "unexpected"},
+		{"paths", "--severity", "info"},
+		{"paths", "--limit", "-1"},
+	} {
+		code, _, _ = h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+	}
+}
+
+func TestAdvisoriesRefreshCommand(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"advisories", "refresh"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Advisory refresh complete")
+	requireContains(t, out, "Hosts evaluated:  3")
+	requireContains(t, out, "Packages checked: 42")
+	requireContains(t, out, "KEV updated:      yes")
+	requireContains(t, out, "New findings:     2")
+	requireContains(t, out, "KEV promotions:   1")
+	requireContains(t, out, "EPSS spikes:      1")
+	requireContains(t, out, "Alerts triggered: 4")
+	requireContains(t, out, "Wakeups triggered: 2")
+
+	code, out, _ = h.run(append([]string{"advisories", "refresh", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"hosts_evaluated": 3`)
+	requireContains(t, out, `"kev_modified": true`)
+
+	for _, tc := range [][]string{{"advisories"}, {"advisories", "bogus"}} {
+		code, _, errOut := h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+		requireContains(t, errOut, "vulnfrog advisories refresh")
+	}
+}
+
+func TestPolicyDefaultAlertSeverity(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"policy", "set", "--alert-severity", " Critical ", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+
+	var update map[string]any
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/policy"), &update); err != nil {
+		t.Fatalf("decode policy update: %v", err)
+	}
+	if update["default_alert_severity"] != string(models.SeverityCritical) {
+		t.Fatalf("default_alert_severity = %v, want critical", update["default_alert_severity"])
+	}
+
+	code, out, _ = h.run(append([]string{"policy", "get"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Default alert severity: critical")
+
+	code, _, errOut := h.run(append([]string{"policy", "set", "--alert-severity", "info"}, base...)...)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "invalid --alert-severity")
+}
+
+func TestMinSeverityDefaultsToWorkspacePolicy(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, _, _ := h.run(append([]string{"alert", "create", "--name", "hook", "--type", "webhook",
+		"--webhook-url", "https://hooks.example/x", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	var alertBody map[string]any
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/alert-channels"), &alertBody); err != nil {
+		t.Fatalf("decode alert body: %v", err)
+	}
+	if v, ok := alertBody["min_severity"]; !ok || v != "" {
+		t.Fatalf("alert min_severity = %#v (present=%t), want empty", v, ok)
+	}
+
+	code, _, _ = h.run(append([]string{"wakeup", "create", "--name", "hook", "--type", "hermes",
+		"--target-url", "https://hermes.example/hook", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	var wakeupBody map[string]any
+	if err := json.Unmarshal(hub.lastBodyFor("/api/v1/wakeups"), &wakeupBody); err != nil {
+		t.Fatalf("decode wakeup body: %v", err)
+	}
+	if v, ok := wakeupBody["min_severity"]; !ok || v != "" {
+		t.Fatalf("wakeup min_severity = %#v (present=%t), want empty", v, ok)
+	}
+
+	for _, tc := range [][]string{
+		{"alert", "create", "--name", "hook", "--type", "webhook", "--webhook-url", "https://hooks.example/x", "--min-severity", "bogus"},
+		{"wakeup", "create", "--name", "hook", "--type", "hermes", "--target-url", "https://hermes.example/hook", "--min-severity", "bogus"},
+	} {
+		code, _, errOut := h.run(append(tc, base...)...)
+		if code != 2 {
+			t.Errorf("%v exit code = %d, want 2", tc, code)
+		}
+		requireContains(t, errOut, "invalid --min-severity")
+	}
 }
 
 func TestWakeupRepeatMode(t *testing.T) {

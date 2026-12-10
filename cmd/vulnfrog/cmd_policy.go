@@ -27,6 +27,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	p.fs.Var(&canaryPathList, "canary-path", "canary path (repeatable; replaces existing list)")
 	runtimeAllowlist := p.fs.String("runtime-allowlist", "", "comma-separated runtime allowlist")
 	minAlertSeverity := p.fs.String("min-alert-severity", "", "minimum alert severity")
+	alertSeverity := p.fs.String("alert-severity", "", "default alert severity for new alert channels and wakeups (critical|high|medium|low)")
 	alertCooldown := p.fs.Int("alert-cooldown", 0, "alert cooldown in minutes")
 	certWarnDays := p.fs.Int("cert-warn-days", 0, "certificate warning threshold in days")
 	certHighDays := p.fs.Int("cert-high-days", 0, "certificate high severity threshold in days")
@@ -82,6 +83,13 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	if visited["min-alert-severity"] {
 		v := strings.ToLower(strings.TrimSpace(*minAlertSeverity))
 		req.MinAlertSeverity = &v
+	}
+	if visited["alert-severity"] {
+		v := strings.ToLower(strings.TrimSpace(*alertSeverity))
+		if !models.ValidAlertSeverity(models.Severity(v)) {
+			return a.usagef("invalid --alert-severity %q (use critical, high, medium, or low)", *alertSeverity)
+		}
+		req.DefaultAlertSeverity = &v
 	}
 	if visited["alert-cooldown"] {
 		v := *alertCooldown
@@ -155,6 +163,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 
 func hasPolicyUpdates(req PolicyUpdateRequest) bool {
 	return req.MinAlertSeverity != nil ||
+		req.DefaultAlertSeverity != nil ||
 		req.AlertCooldownMinutes != nil ||
 		req.CertWarnDays != nil ||
 		req.CertHighDays != nil ||
@@ -171,6 +180,7 @@ func hasPolicyUpdates(req PolicyUpdateRequest) bool {
 func opsPrintPolicy(w io.Writer, policy models.Policy) {
 	fmt.Fprintf(w, "  Workspace:            %s\n", orDash(policy.WorkspaceID))
 	fmt.Fprintf(w, "  Min alert severity:   %s\n", orDash(string(policy.MinAlertSeverity)))
+	fmt.Fprintf(w, "  Default alert severity: %s\n", orDash(string(policy.EffectiveDefaultAlertSeverity())))
 	fmt.Fprintf(w, "  Alert cooldown:       %dm\n", policy.AlertCooldownMinutes)
 	fmt.Fprintf(w, "  Cert warn days:       %d\n", policy.CertWarnDays)
 	fmt.Fprintf(w, "  Cert high days:       %d\n", policy.CertHighDays)

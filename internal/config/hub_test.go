@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 func writeHubYAML(t *testing.T, body string) string {
@@ -692,5 +693,163 @@ func TestLoadHubConfigOIDCValidationRejectsInvalidDomain(t *testing.T) {
 	body := "server:\n  oidc:\n    allowed_domains: [\"bad/domain.com\"]\n"
 	if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
 		t.Fatal("allowed_domains entry with invalid characters should be rejected")
+	}
+}
+
+func TestLoadHubConfigAdvisoryDefaults(t *testing.T) {
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdvisoryRefreshInterval != 30*time.Minute {
+		t.Errorf("AdvisoryRefreshInterval = %s, want 30m", cfg.AdvisoryRefreshInterval)
+	}
+	if cfg.EPSSSpikeThreshold != 0.20 {
+		t.Errorf("EPSSSpikeThreshold = %v, want 0.20", cfg.EPSSSpikeThreshold)
+	}
+}
+
+func TestLoadHubConfigAdvisoryYAML(t *testing.T) {
+	cases := map[string]struct {
+		body      string
+		interval  time.Duration
+		threshold float64
+	}{
+		"override": {
+			body:     "server:\n  advisory_refresh_interval: \"15m\"\n  epss_spike_threshold: 0.5\n",
+			interval: 15 * time.Minute, threshold: 0.5,
+		},
+		"disable_zero": {
+			body:     "advisory_refresh_interval: \"0\"\n",
+			interval: 0, threshold: 0.20,
+		},
+		"disable_zero_seconds": {
+			body:     "server:\n  advisory_refresh_interval: \"0s\"\n",
+			interval: 0, threshold: 0.20,
+		},
+		"threshold_min": {
+			body:     "server:\n  epss_spike_threshold: 0.05\n",
+			interval: 30 * time.Minute, threshold: 0.05,
+		},
+		"threshold_default": {
+			body:     "server:\n  epss_spike_threshold: 0.20\n",
+			interval: 30 * time.Minute, threshold: 0.20,
+		},
+		"threshold_one": {
+			body:     "server:\n  epss_spike_threshold: 1.0\n",
+			interval: 30 * time.Minute, threshold: 1.0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AdvisoryRefreshInterval != tc.interval {
+				t.Errorf("AdvisoryRefreshInterval = %s, want %s", cfg.AdvisoryRefreshInterval, tc.interval)
+			}
+			if cfg.EPSSSpikeThreshold != tc.threshold {
+				t.Errorf("EPSSSpikeThreshold = %v, want %v", cfg.EPSSSpikeThreshold, tc.threshold)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigAdvisoryYAMLEnvExpansion(t *testing.T) {
+	t.Setenv("ADVISORY_INTERVAL", "10m")
+	body := "server:\n  advisory_refresh_interval: \"${ADVISORY_INTERVAL}\"\n"
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdvisoryRefreshInterval != 10*time.Minute {
+		t.Errorf("AdvisoryRefreshInterval = %s, want 10m", cfg.AdvisoryRefreshInterval)
+	}
+}
+
+func TestLoadHubConfigAdvisoryEnv(t *testing.T) {
+	t.Setenv("VULNFROG_ADVISORY_REFRESH_INTERVAL", "5m")
+	t.Setenv("VULNFROG_EPSS_SPIKE_THRESHOLD", "0.35")
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdvisoryRefreshInterval != 5*time.Minute {
+		t.Errorf("AdvisoryRefreshInterval = %s, want 5m", cfg.AdvisoryRefreshInterval)
+	}
+	if cfg.EPSSSpikeThreshold != 0.35 {
+		t.Errorf("EPSSSpikeThreshold = %v, want 0.35", cfg.EPSSSpikeThreshold)
+	}
+}
+
+func TestLoadHubConfigAdvisoryEnvDisablesRefresh(t *testing.T) {
+	t.Setenv("VULNFROG_ADVISORY_REFRESH_INTERVAL", "0")
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdvisoryRefreshInterval != 0 {
+		t.Errorf("AdvisoryRefreshInterval = %s, want 0", cfg.AdvisoryRefreshInterval)
+	}
+}
+
+func TestLoadHubConfigAdvisoryRejectsInvalidValues(t *testing.T) {
+	yamlCases := map[string]string{
+		"negative_interval": "server:\n  advisory_refresh_interval: \"-5m\"\n",
+		"invalid_interval":  "server:\n  advisory_refresh_interval: \"soon\"\n",
+		"threshold_zero":    "server:\n  epss_spike_threshold: 0\n",
+		"threshold_above":   "server:\n  epss_spike_threshold: 1.5\n",
+		"threshold_below":   "server:\n  epss_spike_threshold: -0.1\n",
+		"threshold_nan":     "server:\n  epss_spike_threshold: .nan\n",
+		"threshold_inf":     "server:\n  epss_spike_threshold: .inf\n",
+	}
+	for name, body := range yamlCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatal("expected invalid advisory config to be rejected")
+			}
+		})
+	}
+
+	t.Run("env_invalid_interval", func(t *testing.T) {
+		t.Setenv("VULNFROG_ADVISORY_REFRESH_INTERVAL", "nope")
+		if _, err := LoadHubConfig(""); err == nil {
+			t.Fatal("expected invalid env duration to be rejected")
+		}
+	})
+	t.Run("env_negative_interval", func(t *testing.T) {
+		t.Setenv("VULNFROG_ADVISORY_REFRESH_INTERVAL", "-1m")
+		if _, err := LoadHubConfig(""); err == nil {
+			t.Fatal("expected negative env duration to be rejected")
+		}
+	})
+	t.Run("env_invalid_threshold", func(t *testing.T) {
+		t.Setenv("VULNFROG_EPSS_SPIKE_THRESHOLD", "not-a-number")
+		if _, err := LoadHubConfig(""); err == nil {
+			t.Fatal("expected invalid env float to be rejected")
+		}
+	})
+	t.Run("env_threshold_above", func(t *testing.T) {
+		t.Setenv("VULNFROG_EPSS_SPIKE_THRESHOLD", "1.1")
+		if _, err := LoadHubConfig(""); err == nil {
+			t.Fatal("expected out-of-range env threshold to be rejected")
+		}
+	})
+	for _, bad := range []string{"0", "-0.1", "NaN", "+Inf"} {
+		t.Run("env_threshold_"+bad, func(t *testing.T) {
+			t.Setenv("VULNFROG_EPSS_SPIKE_THRESHOLD", bad)
+			if _, err := LoadHubConfig(""); err == nil {
+				t.Fatalf("expected env threshold %q to be rejected", bad)
+			}
+		})
+	}
+	for _, good := range []string{"0.05", "0.20", "1.0"} {
+		t.Run("env_threshold_valid_"+good, func(t *testing.T) {
+			t.Setenv("VULNFROG_EPSS_SPIKE_THRESHOLD", good)
+			if _, err := LoadHubConfig(""); err != nil {
+				t.Fatalf("expected env threshold %q to be accepted: %v", good, err)
+			}
+		})
 	}
 }

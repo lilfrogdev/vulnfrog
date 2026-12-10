@@ -758,3 +758,155 @@ func TestMergePreservingDeclarativeSecretsSentinels(t *testing.T) {
 		t.Errorf("non-secret url = %q, want cleared", cleared["url"])
 	}
 }
+
+func TestReconcileDeclarativeDefaultAlertSeverityInheritance(t *testing.T) {
+	t.Setenv("WORKSPACE_DEFAULT_ALERT_SEVERITY", "critical")
+	body := `
+declarative:
+  workspaces:
+    - name: "Acme"
+      policy:
+        default_alert_severity: "${WORKSPACE_DEFAULT_ALERT_SEVERITY}"
+  alert_channels:
+    - workspace: "Acme"
+      name: "Inherited"
+      type: "pagerduty"
+      config:
+        routing_key: "pd-key"
+    - workspace: "Acme"
+      name: "Explicit"
+      type: "pagerduty"
+      min_severity: "low"
+      config:
+        routing_key: "pd-key-2"
+  wakeups:
+    - workspace: "Acme"
+      name: "Inherited"
+      target_type: "hermes"
+      events: ["kev_promoted", "epss_spike"]
+      config:
+        url: "https://hermes.example.com/hook"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatalf("load hub config: %v", err)
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	if _, err := ReconcileDeclarative(ctx, st, cfg.Declarative); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	policy, err := st.GetPolicy(ctx, "ws_acme")
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if policy.DefaultAlertSeverity != models.SeverityCritical {
+		t.Fatalf("DefaultAlertSeverity = %q, want %q", policy.DefaultAlertSeverity, models.SeverityCritical)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, "ws_acme")
+	if err != nil {
+		t.Fatalf("list channels: %v", err)
+	}
+	inherited := findAlertChannelByName(channels, "Inherited")
+	if inherited == nil || inherited.MinSeverity != models.SeverityCritical {
+		t.Fatalf("inherited channel = %+v, want min severity critical", inherited)
+	}
+	explicit := findAlertChannelByName(channels, "Explicit")
+	if explicit == nil || explicit.MinSeverity != models.SeverityLow {
+		t.Fatalf("explicit channel = %+v, want min severity low", explicit)
+	}
+
+	wakeups, err := st.ListAgentWakeups(ctx, "ws_acme")
+	if err != nil {
+		t.Fatalf("list wakeups: %v", err)
+	}
+	wakeup := findWakeupByName(wakeups, "Inherited")
+	if wakeup == nil {
+		t.Fatal("Inherited wakeup not found")
+	}
+	if wakeup.MinSeverity != models.SeverityCritical {
+		t.Errorf("wakeup MinSeverity = %q, want %q", wakeup.MinSeverity, models.SeverityCritical)
+	}
+	wantEvents := []string{models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike}
+	if !slices.Equal(wakeup.Events, wantEvents) {
+		t.Errorf("wakeup Events = %v, want %v", wakeup.Events, wantEvents)
+	}
+}
+
+func TestReconcileDeclarativeDefaultAlertSeverityFromStoredPolicy(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+
+	policy, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	policy.DefaultAlertSeverity = models.SeverityMedium
+	if err := st.UpsertPolicy(ctx, *policy); err != nil {
+		t.Fatalf("upsert policy: %v", err)
+	}
+
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "Stored",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": "pd-key"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Stored",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list channels: %v", err)
+	}
+	channel := findAlertChannelByName(channels, "Stored")
+	if channel == nil || channel.MinSeverity != models.SeverityMedium {
+		t.Fatalf("stored policy channel = %+v, want min severity medium", channel)
+	}
+
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list wakeups: %v", err)
+	}
+	wakeup := findWakeupByName(wakeups, "Stored")
+	if wakeup == nil || wakeup.MinSeverity != models.SeverityMedium {
+		t.Fatalf("stored policy wakeup = %+v, want min severity medium", wakeup)
+	}
+}
+
+func TestDeclarativeDefaultAlertSeverityRejectsInvalid(t *testing.T) {
+	for _, invalid := range []string{"info", "unknown", " ", ""} {
+		name := invalid
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+			err := applyDeclarativePolicy(&policy, &DeclarativePolicy{DefaultAlertSeverity: strPtr(invalid)})
+			if err == nil || !strings.Contains(err.Error(), "invalid default_alert_severity") {
+				t.Fatalf("error = %v, want invalid default_alert_severity", err)
+			}
+		})
+	}
+
+	st := openDeclarativeStore(t)
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{DefaultAlertSeverity: strPtr("info")},
+		}},
+	}
+	if _, err := ReconcileDeclarative(context.Background(), st, decl); err == nil {
+		t.Fatal("expected invalid default_alert_severity to fail reconciliation")
+	}
+}

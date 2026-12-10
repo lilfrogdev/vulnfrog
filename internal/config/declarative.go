@@ -49,6 +49,7 @@ type DeclarativeWorkspace struct {
 
 type DeclarativePolicy struct {
 	MinAlertSeverity     *string   `yaml:"min_alert_severity"`
+	DefaultAlertSeverity *string   `yaml:"default_alert_severity"`
 	AlertCooldownMinutes *int      `yaml:"alert_cooldown_minutes"`
 	CertWarnDays         *int      `yaml:"cert_warn_days"`
 	CertHighDays         *int      `yaml:"cert_high_days"`
@@ -287,6 +288,19 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 	plan := &reconcilePlan{}
 	declared := map[string]string{}
 
+	plannedPolicies := map[string]models.Policy{}
+	policyFor := func(workspaceID string) (models.Policy, error) {
+		if p, ok := plannedPolicies[workspaceID]; ok {
+			return p, nil
+		}
+		p, err := loadPolicy(ctx, st, workspaceID)
+		if err != nil {
+			return models.Policy{}, err
+		}
+		plannedPolicies[workspaceID] = p
+		return p, nil
+	}
+
 	for _, ws := range decl.Workspaces {
 		wsID, name, err := resolveDeclarativeWorkspace(ctx, st, ws)
 		if err != nil {
@@ -311,6 +325,7 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 				return nil, err
 			}
 			planned.policy = &policy
+			plannedPolicies[wsID] = policy
 		}
 		plan.workspaces = append(plan.workspaces, planned)
 	}
@@ -365,7 +380,11 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 		}
 		severity := models.Severity(strings.ToLower(strings.TrimSpace(ch.MinSeverity)))
 		if severity == "" {
-			severity = models.SeverityHigh
+			policy, err := policyFor(wsID)
+			if err != nil {
+				return nil, err
+			}
+			severity = policy.EffectiveDefaultAlertSeverity()
 		}
 		if models.SeverityRank(severity) == 0 {
 			return nil, fmt.Errorf("declarative alert channel %q: invalid min_severity %q", name, ch.MinSeverity)
@@ -407,7 +426,11 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 		}
 		minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(w.MinSeverity)))
 		if minSeverity == "" {
-			minSeverity = models.SeverityHigh
+			policy, err := policyFor(wsID)
+			if err != nil {
+				return nil, err
+			}
+			minSeverity = policy.EffectiveDefaultAlertSeverity()
 		}
 		cooldown := declarativeDefaultCooldownMinutes
 		if w.CooldownMinutes != nil {
@@ -538,6 +561,13 @@ func applyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy) erro
 			return fmt.Errorf("declarative policy: invalid min_alert_severity %q", *spec.MinAlertSeverity)
 		}
 		policy.MinAlertSeverity = severity
+	}
+	if spec.DefaultAlertSeverity != nil {
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(*spec.DefaultAlertSeverity)))
+		if !models.ValidAlertSeverity(severity) {
+			return fmt.Errorf("declarative policy: invalid default_alert_severity %q", *spec.DefaultAlertSeverity)
+		}
+		policy.DefaultAlertSeverity = severity
 	}
 	if spec.AlertCooldownMinutes != nil {
 		if *spec.AlertCooldownMinutes < 0 {
@@ -711,6 +741,8 @@ func declarativeDefaultEvents() []string {
 		models.WakeupEventAttackPath,
 		models.WakeupEventFIMChange,
 		models.WakeupEventKEVCVE,
+		models.WakeupEventKEVPromoted,
+		models.WakeupEventEPSSSpike,
 		models.WakeupEventFindingOpened,
 	}
 }
@@ -730,6 +762,8 @@ func declarativeValidTriggerEvent(ev string) bool {
 		models.WakeupEventAttackPath,
 		models.WakeupEventFIMChange,
 		models.WakeupEventKEVCVE,
+		models.WakeupEventKEVPromoted,
+		models.WakeupEventEPSSSpike,
 		models.WakeupEventFindingOpened:
 		return true
 	default:
@@ -909,6 +943,10 @@ func expandDeclarative(d *DeclarativeConfig) {
 			if ws.Policy.MinAlertSeverity != nil {
 				v := ExpandEnvVars(*ws.Policy.MinAlertSeverity)
 				ws.Policy.MinAlertSeverity = &v
+			}
+			if ws.Policy.DefaultAlertSeverity != nil {
+				v := ExpandEnvVars(*ws.Policy.DefaultAlertSeverity)
+				ws.Policy.DefaultAlertSeverity = &v
 			}
 			if ws.Policy.ComplianceBaseline != nil {
 				v := ExpandEnvVars(*ws.Policy.ComplianceBaseline)

@@ -736,7 +736,7 @@ func TestOSVDetailCacheReusedAcrossBatches(t *testing.T) {
 	}
 }
 
-func TestOSVClientGracefulOfflineFailure(t *testing.T) {
+func TestOSVClientBatchFailurePropagates(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
@@ -744,8 +744,8 @@ func TestOSVClientGracefulOfflineFailure(t *testing.T) {
 
 	client := NewOSVClient(server.URL, server.Client())
 	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}})
-	if err != nil {
-		t.Fatalf("offline QueryBatch error = %v, want nil", err)
+	if err == nil {
+		t.Fatal("offline QueryBatch error = nil, want batch failure propagated")
 	}
 	if len(vulns) != 0 {
 		t.Fatalf("offline vulns = %+v, want empty", vulns)
@@ -852,8 +852,8 @@ func TestOSVPartialChunkFailureSurvives(t *testing.T) {
 	}
 	client := NewOSVClient(server.URL, server.Client())
 	vulns, err := client.QueryBatch(context.Background(), pkgs)
-	if err != nil {
-		t.Fatalf("QueryBatch error = %v, want nil", err)
+	if err == nil {
+		t.Fatal("QueryBatch error = nil, want failed chunk propagated")
 	}
 	list := vulns["pkg-000@1.0"]
 	if len(list) != 1 || list[0].ID != "CVE-2024-5555" {
@@ -1378,4 +1378,154 @@ func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
 	if len(client.cache) > 2 {
 		t.Errorf("cache entries = %d, want <= 2", len(client.cache))
 	}
+}
+
+func staleLibrarySnapshot(facts models.SnapshotFacts) models.Snapshot {
+	return models.Snapshot{ID: "snap_stale", WorkspaceID: "ws_1", HostID: "host_1", Facts: facts}
+}
+
+func TestStaleLibraryFindings(t *testing.T) {
+	policy := models.DefaultPolicy("ws_1")
+
+	t.Run("public critical library is high", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 100, Comm: "nginx", User: "www-data", Service: "nginx.service",
+				ListeningPorts: []int{443},
+				DeletedLibs:    []string{"/usr/lib/x86_64-linux-gnu/libssl.so.3"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		finding := mustRule(t, result.Findings, RuleServiceNeedsRestart)
+		assertSeverity(t, finding, models.SeverityHigh)
+		if finding.Category != models.CategoryExposure || finding.Port != 443 || finding.Service != "nginx" {
+			t.Fatalf("finding = %+v, want exposure/443/nginx", finding)
+		}
+		if !evidenceBool(finding.Evidence, "public_exposed") {
+			t.Fatalf("evidence public_exposed = %v", finding.Evidence["public_exposed"])
+		}
+		if finding.RemediationCmd != "sudo systemctl restart nginx.service" {
+			t.Fatalf("remediation cmd = %q", finding.RemediationCmd)
+		}
+		for _, control := range []string{"SI-2", "RA-5"} {
+			if !containsString(finding.Controls, control) {
+				t.Fatalf("controls %v missing %q", finding.Controls, control)
+			}
+		}
+		if libs, _ := finding.Evidence["security_critical_libs"].([]string); len(libs) != 1 {
+			t.Fatalf("security critical libs = %v", finding.Evidence["security_critical_libs"])
+		}
+	})
+
+	t.Run("local listener is medium", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, Process: "api", Public: false}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 200, Comm: "api", Service: "api.service", ListeningPorts: []int{8080},
+				DeletedLibs: []string{"/usr/lib/libcrypto.so.3"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		finding := mustRule(t, result.Findings, RuleServiceNeedsRestart)
+		assertSeverity(t, finding, models.SeverityMedium)
+		if finding.Port != 8080 || evidenceBool(finding.Evidence, "public_exposed") {
+			t.Fatalf("finding = %+v, want local port 8080", finding)
+		}
+	})
+
+	t.Run("background daemon is low", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 300, Comm: "crond", Service: "cron.service",
+				DeletedLibs: []string{"/usr/lib/libfoo.so.1"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		finding := mustRule(t, result.Findings, RuleServiceNeedsRestart)
+		assertSeverity(t, finding, models.SeverityLow)
+		if finding.Port != 0 {
+			t.Fatalf("port = %d, want 0", finding.Port)
+		}
+	})
+
+	t.Run("public non-critical library is medium", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8000, Process: "app", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 400, Comm: "app", Service: "app.service", ListeningPorts: []int{8000},
+				DeletedLibs: []string{"/usr/lib/libfoo.so.1"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		assertSeverity(t, mustRule(t, result.Findings, RuleServiceNeedsRestart), models.SeverityMedium)
+	})
+
+	t.Run("worker pids deduplicate into one finding", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, Process: "nginx", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			StaleLibraries: []models.StaleLibraryProcess{
+				{PID: 101, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libssl.so.3"}},
+				{PID: 102, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libssl.so.3"}},
+				{PID: 103, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libcrypto.so.3"}},
+				{PID: 104, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libssl.so.3"}},
+			},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		stale := ruleFindings(result.Findings, RuleServiceNeedsRestart)
+		if len(stale) != 1 {
+			t.Fatalf("stale findings = %d, want 1", len(stale))
+		}
+		pids, _ := stale[0].Evidence["pids"].([]int)
+		if fmt.Sprint(pids) != "[101 102 103 104]" {
+			t.Fatalf("pids = %v", pids)
+		}
+		libs, _ := stale[0].Evidence["deleted_libs"].([]string)
+		if len(libs) != 2 {
+			t.Fatalf("deleted libs = %v, want 2 deduplicated", libs)
+		}
+		if len(stale[0].Fingerprint) != 24 {
+			t.Fatalf("fingerprint length = %d", len(stale[0].Fingerprint))
+		}
+	})
+
+	t.Run("different PID same comm does not inherit public port", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, Process: "python3", PID: 500, Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 600, Comm: "python3", Service: "python3.service",
+				DeletedLibs: []string{"/usr/lib/libssl.so.3"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		finding := mustRule(t, result.Findings, RuleServiceNeedsRestart)
+		assertSeverity(t, finding, models.SeverityLow)
+		if finding.Port != 0 || evidenceBool(finding.Evidence, "public_exposed") {
+			t.Fatalf("finding = %+v, want no exposure from another PID's port", finding)
+		}
+	})
+
+	t.Run("non-systemd process uses process-level remediation", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+			StaleLibraries: []models.StaleLibraryProcess{{
+				PID: 700, Comm: "java", User: "app",
+				DeletedLibs: []string{"/usr/lib/libssl.so.3"},
+			}},
+		}
+		result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), staleLibrarySnapshot(facts), nil, policy, nil)
+		finding := mustRule(t, result.Findings, RuleServiceNeedsRestart)
+		if finding.RemediationCmd != "" {
+			t.Fatalf("remediation cmd = %q, want empty without a systemd unit", finding.RemediationCmd)
+		}
+		if !strings.Contains(finding.Remediation, "java process") || !strings.Contains(finding.Remediation, "PIDs 700") {
+			t.Fatalf("remediation = %q, want process-level restart guidance", finding.Remediation)
+		}
+	})
 }

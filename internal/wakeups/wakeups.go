@@ -76,6 +76,8 @@ func ValidTriggerEvent(ev string) bool {
 		models.WakeupEventAttackPath,
 		models.WakeupEventFIMChange,
 		models.WakeupEventKEVCVE,
+		models.WakeupEventKEVPromoted,
+		models.WakeupEventEPSSSpike,
 		models.WakeupEventFindingOpened:
 		return true
 	default:
@@ -107,6 +109,8 @@ func DefaultEvents() []string {
 		models.WakeupEventAttackPath,
 		models.WakeupEventFIMChange,
 		models.WakeupEventKEVCVE,
+		models.WakeupEventKEVPromoted,
+		models.WakeupEventEPSSSpike,
 		models.WakeupEventFindingOpened,
 	}
 }
@@ -116,6 +120,10 @@ func validSeverity(s models.Severity) bool {
 }
 
 func ValidateWakeup(w *models.AgentWakeup) error {
+	return ValidateWakeupWithDefault(w, models.SeverityHigh)
+}
+
+func ValidateWakeupWithDefault(w *models.AgentWakeup, defaultSeverity models.Severity) error {
 	if w == nil {
 		return errors.New("wakeup is required")
 	}
@@ -131,7 +139,10 @@ func ValidateWakeup(w *models.AgentWakeup) error {
 
 	w.MinSeverity = models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
 	if w.MinSeverity == "" {
-		w.MinSeverity = models.SeverityHigh
+		if !models.ValidAlertSeverity(defaultSeverity) {
+			defaultSeverity = models.SeverityHigh
+		}
+		w.MinSeverity = defaultSeverity
 	}
 	if !validSeverity(w.MinSeverity) {
 		return fmt.Errorf("wakeup: invalid min_severity %q", w.MinSeverity)
@@ -270,7 +281,7 @@ func findingTriggers(f models.Finding) []string {
 	if f.Status != models.FindingStatusOpen {
 		return nil
 	}
-	triggers := make([]string, 0, 2)
+	triggers := make([]string, 0, 4)
 	switch f.Category {
 	case models.CategoryRuntime:
 		triggers = append(triggers, models.WakeupEventRuntimeDetection)
@@ -279,6 +290,12 @@ func findingTriggers(f models.Finding) []string {
 	case models.CategoryFIM:
 		triggers = append(triggers, models.WakeupEventFIMChange)
 	}
+	if evidenceBool(f.Evidence, "kev_promoted") {
+		triggers = append(triggers, models.WakeupEventKEVPromoted)
+	}
+	if evidenceBool(f.Evidence, "epss_spike") {
+		triggers = append(triggers, models.WakeupEventEPSSSpike)
+	}
 	if f.KEV {
 		triggers = append(triggers, models.WakeupEventKEVCVE)
 	}
@@ -286,12 +303,39 @@ func findingTriggers(f models.Finding) []string {
 	return triggers
 }
 
-func effectiveMinSeverity(w models.AgentWakeup) models.Severity {
-	s := models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
-	if s == "" {
-		return models.SeverityHigh
+func evidenceBool(evidence map[string]any, key string) bool {
+	if evidence == nil {
+		return false
 	}
-	return s
+	switch typed := evidence[key].(type) {
+	case bool:
+		return typed
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true", "yes", "1":
+			return true
+		}
+	}
+	return false
+}
+
+func dedupFingerprint(findingFingerprint, trigger string) string {
+	switch trigger {
+	case models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike:
+		return findingFingerprint + ":" + trigger
+	default:
+		return findingFingerprint
+	}
+}
+
+func effectiveMinSeverity(w models.AgentWakeup, policy *models.Policy) models.Severity {
+	if s := models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity)))); s != "" {
+		return s
+	}
+	if policy != nil && models.ValidAlertSeverity(policy.DefaultAlertSeverity) {
+		return policy.DefaultAlertSeverity
+	}
+	return models.SeverityHigh
 }
 
 func matchTrigger(w models.AgentWakeup, f models.Finding) (string, bool) {
@@ -323,7 +367,11 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 	if err != nil {
 		return nil
 	}
-	workspacePrompt := d.workspaceDefaultPrompt(ctx, workspaceID)
+	policy := d.workspacePolicy(ctx, workspaceID)
+	workspacePrompt := ""
+	if policy != nil {
+		workspacePrompt = strings.TrimSpace(policy.DefaultTriagePrompt)
+	}
 	now := d.now().UTC()
 	var events []models.WakeupEvent
 	for _, w := range wakeups {
@@ -335,14 +383,16 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 			if !ok {
 				continue
 			}
-			if models.SeverityRank(f.Severity) < models.SeverityRank(effectiveMinSeverity(w)) {
+			if models.SeverityRank(f.Severity) < models.SeverityRank(effectiveMinSeverity(w, policy)) {
 				continue
 			}
 
+			dedupKey := dedupFingerprint(f.Fingerprint, trigger)
 			ev := newWakeupEvent(workspaceID, w, host, f, trigger, now)
+			ev.Fingerprint = dedupKey
 
 			if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
-				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, f.Fingerprint)
+				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, dedupKey)
 				if err == nil && last != nil && (f.FirstSeenAt.IsZero() || !last.Before(f.FirstSeenAt)) {
 					ev.Status = statusOnceSkipped
 					_ = d.st.CreateWakeupEvent(ctx, ev)
@@ -350,7 +400,7 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 					continue
 				}
 			} else if w.CooldownMinutes > 0 {
-				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, f.Fingerprint)
+				last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, dedupKey)
 				if err == nil && last != nil && now.Sub(*last) < time.Duration(w.CooldownMinutes)*time.Minute {
 					ev.Status = statusCooldownSkipped
 					_ = d.st.CreateWakeupEvent(ctx, ev)
@@ -377,15 +427,15 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 	return events
 }
 
-func (d *Dispatcher) workspaceDefaultPrompt(ctx context.Context, workspaceID string) string {
+func (d *Dispatcher) workspacePolicy(ctx context.Context, workspaceID string) *models.Policy {
 	if d.st == nil {
-		return ""
+		return nil
 	}
 	policy, err := d.st.GetPolicy(ctx, workspaceID)
-	if err != nil || policy == nil {
-		return ""
+	if err != nil {
+		return nil
 	}
-	return strings.TrimSpace(policy.DefaultTriagePrompt)
+	return policy
 }
 
 func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (*models.WakeupEvent, error) {
@@ -417,7 +467,10 @@ func (d *Dispatcher) TestWakeup(ctx context.Context, workspaceID string, w model
 		LastSeenAt:  now,
 	}
 	ev := newWakeupEvent(workspaceID, w, host, finding, models.WakeupEventFindingOpened, now)
-	workspacePrompt := d.workspaceDefaultPrompt(ctx, workspaceID)
+	workspacePrompt := ""
+	if policy := d.workspacePolicy(ctx, workspaceID); policy != nil {
+		workspacePrompt = strings.TrimSpace(policy.DefaultTriagePrompt)
+	}
 	sendErr := d.deliver(ctx, workspaceID, w, host, finding, models.WakeupEventFindingOpened, baseURL, workspacePrompt, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
 	return &ev, sendErr

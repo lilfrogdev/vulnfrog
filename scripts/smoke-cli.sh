@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.10.3 (CLI, server, agent, host tagging, pairing, alerts, wakeups,
-# declarative IaC, OAuth 2.1, MCP onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance
-# audit, behavioral agentic detection, canary traps, version drift visibility, universal tiered rate limiting,
-# agent self-upgrade, `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/`enroll command`, and installer dry-run).
+# End-to-end smoke test for Vulnfrog v0.11.0 (CLI, server, agent, host tagging, security context graph
+# & attack paths, proactive advisory refresh, stale loaded-library detection, default alert severity,
+# pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP onboarding prompts, RBAC, fleet CBOM/PQC,
+# workspace policy, governance audit, behavioral agentic detection, canary traps, version drift visibility,
+# universal tiered rate limiting, agent self-upgrade, `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/
+# `enroll command`, and installer dry-run).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +21,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.10.3 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -553,6 +555,60 @@ policy = d.get("policy") or {}
 assert policy.get("fapolicyd_policy") == "auto", policy
 PY
 
+# --- v0.11.0 default alert severity round-trip, attack paths, & advisory refresh -------
+"$CLI_BIN" policy set --alert-severity critical --json >"${WORK_DIR}/policy-sev-crit.json" \
+    || fail "vulnfrog policy set --alert-severity critical failed"
+python3 - "${WORK_DIR}/policy-sev-crit.json" <<'PY' || fail "default_alert_severity did not update to critical"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("default_alert_severity") == "critical", policy
+PY
+
+"$CLI_BIN" policy set --alert-severity high --json >"${WORK_DIR}/policy-sev-high.json" \
+    || fail "vulnfrog policy set --alert-severity high failed"
+python3 - "${WORK_DIR}/policy-sev-high.json" <<'PY' || fail "default_alert_severity did not restore to high"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+policy = d.get("policy") or {}
+assert policy.get("default_alert_severity") == "high", policy
+PY
+
+"$CLI_BIN" paths >/dev/null || fail "vulnfrog paths failed"
+"$CLI_BIN" paths --json >"${WORK_DIR}/attack-paths.json" || fail "vulnfrog paths --json failed"
+python3 - "${WORK_DIR}/attack-paths.json" <<'PY' || fail "vulnfrog paths --json payload invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+paths = d.get("paths") or []
+assert d.get("total_paths", 0) >= 1 and len(paths) >= 1, d
+hosts = {p.get("hostname") for p in paths}
+assert "prod-api-1" in hosts, hosts
+assert "db-01" not in hosts, f"db-01 should stay clean with 0 paths, got {hosts}"
+kinds = {p.get("kind") for p in paths}
+assert "stale_library_chain" in kinds, kinds
+PY
+
+"$CLI_BIN" paths explain prod-api-1 >/dev/null || fail "vulnfrog paths explain prod-api-1 failed"
+"$CLI_BIN" paths explain prod-api-1 --json >"${WORK_DIR}/paths-explain.json" \
+    || fail "vulnfrog paths explain prod-api-1 --json failed"
+python3 - "${WORK_DIR}/paths-explain.json" <<'PY' || fail "vulnfrog paths explain prod-api-1 JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("hostname") == "prod-api-1", d
+assert len(d.get("attack_paths") or []) >= 1, d
+assert len(d.get("nodes") or []) >= 2, d
+assert len(d.get("edges") or []) >= 1, d
+PY
+
+"$CLI_BIN" advisories refresh --json >"${WORK_DIR}/advisories-refresh.json" \
+    || fail "vulnfrog advisories refresh --json failed"
+python3 - "${WORK_DIR}/advisories-refresh.json" <<'PY' || fail "vulnfrog advisories refresh JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("hosts_evaluated", 0) >= 1, d
+assert d.get("refreshed_at"), d
+PY
+
 # --- v0.9.0 governance audit log (human + MCP + declarative sources) ------------------
 "$CLI_BIN" audit >/dev/null || fail "vulnfrog audit failed"
 "$CLI_BIN" audit --action policy.update --limit 50 --json >"${WORK_DIR}/audit-policy.json" \
@@ -613,7 +669,7 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 35, f"expected 35 tools, got {len(tools)}"
+assert len(tools) == 37, f"expected 37 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
 for want in (
     "list_workspaces", "list_roles", "list_members",
@@ -621,8 +677,38 @@ for want in (
     "list_wakeups", "upsert_wakeup", "delete_wakeup", "test_wakeup",
     "get_crypto_posture", "query_audit_log",
     "set_host_tags", "get_fleet_overview", "get_agent_install_command",
+    "get_attack_paths", "explain_host_risk",
 ):
     assert want in names, f"missing tool {want}: {sorted(names)}"
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_attack_paths","arguments":{}}}' \
+    "${WORK_DIR}/mcp-attack-paths.json" "tools/call get_attack_paths"
+python3 - "${WORK_DIR}/mcp-attack-paths.json" <<'PY' || fail "MCP tools/call get_attack_paths invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d["error"]
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert payload.get("total_paths", 0) >= 1, payload
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"explain_host_risk","arguments":{"host_id":"prod-api-1"}}}' \
+    "${WORK_DIR}/mcp-explain-risk.json" "tools/call explain_host_risk"
+python3 - "${WORK_DIR}/mcp-explain-risk.json" <<'PY' || fail "MCP tools/call explain_host_risk invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d["error"]
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert payload.get("hostname") == "prod-api-1", payload
+assert len(payload.get("attack_paths") or []) >= 1, payload
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \

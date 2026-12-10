@@ -147,7 +147,14 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host models.Host, payload AlertPayload, policy models.Policy) *models.AlertEvent {
 	threshold := ch.MinSeverity
 	if threshold == "" {
-		threshold = policy.MinAlertSeverity
+		switch {
+		case models.ValidAlertSeverity(policy.DefaultAlertSeverity):
+			threshold = policy.DefaultAlertSeverity
+		case policy.MinAlertSeverity != "":
+			threshold = policy.MinAlertSeverity
+		default:
+			threshold = models.SeverityHigh
+		}
 	}
 	if models.SeverityRank(payload.Severity) < models.SeverityRank(threshold) {
 		return nil

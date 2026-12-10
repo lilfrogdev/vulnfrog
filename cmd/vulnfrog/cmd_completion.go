@@ -29,6 +29,8 @@ var completionCommands = []completionItem{
 	{"hosts", "List hosts"},
 	{"host", "Show host detail, findings, and attack surface"},
 	{"topology", "Show attack surface across the fleet"},
+	{"paths", "Show correlated attack paths"},
+	{"advisories", "Refresh advisory intelligence"},
 	{"findings", "List findings"},
 	{"finding", "Show a finding"},
 	{"suppress", "Suppress a finding"},
@@ -62,6 +64,12 @@ var completionSubcommands = map[string][]completionItem{
 		{"move", "Move a host to another workspace"},
 		{"tag", "Add a tag to a host"},
 		{"untag", "Remove a tag from a host"},
+	},
+	"paths": {
+		{"explain", "Explain a host's risk graph"},
+	},
+	"advisories": {
+		{"refresh", "Refresh advisory intelligence"},
 	},
 	"enroll": {
 		{"create", "Create an enrollment token"},

@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -38,6 +40,7 @@ const (
 	RuleToxicPublicDocker    = "toxic-public-docker-root-or-priv"
 	RuleToxicPublicService   = "toxic-public-service-cve"
 	RuleToxicPublicSSH       = "toxic-public-ssh-root-password"
+	RuleServiceNeedsRestart  = "service-needs-restart"
 )
 
 type Analyzer struct {
@@ -55,6 +58,7 @@ type AnalysisResult struct {
 	FIMLogEvents  []models.SecurityLogEvent
 	PostureScore  int
 	FindingCounts models.SeverityCounts
+	OSVFailed     bool
 }
 
 type findingSpec struct {
@@ -582,6 +586,8 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		}
 	}
 
+	addStaleLibraryFindings(facts, add)
+
 	certHighDays, certWarnDays := certWindows(policy)
 	for _, cert := range facts.TLSCerts {
 		if cert.Error != "" {
@@ -734,10 +740,14 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 	}
 
 	var cveFindings []models.Finding
+	osvFailed := false
 	if policy.EnableOSV && a.osv != nil && len(facts.Packages) > 0 {
-		queryPackages := osvPackagesForHost(facts.Packages, host, facts)
+		queryPackages := OSVPackagesForHost(facts.Packages, host, facts)
 		vulnsByPackage, err := a.osv.QueryBatch(ctx, queryPackages)
-		if err == nil && len(vulnsByPackage) > 0 {
+		if err != nil {
+			osvFailed = true
+		}
+		if len(vulnsByPackage) > 0 {
 			packages := make(map[string]models.PackageInfo, len(facts.Packages))
 			for _, pkg := range facts.Packages {
 				key := pkgKey(pkg)
@@ -953,6 +963,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		FIMLogEvents:  fimLogs,
 		PostureScore:  ComputePostureScore(findings),
 		FindingCounts: counts,
+		OSVFailed:     osvFailed,
 	}
 }
 
@@ -1083,7 +1094,8 @@ func containerKey(container models.DockerContainer) string {
 	return container.ID
 }
 
-func osvPackagesForHost(pkgs []models.PackageInfo, host models.Host, facts models.SnapshotFacts) []models.PackageInfo {
+// OSVPackagesForHost normalizes package ecosystems with the host OS release.
+func OSVPackagesForHost(pkgs []models.PackageInfo, host models.Host, facts models.SnapshotFacts) []models.PackageInfo {
 	version := strings.TrimSpace(host.DistroVersion)
 	if version == "" {
 		version = strings.TrimSpace(facts.Host.DistroVersion)
@@ -1361,6 +1373,235 @@ func packageRunning(name string, facts models.SnapshotFacts) bool {
 			continue
 		}
 		if matches(socket.Process + " " + socket.ContainerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func staleServiceKey(service, comm string) string {
+	key := strings.TrimSpace(strings.ToLower(service))
+	key = strings.TrimSuffix(key, ".service")
+	if key == "" {
+		key = strings.TrimSpace(strings.ToLower(comm))
+	}
+	if key == "" {
+		return "unknown"
+	}
+	return key
+}
+
+type staleServiceGroup struct {
+	key     string
+	service string
+	unit    string
+	comm    string
+	user    string
+	pids    map[int]struct{}
+	libs    map[string]struct{}
+	ports   map[int]struct{}
+}
+
+// addStaleLibraryFindings emits one finding per daemon, not per worker PID.
+func addStaleLibraryFindings(facts models.SnapshotFacts, add func(findingSpec) models.Finding) {
+	if len(facts.StaleLibraries) == 0 {
+		return
+	}
+	groups := make(map[string]*staleServiceGroup, len(facts.StaleLibraries))
+	processes := append([]models.StaleLibraryProcess(nil), facts.StaleLibraries...)
+	sort.SliceStable(processes, func(i, j int) bool { return processes[i].PID < processes[j].PID })
+	for _, proc := range processes {
+		key := staleServiceKey(proc.Service, proc.Comm)
+		group, ok := groups[key]
+		if !ok {
+			group = &staleServiceGroup{
+				key:   key,
+				pids:  make(map[int]struct{}),
+				libs:  make(map[string]struct{}),
+				ports: make(map[int]struct{}),
+			}
+			groups[key] = group
+		}
+		if group.service == "" {
+			group.service = strings.TrimSpace(proc.Service)
+		}
+		if group.unit == "" {
+			group.unit = strings.TrimSpace(proc.Service)
+		}
+		if group.comm == "" {
+			group.comm = strings.TrimSpace(proc.Comm)
+		}
+		if group.user == "" {
+			group.user = strings.TrimSpace(proc.User)
+		}
+		if proc.PID > 0 {
+			group.pids[proc.PID] = struct{}{}
+		}
+		for _, lib := range proc.DeletedLibs {
+			if lib = strings.TrimSpace(lib); lib != "" {
+				group.libs[lib] = struct{}{}
+			}
+		}
+		for _, port := range proc.ListeningPorts {
+			if port > 0 {
+				group.ports[port] = struct{}{}
+			}
+		}
+	}
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		group := groups[key]
+		pids := make([]int, 0, len(group.pids))
+		for pid := range group.pids {
+			pids = append(pids, pid)
+		}
+		sort.Ints(pids)
+		pidSet := make(map[int]struct{}, len(pids))
+		for _, pid := range pids {
+			pidSet[pid] = struct{}{}
+		}
+		deletedLibs := make([]string, 0, len(group.libs))
+		criticalLibs := make([]string, 0)
+		for lib := range group.libs {
+			deletedLibs = append(deletedLibs, lib)
+		}
+		sort.Strings(deletedLibs)
+		for _, lib := range deletedLibs {
+			if isSecurityCriticalSharedLibrary(lib) {
+				criticalLibs = append(criticalLibs, lib)
+			}
+		}
+
+		listening := len(group.ports) > 0
+		publicExposed := false
+		publicPorts := make(map[int]struct{})
+		for _, socket := range facts.Ports {
+			_, knownPort := group.ports[socket.Port]
+			if !knownPort && !staleSocketMatches(socket, group, pidSet) {
+				continue
+			}
+			listening = true
+			if socket.Port > 0 {
+				group.ports[socket.Port] = struct{}{}
+			}
+			if isPubliclyReachable(socket, facts.Firewall) {
+				publicExposed = true
+				if socket.Port > 0 {
+					publicPorts[socket.Port] = struct{}{}
+				}
+			}
+		}
+		listeningPorts := make([]int, 0, len(group.ports))
+		for port := range group.ports {
+			listeningPorts = append(listeningPorts, port)
+		}
+		sort.Ints(listeningPorts)
+		port := 0
+		if len(publicPorts) > 0 {
+			for _, candidate := range listeningPorts {
+				if _, ok := publicPorts[candidate]; ok {
+					port = candidate
+					break
+				}
+			}
+		} else if len(listeningPorts) > 0 {
+			port = listeningPorts[0]
+		}
+
+		service := strings.TrimSpace(group.service)
+		if strings.HasSuffix(strings.ToLower(service), ".service") {
+			service = service[:len(service)-len(".service")]
+		}
+		if service == "" {
+			service = strings.TrimSpace(group.comm)
+		}
+		if service == "" {
+			service = key
+		}
+		unit := strings.TrimSpace(group.unit)
+		remediation := ""
+		remediationCmd := ""
+		if unit != "" {
+			remediation = fmt.Sprintf("Restart %s so it reloads patched shared libraries from disk.", unit)
+			remediationCmd = fmt.Sprintf("sudo systemctl restart %s", unit)
+		} else {
+			pidText := "unknown"
+			if len(pids) > 0 {
+				parts := make([]string, 0, len(pids))
+				for _, pid := range pids {
+					parts = append(parts, strconv.Itoa(pid))
+				}
+				pidText = strings.Join(parts, ", ")
+			}
+			remediation = fmt.Sprintf("Restart the %s process (PIDs %s) so it reloads patched shared libraries from disk.", service, pidText)
+		}
+
+		severity := models.SeverityLow
+		switch {
+		case publicExposed && len(criticalLibs) > 0:
+			severity = models.SeverityHigh
+		case publicExposed:
+			severity = models.SeverityMedium
+		case listening:
+			severity = models.SeverityMedium
+		}
+
+		add(findingSpec{
+			RuleID:      RuleServiceNeedsRestart,
+			Category:    models.CategoryExposure,
+			Severity:    severity,
+			Title:       fmt.Sprintf("Service %s needs restart to drop deleted shared libraries", service),
+			Description: fmt.Sprintf("%s has %d deleted shared library mapping(s) still loaded, including %s, so it keeps running outdated code until restarted.", service, len(deletedLibs), cappedJoin(deletedLibs, 4)),
+			Evidence: map[string]any{
+				"service":                service,
+				"unit":                   group.unit,
+				"comm":                   group.comm,
+				"user":                   group.user,
+				"pids":                   pids,
+				"listening_ports":        listeningPorts,
+				"public_exposed":         publicExposed,
+				"deleted_libs":           deletedLibs,
+				"security_critical_libs": criticalLibs,
+			},
+			Remediation:      remediation,
+			RemediationCmd:   remediationCmd,
+			Port:             port,
+			Service:          service,
+			FingerprintParts: []string{"stale-libs", key},
+		})
+	}
+}
+
+func staleSocketMatches(socket models.ListeningSocket, group *staleServiceGroup, pids map[int]struct{}) bool {
+	if socket.PID > 0 {
+		_, ok := pids[socket.PID]
+		return ok
+	}
+	process := strings.ToLower(strings.TrimSpace(socket.Process))
+	if process == "" {
+		return false
+	}
+	process = strings.TrimSuffix(process, ".service")
+	if process == group.key || process == strings.ToLower(strings.TrimSpace(group.comm)) {
+		return true
+	}
+	return process == strings.TrimSuffix(strings.ToLower(strings.TrimSpace(group.service)), ".service")
+}
+
+func isSecurityCriticalSharedLibrary(path string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
+	prefixes := []string{
+		"libssl", "libcrypto", "libc.", "libc-", "libgnutls", "libssh", "libpam",
+		"libsystemd", "libz.", "libxml2", "libnss", "libkrb5", "libcurl",
+		"libgcrypt", "libexpat", "libsqlite",
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(base, prefix) {
 			return true
 		}
 	}

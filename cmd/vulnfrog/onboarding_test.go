@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -12,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 type onboardingHarness struct {
@@ -209,6 +212,77 @@ func TestSetupNonInteractiveLocal(t *testing.T) {
 	requireOnboardingContains(t, out, "vfk_")
 }
 
+func TestSetupDefaultAlertSeverity(t *testing.T) {
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "severity")
+
+	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "local",
+		"--dir", dir, "--email", "admin@example.com", "--alert-severity", "critical")
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	requireOnboardingContains(t, out, "Default alert severity: critical")
+
+	serverYAML := filepath.Join(dir, "server.yaml")
+	cfg, err := config.LoadHubConfig(serverYAML)
+	if err != nil {
+		t.Fatalf("load rendered server.yaml: %v", err)
+	}
+	if len(cfg.Declarative.Workspaces) != 1 {
+		t.Fatalf("declarative workspaces = %d, want 1", len(cfg.Declarative.Workspaces))
+	}
+	ws := cfg.Declarative.Workspaces[0]
+	if ws.ID != models.DefaultWorkspaceID || ws.Policy == nil || ws.Policy.DefaultAlertSeverity == nil {
+		t.Fatalf("declarative workspace = %+v", ws)
+	}
+	if got := *ws.Policy.DefaultAlertSeverity; got != string(models.SeverityCritical) {
+		t.Fatalf("declarative default_alert_severity = %q, want critical", got)
+	}
+
+	st, err := sqlite.Open(filepath.Join(dir, "vulnfrog.db"))
+	if err != nil {
+		t.Fatalf("open local database: %v", err)
+	}
+	defer st.Close()
+	policy, err := st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if policy.DefaultAlertSeverity != models.SeverityCritical {
+		t.Fatalf("database default_alert_severity = %q, want critical", policy.DefaultAlertSeverity)
+	}
+
+	hBad := newOnboardingHarness(t)
+	code, _, errOut = hBad.run("setup", "--non-interactive", "--dir", filepath.Join(t.TempDir(), "bad"),
+		"--alert-severity", "info")
+	if code != 2 {
+		t.Fatalf("invalid --alert-severity exit = %d, want 2", code)
+	}
+	requireOnboardingContains(t, errOut, "invalid --alert-severity")
+}
+
+func TestSetupInteractiveAlertSeverity(t *testing.T) {
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "wizard")
+	h.app.stdin = strings.NewReader("\n\n" + dir + "\n\nlow\n\n")
+
+	code, out, errOut := h.run("setup")
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	requireOnboardingContains(t, out, "Default alert severity: low")
+
+	cfg, err := config.LoadHubConfig(filepath.Join(dir, "server.yaml"))
+	if err != nil {
+		t.Fatalf("load rendered server.yaml: %v", err)
+	}
+	if len(cfg.Declarative.Workspaces) != 1 || cfg.Declarative.Workspaces[0].Policy == nil ||
+		cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity == nil ||
+		*cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity != string(models.SeverityLow) {
+		t.Fatalf("declarative policy did not capture the interactive severity: %+v", cfg.Declarative)
+	}
+}
+
 func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -351,7 +425,7 @@ func TestCompletionScripts(t *testing.T) {
 		if strings.TrimSpace(out) == "" {
 			t.Fatalf("%s completion is empty", shell)
 		}
-		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp-config", "unsuppress", "enroll", "approve", "oscal"} {
+		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp-config", "unsuppress", "enroll", "approve", "oscal", "paths", "advisories"} {
 			requireOnboardingContains(t, out, want)
 		}
 	}
