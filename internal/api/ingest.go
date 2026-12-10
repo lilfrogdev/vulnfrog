@@ -298,12 +298,20 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		}
 	}
 	s.stampLocalAdvisoryEvidence(res.Findings)
+
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, host.ID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
 	persisted, err := s.store.ReplaceHostFindings(ctx, p.WorkspaceID, host.ID, res.Findings, now)
 	if err != nil {
+		unlockHost()
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
 		return
 	}
 	if err := s.store.CreateDriftEvents(ctx, res.Drift); err != nil {
+		unlockHost()
 		writeError(w, http.StatusInternalServerError, "unable to save drift events")
 		return
 	}
@@ -321,9 +329,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	host.PostureScore = score
 	host.FindingCounts = counts
 	if err := s.store.UpsertHost(ctx, *host); err != nil {
+		unlockHost()
 		writeError(w, http.StatusInternalServerError, "unable to update host")
 		return
 	}
+	unlockHost()
 	s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{

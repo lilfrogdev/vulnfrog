@@ -301,6 +301,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AgentDownloadURL:        cfg.AgentDownloadURL,
 		DemoMode:                cfg.Demo,
 		AirgapMode:              cfg.AirgapMode,
+		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,

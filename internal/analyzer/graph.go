@@ -922,6 +922,43 @@ type graphCVECandidate struct {
 	epss      float64
 }
 
+func (b *graphBuilder) cveNodeAdvisory(cve string, candidates []graphCVECandidate, fallback models.Severity) (models.Severity, bool, float64) {
+	sev := models.Severity("")
+	kev := b.opts.IsKEV != nil && b.opts.IsKEV(cve)
+	epss := 0.0
+	if b.opts.EPSSScore != nil {
+		epss = b.opts.EPSSScore(cve)
+	}
+	for _, candidate := range candidates {
+		matched := false
+		for _, id := range candidate.cves {
+			if id == cve {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if sev == "" || models.SeverityRank(candidate.finding.Severity) > models.SeverityRank(sev) {
+			sev = candidate.finding.Severity
+		}
+		// Only inherit finding-level KEV/EPSS when the finding maps to this single CVE.
+		if len(candidate.cves) == 1 {
+			if candidate.finding.KEV || evidenceBool(candidate.finding.Evidence, "kev") {
+				kev = true
+			}
+			if score := graphEvidenceNumber(candidate.finding.Evidence, "epss_score"); score > epss {
+				epss = score
+			}
+		}
+	}
+	if sev == "" {
+		sev = fallback
+	}
+	return sev, kev, epss
+}
+
 func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 	groups := make(map[string][]graphCVECandidate)
 	for _, finding := range b.open {
@@ -1041,8 +1078,8 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		packageID := parts.addNode(graphPackageNode(service))
 		parts.addEdge(hostID, packageID, models.GraphEdgeDependsOn)
 		for _, cve := range cves {
-			cveSeverity := severity
-			cveNode := graphCVENode(cve, cveSeverity, kev, epss)
+			cveSeverity, cveKEV, cveEPSS := b.cveNodeAdvisory(cve, candidates, severity)
+			cveNode := graphCVENode(cve, cveSeverity, cveKEV, cveEPSS)
 			cveID := parts.addNode(cveNode)
 			parts.addEdge(packageID, cveID, models.GraphEdgeVulnerableTo)
 		}

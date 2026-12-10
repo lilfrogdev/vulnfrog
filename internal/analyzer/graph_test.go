@@ -440,3 +440,62 @@ func TestGraphInternetCVEHostFallbackHasNoBindsEdge(t *testing.T) {
 		}
 	}
 }
+
+func TestGraphIsolatesPerCVEAdvisoryMetadata(t *testing.T) {
+	host := graphTestHost("host_multi_cve", "web1", nil)
+	snap := graphTestSnapshot("snap_multi_cve", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "openssl", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+
+	f1 := graphTestFinding("f_kev", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "openssl", 0)
+	f1.CVEIDs = []string{"CVE-2024-1111"}
+	f1.KEV = true
+	f1.Evidence = map[string]any{"kev": true, "epss_score": 0.91}
+
+	f2 := graphTestFinding("f_plain", RuleCVEPackage, models.CategoryCVE, models.SeverityMedium, "openssl", 0)
+	f2.CVEIDs = []string{"CVE-2024-2222"}
+	f2.Evidence = map[string]any{"epss_score": 0.02}
+
+	explanation := BuildHostRiskExplanation(
+		GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{f1, f2}},
+		GraphOptions{
+			Now: graphTestNow(),
+			IsKEV: func(cve string) bool {
+				return cve == "CVE-2024-1111"
+			},
+			EPSSScore: func(cve string) float64 {
+				if cve == "CVE-2024-1111" {
+					return 0.91
+				}
+				if cve == "CVE-2024-2222" {
+					return 0.02
+				}
+				return 0
+			},
+		},
+	)
+
+	nodesByCVE := make(map[string]models.GraphNode)
+	for _, node := range explanation.Nodes {
+		if node.Kind == models.GraphNodeCVE {
+			nodesByCVE[node.Label] = node
+		}
+	}
+	kevNode, ok := nodesByCVE["CVE-2024-1111"]
+	if !ok {
+		t.Fatalf("missing CVE-2024-1111 node: %+v", nodesByCVE)
+	}
+	if kevNode.Metadata["kev"] != true || kevNode.Metadata["epss_score"] != 0.91 || kevNode.Severity != models.SeverityCritical {
+		t.Fatalf("CVE-2024-1111 node = %+v, want kev=true epss=0.91 critical", kevNode)
+	}
+	plainNode, ok := nodesByCVE["CVE-2024-2222"]
+	if !ok {
+		t.Fatalf("missing CVE-2024-2222 node: %+v", nodesByCVE)
+	}
+	if plainNode.Metadata["kev"] == true {
+		t.Fatalf("CVE-2024-2222 inherited KEV from sibling CVE: %+v", plainNode)
+	}
+	if plainNode.Metadata["epss_score"] != 0.02 || plainNode.Severity != models.SeverityMedium {
+		t.Fatalf("CVE-2024-2222 node = %+v, want epss=0.02 medium", plainNode)
+	}
+}

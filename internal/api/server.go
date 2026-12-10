@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"strconv"
@@ -38,6 +39,7 @@ type Options struct {
 	AgentDownloadURL        string
 	DemoMode                bool
 	AirgapMode              bool
+	DisableOSVNetwork       bool
 	MCPHandler              http.Handler
 	Wakeups                 *wakeups.Dispatcher
 	RateLimit               *RateLimitConfig
@@ -50,22 +52,23 @@ type Options struct {
 }
 
 type Server struct {
-	store            store.Store
-	auth             *auth.LocalAdminAuth
-	analyzer         *analyzer.Analyzer
-	triage           *analyzer.TriageEngine
-	alerts           *alerts.Router
-	logStore         logstore.LogStore
-	baseURL          string
-	agentDownloadURL string
-	demoMode         bool
-	airgapMode       bool
-	mcpHandler       http.Handler
-	wakeups          *wakeups.Dispatcher
-	behavioral       *ebpf.BehavioralEngine
-	bgWG             sync.WaitGroup
-	rateLimiter      *rateLimiter
-	oidc             *auth.OIDCClient
+	store             store.Store
+	auth              *auth.LocalAdminAuth
+	analyzer          *analyzer.Analyzer
+	triage            *analyzer.TriageEngine
+	alerts            *alerts.Router
+	logStore          logstore.LogStore
+	baseURL           string
+	agentDownloadURL  string
+	demoMode          bool
+	airgapMode        bool
+	disableOSVNetwork bool
+	mcpHandler        http.Handler
+	wakeups           *wakeups.Dispatcher
+	behavioral        *ebpf.BehavioralEngine
+	bgWG              sync.WaitGroup
+	rateLimiter       *rateLimiter
+	oidc              *auth.OIDCClient
 
 	osvClient               *analyzer.OSVClient
 	offlineBundlePath       string
@@ -73,6 +76,7 @@ type Server struct {
 	advisoryRefreshInterval time.Duration
 	reevalLocksMu           sync.Mutex
 	reevalLocks             map[string]chan struct{}
+	hostWriteLocks          [64]chan struct{}
 
 	oidcMu     sync.Mutex
 	oidcUsedTx map[string]time.Time
@@ -101,20 +105,21 @@ func NewServer(opts Options) *Server {
 		}
 	}
 	s := &Server{
-		store:            opts.Store,
-		auth:             opts.Auth,
-		analyzer:         an,
-		triage:           triage,
-		alerts:           opts.Alerts,
-		logStore:         opts.LogStore,
-		baseURL:          opts.BaseURL,
-		agentDownloadURL: opts.AgentDownloadURL,
-		demoMode:         opts.DemoMode,
-		airgapMode:       opts.AirgapMode,
-		mcpHandler:       opts.MCPHandler,
-		wakeups:          opts.Wakeups,
-		behavioral:       ebpf.NewBehavioralEngine(),
-		oidc:             opts.OIDC,
+		store:             opts.Store,
+		auth:              opts.Auth,
+		analyzer:          an,
+		triage:            triage,
+		alerts:            opts.Alerts,
+		logStore:          opts.LogStore,
+		baseURL:           opts.BaseURL,
+		agentDownloadURL:  opts.AgentDownloadURL,
+		demoMode:          opts.DemoMode,
+		airgapMode:        opts.AirgapMode,
+		disableOSVNetwork: opts.DisableOSVNetwork,
+		mcpHandler:        opts.MCPHandler,
+		wakeups:           opts.Wakeups,
+		behavioral:        ebpf.NewBehavioralEngine(),
+		oidc:              opts.OIDC,
 
 		osvClient:               opts.OSVClient,
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
@@ -123,6 +128,9 @@ func NewServer(opts Options) *Server {
 	}
 	if s.epssSpikeThreshold <= 0 {
 		s.epssSpikeThreshold = 0.20
+	}
+	for i := range s.hostWriteLocks {
+		s.hostWriteLocks[i] = make(chan struct{}, 1)
 	}
 	if !opts.DisableRateLimit {
 		cfg := DefaultRateLimitConfig()
@@ -427,4 +435,22 @@ func parseLimitParam(r *http.Request, fallback, max int) (int, bool) {
 		n = max
 	}
 	return n, true
+}
+
+// acquireHostWriteLock serializes snapshot ingest and advisory write-back per host.
+func (s *Server) acquireHostWriteLock(ctx context.Context, workspaceID, hostID string) (func(), error) {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(workspaceID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(hostID))
+	slot := s.hostWriteLocks[h.Sum32()%uint32(len(s.hostWriteLocks))]
+	if slot == nil {
+		return func() {}, nil
+	}
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }

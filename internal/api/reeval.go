@@ -167,7 +167,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		} else if bundle != nil {
 			res.OfflineBundleUsed = true
 			if s.osvClient != nil {
-				s.osvClient.SetOfflineBundle(bundle, s.airgapMode || !policy.EnableOSV)
+				s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
 			}
 			if s.triage != nil {
 				s.triage.SetOfflineBundle(bundle)
@@ -177,7 +177,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 	osvFailed := false
 	packages := refreshPackages(loaded)
-	if s.osvClient != nil && policy.EnableOSV && len(packages) > 0 {
+	if s.osvClient != nil && policy.EnableOSV && (!s.disableOSVNetwork || s.offlineBundlePath != "") && len(packages) > 0 {
 		if _, err := s.osvClient.RefreshBatch(ctx, packages); err != nil {
 			log.Printf("api: advisory reeval OSV refresh: %v", err)
 			osvFailed = true
@@ -228,15 +228,22 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
+		unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, entry.item.host.ID)
+		if err != nil {
+			return res, err
+		}
 		currentHost, err := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
 		if errors.Is(err, store.ErrNotFound) {
+			unlockHost()
 			continue
 		}
 		if err != nil {
+			unlockHost()
 			return res, err
 		}
 		// Skip write-back if a newer snapshot arrived while feeds were refreshing.
 		if currentHost.LatestSnapshotID != "" && currentHost.LatestSnapshotID != entry.item.snapshot.ID {
+			unlockHost()
 			continue
 		}
 		host := *currentHost
@@ -245,6 +252,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, entry.analyzed.Findings, now)
 		if err != nil {
+			unlockHost()
 			return res, err
 		}
 		all := persisted
@@ -254,8 +262,10 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		host.FindingCounts = analyzer.CountOpenFindings(all)
 		host.PostureScore = analyzer.ComputePostureScore(all)
 		if err := s.store.UpsertHost(ctx, host); err != nil {
+			unlockHost()
 			return res, err
 		}
+		unlockHost()
 
 		dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
 		if len(dispatch) == 0 {

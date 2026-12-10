@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -832,5 +835,110 @@ func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if legacyChannel.Channel.MinSeverity != models.SeverityHigh {
 		t.Fatalf("legacy policy did not fall back to high for new channels: %q", legacyChannel.Channel.MinSeverity)
+	}
+}
+
+func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T) {
+	var osvCalls atomic.Int32
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		osvCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer osvSrv.Close()
+
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	bundleJSON := `{"packages":{"Debian:openssl@3.0.11-1~deb12u1":[{"id":"CVE-2024-9001","aliases":["CVE-2024-9001"],"summary":"offline vuln","severity":"HIGH"}]}}`
+	if err := os.WriteFile(bundlePath, []byte(bundleJSON), 0o600); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	bundle, err := analyzer.LoadOfflineBundle(bundlePath)
+	if err != nil {
+		t.Fatalf("load bundle: %v", err)
+	}
+
+	st, err := sqlite.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
+	osvClient := analyzer.NewOSVClient(osvSrv.URL, osvSrv.Client())
+	osvClient.SetOfflineBundle(bundle, true)
+	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{OfflineBundle: bundle, OfflineOnly: true})
+	srv := api.NewServer(api.Options{
+		Store:             st,
+		Auth:              authenticator,
+		Analyzer:          analyzer.New(osvClient),
+		Triage:            triage,
+		OSVClient:         osvClient,
+		DisableOSVNetwork: true,
+		OfflineBundlePath: bundlePath,
+		BaseURL:           "http://localhost",
+		DisableRateLimit:  true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+	_, agentToken := env.enrollHost()
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": reevalFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var refreshResp struct {
+		OfflineBundleUsed bool `json:"offline_bundle_used"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/advisories/refresh", nil, "", &refreshResp)
+	requireStatus(t, resp, http.StatusOK)
+	if !refreshResp.OfflineBundleUsed {
+		t.Fatalf("expected offline bundle reload to be used")
+	}
+	if osvCalls.Load() != 0 {
+		t.Fatalf("expected 0 outbound OSV HTTP calls with DisableOSVNetwork=true, got %d", osvCalls.Load())
+	}
+}
+
+func TestAdvisoriesRefreshSerializedWithConcurrentIngest(t *testing.T) {
+	fx := newAdvisoryFixture(t)
+	fx.setVulns("openssl", advisoryVuln("CVE-2024-7777"))
+	env := newAdvisoryReevalEnv(t, fx)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": reevalFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var wg sync.WaitGroup
+	var lastSnapID string
+	var mu sync.Mutex
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			_ = env.request(http.MethodPost, "/api/v1/advisories/refresh", nil, "", nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			var ingResp struct {
+				SnapshotID string `json:"snapshot_id"`
+			}
+			r := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": reevalFacts()}, agentToken, &ingResp)
+			if r.StatusCode == http.StatusOK {
+				mu.Lock()
+				lastSnapID = ingResp.SnapshotID
+				mu.Unlock()
+			}
+		}
+	}()
+	wg.Wait()
+
+	host, err := env.store.GetHost(context.Background(), models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("get host: %v", err)
+	}
+	if lastSnapID != "" && host.LatestSnapshotID != lastSnapID {
+		t.Fatalf("LatestSnapshotID regressed: got %q, want %q", host.LatestSnapshotID, lastSnapID)
 	}
 }
