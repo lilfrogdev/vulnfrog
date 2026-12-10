@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -138,7 +139,13 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 		endpoint = defaultOSVEndpoint
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 6 * time.Second}
+		var transport http.RoundTripper = http.DefaultTransport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := base.Clone()
+			cloned.TLSClientConfig = netutil.ClientTLSConfig()
+			transport = cloned
+		}
+		httpClient = &http.Client{Timeout: 6 * time.Second, Transport: transport}
 	} else {
 		cp := *httpClient
 		if cp.Timeout == 0 {
@@ -166,6 +173,18 @@ func (c *OSVClient) SetOfflineBundle(bundle *OfflineBundle, airgap bool) {
 	c.mu.Unlock()
 }
 
+// ClearCache drops all cached package, advisory, and detail entries.
+func (c *OSVClient) ClearCache() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cache = make(map[string]osvCacheEntry)
+	c.advisoryCache = make(map[string]advisoryCacheEntry)
+	c.rawDetails = make(map[string]osvDetailEntry)
+	c.mu.Unlock()
+}
+
 func (c *OSVClient) offlineConfig() (*OfflineBundle, bool) {
 	c.mu.RLock()
 	bundle, airgap := c.bundle, c.airgap
@@ -174,6 +193,15 @@ func (c *OSVClient) offlineConfig() (*OfflineBundle, bool) {
 }
 
 func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
+	return c.queryBatch(ctx, pkgs, false)
+}
+
+// RefreshBatch bypasses cached TTL entries so every package is polled from OSV and re-cached.
+func (c *OSVClient) RefreshBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
+	return c.queryBatch(ctx, pkgs, true)
+}
+
+func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, refresh bool) (map[string][]Vulnerability, error) {
 	out := make(map[string][]Vulnerability)
 	if c == nil || len(pkgs) == 0 {
 		return out, nil
@@ -213,11 +241,13 @@ func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (
 			continue
 		}
 		seen[dedupeKey] = struct{}{}
-		if cached, ok := c.cached(ecosystem, pkg, now); ok {
-			if len(cached) > 0 {
-				out[key] = mergeVulnerabilities(out[key], cached)
+		if !refresh {
+			if cached, ok := c.cached(ecosystem, pkg, now); ok {
+				if len(cached) > 0 {
+					out[key] = mergeVulnerabilities(out[key], cached)
+				}
+				continue
 			}
-			continue
 		}
 		misses = append(misses, osvQuery{pkg: pkg, ecosystem: ecosystem})
 	}
@@ -242,9 +272,7 @@ func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (
 		queries := misses[start:end]
 		vulns, err := c.batch(ctx, queries)
 		if err != nil {
-			if ctx.Err() != nil {
-				batchErr = ctx.Err()
-			}
+			batchErr = err
 			break
 		}
 		chunks = append(chunks, chunkResult{queries: queries, vulns: vulns})
@@ -393,12 +421,16 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, osvDetailWorkers)
+	pending := make([]string, 0, len(ids))
 	for _, id := range ids {
-		id := id
 		if vuln, ok := c.cachedDetail(id, now); ok {
 			out[id] = vuln
 			continue
 		}
+		pending = append(pending, id)
+	}
+	for _, id := range pending {
+		id := id
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

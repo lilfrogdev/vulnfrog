@@ -17,6 +17,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 type blockingTransport struct {
@@ -826,5 +827,92 @@ func TestSeedMaterializesInventoryPostureAndTriage(t *testing.T) {
 	}
 	if transport.calls.Load() != 0 {
 		t.Fatalf("triage made %d network calls in offline demo mode", transport.calls.Load())
+	}
+}
+
+func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
+	original := version.Version
+	version.Version = "0.11.0"
+	t.Cleanup(func() { version.Version = original })
+
+	if got := demoDriftedAgentVersion(); got != "0.10.3" {
+		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.10.3", got)
+	}
+}
+
+func TestSeedEmitsStaleLibraryFindingAndAttackPaths(t *testing.T) {
+	ctx := context.Background()
+	st, authenticator := newTestSeed(t)
+	if _, err := Seed(ctx, st, authenticator); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	wid := models.DefaultWorkspaceID
+
+	hosts, err := st.ListHosts(ctx, wid)
+	if err != nil {
+		t.Fatalf("list hosts: %v", err)
+	}
+	apiHost := hostByName(t, hosts, "prod-api-1")
+	db01Host := hostByName(t, hosts, "db-01")
+
+	apiFindings := findingsFor(t, st, apiHost.ID)
+	var stale *models.Finding
+	for i := range apiFindings {
+		if apiFindings[i].RuleID == analyzer.RuleServiceNeedsRestart && apiFindings[i].Status == models.FindingStatusOpen {
+			stale = &apiFindings[i]
+		}
+	}
+	if stale == nil {
+		t.Fatalf("prod-api-1 missing open %s finding: %+v", analyzer.RuleServiceNeedsRestart, apiFindings)
+	}
+	if stale.Severity != models.SeverityHigh || stale.Category != models.CategoryExposure {
+		t.Fatalf("stale finding severity/category = %s/%s, want high/exposure", stale.Severity, stale.Category)
+	}
+	if stale.Service != "nginx" || stale.Port != 80 {
+		t.Fatalf("stale finding service/port = %q/%d, want nginx/80", stale.Service, stale.Port)
+	}
+	if exposed, _ := stale.Evidence["public_exposed"].(bool); !exposed {
+		t.Fatalf("stale finding public_exposed = %v, want true", stale.Evidence["public_exposed"])
+	}
+	libs, _ := stale.Evidence["deleted_libs"].([]any)
+	if len(libs) != 2 {
+		t.Fatalf("stale finding deleted_libs = %v, want 2", stale.Evidence["deleted_libs"])
+	}
+
+	apiSnap, err := st.GetLatestSnapshot(ctx, wid, apiHost.ID)
+	if err != nil {
+		t.Fatalf("prod-api-1 latest snapshot: %v", err)
+	}
+	paths := analyzer.BuildAttackPaths(wid, []analyzer.GraphHostInput{{
+		Host: apiHost, Snapshot: apiSnap, Findings: apiFindings,
+	}}, analyzer.AttackPathFilter{}, analyzer.GraphOptions{})
+	kinds := map[string]bool{}
+	for _, path := range paths.Paths {
+		kinds[path.Kind] = true
+	}
+	for _, want := range []string{models.AttackPathStaleLibrary, models.AttackPathInternetCVE, models.AttackPathActiveIntrusion} {
+		if !kinds[want] {
+			t.Fatalf("prod-api-1 attack paths missing %s: %+v", want, paths.Paths)
+		}
+	}
+	if paths.TotalPaths < 3 {
+		t.Fatalf("prod-api-1 total attack paths = %d, want at least 3", paths.TotalPaths)
+	}
+
+	if db01Host.PostureScore != 100 {
+		t.Fatalf("db-01 posture = %d, want 100", db01Host.PostureScore)
+	}
+	if db01Findings := findingsFor(t, st, db01Host.ID); len(db01Findings) != 0 {
+		t.Fatalf("db-01 findings = %d, want 0", len(db01Findings))
+	}
+	db01Snap, err := st.GetLatestSnapshot(ctx, wid, db01Host.ID)
+	if err != nil {
+		t.Fatalf("db-01 latest snapshot: %v", err)
+	}
+	db01Paths := analyzer.BuildAttackPaths(wid, []analyzer.GraphHostInput{{
+		Host: db01Host, Snapshot: db01Snap,
+	}}, analyzer.AttackPathFilter{}, analyzer.GraphOptions{})
+	if db01Paths.TotalPaths != 0 {
+		t.Fatalf("db-01 attack paths = %d, want 0: %+v", db01Paths.TotalPaths, db01Paths.Paths)
 	}
 }

@@ -244,11 +244,21 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			facts.ContainerPackages = packages
 			return nil
 		})
+
+		record("stale_libraries", func(ctx context.Context) error {
+			stale, err := CollectStaleLibraries(ctx, facts.Processes, facts.Services, facts.Ports)
+			if err != nil {
+				return err
+			}
+			facts.StaleLibraries = stale
+			return nil
+		})
 	}
 
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)
 	facts.Ports = CorrelateSocketsWithDocker(facts.Ports, facts.Docker)
 	facts.Services = CorrelateServicesWithProcesses(facts.Services, facts.Processes)
+
 	facts.InventoryHash = PackageDBFingerprint(nil)
 
 	if facts.Host.IPs == nil {

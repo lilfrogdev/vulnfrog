@@ -111,8 +111,8 @@ func (s *SQLiteStore) bootstrap(ctx context.Context) error {
 	}
 	p := models.DefaultPolicy(models.DefaultWorkspaceID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, p.FapolicydPolicy, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, default_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), string(p.EffectiveDefaultAlertSeverity()), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, p.FapolicydPolicy, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	if err := seedSystemRolesTx(ctx, tx, models.DefaultWorkspaceID, now); err != nil {
@@ -145,8 +145,8 @@ func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) 
 	}
 	p := models.DefaultPolicy(ws.ID)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.WorkspaceID, string(p.MinAlertSeverity), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, p.FapolicydPolicy, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
+		`INSERT OR IGNORE INTO policies(workspace_id, min_alert_severity, default_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.WorkspaceID, string(p.MinAlertSeverity), string(p.EffectiveDefaultAlertSeverity()), p.AlertCooldownMinutes, p.CertWarnDays, p.CertHighDays, p.HeartbeatOfflineMins, boolInt(p.EnableOSV), boolInt(p.FedRAMPMode), p.ComplianceBaseline, p.FapolicydPolicy, encodeStrings(p.RuntimeAllowlist), p.DefaultTriagePrompt, encodeStrings(p.CanaryPaths), formatTime(p.UpdatedAt)); err != nil {
 		return err
 	}
 	if err := seedSystemRolesTx(ctx, tx, ws.ID, time.Now().UTC()); err != nil {
@@ -172,12 +172,12 @@ func (s *SQLiteStore) GetWorkspace(ctx context.Context, workspaceID string) (*mo
 
 func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
 	var p models.Policy
-	var severity, baseline, fapolicyd, allowlist, canaryPaths, updatedAt string
+	var severity, defaultSeverity, baseline, fapolicyd, allowlist, canaryPaths, updatedAt string
 	var osv, fedramp int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at FROM policies WHERE workspace_id = ?`,
+		`SELECT workspace_id, min_alert_severity, default_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at FROM policies WHERE workspace_id = ?`,
 		workspaceID).
-		Scan(&p.WorkspaceID, &severity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &fapolicyd, &allowlist, &p.DefaultTriagePrompt, &canaryPaths, &updatedAt)
+		Scan(&p.WorkspaceID, &severity, &defaultSeverity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &fapolicyd, &allowlist, &p.DefaultTriagePrompt, &canaryPaths, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -185,6 +185,10 @@ func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*model
 		return nil, err
 	}
 	p.MinAlertSeverity = models.Severity(severity)
+	if defaultSeverity == "" {
+		defaultSeverity = string(models.SeverityHigh)
+	}
+	p.DefaultAlertSeverity = models.Severity(defaultSeverity)
 	p.EnableOSV = osv != 0
 	p.FedRAMPMode = fedramp != 0
 	if baseline == "" {
@@ -211,11 +215,15 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
+	if policy.DefaultAlertSeverity == "" {
+		policy.DefaultAlertSeverity = models.SeverityHigh
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO policies(workspace_id, min_alert_severity, default_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id) DO UPDATE SET
 			min_alert_severity = excluded.min_alert_severity,
+			default_alert_severity = excluded.default_alert_severity,
 			alert_cooldown_minutes = excluded.alert_cooldown_minutes,
 			cert_warn_days = excluded.cert_warn_days,
 			cert_high_days = excluded.cert_high_days,
@@ -228,7 +236,7 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 			default_triage_prompt = excluded.default_triage_prompt,
 			canary_paths_json = excluded.canary_paths_json,
 			updated_at = excluded.updated_at`,
-		policy.WorkspaceID, string(policy.MinAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), boolInt(policy.FedRAMPMode), policy.ComplianceBaseline, policy.FapolicydPolicy, encodeStrings(policy.RuntimeAllowlist), policy.DefaultTriagePrompt, encodeStrings(policy.CanaryPaths), formatTime(policy.UpdatedAt))
+		policy.WorkspaceID, string(policy.MinAlertSeverity), string(policy.DefaultAlertSeverity), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, boolInt(policy.EnableOSV), boolInt(policy.FedRAMPMode), policy.ComplianceBaseline, policy.FapolicydPolicy, encodeStrings(policy.RuntimeAllowlist), policy.DefaultTriagePrompt, encodeStrings(policy.CanaryPaths), formatTime(policy.UpdatedAt))
 	return err
 }
 

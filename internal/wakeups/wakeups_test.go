@@ -662,6 +662,159 @@ func TestOneEventPerFinding(t *testing.T) {
 	assertNoRequest(t, requests)
 }
 
+func TestProactiveTriggerEvents(t *testing.T) {
+	for _, ev := range []string{models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike} {
+		if !ValidTriggerEvent(ev) {
+			t.Fatalf("ValidTriggerEvent(%q) = false, want true", ev)
+		}
+	}
+	defaults := DefaultEvents()
+	for _, want := range []string{models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike} {
+		found := false
+		for _, ev := range defaults {
+			if ev == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("DefaultEvents missing %q: %v", want, defaults)
+		}
+	}
+}
+
+func TestProactiveTriggerMatching(t *testing.T) {
+	promoted := testFinding(models.CategoryCVE, models.SeverityHigh)
+	promoted.KEV = true
+	promoted.Evidence = map[string]any{"kev_promoted": true}
+	if got, ok := matchTrigger(models.AgentWakeup{Events: DefaultEvents()}, promoted); !ok || got != models.WakeupEventKEVPromoted {
+		t.Fatalf("matchTrigger = (%q, %v), want kev_promoted", got, ok)
+	}
+
+	spike := testFinding(models.CategoryCVE, models.SeverityHigh)
+	spike.KEV = false
+	spike.Evidence = map[string]any{"epss_spike": "yes"}
+	if got, ok := matchTrigger(models.AgentWakeup{Events: DefaultEvents()}, spike); !ok || got != models.WakeupEventEPSSSpike {
+		t.Fatalf("matchTrigger = (%q, %v), want epss_spike", got, ok)
+	}
+
+	if got, ok := matchTrigger(models.AgentWakeup{Events: []string{models.WakeupEventKEVPromoted}}, promoted); !ok || got != models.WakeupEventKEVPromoted {
+		t.Fatalf("subscribed promotion match = (%q, %v)", got, ok)
+	}
+}
+
+func TestDispatchKEVPromotion(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	st := &fakeStore{wakeups: []models.AgentWakeup{baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)}}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	finding := testFinding(models.CategoryCVE, models.SeverityHigh)
+	finding.KEV = true
+	finding.Evidence = map[string]any{"kev_promoted": true}
+
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "")
+	if len(events) != 1 || events[0].Status != statusSent || events[0].TriggerEvent != models.WakeupEventKEVPromoted {
+		t.Fatalf("events = %+v", events)
+	}
+	if events[0].Fingerprint != "fp-1:"+models.WakeupEventKEVPromoted {
+		t.Fatalf("event fingerprint = %q, want dedup key", events[0].Fingerprint)
+	}
+
+	req := requireCaptured(t, requests)
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.Event != models.WakeupEventKEVPromoted {
+		t.Fatalf("payload event = %q", payload.Event)
+	}
+	if payload.Finding.Fingerprint != "fp-1" {
+		t.Fatalf("payload fingerprint = %q, want real finding fingerprint", payload.Finding.Fingerprint)
+	}
+}
+
+func TestPromotionOnceDeduplication(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+	w.RepeatMode = models.WakeupRepeatOnce
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+
+	d := newTestDispatcher(st, nil, srv.Client())
+	opened := testFinding(models.CategoryCVE, models.SeverityHigh)
+	opened.KEV = false
+	opened.FirstSeenAt = fixedNow.Add(-2 * time.Hour)
+
+	first := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{opened}, "")
+	if len(first) != 1 || first[0].Status != statusSent || first[0].TriggerEvent != models.WakeupEventFindingOpened {
+		t.Fatalf("first dispatch = %+v, want sent finding_opened", first)
+	}
+	requireCaptured(t, requests)
+
+	promoted := opened
+	promoted.KEV = true
+	promoted.Evidence = map[string]any{"kev_promoted": true}
+	second := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{promoted}, "")
+	if len(second) != 1 || second[0].Status != statusSent || second[0].TriggerEvent != models.WakeupEventKEVPromoted {
+		t.Fatalf("second dispatch = %+v, want sent kev_promoted after finding_opened", second)
+	}
+	requireCaptured(t, requests)
+
+	third := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{promoted}, "")
+	if len(third) != 1 || third[0].Status != statusOnceSkipped {
+		t.Fatalf("third dispatch = %+v, want once_skipped for repeated promotion", third)
+	}
+	assertNoRequest(t, requests)
+}
+
+func TestEffectiveMinSeverityInheritance(t *testing.T) {
+	policy := &models.Policy{DefaultAlertSeverity: models.SeverityCritical}
+	if got := effectiveMinSeverity(models.AgentWakeup{}, policy); got != models.SeverityCritical {
+		t.Fatalf("effectiveMinSeverity(empty) = %q, want critical", got)
+	}
+	if got := effectiveMinSeverity(models.AgentWakeup{MinSeverity: models.SeverityLow}, policy); got != models.SeverityLow {
+		t.Fatalf("effectiveMinSeverity(explicit low) = %q, want low", got)
+	}
+	if got := effectiveMinSeverity(models.AgentWakeup{}, nil); got != models.SeverityHigh {
+		t.Fatalf("effectiveMinSeverity(nil policy) = %q, want high", got)
+	}
+	if got := effectiveMinSeverity(models.AgentWakeup{}, &models.Policy{}); got != models.SeverityHigh {
+		t.Fatalf("effectiveMinSeverity(invalid default) = %q, want high", got)
+	}
+
+	t.Run("dispatch inherits workspace default", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+		w.MinSeverity = ""
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{w},
+			policies: map[string]*models.Policy{"ws_1": {DefaultAlertSeverity: models.SeverityCritical}},
+		}
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+		if len(events) != 0 {
+			t.Fatalf("events = %+v, want none below critical", events)
+		}
+		assertNoRequest(t, requests)
+	})
+}
+
+func TestValidateWakeupWithDefault(t *testing.T) {
+	w := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, Config: map[string]string{"url": "https://gw.example.com"}}
+	if err := ValidateWakeupWithDefault(&w, models.SeverityCritical); err != nil {
+		t.Fatalf("ValidateWakeupWithDefault: %v", err)
+	}
+	if w.MinSeverity != models.SeverityCritical {
+		t.Fatalf("min_severity = %q, want inherited critical", w.MinSeverity)
+	}
+
+	explicit := models.AgentWakeup{Name: "gw", TargetType: models.WakeupTargetHermes, MinSeverity: models.SeverityLow, Config: map[string]string{"url": "https://gw.example.com"}}
+	if err := ValidateWakeupWithDefault(&explicit, models.SeverityCritical); err != nil {
+		t.Fatalf("ValidateWakeupWithDefault: %v", err)
+	}
+	if explicit.MinSeverity != models.SeverityLow {
+		t.Fatalf("min_severity = %q, want explicit low to win", explicit.MinSeverity)
+	}
+}
+
 func TestValidateWakeup(t *testing.T) {
 	t.Run("normalizes fields", func(t *testing.T) {
 		w := models.AgentWakeup{

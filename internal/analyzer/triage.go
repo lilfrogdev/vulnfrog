@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -63,6 +64,8 @@ type TriageEngine struct {
 	kev                 map[string]string
 	kevExpires          time.Time
 	kevRetryAfter       time.Time
+	kevETag             string
+	kevLastModified     string
 	epss                map[string]epssCacheEntry
 	maxEPSSCacheEntries int
 
@@ -74,6 +77,12 @@ type epssCacheEntry struct {
 	percentile float64
 	found      bool
 	expires    time.Time
+}
+
+// EPSSScore is an EPSS probability and percentile pair for a CVE.
+type EPSSScore struct {
+	Score      float64
+	Percentile float64
 }
 
 type versionRange struct {
@@ -127,7 +136,13 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 		maxEPSSCacheEntries: triageMaxEPSSCacheEntries,
 	}
 	if engine.httpClient == nil {
-		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout}
+		var transport http.RoundTripper = http.DefaultTransport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := base.Clone()
+			cloned.TLSClientConfig = netutil.ClientTLSConfig()
+			transport = cloned
+		}
+		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout, Transport: transport}
 	}
 	if engine.kevURL == "" {
 		engine.kevURL = defaultKEVURL
@@ -149,6 +164,26 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 		}
 	}
 	return engine
+}
+
+// SetOfflineBundle swaps the offline bundle safely while lookups are in flight.
+func (e *TriageEngine) SetOfflineBundle(bundle *OfflineBundle) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bundle = bundle
+	e.mu.Unlock()
+}
+
+func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	bundle := e.bundle
+	e.mu.Unlock()
+	return bundle
 }
 
 func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, hosts []TriageHostInput) (*models.TriageResponse, error) {
@@ -178,8 +213,8 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		} else {
 			loaded := false
 			var loadErr error
-			if e.bundle != nil {
-				fetched, err := e.bundle.GetAdvisory(ctx, id)
+			if bundle := e.bundleSnapshot(); bundle != nil {
+				fetched, err := bundle.GetAdvisory(ctx, id)
 				switch {
 				case err != nil:
 					loadErr = err
@@ -1124,20 +1159,24 @@ func (e *TriageEngine) enrich(ctx context.Context, advisory *models.TriageAdviso
 }
 
 func (e *TriageEngine) enrichFromBundle(advisory *models.TriageAdvisory) {
-	if e == nil || e.bundle == nil || advisory == nil {
+	if e == nil || advisory == nil {
+		return
+	}
+	bundle := e.bundleSnapshot()
+	if bundle == nil {
 		return
 	}
 	cveID := advisoryCVEID(advisory)
 	if cveID == "" {
 		return
 	}
-	if date, ok := e.bundle.LookupKEV(cveID); ok {
+	if date, ok := bundle.LookupKEV(cveID); ok {
 		advisory.KEV = true
 		if advisory.KEVDateAdded == "" {
 			advisory.KEVDateAdded = date
 		}
 	}
-	if score, percentile, ok := e.bundle.LookupEPSS(cveID); ok {
+	if score, percentile, ok := bundle.LookupEPSS(cveID); ok {
 		advisory.EPSSScore = score
 		advisory.EPSSPercentile = percentile
 	}
@@ -1152,7 +1191,7 @@ func (e *TriageEngine) IsKEV(cveID string) bool {
 	if cveID == "" {
 		return false
 	}
-	if _, ok := e.bundle.LookupKEV(cveID); ok {
+	if _, ok := e.bundleSnapshot().LookupKEV(cveID); ok {
 		return true
 	}
 	if advisory, ok := e.demo[cveID]; ok && advisory.KEV {
@@ -1206,43 +1245,106 @@ func (e *TriageEngine) kevLookup(ctx context.Context, cveID string) (string, boo
 		return date, ok
 	}
 	retryAfter := e.kevRetryAfter
+	etag, lastModified := e.kevETag, e.kevLastModified
 	e.mu.Unlock()
 	if now.Before(retryAfter) {
 		return "", false
 	}
 
-	feed, err := e.fetchKEV(ctx)
+	feed, newETag, newLastModified, notModified, err := e.fetchKEV(ctx, etag, lastModified)
 	e.mu.Lock()
 	if err != nil {
 		e.kevRetryAfter = now.Add(kevFailureBackoff)
-	} else {
-		e.kev = feed
-		e.kevExpires = now.Add(triageCacheTTL)
-		e.kevRetryAfter = time.Time{}
-	}
-	e.mu.Unlock()
-	if err != nil {
+		e.mu.Unlock()
 		return "", false
 	}
+	e.kevExpires = now.Add(triageCacheTTL)
+	e.kevRetryAfter = time.Time{}
+	if notModified {
+		if newETag != "" {
+			e.kevETag = newETag
+		}
+		if newLastModified != "" {
+			e.kevLastModified = newLastModified
+		}
+		date, ok := e.kev[cveID]
+		e.mu.Unlock()
+		return date, ok
+	}
+	e.kev = feed
+	e.kevETag = newETag
+	e.kevLastModified = newLastModified
 	date, ok := feed[cveID]
+	e.mu.Unlock()
 	return date, ok
 }
 
-func (e *TriageEngine) fetchKEV(ctx context.Context) (map[string]string, error) {
+// RefreshKEV polls the KEV feed conditionally, ignoring the cache TTL.
+func (e *TriageEngine) RefreshKEV(ctx context.Context) (bool, error) {
+	if e == nil || e.offline {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.kevFetchMu.Lock()
+	defer e.kevFetchMu.Unlock()
+	now := time.Now()
+	e.mu.Lock()
+	etag, lastModified := e.kevETag, e.kevLastModified
+	e.mu.Unlock()
+
+	feed, newETag, newLastModified, notModified, err := e.fetchKEV(ctx, etag, lastModified)
+	if err != nil {
+		e.mu.Lock()
+		e.kevRetryAfter = now.Add(kevFailureBackoff)
+		e.mu.Unlock()
+		return false, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kevExpires = now.Add(triageCacheTTL)
+	e.kevRetryAfter = time.Time{}
+	if notModified {
+		if newETag != "" {
+			e.kevETag = newETag
+		}
+		if newLastModified != "" {
+			e.kevLastModified = newLastModified
+		}
+		return false, nil
+	}
+	e.kev = feed
+	e.kevETag = newETag
+	e.kevLastModified = newLastModified
+	return true, nil
+}
+
+func (e *TriageEngine) fetchKEV(ctx context.Context, etag, lastModified string) (map[string]string, string, string, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, kevHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, e.kevURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, etag, lastModified, false, err
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	if lastModified != "" {
+		req.Header.Set("If-Modified-Since", lastModified)
 	}
 	resp, err := e.client().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, etag, lastModified, false, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, triageMaxBody))
+		return nil, etag, lastModified, true, nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, triageMaxBody))
-		return nil, fmt.Errorf("kev status %d", resp.StatusCode)
+		return nil, etag, lastModified, false, fmt.Errorf("kev status %d", resp.StatusCode)
 	}
 	var payload struct {
 		Vulnerabilities []struct {
@@ -1251,7 +1353,7 @@ func (e *TriageEngine) fetchKEV(ctx context.Context) (map[string]string, error) 
 		} `json:"vulnerabilities"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, triageMaxBody)).Decode(&payload); err != nil {
-		return nil, err
+		return nil, etag, lastModified, false, err
 	}
 	feed := make(map[string]string, len(payload.Vulnerabilities))
 	for _, vuln := range payload.Vulnerabilities {
@@ -1260,7 +1362,7 @@ func (e *TriageEngine) fetchKEV(ctx context.Context) (map[string]string, error) 
 		}
 		feed[strings.ToUpper(vuln.CVEID)] = vuln.DateAdded
 	}
-	return feed, nil
+	return feed, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
 }
 
 func (e *TriageEngine) epssLookup(ctx context.Context, cveID string) (float64, float64, bool) {
@@ -1302,6 +1404,158 @@ func (e *TriageEngine) epssCacheLimit() int {
 		limit = triageMaxEPSSCacheEntries
 	}
 	return limit
+}
+
+const epssBatchSize = 50
+
+// LookupEPSSBatch resolves EPSS scores for many CVEs, consulting local sources first.
+func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, forceRefresh bool) map[string]EPSSScore {
+	out := make(map[string]EPSSScore)
+	if e == nil {
+		return out
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bundle := e.bundleSnapshot()
+	now := time.Now()
+	seen := make(map[string]struct{}, len(cveIDs))
+	pending := make([]string, 0, len(cveIDs))
+
+	e.mu.Lock()
+	for _, raw := range cveIDs {
+		id, ok := normalizeCVEID(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if score, percentile, ok := bundle.LookupEPSS(id); ok {
+			out[id] = EPSSScore{Score: score, Percentile: percentile}
+			continue
+		}
+		if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
+			out[id] = EPSSScore{Score: advisory.EPSSScore, Percentile: advisory.EPSSPercentile}
+			continue
+		}
+		if !forceRefresh {
+			if entry, ok := e.epss[id]; ok && now.Before(entry.expires) {
+				if entry.found {
+					out[id] = EPSSScore{Score: entry.score, Percentile: entry.percentile}
+				}
+				continue
+			}
+		}
+		pending = append(pending, id)
+	}
+	e.mu.Unlock()
+
+	if e.offline || len(pending) == 0 {
+		return out
+	}
+
+	for start := 0; start < len(pending); start += epssBatchSize {
+		end := start + epssBatchSize
+		if end > len(pending) {
+			end = len(pending)
+		}
+		chunk := pending[start:end]
+		fetched, err := e.fetchEPSSBatch(ctx, chunk)
+		if err != nil {
+			continue
+		}
+		e.mu.Lock()
+		if e.epss == nil {
+			e.epss = make(map[string]epssCacheEntry)
+		}
+		for _, id := range chunk {
+			if _, exists := e.epss[id]; !exists {
+				evictCacheLocked(e.epss, e.epssCacheLimit(), now, func(entry epssCacheEntry) time.Time { return entry.expires })
+			}
+			score, found := fetched[id]
+			e.epss[id] = epssCacheEntry{score: score.Score, percentile: score.Percentile, found: found, expires: now.Add(triageCacheTTL)}
+			if found {
+				out[id] = score
+			}
+		}
+		e.mu.Unlock()
+	}
+	return out
+}
+
+// EPSSScore returns a locally cached or bundled EPSS score without network access.
+func (e *TriageEngine) EPSSScore(cveID string) (float64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	id, ok := normalizeCVEID(cveID)
+	if !ok {
+		return 0, false
+	}
+	if score, _, ok := e.bundleSnapshot().LookupEPSS(id); ok {
+		return score, true
+	}
+	if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
+		return advisory.EPSSScore, true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if entry, ok := e.epss[id]; ok && entry.found {
+		return entry.score, true
+	}
+	return 0, false
+}
+
+func (e *TriageEngine) fetchEPSSBatch(ctx context.Context, ids []string) (map[string]EPSSScore, error) {
+	out := make(map[string]EPSSScore, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	endpoint := e.epssBaseURL + "?cve=" + strings.Join(ids, ",")
+	reqCtx, cancel := context.WithTimeout(ctx, kevHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return out, err
+	}
+	resp, err := e.client().Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, triageMaxBody))
+		return out, fmt.Errorf("epss status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data []struct {
+			CVE        string `json:"cve"`
+			EPSS       string `json:"epss"`
+			Percentile string `json:"percentile"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, triageMaxBody)).Decode(&payload); err != nil {
+		return out, err
+	}
+	for _, row := range payload.Data {
+		id, ok := normalizeCVEID(row.CVE)
+		if !ok {
+			if len(ids) == 1 && strings.TrimSpace(row.CVE) == "" {
+				id = ids[0]
+			} else {
+				continue
+			}
+		}
+		score, err := strconv.ParseFloat(strings.TrimSpace(row.EPSS), 64)
+		if err != nil {
+			continue
+		}
+		percentile, _ := strconv.ParseFloat(strings.TrimSpace(row.Percentile), 64)
+		out[id] = EPSSScore{Score: score, Percentile: percentile}
+	}
+	return out, nil
 }
 
 func normalizeCVEID(cveID string) (string, bool) {

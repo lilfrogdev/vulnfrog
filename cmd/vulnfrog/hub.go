@@ -246,6 +246,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var osvClient *analyzer.OSVClient
 	var osvQuerier analyzer.OSVQuerier
 	var advisoryFetcher analyzer.AdvisoryFetcher
 	var bundle *analyzer.OfflineBundle
@@ -257,23 +258,14 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if bundle != nil {
-		switch {
-		case cfg.AirgapMode:
-			osvClient := analyzer.NewOSVClient("", nil)
-			osvClient.SetOfflineBundle(bundle, true)
+		if !cfg.Demo {
+			osvClient = analyzer.NewOSVClient("", nil)
+			osvClient.SetOfflineBundle(bundle, cfg.AirgapMode || !cfg.EnableOSV)
 			osvQuerier = osvClient
 			advisoryFetcher = osvClient
-		case cfg.EnableOSV:
-			osvClient := analyzer.NewOSVClient("", nil)
-			osvClient.SetOfflineBundle(bundle, false)
-			osvQuerier = osvClient
-			advisoryFetcher = osvClient
-		default:
-			osvQuerier = bundle
-			advisoryFetcher = bundle
 		}
-	} else if cfg.EnableOSV && !cfg.AirgapMode {
-		osvClient := analyzer.NewOSVClient("", nil)
+	} else if !cfg.Demo && cfg.EnableOSV && !cfg.AirgapMode {
+		osvClient = analyzer.NewOSVClient("", nil)
 		osvQuerier = osvClient
 		advisoryFetcher = osvClient
 	}
@@ -298,20 +290,25 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	})
 
 	apiSrv := api.NewServer(api.Options{
-		Store:            st,
-		LogStore:         ls,
-		Auth:             authenticator,
-		Analyzer:         anlz,
-		Triage:           triageEngine,
-		Alerts:           alertRouter,
-		BaseURL:          cfg.BaseURL,
-		AgentDownloadURL: cfg.AgentDownloadURL,
-		DemoMode:         cfg.Demo,
-		AirgapMode:       cfg.AirgapMode,
-		MCPHandler:       mcpSrv,
-		Wakeups:          wakeupDispatcher,
-		RateLimit:        hubRateLimitConfig(cfg.RateLimit),
-		OIDC:             oidcClient,
+		Store:                   st,
+		LogStore:                ls,
+		Auth:                    authenticator,
+		Analyzer:                anlz,
+		Triage:                  triageEngine,
+		OSVClient:               osvClient,
+		Alerts:                  alertRouter,
+		BaseURL:                 cfg.BaseURL,
+		AgentDownloadURL:        cfg.AgentDownloadURL,
+		DemoMode:                cfg.Demo,
+		AirgapMode:              cfg.AirgapMode,
+		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
+		OfflineBundlePath:       cfg.OfflineBundlePath,
+		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
+		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
+		MCPHandler:              mcpSrv,
+		Wakeups:                 wakeupDispatcher,
+		RateLimit:               hubRateLimitConfig(cfg.RateLimit),
+		OIDC:                    oidcClient,
 	})
 
 	srv := &http.Server{
@@ -329,6 +326,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		go runAuthArtifactPruner(ctx, st)
 		if cfg.LogStore.RetentionDays > 0 {
 			go runLogPruner(ctx, ls, cfg.LogStore.RetentionDays)
+		}
+		if cfg.AdvisoryRefreshInterval > 0 && ((!cfg.AirgapMode && cfg.EnableOSV) || cfg.OfflineBundlePath != "") {
+			go apiSrv.RunAdvisoryReevalLoop(ctx)
 		}
 	}
 

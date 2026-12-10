@@ -40,6 +40,15 @@ func SeverityRank(s Severity) int {
 	}
 }
 
+func ValidAlertSeverity(s Severity) bool {
+	switch s {
+	case SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow:
+		return true
+	default:
+		return false
+	}
+}
+
 type FindingStatus string
 
 const (
@@ -290,6 +299,7 @@ type SnapshotFacts struct {
 	Processes         []ProcessInfo          `json:"processes,omitempty"`
 	Services          []ServiceInfo          `json:"services,omitempty"`
 	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
+	StaleLibraries    []StaleLibraryProcess  `json:"stale_libraries,omitempty"`
 	Compliance        *CompliancePosture     `json:"compliance,omitempty"`
 	FIM               []FIMEntry             `json:"fim,omitempty"`
 	RuntimeSensor     *RuntimeSensorStatus   `json:"runtime_sensor,omitempty"`
@@ -349,6 +359,15 @@ type ServiceInfo struct {
 	PID         int    `json:"pid,omitempty"`
 	Process     string `json:"process,omitempty"`
 	User        string `json:"user,omitempty"`
+}
+
+type StaleLibraryProcess struct {
+	PID            int      `json:"pid"`
+	Comm           string   `json:"comm"`
+	User           string   `json:"user,omitempty"`
+	Service        string   `json:"service,omitempty"`
+	ListeningPorts []int    `json:"listening_ports,omitempty"`
+	DeletedLibs    []string `json:"deleted_libs"`
 }
 
 type ContainerPackageInfo struct {
@@ -610,6 +629,7 @@ type APIKey struct {
 type Policy struct {
 	WorkspaceID          string    `json:"workspace_id"`
 	MinAlertSeverity     Severity  `json:"min_alert_severity"`
+	DefaultAlertSeverity Severity  `json:"default_alert_severity"`
 	AlertCooldownMinutes int       `json:"alert_cooldown_minutes"`
 	CertWarnDays         int       `json:"cert_warn_days"`
 	CertHighDays         int       `json:"cert_high_days"`
@@ -624,10 +644,18 @@ type Policy struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
+func (p Policy) EffectiveDefaultAlertSeverity() Severity {
+	if ValidAlertSeverity(p.DefaultAlertSeverity) {
+		return p.DefaultAlertSeverity
+	}
+	return SeverityHigh
+}
+
 func DefaultPolicy(workspaceID string) Policy {
 	return Policy{
 		WorkspaceID:          workspaceID,
 		MinAlertSeverity:     SeverityHigh,
+		DefaultAlertSeverity: SeverityHigh,
 		AlertCooldownMinutes: 60,
 		CertWarnDays:         14,
 		CertHighDays:         7,
@@ -1112,6 +1140,8 @@ const (
 	WakeupEventAttackPath       = "attack_path"
 	WakeupEventFIMChange        = "fim_change"
 	WakeupEventKEVCVE           = "kev_cve"
+	WakeupEventKEVPromoted      = "kev_promoted"
+	WakeupEventEPSSSpike        = "epss_spike"
 	WakeupEventFindingOpened    = "finding_opened"
 )
 
@@ -1199,4 +1229,105 @@ type CryptoPostureResponse struct {
 	TLSVersionCounts  map[string]int          `json:"tls_version_counts"`
 	Hosts             []HostCryptoSummary     `json:"hosts"`
 	Endpoints         []CryptoEndpointSummary `json:"endpoints"`
+}
+
+const (
+	GraphNodeInternet      = "internet"
+	GraphNodeHost          = "host"
+	GraphNodePort          = "port"
+	GraphNodeService       = "service"
+	GraphNodePackage       = "package"
+	GraphNodeCVE           = "cve"
+	GraphNodeMisconfig     = "misconfig"
+	GraphNodeRuntimeSignal = "runtime_signal"
+	GraphNodeContainer     = "container"
+)
+
+const (
+	GraphEdgeExposes      = "exposes"
+	GraphEdgeRuns         = "runs"
+	GraphEdgeBinds        = "binds"
+	GraphEdgeDependsOn    = "depends_on"
+	GraphEdgeVulnerableTo = "vulnerable_to"
+	GraphEdgeWeakenedBy   = "weakened_by"
+	GraphEdgeTriggeredBy  = "triggered_by"
+	GraphEdgeProbedBy     = "probed_by"
+)
+
+const (
+	AttackPathInternetCVE      = "internet_cve_chain"
+	AttackPathInternetRuntime  = "internet_runtime_chain"
+	AttackPathExposedMisconfig = "exposed_misconfig_chain"
+	AttackPathStaleLibrary     = "stale_library_chain"
+	AttackPathActiveIntrusion  = "active_intrusion_chain"
+)
+
+type GraphNode struct {
+	ID       string         `json:"id"`
+	Kind     string         `json:"kind"`
+	Label    string         `json:"label"`
+	Severity Severity       `json:"severity,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+type GraphEdge struct {
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Relation string `json:"relation"`
+}
+
+type AttackPath struct {
+	ID          string            `json:"id"`
+	HostID      string            `json:"host_id"`
+	Hostname    string            `json:"hostname"`
+	HostTags    map[string]string `json:"host_tags,omitempty"`
+	Severity    Severity          `json:"severity"`
+	Score       int               `json:"score"`
+	Kind        string            `json:"kind"`
+	Title       string            `json:"title"`
+	Summary     string            `json:"summary"`
+	BlastRadius string            `json:"blast_radius"`
+	Nodes       []GraphNode       `json:"nodes"`
+	Edges       []GraphEdge       `json:"edges"`
+	FindingIDs  []string          `json:"finding_ids"`
+	Remediation []string          `json:"remediation"`
+}
+
+type HostRiskExplanation struct {
+	HostID         string       `json:"host_id"`
+	Hostname       string       `json:"hostname"`
+	PostureScore   int          `json:"posture_score"`
+	RiskLevel      Severity     `json:"risk_level"`
+	Summary        string       `json:"summary"`
+	AttackPaths    []AttackPath `json:"attack_paths"`
+	Nodes          []GraphNode  `json:"nodes"`
+	Edges          []GraphEdge  `json:"edges"`
+	TopRemediation []string     `json:"top_remediation"`
+}
+
+type AttackPathsResponse struct {
+	WorkspaceID   string       `json:"workspace_id"`
+	GeneratedAt   time.Time    `json:"generated_at"`
+	TotalHosts    int          `json:"total_hosts"`
+	AffectedHosts int          `json:"affected_hosts"`
+	TotalPaths    int          `json:"total_paths"`
+	CriticalPaths int          `json:"critical_paths"`
+	HighPaths     int          `json:"high_paths"`
+	Paths         []AttackPath `json:"paths"`
+}
+
+type AdvisoryRefreshResult struct {
+	WorkspaceID       string    `json:"workspace_id,omitempty"`
+	RefreshedAt       time.Time `json:"refreshed_at"`
+	WorkspacesScanned int       `json:"workspaces_scanned"`
+	HostsEvaluated    int       `json:"hosts_evaluated"`
+	PackagesQueried   int       `json:"packages_queried"`
+	NewFindings       int       `json:"new_findings"`
+	KEVPromotions     int       `json:"kev_promotions"`
+	EPSSSpikes        int       `json:"epss_spikes"`
+	AlertsDispatched  int       `json:"alerts_dispatched"`
+	WakeupsDispatched int       `json:"wakeups_dispatched"`
+	KEVModified       bool      `json:"kev_modified"`
+	OfflineBundleUsed bool      `json:"offline_bundle_used,omitempty"`
+	SkippedReason     string    `json:"skipped_reason,omitempty"`
 }

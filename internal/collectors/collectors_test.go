@@ -1041,8 +1041,8 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 	if facts.SnapshotMode != models.SnapshotModeFull {
 		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFull)
 	}
-	if len(facts.Collectors) != 12 {
-		t.Errorf("got %d collector statuses, want 12", len(facts.Collectors))
+	if len(facts.Collectors) != 13 {
+		t.Errorf("got %d collector statuses, want 13", len(facts.Collectors))
 	}
 }
 

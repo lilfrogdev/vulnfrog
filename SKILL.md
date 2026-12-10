@@ -161,6 +161,9 @@ vulnfrog invite create teammate@example.com --role member
 vulnfrog join https://vulnfrog.example.com/invite/<token>
 vulnfrog hosts
 vulnfrog topology
+vulnfrog paths
+vulnfrog paths explain prod-api-1
+vulnfrog advisories refresh
 vulnfrog triage CVE-2024-6387
 vulnfrog findings --tag env=prod --severity high
 vulnfrog compliance summary --tag env=prod
@@ -176,6 +179,8 @@ vulnfrog policy get
 vulnfrog policy set --default-triage-prompt "Investigate {{rule_id}} on {{host}}" \
   --canary-path /etc/vulnfrog/canary-creds.txt
 vulnfrog policy set --fapolicyd-policy auto         # off | auto | required
+vulnfrog policy set --alert-severity high           # default for channels/wakeups
+vulnfrog setup --alert-severity high                # onboarding-time default
 vulnfrog enroll pending
 vulnfrog enroll approve PAIR-7K4M
 vulnfrog alert create --name pager --type pagerduty --routing-key "$PD_KEY" --min-severity high
@@ -243,7 +248,7 @@ and any compliant provider.
 - **Audit.** `auth.sso.login` and `auth.sso.denied` are secret-free audit events
   in the external log store. Query them with `vulnfrog audit --action
   auth.sso.login` / `--action auth.sso.denied`, or `query_audit_log`. SSO does
-  not add MCP tools: the surface remains exactly 35 tools.
+  not add MCP tools: the surface remains exactly 37 tools.
 - **Visibility.** `vulnfrog doctor` reports SSO enablement and the configured
   display name; `vulnfrog doctor --bundle` redacts the OIDC client secret.
 
@@ -280,6 +285,8 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags | `host_id` |
 | `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, and tag groups | `tags?`, `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
+| `get_attack_paths` | `findings:read` | Scored Security Context Graph attack paths across the fleet, filtered by host, tags, severity, and limit | `host_id?`, `tags?`, `severity?`, `limit?` |
+| `explain_host_risk` | `hosts:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
 | `search_inventory` | `hosts:read` | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |
@@ -298,9 +305,9 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
 | `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
-| `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity`, `config` |
-| `get_policy` | `compliance:read` | Read alert thresholds, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, fapolicyd policy, runtime allowlist, default triage prompt, and canary trap paths | none |
-| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `fapolicyd_policy?` (`off`, `auto`, `required`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
+| `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity?`, `config` |
+| `get_policy` | `compliance:read` | Read alert thresholds, default alert severity, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, fapolicyd policy, runtime allowlist, default triage prompt, and canary trap paths | none |
+| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `default_alert_severity?` (`critical`, `high`, `medium`, `low`), `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `fapolicyd_policy?` (`off`, `auto`, `required`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
 | `list_pending_pairings` | `hosts:enroll` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
 | `approve_pairing` | `hosts:enroll` | Approve a zero-secret pairing request and register the host in the calling workspace | `code` (`PAIR-XXXX` or pairing ID) |
 | `reject_pairing` | `hosts:enroll` | Reject a pending pairing request | `code` |
@@ -320,7 +327,7 @@ Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 35 tools: 23 read-only, 11 write, plus `get_agent_install_command`
+The server exposes 37 tools: 25 read-only, 11 write, plus `get_agent_install_command`
 (read-only in default `pair` mode; mints an enrollment token when `use_enroll_token: true`).
 `query_security_logs`, `query_audit_log`, `get_crypto_posture`, `get_fim_status`,
 `get_runtime_summary`, `query_runtime_events`, `get_fleet_overview`,
@@ -394,7 +401,9 @@ hosts. `set_host_tags` is metadata only; it does not touch the host itself.
 5. **Check freshness before acting.** Confirm `last_heartbeat_at`,
    `last_snapshot_at`, and collector errors. If the host is offline or data is
    stale, say so and do not recommend changes based on old evidence.
-6. **Correlate, do not just list.** Look for attack paths:
+6. **Correlate, do not just list.** Call `get_attack_paths` for the ranked fleet
+   Security Context Graph chains and `explain_host_risk` for one host's full
+   graph and remediation. Look for attack paths:
    - Public Docker API (`2375`/`2376`) plus privileged, root, host-namespace, or
      Docker-socket-mounted containers.
    - Public database or cache ports (`3306`, `5432`, `6379`, `27017`, `9200`)
@@ -403,6 +412,9 @@ hosts. `set_host_tags` is metadata only; it does not touch the host itself.
      limits.
    - Admin panels, dashboards, or proxies exposed on `0.0.0.0` with weak TLS.
    - An internet-facing package carrying a critical CVE with a known fix.
+   - A public daemon still holding deleted shared libraries
+     (`service-needs-restart`, NIST `SI-2`/`RA-5`): patched code is on disk but
+     the running process keeps the old mappings until it restarts.
    - Any listener that is both public and `toxic: true`.
 7. **Plan the smallest safe fix.** Use the finding's `remediation` and
    `remediation_cmd` as suggestions, then verify them against the live config.
@@ -453,6 +465,12 @@ Amplifiers escalate severity: `kev` (CISA known exploited), `high_epss`
 `cve_id` advisory cannot be loaded, the tool degrades to a custom `package`
 match and returns `warnings`; a bare `cve_id` without `package` returns an
 error. If the response includes `warnings`, say so.
+
+The server refreshes CISA KEV and EPSS on `server.advisory_refresh_interval`
+(default `30m`; `"0"` disables) with ETag/304 caching, and re-evaluates the
+fleet. Run `vulnfrog advisories refresh` (or `POST /api/v1/advisories/refresh`)
+when you need current KEV/EPSS now; `kev_promoted` and `epss_spike` wakeups fire
+when that refresh changes exploitability.
 
 ## Compliance & ConMon
 
@@ -748,7 +766,9 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
 
 - Use `list_alert_channels` before creating a channel, and avoid duplicates.
 - For `upsert_alert_channel`, supply the required `name`, `type`, `enabled`,
-  `min_severity`, and channel-specific `config`; pass `id` to update. Types are
+  and channel-specific `config`; pass `id` to update. `min_severity` is optional:
+  creates inherit `policy.default_alert_severity`, updates keep the stored value
+  when omitted. Types are
   `discord`, `slack`, `telegram`, `email`, `pagerduty`, and `webhook`.
 - PagerDuty uses Events API v2: config needs `routing_key` and optionally
   `endpoint` (default `https://events.pagerduty.com/v2/enqueue`). The server sends
@@ -766,7 +786,10 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
   investigate but not mutate. `test_wakeup` sends a real test delivery. The CLI
   equivalents are `vulnfrog wakeup list|create|delete|test|history`.
 - Trigger events are `runtime_detection`, `attack_path`, `fim_change`,
-  `kev_cve`, and `finding_opened` (the default set). Wakeup `config` accepts
+  `kev_cve`, `kev_promoted`, `epss_spike`, and `finding_opened` (the default set).
+  `kev_promoted` and `epss_spike` fire proactively from the server-side advisory
+  refresh when CISA KEV status changes or EPSS scores cross
+  `epss_spike_threshold`. Wakeup `config` accepts
   `url`, `token`/`secret`, OpenClaw `agent_id`/`wake_mode`/`endpoint_mode`/
   `deliver`, and `prompt_template`.
 - **Prompt inheritance:** if a wakeup omits `config.prompt_template`, the server
@@ -780,6 +803,14 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
   `runtime-canary-access` and counts toward the kill-chain correlation. Use
   `update_policy` (`canary_paths` replaces the list) or `vulnfrog policy set
   --canary-path`.
+- **Default severity inheritance:** `policy.default_alert_severity` sets the
+  severity inherited by newly created alert channels and wakeups that omit
+  `min_severity` (valid: `critical`, `high`, `medium`, `low`); existing channels
+  and wakeups keep their stored severity when updated without `min_severity`.
+  Read it with `get_policy` and set
+  it with `update_policy`, `vulnfrog policy set --alert-severity`, or
+  `vulnfrog setup --alert-severity`. Say so before changing it — it shifts the
+  default for every newly created inheriting channel and wakeup.
 - Keep `min_alert_severity` at `high` or stricter unless the user asks for more
   volume. A woken agent's MCP token is read-only and pinned to one workspace;
   never treat it as an operator credential.

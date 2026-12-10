@@ -411,6 +411,46 @@ func TestSeverityFiltering(t *testing.T) {
 	requireEqual(t, counts["ch_critical|high"], 0)
 }
 
+func TestChannelInheritsDefaultAlertSeverity(t *testing.T) {
+	t.Run("critical suppresses high", func(t *testing.T) {
+		srv, requests := newRecorder(t)
+		policy := testPolicy()
+		policy.DefaultAlertSeverity = models.SeverityCritical
+		channels := []models.AlertChannel{webhookChannel("ch_default", srv, "")}
+		r := NewRouter(newFakeStore(channels...), nil)
+
+		events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, policy, "")
+		requireEqual(t, len(events), 0)
+		requireEqual(t, len(requests()), 0)
+	})
+
+	t.Run("medium permits medium", func(t *testing.T) {
+		srv, requests := newRecorder(t)
+		policy := testPolicy()
+		policy.DefaultAlertSeverity = models.SeverityMedium
+		channels := []models.AlertChannel{webhookChannel("ch_default", srv, "")}
+		r := NewRouter(newFakeStore(channels...), nil)
+
+		events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityMedium)}, policy, "")
+		requireEqual(t, len(events), 1)
+		requireEqual(t, events[0].Status, "sent")
+		requireEqual(t, len(requests()), 1)
+	})
+}
+
+func TestChannelExplicitMinSeverityOverridesDefault(t *testing.T) {
+	srv, requests := newRecorder(t)
+	policy := testPolicy()
+	policy.DefaultAlertSeverity = models.SeverityCritical
+	channels := []models.AlertChannel{webhookChannel("ch_explicit", srv, models.SeverityMedium)}
+	r := NewRouter(newFakeStore(channels...), nil)
+
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityMedium)}, policy, "")
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "sent")
+	requireEqual(t, len(requests()), 1)
+}
+
 func TestSuppressedFindingsExcluded(t *testing.T) {
 	srv, requests := newRecorder(t)
 	open := testFinding(models.SeverityHigh)

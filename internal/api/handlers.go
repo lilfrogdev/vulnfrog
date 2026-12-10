@@ -885,9 +885,27 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid channel type")
 		return
 	}
+	ctx := r.Context()
+	var existingChannel *models.AlertChannel
+	if req.ID != "" {
+		existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, req.ID)
+		if err == nil {
+			existingChannel = existing
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "unable to load alert channel")
+			return
+		}
+	}
 	minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(req.MinSeverity)))
 	if minSeverity == "" {
-		minSeverity = models.SeverityHigh
+		if existingChannel != nil && existingChannel.MinSeverity != "" {
+			minSeverity = existingChannel.MinSeverity
+		} else {
+			minSeverity = models.SeverityHigh
+			if policy, err := s.store.GetPolicy(ctx, p.WorkspaceID); err == nil && policy != nil {
+				minSeverity = policy.EffectiveDefaultAlertSeverity()
+			}
+		}
 	} else if !validSeverity(minSeverity) {
 		writeError(w, http.StatusBadRequest, "invalid minimum severity")
 		return
@@ -897,7 +915,6 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		config = map[string]string{}
 	}
 
-	ctx := r.Context()
 	now := time.Now().UTC()
 	channel := models.AlertChannel{
 		ID:          req.ID,
@@ -912,12 +929,9 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 	}
 	if channel.ID == "" {
 		channel.ID = id.New("ach")
-	} else if existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, channel.ID); err == nil {
-		channel.CreatedAt = existing.CreatedAt
-		channel.Config = alerts.MergeMaskedConfig(config, existing.Config)
-	} else if !errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
-		return
+	} else if existingChannel != nil {
+		channel.CreatedAt = existingChannel.CreatedAt
+		channel.Config = alerts.MergeMaskedConfig(config, existingChannel.Config)
 	}
 	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid channel url")
@@ -1005,12 +1019,16 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
+	if policy.DefaultAlertSeverity == "" {
+		policy.DefaultAlertSeverity = models.SeverityHigh
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
 func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
 		MinAlertSeverity     *string   `json:"min_alert_severity"`
+		DefaultAlertSeverity *string   `json:"default_alert_severity"`
 		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
 		CertWarnDays         *int      `json:"cert_warn_days"`
 		CertHighDays         *int      `json:"cert_high_days"`
@@ -1045,6 +1063,14 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			return
 		}
 		policy.MinAlertSeverity = severity
+	}
+	if req.DefaultAlertSeverity != nil {
+		severity := models.Severity(strings.ToLower(strings.TrimSpace(*req.DefaultAlertSeverity)))
+		if !models.ValidAlertSeverity(severity) {
+			writeError(w, http.StatusBadRequest, "invalid default_alert_severity")
+			return
+		}
+		policy.DefaultAlertSeverity = severity
 	}
 	if req.AlertCooldownMinutes != nil {
 		if *req.AlertCooldownMinutes < 0 {
@@ -1129,6 +1155,9 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	}
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
+	}
+	if policy.DefaultAlertSeverity == "" {
+		policy.DefaultAlertSeverity = models.SeverityHigh
 	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()

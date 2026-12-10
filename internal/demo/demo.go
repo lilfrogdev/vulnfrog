@@ -937,6 +937,7 @@ func prodAPIHost(now time.Time) hostPlan {
 			Processes:         currProcesses,
 			Services:          currServices,
 			ContainerPackages: currContainerPackages,
+			StaleLibraries:    demoStaleLibraries(),
 			Compliance:        compliance,
 			FIM:               apiDriftedFIM(now),
 			RuntimeSensor:     demoCoreEBPFSensor(meta.Kernel, 48210, now.Add(-4*time.Minute)),
@@ -1256,8 +1257,21 @@ func db01Host(now time.Time) hostPlan {
 	}
 }
 
+func demoStaleLibraries() []models.StaleLibraryProcess {
+	libs := []string{
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3",
+		"/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+	}
+	return []models.StaleLibraryProcess{
+		{PID: 1200, Comm: "nginx", User: "www-data", Service: "nginx.service", ListeningPorts: []int{80, 443}, DeletedLibs: append([]string(nil), libs...)},
+		{PID: 1205, Comm: "nginx", User: "www-data", Service: "nginx.service", ListeningPorts: []int{80, 443}, DeletedLibs: append([]string(nil), libs...)},
+	}
+}
+
 func demoDriftedAgentVersion() string {
 	switch version.Version {
+	case "0.11.0":
+		return "0.10.3"
 	case "0.10.3":
 		return "0.10.2"
 	case "0.10.2":
@@ -1267,7 +1281,7 @@ func demoDriftedAgentVersion() string {
 	case "0.10.0":
 		return "0.9.0"
 	default:
-		return "0.10.2"
+		return "0.10.3"
 	}
 }
 

@@ -119,7 +119,7 @@ Question 1 — Compliance baseline: which baseline should this workspace use —
 Question 2 — Application allowlisting: which fapolicyd_policy does the fleet require — off, auto, or required? Apply with update_policy {fapolicyd_policy}.
 Question 3 — Telemetry and runtime sensors: which should be enabled on remote Linux hosts — security logs (--enable-logs), Linux CO-RE eBPF (--enable-ebpf), and any canary trap paths (--canary-path)? Apply canary paths with update_policy {canary_paths}; pass the install flags to get_agent_install_command.
 Question 4 — Host tagging taxonomy: confirm the AWS-style tag keys used across the fleet: env, role, region, owner, tier. These tags drive set_host_tags, list_hosts, list_findings, get_fleet_overview, and get_crypto_posture.
-Question 5 — Human alert channels and external AI agent wakeups: configure human notifications with upsert_alert_channel, then wake external AI agents with upsert_wakeup (target_type openclaw, hermes, or agent_webhook) and repeat_mode "once".
+Question 5 — Human alert channels and external AI agent wakeups: first ask which default alert and wakeup severity threshold the operator wants — critical only, high (recommended default), medium, or low — and persist it with update_policy {default_alert_severity} so every channel and wakeup inherits it automatically unless overridden with an explicit min_severity. Then configure human notifications with upsert_alert_channel, then wake external AI agents with upsert_wakeup (target_type openclaw, hermes, or agent_webhook) and repeat_mode "once".
 Question 6 — Host enrollment and verification: build each remote Linux host install command with get_agent_install_command, approve the printed PAIR-XXXX code with approve_pairing (list_pending_pairings finds pending codes), then verify with list_hosts, get_fleet_overview, get_compliance_summary, and get_crypto_posture.
 
 After the six answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, and enrollment status, then list the next fleet actions.`)
@@ -158,10 +158,11 @@ func buildSetupAlertsPrompt(args map[string]string) string {
 	b.WriteString(workspacePreamble(args))
 	b.WriteString(`You are configuring Vulnfrog alerting for humans and for external AI agents.
 
-1. Human alert channels: list existing channels with list_alert_channels, then create or update Discord, Slack, Telegram, email, PagerDuty, or webhook channels with upsert_alert_channel (name, type, enabled, min_severity, config). Secrets are masked when read back.
-2. External AI agent wakeups: configure upsert_wakeup with target_type openclaw, hermes, or agent_webhook. Set repeat_mode "once" so each finding fingerprint wakes an agent at most once. Set include_mcp_token true to mint a 15-minute single-workspace read-only MCP token for the woken agent, and choose events (runtime_detection, attack_path, fim_change, kev_cve, finding_opened), min_severity, cooldown_minutes, and max_per_hour.
-3. Test delivery: call test_wakeup {id} for every wakeup and confirm the target received the event. Use list_wakeups to review masked configuration.
-4. Summarize which severities reach humans, which reach AI agents, and call out any gaps.`)
+1. Default severity threshold: ask the operator which default alert and wakeup severity they want — critical only, high (recommended default), medium, or low — and save it with update_policy {default_alert_severity}. Alert channels and wakeups inherit this threshold automatically unless an explicit min_severity overrides it.
+2. Human alert channels: list existing channels with list_alert_channels, then create or update Discord, Slack, Telegram, email, PagerDuty, or webhook channels with upsert_alert_channel (name, type, enabled, optional min_severity, config). Omit min_severity to inherit the workspace default_alert_severity. Secrets are masked when read back.
+3. External AI agent wakeups: configure upsert_wakeup with target_type openclaw, hermes, or agent_webhook. Set repeat_mode "once" so each finding fingerprint wakes an agent at most once. Set include_mcp_token true to mint a 15-minute single-workspace read-only MCP token for the woken agent, and choose events (runtime_detection, attack_path, fim_change, kev_cve, kev_promoted, epss_spike, finding_opened), optional min_severity, cooldown_minutes, and max_per_hour. Omit min_severity to inherit the workspace default_alert_severity; kev_promoted and epss_spike fire proactively when CISA KEV status changes or EPSS scores spike.
+4. Test delivery: call test_wakeup {id} for every wakeup and confirm the target received the event. Use list_wakeups to review masked configuration.
+5. Summarize which severities reach humans, which reach AI agents, and call out any gaps.`)
 	return b.String()
 }
 

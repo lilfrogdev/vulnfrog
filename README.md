@@ -2,7 +2,7 @@
 
 **Open-source, self-hosted security posture for the Linux servers you actually run.**
 
-`v0.10.3` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.11.0` · Apache-2.0 · headless · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 Vulnfrog collects what is really exposed on your Linux hosts, correlates it into
 attack paths, tracks drift over time, archives security logs and file integrity
@@ -101,11 +101,12 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
   and server-side overrides. Filter `hosts`, `findings`, `compliance`, and
   `crypto` by any number of tags (AND semantics, on the CLI, REST, and MCP) so
   "show me prod in eu-west" is a query instead of a spreadsheet.
-- **MCP-native, with onboarding prompts.** All 35 tools — hosts, findings, drift,
+- **MCP-native, with onboarding prompts.** All 37 tools — hosts, findings, drift,
   security logs, audit trail, file integrity, runtime telemetry, cryptographic
-  posture, compliance exports, suppressions, alert channels, agent wakeups,
-  pairing, host tags, fleet overview, install commands, policy, workspaces, roles,
-  and members — are available to AI agents through a Streamable HTTP MCP server
+  posture, attack paths, per-host risk graphs, compliance exports, suppressions,
+  alert channels, agent wakeups, pairing, host tags, fleet overview, install
+  commands, policy, workspaces, roles, and members — are available to AI agents
+  through a Streamable HTTP MCP server
   that enforces granular permissions. Four MCP prompts
   (`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, `triage_fleet`)
   turn first contact into a guided workflow instead of a blank tool list.
@@ -153,6 +154,27 @@ the CLI, with zero-JS OAuth consent, device, and invite pages.
 Vulnfrog is Apache-2.0 licensed and built for teams and self-hosters running Linux
 servers—bare metal, cloud instances, VMs, on-prem, or homelabs—without the weight
 of an enterprise security platform.
+
+## What's new in v0.11.0
+
+- **Pure-Go Security Context Graph & attack paths.** `vulnfrog paths`,
+  `vulnfrog paths explain <host>`, `GET /api/v1/attack-paths`,
+  `GET /api/v1/hosts/{id}/risk-graph`, and the MCP `get_attack_paths` /
+  `explain_host_risk` tools correlate internet exposure, CVEs, misconfigurations,
+  runtime signals, and stale-library drift into scored multi-layer chains.
+- **Proactive server-side advisory refresh.** `advisory_refresh_interval` and
+  `epss_spike_threshold` drive a background KEV/EPSS refresh with HTTP ETag/304
+  caching and automatic fleet re-evaluation. Trigger it on demand with
+  `POST /api/v1/advisories/refresh` or `vulnfrog advisories refresh`, and opt into
+  `kev_promoted` / `epss_spike` wakeup events.
+- **Read-only stale-restart detection.** The agent reads `/proc/<pid>/maps` for
+  `(deleted)` shared-library mappings and emits the `service-needs-restart` rule
+  (mapped to NIST `SI-2`/`RA-5`) when a daemon keeps patched-out code loaded.
+- **Configurable default alert severity.** Workspace policy now carries
+  `default_alert_severity` (SQLite migration v11), inherited by alert channels and
+  wakeups that omit `min_severity`. Set it with
+  `vulnfrog policy set --alert-severity`, `vulnfrog setup --alert-severity`, the
+  onboarding interview, or `default_alert_severity` in declarative workspaces.
 
 ## Architecture
 
@@ -209,7 +231,7 @@ digest aborts the install and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.10.3` | Install a specific release (default: latest stable) |
+| `--version v0.11.0` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -362,7 +384,7 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |
 | `vulnfrog version` | Print version, commit, build date, and `fips=true` for FIPS 140-3 builds |
-| `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive]` | Guided first-run setup for the server, CLI, or a Docker deployment |
+| `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for alert channels and wakeups |
 | `vulnfrog doctor [--bundle]` | Check connectivity, TLS/PQC, auth, versions, and fleet status; `--bundle` prints a zero-telemetry, secret-redacted diagnostic report to stdout |
 | `vulnfrog completion bash\|zsh\|fish` | Print shell completion for the detected shell |
 | `vulnfrog login [server-url]` | Sign in with OAuth 2.1 device flow; `--key <key>` saves an API key instead (CI/headless) |
@@ -379,6 +401,9 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog host tag <host> k=v ...` | Set or override host tags server-side (repeatable) |
 | `vulnfrog host untag <host> <key> ...` | Remove one or more server-side tag keys |
 | `vulnfrog topology` | Fleet attack-path and exposure topology |
+| `vulnfrog paths [--host <id\|hostname>] [--severity <s>] [--tag k=v]... [--limit N]` | Scored Security Context Graph attack paths across the fleet |
+| `vulnfrog paths explain <host>` | One host's risk graph, attack paths, and ranked remediation |
+| `vulnfrog advisories refresh` | Refresh CISA KEV/EPSS advisories and re-evaluate the fleet now |
 | `vulnfrog findings [--tag k=v]...` | List findings with severity, category, status, host, and tag filters |
 | `vulnfrog finding <id-prefix>` | Show a single finding and its remediation |
 | `vulnfrog suppress <fingerprint> --reason <text> --ttl 1h` | Record accepted risk with an expiry |
@@ -391,7 +416,7 @@ target workspace; `vulnfrog workspace use` changes the saved default.
 | `vulnfrog runtime` | eBPF runtime detection summary and active signatures |
 | `vulnfrog crypto [--host <id\|hostname>] [--tag k=v]...` | Fleet cryptographic bill of materials, PQC readiness, legacy TLS, weak certificates, and SSH key-exchange posture |
 | `vulnfrog audit [--action <a>] [--actor <who>] [--q <text>] [--since <dur>]` | Query the workspace governance audit trail and delivery history |
-| `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, fapolicyd policy, thresholds, and compliance baseline |
+| `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, fapolicyd policy, thresholds, compliance baseline, and `--alert-severity` default |
 | `vulnfrog enroll command [--enable-logs] [--enable-ebpf] [--tag k=v]...` | Print a one-line audited install command for a new host (zero-secret pairing by default) |
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
@@ -451,7 +476,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.10.3 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.11.0 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 ```
@@ -482,7 +507,7 @@ capability bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`,
 a strict read-only filesystem, and one writable state directory,
 `/var/lib/vulnfrog-agent`.
 
-v0.10.3 supports two gold-standard onboarding modes. **Mode A** is the default for
+v0.11.0 supports two gold-standard onboarding modes. **Mode A** is the default for
 interactive operators: no secret ever crosses the shell. **Mode B** uses a
 one-time, 15-minute enrollment token for automation and fleet tooling. Both modes
 accept repeatable `--tag k=v` baseline tags, and either can be started from the
@@ -749,9 +774,10 @@ url = "https://vulnfrog.example.com/mcp"
 bearer_token_env_var = "VULNFROG_API_KEY"
 ```
 
-The server exposes 35 tools:
+The server exposes 37 tools:
 
 `list_hosts`, `get_host_detail`, `get_fleet_overview`, `get_attack_surface`,
+`get_attack_paths`, `explain_host_risk`,
 `search_inventory`, `assess_cve`, `list_findings`, `get_host_drift`,
 `get_compliance_summary`, `get_crypto_posture`, `export_poam`,
 `query_security_logs`, `query_audit_log`, `get_fim_status`,
@@ -766,6 +792,9 @@ The server exposes 35 tools:
 the tags and collectors you ask for. `set_host_tags` sets or removes server-side
 tag overrides. `get_fleet_overview` is a single ranked fleet summary — posture,
 severity counts, drift, and tag groups — for the first call in a triage session.
+`get_attack_paths` returns the same scored Security Context Graph chains as
+`vulnfrog paths`, and `explain_host_risk` returns one host's full risk graph and
+ranked remediation.
 
 `list_hosts`, `list_findings`, `get_fleet_overview`, and `get_crypto_posture`
 accept a `tags` filter. Tags are ANDed; a key-only entry matches presence:
@@ -814,6 +843,9 @@ authenticated REST API:
 | `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
 | `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
 | `/api/v1/crypto` | `GET` | Fleet cryptographic bill of materials and PQC readiness, scoped by optional `host` |
+| `/api/v1/attack-paths` | `GET` | Fleet Security Context Graph attack paths, filtered by host, tags, and severity |
+| `/api/v1/hosts/{id}/risk-graph` | `GET` | Per-host risk graph, attack paths, and ranked remediation |
+| `/api/v1/advisories/refresh` | `POST` | Refresh KEV/EPSS advisories and re-evaluate the fleet on demand |
 | `/api/v1/audit` | `GET` | Query the governance audit trail by `action`, `actor`, `q`, `since`, and `limit` |
 
 Alerting, wakeups, and pairing over the same authenticated REST API:
@@ -1645,7 +1677,7 @@ internal/config/           server/agent YAML, env config, declarative reconcilia
 internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
-internal/mcp/              35 MCP tools and 4 prompts over Streamable HTTP
+internal/mcp/              37 MCP tools and 4 prompts over Streamable HTTP
 internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
 internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
 internal/secret/           shared secret masking, merging, and URL sanitization
@@ -1653,7 +1685,7 @@ internal/store/            SQLite persistence
 internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets
 scripts/smoke-cli.sh       end-to-end two-binary, pairing, alert, wakeup, declarative smoke test
 deploy/systemd/            hardened production units
-docs/SECURITY_AUDIT.md     v0.10.3 invariant matrix, fixed counterexamples, binary accounting
+docs/SECURITY_AUDIT.md     v0.11.0 addendum plus the v0.10.3 invariant matrix and binary accounting
 SKILL.md                   portable agent skill for MCP workflows
 ```
 

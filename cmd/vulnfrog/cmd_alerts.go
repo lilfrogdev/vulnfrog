@@ -14,7 +14,7 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 	p := a.newParser("alert", &g)
 	name := p.fs.String("name", "", "channel name")
 	channelType := p.fs.String("type", "", "channel type (discord, slack, telegram, email, pagerduty, webhook)")
-	minSeverity := p.fs.String("min-severity", "high", "minimum severity (critical, high, medium, low, info)")
+	minSeverity := p.fs.String("min-severity", "", "minimum severity (critical, high, medium, low, info; default: workspace default)")
 	enabled := p.fs.Bool("enabled", true, "enable the channel")
 	webhookURL := p.fs.String("webhook-url", "", "webhook URL (discord, slack, webhook)")
 	routingKey := p.fs.String("routing-key", "", "PagerDuty routing key")
@@ -263,8 +263,8 @@ func opsAlertChannelRequest(id, name, channelType, minSeverity string, enabled b
 		MinSeverity: strings.ToLower(strings.TrimSpace(minSeverity)),
 		Config:      cfg,
 	}
-	if req.MinSeverity == "" {
-		req.MinSeverity = string(models.SeverityHigh)
+	if req.MinSeverity != "" && models.SeverityRank(models.Severity(req.MinSeverity)) == 0 {
+		return AlertChannelUpsertRequest{}, fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", minSeverity)
 	}
 	return req, nil
 }

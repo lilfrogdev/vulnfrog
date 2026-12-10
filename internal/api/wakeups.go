@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -11,6 +13,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
+
+func (s *Server) defaultAlertSeverity(ctx context.Context, workspaceID string) models.Severity {
+	if policy, err := s.store.GetPolicy(ctx, workspaceID); err == nil && policy != nil {
+		return policy.EffectiveDefaultAlertSeverity()
+	}
+	return models.SeverityHigh
+}
 
 func (s *Server) handleListWakeups(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	list, err := s.store.ListAgentWakeups(r.Context(), p.WorkspaceID)
@@ -83,6 +92,9 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 			created = false
 			wakeup.CreatedAt = existing.CreatedAt
 			wakeup.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
+			if strings.TrimSpace(req.MinSeverity) == "" && strings.TrimSpace(string(existing.MinSeverity)) != "" {
+				wakeup.MinSeverity = existing.MinSeverity
+			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "unable to load wakeup")
 			return
@@ -92,7 +104,7 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 		wakeup.ID = id.New("wkp")
 	}
 
-	if err := wakeups.ValidateWakeup(&wakeup); err != nil {
+	if err := wakeups.ValidateWakeupWithDefault(&wakeup, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -164,7 +176,7 @@ func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *a
 	}
 	updated.UpdatedAt = time.Now().UTC()
 
-	if err := wakeups.ValidateWakeup(&updated); err != nil {
+	if err := wakeups.ValidateWakeupWithDefault(&updated, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

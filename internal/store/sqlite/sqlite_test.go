@@ -1691,6 +1691,106 @@ func TestPolicyMigrationV8OnV7Database(t *testing.T) {
 	}
 }
 
+func TestPolicyMigrationV11DefaultAlertSeverity(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 11 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_v10", "V10", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v10 workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO policies(workspace_id, min_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ws_v10", string(models.SeverityHigh), 60, 14, 7, 5, 1, now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v10 policy: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 11`).Scan(&applied); err != nil {
+		t.Fatalf("count v11 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v11 applied = %d, want 1", applied)
+	}
+
+	var migratedDefault string
+	if err := s.db.QueryRowContext(ctx, `SELECT default_alert_severity FROM policies WHERE workspace_id = ?`, "ws_v10").Scan(&migratedDefault); err != nil {
+		t.Fatalf("read migrated default_alert_severity: %v", err)
+	}
+	if migratedDefault != string(models.SeverityHigh) {
+		t.Fatalf("migrated default_alert_severity = %q, want %q", migratedDefault, models.SeverityHigh)
+	}
+
+	p, err := s.GetPolicy(ctx, "ws_v10")
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if p.DefaultAlertSeverity != models.SeverityHigh {
+		t.Fatalf("legacy default alert severity = %q, want %q", p.DefaultAlertSeverity, models.SeverityHigh)
+	}
+
+	for _, want := range []models.Severity{models.SeverityCritical, models.SeverityMedium, models.SeverityLow, models.SeverityHigh} {
+		p.DefaultAlertSeverity = want
+		if err := s.UpsertPolicy(ctx, *p); err != nil {
+			t.Fatalf("upsert %q: %v", want, err)
+		}
+		got, err := s.GetPolicy(ctx, "ws_v10")
+		if err != nil {
+			t.Fatalf("reget %q: %v", want, err)
+		}
+		if got.DefaultAlertSeverity != want {
+			t.Fatalf("default alert severity round-trip = %q, want %q", got.DefaultAlertSeverity, want)
+		}
+	}
+
+	p.DefaultAlertSeverity = ""
+	if err := s.UpsertPolicy(ctx, *p); err != nil {
+		t.Fatalf("upsert empty default alert severity: %v", err)
+	}
+	got, err := s.GetPolicy(ctx, "ws_v10")
+	if err != nil {
+		t.Fatalf("reget empty default alert severity: %v", err)
+	}
+	if got.DefaultAlertSeverity != models.SeverityHigh {
+		t.Fatalf("empty default alert severity = %q, want %q", got.DefaultAlertSeverity, models.SeverityHigh)
+	}
+}
+
 func TestHostTagsMigrationV9Backfill(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
