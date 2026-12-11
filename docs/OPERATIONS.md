@@ -1,0 +1,572 @@
+# Operations
+
+Run Vulnfrog Server day to day: choose where events live and how long they are
+kept, configure alerts and agent wakeups, reconcile configuration as code, protect
+the API, operate air-gapped, and diagnose problems without leaking data.
+
+## Contents
+
+- [Log storage and retention](#log-storage-and-retention)
+- [Configuration reference](#configuration-reference)
+- [Strict FIPS runtime mode](#strict-fips-runtime-mode)
+- [Declarative IaC](#declarative-iac)
+- [Alerts and agent wakeups](#alerts-and-agent-wakeups)
+- [Rate limiting and CSRF protection](#rate-limiting-and-csrf-protection)
+- [Air-gap and offline bundles](#air-gap-and-offline-bundles)
+- [Backups and routine operations](#backups-and-routine-operations)
+- [Diagnostics and troubleshooting](#diagnostics-and-troubleshooting)
+- [Development](#development)
+
+## Log storage and retention
+
+Vulnfrog separates **posture metadata** from **raw events**:
+
+- **SQLite** holds hosts, tags, snapshots, findings, drift, policy, RBAC, and FIM
+  baselines. It never holds raw security log, runtime, or audit events.
+- **The log store** holds security logs, runtime telemetry, and the governance audit
+  trail. Pick one of three drivers. The default needs no external database. Note: when
+  `server.yaml` uses a `server:` wrapper block, nest `log_store:` under `server:` (a
+  top-level `log_store:` alongside `server:` is ignored).
+
+### Driver 1: `parquet` (default)
+
+Local compressed Parquet files on disk under `<db_dir>/logs`. Partitions are by
+workspace and day. Pure-Go reader/writer, no CGO, no service to install — **zero
+external database required**. Best for single-node deployments and small-to-medium
+fleets.
+
+```yaml
+server:
+  log_store:
+    driver: "parquet"        # parquet | s3_parquet | clickhouse
+    dir: ""                  # defaults to <db_dir>/logs
+    retention_days: 30
+```
+
+### Driver 2: `s3_parquet`
+
+Stores the same partitioned Parquet layout in **AWS S3 or any S3-compatible object
+storage** — Cloudflare R2, MinIO, Backblaze B2, Wasabi, and similar — using a
+pure-Go SigV4 uploader. Good when you want the archive off the server host or
+shared across replicas.
+
+```yaml
+server:
+  log_store:
+    driver: "s3_parquet"
+    s3_endpoint: "https://s3.amazonaws.com"   # R2/MinIO/B2 endpoint here
+    s3_region: "us-east-1"                    # "auto" for Cloudflare R2
+    s3_bucket: "acme-vulnfrog-logs"
+    s3_prefix: "vulnfrog/logs"
+    s3_access_key: "${VULNFROG_S3_ACCESS_KEY}"
+    s3_secret_key: "${VULNFROG_S3_SECRET_KEY}"
+```
+
+```bash
+export VULNFROG_LOG_DRIVER=s3_parquet
+export VULNFROG_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+export VULNFROG_S3_REGION=auto
+export VULNFROG_S3_BUCKET=acme-vulnfrog-logs
+export VULNFROG_S3_PREFIX=vulnfrog/logs
+export VULNFROG_S3_ACCESS_KEY=...
+export VULNFROG_S3_SECRET_KEY=...
+```
+
+Use a bucket policy scoped to the prefix, enable object versioning or lifecycle
+rules if your compliance regime requires them, and keep the credentials out of
+`server.yaml` by using environment variables.
+
+### Driver 3: `clickhouse`
+
+Optional external ClickHouse backend for large fleets that need high-volume
+analytical queries and already operate ClickHouse.
+
+```yaml
+server:
+  log_store:
+    driver: "clickhouse"
+    clickhouse_url: "http://localhost:8123"
+    clickhouse_db: "vulnfrog"
+    clickhouse_user: "${VULNFROG_CLICKHOUSE_USER}"
+    clickhouse_password: "${VULNFROG_CLICKHOUSE_PASSWORD}"
+```
+
+### Retention
+
+Retention is one setting:
+
+```yaml
+server:
+  log_store:
+    retention_days: 30       # 0 = keep forever
+```
+
+It can also be set with `VULNFROG_LOG_RETENTION_DAYS` or at setup time with
+`vulnfrog setup --log-retention-days <n>`. The default is **30 days**.
+
+| Window | Fits |
+| --- | --- |
+| `14` | Small personal VPS with limited disk |
+| `30` | Default; general operational triage |
+| `90` | SOC 2-style evidence and quarterly investigations |
+| `365` | FedRAMP / regulated retention |
+| `0` | Keep everything until you prune manually |
+
+**What pruning does.** On startup and every 24 hours the server prunes:
+
+1. **Expired log partitions** older than `retention_days` from the active log store
+   (local Parquet, S3 Parquet, or ClickHouse).
+2. **Historical SQLite posture history** — old snapshots, drift events, and posture
+   history rows beyond the same window — while **always preserving each host's
+   active latest snapshot**. Pruning history never makes a host disappear or blank
+   its current posture.
+
+Setting `retention_days: 0` disables both prunes. Pruning is automatic; there is no
+separate cron job. The Parquet pruner deletes only whole expired day partitions, so
+retention is applied at day granularity.
+
+**Visibility.** `GET /api/v1/health` reports `log_driver` and
+`log_retention_days`; `vulnfrog doctor` prints the driver and retention window it
+observes. Watch the log directory or bucket size against your window, and back up
+the archive if you need events beyond it.
+
+Query the archive with:
+
+```bash
+vulnfrog logs --limit 50
+vulnfrog audit --since 24h
+```
+
+## Configuration reference
+
+Copy [`vulnfrog.example.yaml`](../vulnfrog.example.yaml) and keep the relevant block
+in `/etc/vulnfrog/server.yaml` or `/etc/vulnfrog/agent.yaml`. Durations are Go
+duration strings such as `5m` and `60s`.
+
+### Minimal `server.yaml`
+
+```yaml
+server:
+  listen_addr: ":8080"
+  base_url: "https://vulnfrog.example.com"
+  db_path: "/var/lib/vulnfrog/vulnfrog.db"
+  session_secret: "${VULNFROG_SESSION_SECRET}"
+  cookie_secure: true
+```
+
+### Minimal `agent.yaml`
+
+```yaml
+agent:
+  server_url: "https://vulnfrog.example.com"
+  tags:
+    env: "production"
+    role: "web"
+```
+
+### Server keys
+
+`listen_addr`, `base_url`, `db_path`, `session_secret`, `admin_email`,
+`admin_password`, `demo`, `cookie_secure`, `enable_osv`, `offline_bundle_path`,
+`agent_download_url`, `airgap_mode`, `advisory_refresh_interval`,
+`epss_spike_threshold`, `log_store`, `rate_limit`, `oidc`, and the top-level
+`declarative` block.
+
+### Agent keys
+
+`server_url`, `agent_token`, `enrollment_token`, `interval`, `inventory_interval`,
+`heartbeat`, `tls_paths`, `tls_endpoints`, `docker_socket`, `tags`,
+`insecure_skip_tls`, `fim_paths`, `canary_paths`, `logs_enabled`, `logs_interval`,
+`log_cursor_file`, `ebpf_enabled`, `runtime_interval`.
+
+### Environment variables
+
+| Component | Variables |
+| --- | --- |
+| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD` |
+| Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
+| Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
+| CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
+| Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
+
+### FIM, log shipping, and runtime detection
+
+FIM baselines for the built-in critical paths are always collected. Add extra paths
+with glob support. Log shipping and runtime detection stay off until you opt in:
+
+```yaml
+agent:
+  fim_paths:
+    - "/var/www/**/*"
+    - "/etc/nginx/**/*.conf"
+  logs_enabled: false        # opt-in log shipping
+  logs_interval: 60s
+  # log_cursor_file: "/var/lib/vulnfrog-agent/logs.cursor.json"
+  ebpf_enabled: false        # opt-in runtime detection
+  runtime_interval: 30s
+```
+
+Enable log shipping with `logs_enabled: true`, `VULNFROG_ENABLE_LOGS=true`, or
+`vulnfrog-agent run --enable-logs`. The cursor file persists inode and offset state
+so restarts and log rotation do not replay or skip events.
+
+Enable runtime detection with `ebpf_enabled: true`, `VULNFROG_ENABLE_EBPF=true`, or
+`--enable-ebpf`; granting the kernel capabilities requires the eBPF systemd drop-in
+described in [DETECTION_AND_COMPLIANCE.md](DETECTION_AND_COMPLIANCE.md#enable-and-tune-the-sensor).
+Detection rules, canaries, and allowlists are documented there as well.
+
+### Discovery endpoints
+
+```bash
+curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-server","mode":"headless",...}
+curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, log_driver, log_retention_days
+curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
+curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
+```
+
+## Strict FIPS runtime mode
+
+The Go standard library uses the FIPS 140-3 module in FIPS-compatible mode by
+default. To enforce strict runtime FIPS mode — failing closed instead of falling
+back — set:
+
+```bash
+GODEBUG=fips140=only vulnfrog serve --config /etc/vulnfrog/server.yaml
+GODEBUG=fips140=only vulnfrog status
+GODEBUG=fips140=only vulnfrog-agent run
+```
+
+Run agents and the server with the same discipline in regulated environments, and
+record the health response as build evidence. Under `GODEBUG=fips140=only`, OIDC
+rejects `EdDSA`/Ed25519 ID tokens and keys while retaining the approved RSA and
+ECDSA families, so an SSO deployment inherits the same fail-closed crypto policy as
+the rest of the server.
+
+## Declarative IaC
+
+Add a `declarative:` block to `server.yaml` (top-level, or nested under `server:`)
+to manage workspaces, policies, custom roles, alert channels, and wakeups as code.
+Every `vulnfrog serve` startup reconciles the block idempotently: records are
+matched by name and updated in place, so restarts never create duplicates. String
+values expand `${ENV_VAR}` and `${ENV_VAR:-default}` before reconciliation.
+
+```yaml
+declarative:
+  workspaces:
+    - slug: "production"
+      name: "Production"
+      policy:
+        fedramp_mode: true
+        compliance_baseline: "fedramp_moderate"
+        fapolicyd_policy: "auto"          # off | auto | required
+        runtime_allowlist: ["/usr/bin/curl"]
+        default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{host}} before remediation."
+        canary_paths: ["/etc/vulnfrog/canary-creds.txt", "/opt/vulnfrog/honeypot"]
+  roles:
+    - workspace: "production"
+      name: "decl-reader"
+      permissions: ["hosts:read", "findings:read", "compliance:export"]
+  alert_channels:
+    - workspace: "production"
+      name: "pagerduty-primary"
+      type: "pagerduty"
+      min_severity: "high"
+      config:
+        routing_key: "${PAGERDUTY_ROUTING_KEY}"
+  wakeups:
+    - workspace: "production"
+      name: "openclaw-soc"
+      target_type: "openclaw"
+      include_mcp_token: true
+      min_severity: "high"
+      repeat_mode: "once"          # send once per open finding, then once_skipped
+      config:
+        url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
+        token: "${OPENCLAW_HOOK_TOKEN}"
+```
+
+Secrets stay in the environment; the server masks them on every REST and MCP read.
+Every reconciliation action is written to the governance audit log with
+`transport: "declarative"`. See [`vulnfrog.example.yaml`](../vulnfrog.example.yaml)
+for a complete example, including `default_alert_severity`, alert cooldowns,
+certificate thresholds, and `kev_promoted` / `epss_spike` wakeup events.
+
+## Alerts and agent wakeups
+
+Vulnfrog alerts humans through Discord, Slack, Telegram, email, PagerDuty, and
+generic webhooks — and wakes external AI agents through OpenClaw, Hermes, or a
+generic agent webhook. The server **never stores an LLM key**: it sends a structured
+brief to a gateway you already control.
+
+### Default alert severity
+
+Workspace policy carries `default_alert_severity`, inherited by alert channels and
+wakeups that omit `min_severity`. Set it once per workspace:
+
+```bash
+vulnfrog policy set --alert-severity high
+vulnfrog setup --alert-severity high
+```
+
+The onboarding interview and declarative `workspaces[].policy.default_alert_severity`
+set the same value. Explicit per-channel or per-wakeup `min_severity` always wins.
+
+### PagerDuty Events API v2
+
+PagerDuty is a native channel type. The server POSTs Events API v2 payloads to
+`https://events.pagerduty.com/v2/enqueue` by default, with `event_action:
+"trigger"`, the finding fingerprint as `dedup_key`, and host, rule, controls,
+remediation, and toxic-factor context in `payload.custom_details`. Point
+`--endpoint` at a relay/proxy when required.
+
+```bash
+vulnfrog alert create --name pagerduty-primary --type pagerduty \
+  --routing-key "$PAGERDUTY_ROUTING_KEY" --min-severity high
+vulnfrog alert list                 # secrets masked in output
+vulnfrog alert test <channel-id>    # sends a real test event
+vulnfrog alert history              # delivery status and errors
+vulnfrog alert delete <channel-id>
+```
+
+The same channels are available over MCP (`list_alert_channels`,
+`upsert_alert_channel`) and REST (`/api/v1/alert-channels`). Secrets such as
+`routing_key`, bot tokens, webhook URLs, and SMTP passwords are masked on every read
+and preserved when you re-submit the masked value.
+
+### External agent wakeups
+
+A wakeup delivers a finding to an external agent gateway with a ready-to-use
+incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
+
+- **Cooldown** (`--cooldown`, minutes) deduplicates repeat wakeups for the same
+  finding fingerprint.
+- **Repeat policy** (`--repeat-mode cooldown|once`). `cooldown` (the default)
+  re-sends after the cooldown window. `once` sends the first time a finding is seen
+  and then records `once_skipped` for every duplicate open finding, without
+  re-sending or consuming hourly quota.
+- **Hourly storm budget** (`--max-per-hour`) caps total deliveries per wakeup so a
+  scan burst cannot flood the agent.
+- **Prompt inheritance.** If a wakeup omits `config.prompt_template`, it inherits
+  the workspace `policy.default_triage_prompt`, so one policy change steers every
+  external agent. The hierarchy is wakeup `prompt_template` → workspace
+  `default_triage_prompt` → built-in incident brief.
+- **15-minute read-only MCP token** (`--include-mcp-token`) mints a `vfo_` OAuth
+  token pinned to the finding's workspace with read-only permissions. The woken
+  agent can immediately call `list_hosts`, `get_host_detail`, `list_findings`, and
+  the other read tools, but cannot suppress findings, change policy, or cross into
+  another workspace. Tokens expire in 15 minutes.
+- **No LLM keys in the server.** OpenClaw receives `message`, `agentId`,
+  `wakeMode`, and `deliver`; Hermes and generic webhooks receive the structured
+  incident payload with `mcp.url`, `mcp.token`, and `mcp.token_expires_at`.
+
+```bash
+# OpenClaw: /hooks/agent, bearer token, agent "soc", read-only MCP token
+vulnfrog wakeup create --name soc-openclaw --type openclaw \
+  --target-url https://openclaw.example.com --token "$OPENCLAW_HOOK_TOKEN" \
+  --agent-id soc --include-mcp-token --cooldown 30 --max-per-hour 10 \
+  --min-severity high --events runtime_detection,attack_path,kev_cve
+
+# Hermes: HMAC-SHA256 X-Hub-Signature-256 + X-Vulnfrog-Signature
+vulnfrog wakeup create --name hermes-responder --type hermes \
+  --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
+  --include-mcp-token --cooldown 15 --max-per-hour 6 --min-severity critical
+
+vulnfrog wakeup list
+vulnfrog wakeup test <wakeup-id>
+vulnfrog wakeup history        # sent, cooldown_skipped, once_skipped, rate_limited, failed
+vulnfrog wakeup delete <wakeup-id>
+```
+
+Trigger events: `runtime_detection`, `attack_path`, `fim_change`, `kev_cve`,
+`kev_promoted`, `epss_spike`, and `finding_opened` (the default set). A custom
+`--prompt-template` can use `{{title}}`, `{{severity}}`, `{{host}}`, `{{host_id}}`,
+`{{fingerprint}}`, `{{rule_id}}`, `{{remediation}}`, `{{mcp_url}}`, and
+`{{mcp_token}}`. Delivery history is also available over REST at
+`/api/v1/wakeups/events` and through the `list_wakeups`, `upsert_wakeup`,
+`delete_wakeup`, and `test_wakeup` MCP tools.
+
+Set one workspace prompt and inherit it everywhere; use `once` for page-once
+behavior:
+
+```bash
+vulnfrog policy set \
+  --default-triage-prompt "Investigate {{rule_id}} ({{severity}}) on {{host}}. Confirm with get_host_detail and get_crypto_posture." \
+  --canary-path /etc/vulnfrog/canary-creds.txt
+
+vulnfrog wakeup create --name page-once --type agent_webhook \
+  --target-url https://agents.example.com/hook --min-severity high \
+  --events runtime_detection --repeat-mode once
+```
+
+Alert, wakeup, and pairing endpoints over the authenticated REST API:
+
+| Endpoint | Method | Use |
+| --- | --- | --- |
+| `/api/v1/alert-channels` | `GET`, `POST` | List or upsert Discord, Slack, Telegram, email, PagerDuty, and webhook channels |
+| `/api/v1/alert-channels/{id}/test` | `POST` | Send a test notification |
+| `/api/v1/alert-events` | `GET` | Alert delivery history |
+| `/api/v1/wakeups` | `GET`, `POST` | List or upsert OpenClaw, Hermes, and agent-webhook wakeups |
+| `/api/v1/wakeups/{id}` | `PUT`, `DELETE` | Update or delete a wakeup |
+| `/api/v1/wakeups/{id}/test` | `POST` | Send a test wakeup (mints a read-only MCP token when configured) |
+| `/api/v1/wakeups/events` | `GET` | Wakeup delivery history (`sent`, `cooldown_skipped`, `once_skipped`, `rate_limited`, `failed`) |
+| `/api/v1/pairings` | `GET` | List pending/approved/rejected/consumed pairing requests |
+| `/api/v1/pairings/{code}/approve` | `POST` | Approve a zero-secret pairing request |
+| `/api/v1/pairings/{code}/reject` | `POST` | Reject a pairing request |
+
+## Rate limiting and CSRF protection
+
+Every request passes through one token-bucket limiter before routing, including
+`/mcp`. The limiter assigns a tier and returns `429 Too Many Requests` with
+`Retry-After` when the bucket is empty. Allowed responses carry `X-RateLimit-Limit`
+and `X-RateLimit-Remaining`.
+
+| Tier | Default per minute / burst | Routes |
+| --- | --- | --- |
+| `auth` | 20 / 10 | login, setup, OAuth token/register/device/consent, invite accept |
+| `pairing` | 30 / 15 | agent pair start/poll and enrollment |
+| `public` | 120 / 40 | health, root, `install.sh`, OAuth/invite GET pages |
+| `agent` | 300 / 60 | authenticated heartbeat, snapshot, log, runtime ingest |
+| `api` | 240 / 80 | authenticated REST and MCP (fallback) |
+
+Buckets are keyed by verified principal (agent host ID or authenticated user/key ID)
+for `agent`/`api` with a 4× per-IP NAT ceiling in front of principal buckets, and by
+client IP (1×) for unauthenticated or invalid requests. Forwarding headers are trusted only when the
+direct peer is listed in `server.rate_limit.trusted_proxies` (IPs, CIDRs, or
+`loopback`/`private`); `X-Forwarded-For` is walked right-to-left. The bucket map is
+capped by `max_buckets` and sweeps idle entries. Configure `server.rate_limit` or
+the `VULNFROG_RATE_LIMIT_*` environment variables; see
+[`vulnfrog.example.yaml`](../vulnfrog.example.yaml). Limits are per server process,
+so independent replicas do not share buckets.
+
+```yaml
+server:
+  rate_limit:
+    enabled: true
+    trusted_proxies: ["loopback", "10.0.0.0/8"]
+    max_buckets: 16384
+    auth:    { per_minute: 20,  burst: 10 }
+    pairing: { per_minute: 30,  burst: 15 }
+    public:  { per_minute: 120, burst: 40 }
+    agent:   { per_minute: 300, burst: 60 }
+    api:     { per_minute: 240, burst: 80 }
+```
+
+**CSRF simple-request guard.** Browser state-changing requests that arrive as
+cross-site simple requests are rejected before routing (`Sec-Fetch-Site:
+cross-site`). The zero-JS consent, device, and invite forms carry a per-session CSRF
+token; non-browser JSON clients with `Authorization` headers are unaffected.
+
+## Air-gap and offline bundles
+
+For air-gapped deployments, load a signed offline advisory bundle with
+`offline_bundle_path` (or `--offline-bundle <path>`) and set `airgap_mode: true`
+(or `--airgap-mode`) so the server never makes outbound OSV, KEV, or EPSS requests.
+The same bundle can be refreshed and shipped across the air gap.
+
+```yaml
+server:
+  airgap_mode: true
+  offline_bundle_path: "/var/lib/vulnfrog/advisories.bundle"
+```
+
+```bash
+vulnfrog serve --config /etc/vulnfrog/server.yaml \
+  --airgap-mode --offline-bundle /var/lib/vulnfrog/advisories.bundle
+```
+
+In air-gap mode the server resolves advisories only from the local bundle, and
+`GET /api/v1/health` reports `airgap_mode: true`. Agents still push snapshots
+inbound; no agent feature requires outbound internet. Package inventory uses the
+local bundle rather than OSV.
+
+## Backups and routine operations
+
+- **SQLite:** back up `/var/lib/vulnfrog/` including WAL files, or use SQLite's
+  online backup API. Do not copy mid-write without a consistent snapshot.
+- **Log store:** include the Parquet directory, S3 bucket, or ClickHouse database in
+  the backup plan if you need events beyond the retention window.
+- **Config:** keep `/etc/vulnfrog/server.yaml` readable only by root and the
+  `vulnfrog` group. `session_secret` rotation invalidates browser sessions; plan it
+  with re-login.
+- **Service logs:** `journalctl -u vulnfrog-server -f` and
+  `journalctl -u vulnfrog-agent -f`.
+- **Upgrades:** replace the server binary, restart the unit, and verify with
+  `vulnfrog version` and `vulnfrog doctor`. Agent upgrades are explicit operator
+  actions (see [SETUP.md](SETUP.md#agent-upgrades-and-version-drift)).
+- **Snapshots and history:** pruning keeps each host's latest snapshot. If you need
+  long-term posture history, export it or extend `retention_days`.
+
+## Diagnostics and troubleshooting
+
+```bash
+vulnfrog doctor                  # DNS, TLS/PQC, auth, token scope, versions, fleet
+vulnfrog doctor --bundle         # zero-telemetry, secret-redacted report to stdout
+vulnfrog status                  # fleet posture, offline hosts, version drift
+vulnfrog hosts --filter offline
+vulnfrog hosts --filter drift
+```
+
+`vulnfrog doctor --bundle` redacts tokens, secrets, and URL credentials, writes
+nothing to the network, and is safe to attach to a support request. Vulnfrog has no
+telemetry and no hosted control plane: diagnostics are local unless you send them.
+
+| Symptom | Check |
+| --- | --- |
+| `401` from an MCP client | Point it at `https://<server>/mcp`; approve the OAuth consent or device code; host agent tokens are not valid for MCP |
+| `403` on password login | `disable_password_login: true`; use SSO, an API key, or headless `vulnfrog server auth approve` |
+| Pairing request expired | Codes last 15 minutes; rerun `vulnfrog-agent pair` and approve promptly |
+| Host offline after upgrade | fapolicyd may be blocking the new binary; `fapolicyd-cli --file add` then `--update` |
+| Host shows version drift | `vulnfrog hosts --filter drift`, then `vulnfrog-agent upgrade --version latest` |
+| No logs | Log shipping is opt-in; enable `--enable-logs` / `logs_enabled`; check `vulnfrog logs` and the log store path |
+| Runtime sensor silent | eBPF is opt-in and needs BTF; install the `ebpf.conf` drop-in and check agent logs for preflight errors |
+| `429 Too Many Requests` | Respect `Retry-After`; raise the tier limit or fix `trusted_proxies` if client IPs collapse to the proxy |
+| `doctor` reports TLS/PQC gaps | Terminate TLS with a PQC-capable proxy; see `vulnfrog crypto` per endpoint |
+
+## Development
+
+```bash
+make test       # go vet ./... && go test ./...
+make test-cli   # build binaries, then run scripts/smoke-cli.sh end to end
+make build      # FIPS-default vulnfrog and vulnfrog-agent
+make demo       # seeded fleet at http://localhost:8080 via vulnfrog serve --demo
+```
+
+GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `gofmt`, `go vet`, the
+race-enabled FIPS test suite, a `go list -deps ./cmd/agent` isolation gate, a SQLite
+raw-log/audit/runtime table gate, both Linux binaries with checksum verification, and
+the CLI smoke suite. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+builds eight FIPS 140-3 binaries across four platform targets (Linux/macOS
+`amd64`/`arm64`) plus `SHA256SUMS`, generates SLSA Build Provenance attestations for
+the binaries and the multi-arch GHCR image, publishes the GitHub release, and pushes
+`ghcr.io/lilfrogdev/vulnfrog` on `v*` tags.
+
+Layout:
+
+```text
+cmd/vulnfrog/              operator CLI + server entrypoint
+cmd/agent/                 read-only host agent entrypoint (pair|enroll|scan|run)
+internal/alerts/           alert routing, PagerDuty Events API v2, notifiers
+internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
+internal/api/              REST API, OAuth 2.1, pairing, wakeups, /install.sh, MCP transport
+internal/auth/             API keys, agent tokens, OAuth 2.1, sessions, permissions
+internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
+internal/config/           server/agent YAML, env config, declarative reconciliation
+internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
+internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
+internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
+internal/mcp/              37 MCP tools and 4 prompts over Streamable HTTP
+internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
+internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
+internal/secret/           shared secret masking, merging, and URL sanitization
+internal/store/            SQLite persistence
+internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets
+scripts/smoke-cli.sh       end-to-end two-binary, pairing, alert, wakeup, declarative smoke test
+deploy/systemd/            hardened production units
+docs/SECURITY_AUDIT.md     v0.11.0 addendum plus the v0.10.3 invariant matrix and binary accounting
+SKILL.md                   portable agent skill for MCP workflows
+```
+
+See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for security invariants and
+[SETUP.md](SETUP.md) for deployment and enrollment.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.11.0 (CLI, server, agent, host tagging, security context graph
-# & attack paths, proactive advisory refresh, stale loaded-library detection, default alert severity,
-# pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP onboarding prompts, RBAC, fleet CBOM/PQC,
-# workspace policy, governance audit, behavioral agentic detection, canary traps, version drift visibility,
-# universal tiered rate limiting, agent self-upgrade, `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/
-# `enroll command`, and installer dry-run).
+# End-to-end smoke test for Vulnfrog v0.11.1 (CLI, server, agent, host tagging, security context graph
+# & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
+# retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
+# onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
+# detection, canary traps, version drift visibility, universal tiered rate limiting, agent self-upgrade,
+# `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/`enroll command`, and installer dry-run).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,7 +21,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.1 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -149,6 +149,8 @@ assert d.get("fips_build") is expected_fips, d
 endpoints = d.get("endpoints") or {}
 for key in ("health", "api", "mcp", "install", "oauth"):
     assert key in endpoints, (key, endpoints)
+retention = d.get("log_retention_days")
+assert isinstance(retention, int) and not isinstance(retention, bool) and retention == 30, retention
 print(d["version"])
 PY
 )" || fail "GET / discovery JSON invalid"
@@ -172,6 +174,9 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("mode") == "headless", d
 assert d.get("fips_build") is expected_fips, d
+retention = d.get("log_retention_days")
+assert isinstance(retention, int) and not isinstance(retention, bool), (retention, d)
+assert retention == 30, retention
 PY
 
 # --- v0.10.3 OIDC SSO is advertised and stays disabled by default -------------------------
@@ -483,6 +488,8 @@ PY
 "$CLI_BIN" doctor --bundle >"${WORK_DIR}/doctor-bundle.txt" 2>&1 || fail "vulnfrog doctor --bundle failed"
 grep -Eiq 'zero[- ]telemetry|no telemetry|telemetry: *(none|off|disabled)' "${WORK_DIR}/doctor-bundle.txt" \
     || fail "doctor --bundle missing the zero-telemetry notice"
+grep -Eiq '(log_)?retention:[[:space:]]*[0-9]+' "${WORK_DIR}/doctor-bundle.txt" \
+    || fail "doctor --bundle missing a clean log retention line"
 if grep -Fq -- "${API_KEY}" "${WORK_DIR}/doctor-bundle.txt"; then
     fail "doctor --bundle leaked the API key"
 fi
@@ -574,7 +581,9 @@ policy = d.get("policy") or {}
 assert policy.get("default_alert_severity") == "high", policy
 PY
 
-"$CLI_BIN" paths >/dev/null || fail "vulnfrog paths failed"
+PATHS_TEXT="$("$CLI_BIN" paths 2>&1)" || fail "vulnfrog paths failed"
+printf '%s\n' "${PATHS_TEXT}" | grep -Eq 'Chain:[[:space:]]+Internet -> ' \
+    || fail "vulnfrog paths human output does not print a forward chain starting at Internet"
 "$CLI_BIN" paths --json >"${WORK_DIR}/attack-paths.json" || fail "vulnfrog paths --json failed"
 python3 - "${WORK_DIR}/attack-paths.json" <<'PY' || fail "vulnfrog paths --json payload invalid"
 import json, sys
@@ -2221,9 +2230,11 @@ PY
 # --- v0.10.2 `setup --non-interactive --mode remote` renders a deploy bundle ----------------
 SETUP_DIR="${WORK_DIR}/remote-bundle"
 "$CLI_BIN" setup --non-interactive --mode remote --dir "${SETUP_DIR}" \
-    --base-url "https://vf.example.test" >"${WORK_DIR}/setup-remote.log" 2>&1 \
+    --base-url "https://vf.example.test" --log-retention-days 90 >"${WORK_DIR}/setup-remote.log" 2>&1 \
     || { cat "${WORK_DIR}/setup-remote.log" >&2 || true; fail "vulnfrog setup --mode remote failed"; }
 [ -f "${SETUP_DIR}/server.yaml" ] || fail "setup remote did not write server.yaml"
+grep -Eq 'retention_days:[[:space:]]*90' "${SETUP_DIR}/server.yaml" \
+    || fail "setup remote did not persist retention_days: 90 to server.yaml"
 [ -f "${SETUP_DIR}/docker-compose.yml" ] || fail "setup remote did not write docker-compose.yml"
 [ -f "${SETUP_DIR}/vulnfrog-server.service" ] || fail "setup remote did not write vulnfrog-server.service"
 SETUP_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${SETUP_DIR}/server.yaml")" \
@@ -2232,5 +2243,13 @@ SETUP_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_m
 if find "${SETUP_DIR}" -name '*.db' -print -quit | grep -q .; then
     fail "setup remote created a SQLite .db file instead of a remote bundle"
 fi
+
+SETUP_BAD_DIR="${WORK_DIR}/remote-bundle-bad"
+if "$CLI_BIN" setup --non-interactive --mode remote --dir "${SETUP_BAD_DIR}" \
+    --base-url "https://vf.example.test" --log-retention-days -1 >"${WORK_DIR}/setup-bad-retention.log" 2>&1; then
+    fail "setup accepted a negative --log-retention-days"
+fi
+grep -qi 'retention' "${WORK_DIR}/setup-bad-retention.log" \
+    || fail "setup negative retention failure does not explain the retention error"
 
 printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, and installer dry-run smoke checks passed"

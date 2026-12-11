@@ -441,6 +441,76 @@ func TestGraphInternetCVEHostFallbackHasNoBindsEdge(t *testing.T) {
 	}
 }
 
+func TestGraphTailscaleOnlyExposureIgnoresUnrelatedPackage(t *testing.T) {
+	host := graphTestHost("host_tailscale_only", "mesh1", nil)
+	snap := graphTestSnapshot("snap_tailscale_only", []models.ListeningSocket{
+		{Protocol: "udp", Port: 41641, Process: "tailscaled", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	finding := graphTestFinding("f_xfs", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "xfsprogs", 0)
+	finding.CVEIDs = []string{"CVE-2024-3333"}
+
+	response := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: graphTestNow()})
+	if response.TotalPaths != 0 {
+		t.Fatalf("paths = %d, want 0 for mesh-only exposure: %+v", response.TotalPaths, response.Paths)
+	}
+}
+
+func TestGraphWireGuardOnlyExposureIgnoresUnrelatedPackage(t *testing.T) {
+	host := graphTestHost("host_wireguard_only", "mesh2", nil)
+	snap := graphTestSnapshot("snap_wireguard_only", []models.ListeningSocket{
+		{Protocol: "udp", Port: 51820, Process: "wireguard", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	finding := graphTestFinding("f_rsyslog", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "rsyslog", 0)
+	finding.CVEIDs = []string{"CVE-2024-5555"}
+
+	response := BuildAttackPaths("ws_1", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: graphTestNow()})
+	if response.TotalPaths != 0 {
+		t.Fatalf("paths = %d, want 0 for mesh-only exposure: %+v", response.TotalPaths, response.Paths)
+	}
+}
+
+func TestGraphTailscaleDirectCVEUsesMeshSocket(t *testing.T) {
+	host := graphTestHost("host_tailscale_direct", "mesh1", nil)
+	snap := graphTestSnapshot("snap_tailscale_direct", []models.ListeningSocket{
+		{Protocol: "udp", Port: 41641, Process: "tailscaled", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	finding := graphTestFinding("f_tailscale", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "tailscale", 0)
+	finding.CVEIDs = []string{"CVE-2024-4444"}
+
+	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
+	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	}
+	port, ok := graphNodeByKind(path, models.GraphNodePort)
+	if !ok || port.ID != "port:udp/41641" {
+		t.Fatalf("port node = %+v, want port:udp/41641", port)
+	}
+	if graphCountEdges(path, models.GraphEdgeBinds) != 1 {
+		t.Fatalf("binds edges = %d, want 1 bound to the mesh socket", graphCountEdges(path, models.GraphEdgeBinds))
+	}
+}
+
+func TestGraphGenericPublicPortBeatsMeshSocket(t *testing.T) {
+	host := graphTestHost("host_mesh_and_ssh", "mixed", nil)
+	snap := graphTestSnapshot("snap_mesh_and_ssh", []models.ListeningSocket{
+		{Protocol: "udp", Port: 41641, Process: "tailscaled", Public: true},
+		{Protocol: "tcp", Port: 22, Process: "sshd", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	finding := graphTestFinding("f_xfs", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "xfsprogs", 0)
+	finding.CVEIDs = []string{"CVE-2024-6666"}
+
+	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
+	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	}
+	port, ok := graphNodeByKind(path, models.GraphNodePort)
+	if !ok || port.ID != "port:tcp/22" {
+		t.Fatalf("port node = %+v, want port:tcp/22 (not the mesh tunnel)", port)
+	}
+}
+
 func TestGraphIsolatesPerCVEAdvisoryMetadata(t *testing.T) {
 	host := graphTestHost("host_multi_cve", "web1", nil)
 	snap := graphTestSnapshot("snap_multi_cve", []models.ListeningSocket{

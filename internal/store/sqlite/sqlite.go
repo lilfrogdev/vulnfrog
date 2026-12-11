@@ -929,6 +929,53 @@ func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string
 	return notFoundIfEmpty(res, err)
 }
 
+// PruneExpiredHistory deletes aged snapshots, drift events, and posture history while keeping each host's active and newest snapshot.
+func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := formatTime(now.UTC().AddDate(0, 0, -retentionDays))
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	statements := []string{
+		`DELETE FROM snapshots
+		 WHERE created_at < ?
+		   AND id NOT IN (SELECT latest_snapshot_id FROM hosts WHERE latest_snapshot_id <> '')
+		   AND id NOT IN (
+		     SELECT id FROM (
+		       SELECT id, ROW_NUMBER() OVER (PARTITION BY workspace_id, host_id ORDER BY collected_at DESC, created_at DESC, id DESC) AS rn
+		       FROM snapshots
+		     ) WHERE rn = 1
+		   )`,
+		`DELETE FROM drift_events WHERE created_at < ?`,
+		`DELETE FROM posture_history WHERE recorded_at < ?`,
+	}
+	var total int64
+	for _, statement := range statements {
+		res, err := tx.ExecContext(ctx, statement, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) error {
 	if snap.ID == "" {
 		snap.ID = id.New("snap")

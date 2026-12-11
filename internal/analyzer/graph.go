@@ -501,6 +501,21 @@ func graphMisconfigNode(ruleID, label string, severity models.Severity, metadata
 	}
 }
 
+// isMeshVPNSocket reports whether a socket is a mesh/VPN tunnel rather than a generic internet listener.
+func isMeshVPNSocket(socket models.ListeningSocket) bool {
+	if normalizeProtocol(socket.Protocol) != "udp" {
+		return false
+	}
+	if socket.Port == 41641 || socket.Port == 51820 {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSuffix(strings.TrimSpace(socket.Process), ".service")) {
+	case "tailscaled", "tailscale", "wireguard", "wireguard-go", "boringtun", "wg", "wg-quick":
+		return true
+	}
+	return false
+}
+
 // graphSocketBindsService reports whether a socket plausibly belongs to the named service.
 func graphSocketBindsService(socket models.ListeningSocket, service string) bool {
 	service = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(service), ".service"))
@@ -511,7 +526,32 @@ func graphSocketBindsService(socket models.ListeningSocket, service string) bool
 	if process != "" && process == service {
 		return true
 	}
+	if meshServiceBindsSocket(socket, service) {
+		return true
+	}
 	return strings.EqualFold(strings.TrimSpace(socket.ContainerName), service)
+}
+
+// meshServiceBindsSocket lets mesh/VPN packages own their tunnel socket despite a differing process name.
+func meshServiceBindsSocket(socket models.ListeningSocket, service string) bool {
+	if normalizeProtocol(socket.Protocol) != "udp" {
+		return false
+	}
+	process := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(socket.Process), ".service"))
+	if service == "tailscale" || strings.HasPrefix(service, "tailscale-") {
+		if process == "tailscaled" || process == "tailscale" {
+			return true
+		}
+		return socket.Port == 41641
+	}
+	if service == "wireguard" || strings.HasPrefix(service, "wireguard-") || service == "wg" || service == "wg-quick" || service == "boringtun" {
+		switch process {
+		case "wireguard", "wireguard-go", "wg", "wg-quick", "boringtun":
+			return true
+		}
+		return socket.Port == 51820
+	}
+	return false
 }
 
 func graphSlug(value string) string {
@@ -756,10 +796,23 @@ func graphSeverity(score int, activeIntrusion, kevExposed, criticalToxic bool) m
 }
 
 func (b *graphBuilder) lowestExposedSocket() (models.ListeningSocket, bool) {
-	if len(b.exposed) == 0 {
-		return models.ListeningSocket{}, false
+	for _, socket := range b.exposed {
+		if isMeshVPNSocket(socket) {
+			continue
+		}
+		return socket, true
 	}
-	return b.exposed[0], true
+	return models.ListeningSocket{}, false
+}
+
+// hasGenericInternetExposure reports whether any exposed socket is a real public listener (not just a mesh/VPN tunnel).
+func (b *graphBuilder) hasGenericInternetExposure() bool {
+	for _, socket := range b.exposed {
+		if !isMeshVPNSocket(socket) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *graphBuilder) entrySocketForPort(port int) (models.ListeningSocket, bool) {
@@ -811,6 +864,19 @@ func (b *graphBuilder) publicSocketForFinding(finding models.Finding, service st
 	}
 	if socket, ok := b.exposedSocketForContainer(service); ok {
 		return socket, true
+	}
+	if socket, ok := b.meshSocketForService(service); ok {
+		return socket, true
+	}
+	return models.ListeningSocket{}, false
+}
+
+// meshSocketForService binds a mesh/VPN package CVE to its own exposed tunnel socket.
+func (b *graphBuilder) meshSocketForService(service string) (models.ListeningSocket, bool) {
+	for _, socket := range b.exposed {
+		if isMeshVPNSocket(socket) && graphSocketBindsService(socket, service) {
+			return socket, true
+		}
 	}
 	return models.ListeningSocket{}, false
 }
@@ -1024,7 +1090,7 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			}
 		}
 		severity := graphHighestSeverity(findings, nil)
-		if !exposed && !(b.internetExposed() && (kev || epss >= 0.20 || models.SeverityRank(severity) >= models.SeverityRank(models.SeverityHigh))) {
+		if !exposed && !(b.hasGenericInternetExposure() && (kev || epss >= 0.20 || models.SeverityRank(severity) >= models.SeverityRank(models.SeverityHigh))) {
 			continue
 		}
 		directSocket := entry.Port > 0
@@ -1093,16 +1159,17 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			b.appendRuntimeSignals(parts, packageID, signals)
 		}
 
+		internetExposure := directSocket || b.hasGenericInternetExposure()
 		score := graphScore(graphScoreInput{
 			Severity:        severity,
-			InternetExposed: b.internetExposed(),
+			InternetExposed: internetExposure,
 			KEV:             kev,
 			EPSS:            epss,
 			Runtime:         len(signals) > 0,
 			RootPrivileged:  b.hostRootPrivileged(),
 			MissingDefense:  b.missingDefenses(),
 		})
-		pathSeverity := graphSeverity(score, false, kev && b.internetExposed(), hasToxic && severity == models.SeverityCritical)
+		pathSeverity := graphSeverity(score, false, kev && internetExposure, hasToxic && severity == models.SeverityCritical)
 		title := fmt.Sprintf("Internet-exposed %s is vulnerable to %s", service, cappedJoin(cves, 3))
 		if len(cves) > 1 {
 			title = fmt.Sprintf("Internet-exposed %s has %d known vulnerabilities", service, len(cves))

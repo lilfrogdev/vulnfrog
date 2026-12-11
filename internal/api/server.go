@@ -49,6 +49,7 @@ type Options struct {
 	OfflineBundlePath       string
 	EPSSSpikeThreshold      float64
 	AdvisoryRefreshInterval time.Duration
+	LogRetentionDays        int
 }
 
 type Server struct {
@@ -74,6 +75,7 @@ type Server struct {
 	offlineBundlePath       string
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
+	logRetentionDays        int
 	reevalLocksMu           sync.Mutex
 	reevalLocks             map[string]chan struct{}
 	hostWriteLocks          [64]chan struct{}
@@ -125,6 +127,7 @@ func NewServer(opts Options) *Server {
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
 		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
 		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
+		logRetentionDays:        max(opts.LogRetentionDays, 0),
 	}
 	if s.epssSpikeThreshold <= 0 {
 		s.epssSpikeThreshold = 0.20
@@ -375,13 +378,14 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"oauth":   "/.well-known/oauth-authorization-server",
 	}
 	response := map[string]any{
-		"name":         "vulnfrog-server",
-		"version":      version.Version,
-		"mode":         "headless",
-		"fips_build":   version.IsFIPS(),
-		"endpoints":    endpoints,
-		"docs":         "https://github.com/lilfrogdev/vulnfrog",
-		"oidc_enabled": s.oidc != nil,
+		"name":               "vulnfrog-server",
+		"version":            version.Version,
+		"mode":               "headless",
+		"fips_build":         version.IsFIPS(),
+		"endpoints":          endpoints,
+		"docs":               "https://github.com/lilfrogdev/vulnfrog",
+		"oidc_enabled":       s.oidc != nil,
+		"log_retention_days": s.logRetentionDays,
 	}
 	if s.oidc != nil {
 		endpoints["oidc_login"] = "/auth/oidc/login"

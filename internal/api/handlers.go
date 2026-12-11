@@ -51,14 +51,15 @@ type HostDetailResponse struct {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	response := map[string]any{
-		"status":       "ok",
-		"version":      version.Version,
-		"mode":         "headless",
-		"demo_mode":    s.demoMode,
-		"fips_build":   version.IsFIPS(),
-		"airgap_mode":  s.airgapMode,
-		"log_driver":   s.logDriver(),
-		"oidc_enabled": s.oidc != nil,
+		"status":             "ok",
+		"version":            version.Version,
+		"mode":               "headless",
+		"demo_mode":          s.demoMode,
+		"fips_build":         version.IsFIPS(),
+		"airgap_mode":        s.airgapMode,
+		"log_driver":         s.logDriver(),
+		"oidc_enabled":       s.oidc != nil,
+		"log_retention_days": s.logRetentionDays,
 	}
 	if s.oidc != nil {
 		response["oidc_display_name"] = s.oidc.DisplayName()

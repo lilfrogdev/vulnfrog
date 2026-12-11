@@ -93,7 +93,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
 	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
-	logRetentionDays := fs.Int("log-retention-days", 0, "security log retention period in days")
+	logRetentionDays := fs.Int("log-retention-days", 0, "security log and history retention in days (0 = keep forever)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -118,6 +118,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["log-retention-days"] && *logRetentionDays < 0 {
+		log.Printf("invalid --log-retention-days %d (must be >= 0; 0 keeps forever)", *logRetentionDays)
+		return 2
+	}
 	if set["listen"] {
 		cfg.ListenAddr = *listen
 	}
@@ -150,6 +154,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 	if set["log-retention-days"] {
 		cfg.LogStore.RetentionDays = *logRetentionDays
+	}
+	if cfg.LogStore.RetentionDays < 0 {
+		log.Printf("invalid log_store.retention_days %d (must be >= 0; 0 keeps forever)", cfg.LogStore.RetentionDays)
+		return 2
 	}
 
 	var oidcClient *auth.OIDCClient
@@ -309,6 +317,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Wakeups:                 wakeupDispatcher,
 		RateLimit:               hubRateLimitConfig(cfg.RateLimit),
 		OIDC:                    oidcClient,
+		LogRetentionDays:        cfg.LogStore.RetentionDays,
 	})
 
 	srv := &http.Server{
@@ -325,7 +334,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
 		go runAuthArtifactPruner(ctx, st)
 		if cfg.LogStore.RetentionDays > 0 {
-			go runLogPruner(ctx, ls, cfg.LogStore.RetentionDays)
+			go runRetentionPruner(ctx, st, ls, cfg.LogStore.RetentionDays)
 		}
 		if cfg.AdvisoryRefreshInterval > 0 && ((!cfg.AirgapMode && cfg.EnableOSV) || cfg.OfflineBundlePath != "") {
 			go apiSrv.RunAdvisoryReevalLoop(ctx)
@@ -1220,7 +1229,14 @@ func defaultLogDir(dbPath string) string {
 	return filepath.Join(filepath.Dir(trimmed), "logs")
 }
 
-func runLogPruner(ctx context.Context, ls logstore.LogStore, retentionDays int) {
+func runRetentionPruner(ctx context.Context, st store.Store, ls logstore.LogStore, retentionDays int) {
+	if retentionDays <= 0 {
+		return
+	}
+	// Prune immediately so frequently restarted servers still clean up.
+	if ctx.Err() == nil {
+		runRetentionPruneOnce(ctx, st, ls, retentionDays, time.Now().UTC())
+	}
 	ticker := time.NewTicker(logPruneInterval)
 	defer ticker.Stop()
 	for {
@@ -1228,11 +1244,27 @@ func runLogPruner(ctx context.Context, ls logstore.LogStore, retentionDays int) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if pruned, err := ls.Prune(ctx, retentionDays); err != nil {
-				log.Printf("prune logs: %v", err)
-			} else if pruned > 0 {
-				log.Printf("pruned %d expired log partition(s)", pruned)
-			}
+			runRetentionPruneOnce(ctx, st, ls, retentionDays, time.Now().UTC())
+		}
+	}
+}
+
+func runRetentionPruneOnce(ctx context.Context, st store.Store, ls logstore.LogStore, retentionDays int, now time.Time) {
+	if retentionDays <= 0 {
+		return
+	}
+	if ls != nil {
+		if pruned, err := ls.Prune(ctx, retentionDays); err != nil {
+			log.Printf("prune logs: %v", err)
+		} else if pruned > 0 {
+			log.Printf("pruned %d expired log partition(s)", pruned)
+		}
+	}
+	if st != nil {
+		if pruned, err := st.PruneExpiredHistory(ctx, retentionDays, now); err != nil {
+			log.Printf("prune history: %v", err)
+		} else if pruned > 0 {
+			log.Printf("pruned %d expired history record(s)", pruned)
 		}
 	}
 }

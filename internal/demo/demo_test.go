@@ -832,9 +832,14 @@ func TestSeedMaterializesInventoryPostureAndTriage(t *testing.T) {
 
 func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	original := version.Version
-	version.Version = "0.11.0"
 	t.Cleanup(func() { version.Version = original })
 
+	version.Version = "0.11.1"
+	if got := demoDriftedAgentVersion(); got != "0.11.0" {
+		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.11.0", got)
+	}
+
+	version.Version = "0.11.0"
 	if got := demoDriftedAgentVersion(); got != "0.10.3" {
 		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.10.3", got)
 	}

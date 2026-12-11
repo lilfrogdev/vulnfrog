@@ -345,7 +345,7 @@ steps.
 
 | Prompt | Use | Arguments |
 | --- | --- | --- |
-| `onboard_workspace` | Six-question onboarding interview modeling Operator Workstation → Server Host → Remote Linux Hosts | `workspace?` |
+| `onboard_workspace` | Seven-question onboarding interview modeling Operator Workstation → Server Host → Remote Linux Hosts | `workspace?` |
 | `add_server` | Guided remote Linux host enrollment with `/install.sh` flags, `--tag`, and `PAIR-XXXX` approval | `hostname?`, `tags?`, `enable_ebpf?`, `enable_logs?` |
 | `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`), then test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, exposure, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |

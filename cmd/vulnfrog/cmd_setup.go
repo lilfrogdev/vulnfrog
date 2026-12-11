@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -19,17 +20,18 @@ import (
 )
 
 type setupOptions struct {
-	Mode           string
-	NonInteractive bool
-	Dir            string
-	BaseURL        string
-	Listen         string
-	DBPath         string
-	Email          string
-	Password       string
-	AlertSeverity  string
-	Systemd        bool
-	Force          bool
+	Mode             string
+	NonInteractive   bool
+	Dir              string
+	BaseURL          string
+	Listen           string
+	DBPath           string
+	Email            string
+	Password         string
+	AlertSeverity    string
+	LogRetentionDays int
+	Systemd          bool
+	Force            bool
 }
 
 type setupResult struct {
@@ -37,6 +39,7 @@ type setupResult struct {
 	Dir                  string   `json:"dir"`
 	BaseURL              string   `json:"base_url"`
 	DefaultAlertSeverity string   `json:"default_alert_severity"`
+	LogRetentionDays     int      `json:"log_retention_days"`
 	Files                []string `json:"files"`
 	NextSteps            []string `json:"next_steps"`
 }
@@ -52,6 +55,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	email := p.fs.String("email", "", "bootstrap admin email")
 	password := p.fs.String("password", "", "bootstrap admin password")
 	alertSeverity := p.fs.String("alert-severity", "", "default alert severity threshold for alerts and wakeups: critical, high, medium, or low")
+	logRetentionDays := p.fs.Int("log-retention-days", 30, "security log and history retention in days (0 = keep forever)")
 	systemd := p.fs.Bool("systemd", false, "local mode: also write vulnfrog-server.service")
 	force := p.fs.Bool("force", false, "overwrite existing files")
 	pos, code, ok := p.parse(args)
@@ -63,17 +67,21 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	}
 
 	opts := setupOptions{
-		Mode:           strings.ToLower(strings.TrimSpace(*mode)),
-		NonInteractive: *nonInteractive,
-		Dir:            strings.TrimSpace(*dir),
-		BaseURL:        strings.TrimSpace(*baseURL),
-		Listen:         strings.TrimSpace(*listen),
-		DBPath:         strings.TrimSpace(*dbPath),
-		Email:          strings.TrimSpace(*email),
-		Password:       *password,
-		AlertSeverity:  strings.ToLower(strings.TrimSpace(*alertSeverity)),
-		Systemd:        *systemd,
-		Force:          *force,
+		Mode:             strings.ToLower(strings.TrimSpace(*mode)),
+		NonInteractive:   *nonInteractive,
+		Dir:              strings.TrimSpace(*dir),
+		BaseURL:          strings.TrimSpace(*baseURL),
+		Listen:           strings.TrimSpace(*listen),
+		DBPath:           strings.TrimSpace(*dbPath),
+		Email:            strings.TrimSpace(*email),
+		Password:         *password,
+		AlertSeverity:    strings.ToLower(strings.TrimSpace(*alertSeverity)),
+		LogRetentionDays: *logRetentionDays,
+		Systemd:          *systemd,
+		Force:            *force,
+	}
+	if *logRetentionDays < 0 {
+		return a.usagef("invalid --log-retention-days %d (must be >= 0; 0 keeps forever)", *logRetentionDays)
 	}
 	if opts.Mode != "" && !validSetupMode(opts.Mode) {
 		return a.usagef("invalid --mode %q (use local, remote, or docker)", *mode)
@@ -122,7 +130,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		return a.errf("generate session secret: %v", err)
 	}
 
-	result := setupResult{Mode: opts.Mode, Dir: opts.Dir, BaseURL: opts.BaseURL, DefaultAlertSeverity: opts.AlertSeverity}
+	result := setupResult{Mode: opts.Mode, Dir: opts.Dir, BaseURL: opts.BaseURL, DefaultAlertSeverity: opts.AlertSeverity, LogRetentionDays: opts.LogRetentionDays}
 	sessionYAML, err := renderSetupServerYAML(opts, secret)
 	if err != nil {
 		return a.errf("render %s: %v", serverPath, err)
@@ -308,6 +316,22 @@ func (a *cliApp) setupWizard(opts *setupOptions, g globalFlags) error {
 		}
 	}
 
+	defRetention := strconv.Itoa(opts.LogRetentionDays)
+	for {
+		value, err = ask("Log & history retention in days (14=small VPS, 30=default, 90=SOC2, 365=FedRAMP, 0=keep forever)", defRetention)
+		if err != nil {
+			return err
+		}
+		days, convErr := strconv.Atoi(strings.TrimSpace(value))
+		if convErr == nil && days >= 0 {
+			opts.LogRetentionDays = days
+			break
+		}
+		if _, err := fmt.Fprintf(out, "  invalid retention %q; enter an integer >= 0 (0 keeps forever)\n", value); err != nil {
+			return err
+		}
+	}
+
 	if opts.Mode == "local" {
 		def := "N"
 		if opts.Systemd {
@@ -336,11 +360,16 @@ type setupServerYAML struct {
 }
 
 type setupServerSection struct {
-	ListenAddr    string `yaml:"listen_addr"`
-	BaseURL       string `yaml:"base_url"`
-	DBPath        string `yaml:"db_path"`
-	SessionSecret string `yaml:"session_secret"`
-	CookieSecure  bool   `yaml:"cookie_secure"`
+	ListenAddr    string               `yaml:"listen_addr"`
+	BaseURL       string               `yaml:"base_url"`
+	DBPath        string               `yaml:"db_path"`
+	SessionSecret string               `yaml:"session_secret"`
+	CookieSecure  bool                 `yaml:"cookie_secure"`
+	LogStore      setupLogStoreSection `yaml:"log_store"`
+}
+
+type setupLogStoreSection struct {
+	RetentionDays int `yaml:"retention_days"`
 }
 
 type setupDeclarativeSection struct {
@@ -364,6 +393,7 @@ func renderSetupServerYAML(opts setupOptions, secret string) (string, error) {
 		DBPath:        opts.DBPath,
 		SessionSecret: secret,
 		CookieSecure:  strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://"),
+		LogStore:      setupLogStoreSection{RetentionDays: opts.LogRetentionDays},
 	}}
 	if opts.AlertSeverity != "" {
 		doc.Declarative = &setupDeclarativeSection{
@@ -445,7 +475,7 @@ func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs
 
 func (a *cliApp) setupRemote(opts setupOptions, g globalFlags, secret string, result setupResult) int {
 	composePath := filepath.Join(opts.Dir, "docker-compose.yml")
-	if err := writeSetupFile(composePath, remoteComposeFile(opts.BaseURL), 0o644); err != nil {
+	if err := writeSetupFile(composePath, remoteComposeFile(opts.BaseURL, opts.LogRetentionDays), 0o644); err != nil {
 		return a.errf("write %s: %v", composePath, err)
 	}
 	unitPath := filepath.Join(opts.Dir, "vulnfrog-server.service")
@@ -559,6 +589,7 @@ func printSetupSummary(w io.Writer, result setupResult) {
 	fmt.Fprintf(w, "  directory: %s\n", result.Dir)
 	fmt.Fprintf(w, "  base URL:  %s\n", result.BaseURL)
 	fmt.Fprintf(w, "  Default alert severity: %s\n", orDash(result.DefaultAlertSeverity))
+	fmt.Fprintf(w, "  Log retention: %s\n", formatSetupRetention(result.LogRetentionDays))
 	fmt.Fprintln(w, "  files:")
 	for _, file := range result.Files {
 		fmt.Fprintf(w, "    - %s\n", file)
@@ -571,8 +602,18 @@ func printSetupSummary(w io.Writer, result setupResult) {
 	fmt.Fprintln(w)
 }
 
+func formatSetupRetention(days int) string {
+	if days <= 0 {
+		return "unlimited (keep forever)"
+	}
+	return fmt.Sprintf("%d days", days)
+}
+
 func setupEnvFile(opts setupOptions, secret string) string {
 	cookieSecure := strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://")
+	if opts.Mode == "remote" {
+		return fmt.Sprintf("VULNFROG_SESSION_SECRET=%s\nVULNFROG_BASE_URL=%s\nVULNFROG_COOKIE_SECURE=%t\nVULNFROG_LOG_RETENTION_DAYS=%d\n", secret, opts.BaseURL, cookieSecure, opts.LogRetentionDays)
+	}
 	return fmt.Sprintf("VULNFROG_SESSION_SECRET=%s\nVULNFROG_BASE_URL=%s\nVULNFROG_COOKIE_SECURE=%t\n", secret, opts.BaseURL, cookieSecure)
 }
 
@@ -737,7 +778,7 @@ WantedBy=multi-user.target
 `
 }
 
-func remoteComposeFile(baseURL string) string {
+func remoteComposeFile(baseURL string, logRetentionDays int) string {
 	return fmt.Sprintf(`services:
   vulnfrog:
     image: ghcr.io/lilfrogdev/vulnfrog:latest
@@ -753,6 +794,7 @@ func remoteComposeFile(baseURL string) string {
       VULNFROG_DB_PATH: "/data/vulnfrog.db"
       VULNFROG_SESSION_SECRET: "${VULNFROG_SESSION_SECRET:?set VULNFROG_SESSION_SECRET in .env}"
       VULNFROG_COOKIE_SECURE: "${VULNFROG_COOKIE_SECURE:-true}"
+      VULNFROG_LOG_RETENTION_DAYS: "${VULNFROG_LOG_RETENTION_DAYS:-%d}"
     read_only: true
     tmpfs:
       - /tmp
@@ -763,7 +805,7 @@ func remoteComposeFile(baseURL string) string {
 
 volumes:
   vulnfrog-data: {}
-`, baseURL)
+`, baseURL, logRetentionDays)
 }
 
 func dockerComposeFile() string {
