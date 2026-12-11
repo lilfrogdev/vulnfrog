@@ -487,7 +487,7 @@ func TestCompletionScripts(t *testing.T) {
 		if strings.TrimSpace(out) == "" {
 			t.Fatalf("%s completion is empty", shell)
 		}
-		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp-config", "unsuppress", "enroll", "approve", "oscal", "paths", "advisories"} {
+		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp", "mcp-config", "unsuppress", "enroll", "approve", "oscal", "paths", "advisories"} {
 			requireOnboardingContains(t, out, want)
 		}
 	}

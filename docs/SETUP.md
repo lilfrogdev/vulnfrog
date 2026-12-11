@@ -75,7 +75,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.11.1` | Install a specific release (default: latest stable) |
+| `--version v0.11.2` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -311,7 +311,8 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels |
 | `vulnfrog wakeup list\|create\|delete\|test\|history` | Manage OpenClaw, Hermes, and generic agent wakeups, including `--repeat-mode cooldown\|once` |
-| `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code> [--auth oauth\|api-key] [--write]` | Print a ready-to-paste MCP client config (OAuth 2.1 by default); `--write` updates file-backed client configs in place |
+| `vulnfrog mcp [--config FILE]` | Run the built-in stdio-to-HTTP MCP bridge for local MCP clients (auto-refreshing OAuth, zero `npx`) |
+| `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code> [--auth oauth\|api-key] [--transport auto\|http\|stdio] [--write]` | Print a ready-to-paste MCP client config (`t3-code` defaults to `stdio` for OAuth); `--write` updates file-backed client configs in place |
 | `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report with fleet CBOM/PQC readiness, fapolicyd compliance status, and host tags |
 
 Every read command accepts `--json` for scripting and agent use. Exports such as
@@ -528,7 +529,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.11.1 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.11.2 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 ```
@@ -561,9 +562,13 @@ https://vulnfrog.example.com/mcp
 ```
 
 OAuth 2.1 is the default; the client discovers the authorization server on first
-connect, so the config needs only the URL. Generate a ready-to-paste config, or let
-the CLI update the client config in place with `--write` (it detects the platform's
-config path, backs up the file, and preserves unrelated entries):
+connect, so the config needs only the URL. Both consent pages group requested
+permissions into **Read & Inventory**, **Operations & Triage**, and **Admin &
+Destructive** checkboxes; **Read-only** downscopes the token to `*:read`, and the
+server enforces a fail-closed intersection with workspace RBAC. Generate a
+ready-to-paste config, or let the CLI update the client config in place with
+`--write` (it detects the platform's config path, backs up the file, and preserves
+unrelated entries):
 
 ```bash
 vulnfrog mcp-config --client claude         # print OAuth 2.1 config (default)
@@ -572,9 +577,18 @@ vulnfrog mcp-config --write --client codex
 vulnfrog mcp-config --client opencode
 vulnfrog mcp-config --client antigravity
 vulnfrog mcp-config --client pi
-vulnfrog mcp-config --client t3-code
+vulnfrog mcp-config --client t3-code        # stdio bridge (default for t3-code)
+vulnfrog mcp-config --client t3-code --transport http
 vulnfrog mcp-config --client codex --auth api-key
 ```
+
+`vulnfrog mcp` bridges a local stdio MCP client to `<base_url>/mcp` over HTTPS
+with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh uses a cross-process lock, so
+concurrent agents never reuse a rotated refresh token and trigger revocation.
+`t3-code` defaults to `--transport stdio` (`command: "vulnfrog"`,
+`args: ["mcp"]`); sign in once with `vulnfrog login <server-url>`. The stdio
+transport is also available for `claude`, `codex`, `opencode`, `antigravity`, and
+`pi`, and `--transport http` selects direct Streamable HTTP OAuth or API keys.
 
 Claude Code:
 

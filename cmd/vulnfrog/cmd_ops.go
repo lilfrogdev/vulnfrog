@@ -849,6 +849,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	p := a.newParser("mcp-config", &g)
 	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi, t3-code)")
 	auth := p.fs.String("auth", "oauth", "authentication mode (oauth, api-key)")
+	transport := p.fs.String("transport", "auto", "MCP transport (auto, http, stdio)")
 	write := p.fs.Bool("write", false, "write the configuration to the client's config file")
 	pathFlag := p.fs.String("path", "", "target config path (overrides the client default)")
 	pos, code, ok := p.parse(args)
@@ -856,7 +857,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi|t3-code] [--auth oauth|api-key] [--write] [--path file]")
+		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi|t3-code] [--auth oauth|api-key] [--transport auto|http|stdio] [--write] [--path file]")
 	}
 	name := strings.ToLower(strings.TrimSpace(*client))
 	switch name {
@@ -876,6 +877,20 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stderr, "unknown auth mode %q (valid: oauth, api-key)\n", *auth)
 		return 2
 	}
+	transportMode := strings.ToLower(strings.TrimSpace(*transport))
+	switch transportMode {
+	case "auto", "http", "stdio":
+	default:
+		fmt.Fprintf(a.stderr, "unknown transport %q (valid: auto, http, stdio)\n", *transport)
+		return 2
+	}
+	effectiveTransport := transportMode
+	if transportMode == "auto" {
+		effectiveTransport = "http"
+		if name == "t3-code" && authMode == "oauth" {
+			effectiveTransport = "stdio"
+		}
+	}
 
 	serverURL := "https://vulnfrog.example.com"
 	apiKey := "YOUR_API_KEY"
@@ -894,22 +909,24 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 			apiKey = strings.TrimSpace(cfg.APIKey)
 		}
 	}
-	mcpURL := strings.TrimRight(serverURL, "/") + "/mcp"
-	snippet, err := opsMCPConfigSnippet(name, mcpURL, apiKey, authMode)
+	serverURL = strings.TrimRight(serverURL, "/")
+	mcpURL := serverURL + "/mcp"
+	snippet, err := opsMCPConfigSnippet(name, serverURL, mcpURL, apiKey, authMode, effectiveTransport)
 	if err != nil {
 		return a.errf("encode mcp config: %v", err)
 	}
 
 	if *write {
-		return a.opsWriteMCPConfig(name, authMode, strings.TrimSpace(*pathFlag), mcpURL, apiKey, snippet, g)
+		return a.opsWriteMCPConfig(name, authMode, strings.TrimSpace(*pathFlag), serverURL, mcpURL, apiKey, snippet, effectiveTransport, g)
 	}
 
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, map[string]any{
-			"client":  name,
-			"auth":    authMode,
-			"mcp_url": mcpURL,
-			"snippet": snippet,
+			"client":    name,
+			"auth":      authMode,
+			"transport": effectiveTransport,
+			"mcp_url":   mcpURL,
+			"snippet":   snippet,
 		}); err != nil {
 			return a.errf("encode mcp config: %v", err)
 		}
@@ -917,7 +934,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	}
 
 	fmt.Fprintf(a.stdout, "%s MCP configuration\n", opsMCPClientTitle(name))
-	hint := opsMCPConfigHint(name, authMode)
+	hint := opsMCPConfigHint(name, authMode, effectiveTransport)
 	if hint != "" {
 		fmt.Fprintf(a.stdout, "Config: %s\n", hint)
 	}
@@ -948,9 +965,15 @@ func opsMCPClientTitle(name string) string {
 	}
 }
 
-func opsMCPConfigHint(name, authMode string) string {
+func opsMCPConfigHint(name, authMode, transport string) string {
 	switch name {
 	case "claude":
+		if transport == "stdio" {
+			if authMode == "api-key" {
+				return "run this command in your shell (VULNFROG_API_KEY must be exported)"
+			}
+			return "run 'vulnfrog login <server-url>' once, then run this command in your shell"
+		}
 		if authMode == "api-key" {
 			return "run this command in your shell (VULNFROG_API_KEY must be exported)"
 		}
@@ -964,6 +987,12 @@ func opsMCPConfigHint(name, authMode string) string {
 	case "pi":
 		return "pi MCP client configuration (if using Pi inside T3 Code, use --client t3-code)"
 	case "t3-code":
+		if transport == "stdio" {
+			if authMode == "api-key" {
+				return "T3 Code Settings -> MCP Servers, or call t3_mcp_server_update with ${VULNFROG_API_KEY} (do not edit settings.json directly)"
+			}
+			return "run 'vulnfrog login <server-url>' once, then add in T3 Code Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (native stdio bridge, zero npx, auto-refreshing OAuth)"
+		}
 		if authMode == "api-key" {
 			return "T3 Code Settings -> MCP Servers, or call t3_mcp_server_update with ${VULNFROG_API_KEY} / secretRef (do not edit settings.json directly)"
 		}
@@ -973,9 +1002,53 @@ func opsMCPConfigHint(name, authMode string) string {
 	}
 }
 
-func opsMCPConfigSnippet(name, mcpURL, apiKey, authMode string) (string, error) {
+func opsMCPConfigSnippet(name, serverURL, mcpURL, apiKey, authMode, transport string) (string, error) {
 	bearer := "Bearer " + apiKey
 	apiKeyMode := authMode == "api-key"
+	if transport == "stdio" {
+		switch name {
+		case "t3-code":
+			server := map[string]any{
+				"enabled": true,
+				"command": "vulnfrog",
+				"args":    []string{"mcp"},
+			}
+			if apiKeyMode {
+				server["env"] = map[string]string{
+					"VULNFROG_URL":     serverURL,
+					"VULNFROG_API_KEY": "${VULNFROG_API_KEY}",
+				}
+			}
+			return opsJSONSnippet(map[string]any{"name": "vulnfrog", "server": server})
+		case "claude":
+			if !apiKeyMode {
+				return "claude mcp add --transport stdio vulnfrog -- vulnfrog mcp", nil
+			}
+			return fmt.Sprintf("claude mcp add --transport stdio vulnfrog -e VULNFROG_URL=%s -e \"VULNFROG_API_KEY=$VULNFROG_API_KEY\" -- vulnfrog mcp", opsShellQuote(serverURL)), nil
+		case "codex":
+			if !apiKeyMode {
+				return "[mcp_servers.vulnfrog]\ncommand = \"vulnfrog\"\nargs = [\"mcp\"]", nil
+			}
+			return fmt.Sprintf("[mcp_servers.vulnfrog]\ncommand = \"vulnfrog\"\nargs = [\"mcp\"]\nenv = { VULNFROG_URL = %q }\nenv_vars = [\"VULNFROG_API_KEY\"]", serverURL), nil
+		case "opencode":
+			server := map[string]any{"type": "local", "command": []string{"vulnfrog", "mcp"}, "enabled": true}
+			if apiKeyMode {
+				server["environment"] = map[string]string{"VULNFROG_URL": serverURL, "VULNFROG_API_KEY": apiKey}
+			}
+			return opsJSONSnippet(map[string]any{
+				"$schema": "https://opencode.ai/config.json",
+				"mcp":     map[string]any{"vulnfrog": server},
+			})
+		case "antigravity", "pi":
+			server := map[string]any{"command": "vulnfrog", "args": []string{"mcp"}}
+			if apiKeyMode {
+				server["env"] = map[string]string{"VULNFROG_URL": serverURL, "VULNFROG_API_KEY": apiKey}
+			}
+			return opsJSONSnippet(map[string]any{"mcpServers": map[string]any{"vulnfrog": server}})
+		default:
+			return "", nil
+		}
+	}
 	switch name {
 	case "claude":
 		if !apiKeyMode {
@@ -1099,8 +1172,34 @@ func opsExpandHome(path string) (string, error) {
 	return filepath.Join(home, path[2:]), nil
 }
 
-func opsMCPJSONEntry(name, mcpURL, apiKey, authMode string) map[string]any {
+func opsMCPJSONEntry(name, serverURL, mcpURL, apiKey, authMode, transport string) map[string]any {
 	entry := map[string]any{}
+	apiKeyMode := authMode == "api-key"
+	if transport == "stdio" {
+		switch name {
+		case "claude":
+			entry["type"] = "stdio"
+			entry["command"] = "vulnfrog"
+			entry["args"] = []string{"mcp"}
+			if apiKeyMode {
+				entry["env"] = map[string]string{"VULNFROG_URL": serverURL, "VULNFROG_API_KEY": apiKey}
+			}
+		case "opencode":
+			entry["type"] = "local"
+			entry["command"] = []string{"vulnfrog", "mcp"}
+			entry["enabled"] = true
+			if apiKeyMode {
+				entry["environment"] = map[string]string{"VULNFROG_URL": serverURL, "VULNFROG_API_KEY": apiKey}
+			}
+		default:
+			entry["command"] = "vulnfrog"
+			entry["args"] = []string{"mcp"}
+			if apiKeyMode {
+				entry["env"] = map[string]string{"VULNFROG_URL": serverURL, "VULNFROG_API_KEY": apiKey}
+			}
+		}
+		return entry
+	}
 	switch name {
 	case "claude":
 		entry["type"] = "http"
@@ -1114,7 +1213,7 @@ func opsMCPJSONEntry(name, mcpURL, apiKey, authMode string) map[string]any {
 	default:
 		entry["url"] = mcpURL
 	}
-	if authMode == "api-key" {
+	if apiKeyMode {
 		entry["headers"] = map[string]string{"Authorization": "Bearer " + apiKey}
 	}
 	return entry
@@ -1130,7 +1229,7 @@ func isCodexVulnfrogHeader(line string) bool {
 	}
 	inner := strings.TrimSpace(s[1 : len(s)-1])
 	parts := strings.Split(inner, ".")
-	if len(parts) != 2 {
+	if len(parts) < 2 {
 		return false
 	}
 	left := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
@@ -1150,9 +1249,24 @@ func mergeCodexTOML(existing, block string) string {
 				replaced = true
 			}
 			i++
-			for i < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[i]), "[") {
-				i++
+			sectionEnd := i
+			for sectionEnd < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[sectionEnd]), "[") {
+				sectionEnd++
 			}
+			// Preserve comments/blanks immediately preceding the next unrelated table.
+			preserveStart := sectionEnd
+			if sectionEnd < len(lines) && !isCodexVulnfrogHeader(lines[sectionEnd]) {
+				for preserveStart > i {
+					trimmed := strings.TrimSpace(lines[preserveStart-1])
+					if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+						preserveStart--
+						continue
+					}
+					break
+				}
+			}
+			out = append(out, lines[preserveStart:sectionEnd]...)
+			i = sectionEnd
 			continue
 		}
 		out = append(out, lines[i])
@@ -1205,7 +1319,7 @@ func opsWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, mcpURL, apiKey, snippet string, g globalFlags) int {
+func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, g globalFlags) int {
 	if name == "t3-code" {
 		return a.errf("T3 Code manages MCP servers internally: add vulnfrog in T3 Code Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (do not edit settings.json directly)")
 	}
@@ -1258,7 +1372,7 @@ func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, mcpURL, apiKey,
 		} else {
 			servers = map[string]any{}
 		}
-		servers["vulnfrog"] = opsMCPJSONEntry(name, mcpURL, apiKey, authMode)
+		servers["vulnfrog"] = opsMCPJSONEntry(name, serverURL, mcpURL, apiKey, authMode, transport)
 		config[key] = servers
 		encoded, err := json.MarshalIndent(config, "", "  ")
 		if err != nil {
@@ -1282,6 +1396,7 @@ func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, mcpURL, apiKey,
 		if err := writeJSONOut(a.stdout, map[string]any{
 			"client":      name,
 			"auth":        authMode,
+			"transport":   transport,
 			"mcp_url":     mcpURL,
 			"path":        target,
 			"backup_path": backup,

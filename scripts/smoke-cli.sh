@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.11.1 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.11.2 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -21,7 +21,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.1 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.2 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -400,15 +400,50 @@ done
 for client in claude codex opencode antigravity pi t3-code; do
     OAUTH_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth oauth 2>&1)" \
         || fail "vulnfrog mcp-config --client ${client} --auth oauth failed"
-    printf '%s\n' "${OAUTH_CFG}" | grep -q '/mcp' || fail "mcp-config ${client} oauth output missing /mcp endpoint"
-    if printf '%s\n' "${OAUTH_CFG}" | grep -qi 'authorization'; then
-        fail "mcp-config ${client} --auth oauth leaked an Authorization header"
-    fi
-    if printf '%s\n' "${OAUTH_CFG}" | grep -Fq -- "${API_KEY}"; then
-        fail "mcp-config ${client} --auth oauth leaked the API key secret"
-    fi
-    if printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'YOUR_API_KEY' || printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'vfk_'; then
-        fail "mcp-config ${client} --auth oauth printed an API key placeholder/secret"
+    if [ "${client}" = "t3-code" ]; then
+        OAUTH_CFG_JSON="${OAUTH_CFG}" python3 - <<'PY' \
+            || fail "mcp-config t3-code oauth output does not use the stdio bridge"
+import json, os
+text = os.environ["OAUTH_CFG_JSON"]
+d = json.loads(text[text.index("{"):])
+server = d.get("server") or {}
+assert server.get("command") == "vulnfrog", server
+assert "mcp" in (server.get("args") or []), server
+PY
+        if printf '%s\n' "${OAUTH_CFG}" | grep -qi 'authorization'; then
+            fail "mcp-config ${client} --auth oauth leaked an Authorization header"
+        fi
+        if printf '%s\n' "${OAUTH_CFG}" | grep -Fq -- "${API_KEY}"; then
+            fail "mcp-config ${client} --auth oauth leaked the API key secret"
+        fi
+        if printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'YOUR_API_KEY' || printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'vfk_'; then
+            fail "mcp-config ${client} --auth oauth printed an API key placeholder/secret"
+        fi
+
+        T3_HTTP_CFG="$("$CLI_BIN" mcp-config --client t3-code --auth oauth --transport http 2>&1)" \
+            || fail "vulnfrog mcp-config --client t3-code --auth oauth --transport http failed"
+        printf '%s\n' "${T3_HTTP_CFG}" | grep -q '/mcp' \
+            || fail "mcp-config t3-code --transport http output missing /mcp endpoint"
+        if printf '%s\n' "${T3_HTTP_CFG}" | grep -qi 'authorization'; then
+            fail "mcp-config t3-code --transport http leaked an Authorization header"
+        fi
+        if printf '%s\n' "${T3_HTTP_CFG}" | grep -Fq -- "${API_KEY}"; then
+            fail "mcp-config t3-code --transport http leaked the API key secret"
+        fi
+        if printf '%s\n' "${T3_HTTP_CFG}" | grep -Fq 'YOUR_API_KEY' || printf '%s\n' "${T3_HTTP_CFG}" | grep -Fq 'vfk_'; then
+            fail "mcp-config t3-code --transport http printed an API key placeholder/secret"
+        fi
+    else
+        printf '%s\n' "${OAUTH_CFG}" | grep -q '/mcp' || fail "mcp-config ${client} oauth output missing /mcp endpoint"
+        if printf '%s\n' "${OAUTH_CFG}" | grep -qi 'authorization'; then
+            fail "mcp-config ${client} --auth oauth leaked an Authorization header"
+        fi
+        if printf '%s\n' "${OAUTH_CFG}" | grep -Fq -- "${API_KEY}"; then
+            fail "mcp-config ${client} --auth oauth leaked the API key secret"
+        fi
+        if printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'YOUR_API_KEY' || printf '%s\n' "${OAUTH_CFG}" | grep -Fq 'vfk_'; then
+            fail "mcp-config ${client} --auth oauth printed an API key placeholder/secret"
+        fi
     fi
 
     APIKEY_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth api-key 2>&1)" \
@@ -426,6 +461,30 @@ for client in claude codex opencode antigravity pi t3-code; do
             ;;
     esac
 done
+
+# --- v0.11.2 native `vulnfrog mcp` stdio bridge ----------------------------------------------
+MCP_STDIO_OUT="${WORK_DIR}/mcp-stdio.out"
+MCP_STDIO_ERR="${WORK_DIR}/mcp-stdio.err"
+if ! printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.11.2"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    | "$CLI_BIN" mcp --url "${BASE_URL}" --key "${API_KEY}" >"${MCP_STDIO_OUT}" 2>"${MCP_STDIO_ERR}"; then
+    cat "${MCP_STDIO_ERR}" >&2 || true
+    fail "vulnfrog mcp stdio bridge failed"
+fi
+python3 - "${MCP_STDIO_OUT}" <<'PY' || fail "vulnfrog mcp stdio bridge output invalid"
+import json, sys
+lines = [line for line in open(sys.argv[1], encoding="utf-8").read().splitlines() if line.strip()]
+assert len(lines) == 2, f"expected exactly 2 stdout lines, got {len(lines)}: {lines!r}"
+first = json.loads(lines[0])
+second = json.loads(lines[1])
+assert first.get("jsonrpc") == "2.0" and first.get("id") == 1, first
+assert "result" in first and "error" not in first, first
+assert second.get("jsonrpc") == "2.0" and second.get("id") == 2, second
+tools = (second.get("result") or {}).get("tools") or []
+assert len(tools) == 37, f"tools/list returned {len(tools)} tools, want 37"
+PY
 
 # --- v0.10.2 `mcp-config --write`: back up, preserve unrelated entries, never leak a secret ---
 cat >"${WORK_DIR}/mcp-test.json" <<'JSON'
@@ -463,6 +522,7 @@ for shell in bash zsh fish; do
     [ -n "${COMPLETION_OUT}" ] || fail "vulnfrog completion ${shell} produced no output"
     printf '%s\n' "${COMPLETION_OUT}" | grep -q 'doctor' || fail "completion ${shell} does not mention doctor"
     printf '%s\n' "${COMPLETION_OUT}" | grep -q 'server' || fail "completion ${shell} does not mention server"
+    printf '%s\n' "${COMPLETION_OUT}" | grep -qE "(^|[[:space:]'])mcp([[:space:]:']|$)" || fail "completion ${shell} does not mention mcp"
 done
 
 # --- v0.10.2 installer dry-run (no network, prints the release asset URL) --------------------
@@ -977,6 +1037,7 @@ read -r CODE_VERIFIER CODE_CHALLENGE <<<"${PKCE}"
 OAUTH_JAR="${WORK_DIR}/oauth-cookies.txt"
 AUTH_GET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -c "${OAUTH_JAR}" -b "${OAUTH_JAR}" -G "${BASE_URL}/oauth/authorize" \
+    -D "${WORK_DIR}/oauth-authorize-get.headers" \
     --data-urlencode "response_type=code" \
     --data-urlencode "client_id=${OAUTH_CLIENT_ID}" \
     --data-urlencode "redirect_uri=${OAUTH_REDIRECT_URI}" \
@@ -1014,6 +1075,10 @@ AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "password=vulnfrog-demo" \
     --data-urlencode "workspace_id=")" || fail "POST /oauth/authorize failed"
 [ "${AUTH_POST_CODE}" = "302" ] || fail "POST /oauth/authorize returned HTTP ${AUTH_POST_CODE}, want 302"
+for headers in "${WORK_DIR}/oauth-authorize-get.headers" "${WORK_DIR}/oauth-authorize-post.headers"; do
+    grep -Eqi "^content-security-policy:.*form-action 'self' http://127.0.0.1:43210" "${headers}" \
+        || fail "authorize response missing CSP form-action in ${headers}"
+done
 AUTH_CODE="$(python3 - "${WORK_DIR}/oauth-authorize-post.headers" <<'PY'
 import sys
 from urllib.parse import urlsplit, parse_qs

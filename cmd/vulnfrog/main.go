@@ -337,6 +337,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdAlert(cmdArgs, g)
 	case "wakeup":
 		return a.cmdWakeup(cmdArgs, g)
+	case "mcp":
+		return a.cmdMCP(cmdArgs, g)
 	case "mcp-config":
 		return a.cmdMCPConfig(cmdArgs, g)
 	case "report":
@@ -442,6 +444,7 @@ Commands:
                   (create, command, list, pending, approve, reject)
     alert         Manage alert channels and view alert history
     wakeup        Manage agent wakeups and view wakeup history
+    mcp           Run stdio MCP bridge for local MCP clients
     mcp-config    Print or write MCP client configuration
     report        Generate a fleet report
 

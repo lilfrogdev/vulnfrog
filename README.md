@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.11.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.11.2` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
@@ -20,6 +20,14 @@ Point your MCP client at the server, then let the agent do the onboarding:
 vulnfrog mcp-config --write --client claude --url https://vulnfrog.example.com
 # clients: claude, codex, opencode, antigravity, pi, t3-code
 ```
+
+`vulnfrog mcp` is a built-in stdio bridge: it relays a local stdio MCP client to
+`<server-url>/mcp` over HTTPS, keeps OAuth 2.1 tokens refreshed under a
+cross-process lock so concurrent agents never trigger refresh-token reuse
+revocation, and needs no `npx` or extra browser tabs. The `t3-code` config
+defaults to that transport (`command: "vulnfrog"`, `args: ["mcp"]`); sign in
+once with `vulnfrog login <server-url>`, or pass `--transport http` for direct
+Streamable HTTP OAuth or API keys.
 
 Ask the agent to run the **`onboard_workspace`** prompt. It walks through compliance
 baseline, `fapolicyd` policy, eBPF/logs/canaries, host tags, alert channels and
@@ -85,7 +93,9 @@ Demo mode is for local evaluation only; never expose it publicly.
   STIG baselines, `fapolicyd` allowlisting posture, a fleet cryptographic bill of
   materials with TLS/SSH post-quantum readiness, and OSCAL or POA&M exports.
 - **OIDC SSO, RBAC & Governance Audit.** OAuth 2.1 with PKCE and RFC 8628 device
-  flow, OIDC SSO for Okta, Entra ID, Google, Keycloak, and Authentik,
+  flow, fine-grained consent that groups permissions into Read & Inventory,
+  Operations & Triage, and Admin & Destructive with one-click Read-only
+  downscoping, OIDC SSO for Okta, Entra ID, Google, Keycloak, and Authentik,
   multi-workspace RBAC with custom roles, and an append-only audit log for every
   REST, MCP, and declarative write.
 - **Zero-Telemetry Lightweight Binaries.** Two static pure-Go FIPS 140-3 binaries,
@@ -120,7 +130,7 @@ Demo mode is for local evaluation only; never expose it publicly.
 | Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` |
 | Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` |
 | Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
-| MCP config | `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
+| MCP bridge | `vulnfrog mcp` (native stdio bridge) · `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
 
 Every read command accepts `--json`, and every fleet view accepts repeatable
 `--tag k=v` filters with AND semantics.

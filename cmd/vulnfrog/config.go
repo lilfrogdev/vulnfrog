@@ -1,13 +1,22 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	configLockWaitTimeout  = 20 * time.Second
+	configLockPollInterval = 25 * time.Millisecond
+	configLockStaleAge     = 45 * time.Second
 )
 
 type CLIConfig struct {
@@ -104,6 +113,57 @@ func saveConfigFile(path string, cfg CLIConfig) error {
 		return fmt.Errorf("replace config %s: %w", path, err)
 	}
 	return nil
+}
+
+func withConfigLock(configPath string, fn func() error) error {
+	lockPath := configPath + ".lock"
+	dir := filepath.Dir(lockPath)
+	if dir == "" {
+		dir = "."
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+
+	var rawNonce [16]byte
+	_, _ = rand.Read(rawNonce[:])
+	ownerToken := fmt.Sprintf("%s %d %s\n", hex.EncodeToString(rawNonce[:]), os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
+
+	deadline := time.Now().Add(configLockWaitTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString(ownerToken)
+			_ = f.Close()
+			defer removeOwnedLock(lockPath, ownerToken)
+			return fn()
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("acquire config lock %s: %w", lockPath, err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > configLockStaleAge {
+			if stale, readErr := os.ReadFile(lockPath); readErr == nil {
+				// Re-check content after stat so a newly created lock is not evicted.
+				if info2, statErr2 := os.Stat(lockPath); statErr2 == nil && time.Since(info2.ModTime()) > configLockStaleAge {
+					removeOwnedLock(lockPath, string(stale))
+				}
+			}
+			continue
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for config lock %s", lockPath)
+		}
+		time.Sleep(configLockPollInterval)
+	}
+}
+
+func removeOwnedLock(lockPath, expected string) {
+	if expected == "" {
+		return
+	}
+	if data, err := os.ReadFile(lockPath); err == nil && string(data) == expected {
+		_ = os.Remove(lockPath)
+	}
 }
 
 func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfig, error) {

@@ -1270,6 +1270,8 @@ func demoStaleLibraries() []models.StaleLibraryProcess {
 
 func demoDriftedAgentVersion() string {
 	switch version.Version {
+	case "0.11.2":
+		return "0.11.1"
 	case "0.11.1":
 		return "0.11.0"
 	case "0.11.0":
@@ -1283,7 +1285,7 @@ func demoDriftedAgentVersion() string {
 	case "0.10.0":
 		return "0.9.0"
 	default:
-		return "0.11.0"
+		return "0.11.1"
 	}
 }
 
