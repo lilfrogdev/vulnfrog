@@ -4,6 +4,11 @@ import (
 	"bytes"
 	"html/template"
 	"net/http"
+	"net/url"
+	"strings"
+	"unicode"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 const (
@@ -13,6 +18,8 @@ const (
 	tplOAuthInvite  = "oauth_invite"
 	tplOAuthMessage = "oauth_message"
 )
+
+const oauthStrictCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
 
 type oauthLoginView struct {
 	Title                string
@@ -27,15 +34,29 @@ type oauthLoginView struct {
 	DisablePasswordLogin bool
 }
 
+type oauthPermissionOption struct {
+	Value   string
+	Label   string
+	Checked bool
+}
+
+type oauthPermissionGroup struct {
+	Title       string
+	Permissions []oauthPermissionOption
+}
+
 type oauthConsentView struct {
-	Title        string
-	ClientName   string
-	Email        string
-	Scopes       string
-	Error        string
-	Workspaces   []oauthWorkspaceOption
-	HiddenFields []oauthHiddenField
-	CSRFToken    string
+	Title             string
+	ClientName        string
+	Email             string
+	Scopes            string
+	Error             string
+	Workspaces        []oauthWorkspaceOption
+	HiddenFields      []oauthHiddenField
+	CSRFToken         string
+	PermissionGroups  []oauthPermissionGroup
+	ShowReadOnly      bool
+	SelectedWorkspace string
 }
 
 type oauthDeviceView struct {
@@ -51,6 +72,9 @@ type oauthDeviceView struct {
 	OIDCDisplayName      string
 	OIDCLoginURL         string
 	DisablePasswordLogin bool
+	PermissionGroups     []oauthPermissionGroup
+	ShowReadOnly         bool
+	SelectedWorkspace    string
 }
 
 type oauthInviteView struct {
@@ -69,21 +93,129 @@ type oauthMessageView struct {
 	Detail  string
 }
 
+func oauthFormActionCSP(redirectURI string) string {
+	if redirectURI == "" || strings.IndexFunc(redirectURI, unicode.IsSpace) >= 0 {
+		return oauthStrictCSP
+	}
+	for _, r := range redirectURI {
+		if r < 0x20 || r == 0x7f || r == ';' {
+			return oauthStrictCSP
+		}
+	}
+	if !validOAuthRedirectURI(redirectURI) {
+		return oauthStrictCSP
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil || u.Scheme == "" || u.Fragment != "" || u.User != nil {
+		return oauthStrictCSP
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "http" || scheme == "https" {
+		if u.Host == "" {
+			return oauthStrictCSP
+		}
+		return oauthStrictCSP + " " + scheme + "://" + u.Host
+	}
+	return oauthStrictCSP + " " + scheme + ":"
+}
+
+type oauthPermissionGroupSpec struct {
+	Title       string
+	Permissions []oauthPermissionOption
+}
+
+var oauthPermissionGroupSpecs = []oauthPermissionGroupSpec{
+	{
+		Title: "Read & Inventory",
+		Permissions: []oauthPermissionOption{
+			{Value: models.PermHostsRead, Label: "View hosts & inventory"},
+			{Value: models.PermFindingsRead, Label: "View findings & attack paths"},
+			{Value: models.PermComplianceRead, Label: "View compliance & crypto posture"},
+			{Value: models.PermLogsRead, Label: "Query archived security logs"},
+			{Value: models.PermFIMRead, Label: "View file integrity status"},
+			{Value: models.PermRuntimeRead, Label: "View runtime sensor events"},
+			{Value: models.PermAlertsRead, Label: "View alert & wakeup channels"},
+			{Value: models.PermMembersRead, Label: "View workspaces, roles & members"},
+		},
+	},
+	{
+		Title: "Operations & Triage",
+		Permissions: []oauthPermissionOption{
+			{Value: models.PermHostsEnroll, Label: "Create enrollment tokens & approve pairings"},
+			{Value: models.PermFindingsSuppress, Label: "Suppress or unsuppress findings"},
+			{Value: models.PermAlertsWrite, Label: "Manage alert channels & wakeups"},
+			{Value: models.PermComplianceExport, Label: "Export compliance reports (POA&M / OSCAL)"},
+			{Value: models.PermCompliancePolicy, Label: "Update workspace policy & allowlists"},
+		},
+	},
+	{
+		Title: "Admin & Destructive",
+		Permissions: []oauthPermissionOption{
+			{Value: models.PermHostsDelete, Label: "Delete hosts"},
+			{Value: models.PermHostsMove, Label: "Move hosts between workspaces"},
+			{Value: models.PermKeysManage, Label: "Create & revoke API keys"},
+			{Value: models.PermMembersManage, Label: "Invite & manage workspace members"},
+			{Value: models.PermRolesManage, Label: "Create & edit RBAC roles"},
+			{Value: models.PermWorkspaceManage, Label: "Manage & delete workspaces"},
+		},
+	},
+}
+
+func oauthBuildPermissionGroups(perms []string) []oauthPermissionGroup {
+	allowed := make(map[string]struct{}, len(perms))
+	for _, p := range perms {
+		allowed[p] = struct{}{}
+	}
+	buckets := make([][]oauthPermissionOption, len(oauthPermissionGroupSpecs))
+	for i, spec := range oauthPermissionGroupSpecs {
+		for _, opt := range spec.Permissions {
+			if _, ok := allowed[opt.Value]; !ok {
+				continue
+			}
+			buckets[i] = append(buckets[i], opt)
+			delete(allowed, opt.Value)
+		}
+	}
+	for _, p := range perms {
+		if _, ok := allowed[p]; !ok {
+			continue
+		}
+		group := 1
+		if strings.HasSuffix(p, ":read") {
+			group = 0
+		}
+		buckets[group] = append(buckets[group], oauthPermissionOption{Value: p, Label: p})
+		delete(allowed, p)
+	}
+	out := make([]oauthPermissionGroup, 0, len(buckets))
+	for i, spec := range oauthPermissionGroupSpecs {
+		if len(buckets[i]) == 0 {
+			continue
+		}
+		out = append(out, oauthPermissionGroup{Title: spec.Title, Permissions: buckets[i]})
+	}
+	return out
+}
+
 func renderOAuthTemplate(w http.ResponseWriter, status int, name string, data any) {
+	renderOAuthTemplateWithCSP(w, status, name, data, oauthStrictCSP)
+}
+
+func renderOAuthTemplateWithCSP(w http.ResponseWriter, status int, name string, data any, csp string) {
 	var buf bytes.Buffer
 	if err := oauthTemplates.ExecuteTemplate(&buf, name, data); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to render page")
 		return
 	}
-	setOAuthHTMLHeaders(w)
+	setOAuthHTMLHeadersWithCSP(w, csp)
 	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())
 }
 
-func setOAuthHTMLHeaders(w http.ResponseWriter) {
+func setOAuthHTMLHeadersWithCSP(w http.ResponseWriter, csp string) {
 	header := w.Header()
 	header.Set("Content-Type", "text/html; charset=utf-8")
-	header.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+	header.Set("Content-Security-Policy", csp)
 	header.Set("X-Frame-Options", "DENY")
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Cache-Control", "no-store")
@@ -94,7 +226,7 @@ const oauthTemplateCSS = `<style>
 @media (prefers-color-scheme:dark){:root{--bg:#0b0d12;--card:#151922;--fg:#e5e7eb;--muted:#9ca3af;--border:#2a2f3a;--accent:#3b82f6;--accent-fg:#ffffff;--danger:#f87171;--danger-bg:#2a1416;--chip:#1e2538}}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
-.card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.card{width:100%;max-width:480px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 h1{font-size:20px;line-height:1.3;margin:0 0 8px}
 p{margin:0 0 16px}
 .muted{color:var(--muted);font-size:14px}
@@ -108,11 +240,17 @@ legend{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercas
 .choice{display:flex;align-items:center;gap:10px;font-weight:400;margin-bottom:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer}
 .choice input{accent-color:var(--accent)}
 .chip{display:inline-block;padding:3px 9px;border-radius:999px;background:var(--chip);color:var(--accent);font-size:13px;font-weight:600;word-break:break-word}
-.actions{display:flex;gap:10px;margin-top:20px}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
 button{flex:1;padding:11px 14px;border-radius:9px;border:1px solid transparent;font:inherit;font-weight:600;cursor:pointer}
 button.primary{background:var(--accent);color:var(--accent-fg)}
+button.secondary{background:transparent;border-color:var(--accent);color:var(--accent)}
 button.ghost{background:transparent;border-color:var(--border);color:inherit}
 button:hover{opacity:.92}
+.perm-group{margin:0 0 16px}
+.perm-list{display:flex;flex-direction:column;gap:6px}
+.perm-item{display:flex;align-items:flex-start;gap:8px;margin:0;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-weight:400;cursor:pointer}
+.perm-item input{margin-top:2px;accent-color:var(--accent)}
+.scope-token{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:6px;background:var(--bg);color:var(--muted);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-word}
 .btn-sso{display:block;width:100%;padding:11px 14px;border-radius:9px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
 .btn-sso:hover{opacity:.92}
 .divider{margin:18px 0;border:0;border-top:1px solid var(--border)}
@@ -165,12 +303,23 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     {{end}}<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <fieldset>
       <legend>Workspace</legend>
-      <label class="choice"><input type="radio" name="workspace_id" value="" checked> All my workspaces</label>
-      {{range .Workspaces}}<label class="choice"><input type="radio" name="workspace_id" value="{{.ID}}"> {{.Name}} <span class="muted">({{.Role}})</span></label>
+      <label class="choice"><input type="radio" name="workspace_id" value=""{{if eq .SelectedWorkspace ""}} checked{{end}}> All my workspaces</label>
+      {{range .Workspaces}}<label class="choice"><input type="radio" name="workspace_id" value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} checked{{end}}> {{.Name}} <span class="muted">({{.Role}})</span></label>
       {{end}}
     </fieldset>
+    <input type="hidden" name="perm_picker" value="1">
+    {{range .PermissionGroups}}
+    <fieldset class="perm-group">
+      <legend>{{.Title}}</legend>
+      <div class="perm-list">
+        {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
+        {{end}}
+      </div>
+    </fieldset>
+    {{end}}
     <div class="actions">
-      <button class="primary" type="submit" name="decision" value="approve">Approve</button>
+      <button class="primary" type="submit" name="decision" value="approve">Authorize selected</button>
+      {{if .ShowReadOnly}}<button class="secondary" type="submit" name="decision" value="approve_readonly">Read-only</button>{{end}}
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
   </form>
@@ -197,12 +346,30 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <label>Email<input type="email" name="email" value="{{.Email}}" required autocomplete="username"></label>
     <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
     {{end}}
-    {{if .Workspaces}}<label>Workspace<select name="workspace_id"><option value="">All my workspaces</option>{{range .Workspaces}}<option value="{{.ID}}">{{.Name}} ({{.Role}})</option>{{end}}</select></label>
+    {{if .Workspaces}}<label>Workspace<select name="workspace_id"><option value="">All my workspaces</option>{{range .Workspaces}}<option value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}</select></label>
     {{end}}
+    {{if and .LoggedIn .PermissionGroups}}
+    <input type="hidden" name="perm_picker" value="1">
+    {{range .PermissionGroups}}
+    <fieldset class="perm-group">
+      <legend>{{.Title}}</legend>
+      <div class="perm-list">
+        {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
+        {{end}}
+      </div>
+    </fieldset>
+    {{end}}
+    <div class="actions">
+      <button class="primary" type="submit" name="decision" value="approve">Authorize selected</button>
+      {{if .ShowReadOnly}}<button class="secondary" type="submit" name="decision" value="approve_readonly">Read-only</button>{{end}}
+      <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
+    </div>
+    {{else}}
     <div class="actions">
       <button class="primary" type="submit" name="decision" value="approve">Approve</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
+    {{end}}
   </form>
   {{end}}
 </main>

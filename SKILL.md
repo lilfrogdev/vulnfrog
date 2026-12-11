@@ -39,6 +39,17 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
+- **Fine-grained consent.** `/oauth/authorize` and `/oauth/device` group requested
+  permissions into **Read & Inventory**, **Operations & Triage**, and **Admin &
+  Destructive** checkboxes so an operator can downscope any token before
+  authorizing. A one-click **Read-only** choice restricts the token to `*:read`.
+  The server enforces a fail-closed intersection with workspace RBAC and the
+  requested scopes.
+- **Built-in stdio bridge.** `vulnfrog mcp` relays a local stdio MCP client to
+  `<server-url>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh
+  runs under a cross-process lock, so concurrent agents never reuse a rotated
+  refresh token and trigger revocation. No `npx`, no browser tab spam; sign in
+  once with `vulnfrog login <server-url>`.
 - **OIDC SSO (v0.10.3).** If the server has `server.oidc` enabled, the same
   consent and device pages also show a **Continue with \<DisplayName\>** button.
   SSO minted tokens use the same OAuth 2.1 flows, workspace pinning, and RBAC
@@ -67,7 +78,9 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   `triage_fleet` prompts when they match the task.
 
 Generate a ready-to-paste config with
-`vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi|t3-code`. OAuth 2.1
+`vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi|t3-code`.
+`t3-code` defaults to `--transport stdio` (`command: "vulnfrog"`, `args: ["mcp"]`);
+all clients accept `--transport http` for direct Streamable HTTP. OAuth 2.1
 configs need only the URL; add `--auth api-key` for a key/header config.
 
 Client setup:
@@ -93,17 +106,20 @@ Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
 }
 ```
 
-T3 Code (shared across Antigravity, Pi, OpenCode, Claude, and Codex sessions — register via **Settings -> MCP Servers** or call `t3_mcp_server_update` instead of editing provider-local config files or `settings.json`):
+T3 Code (shared across Antigravity, Pi, OpenCode, Claude, and Codex sessions — register via **Settings -> MCP Servers** or call `t3_mcp_server_update` instead of editing provider-local config files or `settings.json`; sign in once with `vulnfrog login <server-url>`):
 
 ```json
 {
   "name": "vulnfrog",
   "server": {
     "enabled": true,
-    "url": "https://vulnfrog.example.com/mcp"
+    "command": "vulnfrog",
+    "args": ["mcp"]
   }
 }
 ```
+
+For direct Streamable HTTP instead (`vulnfrog mcp-config --client t3-code --transport http`), set `"url": "https://vulnfrog.example.com/mcp"` in place of `command`/`args`.
 
 OpenCode (`opencode.json`):
 

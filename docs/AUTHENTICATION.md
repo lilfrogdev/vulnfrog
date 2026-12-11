@@ -59,6 +59,21 @@ registration, and runs an authorization-code flow with PKCE `S256`.
 - Revoked OAuth artifacts are pruned automatically; the server keeps a short
   revocation window so replay is rejected before cleanup.
 
+The consent page (`/oauth/authorize`) and device approval page (`/oauth/device`)
+group requested permissions into **Read & Inventory**, **Operations & Triage**,
+and **Admin & Destructive** checkboxes, so an operator can downscope any token
+before authorizing. A one-click **Read-only** approval restricts the token to
+`*:read` permissions. The server enforces a fail-closed intersection of the
+requested scopes, the selected permissions, and the user's workspace RBAC.
+
+For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
+to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1
+tokens under a cross-process lock, preventing refresh-token reuse revocation when
+several agents run concurrently, and avoids `npx` or extra browser tabs. Sign in
+once with `vulnfrog login <server-url>`; `vulnfrog mcp-config --client t3-code`
+defaults to this `stdio` transport, while `--transport http` selects direct
+Streamable HTTP OAuth or API keys.
+
 The CLI uses the same authorization server. `vulnfrog login <server-url>` opens the
 device flow, and the resulting token is saved to `~/.config/vulnfrog/config.yaml`
 with `0600` permissions. `vulnfrog logout` revokes tokens and clears saved

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -204,8 +205,11 @@ type hubClient struct {
 	refreshToken   string
 	tokenExpiresAt time.Time
 	workspace      string
+	configPath     string
 	onTokenRefresh func(access, refresh string, expiresAt time.Time) error
 	httpClient     *http.Client
+	mu             sync.Mutex
+	refreshMu      sync.Mutex
 }
 
 // maxResponseBytes caps response bodies to bound memory use on hostile servers.
@@ -241,6 +245,7 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 
 func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.Client) *hubClient {
 	c := newHubClient(cfg.ServerURL, cfg.APIKey, httpClient)
+	c.configPath = configPath
 	c.bearerToken = strings.TrimSpace(cfg.AccessToken)
 	c.refreshToken = strings.TrimSpace(cfg.RefreshToken)
 	c.workspace = strings.TrimSpace(cfg.Workspace)
@@ -264,33 +269,178 @@ func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.C
 	return c
 }
 
-func (c *hubClient) shouldRefresh() bool {
+func (c *hubClient) shouldRefreshWithin(window time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.refreshToken != "" && !c.tokenExpiresAt.IsZero() &&
-		time.Now().UTC().Add(2*time.Minute).After(c.tokenExpiresAt)
+		time.Now().UTC().Add(window).After(c.tokenExpiresAt)
+}
+
+func (c *hubClient) shouldRefresh() bool {
+	return c.shouldRefreshWithin(2 * time.Minute)
+}
+
+func (c *hubClient) hasRefreshToken() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.TrimSpace(c.refreshToken) != ""
+}
+
+func (c *hubClient) activeAuthToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bearerToken != "" {
+		return c.bearerToken
+	}
+	return c.apiKey
+}
+
+func (c *hubClient) authSnapshot() (baseURL, workspace, bearer, apiKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.baseURL, c.workspace, c.bearerToken, c.apiKey
+}
+
+func (c *hubClient) reloadFromConfig(explicitKey bool) bool {
+	if c.configPath == "" || explicitKey {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	diskCfg, err := loadConfigFile(c.configPath)
+	if err != nil {
+		return false
+	}
+	if diskCfg.ServerURL == "" || (c.baseURL != "" && diskCfg.ServerURL != c.baseURL) {
+		return false
+	}
+	if strings.TrimSpace(diskCfg.AccessToken) == "" && strings.TrimSpace(diskCfg.APIKey) == "" {
+		return false
+	}
+	c.baseURL = diskCfg.ServerURL
+	if diskCfg.APIKey != "" {
+		c.apiKey = diskCfg.APIKey
+	}
+	c.bearerToken = strings.TrimSpace(diskCfg.AccessToken)
+	if diskCfg.RefreshToken != "" {
+		c.refreshToken = strings.TrimSpace(diskCfg.RefreshToken)
+	}
+	if t, err := time.Parse(time.RFC3339, diskCfg.TokenExpiresAt); err == nil {
+		c.tokenExpiresAt = t.UTC()
+	}
+	if diskCfg.Workspace != "" && c.workspace == "" {
+		c.workspace = diskCfg.Workspace
+	}
+	return true
+}
+
+// tokenRotatedUsable reports whether a disk token is fresh enough to adopt instead of refreshing.
+func tokenRotatedUsable(expiresAt string, current time.Time) bool {
+	exp, err := time.Parse(time.RFC3339, strings.TrimSpace(expiresAt))
+	if err != nil {
+		return true
+	}
+	exp = exp.UTC()
+	if !exp.After(time.Now().UTC()) {
+		return false
+	}
+	return time.Now().UTC().Add(30*time.Second).Before(exp) || exp.After(current)
 }
 
 func (c *hubClient) refreshTokens(ctx context.Context) error {
-	if c.refreshToken == "" {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.mu.Lock()
+	oldAccess := c.bearerToken
+	oldRefresh := c.refreshToken
+	baseURL := c.baseURL
+	curExpires := c.tokenExpiresAt
+	configPath := c.configPath
+	c.mu.Unlock()
+
+	if strings.TrimSpace(oldRefresh) == "" {
 		return fmt.Errorf("no refresh token available")
 	}
-	tok, err := c.RefreshOAuthToken(ctx, c.refreshToken)
-	if err != nil {
-		return err
+
+	refresh := func() error {
+		refreshTokenToUse := oldRefresh
+		if configPath != "" {
+			if diskCfg, err := loadConfigFile(configPath); err == nil &&
+				(diskCfg.ServerURL == "" || diskCfg.ServerURL == baseURL) {
+				// Always adopt a rotated refresh token so we never reuse a consumed one.
+				if diskCfg.RefreshToken != "" && diskCfg.RefreshToken != oldRefresh {
+					refreshTokenToUse = diskCfg.RefreshToken
+					c.mu.Lock()
+					c.refreshToken = diskCfg.RefreshToken
+					c.mu.Unlock()
+				}
+				rotated := strings.TrimSpace(diskCfg.AccessToken) != "" &&
+					(diskCfg.AccessToken != oldAccess ||
+						(diskCfg.RefreshToken != "" && diskCfg.RefreshToken != oldRefresh))
+				if rotated && tokenRotatedUsable(diskCfg.TokenExpiresAt, curExpires) {
+					c.mu.Lock()
+					c.bearerToken = diskCfg.AccessToken
+					if diskCfg.RefreshToken != "" {
+						c.refreshToken = diskCfg.RefreshToken
+					}
+					if t, err := time.Parse(time.RFC3339, diskCfg.TokenExpiresAt); err == nil {
+						c.tokenExpiresAt = t.UTC()
+					}
+					c.mu.Unlock()
+					return nil
+				}
+			}
+		}
+
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		tok, err := c.RefreshOAuthToken(refreshCtx, refreshTokenToUse)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(tok.AccessToken) == "" {
+			return fmt.Errorf("refresh response did not include an access token")
+		}
+		access := strings.TrimSpace(tok.AccessToken)
+		nextRefresh := refreshTokenToUse
+		if strings.TrimSpace(tok.RefreshToken) != "" {
+			nextRefresh = strings.TrimSpace(tok.RefreshToken)
+		}
+		expiresAt := time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
+		c.mu.Lock()
+		c.bearerToken = access
+		c.refreshToken = nextRefresh
+		c.tokenExpiresAt = expiresAt
+		c.mu.Unlock()
+		c.persistTokens(access, nextRefresh, expiresAt)
+		return nil
 	}
-	if strings.TrimSpace(tok.AccessToken) == "" {
-		return fmt.Errorf("refresh response did not include an access token")
+
+	if configPath != "" {
+		return withConfigLock(configPath, refresh)
 	}
-	expiresAt := time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	c.bearerToken = strings.TrimSpace(tok.AccessToken)
-	if strings.TrimSpace(tok.RefreshToken) != "" {
-		c.refreshToken = strings.TrimSpace(tok.RefreshToken)
-	}
-	c.tokenExpiresAt = expiresAt
+	return refresh()
+}
+
+func (c *hubClient) persistTokens(access, refresh string, expiresAt time.Time) {
 	if c.onTokenRefresh != nil {
 		// The server already rotated the token; a failed config write must not fail the request.
-		_ = c.onTokenRefresh(c.bearerToken, c.refreshToken, expiresAt)
+		_ = c.onTokenRefresh(access, refresh, expiresAt)
+		return
 	}
-	return nil
+	if c.configPath == "" {
+		return
+	}
+	latest, err := loadConfigFile(c.configPath)
+	if err != nil {
+		return
+	}
+	latest.AccessToken = access
+	latest.RefreshToken = refresh
+	latest.TokenExpiresAt = expiresAt.UTC().Format(time.RFC3339)
+	_ = saveConfigFile(c.configPath, latest)
 }
 
 func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
@@ -1076,14 +1226,16 @@ func (c *hubClient) postJSON(ctx context.Context, path string, body, out any) er
 }
 
 func (c *hubClient) do(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, error) {
-	if err := validateServerURL(c.baseURL); err != nil {
+	baseURL, _, _, _ := c.authSnapshot()
+	if err := validateServerURL(baseURL); err != nil {
 		return nil, err
 	}
 
 	authenticated := strings.HasPrefix(path, "/api/v1/")
+	proactiveRefreshed := false
 	if authenticated && c.shouldRefresh() {
 		// Best effort: if refresh fails, fall through and let the request (or a 401 retry) decide.
-		_ = c.refreshTokens(ctx)
+		proactiveRefreshed = c.refreshTokens(ctx) == nil
 	}
 
 	data, status, err := c.send(ctx, method, path, params, body, accept)
@@ -1091,7 +1243,7 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 		return nil, err
 	}
 
-	if status == http.StatusUnauthorized && authenticated && c.refreshToken != "" {
+	if status == http.StatusUnauthorized && authenticated && !proactiveRefreshed && c.hasRefreshToken() {
 		if rerr := c.refreshTokens(ctx); rerr == nil {
 			data, status, err = c.send(ctx, method, path, params, body, accept)
 			if err != nil {
@@ -1107,7 +1259,8 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 }
 
 func (c *hubClient) send(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, int, error) {
-	endpoint := c.baseURL + path
+	baseURL, workspace, bearer, apiKey := c.authSnapshot()
+	endpoint := baseURL + path
 	if len(params) > 0 {
 		endpoint += "?" + params.Encode()
 	}
@@ -1133,14 +1286,16 @@ func (c *hubClient) send(ctx context.Context, method, path string, params url.Va
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.workspace != "" {
-		req.Header.Set("X-Workspace-ID", c.workspace)
-	}
-	switch {
-	case c.bearerToken != "":
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
-	case c.apiKey != "":
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if path != "/oauth/token" {
+		if workspace != "" {
+			req.Header.Set("X-Workspace-ID", workspace)
+		}
+		switch {
+		case bearer != "":
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		case apiKey != "":
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 
 	resp, err := c.httpClient.Do(req)

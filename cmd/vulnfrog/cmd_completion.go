@@ -47,6 +47,7 @@ var completionCommands = []completionItem{
 	{"enroll", "Create enrollment tokens or approve host pairings"},
 	{"alert", "Manage alert channels and view alert history"},
 	{"wakeup", "Manage agent wakeups and view wakeup history"},
+	{"mcp", "Run stdio MCP bridge for local MCP clients"},
 	{"mcp-config", "Print MCP client configuration"},
 	{"report", "Generate a fleet report"},
 }

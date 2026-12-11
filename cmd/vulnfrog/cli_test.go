@@ -3722,47 +3722,286 @@ func TestMCPConfigT3Code(t *testing.T) {
 	url := "https://vulnfrog.example.com"
 	key := "vf_secret_should_not_leak"
 
+	type t3Snippet struct {
+		Name   string `json:"name"`
+		Server struct {
+			Enabled bool              `json:"enabled"`
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+			Env     map[string]string `json:"env"`
+		} `json:"server"`
+	}
+	decode := func(out string) (string, string, t3Snippet) {
+		t.Helper()
+		requireValidJSON(t, out)
+		var res struct {
+			Client    string `json:"client"`
+			Auth      string `json:"auth"`
+			Transport string `json:"transport"`
+			MCPURL    string `json:"mcp_url"`
+			Snippet   string `json:"snippet"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode output: %v", err)
+		}
+		if res.Client != "t3-code" || res.Auth != "oauth" || res.MCPURL != url+"/mcp" {
+			t.Fatalf("meta = %+v", res)
+		}
+		var snippet t3Snippet
+		if err := json.Unmarshal([]byte(res.Snippet), &snippet); err != nil {
+			t.Fatalf("decode snippet: %v", err)
+		}
+		return res.Transport, res.Snippet, snippet
+	}
+
 	for _, alias := range []string{"t3-code", "t3", "t3code"} {
 		code, out, _ := h.run("mcp-config", "--client", alias, "--url", url, "--json")
 		requireCode(t, code, 0)
-		requireValidJSON(t, out)
-		var res struct {
-			Client  string `json:"client"`
-			Auth    string `json:"auth"`
-			MCPURL  string `json:"mcp_url"`
-			Snippet string `json:"snippet"`
+		transport, _, snippet := decode(out)
+		if transport != "stdio" {
+			t.Fatalf("%s default transport = %q, want stdio", alias, transport)
 		}
-		if err := json.Unmarshal([]byte(out), &res); err != nil {
-			t.Fatalf("decode %s output: %v", alias, err)
+		if snippet.Name != "vulnfrog" || !snippet.Server.Enabled || snippet.Server.Command != "vulnfrog" || len(snippet.Server.Args) != 1 || snippet.Server.Args[0] != "mcp" {
+			t.Fatalf("%s stdio payload = %+v", alias, snippet)
 		}
-		if res.Client != "t3-code" || res.Auth != "oauth" || res.MCPURL != url+"/mcp" {
-			t.Fatalf("%s meta = %+v", alias, res)
-		}
-		var payload struct {
-			Name   string `json:"name"`
-			Server struct {
-				Enabled bool              `json:"enabled"`
-				URL     string            `json:"url"`
-				Headers map[string]string `json:"headers"`
-			} `json:"server"`
-		}
-		if err := json.Unmarshal([]byte(res.Snippet), &payload); err != nil {
-			t.Fatalf("decode %s snippet: %v", alias, err)
-		}
-		if payload.Name != "vulnfrog" || !payload.Server.Enabled || payload.Server.URL != url+"/mcp" || len(payload.Server.Headers) != 0 {
-			t.Fatalf("%s payload = %+v", alias, payload)
+		if snippet.Server.URL != "" || len(snippet.Server.Headers) != 0 {
+			t.Fatalf("%s stdio payload should not include http fields: %+v", alias, snippet)
 		}
 	}
 
-	code, out, _ := h.run("mcp-config", "--client", "t3-code", "--auth", "api-key", "--url", url, "--key", key)
+	code, out, _ := h.run("mcp-config", "--client", "t3-code", "--transport", "http", "--url", url, "--json")
+	requireCode(t, code, 0)
+	transport, _, snippet := decode(out)
+	if transport != "http" {
+		t.Fatalf("explicit transport = %q, want http", transport)
+	}
+	if snippet.Server.Enabled != true || snippet.Server.URL != url+"/mcp" || len(snippet.Server.Headers) != 0 {
+		t.Fatalf("http payload = %+v", snippet)
+	}
+
+	code, out, _ = h.run("mcp-config", "--client", "t3-code", "--auth", "api-key", "--url", url, "--key", key)
 	requireCode(t, code, 0)
 	requireContains(t, out, "t3_mcp_server_update")
 	requireContains(t, out, "Bearer ${VULNFROG_API_KEY}")
 	requireNotContains(t, out, key)
 
+	code, out, _ = h.run("mcp-config", "--client", "t3-code", "--auth", "api-key", "--transport", "stdio", "--url", url, "--key", key)
+	requireCode(t, code, 0)
+	requireContains(t, out, `"command": "vulnfrog"`)
+	if !strings.Contains(out, `"args"`) || !strings.Contains(out, `"mcp"`) {
+		t.Fatalf("stdio api-key snippet missing args: %s", out)
+	}
+	requireContains(t, out, `"VULNFROG_API_KEY": "${VULNFROG_API_KEY}"`)
+	requireContains(t, out, `"VULNFROG_URL": "https://vulnfrog.example.com"`)
+	requireNotContains(t, out, key)
+
 	code, _, errOut := h.run("mcp-config", "--client", "t3-code", "--url", url, "--write")
 	requireCode(t, code, 1)
 	requireContains(t, errOut, "t3_mcp_server_update")
+}
+
+func TestMCPConfigTransportStdio(t *testing.T) {
+	h := newCLI(t)
+	url := "https://hub.example"
+	key := "secret-key-value"
+
+	code, out, _ := h.run("mcp-config", "--client", "claude", "--transport", "stdio", "--url", url)
+	requireCode(t, code, 0)
+	requireContains(t, out, "claude mcp add --transport stdio vulnfrog -- vulnfrog mcp")
+	requireContains(t, out, "vulnfrog login <server-url>")
+	requireNotContains(t, out, "Authorization")
+
+	code, out, _ = h.run("mcp-config", "--client", "claude", "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key)
+	requireCode(t, code, 0)
+	requireContains(t, out, `-e VULNFROG_URL='https://hub.example' -e "VULNFROG_API_KEY=$VULNFROG_API_KEY" -- vulnfrog mcp`)
+	requireNotContains(t, out, key)
+
+	code, out, _ = h.run("mcp-config", "--client", "codex", "--transport", "stdio", "--url", url)
+	requireCode(t, code, 0)
+	requireContains(t, out, "[mcp_servers.vulnfrog]")
+	requireContains(t, out, `command = "vulnfrog"`)
+	requireContains(t, out, `args = ["mcp"]`)
+	requireNotContains(t, out, `url =`)
+
+	code, out, _ = h.run("mcp-config", "--client", "codex", "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key)
+	requireCode(t, code, 0)
+	requireContains(t, out, `env = { VULNFROG_URL = "https://hub.example" }`)
+	requireContains(t, out, `env_vars = ["VULNFROG_API_KEY"]`)
+	requireNotContains(t, out, key)
+
+	code, out, _ = h.run("mcp-config", "--client", "opencode", "--transport", "stdio", "--url", url, "--json")
+	requireCode(t, code, 0)
+	var openOut struct {
+		Transport string `json:"transport"`
+		Snippet   string `json:"snippet"`
+	}
+	if err := json.Unmarshal([]byte(out), &openOut); err != nil {
+		t.Fatalf("decode opencode output: %v", err)
+	}
+	var openCfg struct {
+		MCP map[string]struct {
+			Type    string   `json:"type"`
+			Command []string `json:"command"`
+			Enabled bool     `json:"enabled"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal([]byte(openOut.Snippet), &openCfg); err != nil {
+		t.Fatalf("decode opencode snippet: %v", err)
+	}
+	openServer := openCfg.MCP["vulnfrog"]
+	if openOut.Transport != "stdio" || openServer.Type != "local" || !openServer.Enabled ||
+		len(openServer.Command) != 2 || openServer.Command[0] != "vulnfrog" || openServer.Command[1] != "mcp" {
+		t.Fatalf("opencode stdio = %+v / %+v", openOut, openServer)
+	}
+
+	for _, client := range []string{"antigravity", "pi"} {
+		code, out, _ = h.run("mcp-config", "--client", client, "--transport", "stdio", "--url", url, "--json")
+		requireCode(t, code, 0)
+		var res struct {
+			Transport string `json:"transport"`
+			Snippet   string `json:"snippet"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode %s output: %v", client, err)
+		}
+		var cfg struct {
+			MCPServers map[string]struct {
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+				URL     string   `json:"url"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal([]byte(res.Snippet), &cfg); err != nil {
+			t.Fatalf("decode %s snippet: %v", client, err)
+		}
+		server := cfg.MCPServers["vulnfrog"]
+		if res.Transport != "stdio" || server.Command != "vulnfrog" || len(server.Args) != 1 || server.Args[0] != "mcp" || server.URL != "" {
+			t.Fatalf("%s stdio = %+v / %+v", client, res, server)
+		}
+
+		code, out, _ = h.run("mcp-config", "--client", client, "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key, "--json")
+		requireCode(t, code, 0)
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode %s api-key output: %v", client, err)
+		}
+		requireContains(t, res.Snippet, `"VULNFROG_URL": "https://hub.example"`)
+		requireContains(t, res.Snippet, `"VULNFROG_API_KEY": "`+key+`"`)
+	}
+
+	code, _, errOut := h.run("mcp-config", "--client", "claude", "--transport", "bogus", "--url", url)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, `unknown transport "bogus"`)
+
+	dir := t.TempDir()
+
+	claudePath := filepath.Join(dir, "claude-stdio.json")
+	code, _, _ = h.run("mcp-config", "--client", "claude", "--transport", "stdio", "--url", url, "--write", "--path", claudePath)
+	requireCode(t, code, 0)
+	var claudeCfg struct {
+		MCPServers map[string]struct {
+			Type    string   `json:"type"`
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+			URL     string   `json:"url"`
+		} `json:"mcpServers"`
+	}
+	raw, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatalf("read claude stdio config: %v", err)
+	}
+	if err := json.Unmarshal(raw, &claudeCfg); err != nil {
+		t.Fatalf("decode claude stdio config: %v", err)
+	}
+	claudeServer := claudeCfg.MCPServers["vulnfrog"]
+	if claudeServer.Type != "stdio" || claudeServer.Command != "vulnfrog" || len(claudeServer.Args) != 1 || claudeServer.Args[0] != "mcp" || claudeServer.URL != "" {
+		t.Fatalf("claude stdio entry = %+v", claudeServer)
+	}
+
+	opencodePath := filepath.Join(dir, "opencode-stdio.json")
+	code, _, _ = h.run("mcp-config", "--client", "opencode", "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key, "--write", "--path", opencodePath)
+	requireCode(t, code, 0)
+	var openWrite struct {
+		MCP map[string]struct {
+			Type        string            `json:"type"`
+			Command     []string          `json:"command"`
+			Enabled     bool              `json:"enabled"`
+			Environment map[string]string `json:"environment"`
+		} `json:"mcp"`
+	}
+	raw, err = os.ReadFile(opencodePath)
+	if err != nil {
+		t.Fatalf("read opencode stdio config: %v", err)
+	}
+	if err := json.Unmarshal(raw, &openWrite); err != nil {
+		t.Fatalf("decode opencode stdio config: %v", err)
+	}
+	openEntry := openWrite.MCP["vulnfrog"]
+	if openEntry.Type != "local" || !openEntry.Enabled || len(openEntry.Command) != 2 || openEntry.Command[0] != "vulnfrog" {
+		t.Fatalf("opencode stdio entry = %+v", openEntry)
+	}
+	if openEntry.Environment["VULNFROG_URL"] != url || openEntry.Environment["VULNFROG_API_KEY"] != key {
+		t.Fatalf("opencode stdio environment = %+v", openEntry.Environment)
+	}
+
+	piPath := filepath.Join(dir, "pi-stdio.json")
+	code, _, _ = h.run("mcp-config", "--client", "pi", "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key, "--write", "--path", piPath)
+	requireCode(t, code, 0)
+	var piCfg struct {
+		MCPServers map[string]struct {
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	raw, err = os.ReadFile(piPath)
+	if err != nil {
+		t.Fatalf("read pi stdio config: %v", err)
+	}
+	if err := json.Unmarshal(raw, &piCfg); err != nil {
+		t.Fatalf("decode pi stdio config: %v", err)
+	}
+	piEntry := piCfg.MCPServers["vulnfrog"]
+	if piEntry.Command != "vulnfrog" || len(piEntry.Args) != 1 || piEntry.Args[0] != "mcp" {
+		t.Fatalf("pi stdio entry = %+v", piEntry)
+	}
+	if piEntry.Env["VULNFROG_URL"] != url || piEntry.Env["VULNFROG_API_KEY"] != key {
+		t.Fatalf("pi stdio env = %+v", piEntry.Env)
+	}
+
+	codexPath := filepath.Join(dir, "config.toml")
+	codexSeed := "model = \"gpt-5\"\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n"
+	if err := os.WriteFile(codexPath, []byte(codexSeed), 0o600); err != nil {
+		t.Fatalf("seed codex config: %v", err)
+	}
+	code, _, _ = h.run("mcp-config", "--client", "codex", "--transport", "stdio", "--url", url, "--write", "--path", codexPath)
+	requireCode(t, code, 0)
+	raw, err = os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatalf("read codex stdio config: %v", err)
+	}
+	merged := string(raw)
+	requireContains(t, merged, `model = "gpt-5"`)
+	requireContains(t, merged, "[mcp_servers.other]")
+	requireContains(t, merged, `command = "vulnfrog"`)
+	requireContains(t, merged, `args = ["mcp"]`)
+	requireNotContains(t, merged, `url = "https://hub.example/mcp"`)
+
+	code, _, _ = h.run("mcp-config", "--client", "codex", "--transport", "stdio", "--auth", "api-key", "--url", url, "--key", key, "--write", "--path", codexPath)
+	requireCode(t, code, 0)
+	raw, err = os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatalf("read rewritten codex stdio config: %v", err)
+	}
+	merged = string(raw)
+	if n := strings.Count(merged, "[mcp_servers.vulnfrog]"); n != 1 {
+		t.Fatalf("vulnfrog block appears %d times after rewrite, want 1:\n%s", n, merged)
+	}
+	requireContains(t, merged, `env = { VULNFROG_URL = "https://hub.example" }`)
+	requireContains(t, merged, `env_vars = ["VULNFROG_API_KEY"]`)
+	requireNotContains(t, merged, key)
+	requireContains(t, merged, "[mcp_servers.other]")
 }
 
 func TestMCPConfigWriteCodexTOML(t *testing.T) {
@@ -3829,6 +4068,24 @@ func TestMCPConfigWriteCodexTOML(t *testing.T) {
 		t.Fatalf("stale duplicate codex entries survived:\n%s", raw)
 	}
 	requireContains(t, string(raw), "[mcp_servers.other]")
+
+	// Nested [mcp_servers.vulnfrog.env] sub-table is dropped cleanly and preceding comments for other tables survive.
+	nestedPath := filepath.Join(t.TempDir(), "nested.toml")
+	nestedSeed := "[mcp_servers.vulnfrog]\ncommand = \"old\"\n\n[mcp_servers.vulnfrog.env]\nOLD_KEY = \"1\"\n\n# keep this comment\n[mcp_servers.other]\nurl = \"https://other\"\n"
+	if err := os.WriteFile(nestedPath, []byte(nestedSeed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = h.run("mcp-config", "--client", "codex", "--transport", "stdio", "--auth", "api-key", "--url", "https://hub.example", "--write", "--path", nestedPath)
+	requireCode(t, code, 0)
+	raw, err = os.ReadFile(nestedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireNotContains(t, string(raw), "[mcp_servers.vulnfrog.env]")
+	requireNotContains(t, string(raw), "OLD_KEY")
+	requireContains(t, string(raw), "# keep this comment")
+	requireContains(t, string(raw), "[mcp_servers.other]")
+	requireContains(t, string(raw), `env = { VULNFROG_URL = "https://hub.example" }`)
 }
 
 func TestReportCryptoFapolicydAndTags(t *testing.T) {
