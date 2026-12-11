@@ -311,7 +311,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels |
 | `vulnfrog wakeup list\|create\|delete\|test\|history` | Manage OpenClaw, Hermes, and generic agent wakeups, including `--repeat-mode cooldown\|once` |
-| `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi> [--auth oauth\|api-key] [--write]` | Print a ready-to-paste MCP client config (OAuth 2.1 by default); `--write` updates the detected client config in place |
+| `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code> [--auth oauth\|api-key] [--write]` | Print a ready-to-paste MCP client config (OAuth 2.1 by default); `--write` updates file-backed client configs in place |
 | `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report with fleet CBOM/PQC readiness, fapolicyd compliance status, and host tags |
 
 Every read command accepts `--json` for scripting and agent use. Exports such as
@@ -572,6 +572,7 @@ vulnfrog mcp-config --write --client codex
 vulnfrog mcp-config --client opencode
 vulnfrog mcp-config --client antigravity
 vulnfrog mcp-config --client pi
+vulnfrog mcp-config --client t3-code
 vulnfrog mcp-config --client codex --auth api-key
 ```
 
@@ -593,7 +594,19 @@ Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
 ```json
 {
   "mcpServers": {
-    "vulnfrog": { "serverUrl": "https://vulnfrog.example.com/mcp" }
+    "vulnfrog": { "url": "https://vulnfrog.example.com/mcp" }
+  }
+}
+```
+
+T3 Code (**Settings -> MCP Servers**, or ask your T3 Code agent to call `t3_mcp_server_update` — do not edit provider-local `mcp_config.json` or `settings.json` directly when running inside T3 Code, then sign in with OAuth 2.1 in Settings -> MCP Servers):
+
+```json
+{
+  "name": "vulnfrog",
+  "server": {
+    "enabled": true,
+    "url": "https://vulnfrog.example.com/mcp"
   }
 }
 ```

@@ -67,7 +67,7 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   `triage_fleet` prompts when they match the task.
 
 Generate a ready-to-paste config with
-`vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi`. OAuth 2.1
+`vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi|t3-code`. OAuth 2.1
 configs need only the URL; add `--auth api-key` for a key/header config.
 
 Client setup:
@@ -88,7 +88,19 @@ Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
 ```json
 {
   "mcpServers": {
-    "vulnfrog": { "serverUrl": "https://vulnfrog.example.com/mcp" }
+    "vulnfrog": { "url": "https://vulnfrog.example.com/mcp" }
+  }
+}
+```
+
+T3 Code (shared across Antigravity, Pi, OpenCode, Claude, and Codex sessions — register via **Settings -> MCP Servers** or call `t3_mcp_server_update` instead of editing provider-local config files or `settings.json`):
+
+```json
+{
+  "name": "vulnfrog",
+  "server": {
+    "enabled": true,
+    "url": "https://vulnfrog.example.com/mcp"
   }
 }
 ```
