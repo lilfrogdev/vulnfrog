@@ -847,7 +847,7 @@ func parseTTLMinutes(raw string) (int, error) {
 
 func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	p := a.newParser("mcp-config", &g)
-	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi)")
+	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi, t3-code)")
 	auth := p.fs.String("auth", "oauth", "authentication mode (oauth, api-key)")
 	write := p.fs.Bool("write", false, "write the configuration to the client's config file")
 	pathFlag := p.fs.String("path", "", "target config path (overrides the client default)")
@@ -856,13 +856,17 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi] [--auth oauth|api-key] [--write] [--path file]")
+		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi|t3-code] [--auth oauth|api-key] [--write] [--path file]")
 	}
 	name := strings.ToLower(strings.TrimSpace(*client))
 	switch name {
-	case "claude", "codex", "opencode", "antigravity", "pi":
+	case "t3", "t3code":
+		name = "t3-code"
+	}
+	switch name {
+	case "claude", "codex", "opencode", "antigravity", "pi", "t3-code":
 	default:
-		fmt.Fprintf(a.stderr, "unknown client %q (valid: claude, codex, opencode, antigravity, pi)\n", *client)
+		fmt.Fprintf(a.stderr, "unknown client %q (valid: claude, codex, opencode, antigravity, pi, t3-code)\n", *client)
 		return 2
 	}
 	authMode := strings.ToLower(strings.TrimSpace(*auth))
@@ -937,6 +941,8 @@ func opsMCPClientTitle(name string) string {
 		return "Antigravity"
 	case "pi":
 		return "Pi"
+	case "t3-code":
+		return "T3 Code"
 	default:
 		return name
 	}
@@ -954,9 +960,14 @@ func opsMCPConfigHint(name, authMode string) string {
 	case "opencode":
 		return "opencode.json"
 	case "antigravity":
-		return "~/.gemini/config/mcp_config.json or .agents/mcp_config.json"
+		return "~/.gemini/config/mcp_config.json or .agents/mcp_config.json (if using Antigravity inside T3 Code, use --client t3-code)"
 	case "pi":
-		return "pi MCP client configuration"
+		return "pi MCP client configuration (if using Pi inside T3 Code, use --client t3-code)"
+	case "t3-code":
+		if authMode == "api-key" {
+			return "T3 Code Settings -> MCP Servers, or call t3_mcp_server_update with ${VULNFROG_API_KEY} / secretRef (do not edit settings.json directly)"
+		}
+		return "T3 Code Settings -> MCP Servers, or ask your T3 Code agent to call t3_mcp_server_update (then sign in with OAuth 2.1 in Settings -> MCP Servers)"
 	default:
 		return ""
 	}
@@ -987,7 +998,7 @@ func opsMCPConfigSnippet(name, mcpURL, apiKey, authMode string) (string, error) 
 			"mcp":     map[string]any{"vulnfrog": server},
 		})
 	case "antigravity":
-		server := map[string]any{"serverUrl": mcpURL}
+		server := map[string]any{"url": mcpURL}
 		if apiKeyMode {
 			server["headers"] = map[string]string{"Authorization": bearer}
 		}
@@ -998,6 +1009,12 @@ func opsMCPConfigSnippet(name, mcpURL, apiKey, authMode string) (string, error) 
 			server["headers"] = map[string]string{"Authorization": bearer}
 		}
 		return opsJSONSnippet(map[string]any{"mcpServers": map[string]any{"vulnfrog": server}})
+	case "t3-code":
+		server := map[string]any{"enabled": true, "url": mcpURL}
+		if apiKeyMode {
+			server["headers"] = map[string]string{"Authorization": "Bearer ${VULNFROG_API_KEY}"}
+		}
+		return opsJSONSnippet(map[string]any{"name": "vulnfrog", "server": server})
 	default:
 		return "", nil
 	}
@@ -1093,7 +1110,7 @@ func opsMCPJSONEntry(name, mcpURL, apiKey, authMode string) map[string]any {
 		entry["url"] = mcpURL
 		entry["enabled"] = true
 	case "antigravity":
-		entry["serverUrl"] = mcpURL
+		entry["url"] = mcpURL
 	default:
 		entry["url"] = mcpURL
 	}
@@ -1189,6 +1206,9 @@ func opsWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, mcpURL, apiKey, snippet string, g globalFlags) int {
+	if name == "t3-code" {
+		return a.errf("T3 Code manages MCP servers internally: add vulnfrog in T3 Code Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (do not edit settings.json directly)")
+	}
 	target := pathOverride
 	if target == "" {
 		resolved, err := opsDefaultMCPConfigPath(name)

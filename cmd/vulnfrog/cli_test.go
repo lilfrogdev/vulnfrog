@@ -1615,7 +1615,7 @@ func TestOpsCommands(t *testing.T) {
 	args = []string{"mcp-config", "--client", "antigravity", "--url", "https://hub.example"}
 	code, out, _ = h.run(args...)
 	requireCode(t, code, 0)
-	requireContains(t, out, `"serverUrl": "https://hub.example/mcp"`)
+	requireContains(t, out, `"url": "https://hub.example/mcp"`)
 	requireContains(t, out, `"mcpServers"`)
 	requireNotContains(t, out, `"headers"`)
 
@@ -3715,6 +3715,54 @@ func TestMCPConfigWriteJSONClients(t *testing.T) {
 	code, _, errOut = h.run("mcp-config", "--client", "claude", "--url", "https://hub.example", "--write", "--path", nonObjPath)
 	requireCode(t, code, 1)
 	requireContains(t, errOut, "not a JSON object")
+}
+
+func TestMCPConfigT3Code(t *testing.T) {
+	h := newCLI(t)
+	url := "https://vulnfrog.example.com"
+	key := "vf_secret_should_not_leak"
+
+	for _, alias := range []string{"t3-code", "t3", "t3code"} {
+		code, out, _ := h.run("mcp-config", "--client", alias, "--url", url, "--json")
+		requireCode(t, code, 0)
+		requireValidJSON(t, out)
+		var res struct {
+			Client  string `json:"client"`
+			Auth    string `json:"auth"`
+			MCPURL  string `json:"mcp_url"`
+			Snippet string `json:"snippet"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode %s output: %v", alias, err)
+		}
+		if res.Client != "t3-code" || res.Auth != "oauth" || res.MCPURL != url+"/mcp" {
+			t.Fatalf("%s meta = %+v", alias, res)
+		}
+		var payload struct {
+			Name   string `json:"name"`
+			Server struct {
+				Enabled bool              `json:"enabled"`
+				URL     string            `json:"url"`
+				Headers map[string]string `json:"headers"`
+			} `json:"server"`
+		}
+		if err := json.Unmarshal([]byte(res.Snippet), &payload); err != nil {
+			t.Fatalf("decode %s snippet: %v", alias, err)
+		}
+		if payload.Name != "vulnfrog" || !payload.Server.Enabled || payload.Server.URL != url+"/mcp" || len(payload.Server.Headers) != 0 {
+			t.Fatalf("%s payload = %+v", alias, payload)
+		}
+	}
+
+	code, out, _ := h.run("mcp-config", "--client", "t3-code", "--auth", "api-key", "--url", url, "--key", key)
+	requireCode(t, code, 0)
+	requireContains(t, out, "t3_mcp_server_update")
+	requireContains(t, out, "Bearer ${VULNFROG_API_KEY}")
+	requireNotContains(t, out, key)
+
+	code, _, errOut := h.run("mcp-config", "--client", "t3-code", "--url", url, "--write")
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "t3_mcp_server_update")
 }
 
 func TestMCPConfigWriteCodexTOML(t *testing.T) {

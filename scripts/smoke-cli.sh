@@ -397,7 +397,7 @@ for needle in '/install.sh' '--pair' '--enable-logs' '--enable-ebpf' '--canary-p
 done
 
 # --- v0.7.0 MCP client configuration: OAuth default + api-key fallback -----------------------
-for client in claude codex opencode antigravity pi; do
+for client in claude codex opencode antigravity pi t3-code; do
     OAUTH_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth oauth 2>&1)" \
         || fail "vulnfrog mcp-config --client ${client} --auth oauth failed"
     printf '%s\n' "${OAUTH_CFG}" | grep -q '/mcp' || fail "mcp-config ${client} oauth output missing /mcp endpoint"
@@ -414,7 +414,7 @@ for client in claude codex opencode antigravity pi; do
     APIKEY_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth api-key 2>&1)" \
         || fail "vulnfrog mcp-config --client ${client} --auth api-key failed"
     case "${client}" in
-        claude|codex)
+        claude|codex|t3-code)
             printf '%s\n' "${APIKEY_CFG}" | grep -q 'VULNFROG_API_KEY' \
                 || fail "mcp-config ${client} api-key output missing VULNFROG_API_KEY reference"
             ;;

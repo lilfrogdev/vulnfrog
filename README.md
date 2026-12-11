@@ -18,7 +18,7 @@ Point your MCP client at the server, then let the agent do the onboarding:
 
 ```bash
 vulnfrog mcp-config --write --client claude --url https://vulnfrog.example.com
-# clients: claude, codex, opencode, antigravity, pi
+# clients: claude, codex, opencode, antigravity, pi, t3-code
 ```
 
 Ask the agent to run the **`onboard_workspace`** prompt. It walks through compliance
@@ -120,7 +120,7 @@ Demo mode is for local evaluation only; never expose it publicly.
 | Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` |
 | Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` |
 | Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
-| MCP config | `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi>` |
+| MCP config | `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
 
 Every read command accepts `--json`, and every fleet view accepts repeatable
 `--tag k=v` filters with AND semantics.
