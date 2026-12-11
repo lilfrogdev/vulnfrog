@@ -315,24 +315,35 @@ func (c *hubClient) reloadFromConfig(explicitKey bool) bool {
 	if diskCfg.ServerURL == "" || (c.baseURL != "" && diskCfg.ServerURL != c.baseURL) {
 		return false
 	}
-	if strings.TrimSpace(diskCfg.AccessToken) == "" && strings.TrimSpace(diskCfg.APIKey) == "" {
+	diskBearer := strings.TrimSpace(diskCfg.AccessToken)
+	diskAPIKey := strings.TrimSpace(diskCfg.APIKey)
+	diskRefresh := strings.TrimSpace(diskCfg.RefreshToken)
+	if diskBearer == "" && diskAPIKey == "" {
 		return false
 	}
+	prevToken := c.bearerToken
+	if prevToken == "" {
+		prevToken = c.apiKey
+	}
+	prevRefresh := c.refreshToken
+	nextToken := diskBearer
+	if nextToken == "" {
+		nextToken = diskAPIKey
+	}
+
 	c.baseURL = diskCfg.ServerURL
-	if diskCfg.APIKey != "" {
-		c.apiKey = diskCfg.APIKey
-	}
-	c.bearerToken = strings.TrimSpace(diskCfg.AccessToken)
-	if diskCfg.RefreshToken != "" {
-		c.refreshToken = strings.TrimSpace(diskCfg.RefreshToken)
-	}
+	c.apiKey = diskAPIKey
+	c.bearerToken = diskBearer
+	c.refreshToken = diskRefresh
 	if t, err := time.Parse(time.RFC3339, diskCfg.TokenExpiresAt); err == nil {
 		c.tokenExpiresAt = t.UTC()
+	} else {
+		c.tokenExpiresAt = time.Time{}
 	}
 	if diskCfg.Workspace != "" && c.workspace == "" {
 		c.workspace = diskCfg.Workspace
 	}
-	return true
+	return nextToken != prevToken || diskRefresh != prevRefresh
 }
 
 // tokenRotatedUsable reports whether a disk token is fresh enough to adopt instead of refreshing.

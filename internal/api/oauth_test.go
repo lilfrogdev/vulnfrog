@@ -2417,3 +2417,76 @@ func TestOIDCRateLimitTiers(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	deviceReq := url.Values{"client_id": {"vulnfrog-cli"}, "scope": {"read write"}}
+	resp, body := oauthPostForm(t, env.client, env.server.URL+"/oauth/device", deviceReq)
+	requireStatus(t, resp, http.StatusOK)
+	var deviceData struct {
+		DeviceCode string `json:"device_code"`
+		UserCode   string `json:"user_code"`
+	}
+	if err := json.Unmarshal([]byte(body), &deviceData); err != nil {
+		t.Fatalf("decode device response: %v", err)
+	}
+
+	browser := oauthBrowser(t)
+	resp, body = oauthGet(t, browser, env.server.URL+"/oauth/device?user_code="+url.QueryEscape(deviceData.UserCode))
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, `name="action" value="login"`) {
+		t.Fatalf("logged-out device page should submit action=login before approving: %s", body)
+	}
+	if strings.Contains(body, `name="perm_picker"`) {
+		t.Fatalf("logged-out device page should not expose permission picker before auth")
+	}
+
+	login := url.Values{
+		"csrf_token": {oauthCSRF(t, body)},
+		"user_code":  {deviceData.UserCode},
+		"action":     {"login"},
+		"email":      {"admin@example.com"},
+		"password":   {"supersecret"},
+	}
+	resp, consentHTML := oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", login)
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(consentHTML, `name="perm_picker" value="1"`) || !strings.Contains(consentHTML, `value="approve_readonly"`) {
+		t.Fatalf("post-login device page missing permission picker/read-only action: %s", consentHTML)
+	}
+
+	// Device code must still be pending until the user submits the consent form.
+	tokenReq := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"}, "device_code": {deviceData.DeviceCode}, "client_id": {"vulnfrog-cli"}}
+	resp, body = oauthPostForm(t, env.client, env.server.URL+"/oauth/token", tokenReq)
+	requireStatus(t, resp, http.StatusBadRequest)
+	if !strings.Contains(body, "authorization_pending") {
+		t.Fatalf("device code approved prematurely before consent: %s", body)
+	}
+
+	approve := url.Values{
+		"csrf_token":  {oauthCSRF(t, consentHTML)},
+		"user_code":   {deviceData.UserCode},
+		"perm_picker": {"1"},
+		"decision":    {"approve_readonly"},
+	}
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", approve)
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, "Device approved") {
+		t.Fatalf("expected approval confirmation: %s", body)
+	}
+
+	resp, body = oauthPostForm(t, env.client, env.server.URL+"/oauth/token", tokenReq)
+	requireStatus(t, resp, http.StatusOK)
+	var tok struct {
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal([]byte(body), &tok); err != nil {
+		t.Fatalf("decode device token: %v", err)
+	}
+	for _, s := range strings.Fields(tok.Scope) {
+		if !strings.HasSuffix(s, ":read") {
+			t.Fatalf("read-only device approval granted non-read scope %q in %q", s, tok.Scope)
+		}
+	}
+}

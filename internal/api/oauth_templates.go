@@ -342,13 +342,9 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <label>Code<input name="user_code" value="{{.UserCode}}" placeholder="XXXX-XXXX" required autocapitalize="characters" spellcheck="false" autofocus></label>
     {{if .LoggedIn}}
     <p class="muted">Signed in as {{.Email}}</p>
-    {{else}}
-    <label>Email<input type="email" name="email" value="{{.Email}}" required autocomplete="username"></label>
-    <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
-    {{end}}
     {{if .Workspaces}}<label>Workspace<select name="workspace_id"><option value="">All my workspaces</option>{{range .Workspaces}}<option value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}</select></label>
     {{end}}
-    {{if and .LoggedIn .PermissionGroups}}
+    {{if .PermissionGroups}}
     <input type="hidden" name="perm_picker" value="1">
     {{range .PermissionGroups}}
     <fieldset class="perm-group">
@@ -368,6 +364,14 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <div class="actions">
       <button class="primary" type="submit" name="decision" value="approve">Approve</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
+    </div>
+    {{end}}
+    {{else}}
+    <input type="hidden" name="action" value="login">
+    <label>Email<input type="email" name="email" value="{{.Email}}" required autocomplete="username"></label>
+    <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+    <div class="actions">
+      <button class="primary" type="submit">Continue</button>
     </div>
     {{end}}
   </form>

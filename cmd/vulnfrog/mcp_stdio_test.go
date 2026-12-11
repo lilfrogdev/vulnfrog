@@ -553,3 +553,44 @@ func TestWithConfigLockOwnershipAndStaleEviction(t *testing.T) {
 	}
 	_ = os.Remove(lockPath)
 }
+
+func TestMCPStdioReloadsDiskCredentialsAfterNonRefreshable401(t *testing.T) {
+	srv := newMCPOAuthServer(t, 0)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := saveConfigFile(cfgPath, CLIConfig{
+		ServerURL: srv.URL,
+		APIKey:    "revoked-api-key",
+	}); err != nil {
+		t.Fatalf("seed stale config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	client := newHubClientFromConfig(CLIConfig{ServerURL: srv.URL, APIKey: "revoked-api-key"}, cfgPath, srv.Client())
+	app := &cliApp{stdout: &stdout, stderr: &stderr, httpClient: srv.Client()}
+
+	sessionID := ""
+	req := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	app.handleMCPLine(t.Context(), client, false, &sessionID, req)
+	first := strings.TrimSpace(stdout.String())
+	if !strings.Contains(first, "-32001") {
+		t.Fatalf("first response = %s, want -32001 auth required", first)
+	}
+	stdout.Reset()
+
+	// Simulate user running `vulnfrog login` while the stdio bridge stays alive.
+	if err := saveConfigFile(cfgPath, CLIConfig{
+		ServerURL:      srv.URL,
+		AccessToken:    "new-access",
+		RefreshToken:   "new-refresh",
+		TokenExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("write fresh oauth config: %v", err)
+	}
+
+	app.handleMCPLine(t.Context(), client, false, &sessionID, req)
+	second := strings.TrimSpace(stdout.String())
+	if !strings.Contains(second, `"ok":true`) {
+		t.Fatalf("second response after disk reload = %s, want ok:true", second)
+	}
+}

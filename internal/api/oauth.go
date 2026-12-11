@@ -748,6 +748,10 @@ func (s *Server) handleOAuthDeviceGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, status int, userCode, email, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
+	s.renderAuthorizeDeviceForUser(w, r, status, s.oauthSessionUser(r), userCode, email, errMsg, selectedWorkspace, checkedSet)
+}
+
+func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Request, status int, user *models.User, userCode, email, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
 	returnTo := "/oauth/device"
 	if userCode != "" {
 		returnTo = "/oauth/device?user_code=" + url.QueryEscape(userCode)
@@ -776,7 +780,7 @@ func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, s
 			}
 		}
 	}
-	if user := s.oauthSessionUser(r); user != nil {
+	if user != nil {
 		view.LoggedIn = true
 		if view.Email == "" {
 			view.Email = user.Email
@@ -795,7 +799,8 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	form := r.PostForm
 	userCode := normalizeOAuthUserCode(form.Get("user_code"))
 	email := strings.TrimSpace(form.Get("email"))
-	if s.oidcDisablesPasswordLogin() && s.oauthSessionUser(r) == nil {
+	action := strings.TrimSpace(form.Get("action"))
+	if s.oidcDisablesPasswordLogin() && (action == "login" || s.oauthSessionUser(r) == nil) {
 		s.renderAuthorizeDevice(w, r, http.StatusForbidden, userCode, "", "Password login is disabled; use SSO.", "", nil)
 		return
 	}
@@ -807,6 +812,18 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	now := time.Now().UTC()
 	if err != nil || dc == nil || !now.Before(dc.ExpiresAt) || dc.Status != models.DeviceCodeStatusPending {
 		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This code is invalid or has expired.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		return
+	}
+	if action == "login" {
+		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+		if err != nil {
+			s.renderAuthorizeDevice(w, r, http.StatusUnauthorized, userCode, email, "Invalid email or password.", "", nil)
+			return
+		}
+		if token, err := s.auth.CreateSessionToken(*user); err == nil {
+			s.auth.SetSessionCookie(w, token)
+		}
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusOK, user, dc.UserCode, user.Email, "", "", nil)
 		return
 	}
 	user, err := s.oauthAuthenticate(r, form)

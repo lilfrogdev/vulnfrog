@@ -164,23 +164,36 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 	}
 
 	if status == http.StatusUnauthorized {
-		if proactiveRefreshed || !client.hasRefreshToken() {
-			a.mcpAuthRequired(hasID, env.ID, baseURL)
-			return
+		retried := false
+		if !proactiveRefreshed && client.hasRefreshToken() {
+			if rerr := client.refreshTokens(ctx); rerr == nil {
+				retried = true
+				status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
+				if respSession != "" {
+					*sessionID = respSession
+				}
+				if err != nil {
+					a.mcpTransportError(hasID, env.ID, err)
+					return
+				}
+			}
 		}
-		if rerr := client.refreshTokens(ctx); rerr != nil {
-			a.mcpAuthRequired(hasID, env.ID, baseURL)
-			return
+		// Reload saved credentials once so `vulnfrog login` recovers an already-running bridge.
+		if status == http.StatusUnauthorized && client.reloadFromConfig(explicitKey) {
+			if client.shouldRefreshWithin(60 * time.Second) {
+				_ = client.refreshTokens(ctx)
+			}
+			retried = true
+			status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
+			if respSession != "" {
+				*sessionID = respSession
+			}
+			if err != nil {
+				a.mcpTransportError(hasID, env.ID, err)
+				return
+			}
 		}
-		status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
-		if respSession != "" {
-			*sessionID = respSession
-		}
-		if err != nil {
-			a.mcpTransportError(hasID, env.ID, err)
-			return
-		}
-		if status == http.StatusUnauthorized {
+		if !retried || status == http.StatusUnauthorized {
 			a.mcpAuthRequired(hasID, env.ID, baseURL)
 			return
 		}
