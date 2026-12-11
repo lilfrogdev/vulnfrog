@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -3186,6 +3187,96 @@ func TestPathsCommands(t *testing.T) {
 			t.Errorf("%v exit code = %d, want 2", tc, code)
 		}
 	}
+}
+
+func TestAttackPathChainFormatting(t *testing.T) {
+	t.Run("topological order from scrambled ids", func(t *testing.T) {
+		path := models.AttackPath{
+			Nodes: []models.GraphNode{
+				{ID: "cve:UBUNTU-CVE-2024-6387", Kind: models.GraphNodeCVE, Label: "UBUNTU-CVE-2024-6387"},
+				{ID: "host:hst_1", Kind: models.GraphNodeHost, Label: "web-01"},
+				{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+				{ID: "package:openssh", Kind: models.GraphNodePackage, Label: "openssh"},
+				{ID: "port:tcp/22", Kind: models.GraphNodePort, Label: "22/tcp"},
+				{ID: "service:sshd", Kind: models.GraphNodeService, Label: "sshd"},
+			},
+			Edges: []models.GraphEdge{
+				{From: "internet", To: "port:tcp/22", Relation: models.GraphEdgeExposes},
+				{From: "port:tcp/22", To: "service:sshd", Relation: models.GraphEdgeBinds},
+				{From: "service:sshd", To: "host:hst_1", Relation: models.GraphEdgeRuns},
+				{From: "host:hst_1", To: "package:openssh", Relation: models.GraphEdgeDependsOn},
+				{From: "package:openssh", To: "cve:UBUNTU-CVE-2024-6387", Relation: models.GraphEdgeVulnerableTo},
+			},
+		}
+		want := "Internet -> 22/tcp -> sshd -> web-01 -> openssh -> UBUNTU-CVE-2024-6387"
+		if got := attackPathChain(path); got != want {
+			t.Fatalf("chain = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("many cves collapse", func(t *testing.T) {
+		nodes := []models.GraphNode{
+			{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+			{ID: "host:hst_1", Kind: models.GraphNodeHost, Label: "web-01"},
+			{ID: "package:openssh", Kind: models.GraphNodePackage, Label: "openssh"},
+		}
+		edges := []models.GraphEdge{
+			{From: "internet", To: "host:hst_1", Relation: models.GraphEdgeExposes},
+			{From: "host:hst_1", To: "package:openssh", Relation: models.GraphEdgeDependsOn},
+		}
+		for i := 1; i <= 14; i++ {
+			id := fmt.Sprintf("CVE-2024-%04d", i)
+			nodes = append(nodes, models.GraphNode{ID: "cve:" + id, Kind: models.GraphNodeCVE, Label: id})
+			edges = append(edges, models.GraphEdge{From: "package:openssh", To: "cve:" + id, Relation: models.GraphEdgeVulnerableTo})
+		}
+		chain := attackPathChain(models.AttackPath{Nodes: nodes, Edges: edges})
+		want := "Internet -> web-01 -> openssh -> 14 CVEs (CVE-2024-0001, +13 more)"
+		if chain != want {
+			t.Fatalf("chain = %q, want %q", chain, want)
+		}
+	})
+
+	t.Run("runtime signals compact and deduplicate", func(t *testing.T) {
+		duplicate := models.AttackPath{
+			Nodes: []models.GraphNode{
+				{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+				{ID: "host:hst_1", Kind: models.GraphNodeHost, Label: "web-01"},
+				{ID: "runtime_signal:a", Kind: models.GraphNodeRuntimeSignal, Label: "Correlated agentic attack chain detected"},
+				{ID: "runtime_signal:b", Kind: models.GraphNodeRuntimeSignal, Label: "Correlated agentic attack chain detected"},
+			},
+			Edges: []models.GraphEdge{
+				{From: "internet", To: "host:hst_1", Relation: models.GraphEdgeExposes},
+				{From: "host:hst_1", To: "runtime_signal:a", Relation: models.GraphEdgeProbedBy},
+				{From: "host:hst_1", To: "runtime_signal:b", Relation: models.GraphEdgeProbedBy},
+			},
+		}
+		got := attackPathChain(duplicate)
+		want := "Internet -> web-01 -> Correlated agentic attack chain detected"
+		if got != want {
+			t.Fatalf("chain = %q, want %q", got, want)
+		}
+
+		distinct := models.AttackPath{
+			Nodes: []models.GraphNode{
+				{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+				{ID: "host:hst_1", Kind: models.GraphNodeHost, Label: "web-01"},
+				{ID: "runtime_signal:a", Kind: models.GraphNodeRuntimeSignal, Label: "Alpha signal"},
+				{ID: "runtime_signal:b", Kind: models.GraphNodeRuntimeSignal, Label: "Beta signal"},
+				{ID: "runtime_signal:c", Kind: models.GraphNodeRuntimeSignal, Label: "Gamma signal"},
+			},
+			Edges: []models.GraphEdge{
+				{From: "internet", To: "host:hst_1", Relation: models.GraphEdgeExposes},
+				{From: "host:hst_1", To: "runtime_signal:a", Relation: models.GraphEdgeProbedBy},
+				{From: "host:hst_1", To: "runtime_signal:b", Relation: models.GraphEdgeProbedBy},
+				{From: "host:hst_1", To: "runtime_signal:c", Relation: models.GraphEdgeProbedBy},
+			},
+		}
+		got = attackPathChain(distinct)
+		want = "Internet -> web-01 -> Alpha signal (+2 more signals)"
+		if got != want {
+			t.Fatalf("chain = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestAdvisoriesRefreshCommand(t *testing.T) {

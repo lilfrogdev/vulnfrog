@@ -21,7 +21,7 @@ type promptDefinition struct {
 var promptDefinitions = []promptDefinition{
 	{
 		name:        "onboard_workspace",
-		description: "Run a six-question Vulnfrog workspace setup interview that keeps the operator workstation, server host, and remote Linux hosts distinct.",
+		description: "Run a seven-question Vulnfrog workspace setup interview that keeps the operator workstation, server host, and remote Linux hosts distinct.",
 		arguments: []promptArgument{
 			{name: "workspace", description: "Optional workspace ID or name to configure."},
 		},
@@ -113,7 +113,7 @@ func buildOnboardWorkspacePrompt(args map[string]string) string {
 2. Server Host: the Linux machine that runs the Vulnfrog server, REST API, web UI, MCP endpoint, and database.
 3. Remote Linux Hosts: the fleet of Linux agents you enroll, scan, and monitor.
 
-Ask the six questions below one at a time, wait for the answer, then apply it with the listed MCP tools. Do not batch questions.
+Ask the seven questions below one at a time, wait for the answer, then apply each answer with the listed MCP tool or configuration step. Do not batch questions.
 
 Question 1 — Compliance baseline: which baseline should this workspace use — standard, fedramp_moderate, fedramp_high, or stig? Apply with update_policy {compliance_baseline}.
 Question 2 — Application allowlisting: which fapolicyd_policy does the fleet require — off, auto, or required? Apply with update_policy {fapolicyd_policy}.
@@ -121,8 +121,9 @@ Question 3 — Telemetry and runtime sensors: which should be enabled on remote 
 Question 4 — Host tagging taxonomy: confirm the AWS-style tag keys used across the fleet: env, role, region, owner, tier. These tags drive set_host_tags, list_hosts, list_findings, get_fleet_overview, and get_crypto_posture.
 Question 5 — Human alert channels and external AI agent wakeups: first ask which default alert and wakeup severity threshold the operator wants — critical only, high (recommended default), medium, or low — and persist it with update_policy {default_alert_severity} so every channel and wakeup inherits it automatically unless overridden with an explicit min_severity. Then configure human notifications with upsert_alert_channel, then wake external AI agents with upsert_wakeup (target_type openclaw, hermes, or agent_webhook) and repeat_mode "once".
 Question 6 — Host enrollment and verification: build each remote Linux host install command with get_agent_install_command, approve the printed PAIR-XXXX code with approve_pairing (list_pending_pairings finds pending codes), then verify with list_hosts, get_fleet_overview, get_compliance_summary, and get_crypto_posture.
+Question 7 — Log and history retention: ask how long to retain security/audit logs and historical snapshots — 14 days for a small VPS, 30 days (default), 90 days for SOC2, 365 days for FedRAMP, or 0 to keep forever. Apply by setting log_store.retention_days in server.yaml, exporting VULNFROG_LOG_RETENTION_DAYS, or running vulnfrog setup --log-retention-days.
 
-After the six answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, and enrollment status, then list the next fleet actions.`)
+After the seven answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, enrollment status, and log retention, then list the next fleet actions.`)
 	return b.String()
 }
 

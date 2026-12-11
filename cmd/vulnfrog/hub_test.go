@@ -26,6 +26,7 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_BASE_URL",
 		"VULNFROG_DEMO",
 		"VULNFROG_LISTEN_ADDR",
+		"VULNFROG_LOG_RETENTION_DAYS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -657,6 +658,73 @@ func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 		if got.Status != tc.want {
 			t.Errorf("host %s status = %s, want %s", tc.hostID, got.Status, tc.want)
 		}
+	}
+}
+
+func TestRunRetentionPruneOnce(t *testing.T) {
+	clearHubEnv(t)
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	hostID := "hst_retention"
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: hostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: "retention-host",
+		Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+	oldHostID := "hst_only_old"
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: oldHostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: "only-old-host",
+		Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+
+	snaps := []models.Snapshot{
+		{ID: "snap_old", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, CollectedAt: now.Add(-40 * 24 * time.Hour)},
+		{ID: "snap_stale", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, CollectedAt: now.Add(-31 * 24 * time.Hour)},
+		{ID: "snap_recent", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, CollectedAt: now.Add(-24 * time.Hour)},
+		{ID: "snap_only_old", WorkspaceID: models.DefaultWorkspaceID, HostID: oldHostID, CollectedAt: now.Add(-45 * 24 * time.Hour)},
+	}
+	for _, snap := range snaps {
+		snap.CreatedAt = snap.CollectedAt
+		if err := st.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatalf("create snapshot %s: %v", snap.ID, err)
+		}
+	}
+
+	runRetentionPruneOnce(ctx, st, nil, 30, now)
+
+	remaining, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, hostID, 0)
+	if err != nil {
+		t.Fatalf("list snapshots: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != "snap_recent" {
+		t.Fatalf("snapshots after prune = %+v, want only snap_recent", remaining)
+	}
+	latestOnly, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, oldHostID, 0)
+	if err != nil {
+		t.Fatalf("list old host snapshots: %v", err)
+	}
+	if len(latestOnly) != 1 || latestOnly[0].ID != "snap_only_old" {
+		t.Fatalf("expired latest snapshot was pruned: %+v", latestOnly)
+	}
+
+	runRetentionPruneOnce(ctx, st, nil, 0, now)
+
+	unchanged, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, hostID, 0)
+	if err != nil {
+		t.Fatalf("list snapshots: %v", err)
+	}
+	if len(unchanged) != 1 || unchanged[0].ID != "snap_recent" {
+		t.Fatalf("retention 0 pruned history: %+v", unchanged)
 	}
 }
 

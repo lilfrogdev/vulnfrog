@@ -2434,3 +2434,97 @@ func TestHostTagsSyncCapsExcessAgentKeys(t *testing.T) {
 		t.Fatalf("server overrides lost under cap: %+v", merged)
 	}
 }
+
+func TestPruneExpiredHistory(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	for _, hostID := range []string{"host_active", "host_latest", "host_fresh"} {
+		mustHost(t, s, ws, hostID, hostID)
+	}
+
+	now := ts(2026, 6, 1, 0, 0, 0)
+	daysAgo := func(days int) time.Time { return now.AddDate(0, 0, -days) }
+
+	snaps := []models.Snapshot{
+		{ID: "snap_active_old", WorkspaceID: ws, HostID: "host_active", CollectedAt: daysAgo(60), CreatedAt: daysAgo(60)},
+		{ID: "snap_active_new", WorkspaceID: ws, HostID: "host_active", CollectedAt: daysAgo(45), CreatedAt: daysAgo(45)},
+		{ID: "snap_latest_old", WorkspaceID: ws, HostID: "host_latest", CollectedAt: daysAgo(70), CreatedAt: daysAgo(70)},
+		{ID: "snap_latest_new", WorkspaceID: ws, HostID: "host_latest", CollectedAt: daysAgo(50), CreatedAt: daysAgo(50)},
+		{ID: "snap_fresh_old", WorkspaceID: ws, HostID: "host_fresh", CollectedAt: daysAgo(40), CreatedAt: daysAgo(40)},
+		{ID: "snap_fresh_new", WorkspaceID: ws, HostID: "host_fresh", CollectedAt: daysAgo(1), CreatedAt: daysAgo(1)},
+	}
+	for _, snap := range snaps {
+		if err := s.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatalf("create %s: %v", snap.ID, err)
+		}
+	}
+	// Pin the older snapshot as the offline host's active snapshot.
+	if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET latest_snapshot_id = ? WHERE id = ?`, "snap_active_old", "host_active"); err != nil {
+		t.Fatalf("pin active snapshot: %v", err)
+	}
+
+	if err := s.CreateDriftEvents(ctx, []models.DriftEvent{
+		{ID: "drift_old", WorkspaceID: ws, HostID: "host_fresh", Kind: "port_opened", Severity: models.SeverityHigh, Title: "old", CreatedAt: daysAgo(40)},
+		{ID: "drift_fresh", WorkspaceID: ws, HostID: "host_fresh", Kind: "port_opened", Severity: models.SeverityHigh, Title: "fresh", CreatedAt: daysAgo(1)},
+	}); err != nil {
+		t.Fatalf("create drift events: %v", err)
+	}
+	for i, recorded := range []time.Time{daysAgo(40), daysAgo(1)} {
+		if err := s.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: ws, RecordedAt: recorded, PostureScore: 100 - i}); err != nil {
+			t.Fatalf("record posture %d: %v", i, err)
+		}
+	}
+
+	count := func(table string) int {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+	before := map[string]int{
+		"snapshots":       count("snapshots"),
+		"drift_events":    count("drift_events"),
+		"posture_history": count("posture_history"),
+	}
+
+	for _, retention := range []int{0, -7} {
+		pruned, err := s.PruneExpiredHistory(ctx, retention, now)
+		if err != nil || pruned != 0 {
+			t.Fatalf("prune retention %d = %d, %v; want 0, nil", retention, pruned, err)
+		}
+		for table, want := range before {
+			if got := count(table); got != want {
+				t.Fatalf("retention %d deleted from %s: %d rows, want %d", retention, table, got, want)
+			}
+		}
+	}
+
+	pruned, err := s.PruneExpiredHistory(ctx, 30, now)
+	if err != nil {
+		t.Fatalf("prune expired history: %v", err)
+	}
+	if pruned != 4 {
+		t.Fatalf("pruned rows = %d, want 4", pruned)
+	}
+
+	preserved := map[string]bool{
+		"snap_active_old": true,
+		"snap_active_new": true,
+		"snap_latest_new": true,
+		"snap_fresh_new":  true,
+	}
+	for _, snap := range snaps {
+		_, err := s.GetSnapshot(ctx, ws, snap.ID)
+		if present := err == nil; present != preserved[snap.ID] {
+			t.Fatalf("snapshot %s present = %v, want %v (err = %v)", snap.ID, present, preserved[snap.ID], err)
+		}
+	}
+	if got := count("drift_events"); got != 1 {
+		t.Fatalf("drift_events rows = %d, want 1", got)
+	}
+	if got := count("posture_history"); got != 1 {
+		t.Fatalf("posture_history rows = %d, want 1", got)
+	}
+}

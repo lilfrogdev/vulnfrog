@@ -30,7 +30,7 @@ func newOnboardingHarness(t *testing.T) *onboardingHarness {
 	t.Helper()
 	for _, key := range []string{
 		"VULNFROG_URL", "VULNFROG_API_KEY", "VULNFROG_WORKSPACE",
-		"VULNFROG_DB_PATH", "VULNFROG_SESSION_SECRET", "VULNFROG_BASE_URL", "VULNFROG_LISTEN_ADDR",
+		"VULNFROG_DB_PATH", "VULNFROG_SESSION_SECRET", "VULNFROG_BASE_URL", "VULNFROG_LISTEN_ADDR", "VULNFROG_LOG_RETENTION_DAYS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -264,7 +264,7 @@ func TestSetupDefaultAlertSeverity(t *testing.T) {
 func TestSetupInteractiveAlertSeverity(t *testing.T) {
 	h := newOnboardingHarness(t)
 	dir := filepath.Join(t.TempDir(), "wizard")
-	h.app.stdin = strings.NewReader("\n\n" + dir + "\n\nlow\n\n")
+	h.app.stdin = strings.NewReader("\n\n" + dir + "\n\nlow\n90\n\n")
 
 	code, out, errOut := h.run("setup")
 	if code != 0 {
@@ -276,6 +276,9 @@ func TestSetupInteractiveAlertSeverity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load rendered server.yaml: %v", err)
 	}
+	if cfg.LogStore.RetentionDays != 90 {
+		t.Fatalf("interactive log retention = %d, want 90", cfg.LogStore.RetentionDays)
+	}
 	if len(cfg.Declarative.Workspaces) != 1 || cfg.Declarative.Workspaces[0].Policy == nil ||
 		cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity == nil ||
 		*cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity != string(models.SeverityLow) {
@@ -283,7 +286,51 @@ func TestSetupInteractiveAlertSeverity(t *testing.T) {
 	}
 }
 
-func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
+func TestSetupLogRetentionDays(t *testing.T) {
+	cases := []struct {
+		name        string
+		flag        string
+		wantDays    int
+		wantSummary string
+	}{
+		{name: "default", wantDays: 30, wantSummary: "Log retention: 30 days"},
+		{name: "unlimited", flag: "0", wantDays: 0, wantSummary: "Log retention: unlimited (keep forever)"},
+		{name: "ninety", flag: "90", wantDays: 90, wantSummary: "Log retention: 90 days"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOnboardingHarness(t)
+			dir := filepath.Join(t.TempDir(), "retention")
+			args := []string{"setup", "--non-interactive", "--mode", "local", "--dir", dir, "--email", "admin@example.com"}
+			if tc.flag != "" {
+				args = append(args, "--log-retention-days", tc.flag)
+			}
+			code, out, errOut := h.run(args...)
+			if code != 0 {
+				t.Fatalf("exit = %d, stderr = %s", code, errOut)
+			}
+			requireOnboardingContains(t, out, tc.wantSummary)
+
+			cfg, err := config.LoadHubConfig(filepath.Join(dir, "server.yaml"))
+			if err != nil {
+				t.Fatalf("load rendered server.yaml: %v", err)
+			}
+			if cfg.LogStore.RetentionDays != tc.wantDays {
+				t.Fatalf("log retention = %d, want %d", cfg.LogStore.RetentionDays, tc.wantDays)
+			}
+		})
+	}
+
+	h := newOnboardingHarness(t)
+	code, _, errOut := h.run("setup", "--non-interactive", "--dir", filepath.Join(t.TempDir(), "negative"),
+		"--email", "admin@example.com", "--log-retention-days", "-1")
+	if code != 2 {
+		t.Fatalf("negative --log-retention-days exit = %d, want 2", code)
+	}
+	requireOnboardingContains(t, errOut, "invalid --log-retention-days")
+}
+
+func newDoctorTestServer(t *testing.T, retentionDays int) (*httptest.Server, *http.Client) {
 	t.Helper()
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, v any) {
@@ -295,11 +342,12 @@ func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
 		w.Header().Set("X-RateLimit-Remaining", "239")
 		w.Header().Set("X-RateLimit-Reset", "1700000000")
 		writeJSON(w, HealthResponse{
-			Status:    "ok",
-			Version:   "0.10.3",
-			Mode:      "production",
-			LogDriver: "parquet",
-			FIPSBuild: true,
+			Status:           "ok",
+			Version:          "0.10.3",
+			Mode:             "production",
+			LogDriver:        "parquet",
+			LogRetentionDays: &retentionDays,
+			FIPSBuild:        true,
 		})
 	})
 	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +386,7 @@ func newDoctorTestServer(t *testing.T) (*httptest.Server, *http.Client) {
 }
 
 func TestDoctorAndBundle(t *testing.T) {
-	srv, client := newDoctorTestServer(t)
+	srv, client := newDoctorTestServer(t, 30)
 	h := newOnboardingHarness(t)
 	h.app.httpClient = client
 
@@ -361,7 +409,7 @@ func TestDoctorAndBundle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("doctor exit = %d, stderr = %s", code, errOut)
 	}
-	for _, want := range []string{"TLS 1.3", "PQC=true", "239", "authenticated as api_key", "vulnfrog-agent upgrade"} {
+	for _, want := range []string{"TLS 1.3", "PQC=true", "239", "retention: 30d", "authenticated as api_key", "vulnfrog-agent upgrade"} {
 		requireOnboardingContains(t, out, want)
 	}
 
@@ -372,6 +420,7 @@ func TestDoctorAndBundle(t *testing.T) {
 	requireOnboardingContains(t, bundleText, doctorBundleNotice)
 	requireOnboardingContains(t, bundleText, "TLS 1.3")
 	requireOnboardingContains(t, bundleText, "PQC=true")
+	requireOnboardingContains(t, bundleText, "log_retention: 30d")
 	requireOnboardingContains(t, bundleText, "limit=240 remaining=239 reset=1700000000")
 	requireOnboardingContains(t, bundleText, "drifted")
 	for _, secret := range []string{rawKey, access, refresh} {
@@ -389,6 +438,19 @@ func TestDoctorAndBundle(t *testing.T) {
 		requireOnboardingNotContains(t, bundleJSON, secret)
 	}
 	requireOnboardingContains(t, bundleJSON, `"pqc": true`)
+	requireOnboardingContains(t, bundleJSON, `"log_retention_days": 30`)
+
+	unlimitedSrv, unlimitedClient := newDoctorTestServer(t, 0)
+	hUnlimited := newOnboardingHarness(t)
+	hUnlimited.app.httpClient = unlimitedClient
+	if err := saveConfigFile(hUnlimited.configPath, CLIConfig{ServerURL: unlimitedSrv.URL, APIKey: rawKey}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	code, unlimitedOut, errOut := hUnlimited.run("doctor")
+	if code != 0 {
+		t.Fatalf("unlimited doctor exit = %d, stderr = %s", code, errOut)
+	}
+	requireOnboardingContains(t, unlimitedOut, "retention: unlimited")
 
 	// Credentials embedded in invalid or unreachable server URLs must not leak into bundle output.
 	hBad := newOnboardingHarness(t)

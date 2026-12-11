@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -186,20 +187,251 @@ func (a *cliApp) cmdAdvisories(args []string, g globalFlags) int {
 }
 
 func attackPathChain(path models.AttackPath) string {
-	labels := make([]string, 0, len(path.Nodes))
-	for _, node := range path.Nodes {
-		label := strings.TrimSpace(node.Label)
-		if label == "" {
-			label = strings.TrimSpace(node.ID)
-		}
-		if label != "" {
-			labels = append(labels, label)
+	ordered := orderedAttackPathNodes(path)
+	if len(ordered) == 0 {
+		return "-"
+	}
+
+	cveLabels := attackPathUniqueLabels(ordered, models.GraphNodeCVE, false)
+	signalLabels := attackPathUniqueLabels(ordered, models.GraphNodeRuntimeSignal, true)
+	misconfigLabels := attackPathUniqueLabels(ordered, models.GraphNodeMisconfig, false)
+
+	labels := make([]string, 0, len(ordered))
+	grouped := make(map[string]bool, 3)
+	for _, node := range ordered {
+		switch node.Kind {
+		case models.GraphNodeCVE:
+			if len(cveLabels) == 0 {
+				labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+				continue
+			}
+			if grouped[node.Kind] {
+				continue
+			}
+			grouped[node.Kind] = true
+			labels = appendAttackPathLabel(labels, attackPathCVESummary(cveLabels))
+		case models.GraphNodeRuntimeSignal:
+			if len(signalLabels) == 0 {
+				labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+				continue
+			}
+			if grouped[node.Kind] {
+				continue
+			}
+			grouped[node.Kind] = true
+			labels = appendAttackPathLabel(labels, attackPathSignalSummary(signalLabels))
+		case models.GraphNodeMisconfig:
+			if len(misconfigLabels) == 0 {
+				labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+				continue
+			}
+			if grouped[node.Kind] {
+				continue
+			}
+			grouped[node.Kind] = true
+			labels = appendAttackPathLabel(labels, attackPathMisconfigSummary(misconfigLabels))
+		default:
+			labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
 		}
 	}
 	if len(labels) == 0 {
 		return "-"
 	}
 	return strings.Join(labels, " -> ")
+}
+
+func attackPathNodeLabel(node models.GraphNode) string {
+	if label := strings.TrimSpace(node.Label); label != "" {
+		return label
+	}
+	return strings.TrimSpace(node.ID)
+}
+
+func attackPathKindRank(kind string) int {
+	switch kind {
+	case models.GraphNodeInternet:
+		return 0
+	case models.GraphNodePort:
+		return 1
+	case models.GraphNodeService:
+		return 2
+	case models.GraphNodeContainer:
+		return 3
+	case models.GraphNodeHost:
+		return 4
+	case models.GraphNodePackage:
+		return 5
+	case models.GraphNodeCVE:
+		return 6
+	case models.GraphNodeMisconfig:
+		return 7
+	case models.GraphNodeRuntimeSignal:
+		return 8
+	default:
+		return 9
+	}
+}
+
+func attackPathNodeLess(left, right models.GraphNode) bool {
+	leftRank, rightRank := attackPathKindRank(left.Kind), attackPathKindRank(right.Kind)
+	if leftRank != rightRank {
+		return leftRank < rightRank
+	}
+	leftLabel, rightLabel := attackPathNodeLabel(left), attackPathNodeLabel(right)
+	if leftLabel != rightLabel {
+		return leftLabel < rightLabel
+	}
+	return left.ID < right.ID
+}
+
+// orderedAttackPathNodes returns a deterministic topological order of the path nodes.
+func orderedAttackPathNodes(path models.AttackPath) []models.GraphNode {
+	byID := make(map[string]models.GraphNode, len(path.Nodes))
+	for _, node := range path.Nodes {
+		if node.ID == "" {
+			continue
+		}
+		byID[node.ID] = node
+	}
+	if len(byID) == 0 {
+		return nil
+	}
+
+	adjacency := make(map[string][]string, len(byID))
+	inDegree := make(map[string]int, len(byID))
+	for id := range byID {
+		inDegree[id] = 0
+	}
+	seenEdge := make(map[string]struct{}, len(path.Edges))
+	for _, edge := range path.Edges {
+		if edge.From == edge.To {
+			continue
+		}
+		if _, ok := byID[edge.From]; !ok {
+			continue
+		}
+		if _, ok := byID[edge.To]; !ok {
+			continue
+		}
+		key := edge.From + "\x00" + edge.To
+		if _, ok := seenEdge[key]; ok {
+			continue
+		}
+		seenEdge[key] = struct{}{}
+		adjacency[edge.From] = append(adjacency[edge.From], edge.To)
+		inDegree[edge.To]++
+	}
+
+	visited := make(map[string]bool, len(byID))
+	ordered := make([]models.GraphNode, 0, len(byID))
+	for len(ordered) < len(byID) {
+		nextID := ""
+		for id, degree := range inDegree {
+			if degree != 0 || visited[id] {
+				continue
+			}
+			if nextID == "" || attackPathNodeLess(byID[id], byID[nextID]) {
+				nextID = id
+			}
+		}
+		if nextID == "" {
+			break
+		}
+		visited[nextID] = true
+		ordered = append(ordered, byID[nextID])
+		for _, to := range adjacency[nextID] {
+			if !visited[to] {
+				inDegree[to]--
+			}
+		}
+	}
+
+	if len(ordered) < len(byID) {
+		unvisited := make([]models.GraphNode, 0, len(byID)-len(ordered))
+		for id, node := range byID {
+			if !visited[id] {
+				unvisited = append(unvisited, node)
+			}
+		}
+		sort.SliceStable(unvisited, func(i, j int) bool { return attackPathNodeLess(unvisited[i], unvisited[j]) })
+		ordered = append(ordered, unvisited...)
+	}
+	return ordered
+}
+
+// attackPathUniqueLabels collects first-seen labels for a node kind, optionally case-insensitive.
+func attackPathUniqueLabels(nodes []models.GraphNode, kind string, caseInsensitive bool) []string {
+	labels := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, node := range nodes {
+		if node.Kind != kind {
+			continue
+		}
+		label := strings.TrimSpace(node.Label)
+		if label == "" {
+			continue
+		}
+		key := label
+		if caseInsensitive {
+			key = strings.ToLower(label)
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func appendAttackPathLabel(labels []string, label string) []string {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return labels
+	}
+	if len(labels) > 0 && labels[len(labels)-1] == label {
+		return labels
+	}
+	return append(labels, label)
+}
+
+func attackPathCVESummary(cves []string) string {
+	switch len(cves) {
+	case 0:
+		return ""
+	case 1:
+		return cves[0]
+	case 2:
+		return fmt.Sprintf("2 CVEs (%s, %s)", cves[0], cves[1])
+	default:
+		return fmt.Sprintf("%d CVEs (%s, +%d more)", len(cves), cves[0], len(cves)-1)
+	}
+}
+
+func attackPathSignalSummary(signals []string) string {
+	switch len(signals) {
+	case 0:
+		return ""
+	case 1:
+		return signals[0]
+	case 2:
+		return signals[0] + " (+1 more signal)"
+	default:
+		return fmt.Sprintf("%s (+%d more signals)", signals[0], len(signals)-1)
+	}
+}
+
+func attackPathMisconfigSummary(misconfigs []string) string {
+	switch len(misconfigs) {
+	case 0:
+		return ""
+	case 1:
+		return misconfigs[0]
+	case 2:
+		return fmt.Sprintf("%s, %s", misconfigs[0], misconfigs[1])
+	default:
+		return fmt.Sprintf("%s (+%d more)", misconfigs[0], len(misconfigs)-1)
+	}
 }
 
 func attackPathTopRemediation(path models.AttackPath) string {

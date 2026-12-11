@@ -64,17 +64,18 @@ type doctorRateLimitInfo struct {
 }
 
 type doctorServerInfo struct {
-	URL             string               `json:"url"`
-	Version         string               `json:"version,omitempty"`
-	Mode            string               `json:"mode,omitempty"`
-	LogDriver       string               `json:"log_driver,omitempty"`
-	FIPSBuild       bool                 `json:"fips_build"`
-	DemoMode        bool                 `json:"demo_mode"`
-	AirgapMode      bool                 `json:"airgap_mode"`
-	OIDCEnabled     bool                 `json:"oidc_enabled,omitempty"`
-	OIDCDisplayName string               `json:"oidc_display_name,omitempty"`
-	TLS             *doctorTLSInfo       `json:"tls,omitempty"`
-	RateLimit       *doctorRateLimitInfo `json:"rate_limit,omitempty"`
+	URL              string               `json:"url"`
+	Version          string               `json:"version,omitempty"`
+	Mode             string               `json:"mode,omitempty"`
+	LogDriver        string               `json:"log_driver,omitempty"`
+	LogRetentionDays *int                 `json:"log_retention_days,omitempty"`
+	FIPSBuild        bool                 `json:"fips_build"`
+	DemoMode         bool                 `json:"demo_mode"`
+	AirgapMode       bool                 `json:"airgap_mode"`
+	OIDCEnabled      bool                 `json:"oidc_enabled,omitempty"`
+	OIDCDisplayName  string               `json:"oidc_display_name,omitempty"`
+	TLS              *doctorTLSInfo       `json:"tls,omitempty"`
+	RateLimit        *doctorRateLimitInfo `json:"rate_limit,omitempty"`
 }
 
 type doctorAuthInfo struct {
@@ -326,6 +327,7 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.Version = health.Version
 	info.Mode = health.Mode
 	info.LogDriver = health.LogDriver
+	info.LogRetentionDays = health.LogRetentionDays
 	info.FIPSBuild = health.FIPSBuild
 	info.DemoMode = health.DemoMode
 	info.AirgapMode = health.AirgapMode
@@ -357,6 +359,9 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 
 	details := []string{fmt.Sprintf("mode: %s", valueOrDash(health.Mode)), fmt.Sprintf("log driver: %s", valueOrDash(health.LogDriver))}
+	if health.LogRetentionDays != nil {
+		details = append(details, fmt.Sprintf("retention: %s", formatRetentionDays(health.LogRetentionDays)))
+	}
 	details = append(details, fmt.Sprintf("fips_build: %t", health.FIPSBuild))
 	if health.DemoMode {
 		details = append(details, "demo_mode: true")
@@ -609,6 +614,9 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		fmt.Fprintf(w, "- version: %s\n", valueOrDash(report.Server.Version))
 		fmt.Fprintf(w, "- mode: %s\n", valueOrDash(report.Server.Mode))
 		fmt.Fprintf(w, "- log_driver: %s\n", valueOrDash(report.Server.LogDriver))
+		if report.Server.LogRetentionDays != nil {
+			fmt.Fprintf(w, "- log_retention: %s\n", formatRetentionDays(report.Server.LogRetentionDays))
+		}
 		fmt.Fprintf(w, "- fips_build: %t\n", report.Server.FIPSBuild)
 		fmt.Fprintf(w, "- demo_mode: %t\n", report.Server.DemoMode)
 		fmt.Fprintf(w, "- airgap_mode: %t\n", report.Server.AirgapMode)
@@ -694,6 +702,16 @@ func splitDetailLines(detail string) []string {
 		}
 	}
 	return out
+}
+
+func formatRetentionDays(days *int) string {
+	if days == nil {
+		return ""
+	}
+	if *days <= 0 {
+		return "unlimited"
+	}
+	return fmt.Sprintf("%dd", *days)
 }
 
 func setLabel(set bool) string {

@@ -190,6 +190,9 @@ type Store interface {
 	ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error)
 	PruneExpiredHostPairings(ctx context.Context, now time.Time) error
 
+	// Retention
+	PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error)
+
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
 	GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error)

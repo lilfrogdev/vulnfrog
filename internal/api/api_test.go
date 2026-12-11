@@ -1441,3 +1441,57 @@ func TestAlertChannelRejectsSSRFURLsAtWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestLogRetentionDaysExposure(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured int
+		want       int
+	}{
+		{"positive", 30, 30},
+		{"unlimited", 0, 0},
+		{"negative clamps to unlimited", -5, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			srv := api.NewServer(api.Options{
+				Store:            st,
+				Auth:             auth.NewLocalAdminAuth(st, "test-session-secret", false),
+				BaseURL:          "http://hub.test",
+				LogRetentionDays: tc.configured,
+				DisableRateLimit: true,
+			})
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+
+			fetch := func(path string) int {
+				resp, err := http.Get(ts.URL + path)
+				if err != nil {
+					t.Fatalf("get %s: %v", path, err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("get %s status = %d, want %d", path, resp.StatusCode, http.StatusOK)
+				}
+				var body struct {
+					LogRetentionDays int `json:"log_retention_days"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+					t.Fatalf("decode %s: %v", path, err)
+				}
+				return body.LogRetentionDays
+			}
+			for _, path := range []string{"/api/v1/health", "/"} {
+				if got := fetch(path); got != tc.want {
+					t.Fatalf("%s log_retention_days = %d, want %d", path, got, tc.want)
+				}
+			}
+		})
+	}
+}
