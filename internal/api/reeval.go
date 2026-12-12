@@ -69,18 +69,34 @@ func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.Advisory
 	if err != nil {
 		return nil, err
 	}
+	passNow := time.Now().UTC()
 	results := make([]models.AdvisoryRefreshResult, 0, len(workspaces))
 	var errs []error
+	firstFailure := ""
+	evaluatedAny := false
 	for _, workspace := range workspaces {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
-		result, err := s.ReevaluateWorkspace(ctx, workspace.ID)
+		result, failureSummary, err := s.reevaluateWorkspace(ctx, workspace.ID, false)
 		result.WorkspacesScanned = len(workspaces)
+		if failureSummary != "" && firstFailure == "" {
+			firstFailure = failureSummary
+		}
+		if result.SkippedReason == "" {
+			evaluatedAny = true
+		}
 		if err != nil {
 			errs = append(errs, err)
 		}
 		results = append(results, result)
+	}
+	if ctx.Err() == nil && evaluatedAny {
+		if firstFailure != "" {
+			s.recordAdvisoryOutcome(passNow, firstFailure)
+		} else if len(errs) == 0 {
+			s.recordAdvisoryOutcome(passNow, "")
+		}
 	}
 	return results, errors.Join(errs...)
 }
@@ -114,12 +130,17 @@ func (s *Server) acquireReevalLock(ctx context.Context, workspaceID string) (fun
 
 // ReevaluateWorkspace refreshes advisory feeds and re-analyzes every host without new agent uploads.
 func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (models.AdvisoryRefreshResult, error) {
+	res, _, err := s.reevaluateWorkspace(ctx, workspaceID, true)
+	return res, err
+}
+
+func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, recordOutcome bool) (models.AdvisoryRefreshResult, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	release, err := s.acquireReevalLock(ctx, workspaceID)
 	if err != nil {
-		return models.AdvisoryRefreshResult{WorkspaceID: workspaceID, RefreshedAt: time.Now().UTC(), WorkspacesScanned: 1}, err
+		return models.AdvisoryRefreshResult{WorkspaceID: workspaceID, RefreshedAt: time.Now().UTC(), WorkspacesScanned: 1}, "", err
 	}
 	defer release()
 
@@ -132,22 +153,29 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
 	if err != nil {
-		return res, err
+		return res, "", err
 	}
 	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
 	if err != nil {
-		return res, err
+		return res, "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return res, err
+		return res, "", err
 	}
 	if s.demoMode {
 		res.SkippedReason = "demo mode"
 	} else if s.airgapMode && s.offlineBundlePath == "" {
 		res.SkippedReason = "airgap mode without offline bundle"
 	}
-	failed := false
-	recordFailure := func(summary string) { failed = true; s.recordAdvisoryOutcome(now, summary) }
+	failureSummary := ""
+	recordFailure := func(summary string) {
+		if failureSummary == "" {
+			failureSummary = summary
+		}
+		if recordOutcome {
+			s.recordAdvisoryOutcome(now, summary)
+		}
+	}
 	if res.SkippedReason == "" {
 		if s.offlineBundlePath != "" {
 			bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
@@ -187,11 +215,11 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 	osvFailed := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return res, err
+			return res, failureSummary, err
 		}
 		hosts, err := s.store.ListHostsPage(ctx, workspaceID, afterHostID, pageSize)
 		if err != nil {
-			return res, err
+			return res, failureSummary, err
 		}
 		if len(hosts) == 0 {
 			break
@@ -199,7 +227,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		afterHostID = hosts[len(hosts)-1].ID
 		snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
 		if err != nil {
-			return res, err
+			return res, failureSummary, err
 		}
 		loaded := make([]advisorySnapshot, 0, len(hosts))
 		for _, host := range hosts {
@@ -213,7 +241,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 			}
 			findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
 			if err != nil {
-				return res, err
+				return res, failureSummary, err
 			}
 			open := make(map[string]models.Finding)
 			for _, finding := range findings {
@@ -247,7 +275,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		cveSet := make(map[string]struct{})
 		for _, item := range loaded {
 			if err := ctx.Err(); err != nil {
-				return res, err
+				return res, failureSummary, err
 			}
 			analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
 			if analyzed.OSVFailed && ctx.Err() == nil {
@@ -278,11 +306,11 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 		for _, entry := range analyzedHosts {
 			if err := ctx.Err(); err != nil {
-				return res, err
+				return res, failureSummary, err
 			}
 			unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, entry.item.host.ID)
 			if err != nil {
-				return res, err
+				return res, failureSummary, err
 			}
 			currentHost, err := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -291,7 +319,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 			}
 			if err != nil {
 				unlockHost()
-				return res, err
+				return res, failureSummary, err
 			}
 			// Skip write-back if a newer snapshot arrived while feeds were refreshing.
 			if currentHost.LatestSnapshotID != "" && currentHost.LatestSnapshotID != entry.item.snapshot.ID {
@@ -304,7 +332,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 			if err := ctx.Err(); err != nil {
 				unlockHost()
-				return res, err
+				return res, failureSummary, err
 			}
 			persisted, updatedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, entry.analyzed.Findings, nil, now)
 			if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
@@ -313,7 +341,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 			}
 			if err != nil {
 				unlockHost()
-				return res, err
+				return res, failureSummary, err
 			}
 			host = *updatedHost
 			unlockHost()
@@ -334,18 +362,18 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 	}
 	if err := ctx.Err(); err != nil {
-		return res, err
+		return res, failureSummary, err
 	}
 	if res.SkippedReason != "" {
-		return res, nil
+		return res, "", nil
 	}
-	if !failed {
+	if recordOutcome && failureSummary == "" {
 		s.recordAdvisoryOutcome(now, "")
 	}
 	if res.HostsEvaluated > 0 {
 		s.recordFleetPosture(ctx, workspaceID, now)
 	}
-	return res, nil
+	return res, failureSummary, nil
 }
 
 // preservePriorAdvisoryEvidence restores KEV/EPSS stamps lost to a failed or empty refresh lookup.

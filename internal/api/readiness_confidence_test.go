@@ -207,4 +207,18 @@ func TestReevaluateWorkspacePagedAndContextCanceled(t *testing.T) {
 	if adv := srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusFresh {
 		t.Fatalf("AdvisoryHealth after canceled refresh = %+v, want fresh", adv)
 	}
+
+	// An OSV failure in ws_default must not be cleared by a subsequent empty workspace succeeding.
+	if err := st.EnsureWorkspace(context.Background(), models.Workspace{ID: "ws_zz_empty", Name: "Empty", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("create second workspace: %v", err)
+	}
+	fx.mu.Lock()
+	fx.osvFail = true
+	fx.mu.Unlock()
+	if _, err := srv.ReevaluateAllWorkspaces(context.Background()); err != nil {
+		t.Fatalf("ReevaluateAllWorkspaces: %v", err)
+	}
+	if adv := srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusDegraded || adv.LastError == "" {
+		t.Fatalf("AdvisoryHealth after mixed multi-workspace refresh = %+v, want degraded with error", adv)
+	}
 }
