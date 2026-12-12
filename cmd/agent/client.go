@@ -20,10 +20,18 @@ import (
 
 const (
 	maxResponseBody = 64 << 10
+	snapshotPath    = "/api/v1/ingest/snapshot"
 	logsPath        = "/api/v1/agent/logs"
 	runtimePath     = "/api/v1/agent/runtime"
 	pairStartPath   = "/api/v1/agents/pair/start"
 	pairPollPath    = "/api/v1/agents/pair/poll"
+)
+
+// Package-level so tests can shrink them instead of waiting out real timeouts.
+var (
+	defaultRequestTimeout = 15 * time.Second
+	eventSubmitTimeout    = 30 * time.Second
+	snapshotSubmitTimeout = 180 * time.Second
 )
 
 type Client struct {
@@ -45,8 +53,21 @@ func NewClient(serverURL, token string, insecureSkipTLS bool) *Client {
 	return &Client{
 		ServerURL: strings.TrimRight(serverURL, "/"),
 		Token:     token,
-		HTTP:      &http.Client{Timeout: 15 * time.Second, Transport: transport},
+		HTTP:      &http.Client{Timeout: defaultRequestTimeout, Transport: transport},
 	}
+}
+
+// httpClientFor reuses the shared transport/connection pool with a per-operation timeout.
+func (c *Client) httpClientFor(timeout time.Duration) *http.Client {
+	if c.HTTP == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	if c.HTTP.Timeout == timeout {
+		return c.HTTP
+	}
+	clone := *c.HTTP
+	clone.Timeout = timeout
+	return &clone
 }
 
 type apiStatusError struct {
@@ -208,10 +229,7 @@ func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollRes
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
+	client := c.httpClientFor(defaultRequestTimeout)
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
 		return resp, 0, err
@@ -249,44 +267,48 @@ func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (Heartbeat
 
 func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (SnapshotResponse, error) {
 	var resp SnapshotResponse
-	err := c.do(ctx, http.MethodPost, "/api/v1/ingest/snapshot", true, req, &resp)
+	body, err := gzipJSON(snapshotPath, req)
+	if err != nil {
+		return resp, err
+	}
+	err = c.sendWithTimeout(ctx, http.MethodPost, snapshotPath, true, body, "gzip", snapshotSubmitTimeout, &resp)
 	return resp, err
 }
 
 func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse, error) {
 	var resp LogsResponse
-	raw, err := json.Marshal(req)
+	body, err := gzipJSON(logsPath, req)
 	if err != nil {
-		return resp, fmt.Errorf("encode %s: %w", logsPath, err)
+		return resp, err
 	}
-	var compressed bytes.Buffer
-	zw := gzip.NewWriter(&compressed)
-	if _, err := zw.Write(raw); err != nil {
-		return resp, fmt.Errorf("compress %s: %w", logsPath, err)
-	}
-	if err := zw.Close(); err != nil {
-		return resp, fmt.Errorf("compress %s: %w", logsPath, err)
-	}
-	err = c.send(ctx, http.MethodPost, logsPath, true, &compressed, "gzip", &resp)
+	err = c.sendWithTimeout(ctx, http.MethodPost, logsPath, true, body, "gzip", eventSubmitTimeout, &resp)
 	return resp, err
 }
 
 func (c *Client) SubmitRuntimeEvents(ctx context.Context, req RuntimeRequest) (RuntimeResponse, error) {
 	var resp RuntimeResponse
-	raw, err := json.Marshal(req)
+	body, err := gzipJSON(runtimePath, req)
 	if err != nil {
-		return resp, fmt.Errorf("encode %s: %w", runtimePath, err)
+		return resp, err
+	}
+	err = c.sendWithTimeout(ctx, http.MethodPost, runtimePath, true, body, "gzip", eventSubmitTimeout, &resp)
+	return resp, err
+}
+
+func gzipJSON(path string, payload any) (*bytes.Buffer, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", path, err)
 	}
 	var compressed bytes.Buffer
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(raw); err != nil {
-		return resp, fmt.Errorf("compress %s: %w", runtimePath, err)
+		return nil, fmt.Errorf("compress %s: %w", path, err)
 	}
 	if err := zw.Close(); err != nil {
-		return resp, fmt.Errorf("compress %s: %w", runtimePath, err)
+		return nil, fmt.Errorf("compress %s: %w", path, err)
 	}
-	err = c.send(ctx, http.MethodPost, runtimePath, true, &compressed, "gzip", &resp)
-	return resp, err
+	return &compressed, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, auth bool, payload, out any) error {
@@ -298,10 +320,10 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, payload
 		}
 		body = bytes.NewReader(raw)
 	}
-	return c.send(ctx, method, path, auth, body, "", out)
+	return c.sendWithTimeout(ctx, method, path, auth, body, "", defaultRequestTimeout, out)
 }
 
-func (c *Client) send(ctx context.Context, method, path string, auth bool, body io.Reader, contentEncoding string, out any) error {
+func (c *Client) sendWithTimeout(ctx context.Context, method, path string, auth bool, body io.Reader, contentEncoding string, timeout time.Duration, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, c.ServerURL+path, body)
 	if err != nil {
 		return err
@@ -319,11 +341,7 @@ func (c *Client) send(ctx context.Context, method, path string, auth bool, body 
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := client.Do(req)
+	resp, err := c.httpClientFor(timeout).Do(req)
 	if err != nil {
 		return err
 	}

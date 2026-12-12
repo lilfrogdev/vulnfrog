@@ -902,6 +902,16 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/v1/compliance/oscal.json":
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(h.oscalJSON)
+	case path == "/mcp" && r.Method == http.MethodPost:
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "vulnfrog", "version": "0.6.0"},
+			},
+		})
 	default:
 		notFound()
 	}
@@ -2122,6 +2132,53 @@ func TestDeviceFlowLoginJSONKeepsStdoutClean(t *testing.T) {
 	if saved.AccessToken != "at_json" || saved.RefreshToken != "rt_json" {
 		t.Fatalf("saved config = %+v", saved)
 	}
+}
+
+func TestLoginScopeFlags(t *testing.T) {
+	hub := newTestHub(t)
+	hub.device = DeviceAuthResponse{
+		DeviceCode: "dev_scope", UserCode: "SCOPE-1", VerificationURI: "https://hub.example/device",
+		ExpiresIn: 90, Interval: 1,
+	}
+	hub.deviceTokens = OAuthTokenResponse{AccessToken: "at_scope", RefreshToken: "rt_scope", TokenType: "Bearer", ExpiresIn: 3600}
+
+	h := newCLI(t)
+	h.app.sleep = func(time.Duration) {}
+
+	lastScope := func() string {
+		t.Helper()
+		reqs := hub.requestsFor("/oauth/device")
+		if len(reqs) == 0 {
+			t.Fatal("no device authorization request recorded")
+		}
+		var body struct {
+			Scope string `json:"scope"`
+		}
+		if err := json.Unmarshal(reqs[len(reqs)-1].Body, &body); err != nil {
+			t.Fatalf("decode device request: %v", err)
+		}
+		return body.Scope
+	}
+
+	code, _, errOut := h.run("login", hub.url(), "--read-only")
+	requireCode(t, code, 0)
+	if scope := lastScope(); scope != "read" {
+		t.Fatalf("--read-only scope = %q, want read", scope)
+	}
+
+	code, _, errOut = h.run("login", hub.url(), "--scope", "read write")
+	requireCode(t, code, 0)
+	if scope := lastScope(); scope != "read write" {
+		t.Fatalf("--scope scope = %q, want %q", scope, "read write")
+	}
+
+	code, _, errOut = h.run("login", hub.url(), "--read-only", "--scope", "write")
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "cannot combine --read-only with --scope")
+
+	code, _, errOut = h.run("login", hub.url(), "--scope", "")
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "--scope must not be empty")
 }
 
 func TestAutomaticTokenRefreshPersistsRotatedTokens(t *testing.T) {
@@ -3562,6 +3619,7 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	requireContains(t, out, "--canary-path '/etc/a b'")
 	requireContains(t, out, "--fim-path '/etc/passwd'")
 	requireContains(t, out, "--tag 'edge' --tag 'env=prod'")
+	requireNotContains(t, out, "VULNFROG_ENROLL_TOKEN")
 	if got := len(hub.requestsFor("/api/v1/enrollment-tokens")); got != 0 {
 		t.Fatalf("enroll command minted %d tokens, want 0", got)
 	}
@@ -3574,10 +3632,18 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	requireContains(t, out, `"command": `)
 	requireContains(t, out, `"tags"`)
 
+	// Regression: --token must never emit --pair, with or without extra flags.
+	code, out, _ = h.run(append([]string{"enroll", "command", "--token"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh\n")
+	requireNotContains(t, out, "--pair")
+	requireNotContains(t, out, "-s --")
+
 	code, out, _ = h.run(append([]string{"enroll", "command", "--token", "--label", "edge", "--ttl", "1h",
 		"--tag", "env=prod"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --pair")
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --tag 'env=prod'")
+	requireNotContains(t, out, "--pair")
 	var tokenBody struct {
 		Label      string `json:"label"`
 		TTLMinutes int    `json:"ttl_minutes"`
@@ -3797,9 +3863,94 @@ func TestMCPConfigT3Code(t *testing.T) {
 	requireContains(t, out, `"VULNFROG_URL": "https://vulnfrog.example.com"`)
 	requireNotContains(t, out, key)
 
-	code, _, errOut := h.run("mcp-config", "--client", "t3-code", "--url", url, "--write")
+	code, out, errOut := h.run("mcp-config", "--client", "t3-code", "--url", url, "--write")
+	requireCode(t, code, 0)
+	requireContains(t, out, "t3_mcp_server_update")
+	requireContains(t, out, "Settings -> MCP Servers")
+	requireContains(t, out, `"command": "vulnfrog"`)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("--write should not print an error: %s", errOut)
+	}
+
+	code, out, _ = h.run("mcp-config", "--client", "t3-code", "--url", url, "--write", "--json")
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"client": "t3-code"`)
+	requireContains(t, out, `"action": "t3_mcp_server_update"`)
+	requireContains(t, out, `"written": false`)
+	requireContains(t, out, `"instruction": `)
+	requireContains(t, out, `"snippet": `)
+}
+
+func TestResolveVulnfrogBinaryPath(t *testing.T) {
+	original := resolveExecutable
+	t.Cleanup(func() { resolveExecutable = original })
+
+	resolveExecutable = func() (string, error) { return "/home/ops/.local/bin/vulnfrog", nil }
+	if got := resolveVulnfrogBinaryPath(); got != "/home/ops/.local/bin/vulnfrog" {
+		t.Fatalf("resolved binary = %q, want absolute path", got)
+	}
+
+	resolveExecutable = func() (string, error) { return "/tmp/go-build123/b001/vulnfrog.test", nil }
+	if got := resolveVulnfrogBinaryPath(); got != "vulnfrog" {
+		t.Fatalf("test binary = %q, want vulnfrog", got)
+	}
+
+	resolveExecutable = func() (string, error) { return "", fmt.Errorf("boom") }
+	if got := resolveVulnfrogBinaryPath(); got != "vulnfrog" {
+		t.Fatalf("failed lookup = %q, want vulnfrog", got)
+	}
+}
+
+func TestMCPConfigWriteOpenCodeAPIKeyRequiresExplicitPath(t *testing.T) {
+	h := newCLI(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	projectPath := filepath.Join(dir, "opencode.json")
+	if err := os.WriteFile(projectPath, []byte(`{"theme":"dark"}`), 0o600); err != nil {
+		t.Fatalf("seed opencode config: %v", err)
+	}
+
+	code, _, errOut := h.run("mcp-config", "--client", "opencode", "--auth", "api-key",
+		"--url", "https://hub.example", "--key", "secret", "--write")
 	requireCode(t, code, 1)
-	requireContains(t, errOut, "t3_mcp_server_update")
+	requireContains(t, errOut, "refusing to write a raw API key")
+	raw, err := os.ReadFile(projectPath)
+	if err != nil {
+		t.Fatalf("read opencode config: %v", err)
+	}
+	if strings.Contains(string(raw), "secret") {
+		t.Fatalf("raw API key was written to project config: %s", raw)
+	}
+}
+
+func TestAwaitingFirstSnapshotDisplay(t *testing.T) {
+	hub := newTestHub(t)
+	pending := models.Host{
+		ID: "hst_new", WorkspaceID: models.DefaultWorkspaceID, Hostname: "new-edge",
+		Status: models.HostStatusAwaitingFirstSnapshot, AgentVersion: "0.6.0",
+	}
+	hub.hosts = append(hub.hosts, pending)
+	hub.overview.Hosts = append(hub.overview.Hosts, pending)
+	hub.overview.HostCount = 4
+	hub.overview.AwaitingFirstSnapshot = 1
+
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "2 online / 1 offline / 1 awaiting first snapshot / 4 total")
+
+	code, out, _ = h.run(append([]string{"hosts"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "new-edge")
+	requireContains(t, out, "pending")
+	requireNotContains(t, out, "0/100")
+
+	code, out, _ = h.run(append([]string{"hosts", "--filter", "at_risk"}, base...)...)
+	requireCode(t, code, 0)
+	requireNotContains(t, out, "new-edge")
 }
 
 func TestMCPConfigTransportStdio(t *testing.T) {

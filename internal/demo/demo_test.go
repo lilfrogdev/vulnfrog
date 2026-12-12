@@ -834,6 +834,11 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	original := version.Version
 	t.Cleanup(func() { version.Version = original })
 
+	version.Version = "0.11.3"
+	if got := demoDriftedAgentVersion(); got != "0.11.2" {
+		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.11.2", got)
+	}
+
 	version.Version = "0.11.2"
 	if got := demoDriftedAgentVersion(); got != "0.11.1" {
 		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.11.1", got)
@@ -842,6 +847,11 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	version.Version = "0.11.1"
 	if got := demoDriftedAgentVersion(); got != "0.11.0" {
 		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.11.0", got)
+	}
+
+	version.Version = "9.9.9"
+	if got := demoDriftedAgentVersion(); got != "0.11.2" {
+		t.Fatalf("demoDriftedAgentVersion() default = %q, want 0.11.2", got)
 	}
 }
 

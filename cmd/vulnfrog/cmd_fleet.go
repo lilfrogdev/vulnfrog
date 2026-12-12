@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"sort"
@@ -94,9 +95,30 @@ const (
 
 func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 	p := a.newParser("login", &g)
+	scopeFlag := p.fs.String("scope", loginScope, "OAuth scopes to request (default: read write admin)")
+	readOnly := p.fs.Bool("read-only", false, "request read-only access (shorthand for --scope read)")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
+	}
+	if len(pos) > 1 {
+		return a.usagef("login takes at most one server URL")
+	}
+	scopeExplicit := false
+	p.fs.Visit(func(f *flag.Flag) {
+		if f.Name == "scope" {
+			scopeExplicit = true
+		}
+	})
+	if *readOnly && scopeExplicit && strings.TrimSpace(*scopeFlag) != "read" {
+		return a.usagef("cannot combine --read-only with --scope %q", *scopeFlag)
+	}
+	effectiveScope := strings.TrimSpace(*scopeFlag)
+	if *readOnly {
+		effectiveScope = "read"
+	}
+	if effectiveScope == "" {
+		return a.usagef("--scope must not be empty")
 	}
 
 	path, err := a.effectiveConfigPath()
@@ -146,9 +168,12 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 	}
 
 	if key != "" {
+		if *readOnly || scopeExplicit {
+			fmt.Fprintln(a.stderr, "vulnfrog: warning: --scope/--read-only only applies to OAuth device login and is ignored when using --key")
+		}
 		return a.loginWithAPIKey(url, key, workspace, path, g)
 	}
-	return a.loginWithDeviceFlow(url, workspace, path, g)
+	return a.loginWithDeviceFlowScope(url, workspace, effectiveScope, path, g)
 }
 
 func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags) int {
@@ -203,13 +228,17 @@ func (a *cliApp) printLoginNextSteps() {
 }
 
 func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags) int {
+	return a.loginWithDeviceFlowScope(url, workspace, loginScope, path, g)
+}
+
+func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g globalFlags) int {
 	ctx := context.Background()
 	c := newHubClient(url, "", a.httpClient)
 	if _, err := c.Health(ctx); err != nil {
 		return a.errf("cannot reach server at %s: %v", url, err)
 	}
 
-	dev, err := c.StartDeviceAuth(ctx, loginClientID, loginScope)
+	dev, err := c.StartDeviceAuth(ctx, loginClientID, scope)
 	if err != nil {
 		return a.errf("start device authorization: %v", err)
 	}
@@ -440,7 +469,12 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	fmt.Fprintln(a.stdout)
 
 	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
-	fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
+	if overview.AwaitingFirstSnapshot > 0 {
+		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d awaiting first snapshot / %d total\n",
+			overview.OnlineHosts, overview.OfflineHosts, overview.AwaitingFirstSnapshot, overview.HostCount)
+	} else {
+		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
+	}
 	if len(drifted) > 0 {
 		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) — run 'vulnfrog-agent upgrade'\n",
 			len(drifted), len(overview.Hosts), normalizeVersion(health.Version), formatVersionDriftHosts(drifted, 3))
@@ -642,6 +676,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			exposure += " [ATTACK PATH]"
 		}
 
+		unscanned := h.Status == models.HostStatusAwaitingFirstSnapshot || (h.AwaitingFirstSnapshot() && h.PostureScore == 0)
 		row := fleetHostRow{
 			Host:          h,
 			Addresses:     formatHostIPs(h.IPs),
@@ -652,7 +687,8 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			VersionDrift:  hasVersionDrift(h.AgentVersion, serverVersion),
 			exposure:      exposure,
 			hasPublic:     publicIP || publicEntry,
-			isAtRisk:      h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic || h.PostureScore < 70,
+			isAtRisk: h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic ||
+				(!unscanned && h.PostureScore < 70),
 		}
 		if row.EBPFMode == "" {
 			row.EBPFMode = "-"
@@ -708,9 +744,13 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 		if r.VersionDrift {
 			agent += " [DRIFT]"
 		}
+		posture := fmt.Sprintf("%d/100", r.Host.PostureScore)
+		if r.Host.Status == models.HostStatusAwaitingFirstSnapshot || (r.Host.AwaitingFirstSnapshot() && r.Host.PostureScore == 0) {
+			posture = "pending"
+		}
 		rows = append(rows, []string{
 			hostDisplayName(r.Host),
-			fmt.Sprintf("%d/100", r.Host.PostureScore),
+			posture,
 			colorStatus(string(r.Host.Status), color),
 			agent,
 			r.Addresses,

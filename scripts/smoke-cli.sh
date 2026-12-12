@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.11.2 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.11.3 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -21,7 +21,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.2 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.3 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -396,6 +396,14 @@ for needle in '/install.sh' '--pair' '--enable-logs' '--enable-ebpf' '--canary-p
         || fail "enroll command output missing ${needle}"
 done
 
+ENROLL_TOKEN_CMD_OUT="$("$CLI_BIN" enroll command --token --label smoke-tok --ttl 1h --tag env=prod 2>&1)" \
+    || fail "vulnfrog enroll command --token failed"
+printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq 'VULNFROG_ENROLL_TOKEN=' \
+    || fail "enroll command --token output missing VULNFROG_ENROLL_TOKEN="
+if printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq -- '--pair'; then
+    fail "enroll command --token output must not contain --pair"
+fi
+
 # --- v0.7.0 MCP client configuration: OAuth default + api-key fallback -----------------------
 for client in claude codex opencode antigravity pi t3-code; do
     OAUTH_CFG="$("$CLI_BIN" mcp-config --client "${client}" --auth oauth 2>&1)" \
@@ -407,7 +415,7 @@ import json, os
 text = os.environ["OAUTH_CFG_JSON"]
 d = json.loads(text[text.index("{"):])
 server = d.get("server") or {}
-assert server.get("command") == "vulnfrog", server
+assert os.path.basename(server.get("command", "")) == "vulnfrog", server
 assert "mcp" in (server.get("args") or []), server
 PY
         if printf '%s\n' "${OAUTH_CFG}" | grep -qi 'authorization'; then
@@ -433,6 +441,20 @@ PY
         if printf '%s\n' "${T3_HTTP_CFG}" | grep -Fq 'YOUR_API_KEY' || printf '%s\n' "${T3_HTTP_CFG}" | grep -Fq 'vfk_'; then
             fail "mcp-config t3-code --transport http printed an API key placeholder/secret"
         fi
+
+        T3_WRITE_OUT="$("$CLI_BIN" mcp-config --client t3-code --write 2>&1)" \
+            || fail "vulnfrog mcp-config --client t3-code --write exited non-zero"
+        printf '%s\n' "${T3_WRITE_OUT}" | grep -q 't3_mcp_server_update' \
+            || fail "mcp-config t3-code --write missing t3_mcp_server_update guidance"
+        T3_WRITE_OUT="${T3_WRITE_OUT}" python3 - <<'PY' \
+            || fail "mcp-config t3-code --write JSON payload invalid"
+import json, os
+text = os.environ["T3_WRITE_OUT"]
+payload = json.loads(text[text.index("{"):])
+assert payload.get("name") == "vulnfrog", payload
+server = payload.get("server") or {}
+assert os.path.basename(server.get("command", "")) == "vulnfrog", payload
+PY
     else
         printf '%s\n' "${OAUTH_CFG}" | grep -q '/mcp' || fail "mcp-config ${client} oauth output missing /mcp endpoint"
         if printf '%s\n' "${OAUTH_CFG}" | grep -qi 'authorization'; then
@@ -462,11 +484,11 @@ PY
     esac
 done
 
-# --- v0.11.2 native `vulnfrog mcp` stdio bridge ----------------------------------------------
+# --- v0.11.3 native `vulnfrog mcp` stdio bridge ----------------------------------------------
 MCP_STDIO_OUT="${WORK_DIR}/mcp-stdio.out"
 MCP_STDIO_ERR="${WORK_DIR}/mcp-stdio.err"
 if ! printf '%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.11.2"}}}' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.11.3"}}}' \
     '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
     | "$CLI_BIN" mcp --url "${BASE_URL}" --key "${API_KEY}" >"${MCP_STDIO_OUT}" 2>"${MCP_STDIO_ERR}"; then
@@ -545,6 +567,16 @@ PY
 
 # --- v0.10.2 `doctor` and secret-redacted `doctor --bundle` ---------------------------------
 "$CLI_BIN" doctor >/dev/null || fail "vulnfrog doctor failed against the demo server"
+DOCTOR_JSON="$("$CLI_BIN" doctor --json 2>&1)" || fail "vulnfrog doctor --json failed against the demo server"
+DOCTOR_JSON="${DOCTOR_JSON}" python3 - <<'PY' || fail "doctor JSON does not report 5 checks including the MCP endpoint"
+import json, os
+d = json.loads(os.environ["DOCTOR_JSON"])
+checks = d.get("checks") or []
+assert len(checks) == 5, [c.get("name") for c in checks]
+names = " ".join(c.get("name", "") for c in checks)
+assert "MCP" in names or "/mcp" in names, names
+assert all(c.get("status") != "fail" for c in checks), checks
+PY
 "$CLI_BIN" doctor --bundle >"${WORK_DIR}/doctor-bundle.txt" 2>&1 || fail "vulnfrog doctor --bundle failed"
 grep -Eiq 'zero[- ]telemetry|no telemetry|telemetry: *(none|off|disabled)' "${WORK_DIR}/doctor-bundle.txt" \
     || fail "doctor --bundle missing the zero-telemetry notice"
@@ -1190,7 +1222,17 @@ STAGE_KEY="$(printf '%s\n' "${STAGE_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | 
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'workspace: ws_staging' || fail "staging key was not scoped to ws_staging"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'hosts:read' || fail "staging key missing hosts:read scope"
 
-"$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
+# A non-demo server must fail fast when VULNFROG_SESSION_SECRET is unset.
+if NOSECRET_OUT="$(env -u VULNFROG_SESSION_SECRET -u VULNFROG_DEMO "$CLI_BIN" serve \
+    --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
+    --db "${WORK_DIR}/bootstrap-nosecret.db" --log-dir "${WORK_DIR}/bootstrap-nosecret-logs" 2>&1)"; then
+    fail "vulnfrog serve started without VULNFROG_SESSION_SECRET"
+fi
+printf '%s\n' "${NOSECRET_OUT}" | grep -q 'VULNFROG_SESSION_SECRET' \
+    || fail "serve without VULNFROG_SESSION_SECRET did not explain the requirement on stderr"
+
+VULNFROG_SESSION_SECRET="smoke-boot-session-secret-0123456789abcdef" \
+    "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
     --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-server.log" 2>&1 &
 BOOT_SERVER_PID=$!
 boot_ready=0

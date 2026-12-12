@@ -3229,19 +3229,26 @@ func TestMCPPrompts(t *testing.T) {
 		"Operator Workstation",
 		"Server Host",
 		"Remote Linux Hosts",
-		"Question 1", "Question 2", "Question 3", "Question 4", "Question 5", "Question 6", "Question 7",
+		"immediate value", "get_fleet_overview", "list_hosts",
+		"awaiting", "batch setup preferences", "one or two compact turns",
 		"standard", "fedramp_moderate", "fedramp_high", "stig",
 		"fapolicyd_policy", "off", "auto", "required",
 		"--enable-logs", "--enable-ebpf", "--canary-path",
 		"env", "role", "region", "owner", "tier",
 		"upsert_alert_channel", "upsert_wakeup", "repeat_mode", "once",
 		"default_alert_severity", "critical", "high", "medium", "low",
-		"log_store.retention_days", "VULNFROG_LOG_RETENTION_DAYS", "--log-retention-days",
-		"get_agent_install_command", "approve_pairing", "list_hosts",
-		"get_fleet_overview", "get_compliance_summary", "get_crypto_posture",
+		"Optional server-host configuration note", "log_store.retention_days", "VULNFROG_LOG_RETENTION_DAYS", "--log-retention-days",
+		"Read-only safety", "forbidden", "vulnfrog policy set", "vulnfrog enroll command",
+		"get_agent_install_command", "approve_pairing", "list_pending_pairings",
+		"get_compliance_summary", "get_crypto_posture",
 	} {
 		if !strings.Contains(onboard, needle) {
 			t.Errorf("onboard_workspace prompt missing %q", needle)
+		}
+	}
+	for _, needle := range []string{"Question 1", "Question 2", "Question 3", "Question 4", "Question 5", "Question 6", "Question 7", "one at a time"} {
+		if strings.Contains(onboard, needle) {
+			t.Errorf("onboard_workspace prompt still contains sequential interview marker %q", needle)
 		}
 	}
 
@@ -3683,6 +3690,51 @@ func TestTagFiltering(t *testing.T) {
 		if !isErr {
 			t.Errorf("%s accepted an invalid tag filter: %s", tool, text)
 		}
+	}
+}
+
+func TestGetFleetOverviewAwaitingFirstSnapshot(t *testing.T) {
+	s, st, a := newTestServer(t)
+	scanned, _ := seedHost(t, st)
+	now := time.Now().UTC().Truncate(time.Second)
+	unscanned := models.Host{
+		ID: "hst_unscanned", WorkspaceID: models.DefaultWorkspaceID, Hostname: "pending-1",
+		Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now,
+	}
+	if err := st.UpsertHost(context.Background(), unscanned); err != nil {
+		t.Fatalf("seed unscanned host: %v", err)
+	}
+
+	token := createKey(t, a, "fleet-reader", models.PermHostsRead)
+	result, text, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{})
+	if isErr {
+		t.Fatalf("get_fleet_overview error: %s", text)
+	}
+	if result["host_count"] != float64(2) {
+		t.Errorf("host_count = %v, want 2", result["host_count"])
+	}
+	if result["awaiting_first_snapshot"] != float64(1) {
+		t.Errorf("awaiting_first_snapshot = %v, want 1", result["awaiting_first_snapshot"])
+	}
+	if result["online_hosts"] != float64(1) {
+		t.Errorf("online_hosts = %v, want 1", result["online_hosts"])
+	}
+	if result["offline_hosts"] != float64(0) {
+		t.Errorf("offline_hosts = %v, want 0", result["offline_hosts"])
+	}
+	if result["posture_score"] != float64(scanned.PostureScore) {
+		t.Errorf("posture_score = %v, want %d (unscanned host must not skew it)", result["posture_score"], scanned.PostureScore)
+	}
+	statuses := map[string]string{}
+	for _, raw := range asSlice(t, result["hosts"]) {
+		host := asMap(t, raw)
+		statuses[host["id"].(string)] = host["status"].(string)
+	}
+	if statuses[unscanned.ID] != string(models.HostStatusAwaitingFirstSnapshot) {
+		t.Errorf("unscanned host status = %q, want %q", statuses[unscanned.ID], models.HostStatusAwaitingFirstSnapshot)
+	}
+	if statuses[scanned.ID] != string(models.HostStatusOnline) {
+		t.Errorf("scanned host status = %q, want %q", statuses[scanned.ID], models.HostStatusOnline)
 	}
 }
 

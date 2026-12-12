@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -174,7 +176,7 @@ func setupDefaultsFor(mode string) setupModeDefaults {
 		return setupModeDefaults{
 			Dir:     "./vulnfrog-deploy",
 			BaseURL: "https://vulnfrog.example.com",
-			Listen:  ":8080",
+			Listen:  "127.0.0.1:8080",
 			DBPath:  "/var/lib/vulnfrog/vulnfrog.db",
 		}
 	case "docker":
@@ -437,7 +439,7 @@ func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs
 		initArgs = append(initArgs, "--password", opts.Password)
 	}
 	var initOut, initErr strings.Builder
-	initCode := runInitWithInput(initArgs, strings.NewReader(""), &initOut, &initErr)
+	initCode := runInitWithOptions(initArgs, strings.NewReader(""), &initOut, &initErr, false)
 	if initCode != 0 {
 		fmt.Fprint(a.stderr, initErr.String())
 		fmt.Fprint(a.stderr, initOut.String())
@@ -470,6 +472,7 @@ func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs
 
 	fmt.Fprint(a.stdout, initOut.String())
 	printSetupSummary(a.stdout, result)
+	printSetupNextStepsCard(a.stdout, opts.Mode, opts.BaseURL, opts.Listen)
 	return 0
 }
 
@@ -486,7 +489,11 @@ func (a *cliApp) setupRemote(opts setupOptions, g globalFlags, secret string, re
 	if err := writeSetupFile(envPath, setupEnvFile(opts, secret), 0o600); err != nil {
 		return a.errf("write %s: %v", envPath, err)
 	}
-	result.Files = append(result.Files, composePath, unitPath, envPath)
+	caddyPath := filepath.Join(opts.Dir, "Caddyfile")
+	if err := writeSetupFile(caddyPath, setupCaddyfile(opts.BaseURL, opts.Listen), 0o644); err != nil {
+		return a.errf("write %s: %v", caddyPath, err)
+	}
+	result.Files = append(result.Files, composePath, unitPath, envPath, caddyPath)
 
 	serverYAML := filepath.Join(opts.Dir, "server.yaml")
 	nextSteps := []string{
@@ -521,6 +528,7 @@ func (a *cliApp) setupRemote(opts setupOptions, g globalFlags, secret string, re
 	fmt.Fprintf(a.stdout, "  cd /tmp/vulnfrog-deploy && docker compose up -d\n")
 	fmt.Fprintf(a.stdout, "  docker compose run --rm --entrypoint /vulnfrog vulnfrog server init --db /data/vulnfrog.db --email %s\n", opts.Email)
 	fmt.Fprintf(a.stdout, "\nServer config: %s\n", serverYAML)
+	printSetupNextStepsCard(a.stdout, opts.Mode, opts.BaseURL, opts.Listen)
 	return 0
 }
 
@@ -562,6 +570,7 @@ func (a *cliApp) setupDocker(opts setupOptions, g globalFlags, secret string, re
 	for i, step := range nextSteps {
 		fmt.Fprintf(a.stdout, "  %d. %s\n", i+1, step)
 	}
+	printSetupNextStepsCard(a.stdout, opts.Mode, opts.BaseURL, opts.Listen)
 	return 0
 }
 
@@ -582,6 +591,67 @@ func applySetupDefaultAlertSeverity(dbPath, severity string) error {
 	}
 	policy.DefaultAlertSeverity = models.Severity(severity)
 	return st.UpsertPolicy(ctx, *policy)
+}
+
+func setupUpstreamAndPort(listenAddr string) (string, string) {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		return "127.0.0.1:8080", "8080"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return "127.0.0.1:8080", "8080"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), port
+}
+
+func setupCaddyfile(baseURL, listenAddr string) string {
+	site := "vulnfrog.example.com"
+	if u, err := url.Parse(strings.TrimSpace(baseURL)); err == nil && u.Hostname() != "" {
+		host := u.Hostname()
+		port := u.Port()
+		isDefaultPort := (strings.EqualFold(u.Scheme, "https") && port == "443") ||
+			(strings.EqualFold(u.Scheme, "http") && port == "80")
+		switch {
+		case port != "" && !isDefaultPort:
+			site = net.JoinHostPort(host, port)
+		case strings.Contains(host, ":"):
+			site = "[" + host + "]"
+		default:
+			site = host
+		}
+	}
+	upstream, _ := setupUpstreamAndPort(listenAddr)
+	return fmt.Sprintf("%s {\n  reverse_proxy %s\n}\n", site, upstream)
+}
+
+func printSetupNextStepsCard(w io.Writer, mode, baseURL, listenAddr string) {
+	serverURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	upstream, port := setupUpstreamAndPort(listenAddr)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w, "Credentials & Next-Steps Card")
+	fmt.Fprintln(w, "────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w, "[server] expose HTTPS in ~1 minute (pick one):")
+	fmt.Fprintln(w, "  Tailscale Serve (private, auto-TLS):")
+	fmt.Fprintf(w, "    tailscale serve --bg %s\n", port)
+	fmt.Fprintln(w, "  Caddy (public domain):")
+	fmt.Fprintf(w, "    caddy reverse-proxy --from https://<your-host> --to %s\n", upstream)
+	if mode == "remote" {
+		fmt.Fprintln(w, "    (a ready-to-use Caddyfile was written to the bundle)")
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "[server] health check:")
+	fmt.Fprintf(w, "  curl %s/api/v1/health\n", serverURL)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "[laptop] log in and connect your MCP client:")
+	fmt.Fprintf(w, "  vulnfrog login %s\n", serverURL)
+	fmt.Fprintln(w, "  vulnfrog mcp-config --write")
+	fmt.Fprintln(w, "  vulnfrog doctor")
+	fmt.Fprintf(w, "  MCP: %s/mcp\n", serverURL)
 }
 
 func printSetupSummary(w io.Writer, result setupResult) {
@@ -629,6 +699,7 @@ func plannedSetupFiles(opts setupOptions) []string {
 			filepath.Join(opts.Dir, "docker-compose.yml"),
 			filepath.Join(opts.Dir, "vulnfrog-server.service"),
 			filepath.Join(opts.Dir, ".env"),
+			filepath.Join(opts.Dir, "Caddyfile"),
 		)
 	case "docker":
 		files = append(files,

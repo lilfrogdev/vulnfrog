@@ -174,8 +174,20 @@ func TestClientSubmitSnapshot(t *testing.T) {
 	if auth := captured.header.Get("Authorization"); auth != "Bearer secret-token" {
 		t.Errorf("Authorization = %q, want Bearer secret-token", auth)
 	}
+	if enc := captured.header.Get("Content-Encoding"); enc != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip", enc)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(captured.body))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer zr.Close()
+	rawBody, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzipped snapshot: %v", err)
+	}
 	var sent SnapshotRequest
-	if err := json.Unmarshal(captured.body, &sent); err != nil {
+	if err := json.Unmarshal(rawBody, &sent); err != nil {
 		t.Fatalf("decode request: %v", err)
 	}
 	if !sent.CollectedAt.Equal(req.CollectedAt) {
@@ -1613,8 +1625,20 @@ func TestScanSubmitSendsValidatedTags(t *testing.T) {
 	if auth := captured.header.Get("Authorization"); auth != "Bearer agent-token" {
 		t.Errorf("Authorization = %q, want Bearer agent-token", auth)
 	}
+	if enc := captured.header.Get("Content-Encoding"); enc != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip", enc)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(captured.body))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer zr.Close()
+	rawBody, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzipped snapshot: %v", err)
+	}
 	var sent SnapshotRequest
-	if err := json.Unmarshal(captured.body, &sent); err != nil {
+	if err := json.Unmarshal(rawBody, &sent); err != nil {
 		t.Fatalf("decode snapshot request: %v", err)
 	}
 	if want := map[string]string{"env": "prod", "pci": ""}; !reflect.DeepEqual(sent.Tags, want) {

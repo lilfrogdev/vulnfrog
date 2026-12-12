@@ -1,0 +1,5 @@
+# Caddy reverse proxy for Vulnfrog.
+# Set VULNFROG_DOMAIN (or replace the placeholder) and point DNS at this host.
+{$VULNFROG_DOMAIN:vulnfrog.example.com} {
+	reverse_proxy 127.0.0.1:8080
+}

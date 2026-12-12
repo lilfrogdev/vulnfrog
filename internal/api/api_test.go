@@ -419,7 +419,7 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 		"uptime_seconds": 120,
 	}, agentToken, &heartbeat)
 	requireStatus(t, resp, http.StatusOK)
-	if !heartbeat.OK || heartbeat.HostID != hostID || heartbeat.Status != "online" {
+	if !heartbeat.OK || heartbeat.HostID != hostID || heartbeat.Status != string(models.HostStatusAwaitingFirstSnapshot) {
 		t.Fatalf("unexpected heartbeat response: %+v", heartbeat)
 	}
 
