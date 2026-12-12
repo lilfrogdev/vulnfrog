@@ -40,6 +40,20 @@ func (c *countingStore) ListHostSnapshots(ctx context.Context, workspaceID, host
 	return c.Store.ListHostSnapshots(ctx, workspaceID, hostID, limit)
 }
 
+func (c *countingStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
+	c.mu.Lock()
+	c.listSnapshotsCalls++
+	c.mu.Unlock()
+	return c.Store.GetLatestSnapshot(ctx, workspaceID, hostID)
+}
+
+func (c *countingStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	c.mu.Lock()
+	c.listSnapshotsCalls++
+	c.mu.Unlock()
+	return c.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+}
+
 func (c *countingStore) ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error) {
 	c.mu.Lock()
 	c.listDriftCalls++

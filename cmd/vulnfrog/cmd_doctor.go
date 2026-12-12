@@ -65,6 +65,12 @@ type doctorRateLimitInfo struct {
 }
 
 type doctorServerInfo struct {
+	Ready            *bool                `json:"ready,omitempty"`
+	ReadinessReasons []string             `json:"readiness_reasons,omitempty"`
+	EvidenceLevel    string               `json:"evidence_level,omitempty"`
+	AnalysisPending  int                  `json:"analysis_pending,omitempty"`
+	AnalysisFailed   int                  `json:"analysis_failed,omitempty"`
+	AdvisoryStatus   string               `json:"advisory_status,omitempty"`
 	OutboxPending    int                  `json:"outbox_pending,omitempty"`
 	OutboxDeadLetter int                  `json:"outbox_dead_letter,omitempty"`
 	LogUploadPending int                  `json:"log_upload_pending,omitempty"`
@@ -97,12 +103,19 @@ type doctorAuthInfo struct {
 }
 
 type doctorFleetInfo struct {
-	Hosts         int      `json:"hosts"`
-	Online        int      `json:"online"`
-	Offline       int      `json:"offline"`
-	Drifted       int      `json:"drifted"`
-	ActiveSensors int      `json:"active_sensors"`
-	DriftHosts    []string `json:"drift_hosts,omitempty"`
+	EvidenceLevel   string   `json:"evidence_level,omitempty"`
+	ObservedHosts   int      `json:"observed_hosts,omitempty"`
+	StaleHosts      int      `json:"stale_hosts,omitempty"`
+	CollectorGaps   int      `json:"collector_gaps,omitempty"`
+	AnalysisPending int      `json:"analysis_pending,omitempty"`
+	AnalysisFailed  int      `json:"analysis_failed,omitempty"`
+	EvidenceReasons []string `json:"evidence_reasons,omitempty"`
+	Hosts           int      `json:"hosts"`
+	Online          int      `json:"online"`
+	Offline         int      `json:"offline"`
+	Drifted         int      `json:"drifted"`
+	ActiveSensors   int      `json:"active_sensors"`
+	DriftHosts      []string `json:"drift_hosts,omitempty"`
 }
 
 type doctorMCPInfo struct {
@@ -346,6 +359,12 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.OutboxDeadLetter = health.OutboxDeadLetter
 	info.LogUploadPending = health.LogUploadPending
 	info.LogUploadFailed = health.LogUploadFailed
+	info.Ready = health.Ready
+	info.ReadinessReasons = health.ReadinessReasons
+	info.EvidenceLevel = health.EvidenceLevel
+	info.AnalysisPending = health.AnalysisPending
+	info.AnalysisFailed = health.AnalysisFailed
+	info.AdvisoryStatus = health.AdvisoryStatus
 	info.Mode = health.Mode
 	info.LogDriver = health.LogDriver
 	info.LogRetentionDays = health.LogRetentionDays
@@ -396,6 +415,25 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	if health.OutboxDeadLetter > 0 || health.LogUploadFailed > 0 {
 		check.Status = "warn"
 		check.Summary += "; delivery failures detected"
+	}
+	if health.AdvisoryStatus != "" {
+		details = append(details, "advisory_status: "+health.AdvisoryStatus)
+	}
+	if health.EvidenceLevel != "" {
+		details = append(details, "evidence_level: "+health.EvidenceLevel)
+	}
+	if health.AnalysisPending > 0 {
+		details = append(details, fmt.Sprintf("analysis_pending: %d", health.AnalysisPending))
+	}
+	if health.AnalysisFailed > 0 {
+		details = append(details, fmt.Sprintf("analysis_failed: %d", health.AnalysisFailed))
+		check.Status = "warn"
+		check.Summary += "; analysis failures detected"
+	}
+	if health.Ready != nil && !*health.Ready {
+		check.Status = "warn"
+		check.Summary += "; server not ready"
+		details = append(details, health.ReadinessReasons...)
 	}
 	if health.LogRetentionDays != nil {
 		details = append(details, fmt.Sprintf("retention: %s", formatRetentionDays(health.LogRetentionDays)))
@@ -544,6 +582,23 @@ func (a *cliApp) doctorFleetCheck(client *hubClient, health HealthResponse, r *d
 		}
 		check.Detail += fmt.Sprintf("%d host(s) differ from server %s", fleet.Drifted, normalizeVersion(health.Version))
 		check.Hint = "run 'vulnfrog-agent upgrade' on drifted hosts"
+	}
+	if e := overview.EvidenceConfidence; e != nil {
+		fleet.EvidenceLevel = e.Level
+		fleet.ObservedHosts = e.ObservedHosts
+		fleet.StaleHosts = e.StaleHosts
+		fleet.CollectorGaps = e.CollectorGaps
+		fleet.AnalysisPending = e.AnalysisPending
+		fleet.AnalysisFailed = e.AnalysisFailed
+		fleet.EvidenceReasons = e.Reasons
+		check.Summary += ", evidence " + e.Level
+		if e.Level == "degraded" || e.Level == "low" || (e.Level == "insufficient" && e.TotalHosts > 0) {
+			check.Status = "warn"
+			if check.Detail != "" && len(e.Reasons) > 0 {
+				check.Detail += "; "
+			}
+			check.Detail += strings.Join(e.Reasons, "; ")
+		}
 	}
 	r.Checks = append(r.Checks, check)
 }
@@ -782,6 +837,19 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		fmt.Fprintf(w, "- url: %s\n", valueOrDash(report.Server.URL))
 		fmt.Fprintf(w, "- version: %s\n", valueOrDash(report.Server.Version))
 		fmt.Fprintf(w, "- mode: %s\n", valueOrDash(report.Server.Mode))
+		s := report.Server
+		if s.Ready != nil {
+			fmt.Fprintf(w, "- ready: %t\n", *s.Ready)
+		}
+		if s.EvidenceLevel != "" {
+			fmt.Fprintf(w, "- evidence_level: %s\n", s.EvidenceLevel)
+		}
+		if s.AdvisoryStatus != "" {
+			fmt.Fprintf(w, "- advisory_status: %s\n", s.AdvisoryStatus)
+		}
+		if s.Ready != nil || s.EvidenceLevel != "" || s.AnalysisPending > 0 || s.AnalysisFailed > 0 {
+			fmt.Fprintf(w, "- analysis_pending: %d\n- analysis_failed: %d\n", s.AnalysisPending, s.AnalysisFailed)
+		}
 		if report.Server.TLSMode != "" {
 			fmt.Fprintf(w, "- tls_mode: %s\n", report.Server.TLSMode)
 		}
@@ -826,6 +894,9 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 
 	if report.Fleet != nil {
 		fmt.Fprintln(w, "## Fleet")
+		if f := report.Fleet; f.EvidenceLevel != "" {
+			fmt.Fprintf(w, "- evidence_level: %s (%d observed, %d stale, %d collector gaps)\n", f.EvidenceLevel, f.ObservedHosts, f.StaleHosts, f.CollectorGaps)
+		}
 		fmt.Fprintf(w, "- hosts: %d (online %d, offline %d)\n", report.Fleet.Hosts, report.Fleet.Online, report.Fleet.Offline)
 		fmt.Fprintf(w, "- version drifted: %d\n", report.Fleet.Drifted)
 		fmt.Fprintf(w, "- active eBPF sensors: %d\n", report.Fleet.ActiveSensors)

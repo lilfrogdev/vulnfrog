@@ -579,6 +579,7 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 			if err := os.RemoveAll(part.dir); err != nil {
 				return deleted, err
 			}
+			s.local.evictDirMeta(part.dir)
 			deleted++
 		}
 	}

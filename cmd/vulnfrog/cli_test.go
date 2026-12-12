@@ -4471,3 +4471,65 @@ func TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory(t *testing.
 		t.Fatalf("refresh tokens sent = %v, want [rt_consumed rt_1]", got)
 	}
 }
+
+func TestEvidenceConfidenceInStatusDoctorAndReport(t *testing.T) {
+	hub := newTestHub(t)
+	readyFalse := false
+	hub.health.Ready = &readyFalse
+	hub.health.ReadinessReasons = []string{"analysis queue saturated"}
+	hub.health.EvidenceLevel = models.EvidenceLevelDegraded
+	hub.health.AnalysisPending = 2
+	hub.health.AnalysisFailed = 1
+	hub.health.AdvisoryStatus = models.AdvisoryStatusDegraded
+	hub.overview.EvidenceConfidence = &models.EvidenceConfidence{
+		Level:                  models.EvidenceLevelDegraded,
+		ObservedHosts:          2,
+		TotalHosts:             3,
+		AwaitingFirstSnapshot:  1,
+		StaleHosts:             1,
+		CollectorGaps:          1,
+		AnalysisPending:        2,
+		AnalysisFailed:         1,
+		AdvisoryStatus:         models.AdvisoryStatusDegraded,
+		AdvisoryLastError:      `<script>alert("adv")</script>`,
+		RuntimeCaptureDropped:  4,
+		RuntimeDeliveryDropped: 1,
+		Reasons:                []string{"1 host awaiting first snapshot", "2 analysis jobs pending"},
+	}
+
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	// status prints Evidence Confidence line and reasons.
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Evidence Confidence degraded (2/3 hosts observed, advisories degraded)")
+	requireContains(t, out, "1 host awaiting first snapshot; 2 analysis jobs pending")
+
+	// doctor preserves exact 5 checks and surfaces readiness/evidence details.
+	code, out, _ = h.run(append([]string{"doctor", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	var doc doctorBundle
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode doctor json: %v", err)
+	}
+	if len(doc.Checks) != 5 {
+		t.Fatalf("doctor check count = %d, want 5", len(doc.Checks))
+	}
+	if doc.Server == nil || doc.Server.EvidenceLevel != models.EvidenceLevelDegraded || doc.Server.AnalysisFailed != 1 {
+		t.Fatalf("doctor server evidence fields = %+v", doc.Server)
+	}
+	if doc.Fleet == nil || doc.Fleet.EvidenceLevel != models.EvidenceLevelDegraded || doc.Fleet.CollectorGaps != 1 {
+		t.Fatalf("doctor fleet evidence fields = %+v", doc.Fleet)
+	}
+
+	// Offline HTML report renders Evidence Confidence card, escapes XSS, and stays offline.
+	code, html, _ := h.run(append([]string{"report"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, html, "Evidence Confidence &amp; Operational Readiness")
+	requireContains(t, html, "2/3 hosts observed")
+	requireContains(t, html, "&lt;script&gt;alert(&#34;adv&#34;)&lt;/script&gt;")
+	requireNotContains(t, html, `<script>alert("adv")</script>`)
+	requireNotContains(t, html, "http://")
+	requireNotContains(t, html, "https://")
+}

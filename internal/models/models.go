@@ -749,19 +749,20 @@ func DefaultPolicy(workspaceID string) Policy {
 }
 
 type FleetOverview struct {
-	PostureScore          int            `json:"posture_score"`
-	HostCount             int            `json:"host_count"`
-	OnlineHosts           int            `json:"online_hosts"`
-	OfflineHosts          int            `json:"offline_hosts"`
-	AwaitingFirstSnapshot int            `json:"awaiting_first_snapshot"`
-	AnalysisPending       int            `json:"analysis_pending,omitempty"`
-	FindingCounts         SeverityCounts `json:"finding_counts"`
-	ExposedPortCount      int            `json:"exposed_port_count"`
-	ToxicComboCount       int            `json:"toxic_combo_count"`
-	Hosts                 []Host         `json:"hosts"`
-	TopToxicFindings      []Finding      `json:"top_toxic_findings"`
-	RecentDrift           []DriftEvent   `json:"recent_drift"`
-	DemoMode              bool           `json:"demo_mode"`
+	PostureScore          int                 `json:"posture_score"`
+	HostCount             int                 `json:"host_count"`
+	OnlineHosts           int                 `json:"online_hosts"`
+	OfflineHosts          int                 `json:"offline_hosts"`
+	AwaitingFirstSnapshot int                 `json:"awaiting_first_snapshot"`
+	AnalysisPending       int                 `json:"analysis_pending,omitempty"`
+	FindingCounts         SeverityCounts      `json:"finding_counts"`
+	ExposedPortCount      int                 `json:"exposed_port_count"`
+	ToxicComboCount       int                 `json:"toxic_combo_count"`
+	Hosts                 []Host              `json:"hosts"`
+	TopToxicFindings      []Finding           `json:"top_toxic_findings"`
+	RecentDrift           []DriftEvent        `json:"recent_drift"`
+	DemoMode              bool                `json:"demo_mode"`
+	EvidenceConfidence    *EvidenceConfidence `json:"evidence_confidence,omitempty"`
 }
 
 type InventoryPackage struct {
@@ -1519,4 +1520,47 @@ type DeliveryOutboxStats struct {
 	Leased     int `json:"leased"`
 	Delivered  int `json:"delivered"`
 	DeadLetter int `json:"dead_letter"`
+}
+
+const (
+	EvidenceLevelHigh         = "high"
+	EvidenceLevelDegraded     = "degraded"
+	EvidenceLevelLow          = "low"
+	EvidenceLevelInsufficient = "insufficient"
+
+	AdvisoryStatusFresh    = "fresh"
+	AdvisoryStatusStale    = "stale"
+	AdvisoryStatusDegraded = "degraded"
+	AdvisoryStatusDisabled = "disabled"
+	AdvisoryStatusAirgap   = "airgap"
+)
+
+type AnalysisJobStats struct {
+	Pending              int        `json:"pending"`
+	Running              int        `json:"running"`
+	Failed               int        `json:"failed"`
+	OldestPendingAt      *time.Time `json:"oldest_pending_at,omitempty"`
+	OldestPendingSeconds int64      `json:"oldest_pending_seconds,omitempty"`
+}
+
+type EvidenceConfidence struct {
+	Level                  string     `json:"level"`
+	ObservedHosts          int        `json:"observed_hosts"`
+	TotalHosts             int        `json:"total_hosts"`
+	AwaitingFirstSnapshot  int        `json:"awaiting_first_snapshot"`
+	StaleHosts             int        `json:"stale_hosts"`
+	CollectorGaps          int        `json:"collector_gaps"`
+	AnalysisPending        int        `json:"analysis_pending"`
+	AnalysisFailed         int        `json:"analysis_failed"`
+	OldestPendingSeconds   int64      `json:"oldest_pending_seconds,omitempty"`
+	AdvisoryStatus         string     `json:"advisory_status"`
+	AdvisoryLastRefreshAt  *time.Time `json:"advisory_last_refresh_at,omitempty"`
+	AdvisoryLastError      string     `json:"advisory_last_error,omitempty"`
+	RuntimeCaptureDropped  int64      `json:"runtime_capture_dropped,omitempty"`
+	RuntimeDeliveryDropped int64      `json:"runtime_delivery_dropped,omitempty"`
+	OutboxPending          int        `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter       int        `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending       int        `json:"log_upload_pending,omitempty"`
+	LogUploadFailed        int        `json:"log_upload_failed,omitempty"`
+	Reasons                []string   `json:"reasons,omitempty"`
 }

@@ -1,7 +1,7 @@
-# Vulnfrog v0.14.0 Security Audit
+# Vulnfrog v0.15.0 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.13.0 delta
-**Audited release:** `v0.14.0` (`internal/version.Version`)
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 delta
+**Audited release:** `v0.15.0` (`internal/version.Version`)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -18,7 +18,7 @@ delta that resolves Findings 04, 05, 06, 07, 11, and 17. It is intentionally
 specific: every file, symbol, and test named here was checked against the tree,
 the v0.10.2 additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7
 and §3.6, the v0.12.1 additions in §8, the v0.13.0 additions in §9, and the
-v0.14.0 operational reliability changes in §10.
+v0.14.0 operational reliability changes in §10 and v0.15.0 architectural consolidation and evidence confidence changes in §11.
 
 ---
 
@@ -885,3 +885,15 @@ Regression coverage: `internal/ebpf.TestSensorDeliveryDroppedSeparateFromCapture
 `TestTelemetryBatchingAndAdaptive413AndDrops`;
 `internal/store/sqlite.TestDeliveryOutboxLifecycleDedupeLeaseCASAndPrune`;
 `internal/api.TestDeliveryOutboxAlertWakeupAuditAndHealth`.
+
+---
+
+## 11. v0.15.0 Architectural Consolidation & Evidence Confidence delta
+
+| Finding | Area | Status | Remediation in v0.15.0 | Evidence |
+|---|---|---|---|---|
+| **19** | REST/MCP drift | Closed | REST (`internal/api`) and MCP (`internal/mcp`) use transport-independent `FleetService`, `HostService` and `FindingService` in `internal/service`. | Fleet overviews agree on `demo_mode`, host count, posture score and `evidence_confidence`. The MCP surface remains exactly 37 tools. Counting-store checks preserve RBAC query skipping. |
+| **20** | Fleet-scale storage | Closed | Migration 14 adds `hosts.inventory_hash` and composite indexes. Unchanged inventories skip replacement. `GetLatestSnapshots` batches authorized reads and `ListHostsPage` bounds advisory re-evaluation. | SQLite contains no raw log, audit or runtime tables. Parquet caches footer statistics in bounded memory. `Append` encodes and stages data before locking for atomic rename. |
+| **21** | Evidence quality and probe semantics | Closed | `EvidenceConfidence` distinguishes incomplete evidence from service availability. REST, MCP, CLI `status`, `doctor` (still five checks) and offline HTML reports surface confidence. | `GET /api/v1/ready` returns `200` or `503`. `GET /api/v1/health` returns `200` with `ready`, `evidence_level` (pipeline-only), `analysis_pending`, `analysis_failed`, `advisory_status`, plus `readiness_reasons` and `oldest_pending_seconds` when non-empty/non-zero. Neither public probe enumerates hosts. |
+
+All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12.1, v0.13.0, v0.14.0 and v0.15.0.

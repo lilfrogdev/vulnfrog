@@ -8,6 +8,8 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 
 - [Log storage and retention](#log-storage-and-retention)
 - [Durable analysis pipeline and host revisions](#durable-analysis-pipeline-and-host-revisions)
+- [Liveness, readiness and evidence confidence](#liveness-readiness-and-evidence-confidence)
+- [Fleet-scale SQLite and Parquet behavior (v0.15.0)](#fleet-scale-sqlite-and-parquet-behavior-v0150)
 - [Configuration reference](#configuration-reference)
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
@@ -265,6 +267,29 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
+
+## Liveness, readiness and evidence confidence
+
+Both probes are unauthenticated and sit in the `public` rate-limit tier (so heavy polling can receive HTTP `429`). They expose non-secret pipeline signals without enumerating hosts.
+
+- Use `GET /api/v1/health` for liveness. It returns HTTP `200` whenever the server process is alive (bounded by a short DB check timeout), even when the server cannot accept traffic. The response includes `ready`, `evidence_level` (pipeline-only readiness signal, distinct from workspace host coverage), `analysis_pending`, `analysis_failed`, `advisory_status`, `outbox_pending`, `outbox_dead_letter`, `log_upload_pending` and `log_upload_failed`, plus `readiness_reasons` and `oldest_pending_seconds` when non-empty/non-zero.
+- Use `GET /api/v1/ready` to route traffic. It returns HTTP `200` when SQLite and core analysis/outbox subsystems are healthy, or `503` when SQLite is unavailable, shutdown is underway or the analysis queue is saturated.
+
+A ready server can still have incomplete evidence. Check `evidence_confidence` in REST `GET /api/v1/overview` or MCP `get_fleet_overview` (requires snapshot-read permission; omitted for narrower roles). `vulnfrog status`, `vulnfrog doctor` and offline HTML reports from `vulnfrog report` also surface confidence.
+
+`high` means the available evidence supports the assessment, `degraded` flags gaps, `low` indicates substantial limitations and `insufficient` means there is too little evidence to rely on the assessment. Confidence measures evidence quality, not fleet security. Read `reasons` alongside these signals:
+
+- Coverage: `observed_hosts`, `total_hosts`, `awaiting_first_snapshot`, `stale_hosts`, `collector_gaps`.
+- Analysis and advisories: `analysis_pending`, `analysis_failed`, `advisory_status`.
+- Capture and delivery: `runtime_capture_dropped`, `runtime_delivery_dropped`, `outbox_dead_letter`, `log_upload_failed`.
+
+## Fleet-scale SQLite and Parquet behavior (v0.15.0)
+
+Migration 14 adds `hosts.inventory_hash` and composite indexes. SQLite still has no raw log, runtime or audit event tables. When package, container and service inventory is unchanged, snapshot ingestion skips the `inventory_*` DELETE and INSERT operations.
+
+Fleet overview, attack surface, compliance, crypto and attack-path graph queries batch latest-snapshot reads with `GetLatestSnapshots` instead of issuing one query per host. Advisory re-evaluation loads hosts in bounded pages via `ListHostsPage` (50 hosts per page by default), deduplicates package/EPSS lookups across pages, and honors context cancellation.
+
+Parquet uses a bounded in-memory footer metadata cache keyed by `(path, size, modTime)`. `Append` encodes and stages a temporary file before taking the write lock for the atomic rename.
 
 ## Configuration reference
 

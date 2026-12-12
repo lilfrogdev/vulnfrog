@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.14.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.15.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -23,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.14.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.15.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -158,7 +158,7 @@ assert d.get("mode") == "headless", d
 expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("fips_build") is expected_fips, d
 endpoints = d.get("endpoints") or {}
-for key in ("health", "api", "mcp", "install", "oauth"):
+for key in ("health", "ready", "api", "mcp", "install", "oauth"):
     assert key in endpoints, (key, endpoints)
 retention = d.get("log_retention_days")
 assert isinstance(retention, int) and not isinstance(retention, bool) and retention == 30, retention
@@ -185,12 +185,24 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("mode") == "headless", d
 assert d.get("fips_build") is expected_fips, d
-for key in ("outbox_pending", "outbox_dead_letter"):
+assert d.get("ready") is True, d
+assert d.get("evidence_level") in ("high", "degraded", "low", "insufficient"), d
+assert isinstance(d.get("advisory_status"), str) and d["advisory_status"].strip(), d
+for key in ("outbox_pending", "outbox_dead_letter", "analysis_pending", "analysis_failed"):
     assert type(d.get(key)) is int and d[key] >= 0, (key, d)
 retention = d.get("log_retention_days")
 assert isinstance(retention, int) and not isinstance(retention, bool), (retention, d)
 assert retention == 30, retention
 assert d.get("tls_mode") == "off", d
+PY
+
+READY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/ready.json" -w '%{http_code}' "${BASE_URL}/api/v1/ready")" \
+    || fail "GET /api/v1/ready request failed"
+[ "$READY_CODE" = "200" ] || fail "GET /api/v1/ready returned HTTP $READY_CODE"
+python3 - "$WORK_DIR/ready.json" <<'PY' || fail "readiness JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("ready") is True and d.get("status") == "ready", d
 PY
 
 # --- v0.12.0 ACME without domains fails closed at startup -----------------------------------
@@ -312,6 +324,7 @@ fi
 
 # --- v0.10.0 version drift visibility (demo worker-edge-3 runs an older agent) ---------------
 STATUS_TEXT="$("$CLI_BIN" status 2>&1)" || fail "vulnfrog status failed (version drift check)"
+[[ "$STATUS_TEXT" == *"Evidence Confidence"* ]] || fail "status missing Evidence Confidence"
 printf '%s\n' "${STATUS_TEXT}" | grep -q 'Version Drift' \
     || fail "vulnfrog status does not surface version drift"
 printf '%s\n' "${STATUS_TEXT}" | grep -q 'worker-edge-3' \
@@ -579,6 +592,8 @@ python3 - "${WORK_DIR}/report.html" <<'PY' || fail "HTML report invalid"
 import re, sys
 html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 assert html.strip(), "empty report"
+assert "Evidence Confidence" in html, "missing Evidence Confidence"
+assert "hosts observed" in html, "missing rendered Evidence Confidence coverage card"
 assert "<!DOCTYPE html>" in html, "missing doctype"
 assert "Vulnfrog" in html, "missing Vulnfrog branding"
 assert "PQC" in html, "missing fleet CBOM/PQC readiness"
@@ -838,6 +853,25 @@ for want in (
     "get_attack_paths", "explain_host_risk",
 ):
     assert want in names, f"missing tool {want}: {sorted(names)}"
+PY
+
+curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer $API_KEY" \
+    "$BASE_URL/api/v1/overview" -o "$WORK_DIR/overview.json" || fail "GET /api/v1/overview failed"
+mcp_post '{"jsonrpc":"2.0","id":150,"method":"tools/call","params":{"name":"get_fleet_overview","arguments":{}}}' \
+    "$WORK_DIR/mcp-overview.json" "tools/call get_fleet_overview"
+python3 - "$WORK_DIR/overview.json" "$WORK_DIR/mcp-overview.json" <<'PY' || fail "REST/MCP fleet overview mismatch"
+import json, sys
+rest, rpc = [json.load(open(path, encoding="utf-8")) for path in sys.argv[1:]]
+result = rpc["result"]
+assert not result.get("isError"), result
+mcp = json.loads(result["content"][0]["text"])
+assert rest["demo_mode"] is True and mcp["demo_mode"] is True
+for key in ("host_count", "posture_score", "evidence_confidence"):
+    assert rest[key] == mcp[key], (key, rest[key], mcp[key])
+confidence = rest["evidence_confidence"]
+assert confidence["level"] in ("high", "degraded", "low", "insufficient"), confidence
+assert 0 <= confidence["observed_hosts"] <= confidence["total_hosts"] == rest["host_count"], confidence
+assert confidence["advisory_status"], confidence
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_attack_paths","arguments":{}}}' \

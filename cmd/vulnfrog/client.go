@@ -37,21 +37,28 @@ func (e *APIError) Error() string {
 }
 
 type HealthResponse struct {
-	Status           string `json:"status"`
-	Version          string `json:"version"`
-	Mode             string `json:"mode"`
-	DemoMode         bool   `json:"demo_mode"`
-	FIPSBuild        bool   `json:"fips_build"`
-	AirgapMode       bool   `json:"airgap_mode"`
-	LogDriver        string `json:"log_driver"`
-	LogRetentionDays *int   `json:"log_retention_days,omitempty"`
-	OIDCEnabled      bool   `json:"oidc_enabled,omitempty"`
-	OIDCDisplayName  string `json:"oidc_display_name,omitempty"`
-	TLSMode          string `json:"tls_mode,omitempty"`
-	OutboxPending    int    `json:"outbox_pending,omitempty"`
-	OutboxDeadLetter int    `json:"outbox_dead_letter,omitempty"`
-	LogUploadPending int    `json:"log_upload_pending,omitempty"`
-	LogUploadFailed  int    `json:"log_upload_failed,omitempty"`
+	Ready                *bool    `json:"ready,omitempty"`
+	ReadinessReasons     []string `json:"readiness_reasons,omitempty"`
+	EvidenceLevel        string   `json:"evidence_level,omitempty"`
+	AnalysisPending      int      `json:"analysis_pending,omitempty"`
+	AnalysisFailed       int      `json:"analysis_failed,omitempty"`
+	AdvisoryStatus       string   `json:"advisory_status,omitempty"`
+	OldestPendingSeconds int64    `json:"oldest_pending_seconds,omitempty"`
+	Status               string   `json:"status"`
+	Version              string   `json:"version"`
+	Mode                 string   `json:"mode"`
+	DemoMode             bool     `json:"demo_mode"`
+	FIPSBuild            bool     `json:"fips_build"`
+	AirgapMode           bool     `json:"airgap_mode"`
+	LogDriver            string   `json:"log_driver"`
+	LogRetentionDays     *int     `json:"log_retention_days,omitempty"`
+	OIDCEnabled          bool     `json:"oidc_enabled,omitempty"`
+	OIDCDisplayName      string   `json:"oidc_display_name,omitempty"`
+	TLSMode              string   `json:"tls_mode,omitempty"`
+	OutboxPending        int      `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter     int      `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending     int      `json:"log_upload_pending,omitempty"`
+	LogUploadFailed      int      `json:"log_upload_failed,omitempty"`
 }
 
 type HostDetailResponse struct {

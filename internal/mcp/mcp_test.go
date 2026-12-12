@@ -3997,6 +3997,16 @@ type countingStore struct {
 	drift     int
 }
 
+func (c *countingStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
+	c.snapshots++
+	return c.Store.GetLatestSnapshot(ctx, workspaceID, hostID)
+}
+
+func (c *countingStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	c.snapshots++
+	return c.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+}
+
 func (c *countingStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error) {
 	c.snapshots++
 	return c.Store.ListHostSnapshots(ctx, workspaceID, hostID, limit)

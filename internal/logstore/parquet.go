@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/parquet-go/parquet-go"
@@ -49,9 +50,25 @@ type parquetRow struct {
 	FieldsJSON  string `parquet:"fields_json"`
 }
 
+const parquetMetaCacheLimit = 4096
+
+type parquetMetaKey struct {
+	path          string
+	size, modTime int64
+}
+type parquetMetaEntry struct {
+	rows, minTS, maxTS int64
+	ok                 bool
+	lastUsed           uint64
+}
 type ParquetStore struct {
-	baseDir string
-	mu      sync.RWMutex
+	metaMu      sync.Mutex
+	metaCache   map[parquetMetaKey]parquetMetaEntry
+	metaPathKey map[string]parquetMetaKey
+	metaSeq     uint64
+	footerReads atomic.Int64
+	baseDir     string
+	mu          sync.RWMutex
 }
 
 type writtenPartitionFile struct {
@@ -73,7 +90,26 @@ func NewParquetStore(baseDir string) (*ParquetStore, error) {
 	if err := os.MkdirAll(baseDir, 0o750); err != nil {
 		return nil, fmt.Errorf("logstore: create base directory: %w", err)
 	}
-	return &ParquetStore{baseDir: baseDir}, nil
+	sweepStaleTempFiles(baseDir, time.Now().UTC().Add(-time.Hour))
+	return &ParquetStore{baseDir: baseDir,
+		metaCache:   make(map[parquetMetaKey]parquetMetaEntry),
+		metaPathKey: make(map[string]parquetMetaKey),
+	}, nil
+}
+
+func sweepStaleTempFiles(dir string, before time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".tmp-") || !strings.HasSuffix(entry.Name(), ".parquet") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(before) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 func (s *ParquetStore) Driver() string { return DriverParquet }
@@ -115,29 +151,58 @@ func (s *ParquetStore) appendAndListFiles(ctx context.Context, workspaceID strin
 	}
 	sort.Strings(dates)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir := filepath.Join(s.baseDir, workspaceID)
-	written := make([]writtenPartitionFile, 0, len(dates))
+	staged := make([]writtenPartitionFile, 0, len(dates))
+	committed := 0
+	defer func() {
+		for _, file := range staged[committed:] {
+			os.Remove(file.Path)
+		}
+	}()
 	for _, date := range dates {
 		if err := ctx.Err(); err != nil {
-			return written, err
+			return nil, err
 		}
-		dir := filepath.Join(wsDir, "dt="+date)
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return written, fmt.Errorf("logstore: create partition: %w", err)
-		}
-		path, data, err := writePartitionFile(dir, grouped[date], now)
+		data, err := encodePartitionBytes(grouped[date])
 		if err != nil {
-			return written, err
+			return nil, err
 		}
-		written = append(written, writtenPartitionFile{WorkspaceID: workspaceID, Date: date, Path: path, Data: data})
+		tmp, err := os.CreateTemp(s.baseDir, ".tmp-*.parquet")
+		if err != nil {
+			return nil, fmt.Errorf("logstore: create temp partition: %w", err)
+		}
+		staged = append(staged, writtenPartitionFile{WorkspaceID: workspaceID, Date: date, Path: tmp.Name(), Data: data})
+		if _, err := tmp.Write(data); err != nil {
+			tmp.Close()
+			return nil, fmt.Errorf("logstore: write partition: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return nil, fmt.Errorf("logstore: close temp partition: %w", err)
+		}
 	}
-	return written, nil
+
+	wsDir := filepath.Join(s.baseDir, workspaceID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range staged {
+		if err := ctx.Err(); err != nil {
+			return staged[:committed], err
+		}
+		file := &staged[i]
+		dir := filepath.Join(wsDir, "dt="+file.Date)
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			return staged[:committed], fmt.Errorf("logstore: create partition: %w", err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("%019d-%s.parquet", now.UnixNano(), randomHex(4)))
+		if err := os.Rename(file.Path, path); err != nil {
+			return staged[:committed], fmt.Errorf("logstore: commit partition: %w", err)
+		}
+		file.Path = path
+		committed++
+	}
+	return staged, nil
 }
 
-func writePartitionFile(dir string, rows []parquetRow, now time.Time) (string, []byte, error) {
+func encodePartitionBytes(rows []parquetRow) ([]byte, error) {
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Timestamp == rows[j].Timestamp {
 			return rows[i].ID > rows[j].ID
@@ -148,34 +213,12 @@ func writePartitionFile(dir string, rows []parquetRow, now time.Time) (string, [
 	writer := parquet.NewGenericWriter[parquetRow](&buf)
 	if _, err := writer.Write(rows); err != nil {
 		_ = writer.Close()
-		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
+		return nil, fmt.Errorf("logstore: write partition: %w", err)
 	}
 	if err := writer.Close(); err != nil {
-		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
+		return nil, fmt.Errorf("logstore: write partition: %w", err)
 	}
-	data := buf.Bytes()
-
-	tmp, err := os.CreateTemp(dir, ".tmp-*.parquet")
-	if err != nil {
-		return "", nil, fmt.Errorf("logstore: create temp partition: %w", err)
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmpPath)
-		return "", nil, fmt.Errorf("logstore: write partition: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
-		return "", nil, fmt.Errorf("logstore: close temp partition: %w", err)
-	}
-	name := fmt.Sprintf("%019d-%s.parquet", now.UnixNano(), randomHex(4))
-	path := filepath.Join(dir, name)
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
-		return "", nil, fmt.Errorf("logstore: commit partition: %w", err)
-	}
-	return path, data, nil
+	return buf.Bytes(), nil
 }
 
 func randomHex(n int) string {
@@ -302,7 +345,7 @@ scan:
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
-			_, minTS, maxTS, ok, statErr := parquetFileStats(path)
+			_, minTS, maxTS, _, ok, statErr := s.cachedParquetFileStats(path)
 			if statErr != nil {
 				recordSkip(path)
 				continue
@@ -665,15 +708,14 @@ func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (mod
 			return stats, err
 		}
 		for _, path := range files {
-			info, err := os.Stat(path)
-			if err != nil {
+			rows, minTS, maxTS, size, ok, err := s.cachedParquetFileStats(path)
+			if size < 0 {
 				if os.IsNotExist(err) {
 					continue
 				}
 				return stats, fmt.Errorf("logstore: stat partition: %w", err)
 			}
-			stats.DiskBytes += info.Size()
-			rows, minTS, maxTS, ok, err := parquetFileStats(path)
+			stats.DiskBytes += size
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return stats, ctxErr
@@ -695,6 +737,64 @@ func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (mod
 		}
 	}
 	return stats, nil
+}
+
+func (s *ParquetStore) cachedParquetFileStats(path string) (rows, minTS, maxTS, size int64, ok bool, err error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.metaMu.Lock()
+			s.removeMetaLocked(path)
+			s.metaMu.Unlock()
+		}
+		return 0, 0, 0, -1, false, err
+	}
+	key := parquetMetaKey{path: path, size: info.Size(), modTime: info.ModTime().UnixNano()}
+	s.metaMu.Lock()
+	if entry, hit := s.metaCache[key]; hit {
+		s.metaSeq++
+		entry.lastUsed = s.metaSeq
+		s.metaCache[key] = entry
+		s.metaMu.Unlock()
+		return entry.rows, entry.minTS, entry.maxTS, key.size, entry.ok, nil
+	}
+	s.metaMu.Unlock()
+
+	s.footerReads.Add(1)
+	rows, minTS, maxTS, ok, err = parquetFileStats(path)
+	if err == nil {
+		s.cacheMeta(key, parquetMetaEntry{rows: rows, minTS: minTS, maxTS: maxTS, ok: ok})
+	}
+	return rows, minTS, maxTS, key.size, ok, err
+}
+
+func (s *ParquetStore) removeMetaLocked(path string) {
+	delete(s.metaCache, s.metaPathKey[path])
+	delete(s.metaPathKey, path)
+}
+
+func (s *ParquetStore) cacheMeta(key parquetMetaKey, entry parquetMetaEntry) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.metaCache == nil || s.metaPathKey == nil {
+		s.metaCache = make(map[parquetMetaKey]parquetMetaEntry)
+		s.metaPathKey = make(map[string]parquetMetaKey)
+	}
+	s.removeMetaLocked(key.path)
+	if len(s.metaCache) >= parquetMetaCacheLimit {
+		keys := make([]parquetMetaKey, 0, len(s.metaCache))
+		for k := range s.metaCache {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return s.metaCache[keys[i]].lastUsed < s.metaCache[keys[j]].lastUsed })
+		for _, k := range keys[:len(keys)/4] {
+			s.removeMetaLocked(k.path)
+		}
+	}
+	s.metaSeq++
+	entry.lastUsed = s.metaSeq
+	s.metaCache[key] = entry
+	s.metaPathKey[key.path] = key
 }
 
 func parquetFileStats(path string) (rows, minTS, maxTS int64, ok bool, err error) {
@@ -802,13 +902,27 @@ func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error
 			if !date.Before(cutoff) {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(wsDir, entry.Name())); err != nil {
+			partDir := filepath.Join(wsDir, entry.Name())
+			if err := os.RemoveAll(partDir); err != nil {
 				return deleted, fmt.Errorf("logstore: prune partition: %w", err)
 			}
+			s.evictDirMeta(partDir)
 			deleted++
 		}
 	}
+	sweepStaleTempFiles(s.baseDir, now.Add(-time.Hour))
 	return deleted, nil
+}
+
+func (s *ParquetStore) evictDirMeta(partDir string) {
+	prefix := partDir + string(filepath.Separator)
+	s.metaMu.Lock()
+	for path := range s.metaPathKey {
+		if strings.HasPrefix(path, prefix) {
+			s.removeMetaLocked(path)
+		}
+	}
+	s.metaMu.Unlock()
 }
 
 func (s *ParquetStore) Close() error { return nil }

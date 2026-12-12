@@ -3,7 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
-	"errors"
+
 	"net/http"
 	"time"
 
@@ -19,16 +19,9 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, 
 		return nil, nil, nil, models.Policy{}, err
 	}
 	hosts = filterHostsByTags(hosts, tagFilter)
-	latest := make(map[string]*models.Snapshot, len(hosts))
-	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, nil, models.Policy{}, err
-		}
-		latest[host.ID] = snap
+	latest, err := s.latestSnapshots(ctx, workspaceID, hosts)
+	if err != nil {
+		return nil, nil, nil, models.Policy{}, err
 	}
 	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{Tags: tagFilter})
 	if err != nil {

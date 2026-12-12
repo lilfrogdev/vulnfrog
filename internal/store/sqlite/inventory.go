@@ -2,10 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -26,99 +29,125 @@ func (s *SQLiteStore) ReplaceHostInventory(ctx context.Context, workspaceID, hos
 	}
 	defer tx.Rollback()
 
-	if err := verifyHostOwnership(ctx, tx, workspaceID, hostID); err != nil {
-		return err
-	}
 	if err := replaceHostInventoryTx(ctx, tx, workspaceID, hostID, hostname, facts, updatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func verifyHostOwnership(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) error {
-	var hostname string
-	err := tx.QueryRowContext(ctx,
-		`SELECT hostname FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&hostname)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
+func inventoryDigest(values ...any) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, v := range values {
+		_ = enc.Encode(v)
 	}
-	return err
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func runtimeKeys(rows [][]any) []string {
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		keys[i] = encodeJSON(row)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func replaceHostInventoryTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error {
-	for _, table := range []string{"inventory_packages", "inventory_containers", "inventory_services"} {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM `+table+` WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
-			return err
-		}
+	var prev string
+	err := tx.QueryRowContext(ctx, `SELECT inventory_hash FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
 	}
-
-	updated := formatTime(updatedAt)
-
-	if err := insertInventoryPackages(ctx, tx, workspaceID, hostID, hostname, facts, updated); err != nil {
-		return err
-	}
-	if err := insertInventoryContainers(ctx, tx, workspaceID, hostID, hostname, facts, updated); err != nil {
-		return err
-	}
-	return insertInventoryServices(ctx, tx, workspaceID, hostID, hostname, facts, updated)
-}
-
-func insertInventoryPackages(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updated string) error {
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO inventory_packages(workspace_id, host_id, hostname, source, container_name, name, version, arch, ecosystem, manager, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
-
-	type packageKey struct {
-		source        string
-		containerName string
-		name          string
-		version       string
+	oldPkg, oldRuntime, _ := strings.Cut(prev, ":")
+	if len(oldPkg) != 64 || len(oldRuntime) != 64 || strings.Trim(oldPkg+oldRuntime, "0123456789abcdef") != "" {
+		oldPkg, oldRuntime = "", ""
 	}
-	seen := map[packageKey]bool{}
-
-	for _, p := range facts.Packages {
-		if p.Name == "" {
-			continue
-		}
-		key := packageKey{"host", "", p.Name, p.Version}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		if _, err := stmt.ExecContext(ctx, workspaceID, hostID, hostname, "host", "", p.Name, p.Version, p.Arch, p.Ecosystem, p.Manager, updated); err != nil {
+	packages := inventoryPackageRows(facts)
+	containers, services := runtimeInventoryRows(facts)
+	pkgHash := inventoryDigest(hostname, packages)
+	runtimeHash := inventoryDigest(hostname, runtimeKeys(containers), runtimeKeys(services))
+	combined := pkgHash + ":" + runtimeHash
+	if prev == combined {
+		return nil
+	}
+	updated := formatTime(updatedAt)
+	replace := func(table, query string, rows [][]any) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
 			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		stmt, err := tx.PrepareContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		args := []any{workspaceID, hostID, hostname}
+		for _, row := range rows {
+			args = append(args[:3], row...)
+			args = append(args, updated)
+			if _, err := stmt.ExecContext(ctx, args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if oldPkg != pkgHash {
+		rows := make([][]any, len(packages))
+		for i, p := range packages {
+			rows[i] = []any{p[0], p[1], p[2], p[3], p[4], p[5], p[6]}
+		}
+		if err := replace("inventory_packages", `INSERT INTO inventory_packages(workspace_id, host_id, hostname, source, container_name, name, version, arch, ecosystem, manager, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, rows); err != nil {
+			return err
+		}
+	}
+	if oldRuntime != runtimeHash {
+		if err := replace("inventory_containers", `INSERT INTO inventory_containers(workspace_id, host_id, hostname, container_id, name, image, state, running_as_root, privileged, docker_sock, host_network, ports_json, public, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, containers); err != nil {
+			return err
+		}
+		if err := replace("inventory_services", `INSERT INTO inventory_services(workspace_id, host_id, hostname, unit_name, process_name, user_name, active, public, ports_json, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, services); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE hosts SET inventory_hash = ? WHERE workspace_id = ? AND id = ?`, combined, workspaceID, hostID)
+	return err
+}
+
+func inventoryPackageRows(facts models.SnapshotFacts) [][7]string {
+	all := make([][7]string, 0, len(facts.Packages)+len(facts.ContainerPackages))
+	for _, p := range facts.Packages {
+		if p.Name != "" {
+			all = append(all, [7]string{"host", "", p.Name, p.Version, p.Arch, p.Ecosystem, p.Manager})
 		}
 	}
 	for _, p := range facts.ContainerPackages {
-		if p.Name == "" {
-			continue
-		}
-		key := packageKey{"container", p.ContainerName, p.Name, p.Version}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		if _, err := stmt.ExecContext(ctx, workspaceID, hostID, hostname, "container", p.ContainerName, p.Name, p.Version, p.Arch, p.Ecosystem, p.Manager, updated); err != nil {
-			return err
+		if p.Name != "" {
+			all = append(all, [7]string{"container", p.ContainerName, p.Name, p.Version, p.Arch, p.Ecosystem, p.Manager})
 		}
 	}
-	return nil
+	slices.SortFunc(all, func(a, b [7]string) int { return slices.Compare(a[:], b[:]) })
+	rows := all[:0]
+	var prev [4]string
+	for i, p := range all {
+		key := [4]string(p[:4])
+		if i > 0 && key == prev {
+			continue
+		}
+		prev = key
+		rows = append(rows, p)
+	}
+	return rows
 }
 
-func insertInventoryContainers(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updated string) error {
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO inventory_containers(workspace_id, host_id, hostname, container_id, name, image, state, running_as_root, privileged, docker_sock, host_network, ports_json, public, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
+func runtimeInventoryRows(facts models.SnapshotFacts) (containers, services [][]any) {
 	seenContainers := map[string]bool{}
 	for _, c := range facts.Docker.Containers {
 		if c.ID == "" && c.Name == "" {
@@ -156,30 +185,15 @@ func insertInventoryContainers(ctx context.Context, tx *sql.Tx, workspaceID, hos
 				}
 			}
 		}
-		if _, err := stmt.ExecContext(ctx, workspaceID, hostID, hostname, c.ID, c.Name, c.Image, c.State,
+		containers = append(containers, []any{c.ID, c.Name, c.Image, c.State,
 			boolInt(c.RunningAsRoot), boolInt(c.Privileged), boolInt(c.DockerSock), boolInt(c.HostNetwork),
-			encodeJSON(ports), boolInt(public), updated); err != nil {
-			return err
-		}
+			encodeJSON(ports), boolInt(public)})
 	}
-	return nil
-}
-
-func insertInventoryServices(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updated string) error {
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO inventory_services(workspace_id, host_id, hostname, unit_name, process_name, user_name, active, public, ports_json, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	insert := func(unit, process, user string, active, public bool, ports []int) error {
+	insert := func(unit, process, user string, active, public bool, ports []int) {
 		if ports == nil {
 			ports = []int{}
 		}
-		_, err := stmt.ExecContext(ctx, workspaceID, hostID, hostname, unit, process, user, boolInt(active), boolInt(public), encodeJSON(ports), updated)
-		return err
+		services = append(services, []any{unit, process, user, boolInt(active), boolInt(public), encodeJSON(ports)})
 	}
 
 	if len(facts.Services) > 0 {
@@ -205,11 +219,9 @@ func insertInventoryServices(ctx context.Context, tx *sql.Tx, workspaceID, hostI
 				}
 			}
 			active := strings.EqualFold(strings.TrimSpace(svc.ActiveState), "active")
-			if err := insert(unit, process, user, active, public, dedupePorts(ports)); err != nil {
-				return err
-			}
+			insert(unit, process, user, active, public, dedupePorts(ports))
 		}
-		return nil
+		return containers, services
 	}
 
 	// Without systemd, surface listening-socket processes as the running services.
@@ -243,11 +255,9 @@ func insertInventoryServices(ctx context.Context, tx *sql.Tx, workspaceID, hostI
 	}
 	for _, key := range order {
 		svc := derived[key]
-		if err := insert(svc.name, svc.name, svc.user, true, svc.public, dedupePorts(svc.ports)); err != nil {
-			return err
-		}
+		insert(svc.name, svc.name, svc.user, true, svc.public, dedupePorts(svc.ports))
 	}
-	return nil
+	return containers, services
 }
 
 func isPublicHostIP(ip string) bool {

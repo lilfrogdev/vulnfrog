@@ -3,7 +3,7 @@ package version
 import "crypto/fips140"
 
 var (
-	Version   = "0.14.0"
+	Version   = "0.15.0"
 	Commit    = "dev"
 	BuildDate = "unknown"
 	FIPSBuild = "false"

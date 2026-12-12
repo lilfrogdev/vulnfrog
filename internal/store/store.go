@@ -63,6 +63,7 @@ type InventoryFilter struct {
 
 type Store interface {
 	Close() error
+	Ping(ctx context.Context) error
 
 	// Workspaces & Policies
 	EnsureWorkspace(ctx context.Context, ws models.Workspace) error
@@ -98,6 +99,7 @@ type Store interface {
 	GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error)
 	GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error)
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
+	ListHostsPage(ctx context.Context, workspaceID, afterHostID string, limit int) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
 	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error)
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
@@ -112,6 +114,7 @@ type Store interface {
 	ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
 	RecoverRunningAnalysisJobs(ctx context.Context, now time.Time) (int64, error)
 	CountPendingAnalysisJobs(ctx context.Context, workspaceID string, hostIDs []string) (int, error)
+	AnalysisJobStats(ctx context.Context, workspaceID string, hostIDs []string, now time.Time) (models.AnalysisJobStats, error)
 	GetHostAnalysisJob(ctx context.Context, workspaceID, hostID string) (*models.AnalysisJob, error)
 
 	// Host Tags
@@ -125,6 +128,7 @@ type Store interface {
 	CreateSnapshot(ctx context.Context, snap models.Snapshot) error
 	GetSnapshot(ctx context.Context, workspaceID, snapshotID string) (*models.Snapshot, error)
 	GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error)
+	GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error)
 	ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error)
 
 	// Findings

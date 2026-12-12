@@ -138,159 +138,210 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 	if err != nil {
 		return res, err
 	}
-	hosts, err := s.store.ListHosts(ctx, workspaceID)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return res, err
 	}
-
-	loaded := make([]advisorySnapshot, 0, len(hosts))
-	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return res, err
-		}
-		findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			return res, err
-		}
-		open := make(map[string]models.Finding)
-		for _, finding := range findings {
-			if finding.Status == models.FindingStatusOpen {
-				open[finding.Fingerprint] = finding
-			}
-		}
-		loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open})
-		res.HostsEvaluated++
-	}
-
 	if s.demoMode {
 		res.SkippedReason = "demo mode"
-		return res, nil
-	}
-	if s.airgapMode && s.offlineBundlePath == "" {
+	} else if s.airgapMode && s.offlineBundlePath == "" {
 		res.SkippedReason = "airgap mode without offline bundle"
+	}
+	failed := false
+	recordFailure := func(summary string) { failed = true; s.recordAdvisoryOutcome(now, summary) }
+	if res.SkippedReason == "" {
+		if s.offlineBundlePath != "" {
+			bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
+			if err != nil {
+				recordFailure("Offline bundle reload failed")
+				log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
+			} else if bundle != nil {
+				res.OfflineBundleUsed = true
+				if s.osvClient != nil {
+					s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
+				}
+				if s.triage != nil {
+					s.triage.SetOfflineBundle(bundle)
+				}
+			}
+		}
+
+		if s.triage != nil {
+			modified, err := s.triage.RefreshKEV(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					recordFailure("KEV refresh failed")
+				}
+				log.Printf("api: advisory reeval KEV refresh: %v", err)
+			} else {
+				res.KEVModified = modified
+			}
+		}
+	}
+	pageSize := s.advisoryReevalPageSize
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	afterHostID := ""
+	seenPackages := make(map[string]struct{})
+	epssCache := make(map[string]analyzer.EPSSScore)
+	osvFailed := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		hosts, err := s.store.ListHostsPage(ctx, workspaceID, afterHostID, pageSize)
+		if err != nil {
+			return res, err
+		}
+		if len(hosts) == 0 {
+			break
+		}
+		afterHostID = hosts[len(hosts)-1].ID
+		snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
+		if err != nil {
+			return res, err
+		}
+		loaded := make([]advisorySnapshot, 0, len(hosts))
+		for _, host := range hosts {
+			snap := snapshots[host.ID]
+			if snap == nil {
+				continue
+			}
+			res.HostsEvaluated++
+			if res.SkippedReason != "" {
+				continue
+			}
+			findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
+			if err != nil {
+				return res, err
+			}
+			open := make(map[string]models.Finding)
+			for _, finding := range findings {
+				if finding.Status == models.FindingStatusOpen {
+					open[finding.Fingerprint] = finding
+				}
+			}
+			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open})
+		}
+		if len(loaded) == 0 {
+			continue
+		}
+		packages := refreshPackages(loaded, seenPackages)
+		if s.osvClient != nil && policy.EnableOSV && (!s.disableOSVNetwork || s.offlineBundlePath != "") && len(packages) > 0 {
+			if _, err := s.osvClient.RefreshBatch(ctx, packages); err != nil {
+				if ctx.Err() == nil {
+					recordFailure("OSV refresh failed")
+				}
+				log.Printf("api: advisory reeval OSV refresh: %v", err)
+				osvFailed = true
+			} else {
+				res.PackagesQueried += len(packages)
+			}
+		}
+
+		type analyzedHost struct {
+			item     advisorySnapshot
+			analyzed analyzer.AnalysisResult
+		}
+		analyzedHosts := make([]analyzedHost, 0, len(loaded))
+		cveSet := make(map[string]struct{})
+		for _, item := range loaded {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
+			if analyzed.OSVFailed && ctx.Err() == nil {
+				recordFailure("OSV lookup failed")
+			}
+			analyzer.CarryForwardUnverifiedFindings(&analyzed, item.snapshot.Facts, item.open, true, osvFailed || analyzed.OSVFailed)
+			for _, finding := range analyzed.Findings {
+				for _, cve := range findingCVEIDsForRefresh(finding) {
+					if _, ok := epssCache[cve]; !ok {
+						cveSet[cve] = struct{}{}
+					}
+				}
+			}
+			analyzedHosts = append(analyzedHosts, analyzedHost{item: item, analyzed: analyzed})
+		}
+
+		cveIDs := make([]string, 0, len(cveSet))
+		for cve := range cveSet {
+			cveIDs = append(cveIDs, cve)
+		}
+		sort.Strings(cveIDs)
+		if s.triage != nil && len(cveIDs) > 0 {
+			scores := s.triage.LookupEPSSBatch(ctx, cveIDs, !s.airgapMode)
+			for _, id := range cveIDs {
+				epssCache[id] = scores[id]
+			}
+		}
+
+		for _, entry := range analyzedHosts {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, entry.item.host.ID)
+			if err != nil {
+				return res, err
+			}
+			currentHost, err := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				unlockHost()
+				continue
+			}
+			if err != nil {
+				unlockHost()
+				return res, err
+			}
+			// Skip write-back if a newer snapshot arrived while feeds were refreshing.
+			if currentHost.LatestSnapshotID != "" && currentHost.LatestSnapshotID != entry.item.snapshot.ID {
+				unlockHost()
+				continue
+			}
+			host := *currentHost
+			s.stampAdvisoryEvidence(entry.analyzed.Findings, epssCache)
+			preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
+
+			if err := ctx.Err(); err != nil {
+				unlockHost()
+				return res, err
+			}
+			persisted, updatedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, entry.analyzed.Findings, nil, now)
+			if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
+				unlockHost()
+				continue
+			}
+			if err != nil {
+				unlockHost()
+				return res, err
+			}
+			host = *updatedHost
+			unlockHost()
+
+			dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
+			if len(dispatch) == 0 {
+				continue
+			}
+			if s.alerts != nil {
+				events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.baseURL)
+				res.AlertsDispatched += len(events)
+			}
+			if s.wakeups != nil {
+				events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.baseURL)
+				res.WakeupsDispatched += len(events)
+			}
+		}
+
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if res.SkippedReason != "" {
 		return res, nil
 	}
-
-	if s.offlineBundlePath != "" {
-		bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
-		if err != nil {
-			log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
-		} else if bundle != nil {
-			res.OfflineBundleUsed = true
-			if s.osvClient != nil {
-				s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
-			}
-			if s.triage != nil {
-				s.triage.SetOfflineBundle(bundle)
-			}
-		}
+	if !failed {
+		s.recordAdvisoryOutcome(now, "")
 	}
-
-	osvFailed := false
-	packages := refreshPackages(loaded)
-	if s.osvClient != nil && policy.EnableOSV && (!s.disableOSVNetwork || s.offlineBundlePath != "") && len(packages) > 0 {
-		if _, err := s.osvClient.RefreshBatch(ctx, packages); err != nil {
-			log.Printf("api: advisory reeval OSV refresh: %v", err)
-			osvFailed = true
-		} else {
-			res.PackagesQueried = len(packages)
-		}
-	}
-	if s.triage != nil {
-		modified, err := s.triage.RefreshKEV(ctx)
-		if err != nil {
-			log.Printf("api: advisory reeval KEV refresh: %v", err)
-		} else {
-			res.KEVModified = modified
-		}
-	}
-
-	type analyzedHost struct {
-		item     advisorySnapshot
-		analyzed analyzer.AnalysisResult
-	}
-	analyzedHosts := make([]analyzedHost, 0, len(loaded))
-	cveSet := make(map[string]struct{})
-	for _, item := range loaded {
-		if err := ctx.Err(); err != nil {
-			return res, err
-		}
-		analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
-		analyzer.CarryForwardUnverifiedFindings(&analyzed, item.snapshot.Facts, item.open, true, osvFailed || analyzed.OSVFailed)
-		for _, finding := range analyzed.Findings {
-			for _, cve := range findingCVEIDsForRefresh(finding) {
-				cveSet[cve] = struct{}{}
-			}
-		}
-		analyzedHosts = append(analyzedHosts, analyzedHost{item: item, analyzed: analyzed})
-	}
-
-	cveIDs := make([]string, 0, len(cveSet))
-	for cve := range cveSet {
-		cveIDs = append(cveIDs, cve)
-	}
-	sort.Strings(cveIDs)
-	epssScores := make(map[string]analyzer.EPSSScore)
-	if s.triage != nil && len(cveIDs) > 0 {
-		epssScores = s.triage.LookupEPSSBatch(ctx, cveIDs, !s.airgapMode)
-	}
-
-	for _, entry := range analyzedHosts {
-		if err := ctx.Err(); err != nil {
-			return res, err
-		}
-		unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, entry.item.host.ID)
-		if err != nil {
-			return res, err
-		}
-		currentHost, err := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			unlockHost()
-			continue
-		}
-		if err != nil {
-			unlockHost()
-			return res, err
-		}
-		// Skip write-back if a newer snapshot arrived while feeds were refreshing.
-		if currentHost.LatestSnapshotID != "" && currentHost.LatestSnapshotID != entry.item.snapshot.ID {
-			unlockHost()
-			continue
-		}
-		host := *currentHost
-		s.stampAdvisoryEvidence(entry.analyzed.Findings, epssScores)
-		preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
-
-		persisted, updatedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, entry.analyzed.Findings, nil, now)
-		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
-			unlockHost()
-			continue
-		}
-		if err != nil {
-			unlockHost()
-			return res, err
-		}
-		host = *updatedHost
-		unlockHost()
-
-		dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
-		if len(dispatch) == 0 {
-			continue
-		}
-		if s.alerts != nil {
-			events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.baseURL)
-			res.AlertsDispatched += len(events)
-		}
-		if s.wakeups != nil {
-			events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.baseURL)
-			res.WakeupsDispatched += len(events)
-		}
-	}
-
 	if res.HostsEvaluated > 0 {
 		s.recordFleetPosture(ctx, workspaceID, now)
 	}
@@ -358,8 +409,7 @@ func (s *Server) classifyAdvisoryFindings(previous map[string]models.Finding, pe
 	return dispatch
 }
 
-func refreshPackages(loaded []advisorySnapshot) []models.PackageInfo {
-	seen := make(map[string]struct{})
+func refreshPackages(loaded []advisorySnapshot, seen map[string]struct{}) []models.PackageInfo {
 	out := make([]models.PackageInfo, 0)
 	for _, item := range loaded {
 		for _, pkg := range analyzer.OSVPackagesForHost(item.snapshot.Facts.Packages, item.host, item.snapshot.Facts) {

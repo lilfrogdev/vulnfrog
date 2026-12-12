@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -564,10 +565,41 @@ func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash str
 	return &h, nil
 }
 
+func (s *SQLiteStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+func forHostBatches(ids []string, column string, visit func(string, []any) error) error {
+	if ids == nil {
+		return visit("", nil)
+	}
+	unique := slices.Clone(ids)
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+	for batch := range slices.Chunk(unique, 500) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		filter := " AND " + column + " IN (?" + strings.Repeat(",?", len(batch)-1) + ")"
+		if err := visit(filter, args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ListHostsPage(ctx context.Context, workspaceID, afterHostID string, limit int) ([]models.Host, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	return s.listHosts(ctx, workspaceID, true, ` AND (? = '' OR id > ?) ORDER BY id ASC LIMIT ?`, afterHostID, afterHostID, limit)
+}
+
 func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? ORDER BY hostname COLLATE NOCASE ASC, created_at ASC`,
-		workspaceID)
+	return s.listHosts(ctx, workspaceID, false, ` ORDER BY hostname COLLATE NOCASE ASC, created_at ASC`)
+}
+
+func (s *SQLiteStore) listHosts(ctx context.Context, workspaceID string, scopedTags bool, suffix string, args ...any) ([]models.Host, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ?`+suffix, append([]any{workspaceID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +618,17 @@ func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]mode
 	}
 	rows.Close()
 
-	byHost, err := loadWorkspaceHostTags(ctx, s.db, workspaceID)
+	var ids []string
+	if scopedTags {
+		ids = make([]string, len(hosts))
+		for i := range hosts {
+			ids[i] = hosts[i].ID
+		}
+	}
+	byHost := map[string]map[string]string{}
+	err = forHostBatches(ids, "host_id", func(filter string, params []any) error {
+		return loadWorkspaceHostTags(ctx, s.db, workspaceID, filter, params, byHost)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -897,26 +939,23 @@ func loadHostTags(ctx context.Context, q querier, workspaceID, hostID string) (m
 	return tags, rows.Err()
 }
 
-func loadWorkspaceHostTags(ctx context.Context, q querier, workspaceID string) (map[string]map[string]string, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT host_id, key, value FROM host_tags WHERE workspace_id = ?`, workspaceID)
+func loadWorkspaceHostTags(ctx context.Context, q querier, workspaceID, filter string, args []any, out map[string]map[string]string) error {
+	rows, err := q.QueryContext(ctx, `SELECT host_id, key, value FROM host_tags WHERE workspace_id = ?`+filter, append([]any{workspaceID}, args...)...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-
-	out := map[string]map[string]string{}
 	for rows.Next() {
 		var hostID, key, value string
 		if err := rows.Scan(&hostID, &key, &value); err != nil {
-			return nil, err
+			return err
 		}
 		if out[hostID] == nil {
 			out[hostID] = map[string]string{}
 		}
 		out[hostID][key] = value
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error {
@@ -1035,9 +1074,45 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID s
 	return &snap, nil
 }
 
+func (s *SQLiteStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	out := map[string]*models.Snapshot{}
+	const query = `SELECT s.id,s.workspace_id,s.host_id,s.collected_at,s.created_at,s.facts_json
+ FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
+ AND s.id=COALESCE(
+  (SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id=h.latest_snapshot_id AND s1.workspace_id=h.workspace_id AND s1.host_id=h.id),
+  (SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id=h.workspace_id AND s2.host_id=h.id ORDER BY s2.collected_at DESC,s2.created_at DESC,s2.id DESC LIMIT 1)
+ )
+ WHERE h.workspace_id = ?`
+	err := forHostBatches(hostIDs, "h.id", func(filter string, args []any) error {
+		rows, err := s.db.QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			snap, err := scanSnapshot(rows)
+			if err != nil {
+				return err
+			}
+			out[snap.HostID] = &snap
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *SQLiteStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT `+snapshotColumns+` FROM snapshots WHERE workspace_id = ? AND host_id = ? ORDER BY collected_at DESC, created_at DESC LIMIT 1`,
+		`SELECT s.id,s.workspace_id,s.host_id,s.collected_at,s.created_at,s.facts_json
+ FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
+ AND s.id=COALESCE(
+  (SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id=h.latest_snapshot_id AND s1.workspace_id=h.workspace_id AND s1.host_id=h.id),
+  (SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id=h.workspace_id AND s2.host_id=h.id ORDER BY s2.collected_at DESC,s2.created_at DESC,s2.id DESC LIMIT 1)
+ )
+ WHERE h.workspace_id = ? AND h.id = ?`,
 		workspaceID, hostID)
 	snap, err := scanSnapshot(row)
 	if errors.Is(err, sql.ErrNoRows) {

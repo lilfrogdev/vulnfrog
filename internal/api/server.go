@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
@@ -20,6 +21,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
@@ -56,6 +58,9 @@ type Options struct {
 	OfflineBundlePath       string
 	EPSSSpikeThreshold      float64
 	AdvisoryRefreshInterval time.Duration
+	AdvisoryReevalPageSize  int
+	StaleSnapshotThreshold  time.Duration
+	Services                *service.Services
 	LogRetentionDays        int
 	TLSMode                 string
 	AgentBinaryDir          string
@@ -105,6 +110,14 @@ type Server struct {
 	offlineBundlePath       string
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
+	services                *service.Services
+	advisoryReevalPageSize  int
+	staleSnapshotThreshold  time.Duration
+	advisoryMu              sync.RWMutex
+	advisoryLastRefreshAt   time.Time
+	advisoryLastError       string
+	advisoryDegraded        bool
+	shuttingDown            atomic.Bool
 	logRetentionDays        int
 	reevalLocksMu           sync.Mutex
 	reevalLocks             map[string]chan struct{}
@@ -178,6 +191,12 @@ func NewServer(opts Options) *Server {
 	if opts.OutboxPollInterval <= 0 {
 		opts.OutboxPollInterval = 5 * time.Second
 	}
+	if opts.AdvisoryReevalPageSize <= 0 {
+		opts.AdvisoryReevalPageSize = 50
+	}
+	if opts.StaleSnapshotThreshold <= 0 {
+		opts.StaleSnapshotThreshold = service.DefaultStaleSnapshotThreshold
+	}
 	s := &Server{
 		outboxWakeCh:         make(chan struct{}, 1),
 		disableOutboxWorkers: opts.DisableOutboxWorkers,
@@ -206,6 +225,8 @@ func NewServer(opts Options) *Server {
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
 		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
 		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
+		advisoryReevalPageSize:  opts.AdvisoryReevalPageSize,
+		staleSnapshotThreshold:  opts.StaleSnapshotThreshold,
 		logRetentionDays:        max(opts.LogRetentionDays, 0),
 		tlsMode:                 tlsMode,
 		agentBinaryDir:          strings.TrimSpace(opts.AgentBinaryDir),
@@ -221,6 +242,15 @@ func NewServer(opts Options) *Server {
 	}
 	for i := range s.hostWriteLocks {
 		s.hostWriteLocks[i] = make(chan struct{}, 1)
+	}
+	if opts.Services != nil {
+		s.services = opts.Services
+	} else {
+		s.services = service.New(service.Options{
+			Store: s.store, LogStore: s.logStore, DemoMode: s.demoMode, AirgapMode: s.airgapMode,
+			DisableOSVNetwork: s.disableOSVNetwork, IsKEV: s.isKEV, AdvisoryHealth: s.AdvisoryHealth,
+			StaleSnapshotThreshold: s.staleSnapshotThreshold,
+		})
 	}
 	if !opts.DisableRateLimit {
 		cfg := DefaultRateLimitConfig()
@@ -240,6 +270,43 @@ func NewServer(opts Options) *Server {
 		s.wakeAnalysisWorkers()
 	}
 	return s
+}
+
+func (s *Server) Services() *service.Services { return s.services }
+
+func (s *Server) MarkShuttingDown() { s.shuttingDown.Store(true) }
+
+func (s *Server) AdvisoryHealth() service.AdvisoryHealth {
+	s.advisoryMu.RLock()
+	at, msg, degraded := s.advisoryLastRefreshAt, s.advisoryLastError, s.advisoryDegraded
+	s.advisoryMu.RUnlock()
+	a := service.AdvisoryHealth{Status: models.AdvisoryStatusFresh}
+	if !at.IsZero() {
+		a.LastRefreshAt = &at
+	}
+	switch {
+	case s.airgapMode && (s.offlineBundlePath == "" || !degraded):
+		a.Status = models.AdvisoryStatusAirgap
+	case !s.airgapMode && (s.demoMode || (s.disableOSVNetwork && s.offlineBundlePath == "")):
+		a.Status = models.AdvisoryStatusDisabled
+	case degraded:
+		a.Status = models.AdvisoryStatusDegraded
+		a.LastError = msg
+	case !at.IsZero() && s.advisoryRefreshInterval > 0 && time.Since(at) > max(2*s.advisoryRefreshInterval, 2*time.Hour):
+		a.Status = models.AdvisoryStatusStale
+	}
+	return a
+}
+
+func (s *Server) recordAdvisoryOutcome(at time.Time, errMsg string) {
+	summary := []rune(collectors.ScrubSecrets(errMsg))
+	s.advisoryMu.Lock()
+	defer s.advisoryMu.Unlock()
+	s.advisoryDegraded = errMsg != ""
+	s.advisoryLastError = string(summary[:min(len(summary), 160)])
+	if errMsg == "" {
+		s.advisoryLastRefreshAt = at
+	}
 }
 
 // rateLimitPrincipal resolves verified credentials via cheap HMAC/indexed lookups only.
@@ -459,6 +526,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/ready", s.handleReady)
 	mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	mux.HandleFunc("GET /agent/{file}", s.handleAgentBinary)
 	mux.HandleFunc("GET /agent/", s.handleAPINotFound)
@@ -637,6 +705,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoints := map[string]string{
 		"health":  "/api/v1/health",
+		"ready":   "/api/v1/ready",
 		"api":     "/api/v1",
 		"mcp":     "/mcp",
 		"install": "/install.sh",

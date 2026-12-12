@@ -98,16 +98,17 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	hosts = filterHostsForGraph(hosts, hostFilter, tagFilter)
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
 	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
 	for _, host := range hosts {
 		input := analyzer.GraphHostInput{Host: host}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if err == nil {
+		if snap := snapshots[host.ID]; snap != nil {
 			input.Snapshot = snap
 			input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)
-		} else if !errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
 		}
 		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
 		if err != nil {

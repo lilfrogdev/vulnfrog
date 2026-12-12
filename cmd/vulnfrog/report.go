@@ -236,6 +236,7 @@ type reportHTMLData struct {
 	DemoMode      bool
 
 	PostureScore        string
+	Evidence            *models.EvidenceConfidence
 	HostsOnline         string
 	CritHighOpen        string
 	ExposedSurface      string
@@ -298,6 +299,7 @@ func reportBuildData(
 		data.ServerVersion = "unknown"
 	}
 
+	data.Evidence = overview.EvidenceConfidence
 	data.PostureScore = fmt.Sprintf("%d/100", overview.PostureScore)
 	data.HostsOnline = fmt.Sprintf("%d/%d", overview.OnlineHosts, overview.HostCount)
 	data.CritHighOpen = fmt.Sprintf("%d / %d", overview.FindingCounts.Critical, overview.FindingCounts.High)
@@ -674,6 +676,7 @@ td,th{border-color:#ccc}
 <main>
 <section>
 <div class="metrics">
+<div class="metric"><span class="metric-label">Evidence Confidence &amp; Coverage</span><span class="metric-value">{{with .Evidence}}{{.Level}} · {{.ObservedHosts}}/{{.TotalHosts}}{{else}}n/a{{end}}</span></div>
 <div class="metric"><span class="metric-label">Posture Score</span><span class="metric-value">{{.PostureScore}}</span></div>
 <div class="metric"><span class="metric-label">Hosts Online / Total</span><span class="metric-value">{{.HostsOnline}}</span></div>
 <div class="metric"><span class="metric-label">Critical / High Open</span><span class="metric-value">{{.CritHighOpen}}</span></div>
@@ -681,6 +684,24 @@ td,th{border-color:#ccc}
 <div class="metric"><span class="metric-label">Compliance Readiness · Overdue SLAs</span><span class="metric-value">{{.ComplianceReadiness}}</span></div>
 <div class="metric"><span class="metric-label">Active eBPF Sensors</span><span class="metric-value">{{.ActiveSensors}}</span></div>
 <div class="metric"><span class="metric-label">PQC Readiness</span><span class="metric-value">{{.PQCReadiness}}</span></div>
+</div>
+</section>
+
+<section>
+<div class="section-head"><h2>Evidence Confidence &amp; Operational Readiness</h2>
+{{with .Evidence}}<span class="badge {{if eq .Level "high"}}ok{{else if eq .Level "degraded"}}warn{{else}}bad{{end}}">{{.Level}}</span>{{end}}</div>
+<div class="card">
+{{with .Evidence}}
+<table><tbody>
+<tr><td>Coverage</td><td>{{.ObservedHosts}}/{{.TotalHosts}} hosts observed · {{.StaleHosts}} stale hosts · {{.CollectorGaps}} collector gaps</td></tr>
+<tr><td>Analysis</td><td>{{.AnalysisPending}} pending · {{.AnalysisFailed}} failed</td></tr>
+<tr><td>Advisories</td><td>{{.AdvisoryStatus}}{{with .AdvisoryLastError}} — {{.}}{{end}}</td></tr>
+<tr><td>Runtime drops</td><td>{{.RuntimeCaptureDropped}} capture · {{.RuntimeDeliveryDropped}} delivery</td></tr>
+<tr><td>Outbox</td><td>{{.OutboxPending}} pending · {{.OutboxDeadLetter}} dead letters</td></tr>
+<tr><td>Log uploads</td><td>{{.LogUploadPending}} pending · {{.LogUploadFailed}} failed</td></tr>
+{{with .Reasons}}<tr><td>Reasons</td><td><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></td></tr>{{end}}
+</tbody></table>
+{{else}}<p class="empty">Evidence confidence metadata was not reported by the server.</p>{{end}}
 </div>
 </section>
 

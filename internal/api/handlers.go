@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -81,8 +82,57 @@ func (r HostDetailResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, payload := s.evaluateHealth(ctx)
+	payload["status"] = "ok"
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	ready, payload := s.evaluateHealth(r.Context())
+	if !ready {
+		payload["status"] = "not_ready"
+		writeJSON(w, http.StatusServiceUnavailable, payload)
+		return
+	}
+	payload["status"] = "ready"
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) evaluateHealth(ctx context.Context) (bool, map[string]any) {
+	var reasons []string
+	var jobs models.AnalysisJobStats
+	var outbox models.DeliveryOutboxStats
+	dbOK := s.store != nil && s.store.Ping(ctx) == nil
+	if !dbOK {
+		reasons = append(reasons, "database unavailable")
+	}
+	if s.shuttingDown.Load() || (s.bgCtx != nil && s.bgCtx.Err() != nil) {
+		reasons = append(reasons, "server shutting down")
+	}
+	if dbOK {
+		if stats, err := s.store.AnalysisJobStats(ctx, "", nil, time.Now().UTC()); err != nil {
+			reasons = append(reasons, "analysis queue unavailable")
+		} else {
+			jobs = stats
+			if s.asyncMaxPending > 0 && jobs.Pending >= s.asyncMaxPending {
+				reasons = append(reasons, "analysis queue saturated")
+			}
+		}
+		if stats, err := s.store.DeliveryOutboxStats(ctx, ""); err != nil {
+			reasons = append(reasons, "delivery outbox unavailable")
+		} else {
+			outbox = stats
+		}
+	}
+	uploadPending, uploadFailed := 0, 0
+	if reporter, ok := s.logStore.(logstore.UploadBacklogReporter); ok {
+		uploadPending, uploadFailed = reporter.UploadBacklog()
+	}
+	ready := len(reasons) == 0
+	adv := s.AdvisoryHealth()
 	response := map[string]any{
-		"status":             "ok",
 		"version":            version.Version,
 		"mode":               "headless",
 		"demo_mode":          s.demoMode,
@@ -92,20 +142,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"oidc_enabled":       s.oidc != nil,
 		"log_retention_days": s.logRetentionDays,
 		"tls_mode":           s.tlsMode,
+		"ready":              ready,
+		"advisory_status":    adv.Status,
+		"analysis_pending":   jobs.Pending + jobs.Running,
+		"analysis_failed":    jobs.Failed,
+		"outbox_pending":     outbox.Pending + outbox.Leased,
+		"outbox_dead_letter": outbox.DeadLetter,
+		"log_upload_pending": uploadPending,
+		"log_upload_failed":  uploadFailed,
+		"evidence_level":     service.ComputePipelineEvidenceLevel(ready, jobs, adv.Status, outbox.DeadLetter, uploadFailed),
 	}
-	if s.store != nil {
-		if stats, err := s.store.DeliveryOutboxStats(r.Context(), ""); err == nil {
-			response["outbox_pending"] = stats.Pending + stats.Leased
-			response["outbox_dead_letter"] = stats.DeadLetter
-		}
+	if !ready {
+		response["readiness_reasons"] = reasons
 	}
-	if reporter, ok := s.logStore.(logstore.UploadBacklogReporter); ok {
-		response["log_upload_pending"], response["log_upload_failed"] = reporter.UploadBacklog()
+	if jobs.OldestPendingSeconds > 0 {
+		response["oldest_pending_seconds"] = jobs.OldestPendingSeconds
 	}
 	if s.oidc != nil {
 		response["oidc_display_name"] = s.oidc.DisplayName()
 	}
-	writeJSON(w, http.StatusOK, response)
+	return ready, response
 }
 
 func (s *Server) logDriver() string {
@@ -280,134 +336,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 		writeError(w, http.StatusBadRequest, "invalid tag filter")
 		return
 	}
-	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	overview, err := s.services.Fleet.GetOverview(ctx, p.WorkspaceID, p, tagFilter)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		writeError(w, http.StatusInternalServerError, "unable to load overview")
 		return
-	}
-	hosts = filterHostsByTags(hosts, tagFilter)
-	proj := auth.HostDetailProjectionFor(p)
-	var open []models.Finding
-	if proj.CanReadFindings {
-		open, err = s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: tagFilter})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list findings")
-			return
-		}
-		open = auth.FilterFindings(open, proj)
-	}
-
-	overview := models.FleetOverview{
-		HostCount:        len(hosts),
-		Hosts:            nonNil(hosts),
-		FindingCounts:    analyzer.CountOpenFindings(open),
-		TopToxicFindings: []models.Finding{},
-		RecentDrift:      []models.DriftEvent{},
-		DemoMode:         s.demoMode,
-	}
-	hostIDs := make([]string, len(hosts))
-	for i := range hosts {
-		hostIDs[i] = hosts[i].ID
-	}
-	overview.AnalysisPending = s.AnalysisPendingCount(p.WorkspaceID, hostIDs)
-	scoreTotal := 0
-	scoredHosts := 0
-	for i := range hosts {
-		if hosts[i].AwaitingFirstSnapshot() {
-			hosts[i].PostureScore = 0
-			if hosts[i].Status == models.HostStatusOffline {
-				overview.OfflineHosts++
-			} else {
-				hosts[i].Status = models.HostStatusAwaitingFirstSnapshot
-				overview.AwaitingFirstSnapshot++
-			}
-			continue
-		}
-		scoreTotal += hosts[i].PostureScore
-		scoredHosts++
-		switch hosts[i].Status {
-		case models.HostStatusOnline:
-			overview.OnlineHosts++
-		case models.HostStatusOffline:
-			overview.OfflineHosts++
-		}
-	}
-	if len(hosts) == 0 {
-		overview.PostureScore = 100
-	} else if scoredHosts == 0 {
-		overview.PostureScore = 0
-	} else {
-		overview.PostureScore = scoreTotal / scoredHosts
-	}
-
-	for _, finding := range open {
-		if finding.Category == models.CategoryToxicCombo {
-			overview.ToxicComboCount++
-		}
-	}
-	top := make([]models.Finding, 0)
-	for _, finding := range open {
-		if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
-			top = append(top, finding)
-		}
-	}
-	sort.SliceStable(top, func(i, j int) bool {
-		leftToxic := top[i].Category == models.CategoryToxicCombo
-		rightToxic := top[j].Category == models.CategoryToxicCombo
-		if leftToxic != rightToxic {
-			return leftToxic
-		}
-		left := models.SeverityRank(top[i].Severity)
-		right := models.SeverityRank(top[j].Severity)
-		if left != right {
-			return left > right
-		}
-		return top[i].LastSeenAt.After(top[j].LastSeenAt)
-	})
-	if len(top) > 8 {
-		top = top[:8]
-	}
-	s.enrichFindings(top)
-	overview.TopToxicFindings = top
-
-	if proj.CanReadSnapshot {
-		for _, host := range hosts {
-			snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-				return
-			}
-			for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
-				if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
-					overview.ExposedPortCount++
-				}
-			}
-		}
-	}
-
-	if proj.CanReadDrift {
-		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list drift events")
-			return
-		}
-		if len(tagFilter) > 0 {
-			allowed := make(map[string]bool, len(hosts))
-			for _, host := range hosts {
-				allowed[host.ID] = true
-			}
-			filtered := make([]models.DriftEvent, 0, len(drift))
-			for _, ev := range drift {
-				if allowed[ev.HostID] {
-					filtered = append(filtered, ev)
-				}
-			}
-			drift = filtered
-		}
-		overview.RecentDrift = nonNil(drift)
 	}
 	writeJSON(w, http.StatusOK, overview)
 }
@@ -429,7 +361,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request, p *auth
 func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
 	hostID := r.PathValue("id")
-	host, err := s.store.GetHost(ctx, p.WorkspaceID, hostID)
+	detail, err := s.services.Host.GetHostDetail(ctx, p.WorkspaceID, hostID, p)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
@@ -439,50 +371,15 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 
-	proj := auth.HostDetailProjectionFor(p)
-	resp := HostDetailResponse{Host: *host}
-
-	if proj.CanReadSnapshot {
-		snaps, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, hostID, 2)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
-		}
-		if len(snaps) > 0 {
-			resp.LatestSnapshot = auth.ProjectSnapshot(&snaps[0], proj)
-		}
-		if len(snaps) > 1 {
-			resp.PreviousSnapshot = auth.ProjectSnapshot(&snaps[1], proj)
-		}
+	resp := HostDetailResponse{Host: detail.Host, LatestSnapshot: detail.LatestSnapshot, PreviousSnapshot: detail.PreviousSnapshot}
+	if detail.Projection.CanReadFindings {
+		resp.Findings = nonNil(detail.Findings)
 	}
-
-	var filtered []models.Finding
-	if proj.CanReadFindings {
-		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list findings")
-			return
-		}
-		filtered = auth.FilterFindings(findings, proj)
-		s.enrichFindings(filtered)
-		resp.Findings = nonNil(filtered)
+	if detail.Projection.CanReadAttackSurface {
+		resp.AttackSurface = nonNil(detail.AttackSurface)
 	}
-
-	if proj.CanReadAttackSurface {
-		if resp.LatestSnapshot != nil {
-			resp.AttackSurface = nonNil(analyzer.ComputeAttackSurface(*host, *resp.LatestSnapshot, filtered))
-		} else {
-			resp.AttackSurface = []models.AttackSurfaceEntry{}
-		}
-	}
-
-	if proj.CanReadDrift {
-		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 50)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list drift events")
-			return
-		}
-		resp.Drift = nonNil(auth.FilterDrift(drift, proj))
+	if detail.Projection.CanReadDrift {
+		resp.Drift = nonNil(detail.Drift)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -490,25 +387,16 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *aut
 func (s *Server) handleHostDrift(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
 	hostID := r.PathValue("id")
-	if _, err := s.store.GetHost(ctx, p.WorkspaceID, hostID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "host not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load host")
+	drift, err := s.services.Host.GetHostDrift(ctx, p.WorkspaceID, hostID, p, 100)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "host not found")
 		return
 	}
-	proj := auth.HostDetailProjectionFor(p)
-	if !proj.CanReadDrift {
-		writeJSON(w, http.StatusOK, map[string]any{"drift": []models.DriftEvent{}})
-		return
-	}
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 100)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list drift events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"drift": nonNil(auth.FilterDrift(drift, proj))})
+	writeJSON(w, http.StatusOK, map[string]any{"drift": nonNil(drift)})
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -527,84 +415,15 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 }
 
 func (s *Server) handleAttackSurface(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	ctx := r.Context()
-	proj := auth.HostDetailProjectionFor(p)
-	if !proj.CanReadSnapshot {
-		writeJSON(w, http.StatusOK, map[string]any{"entries": []models.AttackSurfaceEntry{}})
-		return
-	}
 	query := r.URL.Query()
-	hostFilter := query.Get("host_id")
-	severity := strings.ToLower(strings.TrimSpace(query.Get("severity")))
-	search := strings.ToLower(strings.TrimSpace(query.Get("q")))
-
-	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	entries, err := s.services.Fleet.GetAttackSurface(r.Context(), p.WorkspaceID, p, service.AttackSurfaceFilter{
+		HostID: query.Get("host_id"), Severity: models.Severity(strings.ToLower(strings.TrimSpace(query.Get("severity")))), Query: strings.ToLower(strings.TrimSpace(query.Get("q"))),
+	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list hosts")
+		writeError(w, http.StatusInternalServerError, "unable to load attack surface")
 		return
 	}
-	entries := make([]models.AttackSurfaceEntry, 0)
-	for _, host := range hosts {
-		if hostFilter != "" && host.ID != hostFilter {
-			continue
-		}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
-		}
-		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list findings")
-			return
-		}
-		filtered := auth.FilterFindings(findings, proj)
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, filtered) {
-			if severity != "" && !strings.EqualFold(string(entry.ExposureRisk), severity) {
-				continue
-			}
-			if search != "" && !surfaceMatches(entry, search) {
-				continue
-			}
-			entries = append(entries, entry)
-		}
-	}
-
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].Toxic != entries[j].Toxic {
-			return entries[i].Toxic
-		}
-		left := models.SeverityRank(entries[i].ExposureRisk)
-		right := models.SeverityRank(entries[j].ExposureRisk)
-		if left != right {
-			return left > right
-		}
-		if entries[i].Public != entries[j].Public {
-			return entries[i].Public
-		}
-		return entries[i].Port < entries[j].Port
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
-}
-
-func surfaceMatches(entry models.AttackSurfaceEntry, query string) bool {
-	fields := []string{
-		entry.Hostname,
-		entry.Process,
-		entry.ContainerName,
-		entry.BindAddress,
-		strconv.Itoa(entry.Port),
-		entry.Summary,
-	}
-	for _, field := range fields {
-		if strings.Contains(strings.ToLower(field), query) {
-			return true
-		}
-	}
-	return false
+	writeJSON(w, http.StatusOK, map[string]any{"entries": nonNil(entries)})
 }
 
 func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -630,12 +449,12 @@ func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request, p *a
 			filter.Limit = limit
 		}
 	}
-	findings, err := s.store.ListFindings(r.Context(), p.WorkspaceID, filter)
+	findings, err := s.services.Finding.ListFindings(r.Context(), p.WorkspaceID, p, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
 	}
-	s.enrichFindings(findings)
+
 	writeJSON(w, http.StatusOK, map[string]any{"findings": nonNil(findings)})
 }
 
@@ -691,6 +510,17 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request, p *auth
 	}
 }
 
+func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts []models.Host) (map[string]*models.Snapshot, error) {
+	if len(hosts) == 0 {
+		return map[string]*models.Snapshot{}, nil
+	}
+	ids := make([]string, len(hosts))
+	for i := range hosts {
+		ids[i] = hosts[i].ID
+	}
+	return s.store.GetLatestSnapshots(ctx, workspaceID, ids)
+}
+
 func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req models.TriageRequest
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
@@ -717,17 +547,14 @@ func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
 	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		input := analyzer.TriageHostInput{Host: host}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if err == nil {
-			input.Snapshot = snap
-		} else if !errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
-		}
-		inputs = append(inputs, input)
+		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snapshots[host.ID]})
 	}
 
 	resp, err := s.triage.Evaluate(ctx, req, inputs)
@@ -1285,14 +1112,12 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 		return err
 	}
 	now := time.Now().UTC()
+	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
+	if err != nil {
+		return err
+	}
 	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
+		snap := snapshots[host.ID]
 		if snap == nil || snap.Facts.Compliance == nil {
 			continue
 		}

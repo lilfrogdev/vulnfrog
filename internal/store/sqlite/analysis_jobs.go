@@ -459,6 +459,43 @@ func (s *SQLiteStore) RecoverRunningAnalysisJobs(ctx context.Context, now time.T
 	return recovered, nil
 }
 
+func (s *SQLiteStore) AnalysisJobStats(ctx context.Context, workspaceID string, hostIDs []string, now time.Time) (models.AnalysisJobStats, error) {
+	var stats models.AnalysisJobStats
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	query := `SELECT COUNT(*) FILTER (WHERE status='pending'), COUNT(*) FILTER (WHERE status='running'),
+ COUNT(*) FILTER (WHERE status='failed'), MIN(updated_at) FILTER (WHERE status='pending')
+ FROM analysis_jobs WHERE status IN ('pending','running','failed')`
+	if workspaceID != "" {
+		query += " AND workspace_id = ?"
+	}
+	err := forHostBatches(hostIDs, "host_id", func(filter string, args []any) error {
+		if workspaceID != "" {
+			args = append([]any{workspaceID}, args...)
+		}
+		var pending, running, failed int
+		var oldest sql.NullString
+		if err := s.db.QueryRowContext(ctx, query+filter, args...).Scan(&pending, &running, &failed, &oldest); err != nil {
+			return err
+		}
+		stats.Pending += pending
+		stats.Running += running
+		stats.Failed += failed
+		if t := parseNullTime(oldest); t != nil && (stats.OldestPendingAt == nil || t.Before(*stats.OldestPendingAt)) {
+			stats.OldestPendingAt = t
+		}
+		return nil
+	})
+	if err != nil {
+		return models.AnalysisJobStats{}, err
+	}
+	if stats.OldestPendingAt != nil {
+		stats.OldestPendingSeconds = max(0, int64(now.Sub(*stats.OldestPendingAt)/time.Second))
+	}
+	return stats, nil
+}
+
 func (s *SQLiteStore) CountPendingAnalysisJobs(ctx context.Context, workspaceID string, hostIDs []string) (int, error) {
 	if hostIDs != nil && len(hostIDs) == 0 {
 		return 0, nil

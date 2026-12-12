@@ -469,6 +469,13 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	fmt.Fprintln(a.stdout)
 
 	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
+	if e := overview.EvidenceConfidence; e != nil {
+		line := fmt.Sprintf("Evidence Confidence %s (%d/%d hosts observed, advisories %s)", e.Level, e.ObservedHosts, e.TotalHosts, e.AdvisoryStatus)
+		if len(e.Reasons) > 0 {
+			line += " — " + strings.Join(e.Reasons, "; ")
+		}
+		fmt.Fprintln(a.stdout, line)
+	}
 	if overview.AwaitingFirstSnapshot > 0 {
 		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d awaiting first snapshot / %d total\n",
 			overview.OnlineHosts, overview.OfflineHosts, overview.AwaitingFirstSnapshot, overview.HostCount)

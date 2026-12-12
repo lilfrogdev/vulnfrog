@@ -22,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
@@ -40,25 +41,31 @@ const (
 )
 
 type Options struct {
-	Store           store.Store
-	Auth            *auth.LocalAdminAuth
-	Triage          *analyzer.TriageEngine
-	BaseURL         string
-	LogStore        logstore.LogStore
-	Wakeups         *wakeups.Dispatcher
-	AnalysisPending func(workspaceID string, hostIDs []string) int
+	Store                  store.Store
+	Auth                   *auth.LocalAdminAuth
+	Triage                 *analyzer.TriageEngine
+	BaseURL                string
+	LogStore               logstore.LogStore
+	Wakeups                *wakeups.Dispatcher
+	AnalysisPending        func(workspaceID string, hostIDs []string) int
+	DemoMode               bool
+	AirgapMode             bool
+	DisableOSVNetwork      bool
+	AdvisoryHealth         func() service.AdvisoryHealth
+	StaleSnapshotThreshold time.Duration
+	Services               *service.Services
 }
 
 type Server struct {
-	store           store.Store
-	auth            *auth.LocalAdminAuth
-	triage          *analyzer.TriageEngine
-	baseURL         string
-	logStore        logstore.LogStore
-	wakeups         *wakeups.Dispatcher
-	analysisPending func(workspaceID string, hostIDs []string) int
-	tools           map[string]*tool
-	order           []string
+	store    store.Store
+	auth     *auth.LocalAdminAuth
+	triage   *analyzer.TriageEngine
+	baseURL  string
+	logStore logstore.LogStore
+	wakeups  *wakeups.Dispatcher
+	services *service.Services
+	tools    map[string]*tool
+	order    []string
 }
 
 type tool struct {
@@ -72,20 +79,29 @@ type tool struct {
 
 func NewServer(opts Options) *Server {
 	s := &Server{
-		store:           opts.Store,
-		auth:            opts.Auth,
-		triage:          opts.Triage,
-		baseURL:         strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		logStore:        opts.LogStore,
-		wakeups:         opts.Wakeups,
-		analysisPending: opts.AnalysisPending,
-		tools:           map[string]*tool{},
+		store:    opts.Store,
+		auth:     opts.Auth,
+		triage:   opts.Triage,
+		baseURL:  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		logStore: opts.LogStore,
+		wakeups:  opts.Wakeups,
+		services: opts.Services,
+		tools:    map[string]*tool{},
 	}
 	if s.triage == nil {
 		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
 	}
 	if s.baseURL == "" {
 		s.baseURL = "http://127.0.0.1:8080"
+	}
+	if s.services == nil {
+		s.services = service.New(service.Options{
+			Store: s.store, LogStore: s.logStore,
+			DemoMode: opts.DemoMode, AirgapMode: opts.AirgapMode,
+			DisableOSVNetwork: opts.DisableOSVNetwork, IsKEV: s.isKEV,
+			AnalysisPending: opts.AnalysisPending, AdvisoryHealth: opts.AdvisoryHealth,
+			StaleSnapshotThreshold: opts.StaleSnapshotThreshold,
+		})
 	}
 	s.registerTools()
 	return s
@@ -847,56 +863,24 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		return nil, err
 	}
 
-	proj := auth.HostDetailProjectionFor(p)
-	host, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID)
+	detail, err := s.services.Host.GetHostDetail(ctx, p.WorkspaceID, args.HostID, p)
 	if err != nil {
 		return nil, notFoundError(err, "host", args.HostID)
 	}
-	result := map[string]any{"host": host}
-
-	var latest, previous *models.Snapshot
-	if proj.CanReadSnapshot {
-		snapshots, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, args.HostID, 2)
-		if err != nil {
-			return nil, err
-		}
-		if len(snapshots) > 0 {
-			latest = auth.ProjectSnapshot(&snapshots[0], proj)
-		}
-		if len(snapshots) > 1 {
-			previous = auth.ProjectSnapshot(&snapshots[1], proj)
-		}
-		result["latest_snapshot"] = latest
-		result["previous_snapshot"] = previous
+	result := map[string]any{"host": &detail.Host}
+	if detail.Projection.CanReadSnapshot {
+		result["latest_snapshot"] = detail.LatestSnapshot
+		result["previous_snapshot"] = detail.PreviousSnapshot
 	}
-
-	var findings []models.Finding
-	if proj.CanReadFindings {
-		all, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: args.HostID})
-		if err != nil {
-			return nil, err
-		}
-		findings = auth.FilterFindings(all, proj)
-		analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
-		result["findings"] = findings
+	if detail.Projection.CanReadFindings {
+		result["findings"] = detail.Findings
 	}
-
-	if proj.CanReadAttackSurface {
-		surface := make([]models.AttackSurfaceEntry, 0)
-		if latest != nil {
-			surface = analyzer.ComputeAttackSurface(*host, *latest, findings)
-		}
-		result["attack_surface"] = surface
+	if detail.Projection.CanReadAttackSurface {
+		result["attack_surface"] = detail.AttackSurface
 	}
-
-	if proj.CanReadDrift {
-		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, 50)
-		if err != nil {
-			return nil, err
-		}
-		result["drift"] = auth.FilterDrift(drift, proj)
+	if detail.Projection.CanReadDrift {
+		result["drift"] = detail.Drift
 	}
-
 	return result, nil
 }
 
@@ -919,45 +903,11 @@ func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw js
 		severity = parsed
 	}
 
-	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	entries, err := s.services.Fleet.GetAttackSurface(ctx, p.WorkspaceID, p, service.AttackSurfaceFilter{
+		HostID: args.HostID, Severity: severity, Query: args.Query, RequireHost: true,
+	})
 	if err != nil {
-		return nil, err
-	}
-	if args.HostID != "" {
-		host, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID)
-		if err != nil {
-			return nil, notFoundError(err, "host", args.HostID)
-		}
-		hosts = []models.Host{*host}
-	}
-
-	proj := auth.HostDetailProjectionFor(p)
-	if !proj.CanReadSnapshot {
-		return map[string]any{"entries": []models.AttackSurfaceEntry{}}, nil
-	}
-
-	entries := make([]models.AttackSurfaceEntry, 0)
-	for _, host := range hosts {
-		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snapshot, auth.FilterFindings(findings, proj)) {
-			if severity != "" && entry.ExposureRisk != severity {
-				continue
-			}
-			if args.Query != "" && !surfaceMatchesQuery(entry, args.Query) {
-				continue
-			}
-			entries = append(entries, entry)
-		}
+		return nil, notFoundError(err, "host", args.HostID)
 	}
 	return map[string]any{"entries": entries}, nil
 }
@@ -1114,14 +1064,13 @@ func (s *Server) loadGraphHostInputs(ctx context.Context, workspaceID, hostID st
 			}
 		}
 	}
+	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts, "")
+	if err != nil {
+		return nil, err
+	}
 	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			snapshot = nil
-		} else if err != nil {
-			return nil, err
-		}
+		snapshot := snapshots[host.ID]
 		inputs = append(inputs, analyzer.GraphHostInput{
 			Host:          host,
 			Snapshot:      snapshot,
@@ -1272,16 +1221,13 @@ func (s *Server) assessCVE(ctx context.Context, p *auth.Principal, raw json.RawM
 	if err != nil {
 		return nil, err
 	}
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, "")
+	if err != nil {
+		return nil, err
+	}
 	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			inputs = append(inputs, analyzer.TriageHostInput{Host: host})
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
+		snapshot := snapshots[host.ID]
 		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snapshot})
 	}
 	return s.triage.Evaluate(ctx, req, inputs)
@@ -1327,11 +1273,10 @@ func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.R
 		filter.Category = category
 	}
 
-	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, filter)
+	findings, err := s.services.Finding.ListFindings(ctx, p.WorkspaceID, p, filter)
 	if err != nil {
 		return nil, err
 	}
-	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
 	return map[string]any{"findings": findings}, nil
 }
 
@@ -1501,6 +1446,10 @@ func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw j
 		openByHost[finding.HostID]++
 	}
 
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, hostFilter)
+	if err != nil {
+		return nil, err
+	}
 	for _, host := range hosts {
 		if hostFilter != "" && host.ID != hostFilter {
 			continue
@@ -1512,11 +1461,7 @@ func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw j
 			KernelVersion:  host.Kernel,
 			ProbesAttached: []string{},
 		}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if err == nil && snap.Facts.RuntimeSensor != nil {
+		if snap := snapshots[host.ID]; snap != nil && snap.Facts.RuntimeSensor != nil {
 			sensor = *snap.Facts.RuntimeSensor
 			sensor.ProbesAttached = append([]string{}, snap.Facts.RuntimeSensor.ProbesAttached...)
 		}
@@ -1815,16 +1760,14 @@ func (s *Server) getFIMStatus(ctx context.Context, p *auth.Principal, raw json.R
 		driftByPath[key] = append(driftByPath[key], event)
 	}
 
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, hostFilter)
+	if err != nil {
+		return nil, err
+	}
 	for _, host := range hosts {
-		if hostFilter != "" && host.ID != hostFilter {
+		snap := snapshots[host.ID]
+		if snap == nil {
 			continue
-		}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
 		}
 
 		summary := models.FIMHostSummary{
@@ -2001,23 +1944,11 @@ func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.R
 	if err := requireValue("host_id", args.HostID); err != nil {
 		return nil, err
 	}
-	if _, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID); err != nil {
+	drift, err := s.services.Host.GetHostDrift(ctx, p.WorkspaceID, args.HostID, p, args.Limit)
+	if err != nil {
 		return nil, notFoundError(err, "host", args.HostID)
 	}
-	proj := auth.HostDetailProjectionFor(p)
-	if !proj.CanReadDrift {
-		return map[string]any{"drift": []models.DriftEvent{}}, nil
-	}
-	limit := args.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, limit)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"drift": auth.FilterDrift(drift, proj)}, nil
+	return map[string]any{"drift": drift}, nil
 }
 
 func (s *Server) listAlertChannels(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2278,148 +2209,7 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
-	proj := auth.HostDetailProjectionFor(p)
-
-	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
-	if err != nil {
-		return nil, err
-	}
-	if len(args.Tags) > 0 {
-		filtered := make([]models.Host, 0, len(hosts))
-		for _, host := range hosts {
-			if models.MatchHostTags(host.Tags, args.Tags) {
-				filtered = append(filtered, host)
-			}
-		}
-		hosts = filtered
-	}
-
-	overview := models.FleetOverview{
-		HostCount:        len(hosts),
-		Hosts:            hosts,
-		FindingCounts:    models.SeverityCounts{},
-		TopToxicFindings: []models.Finding{},
-		RecentDrift:      []models.DriftEvent{},
-	}
-	var open []models.Finding
-	if proj.CanReadFindings {
-		all, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: args.Tags})
-		if err != nil {
-			return nil, err
-		}
-		open = auth.FilterFindings(all, proj)
-		overview.FindingCounts = analyzer.CountOpenFindings(open)
-	}
-	if s.analysisPending != nil {
-		hostIDs := make([]string, len(hosts))
-		for i := range hosts {
-			hostIDs[i] = hosts[i].ID
-		}
-		overview.AnalysisPending = s.analysisPending(p.WorkspaceID, hostIDs)
-	}
-	if overview.Hosts == nil {
-		overview.Hosts = []models.Host{}
-	}
-	scoreTotal := 0
-	scoredHosts := 0
-	for i := range hosts {
-		if hosts[i].AwaitingFirstSnapshot() {
-			hosts[i].PostureScore = 0
-			if hosts[i].Status == models.HostStatusOffline {
-				overview.OfflineHosts++
-			} else {
-				hosts[i].Status = models.HostStatusAwaitingFirstSnapshot
-				overview.AwaitingFirstSnapshot++
-			}
-			continue
-		}
-		scoreTotal += hosts[i].PostureScore
-		scoredHosts++
-		switch hosts[i].Status {
-		case models.HostStatusOnline:
-			overview.OnlineHosts++
-		case models.HostStatusOffline:
-			overview.OfflineHosts++
-		}
-	}
-	if len(hosts) == 0 {
-		overview.PostureScore = 100
-	} else if scoredHosts == 0 {
-		overview.PostureScore = 0
-	} else {
-		overview.PostureScore = scoreTotal / scoredHosts
-	}
-
-	if proj.CanReadFindings {
-		top := make([]models.Finding, 0)
-		for _, finding := range open {
-			if finding.Category == models.CategoryToxicCombo {
-				overview.ToxicComboCount++
-			}
-			if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
-				top = append(top, finding)
-			}
-		}
-		sort.SliceStable(top, func(i, j int) bool {
-			leftToxic := top[i].Category == models.CategoryToxicCombo
-			rightToxic := top[j].Category == models.CategoryToxicCombo
-			if leftToxic != rightToxic {
-				return leftToxic
-			}
-			left := models.SeverityRank(top[i].Severity)
-			right := models.SeverityRank(top[j].Severity)
-			if left != right {
-				return left > right
-			}
-			return top[i].LastSeenAt.After(top[j].LastSeenAt)
-		})
-		if len(top) > 8 {
-			top = top[:8]
-		}
-		analyzer.EnrichFindingsCompliance(top, time.Now().UTC(), s.isKEV)
-		overview.TopToxicFindings = top
-	}
-
-	if proj.CanReadSnapshot {
-		for _, host := range hosts {
-			snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
-				if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
-					overview.ExposedPortCount++
-				}
-			}
-		}
-	}
-
-	if proj.CanReadDrift {
-		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
-		if err != nil {
-			return nil, err
-		}
-		if len(args.Tags) > 0 {
-			allowed := make(map[string]struct{}, len(hosts))
-			for _, host := range hosts {
-				allowed[host.ID] = struct{}{}
-			}
-			scoped := make([]models.DriftEvent, 0, len(drift))
-			for _, event := range drift {
-				if _, ok := allowed[event.HostID]; ok {
-					scoped = append(scoped, event)
-				}
-			}
-			drift = scoped
-		}
-		if drift != nil {
-			overview.RecentDrift = drift
-		}
-	}
-	return overview, nil
+	return s.services.Fleet.GetOverview(ctx, p.WorkspaceID, p, args.Tags)
 }
 
 func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -3073,16 +2863,9 @@ func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw js
 		}
 		hosts = filtered
 	}
-	snapshots := make(map[string]*models.Snapshot, len(hosts))
-	for _, host := range hosts {
-		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		snapshots[host.ID] = snapshot
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, "")
+	if err != nil {
+		return nil, err
 	}
 	return compliance.BuildCryptoPosture(hosts, snapshots, args.Host), nil
 }
@@ -3135,16 +2918,9 @@ func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string) (
 		return nil, nil, nil, models.Policy{}, err
 	}
 
-	snapshots := make(map[string]*models.Snapshot, len(hosts))
-	for _, host := range hosts {
-		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, nil, models.Policy{}, err
-		}
-		snapshots[host.ID] = snapshot
+	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts, "")
+	if err != nil {
+		return nil, nil, nil, models.Policy{}, err
 	}
 
 	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
@@ -3354,18 +3130,17 @@ func parseChannelType(raw string) (models.AlertChannelType, error) {
 	}
 }
 
-func surfaceMatchesQuery(entry models.AttackSurfaceEntry, query string) bool {
-	haystack := strings.ToLower(strings.Join([]string{
-		entry.HostID,
-		entry.Hostname,
-		entry.Process,
-		entry.Summary,
-		entry.BindAddress,
-		entry.ContainerName,
-		entry.ContainerImage,
-		fmt.Sprintf("%d", entry.Port),
-	}, " "))
-	return strings.Contains(haystack, strings.ToLower(strings.TrimSpace(query)))
+func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts []models.Host, hostFilter string) (map[string]*models.Snapshot, error) {
+	ids := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if hostFilter == "" || host.ID == hostFilter {
+			ids = append(ids, host.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.store.GetLatestSnapshots(ctx, workspaceID, ids)
 }
 
 func processMatchesQuery(proc models.ProcessInfo, hostname, query string) bool {

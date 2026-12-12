@@ -3216,3 +3216,249 @@ func TestPruneExpiredHistoryKeepsActiveJobSnapshots(t *testing.T) {
 		t.Fatalf("latest snapshot pruned: %v", err)
 	}
 }
+
+func TestReplaceHostInventorySkipsUnchangedPackagesAndUpdatesOnChange(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_inv", "alpha")
+
+	t1 := ts(2026, 9, 1, 10, 0, 0)
+	t2 := ts(2026, 9, 1, 11, 0, 0)
+	t3 := ts(2026, 9, 1, 12, 0, 0)
+	t4 := ts(2026, 9, 1, 13, 0, 0)
+
+	base := models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			{Name: "curl", Version: "8.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		},
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "api", Image: "app:1", Name: "musl", Version: "1.2.4", Ecosystem: "Alpine", Manager: "apk"},
+		},
+		Docker: models.DockerPosture{
+			Available:  true,
+			Containers: []models.DockerContainer{{ID: "c1", Name: "api", Image: "app:1", State: "running"}},
+		},
+	}
+	if err := s.ReplaceHostInventory(ctx, ws, "host_inv", "alpha", base, t1); err != nil {
+		t.Fatalf("initial replace: %v", err)
+	}
+	pkgs, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_inv"})
+	if err != nil || len(pkgs) != 3 {
+		t.Fatalf("initial packages = %+v, %v", pkgs, err)
+	}
+	for _, p := range pkgs {
+		if !p.UpdatedAt.Equal(t1) {
+			t.Fatalf("initial package updated_at = %v, want %v", p.UpdatedAt, t1)
+		}
+	}
+
+	// Same packages in different order + new container: inventory_packages must skip rewrite while containers update.
+	changedContainer := base
+	changedContainer.Packages = []models.PackageInfo{base.Packages[1], base.Packages[0]}
+	changedContainer.Docker.Containers = append(append([]models.DockerContainer(nil), base.Docker.Containers...),
+		models.DockerContainer{ID: "c2", Name: "worker", Image: "worker:1", State: "running"})
+	if err := s.ReplaceHostInventory(ctx, ws, "host_inv", "alpha", changedContainer, t2); err != nil {
+		t.Fatalf("unchanged packages replace: %v", err)
+	}
+	pkgsAfter, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_inv"})
+	if err != nil || len(pkgsAfter) != 3 {
+		t.Fatalf("packages after unchanged = %+v, %v", pkgsAfter, err)
+	}
+	for _, p := range pkgsAfter {
+		if !p.UpdatedAt.Equal(t1) {
+			t.Fatalf("unchanged package was rewritten: updated_at = %v, want %v", p.UpdatedAt, t1)
+		}
+	}
+	containers, err := s.SearchInventoryContainers(ctx, ws, store.InventoryFilter{HostID: "host_inv"})
+	if err != nil || len(containers) != 2 {
+		t.Fatalf("containers after update = %+v, %v", containers, err)
+	}
+
+	// Changed host package version must rewrite inventory_packages accurately.
+	upgraded := changedContainer
+	upgraded.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.2", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		{Name: "curl", Version: "8.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+	}
+	if err := s.ReplaceHostInventory(ctx, ws, "host_inv", "alpha", upgraded, t3); err != nil {
+		t.Fatalf("changed package replace: %v", err)
+	}
+	pkgsUpgraded, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_inv", Query: "openssl"})
+	if err != nil || len(pkgsUpgraded) != 1 || pkgsUpgraded[0].Version != "3.0.2" || !pkgsUpgraded[0].UpdatedAt.Equal(t3) {
+		t.Fatalf("upgraded openssl = %+v, %v", pkgsUpgraded, err)
+	}
+
+	// Changed container package must also rewrite inventory_packages.
+	upgraded.ContainerPackages = []models.ContainerPackageInfo{
+		{ContainerID: "c1", ContainerName: "api", Image: "app:1", Name: "musl", Version: "1.2.5", Ecosystem: "Alpine", Manager: "apk"},
+	}
+	if err := s.ReplaceHostInventory(ctx, ws, "host_inv", "alpha", upgraded, t4); err != nil {
+		t.Fatalf("changed container package replace: %v", err)
+	}
+	musl, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_inv", Query: "musl"})
+	if err != nil || len(musl) != 1 || musl[0].Version != "1.2.5" || !musl[0].UpdatedAt.Equal(t4) {
+		t.Fatalf("upgraded container package = %+v, %v", musl, err)
+	}
+
+	// Hostname-only change must rewrite packages with the new hostname.
+	t5 := ts(2026, 9, 1, 14, 0, 0)
+	if err := s.ReplaceHostInventory(ctx, ws, "host_inv", "alpha-renamed", upgraded, t5); err != nil {
+		t.Fatalf("hostname change replace: %v", err)
+	}
+	renamed, err := s.SearchInventoryPackages(ctx, ws, store.InventoryFilter{HostID: "host_inv", Query: "musl"})
+	if err != nil || len(renamed) != 1 || renamed[0].Hostname != "alpha-renamed" || !renamed[0].UpdatedAt.Equal(t5) {
+		t.Fatalf("renamed package = %+v, %v", renamed, err)
+	}
+}
+
+func TestGetLatestSnapshotsBatchedAndFallback(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	const ws2 = "ws_batch_other"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Other"}); err != nil {
+		t.Fatalf("ensure ws2: %v", err)
+	}
+
+	t0 := ts(2026, 9, 2, 10, 0, 0)
+	// h_atomic has hosts.latest_snapshot_id set via AcceptSnapshotAtomic.
+	mustHost(t, s, ws, "h_atomic", "atomic-1")
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_atomic", Hostname: "atomic-1"}, models.Snapshot{ID: "s_old", CollectedAt: t0, CreatedAt: t0}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept old: %v", err)
+	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_atomic", Hostname: "atomic-1"}, models.Snapshot{ID: "s_new", CollectedAt: t0.Add(time.Minute), CreatedAt: t0.Add(time.Minute)}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept new: %v", err)
+	}
+	// h_fallback uses CreateSnapshot directly without setting hosts.latest_snapshot_id.
+	mustHost(t, s, ws, "h_fallback", "fallback-1")
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "s_fb_1", WorkspaceID: ws, HostID: "h_fallback", CollectedAt: t0}); err != nil {
+		t.Fatalf("create fb 1: %v", err)
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "s_fb_2", WorkspaceID: ws, HostID: "h_fallback", CollectedAt: t0.Add(time.Minute)}); err != nil {
+		t.Fatalf("create fb 2: %v", err)
+	}
+	// h_empty has no snapshots.
+	mustHost(t, s, ws, "h_empty", "empty-1")
+	// Foreign workspace host.
+	mustHost(t, s, ws2, "h_other", "other-1")
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "s_other", WorkspaceID: ws2, HostID: "h_other", CollectedAt: t0}); err != nil {
+		t.Fatalf("create other: %v", err)
+	}
+
+	emptyMap, err := s.GetLatestSnapshots(ctx, ws, []string{})
+	if err != nil || len(emptyMap) != 0 {
+		t.Fatalf("empty hostIDs = %+v, %v", emptyMap, err)
+	}
+
+	all, err := s.GetLatestSnapshots(ctx, ws, nil)
+	if err != nil {
+		t.Fatalf("GetLatestSnapshots all: %v", err)
+	}
+	if len(all) != 2 || all["h_atomic"].ID != "s_new" || all["h_fallback"].ID != "s_fb_2" {
+		t.Fatalf("all snapshots = %+v", all)
+	}
+
+	subset, err := s.GetLatestSnapshots(ctx, ws, []string{"h_fallback", "h_empty", "h_other"})
+	if err != nil {
+		t.Fatalf("GetLatestSnapshots subset: %v", err)
+	}
+	if len(subset) != 1 || subset["h_fallback"].ID != "s_fb_2" {
+		t.Fatalf("subset snapshots = %+v", subset)
+	}
+}
+
+func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	const ws2 = "ws_stats_2"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Stats2"}); err != nil {
+		t.Fatalf("ensure ws2: %v", err)
+	}
+
+	if err := s.Ping(ctx); err != nil {
+		t.Fatalf("Ping healthy db: %v", err)
+	}
+
+	t0 := ts(2026, 9, 3, 10, 0, 0)
+	// h1: pending (oldest), h2: running, h3: failed, h4 (ws2): pending.
+	acceptJobForTest(t, s, ws, "h_page_1", "s1", t0)
+	acceptJobForTest(t, s, ws, "h_page_2", "s2", t0.Add(time.Minute))
+	acceptJobForTest(t, s, ws, "h_page_3", "s3", t0.Add(2*time.Minute))
+	acceptJobForTest(t, s, ws2, "h_page_4", "s4", t0.Add(3*time.Minute))
+
+	if _, err := s.SetHostTags(ctx, ws, "h_page_2", map[string]string{"env": "prod"}, t0); err != nil {
+		t.Fatalf("set tags: %v", err)
+	}
+
+	// Lease h_page_1 (now running), fail h_page_1 max attempts -> failed, then lease h_page_2 (now running).
+	job1, err := s.LeaseAnalysisJob(ctx, t0.Add(4*time.Minute), time.Minute)
+	if err != nil || job1.HostID != "h_page_1" {
+		t.Fatalf("lease job1 = %+v, %v", job1, err)
+	}
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			job1, err = s.LeaseAnalysisJob(ctx, t0.Add(time.Duration(4+i)*time.Minute), time.Minute)
+			if err != nil {
+				t.Fatalf("re-lease job1: %v", err)
+			}
+		}
+		if err := s.FailAnalysisJob(ctx, job1.ID, job1.SnapshotID, "boom", 0, t0.Add(time.Duration(4+i)*time.Minute)); err != nil {
+			t.Fatalf("fail job1: %v", err)
+		}
+	}
+	job2, err := s.LeaseAnalysisJob(ctx, t0.Add(7*time.Minute), 5*time.Minute)
+	if err != nil || job2.HostID != "h_page_2" {
+		t.Fatalf("lease job2 = %+v, %v", job2, err)
+	}
+
+	now := t0.Add(10 * time.Minute)
+	wsStats, err := s.AnalysisJobStats(ctx, ws, nil, now)
+	if err != nil {
+		t.Fatalf("AnalysisJobStats ws: %v", err)
+	}
+	if wsStats.Pending != 1 || wsStats.Running != 1 || wsStats.Failed != 1 || wsStats.OldestPendingSeconds != 480 {
+		t.Fatalf("wsStats = %+v, want pending=1 running=1 failed=1 oldest=480s", wsStats)
+	}
+	// Re-queuing a previously failed host uses updated_at rather than the original created_at.
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_page_1", Hostname: "h_page_1"}, models.Snapshot{ID: "s1_requeue", CreatedAt: t0.Add(9 * time.Minute), CollectedAt: t0.Add(9 * time.Minute)}, nil, nil, true, "", 10); err != nil {
+		t.Fatalf("requeue h_page_1: %v", err)
+	}
+	requeuedStats, err := s.AnalysisJobStats(ctx, ws, []string{"h_page_1"}, now)
+	if err != nil {
+		t.Fatalf("AnalysisJobStats requeued: %v", err)
+	}
+	if requeuedStats.Pending != 1 || requeuedStats.Failed != 0 || requeuedStats.OldestPendingSeconds != 60 {
+		t.Fatalf("requeuedStats = %+v, want pending=1 failed=0 oldest=60s", requeuedStats)
+	}
+	globalStats, err := s.AnalysisJobStats(ctx, "", nil, now)
+	if err != nil {
+		t.Fatalf("AnalysisJobStats global: %v", err)
+	}
+	if globalStats.Pending != 3 || globalStats.Running != 1 || globalStats.Failed != 0 {
+		t.Fatalf("globalStats = %+v, want pending=3 running=1 failed=0", globalStats)
+	}
+
+	// ListHostsPage deterministic pagination + scoped tags.
+	p1, err := s.ListHostsPage(ctx, ws, "", 2)
+	if err != nil || len(p1) != 2 || p1[0].ID != "h_page_1" || p1[1].ID != "h_page_2" || p1[1].Tags["env"] != "prod" {
+		t.Fatalf("page 1 = %+v, %v", p1, err)
+	}
+	p2, err := s.ListHostsPage(ctx, ws, p1[len(p1)-1].ID, 2)
+	if err != nil || len(p2) != 1 || p2[0].ID != "h_page_3" {
+		t.Fatalf("page 2 = %+v, %v", p2, err)
+	}
+	p3, err := s.ListHostsPage(ctx, ws, p2[len(p2)-1].ID, 2)
+	if err != nil || len(p3) != 0 {
+		t.Fatalf("page 3 = %+v, %v", p3, err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := s.Ping(ctx); err == nil {
+		t.Fatal("Ping on closed db should return error")
+	}
+}

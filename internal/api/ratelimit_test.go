@@ -322,6 +322,7 @@ func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
 		{http.MethodPost, "/api/v1/ingest/enroll", "pairing"},
 		{http.MethodGet, "/", "public"},
 		{http.MethodGet, "/api/v1/health", "public"},
+		{http.MethodGet, "/api/v1/ready", "public"},
 		{http.MethodGet, "/api/v1/auth/status", "public"},
 		{http.MethodGet, "/install.sh", "public"},
 		{http.MethodGet, "/.well-known/oauth-authorization-server", "public"},

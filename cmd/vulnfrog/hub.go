@@ -29,6 +29,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -292,6 +293,20 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	wakeupDispatcher := wakeups.NewDispatcher(st, authenticator, nil)
 
 	var apiSrv *api.Server
+	svcs := service.New(service.Options{
+		Store:             st,
+		LogStore:          ls,
+		DemoMode:          cfg.Demo,
+		AirgapMode:        cfg.AirgapMode,
+		DisableOSVNetwork: cfg.AirgapMode || !cfg.EnableOSV,
+		IsKEV:             triageEngine.IsKEV,
+		AdvisoryHealth: func() service.AdvisoryHealth {
+			if apiSrv == nil {
+				return service.AdvisoryHealth{}
+			}
+			return apiSrv.AdvisoryHealth()
+		},
+	})
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:    st,
 		LogStore: ls,
@@ -299,12 +314,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Triage:   triageEngine,
 		BaseURL:  cfg.BaseURL,
 		Wakeups:  wakeupDispatcher,
-		AnalysisPending: func(workspaceID string, hostIDs []string) int {
-			if apiSrv == nil {
-				return 0
-			}
-			return apiSrv.AnalysisPendingCount(workspaceID, hostIDs)
-		},
+		Services: svcs,
 	})
 
 	apiSrv = api.NewServer(api.Options{
@@ -324,6 +334,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AllowHTTPBootstrap:      cfg.AllowHTTPBootstrap,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
+		Services:                svcs,
 		MCPHandler:              mcpSrv,
 		Wakeups:                 wakeupDispatcher,
 		RateLimit:               hubRateLimitConfig(cfg.RateLimit),
@@ -332,6 +343,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		TLSMode:                 cfg.TLS.Mode,
 		AgentBinaryDir:          cfg.AgentBinaryDir,
 	})
+	go func() {
+		<-ctx.Done()
+		apiSrv.MarkShuttingDown()
+	}()
 	go apiSrv.RunAnalysisRecoveryLoop(ctx)
 	outboxCtx, stopOutbox := context.WithCancel(ctx)
 	outboxDone := make(chan struct{})

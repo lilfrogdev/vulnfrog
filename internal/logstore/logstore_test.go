@@ -1228,3 +1228,124 @@ func TestClickHouseQueryCompletenessMetadataAndFallback(t *testing.T) {
 		t.Fatalf("count fallback result = %+v", fallback)
 	}
 }
+
+func TestParquetFooterMetadataCacheHitInvalidationAndPrune(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := NewParquetStore(dir)
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+	oldDay := time.Now().UTC().AddDate(0, 0, -40)
+	today := time.Now().UTC()
+	if err := st.Append(ctx, "ws_cache", []models.SecurityLogEvent{
+		{ID: "e_old", HostID: "h1", Timestamp: oldDay, Source: "sshd", Message: "old"},
+		{ID: "e_now", HostID: "h1", Timestamp: today, Source: "sshd", Message: "now"},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	if _, err := st.Query(ctx, "ws_cache", models.LogQuery{Limit: 10}); err != nil {
+		t.Fatalf("Query 1: %v", err)
+	}
+	readsAfterFirst := st.footerReads.Load()
+	if readsAfterFirst != 2 {
+		t.Fatalf("footerReads after first query = %d, want 2", readsAfterFirst)
+	}
+
+	// Second Query and Stats must hit cache with zero additional footer reads.
+	if _, err := st.Query(ctx, "ws_cache", models.LogQuery{Limit: 10}); err != nil {
+		t.Fatalf("Query 2: %v", err)
+	}
+	if _, err := st.Stats(ctx, "ws_cache"); err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if got := st.footerReads.Load(); got != readsAfterFirst {
+		t.Fatalf("footerReads increased on cached reads: got %d, want %d", got, readsAfterFirst)
+	}
+
+	// Prune must evict the removed partition's cache entries.
+	deleted, err := st.Prune(ctx, 7)
+	if err != nil || deleted != 1 {
+		t.Fatalf("Prune = %d, %v, want 1", deleted, err)
+	}
+	st.metaMu.Lock()
+	cachedAfterPrune := len(st.metaCache)
+	st.metaMu.Unlock()
+	if cachedAfterPrune != 1 {
+		t.Fatalf("cached entries after prune = %d, want 1", cachedAfterPrune)
+	}
+}
+
+func TestParquetConcurrentAppendQueryStatsPruneNoTempLeak(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := NewParquetStore(dir)
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	now := time.Now().UTC()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				if err := st.Append(ctx, "ws_conc", []models.SecurityLogEvent{{
+					ID:        fmt.Sprintf("w%d-e%d", worker, i),
+					HostID:    "h1",
+					Timestamp: now.Add(-time.Duration(i) * time.Second),
+					Source:    "sshd",
+					Message:   "concurrent event",
+				}}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				if _, err := st.Query(ctx, "ws_conc", models.LogQuery{Limit: 50}); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.Stats(ctx, "ws_conc"); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.Prune(ctx, 30); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent parquet op failed: %v", err)
+	}
+
+	stats, err := st.Stats(ctx, "ws_conc")
+	if err != nil {
+		t.Fatalf("final Stats: %v", err)
+	}
+	if stats.TotalEvents != 24 {
+		t.Fatalf("TotalEvents = %d, want 24", stats.TotalEvents)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir baseDir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("leaked temp file in baseDir: %s", entry.Name())
+		}
+	}
+}

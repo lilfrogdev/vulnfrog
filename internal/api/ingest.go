@@ -313,6 +313,9 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions)
+	if ctx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
+		s.recordAdvisoryOutcome(now, "OSV lookup failed")
+	}
 	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, res.OSVFailed)
 	s.stampLocalAdvisoryEvidence(res.Findings)
 
@@ -569,6 +572,9 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 
 	res := s.analyzer.Analyze(ctx, job.WorkspaceID, *host, *snap, nil, *policy, suppressions)
+	if ctx.Err() == nil && s.bgCtx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
+		s.recordAdvisoryOutcome(time.Now().UTC(), "OSV lookup failed")
+	}
 	if s.bgCtx.Err() != nil {
 		if rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); rerr != nil {
 			log.Printf("api: release analysis job: %v", rerr)

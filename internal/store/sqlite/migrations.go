@@ -535,6 +535,12 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_status ON delivery_outbox(workspace_id, status, updated_at DESC)`,
 		},
 	},
+	{version: 14, statements: []string{
+		`ALTER TABLE hosts ADD COLUMN inventory_hash TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_snapshots_host_latest ON snapshots(workspace_id, host_id, collected_at DESC, created_at DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_findings_ws_status ON findings(workspace_id, status, host_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_ws_status ON analysis_jobs(workspace_id, status, created_at)`,
+	}},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
