@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -232,6 +233,45 @@ func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash
 
 func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error {
 	return insertOAuthToken(ctx, s.db, tok)
+}
+
+func (s *SQLiteStore) RotateOAuthRefreshToken(ctx context.Context, oldTokenID string, newTok models.OAuthToken, now time.Time) error {
+	now = now.UTC()
+	nowStr := formatTime(now)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND refresh_expires_at IS NOT NULL AND refresh_expires_at > ?`,
+		nowStr, oldTokenID, nowStr)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		var revoked, expiry sql.NullString
+		err = tx.QueryRowContext(ctx, `SELECT revoked_at, refresh_expires_at FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&revoked, &expiry)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if revoked.Valid {
+			return store.ErrTokenAlreadyRevoked
+		}
+		return store.ErrTokenExpired
+	}
+	if err := insertOAuthToken(ctx, tx, newTok); err != nil {
+		return fmt.Errorf("insert replacement OAuth token: %w", err)
+	}
+	return tx.Commit()
 }
 
 // ExchangeOAuthAuthCode claims the code and inserts its token in one transaction.

@@ -21,6 +21,8 @@ var (
 	ErrOIDCIdentityConflict   = errors.New("oidc identity conflict")
 	ErrStaleRevision          = errors.New("stale host revision")
 	ErrQueueFull              = errors.New("analysis queue full")
+	ErrTokenExpired           = errors.New("token expired")
+	ErrTokenAlreadyRevoked    = errors.New("token already revoked")
 )
 
 // OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
@@ -97,7 +99,7 @@ type Store interface {
 	GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error)
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
-	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64) (*models.Host, error)
+	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error)
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
@@ -214,6 +216,7 @@ type Store interface {
 	ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error)
 
 	CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error
+	RotateOAuthRefreshToken(ctx context.Context, oldTokenID string, newTok models.OAuthToken, now time.Time) error
 	GetOAuthTokenByAccessHash(ctx context.Context, tokenHash string) (*models.OAuthToken, error)
 	GetOAuthTokenByRefreshHash(ctx context.Context, refreshHash string) (*models.OAuthToken, error)
 	TouchOAuthToken(ctx context.Context, tokenID string, usedAt time.Time) error
@@ -244,4 +247,13 @@ type Store interface {
 	ListWakeupEvents(ctx context.Context, workspaceID string, limit int) ([]models.WakeupEvent, error)
 	GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error)
 	CountWakeupEventsSince(ctx context.Context, workspaceID, wakeupID string, since time.Time) (int, error)
+
+	// Delivery Outbox
+	EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error)
+	ClaimPendingDeliveries(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error)
+	MarkDeliverySucceeded(ctx context.Context, itemID string, deliveredAt time.Time) error
+	MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID string, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
+	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)
+	DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error)
+	PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error)
 }

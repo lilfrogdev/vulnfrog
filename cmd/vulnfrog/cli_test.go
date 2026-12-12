@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -4362,5 +4363,111 @@ func TestNewHubClientConfiguresPQCTLS(t *testing.T) {
 	custom := &http.Client{}
 	if got := newHubClient("https://hub.example", "key", custom); got.httpClient != custom {
 		t.Fatal("newHubClient replaced a caller-supplied client")
+	}
+}
+
+func TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory(t *testing.T) {
+	var mu sync.Mutex
+	var seenRefresh []string
+	var callNum int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			var body struct {
+				RefreshToken string `json:"refresh_token"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			seenRefresh = append(seenRefresh, body.RefreshToken)
+			callNum++
+			n := callNum
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(OAuthTokenResponse{
+				AccessToken:  fmt.Sprintf("at_%d", n),
+				RefreshToken: fmt.Sprintf("rt_%d", n),
+				ExpiresIn:    3600,
+			})
+		case "/api/v1/overview":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Unwritable config directory must surface errTokenPersist with actionable guidance instead of succeeding silently.
+	roDir := filepath.Join(t.TempDir(), "ro")
+	if err := os.MkdirAll(roDir, 0o700); err != nil {
+		t.Fatalf("mkdir roDir: %v", err)
+	}
+	cfgPath := filepath.Join(roDir, "config.yaml")
+	if err := saveConfigFile(cfgPath, CLIConfig{
+		ServerURL:      srv.URL,
+		AccessToken:    "at_0",
+		RefreshToken:   "rt_0",
+		TokenExpiresAt: time.Now().UTC().Add(10 * time.Second).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatalf("chmod roDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+	if os.Geteuid() != 0 {
+		h := newCLI(t)
+		h.configPath = cfgPath
+		h.app.configPath = cfgPath
+		code, _, errOut := h.run("status")
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when token persist fails")
+		}
+		requireContains(t, errOut, "OAuth token persistence failed")
+		requireContains(t, errOut, "vulnfrog login")
+	}
+
+	// After a persist failure, tokensDirty must prevent a subsequent refresh from adopting the stale consumed disk token.
+	cfgPath2 := filepath.Join(t.TempDir(), "config.yaml")
+	if err := saveConfigFile(cfgPath2, CLIConfig{
+		ServerURL:      srv.URL,
+		AccessToken:    "at_stale",
+		RefreshToken:   "rt_consumed",
+		TokenExpiresAt: time.Now().UTC().Add(10 * time.Second).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("seed config2: %v", err)
+	}
+	mu.Lock()
+	seenRefresh = nil
+	callNum = 0
+	mu.Unlock()
+
+	c := newHubClient(srv.URL, "", nil)
+	c.bearerToken = "at_stale"
+	c.refreshToken = "rt_consumed"
+	c.tokenExpiresAt = time.Now().UTC().Add(10 * time.Second)
+	c.configPath = cfgPath2
+	failSave := true
+	c.onTokenRefresh = func(access, refresh string, expiresAt time.Time) error {
+		if failSave {
+			return errors.New("disk full")
+		}
+		return saveOAuthTokens(cfgPath2, access, refresh, expiresAt)
+	}
+
+	err := c.refreshTokens(context.Background())
+	if !errors.Is(err, errTokenPersist) {
+		t.Fatalf("first refreshTokens err = %v, want errTokenPersist", err)
+	}
+	failSave = false
+	if err := c.refreshTokens(context.Background()); err != nil {
+		t.Fatalf("second refreshTokens err = %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), seenRefresh...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "rt_consumed" || got[1] != "rt_1" {
+		t.Fatalf("refresh tokens sent = %v, want [rt_consumed rt_1]", got)
 	}
 }

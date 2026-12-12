@@ -49,8 +49,9 @@ server:
 
 Stores the same partitioned Parquet layout in **AWS S3 or any S3-compatible object
 storage** — Cloudflare R2, MinIO, Backblaze B2, Wasabi, and similar — using a
-pure-Go SigV4 uploader. Good when you want the archive off the server host or
-shared across replicas.
+pure-Go SigV4 uploader. **Queries, statistics and `retention_days` pruning use
+only the local Parquet cache on this server.** The bucket is an archive, not a
+shared query index. Replicas do not discover one another's uploads.
 
 ```yaml
 server:
@@ -74,9 +75,49 @@ export VULNFROG_S3_ACCESS_KEY=...
 export VULNFROG_S3_SECRET_KEY=...
 ```
 
-Use a bucket policy scoped to the prefix, enable object versioning or lifecycle
-rules if your compliance regime requires them, and keep the credentials out of
-`server.yaml` by using environment variables.
+Scope bucket permissions to the prefix and keep credentials in environment
+variables. Preserve `<log_dir>/.s3-outbox/` alongside the cache. This durable
+local upload queue uses deterministic, content-addressed batch IDs: retrying the
+same batch reuses the local file and object key rather than duplicating records
+or creating another key. Versioned buckets may still retain prior versions.
+Background reconciliation retries due uploads; `FlushPendingUploads(ctx)` lets
+Go callers force a pass. `Stats().PendingUploads` includes failed uploads;
+`Stats().FailedUploads` counts the failed subset. Monitor `log_upload_pending`
+and `log_upload_failed` on `/api/v1/health`. If they grow, check credentials,
+endpoint connectivity and free disk space. Partitions with pending uploads are
+never pruned until those uploads succeed.
+
+**Automatic S3 expiry requires bucket lifecycle rules.** `retention_days` never
+deletes remote objects. For the prefix above, merge this AWS S3 rule into the
+bucket lifecycle configuration (use the equivalent policy on R2 or MinIO):
+
+```json
+{
+  "Rules": [{
+    "ID": "expire-vulnfrog-logs",
+    "Status": "Enabled",
+    "Filter": {"Prefix": "vulnfrog/logs/"},
+    "Expiration": {"Days": 90}
+  }]
+}
+```
+
+Configure noncurrent-version expiry separately on versioned buckets.
+
+**Restore a replacement server.** Restore the SQLite backup and configuration
+first. Before starting `vulnfrog serve`, sync the prefix contents into the
+configured log directory, preserving `<workspace_id>/dt=YYYY-MM-DD/*.parquet`:
+
+```bash
+LOG_DIR=/var/lib/vulnfrog/logs
+aws s3 sync s3://acme-vulnfrog-logs/vulnfrog/logs/ "$LOG_DIR/" \
+  --exclude '*' --include '*/dt=*/*.parquet'
+```
+
+Use `--endpoint-url` for compatible providers. Verify service-account access and
+extend or disable local retention before startup if you need older partitions.
+Start the server and check historical results with `vulnfrog logs`. Objects not
+yet uploaded require recovery from the old host's cache and outbox backup.
 
 ### Driver 3: `clickhouse`
 
@@ -95,7 +136,7 @@ server:
 
 ### Retention
 
-Retention is one setting:
+The server's retention window is independent of bucket lifecycle rules:
 
 ```yaml
 server:
@@ -117,13 +158,17 @@ It can also be set with `VULNFROG_LOG_RETENTION_DAYS` or at setup time with
 **What pruning does.** On startup and every 24 hours the server prunes:
 
 1. **Expired log partitions** older than `retention_days` from the active log store
-   (local Parquet, S3 Parquet, or ClickHouse).
+   (local Parquet cache for either Parquet driver, or ClickHouse). Pending S3
+   uploads protect their day partitions.
 2. **Historical SQLite posture history** — old snapshots, drift events, and posture
    history rows beyond the same window — while **always preserving each host's
    active latest snapshot**. Pruning history never makes a host disappear or blank
    its current posture.
 
-Setting `retention_days: 0` disables both prunes. Pruning is automatic; there is no
+3. **Terminal delivery records** (`delivered` and `dead_letter`) older than the
+   window. Pending and leased work is not aged out.
+
+Setting `retention_days: 0` disables these server-side prunes. Pruning is automatic; there is no
 separate cron job. The Parquet pruner deletes only whole expired day partitions, so
 retention is applied at day granularity.
 
@@ -132,12 +177,58 @@ retention is applied at day granularity.
 observes. Watch the log directory or bucket size against your window, and back up
 the archive if you need events beyond it.
 
-Query the archive with:
+### Log search completeness and cursor pagination
+
+Query the active store with:
 
 ```bash
 vulnfrog logs --limit 50
 vulnfrog audit --since 24h
 ```
+
+`returned_count` measures this page, `matched_count` counts known matches for
+this query after the cursor, and `scanned_count` reports the backend's scan count.
+`truncated` means a page or scan limit cut off results. `partial` means evidence
+may be incomplete, for example because a file was unreadable. Inspect `warnings`;
+counts from incomplete scans are not archive totals. A partial empty page does
+not prove absence.
+
+Pass the opaque `next_cursor` to `vulnfrog logs --cursor TOKEN`, `vulnfrog audit
+--cursor TOKEN` or `vulnfrog runtime --cursor TOKEN` with the same filters.
+Runtime JSON nests the event page under `events`, separate from `summary`.
+CLI text mode prints a prominent warning on stderr. MCP clients should display
+`partial`, `truncated` and `warnings` prominently and pass `cursor` on the next
+call. If no cursor is available, narrow the time range or repair the underlying
+read error; pagination alone cannot recover skipped files.
+
+### Transactional delivery outbox
+
+Migration 13 adds SQLite `delivery_outbox` for alert and wakeup delivery metadata
+and durable redacted audit intents when an audit append fails. Keep secrets out of
+payloads: workers resolve destination credentials from configuration at delivery
+time, and audit retry payloads scrub secrets from messages and fields before
+enqueueing. Protect database backups alongside the log store.
+Bounded workers (four by default) lease work, retry failures with exponential
+backoff and move exhausted items to `dead_letter`. Delivery is at least once;
+receivers should tolerate duplicates after a crash.
+
+Check `/api/v1/health` for `outbox_pending` (including leased work) and
+`outbox_dead_letter`. `vulnfrog doctor` highlights nonzero counts. Investigate
+persistent backlog or dead letters before `retention_days` removes terminal rows.
+This queue is separate from the local S3 upload outbox.
+
+### Agent execution lanes and telemetry batching
+
+Heartbeat, snapshot collection, log shipping and runtime delivery run on
+independent schedules. A slow inventory need not delay heartbeats. Compare host
+OS `uptime_seconds` with process `agent_uptime_seconds` to distinguish host
+reboots from agent restarts.
+
+Log and runtime requests are bounded by **512 KiB of encoded JSON and 500 events**.
+HTTP 413 splits a batch in half and retries recursively. A single rejected event
+or a permanent HTTP 400/422 rejection is dropped and counted, not retried forever.
+Runtime `delivery_dropped` tracks delivery losses separately from sensor drops;
+log shipping maintains a separate drop counter. Check agent logs for rejections.
 
 ## Durable analysis pipeline and host revisions
 

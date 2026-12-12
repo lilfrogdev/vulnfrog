@@ -150,8 +150,13 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 
 	proactiveRefreshed := false
 	if client.shouldRefreshWithin(60 * time.Second) {
-		// Best effort: if refresh fails, the request below may still succeed or return 401.
-		proactiveRefreshed = client.refreshTokens(ctx) == nil
+		// Persistence failures are fatal; other refresh errors fall through to the request.
+		rerr := client.refreshTokens(ctx)
+		if errors.Is(rerr, errTokenPersist) {
+			a.mcpTransportError(hasID, env.ID, rerr)
+			return
+		}
+		proactiveRefreshed = rerr == nil
 	}
 
 	status, body, contentType, respSession, err := client.mcpPost(ctx, *sessionID, line)
@@ -166,7 +171,10 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 	if status == http.StatusUnauthorized {
 		retried := false
 		if !proactiveRefreshed && client.hasRefreshToken() {
-			if rerr := client.refreshTokens(ctx); rerr == nil {
+			if rerr := client.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
+				a.mcpTransportError(hasID, env.ID, rerr)
+				return
+			} else if rerr == nil {
 				retried = true
 				status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
 				if respSession != "" {
@@ -181,7 +189,10 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 		// Reload saved credentials once so `vulnfrog login` recovers an already-running bridge.
 		if status == http.StatusUnauthorized && client.reloadFromConfig(explicitKey) {
 			if client.shouldRefreshWithin(60 * time.Second) {
-				_ = client.refreshTokens(ctx)
+				if rerr := client.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
+					a.mcpTransportError(hasID, env.ID, rerr)
+					return
+				}
 			}
 			retried = true
 			status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
@@ -345,6 +356,9 @@ func (a *cliApp) mcpAuthRequired(hasID bool, id json.RawMessage, serverURL strin
 
 func (a *cliApp) mcpTransportError(hasID bool, id json.RawMessage, err error) {
 	if hasID {
+		if errors.Is(err, errTokenPersist) {
+			fmt.Fprintf(a.stderr, "vulnfrog mcp: %v\n", err)
+		}
 		a.writeMCPError(id, -32000, err.Error())
 		return
 	}

@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -20,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -2716,4 +2719,90 @@ func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
 			t.Fatalf("read-only device approval granted non-read scope %q in %q", s, tok.Scope)
 		}
 	}
+}
+
+type failingRotateStore struct {
+	store.Store
+	failNext atomic.Bool
+}
+
+func (f *failingRotateStore) RotateOAuthRefreshToken(ctx context.Context, oldTokenID string, newTok models.OAuthToken, now time.Time) error {
+	if f.failNext.CompareAndSwap(true, false) {
+		return errors.New("simulated sqlite write failure")
+	}
+	return f.Store.RotateOAuthRefreshToken(ctx, oldTokenID, newTok, now)
+}
+
+func TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable(t *testing.T) {
+	baseStore, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	wrapped := &failingRotateStore{Store: baseStore}
+	a := auth.NewLocalAdminAuth(wrapped, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:              wrapped,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		Alerts:             alerts.NewRouter(wrapped, nil),
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore}
+	env.setupAdmin()
+
+	redirectURI := "http://127.0.0.1:9999/cb"
+	reg := oauthRegisterClient(t, env, redirectURI)
+	clientID := reg["client_id"].(string)
+	browser := oauthBrowser(t)
+	verifier, challenge := oauthPKCE(t)
+	code := oauthAuthorizationCode(t, env, browser, clientID, redirectURI, "read", "", verifier, challenge)
+
+	resp, first := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	firstRefresh := first["refresh_token"].(string)
+
+	wrapped.failNext.Store(true)
+	resp, failed := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {firstRefresh},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusInternalServerError)
+	if failed["error"] != "server_error" {
+		t.Fatalf("failed rotation error = %v, want server_error", failed["error"])
+	}
+
+	// Retry with the same refresh token must succeed because the failed rotation did not revoke it.
+	resp, retried := oauthTokenRequest(t, env, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {firstRefresh},
+		"client_id":     {clientID},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	accessToken, _ := retried["access_token"].(string)
+	if accessToken == "" {
+		t.Fatalf("retry did not issue access token: %+v", retried)
+	}
+	var hosts struct {
+		Hosts []models.Host `json:"hosts"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, &hosts)
+	requireStatus(t, resp, http.StatusOK)
 }

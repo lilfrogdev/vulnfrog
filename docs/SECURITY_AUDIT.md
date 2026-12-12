@@ -1,7 +1,7 @@
-# Vulnfrog v0.13.0 Security Audit
+# Vulnfrog v0.14.0 Security Audit
 
 **Audit date:** 2026-12-09 baseline; 2026-12-12 v0.13.0 delta
-**Audited release:** `v0.13.0` (`internal/version.Version`)
+**Audited release:** `v0.14.0` (`internal/version.Version`)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -17,7 +17,8 @@ resolves Findings 01, 02, 03, 08, 12, and 18, and the v0.13.0 evidence-integrity
 delta that resolves Findings 04, 05, 06, 07, 11, and 17. It is intentionally
 specific: every file, symbol, and test named here was checked against the tree,
 the v0.10.2 additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7
-and §3.6, the v0.12.1 additions in §8, and the v0.13.0 additions in §9.
+and §3.6, the v0.12.1 additions in §8, the v0.13.0 additions in §9, and the
+v0.14.0 operational reliability changes in §10.
 
 ---
 
@@ -759,3 +760,128 @@ Regression coverage: `internal/analyzer.TestOSVQueryBatchResultCountMismatch`,
 `TestAnalyzeSetsOSVFailedOnBatchResultCountMismatch`;
 `internal/api.TestAsyncSnapshotQueueBoundsAndCoalescesPerHost`,
 `TestAsyncSnapshotIngestTracksPendingAnalysis`.
+
+## 10. v0.14.0 Operational Reliability delta
+
+This review covers Findings 09, 10, 13, 14, 15, and 16. The schema v12 inventory
+in §1 is the prior baseline. Migration 13 in `internal/store/sqlite/migrations.go`
+adds `hosts.agent_uptime_seconds` and `delivery_outbox` (with
+`ON DELETE CASCADE` on `workspace_id`). SQLite still defines no `security_logs`,
+`runtime_events`, `audit_logs`, or `raw_logs` tables. The outbox is a delivery
+queue, not a searchable archive; alert and wakeup payloads exclude destination
+credentials/tokens, and audit retry payloads store scrubbed compact intents.
+
+| Finding | Area | Status | Remediation in v0.14.0 | Evidence |
+| --- | --- | --- | --- | --- |
+| **09** | Search completeness | **Implemented** | Page counts, explicit incomplete-result flags, and resumable cursors distinguish missing evidence from an empty search. | `internal/logstore/logstore.go` (`EncodeCursor`, `ParseCursor`), `internal/logstore/parquet.go`, `internal/logstore/clickhouse.go`, `cmd/vulnfrog/cmd_ops.go` (`warnLogSearch`) |
+| **10** | S3 durability and retention | **Implemented** | Content-addressed files and durable `.s3-outbox/` manifests protect unreplicated partitions and quarantine corrupt manifests. Bucket expiry remains an operator responsibility. | `internal/logstore/s3.go` (`appendDeterministicLocalFiles`, `reconcileDueUploads`, `FlushPendingUploads`, `Prune`), `docs/OPERATIONS.md` |
+| **13** | OAuth refresh atomicity & CLI persistence | **Implemented** | Single-transaction `RotateOAuthRefreshToken` rolls back revocation on insert failure while preserving family reuse revocation; CLI/MCP propagate `errTokenPersist` and guard dirty in-memory tokens. | `internal/store/sqlite/oauth.go` (`RotateOAuthRefreshToken`), `internal/api/oauth.go` (`oauthTokenRefresh`), `cmd/vulnfrog/client.go` (`persistTokens`), `cmd/vulnfrog/config.go` (`withConfigLock`) |
+| **14, 15** | Agent liveness & telemetry batching | **Implemented** | Independent execution lanes decouple heartbeats from slow snapshots, separate host vs agent uptime, and enforce 512 KiB / 500-event batching with 413 bisect and explicit drop counters. | `cmd/agent/main.go` (`runDaemonWithClient`, `partitionTelemetryBatches`, `shipTelemetry`), `cmd/agent/client.go`, `internal/ebpf/sensor.go` (`RecordDeliveryDropped`) |
+| **16** | Delivery outbox & audit durability | **Implemented** | Leased delivery retries in SQLite `delivery_outbox` handle alert, wakeup (preserving `Idempotency-Key`), and scrubbed audit-intent retries with dead-letter visibility in health and `doctor`. | `internal/store/sqlite/outbox.go`, `internal/api/server.go`, `internal/api/audit.go` (`auditOutboxPayload`), `internal/alerts/router.go`, `internal/wakeups/wakeups.go` |
+
+### Finding 09 — Incomplete evidence and pagination
+
+`ParquetStore.Query` marks skipped unreadable files as `partial` and reports scan
+limits separately from page size. `returned_count`, `matched_count` and
+`scanned_count` distinguish a displayed page from known matches and work done.
+Neither a truncated page nor a partial scan establishes exhaustive absence.
+`EncodeCursor` and `ParseCursor` (input capped at 1 KiB) use timestamp and event
+ID, so equal timestamps do not collapse into a single boundary and 0-match scan
+caps advance cleanly. Cursors are positions, not snapshots.
+
+`cmd/vulnfrog/cmd_ops.go` and `cmd/vulnfrog/cmd_audit.go` accept `--cursor` and
+warn on incomplete text results. `internal/mcp/server.go` (`querySecurityLogs`,
+`queryRuntimeEvents`, `queryAuditLog`) accepts `cursor` and maps invalid cursors
+cleanly; consumers must inspect the structured flags and warnings rather than
+relying on the length of `events`.
+
+Regression coverage: `internal/logstore.TestParquetStoreSkipsCorruptPartitionFiles`,
+`TestParquetQueryCompletenessMetadataAndCursorPagination`,
+`TestClickHouseQueryCompletenessMetadataAndFallback`;
+`internal/mcp.TestMCPLogSearchCompletenessMetadataAndInvalidCursor`;
+`scripts/smoke-cli.sh` checks the CLI page boundary, warning, and MCP response.
+
+### Finding 10 — Recoverable S3 writes and explicit archive boundaries
+
+`appendDeterministicLocalFiles` sorts rows and derives the partition filename
+from batch content. Retrying identical input reuses the filename and object key;
+this does not deduplicate arbitrary overlapping batches. `saveManifest` persists
+upload state in `.s3-outbox/`. `attempt` verifies payload existence and SHA-256
+digest before upload (treating missing local files as errors rather than silent
+deletes), quarantines malformed manifests as `.corrupt`, and updates cached atomic
+backlog counters for `UploadBacklog`. Background reconciliation and
+`FlushPendingUploads` retry outstanding work.
+
+`S3ParquetStore.Query` and `Stats` use the local cache and report backlog counts.
+`Prune` protects days with outstanding manifests and never expires bucket objects.
+An operator must configure lifecycle rules and rehydrate replacement hosts before
+querying old partitions. Losing the only local disk before upload can still lose
+evidence.
+
+Regression coverage: `internal/logstore.TestS3ParquetStoreUploadsSignedPartitions`,
+`TestS3ParquetStoreValidationAndDefaults`,
+`TestS3ParquetStoreDurableOutboxOutageRestartAndReconcile`,
+`TestS3ParquetStoreDeterministicDeduplication`,
+`TestS3ParquetStoreMissingFileAndCorruptManifestHandling`,
+`TestS3ParquetStoreBackgroundReconcilerAndClose`.
+
+### Finding 13 — Atomic OAuth refresh rotation and CLI persistence
+
+`RotateOAuthRefreshToken` in `internal/store/sqlite/oauth.go` revokes the old
+refresh token conditionally (`revoked_at IS NULL AND refresh_expires_at > ?`) and
+inserts the replacement token in a single SQLite transaction. Any insert error
+rolls back revocation and maps to HTTP `500 server_error` in `oauthTokenRefresh`,
+keeping the old refresh token usable for retry while preserving immediate family
+revocation on post-commit refresh token reuse.
+
+In `cmd/vulnfrog/client.go`, `persistTokens` propagates `errTokenPersist` with
+actionable permission/re-login guidance instead of swallowing config save errors,
+and sets `tokensDirty` on write failure so subsequent refreshes do not adopt a
+stale consumed refresh token from disk. `cmd/vulnfrog/config.go` distinguishes
+cross-process lock contention (`errConfigLockBusy`) from real persistence I/O
+failures while preserving `0600` atomic writes and `Chmod` error checking.
+
+Regression coverage: `internal/store/sqlite.TestRotateOAuthRefreshTokenAtomicAndRollback`;
+`internal/api.TestOAuthRefreshReuseRevokesTokenFamily`,
+`TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable`;
+`cmd/vulnfrog.TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory`.
+
+### Findings 14, 15, and 16 — Agent liveness, telemetry limits, and delivery outbox
+
+**Liveness (Finding 14).** `runDaemonWithClient` in `cmd/agent/main.go` schedules
+heartbeats (with bounded retry), snapshots, enabled log collection, and active
+runtime delivery on independent goroutines. `readHostUptimeSeconds` reads
+`/proc/uptime`; `HeartbeatRequest` in `cmd/agent/client.go` and
+`RecordHostHeartbeat` in `internal/store/sqlite/analysis_jobs.go` distinguish host
+OS `uptime_seconds` from elapsed process `agent_uptime_seconds`. Restarting the
+agent no longer implies that the host rebooted.
+
+**Telemetry loss (Finding 15).** `partitionTelemetryBatches` accounts for JSON
+framing and caps batches at 512 KiB and 500 events with UTF-8-safe truncation.
+`shipTelemetry` recursively bisects HTTP 413 failures, drops irreducible
+single-event 413 and HTTP 400/422 rejections with explicit counters, and returns
+only unsent batches on transient errors. `telemetryDroppedLogs` counts log losses;
+`Sensor.RecordDeliveryDropped` in `internal/ebpf/sensor.go` accounts for runtime
+`delivery_dropped` separately from kernel capture loss (`events_dropped`).
+
+**Delivery retries & audit durability (Finding 16).** `internal/alerts/router.go`
+(`AlertOutboxPayload`, sanitizing `URL` and text) and `internal/wakeups/wakeups.go`
+(`WakeupOutboxPayload`, preserving stable `EventID` as `Idempotency-Key` across
+retries) keep destination credentials and ephemeral MCP tokens out of SQLite.
+`appendAudit` in `internal/api/audit.go` and `recordAudit` in
+`internal/mcp/server.go` enqueue scrubbed compact `auditOutboxPayload` intents
+when the log store fails. `EnqueueDelivery` deduplicates inserts;
+`ClaimPendingDeliveries` leases due work to `ProcessDeliveryOutboxOnce` in
+`internal/api/server.go`; CAS-guarded `MarkDeliverySucceeded` and
+`MarkDeliveryRetryOrDeadLetter` transition leased rows with capped exponential
+backoff to `delivered` or `dead_letter` (without burning attempts on shutdown
+cancellation). Delivery is at least once. `PruneExpiredHistory` and
+`PruneDeliveryOutbox` delete only expired `delivered` and `dead_letter` rows,
+never `pending` or `leased`. `/api/v1/health` and `cmd/vulnfrog/cmd_doctor.go`
+surface `outbox_pending` and `outbox_dead_letter` separately.
+
+Regression coverage: `internal/ebpf.TestSensorDeliveryDroppedSeparateFromCaptureDropped`;
+`cmd/agent.TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime`,
+`TestTelemetryBatchingAndAdaptive413AndDrops`;
+`internal/store/sqlite.TestDeliveryOutboxLifecycleDedupeLeaseCASAndPrune`;
+`internal/api.TestDeliveryOutboxAlertWakeupAuditAndHealth`.

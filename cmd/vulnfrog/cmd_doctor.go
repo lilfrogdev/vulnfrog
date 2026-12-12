@@ -65,6 +65,10 @@ type doctorRateLimitInfo struct {
 }
 
 type doctorServerInfo struct {
+	OutboxPending    int                  `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter int                  `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending int                  `json:"log_upload_pending,omitempty"`
+	LogUploadFailed  int                  `json:"log_upload_failed,omitempty"`
 	URL              string               `json:"url"`
 	Version          string               `json:"version,omitempty"`
 	Mode             string               `json:"mode,omitempty"`
@@ -338,6 +342,10 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 
 	info.Version = health.Version
+	info.OutboxPending = health.OutboxPending
+	info.OutboxDeadLetter = health.OutboxDeadLetter
+	info.LogUploadPending = health.LogUploadPending
+	info.LogUploadFailed = health.LogUploadFailed
 	info.Mode = health.Mode
 	info.LogDriver = health.LogDriver
 	info.LogRetentionDays = health.LogRetentionDays
@@ -373,6 +381,22 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 
 	details := []string{fmt.Sprintf("mode: %s", valueOrDash(health.Mode)), fmt.Sprintf("log driver: %s", valueOrDash(health.LogDriver))}
+	if health.OutboxPending > 0 {
+		details = append(details, fmt.Sprintf("outbox_pending: %d", health.OutboxPending))
+	}
+	if health.OutboxDeadLetter > 0 {
+		details = append(details, fmt.Sprintf("outbox_dead_letter: %d", health.OutboxDeadLetter))
+	}
+	if health.LogUploadPending > 0 {
+		details = append(details, fmt.Sprintf("log_upload_pending: %d", health.LogUploadPending))
+	}
+	if health.LogUploadFailed > 0 {
+		details = append(details, fmt.Sprintf("log_upload_failed: %d", health.LogUploadFailed))
+	}
+	if health.OutboxDeadLetter > 0 || health.LogUploadFailed > 0 {
+		check.Status = "warn"
+		check.Summary += "; delivery failures detected"
+	}
 	if health.LogRetentionDays != nil {
 		details = append(details, fmt.Sprintf("retention: %s", formatRetentionDays(health.LogRetentionDays)))
 	}

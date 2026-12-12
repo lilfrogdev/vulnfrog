@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -442,7 +443,13 @@ func (s *Server) handleRuntimeSummary(w http.ResponseWriter, r *http.Request, p 
 		})
 		if err != nil {
 			log.Printf("api: query runtime summary events: %v", err)
-			res = models.LogQueryResult{}
+			res = models.LogQueryResult{Partial: true, Warnings: []string{"unable to query runtime events"}}
+		}
+		resp.Truncated = res.Truncated
+		resp.Partial = res.Partial
+		resp.Warnings = append([]string(nil), res.Warnings...)
+		if resp.Truncated && len(resp.Warnings) == 0 {
+			resp.Warnings = append(resp.Warnings, "runtime summary reflects the newest 500 events")
 		}
 		resp.TotalEvents = res.Total
 		type mitreKey struct {
@@ -520,6 +527,7 @@ func (s *Server) handleRuntimeSummary(w http.ResponseWriter, r *http.Request, p 
 func (s *Server) handleRuntimeEvents(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	query := r.URL.Query()
 	q := models.LogQuery{
+		Cursor:   query.Get("cursor"),
 		HostID:   strings.TrimSpace(query.Get("host_id")),
 		Source:   "ebpf",
 		Category: strings.TrimSpace(query.Get("kind")),
@@ -562,6 +570,10 @@ func (s *Server) handleRuntimeEvents(w http.ResponseWriter, r *http.Request, p *
 	}
 
 	res, err := s.logStore.Query(r.Context(), p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		writeError(w, http.StatusBadRequest, "invalid cursor")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to query runtime events")
 		return
@@ -574,16 +586,32 @@ func (s *Server) handleRuntimeEvents(w http.ResponseWriter, r *http.Request, p *
 		}
 		events = append(events, evt)
 	}
-	total := res.Total
+	matched := len(events)
+	if matched > limit {
+		events = events[:limit]
+	}
+	resp := models.RuntimeEventsResponse{
+		Events:        events,
+		Total:         res.Total,
+		MatchedCount:  res.MatchedCount,
+		ReturnedCount: len(events),
+		ScannedCount:  res.ScannedCount,
+		Partial:       res.Partial,
+		Truncated:     res.Truncated,
+		Warnings:      res.Warnings,
+		NextCursor:    res.NextCursor,
+		Stats:         res.Stats,
+	}
 	if ruleID != "" {
-		total = len(events)
-		if len(events) > limit {
-			events = events[:limit]
+		resp.Total = matched
+		resp.MatchedCount = matched
+		resp.Truncated = resp.Truncated || matched > limit
+		if !resp.Truncated {
+			resp.NextCursor = ""
+		} else if len(events) > 0 {
+			last := events[len(events)-1]
+			resp.NextCursor = logstore.EncodeCursor(last.Timestamp, last.ID)
 		}
 	}
-	writeJSON(w, http.StatusOK, models.RuntimeEventsResponse{
-		Events: nonNil(events),
-		Total:  total,
-		Stats:  res.Stats,
-	})
+	writeJSON(w, http.StatusOK, resp)
 }

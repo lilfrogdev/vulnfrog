@@ -105,15 +105,16 @@ func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		AgentVersion  string `json:"agent_version"`
-		UptimeSeconds *int64 `json:"uptime_seconds"`
+		AgentVersion       string `json:"agent_version"`
+		UptimeSeconds      *int64 `json:"uptime_seconds"`
+		AgentUptimeSeconds *int64 `json:"agent_uptime_seconds"`
 	}
 	if err := decodeOptionalBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	ctx := r.Context()
-	updated, err := s.store.RecordHostHeartbeat(ctx, p.WorkspaceID, p.HostID, time.Now().UTC(), req.AgentVersion, req.UptimeSeconds)
+	updated, err := s.store.RecordHostHeartbeat(ctx, p.WorkspaceID, p.HostID, time.Now().UTC(), req.AgentVersion, req.UptimeSeconds, req.AgentUptimeSeconds)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")

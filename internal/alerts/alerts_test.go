@@ -19,7 +19,21 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
+func (s *fakeStore) GetAlertChannel(_ context.Context, workspaceID, id string) (*models.AlertChannel, error) {
+	for _, v := range s.channels {
+		if v.ID == id && (v.WorkspaceID == "" || v.WorkspaceID == workspaceID) {
+			return &v, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+func (s *fakeStore) EnqueueDelivery(_ context.Context, item models.DeliveryOutboxItem) (bool, error) {
+	s.outbox = append(s.outbox, item)
+	return true, nil
+}
+
 type fakeStore struct {
+	outbox []models.DeliveryOutboxItem
 	store.Store
 	channels []models.AlertChannel
 	events   []models.AlertEvent

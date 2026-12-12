@@ -4253,3 +4253,66 @@ func TestUpsertRejectsShortHMACSecrets(t *testing.T) {
 		t.Errorf("strong wakeup secret error: %s", text)
 	}
 }
+
+func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+	s, _, a := newTestServerWithLogStore(t, ls)
+	token := createKey(t, a, "logs-reader", models.AllPermissions()...)
+
+	// Guard exact 37-tool MCP contract.
+	listReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+	listReq.Header.Set("Authorization", "Bearer "+token)
+	listRec := httptest.NewRecorder()
+	s.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("tools/list status = %d", listRec.Code)
+	}
+	var listResp struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 37 {
+		t.Fatalf("MCP tool count = %d, want 37", len(listResp.Result.Tools))
+	}
+
+	ts := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)
+	if err := ls.Append(context.Background(), models.DefaultWorkspaceID, []models.SecurityLogEvent{
+		{ID: "ml3", HostID: "h1", Timestamp: ts.Add(2 * time.Minute), Source: "sshd", Message: "three"},
+		{ID: "ml2", HostID: "h1", Timestamp: ts.Add(time.Minute), Source: "sshd", Message: "two"},
+		{ID: "ml1", HostID: "h1", Timestamp: ts, Source: "sshd", Message: "one"},
+	}); err != nil {
+		t.Fatalf("Append logs: %v", err)
+	}
+
+	res, text, isErr := callTool(t, s, token, "query_security_logs", map[string]any{"limit": 2})
+	if isErr {
+		t.Fatalf("query_security_logs error: %s", text)
+	}
+	if res["returned_count"] != float64(2) || res["matched_count"] != float64(3) || res["truncated"] != true {
+		t.Fatalf("page 1 metadata = %+v", res)
+	}
+	cursor, _ := res["next_cursor"].(string)
+	if cursor == "" {
+		t.Fatalf("page 1 missing next_cursor: %+v", res)
+	}
+
+	res2, text, isErr := callTool(t, s, token, "query_security_logs", map[string]any{"limit": 2, "cursor": cursor})
+	if isErr {
+		t.Fatalf("query_security_logs page 2 error: %s", text)
+	}
+	if res2["returned_count"] != float64(1) || res2["truncated"] != false {
+		t.Fatalf("page 2 metadata = %+v", res2)
+	}
+
+	_, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{"cursor": "%%%bad%%%"})
+	if !isErr || text != "invalid cursor" {
+		t.Fatalf("invalid cursor result = (%q, %v), want ('invalid cursor', true)", text, isErr)
+	}
+}

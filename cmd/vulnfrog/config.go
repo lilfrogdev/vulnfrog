@@ -80,7 +80,9 @@ func saveConfigFile(path string, cfg CLIConfig) error {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 	if dir != "." {
-		_ = os.Chmod(dir, 0o700)
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("secure config directory: %w", err)
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
@@ -115,14 +117,28 @@ func saveConfigFile(path string, cfg CLIConfig) error {
 	return nil
 }
 
+var errConfigLockBusy = errors.New("config lock busy")
+
 func withConfigLock(configPath string, fn func() error) error {
+	unlock, err := acquireConfigLock(configPath)
+	if err != nil {
+		if errors.Is(err, errConfigLockBusy) {
+			return err
+		}
+		return fmt.Errorf("%w: %w (check file and directory permissions, then re-run 'vulnfrog login')", errTokenPersist, err)
+	}
+	defer unlock()
+	return fn()
+}
+
+func acquireConfigLock(configPath string) (func(), error) {
 	lockPath := configPath + ".lock"
 	dir := filepath.Dir(lockPath)
 	if dir == "" {
 		dir = "."
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
+		return nil, fmt.Errorf("create config directory: %w", err)
 	}
 
 	var rawNonce [16]byte
@@ -133,13 +149,15 @@ func withConfigLock(configPath string, fn func() error) error {
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			_, _ = f.WriteString(ownerToken)
-			_ = f.Close()
-			defer removeOwnedLock(lockPath, ownerToken)
-			return fn()
+			_, writeErr := f.WriteString(ownerToken)
+			if err := errors.Join(writeErr, f.Close()); err != nil {
+				_ = os.Remove(lockPath)
+				return nil, fmt.Errorf("write config lock %s: %w", lockPath, err)
+			}
+			return func() { removeOwnedLock(lockPath, ownerToken) }, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("acquire config lock %s: %w", lockPath, err)
+			return nil, fmt.Errorf("acquire config lock %s: %w", lockPath, err)
 		}
 		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > configLockStaleAge {
 			if stale, readErr := os.ReadFile(lockPath); readErr == nil {
@@ -151,7 +169,7 @@ func withConfigLock(configPath string, fn func() error) error {
 			continue
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for config lock %s", lockPath)
+			return nil, fmt.Errorf("%w: timed out waiting for config lock %s", errConfigLockBusy, lockPath)
 		}
 		time.Sleep(configLockPollInterval)
 	}

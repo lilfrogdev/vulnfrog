@@ -482,8 +482,8 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 	}
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, agent_uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			hostname = excluded.hostname,
 			os = excluded.os,
@@ -492,6 +492,7 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 			kernel = excluded.kernel,
 			arch = excluded.arch,
 			uptime_seconds = excluded.uptime_seconds,
+			agent_uptime_seconds = excluded.agent_uptime_seconds,
 			ips_json = excluded.ips_json,
 			agent_version = excluded.agent_version,
 			agent_token_hash = excluded.agent_token_hash,
@@ -504,7 +505,7 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 			last_heartbeat_at = excluded.last_heartbeat_at,
 			last_snapshot_at = excluded.last_snapshot_at
 		 WHERE hosts.workspace_id = excluded.workspace_id`,
-		host.ID, host.WorkspaceID, host.Hostname, host.OS, host.Distro, host.DistroVersion, host.Kernel, host.Arch, host.UptimeSeconds,
+		host.ID, host.WorkspaceID, host.Hostname, host.OS, host.Distro, host.DistroVersion, host.Kernel, host.Arch, host.UptimeSeconds, host.AgentUptimeSeconds,
 		encodeStrings(host.IPs), host.AgentVersion, host.AgentTokenHash, encodeStringMap(host.Tags), string(host.Status), host.PostureScore,
 		encodeJSON(host.FindingCounts), host.LatestSnapshotID, host.Revision, timeParam(host.LastHeartbeatAt), timePtrParam(host.LastSnapshotAt), formatTime(host.CreatedAt))
 	if err != nil {
@@ -930,7 +931,7 @@ func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string
 	return notFoundIfEmpty(res, err)
 }
 
-// PruneExpiredHistory deletes aged snapshots, drift events, and posture history while keeping each host's active and newest snapshot.
+// PruneExpiredHistory deletes aged snapshots, drift, posture history, and settled outbox rows while keeping active snapshots.
 func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error) {
 	if retentionDays <= 0 {
 		return 0, nil
@@ -959,6 +960,7 @@ func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int
 		   )`,
 		`DELETE FROM drift_events WHERE created_at < ?`,
 		`DELETE FROM posture_history WHERE recorded_at < ?`,
+		pruneOutboxSQL,
 	}
 	var total int64
 	for _, statement := range statements {
@@ -1604,7 +1606,7 @@ func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, chann
 	return &t, nil
 }
 
-const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at`
+const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, agent_uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at`
 
 const snapshotColumns = `id, workspace_id, host_id, collected_at, created_at, facts_json`
 
@@ -1635,7 +1637,7 @@ func scanHost(row rowScanner) (models.Host, error) {
 	var ips, tags, counts, status, createdAt string
 	var heartbeat, lastSnapshot sql.NullString
 	err := row.Scan(&h.ID, &h.WorkspaceID, &h.Hostname, &h.OS, &h.Distro, &h.DistroVersion, &h.Kernel, &h.Arch,
-		&h.UptimeSeconds, &ips, &h.AgentVersion, &h.AgentTokenHash, &tags, &status, &h.PostureScore, &counts,
+		&h.UptimeSeconds, &h.AgentUptimeSeconds, &ips, &h.AgentVersion, &h.AgentTokenHash, &tags, &status, &h.PostureScore, &counts,
 		&h.LatestSnapshotID, &h.Revision, &heartbeat, &lastSnapshot, &createdAt)
 	if err != nil {
 		return h, err

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -729,6 +730,8 @@ func newClickHouseTestServer(t *testing.T, rec *chRecorder) *httptest.Server {
 			w.WriteHeader(http.StatusOK)
 		case strings.HasPrefix(sql, "INSERT INTO"):
 			w.WriteHeader(http.StatusOK)
+		case strings.Contains(sql, "count() AS matched_count"):
+			_, _ = w.Write([]byte(`{"matched_count":"2"}`))
 		case strings.Contains(sql, "count() AS total_events"):
 			row, _ := json.Marshal(map[string]string{
 				"total_events":    "2",
@@ -891,7 +894,7 @@ func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
 		"param_actor":    "ROOT",
 		"param_since":    "2024-05-01 00:00:00.000",
 		"param_until":    "2024-05-02 00:00:00.000",
-		"param_limit":    "5",
+		"param_limit":    "6",
 	}
 	for key, want := range checks {
 		if got := selectReq.params.Get(key); got != want {
@@ -1026,5 +1029,168 @@ func TestClickHouseValidation(t *testing.T) {
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestParquetQueryCompletenessMetadataAndCursorPagination(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	base := time.Date(2025, 3, 10, 12, 0, 0, 0, time.UTC)
+	events := []models.SecurityLogEvent{
+		{ID: "e5", HostID: "h1", Timestamp: base.Add(2 * time.Minute), Source: "sshd", Message: "m5"},
+		{ID: "e4", HostID: "h1", Timestamp: base.Add(time.Minute), Source: "sshd", Message: "m4"},
+		{ID: "e3", HostID: "h1", Timestamp: base.Add(time.Minute), Source: "sshd", Message: "m3"},
+		{ID: "e2", HostID: "h1", Timestamp: base, Source: "sshd", Message: "m2"},
+		{ID: "e1", HostID: "h1", Timestamp: base.Add(-24 * time.Hour), Source: "sshd", Message: "m1"},
+	}
+	if err := st.Append(ctx, "ws_page", events); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	var gotIDs []string
+	cursor := ""
+	for page := 1; page <= 3; page++ {
+		res := mustQuery(t, st, "ws_page", models.LogQuery{Limit: 2, Cursor: cursor})
+		if res.Partial {
+			t.Fatalf("page %d unexpectedly partial: %+v", page, res)
+		}
+		if res.ReturnedCount != len(res.Events) {
+			t.Fatalf("page %d returned_count=%d len=%d", page, res.ReturnedCount, len(res.Events))
+		}
+		for _, ev := range res.Events {
+			gotIDs = append(gotIDs, ev.ID)
+		}
+		if page < 3 {
+			if !res.Truncated || res.NextCursor == "" {
+				t.Fatalf("page %d want truncated with next_cursor, got %+v", page, res)
+			}
+			cursor = res.NextCursor
+		} else {
+			if res.Truncated || res.NextCursor != "" {
+				t.Fatalf("final page want truncated=false next_cursor='', got %+v", res)
+			}
+		}
+	}
+	wantIDs := []string{"e5", "e4", "e3", "e2", "e1"}
+	if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+		t.Fatalf("paginated IDs = %v, want %v", gotIDs, wantIDs)
+	}
+
+	corruptDir := filepath.Join(st.baseDir, "ws_page", "dt="+base.Format(partitionDateFmt))
+	corruptName := "0000000000000000001-bad.parquet"
+	if err := os.WriteFile(filepath.Join(corruptDir, corruptName), []byte("not parquet"), 0o600); err != nil {
+		t.Fatalf("write corrupt file: %v", err)
+	}
+	partialRes := mustQuery(t, st, "ws_page", models.LogQuery{Limit: 10})
+	if !partialRes.Partial || len(partialRes.Warnings) == 0 {
+		t.Fatalf("expected partial=true with warning, got %+v", partialRes)
+	}
+	if !strings.Contains(partialRes.Warnings[0], corruptName) || strings.Contains(partialRes.Warnings[0], st.baseDir) {
+		t.Fatalf("warning should include basename only: %q", partialRes.Warnings[0])
+	}
+	if err := os.Remove(filepath.Join(corruptDir, corruptName)); err != nil {
+		t.Fatalf("remove corrupt file: %v", err)
+	}
+
+	if _, err := st.Query(ctx, "ws_page", models.LogQuery{Cursor: "%%%invalid%%%"}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("bad cursor err = %v, want ErrInvalidCursor", err)
+	}
+	if _, err := st.Query(ctx, "ws_page", models.LogQuery{Cursor: strings.Repeat("a", 1100)}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("oversized cursor err = %v, want ErrInvalidCursor", err)
+	}
+
+	origCap := parquetMaxScanRows
+	parquetMaxScanRows = 2
+	t.Cleanup(func() { parquetMaxScanRows = origCap })
+
+	// 0-match scan cap must advance its cursor and find older matches on the next page.
+	if err := st.Append(ctx, "ws_cap", []models.SecurityLogEvent{
+		{ID: "c4", HostID: "h1", Timestamp: base.Add(4 * time.Minute), Source: "sshd", Message: "noise"},
+		{ID: "c3", HostID: "h1", Timestamp: base.Add(3 * time.Minute), Source: "sshd", Message: "noise"},
+		{ID: "c2", HostID: "h1", Timestamp: base.Add(2 * time.Minute), Source: "auditd", Message: "target"},
+		{ID: "c1", HostID: "h1", Timestamp: base.Add(1 * time.Minute), Source: "auditd", Message: "target"},
+	}); err != nil {
+		t.Fatalf("Append ws_cap: %v", err)
+	}
+	p1 := mustQuery(t, st, "ws_cap", models.LogQuery{Source: "auditd", Limit: 10})
+	if !p1.Truncated || p1.ReturnedCount != 0 || p1.ScannedCount != 2 || p1.NextCursor == "" || len(p1.Warnings) == 0 {
+		t.Fatalf("0-match scan cap page 1 = %+v", p1)
+	}
+	p2 := mustQuery(t, st, "ws_cap", models.LogQuery{Source: "auditd", Limit: 10, Cursor: p1.NextCursor})
+	if p2.NextCursor == p1.NextCursor {
+		t.Fatalf("cursor did not advance on 0-match scan cap: %q", p2.NextCursor)
+	}
+	if p2.ReturnedCount != 2 || p2.Truncated || p2.Events[0].ID != "c2" || p2.Events[1].ID != "c1" {
+		t.Fatalf("page 2 after 0-match scan cap = %+v", p2)
+	}
+}
+
+func TestClickHouseQueryCompletenessMetadataAndFallback(t *testing.T) {
+	ctx := context.Background()
+	var failCount bool
+	var lastSelectParams url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		params := r.URL.Query()
+		sql := params.Get("query")
+		if sql == "" {
+			sql = string(body)
+		}
+		switch {
+		case strings.Contains(sql, "count() AS matched_count"):
+			if failCount {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("count unavailable"))
+				return
+			}
+			_, _ = w.Write([]byte(`{"matched_count":"5"}` + "\n"))
+		case strings.Contains(sql, "count() AS total_events"):
+			_, _ = w.Write([]byte(`{"total_events":"5","partition_count":"1","oldest":"2024-05-01 10:00:00.000","newest":"2024-05-01 12:00:00.000"}` + "\n"))
+		case strings.HasPrefix(sql, "SELECT id,"):
+			lastSelectParams = params
+			rows := []map[string]string{
+				{"id": "c3", "workspace_id": "ws_ch", "host_id": "h1", "timestamp": "2024-05-01 12:00:00.000", "source": "sshd", "message": "m3", "fields_json": "{}"},
+				{"id": "c2", "workspace_id": "ws_ch", "host_id": "h1", "timestamp": "2024-05-01 11:00:00.000", "source": "sshd", "message": "m2", "fields_json": "{}"},
+				{"id": "c1", "workspace_id": "ws_ch", "host_id": "h1", "timestamp": "2024-05-01 10:00:00.000", "source": "sshd", "message": "m1", "fields_json": "{}"},
+			}
+			for _, row := range rows {
+				b, _ := json.Marshal(row)
+				_, _ = w.Write(append(b, '\n'))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewClickHouseStore: %v", err)
+	}
+	res, err := st.Query(ctx, "ws_ch", models.LogQuery{Limit: 2})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if res.ReturnedCount != 2 || res.MatchedCount != 5 || res.Total != 5 || !res.Truncated || res.NextCursor == "" {
+		t.Fatalf("clickhouse truncated result = %+v", res)
+	}
+	if _, err := st.Query(ctx, "ws_ch", models.LogQuery{Limit: 2, Cursor: res.NextCursor}); err != nil {
+		t.Fatalf("Query with cursor: %v", err)
+	}
+	if lastSelectParams.Get("param_cursor_id") != "c2" || lastSelectParams.Get("param_cursor_ts") == "" {
+		t.Fatalf("cursor params missing: %v", lastSelectParams)
+	}
+
+	failCount = true
+	fallback, err := st.Query(ctx, "ws_ch", models.LogQuery{Limit: 2})
+	if err != nil {
+		t.Fatalf("Query count fallback: %v", err)
+	}
+	if !fallback.Truncated || fallback.ReturnedCount != 2 || fallback.MatchedCount != 2 || fallback.Total != 2 || len(fallback.Warnings) == 0 {
+		t.Fatalf("count fallback result = %+v", fallback)
 	}
 }

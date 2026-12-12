@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -91,6 +92,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"oidc_enabled":       s.oidc != nil,
 		"log_retention_days": s.logRetentionDays,
 		"tls_mode":           s.tlsMode,
+	}
+	if s.store != nil {
+		if stats, err := s.store.DeliveryOutboxStats(r.Context(), ""); err == nil {
+			response["outbox_pending"] = stats.Pending + stats.Leased
+			response["outbox_dead_letter"] = stats.DeadLetter
+		}
+	}
+	if reporter, ok := s.logStore.(logstore.UploadBacklogReporter); ok {
+		response["log_upload_pending"], response["log_upload_failed"] = reporter.UploadBacklog()
 	}
 	if s.oidc != nil {
 		response["oidc_display_name"] = s.oidc.DisplayName()

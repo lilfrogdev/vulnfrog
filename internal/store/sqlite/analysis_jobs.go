@@ -30,7 +30,7 @@ func scanAnalysisJob(row rowScanner) (models.AnalysisJob, error) {
 	return job, nil
 }
 
-func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64) (*models.Host, error) {
+func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -45,6 +45,10 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	if agentVersion != "" {
 		set = append(set, `agent_version = ?`)
 		args = append(args, agentVersion)
+	}
+	if len(agentUptimeSeconds) > 0 && agentUptimeSeconds[0] != nil {
+		set = append(set, `agent_uptime_seconds = ?`)
+		args = append(args, *agentUptimeSeconds[0])
 	}
 	if uptimeSeconds != nil {
 		set = append(set, `uptime_seconds = ?`)

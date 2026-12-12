@@ -40,8 +40,9 @@ type Sensor struct {
 	status models.RuntimeSensorStatus
 	buf    []models.RuntimeEvent
 
-	eventsCaptured atomic.Int64
-	eventsDropped  atomic.Int64
+	eventsCaptured  atomic.Int64
+	eventsDropped   atomic.Int64
+	deliveryDropped atomic.Int64
 }
 
 // ProbeKernel reports whether the local kernel supports the eBPF runtime sensor.
@@ -140,12 +141,21 @@ func (s *Sensor) Status() models.RuntimeSensorStatus {
 	s.mu.Unlock()
 	st.EventsCaptured = s.eventsCaptured.Load()
 	st.EventsDropped = s.eventsDropped.Load()
+	st.DeliveryDropped = s.deliveryDropped.Load()
 	if st.ProbesAttached == nil {
 		st.ProbesAttached = []string{}
 	} else {
 		st.ProbesAttached = append([]string(nil), st.ProbesAttached...)
 	}
 	return st
+}
+
+// RecordDeliveryDropped tracks runtime events dropped during shipping separately from capture drops.
+func (s *Sensor) RecordDeliveryDropped(n int64) {
+	if s == nil || n <= 0 {
+		return
+	}
+	s.deliveryDropped.Add(n)
 }
 
 // Enqueue appends evt to the bounded buffer, dropping it when the buffer is full.

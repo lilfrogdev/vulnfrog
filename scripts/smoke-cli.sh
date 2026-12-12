@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.13.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.14.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -23,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.13.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.14.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -185,6 +185,8 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 expected_fips = os.environ["EXPECT_FIPS"] == "true"
 assert d.get("mode") == "headless", d
 assert d.get("fips_build") is expected_fips, d
+for key in ("outbox_pending", "outbox_dead_letter"):
+    assert type(d.get(key)) is int and d[key] >= 0, (key, d)
 retention = d.get("log_retention_days")
 assert isinstance(retention, int) and not isinstance(retention, bool), (retention, d)
 assert retention == 30, retention
@@ -783,6 +785,40 @@ result = d.get("result") or {}
 assert result.get("protocolVersion"), d
 assert (result.get("serverInfo") or {}).get("name") == "vulnfrog", d
 assert ((result.get("capabilities") or {}).get("prompts")) is not None, result.get("capabilities")
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":140,"method":"tools/call","params":{"name":"query_security_logs","arguments":{"limit":1}}}' \
+    "${WORK_DIR}/mcp-logs.json" "tools/call query_security_logs"
+python3 - "$CLI_BIN" "${WORK_DIR}/mcp-logs.json" <<'PY' || fail "log search metadata or cursor pagination invalid"
+import json, subprocess, sys
+
+def page(command, *args):
+    data = json.loads(subprocess.check_output([sys.argv[1], command, "--limit", "1", *args, "--json"]))
+    return data["events"] if command == "runtime" else data
+
+def check(data):
+    for key in ("returned_count", "matched_count", "scanned_count"):
+        assert type(data.get(key)) is int and data[key] >= 0, (key, data)
+    for key in ("truncated", "partial"):
+        assert type(data.get(key)) is bool, (key, data)
+    assert data["returned_count"] == len(data.get("events") or []) <= 1, data
+    assert data["matched_count"] >= data["returned_count"], data
+
+result = json.load(open(sys.argv[2], encoding="utf-8"))["result"]
+assert not result.get("isError"), result
+check(json.loads(result["content"][0]["text"]))
+check(page("audit"))
+check(page("runtime"))
+first = page("logs")
+check(first)
+assert first["matched_count"] > 1, "demo needs at least two security logs"
+assert first["truncated"] and first.get("next_cursor"), first
+second = page("logs", "--cursor", first["next_cursor"])
+check(second)
+assert first["returned_count"] == second["returned_count"] == 1, (first, second)
+assert first["events"][0]["id"] != second["events"][0]["id"], (first, second)
+warning = subprocess.run([sys.argv[1], "logs", "--limit", "1"], capture_output=True, text=True, check=True).stderr
+assert "WARNING:" in warning and "truncated=true" in warning, warning
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "${WORK_DIR}/mcp-tools.json" "tools/list"

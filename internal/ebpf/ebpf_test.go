@@ -501,3 +501,20 @@ func TestSensorStatusCopy(t *testing.T) {
 		t.Errorf("Status returned shared slice: %v", got)
 	}
 }
+
+func TestSensorDeliveryDroppedSeparateFromCaptureDropped(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxBuffer: 1})
+	s.Enqueue(models.RuntimeEvent{PID: 1})
+	s.Enqueue(models.RuntimeEvent{PID: 2})
+	s.RecordDeliveryDropped(3)
+	s.RecordDeliveryDropped(0)
+	s.RecordDeliveryDropped(-2)
+
+	st := s.Status()
+	if st.EventsDropped != 1 {
+		t.Fatalf("EventsDropped = %d, want 1", st.EventsDropped)
+	}
+	if st.DeliveryDropped != 3 {
+		t.Fatalf("DeliveryDropped = %d, want 3", st.DeliveryDropped)
+	}
+}

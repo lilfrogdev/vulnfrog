@@ -176,6 +176,10 @@ func (c *ClickHouseStore) Append(ctx context.Context, workspaceID string, events
 
 func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error) {
 	result := models.LogQueryResult{Events: []models.SecurityLogEvent{}}
+	cursorTS, cursorID, err := ParseCursor(q.Cursor)
+	if err != nil {
+		return result, err
+	}
 	if err := validateWorkspaceID(workspaceID); err != nil {
 		return result, err
 	}
@@ -193,7 +197,7 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 
 	params := url.Values{}
 	params.Set("param_ws", workspaceID)
-	params.Set("param_limit", strconv.Itoa(limit))
+	params.Set("param_limit", strconv.Itoa(limit+1))
 
 	conditions := []string{"workspace_id = {ws:String}"}
 	if q.HostID != "" {
@@ -233,9 +237,18 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 		params.Set("param_q", q.Query)
 	}
 
+	if !cursorTS.IsZero() {
+		params.Set("param_cursor_ts", cursorTS.UTC().Format(clickHouseTimestampFmt))
+		predicate := "timestamp < toDateTime64({cursor_ts:String}, 3, 'UTC')"
+		if cursorID != "" {
+			params.Set("param_cursor_id", cursorID)
+			predicate = "(" + predicate + " OR (timestamp = toDateTime64({cursor_ts:String}, 3, 'UTC') AND id < {cursor_id:String}))"
+		}
+		conditions = append(conditions, predicate)
+	}
+	scope := c.qualifiedTable() + " WHERE " + strings.Join(conditions, " AND ")
 	query := "SELECT id, workspace_id, host_id, hostname, timestamp, source, category, severity, actor, src_ip, process, message, fields_json FROM " +
-		c.qualifiedTable() + " WHERE " + strings.Join(conditions, " AND ") +
-		" ORDER BY timestamp DESC LIMIT {limit:UInt64} FORMAT JSONEachRow"
+		scope + " ORDER BY timestamp DESC, id DESC LIMIT {limit:UInt64} FORMAT JSONEachRow"
 
 	raw, err := c.post(ctx, query, params, nil)
 	if err != nil {
@@ -259,12 +272,36 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 		events = append(events, evt)
 	}
 
+	if len(events) > limit {
+		result.Truncated = true
+		events = events[:limit]
+		last := events[limit-1]
+		result.NextCursor = EncodeCursor(last.Timestamp, last.ID)
+	}
+	var count struct {
+		Matched *flexInt64 `json:"matched_count"`
+	}
+	raw, err = c.post(ctx, "SELECT count() AS matched_count FROM "+scope+" FORMAT JSONEachRow", params, nil)
+	if err != nil || json.Unmarshal(raw, &count) != nil || count.Matched == nil {
+		result.Partial = true
+		result.Warnings = append(result.Warnings, "unable to determine exact matched_count")
+		result.MatchedCount = len(events)
+	} else {
+		result.MatchedCount = int(*count.Matched)
+		if result.MatchedCount < len(events) {
+			result.MatchedCount = len(events)
+		}
+	}
+	result.ScannedCount = len(events)
 	stats, err := c.Stats(ctx, workspaceID)
 	if err != nil {
+		result.Partial = true
+		result.Warnings = append(result.Warnings, "log store stats unavailable")
 		stats = models.LogStoreStats{Driver: DriverClickHouse}
 	}
 	result.Events = events
-	result.Total = len(events)
+	result.ReturnedCount = len(events)
+	result.Total = result.MatchedCount
 	result.Stats = stats
 	return result, nil
 }

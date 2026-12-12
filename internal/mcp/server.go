@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -265,7 +266,7 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 	if actorID == "" {
 		actorID = p.ID
 	}
-	if err := s.logStore.Append(ctx, p.WorkspaceID, []models.SecurityLogEvent{{
+	event := models.SecurityLogEvent{
 		ID:          id.New("aud"),
 		WorkspaceID: p.WorkspaceID,
 		Hostname:    "server",
@@ -275,18 +276,58 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 		Severity:    models.SeverityInfo,
 		Actor:       actor,
 		Process:     "mcp",
-		Message:     message,
+		Message:     collectors.ScrubSecrets(message),
 		Fields: map[string]string{
 			"actor_type":    string(p.Kind),
 			"actor_id":      actorID,
 			"client_id":     p.ClientID,
 			"transport":     "mcp",
-			"resource_type": resourceType,
-			"resource_id":   resourceID,
+			"resource_type": collectors.ScrubSecrets(resourceType),
+			"resource_id":   collectors.ScrubSecrets(resourceID),
 			"outcome":       outcome,
 		},
-	}}); err != nil {
+	}
+	if err := s.logStore.Append(ctx, p.WorkspaceID, []models.SecurityLogEvent{event}); err != nil {
 		log.Printf("mcp: append audit %s failed: %v", action, err)
+		if s.store == nil {
+			return
+		}
+		payload, marshalErr := json.Marshal(struct {
+			ID        string            `json:"id"`
+			Timestamp time.Time         `json:"timestamp"`
+			Category  string            `json:"category"`
+			Severity  models.Severity   `json:"severity"`
+			Actor     string            `json:"actor"`
+			Process   string            `json:"process"`
+			Message   string            `json:"message"`
+			Fields    map[string]string `json:"fields,omitempty"`
+		}{
+			ID:        event.ID,
+			Timestamp: event.Timestamp,
+			Category:  event.Category,
+			Severity:  event.Severity,
+			Actor:     event.Actor,
+			Process:   event.Process,
+			Message:   event.Message,
+			Fields:    event.Fields,
+		})
+		if marshalErr != nil {
+			log.Printf("mcp: encode audit failed: %v", marshalErr)
+			return
+		}
+		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if _, enqErr := s.store.EnqueueDelivery(retryCtx, models.DeliveryOutboxItem{
+			WorkspaceID:   p.WorkspaceID,
+			Kind:          models.DeliveryKindAudit,
+			DedupeKey:     "audit:" + event.ID,
+			PayloadJSON:   string(payload),
+			Attempts:      1,
+			NextAttemptAt: time.Now().UTC().Add(5 * time.Second),
+			LastError:     collectors.ScrubSecrets(err.Error()),
+		}); enqErr != nil {
+			log.Printf("mcp: enqueue audit failed: %v", enqErr)
+		}
 	}
 }
 
@@ -557,6 +598,7 @@ func (s *Server) registerTools() {
 		name:        "query_security_logs",
 		description: "Query centralized security log events (auth, auditd, firewall, journald, fim) from the external log store with optional host, source, category, severity, text, and time filters.",
 		inputSchema: objectSchema(map[string]any{
+			"cursor":   stringSchema("Next cursor from a previous page."),
 			"host_id":  stringSchema("Only include log events for this host ID."),
 			"source":   enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim", "ebpf"),
 			"category": enumSchema("Filter by event category.", "ssh_failed", "ssh_accepted", "sudo", "firewall_block", "audit_event", "user_change", "fim_change", "docker_event"),
@@ -572,6 +614,7 @@ func (s *Server) registerTools() {
 		name:        "query_audit_log",
 		description: "Query the server governance audit trail of MCP write actions with optional action, actor, text, and time filters.",
 		inputSchema: objectSchema(map[string]any{
+			"cursor": stringSchema("Next cursor from a previous page."),
 			"action": stringSchema("Only include audit events for this action, e.g. policy.update."),
 			"actor":  stringSchema("Only include audit events from this actor (email, name, actor ID, or client ID)."),
 			"query":  stringSchema("Case-insensitive text matched against message, actor, process, hostname, and structured fields."),
@@ -603,6 +646,7 @@ func (s *Server) registerTools() {
 		name:        "query_runtime_events",
 		description: "Query Linux eBPF runtime telemetry and threat detections from the external log store filtered by host, event kind, severity, rule ID, time window, or free text.",
 		inputSchema: objectSchema(map[string]any{
+			"cursor":   stringSchema("Next cursor from a previous page."),
 			"host_id":  stringSchema("Only include runtime events for this host ID."),
 			"kind":     enumSchema("Filter by runtime event kind.", "exec", "net_connect", "file_open", "priv_esc"),
 			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
@@ -1293,6 +1337,7 @@ func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.R
 
 func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
+		Cursor   string `json:"cursor"`
 		HostID   string `json:"host_id"`
 		Source   string `json:"source"`
 		Category string `json:"category"`
@@ -1318,6 +1363,7 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 		query = strings.TrimSpace(args.Q)
 	}
 	q := models.LogQuery{
+		Cursor:   args.Cursor,
 		HostID:   strings.TrimSpace(args.HostID),
 		Source:   strings.TrimSpace(args.Source),
 		Category: strings.TrimSpace(args.Category),
@@ -1350,6 +1396,9 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 	q.Limit = limit
 
 	res, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		return nil, errors.New("invalid cursor")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1361,6 +1410,7 @@ func (s *Server) querySecurityLogs(ctx context.Context, p *auth.Principal, raw j
 
 func (s *Server) queryAuditLog(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
+		Cursor string `json:"cursor"`
 		Action string `json:"action"`
 		Actor  string `json:"actor"`
 		Query  string `json:"query"`
@@ -1379,6 +1429,7 @@ func (s *Server) queryAuditLog(ctx context.Context, p *auth.Principal, raw json.
 	}
 
 	q := models.LogQuery{
+		Cursor:   args.Cursor,
 		Source:   "audit",
 		Category: strings.TrimSpace(args.Action),
 		Actor:    strings.TrimSpace(args.Actor),
@@ -1401,14 +1452,13 @@ func (s *Server) queryAuditLog(ctx context.Context, p *auth.Principal, raw json.
 	q.Limit = limit
 
 	res, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		return nil, errors.New("invalid cursor")
+	}
 	if err != nil {
 		return nil, err
 	}
-	stats, err := s.logStore.Stats(ctx, p.WorkspaceID)
-	if err != nil {
-		return nil, err
-	}
-	res.Stats = stats
+
 	if res.Events == nil {
 		res.Events = []models.SecurityLogEvent{}
 	}
@@ -1508,7 +1558,13 @@ func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw j
 		})
 		if err != nil {
 			log.Printf("mcp: query runtime summary events: %v", err)
-			result = models.LogQueryResult{}
+			result = models.LogQueryResult{Partial: true, Warnings: []string{"unable to query runtime events"}}
+		}
+		resp.Truncated = result.Truncated
+		resp.Partial = result.Partial
+		resp.Warnings = append([]string(nil), result.Warnings...)
+		if resp.Truncated && len(resp.Warnings) == 0 {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("runtime summary reflects the newest %d events", maxLogQueryLimit))
 		}
 		resp.TotalEvents = result.Total
 		type mitreKey struct {
@@ -1572,6 +1628,7 @@ func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw j
 
 func (s *Server) queryRuntimeEvents(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
+		Cursor   string `json:"cursor"`
 		HostID   string `json:"host_id"`
 		Kind     string `json:"kind"`
 		Severity string `json:"severity"`
@@ -1597,6 +1654,7 @@ func (s *Server) queryRuntimeEvents(ctx context.Context, p *auth.Principal, raw 
 		query = strings.TrimSpace(args.Q)
 	}
 	q := models.LogQuery{
+		Cursor:   args.Cursor,
 		HostID:   strings.TrimSpace(args.HostID),
 		Source:   "ebpf",
 		Category: strings.TrimSpace(args.Kind),
@@ -1633,6 +1691,9 @@ func (s *Server) queryRuntimeEvents(ctx context.Context, p *auth.Principal, raw 
 	}
 
 	result, err := s.logStore.Query(ctx, p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		return nil, errors.New("invalid cursor")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1648,11 +1709,30 @@ func (s *Server) queryRuntimeEvents(ctx context.Context, p *auth.Principal, raw 
 			events = append(events, event)
 		}
 	}
-	total := result.Total
-	if ruleID != "" {
-		total = matched
+	resp := models.RuntimeEventsResponse{
+		Events:        events,
+		Total:         result.Total,
+		MatchedCount:  result.MatchedCount,
+		ReturnedCount: len(events),
+		ScannedCount:  result.ScannedCount,
+		Partial:       result.Partial,
+		Truncated:     result.Truncated,
+		Warnings:      result.Warnings,
+		NextCursor:    result.NextCursor,
+		Stats:         result.Stats,
 	}
-	return models.RuntimeEventsResponse{Events: events, Total: total, Stats: result.Stats}, nil
+	if ruleID != "" {
+		resp.Total = matched
+		resp.MatchedCount = matched
+		resp.Truncated = resp.Truncated || matched > limit
+		if !resp.Truncated {
+			resp.NextCursor = ""
+		} else if len(events) > 0 {
+			last := events[len(events)-1]
+			resp.NextCursor = logstore.EncodeCursor(last.Timestamp, last.ID)
+		}
+	}
+	return resp, nil
 }
 
 func addSeverityCount(counts *models.SeverityCounts, severity models.Severity) {

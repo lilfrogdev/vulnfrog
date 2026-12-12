@@ -510,6 +510,31 @@ var migrations = []migration{
 			`CREATE UNIQUE INDEX IF NOT EXISTS ux_analysis_jobs_ws_host ON analysis_jobs(workspace_id, host_id)`,
 		},
 	},
+	{
+		version: 13,
+		statements: []string{
+			`ALTER TABLE hosts ADD COLUMN agent_uptime_seconds INTEGER NOT NULL DEFAULT 0`,
+			`CREATE TABLE IF NOT EXISTS delivery_outbox (
+				id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+				kind TEXT NOT NULL,
+				dedupe_key TEXT NOT NULL DEFAULT '',
+				payload_json TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'pending',
+				attempts INTEGER NOT NULL DEFAULT 0,
+				max_attempts INTEGER NOT NULL DEFAULT 5,
+				next_attempt_at TEXT NOT NULL,
+				lease_until TEXT,
+				last_error TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				delivered_at TEXT
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS ux_delivery_outbox_dedupe ON delivery_outbox(workspace_id, kind, dedupe_key) WHERE dedupe_key <> ''`,
+			`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ready ON delivery_outbox(status, next_attempt_at, lease_until, created_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_status ON delivery_outbox(workspace_id, status, updated_at DESC)`,
+		},
+	},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

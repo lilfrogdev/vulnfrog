@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,6 +48,10 @@ type HealthResponse struct {
 	OIDCEnabled      bool   `json:"oidc_enabled,omitempty"`
 	OIDCDisplayName  string `json:"oidc_display_name,omitempty"`
 	TLSMode          string `json:"tls_mode,omitempty"`
+	OutboxPending    int    `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter int    `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending int    `json:"log_upload_pending,omitempty"`
+	LogUploadFailed  int    `json:"log_upload_failed,omitempty"`
 }
 
 type HostDetailResponse struct {
@@ -207,6 +212,7 @@ type hubClient struct {
 	tokenExpiresAt time.Time
 	workspace      string
 	configPath     string
+	tokensDirty    bool
 	onTokenRefresh func(access, refresh string, expiresAt time.Time) error
 	httpClient     *http.Client
 	mu             sync.Mutex
@@ -257,14 +263,7 @@ func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.C
 	}
 	if configPath != "" {
 		c.onTokenRefresh = func(access, refresh string, expiresAt time.Time) error {
-			latest, err := loadConfigFile(configPath)
-			if err != nil {
-				return err
-			}
-			latest.AccessToken = access
-			latest.RefreshToken = refresh
-			latest.TokenExpiresAt = expiresAt.UTC().Format(time.RFC3339)
-			return saveConfigFile(configPath, latest)
+			return saveOAuthTokens(configPath, access, refresh, expiresAt)
 		}
 	}
 	return c
@@ -370,6 +369,7 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 	baseURL := c.baseURL
 	curExpires := c.tokenExpiresAt
 	configPath := c.configPath
+	dirty := c.tokensDirty
 	c.mu.Unlock()
 
 	if strings.TrimSpace(oldRefresh) == "" {
@@ -378,9 +378,12 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 
 	refresh := func() error {
 		refreshTokenToUse := oldRefresh
-		if configPath != "" {
-			if diskCfg, err := loadConfigFile(configPath); err == nil &&
-				(diskCfg.ServerURL == "" || diskCfg.ServerURL == baseURL) {
+		if configPath != "" && !dirty {
+			diskCfg, err := loadConfigFile(configPath)
+			if err != nil {
+				return fmt.Errorf("read config %q before refresh: %w", configPath, err)
+			}
+			if diskCfg.ServerURL == "" || diskCfg.ServerURL == baseURL {
 				// Always adopt a rotated refresh token so we never reuse a consumed one.
 				if diskCfg.RefreshToken != "" && diskCfg.RefreshToken != oldRefresh {
 					refreshTokenToUse = diskCfg.RefreshToken
@@ -400,6 +403,7 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 					if t, err := time.Parse(time.RFC3339, diskCfg.TokenExpiresAt); err == nil {
 						c.tokenExpiresAt = t.UTC()
 					}
+					c.tokensDirty = false
 					c.mu.Unlock()
 					return nil
 				}
@@ -426,8 +430,7 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 		c.refreshToken = nextRefresh
 		c.tokenExpiresAt = expiresAt
 		c.mu.Unlock()
-		c.persistTokens(access, nextRefresh, expiresAt)
-		return nil
+		return c.persistTokens(access, nextRefresh, expiresAt)
 	}
 
 	if configPath != "" {
@@ -436,23 +439,36 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 	return refresh()
 }
 
-func (c *hubClient) persistTokens(access, refresh string, expiresAt time.Time) {
+var errTokenPersist = errors.New("OAuth token persistence failed")
+
+func (c *hubClient) persistTokens(access, refresh string, expiresAt time.Time) error {
+	var err error
 	if c.onTokenRefresh != nil {
-		// The server already rotated the token; a failed config write must not fail the request.
-		_ = c.onTokenRefresh(access, refresh, expiresAt)
-		return
+		err = c.onTokenRefresh(access, refresh, expiresAt)
+	} else if c.configPath != "" {
+		err = saveOAuthTokens(c.configPath, access, refresh, expiresAt)
 	}
-	if c.configPath == "" {
-		return
-	}
-	latest, err := loadConfigFile(c.configPath)
 	if err != nil {
-		return
+		c.mu.Lock()
+		c.tokensDirty = true
+		c.mu.Unlock()
+		return fmt.Errorf("%w: persist refreshed OAuth tokens to %q: %w (check file and directory permissions, then re-run 'vulnfrog login')", errTokenPersist, c.configPath, err)
+	}
+	c.mu.Lock()
+	c.tokensDirty = false
+	c.mu.Unlock()
+	return nil
+}
+
+func saveOAuthTokens(path, access, refresh string, expiresAt time.Time) error {
+	latest, err := loadConfigFile(path)
+	if err != nil {
+		return err
 	}
 	latest.AccessToken = access
 	latest.RefreshToken = refresh
 	latest.TokenExpiresAt = expiresAt.UTC().Format(time.RFC3339)
-	_ = saveConfigFile(c.configPath, latest)
+	return saveConfigFile(path, latest)
 }
 
 func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
@@ -712,7 +728,7 @@ func (c *hubClient) ComplianceOSCAL(ctx context.Context, tags ...string) ([]byte
 	return c.do(ctx, http.MethodGet, "/api/v1/compliance/oscal.json", params, nil, "application/json")
 }
 
-func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, severity, q, since string, limit int) (models.LogQueryResult, error) {
+func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, severity, q, since string, limit int, cursor ...string) (models.LogQueryResult, error) {
 	var out models.LogQueryResult
 	params := url.Values{}
 	setQueryParam(params, "host_id", hostID)
@@ -723,6 +739,9 @@ func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, sev
 	setQueryParam(params, "since", since)
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
+	}
+	if len(cursor) > 0 {
+		setQueryParam(params, "cursor", cursor[0])
 	}
 	err := c.getJSON(ctx, "/api/v1/logs", params, &out, "")
 	return out, err
@@ -737,7 +756,7 @@ func (c *hubClient) CryptoPosture(ctx context.Context, host string, tags ...stri
 	return out, err
 }
 
-func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, since string, limit int) (models.LogQueryResult, error) {
+func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, since string, limit int, cursor ...string) (models.LogQueryResult, error) {
 	var out models.LogQueryResult
 	params := url.Values{}
 	setQueryParam(params, "action", action)
@@ -746,6 +765,9 @@ func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, sin
 	setQueryParam(params, "since", since)
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
+	}
+	if len(cursor) > 0 {
+		setQueryParam(params, "cursor", cursor[0])
 	}
 	err := c.getJSON(ctx, "/api/v1/audit", params, &out, "")
 	return out, err
@@ -785,7 +807,7 @@ func (c *hubClient) RuntimeSummary(ctx context.Context, hostID string) (models.R
 	return out, err
 }
 
-func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, ruleID, q, since string, limit int) (models.RuntimeEventsResponse, error) {
+func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, ruleID, q, since string, limit int, cursor ...string) (models.RuntimeEventsResponse, error) {
 	var out models.RuntimeEventsResponse
 	params := url.Values{}
 	setQueryParam(params, "host_id", hostID)
@@ -796,6 +818,9 @@ func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, r
 	setQueryParam(params, "since", since)
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
+	}
+	if len(cursor) > 0 {
+		setQueryParam(params, "cursor", cursor[0])
 	}
 	err := c.getJSON(ctx, "/api/v1/runtime/events", params, &out, "")
 	return out, err
@@ -1246,8 +1271,12 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 	authenticated := strings.HasPrefix(path, "/api/v1/")
 	proactiveRefreshed := false
 	if authenticated && c.shouldRefresh() {
-		// Best effort: if refresh fails, fall through and let the request (or a 401 retry) decide.
-		proactiveRefreshed = c.refreshTokens(ctx) == nil
+		// Persistence failures are fatal; other refresh errors fall through to the request.
+		err := c.refreshTokens(ctx)
+		if errors.Is(err, errTokenPersist) {
+			return nil, err
+		}
+		proactiveRefreshed = err == nil
 	}
 
 	data, status, err := c.send(ctx, method, path, params, body, accept)
@@ -1256,7 +1285,9 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 	}
 
 	if status == http.StatusUnauthorized && authenticated && !proactiveRefreshed && c.hasRefreshToken() {
-		if rerr := c.refreshTokens(ctx); rerr == nil {
+		if rerr := c.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
+			return nil, rerr
+		} else if rerr == nil {
 			data, status, err = c.send(ctx, method, path, params, body, accept)
 			if err != nil {
 				return nil, err

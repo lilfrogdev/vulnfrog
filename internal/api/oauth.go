@@ -991,11 +991,14 @@ func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, value
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to any workspace")
 		return
 	}
-	if err := s.store.RevokeOAuthToken(r.Context(), tok.ID, now); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token could not be rotated")
-		return
+	newTok, pair, err := s.generateOAuthTokenPair(tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions, tok.FamilyID, tok.AuthCodeHash)
+	if err == nil {
+		err = s.store.RotateOAuthRefreshToken(r.Context(), tok.ID, newTok, now)
+		if errors.Is(err, store.ErrTokenAlreadyRevoked) || errors.Is(err, store.ErrTokenExpired) || errors.Is(err, store.ErrNotFound) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is expired or revoked")
+			return
+		}
 	}
-	pair, err := s.mintOAuthToken(r.Context(), tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions, tok.FamilyID, tok.AuthCodeHash)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
 		return

@@ -2,13 +2,17 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -65,9 +69,7 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 		Message:     message,
 		Fields:      fields,
 	}
-	if err := s.logStore.Append(ctx, workspaceID, []models.SecurityLogEvent{event}); err != nil {
-		log.Printf("audit: append %s failed: %v", action, err)
-	}
+	s.appendAudit(ctx, event)
 }
 
 // recordSSOAudit appends one OIDC SSO audit event; callers must never pass secrets.
@@ -102,7 +104,7 @@ func (s *Server) recordSSOAudit(ctx context.Context, workspaceID, action, outcom
 		fields["subject"] = subject
 	}
 	if strings.TrimSpace(reason) != "" {
-		fields["reason"] = reason
+		fields["reason"] = collectors.ScrubSecrets(reason)
 	}
 	if provisioned {
 		fields["provisioned"] = "true"
@@ -127,9 +129,95 @@ func (s *Server) recordSSOAudit(ctx context.Context, workspaceID, action, outcom
 		Message:     message,
 		Fields:      fields,
 	}
-	if err := s.logStore.Append(ctx, workspaceID, []models.SecurityLogEvent{event}); err != nil {
-		log.Printf("audit: append %s failed: %v", action, err)
+	s.appendAudit(ctx, event)
+}
+
+type auditOutboxPayload struct {
+	ID        string            `json:"id"`
+	Timestamp time.Time         `json:"timestamp"`
+	Category  string            `json:"category"`
+	Severity  models.Severity   `json:"severity"`
+	Actor     string            `json:"actor"`
+	Process   string            `json:"process"`
+	Message   string            `json:"message"`
+	Fields    map[string]string `json:"fields,omitempty"`
+}
+
+func scrubAuditFields(fields map[string]string) map[string]string {
+	if len(fields) == 0 {
+		return nil
 	}
+	out := make(map[string]string, len(fields))
+	for k, v := range fields {
+		out[k] = collectors.ScrubSecrets(v)
+	}
+	return out
+}
+
+func (s *Server) appendAudit(ctx context.Context, event models.SecurityLogEvent) {
+	event.Message = collectors.ScrubSecrets(event.Message)
+	event.Fields = scrubAuditFields(event.Fields)
+	err := s.logStore.Append(ctx, event.WorkspaceID, []models.SecurityLogEvent{event})
+	if err == nil {
+		return
+	}
+	if s.store == nil {
+		log.Printf("audit: append failed for %s", event.ID)
+		return
+	}
+	lastError := collectors.ScrubSecrets(err.Error())
+	data, err := json.Marshal(auditOutboxPayload{
+		ID:        event.ID,
+		Timestamp: event.Timestamp,
+		Category:  event.Category,
+		Severity:  event.Severity,
+		Actor:     event.Actor,
+		Process:   event.Process,
+		Message:   event.Message,
+		Fields:    event.Fields,
+	})
+	if err == nil {
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, err = s.store.EnqueueDelivery(save, models.DeliveryOutboxItem{
+			WorkspaceID:   event.WorkspaceID,
+			Kind:          models.DeliveryKindAudit,
+			DedupeKey:     "audit:" + event.ID,
+			PayloadJSON:   string(data),
+			Attempts:      1,
+			NextAttemptAt: time.Now().UTC().Add(5 * time.Second),
+			LastError:     lastError,
+		})
+	}
+	if err != nil {
+		log.Printf("audit: enqueue failed for %s", event.ID)
+		return
+	}
+	s.wakeDeliveryOutboxWorkers()
+}
+
+func (s *Server) deliverAuditOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
+	if s.logStore == nil {
+		return errors.New("audit store unavailable")
+	}
+	var p auditOutboxPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+		return err
+	}
+	event := models.SecurityLogEvent{
+		ID:          p.ID,
+		WorkspaceID: item.WorkspaceID,
+		Hostname:    "server",
+		Timestamp:   p.Timestamp,
+		Source:      "audit",
+		Category:    p.Category,
+		Severity:    p.Severity,
+		Actor:       p.Actor,
+		Process:     p.Process,
+		Message:     collectors.ScrubSecrets(p.Message),
+		Fields:      scrubAuditFields(p.Fields),
+	}
+	return s.logStore.Append(ctx, item.WorkspaceID, []models.SecurityLogEvent{event})
 }
 
 func (s *Server) handleQueryAudit(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -144,6 +232,7 @@ func (s *Server) handleQueryAudit(w http.ResponseWriter, r *http.Request, p *aut
 
 	query := r.URL.Query()
 	q := models.LogQuery{
+		Cursor:   query.Get("cursor"),
 		Category: strings.TrimSpace(query.Get("action")),
 		Actor:    strings.TrimSpace(query.Get("actor")),
 		Query:    strings.TrimSpace(query.Get("q")),
@@ -165,6 +254,10 @@ func (s *Server) handleQueryAudit(w http.ResponseWriter, r *http.Request, p *aut
 	q.Limit = limit
 
 	res, err := s.logStore.Query(r.Context(), p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		writeError(w, http.StatusBadRequest, "invalid cursor")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to query audit log")
 		return

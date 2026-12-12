@@ -2,11 +2,22 @@ package logstore
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
+
+var ErrInvalidCursor = errors.New("logstore: invalid cursor")
+
+type UploadBacklogReporter interface {
+	UploadBacklog() (pending int, failed int)
+}
 
 const (
 	DriverParquet    = "parquet"
@@ -71,4 +82,32 @@ func validateWorkspaceID(ws string) error {
 		return fmt.Errorf("logstore: invalid workspace id %q", ws)
 	}
 	return nil
+}
+
+func EncodeCursor(ts time.Time, eventID string) string {
+	raw := fmt.Sprintf("v1:%d:%s", ts.UTC().UnixNano(), eventID)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func ParseCursor(raw string) (time.Time, string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, "", nil
+	}
+	if len(raw) > 1024 {
+		return time.Time{}, "", ErrInvalidCursor
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return time.Time{}, "", ErrInvalidCursor
+	}
+	parts := strings.SplitN(string(decoded), ":", 3)
+	if len(parts) != 3 || parts[0] != "v1" {
+		return time.Time{}, "", ErrInvalidCursor
+	}
+	ns, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}, "", ErrInvalidCursor
+	}
+	return time.Unix(0, ns).UTC(), parts[2], nil
 }

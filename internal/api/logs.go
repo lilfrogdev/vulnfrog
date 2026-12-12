@@ -15,6 +15,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -162,6 +163,7 @@ func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	query := r.URL.Query()
 	q := models.LogQuery{
+		Cursor:   query.Get("cursor"),
 		HostID:   strings.TrimSpace(query.Get("host_id")),
 		Source:   strings.TrimSpace(query.Get("source")),
 		Category: strings.TrimSpace(query.Get("category")),
@@ -191,6 +193,10 @@ func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth
 	}
 
 	res, err := s.logStore.Query(r.Context(), p.WorkspaceID, q)
+	if errors.Is(err, logstore.ErrInvalidCursor) {
+		writeError(w, http.StatusBadRequest, "invalid cursor")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to query logs")
 		return

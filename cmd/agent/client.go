@@ -160,8 +160,9 @@ type PairPollResponse struct {
 }
 
 type HeartbeatRequest struct {
-	AgentVersion  string `json:"agent_version"`
-	UptimeSeconds int64  `json:"uptime_seconds"`
+	AgentVersion       string `json:"agent_version"`
+	UptimeSeconds      int64  `json:"uptime_seconds,omitempty"`
+	AgentUptimeSeconds int64  `json:"agent_uptime_seconds,omitempty"`
 }
 
 type HeartbeatResponse struct {

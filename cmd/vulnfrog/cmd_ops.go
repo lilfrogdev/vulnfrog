@@ -218,13 +218,14 @@ func (a *cliApp) cmdLogs(args []string, g globalFlags) int {
 	severity := p.fs.String("severity", "", "filter by severity")
 	q := p.fs.String("q", "", "free-text search")
 	since := p.fs.String("since", "", "time window (e.g. 24h, 7d, RFC3339)")
+	cursor := p.fs.String("cursor", "", "continue from a previous page")
 	limit := p.fs.Int("limit", 50, "maximum events")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog logs [--host h] [--source s] [--category c] [--severity sev] [--q text] [--since dur] [--limit n]")
+		return a.errf("usage: vulnfrog logs [--host h] [--source s] [--category c] [--severity sev] [--q text] [--since dur] [--limit n] [--cursor token]")
 	}
 
 	c, _, err := a.client(g)
@@ -239,7 +240,7 @@ func (a *cliApp) cmdLogs(args []string, g globalFlags) int {
 			return a.errf("resolve host: %v", err)
 		}
 	}
-	res, err := c.QueryLogs(ctx, hostID, *source, *category, *severity, *q, *since, *limit)
+	res, err := c.QueryLogs(ctx, hostID, *source, *category, *severity, *q, *since, *limit, *cursor)
 	if err != nil {
 		return a.errf("query logs: %v", err)
 	}
@@ -250,6 +251,7 @@ func (a *cliApp) cmdLogs(args []string, g globalFlags) int {
 		return 0
 	}
 
+	a.warnLogSearch("log search", res.Partial, res.Truncated, res.Warnings, res.NextCursor)
 	rows := make([][]string, 0, len(res.Events))
 	for _, e := range res.Events {
 		actor := e.Actor
@@ -395,13 +397,14 @@ func (a *cliApp) cmdRuntime(args []string, g globalFlags) int {
 	rule := p.fs.String("rule", "", "filter by rule ID")
 	q := p.fs.String("q", "", "free-text search")
 	since := p.fs.String("since", "", "time window (e.g. 24h, 7d, RFC3339)")
+	cursor := p.fs.String("cursor", "", "continue from a previous page")
 	limit := p.fs.Int("limit", 50, "maximum events")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog runtime [--host h] [--kind k] [--severity sev] [--rule id] [--q text] [--since dur] [--limit n]")
+		return a.errf("usage: vulnfrog runtime [--host h] [--kind k] [--severity sev] [--rule id] [--q text] [--since dur] [--limit n] [--cursor token]")
 	}
 
 	c, _, err := a.client(g)
@@ -420,7 +423,7 @@ func (a *cliApp) cmdRuntime(args []string, g globalFlags) int {
 	if err != nil {
 		return a.errf("runtime summary: %v", err)
 	}
-	events, err := c.RuntimeEvents(ctx, hostID, *kind, *severity, *rule, *q, *since, *limit)
+	events, err := c.RuntimeEvents(ctx, hostID, *kind, *severity, *rule, *q, *since, *limit, *cursor)
 	if err != nil {
 		return a.errf("runtime events: %v", err)
 	}
@@ -431,6 +434,8 @@ func (a *cliApp) cmdRuntime(args []string, g globalFlags) int {
 		return 0
 	}
 
+	a.warnLogSearch("runtime summary", summary.Partial, summary.Truncated, summary.Warnings, "")
+	a.warnLogSearch("runtime events", events.Partial, events.Truncated, events.Warnings, events.NextCursor)
 	m := summary.SeverityCounts
 	fmt.Fprintf(a.stdout, "Active Sensors: %d/%d  Log Driver: %s  Total Events: %d  Detections: crit=%d high=%d med=%d low=%d\n",
 		summary.ActiveSensors, summary.TotalHosts, summary.LogDriver, summary.TotalEvents,
@@ -502,6 +507,19 @@ func (a *cliApp) cmdRuntime(args []string, g globalFlags) int {
 	writeTable(a.stdout, []string{"TIME", "HOST", "KIND", "SEV", "MITRE", "RULE", "PROCESS", "DETAIL"}, rows)
 	fmt.Fprintf(a.stdout, "Showing %d/%d events (driver=%s)\n", len(events.Events), events.Total, events.Stats.Driver)
 	return 0
+}
+
+func (a *cliApp) warnLogSearch(label string, partial, truncated bool, warnings []string, cursor string) {
+	if !partial && !truncated && len(warnings) == 0 {
+		return
+	}
+	fmt.Fprintf(a.stderr, "WARNING: %s (partial=%t, truncated=%t)\n", label, partial, truncated)
+	for _, warning := range warnings {
+		fmt.Fprintln(a.stderr, warning)
+	}
+	if cursor != "" {
+		fmt.Fprintf(a.stderr, "Next cursor: %s\n", cursor)
+	}
 }
 
 func opsRuntimeDetail(ev models.RuntimeEvent) string {

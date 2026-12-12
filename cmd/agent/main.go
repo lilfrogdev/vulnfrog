@@ -14,8 +14,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
@@ -676,75 +679,49 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 
 func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
-	start := time.Now()
-	logsState := "disabled"
-	if cfg.LogsEnabled {
-		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
-	}
 	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled, CanaryPaths: cfg.CanaryPaths})
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
 	}
 	defer func() { _ = sensor.Stop() }()
+	return runDaemonWithClient(ctx, cfg, client, sensor)
+}
+
+var (
+	hostUptimeFn            = readHostUptimeSeconds
+	collectFactsFn          = collectFacts
+	maxTelemetryBatchBytes  = 512 << 10
+	maxTelemetryBatchEvents = 500
+	telemetryDroppedLogs    atomic.Int64
+)
+
+func readHostUptimeSeconds() int64 {
+	data, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	return collectors.ParseProcUptime(string(data))
+}
+
+func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Client, sensor *ebpf.Sensor) int {
+	agentStartedAt := time.Now()
+	logsState := "disabled"
+	if cfg.LogsEnabled {
+		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
+	}
 	sensorStatus := sensor.Status()
 	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s, ebpf %s)", version.Version, cfg.ServerURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState, sensorStatus.Mode)
 	if sensorStatus.Enabled && !sensorStatus.Active {
 		log.Printf("ebpf sensor inactive: %s", sensorStatus.Reason)
 	}
 
-	var lastFullScan time.Time
-	lastPkgFingerprint := ""
-
-	// Startup scans always run full inventory.
-	if resp, err := scanAndSubmit(ctx, cfg, client, models.SnapshotModeFull, sensor); err != nil {
-		log.Printf("initial snapshot: %v", err)
-	} else {
-		if snapshotAcceptedAsync(resp) {
-			log.Printf("initial snapshot %s accepted (analysis pending)", resp.SnapshotID)
-		} else {
-			log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
-		}
-		lastFullScan = time.Now()
-		lastPkgFingerprint = collectors.PackageDBFingerprint(nil)
-	}
-
-	heartbeatTicker := time.NewTicker(cfg.Heartbeat)
-	defer heartbeatTicker.Stop()
-	scanTicker := time.NewTicker(cfg.Interval)
-	defer scanTicker.Stop()
-
-	var logsCh <-chan time.Time
-	logOpts := collectors.LogCollectorOptions{
-		CursorPath:       cfg.LogCursorFile,
-		JournaldFallback: true,
-	}
-	if cfg.LogsEnabled {
-		logsTicker := time.NewTicker(cfg.LogsInterval)
-		defer logsTicker.Stop()
-		logsCh = logsTicker.C
-	}
-
-	var runtimeCh <-chan time.Time
-	if cfg.EBPFEnabled && sensor.Status().Active {
-		runtimeTicker := time.NewTicker(cfg.RuntimeInterval)
-		defer runtimeTicker.Stop()
-		runtimeCh = runtimeTicker.C
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			log.Printf("shutting down")
-			if cfg.EBPFEnabled && sensor.Status().Active {
-				flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_ = shipRuntimeEvents(flushCtx, sensor, client)
-			}
-			return 0
-		case <-heartbeatTicker.C:
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		runTicks(ctx, cfg.Heartbeat, func() {
 			req := HeartbeatRequest{
-				AgentVersion:  version.Version,
-				UptimeSeconds: int64(time.Since(start).Seconds()),
+				AgentVersion:       version.Version,
+				UptimeSeconds:      hostUptimeFn(),
+				AgentUptimeSeconds: int64(time.Since(agentStartedAt).Seconds()),
 			}
 			if err := withRetry(ctx, func() error {
 				_, err := client.Heartbeat(ctx, req)
@@ -752,7 +729,12 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 			}); err != nil {
 				log.Printf("heartbeat: %v", err)
 			}
-		case <-scanTicker.C:
+		})
+	})
+	wg.Go(func() {
+		var lastFullScan time.Time
+		var lastPkgFingerprint string
+		scan := func() {
 			now := time.Now()
 			currHash := collectors.PackageDBFingerprint(nil)
 			mode := models.SnapshotModeFast
@@ -772,14 +754,52 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 				}
 				lastPkgFingerprint = currHash
 			}
-		case <-logsCh:
-			if err := collectAndShipLogs(ctx, cfg, client, logOpts); err != nil {
-				log.Printf("logs: %v", err)
+		}
+		scan()
+		runTicks(ctx, cfg.Interval, scan)
+	})
+	if cfg.LogsEnabled {
+		wg.Go(func() {
+			opts := collectors.LogCollectorOptions{CursorPath: cfg.LogCursorFile, JournaldFallback: true}
+			runTicks(ctx, cfg.LogsInterval, func() {
+				if err := collectAndShipLogs(ctx, cfg, client, opts); err != nil {
+					log.Printf("logs: %v", err)
+				}
+			})
+		})
+	}
+	if cfg.EBPFEnabled && sensorStatus.Active {
+		wg.Go(func() {
+			runTicks(ctx, cfg.RuntimeInterval, func() {
+				if err := shipRuntimeEvents(ctx, sensor, client); err != nil {
+					log.Printf("runtime events: %v", err)
+				}
+			})
+			flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := shipRuntimeEvents(flushCtx, sensor, client); err != nil {
+				log.Printf("runtime flush: %v", err)
 			}
-		case <-runtimeCh:
-			if err := shipRuntimeEvents(ctx, sensor, client); err != nil {
-				log.Printf("runtime events: %v", err)
-			}
+		})
+	}
+	wg.Wait()
+	log.Printf("shutting down")
+	return 0
+}
+
+func runTicks(ctx context.Context, interval time.Duration, fn func()) {
+	if interval <= 0 {
+		<-ctx.Done()
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fn()
 		}
 	}
 }
@@ -794,13 +814,7 @@ func collectAndShipLogs(ctx context.Context, cfg config.AgentConfig, client *Cli
 	if err != nil {
 		return err
 	}
-	if len(res.Events) == 0 {
-		return collectors.SaveLogCursor(opts.CursorPath, res.Cursor)
-	}
-	if err := withRetry(ctx, func() error {
-		_, err := client.SubmitLogs(ctx, LogsRequest{Events: res.Events})
-		return err
-	}); err != nil {
+	if err := shipLogEvents(ctx, client, res.Events); err != nil {
 		return err
 	}
 	return collectors.SaveLogCursor(opts.CursorPath, res.Cursor)
@@ -949,7 +963,7 @@ func removePendingPairing(path string) {
 }
 
 func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string, sensor *ebpf.Sensor) (SnapshotResponse, error) {
-	facts := collectFacts(ctx, cfg, mode, sensor)
+	facts := collectFactsFn(ctx, cfg, mode, sensor)
 	var resp SnapshotResponse
 	err := withRetry(ctx, func() error {
 		result, err := client.SubmitSnapshot(ctx, SnapshotRequest{
@@ -1003,30 +1017,130 @@ func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sens
 	return collectors.CollectAll(ctx, opts)
 }
 
-const runtimeBatchSize = 500
+func shipLogEvents(ctx context.Context, client *Client, events []models.SecurityLogEvent) error {
+	drop := func(n int64) {
+		total := telemetryDroppedLogs.Add(n)
+		log.Printf("logs: dropped %d oversized or rejected event(s) (total dropped=%d)", n, total)
+	}
+	batches := partitionTelemetryBatches(ctx, events, func(e *models.SecurityLogEvent) bool {
+		if len(e.Fields) > 0 {
+			e.Fields = nil
+			return true
+		}
+		return shortenTelemetry(&e.Message, &e.Actor, &e.Process, &e.Category, &e.Source)
+	}, drop)
+	_, err := shipTelemetry(ctx, batches, func(batch []models.SecurityLogEvent) error {
+		_, err := client.SubmitLogs(ctx, LogsRequest{Events: batch})
+		return err
+	}, drop)
+	return err
+}
 
 func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client) error {
-	events := sensor.DrainEvents()
-	if len(events) == 0 {
-		return nil
-	}
-	for start := 0; start < len(events); start += runtimeBatchSize {
-		end := start + runtimeBatchSize
-		if end > len(events) {
-			end = len(events)
+	batches := partitionTelemetryBatches(ctx, sensor.DrainEvents(), func(e *models.RuntimeEvent) bool {
+		return shortenTelemetry(&e.Args, &e.Exe, &e.FilePath)
+	}, sensor.RecordDeliveryDropped)
+	remaining, err := shipTelemetry(ctx, batches, func(batch []models.RuntimeEvent) error {
+		_, err := client.SubmitRuntimeEvents(ctx, RuntimeRequest{Events: batch})
+		return err
+	}, sensor.RecordDeliveryDropped)
+	for _, batch := range remaining {
+		for _, event := range batch {
+			sensor.Enqueue(event)
 		}
-		batch := events[start:end]
-		if err := withRetry(ctx, func() error {
-			_, err := client.SubmitRuntimeEvents(ctx, RuntimeRequest{Events: batch})
-			return err
-		}); err != nil {
-			for _, evt := range events[start:] {
-				sensor.Enqueue(evt)
+	}
+	return err
+}
+
+func shortenTelemetry(fields ...*string) bool {
+	longest := fields[0]
+	for _, field := range fields[1:] {
+		if len(*field) > len(*longest) {
+			longest = field
+		}
+	}
+	if *longest == "" {
+		return false
+	}
+	n := len(*longest) / 2
+	for n > 0 && !utf8.RuneStart((*longest)[n]) {
+		n--
+	}
+	*longest = (*longest)[:n]
+	return true
+}
+
+func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink func(*T) bool, drop func(int64)) [][]T {
+	const wrapper = len(`{"events":[]}`)
+	var batches [][]T
+	var batch []T
+	size := wrapper
+	for i, event := range events {
+		if ctx.Err() != nil {
+			if len(batch) > 0 {
+				batches = append(batches, batch)
 			}
-			return err
+			return append(batches, events[i:])
+		}
+		raw, err := json.Marshal(event)
+		for err == nil && wrapper+len(raw) > maxTelemetryBatchBytes && shrink(&event) {
+			raw, err = json.Marshal(event)
+		}
+		if err != nil || wrapper+len(raw) > maxTelemetryBatchBytes {
+			log.Printf("dropping oversized or invalid %T", event)
+			drop(1)
+			continue
+		}
+		if len(batch) > 0 && (len(batch) >= maxTelemetryBatchEvents || size+1+len(raw) > maxTelemetryBatchBytes) {
+			batches = append(batches, batch)
+			batch = nil
+			size = wrapper
+		}
+		if len(batch) > 0 {
+			size++
+		}
+		batch = append(batch, event)
+		size += len(raw)
+	}
+	if len(batch) > 0 {
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
+func shipTelemetry[T any](ctx context.Context, batches [][]T, post func([]T) error, drop func(int64)) ([][]T, error) {
+	for i, batch := range batches {
+		if ctx.Err() != nil {
+			return batches[i:], ctx.Err()
+		}
+		err := withRetry(ctx, func() error { return post(batch) })
+		if err == nil {
+			continue
+		}
+		var status *apiStatusError
+		if !errors.As(err, &status) {
+			return batches[i:], err
+		}
+		switch status.StatusCode {
+		case http.StatusRequestEntityTooLarge:
+			if len(batch) > 1 {
+				mid := len(batch) / 2
+				pending, err := shipTelemetry(ctx, [][]T{batch[:mid], batch[mid:]}, post, drop)
+				if err != nil {
+					return append(pending, batches[i+1:]...), err
+				}
+				continue
+			}
+			log.Printf("dropping %d oversized %T event: HTTP %d", len(batch), batch[0], status.StatusCode)
+			drop(int64(len(batch)))
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+			log.Printf("dropping %d %T events: HTTP %d", len(batch), batch[0], status.StatusCode)
+			drop(int64(len(batch)))
+		default:
+			return batches[i:], err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func enrollRequest(host models.HostMetadata, enrollmentToken string, tags map[string]string) EnrollRequest {

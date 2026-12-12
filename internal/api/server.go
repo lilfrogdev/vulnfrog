@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -30,6 +31,11 @@ const (
 )
 
 type Options struct {
+	DisableOutboxWorkers    bool
+	OutboxMaxWorkers        int
+	OutboxLeaseDuration     time.Duration
+	OutboxRetryBackoff      time.Duration
+	OutboxPollInterval      time.Duration
 	Store                   store.Store
 	Auth                    *auth.LocalAdminAuth
 	Analyzer                *analyzer.Analyzer
@@ -68,26 +74,32 @@ const (
 )
 
 type Server struct {
-	store              store.Store
-	auth               *auth.LocalAdminAuth
-	analyzer           *analyzer.Analyzer
-	triage             *analyzer.TriageEngine
-	alerts             *alerts.Router
-	logStore           logstore.LogStore
-	baseURL            string
-	agentDownloadURL   string
-	demoMode           bool
-	airgapMode         bool
-	disableOSVNetwork  bool
-	mcpHandler         http.Handler
-	wakeups            *wakeups.Dispatcher
-	behavioral         *ebpf.BehavioralEngine
-	bgCtx              context.Context
-	bgCancel           context.CancelFunc
-	bgWG               sync.WaitGroup
-	rateLimiter        *rateLimiter
-	oidc               *auth.OIDCClient
-	allowHTTPBootstrap bool
+	outboxWakeCh         chan struct{}
+	disableOutboxWorkers bool
+	outboxMaxWorkers     int
+	outboxLeaseDuration  time.Duration
+	outboxRetryBackoff   time.Duration
+	outboxPollInterval   time.Duration
+	store                store.Store
+	auth                 *auth.LocalAdminAuth
+	analyzer             *analyzer.Analyzer
+	triage               *analyzer.TriageEngine
+	alerts               *alerts.Router
+	logStore             logstore.LogStore
+	baseURL              string
+	agentDownloadURL     string
+	demoMode             bool
+	airgapMode           bool
+	disableOSVNetwork    bool
+	mcpHandler           http.Handler
+	wakeups              *wakeups.Dispatcher
+	behavioral           *ebpf.BehavioralEngine
+	bgCtx                context.Context
+	bgCancel             context.CancelFunc
+	bgWG                 sync.WaitGroup
+	rateLimiter          *rateLimiter
+	oidc                 *auth.OIDCClient
+	allowHTTPBootstrap   bool
 
 	osvClient               *analyzer.OSVClient
 	offlineBundlePath       string
@@ -154,23 +166,41 @@ func NewServer(opts Options) *Server {
 	if retryBackoff <= 0 {
 		retryBackoff = 5 * time.Second
 	}
+	if opts.OutboxMaxWorkers <= 0 {
+		opts.OutboxMaxWorkers = 4
+	}
+	if opts.OutboxLeaseDuration <= 0 {
+		opts.OutboxLeaseDuration = time.Minute
+	}
+	if opts.OutboxRetryBackoff <= 0 {
+		opts.OutboxRetryBackoff = 5 * time.Second
+	}
+	if opts.OutboxPollInterval <= 0 {
+		opts.OutboxPollInterval = 5 * time.Second
+	}
 	s := &Server{
-		store:              opts.Store,
-		auth:               opts.Auth,
-		analyzer:           an,
-		triage:             triage,
-		alerts:             opts.Alerts,
-		logStore:           opts.LogStore,
-		baseURL:            opts.BaseURL,
-		agentDownloadURL:   opts.AgentDownloadURL,
-		demoMode:           opts.DemoMode,
-		airgapMode:         opts.AirgapMode,
-		disableOSVNetwork:  opts.DisableOSVNetwork,
-		mcpHandler:         opts.MCPHandler,
-		wakeups:            opts.Wakeups,
-		behavioral:         ebpf.NewBehavioralEngine(),
-		oidc:               opts.OIDC,
-		allowHTTPBootstrap: opts.AllowHTTPBootstrap,
+		outboxWakeCh:         make(chan struct{}, 1),
+		disableOutboxWorkers: opts.DisableOutboxWorkers,
+		outboxMaxWorkers:     min(opts.OutboxMaxWorkers, 100),
+		outboxLeaseDuration:  opts.OutboxLeaseDuration,
+		outboxRetryBackoff:   opts.OutboxRetryBackoff,
+		outboxPollInterval:   opts.OutboxPollInterval,
+		store:                opts.Store,
+		auth:                 opts.Auth,
+		analyzer:             an,
+		triage:               triage,
+		alerts:               opts.Alerts,
+		logStore:             opts.LogStore,
+		baseURL:              opts.BaseURL,
+		agentDownloadURL:     opts.AgentDownloadURL,
+		demoMode:             opts.DemoMode,
+		airgapMode:           opts.AirgapMode,
+		disableOSVNetwork:    opts.DisableOSVNetwork,
+		mcpHandler:           opts.MCPHandler,
+		wakeups:              opts.Wakeups,
+		behavioral:           ebpf.NewBehavioralEngine(),
+		oidc:                 opts.OIDC,
+		allowHTTPBootstrap:   opts.AllowHTTPBootstrap,
 
 		osvClient:               opts.OSVClient,
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
@@ -314,6 +344,84 @@ func (s *Server) currentWakeGen() uint64 {
 	return s.asyncWakeGen
 }
 
+func (s *Server) wakeDeliveryOutboxWorkers() {
+	select {
+	case s.outboxWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) RunDeliveryOutboxLoop(ctx context.Context) {
+	if s.disableOutboxWorkers || s.store == nil {
+		return
+	}
+	ticker := time.NewTicker(s.outboxPollInterval)
+	defer ticker.Stop()
+	for {
+		for ctx.Err() == nil && s.ProcessDeliveryOutboxOnce(ctx) > 0 {
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.outboxWakeCh:
+		}
+	}
+}
+
+func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
+	if s.store == nil || ctx.Err() != nil {
+		return 0
+	}
+	items, err := s.store.ClaimPendingDeliveries(ctx, time.Now().UTC(), s.outboxLeaseDuration, s.outboxMaxWorkers)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("outbox: claim failed: %v", err)
+		}
+		return 0
+	}
+	var wg sync.WaitGroup
+	for _, item := range items {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.processDelivery(ctx, item) }()
+	}
+	wg.Wait()
+	return len(items)
+}
+
+func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutboxItem) {
+	attempt, cancel := context.WithTimeout(ctx, s.outboxLeaseDuration)
+	defer cancel()
+	err := errors.New("delivery handler unavailable")
+	switch item.Kind {
+	case models.DeliveryKindAudit:
+		err = s.deliverAuditOutboxItem(attempt, item)
+	case models.DeliveryKindAlert:
+		if s.alerts != nil {
+			err = s.alerts.DeliverOutboxItem(attempt, item)
+		}
+	case models.DeliveryKindWakeup:
+		if s.wakeups != nil {
+			err = s.wakeups.DeliverOutboxItem(attempt, item)
+		}
+	}
+	now := time.Now().UTC()
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	if err == nil {
+		err = s.store.MarkDeliverySucceeded(save, item.ID, now)
+	} else {
+		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
+		_, err = s.store.MarkDeliveryRetryOrDeadLetter(save, item.ID, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
+	}
+	if err != nil {
+		log.Printf("outbox: update failed for %s: %v", item.ID, err)
+	}
+}
+
 // RunAnalysisRecoveryLoop periodically wakes idle workers to pick up retried or lease-expired jobs.
 func (s *Server) RunAnalysisRecoveryLoop(ctx context.Context) {
 	if s.store == nil || s.disableAnalysisWorkers || ctx.Err() != nil {
@@ -343,6 +451,7 @@ func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, find
 		ctx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
 		defer cancel()
 		s.wakeups.DispatchFindings(ctx, workspaceID, host, copied, baseURL)
+		s.wakeDeliveryOutboxWorkers()
 	}()
 }
 

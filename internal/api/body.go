@@ -94,4 +94,5 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 		cancel()
 	}
 	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
+	s.wakeDeliveryOutboxWorkers()
 }

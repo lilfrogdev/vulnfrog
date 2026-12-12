@@ -14,20 +14,21 @@ func (a *cliApp) cmdAudit(args []string, g globalFlags) int {
 	actor := p.fs.String("actor", "", "filter by actor")
 	q := p.fs.String("q", "", "free-text search")
 	since := p.fs.String("since", "", "time window (e.g. 24h, 7d, RFC3339)")
+	cursor := p.fs.String("cursor", "", "continue from a previous page")
 	limit := p.fs.Int("limit", 50, "maximum events")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog audit [--action a] [--actor who] [--q text] [--since dur] [--limit n]")
+		return a.errf("usage: vulnfrog audit [--action a] [--actor who] [--q text] [--since dur] [--limit n] [--cursor token]")
 	}
 
 	c, _, err := a.client(g)
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	res, err := c.QueryAuditLog(context.Background(), *action, *actor, *q, *since, *limit)
+	res, err := c.QueryAuditLog(context.Background(), *action, *actor, *q, *since, *limit, *cursor)
 	if err != nil {
 		return a.errf("query audit log: %v", err)
 	}
@@ -38,6 +39,7 @@ func (a *cliApp) cmdAudit(args []string, g globalFlags) int {
 		return 0
 	}
 
+	a.warnLogSearch("log search", res.Partial, res.Truncated, res.Warnings, res.NextCursor)
 	rows := make([][]string, 0, len(res.Events))
 	for _, ev := range res.Events {
 		rows = append(rows, []string{

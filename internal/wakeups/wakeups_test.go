@@ -21,7 +21,21 @@ import (
 
 var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
+func (s *fakeStore) GetAgentWakeup(_ context.Context, workspaceID, id string) (*models.AgentWakeup, error) {
+	for _, v := range s.wakeups {
+		if v.ID == id && (v.WorkspaceID == "" || v.WorkspaceID == workspaceID) {
+			return &v, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+func (s *fakeStore) EnqueueDelivery(_ context.Context, item models.DeliveryOutboxItem) (bool, error) {
+	s.outbox = append(s.outbox, item)
+	return true, nil
+}
+
 type fakeStore struct {
+	outbox []models.DeliveryOutboxItem
 	store.Store
 	wakeups   []models.AgentWakeup
 	events    []models.WakeupEvent

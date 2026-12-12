@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
@@ -2010,4 +2011,216 @@ func TestRunFlagRetainProcessArgs(t *testing.T) {
 	if !*sv3.retainArgs {
 		t.Error("scan retainArgs = false after --retain-process-args, want true")
 	}
+}
+
+func TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime(t *testing.T) {
+	origUptime := hostUptimeFn
+	origCollect := collectFactsFn
+	hostUptimeFn = func() int64 { return 90000 }
+
+	snapStarted := make(chan struct{})
+	releaseSnap := make(chan struct{})
+	var snapOnce sync.Once
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		snapOnce.Do(func() { close(snapStarted) })
+		select {
+		case <-releaseSnap:
+		case <-ctx.Done():
+		}
+		return models.SnapshotFacts{SnapshotMode: mode}
+	}
+
+	var hbMu sync.Mutex
+	var heartbeats []HeartbeatRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case snapshotPath:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 95})
+		case "/api/v1/ingest/heartbeat":
+			var req HeartbeatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			hbMu.Lock()
+			heartbeats = append(heartbeats, req)
+			hbMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.Heartbeat = 25 * time.Millisecond
+	cfg.Interval = time.Hour
+	cfg.InventoryInterval = time.Hour
+	cfg.LogsEnabled = false
+	cfg.EBPFEnabled = false
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithClient(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}))
+	}()
+	var releaseOnce sync.Once
+	stopDaemon := func() int {
+		releaseOnce.Do(func() { close(releaseSnap) })
+		cancel()
+		return <-done
+	}
+	t.Cleanup(func() {
+		hostUptimeFn = origUptime
+		collectFactsFn = origCollect
+	})
+
+	select {
+	case <-snapStarted:
+	case <-time.After(3 * time.Second):
+		stopDaemon()
+		t.Fatal("snapshot lane never started")
+	}
+
+	// Heartbeat lane must fire repeatedly while snapshot collection is stalled.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		hbMu.Lock()
+		n := len(heartbeats)
+		hbMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	hbMu.Lock()
+	got := append([]HeartbeatRequest(nil), heartbeats...)
+	hbMu.Unlock()
+
+	if code := stopDaemon(); code != 0 {
+		t.Fatalf("runDaemonWithClient exit = %d, want 0", code)
+	}
+	if len(got) < 2 {
+		t.Fatalf("heartbeats during blocked snapshot = %d, want >= 2", len(got))
+	}
+	if got[0].UptimeSeconds != 90000 || got[0].AgentUptimeSeconds >= 60 {
+		t.Fatalf("heartbeat uptime split wrong: %+v", got[0])
+	}
+}
+
+func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
+	origBytes, origEvents := maxTelemetryBatchBytes, maxTelemetryBatchEvents
+	maxTelemetryBatchBytes = 512
+	maxTelemetryBatchEvents = 3
+	t.Cleanup(func() {
+		maxTelemetryBatchBytes = origBytes
+		maxTelemetryBatchEvents = origEvents
+	})
+
+	t.Run("byte and count partitioning with utf8 safe shrink", func(t *testing.T) {
+		var dropped atomic.Int64
+		bigUTF8 := strings.Repeat("語", 300)
+		events := []models.SecurityLogEvent{
+			{ID: "l1", Message: "a"},
+			{ID: "l2", Message: "b"},
+			{ID: "l3", Message: "c"},
+			{ID: "l4", Message: "d"},
+			{ID: "l5", Message: bigUTF8, Fields: map[string]string{"k": strings.Repeat("v", 200)}},
+			{ID: strings.Repeat("x", 600), Message: "unshrinkable-id"},
+		}
+		batches := partitionTelemetryBatches(context.Background(), events, func(e *models.SecurityLogEvent) bool {
+			if len(e.Fields) > 0 {
+				e.Fields = nil
+				return true
+			}
+			return shortenTelemetry(&e.Message, &e.Actor, &e.Process, &e.Category, &e.Source)
+		}, func(n int64) { dropped.Add(n) })
+
+		if dropped.Load() != 1 {
+			t.Fatalf("dropped = %d, want 1", dropped.Load())
+		}
+		total := 0
+		for _, batch := range batches {
+			if len(batch) > maxTelemetryBatchEvents {
+				t.Fatalf("batch count = %d > %d", len(batch), maxTelemetryBatchEvents)
+			}
+			raw, err := json.Marshal(LogsRequest{Events: batch})
+			if err != nil {
+				t.Fatalf("marshal batch: %v", err)
+			}
+			if len(raw) > maxTelemetryBatchBytes {
+				t.Fatalf("batch bytes = %d > %d", len(raw), maxTelemetryBatchBytes)
+			}
+			for _, ev := range batch {
+				if !utf8.ValidString(ev.Message) {
+					t.Fatalf("truncated message is invalid UTF-8: %q", ev.Message)
+				}
+				total++
+			}
+		}
+		if total != 5 {
+			t.Fatalf("total kept events = %d, want 5", total)
+		}
+	})
+
+	t.Run("413 bisect single-event drop and 400 permanent drop", func(t *testing.T) {
+		var delivered []string
+		var dropped int64
+		batches := [][]models.RuntimeEvent{
+			{{Comm: "ok1"}, {Comm: "poison413"}, {Comm: "ok2"}},
+			{{Comm: "bad400"}},
+		}
+		rem, err := shipTelemetry(context.Background(), batches, func(batch []models.RuntimeEvent) error {
+			if len(batch) > 1 {
+				return &apiStatusError{StatusCode: http.StatusRequestEntityTooLarge, Body: "too large"}
+			}
+			switch batch[0].Comm {
+			case "poison413":
+				return &apiStatusError{StatusCode: http.StatusRequestEntityTooLarge, Body: "still too large"}
+			case "bad400":
+				return &apiStatusError{StatusCode: http.StatusBadRequest, Body: "bad"}
+			default:
+				delivered = append(delivered, batch[0].Comm)
+				return nil
+			}
+		}, func(n int64) { dropped += n })
+		if err != nil || len(rem) != 0 {
+			t.Fatalf("shipTelemetry = (%v, %v), want nil", rem, err)
+		}
+		if dropped != 2 || strings.Join(delivered, ",") != "ok1,ok2" {
+			t.Fatalf("delivered=%v dropped=%d, want [ok1 ok2] and 2", delivered, dropped)
+		}
+	})
+
+	t.Run("partial 500 requeues only unsent runtime batches", func(t *testing.T) {
+		var batchNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if batchNum.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: 3})
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		}))
+		defer srv.Close()
+
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 20})
+		for i := 1; i <= 5; i++ {
+			sensor.Enqueue(models.RuntimeEvent{PID: uint32(i), Comm: "proc"})
+		}
+		client := NewClient(srv.URL, "secret-token", false)
+		if err := shipRuntimeEvents(context.Background(), sensor, client); err == nil {
+			t.Fatal("expected error when batch 2 returns 500")
+		}
+		requeued := sensor.DrainEvents()
+		if len(requeued) != 2 || requeued[0].PID != 4 || requeued[1].PID != 5 {
+			t.Fatalf("requeued = %+v, want only unsent PIDs 4 and 5", requeued)
+		}
+		if st := sensor.Status(); st.DeliveryDropped != 0 {
+			t.Fatalf("transient 500 must not increment DeliveryDropped: %+v", st)
+		}
+	})
 }

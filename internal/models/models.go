@@ -139,27 +139,28 @@ type User struct {
 }
 
 type Host struct {
-	ID               string            `json:"id"`
-	WorkspaceID      string            `json:"workspace_id"`
-	Hostname         string            `json:"hostname"`
-	OS               string            `json:"os"`
-	Distro           string            `json:"distro"`
-	DistroVersion    string            `json:"distro_version"`
-	Kernel           string            `json:"kernel"`
-	Arch             string            `json:"arch"`
-	UptimeSeconds    int64             `json:"uptime_seconds"`
-	IPs              []string          `json:"ips"`
-	AgentVersion     string            `json:"agent_version"`
-	AgentTokenHash   string            `json:"-"`
-	Tags             map[string]string `json:"tags,omitempty"`
-	Status           HostStatus        `json:"status"`
-	PostureScore     int               `json:"posture_score"`
-	FindingCounts    SeverityCounts    `json:"finding_counts"`
-	LatestSnapshotID string            `json:"latest_snapshot_id,omitempty"`
-	Revision         int64             `json:"revision"`
-	LastHeartbeatAt  time.Time         `json:"last_heartbeat_at"`
-	LastSnapshotAt   *time.Time        `json:"last_snapshot_at,omitempty"`
-	CreatedAt        time.Time         `json:"created_at"`
+	ID                 string            `json:"id"`
+	WorkspaceID        string            `json:"workspace_id"`
+	Hostname           string            `json:"hostname"`
+	OS                 string            `json:"os"`
+	Distro             string            `json:"distro"`
+	DistroVersion      string            `json:"distro_version"`
+	Kernel             string            `json:"kernel"`
+	Arch               string            `json:"arch"`
+	UptimeSeconds      int64             `json:"uptime_seconds"`
+	AgentUptimeSeconds int64             `json:"agent_uptime_seconds,omitempty"`
+	IPs                []string          `json:"ips"`
+	AgentVersion       string            `json:"agent_version"`
+	AgentTokenHash     string            `json:"-"`
+	Tags               map[string]string `json:"tags,omitempty"`
+	Status             HostStatus        `json:"status"`
+	PostureScore       int               `json:"posture_score"`
+	FindingCounts      SeverityCounts    `json:"finding_counts"`
+	LatestSnapshotID   string            `json:"latest_snapshot_id,omitempty"`
+	Revision           int64             `json:"revision"`
+	LastHeartbeatAt    time.Time         `json:"last_heartbeat_at"`
+	LastSnapshotAt     *time.Time        `json:"last_snapshot_at,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
 }
 
 func (h Host) AwaitingFirstSnapshot() bool {
@@ -1058,6 +1059,7 @@ type LogQuery struct {
 	Since         time.Time `json:"since,omitempty"`
 	Until         time.Time `json:"until,omitempty"`
 	Limit         int       `json:"limit,omitempty"`
+	Cursor        string    `json:"cursor,omitempty"`
 }
 
 type LogStoreStats struct {
@@ -1067,12 +1069,21 @@ type LogStoreStats struct {
 	DiskBytes       int64      `json:"disk_bytes"`
 	OldestTimestamp *time.Time `json:"oldest_timestamp,omitempty"`
 	NewestTimestamp *time.Time `json:"newest_timestamp,omitempty"`
+	PendingUploads  int        `json:"pending_uploads,omitempty"`
+	FailedUploads   int        `json:"failed_uploads,omitempty"`
 }
 
 type LogQueryResult struct {
-	Events []SecurityLogEvent `json:"events"`
-	Total  int                `json:"total"`
-	Stats  LogStoreStats      `json:"stats"`
+	Events        []SecurityLogEvent `json:"events"`
+	Total         int                `json:"total"`
+	ReturnedCount int                `json:"returned_count"`
+	MatchedCount  int                `json:"matched_count"`
+	ScannedCount  int                `json:"scanned_count"`
+	Truncated     bool               `json:"truncated"`
+	Partial       bool               `json:"partial"`
+	NextCursor    string             `json:"next_cursor,omitempty"`
+	Warnings      []string           `json:"warnings,omitempty"`
+	Stats         LogStoreStats      `json:"stats"`
 }
 
 type FIMFileStatus struct {
@@ -1134,16 +1145,17 @@ const (
 )
 
 type RuntimeSensorStatus struct {
-	Enabled        bool      `json:"enabled"`
-	Active         bool      `json:"active"`
-	Mode           string    `json:"mode"`
-	KernelVersion  string    `json:"kernel_version,omitempty"`
-	BTFAvailable   bool      `json:"btf_available"`
-	ProbesAttached []string  `json:"probes_attached,omitempty"`
-	EventsCaptured int64     `json:"events_captured"`
-	EventsDropped  int64     `json:"events_dropped"`
-	Reason         string    `json:"reason,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+	Enabled         bool      `json:"enabled"`
+	Active          bool      `json:"active"`
+	Mode            string    `json:"mode"`
+	KernelVersion   string    `json:"kernel_version,omitempty"`
+	BTFAvailable    bool      `json:"btf_available"`
+	ProbesAttached  []string  `json:"probes_attached,omitempty"`
+	EventsCaptured  int64     `json:"events_captured"`
+	EventsDropped   int64     `json:"events_dropped"`
+	DeliveryDropped int64     `json:"delivery_dropped,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitempty"`
 }
 
 type RuntimeEvent struct {
@@ -1197,12 +1209,22 @@ type RuntimeSummaryResponse struct {
 	MITREBreakdown   []RuntimeMITRECount        `json:"mitre_breakdown"`
 	Hosts            []RuntimeHostSensorSummary `json:"hosts"`
 	RecentDetections []RuntimeEvent             `json:"recent_detections"`
+	Truncated        bool                       `json:"truncated,omitempty"`
+	Partial          bool                       `json:"partial,omitempty"`
+	Warnings         []string                   `json:"warnings,omitempty"`
 }
 
 type RuntimeEventsResponse struct {
-	Events []RuntimeEvent `json:"events"`
-	Total  int            `json:"total"`
-	Stats  LogStoreStats  `json:"stats"`
+	Events        []RuntimeEvent `json:"events"`
+	Total         int            `json:"total"`
+	ReturnedCount int            `json:"returned_count"`
+	MatchedCount  int            `json:"matched_count"`
+	ScannedCount  int            `json:"scanned_count"`
+	Truncated     bool           `json:"truncated"`
+	Partial       bool           `json:"partial"`
+	NextCursor    string         `json:"next_cursor,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
+	Stats         LogStoreStats  `json:"stats"`
 }
 
 type PairingStatus string
@@ -1462,4 +1484,39 @@ type AnalysisJob struct {
 	BaseURL      string     `json:"base_url,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+const (
+	DeliveryKindAlert  = "alert"
+	DeliveryKindWakeup = "wakeup"
+	DeliveryKindAudit  = "audit"
+
+	DeliveryStatusPending    = "pending"
+	DeliveryStatusLeased     = "leased"
+	DeliveryStatusDelivered  = "delivered"
+	DeliveryStatusDeadLetter = "dead_letter"
+)
+
+type DeliveryOutboxItem struct {
+	ID            string     `json:"id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	Kind          string     `json:"kind"`
+	DedupeKey     string     `json:"dedupe_key,omitempty"`
+	PayloadJSON   string     `json:"payload_json"`
+	Status        string     `json:"status"`
+	Attempts      int        `json:"attempts"`
+	MaxAttempts   int        `json:"max_attempts"`
+	NextAttemptAt time.Time  `json:"next_attempt_at"`
+	LeaseUntil    *time.Time `json:"lease_until,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	DeliveredAt   *time.Time `json:"delivered_at,omitempty"`
+}
+
+type DeliveryOutboxStats struct {
+	Pending    int `json:"pending"`
+	Leased     int `json:"leased"`
+	Delivered  int `json:"delivered"`
+	DeadLetter int `json:"dead_letter"`
 }

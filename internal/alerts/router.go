@@ -2,7 +2,10 @@ package alerts
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -169,12 +173,67 @@ func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host mode
 			return nil
 		}
 	}
+	event := r.sendAlert(ctx, ch, host.ID, payload, now)
+	if event.Status == "failed" {
+		data, err := json.Marshal(AlertOutboxPayload{ChannelID: ch.ID, HostID: host.ID, Payload: payload})
+		if err == nil {
+			window := time.Duration(max(1, policy.AlertCooldownMinutes)) * time.Minute
+			key := fmt.Sprintf("alert:%s:%s:%s:%d", ch.ID, payload.Fingerprint, host.ID, now.Truncate(window).Unix())
+			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, err = r.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
+				WorkspaceID:   payload.WorkspaceID,
+				Kind:          models.DeliveryKindAlert,
+				DedupeKey:     key,
+				PayloadJSON:   string(data),
+				Attempts:      1,
+				NextAttemptAt: now.Add(5 * time.Second),
+				LastError:     event.Error,
+			})
+		}
+		if err != nil {
+			log.Printf("alert: enqueue failed for %s", event.ID)
+		}
+	}
+	return &event
+}
+
+type AlertOutboxPayload struct {
+	ChannelID string       `json:"channel_id"`
+	HostID    string       `json:"host_id"`
+	Payload   AlertPayload `json:"payload"`
+}
+
+func (r *Router) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
+	var p AlertOutboxPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+		return err
+	}
+	ch, err := r.st.GetAlertChannel(ctx, item.WorkspaceID, p.ChannelID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ch.Enabled {
+		return nil
+	}
+	p.Payload.WorkspaceID = item.WorkspaceID
+	event := r.sendAlert(ctx, *ch, p.HostID, scrubAlertPayload(p.Payload), r.now())
+	if event.Status == "failed" {
+		return errors.New(event.Error)
+	}
+	return nil
+}
+
+func (r *Router) sendAlert(ctx context.Context, ch models.AlertChannel, hostID string, payload AlertPayload, now time.Time) models.AlertEvent {
 	event := models.AlertEvent{
 		ID:          id.New("alert"),
 		WorkspaceID: payload.WorkspaceID,
 		ChannelID:   ch.ID,
 		ChannelName: ch.Name,
-		HostID:      host.ID,
+		HostID:      hostID,
 		Hostname:    payload.Hostname,
 		Fingerprint: payload.Fingerprint,
 		Severity:    payload.Severity,
@@ -192,7 +251,7 @@ func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host mode
 		event.Status = "sent"
 	}
 	_ = r.st.CreateAlertEvent(ctx, event)
-	return &event
+	return event
 }
 
 func findingAlert(workspaceID string, host models.Host, f models.Finding, baseURL string, sentAt time.Time) AlertPayload {
@@ -232,6 +291,7 @@ func scrubAlertPayload(p AlertPayload) AlertPayload {
 	p.Description = collectors.ScrubSecrets(p.Description)
 	p.Remediation = collectors.ScrubSecrets(p.Remediation)
 	p.RemediationCmd = collectors.ScrubSecrets(p.RemediationCmd)
+	p.URL = secret.SanitizeURLSecrets(p.URL)
 	if p.ToxicFactors != nil {
 		factors := make([]string, len(p.ToxicFactors))
 		for i, factor := range p.ToxicFactors {

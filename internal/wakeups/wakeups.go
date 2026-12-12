@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -430,7 +431,11 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 				}
 			}
 
-			_ = d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, &ev)
+			if err := d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, &ev); err != nil {
+				if err := d.enqueueWakeup(ctx, ev, host, f, baseURL, workspacePrompt); err != nil {
+					log.Printf("wakeup: enqueue failed for %s", ev.ID)
+				}
+			}
 			_ = d.st.CreateWakeupEvent(ctx, ev)
 			events = append(events, ev)
 		}
@@ -514,7 +519,14 @@ func hostLabel(host models.Host, f models.Finding) string {
 }
 
 func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, workspacePrompt string, ev *models.WakeupEvent) error {
-	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, ev.ID, ev.SentAt)
+	return d.deliverWithKey(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, ev.ID, ev)
+}
+
+func (d *Dispatcher) deliverWithKey(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, workspacePrompt, idempotencyKey string, ev *models.WakeupEvent) error {
+	if idempotencyKey == "" {
+		idempotencyKey = ev.ID
+	}
+	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, idempotencyKey, ev.SentAt)
 	if err != nil {
 		ev.Status = statusFailed
 		ev.Error = collectors.ScrubSecrets(err.Error())
@@ -556,6 +568,101 @@ type wakeupMCPPayload struct {
 	URL            string `json:"url,omitempty"`
 	Token          string `json:"token,omitempty"`
 	TokenExpiresAt string `json:"token_expires_at,omitempty"`
+}
+
+type WakeupOutboxPayload struct {
+	WakeupID        string               `json:"wakeup_id"`
+	EventID         string               `json:"event_id"`
+	Trigger         string               `json:"trigger"`
+	BaseURL         string               `json:"base_url"`
+	WorkspacePrompt string               `json:"workspace_prompt"`
+	Host            wakeupHostPayload    `json:"host"`
+	Finding         wakeupFindingPayload `json:"finding"`
+	FirstSeenAt     time.Time            `json:"first_seen_at"`
+}
+
+func (d *Dispatcher) enqueueWakeup(ctx context.Context, ev models.WakeupEvent, h models.Host, f models.Finding, baseURL, prompt string) error {
+	scrub := collectors.ScrubSecrets
+	p := WakeupOutboxPayload{
+		WakeupID:        ev.WakeupID,
+		EventID:         ev.ID,
+		Trigger:         ev.TriggerEvent,
+		BaseURL:         secret.SanitizeURLSecrets(baseURL),
+		WorkspacePrompt: scrub(prompt),
+		FirstSeenAt:     f.FirstSeenAt,
+		Host:            wakeupHostPayload{ID: h.ID, Hostname: scrub(hostLabel(h, f)), OS: h.OS, Distro: h.Distro, IPs: h.IPs},
+		Finding: wakeupFindingPayload{
+			ID:             f.ID,
+			Fingerprint:    f.Fingerprint,
+			RuleID:         f.RuleID,
+			Category:       string(f.Category),
+			Severity:       string(f.Severity),
+			Title:          scrub(f.Title),
+			Description:    scrub(f.Description),
+			Remediation:    scrub(f.Remediation),
+			RemediationCmd: scrub(f.RemediationCmd),
+			Controls:       f.Controls,
+			CVEIDs:         f.CVEIDs,
+			KEV:            f.KEV,
+		}}
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err = d.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
+		WorkspaceID:   ev.WorkspaceID,
+		Kind:          models.DeliveryKindWakeup,
+		DedupeKey:     "wakeup:" + ev.WakeupID + ":" + ev.Fingerprint + ":" + ev.ID,
+		PayloadJSON:   string(data),
+		Attempts:      1,
+		NextAttemptAt: ev.SentAt.Add(5 * time.Second),
+		LastError:     ev.Error,
+	})
+	return err
+}
+
+func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
+	var p WakeupOutboxPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+		return err
+	}
+	w, err := d.st.GetAgentWakeup(ctx, item.WorkspaceID, p.WakeupID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !w.Enabled {
+		return nil
+	}
+	h := models.Host{ID: p.Host.ID, Hostname: p.Host.Hostname, OS: p.Host.OS, Distro: p.Host.Distro, IPs: p.Host.IPs}
+	v := p.Finding
+	f := models.Finding{
+		ID:             v.ID,
+		Fingerprint:    v.Fingerprint,
+		RuleID:         v.RuleID,
+		Category:       models.FindingCategory(v.Category),
+		Severity:       models.Severity(v.Severity),
+		Title:          v.Title,
+		Description:    v.Description,
+		Remediation:    v.Remediation,
+		RemediationCmd: v.RemediationCmd,
+		Controls:       v.Controls,
+		CVEIDs:         v.CVEIDs,
+		KEV:            v.KEV,
+		FirstSeenAt:    p.FirstSeenAt,
+	}
+	ev := newWakeupEvent(item.WorkspaceID, *w, h, f, p.Trigger, d.now().UTC())
+	ev.Fingerprint = dedupFingerprint(f.Fingerprint, p.Trigger)
+	err = d.deliverWithKey(ctx, item.WorkspaceID, *w, h, f, p.Trigger, p.BaseURL, p.WorkspacePrompt, p.EventID, &ev)
+	_ = d.st.CreateWakeupEvent(ctx, ev)
+	if err != nil {
+		return errors.New(ev.Error)
+	}
+	return nil
 }
 
 type wakeupHostPayload struct {

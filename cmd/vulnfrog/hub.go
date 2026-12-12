@@ -333,6 +333,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AgentBinaryDir:          cfg.AgentBinaryDir,
 	})
 	go apiSrv.RunAnalysisRecoveryLoop(ctx)
+	outboxCtx, stopOutbox := context.WithCancel(ctx)
+	outboxDone := make(chan struct{})
+	go func() { defer close(outboxDone); apiSrv.RunDeliveryOutboxLoop(outboxCtx) }()
+	defer stopOutbox()
 
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
@@ -346,7 +350,14 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, cfg.TLS.Mode, ls.Driver())
-	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() { _ = apiSrv.WaitBackgroundTimeout(15 * time.Second) }); err != nil {
+	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() {
+		stopOutbox()
+		select {
+		case <-outboxDone:
+		case <-time.After(5 * time.Second):
+		}
+		_ = apiSrv.WaitBackgroundTimeout(15 * time.Second)
+	}); err != nil {
 		log.Printf("serve: %v", err)
 		return 1
 	}

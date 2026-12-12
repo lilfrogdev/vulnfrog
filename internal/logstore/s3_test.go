@@ -1,0 +1,266 @@
+package logstore
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+func newTestS3Config(endpoint string, interval time.Duration) S3Config {
+	return S3Config{
+		ReconcileInterval: interval,
+		Endpoint:          endpoint,
+		Region:            "us-east-1",
+		Bucket:            "vuln-logs",
+		Prefix:            "tenant",
+		AccessKey:         "AKIDTEST",
+		SecretKey:         "SECRETTEST",
+	}
+}
+
+func TestS3ParquetStoreDurableOutboxOutageRestartAndReconcile(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	fail.Store(true)
+	var mu sync.Mutex
+	var uploadedPaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		mu.Lock()
+		uploadedPaths = append(uploadedPaths, r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	st, err := NewS3ParquetStore(dir, newTestS3Config(srv.URL, -1))
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+
+	oldTS := time.Now().UTC().AddDate(0, 0, -10).Truncate(time.Second)
+	ev := models.SecurityLogEvent{
+		ID:        "s3-old-1",
+		HostID:    "h1",
+		Timestamp: oldTS,
+		Source:    "sshd",
+		Message:   "outage event",
+	}
+	if err := st.Append(ctx, "ws_s3", []models.SecurityLogEvent{ev}); err != nil {
+		t.Fatalf("Append during S3 outage should succeed locally: %v", err)
+	}
+
+	pending, failed := st.UploadBacklog()
+	if pending != 1 || failed != 1 {
+		t.Fatalf("UploadBacklog = (%d,%d), want (1,1)", pending, failed)
+	}
+	qres := mustQuery(t, st, "ws_s3", models.LogQuery{})
+	if qres.ReturnedCount != 1 || qres.Stats.PendingUploads != 1 || qres.Stats.FailedUploads != 1 {
+		t.Fatalf("Query during outage = %+v", qres)
+	}
+	if deleted, err := st.Prune(ctx, 1); err != nil || deleted != 0 {
+		t.Fatalf("Prune must protect un-uploaded partition: deleted=%d err=%v", deleted, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen on the same directory to verify manifest durability across restart.
+	st2, err := NewS3ParquetStore(dir, newTestS3Config(srv.URL, -1))
+	if err != nil {
+		t.Fatalf("reopen NewS3ParquetStore: %v", err)
+	}
+	defer st2.Close()
+
+	pending, failed = st2.UploadBacklog()
+	if pending != 1 || failed != 1 {
+		t.Fatalf("post-restart UploadBacklog = (%d,%d), want (1,1)", pending, failed)
+	}
+
+	fail.Store(false)
+	if err := st2.FlushPendingUploads(ctx); err != nil {
+		t.Fatalf("FlushPendingUploads: %v", err)
+	}
+	pending, failed = st2.UploadBacklog()
+	if pending != 0 || failed != 0 {
+		t.Fatalf("post-flush UploadBacklog = (%d,%d), want (0,0)", pending, failed)
+	}
+	mu.Lock()
+	gotUploads := len(uploadedPaths)
+	mu.Unlock()
+	if gotUploads != 1 {
+		t.Fatalf("uploaded objects = %d, want 1", gotUploads)
+	}
+	if deleted, err := st2.Prune(ctx, 1); err != nil || deleted != 1 {
+		t.Fatalf("Prune after upload should remove expired partition: deleted=%d err=%v", deleted, err)
+	}
+}
+
+func TestS3ParquetStoreDeterministicDeduplication(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	st, err := NewS3ParquetStore(dir, newTestS3Config(srv.URL, -1))
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	defer st.Close()
+
+	ts := time.Date(2025, 2, 1, 10, 0, 0, 0, time.UTC)
+	e1 := models.SecurityLogEvent{ID: "d1", HostID: "h1", Timestamp: ts, Source: "sshd", Message: "one"}
+	e2 := models.SecurityLogEvent{ID: "d2", HostID: "h1", Timestamp: ts.Add(time.Second), Source: "sshd", Message: "two"}
+	if err := st.Append(ctx, "ws_dedup", []models.SecurityLogEvent{e1, e2}); err != nil {
+		t.Fatalf("first Append: %v", err)
+	}
+	if err := st.Append(ctx, "ws_dedup", []models.SecurityLogEvent{e2, e1}); err != nil {
+		t.Fatalf("second Append: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != got[1] {
+		t.Fatalf("expected identical deterministic object keys, got %v", got)
+	}
+	partDir := filepath.Join(dir, "ws_dedup", "dt=2025-02-01")
+	entries, err := os.ReadDir(partDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("local parquet files = %d, want 1", len(entries))
+	}
+}
+
+func TestS3ParquetStoreMissingFileAndCorruptManifestHandling(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	st, err := NewS3ParquetStore(dir, newTestS3Config(srv.URL, -1))
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	defer st.Close()
+
+	ts := time.Date(2025, 2, 2, 10, 0, 0, 0, time.UTC)
+	if err := st.Append(ctx, "ws_err", []models.SecurityLogEvent{
+		{ID: "m1", HostID: "h1", Timestamp: ts, Source: "sshd", Message: "missing local"},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	// Remove the local Parquet file; flush must fail and keep the manifest rather than dropping it.
+	ms := st.manifests()
+	if len(ms) != 1 {
+		t.Fatalf("manifests = %d, want 1", len(ms))
+	}
+	if err := os.Remove(ms[0].LocalPath); err != nil {
+		t.Fatalf("remove local parquet: %v", err)
+	}
+	fail.Store(false)
+	if err := st.FlushPendingUploads(ctx); err == nil {
+		t.Fatal("FlushPendingUploads must fail when local parquet file is missing")
+	}
+	if pending, failed := st.UploadBacklog(); pending != 1 || failed != 1 {
+		t.Fatalf("missing local file must retain manifest, backlog = (%d,%d)", pending, failed)
+	}
+
+	// Malformed manifest must be quarantined rather than poisoning Stats or Prune.
+	badManifest := filepath.Join(st.outbox, "corrupt.json")
+	if err := os.WriteFile(badManifest, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt manifest: %v", err)
+	}
+	if _, err := st.Stats(ctx, "ws_err"); err != nil {
+		t.Fatalf("Stats failed on corrupt manifest: %v", err)
+	}
+	if _, err := os.Stat(badManifest + ".corrupt"); err != nil {
+		t.Fatalf("corrupt manifest not quarantined: %v", err)
+	}
+	if _, err := st.Prune(ctx, 1); err != nil {
+		t.Fatalf("Prune failed after quarantine: %v", err)
+	}
+}
+
+func TestS3ParquetStoreBackgroundReconcilerAndClose(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	st, err := NewS3ParquetStore(t.TempDir(), newTestS3Config(srv.URL, 20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	if err := st.Append(ctx, "ws_bg", []models.SecurityLogEvent{
+		{ID: "bg1", HostID: "h1", Timestamp: time.Now().UTC(), Source: "sshd", Message: "retry me"},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	// Make the queued manifest immediately due so the background ticker drains it quickly.
+	ms := st.manifests()
+	if len(ms) != 1 {
+		t.Fatalf("manifests = %d, want 1", len(ms))
+	}
+	ms[0].NextRetryAt = time.Now().UTC().Add(-time.Second)
+	st.outboxMu.Lock()
+	err = st.saveManifest(ms[0])
+	st.outboxMu.Unlock()
+	if err != nil {
+		t.Fatalf("saveManifest: %v", err)
+	}
+	fail.Store(false)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p, _ := st.UploadBacklog(); p == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if p, f := st.UploadBacklog(); p != 0 || f != 0 {
+		t.Fatalf("background reconciler did not drain backlog: (%d,%d)", p, f)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
