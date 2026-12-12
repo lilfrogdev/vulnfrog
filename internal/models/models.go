@@ -681,6 +681,7 @@ type FleetOverview struct {
 	OnlineHosts           int            `json:"online_hosts"`
 	OfflineHosts          int            `json:"offline_hosts"`
 	AwaitingFirstSnapshot int            `json:"awaiting_first_snapshot"`
+	AnalysisPending       int            `json:"analysis_pending,omitempty"`
 	FindingCounts         SeverityCounts `json:"finding_counts"`
 	ExposedPortCount      int            `json:"exposed_port_count"`
 	ToxicComboCount       int            `json:"toxic_combo_count"`

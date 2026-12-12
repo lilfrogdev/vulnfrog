@@ -60,6 +60,11 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	logRetentionDays := p.fs.Int("log-retention-days", 30, "security log and history retention in days (0 = keep forever)")
 	systemd := p.fs.Bool("systemd", false, "local mode: also write vulnfrog-server.service")
 	force := p.fs.Bool("force", false, "overwrite existing files")
+	deploy := p.fs.String("deploy", "", "provision a remote Linux VPS over SSH (user@host)")
+	sshPort := p.fs.Int("ssh-port", 22, "SSH port for --deploy")
+	sshIdentity := p.fs.String("ssh-identity", "", "SSH private key identity file for --deploy")
+	tlsMode := p.fs.String("tls", "", "TLS mode for --deploy: acme, tailscale, caddy, or none")
+	dryRun := p.fs.Bool("dry-run", false, "with --deploy, print the execution plan without running it")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -90,6 +95,34 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	}
 	if opts.AlertSeverity != "" && !models.ValidAlertSeverity(models.Severity(opts.AlertSeverity)) {
 		return a.usagef("invalid --alert-severity %q (use critical, high, medium, or low)", *alertSeverity)
+	}
+	deployTarget := strings.TrimSpace(*deploy)
+	normalizedTLS := strings.ToLower(strings.TrimSpace(*tlsMode))
+	switch normalizedTLS {
+	case "", "acme", "tailscale", "caddy", "none":
+	default:
+		return a.usagef("invalid --tls %q (use acme, tailscale, caddy, or none)", *tlsMode)
+	}
+	if deployTarget == "" {
+		if *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 {
+			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, or --tls")
+		}
+	} else {
+		if opts.Mode != "" {
+			return a.usagef("--deploy cannot be combined with --mode")
+		}
+		deployOpts := deployOptions{
+			Target:           deployTarget,
+			SSHPort:          *sshPort,
+			SSHIdentity:      strings.TrimSpace(*sshIdentity),
+			TLS:              normalizedTLS,
+			Email:            opts.Email,
+			BaseURL:          opts.BaseURL,
+			Listen:           opts.Listen,
+			DryRun:           *dryRun,
+			LogRetentionDays: opts.LogRetentionDays,
+		}
+		return a.cmdSetupDeploy(deployOpts, g)
 	}
 	if !opts.NonInteractive {
 		if err := a.setupWizard(&opts, g); err != nil {

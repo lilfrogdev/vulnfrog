@@ -66,6 +66,10 @@ func (s *Server) requestScheme(r *http.Request) string {
 }
 
 func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
+	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.effectiveBaseURL(r), recalcHost)
+}
+
+func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, baseURL string, recalcHost bool) {
 	if host == nil {
 		return
 	}
@@ -89,5 +93,5 @@ func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string,
 		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.baseURL)
 		cancel()
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, s.effectiveBaseURL(r))
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
 }

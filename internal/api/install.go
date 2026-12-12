@@ -95,10 +95,16 @@ yaml_quote() {
 download() {
     url=$1
     dest=$2
+    try_download "$url" "$dest" || die "unable to download $url"
+}
+
+try_download() {
+    url=$1
+    dest=$2
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dest"
+        curl -fsSL "$url" -o "$dest" 2>/dev/null
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
+        wget -qO "$dest" "$url" 2>/dev/null
     else
         die "curl or wget is required to download the agent"
     fi
@@ -114,8 +120,20 @@ sha256_file() {
     fi
 }
 
+verify_digest() {
+    file=$1
+    expected=$2
+    actual=$(sha256_file "$file")
+    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
+    actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+    if [ "$actual" != "$expected" ]; then
+        die "checksum mismatch for vulnfrog-agent-linux-${ARCH}: expected $expected got $actual"
+    fi
+}
+
 verify_checksum() {
     file=$1
+    checksums_url=${2:-$CHECKSUMS_URL}
     if [ "$SKIP_CHECKSUM" -eq 1 ]; then
         return 0
     fi
@@ -123,20 +141,15 @@ verify_checksum() {
         expected=$SHA256
     else
         CHECKSUM_TMP=$(mktemp)
-        download "$CHECKSUMS_URL" "$CHECKSUM_TMP" || die "unable to download checksums from $CHECKSUMS_URL"
+        download "$checksums_url" "$CHECKSUM_TMP" || die "unable to download checksums from $checksums_url"
         expected=$(awk -v f="vulnfrog-agent-linux-${ARCH}" '$2 == f || $2 == ("*" f) {print $1; exit}' "$CHECKSUM_TMP")
         rm -f "$CHECKSUM_TMP"
         CHECKSUM_TMP=""
         if [ -z "$expected" ]; then
-            die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $CHECKSUMS_URL"
+            die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $checksums_url"
         fi
     fi
-    actual=$(sha256_file "$file")
-    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
-    actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
-    if [ "$actual" != "$expected" ]; then
-        die "checksum mismatch for vulnfrog-agent-linux-${ARCH}: expected $expected got $actual"
-    fi
+    verify_digest "$file" "$expected"
 }
 
 usage() {
@@ -151,12 +164,17 @@ Usage:
 Modes:
   --pair                      Zero-secret pairing: runs "vulnfrog-agent pair" and
                               waits for an operator to approve the PAIR-XXXX code
-                              in the server before the service starts.
+                              in the server before the service starts. With systemd
+                              this runs non-blocking and exits once approval is pending.
   VULNFROG_ENROLL_TOKEN=...   Enrollment token from the server, passed via env
                               (preferred; never written to agent.yaml).
   --enroll-stdin              Read the enrollment token from stdin.
   --enroll <token>            Legacy token flag; warns because the token leaks
                               into process listings and shell history.
+
+Downloads:
+  The installer first tries <server>/agent/ and transparently falls back to
+  the GitHub release download base when the self-hosted binary is unavailable.
 
 Options:
   --server <url>              Server base URL (default: @SERVER_URL@)
@@ -192,6 +210,7 @@ FIM_BLOCK=""
 CANARY_BLOCK=""
 SHA256=""
 CHECKSUMS_URL=""
+CHECKSUMS_URL_SET=0
 SKIP_CHECKSUM=0
 INTERVAL="5m"
 INVENTORY_INTERVAL="60m"
@@ -251,6 +270,7 @@ while [ $# -gt 0 ]; do
         --checksums-url)
             [ $# -ge 2 ] || die "--checksums-url requires a URL"
             CHECKSUMS_URL=$2
+            CHECKSUMS_URL_SET=1
             shift 2
             ;;
         --skip-checksum)
@@ -355,11 +375,42 @@ install -d -m 0750 "$STATE_DIR"
 
 if [ ! -x "$BIN" ]; then
     TMP_FILE=$(mktemp)
-    download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE"
-    if [ ! -s "$TMP_FILE" ]; then
-        die "downloaded agent binary is empty"
+    SELF_HOSTED_AGENT=0
+    if try_download "${SERVER_URL}/agent/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE"; then
+        if [ -s "$TMP_FILE" ]; then
+            SELF_HOSTED_AGENT=1
+        fi
     fi
-    verify_checksum "$TMP_FILE"
+    if [ "$SELF_HOSTED_AGENT" -eq 1 ]; then
+        if [ -n "$SHA256" ]; then
+            verify_digest "$TMP_FILE" "$SHA256"
+        elif [ "$SKIP_CHECKSUM" -eq 1 ]; then
+            :
+        elif [ "$CHECKSUMS_URL_SET" -eq 1 ]; then
+            verify_checksum "$TMP_FILE" "$CHECKSUMS_URL"
+        else
+            SELF_CHECKSUMS_URL="${SERVER_URL}/agent/SHA256SUMS"
+            CHECKSUM_TMP=$(mktemp)
+            if ! try_download "$SELF_CHECKSUMS_URL" "$CHECKSUM_TMP"; then
+                rm -f "$CHECKSUM_TMP"
+                CHECKSUM_TMP=""
+                die "unable to download checksums from $SELF_CHECKSUMS_URL"
+            fi
+            expected=$(awk -v f="vulnfrog-agent-linux-${ARCH}" '$2 == f || $2 == ("*" f) {print $1; exit}' "$CHECKSUM_TMP")
+            rm -f "$CHECKSUM_TMP"
+            CHECKSUM_TMP=""
+            if [ -z "$expected" ]; then
+                die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $SELF_CHECKSUMS_URL"
+            fi
+            verify_digest "$TMP_FILE" "$expected"
+        fi
+    else
+        download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE"
+        if [ ! -s "$TMP_FILE" ]; then
+            die "downloaded agent binary is empty"
+        fi
+        verify_checksum "$TMP_FILE"
+    fi
     install -m 0755 "$TMP_FILE" "$BIN"
     rm -f "$TMP_FILE"
     TMP_FILE=""
@@ -456,7 +507,11 @@ remove_enrollment_token
 
 if [ ! -f "$TOKEN_FILE" ]; then
     if [ "$PAIR_MODE" -eq 1 ]; then
-        "$BIN" pair --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+        if command -v systemctl >/dev/null 2>&1; then
+            "$BIN" pair --non-blocking --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+        else
+            "$BIN" pair --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
+        fi
     elif [ -n "$ENROLL_TOKEN" ]; then
         VULNFROG_ENROLL_TOKEN="$ENROLL_TOKEN" "$BIN" enroll --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
     fi
@@ -465,8 +520,18 @@ if [ ! -f "$TOKEN_FILE" ]; then
     fi
 fi
 
-systemctl daemon-reload
-systemctl enable --now vulnfrog-agent
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable --now vulnfrog-agent
+else
+    printf 'Install complete; systemd not active, run %s run --config %s --state-file %s\n' "$BIN" "$CONFIG_FILE" "$TOKEN_FILE"
+    exit 0
+fi
+
+if [ "$PAIR_MODE" -eq 1 ] && [ -f "${TOKEN_FILE}.pending" ] && [ ! -f "$TOKEN_FILE" ]; then
+    printf 'Vulnfrog agent service started; waiting in background for pairing approval.\n'
+    exit 0
+fi
 
 if [ -f "$TOKEN_FILE" ]; then
     printf 'Vulnfrog agent is enrolled and running.\n'

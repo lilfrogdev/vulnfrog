@@ -128,7 +128,7 @@ func classifyRateLimitTier(r *http.Request) string {
 		path == "/api/v1/ingest/enroll":
 		return "pairing"
 	case path == "/", path == "/api/v1/health", path == "/api/v1/auth/status", path == "/install.sh",
-		strings.HasPrefix(path, "/.well-known/"):
+		strings.HasPrefix(path, "/agent/"), strings.HasPrefix(path, "/.well-known/"):
 		return "public"
 	case path == "/oauth/authorize" && method == http.MethodGet:
 		return "public"

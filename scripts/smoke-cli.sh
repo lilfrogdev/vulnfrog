@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.11.3 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.12.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
 # detection, canary traps, version drift visibility, universal tiered rate limiting, agent self-upgrade,
+# built-in ACME TLS config, the one-command VPS deployer, non-blocking pairing, async snapshot
+# ingest, self-hosted /agent binaries, zero-JS OAuth consent presets,
 # `vulnfrog setup`/`doctor`/`mcp-config`/`completion`/`enroll command`, and installer dry-run).
 set -euo pipefail
 
@@ -21,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.11.3 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.12.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -177,7 +179,17 @@ assert d.get("fips_build") is expected_fips, d
 retention = d.get("log_retention_days")
 assert isinstance(retention, int) and not isinstance(retention, bool), (retention, d)
 assert retention == 30, retention
+assert d.get("tls_mode") == "off", d
 PY
+
+# --- v0.12.0 ACME without domains fails closed at startup -----------------------------------
+TLS_BAD_LOG="${WORK_DIR}/tls-bad.log"
+if VULNFROG_TLS_MODE=acme VULNFROG_SESSION_SECRET=0123456789abcdef0123456789abcdef \
+    "$CLI_BIN" serve --db "${WORK_DIR}/tls-bad.db" >"${TLS_BAD_LOG}" 2>&1; then
+    fail "serve accepted acme TLS without VULNFROG_TLS_DOMAINS"
+fi
+grep -Eqi 'domain|tls' "${TLS_BAD_LOG}" \
+    || { cat "${TLS_BAD_LOG}" >&2 || true; fail "serve acme-without-domains failure does not explain the TLS/domain requirement"; }
 
 # --- v0.10.3 OIDC SSO is advertised and stays disabled by default -------------------------
 AUTH_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/auth-status.json" -w '%{http_code}' \
@@ -484,11 +496,11 @@ PY
     esac
 done
 
-# --- v0.11.3 native `vulnfrog mcp` stdio bridge ----------------------------------------------
+# --- v0.12.0 native `vulnfrog mcp` stdio bridge ----------------------------------------------
 MCP_STDIO_OUT="${WORK_DIR}/mcp-stdio.out"
 MCP_STDIO_ERR="${WORK_DIR}/mcp-stdio.err"
 if ! printf '%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.11.3"}}}' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.12.0"}}}' \
     '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
     | "$CLI_BIN" mcp --url "${BASE_URL}" --key "${API_KEY}" >"${MCP_STDIO_OUT}" 2>"${MCP_STDIO_ERR}"; then
@@ -1202,6 +1214,8 @@ REVOKED_HOSTS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}
 INIT_OUT="$("$CLI_BIN" server init --db "${WORK_DIR}/bootstrap.db" --base-url "https://server.example.test" --email "ops@example.test" 2>&1)" || fail "server init failed"
 BOOT_KEY="$(printf '%s\n' "${INIT_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
 [ -n "${BOOT_KEY}" ] || fail "server init did not print a vfk_ key"
+BOOT_ADMIN_PASSWORD="$(printf '%s\n' "${INIT_OUT}" | sed -n 's/^  password: //p' | head -n 1 || true)"
+[ -n "${BOOT_ADMIN_PASSWORD}" ] || fail "server init did not print the generated admin password"
 
 READ_KEY_OUT="$("$CLI_BIN" server key create --db "${WORK_DIR}/bootstrap.db" --name "ci-read" --scopes "read" 2>&1)" || fail "server key create failed"
 READ_KEY="$(printf '%s\n' "${READ_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
@@ -1231,7 +1245,21 @@ fi
 printf '%s\n' "${NOSECRET_OUT}" | grep -q 'VULNFROG_SESSION_SECRET' \
     || fail "serve without VULNFROG_SESSION_SECRET did not explain the requirement on stderr"
 
+AGENT_BIN_DIR="${WORK_DIR}/agent-bin"
+mkdir -p "${AGENT_BIN_DIR}"
+printf '#!/bin/sh\necho vulnfrog-agent-linux-amd64\n' >"${AGENT_BIN_DIR}/vulnfrog-agent-linux-amd64"
+printf '#!/bin/sh\necho vulnfrog-agent-linux-arm64\n' >"${AGENT_BIN_DIR}/vulnfrog-agent-linux-arm64"
+chmod 0755 "${AGENT_BIN_DIR}/vulnfrog-agent-linux-amd64" "${AGENT_BIN_DIR}/vulnfrog-agent-linux-arm64"
+python3 - "${AGENT_BIN_DIR}" >"${AGENT_BIN_DIR}/SHA256SUMS" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+for name in ("vulnfrog-agent-linux-amd64", "vulnfrog-agent-linux-arm64"):
+    digest = hashlib.sha256(open(os.path.join(root, name), "rb").read()).hexdigest()
+    print(f"{digest}  {name}")
+PY
+
 VULNFROG_SESSION_SECRET="smoke-boot-session-secret-0123456789abcdef" \
+    VULNFROG_AGENT_BINARY_DIR="${AGENT_BIN_DIR}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
     --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-server.log" 2>&1 &
 BOOT_SERVER_PID=$!
@@ -1255,6 +1283,39 @@ fi
 
 "$CLI_BIN" login --url "${BOOT_URL}" --key "${BOOT_KEY}" >/dev/null || fail "login with bootstrap key failed"
 "$CLI_BIN" status --url "${BOOT_URL}" --key "${READ_KEY}" >/dev/null || fail "read-scoped key failed against the bootstrap server"
+
+# --- v0.12.0 self-hosted agent binaries: /agent/SHA256SUMS + traversal rejection -----------
+AGENT_SUMS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -D "${WORK_DIR}/agent-sums.headers" \
+    -o "${WORK_DIR}/agent-sums.txt" -w '%{http_code}' "${BOOT_URL}/agent/SHA256SUMS")" \
+    || fail "GET /agent/SHA256SUMS failed"
+[ "${AGENT_SUMS_CODE}" = "200" ] || fail "GET /agent/SHA256SUMS returned HTTP ${AGENT_SUMS_CODE}, want 200"
+grep -Eiq '^cache-control:.*public.*max-age=300' "${WORK_DIR}/agent-sums.headers" \
+    || fail "GET /agent/SHA256SUMS is missing Cache-Control: public, max-age=300"
+cmp -s "${WORK_DIR}/agent-sums.txt" "${AGENT_BIN_DIR}/SHA256SUMS" \
+    || fail "GET /agent/SHA256SUMS does not match the on-disk manifest"
+
+AGENT_AMD64_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/agent-amd64.bin" \
+    -w '%{http_code}' "${BOOT_URL}/agent/vulnfrog-agent-linux-amd64")" \
+    || fail "GET /agent/vulnfrog-agent-linux-amd64 failed"
+[ "${AGENT_AMD64_CODE}" = "200" ] || fail "GET /agent/vulnfrog-agent-linux-amd64 returned HTTP ${AGENT_AMD64_CODE}, want 200"
+cmp -s "${WORK_DIR}/agent-amd64.bin" "${AGENT_BIN_DIR}/vulnfrog-agent-linux-amd64" \
+    || fail "GET /agent/vulnfrog-agent-linux-amd64 returned different bytes"
+
+AGENT_ARM64_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -D "${WORK_DIR}/agent-arm64.headers" \
+    -o "${WORK_DIR}/agent-arm64.bin" -w '%{http_code}' "${BOOT_URL}/agent/vulnfrog-agent-linux-arm64")" \
+    || fail "GET /agent/vulnfrog-agent-linux-arm64 failed"
+[ "${AGENT_ARM64_CODE}" = "200" ] || fail "GET /agent/vulnfrog-agent-linux-arm64 returned HTTP ${AGENT_ARM64_CODE}, want 200"
+grep -Eiq '^cache-control:.*public.*max-age=300' "${WORK_DIR}/agent-arm64.headers" \
+    || fail "GET /agent/vulnfrog-agent-linux-arm64 is missing Cache-Control: public, max-age=300"
+cmp -s "${WORK_DIR}/agent-arm64.bin" "${AGENT_BIN_DIR}/vulnfrog-agent-linux-arm64" \
+    || fail "GET /agent/vulnfrog-agent-linux-arm64 returned different bytes"
+
+for bad_path in '..%2F..%2Fetc%2Fpasswd' 'not-allowed.txt'; do
+    BAD_AGENT_CODE="$(curl -sS --path-as-is --connect-timeout 2 --max-time 10 -o /dev/null \
+        -w '%{http_code}' "${BOOT_URL}/agent/${bad_path}")" \
+        || fail "GET /agent/${bad_path} request failed"
+    [ "${BAD_AGENT_CODE}" = "404" ] || fail "GET /agent/${bad_path} returned HTTP ${BAD_AGENT_CODE}, want 404"
+done
 
 # Custom RBAC role with granular permissions.
 "$CLI_BIN" role create --name "auditor" --permissions "hosts:read,compliance:export" >/dev/null \
@@ -1355,6 +1416,156 @@ STAGE_CROSS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/s
     "${BOOT_URL}/api/v1/hosts")" || fail "GET /api/v1/hosts (staging key, ws_default) failed"
 [ "${STAGE_CROSS_CODE}" = "403" ] || fail "staging key cross-workspace request returned HTTP ${STAGE_CROSS_CODE}, want 403"
 
+# --- v0.12.0 zero-JS OAuth consent presets: Fleet Operator + <details> picker ---------------
+BOOT_OAUTH_REDIRECT_URI="http://127.0.0.1:43211/callback"
+BOOT_REG_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-register.json" \
+    -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    -d "{\"client_name\":\"Smoke Operator Consent\",\"redirect_uris\":[\"${BOOT_OAUTH_REDIRECT_URI}\"]}" \
+    "${BOOT_URL}/oauth/register")" || fail "POST /oauth/register (bootstrap consent) failed"
+[ "${BOOT_REG_CODE}" = "201" ] || fail "POST /oauth/register (bootstrap consent) returned HTTP ${BOOT_REG_CODE}"
+BOOT_OAUTH_CLIENT_ID="$(python3 - "${WORK_DIR}/boot-oauth-register.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+client_id = d.get("client_id") or ""
+if not client_id:
+    raise SystemExit("registration missing client_id")
+print(client_id)
+PY
+)" || fail "bootstrap OAuth registration missing client_id"
+
+BOOT_PKCE="$(python3 - <<'PY'
+import base64, hashlib, secrets
+verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode()
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+print(verifier, challenge)
+PY
+)"
+read -r BOOT_CODE_VERIFIER BOOT_CODE_CHALLENGE <<<"${BOOT_PKCE}"
+[ -n "${BOOT_CODE_VERIFIER}" ] && [ -n "${BOOT_CODE_CHALLENGE}" ] || fail "could not generate bootstrap PKCE verifier/challenge"
+
+BOOT_OAUTH_JAR="${WORK_DIR}/boot-oauth-cookies.txt"
+BOOT_AUTH_GET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
+    -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" -G "${BOOT_URL}/oauth/authorize" \
+    --data-urlencode "response_type=code" \
+    --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
+    --data-urlencode "redirect_uri=${BOOT_OAUTH_REDIRECT_URI}" \
+    --data-urlencode "scope=write" \
+    --data-urlencode "state=smoke-operator" \
+    --data-urlencode "code_challenge=${BOOT_CODE_CHALLENGE}" \
+    --data-urlencode "code_challenge_method=S256" \
+    -o "${WORK_DIR}/boot-oauth-login.html" -w '%{http_code}')" || fail "GET /oauth/authorize (bootstrap consent) failed"
+[ "${BOOT_AUTH_GET_CODE}" = "200" ] || fail "GET /oauth/authorize (bootstrap consent) returned HTTP ${BOOT_AUTH_GET_CODE}"
+BOOT_CSRF_TOKEN="$(python3 - "${WORK_DIR}/boot-oauth-login.html" <<'PY'
+import re, sys
+html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+if not match:
+    raise SystemExit("csrf token missing from bootstrap login page")
+print(match.group(1))
+PY
+)" || fail "could not extract bootstrap login csrf_token"
+
+BOOT_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
+    -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" \
+    -o "${WORK_DIR}/boot-oauth-consent.html" -w '%{http_code}' \
+    -X POST "${BOOT_URL}/oauth/authorize" \
+    --data-urlencode "response_type=code" \
+    --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
+    --data-urlencode "redirect_uri=${BOOT_OAUTH_REDIRECT_URI}" \
+    --data-urlencode "scope=write" \
+    --data-urlencode "state=smoke-operator" \
+    --data-urlencode "code_challenge=${BOOT_CODE_CHALLENGE}" \
+    --data-urlencode "code_challenge_method=S256" \
+    --data-urlencode "csrf_token=${BOOT_CSRF_TOKEN}" \
+    --data-urlencode "action=login" \
+    --data-urlencode "email=ops@example.test" \
+    --data-urlencode "password=${BOOT_ADMIN_PASSWORD}")" || fail "POST /oauth/authorize login (bootstrap consent) failed"
+[ "${BOOT_LOGIN_CODE}" = "200" ] || fail "POST /oauth/authorize login returned HTTP ${BOOT_LOGIN_CODE}, want 200"
+
+python3 - "${WORK_DIR}/boot-oauth-consent.html" <<'PY' || fail "bootstrap consent page is missing the zero-JS presets"
+import sys
+html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for needle in ("<details", "Customize individual permissions",
+               'value="approve_readonly"', 'value="approve_operator"',
+               'value="approve"', 'value="deny"'):
+    assert needle in html, needle
+assert "<script" not in html.lower(), "consent page must not contain <script"
+PY
+
+BOOT_CONSENT_CSRF="$(python3 - "${WORK_DIR}/boot-oauth-consent.html" <<'PY'
+import re, sys
+html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+if not match:
+    raise SystemExit("csrf token missing from bootstrap consent page")
+print(match.group(1))
+PY
+)" || fail "could not extract bootstrap consent csrf_token"
+
+BOOT_APPROVE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
+    -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" \
+    -D "${WORK_DIR}/boot-oauth-approve.headers" -o "${WORK_DIR}/boot-oauth-approve.html" -w '%{http_code}' \
+    -X POST "${BOOT_URL}/oauth/authorize" \
+    --data-urlencode "response_type=code" \
+    --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
+    --data-urlencode "redirect_uri=${BOOT_OAUTH_REDIRECT_URI}" \
+    --data-urlencode "scope=write" \
+    --data-urlencode "state=smoke-operator" \
+    --data-urlencode "code_challenge=${BOOT_CODE_CHALLENGE}" \
+    --data-urlencode "code_challenge_method=S256" \
+    --data-urlencode "csrf_token=${BOOT_CONSENT_CSRF}" \
+    --data-urlencode "decision=approve_operator")" || fail "POST /oauth/authorize (approve_operator) failed"
+[ "${BOOT_APPROVE_CODE}" = "302" ] || fail "POST /oauth/authorize (approve_operator) returned HTTP ${BOOT_APPROVE_CODE}, want 302"
+BOOT_AUTH_CODE="$(python3 - "${WORK_DIR}/boot-oauth-approve.headers" <<'PY'
+import sys
+from urllib.parse import urlsplit, parse_qs
+location = ""
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    if line.lower().startswith("location:"):
+        location = line.split(":", 1)[1].strip()
+if not location:
+    raise SystemExit("authorize redirect missing Location header")
+code = parse_qs(urlsplit(location).query).get("code", [""])[0]
+if not code:
+    raise SystemExit("authorize redirect missing code")
+print(code)
+PY
+)" || fail "approve_operator redirect did not yield an authorization code"
+
+BOOT_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-token.json" -w '%{http_code}' \
+    -X POST "${BOOT_URL}/oauth/token" \
+    --data-urlencode "grant_type=authorization_code" \
+    --data-urlencode "code=${BOOT_AUTH_CODE}" \
+    --data-urlencode "redirect_uri=${BOOT_OAUTH_REDIRECT_URI}" \
+    --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
+    --data-urlencode "code_verifier=${BOOT_CODE_VERIFIER}")" || fail "POST /oauth/token (approve_operator) failed"
+[ "${BOOT_TOKEN_CODE}" = "200" ] || fail "POST /oauth/token (approve_operator) returned HTTP ${BOOT_TOKEN_CODE}"
+BOOT_OPERATOR_TOKEN="$(python3 - "${WORK_DIR}/boot-oauth-token.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+token = d.get("access_token") or ""
+if not token:
+    raise SystemExit("operator token response missing access_token")
+print(token)
+PY
+)" || fail "operator token response missing access_token"
+
+BOOT_ME_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-me.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${BOOT_OPERATOR_TOKEN}" "${BOOT_URL}/api/v1/auth/me")" || fail "GET /api/v1/auth/me (operator) failed"
+[ "${BOOT_ME_CODE}" = "200" ] || fail "GET /api/v1/auth/me (operator) returned HTTP ${BOOT_ME_CODE}"
+python3 - "${WORK_DIR}/boot-oauth-me.json" <<'PY' || fail "Fleet Operator preset scopes are incorrect"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+principal = d.get("principal") if isinstance(d.get("principal"), dict) else d
+perms = set(principal.get("permissions") or [])
+required = {"hosts:read", "hosts:enroll", "findings:suppress", "alerts:write", "compliance:export", "compliance:policy"}
+forbidden = {"hosts:delete", "keys:manage", "workspace:manage"}
+missing = required - perms
+assert not missing, f"missing {sorted(missing)} in {sorted(perms)}"
+leaked = forbidden & perms
+assert not leaked, f"unexpected {sorted(leaked)} in {sorted(perms)}"
+PY
+
 # --- v0.8.0 zero-secret agent pairing: `vulnfrog-agent pair` + `vulnfrog enroll approve` -----
 "$AGENT_BIN" pair --server "${BOOT_URL}" --state-file "${WORK_DIR}/paired.token" \
     --tag env=agent-val --tag ephemeral=yes \
@@ -1442,6 +1653,106 @@ PAIR_HEARTBEAT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR
     -d '{"agent_version":"smoke","uptime_seconds":42}' \
     "${BOOT_URL}/api/v1/ingest/heartbeat")" || fail "paired agent heartbeat request failed"
 [ "${PAIR_HEARTBEAT_CODE}" = "200" ] || fail "paired agent heartbeat returned HTTP ${PAIR_HEARTBEAT_CODE}, want 200"
+
+# --- v0.12.0 non-blocking pairing: --non-blocking writes a 0600 .pending file ---------------
+NB_PAIR_OUTPUT="$("$AGENT_BIN" pair --non-blocking --server "${BOOT_URL}" --state-file "${WORK_DIR}/nb-agent.token" 2>&1)" \
+    || { printf '%s\n' "${NB_PAIR_OUTPUT}" >&2; fail "vulnfrog-agent pair --non-blocking failed"; }
+printf '%s\n' "${NB_PAIR_OUTPUT}" | grep -Eq 'PAIR-[A-Z0-9]{4,}' \
+    || fail "pair --non-blocking did not print a PAIR-XXXX code"
+printf '%s\n' "${NB_PAIR_OUTPUT}" | grep -q 'vulnfrog enroll approve PAIR-' \
+    || fail "pair --non-blocking did not print the enroll approve command"
+if printf '%s\n' "${NB_PAIR_OUTPUT}" | grep -q -- '--workspace <workspace>'; then
+    fail "pair --non-blocking still prints a --workspace <workspace> placeholder"
+fi
+NB_PENDING="${WORK_DIR}/nb-agent.token.pending"
+[ -f "${NB_PENDING}" ] || fail "pair --non-blocking did not create ${NB_PENDING}"
+NB_PENDING_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${NB_PENDING}")" \
+    || fail "could not stat nb-agent.token.pending"
+[ "${NB_PENDING_PERM}" = "600" ] || fail "nb-agent.token.pending permissions are ${NB_PENDING_PERM}, want 600"
+python3 - "${NB_PENDING}" <<'PY' || fail "nb-agent.token.pending is missing pairing_id/poll_secret"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("pairing_id"), d
+assert d.get("poll_secret"), d
+PY
+
+BG_PAIR_OUTPUT="$("$AGENT_BIN" pair --background --server "${BOOT_URL}" --state-file "${WORK_DIR}/bg-agent.token" 2>&1)" \
+    || { printf '%s\n' "${BG_PAIR_OUTPUT}" >&2; fail "vulnfrog-agent pair --background failed"; }
+printf '%s\n' "${BG_PAIR_OUTPUT}" | grep -Eq 'PAIR-[A-Z0-9]{4,}' \
+    || fail "pair --background did not print a PAIR-XXXX code"
+[ -f "${WORK_DIR}/bg-agent.token.pending" ] || fail "pair --background did not create bg-agent.token.pending"
+
+# --- v0.12.0 async snapshot ingest: 202 + analysis_pending -> host converges -----------------
+"$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-before-async.json" \
+    || fail "vulnfrog host (paired, before async) --json failed"
+PAIRED_HOST_ID="$(python3 - "${WORK_DIR}/paired-host-before-async.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+host = d.get("host") if isinstance(d.get("host"), dict) else d
+host_id = host.get("id") or ""
+if not host_id:
+    raise SystemExit("host payload missing id")
+print(host_id)
+PY
+)" || fail "could not extract the paired host ID"
+ASYNC_PAYLOAD="$(python3 - "${PAIRED_HOSTNAME}" <<'PY'
+import json, sys
+print(json.dumps({"facts": {
+    "host": {"hostname": sys.argv[1]},
+    "firewall": {"backend": "ufw", "active": False, "default_inbound": "allow"},
+    "ports": [{"protocol": "tcp", "bind_address": "0.0.0.0", "port": 6379, "process": "redis-server", "public": True}],
+    "ssh": {"present": True, "port": 22, "password_authentication": "yes", "permit_root_login": "yes"},
+}}))
+PY
+)"
+ASYNC_SNAP_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/async-snapshot.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
+    -d "${ASYNC_PAYLOAD}" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" || fail "POST /api/v1/ingest/snapshot?async=1 failed"
+[ "${ASYNC_SNAP_CODE}" = "202" ] || { cat "${WORK_DIR}/async-snapshot.json" >&2 || true; fail "async snapshot returned HTTP ${ASYNC_SNAP_CODE}, want 202"; }
+ASYNC_SNAPSHOT_ID="$(python3 - "${WORK_DIR}/async-snapshot.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("status") == "accepted", d
+assert d.get("analysis_status") == "pending", d
+snapshot_id = d.get("snapshot_id") or ""
+if not snapshot_id:
+    raise SystemExit("async snapshot response missing snapshot_id")
+print(snapshot_id)
+PY
+)" || fail "async snapshot response is missing status/snapshot_id/analysis_status"
+
+async_done=0
+i=0
+while [ "$i" -lt 150 ]; do
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${BOOT_KEY}" \
+        "${BOOT_URL}/api/v1/hosts/${PAIRED_HOST_ID}" -o "${WORK_DIR}/paired-host-async.json" 2>/dev/null || true
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${BOOT_KEY}" \
+        "${BOOT_URL}/api/v1/overview" -o "${WORK_DIR}/overview-async.json" 2>/dev/null || true
+    if python3 - "${WORK_DIR}/paired-host-async.json" "${WORK_DIR}/overview-async.json" "${ASYNC_SNAPSHOT_ID}" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    host_doc = json.load(open(sys.argv[1], encoding="utf-8"))
+    overview = json.load(open(sys.argv[2], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+host = host_doc.get("host") if isinstance(host_doc.get("host"), dict) else host_doc
+if host.get("latest_snapshot_id") != sys.argv[3]:
+    raise SystemExit(1)
+if host.get("status") != "online":
+    raise SystemExit(1)
+if len(host_doc.get("findings") or []) < 1:
+    raise SystemExit(1)
+if overview.get("analysis_pending", 0) != 0:
+    raise SystemExit(1)
+PY
+    then
+        async_done=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+[ "${async_done}" -eq 1 ] || { cat "${WORK_DIR}/paired-host-async.json" >&2 || true; cat "${WORK_DIR}/overview-async.json" >&2 || true; fail "async snapshot analysis did not converge on the host"; }
 
 # --- v0.10.2 agent tag baseline: server overrides win and stale agent tags are pruned --------
 "$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-initial.json" \
@@ -2298,6 +2609,42 @@ if [ -n "${UPG_PID}" ] && kill -0 "${UPG_PID}" 2>/dev/null; then
 fi
 UPG_PID=""
 
+# --- v0.12.0 guided VPS provisioner: ordered dry-run plan + unsafe target rejection ---------
+SETUP_DEPLOY_LOG="${WORK_DIR}/setup-deploy-dryrun.log"
+"$CLI_BIN" setup --deploy ops@vps --dry-run >"${SETUP_DEPLOY_LOG}" 2>&1 \
+    || { cat "${SETUP_DEPLOY_LOG}" >&2 || true; fail "vulnfrog setup --deploy --dry-run failed"; }
+grep -q 'ops@vps' "${SETUP_DEPLOY_LOG}" || fail "setup --deploy dry-run does not mention the target"
+python3 - "${SETUP_DEPLOY_LOG}" <<'PY' || fail "setup --deploy dry-run plan is not an ordered numbered plan"
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
+steps = [int(m.group(1)) for line in lines if (m := re.match(r"\s*(\d+)\.\s", line))]
+assert len(steps) >= 3, steps
+assert steps == list(range(1, len(steps) + 1)), steps
+PY
+
+SETUP_DEPLOY_ACME_LOG="${WORK_DIR}/setup-deploy-acme-dryrun.log"
+"$CLI_BIN" setup --deploy ops@vps --ssh-port 2222 --ssh-identity /tmp/smoke-id \
+    --tls acme --base-url "https://vf.example.test" --dry-run \
+    >"${SETUP_DEPLOY_ACME_LOG}" 2>&1 \
+    || { cat "${SETUP_DEPLOY_ACME_LOG}" >&2 || true; fail "setup --deploy --tls acme --dry-run failed"; }
+for needle in 'CAP_NET_BIND_SERVICE' 'https://vf.example.test' '-p 2222' '-i /tmp/smoke-id'; do
+    grep -Fq -- "${needle}" "${SETUP_DEPLOY_ACME_LOG}" \
+        || fail "setup --deploy --tls acme dry-run does not mention ${needle}"
+done
+
+SETUP_DEPLOY_CADDY_LOG="${WORK_DIR}/setup-deploy-caddy-dryrun.log"
+"$CLI_BIN" setup --deploy ops@vps --tls caddy --base-url "https://vf.example.test" --dry-run \
+    >"${SETUP_DEPLOY_CADDY_LOG}" 2>&1 \
+    || { cat "${SETUP_DEPLOY_CADDY_LOG}" >&2 || true; fail "setup --deploy --tls caddy --dry-run failed"; }
+grep -q 'Caddyfile' "${SETUP_DEPLOY_CADDY_LOG}" \
+    || fail "setup --deploy --tls caddy dry-run does not mention the Caddyfile"
+
+if "$CLI_BIN" setup --deploy 'ops@vps;id' --dry-run >"${WORK_DIR}/setup-deploy-injection.log" 2>&1; then
+    fail "setup --deploy accepted a shell-injection target"
+fi
+grep -Eqi 'invalid|target|host' "${WORK_DIR}/setup-deploy-injection.log" \
+    || fail "setup --deploy injection rejection does not explain the invalid target"
+
 # --- v0.10.0 auth tier rate limiting: 429 + Retry-After + X-RateLimit-* ---------------------
 RL_HIT=0
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
@@ -2359,4 +2706,4 @@ fi
 grep -qi 'retention' "${WORK_DIR}/setup-bad-retention.log" \
     || fail "setup negative retention failure does not explain the retention error"
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, and installer dry-run smoke checks passed"
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret and non-blocking pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1 consent presets, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, deploy dry-run, async ingest, self-hosted agent binaries, and installer dry-run smoke checks passed"

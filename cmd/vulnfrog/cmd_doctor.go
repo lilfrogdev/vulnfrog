@@ -75,6 +75,7 @@ type doctorServerInfo struct {
 	AirgapMode       bool                 `json:"airgap_mode"`
 	OIDCEnabled      bool                 `json:"oidc_enabled,omitempty"`
 	OIDCDisplayName  string               `json:"oidc_display_name,omitempty"`
+	TLSMode          string               `json:"tls_mode,omitempty"`
 	TLS              *doctorTLSInfo       `json:"tls,omitempty"`
 	RateLimit        *doctorRateLimitInfo `json:"rate_limit,omitempty"`
 }
@@ -345,6 +346,7 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.AirgapMode = health.AirgapMode
 	info.OIDCEnabled = health.OIDCEnabled
 	info.OIDCDisplayName = health.OIDCDisplayName
+	info.TLSMode = health.TLSMode
 	info.RateLimit = &doctorRateLimitInfo{
 		Limit:     strings.TrimSpace(resp.Header.Get("X-RateLimit-Limit")),
 		Remaining: strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")),
@@ -383,6 +385,9 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 	if health.OIDCEnabled {
 		details = append(details, fmt.Sprintf("sso: %s", valueOrDash(health.OIDCDisplayName)))
+	}
+	if health.TLSMode != "" {
+		details = append(details, fmt.Sprintf("tls_mode: %s", health.TLSMode))
 	}
 	if rl := info.RateLimit; rl != nil && (rl.Limit != "" || rl.Remaining != "" || rl.Reset != "") {
 		rlText := fmt.Sprintf("rate limit: %s/%s remaining", valueOrDash(rl.Remaining), valueOrDash(rl.Limit))
@@ -753,6 +758,9 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		fmt.Fprintf(w, "- url: %s\n", valueOrDash(report.Server.URL))
 		fmt.Fprintf(w, "- version: %s\n", valueOrDash(report.Server.Version))
 		fmt.Fprintf(w, "- mode: %s\n", valueOrDash(report.Server.Mode))
+		if report.Server.TLSMode != "" {
+			fmt.Fprintf(w, "- tls_mode: %s\n", report.Server.TLSMode)
+		}
 		fmt.Fprintf(w, "- log_driver: %s\n", valueOrDash(report.Server.LogDriver))
 		if report.Server.LogRetentionDays != nil {
 			fmt.Fprintf(w, "- log_retention: %s\n", formatRetentionDays(report.Server.LogRetentionDays))

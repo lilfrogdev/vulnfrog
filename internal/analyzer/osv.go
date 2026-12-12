@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -22,6 +23,7 @@ import (
 const (
 	defaultOSVEndpoint = "https://api.osv.dev"
 	osvBatchSize       = 100
+	osvBatchWorkers    = 4
 	osvCacheTTL        = 30 * time.Minute
 	osvDetailWorkers   = 6
 	osvDetailLimit     = 100
@@ -258,25 +260,67 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 	type chunkResult struct {
 		queries []osvQuery
 		vulns   [][]osvVuln
+		err     error
 	}
-	chunks := make([]chunkResult, 0, (len(misses)+osvBatchSize-1)/osvBatchSize)
-	detailIDs := make([]string, 0)
-	detailSeen := make(map[string]struct{})
-	var batchErr error
-
-	for start := 0; start < len(misses); start += osvBatchSize {
+	numChunks := (len(misses) + osvBatchSize - 1) / osvBatchSize
+	results := make([]chunkResult, numChunks)
+	for chunkIdx := range results {
+		start := chunkIdx * osvBatchSize
 		end := start + osvBatchSize
 		if end > len(misses) {
 			end = len(misses)
 		}
-		queries := misses[start:end]
-		vulns, err := c.batch(ctx, queries)
-		if err != nil {
-			batchErr = err
+		results[chunkIdx].queries = misses[start:end]
+	}
+
+	var failed atomic.Bool
+	workers := min(osvBatchWorkers, numChunks)
+	// Pre-fill and close so early worker exits can never block the producer.
+	jobs := make(chan int, numChunks)
+	for chunkIdx := range results {
+		jobs <- chunkIdx
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for chunkIdx := range jobs {
+				if ctx.Err() != nil || failed.Load() {
+					return
+				}
+				vulns, err := c.batch(ctx, results[chunkIdx].queries)
+				if err != nil {
+					results[chunkIdx].err = err
+					failed.Store(true)
+					return
+				}
+				results[chunkIdx].vulns = vulns
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+
+	var batchErr error
+	for i := range results {
+		if results[i].err != nil {
+			batchErr = results[i].err
 			break
 		}
-		chunks = append(chunks, chunkResult{queries: queries, vulns: vulns})
-		for _, list := range vulns {
+	}
+
+	detailIDs := make([]string, 0)
+	detailSeen := make(map[string]struct{})
+	for i := range results {
+		if results[i].err != nil || results[i].vulns == nil {
+			continue
+		}
+		for _, list := range results[i].vulns {
 			for _, v := range list {
 				if v.ID == "" || !osvMinimal(v) {
 					continue
@@ -295,11 +339,15 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 
 	details := c.fetchDetails(ctx, detailIDs)
 
-	for _, chunk := range chunks {
-		for i, query := range chunk.queries {
+	for i := range results {
+		chunk := results[i]
+		if chunk.err != nil || chunk.vulns == nil {
+			continue
+		}
+		for queryIdx, query := range chunk.queries {
 			vulns := make([]Vulnerability, 0)
-			if i < len(chunk.vulns) {
-				for _, v := range chunk.vulns[i] {
+			if queryIdx < len(chunk.vulns) {
+				for _, v := range chunk.vulns[queryIdx] {
 					if osvMinimal(v) {
 						if detail, ok := details[v.ID]; ok {
 							v = mergeOSVVuln(detail, v)

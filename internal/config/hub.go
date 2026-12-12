@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
@@ -63,6 +67,17 @@ type OIDCConfig struct {
 	AllowInsecureHTTP     bool              `yaml:"allow_insecure_http"`
 }
 
+type TLSConfig struct {
+	Mode           string   `yaml:"mode"`
+	Domains        []string `yaml:"domains"`
+	Email          string   `yaml:"email"`
+	CacheDir       string   `yaml:"cache_dir"`
+	HTTPListenAddr string   `yaml:"http_listen_addr"`
+	DirectoryURL   string   `yaml:"directory_url"`
+	CertFile       string   `yaml:"cert_file"`
+	KeyFile        string   `yaml:"key_file"`
+}
+
 type HubConfig struct {
 	ListenAddr        string `yaml:"listen_addr"`
 	BaseURL           string `yaml:"base_url"`
@@ -74,6 +89,7 @@ type HubConfig struct {
 	CookieSecure      bool   `yaml:"cookie_secure"`
 	EnableOSV         bool   `yaml:"enable_osv"`
 	AgentDownloadURL  string `yaml:"agent_download_url"`
+	AgentBinaryDir    string `yaml:"agent_binary_dir"`
 	OfflineBundlePath string `yaml:"offline_bundle_path"`
 	AirgapMode        bool   `yaml:"airgap_mode"`
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
@@ -83,6 +99,7 @@ type HubConfig struct {
 	Declarative             DeclarativeConfig `yaml:"declarative"`
 	RateLimit               RateLimitConfig   `yaml:"rate_limit"`
 	OIDC                    OIDCConfig        `yaml:"oidc"`
+	TLS                     TLSConfig         `yaml:"tls"`
 }
 
 type hubYAML struct {
@@ -96,6 +113,7 @@ type hubYAML struct {
 	CookieSecure            *bool             `yaml:"cookie_secure"`
 	EnableOSV               *bool             `yaml:"enable_osv"`
 	AgentDownloadURL        string            `yaml:"agent_download_url"`
+	AgentBinaryDir          string            `yaml:"agent_binary_dir"`
 	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
 	AirgapMode              *bool             `yaml:"airgap_mode"`
 	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
@@ -104,6 +122,18 @@ type hubYAML struct {
 	Declarative             DeclarativeConfig `yaml:"declarative"`
 	RateLimit               *rateLimitYAML    `yaml:"rate_limit"`
 	OIDC                    *oidcYAML         `yaml:"oidc"`
+	TLS                     *tlsYAML          `yaml:"tls"`
+}
+
+type tlsYAML struct {
+	Mode           string    `yaml:"mode"`
+	Domains        *[]string `yaml:"domains"`
+	Email          string    `yaml:"email"`
+	CacheDir       string    `yaml:"cache_dir"`
+	HTTPListenAddr string    `yaml:"http_listen_addr"`
+	DirectoryURL   string    `yaml:"directory_url"`
+	CertFile       string    `yaml:"cert_file"`
+	KeyFile        string    `yaml:"key_file"`
 }
 
 type rateLimitYAML struct {
@@ -167,6 +197,10 @@ func DefaultHubConfig() HubConfig {
 			Driver:        "parquet",
 			RetentionDays: 30,
 		},
+		TLS: TLSConfig{
+			Mode:           "off",
+			HTTPListenAddr: ":80",
+		},
 		RateLimit: RateLimitConfig{
 			Enabled:    true,
 			MaxBuckets: 16384,
@@ -183,6 +217,14 @@ func DefaultHubConfig() HubConfig {
 			AutoProvision:         true,
 		},
 	}
+}
+
+func DefaultACMECacheDir(dbPath string) string {
+	dir := filepath.Dir(strings.TrimSpace(dbPath))
+	if strings.TrimSpace(dbPath) == "" {
+		dir = "."
+	}
+	return filepath.Join(dir, "acme-certs")
 }
 
 func LoadHubConfig(path string) (HubConfig, error) {
@@ -222,6 +264,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	}
 	expandHubConfig(&cfg)
 	if err := applyHubEnv(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidateTLSConfig(&cfg.TLS); err != nil {
 		return cfg, err
 	}
 	if cfg.AdvisoryRefreshInterval < 0 {
@@ -273,6 +318,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.AgentDownloadURL != "" {
 		dst.AgentDownloadURL = src.AgentDownloadURL
 	}
+	if src.AgentBinaryDir != "" {
+		dst.AgentBinaryDir = src.AgentBinaryDir
+	}
 	if src.OfflineBundlePath != "" {
 		dst.OfflineBundlePath = src.OfflineBundlePath
 	}
@@ -307,10 +355,40 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.OIDC != nil {
 		mergeOIDC(&dst.OIDC, *src.OIDC)
 	}
+	if src.TLS != nil {
+		mergeTLS(&dst.TLS, *src.TLS)
+	}
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
 	}
 	return nil
+}
+
+func mergeTLS(dst *TLSConfig, src tlsYAML) {
+	if src.Mode != "" {
+		dst.Mode = src.Mode
+	}
+	if src.Domains != nil {
+		dst.Domains = append([]string(nil), (*src.Domains)...)
+	}
+	if src.Email != "" {
+		dst.Email = src.Email
+	}
+	if src.CacheDir != "" {
+		dst.CacheDir = src.CacheDir
+	}
+	if src.HTTPListenAddr != "" {
+		dst.HTTPListenAddr = src.HTTPListenAddr
+	}
+	if src.DirectoryURL != "" {
+		dst.DirectoryURL = src.DirectoryURL
+	}
+	if src.CertFile != "" {
+		dst.CertFile = src.CertFile
+	}
+	if src.KeyFile != "" {
+		dst.KeyFile = src.KeyFile
+	}
 }
 
 func mergeOIDC(dst *OIDCConfig, src oidcYAML) {
@@ -447,7 +525,19 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.AdminEmail = ExpandEnvVars(cfg.AdminEmail)
 	cfg.AdminPassword = ExpandEnvVars(cfg.AdminPassword)
 	cfg.AgentDownloadURL = ExpandEnvVars(cfg.AgentDownloadURL)
+	cfg.AgentBinaryDir = ExpandEnvVars(cfg.AgentBinaryDir)
 	cfg.OfflineBundlePath = ExpandEnvVars(cfg.OfflineBundlePath)
+
+	cfg.TLS.Mode = ExpandEnvVars(cfg.TLS.Mode)
+	cfg.TLS.Email = ExpandEnvVars(cfg.TLS.Email)
+	cfg.TLS.CacheDir = ExpandEnvVars(cfg.TLS.CacheDir)
+	cfg.TLS.HTTPListenAddr = ExpandEnvVars(cfg.TLS.HTTPListenAddr)
+	cfg.TLS.DirectoryURL = ExpandEnvVars(cfg.TLS.DirectoryURL)
+	cfg.TLS.CertFile = ExpandEnvVars(cfg.TLS.CertFile)
+	cfg.TLS.KeyFile = ExpandEnvVars(cfg.TLS.KeyFile)
+	for i := range cfg.TLS.Domains {
+		cfg.TLS.Domains[i] = ExpandEnvVars(cfg.TLS.Domains[i])
+	}
 
 	cfg.LogStore.Driver = ExpandEnvVars(cfg.LogStore.Driver)
 	cfg.LogStore.Dir = ExpandEnvVars(cfg.LogStore.Dir)
@@ -521,6 +611,9 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_AGENT_DOWNLOAD_URL"); v != "" {
 		cfg.AgentDownloadURL = v
+	}
+	if v := os.Getenv("VULNFROG_AGENT_BINARY_DIR"); v != "" {
+		cfg.AgentBinaryDir = v
 	}
 	if v := os.Getenv("VULNFROG_OFFLINE_BUNDLE"); v != "" {
 		cfg.OfflineBundlePath = v
@@ -606,6 +699,30 @@ func applyHubEnv(cfg *HubConfig) error {
 	applyRateLimitTierEnv(&cfg.RateLimit.Public, "PUBLIC")
 	applyRateLimitTierEnv(&cfg.RateLimit.Agent, "AGENT")
 	applyRateLimitTierEnv(&cfg.RateLimit.API, "API")
+	if v := os.Getenv("VULNFROG_TLS_MODE"); v != "" {
+		cfg.TLS.Mode = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_DOMAINS"); v != "" {
+		cfg.TLS.Domains = splitCommaList(v)
+	}
+	if v := os.Getenv("VULNFROG_TLS_EMAIL"); v != "" {
+		cfg.TLS.Email = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_CACHE_DIR"); v != "" {
+		cfg.TLS.CacheDir = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_HTTP_LISTEN_ADDR"); v != "" {
+		cfg.TLS.HTTPListenAddr = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_DIRECTORY_URL"); v != "" {
+		cfg.TLS.DirectoryURL = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_CERT_FILE"); v != "" {
+		cfg.TLS.CertFile = v
+	}
+	if v := os.Getenv("VULNFROG_TLS_KEY_FILE"); v != "" {
+		cfg.TLS.KeyFile = v
+	}
 	applyOIDCEnv(&cfg.OIDC)
 	return nil
 }
@@ -831,4 +948,151 @@ func containsFold(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func ValidateTLSConfig(cfg *TLSConfig) error {
+	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if cfg.Mode == "" {
+		cfg.Mode = "off"
+	}
+	switch cfg.Mode {
+	case "off", "acme", "manual":
+	default:
+		return fmt.Errorf("server: tls.mode must be off, acme, or manual, got %q", cfg.Mode)
+	}
+
+	cfg.Email = strings.TrimSpace(cfg.Email)
+	cfg.CacheDir = strings.TrimSpace(cfg.CacheDir)
+	cfg.HTTPListenAddr = strings.TrimSpace(cfg.HTTPListenAddr)
+	cfg.DirectoryURL = strings.TrimSpace(cfg.DirectoryURL)
+	cfg.CertFile = strings.TrimSpace(cfg.CertFile)
+	cfg.KeyFile = strings.TrimSpace(cfg.KeyFile)
+	if cfg.HTTPListenAddr == "" {
+		cfg.HTTPListenAddr = ":80"
+	}
+
+	if cfg.Mode == "off" {
+		return nil
+	}
+
+	if cfg.Mode == "acme" {
+		if len(cfg.Domains) == 0 {
+			return errors.New("server: tls.domains is required when tls.mode is acme")
+		}
+		domains, err := normalizeACMEDomains(cfg.Domains)
+		if err != nil {
+			return err
+		}
+		cfg.Domains = domains
+
+		if cfg.Email != "" {
+			for _, r := range cfg.Email {
+				if unicode.IsSpace(r) || unicode.IsControl(r) {
+					return fmt.Errorf("server: tls.email contains whitespace or control characters: %q", cfg.Email)
+				}
+			}
+			if !strings.Contains(cfg.Email, "@") {
+				return fmt.Errorf("server: tls.email must be a valid address: %q", cfg.Email)
+			}
+		}
+
+		_, port, err := net.SplitHostPort(cfg.HTTPListenAddr)
+		if err != nil {
+			return fmt.Errorf("server: tls.http_listen_addr must be a host:port, got %q", cfg.HTTPListenAddr)
+		}
+		portNum, err := strconv.Atoi(strings.TrimSpace(port))
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("server: tls.http_listen_addr port must be 1-65535, got %q", cfg.HTTPListenAddr)
+		}
+
+		if cfg.DirectoryURL != "" {
+			parsed, err := url.Parse(cfg.DirectoryURL)
+			if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+				return fmt.Errorf("server: tls.directory_url is invalid: %q", cfg.DirectoryURL)
+			}
+			switch strings.ToLower(parsed.Scheme) {
+			case "https":
+			case "http":
+				if !netutil.IsLoopbackHost(parsed.Hostname()) {
+					return fmt.Errorf("server: tls.directory_url must use https unless the host is loopback: %q", cfg.DirectoryURL)
+				}
+			default:
+				return fmt.Errorf("server: tls.directory_url scheme %q is not supported", parsed.Scheme)
+			}
+		}
+		return nil
+	}
+
+	if cfg.CertFile == "" || cfg.KeyFile == "" {
+		return errors.New("server: tls.cert_file and tls.key_file are required when tls.mode is manual")
+	}
+	return nil
+}
+
+func normalizeACMEDomains(domains []string) ([]string, error) {
+	out := make([]string, 0, len(domains))
+	seen := make(map[string]struct{}, len(domains))
+	for _, raw := range domains {
+		domain := strings.ToLower(strings.TrimSpace(raw))
+		if domain == "" {
+			return nil, errors.New("server: tls.domains contains an empty entry")
+		}
+		if err := validateACMEDomain(domain); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[domain]; ok {
+			continue
+		}
+		seen[domain] = struct{}{}
+		out = append(out, domain)
+	}
+	return out, nil
+}
+
+func validateACMEDomain(domain string) error {
+	if strings.Contains(domain, "*") {
+		return fmt.Errorf("server: tls.domains: wildcard domain %q is not allowed", domain)
+	}
+	for _, r := range domain {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("server: tls.domains: domain %q contains whitespace or control characters", domain)
+		}
+	}
+	if strings.ContainsAny(domain, "/:") {
+		return fmt.Errorf("server: tls.domains: domain %q must not contain a port or path", domain)
+	}
+	if net.ParseIP(domain) != nil {
+		return fmt.Errorf("server: tls.domains: IP literal %q is not allowed", domain)
+	}
+	if strings.EqualFold(domain, "localhost") || strings.HasSuffix(domain, ".localhost") {
+		return fmt.Errorf("server: tls.domains: loopback host %q is not allowed", domain)
+	}
+	if strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return fmt.Errorf("server: tls.domains: domain %q must not start or end with a dot", domain)
+	}
+	if !strings.Contains(domain, ".") {
+		return fmt.Errorf("server: tls.domains: domain %q must have at least two labels", domain)
+	}
+	if len(domain) > 253 {
+		return fmt.Errorf("server: tls.domains: domain %q exceeds 253 characters", domain)
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" {
+			return fmt.Errorf("server: tls.domains: domain %q contains an empty label", domain)
+		}
+		if len(label) > 63 {
+			return fmt.Errorf("server: tls.domains: domain %q has a label longer than 63 characters", domain)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return fmt.Errorf("server: tls.domains: domain %q has a label that starts or ends with a hyphen", domain)
+		}
+	}
+	for i := 0; i < len(domain); i++ {
+		c := domain[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' {
+			continue
+		}
+		return fmt.Errorf("server: tls.domains: domain %q contains invalid character %q", domain, c)
+	}
+	return nil
 }

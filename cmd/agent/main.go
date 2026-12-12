@@ -91,6 +91,8 @@ func cmdPair(args []string) int {
 	server := fs.String("server", "", "server base URL")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	timeout := fs.Duration("timeout", 15*time.Minute, "pairing approval timeout")
+	nonBlocking := fs.Bool("non-blocking", false, "start pairing and exit; `vulnfrog-agent run` completes approval in the background")
+	background := fs.Bool("background", false, "alias for --non-blocking")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
 	var tags tagFlags
 	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
@@ -102,6 +104,10 @@ func cmdPair(args []string) int {
 	}
 	if *timeout <= 0 {
 		fmt.Fprintln(os.Stderr, "pair: --timeout must be greater than zero")
+		return 2
+	}
+	if (*nonBlocking || *background) && *stateFile == "" {
+		fmt.Fprintln(os.Stderr, "pair: --non-blocking/--background require --state-file")
 		return 2
 	}
 
@@ -142,7 +148,24 @@ func cmdPair(args []string) int {
 	}
 
 	fmt.Printf("Pairing code: %s\n", start.PairingCode)
-	fmt.Printf("Approve on server: vulnfrog enroll approve %s --workspace <workspace>\n", start.PairingCode)
+	fmt.Printf("Approve on server: vulnfrog enroll approve %s\n", start.PairingCode)
+	if *nonBlocking || *background {
+		pendingPath := pendingPairingPath(*stateFile)
+		if err := savePendingPairing(pendingPath, PendingPairing{
+			PairingID:       start.PairingID,
+			PairingCode:     start.PairingCode,
+			PollSecret:      start.PollSecret,
+			ServerURL:       cfg.ServerURL,
+			Tags:            cfg.Tags,
+			ExpiresAt:       start.ExpiresAt,
+			IntervalSeconds: start.IntervalSeconds,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "pair: persist pending pairing to %s: %v\n", pendingPath, err)
+			return 1
+		}
+		fmt.Printf("Pairing pending; saved to %s. `vulnfrog-agent run` will complete pairing in the background (expires %s).\n", pendingPath, start.ExpiresAt.Format(time.RFC3339))
+		return 0
+	}
 	fmt.Printf("Waiting for approval (expires %s)...\n", start.ExpiresAt.Format(time.RFC3339))
 
 	interval := pairInterval(start.IntervalSeconds)
@@ -510,6 +533,9 @@ func cmdRun(args []string) int {
 	defer stop()
 
 	if err := resolveAgentToken(ctx, &cfg, *rv.stateFile); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 0
+		}
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -662,7 +688,11 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 	if resp, err := scanAndSubmit(ctx, cfg, client, models.SnapshotModeFull, sensor); err != nil {
 		log.Printf("initial snapshot: %v", err)
 	} else {
-		log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
+		if snapshotAcceptedAsync(resp) {
+			log.Printf("initial snapshot %s accepted (analysis pending)", resp.SnapshotID)
+		} else {
+			log.Printf("initial snapshot %s (posture %d)", resp.SnapshotID, resp.PostureScore)
+		}
 		lastFullScan = time.Now()
 		lastPkgFingerprint = collectors.PackageDBFingerprint(nil)
 	}
@@ -721,7 +751,11 @@ func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
 			if resp, err := scanAndSubmit(ctx, cfg, client, mode, sensor); err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
 			} else {
-				log.Printf("%s snapshot %s submitted (posture %d)", mode, resp.SnapshotID, resp.PostureScore)
+				if snapshotAcceptedAsync(resp) {
+					log.Printf("%s snapshot %s accepted (analysis pending)", mode, resp.SnapshotID)
+				} else {
+					log.Printf("%s snapshot %s submitted (posture %d)", mode, resp.SnapshotID, resp.PostureScore)
+				}
 				if mode == models.SnapshotModeFull {
 					lastFullScan = now
 				}
@@ -781,7 +815,17 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 			log.Printf("warning: read state file %s: %v", stateFile, err)
 		} else if stored != "" {
 			cfg.AgentToken = stored
+			removePendingPairing(pendingPairingPath(stateFile))
 			return nil
+		}
+	}
+	if stateFile != "" {
+		pendingPath := pendingPairingPath(stateFile)
+		pending, err := loadPendingPairing(pendingPath)
+		if err != nil {
+			log.Printf("warning: read pending pairing %s: %v", pendingPath, err)
+		} else if pending != nil {
+			return completePendingPairing(ctx, cfg, stateFile, pendingPath, pending)
 		}
 	}
 	if cfg.EnrollmentToken == "" {
@@ -817,6 +861,72 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 		log.Printf("warning: persist agent token to %s: %v", stateFile, err)
 	}
 	return nil
+}
+
+// completePendingPairing polls until the background approval finishes, then persists the token.
+func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateFile, pendingPath string, pending *PendingPairing) error {
+	if cfg.ServerURL == "" {
+		cfg.ServerURL = pending.ServerURL
+	}
+	if len(cfg.Tags) == 0 && len(pending.Tags) > 0 {
+		cfg.Tags = pending.Tags
+	}
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
+	interval := pairInterval(pending.IntervalSeconds)
+	log.Printf("pairing pending: polling in the background for approval of code %s (expires %s)", pending.PairingCode, pending.ExpiresAt.Format(time.RFC3339))
+
+	for {
+		resp, status, err := client.PairPoll(ctx, PairPollRequest{
+			PairingID:  pending.PairingID,
+			PollSecret: pending.PollSecret,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !isRetryable(err) {
+				removePendingPairing(pendingPath)
+				return fmt.Errorf("pair poll: %w (stale pending pairing removed; re-run `vulnfrog-agent pair` to pair again)", err)
+			}
+			log.Printf("pair: transient poll error, retrying: %v", err)
+		} else {
+			if resp.IntervalSeconds > 0 {
+				interval = pairInterval(resp.IntervalSeconds)
+			}
+			switch {
+			case status == http.StatusOK && (resp.Status == "" || resp.Status == string(models.PairingStatusApproved)):
+				if resp.AgentToken == "" {
+					return errors.New("pair: server returned an empty agent token")
+				}
+				if err := saveAgentToken(stateFile, resp.AgentToken); err != nil {
+					return fmt.Errorf("pair: persist agent token to %s: %w", stateFile, err)
+				}
+				removePendingPairing(pendingPath)
+				cfg.AgentToken = resp.AgentToken
+				log.Printf("pairing approved for code %s (token saved to %s)", pending.PairingCode, stateFile)
+				return nil
+			case status == http.StatusForbidden || resp.Status == string(models.PairingStatusRejected):
+				removePendingPairing(pendingPath)
+				return fmt.Errorf("pairing rejected%s", pairErrorSuffix(resp.Error))
+			case status == http.StatusGone || resp.Status == "expired" || resp.Status == string(models.PairingStatusConsumed):
+				removePendingPairing(pendingPath)
+				state := resp.Status
+				if state == "" {
+					state = "expired"
+				}
+				return fmt.Errorf("pairing %s%s", state, pairErrorSuffix(resp.Error))
+			}
+		}
+		if err := pairPollSleep(ctx, interval); err != nil {
+			return err
+		}
+	}
+}
+
+func removePendingPairing(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("warning: remove pending pairing %s: %v", path, err)
+	}
 }
 
 func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string, sensor *ebpf.Sensor) (SnapshotResponse, error) {
@@ -961,6 +1071,15 @@ func summaryWriter(jsonOut bool) io.Writer {
 
 func printSnapshotSummary(w io.Writer, resp SnapshotResponse) {
 	fmt.Fprintf(w, "snapshot %s submitted (host %s)\n", resp.SnapshotID, resp.HostID)
+	if snapshotAcceptedAsync(resp) {
+		status := resp.AnalysisStatus
+		if status == "" {
+			status = "pending"
+		}
+		fmt.Fprintf(w, "snapshot accepted for async analysis\n")
+		fmt.Fprintf(w, "analysis status: %s\n", status)
+		return
+	}
 	fmt.Fprintf(w, "posture score: %d\n", resp.PostureScore)
 	fmt.Fprintf(w, "findings: critical=%d high=%d medium=%d low=%d info=%d\n",
 		resp.FindingCounts.Critical,
@@ -970,6 +1089,10 @@ func printSnapshotSummary(w io.Writer, resp SnapshotResponse) {
 		resp.FindingCounts.Info,
 	)
 	fmt.Fprintf(w, "drift events: %d\n", resp.DriftCount)
+}
+
+func snapshotAcceptedAsync(resp SnapshotResponse) bool {
+	return resp.AnalysisStatus == "pending" || resp.Status == "accepted"
 }
 
 type tagFlags struct {

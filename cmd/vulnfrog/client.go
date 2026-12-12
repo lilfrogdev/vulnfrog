@@ -46,6 +46,7 @@ type HealthResponse struct {
 	LogRetentionDays *int   `json:"log_retention_days,omitempty"`
 	OIDCEnabled      bool   `json:"oidc_enabled,omitempty"`
 	OIDCDisplayName  string `json:"oidc_display_name,omitempty"`
+	TLSMode          string `json:"tls_mode,omitempty"`
 }
 
 type HostDetailResponse struct {

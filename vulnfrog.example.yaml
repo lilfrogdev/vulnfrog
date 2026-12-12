@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.11.0 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.12.0 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
 
 server:
   listen_addr: ":8080"
@@ -12,7 +12,22 @@ server:
   enable_osv: true
   offline_bundle_path: ""
   agent_download_url: ""   # defaults to <base_url>; set for an external release mirror
+  agent_binary_dir: ""     # optional local dir of agent binaries for direct download; env VULNFROG_AGENT_BINARY_DIR
   airgap_mode: false
+
+  # Hub TLS termination. mode: off (default), acme (Let's Encrypt), or manual.
+  # Env overrides: VULNFROG_TLS_MODE, VULNFROG_TLS_DOMAINS (comma-separated),
+  # VULNFROG_TLS_EMAIL, VULNFROG_TLS_CACHE_DIR, VULNFROG_TLS_HTTP_LISTEN_ADDR,
+  # VULNFROG_TLS_DIRECTORY_URL, VULNFROG_TLS_CERT_FILE, VULNFROG_TLS_KEY_FILE.
+  tls:
+    mode: "off"
+    domains: []                    # required for acme; no wildcards, IPs, or localhost
+    email: ""                      # ACME account email (optional)
+    cache_dir: ""                  # defaults to <db_dir>/acme-certs
+    http_listen_addr: ":80"        # ACME HTTP-01 challenge listener
+    directory_url: ""              # ACME directory; defaults to Let's Encrypt production
+    cert_file: ""                  # required for manual mode
+    key_file: ""                   # required for manual mode
 
   # Background advisory refresh and fleet re-evaluation. Refreshes CISA KEV and
   # EPSS on a cadence (CISA KEV uses ETag/If-None-Match so 304s are cheap).

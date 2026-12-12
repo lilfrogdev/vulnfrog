@@ -266,6 +266,55 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
+	applyHostMetadata(host, req.Facts.Host)
+
+	if r.URL.Query().Get("async") == "1" || strings.EqualFold(r.URL.Query().Get("async"), "true") {
+		unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, host.ID)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "request canceled")
+			return
+		}
+		current, err := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+		if err != nil {
+			unlockHost()
+			writeError(w, http.StatusInternalServerError, "unable to load host")
+			return
+		}
+		*host = *current
+		applyHostMetadata(host, req.Facts.Host)
+		// Keep LatestSnapshotID monotonic when concurrent ingests complete out of order.
+		if current.LastSnapshotAt == nil || !now.Before(*current.LastSnapshotAt) {
+			host.LatestSnapshotID = snap.ID
+			host.LastSnapshotAt = &now
+		}
+		host.LastHeartbeatAt = now
+		host.Status = models.HostStatusOnline
+		if err := s.store.UpsertHost(ctx, *host); err != nil {
+			unlockHost()
+			writeError(w, http.StatusInternalServerError, "unable to update host")
+			return
+		}
+		// Set the pending state under the host lock so concurrent ingests cannot misorder it.
+		s.setAnalysisState(p.WorkspaceID, host.ID, snap.ID, analysisStatusPending)
+		unlockHost()
+
+		baseURL := s.effectiveBaseURL(r)
+		hostCopy := *host
+		snapCopy := snap
+		prevCopy := prev
+		nowCopy := now
+		s.bgWG.Add(1)
+		go s.runAsyncSnapshotAnalysis(p.WorkspaceID, hostCopy, snapCopy, prevCopy, nowCopy, baseURL)
+
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "accepted",
+			"snapshot_id":     snap.ID,
+			"host_id":         host.ID,
+			"analysis_status": analysisStatusPending,
+		})
+		return
+	}
+
 	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
 	if err != nil {
 		fallback := models.DefaultPolicy(p.WorkspaceID)
@@ -276,19 +325,6 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load suppressions")
 		return
 	}
-
-	factsHost := req.Facts.Host
-	if factsHost.Hostname != "" {
-		host.Hostname = factsHost.Hostname
-	}
-	host.OS = factsHost.OS
-	host.Distro = factsHost.Distro
-	host.DistroVersion = factsHost.DistroVersion
-	host.Kernel = factsHost.Kernel
-	host.Arch = factsHost.Arch
-	host.UptimeSeconds = factsHost.UptimeSeconds
-	host.IPs = nonNil(factsHost.IPs)
-	host.AgentVersion = factsHost.AgentVersion
 
 	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *host, snap, prev, *policy, suppressions)
 	if res.OSVFailed {
@@ -351,6 +387,123 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		"finding_counts": counts,
 		"drift_count":    len(res.Drift),
 	})
+}
+
+func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
+	if factsHost.Hostname != "" {
+		host.Hostname = factsHost.Hostname
+	}
+	host.OS = factsHost.OS
+	host.Distro = factsHost.Distro
+	host.DistroVersion = factsHost.DistroVersion
+	host.Kernel = factsHost.Kernel
+	host.Arch = factsHost.Arch
+	host.UptimeSeconds = factsHost.UptimeSeconds
+	host.IPs = nonNil(factsHost.IPs)
+	host.AgentVersion = factsHost.AgentVersion
+}
+
+func (s *Server) runAsyncSnapshotAnalysis(workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, now time.Time, baseURL string) {
+	defer s.bgWG.Done()
+	select {
+	case s.asyncAnalyzeSem <- struct{}{}:
+		defer func() { <-s.asyncAnalyzeSem }()
+	case <-s.bgCtx.Done():
+		s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusError)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
+	defer cancel()
+	fail := func() { s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusError) }
+
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if err != nil {
+		fallback := models.DefaultPolicy(workspaceID)
+		policy = &fallback
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		fail()
+		return
+	}
+
+	res := s.analyzer.Analyze(ctx, workspaceID, host, snap, prev, *policy, suppressions)
+	if res.OSVFailed {
+		if existing, listErr := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen}); listErr == nil && len(existing) > 0 {
+			openByFP := make(map[string]models.Finding, len(existing))
+			for _, f := range existing {
+				openByFP[f.Fingerprint] = f
+			}
+			carryForwardFindings(&res, openByFP, false, true)
+		}
+	}
+	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
+		if err := s.logStore.Append(ctx, workspaceID, res.FIMLogEvents); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
+	s.stampLocalAdvisoryEvidence(res.Findings)
+
+	unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, host.ID)
+	if err != nil {
+		fail()
+		return
+	}
+	current, err := s.store.GetHost(ctx, workspaceID, host.ID)
+	if err != nil {
+		unlockHost()
+		fail()
+		return
+	}
+	if current.LatestSnapshotID != snap.ID {
+		// A newer snapshot superseded this one; discard stale analysis.
+		unlockHost()
+		s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusComplete)
+		return
+	}
+	persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, res.Findings, now)
+	if err != nil {
+		unlockHost()
+		fail()
+		return
+	}
+	if err := s.store.CreateDriftEvents(ctx, res.Drift); err != nil {
+		unlockHost()
+		fail()
+		return
+	}
+
+	counts := analyzer.CountOpenFindings(persisted)
+	score := analyzer.ComputePostureScore(persisted)
+	if allFindings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
+		counts = analyzer.CountOpenFindings(allFindings)
+		score = analyzer.ComputePostureScore(allFindings)
+	}
+
+	current, err = s.store.GetHost(ctx, workspaceID, host.ID)
+	if err != nil {
+		unlockHost()
+		fail()
+		return
+	}
+	current.PostureScore = score
+	current.FindingCounts = counts
+	current.Status = models.HostStatusOnline
+	if current.LatestSnapshotID == "" || current.LatestSnapshotID == snap.ID {
+		current.LatestSnapshotID = snap.ID
+		current.LastSnapshotAt = &now
+	}
+	host = *current
+	if err := s.store.UpsertHost(ctx, host); err != nil {
+		unlockHost()
+		fail()
+		return
+	}
+	unlockHost()
+
+	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, &host, persisted, policy, baseURL, false)
+	s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusComplete)
 }
 
 func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now time.Time) {

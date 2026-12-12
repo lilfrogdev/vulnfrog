@@ -75,7 +75,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.11.3` | Install a specific release (default: latest stable) |
+| `--version v0.12.0` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -169,11 +169,31 @@ vulnfrog setup --mode docker                 # render server.yaml + compose/env 
 vulnfrog setup --mode docker --non-interactive
 ```
 
+For a cold VPS, the guided provisioner runs the whole deployment over SSH:
+
+```bash
+vulnfrog setup --deploy ops@vps --dry-run                       # print the ordered plan
+vulnfrog setup --deploy ops@vps --tls acme \
+  --base-url https://vulnfrog.example.com                       # install + systemd + Let's Encrypt
+vulnfrog setup --deploy ops@vps --ssh-port 2222 \
+  --ssh-identity ~/.ssh/vps --tls none
+```
+
+It validates the target before connecting (shell metacharacters are rejected),
+prints an ordered plan, installs the binary and hardened unit, bootstraps the
+server, and starts the service. `--tls acme` includes the
+`CAP_NET_BIND_SERVICE` systemd capability so the server can bind `:80`/`:443`.
+
 | Flag | Use |
 | --- | --- |
 | `--mode local` | Writes `server.yaml`, bootstraps SQLite, creates the admin user, default workspace, and first key |
 | `--mode remote` | Generates a self-contained remote VPS deploy bundle (`server.yaml`, compose, systemd unit, `Caddyfile`, `.env`) |
 | `--mode docker` | Renders `server.yaml` and compose/env for the container image |
+| `--deploy user@host` | Provisions a remote VPS over SSH from a validated target and ordered deploy plan |
+| `--ssh-port <n>` | SSH port for `--deploy` (default `22`) |
+| `--ssh-identity <path>` | SSH private key for `--deploy` |
+| `--tls acme\|tailscale\|caddy\|none` | TLS strategy for `--deploy`: built-in ACME, Tailscale Serve, an installed `/etc/vulnfrog/Caddyfile` on a loopback-bound server, or HTTP behind your own proxy |
+| `--dry-run` | Prints the ordered deploy plan and exits without installing, starting, or writing remote files |
 | `--non-interactive` | Takes every value from flags or environment variables, so it works in CI and configuration management |
 | `--alert-severity <s>` | Sets the workspace `default_alert_severity` inherited by channels and wakeups that omit `min_severity` |
 | `--log-retention-days <n>` | Sets `log_store.retention_days` (`0` keeps events forever; see [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention)) |
@@ -183,6 +203,10 @@ vulnfrog setup --mode docker --non-interactive
 `--mode remote` defaults the server to `127.0.0.1:8080` (loopback only) and emits a
 ready-to-use `Caddyfile` alongside `docker-compose.yml`, the systemd unit, and
 `.env`; put Tailscale Serve or Caddy in front instead of publishing the port.
+
+`--deploy ... --tls caddy` generates the `Caddyfile`, installs it at
+`/etc/vulnfrog/Caddyfile`, keeps the server bound to `127.0.0.1:8080`, verifies
+loopback health over SSH, and prints the command to start Caddy.
 
 ## Manual server bootstrap
 
@@ -216,8 +240,47 @@ configuration, log storage, and declarative IaC are documented in
 
 ### Reverse proxy and TLS
 
-The server speaks HTTP on `127.0.0.1:8080` and expects TLS termination in front.
-Two one-step options cover most deployments.
+The server can terminate TLS itself with built-in pure-Go ACME, or speak HTTP on
+`127.0.0.1:8080` behind a proxy. Three one-step options cover most deployments.
+
+**Built-in ACME (no reverse proxy).** Set `server.tls.mode: acme` to obtain and
+renew Let's Encrypt certificates in-process:
+
+```yaml
+server:
+  base_url: "https://vulnfrog.example.com"
+  tls:
+    mode: "acme"                    # off | acme | manual
+    domains: ["vulnfrog.example.com"]
+    email: "ops@example.com"        # optional ACME account email
+    cache_dir: "/var/lib/vulnfrog/acme-certs"   # default: <db_dir>/acme-certs
+    http_listen_addr: ":80"         # HTTP-01 challenge + redirect listener
+    directory_url: ""               # default: Let's Encrypt production
+```
+
+ACME domains must be public DNS names: no wildcards, IP literals, `localhost`, or
+single-label names. With `mode: acme` or `mode: manual`, the server promotes the
+default `listen_addr` of `:8080` to `:443`; an explicit `listen_addr` is
+respected. Both modes set `cookie_secure: true` and emit HSTS. ACME also serves
+HTTP-01 challenges on `http_listen_addr`, and every other HTTP request gets a
+`308` redirect to HTTPS. The generated systemd unit includes
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` so the dedicated `vulnfrog` user can
+bind the privileged ports:
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+```
+
+Use `mode: manual` with `cert_file` and `key_file` for certificates supplied by
+your own CA or renewal automation. Every key has an environment override:
+`VULNFROG_TLS_MODE`, `VULNFROG_TLS_DOMAINS` (comma-separated),
+`VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`,
+`VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, and
+`VULNFROG_TLS_KEY_FILE`. Use `VULNFROG_TLS_DIRECTORY_URL` to target the Let's
+Encrypt staging directory while testing. See
+[OPERATIONS.md](OPERATIONS.md#configuration-reference) for the full reference.
 
 **Tailscale Serve (1 minute).** On the server host, with the server bound to
 `127.0.0.1:8080`:
@@ -402,6 +465,13 @@ history.
      --state-file /var/lib/vulnfrog-agent/agent.token --tag env=production
    ```
 
+   For unattended provisioning, add `--non-blocking` (or its alias
+   `--background`). The command prints the `PAIR-XXXX` code and exits `0`
+   immediately, writing `<state-file>.pending` with mode `0600`. That file holds
+   only `pairing_id` and `poll_secret`; the next `vulnfrog-agent run` polls in the
+   background and persists the host token when an operator approves the code.
+   `/install.sh --pair` uses this non-blocking path under systemd.
+
 2. **Approve on the server.** Pairing requests expire after 15 minutes.
 
    ```bash
@@ -445,8 +515,12 @@ history.
 
 2. **Run the installer on the host**, or install manually. `install.sh` downloads
    `vulnfrog-agent-linux-<arch>` plus `SHA256SUMS`, verifies the SHA-256 checksum,
-   writes `agent.yaml` with `0600`, installs the hardened unit, and enrolls. Useful
-   flags:
+   writes `agent.yaml` with `0600`, installs the hardened unit, and enrolls. When
+   the server has `server.agent_binary_dir` or `VULNFROG_AGENT_BINARY_DIR` set, it
+   tries `${SERVER_URL}/agent/` first. If that binary downloads cleanly,
+   `SHA256SUMS` verification is required and the install fails closed on a
+   missing or mismatched checksum; it falls back to GitHub Releases only when the
+   self-hosted binary returns `404` or the download fails. Useful flags:
 
    ```bash
    ... | sudo sh -s -- --enable-logs --enable-ebpf \
@@ -492,6 +566,33 @@ Agent configuration is honored equally from `agent.yaml`, environment variables
 `VULNFROG_AGENT_TAGS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_ENABLE_EBPF`), command-line
 flags (`--fim-path`, `--canary-path`, `--tag`, `--enable-logs`, `--enable-ebpf`),
 and installer flags. Later sources win: file, then environment, then flags.
+
+### Self-hosted agent binaries
+
+To install agents without GitHub access, point the server at a directory of
+release binaries:
+
+```yaml
+server:
+  agent_binary_dir: "/var/lib/vulnfrog/agents"
+```
+
+Or export `VULNFROG_AGENT_BINARY_DIR`. The directory must contain
+`vulnfrog-agent-linux-amd64`, `vulnfrog-agent-linux-arm64`, and a `SHA256SUMS`
+file covering them. The server then exposes:
+
+```text
+GET /agent/vulnfrog-agent-linux-amd64
+GET /agent/vulnfrog-agent-linux-arm64
+GET /agent/SHA256SUMS
+```
+
+`/agent/SHA256SUMS` is served with `Cache-Control: public, max-age=300`; unknown
+names and path traversal return `404`. `/install.sh` prefers
+`${SERVER_URL}/agent/`. When the self-hosted binary downloads cleanly,
+`SHA256SUMS` verification is required and the install fails closed if the
+manifest is missing or the digest mismatches; it falls back to GitHub Releases
+only when the self-hosted binary returns `404` or the download fails.
 
 ### Enable runtime detection capabilities
 
@@ -561,7 +662,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.11.3 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.12.0 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 ```

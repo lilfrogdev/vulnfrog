@@ -39,12 +39,19 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
-- **Fine-grained consent.** `/oauth/authorize` and `/oauth/device` group requested
-  permissions into **Read & Inventory**, **Operations & Triage**, and **Admin &
-  Destructive** checkboxes so an operator can downscope any token before
-  authorizing. A one-click **Read-only** choice restricts the token to `*:read`.
-  The server enforces a fail-closed intersection with workspace RBAC and the
-  requested scopes.
+- **Fine-grained consent.** `/oauth/authorize` and `/oauth/device` are zero-JS pages
+  with one-click presets: **Read-only Triage (Recommended)**
+  (`approve_readonly`), **Fleet Operator** (`approve_operator`), **Authorize
+  selected** (`approve`), and **Deny** (`deny`). A collapsible `<details>`
+  permission picker still exposes **Read & Inventory**, **Operations & Triage**,
+  and **Admin & Destructive** checkboxes for downscoping. The server enforces a
+  fail-closed intersection with workspace RBAC and the requested scopes.
+- **Built-in TLS.** `server.tls` terminates HTTPS with pure-Go ACME (Let's
+  Encrypt), manual certificates, or `off`. ACME and manual promote the default
+  `listen_addr` from `:8080` to `:443` (an explicit `listen_addr` is respected),
+  set `cookie_secure: true`, and emit HSTS; ACME adds an HTTP-01 `:80` redirect.
+  `vulnfrog doctor` reports `tls_mode` alongside health, auth, fleet, and `/mcp`
+  checks.
 - **Built-in stdio bridge.** `vulnfrog mcp` relays a local stdio MCP client to
   `<server-url>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh
   runs under a cross-process lock, so concurrent agents never reuse a rotated
@@ -168,6 +175,7 @@ prompt for passwords with a no-echo TTY read when the value is omitted:
 
 ```bash
 vulnfrog setup --mode local                        # guided server bootstrap
+vulnfrog setup --deploy ops@vps --tls acme --base-url https://vulnfrog.example.com
 vulnfrog serve --config /etc/vulnfrog/server.yaml  # run the Vulnfrog Server
 vulnfrog server init --email ops@example.com       # headless bootstrap
 vulnfrog server key create --name ci-read --scopes read
@@ -215,6 +223,7 @@ vulnfrog policy set --alert-severity high           # default for channels/wakeu
 vulnfrog setup --alert-severity high                # onboarding-time default
 vulnfrog enroll pending
 vulnfrog enroll approve PAIR-7K4M
+vulnfrog-agent pair --non-blocking --state-file /var/lib/vulnfrog-agent/agent.token
 vulnfrog alert create --name pager --type pagerduty --routing-key "$PD_KEY" --min-severity high
 vulnfrog wakeup create --name soc --type openclaw --target-url https://openclaw.example.com \
   --token "$OPENCLAW_TOKEN" --agent-id soc --include-mcp-token --min-severity high \
@@ -283,8 +292,8 @@ and any compliant provider.
   not add MCP tools: the surface remains exactly 37 tools.
 - **Visibility.** `vulnfrog doctor` runs five checks — CLI config, server
   health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint — and
-  reports SSO enablement and the configured display name; the `--bundle` flag
-  redacts the OIDC client secret.
+  reports SSO enablement, the configured display name, and `tls_mode`
+  (`off`/`acme`/`manual`); the `--bundle` flag redacts the OIDC client secret.
 
 Server config lives under `server.oidc` in `server.yaml`, with
 `VULNFROG_OIDC_*` environment overrides (`ENABLED`, `DISPLAY_NAME`,
@@ -317,7 +326,7 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | --- | --- | --- | --- |
 | `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts, tags | `tags?` (map of `key: value`; empty value `""` matches any value for key, ANDed) |
 | `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags | `host_id` |
-| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, and tag groups | `tags?`, `workspace?` |
+| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, `analysis_pending` async jobs, and tag groups | `tags?`, `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
 | `get_attack_paths` | `findings:read` | Scored Security Context Graph attack paths across the fleet, filtered by host, tags, severity, and limit | `host_id?`, `tags?`, `severity?`, `limit?` |
 | `explain_host_risk` | `hosts:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
@@ -780,6 +789,12 @@ Onboard hosts with one of two gold-standard modes:
   registers the host in the calling workspace and the agent writes a `0600`
   `vfa_` token. Pairing requests expire after 15 minutes. The operator can do
   the same from the CLI with `vulnfrog enroll pending|approve|reject`.
+- **Non-blocking pairing.** Add `--non-blocking` (or `--background`) to
+  `vulnfrog-agent pair` to print the `PAIR-XXXX` code and exit `0` immediately.
+  The pending request is stored in `<state-file>.pending` with `0600`; the next
+  `vulnfrog-agent run` polls and completes approval in the background. The
+  `<state-file>.pending` file holds `pairing_id` and `poll_secret`, never the host
+  token.
 - **One-time enrollment token (automation).** Call `create_enrollment_token` only
   when the user explicitly wants a token, with a descriptive `label` and the
   shortest practical TTL (default 15 minutes, max 168 hours). It returns a
@@ -794,7 +809,13 @@ Onboard hosts with one of two gold-standard modes:
 
 The installer verifies the agent binary against `SHA256SUMS` by default, writes
 `agent.yaml` with `0600`, and supports `--enable-logs`, `--enable-ebpf`,
-`--fim-path`, `--canary-path`, and repeatable `--tag k=v`. Agent baseline tags
+`--fim-path`, `--canary-path`, and repeatable `--tag k=v`. When
+`server.agent_binary_dir` (or `VULNFROG_AGENT_BINARY_DIR`) is set, `/install.sh`
+downloads `${SERVER_URL}/agent/vulnfrog-agent-linux-<arch>` and
+`${SERVER_URL}/agent/SHA256SUMS` first; once the self-hosted binary downloads,
+SHA-256 verification is required and the install fails closed on a missing or
+mismatched checksum, falling back to GitHub Releases only on a `404`/download
+failure. Agent baseline tags
 can be overridden later with `set_host_tags` or `vulnfrog host tag` without
 reinstalling the agent. A host agent token is scoped to one host and is not
 interchangeable with a user's API key. Never use an agent token for MCP access.

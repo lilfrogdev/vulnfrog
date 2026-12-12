@@ -152,6 +152,11 @@ server:
   db_path: "/var/lib/vulnfrog/vulnfrog.db"
   session_secret: "${VULNFROG_SESSION_SECRET}"
   cookie_secure: true
+  # tls:                            # optional built-in HTTPS termination
+  #   mode: "acme"                  # off | acme | manual
+  #   domains: ["vulnfrog.example.com"]
+  #   email: "ops@example.com"
+  # agent_binary_dir: "/var/lib/vulnfrog/agents"
 ```
 
 ### Minimal `agent.yaml`
@@ -168,9 +173,83 @@ agent:
 
 `listen_addr`, `base_url`, `db_path`, `session_secret`, `admin_email`,
 `admin_password`, `demo`, `cookie_secure`, `enable_osv`, `offline_bundle_path`,
-`agent_download_url`, `airgap_mode`, `advisory_refresh_interval`,
-`epss_spike_threshold`, `log_store`, `rate_limit`, `oidc`, and the top-level
-`declarative` block.
+`agent_download_url`, `agent_binary_dir`, `airgap_mode`,
+`advisory_refresh_interval`, `epss_spike_threshold`, `log_store`, `rate_limit`,
+`tls`, `oidc`, and the top-level `declarative` block.
+
+### TLS termination
+
+`server.tls` lets the server terminate HTTPS itself instead of relying on a
+reverse proxy. `mode: off` (the default) keeps the existing HTTP listener behind
+Caddy, Tailscale Serve, or another proxy.
+
+```yaml
+server:
+  base_url: "https://vulnfrog.example.com"
+  tls:
+    mode: "acme"                           # off | acme | manual
+    domains: ["vulnfrog.example.com"]      # required for acme
+    email: "ops@example.com"               # ACME account email (optional)
+    cache_dir: "/var/lib/vulnfrog/acme-certs"   # default: <db_dir>/acme-certs
+    http_listen_addr: ":80"                # HTTP-01 + redirect listener
+    directory_url: ""                      # default: Let's Encrypt production
+    cert_file: ""                          # required for manual
+    key_file: ""                           # required for manual
+```
+
+ACME domain validation rejects wildcards, IP literals, `localhost`, and
+single-label names. With `mode: acme` or `mode: manual`, the server promotes the
+default `listen_addr` of `:8080` to `:443`; an explicit `listen_addr` is
+respected. Both modes force `cookie_secure: true` and emit HSTS, and `mode: acme`
+redirects other HTTP traffic from `http_listen_addr` with `308 Permanent
+Redirect`. The systemd unit needs `AmbientCapabilities=CAP_NET_BIND_SERVICE` to
+bind `:80`/`:443` as the unprivileged `vulnfrog` user. `mode: manual` serves the
+supplied `cert_file`/`key_file`.
+
+| Variable | Purpose |
+| --- | --- |
+| `VULNFROG_TLS_MODE` | `off`, `acme`, or `manual` |
+| `VULNFROG_TLS_DOMAINS` | Comma-separated ACME domains |
+| `VULNFROG_TLS_EMAIL` | ACME account email |
+| `VULNFROG_TLS_CACHE_DIR` | Certificate/account cache directory |
+| `VULNFROG_TLS_HTTP_LISTEN_ADDR` | HTTP-01 challenge and redirect listener |
+| `VULNFROG_TLS_DIRECTORY_URL` | ACME directory URL (use staging while testing) |
+| `VULNFROG_TLS_CERT_FILE` / `VULNFROG_TLS_KEY_FILE` | Manual certificate pair |
+
+`GET /api/v1/health` reports `tls_mode`, and `vulnfrog doctor` prints it with the
+health/TLS/PQC checks.
+
+### Self-hosted agent binaries
+
+Set `server.agent_binary_dir` (or `VULNFROG_AGENT_BINARY_DIR`) to a directory
+containing `vulnfrog-agent-linux-amd64`, `vulnfrog-agent-linux-arm64`, and
+`SHA256SUMS`. The server then serves `GET /agent/vulnfrog-agent-linux-{amd64,arm64}`
+and `GET /agent/SHA256SUMS`; the checksum manifest is cacheable for five minutes
+(`Cache-Control: public, max-age=300`). Unknown names and path traversal return
+`404`. `/install.sh` tries `${SERVER_URL}/agent/` first. When that self-hosted
+binary downloads cleanly, `SHA256SUMS` verification is required and the install
+fails closed if the checksum is missing or mismatched; it falls back to GitHub
+Releases only when the self-hosted binary returns `404` or the download fails.
+This enables fully self-hosted and air-gapped agent installs.
+
+### Async snapshot ingest
+
+Agents and integrations can decouple collection from analysis:
+
+```bash
+curl -fsS -X POST "https://vulnfrog.example.com/api/v1/ingest/snapshot?async=1" \
+  -H "Authorization: Bearer $VULNFROG_AGENT_TOKEN" \
+  -H "Content-Type: application/json" --data @snapshot.json
+```
+
+The server returns `202 Accepted` with `status: "accepted"`, `snapshot_id`, and
+`analysis_status: "pending"` immediately; `GET /api/v1/hosts/{id}` already shows
+the new `latest_snapshot_id` and `status: "online"`. Vulnerability and posture
+analysis then runs asynchronously in the background. `get_fleet_overview` exposes
+the queue depth as `analysis_pending`, which drops to `0` once enrichment
+completes and the host's findings and posture score reflect the new snapshot.
+Omitted `?async=1` keeps the synchronous `200` response. OSV lookups are split
+into four concurrent batches to bound latency on large package sets.
 
 ### Agent keys
 
@@ -183,7 +262,7 @@ agent:
 
 | Component | Variables |
 | --- | --- |
-| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD` |
+| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
@@ -220,7 +299,7 @@ Detection rules, canaries, and allowlists are documented there as well.
 
 ```bash
 curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-server","mode":"headless",...}
-curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, log_driver, log_retention_days
+curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, tls_mode, log_driver, log_retention_days
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
 ```

@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -138,6 +140,82 @@ func TestDefaultAlertSeverityInheritance(t *testing.T) {
 	}
 	if got := asMap(t, result["policy"])["default_alert_severity"]; got != string(models.SeverityMedium) {
 		t.Errorf("persisted default_alert_severity = %v, want medium", got)
+	}
+}
+
+func TestGetFleetOverviewAnalysisPending(t *testing.T) {
+	base, st, a := newTestServer(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, host := range []models.Host{
+		{ID: "hst_web", WorkspaceID: models.DefaultWorkspaceID, Hostname: "web-1", Tags: map[string]string{"role": "web", "env": "prod"}, Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now},
+		{ID: "hst_db", WorkspaceID: models.DefaultWorkspaceID, Hostname: "db-1", Tags: map[string]string{"role": "db", "env": "prod"}, Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now},
+	} {
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("seed host %s: %v", host.ID, err)
+		}
+	}
+
+	pending := 0
+	var gotWorkspace string
+	var gotHosts []string
+	s := NewServer(Options{
+		Store: st,
+		Auth:  a,
+		AnalysisPending: func(workspaceID string, hostIDs []string) int {
+			gotWorkspace = workspaceID
+			gotHosts = append([]string(nil), hostIDs...)
+			return pending
+		},
+	})
+	token := createKey(t, a, "fleet-reader", models.PermHostsRead)
+
+	pending = 3
+	result, text, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{})
+	if isErr {
+		t.Fatalf("get_fleet_overview error: %s", text)
+	}
+	if result["analysis_pending"] != float64(3) {
+		t.Errorf("analysis_pending = %v, want 3", result["analysis_pending"])
+	}
+	if gotWorkspace != models.DefaultWorkspaceID {
+		t.Errorf("callback workspace = %q, want %q", gotWorkspace, models.DefaultWorkspaceID)
+	}
+	sort.Strings(gotHosts)
+	if len(gotHosts) != 2 || gotHosts[0] != "hst_db" || gotHosts[1] != "hst_web" {
+		t.Errorf("callback host IDs = %v, want [hst_db hst_web]", gotHosts)
+	}
+
+	pending = 1
+	result, text, isErr = callTool(t, s, token, "get_fleet_overview", map[string]any{"tags": map[string]string{"role": "web"}})
+	if isErr {
+		t.Fatalf("get_fleet_overview filtered error: %s", text)
+	}
+	if result["analysis_pending"] != float64(1) {
+		t.Errorf("filtered analysis_pending = %v, want 1", result["analysis_pending"])
+	}
+	if len(gotHosts) != 1 || gotHosts[0] != "hst_web" {
+		t.Errorf("filtered callback host IDs = %v, want [hst_web]", gotHosts)
+	}
+
+	pending = 0
+	result, text, isErr = callTool(t, s, token, "get_fleet_overview", map[string]any{"tags": map[string]string{"role": "stage"}})
+	if isErr {
+		t.Fatalf("get_fleet_overview unmatched error: %s", text)
+	}
+	if _, ok := result["analysis_pending"]; ok {
+		t.Errorf("analysis_pending = %v, want omitted when zero", result["analysis_pending"])
+	}
+	if len(gotHosts) != 0 {
+		t.Errorf("unmatched callback host IDs = %v, want none", gotHosts)
+	}
+
+	result, text, isErr = callTool(t, base, token, "get_fleet_overview", map[string]any{})
+	if isErr {
+		t.Fatalf("get_fleet_overview without callback error: %s", text)
+	}
+	if _, ok := result["analysis_pending"]; ok {
+		t.Errorf("analysis_pending = %v, want omitted without callback", result["analysis_pending"])
 	}
 }
 

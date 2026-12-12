@@ -179,11 +179,23 @@ type SnapshotRequest struct {
 }
 
 type SnapshotResponse struct {
-	SnapshotID    string                `json:"snapshot_id"`
-	HostID        string                `json:"host_id"`
-	PostureScore  int                   `json:"posture_score"`
-	FindingCounts models.SeverityCounts `json:"finding_counts"`
-	DriftCount    int                   `json:"drift_count"`
+	SnapshotID     string                `json:"snapshot_id"`
+	HostID         string                `json:"host_id"`
+	PostureScore   int                   `json:"posture_score"`
+	FindingCounts  models.SeverityCounts `json:"finding_counts"`
+	DriftCount     int                   `json:"drift_count"`
+	Status         string                `json:"status,omitempty"`
+	AnalysisStatus string                `json:"analysis_status,omitempty"`
+}
+
+type PendingPairing struct {
+	PairingID       string            `json:"pairing_id"`
+	PairingCode     string            `json:"pairing_code,omitempty"`
+	PollSecret      string            `json:"poll_secret"`
+	ServerURL       string            `json:"server_url"`
+	Tags            map[string]string `json:"tags,omitempty"`
+	ExpiresAt       time.Time         `json:"expires_at,omitempty"`
+	IntervalSeconds int               `json:"interval_seconds,omitempty"`
 }
 
 type LogsRequest struct {
@@ -271,7 +283,7 @@ func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (Snaps
 	if err != nil {
 		return resp, err
 	}
-	err = c.sendWithTimeout(ctx, http.MethodPost, snapshotPath, true, body, "gzip", snapshotSubmitTimeout, &resp)
+	err = c.sendWithTimeout(ctx, http.MethodPost, snapshotPath+"?async=1", true, body, "gzip", snapshotSubmitTimeout, &resp)
 	return resp, err
 }
 
@@ -385,7 +397,7 @@ func saveAgentToken(path, token string) error {
 	}
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}
 	}
@@ -412,4 +424,59 @@ func saveAgentToken(path, token string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+func pendingPairingPath(stateFile string) string {
+	return stateFile + ".pending"
+}
+
+func savePendingPairing(path string, pending PendingPairing) error {
+	raw, err := json.Marshal(pending)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, ".pending-pairing-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func loadPendingPairing(path string) (*PendingPairing, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var pending PendingPairing
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		return nil, err
+	}
+	return &pending, nil
 }
