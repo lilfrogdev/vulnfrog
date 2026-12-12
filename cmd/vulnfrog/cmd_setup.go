@@ -478,7 +478,7 @@ func (a *cliApp) setupLocal(opts setupOptions, g globalFlags, serverPath, dirAbs
 
 func (a *cliApp) setupRemote(opts setupOptions, g globalFlags, secret string, result setupResult) int {
 	composePath := filepath.Join(opts.Dir, "docker-compose.yml")
-	if err := writeSetupFile(composePath, remoteComposeFile(opts.BaseURL, opts.LogRetentionDays), 0o644); err != nil {
+	if err := writeSetupFile(composePath, remoteComposeFile(opts.BaseURL, opts.Listen, opts.LogRetentionDays), 0o644); err != nil {
 		return a.errf("write %s: %v", composePath, err)
 	}
 	unitPath := filepath.Join(opts.Dir, "vulnfrog-server.service")
@@ -849,14 +849,15 @@ WantedBy=multi-user.target
 `
 }
 
-func remoteComposeFile(baseURL string, logRetentionDays int) string {
+func remoteComposeFile(baseURL, listenAddr string, logRetentionDays int) string {
+	upstream, _ := setupUpstreamAndPort(listenAddr)
 	return fmt.Sprintf(`services:
   vulnfrog:
     image: ghcr.io/lilfrogdev/vulnfrog:latest
     restart: unless-stopped
     user: "65532:65532"
     ports:
-      - "127.0.0.1:8080:8080"
+      - "%s:8080"
     volumes:
       - "vulnfrog-data:/data"
     environment:
@@ -876,7 +877,7 @@ func remoteComposeFile(baseURL string, logRetentionDays int) string {
 
 volumes:
   vulnfrog-data: {}
-`, baseURL, logRetentionDays)
+`, upstream, baseURL, logRetentionDays)
 }
 
 func dockerComposeFile() string {

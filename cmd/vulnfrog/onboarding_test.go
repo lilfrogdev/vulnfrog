@@ -572,6 +572,9 @@ func TestSetupCaddyfileCustomListenPortAndIPv6(t *testing.T) {
 	if got := setupCaddyfile("https://[::1]:8443", ":9090"); !strings.Contains(got, "[::1]:8443 {") || !strings.Contains(got, "reverse_proxy 127.0.0.1:9090") {
 		t.Fatalf("unexpected Caddyfile for IPv6:\n%s", got)
 	}
+	if got := remoteComposeFile("https://frog.example.com", "127.0.0.1:9090", 30); !strings.Contains(got, `"127.0.0.1:9090:8080"`) {
+		t.Fatalf("remote compose did not honor custom listen port:\n%s", got)
+	}
 	h := newOnboardingHarness(t)
 	dir := filepath.Join(t.TempDir(), "local-single-card")
 	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "local", "--dir", dir, "--email", "ops@example.com", "--listen", "127.0.0.1:9090")
