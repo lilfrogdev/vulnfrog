@@ -432,7 +432,7 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 			}
 
 			if err := d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, &ev); err != nil {
-				if err := d.enqueueWakeup(ctx, ev, host, f, baseURL, workspacePrompt); err != nil {
+				if err := d.enqueueWakeup(ctx, w, ev, host, f, baseURL, workspacePrompt); err != nil {
 					log.Printf("wakeup: enqueue failed for %s", ev.ID)
 				}
 			}
@@ -581,7 +581,7 @@ type WakeupOutboxPayload struct {
 	FirstSeenAt     time.Time            `json:"first_seen_at"`
 }
 
-func (d *Dispatcher) enqueueWakeup(ctx context.Context, ev models.WakeupEvent, h models.Host, f models.Finding, baseURL, prompt string) error {
+func (d *Dispatcher) enqueueWakeup(ctx context.Context, w models.AgentWakeup, ev models.WakeupEvent, h models.Host, f models.Finding, baseURL, prompt string) error {
 	scrub := collectors.ScrubSecrets
 	p := WakeupOutboxPayload{
 		WakeupID:        ev.WakeupID,
@@ -611,10 +611,14 @@ func (d *Dispatcher) enqueueWakeup(ctx context.Context, ev models.WakeupEvent, h
 	}
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	dedupeKey := "wakeup:" + ev.WakeupID + ":" + ev.Fingerprint + ":" + ev.ID
+	if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
+		dedupeKey = fmt.Sprintf("wakeup:once:%s:%s:%d", ev.WakeupID, ev.Fingerprint, f.FirstSeenAt.UTC().UnixNano())
+	}
 	_, err = d.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
 		WorkspaceID:   ev.WorkspaceID,
 		Kind:          models.DeliveryKindWakeup,
-		DedupeKey:     "wakeup:" + ev.WakeupID + ":" + ev.Fingerprint + ":" + ev.ID,
+		DedupeKey:     dedupeKey,
 		PayloadJSON:   string(data),
 		Attempts:      1,
 		NextAttemptAt: ev.SentAt.Add(5 * time.Second),
@@ -657,6 +661,14 @@ func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.Delivery
 	}
 	ev := newWakeupEvent(item.WorkspaceID, *w, h, f, p.Trigger, d.now().UTC())
 	ev.Fingerprint = dedupFingerprint(f.Fingerprint, p.Trigger)
+	if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
+		last, err := d.st.GetLastWakeupSentAt(ctx, item.WorkspaceID, w.ID, ev.Fingerprint)
+		if err == nil && last != nil && (f.FirstSeenAt.IsZero() || !last.Before(f.FirstSeenAt)) {
+			ev.Status = statusOnceSkipped
+			_ = d.st.CreateWakeupEvent(ctx, ev)
+			return nil
+		}
+	}
 	err = d.deliverWithKey(ctx, item.WorkspaceID, *w, h, f, p.Trigger, p.BaseURL, p.WorkspacePrompt, p.EventID, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
 	if err != nil {

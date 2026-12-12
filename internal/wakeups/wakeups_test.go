@@ -30,6 +30,13 @@ func (s *fakeStore) GetAgentWakeup(_ context.Context, workspaceID, id string) (*
 	return nil, store.ErrNotFound
 }
 func (s *fakeStore) EnqueueDelivery(_ context.Context, item models.DeliveryOutboxItem) (bool, error) {
+	if item.DedupeKey != "" {
+		for _, existing := range s.outbox {
+			if existing.WorkspaceID == item.WorkspaceID && existing.Kind == item.Kind && existing.DedupeKey == item.DedupeKey {
+				return false, nil
+			}
+		}
+	}
 	s.outbox = append(s.outbox, item)
 	return true, nil
 }
@@ -1323,5 +1330,53 @@ func TestDispatchScrubsOutboundSecretsPreservingMCPToken(t *testing.T) {
 	}
 	if !strings.Contains(events[0].Title, collectors.RedactedValue) {
 		t.Fatalf("wakeup event title not scrubbed: %q", events[0].Title)
+	}
+}
+
+func TestWakeupRepeatOnceCoalescedAcrossOutageRetries(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+	w.RepeatMode = models.WakeupRepeatOnce
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+	d := newTestDispatcher(st, nil, srv.Client())
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.FirstSeenAt = fixedNow.Add(-time.Hour)
+
+	for i := 0; i < 3; i++ {
+		events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "")
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("attempt %d events = %+v, want failed", i, events)
+		}
+	}
+	if len(st.outbox) != 1 {
+		t.Fatalf("outbox len = %d, want 1 coalesced repeat-once entry", len(st.outbox))
+	}
+
+	// Recover receiver and replay both the coalesced entry and a simulated duplicate outbox row.
+	fail.Store(false)
+	hits.Store(0)
+	if err := d.DeliverOutboxItem(context.Background(), st.outbox[0]); err != nil {
+		t.Fatalf("first outbox delivery failed: %v", err)
+	}
+	dup := st.outbox[0]
+	dup.ID = "dlv_dup"
+	if err := d.DeliverOutboxItem(context.Background(), dup); err != nil {
+		t.Fatalf("duplicate outbox delivery failed: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("receiver hits after recovery = %d, want 1", got)
 	}
 }

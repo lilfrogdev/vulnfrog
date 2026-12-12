@@ -1127,6 +1127,40 @@ func TestParquetQueryCompletenessMetadataAndCursorPagination(t *testing.T) {
 	if p2.ReturnedCount != 2 || p2.Truncated || p2.Events[0].ID != "c2" || p2.Events[1].ID != "c1" {
 		t.Fatalf("page 2 after 0-match scan cap = %+v", p2)
 	}
+
+	// Appending an older backlog file AFTER newer events must not skip newer events on scan-cap pagination.
+	if err := st.Append(ctx, "ws_order", []models.SecurityLogEvent{
+		{ID: "new-2", HostID: "h1", Timestamp: base.Add(10 * time.Minute), Source: "sshd", Message: "m"},
+		{ID: "new-1", HostID: "h1", Timestamp: base.Add(6 * time.Minute), Source: "sshd", Message: "m"},
+	}); err != nil {
+		t.Fatalf("Append newer file: %v", err)
+	}
+	if err := st.Append(ctx, "ws_order", []models.SecurityLogEvent{
+		{ID: "mid-1", HostID: "h1", Timestamp: base.Add(8 * time.Minute), Source: "sshd", Message: "m"},
+		{ID: "old-2", HostID: "h1", Timestamp: base.Add(2 * time.Minute), Source: "sshd", Message: "m"},
+		{ID: "old-1", HostID: "h1", Timestamp: base.Add(1 * time.Minute), Source: "sshd", Message: "m"},
+	}); err != nil {
+		t.Fatalf("Append older backlog file: %v", err)
+	}
+	var orderedIDs []string
+	cur := ""
+	for i := 0; i < 5; i++ {
+		res := mustQuery(t, st, "ws_order", models.LogQuery{Limit: 10, Cursor: cur})
+		for _, ev := range res.Events {
+			orderedIDs = append(orderedIDs, ev.ID)
+		}
+		if !res.Truncated {
+			break
+		}
+		if res.NextCursor == "" || res.NextCursor == cur {
+			t.Fatalf("stuck cursor at step %d: %+v", i, res)
+		}
+		cur = res.NextCursor
+	}
+	wantOrdered := []string{"new-2", "mid-1", "new-1", "old-2", "old-1"}
+	if strings.Join(orderedIDs, ",") != strings.Join(wantOrdered, ",") {
+		t.Fatalf("out-of-order file scan-cap IDs = %v, want %v", orderedIDs, wantOrdered)
+	}
 }
 
 func TestClickHouseQueryCompletenessMetadataAndFallback(t *testing.T) {
