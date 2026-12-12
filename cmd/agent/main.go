@@ -532,7 +532,8 @@ func cmdRun(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := resolveAgentToken(ctx, &cfg, *rv.stateFile); err != nil {
+	explicitServer := setFlags(fs)["server"] || strings.TrimSpace(os.Getenv("VULNFROG_SERVER_URL")) != "" || (*rv.configPath != "" && strings.TrimSpace(cfg.ServerURL) != "")
+	if err := resolveAgentTokenWithServerSource(ctx, &cfg, *rv.stateFile, explicitServer); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return 0
 		}
@@ -806,6 +807,10 @@ func shouldRunFullInventory(now, lastFull time.Time, inventoryInterval time.Dura
 }
 
 func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile string) error {
+	return resolveAgentTokenWithServerSource(ctx, cfg, stateFile, false)
+}
+
+func resolveAgentTokenWithServerSource(ctx context.Context, cfg *config.AgentConfig, stateFile string, explicitServer bool) error {
 	if cfg.AgentToken != "" {
 		return nil
 	}
@@ -825,7 +830,7 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 		if err != nil {
 			log.Printf("warning: read pending pairing %s: %v", pendingPath, err)
 		} else if pending != nil {
-			return completePendingPairing(ctx, cfg, stateFile, pendingPath, pending)
+			return completePendingPairing(ctx, cfg, stateFile, pendingPath, pending, explicitServer)
 		}
 	}
 	if cfg.EnrollmentToken == "" {
@@ -864,9 +869,13 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 }
 
 // completePendingPairing polls until the background approval finishes, then persists the token.
-func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateFile, pendingPath string, pending *PendingPairing) error {
-	if cfg.ServerURL == "" {
-		cfg.ServerURL = pending.ServerURL
+func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateFile, pendingPath string, pending *PendingPairing, explicitServer bool) error {
+	if pending.ServerURL != "" {
+		if !explicitServer {
+			cfg.ServerURL = pending.ServerURL
+		} else if strings.TrimRight(cfg.ServerURL, "/") != strings.TrimRight(pending.ServerURL, "/") {
+			return fmt.Errorf("pair: pending pairing targets %s, not configured server %s", pending.ServerURL, cfg.ServerURL)
+		}
 	}
 	if len(cfg.Tags) == 0 && len(pending.Tags) > 0 {
 		cfg.Tags = pending.Tags

@@ -52,6 +52,8 @@ type Options struct {
 	LogRetentionDays        int
 	TLSMode                 string
 	AgentBinaryDir          string
+	AsyncMaxWorkers         int
+	AsyncMaxPending         int
 }
 
 type hostAnalysisState struct {
@@ -100,7 +102,12 @@ type Server struct {
 	hostWriteLocks          [64]chan struct{}
 	tlsMode                 string
 	agentBinaryDir          string
-	asyncAnalyzeSem         chan struct{}
+	asyncQueueMu            sync.Mutex
+	asyncPending            map[string]asyncSnapshotJob
+	asyncOrder              []string
+	asyncRunning            int
+	asyncMaxWorkers         int
+	asyncMaxPending         int
 	analysisMu              sync.RWMutex
 	analysisStates          map[string]hostAnalysisState
 
@@ -134,6 +141,14 @@ func NewServer(opts Options) *Server {
 			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
 		}
 	}
+	asyncMaxWorkers := opts.AsyncMaxWorkers
+	if asyncMaxWorkers <= 0 {
+		asyncMaxWorkers = 4
+	}
+	asyncMaxPending := opts.AsyncMaxPending
+	if asyncMaxPending <= 0 {
+		asyncMaxPending = 128
+	}
 	s := &Server{
 		store:             opts.Store,
 		auth:              opts.Auth,
@@ -158,7 +173,9 @@ func NewServer(opts Options) *Server {
 		logRetentionDays:        max(opts.LogRetentionDays, 0),
 		tlsMode:                 tlsMode,
 		agentBinaryDir:          strings.TrimSpace(opts.AgentBinaryDir),
-		asyncAnalyzeSem:         make(chan struct{}, 4),
+		asyncPending:            make(map[string]asyncSnapshotJob),
+		asyncMaxWorkers:         asyncMaxWorkers,
+		asyncMaxPending:         asyncMaxPending,
 		analysisStates:          make(map[string]hostAnalysisState),
 	}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
@@ -257,9 +274,13 @@ func (s *Server) finishAnalysisState(workspaceID, hostID, snapshotID, status str
 }
 
 func (s *Server) deleteAnalysisState(workspaceID, hostID string) {
+	key := analysisKey(workspaceID, hostID)
 	s.analysisMu.Lock()
-	delete(s.analysisStates, analysisKey(workspaceID, hostID))
+	delete(s.analysisStates, key)
 	s.analysisMu.Unlock()
+	s.asyncQueueMu.Lock()
+	delete(s.asyncPending, key)
+	s.asyncQueueMu.Unlock()
 }
 
 // sweepAnalysisStatesLocked bounds memory by dropping stale terminal entries under churn.

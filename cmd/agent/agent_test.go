@@ -1920,3 +1920,64 @@ func TestScanSubmitSendsValidatedTags(t *testing.T) {
 		t.Errorf("snapshot tags = %v, want %v", sent.Tags, want)
 	}
 }
+
+func TestResolveAgentTokenRestoresPendingServerOverDefault(t *testing.T) {
+	stubPairPollSleep(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case pairStartPath:
+			_ = json.NewEncoder(w).Encode(PairStartResponse{
+				PairingID:       "pair-default-override",
+				PairingCode:     "PAIR-RESTORE",
+				PollSecret:      "poll-secret",
+				ExpiresAt:       time.Now().UTC().Add(10 * time.Minute),
+				IntervalSeconds: 1,
+			})
+		case pairPollPath:
+			_ = json.NewEncoder(w).Encode(PairPollResponse{
+				Status:      "approved",
+				HostID:      "host-restore",
+				WorkspaceID: "ws-default",
+				AgentToken:  "vfa_restored_token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--non-blocking", "--server", srv.URL, "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("pair --non-blocking exit = %d, stderr = %s", code, stderr)
+	}
+
+	// DefaultAgentConfig initializes ServerURL to http://127.0.0.1:8080; non-explicit run must restore saved server.
+	cfg := config.DefaultAgentConfig()
+	if err := resolveAgentTokenWithServerSource(context.Background(), &cfg, stateFile, false); err != nil {
+		t.Fatalf("resolveAgentTokenWithServerSource(explicit=false): %v", err)
+	}
+	if cfg.ServerURL != srv.URL || cfg.AgentToken != "vfa_restored_token" {
+		t.Fatalf("cfg = (%q, %q), want (%q, vfa_restored_token)", cfg.ServerURL, cfg.AgentToken, srv.URL)
+	}
+
+	// Explicit mismatch must fail without deleting pending state.
+	stateFile2 := filepath.Join(t.TempDir(), "agent2.token")
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--non-blocking", "--server", srv.URL, "--state-file", stateFile2})
+	})
+	if code != 0 {
+		t.Fatalf("pair2 exit = %d, stderr = %s", code, stderr)
+	}
+	cfg2 := config.DefaultAgentConfig()
+	cfg2.ServerURL = "https://other.example.com"
+	if err := resolveAgentTokenWithServerSource(context.Background(), &cfg2, stateFile2, true); err == nil {
+		t.Fatal("expected error for explicit mismatched server")
+	}
+	if _, err := os.Stat(pendingPairingPath(stateFile2)); err != nil {
+		t.Fatalf("pending file should remain after explicit server mismatch: %v", err)
+	}
+}

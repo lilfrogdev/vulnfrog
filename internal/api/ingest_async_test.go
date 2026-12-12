@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -350,4 +352,99 @@ func TestHealthExposesTLSMode(t *testing.T) {
 			t.Fatalf("tls_mode for %q = %q, want %q", tc.raw, health.TLSMode, tc.want)
 		}
 	}
+}
+
+func TestAsyncSnapshotQueueBoundsAndCoalescesPerHost(t *testing.T) {
+	started := make(chan struct{}, 8)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	an := analyzer.New(&blockingOSVQuerier{
+		started: started,
+		release: release,
+		calls:   &calls,
+	})
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	authSvc := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:            st,
+		Auth:             authSvc,
+		Analyzer:         an,
+		DisableRateLimit: true,
+		AsyncMaxWorkers:  1,
+		AsyncMaxPending:  1,
+	})
+	t.Cleanup(func() {
+		unblock()
+		server.WaitBackgroundTimeout(5 * time.Second)
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}}
+	env.setupAdmin()
+	_, tok1 := env.enrollHost()
+	_, tok2 := env.enrollHost()
+	_, tok3 := env.enrollHost()
+
+	facts := asyncSnapshotFacts()
+	facts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.1", Ecosystem: "Debian"}}
+
+	// Host 1 occupies the single worker.
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, tok1, nil)
+	requireStatus(t, resp, http.StatusAccepted)
+	<-started
+
+	// Host 2 occupies the single pending slot.
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, tok2, nil)
+	requireStatus(t, resp, http.StatusAccepted)
+
+	// Another snapshot from Host 2 coalesces in-place (still 202, does not fail admission).
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, tok2, nil)
+	requireStatus(t, resp, http.StatusAccepted)
+
+	// Host 3 hits the pending limit and gets 503 + Retry-After before 202.
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, tok3, nil)
+	requireStatus(t, resp, http.StatusServiceUnavailable)
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 503 backpressure")
+	}
+
+	// Unblock worker and verify Host 2's coalesced snapshots ran only once (2 total OSV queries: Host 1 + Host 2).
+	unblock()
+	if !server.WaitBackgroundTimeout(5 * time.Second) {
+		t.Fatal("background analysis did not drain")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("OSV query calls = %d, want 2 (Host 2's superseded snapshot must be coalesced)", got)
+	}
+}
+
+type blockingOSVQuerier struct {
+	started chan struct{}
+	release chan struct{}
+	calls   *atomic.Int32
+}
+
+func (b *blockingOSVQuerier) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	b.calls.Add(1)
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return map[string][]analyzer.Vulnerability{}, nil
 }
