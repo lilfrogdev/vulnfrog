@@ -866,6 +866,11 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	original := version.Version
 	t.Cleanup(func() { version.Version = original })
 
+	version.Version = "0.13.0"
+	if got := demoDriftedAgentVersion(); got != "0.12.1" {
+		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.12.1", got)
+	}
+
 	version.Version = "0.12.1"
 	if got := demoDriftedAgentVersion(); got != "0.12.0" {
 		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.12.0", got)
@@ -892,8 +897,8 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	}
 
 	version.Version = "9.9.9"
-	if got := demoDriftedAgentVersion(); got != "0.12.0" {
-		t.Fatalf("demoDriftedAgentVersion() default = %q, want 0.12.0", got)
+	if got := demoDriftedAgentVersion(); got != "0.12.1" {
+		t.Fatalf("demoDriftedAgentVersion() default = %q, want 0.12.1", got)
 	}
 }
 
@@ -971,5 +976,65 @@ func TestSeedEmitsStaleLibraryFindingAndAttackPaths(t *testing.T) {
 	}}, analyzer.AttackPathFilter{}, analyzer.GraphOptions{})
 	if db01Paths.TotalPaths != 0 {
 		t.Fatalf("db-01 attack paths = %d, want 0: %+v", db01Paths.TotalPaths, db01Paths.Paths)
+	}
+}
+
+func TestSeedSnapshotsCarryCompleteCollectorReports(t *testing.T) {
+	ctx := context.Background()
+	st, authenticator := newTestSeed(t)
+	if _, err := Seed(ctx, st, authenticator); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if len(demoCollectorNames) != 13 {
+		t.Fatalf("demo collector names = %d, want 13", len(demoCollectorNames))
+	}
+
+	hosts, err := st.ListHosts(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("list hosts: %v", err)
+	}
+	for _, host := range hosts {
+		snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, host.ID, 10)
+		if err != nil {
+			t.Fatalf("list snapshots for %s: %v", host.Hostname, err)
+		}
+		if len(snaps) != 2 {
+			t.Fatalf("%s snapshots = %d, want 2", host.Hostname, len(snaps))
+		}
+		for _, snap := range snaps {
+			if len(snap.Facts.CollectorReports) != len(demoCollectorNames) {
+				t.Fatalf("%s collector reports = %d, want %d", host.Hostname, len(snap.Facts.CollectorReports), len(demoCollectorNames))
+			}
+			for _, name := range demoCollectorNames {
+				report, ok := snap.Facts.CollectorReports[name]
+				if !ok {
+					t.Fatalf("%s collector report %q missing", host.Hostname, name)
+				}
+				if report.Status != models.CollectorStatusComplete || !report.Authoritative {
+					t.Fatalf("%s collector report %q = %+v, want complete/authoritative", host.Hostname, name, report)
+				}
+				if report.CollectedAt.IsZero() {
+					t.Fatalf("%s collector report %q missing collected_at", host.Hostname, name)
+				}
+			}
+		}
+	}
+
+	db01 := hostByName(t, hosts, "db-01")
+	if db01.PostureScore != 100 {
+		t.Fatalf("db-01 posture = %d, want 100", db01.PostureScore)
+	}
+	if findings := findingsFor(t, st, db01.ID); len(findings) != 0 {
+		t.Fatalf("db-01 findings = %d, want 0", len(findings))
+	}
+	snap, err := st.GetLatestSnapshot(ctx, models.DefaultWorkspaceID, db01.ID)
+	if err != nil {
+		t.Fatalf("db-01 latest snapshot: %v", err)
+	}
+	paths := analyzer.BuildAttackPaths(models.DefaultWorkspaceID, []analyzer.GraphHostInput{{
+		Host: db01, Snapshot: snap,
+	}}, analyzer.AttackPathFilter{}, analyzer.GraphOptions{})
+	if paths.TotalPaths != 0 {
+		t.Fatalf("db-01 attack paths = %d, want 0", paths.TotalPaths)
 	}
 }

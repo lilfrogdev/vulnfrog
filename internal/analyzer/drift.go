@@ -38,14 +38,33 @@ func ComputeDrift(workspaceID string, host models.Host, prev, curr models.Snapsh
 		})
 	}
 
-	diffPorts(prev.Facts.Ports, curr.Facts.Ports, add)
-	diffFirewall(prev.Facts.Firewall, curr.Facts.Firewall, add)
-	diffSSH(prev.Facts.SSH, curr.Facts.SSH, add)
-	diffDocker(prev.Facts.Docker, curr.Facts.Docker, add)
-	diffPackages(prev.Facts.Packages, curr.Facts.Packages, add)
-	diffTLS(prev.Facts.TLSCerts, curr.Facts.TLSCerts, add)
-	events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChanges(&prev, curr), now)...)
+	// Only authoritative current passes against non-partial baselines can prove drift.
+	if canDiffCollector(prev.Facts, curr.Facts, "ports") {
+		diffPorts(prev.Facts.Ports, curr.Facts.Ports, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "firewall") {
+		diffFirewall(prev.Facts.Firewall, curr.Facts.Firewall, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "ssh") {
+		diffSSH(prev.Facts.SSH, curr.Facts.SSH, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "docker") {
+		diffDocker(prev.Facts.Docker, curr.Facts.Docker, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "packages") {
+		diffPackages(prev.Facts.Packages, curr.Facts.Packages, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "tls") {
+		diffTLS(prev.Facts.TLSCerts, curr.Facts.TLSCerts, add)
+	}
+	if canDiffCollector(prev.Facts, curr.Facts, "fim") {
+		events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChanges(&prev, curr), now)...)
+	}
 	return events
+}
+
+func canDiffCollector(prev, curr models.SnapshotFacts, name string) bool {
+	return curr.CollectorAuthoritative(name) && prev.CollectorReportFor(name).Status != models.CollectorStatusPartial
 }
 
 func diffPorts(prevPorts, currPorts []models.ListeningSocket, add addDriftEvent) {

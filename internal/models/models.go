@@ -156,6 +156,7 @@ type Host struct {
 	PostureScore     int               `json:"posture_score"`
 	FindingCounts    SeverityCounts    `json:"finding_counts"`
 	LatestSnapshotID string            `json:"latest_snapshot_id,omitempty"`
+	Revision         int64             `json:"revision"`
 	LastHeartbeatAt  time.Time         `json:"last_heartbeat_at"`
 	LastSnapshotAt   *time.Time        `json:"last_snapshot_at,omitempty"`
 	CreatedAt        time.Time         `json:"created_at"`
@@ -294,23 +295,94 @@ const (
 )
 
 type SnapshotFacts struct {
-	Host              HostMetadata           `json:"host"`
-	Ports             []ListeningSocket      `json:"ports"`
-	Firewall          FirewallPosture        `json:"firewall"`
-	SSH               SSHConfig              `json:"ssh"`
-	Docker            DockerPosture          `json:"docker"`
-	Packages          []PackageInfo          `json:"packages"`
-	TLSCerts          []TLSCertInfo          `json:"tls_certs"`
-	Processes         []ProcessInfo          `json:"processes,omitempty"`
-	Services          []ServiceInfo          `json:"services,omitempty"`
-	ContainerPackages []ContainerPackageInfo `json:"container_packages,omitempty"`
-	StaleLibraries    []StaleLibraryProcess  `json:"stale_libraries,omitempty"`
-	Compliance        *CompliancePosture     `json:"compliance,omitempty"`
-	FIM               []FIMEntry             `json:"fim,omitempty"`
-	RuntimeSensor     *RuntimeSensorStatus   `json:"runtime_sensor,omitempty"`
-	SnapshotMode      string                 `json:"snapshot_mode,omitempty"`
-	InventoryHash     string                 `json:"inventory_hash,omitempty"`
-	Collectors        []CollectorStatus      `json:"collectors,omitempty"`
+	Host              HostMetadata               `json:"host"`
+	Ports             []ListeningSocket          `json:"ports"`
+	Firewall          FirewallPosture            `json:"firewall"`
+	SSH               SSHConfig                  `json:"ssh"`
+	Docker            DockerPosture              `json:"docker"`
+	Packages          []PackageInfo              `json:"packages"`
+	TLSCerts          []TLSCertInfo              `json:"tls_certs"`
+	Processes         []ProcessInfo              `json:"processes,omitempty"`
+	Services          []ServiceInfo              `json:"services,omitempty"`
+	ContainerPackages []ContainerPackageInfo     `json:"container_packages,omitempty"`
+	StaleLibraries    []StaleLibraryProcess      `json:"stale_libraries,omitempty"`
+	Compliance        *CompliancePosture         `json:"compliance,omitempty"`
+	FIM               []FIMEntry                 `json:"fim,omitempty"`
+	RuntimeSensor     *RuntimeSensorStatus       `json:"runtime_sensor,omitempty"`
+	SnapshotMode      string                     `json:"snapshot_mode,omitempty"`
+	InventoryHash     string                     `json:"inventory_hash,omitempty"`
+	Collectors        []CollectorStatus          `json:"collectors,omitempty"`
+	CollectorReports  map[string]CollectorReport `json:"collector_reports,omitempty"`
+}
+
+const (
+	CollectorStatusComplete    = "complete"
+	CollectorStatusPartial     = "partial"
+	CollectorStatusUnavailable = "unavailable"
+	CollectorStatusUnsupported = "unsupported"
+	CollectorStatusSkipped     = "skipped"
+)
+
+type CollectorReport struct {
+	Status        string    `json:"status"`
+	Error         string    `json:"error,omitempty"`
+	CollectedAt   time.Time `json:"collected_at,omitempty"`
+	Authoritative bool      `json:"authoritative"`
+}
+
+func isSlowCollector(name string) bool {
+	switch name {
+	case "packages", "tls", "container_packages", "stale_libraries":
+		return true
+	default:
+		return false
+	}
+}
+
+// CollectorReportFor resolves collector completeness, treating legacy snapshots without reports as complete unless marked failed.
+func (f SnapshotFacts) CollectorReportFor(name string) CollectorReport {
+	if rep, ok := f.CollectorReports[name]; ok {
+		status := strings.ToLower(strings.TrimSpace(rep.Status))
+		if status == "" {
+			if rep.Authoritative {
+				status = CollectorStatusComplete
+			} else {
+				status = CollectorStatusUnavailable
+			}
+		}
+		rep.Status = status
+		rep.Authoritative = status == CollectorStatusComplete
+		return rep
+	}
+	for _, st := range f.Collectors {
+		if st.Name == name {
+			if !st.OK {
+				return CollectorReport{
+					Status:        CollectorStatusUnavailable,
+					Error:         st.Error,
+					Authoritative: false,
+				}
+			}
+			return CollectorReport{
+				Status:        CollectorStatusComplete,
+				Authoritative: true,
+			}
+		}
+	}
+	if f.SnapshotMode == SnapshotModeFast && isSlowCollector(name) {
+		return CollectorReport{
+			Status:        CollectorStatusSkipped,
+			Authoritative: false,
+		}
+	}
+	return CollectorReport{
+		Status:        CollectorStatusComplete,
+		Authoritative: true,
+	}
+}
+
+func (f SnapshotFacts) CollectorAuthoritative(name string) bool {
+	return f.CollectorReportFor(name).Authoritative
 }
 
 type CompliancePosture struct {
@@ -836,17 +908,39 @@ type TriageResponse struct {
 	Warnings    []string           `json:"warnings,omitempty"`
 }
 
+const (
+	ControlOutcomePass          = "pass"
+	ControlOutcomeFail          = "fail"
+	ControlOutcomeUnknown       = "unknown"
+	ControlOutcomeNotApplicable = "not_applicable"
+
+	AssessmentStatusAssessed             = "assessed"
+	AssessmentStatusPartialEvidence      = "partial_evidence"
+	AssessmentStatusInsufficientEvidence = "insufficient_evidence"
+)
+
+type ComplianceControlAssessment struct {
+	ControlID    string `json:"control_id"`
+	Family       string `json:"family"`
+	Status       string `json:"status"`
+	OpenFindings int    `json:"open_findings"`
+}
+
 type ComplianceControlFamilySummary struct {
-	Family       string   `json:"family"`
-	Name         string   `json:"name"`
-	OpenFindings int      `json:"open_findings"`
-	Critical     int      `json:"critical"`
-	High         int      `json:"high"`
-	Medium       int      `json:"medium"`
-	Low          int      `json:"low"`
-	Info         int      `json:"info"`
-	Status       string   `json:"status"`
-	Controls     []string `json:"controls"`
+	Family                string   `json:"family"`
+	Name                  string   `json:"name"`
+	OpenFindings          int      `json:"open_findings"`
+	Critical              int      `json:"critical"`
+	High                  int      `json:"high"`
+	Medium                int      `json:"medium"`
+	Low                   int      `json:"low"`
+	Info                  int      `json:"info"`
+	Status                string   `json:"status"`
+	PassedControls        int      `json:"passed_controls"`
+	FailedControls        int      `json:"failed_controls"`
+	UnknownControls       int      `json:"unknown_controls"`
+	NotApplicableControls int      `json:"not_applicable_controls"`
+	Controls              []string `json:"controls"`
 }
 
 type ComplianceSLABreakdown struct {
@@ -903,18 +997,26 @@ type ComplianceHostMatrixRow struct {
 }
 
 type ComplianceSummary struct {
-	Baseline         string                           `json:"baseline"`
-	FedRAMPMode      bool                             `json:"fedramp_mode"`
-	ReadinessScore   int                              `json:"readiness_score"`
-	ControlPassRate  int                              `json:"control_pass_rate"`
-	FleetFIPSReady   int                              `json:"fleet_fips_ready"`
-	FleetAuditdReady int                              `json:"fleet_auditd_ready"`
-	TotalHosts       int                              `json:"total_hosts"`
-	ControlFamilies  []ComplianceControlFamilySummary `json:"control_families"`
-	SLA              ComplianceSLABreakdown           `json:"sla"`
-	SLAItems         []ComplianceSLAItem              `json:"sla_items"`
-	HostMatrix       []ComplianceHostMatrixRow        `json:"host_matrix"`
-	GeneratedAt      time.Time                        `json:"generated_at"`
+	Baseline              string                           `json:"baseline"`
+	FedRAMPMode           bool                             `json:"fedramp_mode"`
+	AssessmentStatus      string                           `json:"assessment_status"`
+	ReadinessScore        int                              `json:"readiness_score"`
+	ControlPassRate       int                              `json:"control_pass_rate"`
+	ObservedHosts         int                              `json:"observed_hosts"`
+	TotalHosts            int                              `json:"total_hosts"`
+	CoveragePercent       float64                          `json:"coverage_percent"`
+	PassedControls        int                              `json:"passed_controls"`
+	FailedControls        int                              `json:"failed_controls"`
+	UnknownControls       int                              `json:"unknown_controls"`
+	NotApplicableControls int                              `json:"not_applicable_controls"`
+	FleetFIPSReady        int                              `json:"fleet_fips_ready"`
+	FleetAuditdReady      int                              `json:"fleet_auditd_ready"`
+	ControlFamilies       []ComplianceControlFamilySummary `json:"control_families"`
+	ControlAssessments    []ComplianceControlAssessment    `json:"control_assessments,omitempty"`
+	SLA                   ComplianceSLABreakdown           `json:"sla"`
+	SLAItems              []ComplianceSLAItem              `json:"sla_items"`
+	HostMatrix            []ComplianceHostMatrixRow        `json:"host_matrix"`
+	GeneratedAt           time.Time                        `json:"generated_at"`
 }
 
 type FIMEntry struct {
@@ -1337,4 +1439,27 @@ type AdvisoryRefreshResult struct {
 	KEVModified       bool      `json:"kev_modified"`
 	OfflineBundleUsed bool      `json:"offline_bundle_used,omitempty"`
 	SkippedReason     string    `json:"skipped_reason,omitempty"`
+}
+
+const (
+	AnalysisJobStatusPending   = "pending"
+	AnalysisJobStatusRunning   = "running"
+	AnalysisJobStatusCompleted = "completed"
+	AnalysisJobStatusFailed    = "failed"
+)
+
+type AnalysisJob struct {
+	ID           string     `json:"id"`
+	WorkspaceID  string     `json:"workspace_id"`
+	HostID       string     `json:"host_id"`
+	SnapshotID   string     `json:"snapshot_id"`
+	HostRevision int64      `json:"host_revision"`
+	Status       string     `json:"status"`
+	Attempts     int        `json:"attempts"`
+	MaxAttempts  int        `json:"max_attempts"`
+	LeaseUntil   *time.Time `json:"lease_until,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	BaseURL      string     `json:"base_url,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }

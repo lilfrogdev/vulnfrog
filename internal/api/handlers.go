@@ -512,7 +512,6 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to delete host")
 		return
 	}
-	s.deleteAnalysisState(p.WorkspaceID, hostID)
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.delete", "host", hostID, "success", "deleted host")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -853,11 +852,10 @@ func (s *Server) recalculateFindingHosts(ctx context.Context, workspaceID, finge
 }
 
 func (s *Server) recalculateHost(ctx context.Context, workspaceID, hostID string) error {
-	host, err := s.store.GetHost(ctx, workspaceID, hostID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	if _, err := s.store.GetHost(ctx, workspaceID, hostID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
 		return err
 	}
 	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: hostID})
@@ -865,9 +863,11 @@ func (s *Server) recalculateHost(ctx context.Context, workspaceID, hostID string
 		return err
 	}
 	counts := analyzer.CountOpenFindings(findings)
-	host.FindingCounts = counts
-	host.PostureScore = analyzer.ComputePostureScore(findings)
-	return s.store.UpsertHost(ctx, *host)
+	err = s.store.RecalculateHostPosture(ctx, workspaceID, hostID, analyzer.ComputePostureScore(findings), counts)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -1301,13 +1301,11 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 			merged = append(merged, finding)
 		}
 		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
-		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, merged, now)
-		if err != nil {
-			return err
+		_, _, err = s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now)
+		if errors.Is(err, store.ErrStaleRevision) {
+			continue
 		}
-		host.FindingCounts = analyzer.CountOpenFindings(persisted)
-		host.PostureScore = analyzer.ComputePostureScore(persisted)
-		if err := s.store.UpsertHost(ctx, host); err != nil {
+		if err != nil {
 			return err
 		}
 	}

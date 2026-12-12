@@ -222,6 +222,50 @@ func TestCollectStaleLibrariesFromProcMissingRoot(t *testing.T) {
 	}
 }
 
+func TestCollectStaleLibrariesFromProcMapsPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permission modes")
+	}
+
+	t.Run("all unreadable", func(t *testing.T) {
+		root := t.TempDir()
+		writeStaleLibsProc(t, root, 100, "svc", staleLibsTestMaps)
+		denyMapsRead(t, root, 100)
+
+		got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+		if got != nil {
+			t.Fatalf("entries = %+v, want nil", got)
+		}
+		if status := statusOf(t, err); status != models.CollectorStatusUnavailable {
+			t.Fatalf("status = %q, want %q", status, models.CollectorStatusUnavailable)
+		}
+	})
+
+	t.Run("partial", func(t *testing.T) {
+		root := t.TempDir()
+		writeStaleLibsProc(t, root, 100, "svc", staleLibsTestMaps)
+		writeStaleLibsProc(t, root, 101, "denied", staleLibsTestMaps)
+		denyMapsRead(t, root, 101)
+
+		got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+		if status := statusOf(t, err); status != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want %q", status, models.CollectorStatusPartial)
+		}
+		if len(got) != 1 || got[0].PID != 100 {
+			t.Fatalf("entries = %+v, want only PID 100", got)
+		}
+	})
+}
+
+func denyMapsRead(t *testing.T, root string, pid int) {
+	t.Helper()
+	mapsPath := filepath.Join(root, strconv.Itoa(pid), "maps")
+	if err := os.Chmod(mapsPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mapsPath, 0o644) })
+}
+
 func TestStaleLibsScanPIDsPrioritizesTrackedThenNumeric(t *testing.T) {
 	names := []string{"100", "20", "3", "2", "not-a-pid"}
 	got := staleLibsScanPIDs(names, 7, []models.ProcessInfo{{PID: 100}}, []models.ListeningSocket{{PID: 30}})

@@ -2917,13 +2917,10 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 			merged = append(merged, finding)
 		}
 		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
-		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, merged, now)
-		if err != nil {
-			return err
-		}
-		host.FindingCounts = analyzer.CountOpenFindings(persisted)
-		host.PostureScore = analyzer.ComputePostureScore(persisted)
-		if err := s.store.UpsertHost(ctx, host); err != nil {
+		if _, _, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now); err != nil {
+			if errors.Is(err, store.ErrStaleRevision) {
+				continue
+			}
 			return err
 		}
 	}
@@ -3135,17 +3132,11 @@ func (s *Server) recalcHost(ctx context.Context, workspaceID, hostID string) (*m
 		return nil, err
 	}
 	counts := analyzer.CountOpenFindings(findings)
-
-	host, err := s.store.GetHost(ctx, workspaceID, hostID)
-	if err != nil {
+	score := analyzer.ComputePostureScore(findings)
+	if err := s.store.RecalculateHostPosture(ctx, workspaceID, hostID, score, counts); err != nil {
 		return nil, err
 	}
-	host.FindingCounts = counts
-	host.PostureScore = analyzer.ComputePostureScore(findings)
-	if err := s.store.UpsertHost(ctx, *host); err != nil {
-		return nil, err
-	}
-	return host, nil
+	return s.store.GetHost(ctx, workspaceID, hostID)
 }
 
 type rpcRequest struct {

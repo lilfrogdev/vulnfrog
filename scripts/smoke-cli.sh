@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.12.1 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.13.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -23,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.12.1 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.13.0 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -1024,7 +1024,7 @@ names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
 assert names == {"prod-api-1"}, names
 PY
 
-# --- v0.12.1 security hardening: closed HTTP bootstrap, short HMAC secrets, RBAC projection ----
+# --- v0.13.0 security hardening: closed HTTP bootstrap, short HMAC secrets, RBAC projection ----
 HARDEN_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/hardening-status.json" -w '%{http_code}' \
     "${BASE_URL}/api/v1/auth/status")" || fail "GET /api/v1/auth/status (hardening) failed"
 [ "${HARDEN_STATUS_CODE}" = "200" ] || fail "GET /api/v1/auth/status (hardening) returned HTTP ${HARDEN_STATUS_CODE}"
@@ -1362,6 +1362,16 @@ STAGE_KEY="$(printf '%s\n' "${STAGE_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | 
 [ -n "${STAGE_KEY}" ] || fail "server key create (Staging) did not print a vfk_ key"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'workspace: ws_staging' || fail "staging key was not scoped to ws_staging"
 printf '%s\n' "${STAGE_KEY_OUT}" | grep -q 'hosts:read' || fail "staging key missing hosts:read scope"
+
+# Empty workspace for the v0.13.0 evidence-integrity checks below.
+EMPTY_WS_OUT="$("$CLI_BIN" server workspace create --db "${WORK_DIR}/bootstrap.db" \
+    --name "Evidence Empty" --slug "evidence-empty" 2>&1)" || fail "empty evidence workspace create failed"
+printf '%s\n' "${EMPTY_WS_OUT}" | grep -q 'ws_evidence-empty' || fail "empty workspace create did not report ws_evidence-empty"
+EMPTY_KEY_OUT="$("$CLI_BIN" server key create --db "${WORK_DIR}/bootstrap.db" --workspace "Evidence Empty" \
+    --name "evidence-empty" --scopes "read,write" 2>&1)" || fail "empty workspace key create failed"
+EMPTY_KEY="$(printf '%s\n' "${EMPTY_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
+[ -n "${EMPTY_KEY}" ] || fail "empty workspace key create did not print a vfk_ key"
+printf '%s\n' "${EMPTY_KEY_OUT}" | grep -q 'workspace: ws_evidence-empty' || fail "empty workspace key was not scoped to ws_evidence-empty"
 
 # A non-demo server must fail fast when VULNFROG_SESSION_SECRET is unset.
 if NOSECRET_OUT="$(env -u VULNFROG_SESSION_SECRET -u VULNFROG_DEMO "$CLI_BIN" serve \
@@ -1880,6 +1890,209 @@ PY
     i=$((i + 1))
 done
 [ "${async_done}" -eq 1 ] || { cat "${WORK_DIR}/paired-host-async.json" >&2 || true; cat "${WORK_DIR}/overview-async.json" >&2 || true; fail "async snapshot analysis did not converge on the host"; }
+
+# --- v0.13.0 evidence integrity: empty readiness, durable jobs, collector failures ------------
+EMPTY_COMPLIANCE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/empty-compliance.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${EMPTY_KEY}" "${BOOT_URL}/api/v1/compliance/summary")" \
+    || fail "GET /api/v1/compliance/summary on an empty workspace failed"
+[ "${EMPTY_COMPLIANCE_CODE}" = "200" ] || { cat "${WORK_DIR}/empty-compliance.json" >&2 || true; fail "empty workspace compliance summary returned HTTP ${EMPTY_COMPLIANCE_CODE}, want 200"; }
+python3 - "${WORK_DIR}/empty-compliance.json" <<'PY' || fail "empty workspace compliance readiness is not insufficient_evidence/zero"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("assessment_status") == "insufficient_evidence", d
+assert d.get("readiness_score") == 0, d
+assert d.get("control_pass_rate") == 0, d
+assert d.get("observed_hosts") == 0, d
+assert d.get("unknown_controls") == 19, d
+assert d.get("coverage_percent") == 0, d
+PY
+
+EVIDENCE_HOSTNAME="evidence-snap-01"
+ENROLL_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/evidence-enroll-token.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${EMPTY_KEY}" -H "Content-Type: application/json" \
+    -d '{"label":"v013-evidence","ttl_minutes":15}' \
+    "${BOOT_URL}/api/v1/enrollment-tokens")" || fail "POST /api/v1/enrollment-tokens (empty workspace) failed"
+[ "${ENROLL_TOKEN_CODE}" = "201" ] || { cat "${WORK_DIR}/evidence-enroll-token.json" >&2 || true; fail "enrollment token returned HTTP ${ENROLL_TOKEN_CODE}, want 201"; }
+EVIDENCE_ENROLL_TOKEN="$(python3 - "${WORK_DIR}/evidence-enroll-token.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+token = d.get("raw_token") or ""
+if not token:
+    raise SystemExit("enrollment token response missing raw_token")
+print(token)
+PY
+)" || fail "could not extract the enrollment token"
+
+EVIDENCE_ENROLL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/evidence-enroll.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${EVIDENCE_ENROLL_TOKEN}" -H "Content-Type: application/json" \
+    -d "{\"hostname\":\"${EVIDENCE_HOSTNAME}\",\"os\":\"linux\",\"distro\":\"Ubuntu\",\"distro_version\":\"24.04\",\"kernel\":\"6.8.0-45-generic\",\"arch\":\"amd64\",\"agent_version\":\"0.13.0\"}" \
+    "${BOOT_URL}/api/v1/ingest/enroll")" || fail "POST /api/v1/ingest/enroll (evidence host) failed"
+[ "${EVIDENCE_ENROLL_CODE}" = "200" ] || { cat "${WORK_DIR}/evidence-enroll.json" >&2 || true; fail "evidence host enroll returned HTTP ${EVIDENCE_ENROLL_CODE}, want 200"; }
+read -r EVIDENCE_HOST_ID EVIDENCE_AGENT_TOKEN < <(python3 - "${WORK_DIR}/evidence-enroll.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d.get("host_id") or "", d.get("agent_token") or "")
+PY
+) || fail "could not extract the evidence host id and agent token"
+[ -n "${EVIDENCE_HOST_ID}" ] && [ -n "${EVIDENCE_AGENT_TOKEN}" ] || fail "evidence host enroll response is missing host_id/agent_token"
+
+python3 - "${EVIDENCE_HOSTNAME}" >"${WORK_DIR}/evidence-snap-1.json" <<'PY'
+import json, sys
+hostname = sys.argv[1]
+collectors = ["host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
+              "compliance", "packages", "tls", "container_packages", "stale_libraries"]
+reports = {name: {"status": "complete", "authoritative": True} for name in collectors}
+print(json.dumps({"facts": {
+    "host": {"hostname": hostname, "os": "linux"},
+    "ports": [
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 22, "process": "sshd", "user": "root", "public": True},
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 6379, "process": "redis-server", "user": "redis", "public": True},
+    ],
+    "firewall": {"backend": "ufw", "active": False, "default_inbound": "allow"},
+    "ssh": {"present": True, "port": 22, "password_authentication": "yes", "permit_root_login": "yes"},
+    "packages": [{"name": "openssh-server", "version": "1:9.6p1-3ubuntu13.2", "arch": "amd64", "ecosystem": "ubuntu", "manager": "apt"}],
+    "collector_reports": reports,
+}}))
+PY
+
+EVIDENCE_SNAP1_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/evidence-snap-1-response.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${EVIDENCE_AGENT_TOKEN}" -H "Content-Type: application/json" \
+    -d @"${WORK_DIR}/evidence-snap-1.json" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" \
+    || fail "POST /api/v1/ingest/snapshot?async=1 (evidence host) failed"
+[ "${EVIDENCE_SNAP1_CODE}" = "202" ] || { cat "${WORK_DIR}/evidence-snap-1-response.json" >&2 || true; fail "evidence snapshot returned HTTP ${EVIDENCE_SNAP1_CODE}, want 202"; }
+EVIDENCE_SNAP1_ID="$(python3 - "${WORK_DIR}/evidence-snap-1-response.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("status") == "accepted", d
+assert d.get("analysis_status") == "pending", d
+sid = d.get("snapshot_id") or ""
+if not sid:
+    raise SystemExit("evidence snapshot response missing snapshot_id")
+print(sid)
+PY
+)" || fail "evidence snapshot response is missing status/snapshot_id/analysis_status"
+
+evidence_settled=0
+i=0
+while [ "$i" -lt 150 ]; do
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${EMPTY_KEY}" \
+        "${BOOT_URL}/api/v1/hosts/${EVIDENCE_HOST_ID}" -o "${WORK_DIR}/evidence-host-1.json" 2>/dev/null || true
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${EMPTY_KEY}" \
+        "${BOOT_URL}/api/v1/overview" -o "${WORK_DIR}/evidence-overview-1.json" 2>/dev/null || true
+    if python3 - "${WORK_DIR}/evidence-host-1.json" "${WORK_DIR}/evidence-overview-1.json" "${EVIDENCE_SNAP1_ID}" <<'PY' >/dev/null 2>&1
+import json, sys
+host_doc = json.load(open(sys.argv[1], encoding="utf-8"))
+overview = json.load(open(sys.argv[2], encoding="utf-8"))
+host = host_doc.get("host") if isinstance(host_doc.get("host"), dict) else host_doc
+if host.get("latest_snapshot_id") != sys.argv[3]:
+    raise SystemExit(1)
+if host.get("revision", 0) < 1 or host.get("posture_score", 100) >= 100:
+    raise SystemExit(1)
+if overview.get("analysis_pending", 0) != 0:
+    raise SystemExit(1)
+categories = {f.get("category") for f in (host_doc.get("findings") or []) if f.get("status") == "open"}
+if "ssh" not in categories or "exposure" not in categories:
+    raise SystemExit(1)
+PY
+    then
+        evidence_settled=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+[ "${evidence_settled}" -eq 1 ] || { cat "${WORK_DIR}/evidence-host-1.json" >&2 || true; cat "${WORK_DIR}/evidence-overview-1.json" >&2 || true; fail "durable async analysis did not settle the evidence host"; }
+
+python3 - "${EVIDENCE_HOSTNAME}" >"${WORK_DIR}/evidence-snap-2.json" <<'PY'
+import json, sys
+hostname = sys.argv[1]
+collectors = ["host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
+              "compliance", "packages", "tls", "container_packages", "stale_libraries"]
+reports = {name: {"status": "complete", "authoritative": True} for name in collectors}
+reports["ssh"] = {"status": "unavailable", "authoritative": False}
+reports["packages"] = {"status": "unavailable", "authoritative": False}
+print(json.dumps({"facts": {
+    "host": {"hostname": hostname, "os": "linux"},
+    "ports": [
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 22, "process": "sshd", "user": "root", "public": True},
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 6379, "process": "redis-server", "user": "redis", "public": True},
+    ],
+    "firewall": {"backend": "ufw", "active": False, "default_inbound": "allow"},
+    "ssh": {"present": False},
+    "packages": [],
+    "collector_reports": reports,
+}}))
+PY
+
+EVIDENCE_SNAP2_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/evidence-snap-2-response.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${EVIDENCE_AGENT_TOKEN}" -H "Content-Type: application/json" \
+    -d @"${WORK_DIR}/evidence-snap-2.json" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" \
+    || fail "POST /api/v1/ingest/snapshot?async=1 (collector unavailable) failed"
+[ "${EVIDENCE_SNAP2_CODE}" = "202" ] || { cat "${WORK_DIR}/evidence-snap-2-response.json" >&2 || true; fail "collector-unavailable snapshot returned HTTP ${EVIDENCE_SNAP2_CODE}, want 202"; }
+EVIDENCE_SNAP2_ID="$(python3 - "${WORK_DIR}/evidence-snap-2-response.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("analysis_status") == "pending", d
+sid = d.get("snapshot_id") or ""
+if not sid:
+    raise SystemExit("collector-unavailable response missing snapshot_id")
+print(sid)
+PY
+)" || fail "collector-unavailable response is missing analysis_status/snapshot_id"
+
+evidence_preserved=0
+i=0
+while [ "$i" -lt 150 ]; do
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${EMPTY_KEY}" \
+        "${BOOT_URL}/api/v1/hosts/${EVIDENCE_HOST_ID}" -o "${WORK_DIR}/evidence-host-2.json" 2>/dev/null || true
+    curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${EMPTY_KEY}" \
+        "${BOOT_URL}/api/v1/overview" -o "${WORK_DIR}/evidence-overview-2.json" 2>/dev/null || true
+    if python3 - "${WORK_DIR}/evidence-host-2.json" "${WORK_DIR}/evidence-overview-2.json" "${EVIDENCE_SNAP2_ID}" <<'PY' >/dev/null 2>&1
+import json, sys
+host_doc = json.load(open(sys.argv[1], encoding="utf-8"))
+overview = json.load(open(sys.argv[2], encoding="utf-8"))
+host = host_doc.get("host") if isinstance(host_doc.get("host"), dict) else host_doc
+if host.get("latest_snapshot_id") != sys.argv[3]:
+    raise SystemExit(1)
+if host.get("revision", 0) < 2:
+    raise SystemExit(1)
+if overview.get("analysis_pending", 0) != 0:
+    raise SystemExit(1)
+PY
+    then
+        evidence_preserved=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+[ "${evidence_preserved}" -eq 1 ] || { cat "${WORK_DIR}/evidence-host-2.json" >&2 || true; cat "${WORK_DIR}/evidence-overview-2.json" >&2 || true; fail "collector-unavailable analysis did not settle the evidence host"; }
+
+python3 - "${WORK_DIR}/evidence-host-1.json" "${WORK_DIR}/evidence-host-2.json" <<'PY' || fail "collector-unavailable snapshot resolved evidence or dropped prior package facts"
+import json, sys
+before = json.load(open(sys.argv[1], encoding="utf-8"))
+after = json.load(open(sys.argv[2], encoding="utf-8"))
+
+def open_rules(doc, categories):
+    return {f.get("rule_id") for f in (doc.get("findings") or [])
+            if f.get("status") == "open" and f.get("category") in categories}
+
+prior_ssh = open_rules(before, {"ssh"})
+prior_exposure = open_rules(before, {"exposure"})
+assert prior_ssh, before.get("findings")
+assert prior_exposure, before.get("findings")
+assert prior_ssh <= open_rules(after, {"ssh"}), (prior_ssh, open_rules(after, {"ssh"}))
+assert prior_exposure <= open_rules(after, {"exposure"}), (prior_exposure, open_rules(after, {"exposure"}))
+
+host = after.get("host") if isinstance(after.get("host"), dict) else after
+assert host.get("revision", 0) >= 2, host
+facts = (after.get("latest_snapshot") or {}).get("facts") or {}
+reports = facts.get("collector_reports") or {}
+assert reports.get("ssh", {}).get("status") == "unavailable", reports
+assert reports.get("packages", {}).get("status") == "unavailable", reports
+packages = facts.get("packages") or []
+assert any(p.get("name") == "openssh-server" for p in packages), packages
+PY
 
 # --- v0.10.2 agent tag baseline: server overrides win and stale agent tags are pruned --------
 "$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-initial.json" \
@@ -2833,4 +3046,4 @@ fi
 grep -qi 'retention' "${WORK_DIR}/setup-bad-retention.log" \
     || fail "setup negative retention failure does not explain the retention error"
 
-printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret and non-blocking pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1 consent presets, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, deploy dry-run, async ingest, self-hosted agent binaries, and installer dry-run smoke checks passed"
+printf '%s\n' "PASS: vulnfrog v${ROOT_VERSION} two-binary CLI, serve/server, host tagging, MCP prompts/onboarding, zero-secret and non-blocking pairing, PagerDuty, wakeups, declarative reconciliation, OAuth 2.1 consent presets, MCP, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic detection, canary trap, version drift, tiered rate limiting, agent self-upgrade, setup/doctor/mcp-config/completion, enroll command, deploy dry-run, async ingest, evidence integrity, durable analysis, self-hosted agent binaries, and installer dry-run smoke checks passed"

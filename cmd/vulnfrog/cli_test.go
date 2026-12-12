@@ -210,6 +210,9 @@ func newTestHub(t *testing.T) *testHub {
 
 	compliance := models.ComplianceSummary{
 		Baseline: "fedramp_moderate", FedRAMPMode: true, ReadinessScore: 86, ControlPassRate: 91,
+		AssessmentStatus: models.AssessmentStatusPartialEvidence,
+		ObservedHosts:    2, CoveragePercent: 66.7, UnknownControls: 1,
+		PassedControls: 10, FailedControls: 8,
 		FleetFIPSReady: 2, FleetAuditdReady: 3, TotalHosts: 3,
 		ControlFamilies: []models.ComplianceControlFamilySummary{
 			{Family: "AC", Name: "Access Control", Status: "fail", OpenFindings: 2, Critical: 1, High: 1},
@@ -1086,6 +1089,8 @@ func TestFleetCommands(t *testing.T) {
 	requireContains(t, out, "2 online / 1 offline / 3 total")
 	requireContains(t, out, "FIPS 140-3: enabled")
 	requireContains(t, out, "fedramp_moderate: readiness 86%")
+	requireContains(t, out, "observed 2/3 hosts")
+	requireContains(t, out, "unknown controls 1")
 	requireContains(t, out, "1/3 eBPF sensors active")
 
 	args = append([]string{"status", "--json"}, base...)
@@ -1419,6 +1424,11 @@ func TestOpsCommands(t *testing.T) {
 	requireContains(t, out, "86%")
 	requireContains(t, out, "NIST 800-53 Rev 5 Control Families")
 	requireContains(t, out, "Access Control")
+	requireContains(t, out, "Assessment status")
+	requireContains(t, out, "partial_evidence")
+	requireContains(t, out, "Observed hosts")
+	requireContains(t, out, "2/3 (66.7%)")
+	requireContains(t, out, "Unknown controls")
 	requireContains(t, out, "POAM-2024-001")
 	requireContains(t, out, "Host Compliance Matrix")
 	requireContains(t, out, "OVERDUE")
@@ -1902,6 +1912,31 @@ func TestComplianceZeroSLADueAt(t *testing.T) {
 	requireNotContains(t, out, "OVERDUE")
 }
 
+func TestComplianceInsufficientEvidenceSurfacing(t *testing.T) {
+	hub := newTestHub(t)
+	hub.compliance.AssessmentStatus = models.AssessmentStatusInsufficientEvidence
+	hub.compliance.ObservedHosts = 0
+	hub.compliance.CoveragePercent = 0
+	hub.compliance.UnknownControls = 19
+	hub.compliance.ReadinessScore = 0
+	hub.compliance.ControlPassRate = 0
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"compliance"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "insufficient_evidence")
+	requireContains(t, out, "0/3 (0.0%)")
+
+	code, out, _ = h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "0/3 hosts observed, insufficient evidence")
+
+	code, out, _ = h.run(append([]string{"report"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "0% · insufficient evidence")
+}
+
 func TestEnrollListUsedWithoutHost(t *testing.T) {
 	hub := newTestHub(t)
 	hub.tokens = []models.EnrollmentToken{{
@@ -1986,6 +2021,8 @@ func TestReportTemplateCaseInsensitiveFamilyStatus(t *testing.T) {
 		Families: []models.ComplianceControlFamilySummary{
 			{Family: "AC", Name: "Access Control", Status: "PASS"},
 			{Family: "SC", Name: "System and Communications Protection", Status: "Warn"},
+			{Family: "SI", Name: "System and Information Integrity", Status: "unknown"},
+			{Family: "CM", Name: "Configuration Management", Status: "not_applicable"},
 		},
 		FindingsNote: "0 open",
 	}
@@ -1996,6 +2033,8 @@ func TestReportTemplateCaseInsensitiveFamilyStatus(t *testing.T) {
 	html := buf.String()
 	requireContains(t, html, `class="badge ok">PASS`)
 	requireContains(t, html, `class="badge warn">Warn`)
+	requireContains(t, html, `class="badge neutral">unknown`)
+	requireContains(t, html, `class="badge neutral">not_applicable`)
 }
 
 func TestReportFindingsCapAnnotation(t *testing.T) {

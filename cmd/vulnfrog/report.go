@@ -243,17 +243,21 @@ type reportHTMLData struct {
 	ActiveSensors       string
 	PQCReadiness        string
 
-	Baseline          string
-	FedRAMPMode       bool
-	HasCompliance     bool
-	Families          []models.ComplianceControlFamilySummary
-	SLA               models.ComplianceSLABreakdown
-	Matrix            []reportMatrixRow
-	HasRuntime        bool
-	Sensors           []reportSensorRow
-	MITRE             []reportMitreRow
-	Detections        []reportDetectionRow
-	RuntimeActiveNote string
+	Baseline              string
+	FedRAMPMode           bool
+	AssessmentStatus      string
+	ObservedHosts         string
+	UnknownControls       int
+	NotApplicableControls int
+	HasCompliance         bool
+	Families              []models.ComplianceControlFamilySummary
+	SLA                   models.ComplianceSLABreakdown
+	Matrix                []reportMatrixRow
+	HasRuntime            bool
+	Sensors               []reportSensorRow
+	MITRE                 []reportMitreRow
+	Detections            []reportDetectionRow
+	RuntimeActiveNote     string
 
 	HasCrypto          bool
 	CryptoPQCEndpoints string
@@ -405,9 +409,17 @@ func reportBuildData(
 		data.HasCompliance = true
 		data.Baseline = compliance.Baseline
 		data.FedRAMPMode = compliance.FedRAMPMode
+		data.AssessmentStatus = compliance.AssessmentStatus
+		data.ObservedHosts = fmt.Sprintf("%d/%d (%.1f%%)", compliance.ObservedHosts, compliance.TotalHosts, compliance.CoveragePercent)
+		data.UnknownControls = compliance.UnknownControls
+		data.NotApplicableControls = compliance.NotApplicableControls
 		data.Families = compliance.ControlFamilies
 		data.SLA = compliance.SLA
-		data.ComplianceReadiness = fmt.Sprintf("%d%% · %d overdue", compliance.ReadinessScore, compliance.SLA.Overdue)
+		if compliance.AssessmentStatus == models.AssessmentStatusInsufficientEvidence {
+			data.ComplianceReadiness = "0% · insufficient evidence"
+		} else {
+			data.ComplianceReadiness = fmt.Sprintf("%d%% · %d overdue", compliance.ReadinessScore, compliance.SLA.Overdue)
+		}
 		for _, row := range compliance.HostMatrix {
 			mac := strings.TrimSpace(row.MACFramework + "/" + row.MACMode)
 			if mac == "" || mac == "/" {
@@ -778,6 +790,10 @@ td,th{border-color:#ccc}
 <div class="compliance-head">
 <span class="stat">Baseline <b>{{.Baseline}}</b></span>
 <span class="stat">FedRAMP mode <b>{{if .FedRAMPMode}}on{{else}}off{{end}}</b></span>
+{{if .AssessmentStatus}}<span class="stat">Assessment <b>{{.AssessmentStatus}}</b></span>{{end}}
+<span class="stat">Observed hosts <b>{{.ObservedHosts}}</b></span>
+<span class="stat">Unknown controls <b>{{.UnknownControls}}</b></span>
+{{if .NotApplicableControls}}<span class="stat">Not applicable <b>{{.NotApplicableControls}}</b></span>{{end}}
 <span class="stat">Total open <b>{{.SLA.TotalOpen}}</b></span>
 <span class="stat">Overdue <b>{{.SLA.Overdue}}</b></span>
 <span class="stat">Due soon <b>{{.SLA.DueSoon}}</b></span>
@@ -792,7 +808,7 @@ td,th{border-color:#ccc}
 {{range .Families}}<tr>
 <td class="mono">{{.Family}}</td>
 <td>{{.Name}}</td>
-<td><span class="badge {{if eq (lower .Status) "pass"}}ok{{else if eq (lower .Status) "warn"}}warn{{else}}bad{{end}}">{{.Status}}</span></td>
+<td><span class="badge {{if eq (lower .Status) "pass"}}ok{{else if eq (lower .Status) "warn"}}warn{{else if or (eq (lower .Status) "unknown") (eq (lower .Status) "not_applicable")}}neutral{{else}}bad{{end}}">{{.Status}}</span></td>
 <td class="num">{{.OpenFindings}}</td>
 <td class="num">{{.Critical}}</td>
 <td class="num">{{.High}}</td>

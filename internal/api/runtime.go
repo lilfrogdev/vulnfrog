@@ -65,10 +65,10 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
-	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
 	if err != nil {
-		fallback := models.DefaultPolicy(p.WorkspaceID)
-		policy = &fallback
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
 	}
 
 	logEvents := make([]models.SecurityLogEvent, 0, len(req.Events))

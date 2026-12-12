@@ -3,10 +3,12 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -449,4 +452,392 @@ func (b *blockingOSVQuerier) QueryBatch(ctx context.Context, pkgs []models.Packa
 		return nil, ctx.Err()
 	}
 	return map[string][]analyzer.Vulnerability{}, nil
+}
+
+func openFindingsByRule(t *testing.T, st store.Store, hostID, ruleID string) []models.Finding {
+	t.Helper()
+	findings, err := st.ListFindings(context.Background(), models.DefaultWorkspaceID, store.FindingFilter{
+		HostID: hostID,
+		Status: models.FindingStatusOpen,
+	})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	out := make([]models.Finding, 0, len(findings))
+	for _, finding := range findings {
+		if finding.RuleID == ruleID {
+			out = append(out, finding)
+		}
+	}
+	return out
+}
+
+func TestCollectorUnavailablePreservesPackageCVEFindings(t *testing.T) {
+	osv := staticOSV{
+		"openssl@3.0.0": []analyzer.Vulnerability{{
+			ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
+		}},
+	}
+	env := newTestEnvWithAnalyzer(t, analyzer.New(osv))
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+	ctx := context.Background()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": asyncSnapshotFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if got := openFindingsByRule(t, env.store, hostID, analyzer.RuleCVEPackage); len(got) != 1 {
+		t.Fatalf("open CVE findings after first snapshot = %d, want 1", len(got))
+	}
+
+	unavailable := testSnapshotFacts()
+	unavailable.Packages = nil
+	unavailable.CollectorReports = map[string]models.CollectorReport{
+		"packages": {Status: models.CollectorStatusUnavailable, Authoritative: false},
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": unavailable}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if got := openFindingsByRule(t, env.store, hostID, analyzer.RuleCVEPackage); len(got) != 1 {
+		t.Fatalf("CVE finding was resolved by an unavailable packages collector: %d open", len(got))
+	}
+	var detail api.HostDetailResponse
+	resp = env.request(http.MethodGet, "/api/v1/hosts/"+hostID, nil, "", &detail)
+	requireStatus(t, resp, http.StatusOK)
+	if detail.LatestSnapshot == nil || len(detail.LatestSnapshot.Facts.Packages) != 1 {
+		t.Fatalf("package inventory was not preserved: %+v", detail.LatestSnapshot)
+	}
+	if _, ok := detail.LatestSnapshot.Facts.CollectorReports["packages"]; !ok {
+		t.Fatal("collector report was dropped from the preserved snapshot")
+	}
+
+	complete := testSnapshotFacts()
+	complete.Packages = nil
+	complete.CollectorReports = map[string]models.CollectorReport{
+		"packages": {Status: models.CollectorStatusComplete, Authoritative: true},
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": complete}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if got := openFindingsByRule(t, env.store, hostID, analyzer.RuleCVEPackage); len(got) != 0 {
+		t.Fatalf("CVE finding survived an authoritative empty package inventory: %d open", len(got))
+	}
+	all, err := env.store.ListFindings(ctx, models.DefaultWorkspaceID, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	resolved := false
+	for _, finding := range all {
+		if finding.RuleID == analyzer.RuleCVEPackage && finding.Status == models.FindingStatusResolved {
+			resolved = true
+		}
+	}
+	if !resolved {
+		t.Fatal("CVE finding was not marked resolved after the collector became authoritative")
+	}
+}
+
+func TestDurableAnalysisJobRestartRecovery(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "restart.db")
+	osv := staticOSV{
+		"openssl@3.0.0": []analyzer.Vulnerability{{
+			ID: "CVE-2024-2222", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
+		}},
+	}
+
+	st1, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	auth1 := auth.NewLocalAdminAuth(st1, "test-session-secret", false)
+	srv1 := api.NewServer(api.Options{
+		Store:                  st1,
+		Auth:                   auth1,
+		Analyzer:               analyzer.New(osv),
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		AllowHTTPBootstrap:     true,
+	})
+	ts1 := httptest.NewServer(srv1.Handler())
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}}
+	env1.setupAdmin()
+	hostID, agentToken := env1.enrollHost()
+
+	var accepted struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	resp := env1.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": asyncSnapshotFacts()}, agentToken, &accepted)
+	requireStatus(t, resp, http.StatusAccepted)
+	if accepted.SnapshotID == "" {
+		t.Fatal("async ingest returned no snapshot id")
+	}
+	if got := srv1.AnalysisPendingCount(models.DefaultWorkspaceID, nil); got != 1 {
+		t.Fatalf("pending jobs before restart = %d, want 1", got)
+	}
+	// Simulate a crash mid-analysis by leaving the job leased in running state before closing the DB.
+	if _, err := st1.LeaseAnalysisJob(context.Background(), time.Now().UTC(), 2*time.Minute); err != nil {
+		t.Fatalf("lease job before simulated crash: %v", err)
+	}
+	ts1.Close()
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close first store: %v", err)
+	}
+
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	auth2 := auth.NewLocalAdminAuth(st2, "test-session-secret", false)
+	srv2 := api.NewServer(api.Options{
+		Store:              st2,
+		Auth:               auth2,
+		Analyzer:           analyzer.New(osv),
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	t.Cleanup(func() { srv2.WaitBackgroundTimeout(5 * time.Second) })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if srv2.AnalysisPendingCount(models.DefaultWorkspaceID, nil) == 0 && srv2.HostAnalysisStatus(models.DefaultWorkspaceID, hostID) == "complete" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recovered job did not complete: pending=%d status=%q",
+				srv2.AnalysisPendingCount(models.DefaultWorkspaceID, nil),
+				srv2.HostAnalysisStatus(models.DefaultWorkspaceID, hostID))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	host, err := st2.GetHost(context.Background(), models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("load restored host: %v", err)
+	}
+	if host.LatestSnapshotID != accepted.SnapshotID {
+		t.Fatalf("latest snapshot = %q, want %q", host.LatestSnapshotID, accepted.SnapshotID)
+	}
+	if host.PostureScore >= 100 {
+		t.Fatalf("posture score = %d, want recovered findings to lower it", host.PostureScore)
+	}
+	if got := openFindingsByRule(t, st2, hostID, analyzer.RuleCVEPackage); len(got) != 1 {
+		t.Fatalf("open CVE findings after recovery = %d, want 1", len(got))
+	}
+}
+
+type countingOSV struct {
+	calls *atomic.Int32
+	vulns map[string][]analyzer.Vulnerability
+}
+
+func (c *countingOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	c.calls.Add(1)
+	return c.vulns, nil
+}
+
+func TestCoalescedAsyncAnalysisPreservesDriftAndFIMTransitions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "coalesce.db")
+	logStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() { _ = logStore.Close() })
+	var calls atomic.Int32
+	counting := &countingOSV{
+		calls: &calls,
+		vulns: map[string][]analyzer.Vulnerability{
+			"openssl@3.0.0": []analyzer.Vulnerability{{ID: "CVE-2024-3333", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2"}},
+		},
+	}
+
+	st1, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	auth1 := auth.NewLocalAdminAuth(st1, "test-session-secret", false)
+	srv1 := api.NewServer(api.Options{
+		Store:                  st1,
+		Auth:                   auth1,
+		Analyzer:               analyzer.New(nil),
+		LogStore:               logStore,
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		AllowHTTPBootstrap:     true,
+	})
+	ts1 := httptest.NewServer(srv1.Handler())
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}}
+	env1.setupAdmin()
+	hostID, agentToken := env1.enrollHost()
+
+	fimEntry := func(sha string) []models.FIMEntry {
+		return []models.FIMEntry{{
+			Path: "/etc/ssh/sshd_config", Exists: true, SHA256: sha, Mode: "0600", UID: 0, GID: 0, Size: 1024,
+			ModTime: time.Now().UTC(),
+		}}
+	}
+	base := asyncSnapshotFacts()
+	base.FIM = fimEntry("aaaa")
+
+	changed := asyncSnapshotFacts()
+	changed.Ports = append(changed.Ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9090, Process: "demo", Public: true})
+	changed.FIM = fimEntry("bbbb")
+
+	for _, facts := range []models.SnapshotFacts{base, changed, changed} {
+		resp := env1.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, agentToken, nil)
+		requireStatus(t, resp, http.StatusAccepted)
+	}
+	if got := srv1.AnalysisPendingCount(models.DefaultWorkspaceID, nil); got != 1 {
+		t.Fatalf("coalesced pending jobs = %d, want 1", got)
+	}
+	ts1.Close()
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close first store: %v", err)
+	}
+
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	auth2 := auth.NewLocalAdminAuth(st2, "test-session-secret", false)
+	srv2 := api.NewServer(api.Options{
+		Store:              st2,
+		Auth:               auth2,
+		Analyzer:           analyzer.New(counting),
+		LogStore:           logStore,
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	t.Cleanup(func() { srv2.WaitBackgroundTimeout(5 * time.Second) })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if srv2.AnalysisPendingCount(models.DefaultWorkspaceID, nil) == 0 && srv2.HostAnalysisStatus(models.DefaultWorkspaceID, hostID) == "complete" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("coalesced job did not complete: pending=%d status=%q",
+				srv2.AnalysisPendingCount(models.DefaultWorkspaceID, nil),
+				srv2.HostAnalysisStatus(models.DefaultWorkspaceID, hostID))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("OSV query calls = %d, want 1 for the coalesced snapshots", got)
+	}
+
+	drift, err := st2.ListDriftEvents(context.Background(), models.DefaultWorkspaceID, hostID, 100)
+	if err != nil {
+		t.Fatalf("list drift events: %v", err)
+	}
+	var portAdded, fimModified int
+	for _, event := range drift {
+		switch event.Kind {
+		case "port_added":
+			if port, ok := event.Metadata["port"].(float64); ok && int(port) == 9090 {
+				portAdded++
+			}
+		case "fim_modified":
+			fimModified++
+		}
+	}
+	if portAdded != 1 || fimModified != 1 {
+		t.Fatalf("drift events count mismatch: port_added=%d fim_modified=%d (want 1 each) events=%+v", portAdded, fimModified, drift)
+	}
+
+	logResult, err := logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{HostID: hostID, Source: "fim", Limit: 100})
+	if err != nil {
+		t.Fatalf("query FIM logs: %v", err)
+	}
+	if logResult.Total != 1 {
+		t.Fatalf("FIM transition log count = %d, want 1", logResult.Total)
+	}
+
+	if got := openFindingsByRule(t, st2, hostID, analyzer.RuleFIMCriticalFileChanged); len(got) != 1 {
+		t.Fatalf("FIM transition finding was not preserved: %d open", len(got))
+	}
+}
+
+type policyErrorStore struct {
+	store.Store
+	err error
+}
+
+func (p policyErrorStore) GetPolicy(context.Context, string) (*models.Policy, error) {
+	return nil, p.err
+}
+
+func TestPolicyStorageErrorsFailExplicitly(t *testing.T) {
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "policy.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	logStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() { _ = logStore.Close() })
+
+	storageErr := errors.New("disk I/O error")
+	wrapped := policyErrorStore{Store: st, err: storageErr}
+	authSvc := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:              wrapped,
+		Auth:               authSvc,
+		Analyzer:           analyzer.New(nil),
+		LogStore:           logStore,
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	t.Cleanup(func() { server.WaitBackgroundTimeout(5 * time.Second) })
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}}
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": asyncSnapshotFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusInternalServerError)
+
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{
+		"events": []models.RuntimeEvent{runtimeBenignEvent()},
+	}, agentToken, nil)
+	requireStatus(t, resp, http.StatusInternalServerError)
+
+	if _, err := server.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); !errors.Is(err, storageErr) {
+		t.Fatalf("ReevaluateWorkspace error = %v, want %v", err, storageErr)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": asyncSnapshotFacts()}, agentToken, nil)
+	requireStatus(t, resp, http.StatusAccepted)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		job, err := st.GetHostAnalysisJob(context.Background(), models.DefaultWorkspaceID, hostID)
+		if err == nil && job.LastError != "" {
+			if job.Status == models.AnalysisJobStatusCompleted {
+				t.Fatalf("job silently succeeded with default policy: %+v", job)
+			}
+			if !strings.Contains(job.LastError, storageErr.Error()) {
+				t.Fatalf("job error = %q, want %q", job.LastError, storageErr.Error())
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("analysis job did not record the policy storage error: %+v", job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

@@ -34,13 +34,11 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, 
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
-	policy := models.DefaultPolicy(workspaceID)
-	if stored, err := s.store.GetPolicy(ctx, workspaceID); err == nil {
-		policy = *stored
-	} else if !errors.Is(err, store.ErrNotFound) {
+	loaded, err := s.loadWorkspacePolicy(ctx, workspaceID)
+	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
-	return hosts, latest, findings, policy, nil
+	return hosts, latest, findings, *loaded, nil
 }
 
 func (s *Server) handleComplianceSummary(w http.ResponseWriter, r *http.Request, p *auth.Principal) {

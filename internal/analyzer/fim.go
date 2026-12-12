@@ -85,7 +85,7 @@ func EvaluateFIM(workspaceID string, host models.Host, snap models.Snapshot, pre
 	}
 
 	var drift []models.DriftEvent
-	if prev != nil {
+	if prev != nil && snap.Facts.CollectorAuthoritative("fim") && prev.Facts.CollectorReportFor("fim").Status != models.CollectorStatusPartial {
 		changes := fimChanges(prev, snap)
 		drift = fimDriftEvents(workspaceID, host, hostname, prev.ID, snap.ID, changes, now)
 		for _, change := range changes {

@@ -19,6 +19,8 @@ var (
 	ErrAlreadyInitialized     = errors.New("already initialized")
 	ErrOIDCUserNotProvisioned = errors.New("oidc user not provisioned")
 	ErrOIDCIdentityConflict   = errors.New("oidc identity conflict")
+	ErrStaleRevision          = errors.New("stale host revision")
+	ErrQueueFull              = errors.New("analysis queue full")
 )
 
 // OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
@@ -95,7 +97,20 @@ type Store interface {
 	GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error)
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
+	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64) (*models.Host, error)
+	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
+	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
+	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
+
+	// Durable Analysis Jobs
+	LeaseAnalysisJob(ctx context.Context, now time.Time, leaseDuration time.Duration) (*models.AnalysisJob, error)
+	CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
+	FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, errMsg string, retryAfter time.Duration, now time.Time) error
+	ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
+	RecoverRunningAnalysisJobs(ctx context.Context, now time.Time) (int64, error)
+	CountPendingAnalysisJobs(ctx context.Context, workspaceID string, hostIDs []string) (int, error)
+	GetHostAnalysisJob(ctx context.Context, workspaceID, hostID string) (*models.AnalysisJob, error)
 
 	// Host Tags
 	GetHostTags(ctx context.Context, workspaceID, hostID string) (map[string]string, error)

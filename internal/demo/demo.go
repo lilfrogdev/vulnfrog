@@ -168,6 +168,23 @@ type hostPlan struct {
 	firstSeenAt time.Time
 }
 
+var demoCollectorNames = []string{
+	"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
+	"compliance", "packages", "tls", "container_packages", "stale_libraries",
+}
+
+func demoCompleteCollectorReports(at time.Time) map[string]models.CollectorReport {
+	reports := make(map[string]models.CollectorReport, len(demoCollectorNames))
+	for _, name := range demoCollectorNames {
+		reports[name] = models.CollectorReport{
+			Status:        models.CollectorStatusComplete,
+			CollectedAt:   at,
+			Authoritative: true,
+		}
+	}
+	return reports
+}
+
 func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid string, policy models.Policy, plan hostPlan) (*models.Host, []models.Finding, []models.SecurityLogEvent, error) {
 	host := plan.host
 	host.WorkspaceID = wid
@@ -176,6 +193,12 @@ func seedHost(ctx context.Context, st store.Store, an *analyzer.Analyzer, wid st
 	}
 	if err := st.UpsertHost(ctx, host); err != nil {
 		return nil, nil, nil, err
+	}
+	if plan.prev.CollectorReports == nil {
+		plan.prev.CollectorReports = demoCompleteCollectorReports(plan.prevAt)
+	}
+	if plan.curr.CollectorReports == nil {
+		plan.curr.CollectorReports = demoCompleteCollectorReports(plan.currAt)
 	}
 
 	prevSnap := models.Snapshot{
@@ -1284,6 +1307,8 @@ func demoStaleLibraries() []models.StaleLibraryProcess {
 
 func demoDriftedAgentVersion() string {
 	switch version.Version {
+	case "0.13.0":
+		return "0.12.1"
 	case "0.12.1":
 		return "0.12.0"
 	case "0.12.0":
@@ -1305,7 +1330,7 @@ func demoDriftedAgentVersion() string {
 	case "0.10.0":
 		return "0.9.0"
 	default:
-		return "0.12.0"
+		return "0.12.1"
 	}
 }
 

@@ -251,6 +251,97 @@ func evidenceBool(evidence map[string]any, key string) bool {
 	return false
 }
 
+// FindingCollectors maps a finding to the collector domains that must be authoritative to resolve it.
+func FindingCollectors(f models.Finding) []string {
+	if f.RuleID == RuleServiceNeedsRestart {
+		return []string{"stale_libraries"}
+	}
+	switch f.Category {
+	case models.CategoryFirewall:
+		return []string{"firewall"}
+	case models.CategoryExposure:
+		switch f.RuleID {
+		case RuleExposureSensitive, RuleExposureFirewalled, RuleExposurePublicPort:
+			return []string{"ports", "firewall"}
+		}
+		return nil
+	case models.CategorySSH:
+		if f.RuleID == RuleCryptoNoPQCKex {
+			return []string{"compliance"}
+		}
+		return []string{"ssh"}
+	case models.CategoryDocker:
+		return []string{"docker"}
+	case models.CategoryTLS:
+		return []string{"tls"}
+	case models.CategoryCVE:
+		return []string{"packages"}
+	case models.CategoryToxicCombo:
+		switch f.RuleID {
+		case RuleToxicPublicDocker:
+			return []string{"ports", "firewall", "docker"}
+		case RuleToxicPublicService:
+			return []string{"ports", "firewall", "packages"}
+		case RuleToxicPublicSSH:
+			return []string{"ports", "firewall", "ssh"}
+		}
+		return []string{"ports", "firewall", "packages"}
+	case models.CategoryCompliance:
+		return []string{"compliance"}
+	case models.CategoryFIM:
+		return []string{"fim"}
+	}
+	return nil
+}
+
+// CarryForwardUnverifiedFindings keeps prior findings a pass could not re-derive or re-query.
+func CarryForwardUnverifiedFindings(res *AnalysisResult, facts models.SnapshotFacts, previous map[string]models.Finding, includeFIMTransition, osvFailed bool) {
+	if res == nil || len(previous) == 0 {
+		return
+	}
+	present := make(map[string]struct{}, len(res.Findings))
+	for _, finding := range res.Findings {
+		present[finding.Fingerprint] = struct{}{}
+	}
+	fingerprints := make([]string, 0, len(previous))
+	for fingerprint := range previous {
+		if _, ok := present[fingerprint]; ok {
+			continue
+		}
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	sort.Strings(fingerprints)
+
+	appended := 0
+	for _, fingerprint := range fingerprints {
+		prev, ok := previous[fingerprint]
+		if !ok {
+			continue
+		}
+		unverified := includeFIMTransition && prev.Category == models.CategoryFIM && prev.RuleID != RuleFIMLdSoPreloadPresent
+		if !unverified && osvFailed && (prev.Category == models.CategoryCVE || prev.RuleID == RuleToxicPublicService) {
+			unverified = true
+		}
+		if !unverified {
+			for _, collector := range FindingCollectors(prev) {
+				if !facts.CollectorAuthoritative(collector) {
+					unverified = true
+					break
+				}
+			}
+		}
+		if !unverified {
+			continue
+		}
+		res.Findings = append(res.Findings, prev)
+		appended++
+	}
+	if appended > 0 {
+		res.FindingCounts = CountOpenFindings(res.Findings)
+		res.PostureScore = ComputePostureScore(res.Findings)
+	}
+}
+
 func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, policy models.Policy, suppressions []models.Suppression) AnalysisResult {
 	if a == nil {
 		a = &Analyzer{}
@@ -304,7 +395,9 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 	firewall := facts.Firewall
 	sockets := groupedSockets(facts.Ports)
 
-	if !firewall.Active {
+	// An unavailable or partial firewall collector cannot prove the firewall is inactive.
+	firewallUnavailable := !facts.CollectorAuthoritative("firewall") && !firewall.Active
+	if !firewall.Active && !firewallUnavailable {
 		severity := models.SeverityHigh
 		sensitive := make([]string, 0)
 		for _, socket := range sockets {
@@ -329,7 +422,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 			Remediation:    "Enable the host firewall and deny inbound traffic unless it is explicitly required.",
 			RemediationCmd: firewallEnableCommand(firewall.Backend),
 		})
-	} else if strings.EqualFold(strings.TrimSpace(firewall.DefaultInbound), "allow") {
+	} else if firewall.Active && strings.EqualFold(strings.TrimSpace(firewall.DefaultInbound), "allow") {
 		add(findingSpec{
 			RuleID:      RuleFirewallDefaultAllow,
 			Category:    models.CategoryFirewall,

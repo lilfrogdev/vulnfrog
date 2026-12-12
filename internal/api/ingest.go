@@ -113,36 +113,19 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	ctx := r.Context()
-	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
+	updated, err := s.store.RecordHostHeartbeat(ctx, p.WorkspaceID, p.HostID, time.Now().UTC(), req.AgentVersion, req.UptimeSeconds)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "unable to load host")
-		return
-	}
-	now := time.Now().UTC()
-	host.LastHeartbeatAt = now
-	nextStatus := models.HostStatusOnline
-	if host.AwaitingFirstSnapshot() {
-		nextStatus = models.HostStatusAwaitingFirstSnapshot
-	}
-	host.Status = nextStatus
-	if req.UptimeSeconds != nil {
-		host.UptimeSeconds = *req.UptimeSeconds
-	}
-	if req.AgentVersion != "" {
-		host.AgentVersion = req.AgentVersion
-	}
-	if err := s.store.UpsertHost(ctx, *host); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to update heartbeat")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"host_id": p.HostID,
-		"status":  string(nextStatus),
+		"status":  string(updated.Status),
 	})
 }
 
@@ -190,6 +173,17 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	req.Facts.SnapshotMode = mode
 	req.Facts.InventoryHash = hash
 
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
+	defer func() {
+		if unlockHost != nil {
+			unlockHost()
+		}
+	}()
+
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -211,53 +205,18 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		}
 		host.Tags = mergedTags
 	}
-	var prev *models.Snapshot
-	prev, err = s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+
+	prev, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		prev = nil
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load previous snapshot")
 		return
 	}
-	if errors.Is(err, store.ErrNotFound) {
-		prev = nil
-	}
 
-	// Carry forward slow-collector inventory when omitted by a fast scan or a failed collector.
-	if prev != nil {
-		if len(req.Facts.Packages) == 0 && len(prev.Facts.Packages) > 0 &&
-			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "packages")) {
-			req.Facts.Packages = prev.Facts.Packages
-		}
-		if len(req.Facts.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 &&
-			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "tls")) {
-			req.Facts.TLSCerts = refreshCertExpiry(prev.Facts.TLSCerts, now)
-		}
-		if len(req.Facts.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 &&
-			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "container_packages")) {
-			req.Facts.ContainerPackages = prev.Facts.ContainerPackages
-		}
-		if prev.Facts.Compliance != nil &&
-			((req.Facts.Compliance == nil && mode == models.SnapshotModeFast) || collectorFailed(req.Facts.Collectors, "compliance")) {
-			req.Facts.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
-		}
-		if len(req.Facts.FIM) == 0 && len(prev.Facts.FIM) > 0 && collectorFailed(req.Facts.Collectors, "fim") {
-			req.Facts.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
-		}
-		if len(req.Facts.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 &&
-			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "stale_libraries")) {
-			req.Facts.StaleLibraries = append([]models.StaleLibraryProcess(nil), prev.Facts.StaleLibraries...)
-		}
-		if req.Facts.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil &&
-			(mode == models.SnapshotModeFast || collectorFailed(req.Facts.Collectors, "runtime")) {
-			req.Facts.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
-		}
-	}
+	preserveNonAuthoritativeFacts(&req.Facts, prev, now)
 
 	isAsync := r.URL.Query().Get("async") == "1" || strings.EqualFold(r.URL.Query().Get("async"), "true")
-	if isAsync && !s.canAcceptAsyncAnalysis(p.WorkspaceID, host.ID) {
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
-		return
-	}
 
 	collectedAt := req.CollectedAt
 	if collectedAt.IsZero() {
@@ -272,138 +231,120 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		Tags:        req.Tags,
 		Facts:       req.Facts,
 	}
-	if err := s.store.CreateSnapshot(ctx, snap); err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to save snapshot")
-		return
-	}
-
 	applyHostMetadata(host, req.Facts.Host)
 
+	var (
+		drift       []models.DriftEvent
+		fimFindings []models.Finding
+		fimLogs     []models.SecurityLogEvent
+	)
+	if prev != nil {
+		drift = analyzer.ComputeDrift(p.WorkspaceID, *host, *prev, snap)
+		fimFindings, _, fimLogs = analyzer.EvaluateFIM(p.WorkspaceID, *host, snap, prev, nil)
+	}
+
 	if isAsync {
-		unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, host.ID)
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "request canceled")
-			return
-		}
-		current, err := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
-		if err != nil {
-			unlockHost()
-			writeError(w, http.StatusInternalServerError, "unable to load host")
-			return
-		}
-		*host = *current
-		applyHostMetadata(host, req.Facts.Host)
-		// Keep LatestSnapshotID monotonic when concurrent ingests complete out of order.
-		if current.LastSnapshotAt == nil || !now.Before(*current.LastSnapshotAt) {
-			host.LatestSnapshotID = snap.ID
-			host.LastSnapshotAt = &now
-		}
-		host.LastHeartbeatAt = now
-		host.Status = models.HostStatusOnline
-		if err := s.store.UpsertHost(ctx, *host); err != nil {
-			unlockHost()
-			writeError(w, http.StatusInternalServerError, "unable to update host")
-			return
-		}
-		// Set the pending state under the host lock so concurrent ingests cannot misorder it.
-		s.setAnalysisState(p.WorkspaceID, host.ID, snap.ID, analysisStatusPending)
-		unlockHost()
-
-		job := asyncSnapshotJob{
-			workspaceID: p.WorkspaceID,
-			host:        *host,
-			snap:        snap,
-			prev:        prev,
-			now:         now,
-			baseURL:     s.effectiveBaseURL(r),
-		}
-		if !s.enqueueAsyncSnapshotAnalysis(job) {
-			s.finishAnalysisState(p.WorkspaceID, host.ID, snap.ID, analysisStatusError)
+		if s.bgCtx.Err() != nil {
 			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
+			writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
 			return
 		}
-
+		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.effectiveBaseURL(r), s.asyncMaxPending)
+		if err != nil {
+			if errors.Is(err, store.ErrQueueFull) {
+				w.Header().Set("Retry-After", "5")
+				writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
+			return
+		}
+		if s.logStore != nil && len(fimLogs) > 0 {
+			if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
+				log.Printf("api: append FIM log events: %v", err)
+			}
+		}
+		unlockHost()
+		unlockHost = nil
+		s.wakeAnalysisWorkers()
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"status":          "accepted",
 			"snapshot_id":     snap.ID,
 			"host_id":         host.ID,
+			"host_revision":   updatedHost.Revision,
 			"analysis_status": analysisStatusPending,
 		})
 		return
 	}
 
-	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, false, "", 0)
 	if err != nil {
-		fallback := models.DefaultPolicy(p.WorkspaceID)
-		policy = &fallback
+		writeError(w, http.StatusInternalServerError, "unable to save snapshot")
+		return
+	}
+	if s.logStore != nil && len(fimLogs) > 0 {
+		if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
+	// Release the host lock before slow OSV lookups so new snapshots are not blocked.
+	unlockHost()
+	unlockHost = nil
+
+	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
 	}
 	suppressions, err := s.store.ListSuppressions(ctx, p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load suppressions")
 		return
 	}
-
-	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *host, snap, prev, *policy, suppressions)
-	if res.OSVFailed {
-		if existing, listErr := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen}); listErr == nil && len(existing) > 0 {
-			openByFP := make(map[string]models.Finding, len(existing))
-			for _, f := range existing {
-				openByFP[f.Fingerprint] = f
-			}
-			carryForwardFindings(&res, openByFP, false, true)
-		}
-	}
-	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
-		if err := s.logStore.Append(ctx, p.WorkspaceID, res.FIMLogEvents); err != nil {
-			log.Printf("api: append FIM log events: %v", err)
-		}
-	}
-	s.stampLocalAdvisoryEvidence(res.Findings)
-
-	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, host.ID)
+	existing, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		writeError(w, http.StatusInternalServerError, "unable to load findings")
 		return
 	}
-	persisted, err := s.store.ReplaceHostFindings(ctx, p.WorkspaceID, host.ID, res.Findings, now)
+	openByFP := make(map[string]models.Finding, len(existing))
+	for _, f := range existing {
+		openByFP[f.Fingerprint] = f
+	}
+
+	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions)
+	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, res.OSVFailed)
+	s.stampLocalAdvisoryEvidence(res.Findings)
+
+	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, res.Findings, nil, now)
 	if err != nil {
-		unlockHost()
+		if errors.Is(err, store.ErrStaleRevision) {
+			latest, loadErr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+			if loadErr != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load host")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"snapshot_id":    snap.ID,
+				"host_id":        host.ID,
+				"host_revision":  latest.Revision,
+				"posture_score":  latest.PostureScore,
+				"finding_counts": latest.FindingCounts,
+				"drift_count":    len(drift),
+			})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
 		return
 	}
-	if err := s.store.CreateDriftEvents(ctx, res.Drift); err != nil {
-		unlockHost()
-		writeError(w, http.StatusInternalServerError, "unable to save drift events")
-		return
-	}
-
-	counts := analyzer.CountOpenFindings(persisted)
-	score := analyzer.ComputePostureScore(persisted)
-	if allFindings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
-		counts = analyzer.CountOpenFindings(allFindings)
-		score = analyzer.ComputePostureScore(allFindings)
-	}
-	host.LatestSnapshotID = snap.ID
-	host.LastSnapshotAt = &now
-	host.LastHeartbeatAt = now
-	host.Status = models.HostStatusOnline
-	host.PostureScore = score
-	host.FindingCounts = counts
-	if err := s.store.UpsertHost(ctx, *host); err != nil {
-		unlockHost()
-		writeError(w, http.StatusInternalServerError, "unable to update host")
-		return
-	}
-	unlockHost()
-	s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, false)
+	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, policy, r, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"snapshot_id":    snap.ID,
 		"host_id":        host.ID,
-		"posture_score":  score,
-		"finding_counts": counts,
-		"drift_count":    len(res.Drift),
+		"host_revision":  committedHost.Revision,
+		"posture_score":  committedHost.PostureScore,
+		"finding_counts": committedHost.FindingCounts,
+		"drift_count":    len(drift),
 	})
 }
 
@@ -421,181 +362,237 @@ func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
 	host.AgentVersion = factsHost.AgentVersion
 }
 
-type asyncSnapshotJob struct {
-	workspaceID string
-	host        models.Host
-	snap        models.Snapshot
-	prev        *models.Snapshot
-	now         time.Time
-	baseURL     string
+// preserveNonAuthoritativeFacts carries previous inventory forward for collectors that could not verify it.
+func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snapshot, now time.Time) {
+	if curr == nil || prev == nil {
+		return
+	}
+	if !curr.CollectorAuthoritative("host") {
+		if curr.Host.Hostname == "" {
+			curr.Host.Hostname = prev.Facts.Host.Hostname
+		}
+		if curr.Host.OS == "" {
+			curr.Host.OS = prev.Facts.Host.OS
+		}
+		if curr.Host.Distro == "" {
+			curr.Host.Distro = prev.Facts.Host.Distro
+		}
+		if curr.Host.DistroVersion == "" {
+			curr.Host.DistroVersion = prev.Facts.Host.DistroVersion
+		}
+		if curr.Host.Kernel == "" {
+			curr.Host.Kernel = prev.Facts.Host.Kernel
+		}
+		if curr.Host.Arch == "" {
+			curr.Host.Arch = prev.Facts.Host.Arch
+		}
+		if curr.Host.UptimeSeconds == 0 {
+			curr.Host.UptimeSeconds = prev.Facts.Host.UptimeSeconds
+		}
+		if len(curr.Host.IPs) == 0 && len(prev.Facts.Host.IPs) > 0 {
+			curr.Host.IPs = append([]string(nil), prev.Facts.Host.IPs...)
+		}
+		if curr.Host.AgentVersion == "" {
+			curr.Host.AgentVersion = prev.Facts.Host.AgentVersion
+		}
+	}
+	if !curr.CollectorAuthoritative("packages") && len(curr.Packages) == 0 && len(prev.Facts.Packages) > 0 {
+		curr.Packages = prev.Facts.Packages
+	}
+	if !curr.CollectorAuthoritative("ports") && len(curr.Ports) == 0 && len(prev.Facts.Ports) > 0 {
+		curr.Ports = prev.Facts.Ports
+	}
+	if !curr.CollectorAuthoritative("firewall") && !curr.Firewall.Active && len(curr.Firewall.Rules) == 0 &&
+		(prev.Facts.Firewall.Active || len(prev.Facts.Firewall.Rules) > 0) {
+		curr.Firewall = prev.Facts.Firewall
+	}
+	if !curr.CollectorAuthoritative("ssh") && !curr.SSH.Present && prev.Facts.SSH.Present {
+		curr.SSH = prev.Facts.SSH
+	}
+	if !curr.CollectorAuthoritative("docker") && !curr.Docker.Available && len(curr.Docker.Containers) == 0 &&
+		(prev.Facts.Docker.Available || len(prev.Facts.Docker.Containers) > 0) {
+		curr.Docker = prev.Facts.Docker
+	}
+	if !curr.CollectorAuthoritative("processes") && len(curr.Processes) == 0 && len(prev.Facts.Processes) > 0 {
+		curr.Processes = prev.Facts.Processes
+	}
+	if !curr.CollectorAuthoritative("services") && len(curr.Services) == 0 && len(prev.Facts.Services) > 0 {
+		curr.Services = prev.Facts.Services
+	}
+	if !curr.CollectorAuthoritative("tls") && len(curr.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 {
+		curr.TLSCerts = refreshCertExpiry(prev.Facts.TLSCerts, now)
+	}
+	if !curr.CollectorAuthoritative("container_packages") && len(curr.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 {
+		curr.ContainerPackages = prev.Facts.ContainerPackages
+	}
+	if prev.Facts.Compliance != nil && (!curr.CollectorAuthoritative("compliance") || (curr.SnapshotMode == models.SnapshotModeFast && curr.Compliance == nil)) {
+		curr.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
+	}
+	if !curr.CollectorAuthoritative("fim") && len(curr.FIM) == 0 && len(prev.Facts.FIM) > 0 {
+		curr.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
+	}
+	if !curr.CollectorAuthoritative("stale_libraries") && len(curr.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 {
+		curr.StaleLibraries = append([]models.StaleLibraryProcess(nil), prev.Facts.StaleLibraries...)
+	}
+	if (!curr.CollectorAuthoritative("runtime") || curr.SnapshotMode == models.SnapshotModeFast) && curr.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil {
+		curr.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
+	}
 }
 
-func (s *Server) canAcceptAsyncAnalysis(workspaceID, hostID string) bool {
-	if s.bgCtx.Err() != nil {
-		return false
-	}
-	key := analysisKey(workspaceID, hostID)
+func (s *Server) wakeAnalysisWorkers() {
 	s.asyncQueueMu.Lock()
-	defer s.asyncQueueMu.Unlock()
-	if _, exists := s.asyncPending[key]; exists {
-		return true
+	if s.disableAnalysisWorkers || s.store == nil || s.bgCtx.Err() != nil {
+		s.asyncQueueMu.Unlock()
+		return
 	}
-	return len(s.asyncPending) < s.asyncMaxPending
-}
-
-func (s *Server) enqueueAsyncSnapshotAnalysis(job asyncSnapshotJob) bool {
-	if s.bgCtx.Err() != nil {
-		return false
-	}
-	key := analysisKey(job.workspaceID, job.host.ID)
-	s.asyncQueueMu.Lock()
-	defer s.asyncQueueMu.Unlock()
-	if _, exists := s.asyncPending[key]; exists {
-		// Coalesce superseded snapshots for the same host in-place.
-		s.asyncPending[key] = job
-		return true
-	}
-	if len(s.asyncPending) >= s.asyncMaxPending {
-		return false
-	}
-	s.asyncPending[key] = job
-	s.asyncOrder = append(s.asyncOrder, key)
+	s.asyncWakeGen++
 	if s.asyncRunning < s.asyncMaxWorkers {
 		s.asyncRunning++
 		s.bgWG.Add(1)
-		go s.runAsyncAnalysisWorker()
+		go s.runDurableAnalysisWorker()
 	}
-	return true
+	s.asyncQueueMu.Unlock()
 }
 
-func (s *Server) runAsyncAnalysisWorker() {
+func (s *Server) runDurableAnalysisWorker() {
 	defer s.bgWG.Done()
 	for {
-		s.asyncQueueMu.Lock()
-		var (
-			job asyncSnapshotJob
-			ok  bool
-		)
-		for len(s.asyncOrder) > 0 {
-			key := s.asyncOrder[0]
-			s.asyncOrder = s.asyncOrder[1:]
-			if queued, found := s.asyncPending[key]; found {
-				delete(s.asyncPending, key)
-				job = queued
-				ok = true
-				break
-			}
-		}
-		if len(s.asyncOrder) == 0 {
-			s.asyncOrder = nil
-		}
-		if !ok {
+		if s.bgCtx.Err() != nil {
+			s.asyncQueueMu.Lock()
 			s.asyncRunning--
 			s.asyncQueueMu.Unlock()
 			return
 		}
-		s.asyncQueueMu.Unlock()
-
-		if s.bgCtx.Err() != nil {
-			s.finishAnalysisState(job.workspaceID, job.host.ID, job.snap.ID, analysisStatusError)
-			continue
+		gen := s.currentWakeGen()
+		job, err := s.store.LeaseAnalysisJob(s.bgCtx, time.Now().UTC(), s.analysisLeaseDuration)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || s.bgCtx.Err() != nil {
+				s.asyncQueueMu.Lock()
+				if s.bgCtx.Err() == nil && s.asyncWakeGen != gen {
+					s.asyncQueueMu.Unlock()
+					continue
+				}
+				s.asyncRunning--
+				s.asyncQueueMu.Unlock()
+				return
+			}
+			log.Printf("api: lease analysis job: %v", err)
+			s.asyncQueueMu.Lock()
+			s.asyncRunning--
+			s.asyncQueueMu.Unlock()
+			return
 		}
-		s.executeAsyncSnapshotAnalysis(job.workspaceID, job.host, job.snap, job.prev, job.now, job.baseURL)
+		// Once a job is leased, another ready host can use a second worker.
+		s.asyncQueueMu.Lock()
+		if s.bgCtx.Err() == nil && s.asyncRunning < s.asyncMaxWorkers {
+			s.asyncRunning++
+			s.bgWG.Add(1)
+			go s.runDurableAnalysisWorker()
+		}
+		s.asyncQueueMu.Unlock()
+		s.executeDurableAnalysisJob(job)
 	}
 }
 
-func (s *Server) executeAsyncSnapshotAnalysis(workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, now time.Time, baseURL string) {
-	ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
-	defer cancel()
-	fail := func() { s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusError) }
-
-	policy, err := s.store.GetPolicy(ctx, workspaceID)
-	if err != nil {
-		fallback := models.DefaultPolicy(workspaceID)
-		policy = &fallback
+func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
+	if job == nil {
+		return
 	}
-	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	timeout := s.analysisLeaseDuration
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(s.bgCtx, timeout)
+	defer cancel()
+
+	handleErr := func(err error) {
+		if s.bgCtx.Err() != nil {
+			if rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); rerr != nil {
+				log.Printf("api: release analysis job: %v", rerr)
+			}
+			return
+		}
+		backoff := s.analysisRetryBackoff * time.Duration(max(job.Attempts, 1))
+		if ferr := s.store.FailAnalysisJob(context.Background(), job.ID, job.SnapshotID, err.Error(), backoff, time.Now().UTC()); ferr != nil {
+			log.Printf("api: fail analysis job: %v", ferr)
+		}
+	}
+	complete := func() {
+		if err := s.store.CompleteAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); err != nil {
+			log.Printf("api: complete analysis job: %v", err)
+		}
+	}
+
+	snap, err := s.store.GetSnapshot(ctx, job.WorkspaceID, job.SnapshotID)
 	if err != nil {
-		fail()
+		if errors.Is(err, store.ErrNotFound) {
+			complete()
+			return
+		}
+		handleErr(err)
+		return
+	}
+	host, err := s.store.GetHost(ctx, job.WorkspaceID, job.HostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			complete()
+			return
+		}
+		handleErr(err)
+		return
+	}
+	if host.Revision != job.HostRevision {
+		// A newer snapshot superseded this job.
+		complete()
 		return
 	}
 
-	res := s.analyzer.Analyze(ctx, workspaceID, host, snap, prev, *policy, suppressions)
-	if res.OSVFailed {
-		if existing, listErr := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen}); listErr == nil && len(existing) > 0 {
-			openByFP := make(map[string]models.Finding, len(existing))
-			for _, f := range existing {
-				openByFP[f.Fingerprint] = f
-			}
-			carryForwardFindings(&res, openByFP, false, true)
-		}
+	policy, err := s.loadWorkspacePolicy(ctx, job.WorkspaceID)
+	if err != nil {
+		handleErr(err)
+		return
 	}
+	suppressions, err := s.store.ListSuppressions(ctx, job.WorkspaceID)
+	if err != nil {
+		handleErr(err)
+		return
+	}
+	existing, err := s.store.ListFindings(ctx, job.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
+	if err != nil {
+		handleErr(err)
+		return
+	}
+	openByFP := make(map[string]models.Finding, len(existing))
+	for _, f := range existing {
+		openByFP[f.Fingerprint] = f
+	}
+
+	res := s.analyzer.Analyze(ctx, job.WorkspaceID, *host, *snap, nil, *policy, suppressions)
+	if s.bgCtx.Err() != nil {
+		if rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); rerr != nil {
+			log.Printf("api: release analysis job: %v", rerr)
+		}
+		return
+	}
+	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, true, res.OSVFailed)
 	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
-		if err := s.logStore.Append(ctx, workspaceID, res.FIMLogEvents); err != nil {
+		if err := s.logStore.Append(ctx, job.WorkspaceID, res.FIMLogEvents); err != nil {
 			log.Printf("api: append FIM log events: %v", err)
 		}
 	}
 	s.stampLocalAdvisoryEvidence(res.Findings)
 
-	unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, host.ID)
+	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, job.WorkspaceID, host.ID, job.HostRevision, res.Findings, nil, time.Now().UTC())
 	if err != nil {
-		fail()
+		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
+			complete()
+			return
+		}
+		handleErr(err)
 		return
 	}
-	current, err := s.store.GetHost(ctx, workspaceID, host.ID)
-	if err != nil {
-		unlockHost()
-		fail()
-		return
-	}
-	if current.LatestSnapshotID != snap.ID {
-		// A newer snapshot superseded this one; discard stale analysis.
-		unlockHost()
-		s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusComplete)
-		return
-	}
-	persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, res.Findings, now)
-	if err != nil {
-		unlockHost()
-		fail()
-		return
-	}
-	if err := s.store.CreateDriftEvents(ctx, res.Drift); err != nil {
-		unlockHost()
-		fail()
-		return
-	}
-
-	counts := analyzer.CountOpenFindings(persisted)
-	score := analyzer.ComputePostureScore(persisted)
-	if allFindings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
-		counts = analyzer.CountOpenFindings(allFindings)
-		score = analyzer.ComputePostureScore(allFindings)
-	}
-
-	current, err = s.store.GetHost(ctx, workspaceID, host.ID)
-	if err != nil {
-		unlockHost()
-		fail()
-		return
-	}
-	current.PostureScore = score
-	current.FindingCounts = counts
-	current.Status = models.HostStatusOnline
-	if current.LatestSnapshotID == "" || current.LatestSnapshotID == snap.ID {
-		current.LatestSnapshotID = snap.ID
-		current.LastSnapshotAt = &now
-	}
-	host = *current
-	if err := s.store.UpsertHost(ctx, host); err != nil {
-		unlockHost()
-		fail()
-		return
-	}
-	unlockHost()
-
-	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, &host, persisted, policy, baseURL, false)
-	s.finishAnalysisState(workspaceID, host.ID, snap.ID, analysisStatusComplete)
+	complete()
+	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, job.BaseURL, false)
 }
 
 func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now time.Time) {
@@ -643,15 +640,6 @@ func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now
 		}
 	}
 	_ = s.store.RecordPostureHistory(ctx, point)
-}
-
-func collectorFailed(collectors []models.CollectorStatus, name string) bool {
-	for _, status := range collectors {
-		if status.Name == name {
-			return !status.OK
-		}
-	}
-	return false
 }
 
 // refreshCertExpiry clones carried-forward certs and recomputes expiry against now.

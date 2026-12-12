@@ -3,7 +3,10 @@ package collectors
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -114,6 +117,8 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 
 	rawLimit := staleLibsMaxProcesses * 2
 	raw := make([]models.StaleLibraryProcess, 0, rawLimit)
+	permErrors := 0
+	readablePIDs := 0
 	for _, pid := range staleLibsScanPIDs(names, selfPID, procs, ports) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -137,8 +142,12 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 
 		maps, err := os.Open(filepath.Join(procRoot, dir, "maps"))
 		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				permErrors++
+			}
 			continue
 		}
+		readablePIDs++
 		libs := ParseDeletedSharedLibs(maps)
 		maps.Close()
 		if len(libs) == 0 {
@@ -152,7 +161,14 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 		})
 	}
 
-	return CorrelateStaleLibraries(raw, procs, services, ports), nil
+	correlated := CorrelateStaleLibraries(raw, procs, services, ports)
+	if readablePIDs == 0 && permErrors > 0 {
+		return nil, statusError(models.CollectorStatusUnavailable, errors.New("/proc maps unreadable: permission denied"))
+	}
+	if readablePIDs > 0 && permErrors > 0 {
+		return correlated, statusError(models.CollectorStatusPartial, fmt.Errorf("/proc maps permission denied for %d process(es)", permErrors))
+	}
+	return correlated, nil
 }
 
 // staleLibsScanPIDs prioritizes listening/tracked daemons, then numeric order, capped.

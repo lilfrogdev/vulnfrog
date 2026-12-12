@@ -497,9 +497,20 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		if baseline == "" {
 			baseline = models.BaselineStandard
 		}
-		fmt.Fprintf(a.stdout, "Compliance         %s: readiness %d%%, controls %d%%, overdue %d, due soon %d, KEV open %d\n",
-			baseline, compPtr.ReadinessScore, compPtr.ControlPassRate,
-			compPtr.SLA.Overdue, compPtr.SLA.DueSoon, compPtr.SLA.KEVOpen)
+		if compPtr.AssessmentStatus == models.AssessmentStatusInsufficientEvidence {
+			fmt.Fprintf(a.stdout, "Compliance         %s: %d/%d hosts observed, insufficient evidence (readiness %d%%, controls %d%%, overdue %d, due soon %d, KEV open %d)\n",
+				baseline, compPtr.ObservedHosts, compPtr.TotalHosts, compPtr.ReadinessScore, compPtr.ControlPassRate,
+				compPtr.SLA.Overdue, compPtr.SLA.DueSoon, compPtr.SLA.KEVOpen)
+		} else {
+			statusPart := ""
+			if compPtr.AssessmentStatus != "" {
+				statusPart = fmt.Sprintf(", status %s", compPtr.AssessmentStatus)
+			}
+			fmt.Fprintf(a.stdout, "Compliance         %s: readiness %d%%, controls %d%%, observed %d/%d hosts, unknown controls %d%s, overdue %d, due soon %d, KEV open %d\n",
+				baseline, compPtr.ReadinessScore, compPtr.ControlPassRate, compPtr.ObservedHosts, compPtr.TotalHosts,
+				compPtr.UnknownControls, statusPart,
+				compPtr.SLA.Overdue, compPtr.SLA.DueSoon, compPtr.SLA.KEVOpen)
+		}
 	}
 	if rtPtr != nil {
 		fmt.Fprintf(a.stdout, "Runtime            %d/%d eBPF sensors active, %d events, %d MITRE techniques\n",

@@ -14,8 +14,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1072,6 +1074,122 @@ func TestCollectFastSkipsSlowCollectors(t *testing.T) {
 	}
 }
 
+func TestCollectAllRecordsCollectorReports(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond})
+
+	names := []string{
+		"host", "ports", "firewall", "ssh", "docker", "processes", "services",
+		"fim", "compliance", "packages", "tls", "container_packages", "stale_libraries",
+	}
+	if len(facts.CollectorReports) != len(names) {
+		t.Fatalf("got %d collector reports, want %d", len(facts.CollectorReports), len(names))
+	}
+	if len(facts.Collectors) != len(names) {
+		t.Fatalf("got %d collector statuses, want %d", len(facts.Collectors), len(names))
+	}
+
+	for _, name := range names {
+		report, ok := facts.CollectorReports[name]
+		if !ok {
+			t.Fatalf("missing collector report for %q", name)
+		}
+		if report.Status == "" {
+			t.Errorf("%s: empty report status", name)
+		}
+		if report.CollectedAt.IsZero() {
+			t.Errorf("%s: missing collected_at", name)
+		}
+		if report.Authoritative && report.Status != models.CollectorStatusComplete {
+			t.Errorf("%s: authoritative report with status %q", name, report.Status)
+		}
+
+		var status *models.CollectorStatus
+		for i := range facts.Collectors {
+			if facts.Collectors[i].Name == name {
+				status = &facts.Collectors[i]
+				break
+			}
+		}
+		if status == nil {
+			t.Fatalf("missing legacy collector status for %q", name)
+		}
+		if status.OK != report.Authoritative {
+			t.Errorf("%s: legacy OK = %v, report authoritative = %v", name, status.OK, report.Authoritative)
+		}
+	}
+
+	for _, name := range []string{"ports", "packages", "processes"} {
+		if facts.CollectorReports[name].Authoritative {
+			t.Errorf("%s: canceled collection must not be authoritative", name)
+		}
+	}
+}
+
+func TestCollectFastMarksSlowCollectorsSkipped(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	facts := CollectFast(ctx, Options{CommandTimeout: time.Millisecond})
+	if len(facts.Collectors) != 9 {
+		t.Fatalf("got %d legacy collector statuses, want 9", len(facts.Collectors))
+	}
+	if len(facts.CollectorReports) != 13 {
+		t.Fatalf("got %d collector reports, want 13", len(facts.CollectorReports))
+	}
+
+	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries"} {
+		report, ok := facts.CollectorReports[name]
+		if !ok {
+			t.Fatalf("missing skipped report for %q", name)
+		}
+		if report.Status != models.CollectorStatusSkipped {
+			t.Errorf("%s: status = %q, want %q", name, report.Status, models.CollectorStatusSkipped)
+		}
+		if report.Authoritative {
+			t.Errorf("%s: skipped collector must not be authoritative", name)
+		}
+		for _, status := range facts.Collectors {
+			if status.Name == name {
+				t.Errorf("%s: skipped collector appended to legacy statuses", name)
+			}
+		}
+	}
+}
+
+func TestCollectPackagesAndProcessesReportUnavailable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	packages, err := CollectPackages(ctx)
+	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
+		t.Errorf("CollectPackages status = %q, want %q", got, models.CollectorStatusUnavailable)
+	}
+	if packages == nil {
+		t.Error("CollectPackages returned a nil slice")
+	}
+
+	processes, err := CollectProcesses(ctx)
+	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
+		t.Errorf("CollectProcesses status = %q, want %q", got, models.CollectorStatusUnavailable)
+	}
+	if processes == nil {
+		t.Error("CollectProcesses returned a nil slice")
+	}
+}
+
+// statusOf extracts (and requires) an explicit collector status error.
+func statusOf(t *testing.T, err error) string {
+	t.Helper()
+	var statusErr collectorStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("error %v is not a collector status error", err)
+	}
+	return statusErr.status
+}
+
 func TestParseProcessList(t *testing.T) {
 	output := `  PID  PPID USER     COMMAND         COMMAND
     1     0 root     systemd         /sbin/init splash
@@ -1275,10 +1393,10 @@ A:x86_64
 	}
 }
 
-func TestCollectContainerPackagesSkipsWhenUnavailable(t *testing.T) {
+func TestCollectContainerPackagesReportsUnavailable(t *testing.T) {
 	packages, err := CollectContainerPackages(context.Background(), models.DockerPosture{}, "")
-	if err != nil {
-		t.Fatalf("CollectContainerPackages() error = %v", err)
+	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
+		t.Fatalf("status = %q, want %q", got, models.CollectorStatusUnavailable)
 	}
 	if packages == nil || len(packages) != 0 {
 		t.Fatalf("packages = %+v, want empty non-nil slice", packages)
@@ -1293,6 +1411,65 @@ func TestCollectContainerPackagesSkipsWhenUnavailable(t *testing.T) {
 	}
 	if len(packages) != 0 {
 		t.Fatalf("packages = %+v, want none for stopped containers", packages)
+	}
+}
+
+func TestIsMissingPackageDBRejectsDaemonErrors(t *testing.T) {
+	const dbPath = "/var/lib/dpkg/status"
+	daemonErr := errors.New("docker exec cat /var/lib/dpkg/status: failed to connect to the docker API at unix:///tmp/missing.sock; dial unix /tmp/missing.sock: connect: no such file or directory: exit status 1")
+	if isMissingPackageDB(daemonErr, dbPath) {
+		t.Fatal("daemon socket connect error was misclassified as missing package DB")
+	}
+	permErr := errors.New("docker exec cat /var/lib/dpkg/status: permission denied while trying to connect to the Docker daemon socket: exit status 1")
+	if isMissingPackageDB(permErr, dbPath) {
+		t.Fatal("daemon permission error was misclassified as missing package DB")
+	}
+	catErr := errors.New("docker exec cat /var/lib/dpkg/status: cat: /var/lib/dpkg/status: No such file or directory: exit status 1")
+	if !isMissingPackageDB(catErr, dbPath) {
+		t.Fatal("missing dpkg status file was not recognized")
+	}
+	busyboxErr := errors.New("docker exec cat /lib/apk/db/installed: cat: can't open '/lib/apk/db/installed': No such file or directory: exit status 1")
+	if !isMissingPackageDB(busyboxErr, "/lib/apk/db/installed") {
+		t.Fatal("busybox missing apk db was not recognized")
+	}
+}
+
+func TestCollectDockerPreservesPartialContainers(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "vf-dk-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "d.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/containers/json":
+			_, _ = w.Write([]byte(`[{"Id":"111111111111","Names":["/web"],"Image":"nginx:1.25","State":"running"},{"Id":"222222222222","Names":["/gone"],"Image":"alpine:3.20","State":"running"}]`))
+		case "/containers/111111111111/json":
+			_, _ = w.Write([]byte(`{"Id":"111111111111","Name":"/web","Config":{"Image":"nginx:1.25","User":"nginx"},"State":{"Status":"running"}}`))
+		case "/containers/222222222222/json":
+			http.Error(w, "container removed", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	posture, err := CollectDocker(context.Background(), sockPath)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want %q (err=%v)", got, models.CollectorStatusPartial, err)
+	}
+	if !posture.Available {
+		t.Fatal("partial docker posture must remain Available=true")
+	}
+	if len(posture.Containers) != 2 || posture.Containers[0].Name != "web" {
+		t.Fatalf("partial containers lost: %+v", posture.Containers)
 	}
 }
 

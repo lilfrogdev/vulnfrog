@@ -81,14 +81,14 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 	now := time.Now().UTC()
 	s.recordFleetPosture(ctx, workspaceID, now)
 	if policy == nil {
-		loaded, err := s.store.GetPolicy(ctx, workspaceID)
+		loaded, err := s.loadWorkspacePolicy(ctx, workspaceID)
 		if err != nil {
-			fallback := models.DefaultPolicy(workspaceID)
-			loaded = &fallback
+			log.Printf("api: load workspace policy: %v", err)
+		} else {
+			policy = loaded
 		}
-		policy = loaded
 	}
-	if s.alerts != nil {
+	if s.alerts != nil && policy != nil {
 		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.baseURL)
 		cancel()

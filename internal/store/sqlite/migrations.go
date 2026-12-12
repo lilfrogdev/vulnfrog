@@ -487,6 +487,29 @@ var migrations = []migration{
 			`ALTER TABLE policies ADD COLUMN default_alert_severity TEXT NOT NULL DEFAULT 'high'`,
 		},
 	},
+	{
+		version: 12,
+		statements: []string{
+			`ALTER TABLE hosts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`,
+			`CREATE TABLE IF NOT EXISTS analysis_jobs (
+				id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+				host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+				snapshot_id TEXT NOT NULL,
+				host_revision INTEGER NOT NULL,
+				status TEXT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				max_attempts INTEGER NOT NULL DEFAULT 3,
+				lease_until TEXT,
+				last_error TEXT NOT NULL DEFAULT '',
+				base_url TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_queue ON analysis_jobs(status, lease_until, created_at)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS ux_analysis_jobs_ws_host ON analysis_jobs(workspace_id, host_id)`,
+		},
+	},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

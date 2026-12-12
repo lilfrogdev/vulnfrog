@@ -3,7 +3,9 @@ package collectors
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"strconv"
@@ -163,7 +165,9 @@ func CorrelateSocketsWithDocker(sockets []models.ListeningSocket, docker models.
 }
 
 func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
-	if out, err := commandContext(ctx, "ss", "-tulnp").Output(); err == nil {
+	_, ssFound := lookupSafeBinary("ss")
+	out, ssErr := commandContext(ctx, "ss", "-tulnp").Output()
+	if ssErr == nil {
 		return ParseSSOutput(string(out)), nil
 	}
 
@@ -178,15 +182,30 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 		{"/proc/net/udp", "udp", false},
 		{"/proc/net/udp6", "udp", true},
 	}
+	readable := 0
+	missing := 0
+	lastErr := ssErr
 	for _, source := range sources {
 		data, err := os.ReadFile(source.path)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				missing++
+			}
+			lastErr = err
 			continue
 		}
+		readable++
 		sockets = append(sockets, ParseProcNet(string(data), source.proto, source.ipv6)...)
 	}
 
-	return dedupeSockets(sockets), nil
+	deduped := dedupeSockets(sockets)
+	if readable == 0 {
+		if !ssFound && missing == len(sources) {
+			return []models.ListeningSocket{}, statusError(models.CollectorStatusUnsupported, fmt.Errorf("listening sockets unsupported: %w", lastErr))
+		}
+		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", lastErr))
+	}
+	return deduped, nil
 }
 
 func parseSSProcess(line string) (string, int) {

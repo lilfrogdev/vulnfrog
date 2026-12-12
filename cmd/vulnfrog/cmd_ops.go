@@ -114,6 +114,14 @@ func opsRenderComplianceSummary(w io.Writer, s models.ComplianceSummary, color b
 	fmt.Fprintf(w, "  FedRAMP mode:       %s\n", opsYesNo(s.FedRAMPMode))
 	fmt.Fprintf(w, "  Readiness score:    %d%%\n", s.ReadinessScore)
 	fmt.Fprintf(w, "  Control pass rate:  %d%%\n", s.ControlPassRate)
+	if s.AssessmentStatus != "" {
+		fmt.Fprintf(w, "  Assessment status:  %s\n", s.AssessmentStatus)
+	}
+	fmt.Fprintf(w, "  Observed hosts:     %d/%d (%.1f%%)\n", s.ObservedHosts, s.TotalHosts, s.CoveragePercent)
+	fmt.Fprintf(w, "  Unknown controls:   %d\n", s.UnknownControls)
+	if s.NotApplicableControls > 0 {
+		fmt.Fprintf(w, "  Not applicable:     %d\n", s.NotApplicableControls)
+	}
 	fmt.Fprintf(w, "  FIPS-ready hosts:   %d/%d\n", s.FleetFIPSReady, s.TotalHosts)
 	fmt.Fprintf(w, "  auditd-ready hosts: %d/%d\n", s.FleetAuditdReady, s.TotalHosts)
 	fmt.Fprintln(w)

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -104,10 +107,17 @@ func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture
 		Containers: []models.DockerContainer{},
 	}
 
-	if containers, err := dockerContainersViaSocket(ctx, socketPath); err == nil {
+	containers, sockErr := dockerContainersViaSocket(ctx, socketPath)
+	if sockErr == nil {
 		posture.Available = true
 		posture.Containers = containers
 		return posture, nil
+	}
+	var statusErr collectorStatusError
+	if errors.As(sockErr, &statusErr) && statusErr.status == models.CollectorStatusPartial {
+		posture.Available = true
+		posture.Containers = containers
+		return posture, sockErr
 	}
 
 	if containers, err := dockerContainersViaCLI(ctx); err == nil {
@@ -116,7 +126,15 @@ func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture
 		return posture, nil
 	}
 
-	return posture, nil
+	// Socket presence or CLI binary indicates Docker is installed even when unreachable.
+	_, statErr := os.Stat(socketPath)
+	socketPresent := statErr == nil || errors.Is(statErr, fs.ErrPermission)
+	_, cliFound := lookupSafeBinary("docker")
+	if socketPresent || cliFound {
+		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("docker daemon unreachable: %w", sockErr))
+	}
+
+	return posture, statusError(models.CollectorStatusUnsupported, errors.New("docker not installed"))
 }
 
 func (container dockerInspectContainer) toModel() models.DockerContainer {
@@ -245,19 +263,26 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 		containers = containers[:maxDockerContainers]
 	}
 
+	failedInspects := 0
 	for i, container := range containers {
 		if container.ID == "" {
 			continue
 		}
 		raw, err := dockerGet(ctx, client, "http://docker/containers/"+url.PathEscape(container.ID)+"/json")
 		if err != nil {
+			failedInspects++
 			continue
 		}
 		parsed, err := ParseDockerInspectJSON(raw)
 		if err != nil || len(parsed) == 0 {
+			failedInspects++
 			continue
 		}
 		containers[i] = parsed[0]
+	}
+
+	if failedInspects > 0 {
+		return containers, statusError(models.CollectorStatusPartial, fmt.Errorf("failed to inspect %d container(s)", failedInspects))
 	}
 
 	return containers, nil

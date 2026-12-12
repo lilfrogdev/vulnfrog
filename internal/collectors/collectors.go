@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -63,16 +64,38 @@ func safeCommandEnv() []string {
 	return append(env, safePathEnv)
 }
 
+// collectorStatusError carries an explicit completeness status alongside the failure.
+type collectorStatusError struct {
+	status string
+	err    error
+}
+
+func (e collectorStatusError) Error() string { return e.err.Error() }
+
+func (e collectorStatusError) Unwrap() error { return e.err }
+
+func statusError(status string, err error) error {
+	if err == nil {
+		err = errors.New(status)
+	}
+	return collectorStatusError{status: status, err: err}
+}
+
 // runCommandCapped runs name with a byte-capped stdout buffer so runaway output cannot exhaust memory.
-func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, error) {
+func runCommandCappedStatus(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, bool, error) {
 	var out cappedBuffer
 	out.remaining = maxBytes
 	cmd := commandContext(ctx, name, args...)
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return nil, err
+		return nil, out.truncated, err
 	}
-	return []byte(out.String()), nil
+	return []byte(out.String()), out.truncated, nil
+}
+
+func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, error) {
+	out, _, err := runCommandCappedStatus(ctx, maxBytes, name, args...)
+	return out, err
 }
 
 type Options struct {
@@ -114,6 +137,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		ContainerPackages: []models.ContainerPackageInfo{},
 		FIM:               []models.FIMEntry{},
 		SnapshotMode:      mode,
+		CollectorReports:  make(map[string]models.CollectorReport, 13),
 	}
 
 	record := func(name string, fn func(context.Context) error) {
@@ -130,12 +154,33 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			}()
 			return fn(cctx)
 		}()
-		st.OK = err == nil
-		st.DurationMs = time.Since(start).Milliseconds()
-		if err != nil {
-			st.Error = truncateRunes(err.Error(), 256)
+
+		report := models.CollectorReport{
+			Status:        models.CollectorStatusComplete,
+			CollectedAt:   time.Now().UTC(),
+			Authoritative: true,
 		}
+		var statusErr collectorStatusError
+		switch {
+		case err == nil:
+			st.OK = true
+		case errors.As(err, &statusErr):
+			report.Status = statusErr.status
+			report.Error = truncateRunes(statusErr.Error(), 256)
+			report.Authoritative = statusErr.status == models.CollectorStatusComplete
+			st.OK = report.Authoritative
+			st.Error = report.Error
+		default:
+			report.Status = models.CollectorStatusUnavailable
+			report.Error = truncateRunes(err.Error(), 256)
+			report.Authoritative = false
+			st.OK = false
+			st.Error = report.Error
+		}
+		st.DurationMs = time.Since(start).Milliseconds()
+
 		facts.Collectors = append(facts.Collectors, st)
+		facts.CollectorReports[name] = report
 	}
 
 	record("host", func(ctx context.Context) error {
@@ -149,11 +194,8 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 
 	record("ports", func(ctx context.Context) error {
 		ports, err := CollectPorts(ctx)
-		if err != nil {
-			return err
-		}
 		facts.Ports = ports
-		return nil
+		return err
 	})
 
 	record("firewall", func(ctx context.Context) error {
@@ -176,29 +218,20 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 
 	record("docker", func(ctx context.Context) error {
 		docker, err := CollectDocker(ctx, opts.DockerSocket)
-		if err != nil {
-			return err
-		}
 		facts.Docker = docker
-		return nil
+		return err
 	})
 
 	record("processes", func(ctx context.Context) error {
 		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
-		if err != nil {
-			return err
-		}
 		facts.Processes = processes
-		return nil
+		return err
 	})
 
 	record("services", func(ctx context.Context) error {
 		services, err := CollectServices(ctx)
-		if err != nil {
-			return err
-		}
 		facts.Services = services
-		return nil
+		return err
 	})
 
 	record("fim", func(ctx context.Context) error {
@@ -222,11 +255,8 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	if full {
 		record("packages", func(ctx context.Context) error {
 			packages, err := CollectPackages(ctx)
-			if err != nil {
-				return err
-			}
 			facts.Packages = packages
-			return nil
+			return err
 		})
 
 		record("tls", func(ctx context.Context) error {
@@ -239,22 +269,28 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		})
 
 		record("container_packages", func(ctx context.Context) error {
-			packages, err := CollectContainerPackages(ctx, facts.Docker, opts.DockerSocket)
-			if err != nil {
-				return err
+			if facts.CollectorReports["docker"].Status == models.CollectorStatusUnsupported {
+				return statusError(models.CollectorStatusSkipped, errors.New("docker not installed"))
 			}
+			packages, err := CollectContainerPackages(ctx, facts.Docker, opts.DockerSocket)
 			facts.ContainerPackages = packages
-			return nil
+			return err
 		})
 
 		record("stale_libraries", func(ctx context.Context) error {
 			stale, err := CollectStaleLibraries(ctx, facts.Processes, facts.Services, facts.Ports)
-			if err != nil {
-				return err
-			}
 			facts.StaleLibraries = stale
-			return nil
+			return err
 		})
+	} else {
+		recordedAt := time.Now().UTC()
+		for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries"} {
+			facts.CollectorReports[name] = models.CollectorReport{
+				Status:        models.CollectorStatusSkipped,
+				CollectedAt:   recordedAt,
+				Authoritative: false,
+			}
+		}
 	}
 
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)

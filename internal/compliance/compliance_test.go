@@ -298,11 +298,138 @@ func TestBuildSummaryEmpty(t *testing.T) {
 	if len(summary.ControlFamilies) != 7 {
 		t.Errorf("families = %d, want 7", len(summary.ControlFamilies))
 	}
-	if summary.ReadinessScore != 100 || summary.ControlPassRate != 100 {
-		t.Errorf("empty readiness/pass = %d/%d, want 100/100", summary.ReadinessScore, summary.ControlPassRate)
+	if summary.ReadinessScore != 0 || summary.ControlPassRate != 0 {
+		t.Errorf("empty readiness/pass = %d/%d, want 0/0", summary.ReadinessScore, summary.ControlPassRate)
+	}
+	if summary.ObservedHosts != 0 || summary.TotalHosts != 0 || summary.CoveragePercent != 0 {
+		t.Errorf("observed/total/coverage = %d/%d/%v, want 0/0/0", summary.ObservedHosts, summary.TotalHosts, summary.CoveragePercent)
+	}
+	if summary.UnknownControls != 19 || summary.NotApplicableControls != 0 {
+		t.Errorf("unknown/na controls = %d/%d, want 19/0", summary.UnknownControls, summary.NotApplicableControls)
+	}
+	if summary.AssessmentStatus != models.AssessmentStatusInsufficientEvidence {
+		t.Errorf("assessment status = %q, want %q", summary.AssessmentStatus, models.AssessmentStatusInsufficientEvidence)
+	}
+	for _, family := range summary.ControlFamilies {
+		if family.Status != models.ControlOutcomeUnknown {
+			t.Errorf("%s status = %q, want unknown", family.Family, family.Status)
+		}
 	}
 	if summary.GeneratedAt.IsZero() {
 		t.Error("generated at was not defaulted")
+	}
+}
+
+func TestBuildSummaryUnscannedFleet(t *testing.T) {
+	hosts := []models.Host{
+		{ID: "h-a", Hostname: "a-01", Status: models.HostStatusAwaitingFirstSnapshot},
+		{ID: "h-b", Hostname: "b-01", Status: models.HostStatusAwaitingFirstSnapshot},
+	}
+	summary := BuildSummary(hosts, nil, nil, testPolicy(), testNow, nil)
+
+	if summary.ObservedHosts != 0 || summary.TotalHosts != 2 {
+		t.Errorf("observed/total = %d/%d, want 0/2", summary.ObservedHosts, summary.TotalHosts)
+	}
+	if summary.ReadinessScore != 0 || summary.ControlPassRate != 0 {
+		t.Errorf("readiness/pass = %d/%d, want 0/0", summary.ReadinessScore, summary.ControlPassRate)
+	}
+	if summary.AssessmentStatus != models.AssessmentStatusInsufficientEvidence {
+		t.Errorf("assessment status = %q", summary.AssessmentStatus)
+	}
+	if summary.UnknownControls != len(TrackedControls) {
+		t.Errorf("unknown controls = %d, want %d", summary.UnknownControls, len(TrackedControls))
+	}
+	for _, assessment := range summary.ControlAssessments {
+		if assessment.Status != models.ControlOutcomeUnknown {
+			t.Errorf("%s status = %q, want unknown", assessment.ControlID, assessment.Status)
+		}
+	}
+}
+
+func cleanCompliancePosture() *models.CompliancePosture {
+	return &models.CompliancePosture{
+		FIPSEnabled: true, CryptoPolicy: "FIPS", AuditdActive: true, AuditRuleCount: 42,
+		MACFramework: "selinux", MACMode: "enforcing",
+		Sysctls:        models.SysctlHardening{ASLR: testInt(2)},
+		TimeSyncActive: true, TimeSyncService: "chronyd", AutoUpdatesEnabled: true,
+	}
+}
+
+func completeCollectorReports() map[string]models.CollectorReport {
+	reports := make(map[string]models.CollectorReport)
+	for _, name := range []string{"compliance", "ssh", "firewall", "ports", "packages", "tls", "docker"} {
+		reports[name] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true}
+	}
+	return reports
+}
+
+func TestBuildSummaryCleanObservedFleet(t *testing.T) {
+	hosts := []models.Host{{ID: "h-clean", Hostname: "db-01", Status: models.HostStatusOnline, Distro: "rhel"}}
+	snapshots := map[string]*models.Snapshot{
+		"h-clean": {
+			ID: "s-clean", HostID: "h-clean",
+			Facts: models.SnapshotFacts{
+				Compliance:       cleanCompliancePosture(),
+				CollectorReports: completeCollectorReports(),
+			},
+		},
+	}
+	summary := BuildSummary(hosts, snapshots, nil, testPolicy(), testNow, nil)
+
+	if summary.ObservedHosts != 1 || summary.TotalHosts != 1 {
+		t.Errorf("observed/total = %d/%d, want 1/1", summary.ObservedHosts, summary.TotalHosts)
+	}
+	if summary.CoveragePercent != 100 {
+		t.Errorf("coverage = %v, want 100", summary.CoveragePercent)
+	}
+	if summary.ReadinessScore != 100 || summary.ControlPassRate != 100 {
+		t.Errorf("readiness/pass = %d/%d, want 100/100", summary.ReadinessScore, summary.ControlPassRate)
+	}
+	if summary.AssessmentStatus != models.AssessmentStatusAssessed {
+		t.Errorf("assessment status = %q, want assessed", summary.AssessmentStatus)
+	}
+	if summary.UnknownControls != 0 || summary.PassedControls != len(TrackedControls) || summary.FailedControls != 0 || summary.NotApplicableControls != 0 {
+		t.Errorf("controls pass/fail/unknown/na = %d/%d/%d/%d, want %d/0/0/0",
+			summary.PassedControls, summary.FailedControls, summary.UnknownControls, summary.NotApplicableControls, len(TrackedControls))
+	}
+}
+
+func TestBuildSummaryPartialCollectorCoverage(t *testing.T) {
+	hosts := []models.Host{{ID: "h-partial", Hostname: "db-01", Status: models.HostStatusOnline, Distro: "rhel"}}
+	reports := completeCollectorReports()
+	reports["packages"] = models.CollectorReport{Status: models.CollectorStatusUnavailable}
+	reports["docker"] = models.CollectorReport{Status: models.CollectorStatusUnsupported}
+	snapshots := map[string]*models.Snapshot{
+		"h-partial": {
+			ID: "s-partial", HostID: "h-partial",
+			Facts: models.SnapshotFacts{
+				Compliance:       cleanCompliancePosture(),
+				CollectorReports: reports,
+			},
+		},
+	}
+	summary := BuildSummary(hosts, snapshots, nil, testPolicy(), testNow, nil)
+
+	if summary.AssessmentStatus != models.AssessmentStatusPartialEvidence {
+		t.Errorf("assessment status = %q, want partial_evidence", summary.AssessmentStatus)
+	}
+	if summary.UnknownControls != 2 {
+		t.Errorf("unknown controls = %d, want 2", summary.UnknownControls)
+	}
+	if summary.NotApplicableControls != 1 {
+		t.Errorf("not applicable controls = %d, want 1", summary.NotApplicableControls)
+	}
+	statuses := make(map[string]string, len(summary.ControlAssessments))
+	for _, assessment := range summary.ControlAssessments {
+		statuses[assessment.ControlID] = assessment.Status
+	}
+	for _, control := range []string{"RA-5", "SI-2"} {
+		if statuses[control] != models.ControlOutcomeUnknown {
+			t.Errorf("%s status = %q, want unknown", control, statuses[control])
+		}
+	}
+	if statuses["SC-39"] != models.ControlOutcomeNotApplicable {
+		t.Errorf("SC-39 status = %q, want not_applicable", statuses["SC-39"])
 	}
 }
 
@@ -594,6 +721,14 @@ func TestRenderOSCALAssessmentResults(t *testing.T) {
 		metaProps["readiness-score"] != "48" ||
 		metaProps["control-pass-rate"] != "58" {
 		t.Errorf("metadata props = %v", metaProps)
+	}
+	if metaProps["assessment-status"] != models.AssessmentStatusPartialEvidence ||
+		metaProps["observed-hosts"] != "2" ||
+		metaProps["total-hosts"] != "3" ||
+		metaProps["coverage-percent"] != "66.7" ||
+		metaProps["unknown-controls"] != "0" ||
+		metaProps["not-applicable-controls"] != "0" {
+		t.Errorf("assessment metadata props = %v", metaProps)
 	}
 
 	if len(ar.Results) != 1 {

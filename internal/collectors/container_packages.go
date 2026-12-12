@@ -3,6 +3,8 @@ package collectors
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -11,9 +13,10 @@ import (
 )
 
 const (
-	containerPackageTimeout   = 2500 * time.Millisecond
-	maxContainerPackageChecks = 12
-	maxContainerPackageBytes  = 4 << 20
+	containerPackageTimeout        = 2500 * time.Millisecond
+	maxContainerPackageChecks      = 12
+	maxContainerPackageBytes       = 4 << 20
+	maxContainerPackageStderrBytes = 4 << 10
 )
 
 var containerIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{6,64}$`)
@@ -111,31 +114,62 @@ func ParseApkInstalled(raw string, ctr models.DockerContainer) []models.Containe
 func CollectContainerPackages(ctx context.Context, docker models.DockerPosture, socketPath string) ([]models.ContainerPackageInfo, error) {
 	packages := []models.ContainerPackageInfo{}
 	if !docker.Available {
-		return packages, nil
+		return packages, statusError(models.CollectorStatusUnavailable, errors.New("docker unavailable"))
 	}
 
+	running := 0
 	checked := 0
+	successes := 0
+	failures := 0
+	truncated := false
+
 	for _, ctr := range docker.Containers {
-		if checked >= maxContainerPackageChecks {
-			break
-		}
 		if !containerIDPattern.MatchString(ctr.ID) || !strings.EqualFold(ctr.State, "running") {
+			continue
+		}
+		running++
+		if checked >= maxContainerPackageChecks {
 			continue
 		}
 		checked++
 
-		if raw, ok := dockerExecCat(ctx, ctr.ID, "/var/lib/dpkg/status", socketPath); ok {
+		raw, wasTruncated, err := dockerExecCat(ctx, ctr.ID, "/var/lib/dpkg/status", socketPath)
+		if err == nil {
+			successes++
+			truncated = truncated || wasTruncated
 			packages = append(packages, ParseDpkgStatus(raw, ctr)...)
 			continue
 		}
-		if raw, ok := dockerExecCat(ctx, ctr.ID, "/lib/apk/db/installed", socketPath); ok {
-			packages = append(packages, ParseApkInstalled(raw, ctr)...)
+		if isMissingPackageDB(err, "/var/lib/dpkg/status") {
+			raw, wasTruncated, err = dockerExecCat(ctx, ctr.ID, "/lib/apk/db/installed", socketPath)
+			if err == nil {
+				successes++
+				truncated = truncated || wasTruncated
+				packages = append(packages, ParseApkInstalled(raw, ctr)...)
+				continue
+			}
+			if isMissingPackageDB(err, "/lib/apk/db/installed") {
+				// Container ships no known package database; not an exec failure.
+				continue
+			}
 		}
+		failures++
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	if checked > 0 && successes == 0 && failures > 0 {
+		return packages, statusError(models.CollectorStatusUnavailable, fmt.Errorf("container package read failed for %d container(s)", failures))
+	}
+	if failures > 0 || truncated || running > maxContainerPackageChecks {
+		return packages, statusError(models.CollectorStatusPartial,
+			fmt.Errorf("container package scan incomplete: %d exec failure(s), %d of %d container(s) checked", failures, checked, running))
 	}
 	return packages, nil
 }
 
-func dockerExecCat(ctx context.Context, containerID, path, socketPath string) (string, bool) {
+func dockerExecCat(ctx context.Context, containerID, path, socketPath string) (string, bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, containerPackageTimeout)
 	defer cancel()
 
@@ -147,16 +181,56 @@ func dockerExecCat(ctx context.Context, containerID, path, socketPath string) (s
 
 	var out cappedBuffer
 	out.remaining = maxContainerPackageBytes
+	var stderr cappedBuffer
+	stderr.remaining = maxContainerPackageStderrBytes
 	cmd := commandContext(cctx, "docker", args...)
 	cmd.Stdout = &out
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", false
+		if cctxErr := cctx.Err(); cctxErr != nil {
+			return "", out.truncated, fmt.Errorf("docker exec cat %s: %w", path, cctxErr)
+		}
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = err.Error()
+		}
+		return "", out.truncated, fmt.Errorf("docker exec cat %s: %s: %w", path, truncateRunes(message, 256), err)
 	}
 	raw := out.String()
 	if out.truncated {
 		raw = trimToStanzaBoundary(raw)
 	}
-	return raw, true
+	return raw, out.truncated, nil
+}
+
+// isMissingPackageDB reports whether the exec failure means the target DB file is absent, not a daemon/exec error.
+func isMissingPackageDB(err error, path string) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"failed to connect",
+		"cannot connect",
+		"error during connect",
+		"is the docker daemon running",
+		"dial unix",
+		"permission denied",
+	} {
+		if strings.Contains(message, marker) {
+			return false
+		}
+	}
+	if path != "" {
+		lowerPath := strings.ToLower(path)
+		rest := strings.TrimPrefix(message, "docker exec cat "+lowerPath+":")
+		if !strings.Contains(rest, lowerPath) && !strings.Contains(rest, "cat:") {
+			return false
+		}
+	}
+	return strings.Contains(message, "no such file or directory") ||
+		strings.Contains(message, "can't open") ||
+		strings.Contains(message, "cannot open")
 }
 
 // trimToStanzaBoundary drops a trailing partial package stanza from truncated output.

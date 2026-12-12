@@ -1,7 +1,7 @@
-# Vulnfrog v0.10.3 Security Audit
+# Vulnfrog v0.13.0 Security Audit
 
-**Audit date:** 2026-12-09
-**Audited release:** `v0.10.3` (`internal/version.Version`)
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.13.0 delta
+**Audited release:** `v0.13.0` (`internal/version.Version`)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -12,17 +12,18 @@ log-store boundaries, host-tag governance, CI gates, and release provenance.
 This document records what was verified in the code and test suite, the
 counterexamples fixed for v0.10.0, the de-duplication work, the v0.10.2 host-tag,
 MCP-prompt, and supply-chain delta, the v0.10.3 pure-Go OIDC SSO delta, the
-v0.11.0 Security Context Graph delta, and the v0.12.1 security-hardening delta
-that resolves Findings 01, 02, 03, 08, 12, and 18. It is intentionally specific:
-every file, symbol, and test named here was checked against the tree, the v0.10.2
-additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7 and §3.6,
-and the v0.12.1 additions in §8.
+v0.11.0 Security Context Graph delta, the v0.12.1 security-hardening delta that
+resolves Findings 01, 02, 03, 08, 12, and 18, and the v0.13.0 evidence-integrity
+delta that resolves Findings 04, 05, 06, 07, 11, and 17. It is intentionally
+specific: every file, symbol, and test named here was checked against the tree,
+the v0.10.2 additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7
+and §3.6, the v0.12.1 additions in §8, and the v0.13.0 additions in §9.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.10.3 tree preserves four non-negotiable architectural properties
+The v0.13.0 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -30,9 +31,9 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v11 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v12 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
-v0.10.3 adds a fifth security boundary without changing those four: pure-Go OIDC
+v0.10.3 added a fifth security boundary without changing those four: pure-Go OIDC
 SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
 verification with only the Go standard library (`crypto/rsa`, `crypto/ecdsa`,
 `crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`)
@@ -46,30 +47,33 @@ production unit is `deploy/systemd/vulnfrog-server.service` and runs
 agent reads `server_url` / `VULNFROG_SERVER_URL` from
 `/etc/vulnfrog/agent.yaml`.
 
-### Schema v11 surface
+### Schema v12 surface
 
-`migrations.go` contains migrations 1–11. The resulting tables are:
+`migrations.go` contains migrations 1–12. The resulting tables are:
 `workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
 `snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
 `alert_events`, `inventory_packages`, `inventory_containers`,
 `inventory_services`, `posture_history`, `workspace_roles`,
 `workspace_members`, `workspace_invites`, `oauth_clients`, `oauth_auth_codes`,
 `oauth_device_codes`, `oauth_tokens`, `host_pairings`, `agent_wakeups`,
-`wakeup_events`, and `host_tags`. Migration 7 adds `oauth_tokens.family_id` and
-`oauth_tokens.auth_code_hash` plus their indexes; migration 8 adds
-`policies.fapolicyd_policy`; migration 9 adds the `host_tags` current-state
-table keyed by `(host_id, key)` with a `source` column (`agent` or `server`)
-and an index on `(workspace_id, key, value)`, then backfills valid legacy
+`wakeup_events`, `host_tags`, and `analysis_jobs`. Migration 7 adds
+`oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
+migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
+current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
+`server`) and an index on `(workspace_id, key, value)`, then backfills valid legacy
 `hosts.tags_json` entries as agent-sourced tags. Migration 10 adds
 `users.auth_provider` (`local` or `oidc`), `users.oidc_issuer`,
 `users.oidc_subject`, and the partial unique index
 `ux_users_oidc_identity ON users(oidc_issuer, oidc_subject) WHERE oidc_subject != ''`,
-which enforces one IdP identity per account. `host_tags` stores current
-label state only — not tag history. JSON columns in these tables hold
-structured posture payloads (snapshot facts, finding evidence, inventory
-metadata), not raw log, runtime-event, or audit streams. Tag mutations are
-written to the external governance audit stream, so the SQLite schema remains
-free of raw audit data.
+which enforces one IdP identity per account. Migration 12 adds
+`hosts.revision INTEGER NOT NULL DEFAULT 0` plus the `analysis_jobs` table (job
+state, attempts, lease, last error, and base URL) and its queue and
+`(workspace_id, host_id)` indexes. `host_tags` stores current label state only —
+not tag history; `analysis_jobs` stores queue state only — not raw logs, runtime
+events, or audit records. JSON columns in these tables hold structured posture
+payloads (snapshot facts, finding evidence, inventory metadata), not raw log,
+runtime-event, or audit streams. Tag mutations are written to the external
+governance audit stream, so the SQLite schema remains free of raw audit data.
 
 ### Reproducing the baseline checks
 
@@ -85,6 +89,9 @@ CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent \
 grep -Ei 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' \
   internal/store/sqlite/migrations.go
 # no output = no raw event tables
+
+grep -n 'analysis_jobs' internal/store/sqlite/migrations.go
+# migration 12 queue state only; no raw event columns
 
 make build-linux
 wc -c bin/vulnfrog-linux-amd64 bin/vulnfrog-agent-linux-amd64
@@ -419,7 +426,7 @@ The most relevant packages for this audit:
 - `internal/secret` — masking, merging, URL sanitization.
 - `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite` — migrations 1–11, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
+- `internal/store/sqlite` — migrations 1–12, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning, monotonic host revisions, and the durable `analysis_jobs` queue.
 - `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, and 16-byte HMAC secret validation.
 - `internal/analyzer`, `internal/ebpf` — bounded caches, behavioral state, and runtime-event argument redaction.
@@ -656,3 +663,99 @@ Regression coverage: `internal/demo.TestSeedCreatesRichDemoEnvironment`;
 `TestUpgradeRejectsPlaintextNonLoopbackDownload`,
 `TestUpgradeAllowsPlaintextHTTPWithDigest`,
 `TestUpgradeClientBlocksHTTPSDowngrade`.
+
+---
+
+## 9. v0.13.0 Evidence Integrity & Durable Analysis Pipeline delta
+
+This release closes six findings from the v0.13.0 review. Each is enforced in code
+and covered by the listed regression tests; findings outside this set are unchanged
+and are not claimed as remediated here. Schema v12 adds only `hosts.revision` and
+the `analysis_jobs` queue, which stores job state and never raw log, runtime-event,
+or audit content, so the SQLite boundary and the CI table-name gate are unchanged.
+
+| Finding | Area | Status | Remediation in v0.13.0 | Evidence |
+| --- | --- | --- | --- | --- |
+| **04** | Collector evidence completeness | **Resolved** | Snapshots carry per-collector `collector_reports`; only `complete` reports are authoritative for resolving findings or proving removal drift, and legacy agents remain backward-compatible. | `internal/models/models.go` (`CollectorReport`, `CollectorReportFor`, `CollectorAuthoritative`), `internal/analyzer/analyzer.go` (`FindingCollectors`, `CarryForwardUnverifiedFindings`), `internal/analyzer/drift.go`, `internal/analyzer/fim.go`, `internal/api/ingest.go` (`preserveNonAuthoritativeFacts`) |
+| **05** | Compliance readiness overstatement | **Resolved** | Readiness is computed from 4-state control outcomes and fleet evidence coverage; empty or partially observed fleets are `insufficient_evidence` / `partial_evidence` with zero readiness instead of a perfect score. | `internal/compliance/compliance.go` (`BuildSummary`), `internal/models/models.go` (`ComplianceSummary`, `ControlOutcome*`, `AssessmentStatus*`), OSCAL/POA&M/HTML renderers in `internal/compliance` and `cmd/vulnfrog/report.go` |
+| **06** | Durable analysis and revision races | **Resolved** | Schema v12 adds monotonic `hosts.revision` and a restart-recoverable `analysis_jobs` queue; commits are revision-checked, and per-host coalescing preserves drift and FIM transitions already accepted with each snapshot. | `internal/store/sqlite/migrations.go` (migration 12), `internal/store/sqlite/analysis_jobs.go` (`AcceptSnapshotAtomic`, `CommitHostAnalysisIfRevision`, `LeaseAnalysisJob`, `RecoverRunningAnalysisJobs`, `FailAnalysisJob`, `CompleteAnalysisJob`), `internal/api/ingest.go` |
+| **07** | Fail-open policy loading | **Resolved** | Workspace policy reads substitute `models.DefaultPolicy` only on `store.ErrNotFound`; every other store error propagates, so an unreadable policy cannot silently fall back to permissive defaults. | `internal/api/server.go` (`loadWorkspacePolicy`), `internal/api/compliance.go` (`loadComplianceContext`), `internal/api/handlers.go` (`handleGetPolicy`, `handleUpdatePolicy`), `internal/mcp/server.go` (`getPolicy`) |
+| **11** | OSV batch length validation | **Resolved** | `/v1/querybatch` must return exactly one result per query; a short or long response fails the batch, sets `OSVFailed`, and does not cache the failed batch, so packages are retried on the next analysis. | `internal/analyzer/osv.go` (`OSVClient.batch`, `queryBatch`), `internal/analyzer/analyzer.go` (`Analyze` sets `OSVFailed`) |
+| **17** | Async ingest queue backpressure | **Resolved** | Snapshot acceptance is bounded by a global pending-job limit with one job per host and answers `503 Service Unavailable` with `Retry-After` instead of growing the queue without limit; `analysis_pending` exposes outstanding work. | `internal/api/ingest.go` (`handleIngestSnapshot`, `ErrQueueFull` path), `internal/store/sqlite/analysis_jobs.go` (`AcceptSnapshotAtomic`, `CountPendingAnalysisJobs`), `GET /api/v1/overview` |
+
+### Finding 04 — Authoritative-only finding and drift resolution
+
+`models.SnapshotFacts.CollectorReportFor` normalizes the five collector statuses
+(`complete`, `partial`, `unavailable`, `unsupported`, `skipped`) and treats a
+report as authoritative only when it is `complete`. Legacy snapshots without
+`collector_reports` fall back to the `collectors` list, and only an explicitly
+failed collector is non-authoritative, so older agents do not mass-resolve
+findings after a server upgrade. `analyzer.FindingCollectors` maps each finding to
+the collector domains that must be authoritative, and
+`analyzer.CarryForwardUnverifiedFindings` keeps prior findings open when any of
+those domains is not authoritative. `ComputeDrift` applies the same gate before
+emitting removal events, and `internal/api/ingest.go` preserves prior package,
+port, firewall, SSH, TLS, and slow-collector facts for non-authoritative passes.
+An `unavailable` firewall with no rules also no longer produces a false
+"firewall inactive" finding.
+
+Regression coverage: `internal/analyzer.TestCarryForwardUnverifiedFindingsCollectorCompleteness`,
+`TestComputeDriftSkipsNonAuthoritativeCollectors`, `internal/api.TestFullSnapshotCarriesForwardOnFailedCollectors`.
+
+### Finding 05 — Readiness that cannot be inflated by missing evidence
+
+`compliance.BuildSummary` assigns every tracked control one of four outcomes:
+`pass`, `fail`, `unknown`, or `not_applicable`. With `observed_hosts == 0` every
+control is `unknown`, `readiness_score` and `control_pass_rate` are `0`, and
+`assessment_status` is `insufficient_evidence`. A partially observed fleet is
+`partial_evidence` whenever any host lacks a snapshot or any control remains
+unknown. `coverage_percent`, `observed_hosts`, `total_hosts`, and the per-control
+assessment list are serialized through REST, OSCAL, the CLI summary, and the
+offline HTML report, so no surface presents an empty workspace as fully ready.
+
+Regression coverage: `internal/compliance.TestBuildSummaryEmpty`,
+`TestBuildSummaryUnscannedFleet`, `TestBuildSummaryPartialCollectorCoverage`,
+`TestRenderOSCALEmptyOmitsEmptyArrays`; `cmd/vulnfrog.TestComplianceInsufficientEvidenceSurfacing`.
+
+### Finding 06 — Revision checks, restart recovery, and coalescing
+
+`AcceptSnapshotAtomic` writes the snapshot, inventory, drift, and FIM transition
+findings, increments `hosts.revision`, and upserts one job per host in a single
+transaction. `CommitHostAnalysisIfRevision` returns `store.ErrStaleRevision` when
+a newer snapshot has advanced the revision, so a late worker cannot overwrite
+newer results. `LeaseAnalysisJob` uses a lease and finite attempt budget;
+`RecoverRunningAnalysisJobs` returns `running` jobs to `pending` at startup;
+`FailAnalysisJob` retries with backoff before `failed`; and
+`CompleteAnalysisJob`, `FailAnalysisJob`, and `ReleaseAnalysisJob` are
+snapshot-scoped so a worker cannot finish a superseded job. Coalescing swaps the
+pending job in place, while drift and FIM transitions were already committed with
+each accepted snapshot, so A→B→C sequences keep their transitions.
+
+Regression coverage: `internal/store/sqlite.TestMigrationV12HostRevisionAndAnalysisJobs`,
+`TestAcceptSnapshotAtomicQueueAndRevision`, `TestCommitHostAnalysisIfRevision`,
+`TestAnalysisJobLeaseBackoffAndRecovery`, `TestLeaseAnalysisJobExpiredLeaseReclamation`,
+`TestCompleteAnalysisJobIgnoresSupersededSnapshot`; `internal/api.TestAsyncSnapshotStaleAnalysisDoesNotOverwriteNewer`.
+
+### Findings 07, 11, and 17 — Fail-closed inputs and bounded background work
+
+Policy loading is fail-closed: `loadWorkspacePolicy` and `loadComplianceContext`
+return the default policy only for `store.ErrNotFound` and otherwise return the
+error, which the REST handlers surface as HTTP `500` and MCP surfaces as a tool
+error. `handleGetPolicy` and `handleUpdatePolicy` follow the same rule.
+
+OSV batch integrity is strict: `OSVClient.batch` rejects a `/v1/querybatch`
+response whose result count differs from the query count, and `queryBatch` does
+not store results from a failed chunk, so a malformed response cannot poison the
+cache or be read as "no vulnerabilities". `Analyze` propagates the failure as
+`OSVFailed`, which keeps prior CVE findings open instead of resolving them.
+
+Async ingest is bounded: `AcceptSnapshotAtomic` checks the global pending-job
+limit before enqueuing and returns `store.ErrQueueFull`; `handleIngestSnapshot`
+maps that and an unavailable background context to `503 Service Unavailable` with
+`Retry-After: 5`. `GET /api/v1/overview` reports `analysis_pending`, and the CLI
+and smoke suite poll it until analysis drains.
+
+Regression coverage: `internal/analyzer.TestOSVQueryBatchResultCountMismatch`,
+`TestAnalyzeSetsOSVFailedOnBatchResultCountMismatch`;
+`internal/api.TestAsyncSnapshotQueueBoundsAndCoalescesPerHost`,
+`TestAsyncSnapshotIngestTracksPendingAnalysis`.

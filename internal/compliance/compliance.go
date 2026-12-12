@@ -119,18 +119,89 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 	for _, control := range TrackedControls {
 		trackedSet[control] = struct{}{}
 	}
+	controlOpenFindings := make(map[string]int, len(TrackedControls))
 	failedControls := make(map[string]struct{}, len(TrackedControls))
 	for _, finding := range enriched {
-		if finding.Status != models.FindingStatusOpen || finding.Severity == models.SeverityInfo {
+		if finding.Status != models.FindingStatusOpen {
 			continue
 		}
 		for _, control := range finding.Controls {
-			if _, tracked := trackedSet[control]; tracked {
+			if _, tracked := trackedSet[control]; !tracked {
+				continue
+			}
+			controlOpenFindings[control]++
+			if finding.Severity != models.SeverityInfo {
 				failedControls[control] = struct{}{}
 			}
 		}
 	}
-	controlPassRate := clamp(int(math.Round(float64(len(TrackedControls)-len(failedControls))*100.0/float64(len(TrackedControls)))), 0, 100)
+
+	observedSnapshots := make([]*models.Snapshot, 0, len(hosts))
+	for _, host := range hosts {
+		if snapshot := latestSnapshots[host.ID]; snapshot != nil {
+			observedSnapshots = append(observedSnapshots, snapshot)
+		}
+	}
+	observedHosts := len(observedSnapshots)
+	coveragePercent := 0.0
+	if len(hosts) > 0 {
+		coveragePercent = math.Round(float64(observedHosts)*1000.0/float64(len(hosts))) / 10.0
+	}
+
+	controlAssessments := make([]models.ComplianceControlAssessment, 0, len(TrackedControls))
+	passedControls, failedControlCount, unknownControls, notApplicableControls := 0, 0, 0, 0
+	for _, control := range TrackedControls {
+		familyID := strings.SplitN(control, "-", 2)[0]
+		assessment := models.ComplianceControlAssessment{
+			ControlID:    control,
+			Family:       familyID,
+			OpenFindings: controlOpenFindings[control],
+		}
+		switch {
+		case observedHosts == 0:
+			assessment.Status = models.ControlOutcomeUnknown
+		case controlFailed(failedControls, control):
+			assessment.Status = models.ControlOutcomeFail
+		case control == "SC-39" && sc39NotApplicable(observedSnapshots) && assessment.OpenFindings == 0:
+			assessment.Status = models.ControlOutcomeNotApplicable
+		case controlEvidenceObserved(control, observedSnapshots):
+			assessment.Status = models.ControlOutcomePass
+		default:
+			assessment.Status = models.ControlOutcomeUnknown
+		}
+		switch assessment.Status {
+		case models.ControlOutcomePass:
+			passedControls++
+		case models.ControlOutcomeFail:
+			failedControlCount++
+		case models.ControlOutcomeNotApplicable:
+			notApplicableControls++
+		default:
+			unknownControls++
+		}
+		if index, ok := familyIndex[familyID]; ok {
+			family := &controlFamilies[index]
+			switch assessment.Status {
+			case models.ControlOutcomePass:
+				family.PassedControls++
+			case models.ControlOutcomeFail:
+				family.FailedControls++
+			case models.ControlOutcomeNotApplicable:
+				family.NotApplicableControls++
+			default:
+				family.UnknownControls++
+			}
+		}
+		controlAssessments = append(controlAssessments, assessment)
+	}
+
+	controlPassRate := 0
+	if observedHosts > 0 {
+		applicable := passedControls + failedControlCount + unknownControls
+		if applicable > 0 {
+			controlPassRate = clamp(int(math.Round(float64(passedControls)*100.0/float64(applicable))), 0, 100)
+		}
+	}
 
 	for i := range controlFamilies {
 		family := &controlFamilies[i]
@@ -149,11 +220,17 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 		family.Controls = controls
 		switch {
 		case family.Critical > 0 || family.High > 0:
-			family.Status = "fail"
+			family.Status = models.ControlOutcomeFail
 		case family.Medium > 0 || family.Low > 0:
 			family.Status = "warn"
+		case family.FailedControls > 0:
+			family.Status = models.ControlOutcomeFail
+		case family.UnknownControls > 0:
+			family.Status = models.ControlOutcomeUnknown
+		case family.PassedControls == 0 && family.NotApplicableControls > 0:
+			family.Status = models.ControlOutcomeNotApplicable
 		default:
-			family.Status = "pass"
+			family.Status = models.ControlOutcomePass
 		}
 	}
 
@@ -268,25 +345,107 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 	})
 
 	readiness := controlPassRate
-	if collected && totalChecks > 0 {
+	if observedHosts > 0 && collected && totalChecks > 0 {
 		hostPassPct := totalPass * 100 / totalChecks
 		readiness = clamp(int(math.Round(0.6*float64(controlPassRate)+0.4*float64(hostPassPct))), 0, 100)
 	}
 
-	return models.ComplianceSummary{
-		Baseline:         baseline,
-		FedRAMPMode:      policy.FedRAMPMode,
-		ReadinessScore:   readiness,
-		ControlPassRate:  controlPassRate,
-		FleetFIPSReady:   fleetFIPSReady,
-		FleetAuditdReady: fleetAuditdReady,
-		TotalHosts:       len(hosts),
-		ControlFamilies:  controlFamilies,
-		SLA:              sla,
-		SLAItems:         slaItems,
-		HostMatrix:       hostMatrix,
-		GeneratedAt:      now,
+	assessmentStatus := models.AssessmentStatusAssessed
+	switch {
+	case observedHosts == 0:
+		assessmentStatus = models.AssessmentStatusInsufficientEvidence
+	case observedHosts < len(hosts) || unknownControls > 0:
+		assessmentStatus = models.AssessmentStatusPartialEvidence
 	}
+
+	return models.ComplianceSummary{
+		Baseline:              baseline,
+		FedRAMPMode:           policy.FedRAMPMode,
+		AssessmentStatus:      assessmentStatus,
+		ReadinessScore:        readiness,
+		ControlPassRate:       controlPassRate,
+		ObservedHosts:         observedHosts,
+		TotalHosts:            len(hosts),
+		CoveragePercent:       coveragePercent,
+		PassedControls:        passedControls,
+		FailedControls:        failedControlCount,
+		UnknownControls:       unknownControls,
+		NotApplicableControls: notApplicableControls,
+		FleetFIPSReady:        fleetFIPSReady,
+		FleetAuditdReady:      fleetAuditdReady,
+		ControlFamilies:       controlFamilies,
+		ControlAssessments:    controlAssessments,
+		SLA:                   sla,
+		SLAItems:              slaItems,
+		HostMatrix:            hostMatrix,
+		GeneratedAt:           now,
+	}
+}
+
+func controlFailed(failed map[string]struct{}, control string) bool {
+	_, ok := failed[control]
+	return ok
+}
+
+func complianceObserved(snapshots []*models.Snapshot) bool {
+	for _, snapshot := range snapshots {
+		if snapshot.Facts.Compliance != nil && snapshot.Facts.CollectorAuthoritative("compliance") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectorObserved(snapshots []*models.Snapshot, name string) bool {
+	for _, snapshot := range snapshots {
+		if snapshot.Facts.CollectorAuthoritative(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func controlEvidenceObserved(control string, snapshots []*models.Snapshot) bool {
+	switch control {
+	case "AC-2", "AC-3", "AC-6", "AU-2", "AU-8", "AU-12", "IA-5", "SC-13", "SI-16":
+		return complianceObserved(snapshots)
+	case "CM-6":
+		for _, snapshot := range snapshots {
+			if snapshot.Facts.CollectorAuthoritative("ssh") || snapshot.Facts.CollectorAuthoritative("firewall") {
+				return true
+			}
+			if snapshot.Facts.Compliance != nil && snapshot.Facts.CollectorAuthoritative("compliance") {
+				return true
+			}
+		}
+		return false
+	case "CM-7":
+		return collectorObserved(snapshots, "ports") || collectorObserved(snapshots, "firewall")
+	case "IA-2", "IA-3":
+		return collectorObserved(snapshots, "ssh")
+	case "RA-5", "SI-2":
+		return collectorObserved(snapshots, "packages")
+	case "SC-7":
+		return collectorObserved(snapshots, "firewall")
+	case "SC-8", "SC-12":
+		return collectorObserved(snapshots, "tls")
+	case "SC-39":
+		return collectorObserved(snapshots, "docker")
+	default:
+		return false
+	}
+}
+
+func sc39NotApplicable(snapshots []*models.Snapshot) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.Facts.CollectorReportFor("docker").Status != models.CollectorStatusUnsupported {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildPOAMRows returns actionable POA&M rows for open and suppressed findings.
@@ -454,6 +613,12 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 					{Name: "fedramp-mode", Value: strconv.FormatBool(summary.FedRAMPMode)},
 					{Name: "readiness-score", Value: strconv.Itoa(summary.ReadinessScore)},
 					{Name: "control-pass-rate", Value: strconv.Itoa(summary.ControlPassRate)},
+					{Name: "assessment-status", Value: summary.AssessmentStatus},
+					{Name: "observed-hosts", Value: strconv.Itoa(summary.ObservedHosts)},
+					{Name: "total-hosts", Value: strconv.Itoa(summary.TotalHosts)},
+					{Name: "coverage-percent", Value: fmt.Sprintf("%.1f", summary.CoveragePercent)},
+					{Name: "unknown-controls", Value: strconv.Itoa(summary.UnknownControls)},
+					{Name: "not-applicable-controls", Value: strconv.Itoa(summary.NotApplicableControls)},
 				},
 			},
 			ImportAP: oscalHref{Href: "#vulnfrog-conmon-plan"},

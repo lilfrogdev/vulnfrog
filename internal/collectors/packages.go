@@ -2,6 +2,8 @@ package collectors
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -85,16 +87,47 @@ func ParseRpmQuery(output string) []models.PackageInfo {
 const maxPackageListBytes = 8 << 20
 
 func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
-	if out, err := runCommandCapped(ctx, maxPackageListBytes, "dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n"); err == nil {
-		return ParseDpkgQuery(string(out)), nil
+	managers := []struct {
+		name  string
+		args  []string
+		parse func(string) []models.PackageInfo
+	}{
+		{"dpkg-query", []string{"-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n"}, ParseDpkgQuery},
+		{"apk", []string{"info", "-v"}, ParseApkList},
+		{"rpm", []string{"-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"}, ParseRpmQuery},
 	}
-	if out, err := runCommandCapped(ctx, maxPackageListBytes, "apk", "info", "-v"); err == nil {
-		return ParseApkList(string(out)), nil
+
+	foundSupported := false
+	var lastErr error
+	for _, manager := range managers {
+		if _, found := lookupSafeBinary(manager.name); !found {
+			continue
+		}
+		foundSupported = true
+
+		out, truncated, err := runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, manager.args...)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		packages := manager.parse(string(out))
+		if truncated {
+			return packages, statusError(models.CollectorStatusPartial, errors.New("package list truncated"))
+		}
+		return packages, nil
 	}
-	if out, err := runCommandCapped(ctx, maxPackageListBytes, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"); err == nil {
-		return ParseRpmQuery(string(out)), nil
+
+	if foundSupported || ctx.Err() != nil {
+		if lastErr == nil {
+			lastErr = ctx.Err()
+		}
+		if lastErr == nil {
+			lastErr = errors.New("package manager unavailable")
+		}
+		return []models.PackageInfo{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("package manager failed: %w", lastErr))
 	}
-	return []models.PackageInfo{}, nil
+
+	return []models.PackageInfo{}, statusError(models.CollectorStatusUnsupported, errors.New("no supported package manager found"))
 }
 
 func refinePackageEcosystems(packages []models.PackageInfo, distro, version string) []models.PackageInfo {

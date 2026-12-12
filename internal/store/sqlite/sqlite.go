@@ -482,8 +482,8 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 	}
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, last_heartbeat_at, last_snapshot_at, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO hosts(id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			hostname = excluded.hostname,
 			os = excluded.os,
@@ -500,12 +500,13 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 			posture_score = excluded.posture_score,
 			finding_counts_json = excluded.finding_counts_json,
 			latest_snapshot_id = excluded.latest_snapshot_id,
+			revision = CASE WHEN excluded.revision > hosts.revision THEN excluded.revision ELSE hosts.revision END,
 			last_heartbeat_at = excluded.last_heartbeat_at,
 			last_snapshot_at = excluded.last_snapshot_at
 		 WHERE hosts.workspace_id = excluded.workspace_id`,
 		host.ID, host.WorkspaceID, host.Hostname, host.OS, host.Distro, host.DistroVersion, host.Kernel, host.Arch, host.UptimeSeconds,
 		encodeStrings(host.IPs), host.AgentVersion, host.AgentTokenHash, encodeStringMap(host.Tags), string(host.Status), host.PostureScore,
-		encodeJSON(host.FindingCounts), host.LatestSnapshotID, timeParam(host.LastHeartbeatAt), timePtrParam(host.LastSnapshotAt), formatTime(host.CreatedAt))
+		encodeJSON(host.FindingCounts), host.LatestSnapshotID, host.Revision, timeParam(host.LastHeartbeatAt), timePtrParam(host.LastSnapshotAt), formatTime(host.CreatedAt))
 	if err != nil {
 		return mapConflict(err)
 	}
@@ -949,6 +950,7 @@ func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int
 		`DELETE FROM snapshots
 		 WHERE created_at < ?
 		   AND id NOT IN (SELECT latest_snapshot_id FROM hosts WHERE latest_snapshot_id <> '')
+		   AND id NOT IN (SELECT snapshot_id FROM analysis_jobs WHERE status IN ('pending', 'running'))
 		   AND id NOT IN (
 		     SELECT id FROM (
 		       SELECT id, ROW_NUMBER() OVER (PARTITION BY workspace_id, host_id ORDER BY collected_at DESC, created_at DESC, id DESC) AS rn
@@ -1081,12 +1083,24 @@ func (s *SQLiteStore) UpsertFindings(ctx context.Context, workspaceID, hostID st
 }
 
 func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
-	now = now.UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	out, err := syncHostFindingsTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
+	now = now.UTC()
 
 	type existingFinding struct {
 		id        string
@@ -1193,10 +1207,6 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 				return nil, err
 			}
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
 	}
 	return out, nil
 }
@@ -1415,6 +1425,13 @@ func (s *SQLiteStore) CreateDriftEvents(ctx context.Context, events []models.Dri
 	}
 	defer tx.Rollback()
 
+	if err := createDriftEventsTx(ctx, tx, events); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func createDriftEventsTx(ctx context.Context, tx *sql.Tx, events []models.DriftEvent) error {
 	for _, ev := range events {
 		if ev.ID == "" {
 			ev.ID = id.New("drift")
@@ -1428,7 +1445,7 @@ func (s *SQLiteStore) CreateDriftEvents(ctx context.Context, events []models.Dri
 			return mapConflict(err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *SQLiteStore) ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error) {
@@ -1587,7 +1604,7 @@ func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, chann
 	return &t, nil
 }
 
-const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, last_heartbeat_at, last_snapshot_at, created_at`
+const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at`
 
 const snapshotColumns = `id, workspace_id, host_id, collected_at, created_at, facts_json`
 
@@ -1619,7 +1636,7 @@ func scanHost(row rowScanner) (models.Host, error) {
 	var heartbeat, lastSnapshot sql.NullString
 	err := row.Scan(&h.ID, &h.WorkspaceID, &h.Hostname, &h.OS, &h.Distro, &h.DistroVersion, &h.Kernel, &h.Arch,
 		&h.UptimeSeconds, &ips, &h.AgentVersion, &h.AgentTokenHash, &tags, &status, &h.PostureScore, &counts,
-		&h.LatestSnapshotID, &heartbeat, &lastSnapshot, &createdAt)
+		&h.LatestSnapshotID, &h.Revision, &heartbeat, &lastSnapshot, &createdAt)
 	if err != nil {
 		return h, err
 	}

@@ -130,10 +130,9 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		WorkspacesScanned: 1,
 	}
 
-	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
 	if err != nil {
-		fallback := models.DefaultPolicy(workspaceID)
-		policy = &fallback
+		return res, err
 	}
 	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
 	if err != nil {
@@ -221,7 +220,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 			return res, err
 		}
 		analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
-		carryForwardFindings(&analyzed, item.open, true, osvFailed || analyzed.OSVFailed)
+		analyzer.CarryForwardUnverifiedFindings(&analyzed, item.snapshot.Facts, item.open, true, osvFailed || analyzed.OSVFailed)
 		for _, finding := range analyzed.Findings {
 			for _, cve := range findingCVEIDsForRefresh(finding) {
 				cveSet[cve] = struct{}{}
@@ -266,21 +265,16 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		s.stampAdvisoryEvidence(entry.analyzed.Findings, epssScores)
 		preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
 
-		persisted, err := s.store.ReplaceHostFindings(ctx, workspaceID, host.ID, entry.analyzed.Findings, now)
+		persisted, updatedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, entry.analyzed.Findings, nil, now)
+		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
+			unlockHost()
+			continue
+		}
 		if err != nil {
 			unlockHost()
 			return res, err
 		}
-		all := persisted
-		if listed, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID}); err == nil {
-			all = listed
-		}
-		host.FindingCounts = analyzer.CountOpenFindings(all)
-		host.PostureScore = analyzer.ComputePostureScore(all)
-		if err := s.store.UpsertHost(ctx, host); err != nil {
-			unlockHost()
-			return res, err
-		}
+		host = *updatedHost
 		unlockHost()
 
 		dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
@@ -301,29 +295,6 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 		s.recordFleetPosture(ctx, workspaceID, now)
 	}
 	return res, nil
-}
-
-// carryForwardFindings keeps findings a pass cannot re-derive (FIM) or could not re-query (OSV outage).
-func carryForwardFindings(analyzed *analyzer.AnalysisResult, previous map[string]models.Finding, includeFIM, osvFailed bool) {
-	present := make(map[string]struct{}, len(analyzed.Findings))
-	for _, finding := range analyzed.Findings {
-		present[finding.Fingerprint] = struct{}{}
-	}
-	fingerprints := make([]string, 0, len(previous))
-	for fingerprint := range previous {
-		if _, ok := present[fingerprint]; ok {
-			continue
-		}
-		category := previous[fingerprint].Category
-		if (includeFIM && category == models.CategoryFIM) ||
-			(osvFailed && (category == models.CategoryCVE || category == models.CategoryToxicCombo)) {
-			fingerprints = append(fingerprints, fingerprint)
-		}
-	}
-	sort.Strings(fingerprints)
-	for _, fingerprint := range fingerprints {
-		analyzed.Findings = append(analyzed.Findings, previous[fingerprint])
-	}
 }
 
 // preservePriorAdvisoryEvidence restores KEV/EPSS stamps lost to a failed or empty refresh lookup.

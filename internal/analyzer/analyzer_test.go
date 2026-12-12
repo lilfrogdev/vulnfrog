@@ -853,7 +853,16 @@ func TestOSVPartialChunkFailureSurvives(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"CVE-2024-5555","summary":"partial chunk vuln","database_specific":{"severity":"HIGH"}}]}]}`)
+		results := make([]map[string]any, len(payload.Queries))
+		for i := range results {
+			results[i] = map[string]any{}
+		}
+		results[0] = map[string]any{"vulns": []map[string]any{{
+			"id":                "CVE-2024-5555",
+			"summary":           "partial chunk vuln",
+			"database_specific": map[string]any{"severity": "HIGH"},
+		}}}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
 	}))
 	defer server.Close()
 
@@ -1251,6 +1260,122 @@ func TestDriftDockerRecreateKeepsSameName(t *testing.T) {
 	}
 }
 
+func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
+	cve := models.Finding{Fingerprint: "fp-cve", RuleID: RuleCVEPackage, Category: models.CategoryCVE, Severity: models.SeverityHigh, Status: models.FindingStatusOpen}
+	toxic := models.Finding{Fingerprint: "fp-toxic", RuleID: RuleToxicPublicService, Category: models.CategoryToxicCombo, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
+	previous := map[string]models.Finding{cve.Fingerprint: cve, toxic.Fingerprint: toxic}
+
+	for _, status := range []string{models.CollectorStatusUnavailable, models.CollectorStatusPartial, models.CollectorStatusSkipped, models.CollectorStatusUnsupported} {
+		t.Run(status, func(t *testing.T) {
+			res := &AnalysisResult{}
+			facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: status},
+			}}
+			CarryForwardUnverifiedFindings(res, facts, previous, false, false)
+			if len(res.Findings) != 2 {
+				t.Fatalf("carried findings = %d, want 2", len(res.Findings))
+			}
+			if res.Findings[0].Fingerprint != cve.Fingerprint || res.Findings[1].Fingerprint != toxic.Fingerprint {
+				t.Fatalf("carried order = %v, want sorted fingerprints", []string{res.Findings[0].Fingerprint, res.Findings[1].Fingerprint})
+			}
+			if res.FindingCounts.High != 1 || res.FindingCounts.Critical != 1 {
+				t.Fatalf("counts = %+v, want one high and one critical", res.FindingCounts)
+			}
+			if res.PostureScore >= 100 {
+				t.Fatalf("posture score = %d, want recomputed below 100", res.PostureScore)
+			}
+		})
+	}
+
+	t.Run("complete", func(t *testing.T) {
+		res := &AnalysisResult{}
+		facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete},
+		}}
+		CarryForwardUnverifiedFindings(res, facts, previous, false, false)
+		if len(res.Findings) != 0 {
+			t.Fatalf("carried findings = %d, want 0", len(res.Findings))
+		}
+	})
+
+	t.Run("legacy-complete", func(t *testing.T) {
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, previous, false, false)
+		if len(res.Findings) != 0 {
+			t.Fatalf("carried findings = %d, want 0", len(res.Findings))
+		}
+	})
+
+	t.Run("osv failed narrows toxic carry-forward", func(t *testing.T) {
+		sshToxic := models.Finding{Fingerprint: "fp-ssh-toxic", RuleID: RuleToxicPublicSSH, Category: models.CategoryToxicCombo, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, map[string]models.Finding{
+			cve.Fingerprint:      cve,
+			toxic.Fingerprint:    toxic,
+			sshToxic.Fingerprint: sshToxic,
+		}, false, true)
+		if len(res.Findings) != 2 {
+			t.Fatalf("carried findings = %+v, want only CVE and %s", res.Findings, RuleToxicPublicService)
+		}
+		for _, f := range res.Findings {
+			if f.RuleID == RuleToxicPublicSSH {
+				t.Fatalf("OSV failure must not carry non-CVE toxic rule %s", f.RuleID)
+			}
+		}
+	})
+
+	t.Run("fim transition", func(t *testing.T) {
+		transition := models.Finding{Fingerprint: "fp-fim-changed", RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen}
+		preload := models.Finding{Fingerprint: "fp-preload", RuleID: RuleFIMLdSoPreloadPresent, Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, map[string]models.Finding{
+			transition.Fingerprint: transition,
+			preload.Fingerprint:    preload,
+		}, true, false)
+		if len(res.Findings) != 1 || res.Findings[0].RuleID != RuleFIMCriticalFileChanged {
+			t.Fatalf("carried findings = %+v, want only %s", res.Findings, RuleFIMCriticalFileChanged)
+		}
+	})
+}
+
+func TestComputeDriftSkipsNonAuthoritativeCollectors(t *testing.T) {
+	prev := models.Snapshot{ID: "snap_prev", Facts: models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Arch: "amd64", Ecosystem: "Ubuntu"}},
+		FIM:      []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aaa"}},
+	}}
+	makeCurr := func(packagesStatus, fimStatus string) models.Snapshot {
+		return models.Snapshot{ID: "snap_curr", Facts: models.SnapshotFacts{
+			FIM: []models.FIMEntry{{Path: "/etc/group", Exists: true, SHA256: "bbb"}},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: packagesStatus},
+				"fim":      {Status: fimStatus},
+			},
+		}}
+	}
+
+	blocked := ComputeDrift("ws_1", baseHost(), prev, makeCurr(models.CollectorStatusUnavailable, models.CollectorStatusUnavailable))
+	for _, event := range blocked {
+		if event.Kind == "package_removed" || event.Kind == "fim_removed" {
+			t.Fatalf("unexpected %s drift from unavailable collector: %+v", event.Kind, event)
+		}
+	}
+
+	control := ComputeDrift("ws_1", baseHost(), prev, makeCurr(models.CollectorStatusComplete, models.CollectorStatusComplete))
+	if !hasDriftKind(control, "package_removed") || !hasDriftKind(control, "fim_removed") {
+		t.Fatalf("authoritative control drift missing removal events: %+v", control)
+	}
+
+	partialPrev := prev
+	partialPrev.Facts.CollectorReports = map[string]models.CollectorReport{
+		"packages": {Status: models.CollectorStatusPartial},
+		"fim":      {Status: models.CollectorStatusPartial},
+	}
+	fromPartial := ComputeDrift("ws_1", baseHost(), partialPrev, makeCurr(models.CollectorStatusComplete, models.CollectorStatusComplete))
+	if hasDriftKind(fromPartial, "package_removed") || hasDriftKind(fromPartial, "fim_removed") {
+		t.Fatalf("partial baseline emitted bogus drift: %+v", fromPartial)
+	}
+}
+
 func TestPackageUpgradeCommand(t *testing.T) {
 	cases := []struct {
 		pkg  models.PackageInfo
@@ -1292,6 +1417,15 @@ func TestCVEDescriptionCapsIDs(t *testing.T) {
 	if len(cve.CVEIDs) != 9 {
 		t.Fatalf("cve ids = %d, want 9", len(cve.CVEIDs))
 	}
+}
+
+func hasDriftKind(events []models.DriftEvent, kind string) bool {
+	for _, event := range events {
+		if event.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDriftEvent(events []models.DriftEvent, kind string, severity models.Severity, title string) bool {

@@ -2,6 +2,8 @@ package collectors
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -164,20 +166,32 @@ func collectProcesses(ctx context.Context, retainArgs bool) ([]models.ProcessInf
 	cmd := commandContext(ctx, "ps", "-eo", "pid,ppid,user,comm,args")
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return []models.ProcessInfo{}, nil
+		return []models.ProcessInfo{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("ps failed: %w", err))
 	}
-	return ParseProcessListWithOptions(out.String(), retainArgs), nil
+	processes := ParseProcessListWithOptions(out.String(), retainArgs)
+	if out.truncated {
+		return processes, statusError(models.CollectorStatusPartial, errors.New("process output truncated"))
+	}
+	return processes, nil
 }
 
 func CollectServices(ctx context.Context) ([]models.ServiceInfo, error) {
+	if _, found := lookupSafeBinary("systemctl"); !found {
+		return []models.ServiceInfo{}, statusError(models.CollectorStatusUnsupported, errors.New("systemctl not found"))
+	}
+
 	var out cappedBuffer
 	out.remaining = maxCommandOutputBytes
 	cmd := commandContext(ctx, "systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--no-pager")
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return []models.ServiceInfo{}, nil
+		return []models.ServiceInfo{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("systemctl failed: %w", err))
 	}
-	return ParseSystemdServices(out.String()), nil
+	services := ParseSystemdServices(out.String())
+	if out.truncated {
+		return services, statusError(models.CollectorStatusPartial, errors.New("systemctl output truncated"))
+	}
+	return services, nil
 }
 
 func truncateRunes(s string, limit int) string {

@@ -7,6 +7,7 @@ post-quantum readiness.
 ## Contents
 
 - [What the agent collects](#what-the-agent-collects)
+- [Evidence completeness and collector reports](#evidence-completeness-and-collector-reports)
 - [Security Context Graph and attack paths](#security-context-graph-and-attack-paths)
 - [Stale loaded shared libraries](#stale-loaded-shared-libraries)
 - [Runtime detection with eBPF](#runtime-detection-with-ebpf)
@@ -15,6 +16,7 @@ post-quantum readiness.
 - [Security logs](#security-logs)
 - [Proactive CVE, KEV and EPSS triage](#proactive-cve-kev-and-epss-triage)
 - [Compliance baselines](#compliance-baselines)
+- [Compliance readiness and evidence coverage](#compliance-readiness-and-evidence-coverage)
 - [Application allowlisting with fapolicyd](#application-allowlisting-with-fapolicyd)
 - [Fleet CBOM and post-quantum readiness](#fleet-cbom-and-post-quantum-readiness)
 - [OSCAL, POA&M and reports](#oscal-poam-and-reports)
@@ -40,6 +42,34 @@ post-quantum readiness.
 Each snapshot is fingerprinted into findings with severity, category, evidence,
 remediation guidance, and correlated attack-path stages. New snapshots are diffed
 against the previous one to produce drift events.
+
+## Evidence completeness and collector reports
+
+v0.13.0+ snapshots carry `collector_reports`, a per-collector completeness contract
+for the 13 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
+`processes`, `services`, `fim`, `compliance`, `packages`, `tls`,
+`container_packages`, and `stale_libraries`.
+
+| `status` | Meaning | `authoritative` |
+| --- | --- | --- |
+| `complete` | The collector ran to completion; empty data is a real result. | `true` |
+| `partial` | Usable data was returned, but a sub-collection failed. | `false` |
+| `unavailable` | The collector could not run (permissions, missing tool, timeout). | `false` |
+| `unsupported` | The platform has no such subsystem. | `false` |
+| `skipped` | The collector was intentionally skipped, such as slow collectors in a fast scan. | `false` |
+
+Only `complete` reports are authoritative. Finding resolution is authoritative-only:
+a finding backed by SSH, packages, TLS, Docker, FIM, ports, firewall, or compliance
+evidence stays open while the corresponding collector is not authoritative. Empty or
+missing data from an `unavailable` collector never resolves a finding and never emits
+a bogus removal drift event, so one failed collector cannot silently clear prior risk.
+
+Snapshots from agents that predate v0.13.0 do not send `collector_reports`. They are
+treated as complete unless a collector is explicitly marked failed in the legacy
+`collectors` list, which keeps server upgrades from mass-resolving findings from older
+agents. Fast scans mark slow collectors (`packages`, `tls`, `container_packages`,
+`stale_libraries`) as `skipped` and carry forward the previous inventory instead of
+resolving it.
 
 ## Security Context Graph and attack paths
 
@@ -262,6 +292,13 @@ tools expose the same data to agents.
 not hostnames or file contents. Set `enable_osv: false` to disable them, or
 `airgap_mode: true` to resolve only from the local offline bundle.
 
+**Fail-closed advisory and policy reads.** OSV `/v1/querybatch` responses must
+return exactly one result per query. A short or long response fails the batch, sets
+`OSVFailed`, and is not cached, so the next analysis retries instead of silently
+treating packages as clean. Workspace policy reads also fail closed: callers
+substitute `models.DefaultPolicy` only when the store returns `store.ErrNotFound`;
+any other load error is propagated as a request failure.
+
 **Suppressions.** `vulnfrog suppress <fingerprint> --reason <text> --ttl 1h` records
 accepted risk with a reason, author, and optional expiry; it does not delete the
 finding. Reopen it with `vulnfrog unsuppress <fingerprint>`. The same operations are
@@ -288,6 +325,33 @@ exposed services and containers, `SC-8`/`SC-12`/`SC-13` for TLS and crypto, and
 
 FedRAMP ConMon remediation SLAs: `15d` KEV, `30d` Critical/High, `90d` Medium,
 `180d` Low.
+
+## Compliance readiness and evidence coverage
+
+The summary reports four control outcomes instead of a binary pass/fail:
+
+| `status` | Meaning |
+| --- | --- |
+| `pass` | Observed telemetry satisfies the control. |
+| `fail` | An open non-informational finding maps to the control. |
+| `unknown` | No authoritative evidence was collected, so the control is not claimed. |
+| `not_applicable` | The control does not apply to the observed fleet (for example `SC-39` when every observed host reports Docker as unsupported). |
+
+`assessment_status` states how much of the fleet the numbers cover: `assessed`
+(every host observed and no unknown controls), `partial_evidence` (some hosts lack
+snapshots or some controls remain unknown), and `insufficient_evidence` (no host
+snapshots at all). `observed_hosts`, `total_hosts`, and `coverage_percent` quantify
+coverage, while `passed_controls`, `failed_controls`, `unknown_controls`, and
+`not_applicable_controls` count outcomes. `control_assessments` gives the
+per-control result.
+
+An empty or entirely unscanned workspace returns `assessment_status:
+"insufficient_evidence"`, `readiness_score: 0`, and `control_pass_rate: 0`; it never
+reports 100% readiness. The same fields are emitted by
+`GET /api/v1/compliance/summary`, OSCAL assessment results
+(`vulnfrog compliance oscal`), the `vulnfrog compliance summary` CLI output, and
+the offline HTML report, so dashboards and auditors see the coverage caveat
+instead of a perfect score.
 
 ```bash
 vulnfrog compliance summary --tag env=prod

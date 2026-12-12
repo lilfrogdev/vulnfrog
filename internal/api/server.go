@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,21 +56,15 @@ type Options struct {
 	AsyncMaxWorkers         int
 	AsyncMaxPending         int
 	AllowHTTPBootstrap      bool
-}
-
-type hostAnalysisState struct {
-	snapshotID string
-	status     string
-	updatedAt  time.Time
+	DisableAnalysisWorkers  bool
+	AnalysisLeaseDuration   time.Duration
+	AnalysisRetryBackoff    time.Duration
 }
 
 const (
 	analysisStatusPending  = "pending"
 	analysisStatusComplete = "complete"
 	analysisStatusError    = "error"
-
-	analysisStateSweepThreshold = 1024
-	analysisStateTerminalTTL    = 5 * time.Minute
 )
 
 type Server struct {
@@ -105,13 +100,13 @@ type Server struct {
 	tlsMode                 string
 	agentBinaryDir          string
 	asyncQueueMu            sync.Mutex
-	asyncPending            map[string]asyncSnapshotJob
-	asyncOrder              []string
+	asyncWakeGen            uint64
 	asyncRunning            int
 	asyncMaxWorkers         int
 	asyncMaxPending         int
-	analysisMu              sync.RWMutex
-	analysisStates          map[string]hostAnalysisState
+	disableAnalysisWorkers  bool
+	analysisLeaseDuration   time.Duration
+	analysisRetryBackoff    time.Duration
 
 	oidcMu     sync.Mutex
 	oidcUsedTx map[string]time.Time
@@ -151,6 +146,14 @@ func NewServer(opts Options) *Server {
 	if asyncMaxPending <= 0 {
 		asyncMaxPending = 128
 	}
+	leaseDuration := opts.AnalysisLeaseDuration
+	if leaseDuration <= 0 {
+		leaseDuration = 2 * time.Minute
+	}
+	retryBackoff := opts.AnalysisRetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = 5 * time.Second
+	}
 	s := &Server{
 		store:              opts.Store,
 		auth:               opts.Auth,
@@ -176,10 +179,11 @@ func NewServer(opts Options) *Server {
 		logRetentionDays:        max(opts.LogRetentionDays, 0),
 		tlsMode:                 tlsMode,
 		agentBinaryDir:          strings.TrimSpace(opts.AgentBinaryDir),
-		asyncPending:            make(map[string]asyncSnapshotJob),
 		asyncMaxWorkers:         asyncMaxWorkers,
 		asyncMaxPending:         asyncMaxPending,
-		analysisStates:          make(map[string]hostAnalysisState),
+		disableAnalysisWorkers:  opts.DisableAnalysisWorkers,
+		analysisLeaseDuration:   leaseDuration,
+		analysisRetryBackoff:    retryBackoff,
 	}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	if s.epssSpikeThreshold <= 0 {
@@ -197,6 +201,13 @@ func NewServer(opts Options) *Server {
 			s.rateLimiter = newRateLimiter(cfg)
 			s.rateLimiter.principalKey = s.rateLimitPrincipal
 		}
+	}
+	if s.store != nil && !s.disableAnalysisWorkers {
+		// Recover orphaned running jobs from any prior process before spawning workers.
+		if _, err := s.store.RecoverRunningAnalysisJobs(s.bgCtx, time.Now().UTC()); err != nil {
+			log.Printf("api: recover analysis jobs: %v", err)
+		}
+		s.wakeAnalysisWorkers()
 	}
 	return s
 }
@@ -250,85 +261,75 @@ func (s *Server) WaitBackgroundTimeout(d time.Duration) bool {
 	}
 }
 
-func analysisKey(workspaceID, hostID string) string {
-	return workspaceID + "\x00" + hostID
-}
-
-func (s *Server) setAnalysisState(workspaceID, hostID, snapshotID, status string) {
-	now := time.Now()
-	s.analysisMu.Lock()
-	s.analysisStates[analysisKey(workspaceID, hostID)] = hostAnalysisState{snapshotID: snapshotID, status: status, updatedAt: now}
-	s.sweepAnalysisStatesLocked(now)
-	s.analysisMu.Unlock()
-}
-
-// finishAnalysisState only updates when the in-flight snapshot still owns the state.
-func (s *Server) finishAnalysisState(workspaceID, hostID, snapshotID, status string) {
-	now := time.Now()
-	s.analysisMu.Lock()
-	key := analysisKey(workspaceID, hostID)
-	if state, ok := s.analysisStates[key]; ok && state.snapshotID == snapshotID {
-		state.status = status
-		state.updatedAt = now
-		s.analysisStates[key] = state
+// loadWorkspacePolicy falls back to defaults only when no policy has been stored yet.
+func (s *Server) loadWorkspacePolicy(ctx context.Context, workspaceID string) (*models.Policy, error) {
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if err == nil {
+		return policy, nil
 	}
-	s.sweepAnalysisStatesLocked(now)
-	s.analysisMu.Unlock()
-}
-
-func (s *Server) deleteAnalysisState(workspaceID, hostID string) {
-	key := analysisKey(workspaceID, hostID)
-	s.analysisMu.Lock()
-	delete(s.analysisStates, key)
-	s.analysisMu.Unlock()
-	s.asyncQueueMu.Lock()
-	delete(s.asyncPending, key)
-	s.asyncQueueMu.Unlock()
-}
-
-// sweepAnalysisStatesLocked bounds memory by dropping stale terminal entries under churn.
-func (s *Server) sweepAnalysisStatesLocked(now time.Time) {
-	if len(s.analysisStates) <= analysisStateSweepThreshold {
-		return
+	if errors.Is(err, store.ErrNotFound) {
+		fallback := models.DefaultPolicy(workspaceID)
+		return &fallback, nil
 	}
-	cutoff := now.Add(-analysisStateTerminalTTL)
-	for key, state := range s.analysisStates {
-		if state.status == analysisStatusPending {
-			continue
-		}
-		if state.updatedAt.Before(cutoff) {
-			delete(s.analysisStates, key)
-		}
-	}
+	return nil, err
 }
 
-// AnalysisPendingCount counts pending hosts; a non-nil hostIDs slice narrows the scope.
+// AnalysisPendingCount counts queued or running analysis jobs; a non-nil hostIDs slice narrows the scope.
 func (s *Server) AnalysisPendingCount(workspaceID string, hostIDs []string) int {
-	s.analysisMu.RLock()
-	defer s.analysisMu.RUnlock()
-	count := 0
-	if hostIDs != nil {
-		for _, hostID := range hostIDs {
-			if state, ok := s.analysisStates[analysisKey(workspaceID, hostID)]; ok && state.status == analysisStatusPending {
-				count++
-			}
-		}
-		return count
+	if s.store == nil {
+		return 0
 	}
-	prefix := workspaceID + "\x00"
-	for key, state := range s.analysisStates {
-		if state.status == analysisStatusPending && strings.HasPrefix(key, prefix) {
-			count++
-		}
+	count, err := s.store.CountPendingAnalysisJobs(context.Background(), workspaceID, hostIDs)
+	if err != nil {
+		return 0
 	}
 	return count
 }
 
 // HostAnalysisStatus returns pending, complete, error, or "" when unknown.
 func (s *Server) HostAnalysisStatus(workspaceID, hostID string) string {
-	s.analysisMu.RLock()
-	defer s.analysisMu.RUnlock()
-	return s.analysisStates[analysisKey(workspaceID, hostID)].status
+	if s.store == nil {
+		return ""
+	}
+	job, err := s.store.GetHostAnalysisJob(context.Background(), workspaceID, hostID)
+	if err != nil {
+		return ""
+	}
+	switch job.Status {
+	case models.AnalysisJobStatusPending, models.AnalysisJobStatusRunning:
+		return analysisStatusPending
+	case models.AnalysisJobStatusCompleted:
+		return analysisStatusComplete
+	case models.AnalysisJobStatusFailed:
+		return analysisStatusError
+	default:
+		return ""
+	}
+}
+
+// currentWakeGen reports the wake generation used to decide when an idle worker should retry.
+func (s *Server) currentWakeGen() uint64 {
+	s.asyncQueueMu.Lock()
+	defer s.asyncQueueMu.Unlock()
+	return s.asyncWakeGen
+}
+
+// RunAnalysisRecoveryLoop periodically wakes idle workers to pick up retried or lease-expired jobs.
+func (s *Server) RunAnalysisRecoveryLoop(ctx context.Context) {
+	if s.store == nil || s.disableAnalysisWorkers || ctx.Err() != nil {
+		return
+	}
+	s.wakeAnalysisWorkers()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.wakeAnalysisWorkers()
+		}
+	}
 }
 
 func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, baseURL string) {

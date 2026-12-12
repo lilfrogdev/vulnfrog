@@ -7,6 +7,7 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 ## Contents
 
 - [Log storage and retention](#log-storage-and-retention)
+- [Durable analysis pipeline and host revisions](#durable-analysis-pipeline-and-host-revisions)
 - [Configuration reference](#configuration-reference)
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
@@ -137,6 +138,42 @@ Query the archive with:
 vulnfrog logs --limit 50
 vulnfrog audit --since 24h
 ```
+
+## Durable analysis pipeline and host revisions
+
+Snapshot analysis is durable and revision-checked. Schema v12 (migration 12 in
+`internal/store/sqlite/migrations.go`) adds `hosts.revision` and the
+`analysis_jobs` table. The table stores job state only: id, workspace, host,
+snapshot, expected host revision, status (`pending`, `running`, `completed`,
+`failed`), attempts, lease, last error, and the originating base URL. It holds no
+raw log, runtime-event, or audit data; those stay in the external log store.
+
+- **Atomic acceptance.** `AcceptSnapshotAtomic` persists the snapshot, inventory,
+  drift events, and FIM transition findings, bumps `hosts.revision` monotonically,
+  and upserts one job per host in a single transaction.
+- **Revision-checked commit.** `CommitHostAnalysisIfRevision` writes findings and
+  drift only when the host revision still matches the job's expected revision, and
+  returns `store.ErrStaleRevision` otherwise. A slower analysis cannot overwrite
+  the results of a newer snapshot.
+- **Per-host coalescing.** The unique `(workspace_id, host_id)` job row replaces a
+  pending job in place when a newer snapshot arrives. Drift events and FIM
+  transition findings were already committed with each accepted snapshot, so
+  superseded A→B→C snapshots keep their transitions instead of losing them during
+  coalescing.
+- **Restart recovery and retries.** Jobs are leased with `LeaseAnalysisJob` and a
+  finite attempt budget. On startup `RecoverRunningAnalysisJobs` returns
+  `running` jobs to `pending`, and `FailAnalysisJob` retries with backoff before
+  marking a job `failed`. `CompleteAnalysisJob`, `FailAnalysisJob`, and
+  `ReleaseAnalysisJob` are snapshot-scoped, so a late worker cannot complete a job
+  for a snapshot it no longer owns.
+- **Backpressure.** `POST /api/v1/ingest/snapshot?async=1` answers `202 Accepted`
+  with `analysis_status: pending`, or `503 Service Unavailable` with `Retry-After`
+  when the pending-job limit is reached. `GET /api/v1/overview` reports
+  `analysis_pending`; poll until it returns to `0`, then read the host's `revision`,
+  posture, and findings.
+
+`host.revision` also lets clients detect ordering: compare the revision before and
+after an asynchronous ingest instead of relying on wall-clock timestamps.
 
 ## Configuration reference
 

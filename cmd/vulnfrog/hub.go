@@ -332,6 +332,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		TLSMode:                 cfg.TLS.Mode,
 		AgentBinaryDir:          cfg.AgentBinaryDir,
 	})
+	go apiSrv.RunAnalysisRecoveryLoop(ctx)
 
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)

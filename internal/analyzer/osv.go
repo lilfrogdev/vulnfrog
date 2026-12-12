@@ -450,11 +450,11 @@ func (c *OSVClient) batch(ctx context.Context, queries []osvQuery) ([][]osvVuln,
 	if err := json.NewDecoder(io.LimitReader(resp.Body, osvMaxBodyBytes)).Decode(&parsed); err != nil {
 		return nil, err
 	}
+	if len(parsed.Results) != len(queries) {
+		return nil, fmt.Errorf("osv querybatch result count mismatch: got %d, want %d", len(parsed.Results), len(queries))
+	}
 	results := make([][]osvVuln, len(queries))
 	for i := range parsed.Results {
-		if i >= len(results) {
-			break
-		}
 		results[i] = parsed.Results[i].Vulns
 	}
 	return results, nil

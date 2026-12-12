@@ -324,6 +324,154 @@ func TestOSVQueryBatchManyChunksFailureNoDeadlock(t *testing.T) {
 	}
 }
 
+func TestOSVQueryBatchResultCountMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delta int
+	}{
+		{"fewer results", -1},
+		{"more results", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+					http.NotFound(w, r)
+					return
+				}
+				call := calls.Add(1)
+				var payload osvBatchRequest
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode batch request: %v", err)
+					return
+				}
+				results := make([]osvBatchResult, len(payload.Queries))
+				for i, query := range payload.Queries {
+					if call > 1 {
+						results[i] = osvBatchResult{Vulns: []osvVuln{{
+							ID:               "CVE-" + query.Package.Name,
+							Summary:          "real " + query.Package.Name,
+							DatabaseSpecific: map[string]any{"severity": "HIGH"},
+						}}}
+					}
+				}
+				if call == 1 {
+					if tc.delta < 0 {
+						results = results[:len(results)+tc.delta]
+					} else {
+						for i := 0; i < tc.delta; i++ {
+							results = append(results, osvBatchResult{})
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(osvBatchResponse{Results: results}); err != nil {
+					t.Errorf("encode batch response: %v", err)
+				}
+			}))
+			defer server.Close()
+
+			pkgs := []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}}
+			client := NewOSVClient(server.URL, server.Client())
+
+			_, err := client.QueryBatch(context.Background(), pkgs)
+			if err == nil {
+				t.Fatal("QueryBatch error = nil, want result count mismatch")
+			}
+			if !strings.Contains(err.Error(), "result count mismatch") {
+				t.Fatalf("QueryBatch error = %v, want result count mismatch", err)
+			}
+
+			vulns, err := client.QueryBatch(context.Background(), pkgs)
+			if err != nil {
+				t.Fatalf("healthy QueryBatch error: %v", err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("batch calls = %d, want 2: mismatch response must not be cached", got)
+			}
+			list := vulns[pkgKey(pkgs[0])]
+			if len(list) != 1 || list[0].ID != "CVE-openssl" {
+				t.Fatalf("vulns = %+v, want CVE-openssl", list)
+			}
+		})
+	}
+}
+
+func TestAnalyzeSetsOSVFailedOnBatchResultCountMismatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(osvBatchResponse{}); err != nil {
+			t.Errorf("encode batch response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	facts := models.SnapshotFacts{Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	result := New(NewOSVClient(server.URL, server.Client())).Analyze(
+		context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	if !result.OSVFailed {
+		t.Fatal("OSVFailed = false, want true on result count mismatch")
+	}
+}
+
+func TestOSVQueryBatchMismatchDoesNotNegativeCache(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{}})
+			return
+		}
+		results := make([]osvBatchResult, len(payload.Queries))
+		for i, q := range payload.Queries {
+			results[i] = osvBatchResult{Vulns: []osvVuln{{
+				ID:               "CVE-" + q.Package.Name,
+				Summary:          "vuln",
+				DatabaseSpecific: map[string]any{"severity": "HIGH"},
+			}}}
+		}
+		_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+	}))
+	defer server.Close()
+
+	pkgs := []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"},
+		{Name: "curl", Version: "8.0.0", Ecosystem: "Ubuntu"},
+	}
+	client := NewOSVClient(server.URL, server.Client())
+	if _, err := client.QueryBatch(context.Background(), pkgs); err == nil {
+		t.Fatal("first QueryBatch error = nil, want mismatch error")
+	}
+	vulns, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("retry QueryBatch error: %v", err)
+	}
+	if len(vulns[pkgKey(pkgs[0])]) != 1 || len(vulns[pkgKey(pkgs[1])]) != 1 {
+		t.Fatalf("mismatched chunk was negatively cached: %+v", vulns)
+	}
+}
+
 func TestOSVQueryBatchContextCanceled(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})

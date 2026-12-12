@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -2209,9 +2211,19 @@ func TestMoveHostMovesTags(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert host: %v", err)
 	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws1, models.Host{ID: "host_1"}, models.Snapshot{ID: "snap_mv"}, nil, nil, true, "", 0); err != nil {
+		t.Fatalf("enqueue job before move: %v", err)
+	}
 
 	if err := s.MoveHost(ctx, ws1, ws2, "host_1"); err != nil {
 		t.Fatalf("move host: %v", err)
+	}
+	movedJob, err := s.GetHostAnalysisJob(ctx, ws2, "host_1")
+	if err != nil || movedJob.WorkspaceID != ws2 || movedJob.SnapshotID != "snap_mv" {
+		t.Fatalf("job after move = %+v, %v", movedJob, err)
+	}
+	if _, err := s.GetHostAnalysisJob(ctx, ws1, "host_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("source workspace job after move = %v, want ErrNotFound", err)
 	}
 	tags, err := s.GetHostTags(ctx, ws2, "host_1")
 	if err != nil || len(tags) != 2 || tags["env"] != "prod" || tags["owner"] != "ops" {
@@ -2526,5 +2538,681 @@ func TestPruneExpiredHistory(t *testing.T) {
 	}
 	if got := count("posture_history"); got != 1 {
 		t.Fatalf("posture_history rows = %d, want 1", got)
+	}
+}
+
+func TestMigrationV12HostRevisionAndAnalysisJobs(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vulnfrog.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version >= 12 {
+			break
+		}
+		for _, stmt := range m.statements {
+			if _, err := raw.Exec(stmt); err != nil {
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if _, err := raw.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+	now := formatTime(time.Now().UTC())
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_v11", "V11", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v11 workspace: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO hosts(id, workspace_id, hostname, created_at) VALUES(?, ?, ?, ?)`, "host_v11", "ws_v11", "legacy", now); err != nil {
+		raw.Close()
+		t.Fatalf("insert v11 host: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 12`).Scan(&applied); err != nil {
+		t.Fatalf("count v12 migration: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("migration v12 applied = %d, want 1", applied)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(hosts)`)
+	if err != nil {
+		t.Fatalf("table_info hosts: %v", err)
+	}
+	revisionFound := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			t.Fatalf("scan table_info hosts: %v", err)
+		}
+		if name == "revision" {
+			revisionFound = true
+			if notNull != 1 || !dflt.Valid || dflt.String != "0" {
+				t.Fatalf("hosts.revision definition = notnull %d default %q, want notnull 1 default 0", notNull, dflt.String)
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("table_info hosts rows: %v", err)
+	}
+	if !revisionFound {
+		t.Fatal("hosts.revision column missing after migration v12")
+	}
+
+	var legacyRevision int64
+	if err := s.db.QueryRowContext(ctx, `SELECT revision FROM hosts WHERE id = ?`, "host_v11").Scan(&legacyRevision); err != nil {
+		t.Fatalf("read legacy host revision: %v", err)
+	}
+	if legacyRevision != 0 {
+		t.Fatalf("legacy host revision = %d, want 0", legacyRevision)
+	}
+
+	var jobsTable int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'analysis_jobs'`).Scan(&jobsTable); err != nil {
+		t.Fatalf("find analysis_jobs table: %v", err)
+	}
+	if jobsTable != 1 {
+		t.Fatal("analysis_jobs table missing after migration v12")
+	}
+	jobColumns := map[string]bool{}
+	jobRows, err := s.db.QueryContext(ctx, `PRAGMA table_info(analysis_jobs)`)
+	if err != nil {
+		t.Fatalf("table_info analysis_jobs: %v", err)
+	}
+	for jobRows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := jobRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			jobRows.Close()
+			t.Fatalf("scan table_info analysis_jobs: %v", err)
+		}
+		jobColumns[name] = true
+	}
+	jobRows.Close()
+	if err := jobRows.Err(); err != nil {
+		t.Fatalf("table_info analysis_jobs rows: %v", err)
+	}
+	for _, column := range []string{"snapshot_id", "host_revision", "lease_until", "max_attempts"} {
+		if !jobColumns[column] {
+			t.Fatalf("analysis_jobs.%s column missing", column)
+		}
+	}
+	if jobColumns["facts_json"] {
+		t.Fatal("analysis_jobs must not store snapshot facts")
+	}
+	tableRows, err := s.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	defer tableRows.Close()
+	for tableRows.Next() {
+		var name string
+		if err := tableRows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		lower := strings.ToLower(name)
+		if strings.Contains(lower, "log") || strings.Contains(lower, "audit") {
+			t.Fatalf("unexpected raw log/audit table %q", name)
+		}
+	}
+	if err := tableRows.Err(); err != nil {
+		t.Fatalf("list tables rows: %v", err)
+	}
+}
+
+func TestRecordHostHeartbeatNarrowUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_beat", WorkspaceID: ws, Hostname: "beat", Status: models.HostStatusAwaitingFirstSnapshot,
+		PostureScore: 73, FindingCounts: models.SeverityCounts{Critical: 2, High: 1},
+		LatestSnapshotID: "snap_pinned", Revision: 5, Tags: map[string]string{"env": "prod"},
+	}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+
+	at := ts(2026, 7, 1, 12, 0, 0)
+	uptime := int64(4242)
+	host, err := s.RecordHostHeartbeat(ctx, ws, "host_beat", at, "1.9.0", &uptime)
+	if err != nil {
+		t.Fatalf("record heartbeat: %v", err)
+	}
+	assertTime(t, "last heartbeat", host.LastHeartbeatAt, at)
+	if host.Status != models.HostStatusOnline {
+		t.Fatalf("status = %q, want online", host.Status)
+	}
+	if host.AgentVersion != "1.9.0" || host.UptimeSeconds != uptime {
+		t.Fatalf("agent version/uptime = %q/%d", host.AgentVersion, host.UptimeSeconds)
+	}
+	if host.PostureScore != 73 || host.FindingCounts.Critical != 2 || host.FindingCounts.High != 1 {
+		t.Fatalf("heartbeat clobbered posture/counts: %+v", host)
+	}
+	if host.LatestSnapshotID != "snap_pinned" || host.Revision != 5 {
+		t.Fatalf("heartbeat clobbered snapshot/revision: %+v", host)
+	}
+	if host.Tags["env"] != "prod" {
+		t.Fatalf("heartbeat lost tags: %+v", host.Tags)
+	}
+
+	at2 := at.Add(time.Minute)
+	host, err = s.RecordHostHeartbeat(ctx, ws, "host_beat", at2, "", nil)
+	if err != nil {
+		t.Fatalf("record bare heartbeat: %v", err)
+	}
+	if host.AgentVersion != "1.9.0" || host.UptimeSeconds != uptime {
+		t.Fatalf("bare heartbeat clobbered version/uptime: %+v", host)
+	}
+	assertTime(t, "last heartbeat 2", host.LastHeartbeatAt, at2)
+
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_new", WorkspaceID: ws, Hostname: "new"}); err != nil {
+		t.Fatalf("upsert fresh host: %v", err)
+	}
+	host, err = s.RecordHostHeartbeat(ctx, ws, "host_new", at2, "2.0.0", nil)
+	if err != nil {
+		t.Fatalf("record heartbeat for fresh host: %v", err)
+	}
+	if host.Status != models.HostStatusAwaitingFirstSnapshot {
+		t.Fatalf("fresh host status = %q, want awaiting_first_snapshot", host.Status)
+	}
+
+	if _, err := s.RecordHostHeartbeat(ctx, ws, "host_missing", at, "", nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing host heartbeat error = %v, want ErrNotFound", err)
+	}
+
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_beat", WorkspaceID: ws, Hostname: "beat", Revision: 2}); err != nil {
+		t.Fatalf("upsert stale revision: %v", err)
+	}
+	stale, err := s.GetHost(ctx, ws, "host_beat")
+	if err != nil {
+		t.Fatalf("get host after stale upsert: %v", err)
+	}
+	if stale.Revision != 5 {
+		t.Fatalf("revision regressed to %d, want 5", stale.Revision)
+	}
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_beat", WorkspaceID: ws, Hostname: "beat", Revision: 9}); err != nil {
+		t.Fatalf("upsert newer revision: %v", err)
+	}
+	bumped, err := s.GetHost(ctx, ws, "host_beat")
+	if err != nil {
+		t.Fatalf("get host after revision bump: %v", err)
+	}
+	if bumped.Revision != 9 {
+		t.Fatalf("revision = %d, want 9", bumped.Revision)
+	}
+}
+
+func TestAcceptSnapshotAtomicQueueAndRevision(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "host_atomic", WorkspaceID: ws, Hostname: "old-name", Status: models.HostStatusAwaitingFirstSnapshot,
+		AgentTokenHash: "tokhash_keep",
+		PostureScore:   81, FindingCounts: models.SeverityCounts{High: 3}, Revision: 2,
+		Tags: map[string]string{"role": "web"},
+	}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+
+	created := ts(2026, 7, 2, 9, 0, 0)
+	host := models.Host{ID: "host_atomic", Hostname: "new-name", OS: "linux", Distro: "ubuntu", AgentVersion: "1.4.0"}
+	drift := []models.DriftEvent{{
+		WorkspaceID: ws, HostID: "host_atomic", Kind: "port_opened", Severity: models.SeverityHigh, Title: "opened 22/tcp",
+	}}
+	fim := []models.Finding{{Fingerprint: "fim-fp", Category: models.CategoryFIM, Severity: models.SeverityMedium, Title: "binary changed"}}
+	updated, job, err := s.AcceptSnapshotAtomic(ctx, ws, host, models.Snapshot{ID: "snap_a", CreatedAt: created}, drift, fim, true, "https://hub.example", 1)
+	if err != nil {
+		t.Fatalf("accept snapshot: %v", err)
+	}
+	if job == nil || job.Status != models.AnalysisJobStatusPending || job.SnapshotID != "snap_a" || job.HostRevision != 3 {
+		t.Fatalf("job = %+v, want pending snap_a revision 3", job)
+	}
+	if updated.Revision != 3 {
+		t.Fatalf("host revision = %d, want 3", updated.Revision)
+	}
+	if updated.LatestSnapshotID != "snap_a" || updated.Status != models.HostStatusOnline || updated.Hostname != "new-name" {
+		t.Fatalf("host snapshot pointer/metadata = %+v", updated)
+	}
+	if updated.PostureScore != 81 || updated.FindingCounts.High != 3 {
+		t.Fatalf("accept clobbered posture/counts: %+v", updated)
+	}
+	if updated.AgentTokenHash != "tokhash_keep" {
+		t.Fatalf("accept clobbered agent token hash: %q", updated.AgentTokenHash)
+	}
+	if updated.Tags["role"] != "web" {
+		t.Fatalf("accept clobbered tags: %+v", updated.Tags)
+	}
+	assertTime(t, "last snapshot", *updated.LastSnapshotAt, created)
+	assertTime(t, "last heartbeat", updated.LastHeartbeatAt, created)
+
+	if _, err := s.GetSnapshot(ctx, ws, "snap_a"); err != nil {
+		t.Fatalf("snapshot not persisted: %v", err)
+	}
+	events, err := s.ListDriftEvents(ctx, ws, "host_atomic", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("drift events = %d, %v; want 1", len(events), err)
+	}
+	findings, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_atomic"})
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("findings = %d, %v; want 1", len(findings), err)
+	}
+
+	created2 := created.Add(time.Minute)
+	updated, coalesced, err := s.AcceptSnapshotAtomic(ctx, ws, host, models.Snapshot{ID: "snap_b", CreatedAt: created2}, nil, nil, true, "https://hub.example", 1)
+	if err != nil {
+		t.Fatalf("coalesce snapshot: %v", err)
+	}
+	if coalesced.ID != job.ID {
+		t.Fatalf("coalesced job id = %q, want %q", coalesced.ID, job.ID)
+	}
+	if !coalesced.CreatedAt.Equal(job.CreatedAt) {
+		t.Fatalf("coalesced job created_at = %s, want %s", coalesced.CreatedAt, job.CreatedAt)
+	}
+	if coalesced.SnapshotID != "snap_b" || coalesced.HostRevision != 4 || coalesced.Attempts != 0 {
+		t.Fatalf("coalesced job = %+v", coalesced)
+	}
+	if updated.Revision != 4 {
+		t.Fatalf("host revision after coalesce = %d, want 4", updated.Revision)
+	}
+
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_full", WorkspaceID: ws, Hostname: "full"}); err != nil {
+		t.Fatalf("upsert second host: %v", err)
+	}
+	_, _, err = s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "host_full"}, models.Snapshot{ID: "snap_c", CreatedAt: created2}, nil, nil, true, "", 1)
+	if !errors.Is(err, store.ErrQueueFull) {
+		t.Fatalf("queue full error = %v, want ErrQueueFull", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws, "snap_c"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("queue-full snapshot error = %v, want ErrNotFound", err)
+	}
+	fullHost, err := s.GetHost(ctx, ws, "host_full")
+	if err != nil {
+		t.Fatalf("get queue-full host: %v", err)
+	}
+	if fullHost.Revision != 0 || fullHost.LatestSnapshotID != "" {
+		t.Fatalf("queue-full host mutated: %+v", fullHost)
+	}
+
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "host_missing"}, models.Snapshot{}, nil, nil, false, "", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing host accept error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCommitHostAnalysisIfRevision(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	if err := s.UpsertHost(ctx, models.Host{ID: "host_commit", WorkspaceID: ws, Hostname: "commit"}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	created := ts(2026, 7, 3, 8, 0, 0)
+	host := models.Host{ID: "host_commit", Hostname: "commit"}
+	updated, _, err := s.AcceptSnapshotAtomic(ctx, ws, host, models.Snapshot{ID: "snap_1", CreatedAt: created}, nil, nil, false, "", 0)
+	if err != nil {
+		t.Fatalf("accept snapshot: %v", err)
+	}
+	if updated.Revision != 1 {
+		t.Fatalf("revision = %d, want 1", updated.Revision)
+	}
+
+	findings := []models.Finding{
+		{Fingerprint: "fp-critical", Severity: models.SeverityCritical, Title: "critical issue"},
+		{Fingerprint: "fp-low", Severity: models.SeverityLow, Title: "low issue"},
+	}
+	drift := []models.DriftEvent{{WorkspaceID: ws, HostID: "host_commit", Kind: "pkg_added", Severity: models.SeverityLow, Title: "added"}}
+	now := created.Add(time.Minute)
+	persisted, committed, err := s.CommitHostAnalysisIfRevision(ctx, ws, "host_commit", 1, findings, drift, now)
+	if err != nil {
+		t.Fatalf("commit analysis: %v", err)
+	}
+	if len(persisted) != 2 || committed.Tags == nil {
+		t.Fatalf("commit result persisted=%d tags=%v", len(persisted), committed.Tags)
+	}
+	if committed.Revision != 1 || committed.Status != models.HostStatusOnline {
+		t.Fatalf("committed host = %+v", committed)
+	}
+	if committed.FindingCounts.Critical != 1 || committed.FindingCounts.Low != 1 {
+		t.Fatalf("committed counts = %+v", committed.FindingCounts)
+	}
+
+	all, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_commit"})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	wantCounts := analyzer.CountOpenFindings(all)
+	wantScore := analyzer.ComputePostureScore(all)
+	if committed.FindingCounts != wantCounts || committed.PostureScore != wantScore {
+		t.Fatalf("committed posture = %d/%+v, want %d/%+v", committed.PostureScore, committed.FindingCounts, wantScore, wantCounts)
+	}
+	stored, err := s.GetHost(ctx, ws, "host_commit")
+	if err != nil {
+		t.Fatalf("get committed host: %v", err)
+	}
+	if stored.PostureScore != wantScore || stored.FindingCounts != wantCounts {
+		t.Fatalf("stored posture = %d/%+v, want %d/%+v", stored.PostureScore, stored.FindingCounts, wantScore, wantCounts)
+	}
+
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, host, models.Snapshot{ID: "snap_2", CreatedAt: created.Add(2 * time.Minute)}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept newer snapshot: %v", err)
+	}
+	_, _, err = s.CommitHostAnalysisIfRevision(ctx, ws, "host_commit", 1, []models.Finding{{Fingerprint: "fp-stale", Severity: models.SeverityHigh, Title: "stale"}}, nil, now.Add(time.Minute))
+	if !errors.Is(err, store.ErrStaleRevision) {
+		t.Fatalf("stale commit error = %v, want ErrStaleRevision", err)
+	}
+	after, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_commit"})
+	if err != nil {
+		t.Fatalf("list findings after stale commit: %v", err)
+	}
+	if len(after) != 2 {
+		t.Fatalf("stale commit mutated findings: %d rows", len(after))
+	}
+	stored, err = s.GetHost(ctx, ws, "host_commit")
+	if err != nil {
+		t.Fatalf("get host after stale commit: %v", err)
+	}
+	if stored.PostureScore != wantScore || stored.Revision != 2 {
+		t.Fatalf("stale commit mutated host: %+v", stored)
+	}
+
+	if _, _, err := s.CommitHostAnalysisIfRevision(ctx, ws, "host_missing", 1, nil, nil, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing host commit error = %v, want ErrNotFound", err)
+	}
+
+	if err := s.RecalculateHostPosture(ctx, ws, "host_commit", 42, models.SeverityCounts{High: 4}); err != nil {
+		t.Fatalf("recalculate posture: %v", err)
+	}
+	recalc, err := s.GetHost(ctx, ws, "host_commit")
+	if err != nil {
+		t.Fatalf("get host after posture recalculation: %v", err)
+	}
+	if recalc.PostureScore != 42 || recalc.FindingCounts.High != 4 {
+		t.Fatalf("recalculated posture = %d/%+v", recalc.PostureScore, recalc.FindingCounts)
+	}
+	if err := s.RecalculateHostPosture(ctx, ws, "host_missing", 0, models.SeverityCounts{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing host posture error = %v, want ErrNotFound", err)
+	}
+}
+
+func acceptJobForTest(t *testing.T, s *SQLiteStore, ws, hostID, snapID string, at time.Time) *models.AnalysisJob {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: hostID}); err != nil {
+		t.Fatalf("upsert host %s: %v", hostID, err)
+	}
+	_, job, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: hostID}, models.Snapshot{ID: snapID, CreatedAt: at}, nil, nil, true, "", 0)
+	if err != nil {
+		t.Fatalf("accept snapshot %s: %v", snapID, err)
+	}
+	if job == nil {
+		t.Fatal("expected analysis job")
+	}
+	return job
+}
+
+func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	t0 := ts(2026, 7, 4, 10, 0, 0)
+	job := acceptJobForTest(t, s, ws, "host_lease", "snap_lease", t0)
+	snapID := job.SnapshotID
+
+	leased, err := s.LeaseAnalysisJob(ctx, t0, 30*time.Second)
+	if err != nil {
+		t.Fatalf("lease job: %v", err)
+	}
+	if leased.ID != job.ID || leased.Status != models.AnalysisJobStatusRunning || leased.Attempts != 1 {
+		t.Fatalf("leased job = %+v", leased)
+	}
+	if leased.LeaseUntil == nil || !leased.LeaseUntil.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("lease until = %v, want %v", leased.LeaseUntil, t0.Add(30*time.Second))
+	}
+
+	if _, err := s.LeaseAnalysisJob(ctx, t0.Add(10*time.Second), 30*time.Second); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("early rele lease error = %v, want ErrNotFound", err)
+	}
+
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "collector boom", 60*time.Second, t0.Add(10*time.Second)); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	backoff, err := s.GetHostAnalysisJob(ctx, ws, "host_lease")
+	if err != nil {
+		t.Fatalf("get backed-off job: %v", err)
+	}
+	if backoff.Status != models.AnalysisJobStatusPending || backoff.Attempts != 1 || backoff.LastError != "collector boom" {
+		t.Fatalf("backoff job = %+v", backoff)
+	}
+	if backoff.LeaseUntil == nil || !backoff.LeaseUntil.Equal(t0.Add(70*time.Second)) {
+		t.Fatalf("backoff lease until = %v, want %v", backoff.LeaseUntil, t0.Add(70*time.Second))
+	}
+
+	leased, err = s.LeaseAnalysisJob(ctx, t0.Add(71*time.Second), 30*time.Second)
+	if err != nil || leased.Attempts != 2 {
+		t.Fatalf("second lease = %+v, %v", leased, err)
+	}
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "still failing", time.Minute, t0.Add(80*time.Second)); err != nil {
+		t.Fatalf("second fail: %v", err)
+	}
+	leased, err = s.LeaseAnalysisJob(ctx, t0.Add(3*time.Minute), 30*time.Second)
+	if err != nil || leased.Attempts != 3 {
+		t.Fatalf("third lease = %+v, %v", leased, err)
+	}
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "fatal", time.Minute, t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("third fail: %v", err)
+	}
+	failed, err := s.GetHostAnalysisJob(ctx, ws, "host_lease")
+	if err != nil {
+		t.Fatalf("get failed job: %v", err)
+	}
+	if failed.Status != models.AnalysisJobStatusFailed || failed.LastError != "fatal" || failed.LeaseUntil != nil {
+		t.Fatalf("failed job = %+v", failed)
+	}
+	if _, err := s.LeaseAnalysisJob(ctx, t0.Add(4*time.Minute), 30*time.Second); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed job lease error = %v, want ErrNotFound", err)
+	}
+
+	recoverAt := t0.Add(5 * time.Minute)
+	job2 := acceptJobForTest(t, s, ws, "host_recover", "snap_recover", recoverAt)
+	if _, err := s.LeaseAnalysisJob(ctx, recoverAt, time.Minute); err != nil {
+		t.Fatalf("lease job for recovery: %v", err)
+	}
+	recovered, err := s.RecoverRunningAnalysisJobs(ctx, recoverAt.Add(10*time.Second))
+	if err != nil || recovered != 1 {
+		t.Fatalf("recover running jobs = %d, %v; want 1", recovered, err)
+	}
+	recoveredJob, err := s.GetHostAnalysisJob(ctx, ws, "host_recover")
+	if err != nil {
+		t.Fatalf("get recovered job: %v", err)
+	}
+	if recoveredJob.ID != job2.ID || recoveredJob.Status != models.AnalysisJobStatusPending || recoveredJob.LeaseUntil != nil {
+		t.Fatalf("recovered job = %+v", recoveredJob)
+	}
+
+	released, err := s.LeaseAnalysisJob(ctx, recoverAt.Add(20*time.Second), time.Minute)
+	if err != nil || released.Attempts != 2 {
+		t.Fatalf("released-job lease = %+v, %v", released, err)
+	}
+	if err := s.ReleaseAnalysisJob(ctx, released.ID, released.SnapshotID, recoverAt.Add(30*time.Second)); err != nil {
+		t.Fatalf("release job: %v", err)
+	}
+	released, err = s.GetHostAnalysisJob(ctx, ws, "host_recover")
+	if err != nil {
+		t.Fatalf("get released job: %v", err)
+	}
+	if released.Status != models.AnalysisJobStatusPending || released.Attempts != 1 || released.LeaseUntil != nil {
+		t.Fatalf("released job = %+v", released)
+	}
+
+	count, err := s.CountPendingAnalysisJobs(ctx, ws, nil)
+	if err != nil || count != 1 {
+		t.Fatalf("pending count = %d, %v; want 1", count, err)
+	}
+	count, err = s.CountPendingAnalysisJobs(ctx, ws, []string{"host_lease"})
+	if err != nil || count != 0 {
+		t.Fatalf("pending count for failed host = %d, %v; want 0", count, err)
+	}
+	count, err = s.CountPendingAnalysisJobs(ctx, ws, []string{})
+	if err != nil || count != 0 {
+		t.Fatalf("pending count for empty host list = %d, %v; want 0", count, err)
+	}
+}
+
+func TestLeaseAnalysisJobExpiredLeaseReclamation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	t0 := ts(2026, 7, 5, 10, 0, 0)
+	job := acceptJobForTest(t, s, ws, "host_expire", "snap_expire", t0)
+
+	for attempt := int64(1); attempt <= int64(job.MaxAttempts); attempt++ {
+		leased, err := s.LeaseAnalysisJob(ctx, t0.Add(time.Duration(attempt)*time.Minute), 30*time.Second)
+		if err != nil {
+			t.Fatalf("lease attempt %d: %v", attempt, err)
+		}
+		if int64(leased.Attempts) != attempt {
+			t.Fatalf("lease attempt = %d, want %d", leased.Attempts, attempt)
+		}
+	}
+
+	if _, err := s.LeaseAnalysisJob(ctx, t0.Add(10*time.Minute), 30*time.Second); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("exhausted lease error = %v, want ErrNotFound", err)
+	}
+	failed, err := s.GetHostAnalysisJob(ctx, ws, "host_expire")
+	if err != nil {
+		t.Fatalf("get exhausted job: %v", err)
+	}
+	if failed.Status != models.AnalysisJobStatusFailed || failed.LastError != "lease expired after max attempts" {
+		t.Fatalf("exhausted job = %+v", failed)
+	}
+
+	crashAt := t0.Add(20 * time.Minute)
+	crashed := acceptJobForTest(t, s, ws, "host_crash_final", "snap_crash_final", crashAt)
+	for attempt := 1; attempt <= crashed.MaxAttempts; attempt++ {
+		if _, err := s.LeaseAnalysisJob(ctx, crashAt.Add(time.Duration(attempt)*time.Minute), 30*time.Second); err != nil {
+			t.Fatalf("crash lease attempt %d: %v", attempt, err)
+		}
+	}
+	recovered, err := s.RecoverRunningAnalysisJobs(ctx, crashAt.Add(time.Duration(crashed.MaxAttempts)*time.Minute+5*time.Second))
+	if err != nil || recovered != 0 {
+		t.Fatalf("recover final-attempt running job = %d, %v; want 0", recovered, err)
+	}
+	finalJob, err := s.GetHostAnalysisJob(ctx, ws, "host_crash_final")
+	if err != nil {
+		t.Fatalf("get final-attempt job: %v", err)
+	}
+	if finalJob.Status != models.AnalysisJobStatusFailed || finalJob.Attempts != crashed.MaxAttempts {
+		t.Fatalf("final-attempt crashed job = %+v, want failed at %d attempts", finalJob, crashed.MaxAttempts)
+	}
+	if _, err := s.LeaseAnalysisJob(ctx, crashAt.Add(30*time.Minute), 30*time.Second); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("re-lease of failed crash job = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	t0 := ts(2026, 7, 6, 10, 0, 0)
+	job := acceptJobForTest(t, s, ws, "host_complete", "snap_old", t0)
+	_, coalesced, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "host_complete"}, models.Snapshot{ID: "snap_new", CreatedAt: t0.Add(time.Minute)}, nil, nil, true, "", 0)
+	if err != nil {
+		t.Fatalf("accept newer snapshot: %v", err)
+	}
+	if coalesced.ID != job.ID || coalesced.SnapshotID != "snap_new" {
+		t.Fatalf("coalesced job = %+v", coalesced)
+	}
+
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_old", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("complete superseded job: %v", err)
+	}
+	pending, err := s.GetHostAnalysisJob(ctx, ws, "host_complete")
+	if err != nil {
+		t.Fatalf("get job after superseded complete: %v", err)
+	}
+	if pending.Status != models.AnalysisJobStatusPending || pending.SnapshotID != "snap_new" {
+		t.Fatalf("superseded complete changed job: %+v", pending)
+	}
+
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_new", t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("complete current job: %v", err)
+	}
+	done, err := s.GetHostAnalysisJob(ctx, ws, "host_complete")
+	if err != nil {
+		t.Fatalf("get completed job: %v", err)
+	}
+	if done.Status != models.AnalysisJobStatusCompleted || done.LeaseUntil != nil {
+		t.Fatalf("completed job = %+v", done)
+	}
+}
+
+func TestPruneExpiredHistoryKeepsActiveJobSnapshots(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	now := ts(2026, 8, 1, 0, 0, 0)
+	old := now.AddDate(0, 0, -90)
+	acceptJobForTest(t, s, ws, "host_prune_job", "snap_job_old", old)
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "host_prune_job"}, models.Snapshot{ID: "snap_job_new", CreatedAt: now.AddDate(0, 0, -1)}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept newer snapshot: %v", err)
+	}
+
+	if _, err := s.PruneExpiredHistory(ctx, 30, now); err != nil {
+		t.Fatalf("prune with active job: %v", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws, "snap_job_old"); err != nil {
+		t.Fatalf("active job snapshot pruned: %v", err)
+	}
+
+	if err := s.CompleteAnalysisJob(ctx, "missing", "snap_job_old", now); err != nil {
+		t.Fatalf("complete placeholder: %v", err)
+	}
+	job, err := s.GetHostAnalysisJob(ctx, ws, "host_prune_job")
+	if err != nil {
+		t.Fatalf("get prune job: %v", err)
+	}
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_job_old", now); err != nil {
+		t.Fatalf("complete prune job: %v", err)
+	}
+	if _, err := s.PruneExpiredHistory(ctx, 30, now); err != nil {
+		t.Fatalf("prune after completion: %v", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws, "snap_job_old"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("completed job snapshot error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetSnapshot(ctx, ws, "snap_job_new"); err != nil {
+		t.Fatalf("latest snapshot pruned: %v", err)
 	}
 }
