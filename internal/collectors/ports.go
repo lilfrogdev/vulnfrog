@@ -165,10 +165,16 @@ func CorrelateSocketsWithDocker(sockets []models.ListeningSocket, docker models.
 }
 
 func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
+	if err := ctx.Err(); err != nil {
+		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", err))
+	}
 	_, ssFound := lookupSafeBinary("ss")
 	out, ssErr := commandContext(ctx, "ss", "-tulnp").Output()
 	if ssErr == nil {
 		return ParseSSOutput(string(out)), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", err))
 	}
 
 	sockets := []models.ListeningSocket{}

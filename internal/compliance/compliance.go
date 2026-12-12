@@ -388,39 +388,71 @@ func controlFailed(failed map[string]struct{}, control string) bool {
 }
 
 func complianceObserved(snapshots []*models.Snapshot) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
 	for _, snapshot := range snapshots {
-		if snapshot.Facts.Compliance != nil && snapshot.Facts.CollectorAuthoritative("compliance") {
-			return true
+		if snapshot.Facts.Compliance == nil || !snapshot.Facts.CollectorAuthoritative("compliance") {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func collectorObserved(snapshots []*models.Snapshot, name string) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
 	for _, snapshot := range snapshots {
-		if snapshot.Facts.CollectorAuthoritative(name) {
-			return true
+		if !snapshot.Facts.CollectorAuthoritative(name) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+func sc39EvidenceObserved(snapshots []*models.Snapshot) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
+	applicable := 0
+	for _, snapshot := range snapshots {
+		if snapshot.Facts.CollectorReportFor("docker").Status == models.CollectorStatusUnsupported {
+			continue
+		}
+		applicable++
+		if !snapshot.Facts.CollectorAuthoritative("docker") {
+			return false
+		}
+	}
+	return applicable > 0
 }
 
 func controlEvidenceObserved(control string, snapshots []*models.Snapshot) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
 	switch control {
 	case "AC-2", "AC-3", "AC-6", "AU-2", "AU-8", "AU-12", "IA-5", "SC-13", "SI-16":
 		return complianceObserved(snapshots)
 	case "CM-6":
 		for _, snapshot := range snapshots {
 			if snapshot.Facts.CollectorAuthoritative("ssh") || snapshot.Facts.CollectorAuthoritative("firewall") {
-				return true
+				continue
 			}
 			if snapshot.Facts.Compliance != nil && snapshot.Facts.CollectorAuthoritative("compliance") {
-				return true
+				continue
+			}
+			return false
+		}
+		return true
+	case "CM-7":
+		for _, snapshot := range snapshots {
+			if !snapshot.Facts.CollectorAuthoritative("ports") && !snapshot.Facts.CollectorAuthoritative("firewall") {
+				return false
 			}
 		}
-		return false
-	case "CM-7":
-		return collectorObserved(snapshots, "ports") || collectorObserved(snapshots, "firewall")
+		return true
 	case "IA-2", "IA-3":
 		return collectorObserved(snapshots, "ssh")
 	case "RA-5", "SI-2":
@@ -430,7 +462,7 @@ func controlEvidenceObserved(control string, snapshots []*models.Snapshot) bool 
 	case "SC-8", "SC-12":
 		return collectorObserved(snapshots, "tls")
 	case "SC-39":
-		return collectorObserved(snapshots, "docker")
+		return sc39EvidenceObserved(snapshots)
 	default:
 		return false
 	}

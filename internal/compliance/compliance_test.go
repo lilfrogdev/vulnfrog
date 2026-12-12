@@ -433,6 +433,52 @@ func TestBuildSummaryPartialCollectorCoverage(t *testing.T) {
 	}
 }
 
+func TestBuildSummaryRequiresFleetWideEvidence(t *testing.T) {
+	hosts := []models.Host{
+		{ID: "h-1", Hostname: "web-01", Status: models.HostStatusOnline, Distro: "ubuntu"},
+		{ID: "h-2", Hostname: "db-01", Status: models.HostStatusOnline, Distro: "rhel"},
+	}
+	r1 := completeCollectorReports()
+	r2 := completeCollectorReports()
+	r2["packages"] = models.CollectorReport{Status: models.CollectorStatusUnavailable}
+	r2["docker"] = models.CollectorReport{Status: models.CollectorStatusUnsupported}
+
+	snapshots := map[string]*models.Snapshot{
+		"h-1": {ID: "s-1", HostID: "h-1", Facts: models.SnapshotFacts{Compliance: cleanCompliancePosture(), CollectorReports: r1}},
+		"h-2": {ID: "s-2", HostID: "h-2", Facts: models.SnapshotFacts{Compliance: cleanCompliancePosture(), CollectorReports: r2}},
+	}
+
+	summary := BuildSummary(hosts, snapshots, nil, testPolicy(), testNow, nil)
+	if summary.AssessmentStatus != models.AssessmentStatusPartialEvidence {
+		t.Fatalf("assessment status = %q, want partial_evidence", summary.AssessmentStatus)
+	}
+	statuses := make(map[string]string, len(summary.ControlAssessments))
+	for _, a := range summary.ControlAssessments {
+		statuses[a.ControlID] = a.Status
+	}
+	for _, control := range []string{"RA-5", "SI-2"} {
+		if statuses[control] != models.ControlOutcomeUnknown {
+			t.Errorf("%s status = %q, want unknown when one host lacks package evidence", control, statuses[control])
+		}
+	}
+	if statuses["SC-39"] != models.ControlOutcomePass {
+		t.Errorf("SC-39 status = %q, want pass when applicable hosts are complete and others unsupported", statuses["SC-39"])
+	}
+
+	findings := []models.Finding{{
+		ID: "f-cve", HostID: "h-1", Fingerprint: "CVE0001",
+		RuleID: analyzer.RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Controls: []string{"RA-5", "SI-2"}, FirstSeenAt: testNow,
+	}}
+	withViolation := BuildSummary(hosts, snapshots, findings, testPolicy(), testNow, nil)
+	for _, a := range withViolation.ControlAssessments {
+		if (a.ControlID == "RA-5" || a.ControlID == "SI-2") && a.Status != models.ControlOutcomeFail {
+			t.Errorf("%s status = %q, want fail when known violation exists", a.ControlID, a.Status)
+		}
+	}
+}
+
 func TestFapolicydFindingPropagation(t *testing.T) {
 	hosts := []models.Host{{
 		ID: "h-rhel", Hostname: "rhel-01", Status: models.HostStatusOnline, OS: "linux", Distro: "rhel",
