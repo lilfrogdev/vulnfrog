@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -158,6 +159,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if cfg.LogStore.RetentionDays < 0 {
 		log.Printf("invalid log_store.retention_days %d (must be >= 0; 0 keeps forever)", cfg.LogStore.RetentionDays)
 		return 2
+	}
+	if err := validateServeStartup(cfg, stderr); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
+		return 1
 	}
 
 	var oidcClient *auth.OIDCClient
@@ -325,7 +330,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      200 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -357,6 +362,37 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func validateServeStartup(cfg config.HubConfig, stderr io.Writer) error {
+	if cfg.Demo {
+		return nil
+	}
+	if strings.TrimSpace(cfg.SessionSecret) == "" {
+		return errors.New("non-demo `vulnfrog serve` requires a persistent session_secret; without it every restart randomizes sessions and breaks logins/OAuth. Set one with:\n  export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)\n  # or set server.session_secret in your config file")
+	}
+	baseURL := strings.TrimSpace(cfg.BaseURL)
+	if strings.Contains(strings.ToLower(baseURL), "vulnfrog.example.com") {
+		fmt.Fprintf(stderr, "warning: base_url %q still uses the placeholder vulnfrog.example.com; set it to your real public URL\n", baseURL)
+	}
+	if isLoopbackServer(baseURL) && !isLoopbackListenAddr(cfg.ListenAddr) {
+		fmt.Fprintf(stderr, "warning: base_url %q points to loopback while listen_addr %q binds non-loopback interfaces; remote agents cannot reach loopback. Set base_url to a public/Tailscale URL or bind listen_addr to 127.0.0.1\n", baseURL, cfg.ListenAddr)
+	}
+	return nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func logDemoBanner(baseURL, dbPath, demoAPIKey string, seeded bool) {
@@ -394,6 +430,10 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 }
 
 func runInitWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runInitWithOptions(args, stdin, stdout, stderr, true)
+}
+
+func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer, showCard bool) int {
 	fs := flag.NewFlagSet("vulnfrog server init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to server config file")
@@ -567,7 +607,33 @@ func runInitWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	fmt.Fprintf(stdout, "  export VULNFROG_URL=%s\n", serverURL)
 	fmt.Fprintf(stdout, "  vulnfrog doctor\n")
 	fmt.Fprintf(stdout, "  vulnfrog mcp-config --write\n")
+	if showCard {
+		printInitCredentialsCard(stdout, serverURL, cfg.ListenAddr, rawKey)
+	}
 	return 0
+}
+
+func printInitCredentialsCard(w io.Writer, serverURL, listenAddr, rawKey string) {
+	upstream, port := setupUpstreamAndPort(listenAddr)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w, "Credentials & Next-Steps Card")
+	fmt.Fprintln(w, "────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w, "[server] expose HTTPS in ~1 minute (pick one):")
+	fmt.Fprintln(w, "  Tailscale Serve (private, auto-TLS):")
+	fmt.Fprintf(w, "    tailscale serve --bg %s\n", port)
+	fmt.Fprintln(w, "  Caddy (public domain):")
+	fmt.Fprintf(w, "    caddy reverse-proxy --from https://<your-host> --to %s\n", upstream)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "[server] health check:")
+	fmt.Fprintf(w, "  curl %s/api/v1/health\n", serverURL)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "[laptop] log in and connect your MCP client:")
+	fmt.Fprintf(w, "  OAuth:   vulnfrog login %s\n", serverURL)
+	fmt.Fprintf(w, "  API key: vulnfrog login --url %s --key %s\n", serverURL, rawKey)
+	fmt.Fprintln(w, "  MCP:     vulnfrog mcp-config --write")
+	fmt.Fprintln(w, "  Check:   vulnfrog doctor")
+	fmt.Fprintf(w, "  Endpoint: %s/mcp (Authorization: Bearer %s)\n", serverURL, rawKey)
 }
 
 func runKey(args []string, stdout, stderr io.Writer) int {
@@ -1206,12 +1272,15 @@ func sweepWorkspaceOfflineHosts(ctx context.Context, st store.Store, alertRouter
 	}
 	threshold := time.Duration(policy.HeartbeatOfflineMins) * time.Minute
 	now := time.Now().UTC()
+	isActive := func(status models.HostStatus) bool {
+		return status == models.HostStatusOnline || status == models.HostStatusAwaitingFirstSnapshot
+	}
 	for _, host := range hosts {
-		if host.Status != models.HostStatusOnline {
+		if !isActive(host.Status) {
 			continue
 		}
 		fresh, err := st.GetHost(ctx, wid, host.ID)
-		if err != nil || fresh.Status != models.HostStatusOnline || now.Sub(fresh.LastHeartbeatAt) <= threshold {
+		if err != nil || !isActive(fresh.Status) || now.Sub(fresh.LastHeartbeatAt) <= threshold {
 			continue
 		}
 		if err := st.UpdateHostHeartbeat(ctx, wid, fresh.ID, fresh.LastHeartbeatAt, models.HostStatusOffline); err != nil {

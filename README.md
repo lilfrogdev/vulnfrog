@@ -8,55 +8,73 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.11.2` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.11.3` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
-### 1. Agent-led MCP setup
+### 1. Deploy the server
 
-Point your MCP client at the server, then let the agent do the onboarding:
-
-```bash
-vulnfrog mcp-config --write --client claude --url https://vulnfrog.example.com
-# clients: claude, codex, opencode, antigravity, pi, t3-code
-```
-
-`vulnfrog mcp` is a built-in stdio bridge: it relays a local stdio MCP client to
-`<server-url>/mcp` over HTTPS, keeps OAuth 2.1 tokens refreshed under a
-cross-process lock so concurrent agents never trigger refresh-token reuse
-revocation, and needs no `npx` or extra browser tabs. The `t3-code` config
-defaults to that transport (`command: "vulnfrog"`, `args: ["mcp"]`); sign in
-once with `vulnfrog login <server-url>`, or pass `--transport http` for direct
-Streamable HTTP OAuth or API keys.
-
-Ask the agent to run the **`onboard_workspace`** prompt. It walks through compliance
-baseline, `fapolicyd` policy, eBPF/logs/canaries, host tags, alert channels and
-wakeups, host enrollment, and log retention. Use **`add_server`** to enroll a host.
-
-### 2. CLI setup
-
-Install the binary, prepare a deployment, run the server, then sign in from your
-workstation:
+Install the binary, prepare a deployment, and run the server:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh | sh
 vulnfrog setup --mode local        # ./vulnfrog-local/server.yaml + bootstrapped SQLite
 vulnfrog serve --config ./vulnfrog-local/server.yaml
-vulnfrog login http://127.0.0.1:8080
 ```
 
-For a public deployment, pass `--base-url https://vulnfrog.example.com --mode remote`
-(or `--mode docker`) and terminate TLS at a reverse proxy.
+`--mode remote` renders a self-contained VPS bundle (`server.yaml`, compose,
+systemd unit, `Caddyfile`, `.env`) and `--mode docker` renders `server.yaml`,
+compose, and `.env`; every prompt has a flag, so `--non-interactive` works in CI.
+Non-demo servers require `VULNFROG_SESSION_SECRET` (generate with
+`openssl rand -hex 32`) and `vulnfrog serve` fails fast without it; demo does not.
 
-Every prompt has a flag or environment variable, so `--non-interactive` works in CI.
+For a public VPS, keep the server on `127.0.0.1:8080` and terminate TLS in front — one
+minute with Tailscale Serve:
 
-| Setup mode | Result |
-| --- | --- |
-| `--mode local` | Writes `server.yaml`, bootstraps SQLite, and creates the admin, workspace, and first key |
-| `--mode remote` | Generates a self-contained remote VPS deploy bundle (compose, systemd unit, `.env`) |
-| `--mode docker` | Renders `server.yaml` plus compose/env for `ghcr.io/lilfrogdev/vulnfrog` |
+```bash
+tailscale serve --bg 8080   # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8080
+```
+
+Or Caddy (`deploy/Caddyfile.example`), which gets automatic HTTPS certificates:
+
+```caddyfile
+vulnfrog.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+Docker Compose, with a generated `.env`:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/deploy/docker-compose.yml
+printf 'VULNFROG_SESSION_SECRET=%s\nVULNFROG_BASE_URL=https://vulnfrog.example.com\nVULNFROG_COOKIE_SECURE=true\n' \
+  "$(openssl rand -hex 32)" > .env && chmod 600 .env
+docker compose up -d
+docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
+```
 
 Install, deploy, and enroll details live in [docs/SETUP.md](docs/SETUP.md).
+
+### 2. Connect the CLI and MCP clients
+
+```bash
+vulnfrog login https://vulnfrog.example.com               # OAuth 2.1 device flow
+vulnfrog login https://vulnfrog.example.com --read-only   # downscope to *:read
+vulnfrog mcp-config --write --client claude               # claude, codex, opencode, antigravity, pi, t3-code
+vulnfrog doctor                                           # 5 checks, including the /mcp endpoint
+```
+
+`vulnfrog mcp` is a built-in stdio bridge: it relays a local stdio MCP client to
+`<server-url>/mcp` over HTTPS, refreshes OAuth 2.1 tokens under a cross-process
+lock (no refresh-token reuse revocation), and needs no `npx`. The `t3-code`
+config defaults to it (resolved absolute `vulnfrog` binary path, `args: ["mcp"]`). Run
+`vulnfrog mcp-config --client t3-code --write` to print a ready
+`t3_mcp_server_update` payload; pass `--transport http` for direct Streamable
+HTTP OAuth or API keys.
+
+Ask the agent to run **`onboard_workspace`**: it reports fleet state first,
+batches the setup questions, and stays read-only-safe (a read-only token skips
+writes and prints the CLI equivalent). Use **`add_server`** to enroll a host.
 
 ### 3. Try it instantly in demo mode
 
@@ -66,9 +84,7 @@ vulnfrog serve --demo              # or: vulnfrog server serve --demo
 export VULNFROG_URL=http://localhost:8080
 export VULNFROG_API_KEY=vfk_...
 vulnfrog status
-vulnfrog paths
 vulnfrog triage CVE-2024-6387
-vulnfrog logs --limit 20
 vulnfrog report --out report.html
 ```
 
@@ -77,14 +93,13 @@ Demo mode is for local evaluation only; never expose it publicly.
 ## What It Does
 
 - **Exposure & Attack Paths.** A cross-layer Security Context Graph correlates
-  internet exposure, CVEs, misconfigurations, runtime signals, stale loaded
-  libraries, and drift into scored attack paths — so a public Docker API plus a
-  privileged container is one toxic combo, not two unrelated facts.
+  internet exposure, CVEs, misconfigurations, runtime signals, stale libraries,
+  and drift into scored attack paths — a public Docker API plus a privileged
+  container is one toxic combo, not two unrelated facts.
 - **Live eBPF & Canary Traps.** A pure-Go Linux CO-RE sensor matches reverse
   shells, container escapes, fileless execution, credential access, miners, and
   privilege escalation, maps them to MITRE ATT&CK, and adds ARTEX behavioral
-  detection for agentic recon bursts, exploit loops, offensive tooling, and
-  correlated kill chains. Honeypot canary files and hash-only FIM trip on access.
+  detection. Canary files and hash-only FIM trip on access.
 - **Proactive CVE/KEV/EPSS + Agent Wakeups.** OSV, CISA KEV, and EPSS triage with
   periodic server-side re-evaluation, ETag-cached advisory refresh, EPSS-spike and
   KEV-promotion events, and cooldown or once-mode wakeups to OpenClaw, Hermes, or
@@ -98,9 +113,9 @@ Demo mode is for local evaluation only; never expose it publicly.
   downscoping, OIDC SSO for Okta, Entra ID, Google, Keycloak, and Authentik,
   multi-workspace RBAC with custom roles, and an append-only audit log for every
   REST, MCP, and declarative write.
-- **Zero-Telemetry Lightweight Binaries.** Two static pure-Go FIPS 140-3 binaries,
-  no CGo, no Node.js toolchain, no external database required — local Parquet is
-  the default log store, with S3-compatible object storage or ClickHouse optional.
+- **Zero-Telemetry Binaries.** Two static pure-Go FIPS 140-3 binaries, no CGo, no
+  Node.js toolchain, no external database — local Parquet is the default log store,
+  with S3-compatible object storage or ClickHouse optional.
 
 ## Design Principles
 
@@ -157,7 +172,7 @@ wakeups ─► OpenClaw · Hermes · agent_webhook (optional 15m read-only MCP t
 
 Typical topology is three tiers: an operator workstation running the CLI, a server
 host running `vulnfrog serve`, and remote Linux hosts running `vulnfrog-agent`.
-Agents only push outbound HTTPS; the server never connects to a monitored host.
+Agents push outbound HTTPS only; the server never dials a monitored host.
 
 ## Example Workflows
 
@@ -174,8 +189,7 @@ suppress a finding only with an explicit reason and expiry.
 ```bash
 vulnfrog paths                       # scored attack paths across the fleet
 vulnfrog paths explain web-01        # one host's risk graph + ranked fixes
-vulnfrog doctor                      # DNS, TLS/PQC, auth, versions, fleet health
-vulnfrog doctor --bundle > diag.txt  # zero-telemetry, secret-redacted support bundle
+vulnfrog doctor                      # config, health, auth, fleet, and /mcp checks
 ```
 
 ## Documentation Index

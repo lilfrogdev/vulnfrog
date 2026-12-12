@@ -21,7 +21,7 @@ type promptDefinition struct {
 var promptDefinitions = []promptDefinition{
 	{
 		name:        "onboard_workspace",
-		description: "Run a seven-question Vulnfrog workspace setup interview that keeps the operator workstation, server host, and remote Linux hosts distinct.",
+		description: "Deliver an answer-first Vulnfrog workspace onboarding: report current fleet state immediately, batch setup preferences into compact turns, and stay read-only safe.",
 		arguments: []promptArgument{
 			{name: "workspace", description: "Optional workspace ID or name to configure."},
 		},
@@ -107,23 +107,28 @@ func (s *Server) getPrompt(raw json.RawMessage) (any, *rpcError) {
 func buildOnboardWorkspacePrompt(args map[string]string) string {
 	var b strings.Builder
 	b.WriteString(workspacePreamble(args))
-	b.WriteString(`You are guiding an operator through the Vulnfrog workspace onboarding interview. Vulnfrog has a three-tier topology and you must keep the tiers distinct in every step:
+	b.WriteString(`You are guiding an operator through Vulnfrog workspace onboarding. Keep the three-tier topology distinct in every step:
 
 1. Operator Workstation (laptop): the admin browser or CLI where the operator approves pairings, configures policy, and reads dashboards. Never enroll it as a host.
 2. Server Host: the Linux machine that runs the Vulnfrog server, REST API, web UI, MCP endpoint, and database.
 3. Remote Linux Hosts: the fleet of Linux agents you enroll, scan, and monitor.
 
-Ask the seven questions below one at a time, wait for the answer, then apply each answer with the listed MCP tool or configuration step. Do not batch questions.
+Deliver immediate value first: before asking any questions, call get_fleet_overview and list_hosts and report the current fleet state — host count, posture score, online/offline/awaiting-first-snapshot hosts, open risks, and any hosts awaiting their first snapshot. If the fleet is empty, say so plainly, then continue.
 
-Question 1 — Compliance baseline: which baseline should this workspace use — standard, fedramp_moderate, fedramp_high, or stig? Apply with update_policy {compliance_baseline}.
-Question 2 — Application allowlisting: which fapolicyd_policy does the fleet require — off, auto, or required? Apply with update_policy {fapolicyd_policy}.
-Question 3 — Telemetry and runtime sensors: which should be enabled on remote Linux hosts — security logs (--enable-logs), Linux CO-RE eBPF (--enable-ebpf), and any canary trap paths (--canary-path)? Apply canary paths with update_policy {canary_paths}; pass the install flags to get_agent_install_command.
-Question 4 — Host tagging taxonomy: confirm the AWS-style tag keys used across the fleet: env, role, region, owner, tier. These tags drive set_host_tags, list_hosts, list_findings, get_fleet_overview, and get_crypto_posture.
-Question 5 — Human alert channels and external AI agent wakeups: first ask which default alert and wakeup severity threshold the operator wants — critical only, high (recommended default), medium, or low — and persist it with update_policy {default_alert_severity} so every channel and wakeup inherits it automatically unless overridden with an explicit min_severity. Then configure human notifications with upsert_alert_channel, then wake external AI agents with upsert_wakeup (target_type openclaw, hermes, or agent_webhook) and repeat_mode "once".
-Question 6 — Host enrollment and verification: build each remote Linux host install command with get_agent_install_command, approve the printed PAIR-XXXX code with approve_pairing (list_pending_pairings finds pending codes), then verify with list_hosts, get_fleet_overview, get_compliance_summary, and get_crypto_posture.
-Question 7 — Log and history retention: ask how long to retain security/audit logs and historical snapshots — 14 days for a small VPS, 30 days (default), 90 days for SOC2, 365 days for FedRAMP, or 0 to keep forever. Apply by setting log_store.retention_days in server.yaml, exporting VULNFROG_LOG_RETENTION_DAYS, or running vulnfrog setup --log-retention-days.
+Then batch setup preferences into one or two compact turns. Group the choices below and apply the answers together instead of forcing a long one-at-a-time interview:
+- Topology: confirm the three tiers above and never enroll the Operator Workstation (laptop).
+- Compliance baseline: standard, fedramp_moderate, fedramp_high, or stig. Apply with update_policy {compliance_baseline}.
+- Application allowlisting: fapolicyd_policy off, auto, or required. Apply with update_policy {fapolicyd_policy}.
+- Telemetry and runtime sensors: --enable-logs, --enable-ebpf, and any --canary-path values. Apply canary paths with update_policy {canary_paths}; pass the install flags to get_agent_install_command.
+- Host tagging taxonomy: confirm the AWS-style keys env, role, region, owner, tier. These tags drive set_host_tags, list_hosts, list_findings, get_fleet_overview, and get_crypto_posture.
+- Default alert severity and channels/wakeups: critical, high, medium, or low. Persist with update_policy {default_alert_severity} so channels and wakeups inherit it, configure human notifications with upsert_alert_channel, and wake external AI agents with upsert_wakeup using repeat_mode "once".
+- Host enrollment and verification: build each remote Linux host command with get_agent_install_command, approve the printed PAIR-XXXX code with approve_pairing (list_pending_pairings finds pending codes), then verify with list_hosts, get_fleet_overview, get_compliance_summary, and get_crypto_posture.
 
-After the seven answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, enrollment status, and log retention, then list the next fleet actions.`)
+Optional server-host configuration note: log and history retention (log_store.retention_days, VULNFROG_LOG_RETENTION_DAYS, or vulnfrog setup --log-retention-days) is a server-host setting, not a blocking MCP step. Mention it as an optional note and never gate onboarding on it.
+
+Read-only safety: if the token lacks write permissions, or a write call returns forbidden or a permission error, do not fail or block. Skip that write mutation and print the exact Vulnfrog CLI command the operator can run instead (for example vulnfrog policy set ... or vulnfrog enroll command ...). Keep reporting and planning with the read tools.
+
+After applying the answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, enrollment status, and the optional retention note, then list the next fleet actions.`)
 	return b.String()
 }
 

@@ -114,9 +114,10 @@ const (
 type HostStatus string
 
 const (
-	HostStatusOnline   HostStatus = "online"
-	HostStatusDegraded HostStatus = "degraded"
-	HostStatusOffline  HostStatus = "offline"
+	HostStatusOnline                HostStatus = "online"
+	HostStatusDegraded              HostStatus = "degraded"
+	HostStatusOffline               HostStatus = "offline"
+	HostStatusAwaitingFirstSnapshot HostStatus = "awaiting_first_snapshot"
 )
 
 type Workspace struct {
@@ -158,6 +159,10 @@ type Host struct {
 	LastHeartbeatAt  time.Time         `json:"last_heartbeat_at"`
 	LastSnapshotAt   *time.Time        `json:"last_snapshot_at,omitempty"`
 	CreatedAt        time.Time         `json:"created_at"`
+}
+
+func (h Host) AwaitingFirstSnapshot() bool {
+	return strings.TrimSpace(h.LatestSnapshotID) == ""
 }
 
 type SeverityCounts struct {
@@ -671,17 +676,18 @@ func DefaultPolicy(workspaceID string) Policy {
 }
 
 type FleetOverview struct {
-	PostureScore     int            `json:"posture_score"`
-	HostCount        int            `json:"host_count"`
-	OnlineHosts      int            `json:"online_hosts"`
-	OfflineHosts     int            `json:"offline_hosts"`
-	FindingCounts    SeverityCounts `json:"finding_counts"`
-	ExposedPortCount int            `json:"exposed_port_count"`
-	ToxicComboCount  int            `json:"toxic_combo_count"`
-	Hosts            []Host         `json:"hosts"`
-	TopToxicFindings []Finding      `json:"top_toxic_findings"`
-	RecentDrift      []DriftEvent   `json:"recent_drift"`
-	DemoMode         bool           `json:"demo_mode"`
+	PostureScore          int            `json:"posture_score"`
+	HostCount             int            `json:"host_count"`
+	OnlineHosts           int            `json:"online_hosts"`
+	OfflineHosts          int            `json:"offline_hosts"`
+	AwaitingFirstSnapshot int            `json:"awaiting_first_snapshot"`
+	FindingCounts         SeverityCounts `json:"finding_counts"`
+	ExposedPortCount      int            `json:"exposed_port_count"`
+	ToxicComboCount       int            `json:"toxic_combo_count"`
+	Hosts                 []Host         `json:"hosts"`
+	TopToxicFindings      []Finding      `json:"top_toxic_findings"`
+	RecentDrift           []DriftEvent   `json:"recent_drift"`
+	DemoMode              bool           `json:"demo_mode"`
 }
 
 type InventoryPackage struct {

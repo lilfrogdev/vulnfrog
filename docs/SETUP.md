@@ -75,7 +75,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.11.2` | Install a specific release (default: latest stable) |
+| `--version v0.11.3` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -99,10 +99,17 @@ The repository ships a compose file that runs
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/deploy/docker-compose.yml
-# Set VULNFROG_BASE_URL, VULNFROG_SESSION_SECRET, and VULNFROG_COOKIE_SECURE=true behind HTTPS.
+curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/deploy/.env.example -o .env.example
+{ grep -v '^VULNFROG_SESSION_SECRET=' .env.example
+  printf 'VULNFROG_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)"; } > .env && chmod 600 .env
+# Edit VULNFROG_BASE_URL for your domain; keep VULNFROG_COOKIE_SECURE=true behind HTTPS.
 docker compose up -d
 docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
+
+Non-demo servers refuse to start without `VULNFROG_SESSION_SECRET` (or
+`session_secret` in `server.yaml`); the compose file reads it from `.env`. Demo
+mode (`--demo`) is exempt.
 
 Pin the image by digest in production, terminate TLS at a reverse proxy, and keep
 `/data` on a backed-up volume. The image is distroless, runs as non-root, and
@@ -165,13 +172,17 @@ vulnfrog setup --mode docker --non-interactive
 | Flag | Use |
 | --- | --- |
 | `--mode local` | Writes `server.yaml`, bootstraps SQLite, creates the admin user, default workspace, and first key |
-| `--mode remote` | Generates a self-contained remote VPS deploy bundle (compose, systemd unit, `.env`) |
+| `--mode remote` | Generates a self-contained remote VPS deploy bundle (`server.yaml`, compose, systemd unit, `Caddyfile`, `.env`) |
 | `--mode docker` | Renders `server.yaml` and compose/env for the container image |
 | `--non-interactive` | Takes every value from flags or environment variables, so it works in CI and configuration management |
 | `--alert-severity <s>` | Sets the workspace `default_alert_severity` inherited by channels and wakeups that omit `min_severity` |
 | `--log-retention-days <n>` | Sets `log_store.retention_days` (`0` keeps events forever; see [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention)) |
 
 `--alert-severity` can also be set later with `vulnfrog policy set --alert-severity`.
+
+`--mode remote` defaults the server to `127.0.0.1:8080` (loopback only) and emits a
+ready-to-use `Caddyfile` alongside `docker-compose.yml`, the systemd unit, and
+`.env`; put Tailscale Serve or Caddy in front instead of publishing the port.
 
 ## Manual server bootstrap
 
@@ -197,12 +208,31 @@ vulnfrog server key create --config /etc/vulnfrog/server.yaml \
 vulnfrog serve --config /etc/vulnfrog/server.yaml
 ```
 
-`vulnfrog server version` prints the server build version. Server configuration,
-log storage, and declarative IaC are documented in [OPERATIONS.md](OPERATIONS.md).
+`vulnfrog server version` prints the server build version. A non-demo server needs
+a session secret: set `session_secret` in `server.yaml` (`openssl rand -hex 32`) or
+export `VULNFROG_SESSION_SECRET`; `vulnfrog serve` fails fast without one. Server
+configuration, log storage, and declarative IaC are documented in
+[OPERATIONS.md](OPERATIONS.md).
 
 ### Reverse proxy and TLS
 
-The server speaks HTTP and expects TLS termination at a reverse proxy:
+The server speaks HTTP on `127.0.0.1:8080` and expects TLS termination in front.
+Two one-step options cover most deployments.
+
+**Tailscale Serve (1 minute).** On the server host, with the server bound to
+`127.0.0.1:8080`:
+
+```bash
+tailscale serve --bg 8080   # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8080
+```
+
+`--bg` keeps the proxy running after the command exits. Set `base_url` to the
+`https://…ts.net` URL Tailscale prints and `cookie_secure: true`. Tailscale
+handles certificates and access control; no ports are exposed publicly.
+
+**Caddy.** `vulnfrog setup --mode remote` writes a ready-to-use `Caddyfile`
+(mirrored as `deploy/Caddyfile.example`) that reverse-proxies the loopback
+listener and obtains automatic HTTPS certificates:
 
 ```caddyfile
 vulnfrog.example.com {
@@ -271,9 +301,9 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog server version` | Print the server build version |
 | `vulnfrog version` | Print version, commit, build date, and `fips=true` for FIPS 140-3 builds |
 | `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for alert channels and wakeups |
-| `vulnfrog doctor [--bundle]` | Check connectivity, TLS/PQC, auth, versions, and fleet status; `--bundle` prints a zero-telemetry, secret-redacted diagnostic report to stdout |
+| `vulnfrog doctor [--bundle]` | Five checks — CLI config, server health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint; `--bundle` prints a zero-telemetry, secret-redacted diagnostic report to stdout |
 | `vulnfrog completion bash\|zsh\|fish` | Print shell completion for the detected shell |
-| `vulnfrog login [server-url]` | Sign in with OAuth 2.1 device flow; `--key <key>` saves an API key instead (CI/headless) |
+| `vulnfrog login [server-url]` | Sign in with OAuth 2.1 device flow; `--read-only` requests a `*:read` token, `--scope` pins the requested scopes, and `--key <key>` saves an API key instead (CI/headless) |
 | `vulnfrog logout` | Revoke OAuth tokens and clear saved credentials |
 | `vulnfrog join <invite-url>` | Accept a workspace invite, set a password if needed, and join; `--login` continues into device flow |
 | `vulnfrog workspace list\|create\|use\|delete` | List workspaces, create one, select the active workspace, or delete one |
@@ -303,7 +333,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog crypto [--host <id\|hostname>] [--tag k=v]...` | Fleet cryptographic bill of materials, PQC readiness, legacy TLS, weak certificates, and SSH key-exchange posture |
 | `vulnfrog audit [--action <a>] [--actor <who>] [--q <text>] [--since <dur>]` | Query the workspace governance audit trail and delivery history |
 | `vulnfrog policy get\|set` | Read or update the workspace triage prompt, canary trap paths, runtime allowlist, fapolicyd policy, thresholds, compliance baseline, and `--alert-severity` default |
-| `vulnfrog enroll command [--enable-logs] [--enable-ebpf] [--tag k=v]...` | Print a one-line audited install command for a new host (zero-secret pairing by default) |
+| `vulnfrog enroll command [--token] [--enable-logs] [--enable-ebpf] [--tag k=v]...` | Print a one-line audited install command for a new host (zero-secret pairing by default; `--token` mints a one-time token without `--pair`) |
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
@@ -322,8 +352,10 @@ the path you choose.
 The saved config holds either OAuth 2.1 tokens or an API key. `vulnfrog login` with
 no key starts the device flow: the CLI prints a verification URL and user code, and
 you approve it in a browser or headlessly on the server with
-`vulnfrog server auth approve <USER-CODE>`. An explicit `--key`, `--url`, or
-`VULNFROG_API_KEY` overrides saved tokens. See [AUTHENTICATION.md](AUTHENTICATION.md).
+`vulnfrog server auth approve <USER-CODE>`. Pass `--read-only` to request the
+`*:read` downscope, or `--scope` to pin granular permissions before consent. An
+explicit `--key`, `--url`, or `VULNFROG_API_KEY` overrides saved tokens. See
+[AUTHENTICATION.md](AUTHENTICATION.md).
 
 Password entry never echoes to the terminal. `vulnfrog server init` prompts for the
 admin password when stdin is a TTY (or with `--prompt-password`) and `vulnfrog join`
@@ -529,7 +561,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.11.2 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.11.3 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 ```
@@ -585,8 +617,8 @@ vulnfrog mcp-config --client codex --auth api-key
 `vulnfrog mcp` bridges a local stdio MCP client to `<base_url>/mcp` over HTTPS
 with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh uses a cross-process lock, so
 concurrent agents never reuse a rotated refresh token and trigger revocation.
-`t3-code` defaults to `--transport stdio` (`command: "vulnfrog"`,
-`args: ["mcp"]`); sign in once with `vulnfrog login <server-url>`. The stdio
+`t3-code` defaults to `--transport stdio` (resolving the installed `vulnfrog`
+binary to its absolute path with `args: ["mcp"]`); sign in once with `vulnfrog login <server-url>`. The stdio
 transport is also available for `claude`, `codex`, `opencode`, `antigravity`, and
 `pi`, and `--transport http` selects direct Streamable HTTP OAuth or API keys.
 
@@ -667,7 +699,7 @@ plus the portable agent skill, is in [SKILL.md](../SKILL.md).
 
 | Prompt | What it does | Arguments |
 | --- | --- | --- |
-| `onboard_workspace` | Seven-question onboarding interview modeling Operator Workstation → Server Host → Remote Linux Hosts (baseline, `fapolicyd_policy`, eBPF/logs/canaries, tags, alerts/wakeups, enrollment, log retention) | `workspace?` |
+| `onboard_workspace` | Answer-first, batchable, read-only-safe workspace onboarding: reports fleet state first, batches setup preferences into 1–2 turns (baseline, `fapolicyd_policy`, eBPF/logs/canaries, tags, alerts/wakeups, enrollment), and notes server-side log retention as optional | `workspace?` |
 | `add_server` | Guided remote Linux host enrollment with tailored `/install.sh` flags, `--tag` pairs, and `PAIR-XXXX` approval | `hostname?`, `tags?`, `enable_ebpf?`, `enable_logs?` |
 | `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`) and test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, attack surface, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |

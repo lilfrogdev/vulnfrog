@@ -27,6 +27,7 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_DEMO",
 		"VULNFROG_LISTEN_ADDR",
 		"VULNFROG_LOG_RETENTION_DAYS",
+		"VULNFROG_SESSION_SECRET",
 	} {
 		t.Setenv(key, "")
 	}
@@ -632,6 +633,8 @@ func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 			Status: models.HostStatusOnline, LastHeartbeatAt: now.Add(-120 * time.Minute), CreatedAt: now.Add(-time.Hour)},
 		{ID: "hst_second_fresh", WorkspaceID: secondID, Hostname: "second-fresh",
 			Status: models.HostStatusOnline, LastHeartbeatAt: now.Add(-30 * time.Minute), CreatedAt: now.Add(-time.Hour)},
+		{ID: "hst_default_awaiting", WorkspaceID: models.DefaultWorkspaceID, Hostname: "default-awaiting",
+			Status: models.HostStatusAwaitingFirstSnapshot, LastHeartbeatAt: now.Add(-10 * time.Minute), CreatedAt: now.Add(-time.Hour)},
 	}
 	for _, host := range hosts {
 		if err := st.UpsertHost(ctx, host); err != nil {
@@ -647,6 +650,7 @@ func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 		want      models.HostStatus
 	}{
 		{models.DefaultWorkspaceID, "hst_default_stale", models.HostStatusOffline},
+		{models.DefaultWorkspaceID, "hst_default_awaiting", models.HostStatusOffline},
 		{secondID, "hst_second_stale", models.HostStatusOffline},
 		{secondID, "hst_second_fresh", models.HostStatusOnline},
 	}
@@ -658,6 +662,69 @@ func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 		if got.Status != tc.want {
 			t.Errorf("host %s status = %s, want %s", tc.hostID, got.Status, tc.want)
 		}
+	}
+}
+
+func TestServeFailsFastWithoutSessionSecret(t *testing.T) {
+	clearHubEnv(t)
+	var out, errOut bytes.Buffer
+	code := runServerServe([]string{"--db", filepath.Join(t.TempDir(), "hub.db")}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)") {
+		t.Fatalf("serve stderr missing session secret remediation:\n%s", errOut.String())
+	}
+}
+
+func TestValidateServeStartup(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.HubConfig
+		want []string
+	}{
+		{
+			name: "placeholder base url warns",
+			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "https://vulnfrog.example.com", ListenAddr: "127.0.0.1:8080"},
+			want: []string{"vulnfrog.example.com"},
+		},
+		{
+			name: "loopback base url with all-interface listen warns",
+			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: ":8080"},
+			want: []string{"loopback"},
+		},
+		{
+			name: "loopback base url with 0.0.0.0 listen warns",
+			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: "0.0.0.0:8080"},
+			want: []string{"loopback"},
+		},
+		{
+			name: "loopback base url with loopback listen is quiet",
+			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+		{
+			name: "demo mode skips secret requirement",
+			cfg:  config.HubConfig{Demo: true, BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if err := validateServeStartup(tc.cfg, &stderr); err != nil {
+				t.Fatalf("validateServeStartup error: %v", err)
+			}
+			if len(tc.want) == 0 {
+				if stderr.Len() != 0 {
+					t.Fatalf("expected no warnings, got:\n%s", stderr.String())
+				}
+				return
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+				}
+			}
+		})
 	}
 }
 

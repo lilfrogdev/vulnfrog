@@ -254,9 +254,21 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 		DemoMode:         s.demoMode,
 	}
 	scoreTotal := 0
-	for _, host := range hosts {
-		scoreTotal += host.PostureScore
-		switch host.Status {
+	scoredHosts := 0
+	for i := range hosts {
+		if hosts[i].AwaitingFirstSnapshot() {
+			hosts[i].PostureScore = 0
+			if hosts[i].Status == models.HostStatusOffline {
+				overview.OfflineHosts++
+			} else {
+				hosts[i].Status = models.HostStatusAwaitingFirstSnapshot
+				overview.AwaitingFirstSnapshot++
+			}
+			continue
+		}
+		scoreTotal += hosts[i].PostureScore
+		scoredHosts++
+		switch hosts[i].Status {
 		case models.HostStatusOnline:
 			overview.OnlineHosts++
 		case models.HostStatusOffline:
@@ -265,8 +277,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 	}
 	if len(hosts) == 0 {
 		overview.PostureScore = 100
+	} else if scoredHosts == 0 {
+		overview.PostureScore = 0
 	} else {
-		overview.PostureScore = scoreTotal / len(hosts)
+		overview.PostureScore = scoreTotal / scoredHosts
 	}
 
 	for _, finding := range open {

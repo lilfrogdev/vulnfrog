@@ -113,7 +113,21 @@ func TestSetupNonInteractiveRemote(t *testing.T) {
 	requireOnboardingFile(t, serverYAML, 0o600)
 	requireOnboardingFile(t, filepath.Join(dir, "docker-compose.yml"), 0o644)
 	requireOnboardingFile(t, filepath.Join(dir, "vulnfrog-server.service"), 0o644)
+	caddyPath := filepath.Join(dir, "Caddyfile")
+	requireOnboardingFile(t, caddyPath, 0o644)
 	requireHexSecret(t, setupSessionSecret(t, serverYAML))
+
+	serverBytes, err := os.ReadFile(serverYAML)
+	if err != nil {
+		t.Fatalf("read %s: %v", serverYAML, err)
+	}
+	requireOnboardingContains(t, string(serverBytes), "listen_addr: 127.0.0.1:8080")
+	caddyBytes, err := os.ReadFile(caddyPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", caddyPath, err)
+	}
+	requireOnboardingContains(t, string(caddyBytes), "frog.example.com {")
+	requireOnboardingContains(t, string(caddyBytes), "reverse_proxy 127.0.0.1:8080")
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -130,6 +144,11 @@ func TestSetupNonInteractiveRemote(t *testing.T) {
 	requireOnboardingContains(t, out, "/usr/local/bin/vulnfrog server init --config /etc/vulnfrog/server.yaml")
 	requireOnboardingContains(t, out, "vulnfrog login https://frog.example.com")
 	requireOnboardingContains(t, out, "vulnfrog mcp-config --write")
+	requireOnboardingContains(t, out, "[server]")
+	requireOnboardingContains(t, out, "[laptop]")
+	requireOnboardingContains(t, out, "tailscale serve --bg 8080")
+	requireOnboardingContains(t, out, "Caddy")
+	requireOnboardingContains(t, out, "curl https://frog.example.com/api/v1/health")
 
 	// Removing server.yaml alone must not overwrite .env/compose without --force.
 	if err := os.Remove(serverYAML); err != nil {
@@ -152,6 +171,10 @@ func TestSetupNonInteractiveDocker(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
 	requireOnboardingContains(t, out, "chown -R 65532:65532 data server.yaml")
+	requireOnboardingContains(t, out, "[server]")
+	requireOnboardingContains(t, out, "[laptop]")
+	requireOnboardingContains(t, out, "tailscale serve --bg 8080")
+	requireOnboardingContains(t, out, "curl http://127.0.0.1:8080/api/v1/health")
 
 	serverYAML := filepath.Join(dir, "server.yaml")
 	requireOnboardingFile(t, serverYAML, 0o600)
@@ -210,6 +233,12 @@ func TestSetupNonInteractiveLocal(t *testing.T) {
 	requireOnboardingContains(t, out, "created admin admin@example.com")
 	requireOnboardingContains(t, out, "api key created")
 	requireOnboardingContains(t, out, "vfk_")
+	requireOnboardingContains(t, out, "[server]")
+	requireOnboardingContains(t, out, "[laptop]")
+	requireOnboardingContains(t, out, "tailscale serve --bg 8080")
+	requireOnboardingContains(t, out, "curl http://127.0.0.1:8080/api/v1/health")
+	requireOnboardingContains(t, out, "vulnfrog login http://127.0.0.1:8080")
+	requireOnboardingContains(t, out, "vulnfrog doctor")
 }
 
 func TestSetupDefaultAlertSeverity(t *testing.T) {
@@ -332,6 +361,11 @@ func TestSetupLogRetentionDays(t *testing.T) {
 
 func newDoctorTestServer(t *testing.T, retentionDays int) (*httptest.Server, *http.Client) {
 	t.Helper()
+	return newDoctorTestServerWithMCP(t, retentionDays, nil)
+}
+
+func newDoctorTestServerWithMCP(t *testing.T, retentionDays int, mcpHandler http.HandlerFunc) (*httptest.Server, *http.Client) {
+	t.Helper()
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -373,6 +407,20 @@ func newDoctorTestServer(t *testing.T, retentionDays int) (*httptest.Server, *ht
 	mux.HandleFunc("/api/v1/runtime/summary", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, models.RuntimeSummaryResponse{TotalHosts: 2, ActiveSensors: 1, LogDriver: "parquet"})
 	})
+	if mcpHandler == nil {
+		mcpHandler = func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"capabilities":    map[string]any{},
+					"serverInfo":      map[string]any{"name": "vulnfrog", "version": "0.11.3"},
+				},
+			})
+		}
+	}
+	mux.HandleFunc("/mcp", mcpHandler)
 
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = netutil.ServerTLSConfig()
@@ -409,7 +457,7 @@ func TestDoctorAndBundle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("doctor exit = %d, stderr = %s", code, errOut)
 	}
-	for _, want := range []string{"TLS 1.3", "PQC=true", "239", "retention: 30d", "authenticated as api_key", "vulnfrog-agent upgrade"} {
+	for _, want := range []string{"TLS 1.3", "PQC=true", "239", "retention: 30d", "authenticated as api_key", "vulnfrog-agent upgrade", "MCP Endpoint (/mcp)", "protocol 2025-03-26"} {
 		requireOnboardingContains(t, out, want)
 	}
 
@@ -423,6 +471,8 @@ func TestDoctorAndBundle(t *testing.T) {
 	requireOnboardingContains(t, bundleText, "log_retention: 30d")
 	requireOnboardingContains(t, bundleText, "limit=240 remaining=239 reset=1700000000")
 	requireOnboardingContains(t, bundleText, "drifted")
+	requireOnboardingContains(t, bundleText, "## MCP")
+	requireOnboardingContains(t, bundleText, "protocol: 2025-03-26")
 	for _, secret := range []string{rawKey, access, refresh} {
 		requireOnboardingNotContains(t, bundleText, secret)
 	}
@@ -439,6 +489,17 @@ func TestDoctorAndBundle(t *testing.T) {
 	}
 	requireOnboardingContains(t, bundleJSON, `"pqc": true`)
 	requireOnboardingContains(t, bundleJSON, `"log_retention_days": 30`)
+	requireOnboardingContains(t, bundleJSON, `"protocol_version": "2025-03-26"`)
+	var bundle doctorBundle
+	if err := json.Unmarshal([]byte(strings.TrimSpace(bundleJSON)), &bundle); err != nil {
+		t.Fatalf("decode bundle json: %v", err)
+	}
+	if len(bundle.Checks) != 5 {
+		t.Fatalf("bundle checks = %d, want 5", len(bundle.Checks))
+	}
+	if bundle.MCP == nil || !bundle.MCP.Ready {
+		t.Fatalf("bundle MCP info = %+v, want ready", bundle.MCP)
+	}
 
 	unlimitedSrv, unlimitedClient := newDoctorTestServer(t, 0)
 	hUnlimited := newOnboardingHarness(t)
@@ -471,6 +532,76 @@ func TestDoctorAndBundle(t *testing.T) {
 		t.Fatalf("doctor --json invalid JSON:\n%s", badJSON)
 	}
 	requireOnboardingNotContains(t, badJSON, "s3cr3tpass")
+}
+
+func TestDoctorMCPCheckFailure(t *testing.T) {
+	srv, client := newDoctorTestServerWithMCP(t, 30, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error":   map[string]any{"code": -32603, "message": "initialize exploded"},
+		})
+	})
+	h := newOnboardingHarness(t)
+	h.app.httpClient = client
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: srv.URL, APIKey: "vfk_test"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	code, out, errOut := h.run("doctor")
+	if code != 1 {
+		t.Fatalf("doctor exit = %d, want 1 (stderr: %s)", code, errOut)
+	}
+	requireOnboardingContains(t, out, "MCP Endpoint (/mcp)")
+	requireOnboardingContains(t, out, "[FAIL]")
+	requireOnboardingContains(t, out, "JSON-RPC error")
+
+	code, bundleJSON, _ := h.run("doctor", "--bundle", "--json")
+	if code != 0 {
+		t.Fatalf("bundle json exit = %d, want 0", code)
+	}
+	requireOnboardingContains(t, bundleJSON, `"mcp"`)
+	requireOnboardingContains(t, bundleJSON, `"ready": false`)
+}
+
+func TestSetupCaddyfileCustomListenPortAndIPv6(t *testing.T) {
+	if got := setupCaddyfile("https://frog.example.com:8443", "127.0.0.1:9090"); !strings.Contains(got, "frog.example.com:8443 {") || !strings.Contains(got, "reverse_proxy 127.0.0.1:9090") {
+		t.Fatalf("unexpected Caddyfile for custom port:\n%s", got)
+	}
+	if got := setupCaddyfile("https://[::1]:8443", ":9090"); !strings.Contains(got, "[::1]:8443 {") || !strings.Contains(got, "reverse_proxy 127.0.0.1:9090") {
+		t.Fatalf("unexpected Caddyfile for IPv6:\n%s", got)
+	}
+	if got := remoteComposeFile("https://frog.example.com", "127.0.0.1:9090", 30); !strings.Contains(got, `"127.0.0.1:9090:8080"`) {
+		t.Fatalf("remote compose did not honor custom listen port:\n%s", got)
+	}
+	h := newOnboardingHarness(t)
+	dir := filepath.Join(t.TempDir(), "local-single-card")
+	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "local", "--dir", dir, "--email", "ops@example.com", "--listen", "127.0.0.1:9090")
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if n := strings.Count(out, "Credentials & Next-Steps Card"); n != 1 {
+		t.Fatalf("Credentials & Next-Steps Card printed %d times, want 1", n)
+	}
+	requireOnboardingContains(t, out, "tailscale serve --bg 9090")
+}
+
+func TestDoctorMCPSSEWithNotification(t *testing.T) {
+	srv, client := newDoctorTestServerWithMCP(t, 30, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"vulnfrog\",\"version\":\"0.11.3\"}}}\n\n"))
+	})
+	h := newOnboardingHarness(t)
+	h.app.httpClient = client
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: srv.URL, APIKey: "vfk_test"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	code, out, errOut := h.run("doctor")
+	if code != 0 {
+		t.Fatalf("doctor SSE exit = %d, stderr = %s\n%s", code, errOut, out)
+	}
+	requireOnboardingContains(t, out, "ready (vulnfrog 0.11.3, protocol 2025-03-26)")
 }
 
 func TestCompletionScripts(t *testing.T) {

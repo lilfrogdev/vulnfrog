@@ -22,7 +22,12 @@ var findingCVEPattern = regexp.MustCompile(`(?i)CVE-\d{4}-\d{4,}`)
 
 // RunAdvisoryReevalLoop refreshes advisories and re-evaluates the fleet on an interval.
 func (s *Server) RunAdvisoryReevalLoop(ctx context.Context) {
-	if s.advisoryRefreshInterval <= 0 {
+	if s.advisoryRefreshInterval <= 0 || ctx.Err() != nil {
+		return
+	}
+	// Warm caches immediately so the first requests see live KEV/EPSS data.
+	s.runAdvisoryReevalPass(ctx)
+	if ctx.Err() != nil {
 		return
 	}
 	ticker := time.NewTicker(s.advisoryRefreshInterval)
@@ -32,16 +37,27 @@ func (s *Server) RunAdvisoryReevalLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			results, err := s.ReevaluateAllWorkspaces(ctx)
-			if err != nil {
-				log.Printf("api: advisory reeval: %v", err)
-			}
-			for _, result := range results {
-				log.Printf("api: advisory reeval workspace=%s hosts=%d new=%d kev_promotions=%d epss_spikes=%d kev_modified=%t",
-					result.WorkspaceID, result.HostsEvaluated, result.NewFindings, result.KEVPromotions,
-					result.EPSSSpikes, result.KEVModified)
-			}
+			s.runAdvisoryReevalPass(ctx)
 		}
+	}
+}
+
+// runAdvisoryReevalPass refreshes advisories once and logs per-workspace results.
+func (s *Server) runAdvisoryReevalPass(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if s.demoMode || (s.airgapMode && s.offlineBundlePath == "") || (s.disableOSVNetwork && s.offlineBundlePath == "") {
+		return
+	}
+	results, err := s.ReevaluateAllWorkspaces(ctx)
+	if err != nil {
+		log.Printf("api: advisory reeval: %v", err)
+	}
+	for _, result := range results {
+		log.Printf("api: advisory reeval workspace=%s hosts=%d new=%d kev_promotions=%d epss_spikes=%d kev_modified=%t",
+			result.WorkspaceID, result.HostsEvaluated, result.NewFindings, result.KEVPromotions,
+			result.EPSSSpikes, result.KEVModified)
 	}
 }
 

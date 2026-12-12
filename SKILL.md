@@ -49,7 +49,8 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   `<server-url>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh
   runs under a cross-process lock, so concurrent agents never reuse a rotated
   refresh token and trigger revocation. No `npx`, no browser tab spam; sign in
-  once with `vulnfrog login <server-url>`.
+  once with `vulnfrog login <server-url>` — add `--read-only` to request a
+  `*:read` token, or `--scope` to pin granular permissions.
 - **OIDC SSO (v0.10.3).** If the server has `server.oidc` enabled, the same
   consent and device pages also show a **Continue with \<DisplayName\>** button.
   SSO minted tokens use the same OAuth 2.1 flows, workspace pinning, and RBAC
@@ -79,9 +80,11 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
 
 Generate a ready-to-paste config with
 `vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi|t3-code`.
-`t3-code` defaults to `--transport stdio` (`command: "vulnfrog"`, `args: ["mcp"]`);
-all clients accept `--transport http` for direct Streamable HTTP. OAuth 2.1
-configs need only the URL; add `--auth api-key` for a key/header config.
+`t3-code` defaults to `--transport stdio` (emitting the resolved absolute `vulnfrog` binary path with `args: ["mcp"]`);
+`vulnfrog mcp-config --client t3-code --write` exits 0 and prints a clean
+`t3_mcp_server_update` guidance block plus JSON payload to hand to T3 Code. All
+clients accept `--transport http` for direct Streamable HTTP. OAuth 2.1 configs
+need only the URL; add `--auth api-key` for a key/header config.
 
 Client setup:
 
@@ -171,7 +174,8 @@ vulnfrog server key create --name ci-read --scopes read
 vulnfrog server workspace create --name staging --slug staging
 vulnfrog server auth approve <USER-CODE>           # headless device approval
 vulnfrog login https://vulnfrog.example.com        # OAuth 2.1 device flow
-vulnfrog doctor                                    # connectivity/auth/version checks
+vulnfrog login https://vulnfrog.example.com --read-only  # request *:read only
+vulnfrog doctor                                    # 5 checks incl. /mcp endpoint
 vulnfrog doctor --bundle                           # redacted diagnostics archive
 vulnfrog mcp-config --write --client claude        # update client config in place
 vulnfrog completion zsh                            # bash | zsh | fish
@@ -277,8 +281,10 @@ and any compliant provider.
   in the external log store. Query them with `vulnfrog audit --action
   auth.sso.login` / `--action auth.sso.denied`, or `query_audit_log`. SSO does
   not add MCP tools: the surface remains exactly 37 tools.
-- **Visibility.** `vulnfrog doctor` reports SSO enablement and the configured
-  display name; `vulnfrog doctor --bundle` redacts the OIDC client secret.
+- **Visibility.** `vulnfrog doctor` runs five checks — CLI config, server
+  health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint — and
+  reports SSO enablement and the configured display name; the `--bundle` flag
+  redacts the OIDC client secret.
 
 Server config lives under `server.oidc` in `server.yaml`, with
 `VULNFROG_OIDC_*` environment overrides (`ENABLED`, `DISPLAY_NAME`,
@@ -311,7 +317,7 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | --- | --- | --- | --- |
 | `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts, tags | `tags?` (map of `key: value`; empty value `""` matches any value for key, ANDed) |
 | `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags | `host_id` |
-| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, and tag groups | `tags?`, `workspace?` |
+| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, and tag groups | `tags?`, `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
 | `get_attack_paths` | `findings:read` | Scored Security Context Graph attack paths across the fleet, filtered by host, tags, severity, and limit | `host_id?`, `tags?`, `severity?`, `limit?` |
 | `explain_host_risk` | `hosts:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
@@ -373,7 +379,7 @@ steps.
 
 | Prompt | Use | Arguments |
 | --- | --- | --- |
-| `onboard_workspace` | Seven-question onboarding interview modeling Operator Workstation → Server Host → Remote Linux Hosts | `workspace?` |
+| `onboard_workspace` | Answer-first onboarding: reports fleet state (including `awaiting_first_snapshot` hosts) before asking anything, batchable setup questions, read-only-safe (skips writes and prints CLI equivalents) | `workspace?` |
 | `add_server` | Guided remote Linux host enrollment with `/install.sh` flags, `--tag`, and `PAIR-XXXX` approval | `hostname?`, `tags?`, `enable_ebpf?`, `enable_logs?` |
 | `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`), then test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, exposure, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |
@@ -415,7 +421,10 @@ hosts. `set_host_tags` is metadata only; it does not touch the host itself.
    key already determines the workspace; call `list_workspaces` when the caller
    may span several, and pass `workspace` only when scoped to one intentionally.
 2. **Read the fleet.** Call `list_hosts`. Rank by critical/high counts, low
-   posture score, and offline or degraded status.
+   posture score, and offline or degraded status. Hosts counted under
+   `awaiting_first_snapshot` have enrolled but sent no snapshot yet — point the
+   operator at `systemctl status vulnfrog-agent` instead of treating them as
+   compromised or permanently offline.
 3. **Read the policy.** Call `get_policy` and `list_alert_channels` so advice
    matches the user's alerting and severity thresholds.
 4. **Deep-dive the risky hosts.** For each priority host, call

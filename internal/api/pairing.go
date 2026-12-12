@@ -186,8 +186,8 @@ func (s *Server) handlePairPoll(w http.ResponseWriter, r *http.Request) {
 		AgentVersion:    p.AgentVersion,
 		AgentTokenHash:  agentTokenHash,
 		Tags:            p.Tags,
-		Status:          models.HostStatusOnline,
-		PostureScore:    100,
+		Status:          models.HostStatusAwaitingFirstSnapshot,
+		PostureScore:    0,
 		LastHeartbeatAt: now,
 		CreatedAt:       now,
 	}

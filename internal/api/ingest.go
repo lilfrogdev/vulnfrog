@@ -77,8 +77,8 @@ func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 		AgentVersion:    req.AgentVersion,
 		AgentTokenHash:  agentTokenHash,
 		Tags:            req.Tags,
-		Status:          models.HostStatusOnline,
-		PostureScore:    100,
+		Status:          models.HostStatusAwaitingFirstSnapshot,
+		PostureScore:    0,
 		LastHeartbeatAt: now,
 		CreatedAt:       now,
 	}
@@ -123,7 +123,11 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 	}
 	now := time.Now().UTC()
 	host.LastHeartbeatAt = now
-	host.Status = models.HostStatusOnline
+	nextStatus := models.HostStatusOnline
+	if host.AwaitingFirstSnapshot() {
+		nextStatus = models.HostStatusAwaitingFirstSnapshot
+	}
+	host.Status = nextStatus
 	if req.UptimeSeconds != nil {
 		host.UptimeSeconds = *req.UptimeSeconds
 	}
@@ -137,7 +141,7 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"host_id": p.HostID,
-		"status":  string(models.HostStatusOnline),
+		"status":  string(nextStatus),
 	})
 }
 
@@ -149,7 +153,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		SnapshotMode  string               `json:"snapshot_mode"`
 		InventoryHash string               `json:"inventory_hash"`
 	}
-	if err := decodeBody(w, r, &req, snapshotBodyLimit); err != nil {
+	if err := readMaybeGzipJSON(w, r, &req, snapshotBodyLimit, snapshotBodyLimit); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "snapshot payload too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -362,13 +370,22 @@ func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now
 	}
 	if len(hosts) > 0 {
 		total := 0
+		scoredHosts := 0
 		for _, host := range hosts {
-			total += host.PostureScore
+			if host.AwaitingFirstSnapshot() {
+				continue
+			}
 			if host.Status == models.HostStatusOnline {
 				point.HostsOnline++
 			}
+			total += host.PostureScore
+			scoredHosts++
 		}
-		point.PostureScore = total / len(hosts)
+		if scoredHosts > 0 {
+			point.PostureScore = total / scoredHosts
+		} else {
+			point.PostureScore = 0
+		}
 	}
 	counts := analyzer.CountOpenFindings(open)
 	point.CriticalCount = counts.Critical

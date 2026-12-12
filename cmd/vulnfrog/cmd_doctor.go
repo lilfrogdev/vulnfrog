@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,6 +100,14 @@ type doctorFleetInfo struct {
 	DriftHosts    []string `json:"drift_hosts,omitempty"`
 }
 
+type doctorMCPInfo struct {
+	URL             string `json:"url"`
+	ProtocolVersion string `json:"protocol_version,omitempty"`
+	ServerName      string `json:"server_name,omitempty"`
+	ServerVersion   string `json:"server_version,omitempty"`
+	Ready           bool   `json:"ready"`
+}
+
 type doctorReport struct {
 	Checks []doctorCheck
 	Config doctorConfigInfo
@@ -106,6 +115,7 @@ type doctorReport struct {
 	Server *doctorServerInfo
 	Auth   *doctorAuthInfo
 	Fleet  *doctorFleetInfo
+	MCP    *doctorMCPInfo
 }
 
 type doctorCLIInfo struct {
@@ -130,6 +140,7 @@ type doctorBundle struct {
 	Server      *doctorServerInfo `json:"server,omitempty"`
 	Auth        *doctorAuthInfo   `json:"auth,omitempty"`
 	Fleet       *doctorFleetInfo  `json:"fleet,omitempty"`
+	MCP         *doctorMCPInfo    `json:"mcp,omitempty"`
 	Checks      []doctorCheck     `json:"checks"`
 }
 
@@ -157,6 +168,7 @@ func (a *cliApp) cmdDoctor(args []string, g globalFlags) int {
 	authOK, client := a.doctorAuthCheck(g, reachable, report)
 	if authOK {
 		a.doctorFleetCheck(client, health, report)
+		a.doctorMCPCheck(client, report)
 	}
 
 	if *bundle {
@@ -507,6 +519,133 @@ func (a *cliApp) doctorFleetCheck(client *hubClient, health HealthResponse, r *d
 	r.Checks = append(r.Checks, check)
 }
 
+func (a *cliApp) doctorMCPCheck(client *hubClient, r *doctorReport) {
+	check := doctorCheck{Name: "MCP Endpoint (/mcp)", Status: "skip", Summary: "authentication did not pass"}
+	if client == nil {
+		r.Checks = append(r.Checks, check)
+		return
+	}
+
+	baseURL, _, _, _ := client.authSnapshot()
+	info := &doctorMCPInfo{URL: redactServerURL(baseURL) + "/mcp"}
+	r.MCP = info
+
+	payload := []byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"vulnfrog-doctor","version":%q}}}`,
+		version.Version,
+	))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	status, body, contentType, _, err := client.mcpPost(ctx, "", payload)
+	if err != nil {
+		check.Status = "fail"
+		check.Summary = "MCP endpoint is not reachable"
+		check.Detail = redactURLCredentials(err.Error())
+		check.Hint = "verify the server URL and that /mcp is proxied by your reverse proxy"
+		r.Checks = append(r.Checks, check)
+		return
+	}
+	if status != http.StatusOK {
+		check.Status = "fail"
+		check.Summary = fmt.Sprintf("MCP endpoint returned HTTP %d", status)
+		check.Detail = redactURLCredentials(strings.TrimSpace(string(body)))
+		check.Hint = "ensure the credential can access MCP and the proxy forwards Authorization headers"
+		r.Checks = append(r.Checks, check)
+		return
+	}
+
+	init, parseErr := parseMCPInitialize(body, contentType)
+	if parseErr != nil {
+		check.Status = "fail"
+		check.Summary = "MCP endpoint returned an invalid initialize response"
+		check.Detail = redactURLCredentials(parseErr.Error())
+		check.Hint = "verify the server version supports Streamable HTTP MCP at /mcp"
+		r.Checks = append(r.Checks, check)
+		return
+	}
+	if init.Error != nil {
+		check.Status = "fail"
+		check.Summary = "MCP endpoint returned a JSON-RPC error"
+		check.Detail = redactURLCredentials(fmt.Sprintf("code %d: %s", init.Error.Code, init.Error.Message))
+		check.Hint = "check server logs and that the MCP route is enabled"
+		r.Checks = append(r.Checks, check)
+		return
+	}
+	if strings.TrimSpace(init.Result.ServerInfo.Name) == "" || strings.TrimSpace(init.Result.ProtocolVersion) == "" {
+		check.Status = "fail"
+		check.Summary = "MCP initialize response is missing serverInfo or protocolVersion"
+		check.Detail = redactURLCredentials(strings.TrimSpace(string(body)))
+		check.Hint = "verify the server is a Vulnfrog release that serves /mcp"
+		r.Checks = append(r.Checks, check)
+		return
+	}
+
+	info.ProtocolVersion = init.Result.ProtocolVersion
+	info.ServerName = init.Result.ServerInfo.Name
+	info.ServerVersion = init.Result.ServerInfo.Version
+	info.Ready = true
+	check.Status = "pass"
+	check.Summary = fmt.Sprintf("ready (%s %s, protocol %s)", info.ServerName, valueOrDash(info.ServerVersion), info.ProtocolVersion)
+	check.Detail = fmt.Sprintf("url: %s", info.URL)
+	r.Checks = append(r.Checks, check)
+}
+
+type mcpInitializeResponse struct {
+	Result struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		ServerInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	} `json:"result"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func parseMCPInitialize(body []byte, contentType string) (*mcpInitializeResponse, error) {
+	candidates := make([][]byte, 0, 2)
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			if data := strings.TrimSpace(strings.TrimPrefix(line, "data:")); data != "" {
+				candidates = append(candidates, []byte(data))
+			}
+		}
+	}
+	candidates = append(candidates, body)
+	var lastErr error
+	var fallback *mcpInitializeResponse
+	for _, candidate := range candidates {
+		if len(candidate) == 0 {
+			continue
+		}
+		var resp mcpInitializeResponse
+		if err := json.Unmarshal(candidate, &resp); err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Error != nil || strings.TrimSpace(resp.Result.ServerInfo.Name) != "" || strings.TrimSpace(resp.Result.ProtocolVersion) != "" {
+			return &resp, nil
+		}
+		if fallback == nil {
+			copyResp := resp
+			fallback = &copyResp
+		}
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("empty response body")
+	}
+	return nil, lastErr
+}
+
 func (a *cliApp) doctorHTTPClient() *http.Client {
 	if a.httpClient != nil {
 		return a.httpClient
@@ -542,6 +681,7 @@ func (r *doctorReport) bundle() doctorBundle {
 		Server:      r.Server,
 		Auth:        r.Auth,
 		Fleet:       r.Fleet,
+		MCP:         r.MCP,
 		Checks:      checks,
 	}
 }
@@ -660,6 +800,15 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		if len(report.Fleet.DriftHosts) > 0 {
 			fmt.Fprintf(w, "- drifted hosts: %s\n", strings.Join(report.Fleet.DriftHosts, ", "))
 		}
+		fmt.Fprintln(w)
+	}
+
+	if report.MCP != nil {
+		fmt.Fprintln(w, "## MCP")
+		fmt.Fprintf(w, "- url: %s\n", valueOrDash(report.MCP.URL))
+		fmt.Fprintf(w, "- protocol: %s\n", valueOrDash(report.MCP.ProtocolVersion))
+		fmt.Fprintf(w, "- server: %s %s\n", valueOrDash(report.MCP.ServerName), valueOrDash(report.MCP.ServerVersion))
+		fmt.Fprintf(w, "- ready: %t\n", report.MCP.Ready)
 		fmt.Fprintln(w)
 	}
 
