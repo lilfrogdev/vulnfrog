@@ -82,6 +82,8 @@ type Options struct {
 	FIMPaths       []string
 	CommandTimeout time.Duration
 	RuntimeSensor  *models.RuntimeSensorStatus
+	// RetainProcessArgs keeps scrubbed process arguments instead of executable names only.
+	RetainProcessArgs bool
 	// Mode selects the collectors to run: "full" (default) or "fast".
 	Mode string
 }
@@ -182,7 +184,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	})
 
 	record("processes", func(ctx context.Context) error {
-		processes, err := CollectProcesses(ctx)
+		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
 		if err != nil {
 			return err
 		}

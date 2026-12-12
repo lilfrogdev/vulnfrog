@@ -46,12 +46,13 @@ func newLogTestEnv(t *testing.T) *logTestEnv {
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:    st,
-		Auth:     a,
-		Analyzer: analyzer.New(nil),
-		Alerts:   alerts.NewRouter(st, nil),
-		BaseURL:  "http://hub.test",
-		LogStore: logStore,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		Alerts:             alerts.NewRouter(st, nil),
+		BaseURL:            "http://hub.test",
+		LogStore:           logStore,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)

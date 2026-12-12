@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
@@ -281,6 +282,16 @@ func EvaluateEventWithAllowlist(evt *models.RuntimeEvent, allowlist []string) (D
 		return DetectionMatch{}, false
 	}
 	return EvaluateEvent(evt)
+}
+
+// EvaluateAndRedactEvent evaluates raw arguments first, then scrubs secrets from the event in place.
+func EvaluateAndRedactEvent(evt *models.RuntimeEvent, allowlist []string) (DetectionMatch, bool) {
+	if evt == nil {
+		return DetectionMatch{}, false
+	}
+	match, ok := EvaluateEventWithAllowlist(evt, allowlist)
+	RedactRuntimeEvent(evt)
+	return match, ok
 }
 
 func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
@@ -706,6 +717,7 @@ func hasExactToken(hay, want string) bool {
 
 // EventToLogEvent converts a runtime event into the canonical security log shape.
 func EventToLogEvent(evt models.RuntimeEvent) models.SecurityLogEvent {
+	evt.Args = collectors.RedactProcessArgs(evt.Args)
 	sev := evt.Severity
 	if sev == "" {
 		sev = models.SeverityInfo
@@ -794,9 +806,9 @@ func runtimeEventMessage(evt models.RuntimeEvent) string {
 		proc = "unknown process"
 	}
 	b.WriteString(proc)
-	if evt.Args != "" {
+	if args := collectors.RedactProcessArgs(evt.Args); args != "" {
 		b.WriteString(" ")
-		b.WriteString(evt.Args)
+		b.WriteString(args)
 	}
 	if evt.FilePath != "" {
 		b.WriteString(" file=")
@@ -832,7 +844,7 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 	set("uid", strconv.FormatUint(uint64(evt.UID), 10))
 	set("comm", evt.Comm)
 	set("exe", evt.Exe)
-	set("args", evt.Args)
+	set("args", collectors.RedactProcessArgs(evt.Args))
 	set("container_id", evt.ContainerID)
 	set("dest_ip", evt.DestIP)
 	if evt.DestPort != 0 {

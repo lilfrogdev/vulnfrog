@@ -8,6 +8,7 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 
 - [Log storage and retention](#log-storage-and-retention)
 - [Configuration reference](#configuration-reference)
+- [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
 - [Declarative IaC](#declarative-iac)
 - [Alerts and agent wakeups](#alerts-and-agent-wakeups)
@@ -172,8 +173,8 @@ agent:
 ### Server keys
 
 `listen_addr`, `base_url`, `db_path`, `session_secret`, `admin_email`,
-`admin_password`, `demo`, `cookie_secure`, `enable_osv`, `offline_bundle_path`,
-`agent_download_url`, `agent_binary_dir`, `airgap_mode`,
+`admin_password`, `demo`, `allow_http_bootstrap`, `cookie_secure`, `enable_osv`,
+`offline_bundle_path`, `agent_download_url`, `agent_binary_dir`, `airgap_mode`,
 `advisory_refresh_interval`, `epss_spike_threshold`, `log_store`, `rate_limit`,
 `tls`, `oidc`, and the top-level `declarative` block.
 
@@ -255,19 +256,20 @@ into four concurrent batches to bound latency on large package sets.
 
 `server_url`, `agent_token`, `enrollment_token`, `interval`, `inventory_interval`,
 `heartbeat`, `tls_paths`, `tls_endpoints`, `docker_socket`, `tags`,
-`insecure_skip_tls`, `fim_paths`, `canary_paths`, `logs_enabled`, `logs_interval`,
-`log_cursor_file`, `ebpf_enabled`, `runtime_interval`.
+`retain_process_args`, `insecure_skip_tls`, `fim_paths`, `canary_paths`,
+`logs_enabled`, `logs_interval`, `log_cursor_file`, `ebpf_enabled`,
+`runtime_interval`.
 
 ### Environment variables
 
 | Component | Variables |
 | --- | --- |
-| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
+| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
 | CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
-| Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
+| Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### FIM, log shipping, and runtime detection
 
@@ -279,6 +281,7 @@ agent:
   fim_paths:
     - "/var/www/**/*"
     - "/etc/nginx/**/*.conf"
+  retain_process_args: false  # default: keep argv[0] only and strip the rest
   logs_enabled: false        # opt-in log shipping
   logs_interval: 60s
   # log_cursor_file: "/var/lib/vulnfrog-agent/logs.cursor.json"
@@ -289,6 +292,12 @@ agent:
 Enable log shipping with `logs_enabled: true`, `VULNFROG_ENABLE_LOGS=true`, or
 `vulnfrog-agent run --enable-logs`. The cursor file persists inode and offset state
 so restarts and log rotation do not replay or skip events.
+
+Process inventory strips raw arguments by default: snapshots retain PID, PPID,
+user, `comm`, `argv[0]`, and network/listening context, not the rest of the command
+line. Opt in with `--retain-process-args`, `retain_process_args: true`, or
+`VULNFROG_RETAIN_PROCESS_ARGS=true`; retained arguments still pass through the
+shared secret scrubber.
 
 Enable runtime detection with `ebpf_enabled: true`, `VULNFROG_ENABLE_EBPF=true`, or
 `--enable-ebpf`; granting the kernel capabilities requires the eBPF systemd drop-in
@@ -302,6 +311,97 @@ curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-serv
 curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, tls_mode, log_driver, log_retention_days
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
+```
+
+## Security hardening defaults (v0.12.1)
+
+### HTTP bootstrap is closed by default
+
+`POST /api/v1/auth/setup` returns `403 Forbidden` unless HTTP bootstrap is
+explicitly enabled. Use the local CLI for first-run setup:
+
+```bash
+vulnfrog server init --config /etc/vulnfrog/server.yaml --email ops@example.com
+```
+
+To enable the endpoint for a controlled deployment workflow, set
+`server.allow_http_bootstrap: true`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP=true`, or
+`--allow-http-bootstrap=true` (`--allow-http-bootstrap=false` is the default).
+Leave it `false` in production. The
+`GET /api/v1/auth/status` response exposes `initialized`, `needs_setup`, and
+`http_bootstrap_enabled` so provisioning automation can check state without
+probing the setup endpoint. Initial admin bootstrap itself is atomic: the admin,
+built-in system roles, and `owner` membership are committed in one SQLite
+transaction, and a non-demo server exits non-zero if a configured admin bootstrap
+fails for a real reason.
+
+### Process arguments and outbound secret scrubbing
+
+Routine process inventory keeps executable-level context only by default: PID,
+PPID, user, `comm`, `argv[0]`, and listening/network information. Raw command
+arguments are dropped before the snapshot leaves the host. Restore scrubbed
+arguments only when the visibility is required:
+
+```yaml
+agent:
+  retain_process_args: true
+```
+
+```bash
+vulnfrog-agent run --retain-process-args
+export VULNFROG_RETAIN_PROCESS_ARGS=true
+```
+
+Retained arguments still pass through the shared pure-Go scrubber, which removes
+sensitive CLI flags (`--password`, `-p`, `--token`, `--secret`, `--api-key`,
+`--key`, `--auth`, `--header`, and variants), secret `KEY=VALUE` environment
+assignments, URL credentials and sensitive query parameters, HTTP
+`Authorization` / `Bearer` / `Basic` headers, known token prefixes (`vf_`,
+`vfk_`, `vfa_`, `vfo_`, `ghp_`, `github_pat_`, `sk-`, `AKIA`, `xoxb-`, JWTs), and
+PEM blocks. Runtime detection evaluates behavioral and signature rules against
+raw arguments in memory first, then redacts retained runtime events, log-store
+records, findings, and outbound alert/wakeup payloads. Opting into argument
+retention never disables scrubbing.
+
+### HMAC secret minimums
+
+Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`) panics on HMAC keys shorter than
+112 bits, so Vulnfrog enforces a centralized **16-byte (128-bit) minimum** and
+recommends 32+ bytes. The rule applies to:
+
+- `server.session_secret` on non-demo startup and to any explicitly supplied demo
+  secret;
+- a webhook alert channel `secret` when non-empty;
+- an agent wakeup `secret` or `webhook_secret` when non-empty.
+
+REST returns `400 Bad Request`, MCP returns a JSON-RPC tool error, and startup
+or declarative reconciliation returns a validation error for short values;
+delivery paths also re-check before signing so a legacy short secret stored
+before the upgrade is rejected instead of panicking in strict FIPS mode. `openssl rand -hex 32` produces a 32-byte value (64 hex characters).
+
+### Demo mode defaults
+
+`vulnfrog serve --demo` binds `127.0.0.1:8080` by default when `--listen` /
+`VULNFROG_LISTEN_ADDR` is not explicitly set. Binding demo mode to a non-loopback
+interface requires an explicit listen address and prints a loud stderr warning.
+The static `vulnfrog-demo` password and static demo session secret are gone: each
+fresh demo run generates an ephemeral random admin password (printed in the local
+startup banner) and an ephemeral 32-byte session secret. Treat the banner as a
+local secret and do not expose a demo server publicly.
+
+### Agent upgrade digest guard
+
+`vulnfrog-agent upgrade` requires an explicit `--sha256` digest when
+`--insecure` skips TLS verification, and when downloading over non-loopback
+plaintext `http://`. `SHA256SUMS` is never auto-trusted over unverified transport;
+checksum, binary-magic, and atomic-replace checks still run after the digest is
+pinned.
+
+```bash
+sudo vulnfrog-agent upgrade --version latest
+sudo vulnfrog-agent upgrade --version latest --download-url http://mirror.internal/vulnfrog-agent \
+  --sha256 <64-hex-digest>
+sudo vulnfrog-agent upgrade --version latest --insecure --sha256 <64-hex-digest>
 ```
 
 ## Strict FIPS runtime mode
@@ -320,7 +420,9 @@ Run agents and the server with the same discipline in regulated environments, an
 record the health response as build evidence. Under `GODEBUG=fips140=only`, OIDC
 rejects `EdDSA`/Ed25519 ID tokens and keys while retaining the approved RSA and
 ECDSA families, so an SSO deployment inherits the same fail-closed crypto policy as
-the rest of the server.
+the rest of the server. Strict mode also panics on HMAC keys below 112 bits, which
+is why `session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret`
+must be at least 16 bytes (32+ recommended).
 
 ## Declarative IaC
 
@@ -411,7 +513,9 @@ vulnfrog alert delete <channel-id>
 The same channels are available over MCP (`list_alert_channels`,
 `upsert_alert_channel`) and REST (`/api/v1/alert-channels`). Secrets such as
 `routing_key`, bot tokens, webhook URLs, and SMTP passwords are masked on every read
-and preserved when you re-submit the masked value.
+and preserved when you re-submit the masked value. A webhook channel `secret` used
+for HMAC signing must be at least 16 bytes when set, and delivery refuses a
+legacy short secret.
 
 ### External agent wakeups
 
@@ -435,6 +539,9 @@ incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
   agent can immediately call `list_hosts`, `get_host_detail`, `list_findings`, and
   the other read tools, but cannot suppress findings, change policy, or cross into
   another workspace. Tokens expire in 15 minutes.
+- **HMAC signing secrets** (`secret` or `webhook_secret`) must be at least 16 bytes
+  when set. The dispatcher re-validates before signing, so a short legacy secret
+  causes a clear configuration/delivery error rather than a FIPS panic.
 - **No LLM keys in the server.** OpenClaw receives `message`, `agentId`,
   `wakeMode`, and `deliver`; Hermes and generic webhooks receive the structured
   incident payload with `mcp.url`, `mcp.token`, and `mcp.token_expires_at`.
@@ -486,7 +593,7 @@ Alert, wakeup, and pairing endpoints over the authenticated REST API:
 | `/api/v1/alert-channels/{id}/test` | `POST` | Send a test notification |
 | `/api/v1/alert-events` | `GET` | Alert delivery history |
 | `/api/v1/wakeups` | `GET`, `POST` | List or upsert OpenClaw, Hermes, and agent-webhook wakeups |
-| `/api/v1/wakeups/{id}` | `PUT`, `DELETE` | Update or delete a wakeup |
+| `/api/v1/wakeups/{id}` | `PUT`, `PATCH`, `DELETE` | Update or delete a wakeup |
 | `/api/v1/wakeups/{id}/test` | `POST` | Send a test wakeup (mints a read-only MCP token when configured) |
 | `/api/v1/wakeups/events` | `GET` | Wakeup delivery history (`sent`, `cooldown_skipped`, `once_skipped`, `rate_limited`, `failed`) |
 | `/api/v1/pairings` | `GET` | List pending/approved/rejected/consumed pairing requests |
@@ -594,6 +701,11 @@ telemetry and no hosted control plane: diagnostics are local unless you send the
 | --- | --- |
 | `401` from an MCP client | Point it at `https://<server>/mcp`; approve the OAuth consent or device code; host agent tokens are not valid for MCP |
 | `403` on password login | `disable_password_login: true`; use SSO, an API key, or headless `vulnfrog server auth approve` |
+| `403` on `POST /api/v1/auth/setup` | HTTP bootstrap is closed by default; run `vulnfrog server init`, or opt in with `allow_http_bootstrap` for a controlled workflow |
+| `400` for a secret value | HMAC secrets need at least 16 bytes; use `openssl rand -hex 32` for `session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret` |
+| Process arguments are missing from inventory | Expected: args are stripped by default; opt in with `--retain-process-args` / `retain_process_args` / `VULNFROG_RETAIN_PROCESS_ARGS` |
+| `upgrade: --insecure requires --sha256` | Pin the digest explicitly when using `--insecure` or a non-loopback plaintext `http://` download |
+| Demo server reachable off-host | Demo binds `127.0.0.1:8080` by default; remove an explicit non-loopback `--listen` and treat the printed ephemeral password as local-only |
 | Pairing request expired | Codes last 15 minutes; rerun `vulnfrog-agent pair` and approve promptly |
 | Host offline after upgrade | fapolicyd may be blocking the new binary; `fapolicyd-cli --file add` then `--update` |
 | Host shows version drift | `vulnfrog hosts --filter drift`, then `vulnfrog-agent upgrade --version latest` |

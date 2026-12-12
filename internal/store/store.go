@@ -15,7 +15,30 @@ var (
 	ErrSystemRole    = errors.New("system role cannot be modified or deleted")
 	ErrLastOwner     = errors.New("cannot remove or demote the last workspace owner")
 	ErrLastWorkspace = errors.New("cannot delete the last remaining workspace")
+
+	ErrAlreadyInitialized     = errors.New("already initialized")
+	ErrOIDCUserNotProvisioned = errors.New("oidc user not provisioned")
+	ErrOIDCIdentityConflict   = errors.New("oidc identity conflict")
 )
+
+// OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
+type OIDCReconcileParams struct {
+	WorkspaceID   string
+	Issuer        string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	RoleName      string
+	AutoProvision bool
+	NewUserID     string
+	Now           time.Time
+}
+
+// OIDCReconcileResult reports the reconciled user and whether it was newly provisioned.
+type OIDCReconcileResult struct {
+	User        models.User
+	Provisioned bool
+}
 
 type FindingFilter struct {
 	HostID   string
@@ -48,6 +71,10 @@ type Store interface {
 	CreateUser(ctx context.Context, user models.User) error
 	GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error)
 	GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error)
+
+	// Initial admin bootstrap & OIDC reconciliation
+	BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error
+	ReconcileOIDCUser(ctx context.Context, params OIDCReconcileParams) (*OIDCReconcileResult, error)
 
 	// API Keys
 	CreateAPIKey(ctx context.Context, key models.APIKey) error

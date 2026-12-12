@@ -77,8 +77,14 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		checksums = appendURLPath(checksumBaseURL(*downloadURL, releaseBase, asset), "SHA256SUMS")
 	}
 
+	expected := strings.ToLower(strings.TrimSpace(*explicitSHA))
+	if *insecure && expected == "" {
+		fmt.Fprintln(stderr, "upgrade: --insecure requires --sha256; refusing to auto-trust SHA256SUMS fetched over an unverified TLS connection")
+		return 1
+	}
+
 	ctx := context.Background()
-	allowPlainHTTP := strings.TrimSpace(*explicitSHA) != ""
+	allowPlainHTTP := expected != ""
 	client := upgradeHTTPClient(*insecure, allowPlainHTTP)
 
 	if err := validateUpgradeURL(assetURL, allowPlainHTTP); err != nil {
@@ -86,7 +92,6 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	expected := strings.ToLower(strings.TrimSpace(*explicitSHA))
 	if expected == "" {
 		if err := validateUpgradeURL(checksums, allowPlainHTTP); err != nil {
 			fmt.Fprintf(stderr, "upgrade: %v\n", err)
@@ -108,7 +113,7 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath))
+	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
 	if err != nil {
 		fmt.Fprintf(stderr, "upgrade: %v\n", err)
 		return 1
@@ -253,7 +258,8 @@ func validateUpgradeURL(raw string, allowPlainHTTP bool) error {
 }
 
 func fetchChecksums(ctx context.Context, client *http.Client, sourceURL string) ([]byte, error) {
-	if err := validateUpgradeURL(sourceURL, true); err != nil {
+	// Checksum files are only trusted over verified TLS or loopback plaintext.
+	if err := validateUpgradeURL(sourceURL, false); err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
@@ -341,8 +347,8 @@ func isMachOMagic(magic [4]byte) bool {
 	return false
 }
 
-func downloadAgentBinary(ctx context.Context, client *http.Client, sourceURL, dir string) (tmpPath, digest string, size int64, err error) {
-	if err := validateUpgradeURL(sourceURL, true); err != nil {
+func downloadAgentBinary(ctx context.Context, client *http.Client, sourceURL, dir string, allowPlainHTTP bool) (tmpPath, digest string, size int64, err error) {
+	if err := validateUpgradeURL(sourceURL, allowPlainHTTP); err != nil {
 		return "", "", 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)

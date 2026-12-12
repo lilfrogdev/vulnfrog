@@ -685,26 +685,31 @@ func TestValidateServeStartup(t *testing.T) {
 	}{
 		{
 			name: "placeholder base url warns",
-			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "https://vulnfrog.example.com", ListenAddr: "127.0.0.1:8080"},
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "https://vulnfrog.example.com", ListenAddr: "127.0.0.1:8080"},
 			want: []string{"vulnfrog.example.com"},
 		},
 		{
 			name: "loopback base url with all-interface listen warns",
-			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: ":8080"},
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: ":8080"},
 			want: []string{"loopback"},
 		},
 		{
 			name: "loopback base url with 0.0.0.0 listen warns",
-			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: "0.0.0.0:8080"},
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: "0.0.0.0:8080"},
 			want: []string{"loopback"},
 		},
 		{
 			name: "loopback base url with loopback listen is quiet",
-			cfg:  config.HubConfig{SessionSecret: "secret", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
 		},
 		{
 			name: "demo mode skips secret requirement",
 			cfg:  config.HubConfig{Demo: true, BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+		{
+			name: "allow http bootstrap over plaintext non-loopback warns",
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: ":8080", AllowHTTPBootstrap: true},
+			want: []string{"allow_http_bootstrap"},
 		},
 	}
 	for _, tc := range cases {
@@ -725,6 +730,123 @@ func TestValidateServeStartup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.HubConfig
+	}{
+		{
+			name: "non-demo",
+			cfg:  config.HubConfig{SessionSecret: "short", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+		{
+			name: "explicit demo secret",
+			cfg:  config.HubConfig{Demo: true, SessionSecret: "short", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+		{
+			name: "whitespace-only demo secret",
+			cfg:  config.HubConfig{Demo: true, SessionSecret: "   ", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			err := validateServeStartup(&tc.cfg, &stderr)
+			if err == nil {
+				t.Fatal("validateServeStartup accepted a 5-byte session_secret")
+			}
+			for _, want := range []string{"16 bytes", "128 bits"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error missing %q: %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyDemoDefaultsBindsLoopback(t *testing.T) {
+	defaults := config.DefaultHubConfig()
+
+	cfg := defaults
+	cfg.Demo = true
+	applyDemoDefaults(&cfg, false)
+	if cfg.ListenAddr != "127.0.0.1:8080" {
+		t.Fatalf("listen addr = %q, want 127.0.0.1:8080", cfg.ListenAddr)
+	}
+	if cfg.BaseURL != "http://127.0.0.1:8080" {
+		t.Fatalf("base url = %q, want http://127.0.0.1:8080", cfg.BaseURL)
+	}
+
+	explicitDefault := defaults
+	explicitDefault.Demo = true
+	applyDemoDefaults(&explicitDefault, true)
+	if explicitDefault.ListenAddr != defaults.ListenAddr {
+		t.Fatalf("explicit default listen addr = %q, want preserved %q", explicitDefault.ListenAddr, defaults.ListenAddr)
+	}
+
+	explicitCustom := defaults
+	explicitCustom.Demo = true
+	explicitCustom.ListenAddr = ":9090"
+	applyDemoDefaults(&explicitCustom, true)
+	if explicitCustom.ListenAddr != ":9090" {
+		t.Fatalf("custom listen addr = %q, want :9090", explicitCustom.ListenAddr)
+	}
+
+	nonDemo := defaults
+	applyDemoDefaults(&nonDemo, false)
+	if nonDemo.ListenAddr != defaults.ListenAddr {
+		t.Fatalf("non-demo listen addr = %q, want %q", nonDemo.ListenAddr, defaults.ListenAddr)
+	}
+}
+
+func TestValidateServeStartupWarnsOnNonLoopbackDemo(t *testing.T) {
+	for _, listen := range []string{":8080", "0.0.0.0:8080"} {
+		t.Run(listen, func(t *testing.T) {
+			cfg := config.HubConfig{Demo: true, BaseURL: "http://127.0.0.1:8080", ListenAddr: listen}
+			var stderr bytes.Buffer
+			if err := validateServeStartup(&cfg, &stderr); err != nil {
+				t.Fatalf("validateServeStartup error: %v", err)
+			}
+			if !strings.Contains(stderr.String(), "non-loopback") || !strings.Contains(stderr.String(), listen) {
+				t.Fatalf("demo warning missing for %q:\n%s", listen, stderr.String())
+			}
+		})
+	}
+}
+
+func TestBootstrapConfiguredAdmin(t *testing.T) {
+	clearHubEnv(t)
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
+	ctx := context.Background()
+
+	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "s3cret-value"); err != nil {
+		t.Fatalf("first bootstrap: %v", err)
+	}
+	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "s3cret-value"); err != nil {
+		t.Fatalf("idempotent bootstrap: %v", err)
+	}
+
+	if err := bootstrapConfiguredAdmin(ctx, authenticator, "not-an-email", "s3cret-value"); err == nil {
+		t.Fatal("accepted an invalid admin email")
+	}
+	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "short"); err == nil {
+		t.Fatal("accepted a weak admin password")
+	}
+	for _, creds := range [][2]string{{"admin@example.com", ""}, {"", "s3cret-value"}} {
+		if err := bootstrapConfiguredAdmin(ctx, authenticator, creds[0], creds[1]); err == nil {
+			t.Fatalf("accepted partial credentials email=%q password=%q", creds[0], creds[1])
+		}
+	}
+	if err := bootstrapConfiguredAdmin(ctx, authenticator, "  ", ""); err != nil {
+		t.Fatalf("empty credentials should be a no-op: %v", err)
 	}
 }
 

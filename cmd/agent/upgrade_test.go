@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -383,4 +385,134 @@ func TestUpgradeQueryStringDirectURL(t *testing.T) {
 		t.Fatalf("target bytes = %d, want %d", len(got), len(binary))
 	}
 	assertNoUpgradeTempFiles(t, dir)
+}
+
+func newUpgradeTLSServer(t *testing.T, asset string, binary, sums []byte, hits *int32) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(hits, 1)
+		_, _ = w.Write(binary)
+	})
+	mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(hits, 1)
+		_, _ = w.Write(sums)
+	})
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestUpgradeInsecureWithoutSHA256FailsClosed(t *testing.T) {
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	var hits int32
+	srv := newUpgradeTLSServer(t, asset, binary, upgradeTestSums(asset, binary), &hits)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "vulnfrog-agent")
+	original := []byte("old binary")
+	if err := os.WriteFile(target, original, 0o755); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runUpgrade([]string{"--insecure", "--download-url", srv.URL, "--target", target}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("runUpgrade accepted --insecure without --sha256")
+	}
+	if !strings.Contains(stderr.String(), "--sha256") {
+		t.Fatalf("stderr = %q, want a --sha256 requirement", stderr.String())
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("made %d network requests before failing closed", got)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("target modified on fail-closed path: %q", got)
+	}
+	assertNoUpgradeTempFiles(t, dir)
+}
+
+func TestUpgradeInsecureWithExplicitSHA256Succeeds(t *testing.T) {
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	var hits int32
+	srv := newUpgradeTLSServer(t, asset, binary, nil, &hits)
+	sum := sha256.Sum256(binary)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "vulnfrog-agent")
+	if err := os.WriteFile(target, []byte("old binary"), 0o755); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runUpgrade([]string{
+		"--insecure",
+		"--download-url", srv.URL,
+		"--target", target,
+		"--sha256", fmt.Sprintf("%x", sum),
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !bytes.Equal(got, binary) {
+		t.Fatalf("target bytes = %d, want %d", len(got), len(binary))
+	}
+	if got := atomic.LoadInt32(&hits); got == 0 {
+		t.Fatal("expected the binary to be downloaded")
+	}
+	assertNoUpgradeTempFiles(t, dir)
+}
+
+func TestUpgradeInsecureWrongSHA256LeavesTargetUntouched(t *testing.T) {
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	var hits int32
+	srv := newUpgradeTLSServer(t, asset, binary, nil, &hits)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "vulnfrog-agent")
+	original := []byte("old binary")
+	if err := os.WriteFile(target, original, 0o755); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runUpgrade([]string{
+		"--insecure",
+		"--download-url", srv.URL,
+		"--target", target,
+		"--sha256", strings.Repeat("0", 64),
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("runUpgrade succeeded with a wrong --sha256")
+	}
+	if !strings.Contains(stderr.String(), "checksum mismatch") {
+		t.Fatalf("stderr = %q, want checksum mismatch", stderr.String())
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("target modified on mismatch: %q", got)
+	}
+	assertNoUpgradeTempFiles(t, dir)
+}
+
+func TestFetchChecksumsRejectsNonLoopbackPlaintextHTTP(t *testing.T) {
+	if _, err := fetchChecksums(context.Background(), http.DefaultClient, "http://updates.example.com/SHA256SUMS"); err == nil {
+		t.Fatal("fetchChecksums accepted a non-loopback plaintext http URL")
+	} else if !strings.Contains(err.Error(), "plaintext http") {
+		t.Fatalf("error = %v, want plaintext http rejection", err)
+	}
 }

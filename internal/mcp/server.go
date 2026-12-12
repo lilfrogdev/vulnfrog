@@ -803,47 +803,57 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		return nil, err
 	}
 
+	proj := auth.HostDetailProjectionFor(p)
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID)
 	if err != nil {
 		return nil, notFoundError(err, "host", args.HostID)
 	}
+	result := map[string]any{"host": host}
 
-	snapshots, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, args.HostID, 2)
-	if err != nil {
-		return nil, err
-	}
 	var latest, previous *models.Snapshot
-	if len(snapshots) > 0 {
-		latest = &snapshots[0]
-	}
-	if len(snapshots) > 1 {
-		previous = &snapshots[1]
-	}
-
-	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: args.HostID})
-	if err != nil {
-		return nil, err
-	}
-	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
-
-	surface := make([]models.AttackSurfaceEntry, 0)
-	if latest != nil {
-		surface = analyzer.ComputeAttackSurface(*host, *latest, findings)
+	if proj.CanReadSnapshot {
+		snapshots, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, args.HostID, 2)
+		if err != nil {
+			return nil, err
+		}
+		if len(snapshots) > 0 {
+			latest = auth.ProjectSnapshot(&snapshots[0], proj)
+		}
+		if len(snapshots) > 1 {
+			previous = auth.ProjectSnapshot(&snapshots[1], proj)
+		}
+		result["latest_snapshot"] = latest
+		result["previous_snapshot"] = previous
 	}
 
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, 50)
-	if err != nil {
-		return nil, err
+	var findings []models.Finding
+	if proj.CanReadFindings {
+		all, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: args.HostID})
+		if err != nil {
+			return nil, err
+		}
+		findings = auth.FilterFindings(all, proj)
+		analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
+		result["findings"] = findings
 	}
 
-	return map[string]any{
-		"host":              host,
-		"latest_snapshot":   latest,
-		"previous_snapshot": previous,
-		"findings":          findings,
-		"attack_surface":    surface,
-		"drift":             drift,
-	}, nil
+	if proj.CanReadAttackSurface {
+		surface := make([]models.AttackSurfaceEntry, 0)
+		if latest != nil {
+			surface = analyzer.ComputeAttackSurface(*host, *latest, findings)
+		}
+		result["attack_surface"] = surface
+	}
+
+	if proj.CanReadDrift {
+		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, args.HostID, 50)
+		if err != nil {
+			return nil, err
+		}
+		result["drift"] = auth.FilterDrift(drift, proj)
+	}
+
+	return result, nil
 }
 
 func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -877,6 +887,11 @@ func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw js
 		hosts = []models.Host{*host}
 	}
 
+	proj := auth.HostDetailProjectionFor(p)
+	if !proj.CanReadSnapshot {
+		return map[string]any{"entries": []models.AttackSurfaceEntry{}}, nil
+	}
+
 	entries := make([]models.AttackSurfaceEntry, 0)
 	for _, host := range hosts {
 		snapshot, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
@@ -890,7 +905,7 @@ func (s *Server) getAttackSurface(ctx context.Context, p *auth.Principal, raw js
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snapshot, findings) {
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snapshot, auth.FilterFindings(findings, proj)) {
 			if severity != "" && entry.ExposureRisk != severity {
 				continue
 			}
@@ -1909,6 +1924,10 @@ func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.R
 	if _, err := s.store.GetHost(ctx, p.WorkspaceID, args.HostID); err != nil {
 		return nil, notFoundError(err, "host", args.HostID)
 	}
+	proj := auth.HostDetailProjectionFor(p)
+	if !proj.CanReadDrift {
+		return map[string]any{"drift": []models.DriftEvent{}}, nil
+	}
 	limit := args.Limit
 	if limit <= 0 {
 		limit = 50
@@ -1918,7 +1937,7 @@ func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.R
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"drift": drift}, nil
+	return map[string]any{"drift": auth.FilterDrift(drift, proj)}, nil
 }
 
 func (s *Server) listAlertChannels(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2179,6 +2198,7 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
+	proj := auth.HostDetailProjectionFor(p)
 
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
@@ -2194,17 +2214,21 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 		hosts = filtered
 	}
 
-	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: args.Tags})
-	if err != nil {
-		return nil, err
-	}
-
 	overview := models.FleetOverview{
 		HostCount:        len(hosts),
 		Hosts:            hosts,
-		FindingCounts:    analyzer.CountOpenFindings(open),
+		FindingCounts:    models.SeverityCounts{},
 		TopToxicFindings: []models.Finding{},
 		RecentDrift:      []models.DriftEvent{},
+	}
+	var open []models.Finding
+	if proj.CanReadFindings {
+		all, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: args.Tags})
+		if err != nil {
+			return nil, err
+		}
+		open = auth.FilterFindings(all, proj)
+		overview.FindingCounts = analyzer.CountOpenFindings(open)
 	}
 	if s.analysisPending != nil {
 		hostIDs := make([]string, len(hosts))
@@ -2246,68 +2270,74 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 		overview.PostureScore = scoreTotal / scoredHosts
 	}
 
-	top := make([]models.Finding, 0)
-	for _, finding := range open {
-		if finding.Category == models.CategoryToxicCombo {
-			overview.ToxicComboCount++
+	if proj.CanReadFindings {
+		top := make([]models.Finding, 0)
+		for _, finding := range open {
+			if finding.Category == models.CategoryToxicCombo {
+				overview.ToxicComboCount++
+			}
+			if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
+				top = append(top, finding)
+			}
 		}
-		if finding.Category == models.CategoryToxicCombo || models.SeverityRank(finding.Severity) >= models.SeverityRank(models.SeverityHigh) {
-			top = append(top, finding)
+		sort.SliceStable(top, func(i, j int) bool {
+			leftToxic := top[i].Category == models.CategoryToxicCombo
+			rightToxic := top[j].Category == models.CategoryToxicCombo
+			if leftToxic != rightToxic {
+				return leftToxic
+			}
+			left := models.SeverityRank(top[i].Severity)
+			right := models.SeverityRank(top[j].Severity)
+			if left != right {
+				return left > right
+			}
+			return top[i].LastSeenAt.After(top[j].LastSeenAt)
+		})
+		if len(top) > 8 {
+			top = top[:8]
 		}
+		analyzer.EnrichFindingsCompliance(top, time.Now().UTC(), s.isKEV)
+		overview.TopToxicFindings = top
 	}
-	sort.SliceStable(top, func(i, j int) bool {
-		leftToxic := top[i].Category == models.CategoryToxicCombo
-		rightToxic := top[j].Category == models.CategoryToxicCombo
-		if leftToxic != rightToxic {
-			return leftToxic
-		}
-		left := models.SeverityRank(top[i].Severity)
-		right := models.SeverityRank(top[j].Severity)
-		if left != right {
-			return left > right
-		}
-		return top[i].LastSeenAt.After(top[j].LastSeenAt)
-	})
-	if len(top) > 8 {
-		top = top[:8]
-	}
-	analyzer.EnrichFindingsCompliance(top, time.Now().UTC(), s.isKEV)
-	overview.TopToxicFindings = top
 
-	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
+	if proj.CanReadSnapshot {
+		for _, host := range hosts {
+			snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
+				if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
+					overview.ExposedPortCount++
+				}
+			}
 		}
+	}
+
+	if proj.CanReadDrift {
+		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
-			if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
-				overview.ExposedPortCount++
+		if len(args.Tags) > 0 {
+			allowed := make(map[string]struct{}, len(hosts))
+			for _, host := range hosts {
+				allowed[host.ID] = struct{}{}
 			}
-		}
-	}
-
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
-	if err != nil {
-		return nil, err
-	}
-	if len(args.Tags) > 0 {
-		allowed := make(map[string]struct{}, len(hosts))
-		for _, host := range hosts {
-			allowed[host.ID] = struct{}{}
-		}
-		scoped := make([]models.DriftEvent, 0, len(drift))
-		for _, event := range drift {
-			if _, ok := allowed[event.HostID]; ok {
-				scoped = append(scoped, event)
+			scoped := make([]models.DriftEvent, 0, len(drift))
+			for _, event := range drift {
+				if _, ok := allowed[event.HostID]; ok {
+					scoped = append(scoped, event)
+				}
 			}
+			drift = scoped
 		}
-		drift = scoped
-	}
-	if drift != nil {
-		overview.RecentDrift = drift
+		if drift != nil {
+			overview.RecentDrift = drift
+		}
 	}
 	return overview, nil
 }

@@ -3988,3 +3988,268 @@ func TestExplainHostRiskRuntimeWindow(t *testing.T) {
 		t.Errorf("stale attack_paths = %d, want 0 outside the 24h window", len(paths))
 	}
 }
+
+// countingStore records host-detail data access so tests can assert projections skip queries.
+type countingStore struct {
+	store.Store
+	snapshots int
+	findings  int
+	drift     int
+}
+
+func (c *countingStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error) {
+	c.snapshots++
+	return c.Store.ListHostSnapshots(ctx, workspaceID, hostID, limit)
+}
+
+func (c *countingStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
+	c.findings++
+	return c.Store.ListFindings(ctx, workspaceID, filter)
+}
+
+func (c *countingStore) ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error) {
+	c.drift++
+	return c.Store.ListDriftEvents(ctx, workspaceID, hostID, limit)
+}
+
+func newProjectionTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth, *countingStore) {
+	t.Helper()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	counting := &countingStore{Store: st}
+	s := NewServer(Options{
+		Store:   counting,
+		Auth:    a,
+		BaseURL: "https://vulnfrog.test",
+	})
+	return s, st, a, counting
+}
+
+func seedProjectionHost(t *testing.T, st store.Store) models.Host {
+	t.Helper()
+	ctx := context.Background()
+	workspaceID := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Second)
+
+	host := models.Host{
+		ID:              "hst_proj",
+		WorkspaceID:     workspaceID,
+		Hostname:        "proj-1",
+		Status:          models.HostStatusOnline,
+		LastHeartbeatAt: now,
+		CreatedAt:       now,
+	}
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("seed projection host: %v", err)
+	}
+
+	snap := models.Snapshot{
+		ID:          "snap_proj",
+		WorkspaceID: workspaceID,
+		HostID:      host.ID,
+		CollectedAt: now,
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: host.Hostname, OS: "linux", Distro: "Ubuntu"},
+			Ports: []models.ListeningSocket{{
+				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", User: "root", Public: true,
+			}},
+			Firewall:      models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+			Compliance:    &models.CompliancePosture{FIPSEnabled: true, MACFramework: "apparmor"},
+			FIM:           []models.FIMEntry{{Path: "/etc/passwd", SHA256: "deadbeef", Exists: true}},
+			RuntimeSensor: &models.RuntimeSensorStatus{Enabled: true, Active: true, Mode: "detect"},
+		},
+	}
+	if err := st.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatalf("seed projection snapshot: %v", err)
+	}
+
+	findings := []models.Finding{
+		{
+			ID: "fnd_proj_exposure", Fingerprint: "fp-proj-exposure", RuleID: analyzer.RuleExposureSensitive,
+			Category: models.CategoryExposure, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "SSH exposed", Description: "SSH is publicly reachable.", Remediation: "Restrict SSH.",
+		},
+		{
+			ID: "fnd_proj_compliance", Fingerprint: "fp-proj-compliance", RuleID: "compliance.auditd",
+			Category: models.CategoryCompliance, Severity: models.SeverityMedium, Status: models.FindingStatusOpen,
+			Title: "Auditd inactive", Description: "auditd is not running.", Remediation: "Enable auditd.",
+		},
+		{
+			ID: "fnd_proj_fim", Fingerprint: "fp-proj-fim", RuleID: "fim.passwd",
+			Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Password file changed", Description: "/etc/passwd changed.", Remediation: "Review the change.",
+		},
+		{
+			ID: "fnd_proj_runtime", Fingerprint: "fp-proj-runtime", RuleID: "runtime.exec",
+			Category: models.CategoryRuntime, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Title: "Suspicious process", Description: "Unexpected shell spawned.", Remediation: "Investigate the process.",
+		},
+	}
+	if _, err := st.ReplaceHostFindings(ctx, workspaceID, host.ID, findings, now); err != nil {
+		t.Fatalf("seed projection findings: %v", err)
+	}
+	return host
+}
+
+func TestGetHostDetailOmitsUnpermittedData(t *testing.T) {
+	s, st, a, counting := newProjectionTestServer(t)
+	host, _ := seedHost(t, st)
+
+	assertHostOnly := func(token, label string) {
+		t.Helper()
+		*counting = countingStore{Store: st}
+		result, text, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID})
+		if isErr {
+			t.Fatalf("%s get_host_detail error: %s", label, text)
+		}
+		if len(result) != 1 {
+			t.Errorf("%s result keys = %v, want only host", label, result)
+		}
+		if got := asMap(t, result["host"])["id"]; got != host.ID {
+			t.Errorf("%s host id = %v, want %s", label, got, host.ID)
+		}
+		for _, key := range []string{"latest_snapshot", "previous_snapshot", "findings", "attack_surface", "drift"} {
+			if _, ok := result[key]; ok {
+				t.Errorf("%s result leaked %q", label, key)
+			}
+		}
+		if counting.snapshots != 0 || counting.findings != 0 || counting.drift != 0 {
+			t.Errorf("%s queried snapshots=%d findings=%d drift=%d, want 0", label, counting.snapshots, counting.findings, counting.drift)
+		}
+	}
+
+	assertHostOnly(createKey(t, a, "hosts-reader", models.PermHostsRead), "hosts:read key")
+
+	createWorkspaceUser(t, st, "usr_projector", models.DefaultWorkspaceID, "projector@example.com", models.SystemRoleViewer)
+	addWorkspaceMember(t, st, models.DefaultWorkspaceID, "usr_projector", models.SystemRoleViewer)
+	downscoped := createOAuthToken(t, st, a, "usr_projector", models.DefaultWorkspaceID, []string{models.PermHostsRead})
+	assertHostOnly(downscoped, "downscoped oauth")
+
+	*counting = countingStore{Store: st}
+	driftRes, driftText, driftErr := callTool(t, s, downscoped, "get_host_drift", map[string]any{"host_id": host.ID})
+	if driftErr {
+		t.Fatalf("get_host_drift error: %s", driftText)
+	}
+	if len(asSlice(t, driftRes["drift"])) != 0 {
+		t.Errorf("get_host_drift leaked events to hosts:read token: %v", driftRes)
+	}
+	surfRes, surfText, surfErr := callTool(t, s, downscoped, "get_attack_surface", map[string]any{"host_id": host.ID})
+	if surfErr {
+		t.Fatalf("get_attack_surface error: %s", surfText)
+	}
+	if len(asSlice(t, surfRes["entries"])) != 0 {
+		t.Errorf("get_attack_surface leaked entries to hosts:read token: %v", surfRes)
+	}
+	if counting.snapshots != 0 || counting.findings != 0 || counting.drift != 0 {
+		t.Errorf("sibling tools queried snapshots=%d findings=%d drift=%d, want 0", counting.snapshots, counting.findings, counting.drift)
+	}
+}
+
+func TestGetHostDetailProjectsSnapshotAndGeneralFindings(t *testing.T) {
+	s, st, a, _ := newProjectionTestServer(t)
+	host := seedProjectionHost(t, st)
+
+	token := createKey(t, a, "hosts-findings", models.PermHostsRead, models.PermFindingsRead)
+	result, text, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("get_host_detail error: %s", text)
+	}
+	for _, key := range []string{"host", "latest_snapshot", "previous_snapshot", "findings", "attack_surface", "drift"} {
+		if _, ok := result[key]; !ok {
+			t.Errorf("result missing %q", key)
+		}
+	}
+
+	facts := asMap(t, asMap(t, result["latest_snapshot"])["facts"])
+	for _, hidden := range []string{"compliance", "fim", "runtime_sensor"} {
+		if _, ok := facts[hidden]; ok {
+			t.Errorf("latest_snapshot leaked %q facts", hidden)
+		}
+	}
+	if _, ok := facts["ports"]; !ok {
+		t.Error("latest_snapshot is missing ports facts")
+	}
+
+	findings := asSlice(t, result["findings"])
+	if len(findings) != 1 || asMap(t, findings[0])["category"] != string(models.CategoryExposure) {
+		t.Errorf("findings = %v, want only the exposure finding", findings)
+	}
+}
+
+func TestGetHostDetailFullViewerReturnsAllCategories(t *testing.T) {
+	s, st, a, _ := newProjectionTestServer(t)
+	host := seedProjectionHost(t, st)
+
+	token := createKey(t, a, "viewer", auth.ScopeRead)
+	result, text, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("get_host_detail error: %s", text)
+	}
+	for _, key := range []string{"host", "latest_snapshot", "previous_snapshot", "findings", "attack_surface", "drift"} {
+		if _, ok := result[key]; !ok {
+			t.Errorf("result missing %q", key)
+		}
+	}
+
+	facts := asMap(t, asMap(t, result["latest_snapshot"])["facts"])
+	for _, want := range []string{"compliance", "fim", "runtime_sensor"} {
+		if _, ok := facts[want]; !ok {
+			t.Errorf("latest_snapshot missing %q facts", want)
+		}
+	}
+
+	got := map[string]bool{}
+	for _, raw := range asSlice(t, result["findings"]) {
+		got[asMap(t, raw)["category"].(string)] = true
+	}
+	for _, want := range []string{
+		string(models.CategoryExposure),
+		string(models.CategoryCompliance),
+		string(models.CategoryFIM),
+		string(models.CategoryRuntime),
+	} {
+		if !got[want] {
+			t.Errorf("findings missing category %q, got %v", want, got)
+		}
+	}
+}
+
+func TestUpsertRejectsShortHMACSecrets(t *testing.T) {
+	s, _, a := newTestServer(t)
+	writer := createKey(t, a, "alerts-writer", models.PermAlertsWrite)
+	strong := strings.Repeat("a", 16)
+
+	_, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"name": "Short webhook", "type": "webhook", "enabled": true,
+		"config": map[string]string{"url": "https://example.com/hook", "secret": "short"},
+	})
+	if !isErr || !strings.Contains(text, "at least 16 bytes") {
+		t.Errorf("short alert secret error = %q, isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"name": "Strong webhook", "type": "webhook", "enabled": true,
+		"config": map[string]string{"url": "https://example.com/hook", "secret": strong},
+	}); isErr {
+		t.Errorf("strong alert secret error: %s", text)
+	}
+
+	_, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name": "Short wakeup", "target_type": "agent_webhook",
+		"config": map[string]string{"url": "https://hooks.example.com/wake", "secret": "short"},
+	})
+	if !isErr || !strings.Contains(text, "at least 16 bytes") {
+		t.Errorf("short wakeup secret error = %q, isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name": "Strong wakeup", "target_type": "agent_webhook",
+		"config": map[string]string{"url": "https://hooks.example.com/wake", "secret": strong},
+	}); isErr {
+		t.Errorf("strong wakeup secret error: %s", text)
+	}
+}

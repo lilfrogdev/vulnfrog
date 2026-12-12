@@ -1981,3 +1981,33 @@ func TestResolveAgentTokenRestoresPendingServerOverDefault(t *testing.T) {
 		t.Fatalf("pending file should remain after explicit server mismatch: %v", err)
 	}
 }
+
+func TestRunFlagRetainProcessArgs(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	rv.apply(fs, &cfg)
+	if cfg.RetainProcessArgs {
+		t.Error("RetainProcessArgs = true by default, want false")
+	}
+
+	fs2, rv2 := newRunFlagSet()
+	if err := fs2.Parse([]string{"--retain-process-args"}); err != nil {
+		t.Fatalf("parse opt-in flag: %v", err)
+	}
+	cfg2 := config.DefaultAgentConfig()
+	rv2.apply(fs2, &cfg2)
+	if !cfg2.RetainProcessArgs {
+		t.Error("RetainProcessArgs = false after --retain-process-args, want true")
+	}
+
+	fs3, sv3 := newScanFlagSet()
+	if err := fs3.Parse([]string{"--retain-process-args"}); err != nil {
+		t.Fatalf("parse scan opt-in flag: %v", err)
+	}
+	if !*sv3.retainArgs {
+		t.Error("scan retainArgs = false after --retain-process-args, want true")
+	}
+}

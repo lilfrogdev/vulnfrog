@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -119,6 +120,7 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 		RuleID:      "test-alert",
 		SentAt:      r.now(),
 	}
+	payload = scrubAlertPayload(payload)
 	event := models.AlertEvent{
 		ID:          id.New("alert"),
 		WorkspaceID: workspaceID,
@@ -136,7 +138,7 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 	}
 	if err != nil {
 		event.Status = "failed"
-		event.Error = err.Error()
+		event.Error = collectors.ScrubSecrets(err.Error())
 	} else {
 		event.Status = "sent"
 	}
@@ -145,6 +147,7 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 }
 
 func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host models.Host, payload AlertPayload, policy models.Policy) *models.AlertEvent {
+	payload = scrubAlertPayload(payload)
 	threshold := ch.MinSeverity
 	if threshold == "" {
 		switch {
@@ -181,10 +184,10 @@ func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host mode
 	n, err := r.notifierFor(ch)
 	if err != nil {
 		event.Status = "failed"
-		event.Error = err.Error()
+		event.Error = collectors.ScrubSecrets(err.Error())
 	} else if err := n.Notify(ctx, payload); err != nil {
 		event.Status = "failed"
-		event.Error = err.Error()
+		event.Error = collectors.ScrubSecrets(err.Error())
 	} else {
 		event.Status = "sent"
 	}
@@ -221,4 +224,20 @@ func joinURL(base, path string) string {
 		return ""
 	}
 	return strings.TrimRight(base, "/") + path
+}
+
+// scrubAlertPayload removes secret-like material from untrusted finding fields.
+func scrubAlertPayload(p AlertPayload) AlertPayload {
+	p.Title = collectors.ScrubSecrets(p.Title)
+	p.Description = collectors.ScrubSecrets(p.Description)
+	p.Remediation = collectors.ScrubSecrets(p.Remediation)
+	p.RemediationCmd = collectors.ScrubSecrets(p.RemediationCmd)
+	if p.ToxicFactors != nil {
+		factors := make([]string, len(p.ToxicFactors))
+		for i, factor := range p.ToxicFactors {
+			factors[i] = collectors.ScrubSecrets(factor)
+		}
+		p.ToxicFactors = factors
+	}
+	return p
 }

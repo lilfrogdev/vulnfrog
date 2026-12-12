@@ -292,15 +292,16 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 		EPSSBaseURL: fx.server.URL + "/epss",
 	})
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         analyzer.New(osvClient),
-		Triage:           triage,
-		Alerts:           alerts.NewRouter(st, nil),
-		Wakeups:          wakeups.NewDispatcher(st, a, nil),
-		BaseURL:          "http://hub.test",
-		DisableRateLimit: true,
-		OSVClient:        osvClient,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(osvClient),
+		Triage:             triage,
+		Alerts:             alerts.NewRouter(st, nil),
+		Wakeups:            wakeups.NewDispatcher(st, a, nil),
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		OSVClient:          osvClient,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -470,13 +471,14 @@ func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
 		OfflineOnly:  true,
 	})
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         analyzer.New(osvClient),
-		Triage:           triage,
-		DemoMode:         true,
-		DisableRateLimit: true,
-		OSVClient:        osvClient,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(osvClient),
+		Triage:             triage,
+		DemoMode:           true,
+		DisableRateLimit:   true,
+		OSVClient:          osvClient,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -866,15 +868,16 @@ func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T)
 	osvClient.SetOfflineBundle(bundle, true)
 	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{OfflineBundle: bundle, OfflineOnly: true})
 	srv := api.NewServer(api.Options{
-		Store:             st,
-		Auth:              authenticator,
-		Analyzer:          analyzer.New(osvClient),
-		Triage:            triage,
-		OSVClient:         osvClient,
-		DisableOSVNetwork: true,
-		OfflineBundlePath: bundlePath,
-		BaseURL:           "http://localhost",
-		DisableRateLimit:  true,
+		Store:              st,
+		Auth:               authenticator,
+		Analyzer:           analyzer.New(osvClient),
+		Triage:             triage,
+		OSVClient:          osvClient,
+		DisableOSVNetwork:  true,
+		OfflineBundlePath:  bundlePath,
+		BaseURL:            "http://localhost",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

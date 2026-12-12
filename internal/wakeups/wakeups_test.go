@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -1196,5 +1197,117 @@ func TestMergeMaskedWakeupConfigURLRoundTrip(t *testing.T) {
 	masked := MaskWakeupSecrets(models.AgentWakeup{Config: existing}).Config
 	if merged := MergeMaskedWakeupConfig(masked, existing); merged["url"] != existing["url"] {
 		t.Fatalf("url = %q, want original secret url preserved", merged["url"])
+	}
+}
+
+func TestValidateWakeupHMACSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		key     string
+		value   string
+		wantErr bool
+	}{
+		{"empty secret allowed", "secret", "", false},
+		{"16 byte secret accepted", "secret", strings.Repeat("a", 16), false},
+		{"32 byte webhook secret accepted", "webhook_secret", strings.Repeat("b", 32), false},
+		{"short secret rejected", "secret", "short", true},
+		{"15 byte webhook secret rejected", "webhook_secret", strings.Repeat("c", 15), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := models.AgentWakeup{
+				Name:       "gw",
+				TargetType: models.WakeupTargetHermes,
+				Config:     map[string]string{"url": "https://gw.example.com", tc.key: tc.value},
+			}
+			err := ValidateWakeup(&w)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateWakeup(%s=%q) = nil, want error", tc.key, tc.value)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateWakeup(%s=%q) = %v, want nil", tc.key, tc.value, err)
+			}
+		})
+	}
+}
+
+func TestDispatchRejectsLegacyShortHMACSecret(t *testing.T) {
+	for _, key := range []string{"secret", "webhook_secret"} {
+		t.Run(key, func(t *testing.T) {
+			srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+			w := baseWakeup(models.WakeupTargetHermes, srv.URL)
+			w.Config[key] = "short"
+			st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+
+			d := newTestDispatcher(st, nil, srv.Client())
+			events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+			if len(events) != 1 || events[0].Status != statusFailed {
+				t.Fatalf("events = %+v, want one failed delivery", events)
+			}
+			if events[0].Error == "" || !strings.Contains(events[0].Error, "16") {
+				t.Fatalf("error = %q, want FIPS HMAC length error", events[0].Error)
+			}
+			assertNoRequest(t, requests)
+		})
+	}
+}
+
+func TestDispatchScrubsOutboundSecretsPreservingMCPToken(t *testing.T) {
+	const minted = "vfo_intentional_token_12345"
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	minter := &fakeMinter{token: minted}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.IncludeMCPToken = true
+	w.Config["prompt_template"] = "desc: {{description}}\ntoken: {{mcp_token}}"
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.Title = "Leaked vf_leak123 in process args"
+	finding.Description = "curl --token ghp_abc1234567890 then Authorization: Bearer vf_leak123"
+	finding.Remediation = "unset MYSQL_PWD=topsecret"
+	finding.RemediationCmd = "mysql -e 'SELECT 1' MYSQL_PWD=topsecret"
+	finding.Evidence = map[string]any{"cmd": "MYSQL_PWD=topsecret"}
+
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{finding}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != statusSent {
+		t.Fatalf("events = %+v, want one sent delivery", events)
+	}
+
+	req := requireCaptured(t, requests)
+	body := string(req.body)
+	for _, leak := range []string{"ghp_abc1234567890", "MYSQL_PWD=topsecret", "vf_leak123", "topsecret"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("delivered payload leaked %q: %s", leak, body)
+		}
+	}
+
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if payload.MCP.Token != minted {
+		t.Fatalf("mcp.token = %q, want intentional token preserved", payload.MCP.Token)
+	}
+	if !strings.Contains(payload.Prompt, "token: "+minted) {
+		t.Fatalf("prompt lost intentional mcp token: %q", payload.Prompt)
+	}
+	if !strings.Contains(payload.Prompt, collectors.RedactedValue) {
+		t.Fatalf("prompt missing redaction: %q", payload.Prompt)
+	}
+	for _, leak := range []string{"ghp_abc1234567890", "vf_leak123"} {
+		if strings.Contains(payload.Prompt, leak) {
+			t.Fatalf("prompt leaked %q: %q", leak, payload.Prompt)
+		}
+	}
+	if strings.Contains(payload.Finding.Remediation, "topsecret") || strings.Contains(payload.Finding.RemediationCmd, "topsecret") {
+		t.Fatalf("finding payload leaked remediation secret: %+v", payload.Finding)
+	}
+
+	if strings.Contains(events[0].Title, "vf_leak123") {
+		t.Fatalf("wakeup event title leaked secret: %q", events[0].Title)
+	}
+	if !strings.Contains(events[0].Title, collectors.RedactedValue) {
+		t.Fatalf("wakeup event title not scrubbed: %q", events[0].Title)
 	}
 }

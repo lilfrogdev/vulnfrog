@@ -42,6 +42,7 @@ func newAdvisoryLoopServer(t *testing.T, baseURL string, client *http.Client, op
 	opts.BaseURL = "http://hub.test"
 	opts.DisableRateLimit = true
 	opts.OSVClient = osvClient
+	opts.AllowHTTPBootstrap = true
 	server := api.NewServer(opts)
 
 	ts := httptest.NewServer(server.Handler())

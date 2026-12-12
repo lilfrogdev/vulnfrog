@@ -29,6 +29,7 @@ type AgentConfig struct {
 	LogCursorFile     string            `yaml:"log_cursor_file"`
 	EBPFEnabled       bool              `yaml:"ebpf_enabled"`
 	RuntimeInterval   time.Duration     `yaml:"runtime_interval"`
+	RetainProcessArgs bool              `yaml:"retain_process_args"`
 }
 
 type agentYAML struct {
@@ -268,6 +269,9 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	if src.RuntimeInterval > 0 {
 		dst.RuntimeInterval = src.RuntimeInterval
 	}
+	if src.RetainProcessArgs {
+		dst.RetainProcessArgs = true
+	}
 }
 
 func applyAgentEnv(cfg *AgentConfig) {
@@ -345,6 +349,14 @@ func applyAgentEnv(cfg *AgentConfig) {
 	if v := os.Getenv("VULNFROG_RUNTIME_INTERVAL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.RuntimeInterval = d
+		}
+	}
+	if v := os.Getenv("VULNFROG_RETAIN_PROCESS_ARGS"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes":
+			cfg.RetainProcessArgs = true
+		case "0", "false", "no":
+			cfg.RetainProcessArgs = false
 		}
 	}
 }

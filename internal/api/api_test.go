@@ -64,14 +64,15 @@ func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage
 	}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         an,
-		Triage:           triage,
-		Alerts:           alerts.NewRouter(st, nil),
-		BaseURL:          "http://hub.test",
-		MCPHandler:       mcpHandler,
-		DisableRateLimit: true,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           an,
+		Triage:             triage,
+		Alerts:             alerts.NewRouter(st, nil),
+		BaseURL:            "http://hub.test",
+		MCPHandler:         mcpHandler,
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -1493,5 +1494,85 @@ func TestLogRetentionDaysExposure(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func newBootstrapTestEnv(t *testing.T, allowHTTPBootstrap bool) *testEnv {
+	t.Helper()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: allowHTTPBootstrap,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	return &testEnv{t: t, server: ts, client: &http.Client{}, store: st}
+}
+
+type authStatusJSON struct {
+	NeedsSetup           bool `json:"needs_setup"`
+	Initialized          bool `json:"initialized"`
+	HTTPBootstrapEnabled bool `json:"http_bootstrap_enabled"`
+}
+
+func TestHTTPBootstrapClosedByDefault(t *testing.T) {
+	env := newBootstrapTestEnv(t, false)
+
+	var status authStatusJSON
+	resp := env.request(http.MethodGet, "/api/v1/auth/status", nil, "", &status)
+	requireStatus(t, resp, http.StatusOK)
+	if !status.NeedsSetup || status.Initialized || status.HTTPBootstrapEnabled {
+		t.Fatalf("unexpected default auth status: %+v", status)
+	}
+
+	resp, raw := env.rawRequest(http.MethodPost, "/api/v1/auth/setup", map[string]string{
+		"email":    "admin@example.com",
+		"password": "supersecret",
+	}, "")
+	requireStatus(t, resp, http.StatusForbidden)
+	if !strings.Contains(string(raw), "vulnfrog server init") {
+		t.Fatalf("setup error missing local init guidance: %s", raw)
+	}
+
+	users, err := env.store.CountUsers(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if users != 0 {
+		t.Fatalf("disabled HTTP bootstrap created %d user(s)", users)
+	}
+}
+
+func TestHTTPBootstrapEnabledAllowsSetup(t *testing.T) {
+	env := newBootstrapTestEnv(t, true)
+
+	var status authStatusJSON
+	resp := env.request(http.MethodGet, "/api/v1/auth/status", nil, "", &status)
+	requireStatus(t, resp, http.StatusOK)
+	if !status.NeedsSetup || status.Initialized || !status.HTTPBootstrapEnabled {
+		t.Fatalf("unexpected pre-setup auth status: %+v", status)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/auth/setup", map[string]string{
+		"email":    "admin@example.com",
+		"password": "supersecret",
+	}, "", nil)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.request(http.MethodGet, "/api/v1/auth/status", nil, "", &status)
+	requireStatus(t, resp, http.StatusOK)
+	if status.NeedsSetup || !status.Initialized || !status.HTTPBootstrapEnabled {
+		t.Fatalf("unexpected post-setup auth status: %+v", status)
 	}
 }

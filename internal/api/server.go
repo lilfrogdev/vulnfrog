@@ -54,6 +54,7 @@ type Options struct {
 	AgentBinaryDir          string
 	AsyncMaxWorkers         int
 	AsyncMaxPending         int
+	AllowHTTPBootstrap      bool
 }
 
 type hostAnalysisState struct {
@@ -72,25 +73,26 @@ const (
 )
 
 type Server struct {
-	store             store.Store
-	auth              *auth.LocalAdminAuth
-	analyzer          *analyzer.Analyzer
-	triage            *analyzer.TriageEngine
-	alerts            *alerts.Router
-	logStore          logstore.LogStore
-	baseURL           string
-	agentDownloadURL  string
-	demoMode          bool
-	airgapMode        bool
-	disableOSVNetwork bool
-	mcpHandler        http.Handler
-	wakeups           *wakeups.Dispatcher
-	behavioral        *ebpf.BehavioralEngine
-	bgCtx             context.Context
-	bgCancel          context.CancelFunc
-	bgWG              sync.WaitGroup
-	rateLimiter       *rateLimiter
-	oidc              *auth.OIDCClient
+	store              store.Store
+	auth               *auth.LocalAdminAuth
+	analyzer           *analyzer.Analyzer
+	triage             *analyzer.TriageEngine
+	alerts             *alerts.Router
+	logStore           logstore.LogStore
+	baseURL            string
+	agentDownloadURL   string
+	demoMode           bool
+	airgapMode         bool
+	disableOSVNetwork  bool
+	mcpHandler         http.Handler
+	wakeups            *wakeups.Dispatcher
+	behavioral         *ebpf.BehavioralEngine
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	bgWG               sync.WaitGroup
+	rateLimiter        *rateLimiter
+	oidc               *auth.OIDCClient
+	allowHTTPBootstrap bool
 
 	osvClient               *analyzer.OSVClient
 	offlineBundlePath       string
@@ -150,21 +152,22 @@ func NewServer(opts Options) *Server {
 		asyncMaxPending = 128
 	}
 	s := &Server{
-		store:             opts.Store,
-		auth:              opts.Auth,
-		analyzer:          an,
-		triage:            triage,
-		alerts:            opts.Alerts,
-		logStore:          opts.LogStore,
-		baseURL:           opts.BaseURL,
-		agentDownloadURL:  opts.AgentDownloadURL,
-		demoMode:          opts.DemoMode,
-		airgapMode:        opts.AirgapMode,
-		disableOSVNetwork: opts.DisableOSVNetwork,
-		mcpHandler:        opts.MCPHandler,
-		wakeups:           opts.Wakeups,
-		behavioral:        ebpf.NewBehavioralEngine(),
-		oidc:              opts.OIDC,
+		store:              opts.Store,
+		auth:               opts.Auth,
+		analyzer:           an,
+		triage:             triage,
+		alerts:             opts.Alerts,
+		logStore:           opts.LogStore,
+		baseURL:            opts.BaseURL,
+		agentDownloadURL:   opts.AgentDownloadURL,
+		demoMode:           opts.DemoMode,
+		airgapMode:         opts.AirgapMode,
+		disableOSVNetwork:  opts.DisableOSVNetwork,
+		mcpHandler:         opts.MCPHandler,
+		wakeups:            opts.Wakeups,
+		behavioral:         ebpf.NewBehavioralEngine(),
+		oidc:               opts.OIDC,
+		allowHTTPBootstrap: opts.AllowHTTPBootstrap,
 
 		osvClient:               opts.OSVClient,
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
@@ -397,6 +400,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/wakeups", s.withPerm(models.PermAlertsRead, s.handleListWakeups))
 	mux.HandleFunc("POST /api/v1/wakeups", s.withPerm(models.PermAlertsWrite, s.handleUpsertWakeup))
 	mux.HandleFunc("PUT /api/v1/wakeups/{id}", s.withPerm(models.PermAlertsWrite, s.handleUpdateWakeup))
+	mux.HandleFunc("PATCH /api/v1/wakeups/{id}", s.withPerm(models.PermAlertsWrite, s.handleUpdateWakeup))
 	mux.HandleFunc("DELETE /api/v1/wakeups/{id}", s.withPerm(models.PermAlertsWrite, s.handleDeleteWakeup))
 	mux.HandleFunc("POST /api/v1/wakeups/{id}/test", s.withPerm(models.PermAlertsWrite, s.handleTestWakeup))
 	mux.HandleFunc("GET /api/v1/wakeups/events", s.withPerm(models.PermAlertsRead, s.handleListWakeupEvents))

@@ -22,6 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 type oidcTestKey struct {
@@ -493,6 +495,15 @@ func TestOIDCRoleHelpers(t *testing.T) {
 			t.Fatalf("ValidOIDCRole(%q) = %q, %v", input, role, ok)
 		}
 	}
+	for _, input := range []string{"operator", " OPERATOR ", "member", "Member"} {
+		role, ok := ValidOIDCRole(input)
+		if !ok || role != models.SystemRoleMember {
+			t.Fatalf("ValidOIDCRole(%q) = %q, %v; want member", input, role, ok)
+		}
+		if canonical, ok := CanonicalOIDCRole(input); !ok || canonical != models.SystemRoleMember {
+			t.Fatalf("CanonicalOIDCRole(%q) = %q, %v; want member", input, canonical, ok)
+		}
+	}
 	for _, input := range []string{"", "root", "superuser", "owner"} {
 		if role, ok := ValidOIDCRole(input); ok || role != "" {
 			t.Fatalf("ValidOIDCRole(%q) = %q, %v; want rejection", input, role, ok)
@@ -574,7 +585,7 @@ func TestOIDCResolveAccess(t *testing.T) {
 				GroupRoleMap: map[string]string{"devs": "operator", "readers": "viewer"},
 			},
 			claims: OIDCClaims{Subject: "u", Email: "u@example.com", EmailVerified: true, Groups: []string{"readers", "devs"}},
-			want:   "operator",
+			want:   "member",
 		},
 		{
 			name: "group map unmatched falls back to default",

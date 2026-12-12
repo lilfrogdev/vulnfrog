@@ -13,6 +13,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -113,6 +114,16 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.MITRETechnique = ""
 			evt.Severity = models.SeverityInfo
 		}
+		var behavioralAlerts []ebpf.BehavioralAlert
+		if s.behavioral != nil {
+			behavioralAlerts = s.behavioral.ObserveRuntime(host.ID, *evt, policy.RuntimeAllowlist, policy.CanaryPaths, now)
+		}
+		// Evaluate on the raw event, then scrub secrets before any persistence or alerting.
+		ebpf.RedactRuntimeEvent(evt)
+		for j := range behavioralAlerts {
+			ebpf.RedactRuntimeEvent(&behavioralAlerts[j].Event)
+			scrubEvidenceSecrets(behavioralAlerts[j].Evidence)
+		}
 		evt.Args = truncateRuntimeField(evt.Args)
 		evt.Exe = truncateRuntimeField(evt.Exe)
 		evt.FilePath = truncateRuntimeField(evt.FilePath)
@@ -130,12 +141,10 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			findings = append(findings, finding)
 		}
 
-		if s.behavioral != nil {
-			for _, alert := range s.behavioral.ObserveRuntime(host.ID, *evt, policy.RuntimeAllowlist, policy.CanaryPaths, now) {
-				alert.Event = behavioralAlertEvent(alert.Event, p.WorkspaceID, *host, now)
-				logEvents = append(logEvents, ebpf.EventToLogEvent(alert.Event))
-				findings = append(findings, runtimeBehavioralFinding(p.WorkspaceID, *host, alert, now))
-			}
+		for _, alert := range behavioralAlerts {
+			alert.Event = behavioralAlertEvent(alert.Event, p.WorkspaceID, *host, now)
+			logEvents = append(logEvents, ebpf.EventToLogEvent(alert.Event))
+			findings = append(findings, runtimeBehavioralFinding(p.WorkspaceID, *host, alert, now))
 		}
 	}
 
@@ -211,6 +220,46 @@ func behavioralAlertEvent(evt models.RuntimeEvent, workspaceID string, host mode
 		evt.Timestamp = now
 	}
 	return evt
+}
+
+// scrubEvidenceSecrets recursively scrubs secret-like strings from behavioral evidence.
+func scrubEvidenceSecrets(evidence map[string]any) {
+	for key, value := range evidence {
+		evidence[key] = scrubEvidenceValue(value)
+	}
+}
+
+func scrubEvidenceValue(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return collectors.ScrubSecrets(typed)
+	case []string:
+		out := make([]string, len(typed))
+		for i, item := range typed {
+			out[i] = collectors.ScrubSecrets(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = scrubEvidenceValue(item)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for k, v := range typed {
+			out[k] = collectors.ScrubSecrets(v)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = scrubEvidenceValue(v)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // runtimeBehavioralFinding keeps one stable fingerprint per host, rule, and target.

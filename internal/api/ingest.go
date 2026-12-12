@@ -10,6 +10,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -168,6 +169,9 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	if err := models.ValidateHostTags(req.Tags); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	for i := range req.Facts.Processes {
+		req.Facts.Processes[i].Args = collectors.RedactProcessArgs(req.Facts.Processes[i].Args)
 	}
 	ctx := r.Context()
 	now := time.Now().UTC()

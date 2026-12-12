@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -1012,5 +1013,118 @@ func TestMergeMaskedConfigURLRoundTrip(t *testing.T) {
 	masked := MaskChannelSecrets(models.AlertChannel{Config: existing}).Config
 	if merged := MergeMaskedConfig(masked, existing); merged["url"] != existing["url"] {
 		t.Fatalf("url = %q, want original secret url preserved", merged["url"])
+	}
+}
+
+func TestValidateChannelConfigWebhookSecret(t *testing.T) {
+	cases := []struct {
+		name    string
+		secret  string
+		wantErr bool
+	}{
+		{"empty allowed", "", false},
+		{"short rejected", "short", true},
+		{"15 bytes rejected", strings.Repeat("a", 15), true},
+		{"16 bytes accepted", strings.Repeat("a", 16), false},
+		{"long accepted", strings.Repeat("a", 32), false},
+		{"masked placeholder skipped", RedactedPlaceholder, false},
+		{"masked prefix skipped", "****cret", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateChannelConfig("webhook", map[string]string{
+				"url":    "https://hooks.example.com/hook",
+				"secret": tc.secret,
+			})
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateChannelConfig(secret=%q) = nil, want error", tc.secret)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateChannelConfig(secret=%q) = %v, want nil", tc.secret, err)
+			}
+		})
+	}
+
+	if err := ValidateChannelConfig("slack", map[string]string{
+		"webhook_url": "https://hooks.example.com/x",
+		"secret":      "short",
+	}); err != nil {
+		t.Fatalf("non-webhook channel secret should not be HMAC validated: %v", err)
+	}
+}
+
+func TestWebhookDeliveryRejectsLegacyShortSecret(t *testing.T) {
+	srv, requests := newRecorder(t)
+	ch := models.AlertChannel{
+		ID: "ch_webhook", Name: "Webhook", Type: models.AlertChannelWebhook, Enabled: true,
+		Config: map[string]string{"url": srv.URL, "secret": "short"},
+	}
+	r := NewRouter(newFakeStore(ch), nil)
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "failed")
+	requireContains(t, events[0].Error, "16")
+	requireEqual(t, len(requests()), 0)
+}
+
+func TestScrubAlertPayload(t *testing.T) {
+	src := AlertPayload{
+		Title:          "token vf_secret999 leaked",
+		Description:    "--password supersecret",
+		Remediation:    "postgres://admin:toppass@db:5432/prod",
+		RemediationCmd: "Authorization: Bearer vf_secret999",
+		ToxicFactors:   []string{"MYSQL_PWD=topsecret", "safe_factor"},
+	}
+	got := scrubAlertPayload(src)
+
+	for _, leak := range []string{"supersecret", "vf_secret999", "toppass", "topsecret"} {
+		for _, field := range []string{got.Title, got.Description, got.Remediation, got.RemediationCmd, strings.Join(got.ToxicFactors, ",")} {
+			if strings.Contains(field, leak) {
+				t.Fatalf("scrubbed payload still contains %q: %q", leak, field)
+			}
+		}
+	}
+	requireContains(t, got.Title, collectors.RedactedValue)
+	requireEqual(t, got.ToxicFactors[1], "safe_factor")
+	if src.Description != "--password supersecret" {
+		t.Fatalf("caller payload mutated: %+v", src)
+	}
+}
+
+func TestDispatchFindingsScrubsOutboundSecrets(t *testing.T) {
+	srv, requests := newRecorder(t)
+	ch := models.AlertChannel{
+		ID: "ch_webhook", Name: "Webhook", Type: models.AlertChannelWebhook, Enabled: true,
+		Config: map[string]string{"url": srv.URL, "secret": strings.Repeat("k", 16)},
+	}
+	finding := testFinding(models.SeverityHigh)
+	finding.Title = "Leaked token vf_leak123 in process args"
+	finding.Description = "process ran --password supersecret then Authorization: Bearer vf_tokenabc1234"
+	finding.Remediation = "rotate postgres://admin:toppass@db:5432/prod credentials"
+	finding.RemediationCmd = "psql postgres://admin:toppass@db:5432/prod"
+	finding.ToxicFactors = []string{"MYSQL_PWD=topsecret", "internet_exposed"}
+
+	r := NewRouter(newFakeStore(ch), nil)
+	events := r.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{finding}, testPolicy(), "")
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "sent")
+
+	reqs := requests()
+	requireEqual(t, len(reqs), 1)
+	body := string(reqs[0].body)
+	for _, leak := range []string{"supersecret", "vf_leak123", "vf_tokenabc1234", "toppass", "topsecret"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("delivered payload leaked %q: %s", leak, body)
+		}
+	}
+	requireContains(t, body, collectors.RedactedValue)
+
+	if strings.Contains(events[0].Title, "vf_leak123") {
+		t.Fatalf("alert event title leaked secret: %q", events[0].Title)
+	}
+	requireContains(t, events[0].Title, collectors.RedactedValue)
+	if finding.Description != "process ran --password supersecret then Authorization: Bearer vf_tokenabc1234" {
+		t.Fatalf("source finding mutated: %q", finding.Description)
 	}
 }

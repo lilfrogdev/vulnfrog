@@ -174,3 +174,26 @@ func TestSanitizeURLSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateHMACSecret(t *testing.T) {
+	if err := ValidateOptionalHMACSecret("session_secret", ""); err != nil {
+		t.Errorf("empty optional secret rejected: %v", err)
+	}
+	if err := ValidateHMACSecret("session_secret", ""); err == nil {
+		t.Error("empty required secret accepted")
+	}
+	if err := ValidateHMACSecret("session_secret", strings.Repeat("a", 15)); err == nil {
+		t.Error("15-byte secret accepted")
+	} else if !strings.Contains(err.Error(), "session_secret") {
+		t.Errorf("error does not name the secret: %v", err)
+	}
+	if err := ValidateHMACSecret("session_secret", strings.Repeat("a", 16)); err != nil {
+		t.Errorf("16-byte secret rejected: %v", err)
+	}
+	if err := ValidateHMACSecret("session_secret", strings.Repeat("a", 32)); err != nil {
+		t.Errorf("32-byte secret rejected: %v", err)
+	}
+	if err := ValidateOptionalHMACSecret("session_secret", strings.Repeat("a", 15)); err == nil {
+		t.Error("15-byte optional secret accepted")
+	}
+}

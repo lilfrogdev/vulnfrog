@@ -35,8 +35,13 @@ var serviceProcessAliases = map[string][]string{
 	"rsyslogd":     {"rsyslog"},
 }
 
-// ParseProcessList parses `ps -eo pid,ppid,user,comm,args` output.
+// ParseProcessList parses `ps -eo pid,ppid,user,comm,args` output, stripping process arguments.
 func ParseProcessList(output string) []models.ProcessInfo {
+	return ParseProcessListWithOptions(output, false)
+}
+
+// ParseProcessListWithOptions parses `ps` output, optionally retaining scrubbed arguments.
+func ParseProcessListWithOptions(output string, retainArgs bool) []models.ProcessInfo {
 	processes := []models.ProcessInfo{}
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
@@ -55,16 +60,16 @@ func ParseProcessList(output string) []models.ProcessInfo {
 		if err != nil {
 			continue
 		}
-		args := ""
+		rawArgs := ""
 		if len(fields) > 4 {
-			args = truncateRunes(strings.Join(fields[4:], " "), maxProcessArgs)
+			rawArgs = strings.Join(fields[4:], " ")
 		}
 		processes = append(processes, models.ProcessInfo{
 			PID:  pid,
 			PPID: ppid,
 			User: fields[2],
 			Comm: fields[3],
-			Args: args,
+			Args: SummarizeProcessArgs(fields[3], rawArgs, retainArgs),
 		})
 		if len(processes) >= maxProcesses {
 			break
@@ -150,6 +155,10 @@ func CorrelateServicesWithProcesses(services []models.ServiceInfo, procs []model
 }
 
 func CollectProcesses(ctx context.Context) ([]models.ProcessInfo, error) {
+	return collectProcesses(ctx, false)
+}
+
+func collectProcesses(ctx context.Context, retainArgs bool) ([]models.ProcessInfo, error) {
 	var out cappedBuffer
 	out.remaining = maxCommandOutputBytes
 	cmd := commandContext(ctx, "ps", "-eo", "pid,ppid,user,comm,args")
@@ -157,7 +166,7 @@ func CollectProcesses(ctx context.Context) ([]models.ProcessInfo, error) {
 	if err := cmd.Run(); err != nil {
 		return []models.ProcessInfo{}, nil
 	}
-	return ParseProcessList(out.String()), nil
+	return ParseProcessListWithOptions(out.String(), retainArgs), nil
 }
 
 func CollectServices(ctx context.Context) ([]models.ServiceInfo, error) {

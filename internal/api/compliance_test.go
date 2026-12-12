@@ -28,7 +28,7 @@ func newAirgapTestEnv(t *testing.T) *testEnv {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-	server := api.NewServer(api.Options{Store: st, Auth: a, AirgapMode: true})
+	server := api.NewServer(api.Options{Store: st, Auth: a, AirgapMode: true, AllowHTTPBootstrap: true})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
 	jar, err := cookiejar.New(nil)

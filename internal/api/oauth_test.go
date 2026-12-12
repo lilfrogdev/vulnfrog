@@ -2058,14 +2058,15 @@ func newOIDCTestEnv(t *testing.T, mutate func(*auth.OIDCConfig)) *oidcTestEnv {
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         analyzer.New(nil),
-		Alerts:           alerts.NewRouter(st, nil),
-		BaseURL:          "",
-		LogStore:         logStore,
-		OIDC:             oidcClient,
-		DisableRateLimit: true,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		Alerts:             alerts.NewRouter(st, nil),
+		BaseURL:            "",
+		LogStore:           logStore,
+		OIDC:               oidcClient,
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)

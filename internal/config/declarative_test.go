@@ -59,7 +59,7 @@ func countWorkspaceName(t *testing.T, st *sqlite.SQLiteStore, name string) int {
 func TestReconcileDeclarativeEndToEnd(t *testing.T) {
 	t.Setenv("PAGERDUTY_ROUTING_KEY", "pd-routing-key")
 	t.Setenv("OPENCLAW_TOKEN", "openclaw-token")
-	t.Setenv("HERMES_SECRET", "hermes-secret")
+	t.Setenv("HERMES_SECRET", "hermes-secret-16b")
 
 	body := `
 server:
@@ -130,7 +130,7 @@ declarative:
 		t.Fatalf("first reconcile: %v", err)
 	}
 	assertReconcileReport(t, report)
-	assertActionsHaveNoSecrets(t, report, "pd-routing-key", "openclaw-token", "hermes-secret")
+	assertActionsHaveNoSecrets(t, report, "pd-routing-key", "openclaw-token", "hermes-secret-16b")
 
 	ws, err := st.GetWorkspaceByName(ctx, "Acme")
 	if err != nil {
@@ -218,7 +218,7 @@ declarative:
 	if hermes.TargetType != models.WakeupTargetHermes || hermes.IncludeMCPToken {
 		t.Errorf("unexpected Hermes wakeup: %+v", *hermes)
 	}
-	if got := hermes.Config["secret"]; got != "hermes-secret" {
+	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
 		t.Errorf("Hermes secret = %q, want expanded secret", got)
 	}
 
@@ -451,7 +451,7 @@ func TestReconcileDeclarativePreservesSecretsWhenUnset(t *testing.T) {
 		Wakeups: []DeclarativeWakeup{{
 			Name:       "Hermes",
 			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret"},
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret-16b"},
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
@@ -484,7 +484,7 @@ func TestReconcileDeclarativePreservesSecretsWhenUnset(t *testing.T) {
 	if hermes == nil {
 		t.Fatal("Hermes wakeup not found")
 	}
-	if got := hermes.Config["secret"]; got != "hermes-secret" {
+	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
 		t.Errorf("secret = %q, want preserved secret", got)
 	}
 }
@@ -732,10 +732,76 @@ func TestReconcileDeclarativeRejectsMaskedWakeupSecrets(t *testing.T) {
 	}
 }
 
+func TestReconcileDeclarativeRejectsShortHMACSecrets(t *testing.T) {
+	cases := map[string]DeclarativeConfig{
+		"webhook_channel_secret": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:   "Hook",
+				Type:   "webhook",
+				Config: map[string]string{"url": "https://hooks.example.com/hook", "secret": "short-secret"},
+			}},
+		},
+		"wakeup_secret": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "ShortSecret",
+				TargetType: "hermes",
+				Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "short-secret"},
+			}},
+		},
+		"wakeup_webhook_secret": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "ShortWebhookSecret",
+				TargetType: "hermes",
+				Config:     map[string]string{"url": "https://hermes.example.com/hook", "webhook_secret": "short-secret"},
+			}},
+		},
+	}
+	for name, decl := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openDeclarativeStore(t)
+			_, err := ReconcileDeclarative(context.Background(), st, decl)
+			if err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+				t.Fatalf("error = %v, want HMAC secret length error", err)
+			}
+		})
+	}
+}
+
+func TestReconcileDeclarativeAcceptsEmptyOrLongHMACSecrets(t *testing.T) {
+	long := strings.Repeat("s", 16)
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{
+			{Name: "Empty", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/empty"}},
+			{Name: "Long", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/long", "secret": long}},
+		},
+		Wakeups: []DeclarativeWakeup{
+			{Name: "EmptySecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/empty"}},
+			{Name: "LongSecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/secret", "secret": long}},
+			{Name: "LongWebhookSecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/webhook", "webhook_secret": strings.Repeat("w", 32)}},
+		},
+	}
+	st := openDeclarativeStore(t)
+	if _, err := ReconcileDeclarative(context.Background(), st, decl); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	wakeups, err := st.ListAgentWakeups(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved := findWakeupByName(wakeups, "LongSecret")
+	if preserved == nil {
+		t.Fatal("LongSecret wakeup not found")
+	}
+	if got := preserved.Config["secret"]; got != long {
+		t.Errorf("LongSecret secret = %q, want preserved", got)
+	}
+}
+
 func TestMergePreservingDeclarativeSecretsSentinels(t *testing.T) {
 	existing := map[string]string{
 		"routing_key": "real-routing-key",
-		"secret":      "real-secret",
+		"secret":      "real-secret-16bytes",
 		"token":       "real-token",
 	}
 	merged := mergePreservingDeclarativeSecrets(map[string]string{
@@ -746,7 +812,7 @@ func TestMergePreservingDeclarativeSecretsSentinels(t *testing.T) {
 	if merged["routing_key"] != "real-routing-key" {
 		t.Errorf("routing_key = %q, want preserved", merged["routing_key"])
 	}
-	if merged["secret"] != "real-secret" {
+	if merged["secret"] != "real-secret-16bytes" {
 		t.Errorf("secret = %q, want preserved", merged["secret"])
 	}
 	if merged["token"] != "real-token" {

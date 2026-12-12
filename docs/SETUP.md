@@ -75,7 +75,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.12.0` | Install a specific release (default: latest stable) |
+| `--version v0.12.1` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 
@@ -108,8 +108,9 @@ docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
 
 Non-demo servers refuse to start without `VULNFROG_SESSION_SECRET` (or
-`session_secret` in `server.yaml`); the compose file reads it from `.env`. Demo
-mode (`--demo`) is exempt.
+`session_secret` in `server.yaml`); the compose file reads it from `.env`. The
+secret must be at least 16 bytes (32+ recommended); `openssl rand -hex 32` above
+produces 32 bytes. Demo mode (`--demo`) is exempt and creates an ephemeral secret.
 
 Pin the image by digest in production, terminate TLS at a reverse proxy, and keep
 `/data` on a backed-up volume. The image is distroless, runs as non-root, and
@@ -134,8 +135,13 @@ make demo          # seeded demo fleet at http://localhost:8080
 | `make clean` | Removes `bin/` |
 
 The demo seeds security log events and FIM baselines so `vulnfrog logs`,
-`vulnfrog fim`, and the HTML report are populated. The demo API key is printed to
-the terminal:
+`vulnfrog fim`, and the HTML report are populated. `vulnfrog serve --demo` binds
+`127.0.0.1:8080` by default, so the demo is reachable only on loopback unless you
+explicitly pass `--listen` (which prints a warning for a non-loopback address).
+Each fresh demo run generates an ephemeral random admin password and a 32-byte
+session secret; the password is printed in the startup banner and the static
+`vulnfrog-demo` credentials no longer exist. The demo API key is printed to the
+terminal:
 
 ```bash
 export VULNFROG_URL=http://localhost:8080
@@ -214,6 +220,15 @@ loopback health over SSH, and prints the command to start Caddy.
 OAuth consent, device approval, and invite pages are served only when an MCP client,
 CLI sign-in, or teammate needs them.
 
+Since v0.12.1, `POST /api/v1/auth/setup` is **closed by default** and returns
+`403 Forbidden`. Initialize locally with `vulnfrog server init`; this creates the
+first administrator, the four built-in system roles, and the `owner` membership in
+one SQLite transaction. If a submission-based first-run flow is unavoidable, opt in
+with `server.allow_http_bootstrap: true` (or `VULNFROG_ALLOW_HTTP_BOOTSTRAP=true`,
+`--allow-http-bootstrap=true`) and turn it off again afterward. The
+`GET /api/v1/auth/status` response reports `initialized`, `needs_setup`, and
+`http_bootstrap_enabled`.
+
 ```bash
 # 1. Create the database, admin user, default workspace, and first API key.
 vulnfrog server init --config /etc/vulnfrog/server.yaml --email ops@example.com
@@ -233,10 +248,11 @@ vulnfrog serve --config /etc/vulnfrog/server.yaml
 ```
 
 `vulnfrog server version` prints the server build version. A non-demo server needs
-a session secret: set `session_secret` in `server.yaml` (`openssl rand -hex 32`) or
-export `VULNFROG_SESSION_SECRET`; `vulnfrog serve` fails fast without one. Server
-configuration, log storage, and declarative IaC are documented in
-[OPERATIONS.md](OPERATIONS.md).
+a session secret: set `session_secret` in `server.yaml` (`openssl rand -hex 32`,
+which yields 32 bytes) or export `VULNFROG_SESSION_SECRET`; `vulnfrog serve` fails
+fast without one. The minimum is 16 bytes (128 bits) for Go FIPS 140-3 HMAC
+compliance, and 32+ bytes is recommended. Server configuration, log storage, and
+declarative IaC are documented in [OPERATIONS.md](OPERATIONS.md).
 
 ### Reverse proxy and TLS
 
@@ -321,9 +337,10 @@ sudo install -m 0644 deploy/systemd/vulnfrog-server.service /etc/systemd/system/
 ```
 
 Edit `/etc/vulnfrog/server.yaml` before starting the service: set a strong
-`session_secret` (`openssl rand -hex 32`), a real `base_url`, and
-`db_path: /var/lib/vulnfrog/vulnfrog.db`. Keep the file readable only by root and
-the `vulnfrog` group, then bootstrap the admin and first API key headlessly:
+`session_secret` (`openssl rand -hex 32`, at least 16 bytes and 32+ recommended), a
+real `base_url`, and `db_path: /var/lib/vulnfrog/vulnfrog.db`. Keep the file
+readable only by root and the `vulnfrog` group, then bootstrap the admin and first
+API key headlessly:
 
 ```bash
 sudo -u vulnfrog vulnfrog server init --config /etc/vulnfrog/server.yaml --email ops@example.com
@@ -563,9 +580,12 @@ history.
 
 Agent configuration is honored equally from `agent.yaml`, environment variables
 (`VULNFROG_ENROLL_TOKEN`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`,
-`VULNFROG_AGENT_TAGS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_ENABLE_EBPF`), command-line
-flags (`--fim-path`, `--canary-path`, `--tag`, `--enable-logs`, `--enable-ebpf`),
-and installer flags. Later sources win: file, then environment, then flags.
+`VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_ENABLE_LOGS`,
+`VULNFROG_ENABLE_EBPF`), command-line flags (`--fim-path`, `--canary-path`,
+`--tag`, `--retain-process-args`, `--enable-logs`, `--enable-ebpf`), and installer
+flags. Later sources win: file, then environment, then flags. Process arguments are
+stripped by default; set `retain_process_args: true` only when the extra visibility
+is required, and note that retained values are still secret-scrubbed.
 
 ### Self-hosted agent binaries
 
@@ -662,17 +682,22 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.12.0 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.12.1 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
+sudo vulnfrog-agent upgrade --download-url http://mirror.internal/vulnfrog-agent \
+  --sha256 <64-hex-digest>                                # plaintext requires the digest
+sudo vulnfrog-agent upgrade --insecure --sha256 <64-hex-digest>   # requires explicit digest
 ```
 
 The command downloads `vulnfrog-agent-<os>-<arch>`, verifies the SHA-256 digest from
 `SHA256SUMS` (or `--sha256`), confirms the payload is an ELF (Linux) or Mach-O
 (macOS) executable, then atomically renames it over the target. A checksum or magic
 mismatch leaves the existing binary untouched. `--dry-run` stops after verification.
-The agent never upgrades itself on a timer; upgrades are always an explicit
-operator action.
+`--insecure` fails closed unless `--sha256` is supplied, and a non-loopback
+plaintext `http://` download also requires an explicit digest; `SHA256SUMS` is not
+auto-trusted over unverified transport. The agent never upgrades itself on a timer;
+upgrades are always an explicit operator action.
 
 **fapolicyd-enforcing hosts.** fapolicyd identifies programs by path and hash, so a
 replaced binary is untrusted until the allowlist is refreshed. After initial

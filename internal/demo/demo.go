@@ -2,6 +2,8 @@ package demo
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"time"
 
@@ -16,8 +18,7 @@ import (
 )
 
 const (
-	DemoAdminEmail    = "admin@vulnfrog.local"
-	DemoAdminPassword = "vulnfrog-demo"
+	DemoAdminEmail = "admin@vulnfrog.local"
 
 	demoDefaultTriagePrompt = `Investigate {{rule_id}} ({{severity}}) on {{hostname}}. Before proposing remediation, call get_host_detail for current posture, query_runtime_events for the last 24h of process/network activity, and get_crypto_posture to confirm the affected TLS/SSH surface. Cite concrete evidence and keep the blast radius minimal.`
 )
@@ -30,6 +31,14 @@ type Result struct {
 	AdminPass    string
 	DemoAPIKey   string
 	HostsCreated int
+}
+
+func generateDemoPassword() (string, error) {
+	buf := make([]byte, 18)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, logs ...logstore.LogStore) (*Result, error) {
@@ -46,8 +55,13 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 	if err != nil {
 		return nil, err
 	}
+	var adminPass string
 	if needsSetup {
-		if _, err := authenticator.SetupAdmin(ctx, wid, DemoAdminEmail, DemoAdminPassword); err != nil {
+		adminPass, err = generateDemoPassword()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := authenticator.SetupAdmin(ctx, wid, DemoAdminEmail, adminPass); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +74,7 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 		return &Result{
 			Seeded:     false,
 			AdminEmail: DemoAdminEmail,
-			AdminPass:  DemoAdminPassword,
+			AdminPass:  adminPass,
 		}, nil
 	}
 
@@ -139,7 +153,7 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 	return &Result{
 		Seeded:       true,
 		AdminEmail:   DemoAdminEmail,
-		AdminPass:    DemoAdminPassword,
+		AdminPass:    adminPass,
 		DemoAPIKey:   rawKey,
 		HostsCreated: len(plans),
 	}, nil
@@ -1270,6 +1284,8 @@ func demoStaleLibraries() []models.StaleLibraryProcess {
 
 func demoDriftedAgentVersion() string {
 	switch version.Version {
+	case "0.12.1":
+		return "0.12.0"
 	case "0.12.0":
 		return "0.11.3"
 	case "0.11.3":
@@ -1289,7 +1305,7 @@ func demoDriftedAgentVersion() string {
 	case "0.10.0":
 		return "0.9.0"
 	default:
-		return "0.11.3"
+		return "0.12.0"
 	}
 }
 

@@ -530,3 +530,46 @@ func TestLoadAgentConfigRejectsRemovedHubURLKey(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentRetainProcessArgsDefaultsFalse(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	if cfg.RetainProcessArgs {
+		t.Error("RetainProcessArgs = true, want opt-in default false")
+	}
+}
+
+func TestLoadAgentConfigRetainProcessArgsYAML(t *testing.T) {
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "retain_process_args: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.RetainProcessArgs {
+		t.Error("RetainProcessArgs = false, want true")
+	}
+}
+
+func TestLoadAgentConfigRetainProcessArgsEnv(t *testing.T) {
+	for _, value := range []string{"1", "true", "yes", "TRUE"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("VULNFROG_RETAIN_PROCESS_ARGS", value)
+			cfg, err := LoadAgentConfig("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.RetainProcessArgs {
+				t.Errorf("RetainProcessArgs = false for %q", value)
+			}
+		})
+	}
+
+	t.Run("disable overrides yaml", func(t *testing.T) {
+		t.Setenv("VULNFROG_RETAIN_PROCESS_ARGS", "0")
+		cfg, err := LoadAgentConfig(writeAgentYAML(t, "retain_process_args: true\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.RetainProcessArgs {
+			t.Error("RetainProcessArgs = true, want env override false")
+		}
+	})
+}

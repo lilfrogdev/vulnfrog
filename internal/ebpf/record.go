@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -113,6 +114,14 @@ func DecodeRingRecord(raw []byte) (models.RuntimeEvent, error) {
 		evt.DestIP = netip.AddrFrom16(rec.DestIP).String()
 	}
 	return evt, nil
+}
+
+// RedactRuntimeEvent scrubs secret material from a runtime event's arguments in place.
+func RedactRuntimeEvent(evt *models.RuntimeEvent) {
+	if evt == nil {
+		return
+	}
+	evt.Args = collectors.RedactProcessArgs(evt.Args)
 }
 
 // EnrichFromProc fills missing process metadata from procfs.

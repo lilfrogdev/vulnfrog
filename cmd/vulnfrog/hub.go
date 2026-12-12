@@ -28,6 +28,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -87,6 +88,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	baseURL := fs.String("base-url", "", "public base URL")
 	dbPath := fs.String("db", "", "path to SQLite database")
 	demoMode := fs.Bool("demo", false, "enable demo mode with seeded data")
+	allowHTTPBootstrap := fs.Bool("allow-http-bootstrap", false, "allow HTTP POST /api/v1/auth/setup admin bootstrap (closed by default)")
 	adminEmail := fs.String("admin-email", "", "bootstrap admin email")
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
 	offlineBundle := fs.String("offline-bundle", "", "path to offline advisory/KEV/EPSS JSON bundle")
@@ -134,6 +136,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if set["demo"] {
 		cfg.Demo = *demoMode
 	}
+	if set["allow-http-bootstrap"] {
+		cfg.AllowHTTPBootstrap = *allowHTTPBootstrap
+	}
 	if set["admin-email"] {
 		cfg.AdminEmail = *adminEmail
 	}
@@ -160,6 +165,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	listenExplicit := set["listen"] || strings.TrimSpace(os.Getenv("VULNFROG_LISTEN_ADDR")) != ""
+	applyDemoDefaults(&cfg, listenExplicit)
 	applyTLSDefaults(&cfg, listenExplicit)
 	if err := validateServeStartup(&cfg, stderr); err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
@@ -238,10 +244,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 
 	persistDeclarativeAudit(ctx, ls, report.Actions)
 
-	if cfg.Demo && cfg.SessionSecret == "" {
-		// Keep demo cookies valid across local restarts; production always uses random or configured secrets.
-		cfg.SessionSecret = "vulnfrog-demo-session-secret-v1"
-	}
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
 	if cfg.Demo {
 		res, err := demo.Seed(ctx, st, authenticator, ls)
@@ -249,15 +251,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			log.Printf("seed demo data: %v", err)
 			return 1
 		}
-		logDemoBanner(cfg.BaseURL, cfg.DBPath, res.DemoAPIKey, res.Seeded)
-	} else if cfg.AdminEmail != "" && cfg.AdminPassword != "" {
-		if needs, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID); err == nil && needs {
-			if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, cfg.AdminEmail, cfg.AdminPassword); err != nil {
-				log.Printf("bootstrap admin: %v", err)
-			} else {
-				log.Printf("bootstrapped admin user %s", cfg.AdminEmail)
-			}
-		}
+		logDemoBanner(cfg.BaseURL, cfg.DBPath, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
+	} else if err := bootstrapConfiguredAdmin(ctx, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
+		log.Printf("%v", err)
+		return 1
 	}
 
 	var osvClient *analyzer.OSVClient
@@ -324,6 +321,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AirgapMode:              cfg.AirgapMode,
 		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
+		AllowHTTPBootstrap:      cfg.AllowHTTPBootstrap,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
 		MCPHandler:              mcpSrv,
@@ -363,18 +361,70 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, strings.TrimSpace(cfg.BaseURL))
 	}
 	if cfg.Demo {
+		if cfg.SessionSecret != "" {
+			if err := secret.ValidateHMACSecret("session_secret", strings.TrimSpace(cfg.SessionSecret)); err != nil {
+				return err
+			}
+		}
+		if !isLoopbackListenAddr(cfg.ListenAddr) {
+			fmt.Fprintf(stderr, "WARNING: --demo is bound to non-loopback address %q; demo mode is for local evaluation only and must not be exposed on a network\n", cfg.ListenAddr)
+		}
 		return nil
 	}
 	if strings.TrimSpace(cfg.SessionSecret) == "" {
 		return errors.New("non-demo `vulnfrog serve` requires a persistent session_secret; without it every restart randomizes sessions and breaks logins/OAuth. Set one with:\n  export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)\n  # or set server.session_secret in your config file")
 	}
+	if err := secret.ValidateHMACSecret("session_secret", cfg.SessionSecret); err != nil {
+		return err
+	}
 	baseURL := strings.TrimSpace(cfg.BaseURL)
+	if cfg.AllowHTTPBootstrap && !isLoopbackListenAddr(cfg.ListenAddr) && strings.HasPrefix(strings.ToLower(baseURL), "http://") {
+		fmt.Fprintf(stderr, "warning: allow_http_bootstrap is enabled over plaintext %q on non-loopback %q; disable it after setup or run 'vulnfrog server init' locally\n", baseURL, cfg.ListenAddr)
+	}
 	if strings.Contains(strings.ToLower(baseURL), "vulnfrog.example.com") {
 		fmt.Fprintf(stderr, "warning: base_url %q still uses the placeholder vulnfrog.example.com; set it to your real public URL\n", baseURL)
 	}
 	if isLoopbackServer(baseURL) && !isLoopbackListenAddr(cfg.ListenAddr) {
 		fmt.Fprintf(stderr, "warning: base_url %q points to loopback while listen_addr %q binds non-loopback interfaces; remote agents cannot reach loopback. Set base_url to a public/Tailscale URL or bind listen_addr to 127.0.0.1\n", baseURL, cfg.ListenAddr)
 	}
+	return nil
+}
+
+// applyDemoDefaults keeps --demo local-only unless the operator overrides the listen address.
+func applyDemoDefaults(cfg *config.HubConfig, listenExplicit bool) {
+	if !cfg.Demo {
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode))
+	if mode != "" && mode != "off" {
+		return
+	}
+	defaults := config.DefaultHubConfig()
+	if listenExplicit || strings.TrimSpace(cfg.ListenAddr) != defaults.ListenAddr {
+		return
+	}
+	cfg.ListenAddr = "127.0.0.1:8080"
+	if strings.TrimSpace(cfg.BaseURL) == defaults.BaseURL {
+		cfg.BaseURL = "http://127.0.0.1:8080"
+	}
+}
+
+func bootstrapConfiguredAdmin(ctx context.Context, authenticator *auth.LocalAdminAuth, email, password string) error {
+	email = strings.TrimSpace(email)
+	if email == "" && password == "" {
+		return nil
+	}
+	if email == "" || password == "" {
+		return errors.New("admin bootstrap requires both admin_email and admin_password; set both or neither")
+	}
+	if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, email, password); err != nil {
+		if errors.Is(err, auth.ErrAlreadySetup) {
+			log.Printf("admin already initialized; skipping bootstrap for %s", email)
+			return nil
+		}
+		return fmt.Errorf("bootstrap admin: %w", err)
+	}
+	log.Printf("bootstrapped admin user %s", email)
 	return nil
 }
 
@@ -392,11 +442,17 @@ func isLoopbackListenAddr(addr string) bool {
 	return false
 }
 
-func logDemoBanner(baseURL, dbPath, demoAPIKey string, seeded bool) {
+func logDemoBanner(baseURL, dbPath, adminEmail, adminPass, demoAPIKey string, seeded bool) {
 	serverURL := strings.TrimRight(baseURL, "/")
 	log.Printf("demo mode enabled (headless)")
 	log.Printf("  server:   %s", serverURL)
 	log.Printf("  mcp:      %s/mcp", serverURL)
+	if adminPass != "" {
+		if adminEmail != "" {
+			log.Printf("  admin:    %s", adminEmail)
+		}
+		log.Printf("  password: %s", adminPass)
+	}
 	if seeded && demoAPIKey != "" {
 		log.Printf("  api key:  %s", demoAPIKey)
 		log.Printf("  env:      export VULNFROG_URL=%s VULNFROG_API_KEY=%s", serverURL, demoAPIKey)

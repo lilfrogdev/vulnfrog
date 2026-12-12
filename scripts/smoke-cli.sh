@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.12.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.12.1 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -23,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.12.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.12.1 ships only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -95,7 +95,8 @@ DECL_URL="http://127.0.0.1:${DECL_PORT}"
 MOCK_BASE="http://127.0.0.1:${MOCK_PORT}"
 
 # --- demo server runs through `vulnfrog serve` ----------------------------------------------
-VULNFROG_RATE_LIMIT_API_BURST=300 VULNFROG_RATE_LIMIT_API_PER_MINUTE=600 \
+env -u VULNFROG_ALLOW_HTTP_BOOTSTRAP -u VULNFROG_SESSION_SECRET \
+    VULNFROG_RATE_LIMIT_API_BURST=300 VULNFROG_RATE_LIMIT_API_PER_MINUTE=600 \
     "$CLI_BIN" serve --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
     --db "${WORK_DIR}/demo.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
@@ -123,6 +124,14 @@ API_KEY="$(grep -Eo 'vfk_[A-Za-z0-9_-]+' "${WORK_DIR}/server.log" | head -n 1 ||
 if [ -z "${API_KEY}" ]; then
     cat "${WORK_DIR}/server.log" >&2 || true
     fail "demo API key not found in server.log"
+fi
+DEMO_PASSWORD="$(grep -F '  password: ' "${WORK_DIR}/server.log" | head -n 1 | sed 's/^.*  password: //' || true)"
+if [ -z "${DEMO_PASSWORD}" ]; then
+    cat "${WORK_DIR}/server.log" >&2 || true
+    fail "ephemeral demo admin password not found in server.log"
+fi
+if [ "${DEMO_PASSWORD}" = "vulnfrog-demo" ]; then
+    fail "demo server still uses the static vulnfrog-demo password"
 fi
 
 export XDG_CONFIG_HOME="${WORK_DIR}/xdg"
@@ -1015,6 +1024,124 @@ names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
 assert names == {"prod-api-1"}, names
 PY
 
+# --- v0.12.1 security hardening: closed HTTP bootstrap, short HMAC secrets, RBAC projection ----
+HARDEN_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/hardening-status.json" -w '%{http_code}' \
+    "${BASE_URL}/api/v1/auth/status")" || fail "GET /api/v1/auth/status (hardening) failed"
+[ "${HARDEN_STATUS_CODE}" = "200" ] || fail "GET /api/v1/auth/status (hardening) returned HTTP ${HARDEN_STATUS_CODE}"
+python3 - "${WORK_DIR}/hardening-status.json" <<'PY' || fail "auth status does not report closed-by-default HTTP bootstrap"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("initialized") is True, d
+assert d.get("http_bootstrap_enabled") is False, d
+PY
+
+SETUP_DENIED_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/setup-denied.json" -w '%{http_code}' \
+    -X POST -H "Content-Type: application/json" \
+    -d '{"email":"attacker@example.com","password":"s3cret-value"}' \
+    "${BASE_URL}/api/v1/auth/setup")" || fail "POST /api/v1/auth/setup (hardening) failed"
+[ "${SETUP_DENIED_CODE}" = "403" ] || fail "POST /api/v1/auth/setup returned HTTP ${SETUP_DENIED_CODE}, want 403"
+grep -Fq 'vulnfrog server init' "${WORK_DIR}/setup-denied.json" \
+    || fail "closed HTTP bootstrap error does not point to 'vulnfrog server init'"
+
+ALERT_SHORT_SECRET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/short-alert-secret.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${API_KEY}" -H "Content-Type: application/json" \
+    -d '{"name":"smoke-short-secret","type":"webhook","enabled":true,"config":{"secret":"short"}}' \
+    "${BASE_URL}/api/v1/alert-channels")" || fail "POST /api/v1/alert-channels (short secret) failed"
+[ "${ALERT_SHORT_SECRET_CODE}" = "400" ] || fail "POST /api/v1/alert-channels accepted a short secret (HTTP ${ALERT_SHORT_SECRET_CODE})"
+
+WAKEUP_SHORT_SECRET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/short-wakeup-secret.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${API_KEY}" -H "Content-Type: application/json" \
+    -d '{"name":"smoke-short-secret","target_type":"agent_webhook","config":{"url":"https://example.com/hook","secret":"short"}}' \
+    "${BASE_URL}/api/v1/wakeups")" || fail "POST /api/v1/wakeups (short secret) failed"
+[ "${WAKEUP_SHORT_SECRET_CODE}" = "400" ] || fail "POST /api/v1/wakeups accepted a short secret (HTTP ${WAKEUP_SHORT_SECRET_CODE})"
+
+SHORT_SECRET_LOG="${WORK_DIR}/short-secret-log.txt"
+env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET=too-short \
+    "$CLI_BIN" serve --db "${WORK_DIR}/short-secret.db" >"${SHORT_SECRET_LOG}" 2>&1 &
+SHORT_SECRET_PID=$!
+short_exited=0
+short_rc=0
+for _ in $(seq 1 50); do
+    if ! kill -0 "${SHORT_SECRET_PID}" 2>/dev/null; then
+        wait "${SHORT_SECRET_PID}" || short_rc=$?
+        short_exited=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "${short_exited}" -ne 1 ]; then
+    kill "${SHORT_SECRET_PID}" 2>/dev/null || true
+    wait "${SHORT_SECRET_PID}" 2>/dev/null || true
+    fail "serve did not exit promptly with a 9-byte session_secret"
+fi
+[ "${short_rc}" -ne 0 ] || fail "serve exited 0 with a 9-byte session_secret"
+grep -Eqi '16 bytes|128 bits' "${SHORT_SECRET_LOG}" \
+    || { cat "${SHORT_SECRET_LOG}" >&2 || true; fail "short session_secret startup failure does not mention 16 bytes / 128 bits"; }
+
+UPG_INSECURE_LOG="${WORK_DIR}/upgrade-insecure.log"
+if "$AGENT_BIN" upgrade --insecure --download-url "https://updates.example.com" --target "${WORK_DIR}/unused-agent" >"${UPG_INSECURE_LOG}" 2>&1; then
+    fail "vulnfrog-agent upgrade --insecure succeeded without --sha256"
+fi
+grep -Fq -- '--sha256' "${UPG_INSECURE_LOG}" \
+    || { cat "${UPG_INSECURE_LOG}" >&2 || true; fail "upgrade --insecure rejection does not require --sha256"; }
+
+HOST_ID="$(curl -sS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${API_KEY}" \
+    "${BASE_URL}/api/v1/hosts" | python3 -c 'import json,sys; d=json.load(sys.stdin); h=d.get("hosts") or []; print(h[0].get("id","") if h else "")' 2>/dev/null || true)"
+[ -n "${HOST_ID}" ] || fail "could not determine a demo host ID for RBAC projection checks"
+
+RBAC_KEY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac-key.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer ${API_KEY}" -H "Content-Type: application/json" \
+    -d '{"name":"smoke-hosts-read","scopes":["hosts:read"]}' \
+    "${BASE_URL}/api/v1/api-keys")" || fail "POST /api/v1/api-keys (hosts:read) failed"
+[ "${RBAC_KEY_CODE}" = "201" ] || fail "POST /api/v1/api-keys returned HTTP ${RBAC_KEY_CODE}, want 201"
+read -r RBAC_KEY RBAC_KEY_ID <<<"$(python3 - "${WORK_DIR}/rbac-key.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d.get("raw_key", ""), (d.get("api_key") or {}).get("id", ""))
+PY
+)" || fail "could not read hosts:read key response"
+[ -n "${RBAC_KEY}" ] && [ -n "${RBAC_KEY_ID}" ] || fail "hosts:read key response missing raw_key/id"
+
+RBAC_HOST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac-host.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${RBAC_KEY}" "${BASE_URL}/api/v1/hosts/${HOST_ID}")" \
+    || fail "GET /api/v1/hosts/{id} with hosts:read key failed"
+[ "${RBAC_HOST_CODE}" = "200" ] || fail "hosts:read key GET /api/v1/hosts/{id} returned HTTP ${RBAC_HOST_CODE}, want 200"
+python3 - "${WORK_DIR}/rbac-host.json" <<'PY' || fail "REST host detail leaked sections beyond hosts:read"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "host" in d, d.keys()
+forbidden = {"findings", "drift", "attack_surface", "latest_snapshot", "previous_snapshot"}
+present = forbidden & set(d)
+assert not present, f"hosts:read REST projection leaked {sorted(present)}"
+PY
+
+RBAC_MCP_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac-mcp-host.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${RBAC_KEY}" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_host_detail\",\"arguments\":{\"host_id\":\"${HOST_ID}\"}}}" \
+    "${BASE_URL}/mcp")" || fail "MCP get_host_detail with hosts:read key failed"
+[ "${RBAC_MCP_CODE}" = "200" ] || fail "MCP get_host_detail with hosts:read key returned HTTP ${RBAC_MCP_CODE}, want 200"
+python3 - "${WORK_DIR}/rbac-mcp-host.json" <<'PY' || fail "MCP get_host_detail leaked sections beyond hosts:read"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d.get("error")
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert "host" in payload, payload.keys()
+forbidden = {"findings", "drift", "attack_surface", "latest_snapshot", "previous_snapshot"}
+present = forbidden & set(payload)
+assert not present, f"hosts:read MCP projection leaked {sorted(present)}"
+PY
+
+RBAC_DELETE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac-key-delete.json" -w '%{http_code}' \
+    -X DELETE -H "Authorization: Bearer ${API_KEY}" "${BASE_URL}/api/v1/api-keys/${RBAC_KEY_ID}")" \
+    || fail "DELETE /api/v1/api-keys/{id} failed"
+[ "${RBAC_DELETE_CODE}" = "200" ] || fail "DELETE /api/v1/api-keys/{id} returned HTTP ${RBAC_DELETE_CODE}"
+
 # --- v0.7.0 unauthenticated MCP advertises OAuth discovery ---------------------------------
 MCP_UNAUTH_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -o "${WORK_DIR}/mcp-unauth.json" -D "${WORK_DIR}/mcp-unauth.headers" -w '%{http_code}' \
@@ -1116,7 +1243,7 @@ AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "csrf_token=${CSRF_TOKEN}" \
     --data-urlencode "decision=approve" \
     --data-urlencode "email=admin@vulnfrog.local" \
-    --data-urlencode "password=vulnfrog-demo" \
+    --data-urlencode "password=${DEMO_PASSWORD}" \
     --data-urlencode "workspace_id=")" || fail "POST /oauth/authorize failed"
 [ "${AUTH_POST_CODE}" = "302" ] || fail "POST /oauth/authorize returned HTTP ${AUTH_POST_CODE}, want 302"
 for headers in "${WORK_DIR}/oauth-authorize-get.headers" "${WORK_DIR}/oauth-authorize-post.headers"; do

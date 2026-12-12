@@ -79,19 +79,20 @@ type TLSConfig struct {
 }
 
 type HubConfig struct {
-	ListenAddr        string `yaml:"listen_addr"`
-	BaseURL           string `yaml:"base_url"`
-	DBPath            string `yaml:"db_path"`
-	SessionSecret     string `yaml:"session_secret"`
-	AdminEmail        string `yaml:"admin_email"`
-	AdminPassword     string `yaml:"admin_password"`
-	Demo              bool   `yaml:"demo"`
-	CookieSecure      bool   `yaml:"cookie_secure"`
-	EnableOSV         bool   `yaml:"enable_osv"`
-	AgentDownloadURL  string `yaml:"agent_download_url"`
-	AgentBinaryDir    string `yaml:"agent_binary_dir"`
-	OfflineBundlePath string `yaml:"offline_bundle_path"`
-	AirgapMode        bool   `yaml:"airgap_mode"`
+	ListenAddr         string `yaml:"listen_addr"`
+	BaseURL            string `yaml:"base_url"`
+	DBPath             string `yaml:"db_path"`
+	SessionSecret      string `yaml:"session_secret"`
+	AdminEmail         string `yaml:"admin_email"`
+	AdminPassword      string `yaml:"admin_password"`
+	Demo               bool   `yaml:"demo"`
+	CookieSecure       bool   `yaml:"cookie_secure"`
+	EnableOSV          bool   `yaml:"enable_osv"`
+	AgentDownloadURL   string `yaml:"agent_download_url"`
+	AgentBinaryDir     string `yaml:"agent_binary_dir"`
+	OfflineBundlePath  string `yaml:"offline_bundle_path"`
+	AirgapMode         bool   `yaml:"airgap_mode"`
+	AllowHTTPBootstrap bool   `yaml:"allow_http_bootstrap"`
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
 	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
@@ -116,6 +117,7 @@ type hubYAML struct {
 	AgentBinaryDir          string            `yaml:"agent_binary_dir"`
 	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
 	AirgapMode              *bool             `yaml:"airgap_mode"`
+	AllowHTTPBootstrap      *bool             `yaml:"allow_http_bootstrap"`
 	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      *float64          `yaml:"epss_spike_threshold"`
 	LogStore                *logStoreYAML     `yaml:"log_store"`
@@ -335,6 +337,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if src.AirgapMode != nil {
 		dst.AirgapMode = *src.AirgapMode
+	}
+	if src.AllowHTTPBootstrap != nil {
+		dst.AllowHTTPBootstrap = *src.AllowHTTPBootstrap
 	}
 	if src.AdvisoryRefreshInterval != nil {
 		interval, err := parseAdvisoryRefreshInterval(ExpandEnvVars(*src.AdvisoryRefreshInterval))
@@ -623,6 +628,11 @@ func applyHubEnv(cfg *HubConfig) error {
 			cfg.AirgapMode = b
 		}
 	}
+	if v := os.Getenv("VULNFROG_ALLOW_HTTP_BOOTSTRAP"); v != "" {
+		if b, ok := parseEnvBool(v); ok {
+			cfg.AllowHTTPBootstrap = b
+		}
+	}
 	if v := os.Getenv("VULNFROG_ADVISORY_REFRESH_INTERVAL"); v != "" {
 		interval, err := parseAdvisoryRefreshInterval(v)
 		if err != nil {
@@ -822,6 +832,20 @@ func applyRateLimitTierEnv(tier *RateLimitTierConfig, prefix string) {
 			tier.Burst = n
 		}
 	}
+}
+
+func parseEnvBool(raw string) (bool, bool) {
+	raw = strings.TrimSpace(raw)
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes":
+		return true, true
+	case "0", "false", "no":
+		return false, true
+	}
+	if b, err := strconv.ParseBool(raw); err == nil {
+		return b, true
+	}
+	return false, false
 }
 
 func splitCommaList(raw string) []string {

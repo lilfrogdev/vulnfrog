@@ -707,6 +707,11 @@ func validateDeclarativeAlertChannel(name string, chType models.AlertChannelType
 	if secret.HasUnresolved(cfg, isDeclarativeSecretKey) {
 		return fmt.Errorf("declarative alert channel %q: config contains an unresolved masked secret", name)
 	}
+	if chType == models.AlertChannelWebhook {
+		if err := secret.ValidateOptionalHMACSecret(fmt.Sprintf("declarative alert channel %q secret", name), cfg["secret"]); err != nil {
+			return err
+		}
+	}
 	var field string
 	switch chType {
 	case models.AlertChannelWebhook:
@@ -824,6 +829,11 @@ func validateDeclarativeWakeup(w *models.AgentWakeup) error {
 	}
 	if secret.HasUnresolved(w.Config, isDeclarativeWakeupSensitiveKey) {
 		return errors.New("wakeup: config contains an unresolved masked secret")
+	}
+	for _, key := range []string{"secret", "webhook_secret"} {
+		if err := secret.ValidateOptionalHMACSecret(fmt.Sprintf("wakeup %q %s", w.Name, key), w.Config[key]); err != nil {
+			return err
+		}
 	}
 	rawURL := strings.TrimSpace(w.Config["url"])
 	if rawURL == "" {

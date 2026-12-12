@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,6 +31,8 @@ type userView struct {
 
 type authStatusResponse struct {
 	NeedsSetup           bool      `json:"needs_setup"`
+	Initialized          bool      `json:"initialized"`
+	HTTPBootstrapEnabled bool      `json:"http_bootstrap_enabled"`
 	Authenticated        bool      `json:"authenticated"`
 	DemoMode             bool      `json:"demo_mode"`
 	BaseURL              string    `json:"base_url"`
@@ -47,6 +50,33 @@ type HostDetailResponse struct {
 	Findings         []models.Finding            `json:"findings"`
 	AttackSurface    []models.AttackSurfaceEntry `json:"attack_surface"`
 	Drift            []models.DriftEvent         `json:"drift"`
+}
+
+// MarshalJSON omits unauthorized sub-sections while still emitting [] for authorized empty ones.
+func (r HostDetailResponse) MarshalJSON() ([]byte, error) {
+	type hostDetailJSON struct {
+		Host             models.Host                  `json:"host"`
+		LatestSnapshot   *models.Snapshot             `json:"latest_snapshot,omitempty"`
+		PreviousSnapshot *models.Snapshot             `json:"previous_snapshot,omitempty"`
+		Findings         *[]models.Finding            `json:"findings,omitempty"`
+		AttackSurface    *[]models.AttackSurfaceEntry `json:"attack_surface,omitempty"`
+		Drift            *[]models.DriftEvent         `json:"drift,omitempty"`
+	}
+	aux := hostDetailJSON{
+		Host:             r.Host,
+		LatestSnapshot:   r.LatestSnapshot,
+		PreviousSnapshot: r.PreviousSnapshot,
+	}
+	if r.Findings != nil {
+		aux.Findings = &r.Findings
+	}
+	if r.AttackSurface != nil {
+		aux.AttackSurface = &r.AttackSurface
+	}
+	if r.Drift != nil {
+		aux.Drift = &r.Drift
+	}
+	return json.Marshal(aux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -93,11 +123,13 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := authStatusResponse{
-		NeedsSetup:  needsSetup,
-		DemoMode:    s.demoMode,
-		BaseURL:     s.baseURL,
-		Version:     version.Version,
-		OIDCEnabled: s.oidc != nil,
+		NeedsSetup:           needsSetup,
+		Initialized:          !needsSetup,
+		HTTPBootstrapEnabled: s.allowHTTPBootstrap && !s.oidcDisablesPasswordLogin(),
+		DemoMode:             s.demoMode,
+		BaseURL:              s.baseURL,
+		Version:              version.Version,
+		OIDCEnabled:          s.oidc != nil,
 	}
 	if s.oidc != nil {
 		resp.OIDCDisplayName = s.oidc.DisplayName()
@@ -127,6 +159,10 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.oidcDisablesPasswordLogin() {
 		writeError(w, http.StatusForbidden, "password login disabled; use SSO")
+		return
+	}
+	if !s.allowHTTPBootstrap {
+		writeError(w, http.StatusForbidden, "HTTP admin bootstrap is disabled; run `vulnfrog server init` locally or enable server.allow_http_bootstrap / VULNFROG_ALLOW_HTTP_BOOTSTRAP")
 		return
 	}
 	var req struct {
@@ -240,10 +276,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	hosts = filterHostsByTags(hosts, tagFilter)
-	open, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: tagFilter})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list findings")
-		return
+	proj := auth.HostDetailProjectionFor(p)
+	var open []models.Finding
+	if proj.CanReadFindings {
+		open, err = s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: tagFilter})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list findings")
+			return
+		}
+		open = auth.FilterFindings(open, proj)
 	}
 
 	overview := models.FleetOverview{
@@ -319,41 +360,45 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 	s.enrichFindings(top)
 	overview.TopToxicFindings = top
 
-	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
-		}
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
-			if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
-				overview.ExposedPortCount++
+	if proj.CanReadSnapshot {
+		for _, host := range hosts {
+			snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+				return
+			}
+			for _, entry := range analyzer.ComputeAttackSurface(host, *snap, nil) {
+				if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
+					overview.ExposedPortCount++
+				}
 			}
 		}
 	}
 
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list drift events")
-		return
-	}
-	if len(tagFilter) > 0 {
-		allowed := make(map[string]bool, len(hosts))
-		for _, host := range hosts {
-			allowed[host.ID] = true
+	if proj.CanReadDrift {
+		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, "", 15)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list drift events")
+			return
 		}
-		filtered := make([]models.DriftEvent, 0, len(drift))
-		for _, ev := range drift {
-			if allowed[ev.HostID] {
-				filtered = append(filtered, ev)
+		if len(tagFilter) > 0 {
+			allowed := make(map[string]bool, len(hosts))
+			for _, host := range hosts {
+				allowed[host.ID] = true
 			}
+			filtered := make([]models.DriftEvent, 0, len(drift))
+			for _, ev := range drift {
+				if allowed[ev.HostID] {
+					filtered = append(filtered, ev)
+				}
+			}
+			drift = filtered
 		}
-		drift = filtered
+		overview.RecentDrift = nonNil(drift)
 	}
-	overview.RecentDrift = nonNil(drift)
 	writeJSON(w, http.StatusOK, overview)
 }
 
@@ -384,41 +429,51 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 
-	resp := HostDetailResponse{
-		Host:          *host,
-		Findings:      []models.Finding{},
-		AttackSurface: []models.AttackSurfaceEntry{},
-		Drift:         []models.DriftEvent{},
-	}
-	snaps, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, hostID, 2)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-		return
-	}
-	if len(snaps) > 0 {
-		resp.LatestSnapshot = &snaps[0]
-	}
-	if len(snaps) > 1 {
-		resp.PreviousSnapshot = &snaps[1]
+	proj := auth.HostDetailProjectionFor(p)
+	resp := HostDetailResponse{Host: *host}
+
+	if proj.CanReadSnapshot {
+		snaps, err := s.store.ListHostSnapshots(ctx, p.WorkspaceID, hostID, 2)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		if len(snaps) > 0 {
+			resp.LatestSnapshot = auth.ProjectSnapshot(&snaps[0], proj)
+		}
+		if len(snaps) > 1 {
+			resp.PreviousSnapshot = auth.ProjectSnapshot(&snaps[1], proj)
+		}
 	}
 
-	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list findings")
-		return
-	}
-	resp.Findings = nonNil(findings)
-	s.enrichFindings(resp.Findings)
-	if resp.LatestSnapshot != nil {
-		resp.AttackSurface = nonNil(analyzer.ComputeAttackSurface(*host, *resp.LatestSnapshot, findings))
+	var filtered []models.Finding
+	if proj.CanReadFindings {
+		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list findings")
+			return
+		}
+		filtered = auth.FilterFindings(findings, proj)
+		s.enrichFindings(filtered)
+		resp.Findings = nonNil(filtered)
 	}
 
-	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 50)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list drift events")
-		return
+	if proj.CanReadAttackSurface {
+		if resp.LatestSnapshot != nil {
+			resp.AttackSurface = nonNil(analyzer.ComputeAttackSurface(*host, *resp.LatestSnapshot, filtered))
+		} else {
+			resp.AttackSurface = []models.AttackSurfaceEntry{}
+		}
 	}
-	resp.Drift = nonNil(drift)
+
+	if proj.CanReadDrift {
+		drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 50)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list drift events")
+			return
+		}
+		resp.Drift = nonNil(auth.FilterDrift(drift, proj))
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -433,12 +488,17 @@ func (s *Server) handleHostDrift(w http.ResponseWriter, r *http.Request, p *auth
 		writeError(w, http.StatusInternalServerError, "unable to load host")
 		return
 	}
+	proj := auth.HostDetailProjectionFor(p)
+	if !proj.CanReadDrift {
+		writeJSON(w, http.StatusOK, map[string]any{"drift": []models.DriftEvent{}})
+		return
+	}
 	drift, err := s.store.ListDriftEvents(ctx, p.WorkspaceID, hostID, 100)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list drift events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"drift": nonNil(drift)})
+	writeJSON(w, http.StatusOK, map[string]any{"drift": nonNil(auth.FilterDrift(drift, proj))})
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -459,6 +519,11 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 
 func (s *Server) handleAttackSurface(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
+	proj := auth.HostDetailProjectionFor(p)
+	if !proj.CanReadSnapshot {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []models.AttackSurfaceEntry{}})
+		return
+	}
 	query := r.URL.Query()
 	hostFilter := query.Get("host_id")
 	severity := strings.ToLower(strings.TrimSpace(query.Get("severity")))
@@ -487,7 +552,8 @@ func (s *Server) handleAttackSurface(w http.ResponseWriter, r *http.Request, p *
 			writeError(w, http.StatusInternalServerError, "unable to list findings")
 			return
 		}
-		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, findings) {
+		filtered := auth.FilterFindings(findings, proj)
+		for _, entry := range analyzer.ComputeAttackSurface(host, *snap, filtered) {
 			if severity != "" && !strings.EqualFold(string(entry.ExposureRisk), severity) {
 				continue
 			}
@@ -956,7 +1022,7 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		channel.Config = alerts.MergeMaskedConfig(config, existingChannel.Config)
 	}
 	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid channel url")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {

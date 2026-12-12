@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -11,6 +12,25 @@ const (
 
 	redacted = "REDACTED"
 )
+
+// MinHMACSecretBytes is the minimum HMAC key length accepted by Go FIPS 140-3.
+const MinHMACSecretBytes = 16
+
+// ValidateHMACSecret rejects HMAC keys below the Go FIPS 140-3 minimum of 128 bits.
+func ValidateHMACSecret(name, value string) error {
+	if len(value) < MinHMACSecretBytes {
+		return fmt.Errorf("%s must be at least %d bytes (128 bits) for Go FIPS 140-3 HMAC compliance; 32+ bytes recommended", name, MinHMACSecretBytes)
+	}
+	return nil
+}
+
+// ValidateOptionalHMACSecret allows an unset secret but validates any provided value.
+func ValidateOptionalHMACSecret(name, value string) error {
+	if value == "" {
+		return nil
+	}
+	return ValidateHMACSecret(name, value)
+}
 
 // Mask reveals the last 4 runes only when val is longer than minVisibleLen and 4 runes.
 func Mask(val string, minVisibleLen int) string {

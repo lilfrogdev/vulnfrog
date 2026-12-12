@@ -75,6 +75,45 @@ func TestLoadHubConfigAirgapFalse(t *testing.T) {
 	}
 }
 
+func TestLoadHubConfigAllowHTTPBootstrap(t *testing.T) {
+	t.Setenv("VULNFROG_ALLOW_HTTP_BOOTSTRAP", "")
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowHTTPBootstrap {
+		t.Fatal("AllowHTTPBootstrap = true, want default false")
+	}
+
+	t.Setenv("VULNFROG_ALLOW_HTTP_BOOTSTRAP", "yes")
+	cfg, err = LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowHTTPBootstrap {
+		t.Fatal("AllowHTTPBootstrap = false, want true from env")
+	}
+
+	t.Setenv("VULNFROG_ALLOW_HTTP_BOOTSTRAP", "")
+	cfg, err = LoadHubConfig(writeHubYAML(t, "server:\n  allow_http_bootstrap: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowHTTPBootstrap {
+		t.Fatal("AllowHTTPBootstrap = false, want true from YAML")
+	}
+
+	t.Setenv("VULNFROG_ALLOW_HTTP_BOOTSTRAP", "no")
+	cfg, err = LoadHubConfig(writeHubYAML(t, "server:\n  allow_http_bootstrap: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowHTTPBootstrap {
+		t.Fatal("AllowHTTPBootstrap = true, want false from env override")
+	}
+}
+
 func TestLoadHubConfigLogStoreDefaults(t *testing.T) {
 	cfg, err := LoadHubConfig("")
 	if err != nil {

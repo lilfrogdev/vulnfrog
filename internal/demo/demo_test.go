@@ -133,8 +133,11 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 	if result.HostsCreated != 4 {
 		t.Fatalf("HostsCreated = %d, want 4", result.HostsCreated)
 	}
-	if result.AdminEmail != DemoAdminEmail || result.AdminPass != DemoAdminPassword {
+	if result.AdminEmail != DemoAdminEmail || len(result.AdminPass) < 16 {
 		t.Fatalf("unexpected admin credentials: %s / %s", result.AdminEmail, result.AdminPass)
+	}
+	if result.AdminPass == "vulnfrog-demo" {
+		t.Fatal("demo admin password must not be the static default")
 	}
 	if !strings.HasPrefix(result.DemoAPIKey, "vfk_") {
 		t.Fatalf("DemoAPIKey = %q, want vfk_ prefix", result.DemoAPIKey)
@@ -333,12 +336,15 @@ func TestSeedCreatesRichDemoEnvironment(t *testing.T) {
 		}
 	}
 
-	user, token, err := authenticator.Login(ctx, models.DefaultWorkspaceID, DemoAdminEmail, DemoAdminPassword)
+	user, token, err := authenticator.Login(ctx, models.DefaultWorkspaceID, DemoAdminEmail, result.AdminPass)
 	if err != nil {
 		t.Fatalf("demo login: %v", err)
 	}
 	if user.Email != DemoAdminEmail || token == "" {
 		t.Fatalf("unexpected login result: %+v / %q", user, token)
+	}
+	if _, _, err := authenticator.Login(ctx, models.DefaultWorkspaceID, DemoAdminEmail, "vulnfrog-demo"); err == nil {
+		t.Fatal("static demo password should not authenticate")
 	}
 
 	principal, err := authenticator.VerifyAPIKey(ctx, result.DemoAPIKey)
@@ -389,7 +395,7 @@ func TestSeedIsIdempotent(t *testing.T) {
 	if second.DemoAPIKey != "" {
 		t.Fatalf("second seed DemoAPIKey = %q, want empty", second.DemoAPIKey)
 	}
-	if second.AdminEmail != DemoAdminEmail || second.AdminPass != DemoAdminPassword {
+	if second.AdminEmail != DemoAdminEmail || second.AdminPass != "" {
 		t.Fatalf("unexpected second-run credentials: %+v", second)
 	}
 
@@ -421,6 +427,32 @@ func TestSeedIsIdempotent(t *testing.T) {
 	}
 	if driftAfter != driftBefore {
 		t.Fatalf("drift after = %d, want %d", driftAfter, driftBefore)
+	}
+}
+
+func TestSeedGeneratesDistinctEphemeralPasswords(t *testing.T) {
+	ctx := context.Background()
+
+	st1, auth1 := newTestSeed(t)
+	first, err := Seed(ctx, st1, auth1)
+	if err != nil {
+		t.Fatalf("first seed: %v", err)
+	}
+
+	st2, auth2 := newTestSeed(t)
+	second, err := Seed(ctx, st2, auth2)
+	if err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+
+	if len(first.AdminPass) < 16 || len(second.AdminPass) < 16 {
+		t.Fatalf("ephemeral passwords too short: %q / %q", first.AdminPass, second.AdminPass)
+	}
+	if first.AdminPass == second.AdminPass {
+		t.Fatal("two fresh seeds generated the same password")
+	}
+	if first.AdminPass == "vulnfrog-demo" || second.AdminPass == "vulnfrog-demo" {
+		t.Fatal("seed used the static demo password")
 	}
 }
 
@@ -834,6 +866,11 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	original := version.Version
 	t.Cleanup(func() { version.Version = original })
 
+	version.Version = "0.12.1"
+	if got := demoDriftedAgentVersion(); got != "0.12.0" {
+		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.12.0", got)
+	}
+
 	version.Version = "0.12.0"
 	if got := demoDriftedAgentVersion(); got != "0.11.3" {
 		t.Fatalf("demoDriftedAgentVersion() = %q, want 0.11.3", got)
@@ -855,8 +892,8 @@ func TestDemoDriftedAgentVersionMatchesPreviousRelease(t *testing.T) {
 	}
 
 	version.Version = "9.9.9"
-	if got := demoDriftedAgentVersion(); got != "0.11.3" {
-		t.Fatalf("demoDriftedAgentVersion() default = %q, want 0.11.3", got)
+	if got := demoDriftedAgentVersion(); got != "0.12.0" {
+		t.Fatalf("demoDriftedAgentVersion() default = %q, want 0.12.0", got)
 	}
 }
 

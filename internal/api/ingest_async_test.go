@@ -90,11 +90,12 @@ func newAsyncTestEnv(t *testing.T, an *analyzer.Analyzer) (*testEnv, *api.Server
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         an,
-		BaseURL:          "http://hub.test",
-		DisableRateLimit: true,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           an,
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -372,12 +373,13 @@ func TestAsyncSnapshotQueueBoundsAndCoalescesPerHost(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	authSvc := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             authSvc,
-		Analyzer:         an,
-		DisableRateLimit: true,
-		AsyncMaxWorkers:  1,
-		AsyncMaxPending:  1,
+		Store:              st,
+		Auth:               authSvc,
+		Analyzer:           an,
+		DisableRateLimit:   true,
+		AsyncMaxWorkers:    1,
+		AsyncMaxPending:    1,
+		AllowHTTPBootstrap: true,
 	})
 	t.Cleanup(func() {
 		unblock()

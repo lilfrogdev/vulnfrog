@@ -369,6 +369,7 @@ type scanFlagValues struct {
 	dockerSocket *string
 	stateFile    *string
 	enableEBPF   *bool
+	retainArgs   *bool
 	fimPaths     stringList
 	canaryPaths  stringList
 	tags         tagFlags
@@ -388,6 +389,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
 	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
+	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&sv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
 	fs.Var(&sv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
@@ -412,6 +414,9 @@ func cmdScan(args []string) int {
 	}
 	overlayFlags(set, &cfg, *sv.server, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
 	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
+	if set["retain-process-args"] {
+		cfg.RetainProcessArgs = *sv.retainArgs
+	}
 	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
 	}
@@ -564,6 +569,7 @@ type runFlagValues struct {
 	logCursor         *string
 	enableEBPF        *bool
 	runtimeInterval   *time.Duration
+	retainArgs        *bool
 	tags              tagFlags
 }
 
@@ -586,6 +592,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.logCursor = fs.String("log-cursor", "", "path to persist the log offset cursor")
 	rv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
+	rv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	fs.Var(&rv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
 	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
@@ -643,6 +650,9 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 	if set["runtime-interval"] {
 		cfg.RuntimeInterval = *rv.runtimeInterval
+	}
+	if set["retain-process-args"] {
+		cfg.RetainProcessArgs = *rv.retainArgs
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
@@ -979,11 +989,12 @@ func withRetry(ctx context.Context, fn func() error) error {
 
 func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
 	opts := collectors.Options{
-		DockerSocket: cfg.DockerSocket,
-		TLSPaths:     cfg.TLSPaths,
-		TLSEndpoints: cfg.TLSEndpoints,
-		FIMPaths:     cfg.FIMPaths,
-		Mode:         mode,
+		DockerSocket:      cfg.DockerSocket,
+		TLSPaths:          cfg.TLSPaths,
+		TLSEndpoints:      cfg.TLSEndpoints,
+		FIMPaths:          cfg.FIMPaths,
+		RetainProcessArgs: cfg.RetainProcessArgs,
+		Mode:              mode,
 	}
 	if sensor != nil {
 		status := sensor.Status()

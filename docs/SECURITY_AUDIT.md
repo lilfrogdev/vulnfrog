@@ -11,10 +11,12 @@ log-store boundaries, host-tag governance, CI gates, and release provenance.
 
 This document records what was verified in the code and test suite, the
 counterexamples fixed for v0.10.0, the de-duplication work, the v0.10.2 host-tag,
-MCP-prompt, and supply-chain delta, the v0.10.3 pure-Go OIDC SSO delta, and the
-remaining gaps. It is intentionally specific: every file, symbol, and test named
-here was checked against the tree, the v0.10.2 additions are enumerated in I6 and
-§3.5, and the v0.10.3 additions are enumerated in I7 and §3.6.
+MCP-prompt, and supply-chain delta, the v0.10.3 pure-Go OIDC SSO delta, the
+v0.11.0 Security Context Graph delta, and the v0.12.1 security-hardening delta
+that resolves Findings 01, 02, 03, 08, 12, and 18. It is intentionally specific:
+every file, symbol, and test named here was checked against the tree, the v0.10.2
+additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7 and §3.6,
+and the v0.12.1 additions in §8.
 
 ---
 
@@ -381,8 +383,11 @@ the SigV4 uploader does not enforce TLS.
 Any new caller must supply a deadline.
 
 **G5 — upgrade `--insecure` exists.** `vulnfrog-agent upgrade --insecure` skips
-TLS verification for the download. SHA-256 and binary-magic checks still run, but
-the flag is intended only for controlled mirrors with an explicit `--sha256`.
+TLS verification for the download. Since v0.12.1 it fails closed unless an
+explicit `--sha256` digest is supplied, and a non-loopback plaintext `http://`
+download also requires the explicit digest; `SHA256SUMS` is never auto-trusted
+over unverified transport (§8). SHA-256 and binary-magic checks still run, and the
+flag remains intended only for controlled mirrors.
 
 **G6 — tags are labeling, not authorization.** Host tags refine queries but do
 not grant or restrict access. Anyone with the endpoint's read permission can
@@ -413,12 +418,12 @@ The most relevant packages for this audit:
 - `internal/netutil` — IP parsing, metadata blocking, trusted proxies, egress client.
 - `internal/secret` — masking, merging, URL sanitization.
 - `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
-- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution.
-- `internal/store/sqlite` — migrations 1–11, OIDC identity linking, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
-- `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets.
-- `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation.
-- `internal/analyzer`, `internal/ebpf` — bounded caches and behavioral state.
-- `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds.
+- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
+- `internal/store/sqlite` — migrations 1–11, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning.
+- `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets, HMAC secret minimums, and outbound secret scrubbing.
+- `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, and 16-byte HMAC secret validation.
+- `internal/analyzer`, `internal/ebpf` — bounded caches, behavioral state, and runtime-event argument redaction.
+- `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds, default process-argument stripping, and the shared secret scrubber (`redact.go`).
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
 - `cmd/vulnfrog` — password prompt, version drift, report escaping.
 - `internal/compliance` — POA&M CSV formula neutralization.
@@ -470,3 +475,184 @@ appends an `advisories.refresh` audit event (actor, transport, outcome, and
 or feed contents) to the external log store, and a failed refresh records a
 `failure` outcome. Invalid
 `default_alert_severity` values are rejected before any policy or channel write.
+
+---
+
+## 8. v0.12.1 security-hardening addendum
+
+This release resolves six findings from the v0.12.1 security review. Each is
+closed in code and covered by the listed regression tests; findings outside this
+set are unchanged and are not claimed as remediated here.
+
+| Finding | Area | Status | Remediation in v0.12.1 | Evidence |
+| --- | --- | --- | --- | --- |
+| **01** | Admin bootstrap / HTTP setup | **Resolved** | Initial admin creation is one SQLite transaction; HTTP setup is closed by default; non-demo startup fails closed on a real admin-bootstrap error. | `internal/store/sqlite/workspaces.go` (`BootstrapInitialAdmin`), `internal/auth/local.go` (`SetupAdmin`), `internal/api/handlers.go` (`handleAuthSetup`), `server.allow_http_bootstrap` / `VULNFROG_ALLOW_HTTP_BOOTSTRAP` / `--allow-http-bootstrap` |
+| **02** | Field-level RBAC projections | **Resolved** | Host detail and fleet overview apply principal-aware projections before sensitive sub-sections are queried or serialized. | `internal/auth/projection.go` (`HostDetailProjectionFor`, `ProjectSnapshot`, `FilterFindings`, `FilterDrift`), `GET /api/v1/hosts/{id}`, `GET /api/v1/overview`, MCP `get_host_detail` / `get_fleet_overview` |
+| **03** | Process arguments and outbound secrets | **Resolved** | Routine process inventory strips arguments by default; the opt-in still scrubs secrets; eBPF evaluates raw args first, then redacts retained events and outbound payloads. | `internal/collectors/processes.go`, `internal/collectors/redact.go`, `internal/ebpf/detector.go` (`EvaluateAndRedactEvent`), `internal/ebpf/record.go` (`RedactRuntimeEvent`), `internal/alerts`, `internal/wakeups` |
+| **08** | OIDC role reconciliation | **Resolved** | Mapped roles are canonicalized, resolved only against built-in system roles, and reconciled atomically with fail-closed errors. | `internal/auth/oidc.go` (`CanonicalOIDCRole`, `ValidOIDCRole`), `internal/auth/local.go` (`LoginOrProvisionOIDCUser`), `internal/store/sqlite/workspaces.go` (`ReconcileOIDCUser`) |
+| **12** | FIPS 140-3 HMAC key lengths | **Resolved** | A centralized 16-byte (128-bit) minimum is enforced for session, webhook, and wakeup HMAC secrets, with delivery paths refusing legacy short secrets. | `internal/secret/secret.go` (`MinHMACSecretBytes`), `internal/auth/crypto_validate.go`, `internal/alerts/notifiers.go`, `internal/wakeups/wakeups.go`, `internal/config/declarative.go` |
+| **18** | Demo defaults / agent upgrade | **Resolved** | Demo binds loopback by default with ephemeral credentials; `upgrade --insecure` and non-loopback plaintext downloads require an explicit `--sha256`. | `cmd/vulnfrog/hub.go`, `internal/demo/demo.go`, `cmd/agent/upgrade.go` |
+
+### Finding 01 — Atomic admin bootstrap and closed-by-default HTTP setup
+
+`sqlite.(*SQLiteStore).BootstrapInitialAdmin` now opens a single transaction,
+verifies the workspace exists and has no users, inserts the first administrator,
+seeds the four built-in system roles (`owner`, `admin`, `member`, `viewer`), and
+writes the `owner` membership before committing. Any intermediate error rolls the
+whole bootstrap back; an already-initialized workspace returns
+`store.ErrAlreadyInitialized` rather than partially applying a second admin.
+
+`POST /api/v1/auth/setup` is closed by default. The server rejects it with HTTP
+`403 Forbidden` and guidance to initialize locally with `vulnfrog server init`
+unless `server.allow_http_bootstrap: true`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP=true`,
+or `--allow-http-bootstrap=true` explicitly opts in. `GET /api/v1/auth/status`
+reports `initialized`, `needs_setup`, and `http_bootstrap_enabled`, so operators
+and clients can distinguish a fresh database from a disabled setup surface.
+Non-demo startup also refuses to boot (non-zero exit) when configured
+`VULNFROG_ADMIN_EMAIL` / `VULNFROG_ADMIN_PASSWORD` (or `server.admin_*`) bootstrap
+fails with a real error; an already-initialized database remains an idempotent
+no-op, and demo seeding stays on its separate path.
+
+Regression coverage: `internal/store/sqlite.TestBootstrapInitialAdmin`,
+`internal/api.TestHTTPBootstrapClosedByDefault`,
+`TestHTTPBootstrapEnabledAllowsSetup`,
+`internal/api.TestAuthSetupLoginAndAPIKeyScopes`,
+`internal/config.TestLoadHubConfigAllowHTTPBootstrap`, and
+`cmd/vulnfrog.TestServeFailsFastWithoutSessionSecret`.
+
+### Finding 02 — Field-level RBAC projections across REST and MCP
+
+`auth.HostDetailProjectionFor` derives a capability set from the authenticated
+principal, and the composite read paths apply it before querying or serializing
+sensitive sub-sections. Core host metadata and tags require `hosts:read`.
+Findings, drift, attack surface, and raw snapshots require `findings:read`;
+snapshots additionally require `hosts:read`. Snapshot facts and finding
+categories are further gated on `compliance:read`, `fim:read`, `runtime:read`,
+and `logs:read`, so a principal without the category permission never receives
+that data even when `findings:read` is present.
+
+`GET /api/v1/hosts/{id}`, `GET /api/v1/overview`, and MCP `get_host_detail` /
+`get_fleet_overview` use the same projection. Built-in `owner`, `admin`, `member`,
+and `viewer` roles retain full read visibility. Narrow custom roles or
+downscoped OAuth tokens / API keys holding only `hosts:read` receive core host
+metadata and tags with empty findings, drift, attack-surface, and snapshot
+sections, and the server avoids issuing the underlying queries for those
+sections.
+
+Regression coverage: `internal/auth.TestHostDetailProjectionHostsReadOnly`,
+`TestHostDetailProjectionHostsAndFindings`,
+`TestHostDetailProjectionViewerKeepsEverything`;
+`internal/api.TestHostDetailRBACHostsReadOnly` (also asserting overview,
+attack surface, and host drift do not query or leak hidden data),
+`TestHostDetailRBACHostsAndFindingsRead`,
+`TestHostDetailRBACViewerSeesEverything`; and
+`internal/mcp.TestGetHostDetailOmitsUnpermittedData`,
+`TestGetHostDetailProjectsSnapshotAndGeneralFindings`,
+`TestGetHostDetailFullViewerReturnsAllCategories`.
+
+### Finding 03 — Process-argument redaction and outbound secret scrubbing
+
+Routine process inventory now defaults to executable-only visibility.
+`internal/collectors/processes.go` (`ParseProcessListWithOptions`) keeps PID,
+PPID, user, `comm`, network/listening context, and `argv[0]`, and drops the rest
+of the command line unless an operator opts in with agent
+`--retain-process-args`, `retain_process_args: true` in `agent.yaml`, or
+`VULNFROG_RETAIN_PROCESS_ARGS=true`. Retained arguments still pass through
+`collectors.SummarizeProcessArgs` / `RedactProcessArgs`, so known secret material
+is replaced with `[REDACTED]`.
+
+eBPF detection is behavior-first: the Linux sensor and runtime ingest handler
+evaluate signature and behavioral rules against transient raw arguments in
+memory (with `ebpf.EvaluateAndRedactEvent` providing the combined signature
+helper), then `ebpf.RedactRuntimeEvent` scrubs `args` on the retained
+`RuntimeEvent`, log-store records, findings, and every outbound alert/wakeup
+payload (and snapshot ingest defensively scrubs `Facts.Processes[].Args`). The
+pure-Go scrubber in `internal/collectors/redact.go` handles sensitive CLI flags
+(`--password`, `--requirepass`, `-p`, `--token`, `--secret`, `--api-key`,
+`--key`, `--auth`, `--header`, `-b`, and variants), secret `KEY=VALUE`
+environment assignments, URL userinfo and sensitive query parameters, HTTP
+`Authorization` / `Bearer` / `Basic` headers, known token prefixes (`vf_`,
+`vfk_`, `vfa_`, `vfo_`, `ghp_`, `github_pat_`, `sk-`, `AKIA`, `xoxb-`, JWTs),
+and complete or truncated PEM private-key/token blocks.
+
+Regression coverage: `internal/collectors.TestScrubSecretsPEMBlocks`,
+`TestScrubSecretsURLs`, `TestScrubSecretsHTTPAuth`,
+`TestScrubSecretsKnownTokenPrefixes`, `TestScrubSecretsEnvAssignments`,
+`TestScrubSecretsCLIFlags`, `TestSummarizeProcessArgs`,
+`TestRedactProcessArgsQuoted`, `TestParseProcessList`;
+`internal/ebpf.TestEvaluateAndRedactEventScrubsSecretsAfterDetection`,
+`TestEventToLogEventScrubsSecretsDefensively`;
+`internal/alerts.TestDispatchFindingsScrubsOutboundSecrets`;
+`internal/wakeups.TestDispatchScrubsOutboundSecretsPreservingMCPToken`;
+`internal/api.TestRuntimeIngestRedactsSecretsAfterDetection`;
+`internal/config.TestAgentRetainProcessArgsDefaultsFalse` and the YAML/env
+retain-args tests; `cmd/agent.TestRunFlagRetainProcessArgs`.
+
+### Finding 08 — Deterministic, fail-closed OIDC role reconciliation
+
+Mapped OIDC role names are canonicalized before any database lookup:
+`operator` and `member` resolve to the built-in `member` role, `admin` to
+`admin`, and `viewer` to `viewer`. Unrecognized or empty roles fail closed with
+`ErrOIDCRoleDenied`, so no session is minted.
+
+`sqlite.(*SQLiteStore).ReconcileOIDCUser` performs identity linking, JIT
+provisioning, and workspace-membership reconciliation in one SQLite transaction.
+Role resolution matches only built-in system roles
+(`workspace_roles.is_system = 1`), so a custom workspace role named `operator`
+cannot hijack an SSO group mapping. Existing `owner` memberships and last-owner
+safeguards are preserved, and any role lookup, identity conflict, or persistence
+error aborts the transaction and mints zero sessions.
+
+Regression coverage: `internal/auth.TestOIDCRoleHelpers`,
+`TestLoginOrProvisionOIDCJITProvisioning`,
+`TestLoginOrProvisionOIDCCustomRoleCannotHijackMember`,
+`TestLoginOrProvisionOIDCRejectsUnknownRole`,
+`TestLoginOrProvisionOIDCStoreErrorFailsClosed`,
+`TestLoginOrProvisionOIDCPreservesLastOwner`,
+`TestLoginOrProvisionOIDCOwnerNotDowngraded`;
+`internal/store/sqlite.TestReconcileOIDCUser`.
+
+### Finding 12 — Strict FIPS 140-3 HMAC secret minimum length
+
+Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`) panics when an HMAC key is
+shorter than 112 bits (14 bytes). Vulnfrog enforces a centralized 16-byte
+(128-bit) minimum, with 32+ bytes recommended, through
+`secret.MinHMACSecretBytes` and `secret.ValidateHMACSecret` /
+`ValidateOptionalHMACSecret`. The rule covers `server.session_secret` (non-demo
+startup, and any explicitly supplied demo secret), webhook alert channel
+`secret` when non-empty, and agent wakeup `secret` / `webhook_secret` when
+non-empty. REST returns `400 Bad Request`, MCP returns a JSON-RPC tool error,
+and startup or declarative reconciliation returns a validation error; delivery
+paths also re-validate before signing so a legacy short secret stored before
+the upgrade cannot panic under strict FIPS mode.
+
+Regression coverage: `internal/secret.TestValidateHMACSecret`;
+`internal/api.TestShortHMACSecretsRejected`;
+`internal/alerts.TestValidateChannelConfigWebhookSecret`,
+`TestWebhookDeliveryRejectsLegacyShortSecret`;
+`internal/wakeups.TestValidateWakeupHMACSecrets`,
+`TestDispatchRejectsLegacyShortHMACSecret`;
+`internal/config.TestReconcileDeclarativeRejectsShortHMACSecrets`.
+
+### Finding 18 — Hardened demo defaults and agent upgrade digest guard
+
+`vulnfrog serve --demo` now binds `127.0.0.1:8080` (loopback-only) by default
+when neither `--listen` nor `VULNFROG_LISTEN_ADDR` is explicitly set, and emits a
+loud stderr warning when it is explicitly bound to a non-loopback interface. The
+static `vulnfrog-demo` password and static demo session secret are gone: every
+fresh `--demo` run generates an ephemeral random admin password and prints it in
+the local startup banner, and uses an ephemeral 32-byte session secret.
+
+`vulnfrog-agent upgrade` fails closed when `--insecure` is used without an
+explicit `--sha256` digest, and when the asset is downloaded from a non-loopback
+`http://` URL without an explicit digest. `SHA256SUMS` is not auto-trusted over
+unverified TLS or plaintext transport; checksum, binary-magic, and atomic-replace
+verification still run after the digest is pinned.
+
+Regression coverage: `internal/demo.TestSeedCreatesRichDemoEnvironment`;
+`cmd/agent.TestUpgradeInsecureWithoutSHA256FailsClosed`,
+`TestUpgradeInsecureWithExplicitSHA256Succeeds`,
+`TestUpgradeInsecureWrongSHA256LeavesTargetUntouched`,
+`TestUpgradeRejectsPlaintextNonLoopbackDownload`,
+`TestUpgradeAllowsPlaintextHTTPWithDigest`,
+`TestUpgradeClientBlocksHTTPSDowngrade`.

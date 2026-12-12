@@ -206,16 +206,19 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		}
 		EnrichFromProc(s.opts.ProcRoot, &evt)
 		if _, _, canaryMatched := EvaluateCanaryAccess(&evt, s.opts.CanaryPaths); canaryMatched {
+			RedactRuntimeEvent(&evt)
 			s.Enqueue(evt)
 			continue
 		}
 		_, matched := EvaluateEvent(&evt)
 		if matched {
+			RedactRuntimeEvent(&evt)
 			s.Enqueue(evt)
 			continue
 		}
 		if IsBehavioralCandidate(&evt) {
 			if s.allowBehavioralBurst() {
+				RedactRuntimeEvent(&evt)
 				s.Enqueue(evt)
 			} else {
 				s.eventsDropped.Add(1)
@@ -223,6 +226,7 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			continue
 		}
 		if evt.Kind == models.RuntimeKindExec && s.allowBaseline() {
+			RedactRuntimeEvent(&evt)
 			s.Enqueue(evt)
 		}
 	}

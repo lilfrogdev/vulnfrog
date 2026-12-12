@@ -94,6 +94,11 @@ func ValidateChannelConfig(chType string, cfg map[string]string) error {
 	switch strings.ToLower(strings.TrimSpace(chType)) {
 	case string(models.AlertChannelWebhook):
 		field = "url"
+		if rawSecret := cfg["secret"]; rawSecret != "" && !isMaskedValue(rawSecret) && rawSecret != RedactedPlaceholder {
+			if err := secret.ValidateHMACSecret("webhook secret", rawSecret); err != nil {
+				return err
+			}
+		}
 	case string(models.AlertChannelDiscord), string(models.AlertChannelSlack):
 		field = "webhook_url"
 	case string(models.AlertChannelTelegram):
@@ -520,10 +525,14 @@ func newWebhookNotifier(cfg map[string]string, client *http.Client) (notifier, e
 	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(u); err != nil {
 		return nil, fmt.Errorf("webhook: invalid url: %w", err)
 	}
+	signingSecret := cfg["secret"]
+	if err := secret.ValidateOptionalHMACSecret("webhook secret", signingSecret); err != nil {
+		return nil, fmt.Errorf("webhook: %w", err)
+	}
 	return &webhookNotifier{
 		client:     client,
 		url:        u,
-		secret:     cfg["secret"],
+		secret:     signingSecret,
 		authHeader: strings.TrimSpace(cfg["auth_header"]),
 	}, nil
 }
@@ -535,6 +544,9 @@ func (n *webhookNotifier) Notify(ctx context.Context, p AlertPayload) error {
 	}
 	headers := map[string]string{}
 	if n.secret != "" {
+		if err := secret.ValidateHMACSecret("webhook secret", n.secret); err != nil {
+			return fmt.Errorf("webhook: %w", err)
+		}
 		mac := hmac.New(sha256.New, []byte(n.secret))
 		_, _ = mac.Write(body)
 		headers["X-Vulnfrog-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))

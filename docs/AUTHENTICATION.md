@@ -8,11 +8,13 @@ audited.
 ## Contents
 
 - [Authentication mechanisms at a glance](#authentication-mechanisms-at-a-glance)
+- [Initial bootstrap and HTTP setup](#initial-bootstrap-and-http-setup)
 - [OAuth 2.1 authorization server](#oauth-21-authorization-server)
 - [Device flow (RFC 8628)](#device-flow-rfc-8628)
 - [API keys](#api-keys)
 - [OIDC single sign-on](#oidc-single-sign-on)
 - [Workspaces and RBAC](#workspaces-and-rbac)
+- [Field-level read projections](#field-level-read-projections)
 - [Governance audit log](#governance-audit-log)
 
 ## Authentication mechanisms at a glance
@@ -35,6 +37,43 @@ curl -fsS https://vulnfrog.example.com/api/v1/health    # {"status":"ok","mode":
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
 ```
+
+## Initial bootstrap and HTTP setup
+
+`vulnfrog server init` is the supported way to create the first administrator.
+It creates the admin user, the default workspace, and the first API key, and the
+underlying bootstrap runs in one SQLite transaction: the first administrator,
+the four built-in system roles (`owner`, `admin`, `member`, `viewer`), and the
+`owner` membership are written together or not at all. A second bootstrap attempt
+returns "already initialized" instead of creating another admin.
+
+`POST /api/v1/auth/setup` is **closed by default** in v0.12.1. An unauthenticated
+HTTP setup attempt receives `403 Forbidden` with guidance to initialize locally:
+
+```bash
+vulnfrog server init --config /etc/vulnfrog/server.yaml --email ops@example.com
+```
+
+To re-enable the HTTP setup endpoint for a controlled first-run workflow, opt in
+explicitly with `server.allow_http_bootstrap: true` in `server.yaml`,
+`VULNFROG_ALLOW_HTTP_BOOTSTRAP=true`, or `--allow-http-bootstrap=true`. Leave it
+off for production deployments; the local CLI path needs no network-facing setup
+surface.
+
+`GET /api/v1/auth/status` is the discovery endpoint for setup state. It reports:
+
+| Field | Meaning |
+| --- | --- |
+| `initialized` | The workspace already has at least one user |
+| `needs_setup` | The workspace has zero users (`CountUsers == 0`), so bootstrap is still required |
+| `http_bootstrap_enabled` | Whether `POST /api/v1/auth/setup` is currently allowed |
+
+Non-demo startup also validates configured admin bootstrap. If
+`VULNFROG_ADMIN_EMAIL` / `VULNFROG_ADMIN_PASSWORD` (or `server.admin_email` /
+`server.admin_password`) are set and bootstrap fails for a real reason, the
+server exits non-zero instead of starting without an admin. An already
+initialized database makes the same configuration an idempotent no-op. Demo
+seeding is separate and never uses the production admin bootstrap path.
 
 ## OAuth 2.1 authorization server
 
@@ -233,11 +272,17 @@ accepts `group=role` pairs.
   email domain. An empty list accepts any domain the provider vouches for; set it
   whenever the provider can issue identities outside your organization.
 - **`group_role_map`** grants the highest matching privilege: `admin` > `operator` >
-  `viewer`. `operator` maps to the built-in workspace `member` role, and `member` is
-  accepted as an alias. A user matching several groups gets the strongest one, never
-  a union of permissions.
+  `viewer`. `operator` and `member` map to the built-in workspace `member` role.
+  A user matching several groups gets the strongest one, never a union of
+  permissions. Mapped role names are canonicalized before lookup, so an IdP role
+  of `operator` cannot resolve to a custom workspace role of the same name.
 - **`default_role`** applies only when no mapped group matches. Leaving it empty is
   fail-closed: the login is denied rather than silently granted `viewer`.
+- **Role reconciliation is deterministic and fail-closed.** Role lookups match only
+  built-in system roles (`is_system = 1`) and identity linking, JIT provisioning,
+  and workspace-membership reconciliation run in one SQLite transaction. An
+  unrecognized or empty role, an identity conflict, or any persistence error mints
+  no session; existing `owner` and last-owner protections are preserved.
 - **`auto_provision`** creates the user on the first successful login (JIT) and links
   subsequent logins by the immutable `(oidc_issuer, oidc_subject)` pair, not by
   email. An email rename or a second IdP therefore cannot take over an existing
@@ -326,6 +371,32 @@ cross-workspace requests are rejected. Multi-workspace OAuth tokens may target
 another workspace through the `workspace` argument on MCP tools; host agent tokens
 are always pinned to their host and workspace.
 
+## Field-level read projections
+
+Composite host and fleet reads enforce field-level RBAC before the server queries
+or serializes sensitive sub-sections. The same projection powers REST host detail
+(`GET /api/v1/hosts/{id}`), the fleet overview (`GET /api/v1/overview`), and the
+MCP tools `get_host_detail` and `get_fleet_overview`.
+
+| Data | Permission required |
+| --- | --- |
+| Core host metadata, posture summary, and tags | `hosts:read` |
+| Findings | `findings:read` |
+| Drift events | `findings:read` |
+| Attack surface | `findings:read` |
+| Raw snapshots | `hosts:read` **and** `findings:read` |
+| Snapshot compliance facts and compliance findings | `compliance:read` |
+| Snapshot FIM facts and FIM findings | `fim:read` |
+| Snapshot runtime-sensor facts and runtime findings | `runtime:read` |
+| Log-category findings | `logs:read` |
+
+The four built-in roles (`owner`, `admin`, `member`, `viewer`) retain full read
+visibility. A narrow custom role, or a downscoped OAuth token or API key, that
+holds only `hosts:read` receives core host metadata and tags with empty findings,
+drift, attack-surface, and snapshot sections. The server does not run the
+underlying queries for those hidden sections, so this is an authorization boundary
+rather than response filtering after the fact.
+
 ## Governance audit log
 
 Every write through the REST API, MCP server, or declarative reconciliation appends
@@ -354,9 +425,12 @@ identical. See [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention).
 
 ## Security notes
 
-- Set a strong `session_secret` (`openssl rand -hex 32`) and `cookie_secure: true`
-  behind HTTPS. Session cookies back the browser consent, device-approval, and
-  invite pages; API and MCP clients should use OAuth tokens or API keys.
+- Set a strong `session_secret` of at least 16 bytes (32+ recommended;
+  `openssl rand -hex 32` yields 32 bytes) and `cookie_secure: true` behind HTTPS.
+  Session cookies back the browser consent, device-approval, and invite pages;
+  API and MCP clients should use OAuth tokens or API keys. The same 16-byte HMAC
+  minimum applies to webhook alert `secret` values and agent wakeup `secret` /
+  `webhook_secret` values when they are set.
 - Prefer OIDC SSO with `disable_password_login: true` for human access in regulated
   environments, and keep local bootstrap available over SSH for break-glass.
 - Scope API keys to the smallest workspace and permission set. Keys are hashed at

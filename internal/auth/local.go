@@ -211,11 +211,10 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 	if len(password) < 8 {
 		return nil, ErrWeakPassword
 	}
-	count, err := a.st.CountUsers(ctx, workspaceID)
-	if err != nil {
+	// Fast-fail before Argon2id hashing; BootstrapInitialAdmin remains the atomic source of truth.
+	if needs, err := a.NeedsSetup(ctx, workspaceID); err != nil {
 		return nil, err
-	}
-	if count != 0 {
+	} else if !needs {
 		return nil, ErrAlreadySetup
 	}
 	hash, err := hashPasswordWithSlot(ctx, password)
@@ -227,15 +226,15 @@ func (a *LocalAdminAuth) SetupAdmin(ctx context.Context, workspaceID, email, pas
 		WorkspaceID:  workspaceID,
 		Email:        email,
 		PasswordHash: hash,
-		Role:         "admin",
+		Role:         models.SystemRoleAdmin,
+		AuthProvider: "local",
 		CreatedAt:    a.now().UTC(),
 	}
-	if err := a.st.CreateUser(ctx, user); err != nil {
+	if err := a.st.BootstrapInitialAdmin(ctx, workspaceID, user); err != nil {
+		if errors.Is(err, store.ErrAlreadyInitialized) {
+			return nil, ErrAlreadySetup
+		}
 		return nil, err
-	}
-	_ = a.st.EnsureSystemRoles(ctx, workspaceID)
-	if ownerRole, err := a.st.GetWorkspaceRoleByName(ctx, workspaceID, models.SystemRoleOwner); err == nil && ownerRole != nil {
-		_ = a.st.UpsertWorkspaceMember(ctx, workspaceID, user.ID, ownerRole.ID)
 	}
 	return &user, nil
 }
@@ -352,7 +351,6 @@ func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspace
 	issuer := strings.TrimRight(strings.TrimSpace(claims.Issuer), "/")
 	subject := strings.TrimSpace(claims.Subject)
 	email := normalizeEmail(claims.Email)
-	roleName = strings.ToLower(strings.TrimSpace(roleName))
 	if issuer == "" || subject == "" {
 		return nil, "", false, ErrOIDCInvalidToken
 	}
@@ -362,86 +360,42 @@ func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspace
 	if workspaceID == "" {
 		workspaceID = models.DefaultWorkspaceID
 	}
+	canonicalRole, ok := CanonicalOIDCRole(roleName)
+	if !ok {
+		return nil, "", false, ErrOIDCRoleDenied
+	}
 
-	user, err := a.st.GetUserByOIDCIdentity(ctx, issuer, subject)
+	result, err := a.st.ReconcileOIDCUser(ctx, store.OIDCReconcileParams{
+		WorkspaceID:   workspaceID,
+		Issuer:        issuer,
+		Subject:       subject,
+		Email:         email,
+		EmailVerified: claims.EmailVerified,
+		RoleName:      canonicalRole,
+		AutoProvision: autoProvision,
+		NewUserID:     id.New("usr"),
+		Now:           a.now().UTC(),
+	})
 	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			return nil, "", false, err
-		}
-		user = nil
-	}
-
-	if user == nil && claims.EmailVerified {
-		existing, lookupErr := a.st.GetUserByEmailGlobal(ctx, email)
 		switch {
-		case lookupErr == nil && existing != nil:
-			if existing.OIDCSubject != "" && (existing.OIDCIssuer != issuer || existing.OIDCSubject != subject) {
-				return nil, "", false, ErrOIDCIdentityConflict
-			}
-			if err := a.st.LinkUserOIDCIdentity(ctx, existing.ID, issuer, subject); err != nil {
-				return nil, "", false, err
-			}
-			existing.OIDCIssuer = issuer
-			existing.OIDCSubject = subject
-			user = existing
-		case lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound):
-			return nil, "", false, lookupErr
-		}
-	}
-
-	provisioned := false
-	if user == nil {
-		if !autoProvision {
+		case errors.Is(err, store.ErrOIDCIdentityConflict):
+			return nil, "", false, ErrOIDCIdentityConflict
+		case errors.Is(err, store.ErrOIDCUserNotProvisioned):
 			return nil, "", false, ErrOIDCUserNotProvisioned
-		}
-		newUser := models.User{
-			ID:           id.New("usr"),
-			WorkspaceID:  workspaceID,
-			Email:        email,
-			PasswordHash: "",
-			Role:         roleName,
-			AuthProvider: "oidc",
-			OIDCIssuer:   issuer,
-			OIDCSubject:  subject,
-			CreatedAt:    a.now().UTC(),
-		}
-		if err := a.st.CreateUser(ctx, newUser); err != nil {
+		default:
 			return nil, "", false, err
 		}
-		user = &newUser
-		provisioned = true
+	}
+	if result == nil {
+		return nil, "", false, ErrOIDCUserNotProvisioned
 	}
 
-	_ = a.st.EnsureSystemRoles(ctx, workspaceID)
-
-	if roleName != "" {
-		existingMember, merr := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID)
-		if merr == nil && existingMember != nil && existingMember.RoleName == models.SystemRoleOwner {
-			// Preserve existing workspace owners across SSO group role sync.
-		} else {
-			wsRole, err := a.st.GetWorkspaceRoleByName(ctx, workspaceID, roleName)
-			if errors.Is(err, store.ErrNotFound) && roleName == "operator" {
-				wsRole, err = a.st.GetWorkspaceRoleByName(ctx, workspaceID, models.SystemRoleMember)
-			}
-			if err == nil && wsRole != nil {
-				if err := a.st.UpsertWorkspaceMember(ctx, workspaceID, user.ID, wsRole.ID); err != nil && !errors.Is(err, store.ErrLastOwner) {
-					return nil, "", false, err
-				}
-			}
-		}
-	}
-
-	sessionUser := *user
-	if sessionUser.WorkspaceID != workspaceID {
-		if _, err := a.st.GetWorkspaceMember(ctx, workspaceID, user.ID); err == nil {
-			sessionUser.WorkspaceID = workspaceID
-		}
-	}
+	sessionUser := result.User
 	token, err := a.CreateSessionToken(sessionUser)
 	if err != nil {
 		return nil, "", false, err
 	}
-	return &sessionUser, token, provisioned, nil
+	return &sessionUser, token, result.Provisioned, nil
 }
 
 // VerifyPasswordContext hashes off the hot path and respects the Argon2 concurrency cap.

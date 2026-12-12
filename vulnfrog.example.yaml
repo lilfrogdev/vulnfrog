@@ -1,4 +1,4 @@
-# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.12.0 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
+# Copy to /etc/vulnfrog/server.yaml or /etc/vulnfrog/agent.yaml and keep the relevant block; v0.12.1 ships vulnfrog (CLI + serve/server) and vulnfrog-agent.
 
 server:
   listen_addr: ":8080"

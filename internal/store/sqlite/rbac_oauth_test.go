@@ -1048,3 +1048,126 @@ func TestPruneExpiredOAuthArtifacts(t *testing.T) {
 		t.Fatalf("recently expired access token pruned: %v", err)
 	}
 }
+
+func TestBootstrapInitialAdmin(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	admin := models.User{ID: "usr_boot", Email: "boot@example.com", PasswordHash: "hash", Role: models.SystemRoleAdmin}
+	if err := s.BootstrapInitialAdmin(ctx, ws, admin); err != nil {
+		t.Fatalf("bootstrap initial admin: %v", err)
+	}
+	stored, err := s.GetUserByID(ctx, ws, "usr_boot")
+	if err != nil || stored.Email != "boot@example.com" || stored.AuthProvider != "local" || stored.Role != models.SystemRoleAdmin {
+		t.Fatalf("bootstrapped user = %+v, %v", stored, err)
+	}
+	roles, err := s.ListWorkspaceRoles(ctx, ws)
+	if err != nil || len(roles) != 4 {
+		t.Fatalf("system roles = %+v, %v", roles, err)
+	}
+	member, err := s.GetWorkspaceMember(ctx, ws, "usr_boot")
+	if err != nil || member.RoleName != models.SystemRoleOwner {
+		t.Fatalf("bootstrapped member = %+v, %v", member, err)
+	}
+
+	intruder := models.User{ID: "usr_intruder", Email: "intruder@example.com", PasswordHash: "hash", Role: models.SystemRoleOwner}
+	if err := s.BootstrapInitialAdmin(ctx, ws, intruder); !errors.Is(err, store.ErrAlreadyInitialized) {
+		t.Fatalf("second bootstrap error = %v, want ErrAlreadyInitialized", err)
+	}
+	if _, err := s.GetUserByIDGlobal(ctx, "usr_intruder"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second bootstrap created a user: %v", err)
+	}
+	if unchanged, err := s.GetWorkspaceMember(ctx, ws, "usr_boot"); err != nil || unchanged.RoleName != models.SystemRoleOwner {
+		t.Fatalf("original admin changed = %+v, %v", unchanged, err)
+	}
+
+	missing := models.User{ID: "usr_missing_ws", Email: "missing@example.com", PasswordHash: "hash", Role: models.SystemRoleAdmin}
+	if err := s.BootstrapInitialAdmin(ctx, "ws_missing", missing); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing workspace bootstrap error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetUserByIDGlobal(ctx, "usr_missing_ws"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing workspace bootstrap created a user: %v", err)
+	}
+	if roles, err := s.ListWorkspaceRoles(ctx, "ws_missing"); err != nil || len(roles) != 0 {
+		t.Fatalf("missing workspace roles = %+v, %v", roles, err)
+	}
+}
+
+func TestReconcileOIDCUser(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC()
+
+	if err := s.CreateWorkspaceRole(ctx, models.WorkspaceRole{
+		WorkspaceID: ws,
+		Name:        "operator",
+		Permissions: []string{models.PermWorkspaceManage, models.PermRolesManage},
+	}); err != nil {
+		t.Fatalf("create custom operator role: %v", err)
+	}
+
+	res, err := s.ReconcileOIDCUser(ctx, store.OIDCReconcileParams{
+		WorkspaceID: ws, Issuer: "https://idp.example.com", Subject: "sub-1",
+		Email: "oidc@example.com", EmailVerified: true, RoleName: "member",
+		AutoProvision: true, NewUserID: "usr_oidc", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("reconcile new user: %v", err)
+	}
+	if !res.Provisioned || res.User.ID != "usr_oidc" || res.User.WorkspaceID != ws || res.User.AuthProvider != "oidc" || res.User.PasswordHash != "" {
+		t.Fatalf("provisioned result = %+v", res)
+	}
+	member, err := s.GetWorkspaceMember(ctx, ws, "usr_oidc")
+	if err != nil || member.RoleName != models.SystemRoleMember {
+		t.Fatalf("reconciled member = %+v, %v", member, err)
+	}
+	for _, perm := range member.Permissions {
+		if perm == models.PermWorkspaceManage || perm == models.PermRolesManage {
+			t.Fatalf("custom operator role hijacked built-in member permissions: %v", member.Permissions)
+		}
+	}
+
+	const ownerWS = "ws_owner_oidc"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ownerWS, Name: "Owner"}); err != nil {
+		t.Fatalf("ensure owner workspace: %v", err)
+	}
+	if err := s.BootstrapInitialAdmin(ctx, ownerWS, models.User{ID: "usr_owner", Email: "owner@example.com", PasswordHash: "hash", Role: models.SystemRoleAdmin}); err != nil {
+		t.Fatalf("bootstrap owner: %v", err)
+	}
+	res, err = s.ReconcileOIDCUser(ctx, store.OIDCReconcileParams{
+		WorkspaceID: ownerWS, Issuer: "https://idp.example.com", Subject: "sub-owner",
+		Email: "owner@example.com", EmailVerified: true, RoleName: "viewer",
+		AutoProvision: true, NewUserID: "usr_owner_oidc", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("reconcile existing owner: %v", err)
+	}
+	if res.Provisioned || res.User.ID != "usr_owner" {
+		t.Fatalf("owner reconcile = %+v, want linked existing user", res)
+	}
+	ownerMember, err := s.GetWorkspaceMember(ctx, ownerWS, "usr_owner")
+	if err != nil || ownerMember.RoleName != models.SystemRoleOwner {
+		t.Fatalf("owner membership not preserved: %+v, %v", ownerMember, err)
+	}
+	linked, err := s.GetUserByOIDCIdentity(ctx, "https://idp.example.com", "sub-owner")
+	if err != nil || linked.ID != "usr_owner" {
+		t.Fatalf("owner identity not linked: %+v, %v", linked, err)
+	}
+
+	_, err = s.ReconcileOIDCUser(ctx, store.OIDCReconcileParams{
+		WorkspaceID: ws, Issuer: "https://idp.example.com", Subject: "sub-bad",
+		Email: "bad@example.com", EmailVerified: true, RoleName: "operator",
+		AutoProvision: true, NewUserID: "usr_bad", Now: now,
+	})
+	if err == nil {
+		t.Fatal("invalid role accepted")
+	}
+	if _, err := s.GetUserByIDGlobal(ctx, "usr_bad"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("invalid role created a user: %v", err)
+	}
+	if _, err := s.GetUserByOIDCIdentity(ctx, "https://idp.example.com", "sub-bad"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("invalid role created an identity: %v", err)
+	}
+}

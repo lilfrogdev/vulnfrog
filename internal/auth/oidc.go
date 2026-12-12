@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
@@ -92,16 +93,19 @@ const (
 func ValidOIDCRole(role string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "admin":
-		return "admin", true
-	case "operator":
-		return "operator", true
-	case "member":
-		return "member", true
+		return models.SystemRoleAdmin, true
+	case "operator", "member":
+		return models.SystemRoleMember, true
 	case "viewer":
-		return "viewer", true
+		return models.SystemRoleViewer, true
 	default:
 		return "", false
 	}
+}
+
+// CanonicalOIDCRole maps an IdP role name to a built-in workspace system role.
+func CanonicalOIDCRole(role string) (string, bool) {
+	return ValidOIDCRole(role)
 }
 
 func OIDCRoleRank(role string) int {

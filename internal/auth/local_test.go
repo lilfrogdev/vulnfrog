@@ -16,6 +16,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -1469,5 +1470,116 @@ func TestLoginOrProvisionOIDCPreservesLastOwner(t *testing.T) {
 	}
 	if principal.Role != models.SystemRoleOwner {
 		t.Errorf("session role = %q, want owner", principal.Role)
+	}
+}
+
+func TestLoginOrProvisionOIDCCustomRoleCannotHijackMember(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	if err := st.CreateWorkspaceRole(ctx, models.WorkspaceRole{
+		WorkspaceID: models.DefaultWorkspaceID,
+		Name:        "operator",
+		Permissions: []string{models.PermWorkspaceManage, models.PermRolesManage},
+	}); err != nil {
+		t.Fatalf("create custom operator role: %v", err)
+	}
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-operator", Email: "operator@example.com", EmailVerified: true}
+	user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "operator", true)
+	if err != nil {
+		t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+	}
+	if !provisioned || user.Role != models.SystemRoleMember {
+		t.Fatalf("provisioned user = %+v, provisioned=%v", user, provisioned)
+	}
+	member, err := st.GetWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID)
+	if err != nil {
+		t.Fatalf("GetWorkspaceMember: %v", err)
+	}
+	if member.RoleName != models.SystemRoleMember {
+		t.Fatalf("role = %q, want built-in member", member.RoleName)
+	}
+	for _, perm := range member.Permissions {
+		if perm == models.PermWorkspaceManage || perm == models.PermRolesManage {
+			t.Fatalf("custom operator role hijacked permissions: %v", member.Permissions)
+		}
+	}
+	principal, err := a.VerifySessionToken(ctx, token)
+	if err != nil {
+		t.Fatalf("VerifySessionToken: %v", err)
+	}
+	if principal.Role != models.SystemRoleMember {
+		t.Fatalf("session role = %q, want member", principal.Role)
+	}
+}
+
+func TestLoginOrProvisionOIDCRejectsUnknownRole(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-role", Email: "role@example.com", EmailVerified: true}
+
+	for _, role := range []string{"", "   ", "root", "owner", "superuser"} {
+		user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, role, true)
+		if !errors.Is(err, ErrOIDCRoleDenied) {
+			t.Fatalf("role %q error = %v, want ErrOIDCRoleDenied", role, err)
+		}
+		if user != nil || token != "" || provisioned {
+			t.Fatalf("role %q minted a session: user=%v token=%q provisioned=%v", role, user, token, provisioned)
+		}
+	}
+	if _, err := st.GetUserByOIDCIdentity(ctx, "https://idp.example.com", "sub-role"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("denied role created a user: %v", err)
+	}
+}
+
+type reconcileErrorStore struct {
+	*sqlite.SQLiteStore
+}
+
+func (r *reconcileErrorStore) ReconcileOIDCUser(context.Context, store.OIDCReconcileParams) (*store.OIDCReconcileResult, error) {
+	return nil, errors.New("reconcile failed")
+}
+
+func TestLoginOrProvisionOIDCStoreErrorFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	a := NewLocalAdminAuth(&reconcileErrorStore{SQLiteStore: st}, "test-session-secret-16b", false)
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-store-error", Email: "error@example.com", EmailVerified: true}
+	user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true)
+	if err == nil || !strings.Contains(err.Error(), "reconcile failed") {
+		t.Fatalf("store error = %v, want reconcile failure", err)
+	}
+	if user != nil || token != "" || provisioned {
+		t.Fatalf("store error minted a session: user=%v token=%q provisioned=%v", user, token, provisioned)
+	}
+	if _, err := st.GetUserByOIDCIdentity(ctx, "https://idp.example.com", "sub-store-error"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("store error left a provisioned user: %v", err)
+	}
+}
+
+func TestLoginOrProvisionOIDCOwnerNotDowngraded(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	owner := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "owner@example.com", "supersecret")
+
+	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-owner", Email: "owner@example.com", EmailVerified: true}
+	user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true)
+	if err != nil {
+		t.Fatalf("LoginOrProvisionOIDCUser: %v", err)
+	}
+	if provisioned || user.ID != owner.ID {
+		t.Fatalf("user = %+v, want linked owner %q", user, owner.ID)
+	}
+	member, err := st.GetWorkspaceMember(ctx, models.DefaultWorkspaceID, owner.ID)
+	if err != nil || member.RoleName != models.SystemRoleOwner {
+		t.Fatalf("owner membership = %+v, %v", member, err)
+	}
+	principal, err := a.VerifySessionToken(ctx, token)
+	if err != nil {
+		t.Fatalf("VerifySessionToken: %v", err)
+	}
+	if principal.Role != models.SystemRoleOwner {
+		t.Fatalf("session role = %q, want owner", principal.Role)
 	}
 }

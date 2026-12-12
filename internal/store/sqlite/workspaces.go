@@ -43,6 +43,222 @@ func (s *SQLiteStore) EnsureSystemRoles(ctx context.Context, workspaceID string)
 	return tx.Commit()
 }
 
+// BootstrapInitialAdmin creates the first workspace admin, roles, and owner membership atomically.
+func (s *SQLiteStore) BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var workspaceExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&workspaceExists); err != nil {
+		return err
+	}
+	if workspaceExists == 0 {
+		return store.ErrNotFound
+	}
+
+	var existingUsers int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&existingUsers); err != nil {
+		return err
+	}
+	if existingUsers > 0 {
+		return store.ErrAlreadyInitialized
+	}
+
+	now := time.Now().UTC()
+	if user.ID == "" {
+		user.ID = id.New("usr")
+	}
+	user.WorkspaceID = workspaceID
+	if user.AuthProvider == "" {
+		user.AuthProvider = "local"
+	}
+	if user.CreatedAt.IsZero() {
+		user.CreatedAt = now
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, user.AuthProvider, user.OIDCIssuer, user.OIDCSubject, formatTime(user.CreatedAt)); err != nil {
+		return mapConflict(err)
+	}
+
+	if err := seedSystemRolesTx(ctx, tx, workspaceID, now); err != nil {
+		return err
+	}
+
+	var ownerRoleID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
+		workspaceID, models.SystemRoleOwner).Scan(&ownerRoleID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("bootstrap: built-in owner role missing")
+	}
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
+		workspaceID, user.ID, ownerRoleID, formatTime(now)); err != nil {
+		return mapConflict(err)
+	}
+	return tx.Commit()
+}
+
+// ReconcileOIDCUser links or provisions an OIDC identity and reconciles its membership atomically.
+func (s *SQLiteStore) ReconcileOIDCUser(ctx context.Context, params store.OIDCReconcileParams) (*store.OIDCReconcileResult, error) {
+	params.Issuer = strings.TrimRight(strings.TrimSpace(params.Issuer), "/")
+	params.Subject = strings.TrimSpace(params.Subject)
+	params.Email = strings.ToLower(strings.TrimSpace(params.Email))
+	if params.Issuer == "" || params.Subject == "" || params.Email == "" {
+		return nil, fmt.Errorf("oidc reconcile: issuer, subject, and email are required")
+	}
+	roleName := strings.ToLower(strings.TrimSpace(params.RoleName))
+	switch roleName {
+	case models.SystemRoleAdmin, models.SystemRoleMember, models.SystemRoleViewer:
+	default:
+		return nil, fmt.Errorf("oidc reconcile: role %q is not assignable", params.RoleName)
+	}
+
+	now := params.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var workspaceExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, params.WorkspaceID).Scan(&workspaceExists); err != nil {
+		return nil, err
+	}
+	if workspaceExists == 0 {
+		return nil, store.ErrNotFound
+	}
+
+	if err := seedSystemRolesTx(ctx, tx, params.WorkspaceID, now); err != nil {
+		return nil, err
+	}
+
+	var systemRoleID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
+		params.WorkspaceID, roleName).Scan(&systemRoleID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("oidc reconcile: built-in role %q is missing", roleName)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	user, err := scanUserRow(tx.QueryRowContext(ctx,
+		`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
+		 FROM users WHERE oidc_issuer = ? AND oidc_subject = ?`, params.Issuer, params.Subject))
+	if errors.Is(err, sql.ErrNoRows) {
+		user, err = nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if user == nil && params.EmailVerified {
+		existing, lookupErr := scanUserRow(tx.QueryRowContext(ctx,
+			`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
+			 FROM users WHERE lower(email) = lower(?) ORDER BY created_at ASC LIMIT 1`, params.Email))
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			return nil, lookupErr
+		}
+		if lookupErr == nil {
+			if existing.OIDCSubject != "" && (existing.OIDCIssuer != params.Issuer || existing.OIDCSubject != params.Subject) {
+				return nil, store.ErrOIDCIdentityConflict
+			}
+			res, linkErr := tx.ExecContext(ctx,
+				`UPDATE users SET oidc_issuer = ?, oidc_subject = ? WHERE id = ? AND (oidc_subject = '' OR (oidc_issuer = ? AND oidc_subject = ?))`,
+				params.Issuer, params.Subject, existing.ID, params.Issuer, params.Subject)
+			if linkErr != nil {
+				return nil, linkErr
+			}
+			linked, linkErr := res.RowsAffected()
+			if linkErr != nil {
+				return nil, linkErr
+			}
+			if linked == 0 {
+				return nil, store.ErrOIDCIdentityConflict
+			}
+			existing.OIDCIssuer = params.Issuer
+			existing.OIDCSubject = params.Subject
+			user = existing
+		}
+	}
+
+	provisioned := false
+	if user == nil {
+		if !params.AutoProvision {
+			return nil, store.ErrOIDCUserNotProvisioned
+		}
+		newUserID := params.NewUserID
+		if newUserID == "" {
+			newUserID = id.New("usr")
+		}
+		newUser := models.User{
+			ID:           newUserID,
+			WorkspaceID:  params.WorkspaceID,
+			Email:        params.Email,
+			Role:         roleName,
+			AuthProvider: "oidc",
+			OIDCIssuer:   params.Issuer,
+			OIDCSubject:  params.Subject,
+			CreatedAt:    now,
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			newUser.ID, newUser.WorkspaceID, newUser.Email, "", newUser.Role, newUser.AuthProvider, newUser.OIDCIssuer, newUser.OIDCSubject, formatTime(newUser.CreatedAt)); err != nil {
+			return nil, mapConflict(err)
+		}
+		user = &newUser
+		provisioned = true
+	}
+
+	var existingRoleName string
+	var existingIsSystem int
+	err = tx.QueryRowContext(ctx,
+		`SELECT wr.name, wr.is_system FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, params.WorkspaceID, user.ID).Scan(&existingRoleName, &existingIsSystem)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if !(existingIsSystem == 1 && strings.EqualFold(existingRoleName, models.SystemRoleOwner)) {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
+			params.WorkspaceID, user.ID, systemRoleID, formatTime(now)); err != nil {
+			return nil, mapConflict(err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	user.WorkspaceID = params.WorkspaceID
+	return &store.OIDCReconcileResult{User: *user, Provisioned: provisioned}, nil
+}
+
+func scanUserRow(row rowScanner) (*models.User, error) {
+	var u models.User
+	var createdAt string
+	if err := row.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &u.AuthProvider, &u.OIDCIssuer, &u.OIDCSubject, &createdAt); err != nil {
+		return nil, err
+	}
+	u.CreatedAt = parseTime(createdAt)
+	return &u, nil
+}
+
 func (s *SQLiteStore) ListWorkspaces(ctx context.Context) ([]models.Workspace, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at FROM workspaces ORDER BY created_at ASC, name ASC`)
 	if err != nil {

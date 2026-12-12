@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -194,6 +195,16 @@ func ValidateWakeupWithDefault(w *models.AgentWakeup, defaultSeverity models.Sev
 		return err
 	}
 	w.Config["url"] = rawURL
+
+	for _, key := range []string{"secret", "webhook_secret"} {
+		if raw, ok := w.Config[key]; ok && raw != "" {
+			trimmed := strings.TrimSpace(raw)
+			if err := secret.ValidateHMACSecret("wakeup secret", trimmed); err != nil {
+				return err
+			}
+			w.Config[key] = trimmed
+		}
+	}
 
 	if w.TargetType == models.WakeupTargetOpenClaw {
 		endpointMode := strings.ToLower(strings.TrimSpace(w.Config["endpoint_mode"]))
@@ -487,7 +498,7 @@ func newWakeupEvent(workspaceID string, w models.AgentWakeup, host models.Host, 
 		TriggerEvent: trigger,
 		Fingerprint:  f.Fingerprint,
 		Severity:     f.Severity,
-		Title:        f.Title,
+		Title:        collectors.ScrubSecrets(f.Title),
 		SentAt:       now,
 	}
 }
@@ -506,7 +517,7 @@ func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.A
 	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, ev.ID, ev.SentAt)
 	if err != nil {
 		ev.Status = statusFailed
-		ev.Error = err.Error()
+		ev.Error = collectors.ScrubSecrets(err.Error())
 		return err
 	}
 	status, responseID, err := d.post(ctx, target, body, headers)
@@ -514,7 +525,7 @@ func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.A
 	ev.ResponseID = responseID
 	if err != nil {
 		ev.Status = statusFailed
-		ev.Error = err.Error()
+		ev.Error = collectors.ScrubSecrets(err.Error())
 		return err
 	}
 	ev.Status = statusSent
@@ -604,7 +615,7 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 
 	mcpURL, mcpToken, mcpExpires := d.mcpAccess(ctx, workspaceID, w, baseURL)
 	brief := incidentBrief{
-		Title:          f.Title,
+		Title:          collectors.ScrubSecrets(f.Title),
 		Severity:       f.Severity,
 		Category:       f.Category,
 		Event:          trigger,
@@ -613,9 +624,9 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 		WorkspaceID:    workspaceID,
 		RuleID:         f.RuleID,
 		Fingerprint:    f.Fingerprint,
-		Description:    f.Description,
-		Remediation:    f.Remediation,
-		RemediationCmd: f.RemediationCmd,
+		Description:    collectors.ScrubSecrets(f.Description),
+		Remediation:    collectors.ScrubSecrets(f.Remediation),
+		RemediationCmd: collectors.ScrubSecrets(f.RemediationCmd),
 		CVEIDs:         f.CVEIDs,
 		KEV:            f.KEV,
 		MCPURL:         mcpURL,
@@ -649,7 +660,7 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 		var err error
 		if endpointMode == "wake" {
 			body, err = json.Marshal(openClawWakePayload{
-				Text: fmt.Sprintf("[%s] %s on %s\n\n%s", strings.ToUpper(string(f.Severity)), f.Title, hostLabel(host, f), prompt),
+				Text: fmt.Sprintf("[%s] %s on %s\n\n%s", strings.ToUpper(string(f.Severity)), brief.Title, brief.Host, prompt),
 				Mode: wakeMode,
 			})
 		} else {
@@ -694,10 +705,10 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 				RuleID:         f.RuleID,
 				Category:       string(f.Category),
 				Severity:       string(f.Severity),
-				Title:          f.Title,
-				Description:    f.Description,
-				Remediation:    f.Remediation,
-				RemediationCmd: f.RemediationCmd,
+				Title:          brief.Title,
+				Description:    brief.Description,
+				Remediation:    brief.Remediation,
+				RemediationCmd: brief.RemediationCmd,
 				Controls:       nonNilStrings(f.Controls),
 				CVEIDs:         nonNilStrings(f.CVEIDs),
 				KEV:            f.KEV,
@@ -714,9 +725,12 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("wakeup: encode payload: %w", err)
 		}
-		secret := firstNonEmpty(cfg["secret"], cfg["webhook_secret"])
-		if secret != "" {
-			sig := hmacSHA256(secret, body)
+		signingSecret := firstNonEmpty(cfg["secret"], cfg["webhook_secret"])
+		if signingSecret != "" {
+			sig, err := hmacSHA256(signingSecret, body)
+			if err != nil {
+				return "", nil, nil, fmt.Errorf("wakeup: %w", err)
+			}
 			if targetType == models.WakeupTargetHermes {
 				headers["X-Hub-Signature-256"] = sig
 			}
@@ -847,10 +861,13 @@ func mcpInstructions(b incidentBrief) string {
 	return sb.String()
 }
 
-func hmacSHA256(secret string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
+func hmacSHA256(signingSecret string, body []byte) (string, error) {
+	if err := secret.ValidateHMACSecret("wakeup secret", signingSecret); err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, []byte(signingSecret))
 	_, _ = mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func (d *Dispatcher) post(ctx context.Context, target string, body []byte, headers map[string]string) (int, string, error) {

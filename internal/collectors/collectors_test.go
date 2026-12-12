@@ -1077,18 +1077,51 @@ func TestParseProcessList(t *testing.T) {
     1     0 root     systemd         /sbin/init splash
  1024     1 root     sshd            /usr/sbin/sshd -D
  2048  1024 www-data nginx           nginx: worker process
+ 4096     1 root     mysql           mysqld --user=mysql --password=hunter2
+ 5000     1 deploy   app             /usr/bin/app --token=abc123 --dsn postgres://user:s3cret@db/app
 bad line
 `
 	processes := ParseProcessList(output)
-	if len(processes) != 3 {
-		t.Fatalf("got %d processes, want 3: %+v", len(processes), processes)
+	if len(processes) != 5 {
+		t.Fatalf("got %d processes, want 5: %+v", len(processes), processes)
 	}
 	if processes[1].PID != 1024 || processes[1].PPID != 1 || processes[1].User != "root" ||
-		processes[1].Comm != "sshd" || processes[1].Args != "/usr/sbin/sshd -D" {
+		processes[1].Comm != "sshd" || processes[1].Args != "/usr/sbin/sshd" {
 		t.Errorf("unexpected sshd process: %+v", processes[1])
 	}
-	if processes[2].User != "www-data" || processes[2].Args != "nginx: worker process" {
+	if processes[2].User != "www-data" || processes[2].Args != "nginx:" {
 		t.Errorf("unexpected nginx process: %+v", processes[2])
+	}
+	if processes[3].Args != "mysqld" || processes[4].Args != "/usr/bin/app" {
+		t.Errorf("default mode retained arguments: %+v", processes[3:])
+	}
+	for _, proc := range processes {
+		for _, secret := range []string{"hunter2", "abc123", "s3cret", "postgres://user"} {
+			if strings.Contains(proc.Args, secret) {
+				t.Errorf("default mode leaked %q in %+v", secret, proc)
+			}
+		}
+	}
+
+	retained := ParseProcessListWithOptions(output, true)
+	if len(retained) != 5 {
+		t.Fatalf("got %d retained processes, want 5", len(retained))
+	}
+	if retained[1].Args != "/usr/sbin/sshd -D" {
+		t.Errorf("retained sshd args = %q", retained[1].Args)
+	}
+	if retained[3].Args != "mysqld --user=mysql --password=[REDACTED]" {
+		t.Errorf("retained mysql args = %q", retained[3].Args)
+	}
+	if !strings.Contains(retained[4].Args, "--token=[REDACTED]") || !strings.Contains(retained[4].Args, "--dsn [REDACTED]") {
+		t.Errorf("retained app args not scrubbed: %q", retained[4].Args)
+	}
+	for _, proc := range retained {
+		for _, secret := range []string{"hunter2", "abc123", "s3cret", "postgres://user"} {
+			if strings.Contains(proc.Args, secret) {
+				t.Errorf("retained mode leaked %q in %+v", secret, proc)
+			}
+		}
 	}
 }
 
@@ -1100,6 +1133,14 @@ func TestParseProcessListCaps(t *testing.T) {
 	}
 	if len(processes[0].Args) != maxProcessArgs {
 		t.Errorf("Args length = %d, want %d", len(processes[0].Args), maxProcessArgs)
+	}
+
+	retained := ParseProcessListWithOptions(fmt.Sprintf("1 0 root long %s\n", long), true)
+	if len(retained) != 1 {
+		t.Fatalf("got %d retained processes, want 1", len(retained))
+	}
+	if len(retained[0].Args) != maxProcessArgs {
+		t.Errorf("retained Args length = %d, want %d", len(retained[0].Args), maxProcessArgs)
 	}
 
 	var many strings.Builder

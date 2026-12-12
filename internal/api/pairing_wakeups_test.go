@@ -82,14 +82,15 @@ func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	dispatcher := wakeups.NewDispatcher(st, a, nil)
 	server := api.NewServer(api.Options{
-		Store:            st,
-		Auth:             a,
-		Analyzer:         analyzer.New(nil),
-		Alerts:           alerts.NewRouter(st, nil),
-		LogStore:         logStore,
-		Wakeups:          dispatcher,
-		BaseURL:          "http://hub.test",
-		DisableRateLimit: true,
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		Alerts:             alerts.NewRouter(st, nil),
+		LogStore:           logStore,
+		Wakeups:            dispatcher,
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -718,4 +719,61 @@ func TestWorkspaceBoundPairingIsolationAndSingleConsume(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("concurrent polls delivered the agent token %d times, want exactly 1", successes)
 	}
+}
+
+func TestShortHMACSecretsRejected(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+
+	channelBody := func(secret string) map[string]any {
+		return map[string]any{
+			"name":         "hook",
+			"type":         "webhook",
+			"enabled":      true,
+			"min_severity": "high",
+			"config": map[string]string{
+				"url":    "https://hooks.example.com/vulnfrog",
+				"secret": secret,
+			},
+		}
+	}
+	resp, raw := env.rawRequest(http.MethodPost, "/api/v1/alert-channels", channelBody("short-secret"), "")
+	requireStatus(t, resp, http.StatusBadRequest)
+	if msg := strings.ToLower(string(raw)); !strings.Contains(msg, "16 bytes") || !strings.Contains(msg, "128 bits") {
+		t.Fatalf("alert channel secret error is not actionable: %s", raw)
+	}
+	resp = env.request(http.MethodPost, "/api/v1/alert-channels", channelBody("0123456789abcdef"), "", nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	wakeupBody := func(secret string) map[string]any {
+		return map[string]any{
+			"name":         "agent-hook",
+			"target_type":  "agent_webhook",
+			"min_severity": "high",
+			"events":       []string{"finding_opened"},
+			"config": map[string]string{
+				"url":    "https://agent.example.com/wakeup",
+				"secret": secret,
+			},
+		}
+	}
+	resp, raw = env.rawRequest(http.MethodPost, "/api/v1/wakeups", wakeupBody("too-short"), "")
+	requireStatus(t, resp, http.StatusBadRequest)
+	if msg := strings.ToLower(string(raw)); !strings.Contains(msg, "16 bytes") || !strings.Contains(msg, "128 bits") {
+		t.Fatalf("wakeup secret error is not actionable: %s", raw)
+	}
+
+	var created wakeupResponse
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", wakeupBody("0123456789abcdef"), "", &created)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp, raw = env.rawRequest(http.MethodPatch, "/api/v1/wakeups/"+created.Wakeup.ID, wakeupBody("too-short"), "")
+	requireStatus(t, resp, http.StatusBadRequest)
+	if msg := strings.ToLower(string(raw)); !strings.Contains(msg, "16 bytes") || !strings.Contains(msg, "128 bits") {
+		t.Fatalf("wakeup PATCH secret error is not actionable: %s", raw)
+	}
+	resp = env.request(http.MethodPatch, "/api/v1/wakeups/"+created.Wakeup.ID, wakeupBody("fedcba9876543210"), "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPut, "/api/v1/wakeups/"+created.Wakeup.ID, wakeupBody("too-short"), "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
 }
