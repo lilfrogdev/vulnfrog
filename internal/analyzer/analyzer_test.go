@@ -835,9 +835,20 @@ func TestOSVQueryBatchVersionedEcosystem(t *testing.T) {
 }
 
 func TestOSVPartialChunkFailureSurvives(t *testing.T) {
-	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) > 1 {
+		var payload struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(payload.Queries) == 0 || payload.Queries[0].Package.Name != "pkg-000" {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}

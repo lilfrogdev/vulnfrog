@@ -39,23 +39,25 @@ const (
 )
 
 type Options struct {
-	Store    store.Store
-	Auth     *auth.LocalAdminAuth
-	Triage   *analyzer.TriageEngine
-	BaseURL  string
-	LogStore logstore.LogStore
-	Wakeups  *wakeups.Dispatcher
+	Store           store.Store
+	Auth            *auth.LocalAdminAuth
+	Triage          *analyzer.TriageEngine
+	BaseURL         string
+	LogStore        logstore.LogStore
+	Wakeups         *wakeups.Dispatcher
+	AnalysisPending func(workspaceID string, hostIDs []string) int
 }
 
 type Server struct {
-	store    store.Store
-	auth     *auth.LocalAdminAuth
-	triage   *analyzer.TriageEngine
-	baseURL  string
-	logStore logstore.LogStore
-	wakeups  *wakeups.Dispatcher
-	tools    map[string]*tool
-	order    []string
+	store           store.Store
+	auth            *auth.LocalAdminAuth
+	triage          *analyzer.TriageEngine
+	baseURL         string
+	logStore        logstore.LogStore
+	wakeups         *wakeups.Dispatcher
+	analysisPending func(workspaceID string, hostIDs []string) int
+	tools           map[string]*tool
+	order           []string
 }
 
 type tool struct {
@@ -69,13 +71,14 @@ type tool struct {
 
 func NewServer(opts Options) *Server {
 	s := &Server{
-		store:    opts.Store,
-		auth:     opts.Auth,
-		triage:   opts.Triage,
-		baseURL:  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		logStore: opts.LogStore,
-		wakeups:  opts.Wakeups,
-		tools:    map[string]*tool{},
+		store:           opts.Store,
+		auth:            opts.Auth,
+		triage:          opts.Triage,
+		baseURL:         strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		logStore:        opts.LogStore,
+		wakeups:         opts.Wakeups,
+		analysisPending: opts.AnalysisPending,
+		tools:           map[string]*tool{},
 	}
 	if s.triage == nil {
 		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
@@ -444,7 +447,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_fleet_overview",
-		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, top toxic findings, and recent drift.",
+		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift.",
 		inputSchema: objectSchema(map[string]any{
 			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
 		}),
@@ -2202,6 +2205,13 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 		FindingCounts:    analyzer.CountOpenFindings(open),
 		TopToxicFindings: []models.Finding{},
 		RecentDrift:      []models.DriftEvent{},
+	}
+	if s.analysisPending != nil {
+		hostIDs := make([]string, len(hosts))
+		for i := range hosts {
+			hostIDs[i] = hosts[i].ID
+		}
+		overview.AnalysisPending = s.analysisPending(p.WorkspaceID, hostIDs)
 	}
 	if overview.Hosts == nil {
 		overview.Hosts = []models.Host{}

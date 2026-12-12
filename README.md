@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.11.3` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.12.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
@@ -22,20 +22,34 @@ vulnfrog setup --mode local        # ./vulnfrog-local/server.yaml + bootstrapped
 vulnfrog serve --config ./vulnfrog-local/server.yaml
 ```
 
+For a fresh VPS, one command provisions it over SSH:
+
+```bash
+vulnfrog setup --deploy ops@vps --dry-run   # preview the ordered deploy plan
+vulnfrog setup --deploy ops@vps --tls acme --base-url https://vulnfrog.example.com
+# installs the binary + systemd unit and enables built-in Let's Encrypt
+```
+
 `--mode remote` renders a self-contained VPS bundle (`server.yaml`, compose,
 systemd unit, `Caddyfile`, `.env`) and `--mode docker` renders `server.yaml`,
 compose, and `.env`; every prompt has a flag, so `--non-interactive` works in CI.
 Non-demo servers require `VULNFROG_SESSION_SECRET` (generate with
 `openssl rand -hex 32`) and `vulnfrog serve` fails fast without it; demo does not.
 
-For a public VPS, keep the server on `127.0.0.1:8080` and terminate TLS in front — one
-minute with Tailscale Serve:
+For a public VPS, let the server terminate TLS itself with built-in pure-Go ACME
+(`server.tls.mode: acme`; promotes the default `:8080` listen address to `:443`
+while an explicit `listen_addr` is respected, plus HTTP-01 `:80` redirect and
+HSTS), or keep it on `127.0.0.1:8080` and terminate TLS in front — one minute with
+Tailscale Serve:
 
 ```bash
 tailscale serve --bg 8080   # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8080
 ```
 
-Or Caddy (`deploy/Caddyfile.example`), which gets automatic HTTPS certificates:
+Or Caddy (`deploy/Caddyfile.example`), which gets automatic HTTPS certificates;
+`vulnfrog setup --deploy ops@vps --tls caddy` installs `/etc/vulnfrog/Caddyfile`,
+keeps the server on `127.0.0.1:8080`, verifies loopback health over SSH, and
+prints the Caddy start command:
 
 ```caddyfile
 vulnfrog.example.com {
@@ -108,11 +122,21 @@ Demo mode is for local evaluation only; never expose it publicly.
   STIG baselines, `fapolicyd` allowlisting posture, a fleet cryptographic bill of
   materials with TLS/SSH post-quantum readiness, and OSCAL or POA&M exports.
 - **OIDC SSO, RBAC & Governance Audit.** OAuth 2.1 with PKCE and RFC 8628 device
-  flow, fine-grained consent that groups permissions into Read & Inventory,
-  Operations & Triage, and Admin & Destructive with one-click Read-only
-  downscoping, OIDC SSO for Okta, Entra ID, Google, Keycloak, and Authentik,
-  multi-workspace RBAC with custom roles, and an append-only audit log for every
-  REST, MCP, and declarative write.
+  flow, zero-JS consent with one-click **Read-only Triage (Recommended)** and
+  **Fleet Operator** presets plus a collapsible granular permission picker, OIDC
+  SSO for Okta, Entra ID, Google, Keycloak, and Authentik, multi-workspace RBAC
+  with custom roles, and an append-only audit log for every REST, MCP, and
+  declarative write.
+- **One-Command VPS, Built-in TLS.** `vulnfrog setup --deploy user@vps` provisions
+  over SSH from a dry-runnable, ordered plan, and `server.tls` adds pure-Go ACME
+  (Let's Encrypt) or manual certificate termination with no reverse proxy.
+- **Fast Ingest at Fleet Scale.** Async snapshot acceptance (`?async=1` returns
+  `202 Accepted`) plus four-way parallel OSV batching keeps large fleets
+  responsive; `analysis_pending` reports queued work.
+- **Self-Hosted Agent Downloads.** Serve `vulnfrog-agent-linux-{amd64,arm64}` and
+  `SHA256SUMS` from `/agent/`, so hosts can install without GitHub access;
+  `/install.sh` verifies `SHA256SUMS` fail-closed whenever the self-hosted binary
+  downloads, falling back to GitHub only on a `404`/download failure.
 - **Zero-Telemetry Binaries.** Two static pure-Go FIPS 140-3 binaries, no CGo, no
   Node.js toolchain, no external database — local Parquet is the default log store,
   with S3-compatible object storage or ClickHouse optional.
@@ -143,7 +167,7 @@ Demo mode is for local evaluation only; never expose it publicly.
 | Compliance | `vulnfrog compliance summary` · `vulnfrog compliance poam --out poam.csv` |
 | Crypto/PQC | `vulnfrog crypto --tag env=prod` |
 | Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` |
-| Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` |
+| Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` · `vulnfrog-agent pair --non-blocking` |
 | Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
 | MCP bridge | `vulnfrog mcp` (native stdio bridge) · `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
 
@@ -202,7 +226,7 @@ needed.
 | [docs/SETUP.md](docs/SETUP.md) | Install, local/VPS/Docker deployment, agent enrollment, tagging & upgrades |
 | [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO (Okta, Entra ID, Google, Keycloak), RBAC & workspaces |
 | [docs/DETECTION_AND_COMPLIANCE.md](docs/DETECTION_AND_COMPLIANCE.md) | Attack Paths, eBPF/ARTEX, canary traps, stale libraries, proactive CVE/KEV/EPSS, NIST 800-53, `fapolicyd`, CBOM/PQC & OSCAL/POA&M |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), declarative YAML IaC, alerts & agent wakeups, rate limits, air-gap/offline bundles & `doctor` |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), built-in TLS & agent binary mirroring, async ingest, declarative YAML IaC, alerts & agent wakeups, rate limits, air-gap/offline bundles & `doctor` |
 | [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Formal security invariants, FIPS 140-3 & SLSA supply-chain provenance |
 | [SKILL.md](SKILL.md) | Agent integration & MCP tool reference |
 

@@ -362,7 +362,7 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if decision == "approve" || decision == "approve_readonly" {
+	if decision == "approve" || decision == "approve_readonly" || decision == "approve_operator" {
 		user, err := s.oauthAuthenticate(r, form)
 		if err != nil {
 			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
@@ -550,7 +550,7 @@ func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, 
 		scopeLabel = "Full workspace access"
 	}
 	requestedPerms, _ := oauthPermissionsForScope(p.Scope)
-	groups, showReadOnly := s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
+	groups, showReadOnly, showOperator, selectedCount := s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
 	view := oauthConsentView{
 		Title:             "Authorize · Vulnfrog",
 		ClientName:        client.ClientName,
@@ -562,6 +562,8 @@ func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, 
 		CSRFToken:         s.issueCSRFToken(w, r),
 		PermissionGroups:  groups,
 		ShowReadOnly:      showReadOnly,
+		ShowOperator:      showOperator,
+		SelectedPermCount: selectedCount,
 		SelectedWorkspace: selectedWorkspace,
 	}
 	renderOAuthTemplateWithCSP(w, status, tplOAuthConsent, view, oauthFormActionCSP(p.RedirectURI))
@@ -786,7 +788,7 @@ func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Req
 			view.Email = user.Email
 		}
 		view.Workspaces = s.oauthWorkspaceOptions(r.Context(), user.ID)
-		view.PermissionGroups, view.ShowReadOnly = s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
+		view.PermissionGroups, view.ShowReadOnly, view.ShowOperator, view.SelectedPermCount = s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
 	}
 	renderOAuthTemplate(w, status, tplOAuthDevice, view)
 }
@@ -837,7 +839,7 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		_ = s.store.DenyOAuthDeviceCode(r.Context(), dc.UserCode)
 		s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device login denied", "You can close this tab and return to your terminal.", "")
 		return
-	case "approve", "approve_readonly":
+	case "approve", "approve_readonly", "approve_operator":
 	default:
 		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "A valid decision is required.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
@@ -1143,7 +1145,32 @@ func (s *Server) oauthUserAvailablePermissions(ctx context.Context, user *models
 	return out
 }
 
-func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User, requestedPerms []string, checkedSet map[string]bool) ([]oauthPermissionGroup, bool) {
+// oauthOperatorExtraPermissions are operational scopes beyond the read baseline that justify the preset.
+var oauthOperatorExtraPermissions = []string{
+	models.PermHostsEnroll,
+	models.PermFindingsSuppress,
+	models.PermAlertsWrite,
+	models.PermCompliancePolicy,
+}
+
+// oauthOperatorPreset is the Fleet Operator preset: operational scopes without admin/destructive ones.
+var oauthOperatorPreset = []string{
+	models.PermHostsRead,
+	models.PermFindingsRead,
+	models.PermComplianceRead,
+	models.PermLogsRead,
+	models.PermFIMRead,
+	models.PermRuntimeRead,
+	models.PermAlertsRead,
+	models.PermMembersRead,
+	models.PermHostsEnroll,
+	models.PermFindingsSuppress,
+	models.PermAlertsWrite,
+	models.PermComplianceExport,
+	models.PermCompliancePolicy,
+}
+
+func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User, requestedPerms []string, checkedSet map[string]bool) ([]oauthPermissionGroup, bool, bool, int) {
 	effective := models.IntersectPermissions(s.oauthUserAvailablePermissions(ctx, user), requestedPerms)
 	groups := oauthBuildPermissionGroups(effective)
 	hasRead, hasWrite := false, false
@@ -1154,6 +1181,9 @@ func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User
 			hasWrite = true
 		}
 	}
+	// Extra operational scopes (not compliance:export alone) trigger the operator preset.
+	showOperator := len(models.IntersectPermissions(effective, oauthOperatorExtraPermissions)) > 0
+	selectedCount := 0
 	for gi := range groups {
 		for pi := range groups[gi].Permissions {
 			option := &groups[gi].Permissions[pi]
@@ -1162,9 +1192,12 @@ func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User
 			} else {
 				option.Checked = checkedSet[option.Value]
 			}
+			if option.Checked {
+				selectedCount++
+			}
 		}
 	}
-	return groups, hasRead && hasWrite
+	return groups, hasRead && hasWrite, showOperator, selectedCount
 }
 
 func oauthCheckedPermissions(form url.Values) map[string]bool {
@@ -1179,6 +1212,19 @@ func oauthCheckedPermissions(form url.Values) map[string]bool {
 }
 
 func oauthResolveSubmittedPermissions(decision string, form url.Values, allowedPerms []string) ([]string, string) {
+	if decision == "approve_operator" {
+		perms := make([]string, 0, len(oauthOperatorPreset))
+		for _, p := range allowedPerms {
+			if slices.Contains(oauthOperatorPreset, p) {
+				perms = append(perms, p)
+			}
+		}
+		if len(perms) == 0 {
+			return nil, "No operator permissions were requested or available for this workspace."
+		}
+		sort.Strings(perms)
+		return perms, ""
+	}
 	if len(allowedPerms) == 0 {
 		return nil, "You do not have any of the requested permissions for this workspace."
 	}

@@ -60,11 +60,22 @@ registration, and runs an authorization-code flow with PKCE `S256`.
   revocation window so replay is rejected before cleanup.
 
 The consent page (`/oauth/authorize`) and device approval page (`/oauth/device`)
-group requested permissions into **Read & Inventory**, **Operations & Triage**,
-and **Admin & Destructive** checkboxes, so an operator can downscope any token
-before authorizing. A one-click **Read-only** approval restricts the token to
-`*:read` permissions. The server enforces a fail-closed intersection of the
-requested scopes, the selected permissions, and the user's workspace RBAC.
+are zero-JS HTML with one-click presets:
+
+| Button | `decision` | Grants |
+| --- | --- | --- |
+| **Read-only Triage (Recommended)** | `approve_readonly` | Requested `*:read` permissions only |
+| **Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`, without destructive or admin permissions |
+| **Authorize selected** | `approve` | The permissions currently checked in the picker |
+| **Deny** | `deny` | No token; the redirect carries `error=access_denied` |
+
+A collapsible `<details>` section, **Customize individual permissions**, exposes
+the requested **Read & Inventory**, **Operations & Triage**, and **Admin &
+Destructive** checkboxes for fine-grained downscoping. Presets are intersected
+with both the requested scopes and the user's workspace RBAC, and the server
+fails closed when the intersection is empty. Fleet Operator never grants
+`hosts:delete`, `keys:manage`, `workspace:manage`, role/member administration,
+or host moves.
 
 For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
 to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1

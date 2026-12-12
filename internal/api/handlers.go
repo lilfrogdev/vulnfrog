@@ -60,6 +60,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"log_driver":         s.logDriver(),
 		"oidc_enabled":       s.oidc != nil,
 		"log_retention_days": s.logRetentionDays,
+		"tls_mode":           s.tlsMode,
 	}
 	if s.oidc != nil {
 		response["oidc_display_name"] = s.oidc.DisplayName()
@@ -253,6 +254,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p *auth.
 		RecentDrift:      []models.DriftEvent{},
 		DemoMode:         s.demoMode,
 	}
+	hostIDs := make([]string, len(hosts))
+	for i := range hosts {
+		hostIDs[i] = hosts[i].ID
+	}
+	overview.AnalysisPending = s.AnalysisPendingCount(p.WorkspaceID, hostIDs)
 	scoreTotal := 0
 	scoredHosts := 0
 	for i := range hosts {
@@ -446,6 +452,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to delete host")
 		return
 	}
+	s.deleteAnalysisState(p.WorkspaceID, hostID)
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.delete", "host", hostID, "success", "deleted host")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

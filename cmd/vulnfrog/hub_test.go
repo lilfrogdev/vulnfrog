@@ -710,7 +710,7 @@ func TestValidateServeStartup(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var stderr bytes.Buffer
-			if err := validateServeStartup(tc.cfg, &stderr); err != nil {
+			if err := validateServeStartup(&tc.cfg, &stderr); err != nil {
 				t.Fatalf("validateServeStartup error: %v", err)
 			}
 			if len(tc.want) == 0 {

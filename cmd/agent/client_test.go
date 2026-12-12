@@ -100,6 +100,57 @@ func TestSubmitSnapshotGzipAndLongTimeout(t *testing.T) {
 	}
 }
 
+func TestSubmitSnapshotAsyncAccepted(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		resp   SnapshotResponse
+	}{
+		{
+			name:   "202 accepted",
+			status: http.StatusAccepted,
+			resp:   SnapshotResponse{SnapshotID: "snap-2", HostID: "host-1", Status: "accepted", AnalysisStatus: "pending"},
+		},
+		{
+			name:   "200 sync",
+			status: http.StatusOK,
+			resp:   SnapshotResponse{SnapshotID: "snap-3", HostID: "host-1", PostureScore: 88},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			type requestInfo struct {
+				path  string
+				async string
+			}
+			requests := make(chan requestInfo, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- requestInfo{path: r.URL.Path, async: r.URL.Query().Get("async")}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(tc.resp)
+			}))
+			defer srv.Close()
+
+			client := NewClient(srv.URL, "secret-token", false)
+			got, err := client.SubmitSnapshot(context.Background(), SnapshotRequest{CollectedAt: time.Now().UTC()})
+			if err != nil {
+				t.Fatalf("SubmitSnapshot() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.resp) {
+				t.Errorf("SubmitSnapshot() = %+v, want %+v", got, tc.resp)
+			}
+			sent := <-requests
+			if sent.path != snapshotPath {
+				t.Errorf("path = %q, want %q", sent.path, snapshotPath)
+			}
+			if sent.async != "1" {
+				t.Errorf("async query = %q, want 1", sent.async)
+			}
+		})
+	}
+}
+
 func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 	orig := defaultRequestTimeout
 	defaultRequestTimeout = 20 * time.Millisecond

@@ -954,7 +954,7 @@ func TestPairCommandApproved(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Pairing code: PAIR-1234",
-		"Approve on server: vulnfrog enroll approve PAIR-1234 --workspace <workspace>",
+		"Approve on server: vulnfrog enroll approve PAIR-1234",
 		"Waiting for approval (expires 2026-12-07T12:00:00Z)...",
 		"Paired host host-1 in workspace ws-1 (token saved to " + stateFile + ")",
 	} {
@@ -1089,6 +1089,281 @@ func TestPairCommandRetriesTransientPollError(t *testing.T) {
 	}
 	if token != "paired-token" {
 		t.Errorf("saved token = %q, want paired-token", token)
+	}
+}
+
+func TestPairCommandNonBlocking(t *testing.T) {
+	cases := []struct {
+		name string
+		flag string
+	}{
+		{name: "non-blocking", flag: "--non-blocking"},
+		{name: "background", flag: "--background"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls int32
+			var mu sync.Mutex
+			var startReq PairStartRequest
+			expires := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case pairStartPath:
+					var req PairStartRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					startReq = req
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(PairStartResponse{
+						PairingID:       "pair-1",
+						PairingCode:     "PAIR-5678",
+						PollSecret:      "poll-secret",
+						ExpiresAt:       expires,
+						IntervalSeconds: 7,
+					})
+				case pairPollPath:
+					atomic.AddInt32(&polls, 1)
+					_ = json.NewEncoder(w).Encode(PairPollResponse{Status: "pending"})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			stateFile := filepath.Join(t.TempDir(), "agent.token")
+			code, stdout, stderr := captureCLIOutput(t, func() int {
+				return runCLI([]string{"pair", "--server", srv.URL, "--state-file", stateFile, tc.flag, "--tag", "env=prod"})
+			})
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+			}
+			for _, want := range []string{
+				"Pairing code: PAIR-5678",
+				"Approve on server: vulnfrog enroll approve PAIR-5678",
+				"vulnfrog-agent run",
+			} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("stdout missing %q:\n%s", want, stdout)
+				}
+			}
+			if strings.Contains(stdout, "<workspace>") {
+				t.Errorf("stdout = %q, want no <workspace> placeholder", stdout)
+			}
+			if got := atomic.LoadInt32(&polls); got != 0 {
+				t.Errorf("poll calls = %d, want 0", got)
+			}
+			if _, err := os.Stat(stateFile); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("state file err = %v, want not-exist", err)
+			}
+
+			pendingPath := pendingPairingPath(stateFile)
+			info, err := os.Stat(pendingPath)
+			if err != nil {
+				t.Fatalf("stat pending file: %v", err)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("pending file mode = %o, want 600", perm)
+			}
+			pending, err := loadPendingPairing(pendingPath)
+			if err != nil {
+				t.Fatalf("loadPendingPairing() error = %v", err)
+			}
+			if pending == nil {
+				t.Fatal("pending pairing = nil, want saved state")
+			}
+			if pending.PairingID != "pair-1" || pending.PairingCode != "PAIR-5678" || pending.PollSecret != "poll-secret" {
+				t.Errorf("pending = %+v, want pairing id/code/secret", pending)
+			}
+			if pending.ServerURL != srv.URL {
+				t.Errorf("pending server url = %q, want %q", pending.ServerURL, srv.URL)
+			}
+			if pending.IntervalSeconds != 7 {
+				t.Errorf("pending interval = %d, want 7", pending.IntervalSeconds)
+			}
+			if !pending.ExpiresAt.Equal(expires) {
+				t.Errorf("pending expires = %v, want %v", pending.ExpiresAt, expires)
+			}
+			if pending.Tags["env"] != "prod" {
+				t.Errorf("pending tags = %v, want env=prod", pending.Tags)
+			}
+			mu.Lock()
+			gotStart := startReq
+			mu.Unlock()
+			if gotStart.Tags["env"] != "prod" {
+				t.Errorf("pair start tags = %v, want env=prod", gotStart.Tags)
+			}
+		})
+	}
+}
+
+func TestPairCommandNonBlockingRequiresStateFile(t *testing.T) {
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--non-blocking", "--state-file", ""})
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stderr, "--state-file") {
+		t.Errorf("stderr = %q, want --state-file requirement", stderr)
+	}
+}
+
+func TestResolveAgentTokenCompletesPendingPairing(t *testing.T) {
+	stubPairPollSleep(t)
+
+	var polls int32
+	var mu sync.Mutex
+	var pollReqs []PairPollRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != pairPollPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req PairPollRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		pollReqs = append(pollReqs, req)
+		mu.Unlock()
+		if atomic.AddInt32(&polls, 1) == 1 {
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(PairPollResponse{Status: "pending", IntervalSeconds: 1})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(PairPollResponse{Status: "approved", AgentToken: "vfa_paired_token"})
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	pendingPath := pendingPairingPath(stateFile)
+	if err := savePendingPairing(pendingPath, PendingPairing{
+		PairingID:       "pair-1",
+		PairingCode:     "PAIR-9999",
+		PollSecret:      "poll-secret",
+		ServerURL:       srv.URL,
+		Tags:            map[string]string{"env": "prod"},
+		IntervalSeconds: 1,
+	}); err != nil {
+		t.Fatalf("savePendingPairing() error = %v", err)
+	}
+
+	cfg := config.AgentConfig{}
+	if err := resolveAgentToken(context.Background(), &cfg, stateFile); err != nil {
+		t.Fatalf("resolveAgentToken() error = %v", err)
+	}
+	if cfg.AgentToken != "vfa_paired_token" {
+		t.Errorf("cfg.AgentToken = %q, want vfa_paired_token", cfg.AgentToken)
+	}
+	if cfg.ServerURL != srv.URL {
+		t.Errorf("cfg.ServerURL = %q, want %q", cfg.ServerURL, srv.URL)
+	}
+	if cfg.Tags["env"] != "prod" {
+		t.Errorf("cfg.Tags = %v, want env=prod", cfg.Tags)
+	}
+	assertSavedToken(t, stateFile, "vfa_paired_token")
+	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("pending file err = %v, want not-exist", err)
+	}
+	if got := atomic.LoadInt32(&polls); got != 2 {
+		t.Errorf("poll calls = %d, want 2", got)
+	}
+	mu.Lock()
+	gotPolls := append([]PairPollRequest(nil), pollReqs...)
+	mu.Unlock()
+	for _, poll := range gotPolls {
+		if poll.PairingID != "pair-1" || poll.PollSecret != "poll-secret" {
+			t.Errorf("poll request = %+v, want pairing id and secret", poll)
+		}
+	}
+}
+
+func TestResolveAgentTokenPendingPairingRejectedAndExpired(t *testing.T) {
+	stubPairPollSleep(t)
+
+	cases := []struct {
+		name       string
+		statusCode int
+		resp       PairPollResponse
+		wantErr    string
+	}{
+		{
+			name:       "rejected",
+			statusCode: http.StatusForbidden,
+			resp:       PairPollResponse{Status: "rejected", Error: "approval denied"},
+			wantErr:    "pairing rejected: approval denied",
+		},
+		{
+			name:       "expired",
+			statusCode: http.StatusGone,
+			resp:       PairPollResponse{Status: "expired"},
+			wantErr:    "pairing expired",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path != pairPollPath {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tc.statusCode)
+				_ = json.NewEncoder(w).Encode(tc.resp)
+			}))
+			defer srv.Close()
+
+			stateFile := filepath.Join(t.TempDir(), "agent.token")
+			pendingPath := pendingPairingPath(stateFile)
+			if err := savePendingPairing(pendingPath, PendingPairing{
+				PairingID:   "pair-1",
+				PairingCode: "PAIR-9999",
+				PollSecret:  "poll-secret",
+				ServerURL:   srv.URL,
+			}); err != nil {
+				t.Fatalf("savePendingPairing() error = %v", err)
+			}
+
+			cfg := config.AgentConfig{}
+			err := resolveAgentToken(context.Background(), &cfg, stateFile)
+			if err == nil {
+				t.Fatal("resolveAgentToken() error = nil, want failure")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want %q", err, tc.wantErr)
+			}
+			if cfg.AgentToken != "" {
+				t.Errorf("cfg.AgentToken = %q, want empty", cfg.AgentToken)
+			}
+			if _, statErr := os.Stat(pendingPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("pending file err = %v, want not-exist", statErr)
+			}
+			if _, statErr := os.Stat(stateFile); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("state file err = %v, want not-exist", statErr)
+			}
+		})
+	}
+}
+
+func TestResolveAgentTokenClearsStalePendingWhenTokenExists(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	if err := saveAgentToken(stateFile, "vfa_existing"); err != nil {
+		t.Fatalf("saveAgentToken() error = %v", err)
+	}
+	pendingPath := pendingPairingPath(stateFile)
+	if err := savePendingPairing(pendingPath, PendingPairing{PairingID: "pair-1", PollSecret: "secret"}); err != nil {
+		t.Fatalf("savePendingPairing() error = %v", err)
+	}
+
+	cfg := config.AgentConfig{}
+	if err := resolveAgentToken(context.Background(), &cfg, stateFile); err != nil {
+		t.Fatalf("resolveAgentToken() error = %v", err)
+	}
+	if cfg.AgentToken != "vfa_existing" {
+		t.Errorf("cfg.AgentToken = %q, want vfa_existing", cfg.AgentToken)
+	}
+	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("pending file err = %v, want not-exist", err)
 	}
 }
 
@@ -1643,5 +1918,66 @@ func TestScanSubmitSendsValidatedTags(t *testing.T) {
 	}
 	if want := map[string]string{"env": "prod", "pci": ""}; !reflect.DeepEqual(sent.Tags, want) {
 		t.Errorf("snapshot tags = %v, want %v", sent.Tags, want)
+	}
+}
+
+func TestResolveAgentTokenRestoresPendingServerOverDefault(t *testing.T) {
+	stubPairPollSleep(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case pairStartPath:
+			_ = json.NewEncoder(w).Encode(PairStartResponse{
+				PairingID:       "pair-default-override",
+				PairingCode:     "PAIR-RESTORE",
+				PollSecret:      "poll-secret",
+				ExpiresAt:       time.Now().UTC().Add(10 * time.Minute),
+				IntervalSeconds: 1,
+			})
+		case pairPollPath:
+			_ = json.NewEncoder(w).Encode(PairPollResponse{
+				Status:      "approved",
+				HostID:      "host-restore",
+				WorkspaceID: "ws-default",
+				AgentToken:  "vfa_restored_token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--non-blocking", "--server", srv.URL, "--state-file", stateFile})
+	})
+	if code != 0 {
+		t.Fatalf("pair --non-blocking exit = %d, stderr = %s", code, stderr)
+	}
+
+	// DefaultAgentConfig initializes ServerURL to http://127.0.0.1:8080; non-explicit run must restore saved server.
+	cfg := config.DefaultAgentConfig()
+	if err := resolveAgentTokenWithServerSource(context.Background(), &cfg, stateFile, false); err != nil {
+		t.Fatalf("resolveAgentTokenWithServerSource(explicit=false): %v", err)
+	}
+	if cfg.ServerURL != srv.URL || cfg.AgentToken != "vfa_restored_token" {
+		t.Fatalf("cfg = (%q, %q), want (%q, vfa_restored_token)", cfg.ServerURL, cfg.AgentToken, srv.URL)
+	}
+
+	// Explicit mismatch must fail without deleting pending state.
+	stateFile2 := filepath.Join(t.TempDir(), "agent2.token")
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--non-blocking", "--server", srv.URL, "--state-file", stateFile2})
+	})
+	if code != 0 {
+		t.Fatalf("pair2 exit = %d, stderr = %s", code, stderr)
+	}
+	cfg2 := config.DefaultAgentConfig()
+	cfg2.ServerURL = "https://other.example.com"
+	if err := resolveAgentTokenWithServerSource(context.Background(), &cfg2, stateFile2, true); err == nil {
+		t.Fatal("expected error for explicit mismatched server")
+	}
+	if _, err := os.Stat(pendingPairingPath(stateFile2)); err != nil {
+		t.Fatalf("pending file should remain after explicit server mismatch: %v", err)
 	}
 }

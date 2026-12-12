@@ -56,6 +56,8 @@ type oauthConsentView struct {
 	CSRFToken         string
 	PermissionGroups  []oauthPermissionGroup
 	ShowReadOnly      bool
+	ShowOperator      bool
+	SelectedPermCount int
 	SelectedWorkspace string
 }
 
@@ -74,6 +76,8 @@ type oauthDeviceView struct {
 	DisablePasswordLogin bool
 	PermissionGroups     []oauthPermissionGroup
 	ShowReadOnly         bool
+	ShowOperator         bool
+	SelectedPermCount    int
 	SelectedWorkspace    string
 }
 
@@ -241,6 +245,14 @@ legend{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercas
 .choice input{accent-color:var(--accent)}
 .chip{display:inline-block;padding:3px 9px;border-radius:999px;background:var(--chip);color:var(--accent);font-size:13px;font-weight:600;word-break:break-word}
 .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+.actions button{flex:1 1 140px;min-width:0}
+.preset-actions{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 18px}
+.preset-actions button{flex:1 1 180px;min-width:0}
+.perm-details{margin:0 0 18px;padding:0 14px;border:1px solid var(--border);border-radius:10px}
+.perm-details summary{cursor:pointer;padding:12px 0;font-size:14px;font-weight:600;color:var(--muted)}
+.perm-details summary:hover{color:var(--fg)}
+.perm-details[open] summary{margin-bottom:14px;border-bottom:1px solid var(--border)}
+.perm-details .perm-group{margin:0 0 16px}
 button{flex:1;padding:11px 14px;border-radius:9px;border:1px solid transparent;font:inherit;font-weight:600;cursor:pointer}
 button.primary{background:var(--accent);color:var(--accent-fg)}
 button.secondary{background:transparent;border-color:var(--accent);color:var(--accent)}
@@ -307,21 +319,31 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
       {{range .Workspaces}}<label class="choice"><input type="radio" name="workspace_id" value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} checked{{end}}> {{.Name}} <span class="muted">({{.Role}})</span></label>
       {{end}}
     </fieldset>
-    <input type="hidden" name="perm_picker" value="1">
-    {{range .PermissionGroups}}
-    <fieldset class="perm-group">
-      <legend>{{.Title}}</legend>
-      <div class="perm-list">
-        {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
-        {{end}}
-      </div>
-    </fieldset>
-    {{end}}
-    <div class="actions">
-      <button class="primary" type="submit" name="decision" value="approve">Authorize selected</button>
-      {{if .ShowReadOnly}}<button class="secondary" type="submit" name="decision" value="approve_readonly">Read-only</button>{{end}}
+    {{if .PermissionGroups}}
+    <div class="preset-actions">
+      {{if .ShowReadOnly}}<button class="primary" type="submit" name="decision" value="approve_readonly">Read-only Triage (Recommended)</button>{{end}}
+      {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Fleet Operator</button>{{end}}
+      <button class="{{if .ShowReadOnly}}secondary{{else}}primary{{end}}" type="submit" name="decision" value="approve">Authorize selected</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
+    <details class="perm-details">
+      <summary>Customize individual permissions ({{.SelectedPermCount}} selected)</summary>
+      <input type="hidden" name="perm_picker" value="1">
+      {{range .PermissionGroups}}
+      <fieldset class="perm-group">
+        <legend>{{.Title}}</legend>
+        <div class="perm-list">
+          {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
+          {{end}}
+        </div>
+      </fieldset>
+      {{end}}
+    </details>
+    {{else}}
+    <div class="actions">
+      <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
+    </div>
+    {{end}}
   </form>
 </main>
 </body>
@@ -345,21 +367,25 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     {{if .Workspaces}}<label>Workspace<select name="workspace_id"><option value="">All my workspaces</option>{{range .Workspaces}}<option value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}</select></label>
     {{end}}
     {{if .PermissionGroups}}
-    <input type="hidden" name="perm_picker" value="1">
-    {{range .PermissionGroups}}
-    <fieldset class="perm-group">
-      <legend>{{.Title}}</legend>
-      <div class="perm-list">
-        {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
-        {{end}}
-      </div>
-    </fieldset>
-    {{end}}
-    <div class="actions">
-      <button class="primary" type="submit" name="decision" value="approve">Authorize selected</button>
-      {{if .ShowReadOnly}}<button class="secondary" type="submit" name="decision" value="approve_readonly">Read-only</button>{{end}}
+    <div class="preset-actions">
+      {{if .ShowReadOnly}}<button class="primary" type="submit" name="decision" value="approve_readonly">Read-only Triage (Recommended)</button>{{end}}
+      {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Fleet Operator</button>{{end}}
+      <button class="{{if .ShowReadOnly}}secondary{{else}}primary{{end}}" type="submit" name="decision" value="approve">Authorize selected</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
+    <details class="perm-details">
+      <summary>Customize individual permissions ({{.SelectedPermCount}} selected)</summary>
+      <input type="hidden" name="perm_picker" value="1">
+      {{range .PermissionGroups}}
+      <fieldset class="perm-group">
+        <legend>{{.Title}}</legend>
+        <div class="perm-list">
+          {{range .Permissions}}<label class="perm-item"><input type="checkbox" name="perm" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}} <code class="scope-token">{{.Value}}</code></span></label>
+          {{end}}
+        </div>
+      </fieldset>
+      {{end}}
+    </details>
     {{else}}
     <div class="actions">
       <button class="primary" type="submit" name="decision" value="approve">Approve</button>

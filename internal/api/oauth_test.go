@@ -1409,6 +1409,232 @@ func TestOAuthAuthorizeReadOnlyDecision(t *testing.T) {
 	}
 }
 
+func oauthExpectedOperatorPermissions() []string {
+	return []string{
+		models.PermHostsRead,
+		models.PermFindingsRead,
+		models.PermComplianceRead,
+		models.PermLogsRead,
+		models.PermFIMRead,
+		models.PermRuntimeRead,
+		models.PermAlertsRead,
+		models.PermMembersRead,
+		models.PermHostsEnroll,
+		models.PermFindingsSuppress,
+		models.PermAlertsWrite,
+		models.PermComplianceExport,
+		models.PermCompliancePolicy,
+	}
+}
+
+func oauthDestructivePermissions() []string {
+	return []string{
+		models.PermHostsDelete,
+		models.PermHostsMove,
+		models.PermKeysManage,
+		models.PermMembersManage,
+		models.PermRolesManage,
+		models.PermWorkspaceManage,
+	}
+}
+
+func oauthScopeSet(scope string) map[string]bool {
+	set := make(map[string]bool)
+	for _, p := range strings.Fields(scope) {
+		set[p] = true
+	}
+	return set
+}
+
+func oauthAssertOperatorScope(t *testing.T, scope string) {
+	t.Helper()
+	set := oauthScopeSet(scope)
+	for _, p := range oauthExpectedOperatorPermissions() {
+		if !set[p] {
+			t.Fatalf("operator scope missing %q: %s", p, scope)
+		}
+	}
+	for _, p := range oauthDestructivePermissions() {
+		if set[p] {
+			t.Fatalf("operator scope leaked destructive permission %q: %s", p, scope)
+		}
+	}
+}
+
+func oauthAssertPresetConsentHTML(t *testing.T, body string) {
+	t.Helper()
+	for _, want := range []string{
+		"<details",
+		"<summary>Customize individual permissions",
+		`name="perm_picker" value="1"`,
+		`value="approve_readonly"`,
+		`value="approve_operator"`,
+		`value="approve"`,
+		`value="deny"`,
+		"Fleet Operator",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("consent page missing %q: %s", want, body)
+		}
+	}
+	formIdx := strings.Index(body, "<form")
+	detailsIdx := strings.Index(body, "<details")
+	formCloseIdx := strings.Index(body, "</form>")
+	if formIdx < 0 || detailsIdx < 0 || formCloseIdx < 0 || !(formIdx < detailsIdx && detailsIdx < formCloseIdx) {
+		t.Fatalf("consent form/picker ordering invalid: %s", body)
+	}
+	if strings.Contains(strings.ToLower(body), "<script") {
+		t.Fatalf("consent page must not contain scripts")
+	}
+}
+
+func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	clientID := oauthRegisterClient(t, env, redirectURI)["client_id"].(string)
+	verifier, challenge := oauthPKCE(t)
+	params := oauthAuthorizeValues(clientID, redirectURI, "admin", "operator", challenge)
+	browser := oauthBrowser(t)
+	oauthSessionLogin(t, env, browser, "admin@example.com", "supersecret")
+
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
+	requireStatus(t, resp, http.StatusOK)
+	csrf := oauthCSRF(t, body)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue+" http://127.0.0.1:9999")
+	oauthAssertPresetConsentHTML(t, body)
+	if !strings.Contains(body, "Read-only Triage (Recommended)") {
+		t.Fatalf("consent page missing read-only preset: %s", body)
+	}
+
+	resp, _ = oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
+	requireStatus(t, resp, http.StatusFound)
+	tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
+	scope, _ := tokens["scope"].(string)
+	oauthAssertOperatorScope(t, scope)
+	if got := len(oauthScopeSet(scope)); got != len(oauthExpectedOperatorPermissions()) {
+		t.Fatalf("operator scope has %d permissions, want %d: %s", got, len(oauthExpectedOperatorPermissions()), scope)
+	}
+
+	access := tokens["access_token"].(string)
+	requireStatus(t, env.request(http.MethodGet, "/api/v1/hosts", nil, access, nil), http.StatusOK)
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{
+		"label": "operator",
+	}, access, nil), http.StatusCreated)
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "operator",
+		"scopes": []string{"read"},
+	}, access, nil), http.StatusForbidden)
+}
+
+func TestOAuthDeviceOperatorPreset(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	browser := oauthBrowser(t)
+	oauthSessionLogin(t, env, browser, "admin@example.com", "supersecret")
+
+	device := oauthStartDevice(t, env, "admin")
+	userCode := device["user_code"].(string)
+	deviceCode := device["device_code"].(string)
+
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/device?user_code="+url.QueryEscape(userCode))
+	requireStatus(t, resp, http.StatusOK)
+	csrf := oauthCSRF(t, body)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue)
+	oauthAssertPresetConsentHTML(t, body)
+
+	resp, body = oauthSubmitDevice(t, env, browser, userCode, csrf, "approve_operator", nil, false)
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, "Device approved") {
+		t.Fatalf("unexpected device approval page: %s", body)
+	}
+	tokens := oauthExchangeDevice(t, env, deviceCode)
+	scope, _ := tokens["scope"].(string)
+	oauthAssertOperatorScope(t, scope)
+	if got := len(oauthScopeSet(scope)); got != len(oauthExpectedOperatorPermissions()) {
+		t.Fatalf("device operator scope has %d permissions, want %d: %s", got, len(oauthExpectedOperatorPermissions()), scope)
+	}
+	access := tokens["access_token"].(string)
+	requireStatus(t, env.request(http.MethodGet, "/api/v1/hosts", nil, access, nil), http.StatusOK)
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{
+		"label": "device-operator",
+	}, access, nil), http.StatusCreated)
+}
+
+func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirectURI := "http://127.0.0.1:9999/cb"
+	clientID := oauthRegisterClient(t, env, redirectURI)["client_id"].(string)
+	verifier, challenge := oauthPKCE(t)
+
+	t.Run("member gets only granted operational scopes", func(t *testing.T) {
+		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "operator@example.com", models.SystemRoleMember, "memberpass123")
+		browser := oauthBrowser(t)
+		oauthSessionLogin(t, env, browser, "operator@example.com", "memberpass123")
+		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "member-operator", challenge)
+
+		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
+		if !strings.Contains(body, `value="approve_operator"`) {
+			t.Fatalf("member consent page missing operator preset: %s", body)
+		}
+		resp, _ := oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
+		requireStatus(t, resp, http.StatusFound)
+		tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
+		set := oauthScopeSet(tokens["scope"].(string))
+		for _, p := range []string{models.PermHostsRead, models.PermHostsEnroll, models.PermFindingsSuppress, models.PermComplianceExport} {
+			if !set[p] {
+				t.Fatalf("member operator scope missing %q: %s", p, tokens["scope"])
+			}
+		}
+		for _, p := range []string{models.PermAlertsWrite, models.PermCompliancePolicy, models.PermKeysManage} {
+			if set[p] {
+				t.Fatalf("member operator scope escalated to %q: %s", p, tokens["scope"])
+			}
+		}
+	})
+
+	t.Run("viewer cannot escalate and sees no operator preset", func(t *testing.T) {
+		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer-operator@example.com", models.SystemRoleViewer, "viewerpass123")
+		browser := oauthBrowser(t)
+		oauthSessionLogin(t, env, browser, "viewer-operator@example.com", "viewerpass123")
+		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "viewer-operator", challenge)
+
+		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
+		if strings.Contains(body, `value="approve_operator"`) {
+			t.Fatalf("viewer consent page should not offer the operator preset: %s", body)
+		}
+		resp, _ := oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
+		requireStatus(t, resp, http.StatusFound)
+		tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
+		set := oauthScopeSet(tokens["scope"].(string))
+		for _, p := range []string{models.PermHostsEnroll, models.PermFindingsSuppress, models.PermAlertsWrite, models.PermCompliancePolicy} {
+			if set[p] {
+				t.Fatalf("viewer operator scope escalated to %q: %s", p, tokens["scope"])
+			}
+		}
+		if !set[models.PermHostsRead] {
+			t.Fatalf("viewer operator scope missing read baseline: %s", tokens["scope"])
+		}
+	})
+
+	t.Run("operator preset fails closed without overlap", func(t *testing.T) {
+		browser := oauthBrowser(t)
+		oauthSessionLogin(t, env, browser, "admin@example.com", "supersecret")
+		params := oauthAuthorizeValues(clientID, redirectURI, "hosts:delete", "operator-no-overlap", challenge)
+
+		csrf, _ := oauthConsentPage(t, env, browser, params, "", "")
+		resp, body := oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if !strings.Contains(body, "No operator permissions were requested or available for this workspace.") {
+			t.Fatalf("missing operator fail-closed error: %s", body)
+		}
+		if location := resp.Header.Get("Location"); location != "" {
+			t.Fatalf("operator fail-closed unexpectedly redirected to %q", location)
+		}
+	})
+}
+
 func TestOAuthAuthorizeEmptyPermissionSelectionRejected(t *testing.T) {
 	env := newTestEnv(t)
 	env.setupAdmin()

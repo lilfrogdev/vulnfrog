@@ -202,6 +202,7 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 		writeError(w, http.StatusInternalServerError, "unable to move host")
 		return
 	}
+	s.deleteAnalysisState(p.WorkspaceID, hostID)
 	now := time.Now().UTC()
 	s.recordFleetPosture(ctx, p.WorkspaceID, now)
 	s.recordFleetPosture(ctx, target.ID, now)

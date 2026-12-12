@@ -50,7 +50,26 @@ type Options struct {
 	EPSSSpikeThreshold      float64
 	AdvisoryRefreshInterval time.Duration
 	LogRetentionDays        int
+	TLSMode                 string
+	AgentBinaryDir          string
+	AsyncMaxWorkers         int
+	AsyncMaxPending         int
 }
+
+type hostAnalysisState struct {
+	snapshotID string
+	status     string
+	updatedAt  time.Time
+}
+
+const (
+	analysisStatusPending  = "pending"
+	analysisStatusComplete = "complete"
+	analysisStatusError    = "error"
+
+	analysisStateSweepThreshold = 1024
+	analysisStateTerminalTTL    = 5 * time.Minute
+)
 
 type Server struct {
 	store             store.Store
@@ -67,6 +86,8 @@ type Server struct {
 	mcpHandler        http.Handler
 	wakeups           *wakeups.Dispatcher
 	behavioral        *ebpf.BehavioralEngine
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
 	bgWG              sync.WaitGroup
 	rateLimiter       *rateLimiter
 	oidc              *auth.OIDCClient
@@ -79,6 +100,16 @@ type Server struct {
 	reevalLocksMu           sync.Mutex
 	reevalLocks             map[string]chan struct{}
 	hostWriteLocks          [64]chan struct{}
+	tlsMode                 string
+	agentBinaryDir          string
+	asyncQueueMu            sync.Mutex
+	asyncPending            map[string]asyncSnapshotJob
+	asyncOrder              []string
+	asyncRunning            int
+	asyncMaxWorkers         int
+	asyncMaxPending         int
+	analysisMu              sync.RWMutex
+	analysisStates          map[string]hostAnalysisState
 
 	oidcMu     sync.Mutex
 	oidcUsedTx map[string]time.Time
@@ -88,6 +119,10 @@ func NewServer(opts Options) *Server {
 	an := opts.Analyzer
 	if an == nil {
 		an = analyzer.New(nil)
+	}
+	tlsMode := strings.ToLower(strings.TrimSpace(opts.TLSMode))
+	if tlsMode == "" {
+		tlsMode = "off"
 	}
 	triage := opts.Triage
 	if triage == nil {
@@ -105,6 +140,14 @@ func NewServer(opts Options) *Server {
 		} else {
 			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
 		}
+	}
+	asyncMaxWorkers := opts.AsyncMaxWorkers
+	if asyncMaxWorkers <= 0 {
+		asyncMaxWorkers = 4
+	}
+	asyncMaxPending := opts.AsyncMaxPending
+	if asyncMaxPending <= 0 {
+		asyncMaxPending = 128
 	}
 	s := &Server{
 		store:             opts.Store,
@@ -128,7 +171,14 @@ func NewServer(opts Options) *Server {
 		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
 		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
 		logRetentionDays:        max(opts.LogRetentionDays, 0),
+		tlsMode:                 tlsMode,
+		agentBinaryDir:          strings.TrimSpace(opts.AgentBinaryDir),
+		asyncPending:            make(map[string]asyncSnapshotJob),
+		asyncMaxWorkers:         asyncMaxWorkers,
+		asyncMaxPending:         asyncMaxPending,
+		analysisStates:          make(map[string]hostAnalysisState),
 	}
+	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	if s.epssSpikeThreshold <= 0 {
 		s.epssSpikeThreshold = 0.20
 	}
@@ -174,9 +224,108 @@ func (s *Server) rateLimitPrincipal(r *http.Request) string {
 	return ""
 }
 
-// WaitBackground blocks until queued background work (wakeup dispatch) finishes.
+// WaitBackground blocks until queued background work (wakeups and async analysis) finishes.
 func (s *Server) WaitBackground() {
 	s.bgWG.Wait()
+}
+
+// WaitBackgroundTimeout waits up to d for background work to drain, canceling it on timeout.
+func (s *Server) WaitBackgroundTimeout(d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		s.bgCancel()
+		return false
+	}
+}
+
+func analysisKey(workspaceID, hostID string) string {
+	return workspaceID + "\x00" + hostID
+}
+
+func (s *Server) setAnalysisState(workspaceID, hostID, snapshotID, status string) {
+	now := time.Now()
+	s.analysisMu.Lock()
+	s.analysisStates[analysisKey(workspaceID, hostID)] = hostAnalysisState{snapshotID: snapshotID, status: status, updatedAt: now}
+	s.sweepAnalysisStatesLocked(now)
+	s.analysisMu.Unlock()
+}
+
+// finishAnalysisState only updates when the in-flight snapshot still owns the state.
+func (s *Server) finishAnalysisState(workspaceID, hostID, snapshotID, status string) {
+	now := time.Now()
+	s.analysisMu.Lock()
+	key := analysisKey(workspaceID, hostID)
+	if state, ok := s.analysisStates[key]; ok && state.snapshotID == snapshotID {
+		state.status = status
+		state.updatedAt = now
+		s.analysisStates[key] = state
+	}
+	s.sweepAnalysisStatesLocked(now)
+	s.analysisMu.Unlock()
+}
+
+func (s *Server) deleteAnalysisState(workspaceID, hostID string) {
+	key := analysisKey(workspaceID, hostID)
+	s.analysisMu.Lock()
+	delete(s.analysisStates, key)
+	s.analysisMu.Unlock()
+	s.asyncQueueMu.Lock()
+	delete(s.asyncPending, key)
+	s.asyncQueueMu.Unlock()
+}
+
+// sweepAnalysisStatesLocked bounds memory by dropping stale terminal entries under churn.
+func (s *Server) sweepAnalysisStatesLocked(now time.Time) {
+	if len(s.analysisStates) <= analysisStateSweepThreshold {
+		return
+	}
+	cutoff := now.Add(-analysisStateTerminalTTL)
+	for key, state := range s.analysisStates {
+		if state.status == analysisStatusPending {
+			continue
+		}
+		if state.updatedAt.Before(cutoff) {
+			delete(s.analysisStates, key)
+		}
+	}
+}
+
+// AnalysisPendingCount counts pending hosts; a non-nil hostIDs slice narrows the scope.
+func (s *Server) AnalysisPendingCount(workspaceID string, hostIDs []string) int {
+	s.analysisMu.RLock()
+	defer s.analysisMu.RUnlock()
+	count := 0
+	if hostIDs != nil {
+		for _, hostID := range hostIDs {
+			if state, ok := s.analysisStates[analysisKey(workspaceID, hostID)]; ok && state.status == analysisStatusPending {
+				count++
+			}
+		}
+		return count
+	}
+	prefix := workspaceID + "\x00"
+	for key, state := range s.analysisStates {
+		if state.status == analysisStatusPending && strings.HasPrefix(key, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
+// HostAnalysisStatus returns pending, complete, error, or "" when unknown.
+func (s *Server) HostAnalysisStatus(workspaceID, hostID string) string {
+	s.analysisMu.RLock()
+	defer s.analysisMu.RUnlock()
+	return s.analysisStates[analysisKey(workspaceID, hostID)].status
 }
 
 func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, baseURL string) {
@@ -187,7 +336,7 @@ func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, find
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
 		defer cancel()
 		s.wakeups.DispatchFindings(ctx, workspaceID, host, copied, baseURL)
 	}()
@@ -198,6 +347,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /install.sh", s.handleInstallScript)
+	mux.HandleFunc("GET /agent/{file}", s.handleAgentBinary)
+	mux.HandleFunc("GET /agent/", s.handleAPINotFound)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)

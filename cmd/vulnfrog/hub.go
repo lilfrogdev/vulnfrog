@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -160,7 +159,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		log.Printf("invalid log_store.retention_days %d (must be >= 0; 0 keeps forever)", cfg.LogStore.RetentionDays)
 		return 2
 	}
-	if err := validateServeStartup(cfg, stderr); err != nil {
+	listenExplicit := set["listen"] || strings.TrimSpace(os.Getenv("VULNFROG_LISTEN_ADDR")) != ""
+	applyTLSDefaults(&cfg, listenExplicit)
+	if err := validateServeStartup(&cfg, stderr); err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 1
 	}
@@ -293,6 +294,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
 	wakeupDispatcher := wakeups.NewDispatcher(st, authenticator, nil)
 
+	var apiSrv *api.Server
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:    st,
 		LogStore: ls,
@@ -300,9 +302,15 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Triage:   triageEngine,
 		BaseURL:  cfg.BaseURL,
 		Wakeups:  wakeupDispatcher,
+		AnalysisPending: func(workspaceID string, hostIDs []string) int {
+			if apiSrv == nil {
+				return 0
+			}
+			return apiSrv.AnalysisPendingCount(workspaceID, hostIDs)
+		},
 	})
 
-	apiSrv := api.NewServer(api.Options{
+	apiSrv = api.NewServer(api.Options{
 		Store:                   st,
 		LogStore:                ls,
 		Auth:                    authenticator,
@@ -323,17 +331,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		RateLimit:               hubRateLimitConfig(cfg.RateLimit),
 		OIDC:                    oidcClient,
 		LogRetentionDays:        cfg.LogStore.RetentionDays,
+		TLSMode:                 cfg.TLS.Mode,
+		AgentBinaryDir:          cfg.AgentBinaryDir,
 	})
-
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           apiSrv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      200 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
 
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
@@ -346,25 +346,22 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("shutdown: %v", err)
-		}
-		apiSrv.WaitBackground()
-	}()
-
-	log.Printf("vulnfrog server %s listening on %s (base URL %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, ls.Driver())
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, cfg.TLS.Mode, ls.Driver())
+	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() { _ = apiSrv.WaitBackgroundTimeout(15 * time.Second) }); err != nil {
 		log.Printf("serve: %v", err)
 		return 1
 	}
 	return 0
 }
 
-func validateServeStartup(cfg config.HubConfig, stderr io.Writer) error {
+func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
+	if err := config.ValidateTLSConfig(&cfg.TLS); err != nil {
+		return err
+	}
+	if mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode)); mode != "" && mode != "off" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "http://") {
+		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, strings.TrimSpace(cfg.BaseURL))
+	}
 	if cfg.Demo {
 		return nil
 	}

@@ -853,3 +853,208 @@ func TestLoadHubConfigAdvisoryRejectsInvalidValues(t *testing.T) {
 		})
 	}
 }
+
+var tlsEnvVars = []string{
+	"VULNFROG_AGENT_BINARY_DIR",
+	"VULNFROG_TLS_MODE",
+	"VULNFROG_TLS_DOMAINS",
+	"VULNFROG_TLS_EMAIL",
+	"VULNFROG_TLS_CACHE_DIR",
+	"VULNFROG_TLS_HTTP_LISTEN_ADDR",
+	"VULNFROG_TLS_DIRECTORY_URL",
+	"VULNFROG_TLS_CERT_FILE",
+	"VULNFROG_TLS_KEY_FILE",
+}
+
+func clearTLSEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range tlsEnvVars {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLoadHubConfigTLSDefaults(t *testing.T) {
+	clearTLSEnv(t)
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := TLSConfig{Mode: "off", HTTPListenAddr: ":80"}
+	if !reflect.DeepEqual(cfg.TLS, want) {
+		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
+	}
+	if cfg.AgentBinaryDir != "" {
+		t.Errorf("AgentBinaryDir = %q, want empty", cfg.AgentBinaryDir)
+	}
+}
+
+func TestLoadHubConfigTLSYAML(t *testing.T) {
+	clearTLSEnv(t)
+
+	body := `
+server:
+  agent_binary_dir: "/srv/vulnfrog/agents"
+  tls:
+    mode: "ACME"
+    domains: ["Example.COM", " api.example.com ", "example.com"]
+    email: "ops@example.com"
+    cache_dir: "/var/lib/vulnfrog/acme"
+    http_listen_addr: ":8081"
+    directory_url: "https://acme.example.com/directory"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentBinaryDir != "/srv/vulnfrog/agents" {
+		t.Errorf("AgentBinaryDir = %q", cfg.AgentBinaryDir)
+	}
+	want := TLSConfig{
+		Mode:           "acme",
+		Domains:        []string{"example.com", "api.example.com"},
+		Email:          "ops@example.com",
+		CacheDir:       "/var/lib/vulnfrog/acme",
+		HTTPListenAddr: ":8081",
+		DirectoryURL:   "https://acme.example.com/directory",
+	}
+	if !reflect.DeepEqual(cfg.TLS, want) {
+		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
+	}
+}
+
+func TestLoadHubConfigTLSManualYAML(t *testing.T) {
+	clearTLSEnv(t)
+
+	body := `
+server:
+  tls:
+    mode: "manual"
+    cert_file: "/etc/vulnfrog/tls.crt"
+    key_file: "/etc/vulnfrog/tls.key"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.Mode != "manual" || cfg.TLS.CertFile != "/etc/vulnfrog/tls.crt" || cfg.TLS.KeyFile != "/etc/vulnfrog/tls.key" {
+		t.Errorf("TLS = %+v", cfg.TLS)
+	}
+}
+
+func TestLoadHubConfigTLSEnvOverrides(t *testing.T) {
+	clearTLSEnv(t)
+	t.Setenv("VULNFROG_AGENT_BINARY_DIR", "/env/agents")
+	t.Setenv("VULNFROG_TLS_MODE", "acme")
+	t.Setenv("VULNFROG_TLS_DOMAINS", "One.COM, api.one.com ,one.com")
+	t.Setenv("VULNFROG_TLS_EMAIL", "env@example.com")
+	t.Setenv("VULNFROG_TLS_CACHE_DIR", "/env/acme")
+	t.Setenv("VULNFROG_TLS_HTTP_LISTEN_ADDR", ":8081")
+	t.Setenv("VULNFROG_TLS_DIRECTORY_URL", "http://localhost:14000/dir")
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentBinaryDir != "/env/agents" {
+		t.Errorf("AgentBinaryDir = %q", cfg.AgentBinaryDir)
+	}
+	want := TLSConfig{
+		Mode:           "acme",
+		Domains:        []string{"one.com", "api.one.com"},
+		Email:          "env@example.com",
+		CacheDir:       "/env/acme",
+		HTTPListenAddr: ":8081",
+		DirectoryURL:   "http://localhost:14000/dir",
+	}
+	if !reflect.DeepEqual(cfg.TLS, want) {
+		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
+	}
+}
+
+func TestLoadHubConfigTLSEnvExpansion(t *testing.T) {
+	clearTLSEnv(t)
+	t.Setenv("VULNFROG_TEST_AGENT_BIN", "/expanded/agents")
+	t.Setenv("VULNFROG_TEST_TLS_DOMAIN", "vulnfrog.example.com")
+
+	body := `
+server:
+  agent_binary_dir: "${VULNFROG_TEST_AGENT_BIN}"
+  tls:
+    mode: "acme"
+    domains: ["${VULNFROG_TEST_TLS_DOMAIN}"]
+    cache_dir: "${VULNFROG_TEST_MISSING:-/fallback/acme}"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentBinaryDir != "/expanded/agents" {
+		t.Errorf("AgentBinaryDir = %q", cfg.AgentBinaryDir)
+	}
+	if !slices.Equal(cfg.TLS.Domains, []string{"vulnfrog.example.com"}) {
+		t.Errorf("Domains = %v", cfg.TLS.Domains)
+	}
+	if cfg.TLS.CacheDir != "/fallback/acme" {
+		t.Errorf("CacheDir = %q", cfg.TLS.CacheDir)
+	}
+}
+
+func TestDefaultACMECacheDir(t *testing.T) {
+	cases := map[string]string{
+		"/var/lib/vulnfrog/vulnfrog.db": "/var/lib/vulnfrog/acme-certs",
+		"vulnfrog.db":                   "acme-certs",
+		"":                              "acme-certs",
+		"  ":                            "acme-certs",
+	}
+	for dbPath, want := range cases {
+		if got := DefaultACMECacheDir(dbPath); got != want {
+			t.Errorf("DefaultACMECacheDir(%q) = %q, want %q", dbPath, got, want)
+		}
+	}
+}
+
+func TestValidateTLSConfigErrors(t *testing.T) {
+	cases := map[string]TLSConfig{
+		"invalid_mode":        {Mode: "bogus"},
+		"acme_empty_domains":  {Mode: "acme"},
+		"acme_empty_entry":    {Mode: "acme", Domains: []string{"example.com", ""}},
+		"acme_wildcard":       {Mode: "acme", Domains: []string{"*.example.com"}},
+		"acme_ip_literal":     {Mode: "acme", Domains: []string{"10.0.0.1"}},
+		"acme_localhost":      {Mode: "acme", Domains: []string{"localhost"}},
+		"acme_single_label":   {Mode: "acme", Domains: []string{"example"}},
+		"acme_invalid_chars":  {Mode: "acme", Domains: []string{"bad_domain.com"}},
+		"acme_trailing_dot":   {Mode: "acme", Domains: []string{"example.com."}},
+		"acme_bad_email":      {Mode: "acme", Domains: []string{"example.com"}, Email: "not-an-email"},
+		"acme_bad_listen":     {Mode: "acme", Domains: []string{"example.com"}, HTTPListenAddr: "no-port"},
+		"acme_port_zero":      {Mode: "acme", Domains: []string{"example.com"}, HTTPListenAddr: ":0"},
+		"acme_port_too_high":  {Mode: "acme", Domains: []string{"example.com"}, HTTPListenAddr: ":99999"},
+		"acme_port_non_num":   {Mode: "acme", Domains: []string{"example.com"}, HTTPListenAddr: ":http"},
+		"acme_bad_dir_url":    {Mode: "acme", Domains: []string{"example.com"}, DirectoryURL: "http://example.com/dir"},
+		"acme_bad_scheme":     {Mode: "acme", Domains: []string{"example.com"}, DirectoryURL: "ftp://example.com/dir"},
+		"manual_missing_key":  {Mode: "manual", CertFile: "/tmp/tls.crt"},
+		"manual_missing_both": {Mode: "manual"},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateTLSConfig(&cfg); err == nil {
+				t.Fatalf("expected error for %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestValidateTLSConfigValid(t *testing.T) {
+	cases := map[string]TLSConfig{
+		"off":    {Mode: ""},
+		"acme":   {Mode: "ACME", Domains: []string{"Example.COM", "example.com", "api.example.com"}, DirectoryURL: "http://127.0.0.1:14000/dir"},
+		"manual": {Mode: "manual", CertFile: "/tmp/tls.crt", KeyFile: "/tmp/tls.key"},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateTLSConfig(&cfg); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
