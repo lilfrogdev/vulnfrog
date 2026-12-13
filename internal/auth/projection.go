@@ -74,6 +74,19 @@ func FilterDrift(drift []models.DriftEvent, proj HostDetailProjection) []models.
 	return append(out, drift...)
 }
 
+func VisibleFindingCategories(proj HostDetailProjection) []models.FindingCategory {
+	if !proj.CanReadFindings {
+		return nil
+	}
+	var visible []models.FindingCategory
+	for _, cat := range []models.FindingCategory{models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime} {
+		if findingCategoryVisible(cat, proj) {
+			visible = append(visible, cat)
+		}
+	}
+	return visible
+}
+
 func findingCategoryVisible(category models.FindingCategory, proj HostDetailProjection) bool {
 	switch category {
 	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH,

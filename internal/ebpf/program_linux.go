@@ -3,6 +3,8 @@
 package ebpf
 
 import (
+	"encoding/binary"
+	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -18,10 +20,56 @@ func newRingBufMapSpec() *ebpf.MapSpec {
 }
 
 // buildTracepointProgramSpec emits a verifier-friendly tracepoint program that serializes a fixed 120-byte RingRecord.
-func buildTracepointProgramSpec(name string, ringBufFD int, eventType uint32) *ebpf.ProgramSpec {
+func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID uint32, canaries []string) *ebpf.ProgramSpec {
 	insns := asm.Instructions{
 		asm.Mov.Reg(asm.R7, asm.R1),
-		asm.LoadMapPtr(asm.R1, ringBufFD),
+		asm.FnGetCurrentPidTgid.Call(),
+		asm.RSh.Imm(asm.R0, 32),
+		asm.Mov.Reg(asm.R9, asm.R0),
+	}
+	if selfPID != 0 {
+		insns = append(insns, asm.JEq.Imm(asm.R9, int32(selfPID), "exit"))
+	}
+	switch eventType {
+	case RingEventNetConnect:
+		insns = append(insns,
+			asm.LoadMem(asm.R8, asm.R7, 24, asm.DWord),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.StoreMem(asm.R10, -16, asm.R0, asm.DWord),
+			asm.StoreMem(asm.R10, -8, asm.R0, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 16),
+			asm.Mov.Reg(asm.R3, asm.R8),
+			asm.FnProbeReadUser.Call(),
+			asm.JNE.Imm(asm.R0, 0, "exit"),
+			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
+			asm.JEq.Imm(asm.R1, int32(AFInet), "reserve"), asm.JNE.Imm(asm.R1, int32(AFInet6), "exit"))
+	case RingEventPrivEsc:
+		insns = append(insns,
+			asm.LoadMem(asm.R1, asm.R7, 16, asm.DWord),
+			asm.JNE.Imm(asm.R1, 0, "exit"),
+			asm.FnGetCurrentUidGid.Call(),
+			asm.LSh.Imm(asm.R0, 32),
+			asm.RSh.Imm(asm.R0, 32),
+			asm.JEq.Imm(asm.R0, 0, "exit"),
+		)
+	case RingEventFileOpen:
+		for off := int16(-64); off < 0; off += 8 {
+			insns = append(insns, asm.StoreImm(asm.R10, off, 0, asm.DWord))
+		}
+		insns = append(insns,
+			asm.LoadMem(asm.R3, asm.R7, 24, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -64),
+			asm.Mov.Imm(asm.R2, 64),
+			asm.FnProbeReadUserStr.Call(),
+			asm.JSLE.Imm(asm.R0, 1, "exit"),
+		)
+		insns = appendOpenFilter(insns, canaries)
+	}
+	insns = append(insns,
+		asm.LoadMapPtr(asm.R1, ringBufFD).WithSymbol("reserve"),
 		asm.Mov.Imm(asm.R2, int32(RingRecordSize)),
 		asm.Mov.Imm(asm.R3, 0),
 		asm.FnRingbufReserve.Call(),
@@ -29,16 +77,26 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType uint32) *e
 		asm.Mov.Reg(asm.R6, asm.R0),
 		asm.StoreImm(asm.R6, 0, int64(eventType), asm.Word),
 		asm.StoreImm(asm.R6, 4, 0, asm.Word),
-		asm.FnGetCurrentPidTgid.Call(),
-		asm.RSh.Imm(asm.R0, 32),
-		asm.StoreMem(asm.R6, 8, asm.R0, asm.Word),
+		asm.StoreMem(asm.R6, 8, asm.R9, asm.Word),
 		asm.StoreImm(asm.R6, 12, 0, asm.Word),
-		asm.FnGetCurrentUidGid.Call(),
-		asm.StoreMem(asm.R6, 16, asm.R0, asm.Word),
+	)
+	if eventType == RingEventPrivEsc {
+		insns = append(insns, asm.StoreImm(asm.R6, 16, 0, asm.Word))
+	} else {
+		insns = append(insns,
+			asm.FnGetCurrentUidGid.Call(),
+			asm.StoreMem(asm.R6, 16, asm.R0, asm.Word),
+		)
+	}
+	insns = append(insns,
 		asm.Mov.Imm(asm.R0, 0),
 		asm.StoreImm(asm.R6, 20, 0, asm.Word),
+	)
+	end := int16(RingRecordSize)
+	if eventType == RingEventFileOpen {
+		end = 56
 	}
-	for off := int16(24); off < RingRecordSize; off += 8 {
+	for off := int16(24); off < end; off += 8 {
 		insns = append(insns, asm.StoreMem(asm.R6, off, asm.R0, asm.DWord))
 	}
 	insns = append(insns,
@@ -49,27 +107,15 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType uint32) *e
 	)
 
 	if eventType == RingEventFileOpen {
-		insns = append(insns,
-			asm.LoadMem(asm.R3, asm.R7, 24, asm.DWord),
-			asm.Mov.Reg(asm.R1, asm.R6),
-			asm.Add.Imm(asm.R1, 56),
-			asm.Mov.Imm(asm.R2, int32(RingAuxLen)),
-			asm.FnProbeReadUserStr.Call(),
-		)
+		for off := int16(0); off < 64; off += 8 {
+			insns = append(insns,
+				asm.LoadMem(asm.R1, asm.R10, off-64, asm.DWord),
+				asm.StoreMem(asm.R6, 56+off, asm.R1, asm.DWord),
+			)
+		}
 	}
-
 	if eventType == RingEventNetConnect {
 		insns = append(insns,
-			asm.LoadMem(asm.R8, asm.R7, 24, asm.DWord),
-			asm.Mov.Imm(asm.R9, 0),
-			asm.StoreMem(asm.R10, -16, asm.R9, asm.DWord),
-			asm.StoreMem(asm.R10, -8, asm.R9, asm.DWord),
-			asm.Mov.Reg(asm.R1, asm.R10),
-			asm.Add.Imm(asm.R1, -16),
-			asm.Mov.Imm(asm.R2, 16),
-			asm.Mov.Reg(asm.R3, asm.R8),
-			asm.FnProbeReadUser.Call(),
-			asm.JNE.Imm(asm.R0, 0, "discard"),
 			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
 			asm.StoreMem(asm.R6, 22, asm.R1, asm.Half),
 			asm.JNE.Imm(asm.R1, int32(AFInet), "ipv6"),
@@ -93,17 +139,7 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType uint32) *e
 		)
 	}
 
-	if eventType == RingEventPrivEsc {
-		insns = append(insns,
-			asm.LoadMem(asm.R1, asm.R7, 16, asm.DWord),
-			asm.JNE.Imm(asm.R1, 0, "discard"),
-			asm.LoadMem(asm.R1, asm.R6, 16, asm.Word),
-			asm.JEq.Imm(asm.R1, 0, "discard"),
-			asm.StoreImm(asm.R6, 16, 0, asm.Word),
-		)
-	}
-
-	if eventType == RingEventNetConnect || eventType == RingEventPrivEsc {
+	if eventType == RingEventNetConnect {
 		insns = append(insns,
 			asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("submit"),
 			asm.Mov.Imm(asm.R2, 0),
@@ -151,4 +187,78 @@ func sanitizeProgramName(name string) string {
 		out = "vf_probe"
 	}
 	return out
+}
+
+func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instructions {
+	// Reject non-absolute paths early; forward non-canonical paths (//, /./, /../) so userspace filepath.Clean sees them.
+	insns = append(insns,
+		asm.LoadMem(asm.R1, asm.R10, -64, asm.Byte),
+		asm.JNE.Imm(asm.R1, '/', "exit"),
+	)
+	for i := 0; i < 62; i++ {
+		load := asm.LoadMem(asm.R1, asm.R10, int16(i-64), asm.Byte)
+		if i > 0 {
+			load = load.WithSymbol("scan" + strconv.Itoa(i))
+		}
+		next := "open_prefixes"
+		if i < 61 {
+			next = "scan" + strconv.Itoa(i+1)
+		}
+		insns = append(insns,
+			load,
+			asm.JEq.Imm(asm.R1, 0, "open_prefixes"),
+			asm.JNE.Imm(asm.R1, '/', next),
+			asm.LoadMem(asm.R1, asm.R10, int16(i-63), asm.Byte),
+			asm.JEq.Imm(asm.R1, '/', "reserve"),
+			asm.JEq.Imm(asm.R1, '.', "reserve"),
+		)
+	}
+
+	prefixes := openatAllowedPrefixes(canaries)
+	reject := 0
+	if prefixes[0] == "/" {
+		for _, noise := range []string{"/proc/", "/sys/", "/usr/", "/lib/", "/var/cache/", "/var/log/", "/dev/null"} {
+			covered := false
+			for _, p := range canaries {
+				if strings.HasPrefix(p, noise) || strings.HasPrefix(noise, p) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				prefixes = append(prefixes, noise)
+				reject++
+			}
+		}
+		prefixes = append(prefixes[1:], "/")
+	}
+	// Supported Linux eBPF targets (amd64, arm64) are little-endian.
+	for i, p := range prefixes {
+		next := "prefix" + strconv.Itoa(i+1)
+		if i == len(prefixes)-1 {
+			next = "exit"
+		}
+		for j := 0; j < len(p); j += 2 {
+			size, value := asm.Byte, int32(p[j])
+			if j+1 < len(p) {
+				size = asm.Half
+				value = int32(binary.LittleEndian.Uint16([]byte(p[j : j+2])))
+			}
+			load := asm.LoadMem(asm.R1, asm.R10, int16(j-64), size)
+			if j == 0 {
+				if i == 0 {
+					load = load.WithSymbol("open_prefixes")
+				} else {
+					load = load.WithSymbol("prefix" + strconv.Itoa(i))
+				}
+			}
+			insns = append(insns, load, asm.JNE.Imm(asm.R1, value, next))
+		}
+		target := "reserve"
+		if i < reject {
+			target = "exit"
+		}
+		insns = append(insns, asm.Ja.Label(target))
+	}
+	return insns
 }

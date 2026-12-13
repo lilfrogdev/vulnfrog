@@ -17,6 +17,9 @@ const complianceCommandTimeout = 2 * time.Second
 
 // CollectCompliance gathers read-only host hardening evidence from local files and bounded commands.
 func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (models.CompliancePosture, error) {
+	return collectCompliance(ctx, services, false)
+}
+func collectCompliance(ctx context.Context, services []models.ServiceInfo, servicesAuthoritative bool) (models.CompliancePosture, error) {
 	posture := models.CompliancePosture{
 		WeakSSHCrypto:     []string{},
 		ExtraUID0Accounts: []string{},
@@ -34,16 +37,21 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 		collected = true
 		posture.CryptoPolicy = ParseCryptoPolicy(raw)
 	}
-
-	sshFiles, sshOrdered := loadSSHComplianceFiles()
-	if len(sshFiles) > 0 {
+	var sshFiles map[string]string
+	var sshOrdered []string
+	sshdT, sshdErr := runComplianceCommand(ctx, "sshd", "-T")
+	if sshdErr == nil && strings.TrimSpace(sshdT) != "" {
 		collected = true
+	} else {
+		sshdT = ""
+		sshFiles, sshOrdered = loadSSHComplianceFiles()
+		collected = collected || len(sshFiles) > 0
 	}
-	sshdT, _ := runComplianceCommand(ctx, "sshd", "-T")
+
 	posture.WeakSSHCrypto = DetectWeakSSHCrypto(sshFiles, sshOrdered, sshdT)
 	posture.SSHKexAlgorithms, posture.SSHPQCKex = DetectSSHKexAlgorithms(sshFiles, sshOrdered, sshdT)
 
-	posture.AuditdActive = detectAuditdActive(ctx, services)
+	posture.AuditdActive = detectAuditdActive(ctx, services, servicesAuthoritative)
 	if raw, ok := readComplianceFile("/etc/audit/auditd.conf"); ok {
 		collected = true
 		posture.AuditMaxLogAction, posture.AuditSpaceLeftAction = ParseAuditdConfig(raw)
@@ -51,7 +59,7 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 	posture.AuditRuleCount = collectAuditRuleCount(ctx)
 
 	fapConfRaw, fapConfOK := readComplianceFile("/etc/fapolicyd/fapolicyd.conf")
-	fapActive, fapUnitKnown := detectFapolicydStatus(ctx, services, fapConfOK)
+	fapActive, fapUnitKnown := detectFapolicydStatus(ctx, services, fapConfOK, servicesAuthoritative)
 	posture.FapolicydMode, posture.FapolicydIntegrity = ResolveFapolicydPosture(fapConfRaw, fapConfOK, fapActive, fapUnitKnown)
 	if fapConfOK || fapActive {
 		collected = true
@@ -83,7 +91,7 @@ func CollectCompliance(ctx context.Context, services []models.ServiceInfo) (mode
 	}
 
 	posture.TimeSyncActive, posture.TimeSyncService = DetectTimeSync(services)
-	if !posture.TimeSyncActive {
+	if !posture.TimeSyncActive && !servicesAuthoritative {
 		if name := activeServiceViaSystemctl(ctx, []string{"chronyd", "chrony", "systemd-timesyncd", "ntpd"}); name != "" {
 			collected = true
 			posture.TimeSyncActive = true
@@ -328,7 +336,7 @@ func isWeakKex(alg string) bool {
 		strings.HasPrefix(alg, "gss-group14-sha1-")
 }
 
-func detectAuditdActive(ctx context.Context, services []models.ServiceInfo) bool {
+func detectAuditdActive(ctx context.Context, services []models.ServiceInfo, authoritative bool) bool {
 	for _, service := range services {
 		unit := strings.ToLower(strings.TrimSpace(service.Unit))
 		if unit != "auditd.service" && unit != "auditd" {
@@ -338,9 +346,11 @@ func detectAuditdActive(ctx context.Context, services []models.ServiceInfo) bool
 			return true
 		}
 	}
-	if out, err := runComplianceCommand(ctx, "systemctl", "is-active", "auditd"); err == nil {
-		if strings.EqualFold(strings.TrimSpace(out), "active") {
-			return true
+	if !authoritative {
+		if out, err := runComplianceCommand(ctx, "systemctl", "is-active", "auditd"); err == nil {
+			if strings.EqualFold(strings.TrimSpace(out), "active") {
+				return true
+			}
 		}
 	}
 	for _, path := range []string{"/var/run/auditd.pid", "/run/auditd.pid"} {
@@ -402,7 +412,7 @@ func ResolveFapolicydPosture(confRaw string, confExists bool, active bool, unitK
 	return "absent", ""
 }
 
-func detectFapolicydStatus(ctx context.Context, services []models.ServiceInfo, confExists bool) (bool, bool) {
+func detectFapolicydStatus(ctx context.Context, services []models.ServiceInfo, confExists, authoritative bool) (bool, bool) {
 	unitKnown := false
 	for _, service := range services {
 		unit := strings.ToLower(strings.TrimSpace(service.Unit))
@@ -418,9 +428,11 @@ func detectFapolicydStatus(ctx context.Context, services []models.ServiceInfo, c
 	if !confExists && !unitKnown && !pidPresent {
 		return false, false
 	}
-	if out, err := runComplianceCommand(ctx, "systemctl", "is-active", "fapolicyd"); err == nil {
-		if strings.EqualFold(strings.TrimSpace(out), "active") {
-			return true, true
+	if !authoritative {
+		if out, err := runComplianceCommand(ctx, "systemctl", "is-active", "fapolicyd"); err == nil {
+			if strings.EqualFold(strings.TrimSpace(out), "active") {
+				return true, true
+			}
 		}
 	}
 	if pidPresent {

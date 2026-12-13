@@ -10,7 +10,7 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 - [Durable analysis pipeline and host revisions](#durable-analysis-pipeline-and-host-revisions)
 - [Liveness, readiness and evidence confidence](#liveness-readiness-and-evidence-confidence)
 - [Fleet-scale SQLite and Parquet behavior (v0.15.0)](#fleet-scale-sqlite-and-parquet-behavior-v0150)
-- [Performance on small VPSes (v0.15.1)](#performance-on-small-vpses-v0151)
+- [Performance on small VPSes (v0.16.0)](#performance-on-small-vpses-v0160)
 - [Configuration reference](#configuration-reference)
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
@@ -292,11 +292,19 @@ Fleet overview, attack surface, compliance, crypto and attack-path graph queries
 
 Parquet uses a bounded in-memory footer metadata cache keyed by `(path, size, modTime)`. `Append` encodes and stages a temporary file before taking the write lock for the atomic rename.
 
-## Performance on small VPSes (v0.15.1)
+## Performance on small VPSes (v0.16.0)
 
-v0.15.1 targets VPSes with 512 MiB–1 GiB of RAM. SQLite stays at migration 14. No new dependencies are required.
+v0.16.0 targets VPSes with 512 MiB–1 GiB of RAM. File-backed SQLite in WAL mode uses one writer and up to four query-only readers, a 16 MiB cache and a 32 MiB `mmap_size`.
 
-File-backed SQLite in WAL mode uses one writer and up to four `query_only` readers. The cache and mmap PRAGMAs specify 16 MiB and 64 MiB respectively. Suppression matching uses O(1) lookups and ignores expired entries without writing on reads. Host reads use `hosts.tags_json` directly. `GetWorkspacePostureSummary` aggregates with SQL `GROUP BY`. Posture history writes have a 60s debounce.
+Migration 15 stores compact host snapshot summaries (`surface_json`, `exposed_port_count`, `has_collector_gap`, `latest_collected_at` and runtime drop counters). It adds `findings.severity_rank` and composite indexes. SQLite applies RBAC category filters before limiting results. `PruneExpiredHistory` deletes expired history in chunks to shorten write transactions.
+
+Parquet shards locks by workspace, matches case-insensitive searches without allocations on the ASCII fast path, and stops materializing rows past `limit` while keeping exact `Total` counts. Background and maintenance compaction process partitions in batches capped at 16 MiB. S3 uploads run with bounded concurrency.
+
+The eBPF programs exclude the agent’s own TGID and filter `connect` and `setuid` before reserving ring buffer space. The kernel’s `openat` prefix allowlist includes configured canary paths and forwards non-canonical paths (`//`, `/./`, `/../`) to userspace. The agent reuses ring buffer records with zero-allocation `ReadInto`. The hub uses per-host locking and bounded circular rings in `BehavioralEngine`.
+
+Agent collectors run in two stages with bounded parallelism. Docker inventory prefers the Engine archive API over the Unix socket (falling back to `docker exec` when unavailable), deduplicating work by immutable image ID. The agent suppresses unchanged fast snapshots for up to 30 minutes.
+
+`Analyzer.Analyze` uses pre-indexed lookups. The OSV LRU cache holds up to 32,768 entries with O(1) access. Advisory re-evaluation pages through hosts sequentially with parallel per-page analysis and uses a circuit breaker for EPSS requests.
 
 Rate-limit middleware passes authentication through the request context and evicts entries in batches. `TouchAPIKey` and `TouchOAuthToken` have a 5m debounce. The server caches AEAD instances, pools HTTP gzip response writers and uses a fast path in `readMaybeGzipJSON`. MCP uses compact JSON and caches the tool schema list.
 

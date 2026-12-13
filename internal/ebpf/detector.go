@@ -294,82 +294,132 @@ func EvaluateAndRedactEvent(evt *models.RuntimeEvent, allowlist []string) (Detec
 	return match, ok
 }
 
+type evalView struct {
+	evt                                          *models.RuntimeEvent
+	comm, exe, args, filePath, baseComm, baseExe string
+	lowerHay, lowerFile                          string
+	hayFields, argsFields                        []string
+}
+
+func newEvalView(evt *models.RuntimeEvent) evalView {
+	v := evalView{evt: evt, comm: strings.TrimSpace(evt.Comm), exe: strings.TrimSpace(evt.Exe), args: strings.TrimSpace(evt.Args), filePath: strings.TrimSpace(evt.FilePath)}
+	if v.comm != "" {
+		v.baseComm = strings.ToLower(filepath.Base(v.comm))
+	}
+	if v.exe != "" {
+		v.baseExe = strings.ToLower(filepath.Base(v.exe))
+	}
+	return v
+}
+
+func (v *evalView) hay() string {
+	if v.lowerHay == "" {
+		v.lowerHay = lowerAll(v.comm, v.exe, v.args)
+	}
+	return v.lowerHay
+}
+
+func (v *evalView) fileHay() string {
+	if v.lowerFile == "" {
+		v.lowerFile = strings.ToLower(v.filePath + " " + v.args)
+	}
+	return v.lowerFile
+}
+
+func (v *evalView) arguments() []string {
+	if v.argsFields == nil {
+		v.argsFields = strings.Fields(v.args)
+	}
+	return v.argsFields
+}
+
+func (v *evalView) tokens() []string {
+	if v.hayFields == nil {
+		v.hayFields = strings.Fields(v.hay())
+		for i, t := range v.hayFields {
+			v.hayFields[i] = strings.Trim(t, "\"'`()[]{}<>,;|&")
+		}
+	}
+	return v.hayFields
+}
+
 func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
-	if isReverseShell(evt) {
+	v := newEvalView(evt)
+	if v.isReverseShell() {
 		return ruleCatalog[RuleReverseShell], true
 	}
-	if isContainerEscape(evt) {
+	if v.isContainerEscape() {
 		return ruleCatalog[RuleContainerEscape], true
 	}
-	if isMemfdExec(evt) {
+	if v.isMemfdExec() {
 		return ruleCatalog[RuleMemfdExec], true
 	}
-	if isOffensiveTooling(evt) {
+	if v.isOffensiveTooling() {
 		return ruleCatalog[RuleOffensiveTooling], true
 	}
-	if isCryptoMiner(evt) {
+	if v.isCryptoMiner() {
 		return ruleCatalog[RuleCryptoMiner], true
 	}
-	if isCredentialAccess(evt) {
+	if v.isCredentialAccess() {
 		return ruleCatalog[RuleCredentialAccess], true
 	}
-	if isUnexpectedPrivEsc(evt) {
+	if v.isUnexpectedPrivEsc() {
 		return ruleCatalog[RuleUnexpectedPrivEsc], true
 	}
-	if isSuspiciousOutbound(evt) {
+	if v.isSuspiciousOutbound() {
 		return ruleCatalog[RuleSuspiciousOutbound], true
 	}
 	return DetectionMatch{}, false
 }
 
-func isReverseShell(evt *models.RuntimeEvent) bool {
-	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
+func (v *evalView) isReverseShell() bool {
+	hay := v.hay()
 	if strings.Contains(hay, "/dev/tcp/") || strings.Contains(hay, "/dev/udp/") {
 		return true
 	}
-	if hasInteractiveShell(hay) {
+	if hasInteractiveShell(v.tokens()) {
 		return true
 	}
-	if hasCommandToken(hay, "nc", "ncat", "netcat") &&
-		(hasExactToken(hay, "-e") || hasExactToken(hay, "-c") ||
-			hasExactToken(hay, "--exec") || hasExactToken(hay, "--sh-exec")) {
+	if hasCommandToken(v.tokens(), "nc", "ncat", "netcat") &&
+		(hasExactToken(v.tokens(), "-e") || hasExactToken(v.tokens(), "-c") ||
+			hasExactToken(v.tokens(), "--exec") || hasExactToken(v.tokens(), "--sh-exec")) {
 		return true
 	}
-	if hasCommandToken(hay, "socat") && strings.Contains(hay, "exec:") {
+	if hasCommandToken(v.tokens(), "socat") && strings.Contains(hay, "exec:") {
 		return true
 	}
-	if hasCommandToken(hay, "python", "python3") && strings.Contains(hay, "socket") {
+	if hasCommandToken(v.tokens(), "python", "python3") && strings.Contains(hay, "socket") {
 		if strings.Contains(hay, "dup2") || strings.Contains(hay, "pty.spawn") ||
 			(strings.Contains(hay, "subprocess") && strings.Contains(hay, "connect")) {
 			return true
 		}
 	}
-	if hasCommandToken(hay, "perl") && strings.Contains(hay, "socket") &&
+	if hasCommandToken(v.tokens(), "perl") && strings.Contains(hay, "socket") &&
 		(strings.Contains(hay, "exec") || strings.Contains(hay, "/bin/sh")) {
 		return true
 	}
-	if hasCommandToken(hay, "php") && strings.Contains(hay, "fsockopen") &&
+	if hasCommandToken(v.tokens(), "php") && strings.Contains(hay, "fsockopen") &&
 		(strings.Contains(hay, "exec") || strings.Contains(hay, "proc_open") || strings.Contains(hay, "/bin/sh")) {
 		return true
 	}
-	if hasCommandToken(hay, "mkfifo") &&
-		(hasCommandToken(hay, "nc", "ncat", "telnet") || strings.Contains(hay, "/bin/sh")) {
+	if hasCommandToken(v.tokens(), "mkfifo") &&
+		(hasCommandToken(v.tokens(), "nc", "ncat", "telnet") || strings.Contains(hay, "/bin/sh")) {
 		return true
 	}
 	return false
 }
 
-func isContainerEscape(evt *models.RuntimeEvent) bool {
-	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
-	if hasCommandToken(hay, "nsenter") && nsenterTargetRe.MatchString(hay) {
+func (v *evalView) isContainerEscape() bool {
+	hay := v.hay()
+	if hasCommandToken(v.tokens(), "nsenter") && nsenterTargetRe.MatchString(hay) {
 		return true
 	}
-	if hasCommandToken(hay, "mount") &&
+	if hasCommandToken(v.tokens(), "mount") &&
 		(strings.Contains(hay, "/proc/1/root") || strings.Contains(hay, "release_agent")) {
 		return true
 	}
-	if evt.ContainerID != "" {
-		combined := strings.ToLower(evt.FilePath + " " + evt.Args)
+	if v.evt.ContainerID != "" {
+		combined := v.fileHay()
 		if strings.Contains(combined, "/var/run/docker.sock") ||
 			strings.Contains(combined, "/run/docker.sock") ||
 			strings.Contains(combined, "/run/containerd/containerd.sock") {
@@ -379,22 +429,22 @@ func isContainerEscape(evt *models.RuntimeEvent) bool {
 	return false
 }
 
-func isMemfdExec(evt *models.RuntimeEvent) bool {
-	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+func (v *evalView) isMemfdExec() bool {
+	if v.evt.Kind != "" && v.evt.Kind != models.RuntimeKindExec {
 		return false
 	}
-	exe := evt.Exe
+	exe := v.evt.Exe
 	if strings.HasPrefix(exe, "/memfd:") || strings.Contains(exe, "memfd:") || strings.HasPrefix(exe, "/dev/shm/") {
 		return true
 	}
-	if fields := strings.Fields(evt.Args); len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/shm/") {
+	if fields := v.arguments(); len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/shm/") {
 		return true
 	}
 	return false
 }
 
-func isCryptoMiner(evt *models.RuntimeEvent) bool {
-	hay := lowerAll(evt.Comm, evt.Exe, evt.Args)
+func (v *evalView) isCryptoMiner() bool {
+	hay := v.hay()
 	for _, marker := range cryptoMinerMarkers {
 		if strings.Contains(hay, marker) {
 			return true
@@ -403,11 +453,11 @@ func isCryptoMiner(evt *models.RuntimeEvent) bool {
 	return false
 }
 
-func isCredentialAccess(evt *models.RuntimeEvent) bool {
-	if hasAnyBinary(evt, credentialTrustedBinaries) {
+func (v *evalView) isCredentialAccess() bool {
+	if v.hasAnyBinary(credentialTrustedBinaries) {
 		return false
 	}
-	hay := strings.ToLower(evt.FilePath + " " + evt.Args)
+	hay := v.fileHay()
 	if strings.Contains(hay, "/etc/shadow") || strings.Contains(hay, "/etc/gshadow") ||
 		strings.Contains(hay, "/etc/security/opasswd") {
 		return true
@@ -421,18 +471,18 @@ func isCredentialAccess(evt *models.RuntimeEvent) bool {
 	return false
 }
 
-func isUnexpectedPrivEsc(evt *models.RuntimeEvent) bool {
-	if evt.Kind != models.RuntimeKindPrivEsc || evt.UID != 0 {
+func (v *evalView) isUnexpectedPrivEsc() bool {
+	if v.evt.Kind != models.RuntimeKindPrivEsc || v.evt.UID != 0 {
 		return false
 	}
-	return !hasAnyBinary(evt, privEscTrustedBinaries)
+	return !v.hasAnyBinary(privEscTrustedBinaries)
 }
 
-func isSuspiciousOutbound(evt *models.RuntimeEvent) bool {
-	if evt.Kind != models.RuntimeKindNetConnect || !IsPublicIP(evt.DestIP) {
+func (v *evalView) isSuspiciousOutbound() bool {
+	if v.evt.Kind != models.RuntimeKindNetConnect || !IsPublicIP(v.evt.DestIP) {
 		return false
 	}
-	for _, name := range binaryNames(evt) {
+	for _, name := range [...]string{v.baseComm, v.baseExe} {
 		if _, ok := suspiciousOutboundDaemons[name]; ok {
 			return true
 		}
@@ -448,22 +498,19 @@ var argsLauncherCommands = map[string]struct{}{
 	"setsid": {}, "strace": {}, "xargs": {},
 }
 
-func isOffensiveTooling(evt *models.RuntimeEvent) bool {
-	if evt == nil {
-		return false
-	}
-	switch evt.Kind {
+func (v *evalView) isOffensiveTooling() bool {
+	switch v.evt.Kind {
 	case "", models.RuntimeKindExec, models.RuntimeKindNetConnect, models.RuntimeKindFileOpen:
 	default:
 		return false
 	}
-	if offensiveToolMatch(evt.Comm) != "" || offensiveToolMatch(evt.Exe) != "" {
+	if offensiveToolMatch(v.evt.Comm) != "" || offensiveToolMatch(v.evt.Exe) != "" {
 		return true
 	}
-	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+	if v.evt.Kind != "" && v.evt.Kind != models.RuntimeKindExec {
 		return false
 	}
-	fields := strings.Fields(evt.Args)
+	fields := v.arguments()
 	if len(fields) == 0 {
 		return false
 	}
@@ -563,17 +610,40 @@ func cleanCanaryPath(raw string) string {
 	return clean
 }
 
+// openatAllowedPrefixes returns the kernel openat prefix allowlist including any custom canaries.
+func openatAllowedPrefixes(canaries []string) []string {
+	prefixes := []string{"/etc/", "/root/", "/home/", "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/", "/tmp/", "/dev/shm/", "/memfd"}
+	limit := len(prefixes) + 16
+paths:
+	for _, raw := range canaries {
+		p := cleanCanaryPath(raw)
+		if p == "" {
+			continue
+		}
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(p, prefix) {
+				continue paths
+			}
+		}
+		if len(prefixes) == limit {
+			return []string{"/"}
+		}
+		prefixes = append(prefixes, p[:min(len(p), 16)])
+	}
+	return prefixes
+}
+
 // MatchesCanaryPath reports the canary path matched by filePath on an exact or directory-prefix basis.
 func MatchesCanaryPath(filePath string, canaryPaths []string) (string, bool) {
+	return matchesNormalizedCanaryPath(filePath, NormalizeCanaryPaths(canaryPaths))
+}
+
+func matchesNormalizedCanaryPath(filePath string, canaryPaths []string) (string, bool) {
 	cleanFile := filepath.Clean(strings.TrimSpace(filePath))
 	if cleanFile == "/" || cleanFile == "." {
 		return "", false
 	}
-	for _, raw := range canaryPaths {
-		cleanCanary := cleanCanaryPath(raw)
-		if cleanCanary == "" {
-			continue
-		}
+	for _, cleanCanary := range canaryPaths {
 		if cleanFile == cleanCanary || strings.HasPrefix(cleanFile, cleanCanary+"/") {
 			return cleanCanary, true
 		}
@@ -583,13 +653,20 @@ func MatchesCanaryPath(filePath string, canaryPaths []string) (string, bool) {
 
 // EvaluateCanaryAccess flags file_open events that touch a configured canary trap.
 func EvaluateCanaryAccess(evt *models.RuntimeEvent, canaryPaths []string) (DetectionMatch, string, bool) {
+	if evt == nil || evt.Kind != models.RuntimeKindFileOpen {
+		return DetectionMatch{}, "", false
+	}
+	return evaluateCanaryAccessNormalized(evt, NormalizeCanaryPaths(canaryPaths))
+}
+
+func evaluateCanaryAccessNormalized(evt *models.RuntimeEvent, canaryPaths []string) (DetectionMatch, string, bool) {
 	if evt == nil || evt.Kind != models.RuntimeKindFileOpen || len(canaryPaths) == 0 {
 		return DetectionMatch{}, "", false
 	}
 	if baseName(evt.Comm) == "vulnfrog-agent" || baseName(evt.Exe) == "vulnfrog-agent" {
 		return DetectionMatch{}, "", false
 	}
-	matched, ok := MatchesCanaryPath(evt.FilePath, canaryPaths)
+	matched, ok := matchesNormalizedCanaryPath(evt.FilePath, canaryPaths)
 	if !ok {
 		return DetectionMatch{}, "", false
 	}
@@ -636,20 +713,18 @@ func binaryNames(evt *models.RuntimeEvent) []string {
 	return names
 }
 
-func hasAnyBinary(evt *models.RuntimeEvent, set map[string]struct{}) bool {
-	exe := strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")
-	if exe != "" {
+func (v *evalView) hasAnyBinary(set map[string]struct{}) bool {
+	name := v.baseComm
+	if exe := strings.TrimSuffix(v.exe, " (deleted)"); exe != "" {
 		if !trustedBinaryPath(exe) {
 			return false
 		}
-		_, ok := set[strings.ToLower(filepath.Base(exe))]
-		return ok
+		name = v.baseExe
+		if exe != v.exe {
+			name = strings.ToLower(filepath.Base(exe))
+		}
 	}
-	comm := strings.TrimSpace(evt.Comm)
-	if comm == "" {
-		return false
-	}
-	_, ok := set[strings.ToLower(filepath.Base(comm))]
+	_, ok := set[name]
 	return ok
 }
 
@@ -665,19 +740,17 @@ func trustedBinaryPath(exe string) bool {
 	return false
 }
 
-func hasInteractiveShell(hay string) bool {
-	shells := map[string]struct{}{"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {}}
-	fields := strings.Fields(hay)
-	for i, field := range fields {
-		token := strings.Trim(field, "\"'`()[]{}<>,;|&")
+var interactiveShells = map[string]struct{}{"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {}}
+
+func hasInteractiveShell(fields []string) bool {
+	for i, token := range fields {
 		if token == "" {
 			continue
 		}
-		if _, ok := shells[filepath.Base(token)]; !ok {
+		if _, ok := interactiveShells[filepath.Base(token)]; !ok {
 			continue
 		}
-		for _, next := range fields[i+1:] {
-			flag := strings.Trim(next, "\"'`()[]{}<>,;|&")
+		for _, flag := range fields[i+1:] {
 			if flag == "-i" || flag == "-ic" || flag == "-li" {
 				return true
 			}
@@ -689,9 +762,8 @@ func hasInteractiveShell(hay string) bool {
 	return false
 }
 
-func hasCommandToken(hay string, names ...string) bool {
-	for _, tok := range strings.Fields(hay) {
-		tok = strings.Trim(tok, "\"'`()[]{}<>,;|&")
+func hasCommandToken(fields []string, names ...string) bool {
+	for _, tok := range fields {
 		if tok == "" {
 			continue
 		}
@@ -705,9 +777,8 @@ func hasCommandToken(hay string, names ...string) bool {
 	return false
 }
 
-func hasExactToken(hay, want string) bool {
-	for _, tok := range strings.Fields(hay) {
-		tok = strings.Trim(tok, "\"'`()[]{}<>,;|&")
+func hasExactToken(fields []string, want string) bool {
+	for _, tok := range fields {
 		if tok == want {
 			return true
 		}
@@ -806,7 +877,7 @@ func runtimeEventMessage(evt models.RuntimeEvent) string {
 		proc = "unknown process"
 	}
 	b.WriteString(proc)
-	if args := collectors.RedactProcessArgs(evt.Args); args != "" {
+	if args := evt.Args; args != "" {
 		b.WriteString(" ")
 		b.WriteString(args)
 	}
@@ -844,7 +915,7 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 	set("uid", strconv.FormatUint(uint64(evt.UID), 10))
 	set("comm", evt.Comm)
 	set("exe", evt.Exe)
-	set("args", collectors.RedactProcessArgs(evt.Args))
+	set("args", evt.Args)
 	set("container_id", evt.ContainerID)
 	set("dest_ip", evt.DestIP)
 	if evt.DestPort != 0 {

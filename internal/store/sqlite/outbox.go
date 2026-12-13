@@ -11,7 +11,7 @@ import (
 )
 
 const deliveryColumns = `id, workspace_id, kind, dedupe_key, payload_json, status, attempts, max_attempts, next_attempt_at, lease_until, last_error, created_at, updated_at, delivered_at`
-const pruneOutboxSQL = `DELETE FROM delivery_outbox WHERE status IN ('delivered','dead_letter') AND updated_at < ?`
+const pruneOutboxSQL = `DELETE FROM delivery_outbox WHERE rowid IN (SELECT rowid FROM delivery_outbox WHERE status IN ('delivered','dead_letter') AND updated_at < ? LIMIT 500)`
 
 func (s *SQLiteStore) EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error) {
 	now := time.Now().UTC()
@@ -146,20 +146,18 @@ func (s *SQLiteStore) ListDeadLetterDeliveries(ctx context.Context, workspaceID 
 
 func (s *SQLiteStore) DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error) {
 	var stats models.DeliveryOutboxStats
-	query := `SELECT count(*) FILTER (WHERE status='pending'),count(*) FILTER (WHERE status='leased'),count(*) FILTER (WHERE status='delivered'),count(*) FILTER (WHERE status='dead_letter') FROM delivery_outbox`
+	scope := ""
 	var args []any
 	if workspaceID != "" {
-		query += ` WHERE workspace_id=?`
-		args = append(args, workspaceID)
+		scope = " AND workspace_id=?"
+		args = []any{workspaceID, workspaceID}
 	}
-	err := s.reader().QueryRowContext(ctx, query, args...).Scan(&stats.Pending, &stats.Leased, &stats.Delivered, &stats.DeadLetter)
+	query := `SELECT count(*) FILTER (WHERE status='pending'), count(*) FILTER (WHERE status='leased'), count(*) FILTER (WHERE status='dead_letter'),
+(SELECT count(*) FROM delivery_outbox WHERE status='delivered'` + scope + `) FROM delivery_outbox WHERE status IN ('pending','leased','dead_letter')` + scope
+	err := s.reader().QueryRowContext(ctx, query, args...).Scan(&stats.Pending, &stats.Leased, &stats.DeadLetter, &stats.Delivered)
 	return stats, err
 }
 
 func (s *SQLiteStore) PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, pruneOutboxSQL, formatTime(cutoff))
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return s.pruneChunks(ctx, cutoff, pruneOutboxSQL)
 }

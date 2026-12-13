@@ -109,6 +109,10 @@ type Server struct {
 
 	osvClient               *analyzer.OSVClient
 	offlineBundlePath       string
+	bundleMu                sync.Mutex
+	bundleModTime           time.Time
+	bundleSize              int64
+	bundleLoaded            bool
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
 	services                *service.Services

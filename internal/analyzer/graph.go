@@ -66,6 +66,7 @@ type graphBuilder struct {
 	hostID                         string
 	hostname                       string
 	exposed                        []models.ListeningSocket
+	idx                            *snapshotIndex
 	findingIDs                     map[string]models.Finding
 }
 
@@ -858,11 +859,18 @@ func (b *graphBuilder) exposedSocketForContainer(name string) (models.ListeningS
 	return models.ListeningSocket{}, false
 }
 
+func (b *graphBuilder) snapshotIdx() *snapshotIndex {
+	if b.idx == nil {
+		b.idx = newSnapshotIndex(b.facts, true)
+	}
+	return b.idx
+}
+
 func (b *graphBuilder) publicSocketForFinding(finding models.Finding, service string) (models.ListeningSocket, bool) {
 	if socket, ok := b.entrySocketForPort(finding.Port); ok && isPubliclyReachable(socket, b.facts.Firewall) {
 		return socket, true
 	}
-	if socket, ok := serviceExposureSocket(service, b.facts); ok {
+	if socket, ok := b.snapshotIdx().serviceExposureSocket(service); ok {
 		return socket, true
 	}
 	if socket, ok := b.exposedSocketForContainer(service); ok {

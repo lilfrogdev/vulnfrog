@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -452,12 +453,16 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		packageManager: managerFromEcosystem(distro + " " + facts.Host.Distro + " " + facts.Host.OS),
 	}
 
+	var idx *snapshotIndex
 	for _, pkg := range facts.Packages {
 		target, ok := query.matchTarget(pkg.Name)
 		if !ok {
 			continue
 		}
-		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, "", "", "", packageRunning(pkg.Name, facts))
+		if idx == nil {
+			idx = newSnapshotIndex(facts, true)
+		}
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
 	}
 
 	for _, pkg := range facts.ContainerPackages {
@@ -1050,8 +1055,14 @@ func processMatchesPackage(value, name string) bool {
 	if value == "" || name == "" {
 		return false
 	}
-	keywords := packageServiceKeywords(name)
-	keywords = append(keywords, packageAliases(name)...)
+	return matchesProcessKeywords(value, name, processKeywords(name))
+}
+
+func processKeywords(name string) []string {
+	return append(packageServiceKeywords(name), packageAliases(name)...)
+}
+
+func matchesProcessKeywords(value, name string, keywords []string) bool {
 	for _, keyword := range keywords {
 		keyword = strings.ToLower(strings.TrimSpace(keyword))
 		if len(keyword) < 2 {
@@ -1411,6 +1422,7 @@ func (e *TriageEngine) epssCacheLimit() int {
 }
 
 const epssBatchSize = 50
+const epssBatchWorkers = 4
 
 // LookupEPSSBatch resolves EPSS scores for many CVEs, consulting local sources first.
 func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, forceRefresh bool) map[string]EPSSScore {
@@ -1460,17 +1472,46 @@ func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, for
 		return out
 	}
 
-	for start := 0; start < len(pending); start += epssBatchSize {
-		end := start + epssBatchSize
-		if end > len(pending) {
-			end = len(pending)
+	n := (len(pending) + epssBatchSize - 1) / epssBatchSize
+	results := make([]map[string]EPSSScore, n)
+	chunkAt := func(i int) []string { return pending[i*epssBatchSize : min((i+1)*epssBatchSize, len(pending))] }
+	var consecutiveFailures atomic.Int32
+	var tripped atomic.Bool
+	var next atomic.Int64
+	worker := func() {
+		for !tripped.Load() && ctx.Err() == nil {
+			i := int(next.Add(1) - 1)
+			if i >= n {
+				return
+			}
+			scores, err := e.fetchEPSSBatch(ctx, chunkAt(i))
+			if err != nil {
+				if consecutiveFailures.Add(1) >= 3 {
+					tripped.Store(true)
+				}
+				continue
+			}
+			consecutiveFailures.Store(0)
+			results[i] = scores
 		}
-		chunk := pending[start:end]
-		fetched, err := e.fetchEPSSBatch(ctx, chunk)
-		if err != nil {
+	}
+	if n == 1 {
+		worker()
+	} else {
+		var wg sync.WaitGroup
+		for range min(n, epssBatchWorkers) {
+			wg.Add(1)
+			go func() { defer wg.Done(); worker() }()
+		}
+		wg.Wait()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, fetched := range results {
+		if fetched == nil {
 			continue
 		}
-		e.mu.Lock()
+		chunk := chunkAt(i)
 		if e.epss == nil {
 			e.epss = make(map[string]epssCacheEntry)
 		}
@@ -1484,7 +1525,7 @@ func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, for
 				out[id] = score
 			}
 		}
-		e.mu.Unlock()
+
 	}
 	return out
 }

@@ -47,7 +47,9 @@ type S3Config struct {
 
 type S3ParquetStore struct {
 	outbox                  string
-	outboxMu, uploadMu      sync.Mutex
+	outboxMu                sync.Mutex
+	inFlight                map[string]chan struct{}
+	uploadSem               chan struct{}
 	pendingByWS, failedByWS map[string]int64
 	tracked                 map[string]backlogEntry
 	pendingCount            atomic.Int64
@@ -101,7 +103,9 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 		client = newLogHTTPClient(s3DefaultTimeout)
 	}
 
+	local.disableAutoCompact = true
 	s := &S3ParquetStore{
+		inFlight: make(map[string]chan struct{}), uploadSem: make(chan struct{}, 4),
 		outbox:   filepath.Join(local.baseDir, ".s3-outbox"),
 		local:    local,
 		endpoint: parsed,
@@ -231,7 +235,13 @@ func compareRows(a, b parquetRow) int {
 	)
 }
 
-func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) ([]string, error) {
+type stagedUpload struct {
+	name   string
+	data   []byte
+	digest string
+}
+
+func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) ([]stagedUpload, error) {
 	if err := validateWorkspaceID(workspaceID); err != nil {
 		return nil, err
 	}
@@ -263,9 +273,8 @@ func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, work
 	}
 	sort.Strings(dates)
 
-	s.local.mu.Lock()
-	defer s.local.mu.Unlock()
-	var names []string
+	lock := s.local.wsMu(workspaceID)
+	var uploads []stagedUpload
 	for _, date := range dates {
 		rows := groups[date]
 		slices.SortFunc(rows, compareRows)
@@ -291,13 +300,15 @@ func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, work
 			CreatedAt:   now,
 			UpdatedAt:   now,
 		}
-		s.local.invalidateStats(workspaceID)
-		if err := s.spool(m, buf.Bytes()); err != nil {
+		lock.Lock()
+		err = s.spool(m, buf.Bytes())
+		lock.Unlock()
+		if err != nil {
 			return nil, err
 		}
-		names = append(names, s.manifestPath(m.ObjectKey))
+		uploads = append(uploads, stagedUpload{s.manifestPath(m.ObjectKey), buf.Bytes(), m.SHA256})
 	}
-	return names, nil
+	return uploads, nil
 }
 
 // spool commits the local Parquet file before writing its outbox manifest so removal means uploaded.
@@ -319,6 +330,8 @@ func (s *S3ParquetStore) spool(m uploadManifest, data []byte) error {
 	if err := atomicS3Write(m.LocalPath, data); err != nil {
 		return err
 	}
+	s.local.evictPathMeta(m.LocalPath)
+	s.local.invalidateStats(m.WorkspaceID)
 	if err := s.saveManifest(m); err != nil {
 		return err
 	}
@@ -327,12 +340,12 @@ func (s *S3ParquetStore) spool(m uploadManifest, data []byte) error {
 }
 
 func (s *S3ParquetStore) Append(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) error {
-	names, err := s.appendDeterministicLocalFiles(ctx, workspaceID, events)
+	uploads, err := s.appendDeterministicLocalFiles(ctx, workspaceID, events)
 	if err != nil {
 		return err
 	}
-	for _, name := range names {
-		if _, err := s.attempt(ctx, name, true); err != nil {
+	for _, upload := range uploads {
+		if _, err := s.attemptWithData(ctx, upload.name, true, upload.data, upload.digest); err != nil {
 			return err
 		}
 	}
@@ -340,8 +353,32 @@ func (s *S3ParquetStore) Append(ctx context.Context, workspaceID string, events 
 }
 
 func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (remoteErr, localErr error) {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
+	return s.attemptWithData(ctx, name, force, nil, "")
+}
+
+func (s *S3ParquetStore) attemptWithData(ctx context.Context, name string, force bool, data []byte, digest string) (remoteErr, localErr error) {
+	for {
+		s.outboxMu.Lock()
+		done := s.inFlight[name]
+		if done == nil {
+			s.inFlight[name] = make(chan struct{})
+			s.outboxMu.Unlock()
+			break
+		}
+		s.outboxMu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err(), nil
+		}
+	}
+	defer func() { s.outboxMu.Lock(); close(s.inFlight[name]); delete(s.inFlight, name); s.outboxMu.Unlock() }()
+	select {
+	case s.uploadSem <- struct{}{}:
+		defer func() { <-s.uploadSem }()
+	case <-ctx.Done():
+		return ctx.Err(), nil
+	}
 	s.outboxMu.Lock()
 	m, err := readManifest(name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -367,7 +404,12 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 		return nil, nil
 	}
 	lastErrLabel := "S3 PUT failed"
-	data, err := os.ReadFile(m.LocalPath)
+	if data == nil || digest != m.SHA256 {
+		data, err = os.ReadFile(m.LocalPath)
+		if err == nil {
+			digest = sha256Hex(data)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			remoteErr = errors.New("logstore: local parquet file missing")
@@ -375,7 +417,7 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 		} else {
 			return nil, err
 		}
-	} else if sha256Hex(data) != m.SHA256 {
+	} else if digest != m.SHA256 {
 		remoteErr = errors.New("logstore: upload checksum mismatch")
 		lastErrLabel = "local parquet checksum mismatch"
 	} else {
@@ -429,18 +471,18 @@ func (s *S3ParquetStore) quarantineLocked(name string) {
 }
 
 type backlogEntry struct {
-	ws     string
-	failed bool
+	ws, date string
+	failed   bool
 }
 
 func (s *S3ParquetStore) trackLocked(m uploadManifest) {
 	name := s.manifestPath(m.ObjectKey)
-	e := backlogEntry{m.WorkspaceID, m.Attempts > 0 && m.LastError != ""}
+	e := backlogEntry{m.WorkspaceID, m.Date, m.Attempts > 0 && m.LastError != ""}
 	if old, ok := s.tracked[name]; ok {
 		if old == e {
 			return
 		}
-		if old.ws == e.ws && e.failed {
+		if old.ws == e.ws && !old.failed && e.failed {
 			s.tracked[name] = e
 			s.failedByWS[e.ws]++
 			s.failedCount.Add(1)
@@ -591,13 +633,11 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 	if retentionDays <= 0 {
 		return 0, nil
 	}
-	s.local.mu.Lock()
-	defer s.local.mu.Unlock()
-	ms := s.manifests()
-	protected := map[string]bool{}
-	for _, m := range ms {
-		protected[filepath.Join(s.local.baseDir, m.WorkspaceID, "dt="+m.Date)] = true
+	s.outboxMu.Lock()
+	for _, m := range s.readManifestsLocked() {
+		s.trackLocked(m)
 	}
+	s.outboxMu.Unlock()
 	entries, err := os.ReadDir(s.local.baseDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -611,23 +651,23 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 		if !entry.IsDir() || validateWorkspaceID(entry.Name()) != nil {
 			continue
 		}
-		parts, err := s.local.listPartitions(entry.Name())
+		lock := s.local.wsMu(entry.Name())
+		lock.Lock()
+		protected := map[string]bool{}
+		s.outboxMu.Lock()
+		if s.pendingByWS[entry.Name()] > 0 {
+			for _, m := range s.tracked {
+				if m.ws == entry.Name() {
+					protected[filepath.Join(s.local.baseDir, m.ws, "dt="+m.date)] = true
+				}
+			}
+		}
+		s.outboxMu.Unlock()
+		n, err := s.local.pruneLocked(ctx, entry.Name(), cutoff, protected)
+		lock.Unlock()
+		deleted += n
 		if err != nil {
 			return deleted, err
-		}
-		for _, part := range parts {
-			if err := ctx.Err(); err != nil {
-				return deleted, err
-			}
-			if protected[part.dir] || !part.date.Before(cutoff) {
-				continue
-			}
-			s.local.invalidateStats(entry.Name())
-			if err := os.RemoveAll(part.dir); err != nil {
-				return deleted, err
-			}
-			s.local.evictDirMeta(part.dir)
-			deleted++
 		}
 	}
 	return deleted, nil

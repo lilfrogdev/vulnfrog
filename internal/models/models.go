@@ -529,6 +529,7 @@ type DockerContainer struct {
 	ID            string              `json:"id"`
 	Name          string              `json:"name"`
 	Image         string              `json:"image"`
+	ImageID       string              `json:"image_id,omitempty"`
 	State         string              `json:"state"`
 	User          string              `json:"user"`
 	RunningAsRoot bool                `json:"running_as_root"`

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strconv"
@@ -61,13 +62,11 @@ func (s *FleetService) GetEvidenceHealth(ctx context.Context, workspaceID string
 	if err != nil {
 		return models.EvidenceConfidence{}, err
 	}
-	var ids []string
-	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, ids)
+	in := s.evidenceInput(ctx, workspaceID, hosts, nil, s.opts.Now())
+	in.Summaries, in.Snapshots, err = s.loadSummaries(ctx, workspaceID, hosts, nil, false)
 	if err != nil {
 		return models.EvidenceConfidence{}, err
 	}
-	in := s.evidenceInput(ctx, workspaceID, hosts, ids, s.opts.Now())
-	in.Snapshots = snaps
 	return ComputeEvidenceConfidence(in), nil
 }
 
@@ -126,19 +125,22 @@ func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, prin
 		o.AnalysisPending = max(o.AnalysisPending, *in.AnalysisPendingOverride)
 	}
 	if p.CanReadFindings {
-		rows, err := s.opts.Store.ListFindings(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Tags: tags})
+		overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p), Tags: tags}, 8)
 		if err != nil {
 			return models.FleetOverview{}, err
 		}
-		summarizeFindings(&o, auth.FilterFindings(rows, p))
+		o.FindingCounts = overview.Counts
+		o.ToxicComboCount = overview.ToxicComboCount
+		o.TopToxicFindings = auth.FilterFindings(overview.TopToxicFindings, p)
 		analyzer.EnrichFindingsCompliance(o.TopToxicFindings, now, s.opts.IsKEV)
 	}
 	if p.CanReadSnapshot {
-		in.Snapshots, err = s.opts.Store.GetLatestSnapshots(ctx, workspaceID, ids)
+		in.Summaries, in.Snapshots, err = s.loadSummaries(ctx, workspaceID, o.Hosts, ids, false)
 		if err != nil {
 			return models.FleetOverview{}, err
 		}
 		for _, h := range o.Hosts {
+			o.ExposedPortCount += in.Summaries[h.ID].ExposedPortCount
 			snap := in.Snapshots[h.ID]
 			if snap == nil {
 				continue
@@ -177,29 +179,25 @@ func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, prin
 	return o, nil
 }
 
-func summarizeFindings(o *models.FleetOverview, open []models.Finding) {
-	o.FindingCounts = analyzer.CountOpenFindings(open)
-	top := o.TopToxicFindings
-	for _, f := range open {
-		if f.Category == models.CategoryToxicCombo {
-			o.ToxicComboCount++
-		} else if models.SeverityRank(f.Severity) < models.SeverityRank(models.SeverityHigh) {
+func (s *FleetService) loadSummaries(ctx context.Context, workspaceID string, hosts []models.Host, ids []string, needSurface bool) (map[string]store.HostSnapshotSummary, map[string]*models.Snapshot, error) {
+	summaries, err := s.opts.Store.GetHostSnapshotSummaries(ctx, workspaceID, ids, needSurface)
+	if err != nil {
+		return nil, nil, err
+	}
+	var missing []string
+	for _, h := range hosts {
+		if h.AwaitingFirstSnapshot() {
 			continue
 		}
-		top = append(top, f)
+		if summary, ok := summaries[h.ID]; !ok || needSurface && summary.SurfaceJSON == "" {
+			missing = append(missing, h.ID)
+		}
 	}
-	sort.SliceStable(top, func(i, j int) bool {
-		a, b := top[i], top[j]
-		at, bt := a.Category == models.CategoryToxicCombo, b.Category == models.CategoryToxicCombo
-		if at != bt {
-			return at
-		}
-		if x, y := models.SeverityRank(a.Severity), models.SeverityRank(b.Severity); x != y {
-			return x > y
-		}
-		return a.LastSeenAt.After(b.LastSeenAt)
-	})
-	o.TopToxicFindings = top[:min(len(top), 8)]
+	if len(missing) == 0 {
+		return summaries, nil, nil
+	}
+	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, missing)
+	return summaries, snaps, err
 }
 
 func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string, principal *auth.Principal, filter AttackSurfaceFilter) ([]models.AttackSurfaceEntry, error) {
@@ -232,13 +230,16 @@ func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string,
 	if filter.HostID != "" {
 		ids = hostIDs(hosts)
 	}
-	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, ids)
+	summaries, snaps, err := s.loadSummaries(ctx, workspaceID, hosts, ids, true)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.opts.Store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: filter.HostID})
-	if err != nil {
-		return nil, err
+	var rows []models.Finding
+	if p.CanReadFindings {
+		rows, err = s.opts.Store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: filter.HostID, Categories: auth.VisibleFindingCategories(p)})
+		if err != nil {
+			return nil, err
+		}
 	}
 	byHost := make(map[string][]models.Finding)
 	for _, f := range auth.FilterFindings(rows, p) {
@@ -248,6 +249,12 @@ func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string,
 	severity := strings.TrimSpace(string(filter.Severity))
 	for _, h := range hosts {
 		snap := snaps[h.ID]
+		if summary := summaries[h.ID]; summary.SurfaceJSON != "" {
+			snap = &models.Snapshot{HostID: h.ID, WorkspaceID: workspaceID, CollectedAt: summary.LatestCollectedAt}
+			if err := json.Unmarshal([]byte(summary.SurfaceJSON), &snap.Facts); err != nil {
+				return nil, err
+			}
+		}
 		if snap == nil {
 			continue
 		}

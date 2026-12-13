@@ -1135,48 +1135,59 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 
 // reconcileCompliancePolicy re-evaluates compliance findings on each host's latest snapshot without touching CVEs or making network calls.
 func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID string, policy models.Policy) error {
-	hosts, err := s.store.ListHosts(ctx, workspaceID)
-	if err != nil {
-		return err
-	}
+
 	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
-	if err != nil {
-		return err
-	}
-	for _, host := range hosts {
-		snap := snapshots[host.ID]
-		if snap == nil || snap.Facts.Compliance == nil {
-			continue
+	afterHostID := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
+		hosts, err := s.store.ListHostsPage(ctx, workspaceID, afterHostID, 50)
 		if err != nil {
 			return err
 		}
-		merged := make([]models.Finding, 0, len(existing)+9)
-		for _, finding := range existing {
-			if finding.Category == models.CategoryCompliance {
-				continue
-			}
-			if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
-				continue
-			}
-			merged = append(merged, finding)
+		if len(hosts) == 0 {
+			return nil
 		}
-		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
-		_, _, err = s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now)
-		if errors.Is(err, store.ErrStaleRevision) {
-			continue
-		}
+		afterHostID = hosts[len(hosts)-1].ID
+		byHost, err := s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{})
 		if err != nil {
 			return err
 		}
+		now := time.Now().UTC()
+		snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
+		if err != nil {
+			return err
+		}
+		for _, host := range hosts {
+			snap := snapshots[host.ID]
+			if snap == nil || snap.Facts.Compliance == nil {
+				continue
+			}
+			existing := byHost[host.ID]
+			merged := make([]models.Finding, 0, len(existing)+9)
+			for _, finding := range existing {
+				if finding.Category == models.CategoryCompliance {
+					continue
+				}
+				if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
+					continue
+				}
+				merged = append(merged, finding)
+			}
+			merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
+			_, _, err = s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now)
+			if errors.Is(err, store.ErrStaleRevision) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
-	return nil
 }
 
 func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request, p *auth.Principal) {

@@ -312,7 +312,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		openByFP[f.Fingerprint] = f
 	}
 
-	res := s.analyzer.Analyze(ctx, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions)
+	res := s.analyzer.AnalyzeWithOptions(ctx, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
+	if prev != nil && len(fimFindings) > 0 {
+		analyzer.ApplySuppressions(fimFindings, updatedHost.ID, suppressions, now)
+		res.Findings = append(res.Findings, fimFindings...)
+	}
 	if ctx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
 		s.recordAdvisoryOutcome(now, "OSV lookup failed")
 	}
@@ -571,7 +575,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 		openByFP[f.Fingerprint] = f
 	}
 
-	res := s.analyzer.Analyze(ctx, job.WorkspaceID, *host, *snap, nil, *policy, suppressions)
+	res := s.analyzer.AnalyzeWithOptions(ctx, job.WorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})
 	if ctx.Err() == nil && s.bgCtx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
 		s.recordAdvisoryOutcome(time.Now().UTC(), "OSV lookup failed")
 	}

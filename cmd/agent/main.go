@@ -2,17 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -733,7 +736,8 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 	})
 	wg.Go(func() {
 		var lastFullScan time.Time
-		var lastPkgFingerprint string
+		var lastUploadAt time.Time
+		var lastPkgFingerprint, lastFastHash string
 		scan := func() {
 			now := time.Now()
 			currHash := collectors.PackageDBFingerprint(nil)
@@ -741,7 +745,15 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 			if shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
 				mode = models.SnapshotModeFull
 			}
-			if resp, err := scanAndSubmit(ctx, cfg, client, mode, sensor); err != nil {
+			facts := collectFactsFn(ctx, cfg, mode, sensor)
+			currFastHash := ""
+			if mode == models.SnapshotModeFast {
+				currFastHash = fastSnapshotFingerprint(facts, cfg.Tags)
+				if !lastUploadAt.IsZero() && lastFastHash != "" && currFastHash == lastFastHash && now.Sub(lastUploadAt) < unchangedSnapshotCeiling {
+					return
+				}
+			}
+			if resp, err := submitSnapshotWithRetry(ctx, cfg, client, facts); err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
 			} else {
 				if snapshotAcceptedAsync(resp) {
@@ -751,7 +763,11 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 				}
 				if mode == models.SnapshotModeFull {
 					lastFullScan = now
+					lastFastHash = ""
+				} else {
+					lastFastHash = currFastHash
 				}
+				lastUploadAt = now
 				lastPkgFingerprint = currHash
 			}
 		}
@@ -965,8 +981,35 @@ func removePendingPairing(path string) {
 	}
 }
 
-func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string, sensor *ebpf.Sensor) (SnapshotResponse, error) {
-	facts := collectFactsFn(ctx, cfg, mode, sensor)
+var unchangedSnapshotCeiling = 30 * time.Minute
+
+func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string) string {
+	facts.Host.UptimeSeconds = 0
+	facts.Collectors = slices.Clone(facts.Collectors)
+	for i := range facts.Collectors {
+		facts.Collectors[i].DurationMs = 0
+	}
+	facts.CollectorReports = maps.Clone(facts.CollectorReports)
+	for name, r := range facts.CollectorReports {
+		r.CollectedAt = time.Time{}
+		facts.CollectorReports[name] = r
+	}
+	if facts.RuntimeSensor != nil {
+		s := *facts.RuntimeSensor
+		s.UpdatedAt = time.Time{}
+		s.EventsCaptured, s.EventsDropped, s.DeliveryDropped = 0, 0, 0
+		facts.RuntimeSensor = &s
+	}
+	data, err := json.Marshal(struct {
+		Facts models.SnapshotFacts
+		Tags  map[string]string
+	}{facts, tags})
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
 	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", SnapshotRequest{
 		CollectedAt:   time.Now().UTC(),
 		Facts:         facts,

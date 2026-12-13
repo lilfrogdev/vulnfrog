@@ -1,10 +1,14 @@
 package collectors
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -124,56 +128,169 @@ func CollectContainerPackages(ctx context.Context, docker models.DockerPosture, 
 		return packages, statusError(models.CollectorStatusUnavailable, errors.New("docker unavailable"))
 	}
 
-	running := 0
-	checked := 0
-	successes := 0
-	failures := 0
-	truncated := false
-
-	for _, ctr := range docker.Containers {
+	type result struct {
+		ctr                                  models.DockerContainer
+		packages                             []models.ContainerPackageInfo
+		truncated, success, failed, canceled bool
+	}
+	var jobs []*result
+	images := make(map[string]*result)
+	results := make([]*result, len(docker.Containers))
+	running, checked := 0, 0
+	for i, ctr := range docker.Containers {
 		if !containerIDPattern.MatchString(ctr.ID) || !strings.EqualFold(ctr.State, "running") {
 			continue
 		}
 		running++
-		if checked >= maxContainerPackageChecks {
-			continue
+		dedupeKey := ctr.ImageID
+		if dedupeKey == "" && strings.Contains(ctr.Image, "@sha256:") {
+			dedupeKey = ctr.Image
 		}
+		var r *result
+		if dedupeKey != "" {
+			r = images[dedupeKey]
+		}
+		if r == nil {
+			if len(jobs) >= maxContainerPackageChecks {
+				continue
+			}
+			r = &result{ctr: ctr}
+			jobs = append(jobs, r)
+			if dedupeKey != "" {
+				images[dedupeKey] = r
+			}
+		}
+		results[i] = r
 		checked++
-
-		raw, wasTruncated, err := dockerExecCat(ctx, ctr.ID, "/var/lib/dpkg/status", socketPath)
-		if err == nil {
-			successes++
-			truncated = truncated || wasTruncated
-			packages = append(packages, ParseDpkgStatus(raw, ctr)...)
+	}
+	parallelFor(len(jobs), 3, func(i int) {
+		r := jobs[i]
+		if ctx.Err() != nil {
+			r.canceled = true
+			return
+		}
+		ctr := r.ctr
+		for _, path := range []string{"/var/lib/dpkg/status", "/lib/apk/db/installed"} {
+			if ctx.Err() != nil {
+				r.canceled = true
+				return
+			}
+			raw, truncated, err := dockerReadContainerFile(ctx, ctr.ID, path, socketPath)
+			if isMissingPackageDB(err, path) {
+				continue
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					r.canceled = true
+					return
+				}
+				r.failed = true
+				return
+			}
+			r.success = true
+			r.truncated = truncated
+			if path == "/var/lib/dpkg/status" {
+				r.packages = ParseDpkgStatus(raw, ctr)
+			} else {
+				r.packages = ParseApkInstalled(raw, ctr)
+			}
+			return
+		}
+	})
+	successes, failures, canceled := 0, 0, 0
+	truncated := false
+	for i, r := range results {
+		if r == nil {
 			continue
 		}
-		if isMissingPackageDB(err, "/var/lib/dpkg/status") {
-			raw, wasTruncated, err = dockerExecCat(ctx, ctr.ID, "/lib/apk/db/installed", socketPath)
-			if err == nil {
-				successes++
-				truncated = truncated || wasTruncated
-				packages = append(packages, ParseApkInstalled(raw, ctr)...)
-				continue
-			}
-			if isMissingPackageDB(err, "/lib/apk/db/installed") {
-				// Container ships no known package database; not an exec failure.
-				continue
-			}
+		if r.canceled {
+			canceled++
+			continue
 		}
-		failures++
-		if ctx.Err() != nil {
-			break
+		if r.failed {
+			failures++
+		}
+		if !r.success {
+			continue
+		}
+		successes++
+		truncated = truncated || r.truncated
+		ctr := docker.Containers[i]
+		for _, pkg := range r.packages {
+			pkg.ContainerID, pkg.ContainerName = ctr.ID, ctr.Name
+			packages = append(packages, pkg)
 		}
 	}
-
-	if checked > 0 && successes == 0 && failures > 0 {
+	if checked > 0 && successes == 0 && failures > 0 && canceled == 0 {
 		return packages, statusError(models.CollectorStatusUnavailable, fmt.Errorf("container package read failed for %d container(s)", failures))
 	}
-	if failures > 0 || truncated || running > maxContainerPackageChecks {
+	if failures > 0 || canceled > 0 || truncated || running > checked {
 		return packages, statusError(models.CollectorStatusPartial,
-			fmt.Errorf("container package scan incomplete: %d exec failure(s), %d of %d container(s) checked", failures, checked, running))
+			fmt.Errorf("container package scan incomplete: %d read failure(s), %d of %d container(s) checked", failures, checked-canceled, running))
 	}
 	return packages, nil
+}
+
+var errContainerFileNotFound = errors.New("container file not found")
+
+func dockerReadContainerFile(ctx context.Context, containerID, filePath, socketPath string) (string, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, containerPackageTimeout)
+	defer cancel()
+	target := "http://docker/containers/" + url.PathEscape(containerID) + "/archive?path=" + url.QueryEscape(filePath)
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, target, nil)
+	if err != nil {
+		return "", false, err
+	}
+	resp, err := dockerSocketClient(socketPath).Do(req)
+	if err != nil {
+		return dockerExecCat(ctx, containerID, filePath, socketPath)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound && isArchiveMissingFileBody(body) {
+			return "", false, errContainerFileNotFound
+		}
+		return dockerExecCat(ctx, containerID, filePath, socketPath)
+	}
+	data, truncated, err := readArchiveRegularFile(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return dockerExecCat(ctx, containerID, filePath, socketPath)
+	}
+	return data, truncated, nil
+}
+
+func isArchiveMissingFileBody(body []byte) bool {
+	msg := strings.ToLower(string(body))
+	if strings.Contains(msg, "no such container") {
+		return false
+	}
+	return strings.Contains(msg, "could not find the file") ||
+		strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "not found in container")
+}
+
+func readArchiveRegularFile(r io.Reader) (string, bool, error) {
+	tr := tar.NewReader(io.LimitReader(r, maxContainerPackageBytes+65536))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			return "", false, fmt.Errorf("read package archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxContainerPackageBytes))
+		if err != nil {
+			return "", false, err
+		}
+		io.CopyN(io.Discard, r, 8192)
+		if hdr.Size > maxContainerPackageBytes {
+			return trimToStanzaBoundary(string(data)), true, nil
+		}
+		return string(data), false, nil
+	}
 }
 
 func dockerExecCat(ctx context.Context, containerID, path, socketPath string) (string, bool, error) {
@@ -212,6 +329,9 @@ func dockerExecCat(ctx context.Context, containerID, path, socketPath string) (s
 
 // isMissingPackageDB reports whether the exec failure means the target DB file is absent, not a daemon/exec error.
 func isMissingPackageDB(err error, path string) bool {
+	if errors.Is(err, errContainerFileNotFound) {
+		return true
+	}
 	if err == nil {
 		return false
 	}

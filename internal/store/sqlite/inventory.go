@@ -23,13 +23,13 @@ func (s *SQLiteStore) ReplaceHostInventory(ctx context.Context, workspaceID, hos
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
+	inv := prepareHostInventory(hostname, facts)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
-	if err := replaceHostInventoryTx(ctx, tx, workspaceID, hostID, hostname, facts, updatedAt); err != nil {
+	if err := replaceHostInventoryTx(ctx, tx, workspaceID, hostID, hostname, inv, updatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -53,7 +53,27 @@ func runtimeKeys(rows [][]any) []string {
 	return keys
 }
 
-func replaceHostInventoryTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error {
+type preparedInventory struct {
+	packages             [][7]string
+	containers, services [][]any
+	pkgHash, runtimeHash string
+	hostname             string
+}
+
+func prepareHostInventory(hostname string, facts models.SnapshotFacts) preparedInventory {
+	inv := preparedInventory{packages: inventoryPackageRows(facts)}
+	inv.containers, inv.services = runtimeInventoryRows(facts)
+	inv.hash(hostname)
+	return inv
+}
+
+func (inv *preparedInventory) hash(hostname string) {
+	inv.hostname = hostname
+	inv.pkgHash = inventoryDigest(hostname, inv.packages)
+	inv.runtimeHash = inventoryDigest(hostname, runtimeKeys(inv.containers), runtimeKeys(inv.services))
+}
+
+func replaceHostInventoryTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, inv preparedInventory, updatedAt time.Time) error {
 	var prev string
 	err := tx.QueryRowContext(ctx, `SELECT inventory_hash FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&prev)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -66,10 +86,11 @@ func replaceHostInventoryTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID
 	if len(oldPkg) != 64 || len(oldRuntime) != 64 || strings.Trim(oldPkg+oldRuntime, "0123456789abcdef") != "" {
 		oldPkg, oldRuntime = "", ""
 	}
-	packages := inventoryPackageRows(facts)
-	containers, services := runtimeInventoryRows(facts)
-	pkgHash := inventoryDigest(hostname, packages)
-	runtimeHash := inventoryDigest(hostname, runtimeKeys(containers), runtimeKeys(services))
+	if inv.hostname != hostname {
+		inv.hash(hostname)
+	}
+	packages, containers, services := inv.packages, inv.containers, inv.services
+	pkgHash, runtimeHash := inv.pkgHash, inv.runtimeHash
 	combined := pkgHash + ":" + runtimeHash
 	if prev == combined {
 		return nil
@@ -327,7 +348,7 @@ func (s *SQLiteStore) SearchInventoryPackages(ctx context.Context, workspaceID s
 		query += ` AND (instr(lower(name), ?) > 0 OR instr(lower(version), ?) > 0 OR instr(lower(ecosystem), ?) > 0 OR instr(lower(container_name), ?) > 0 OR instr(lower(hostname), ?) > 0)`
 		args = append(args, q, q, q, q, q)
 	}
-	query += ` ORDER BY lower(name) ASC, hostname ASC, source ASC LIMIT ?`
+	query += ` ORDER BY name COLLATE NOCASE ASC, hostname ASC, source ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
 	rows, err := s.reader().QueryContext(ctx, query, args...)
@@ -364,7 +385,7 @@ func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID
 		query += ` AND (instr(lower(name), ?) > 0 OR instr(lower(image), ?) > 0 OR instr(lower(hostname), ?) > 0 OR instr(lower(state), ?) > 0)`
 		args = append(args, q, q, q, q)
 	}
-	query += ` ORDER BY hostname ASC, lower(name) ASC LIMIT ?`
+	query += ` ORDER BY hostname ASC, name COLLATE NOCASE ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
 	rows, err := s.reader().QueryContext(ctx, query, args...)
@@ -409,7 +430,7 @@ func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID s
 		query += ` AND (instr(lower(unit_name), ?) > 0 OR instr(lower(process_name), ?) > 0 OR instr(lower(user_name), ?) > 0 OR instr(lower(hostname), ?) > 0)`
 		args = append(args, q, q, q, q)
 	}
-	query += ` ORDER BY public DESC, lower(unit_name) ASC, hostname ASC LIMIT ?`
+	query += ` ORDER BY public DESC, unit_name COLLATE NOCASE ASC, hostname ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
 	rows, err := s.reader().QueryContext(ctx, query, args...)

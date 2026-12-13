@@ -19,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -366,5 +367,78 @@ func TestFindingServiceGetFindingEnforcesCategoryRBAC(t *testing.T) {
 	got, err := svcs.Finding.GetFinding(ctx, models.DefaultWorkspaceID, "f_cve", narrow)
 	if err != nil || got.ID != "f_cve" {
 		t.Fatalf("GetFinding CVE = %+v, %v", got, err)
+	}
+}
+
+type snapshotCountingStore struct {
+	store.Store
+	latestSnapshotCalls int
+}
+
+func (c *snapshotCountingStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	c.latestSnapshotCalls++
+	return c.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+}
+
+func TestFindingServiceSQLRBACLimitPushdownAndSummaryFastPath(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	const ws = models.DefaultWorkspaceID
+	if err := st.UpsertHost(ctx, models.Host{ID: "h1", WorkspaceID: ws, Hostname: "web-1", Status: models.HostStatusOnline, LatestSnapshotID: "snap1", LastSnapshotAt: &now, CreatedAt: now}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	if err := st.CreateSnapshot(ctx, models.Snapshot{
+		ID:          "snap1",
+		WorkspaceID: ws,
+		HostID:      "h1",
+		CollectedAt: now,
+		CreatedAt:   now,
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Public: true, Process: "nginx"}},
+		},
+	}); err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	if _, err := st.UpsertFindings(ctx, ws, "h1", []models.Finding{
+		{ID: "f_fim_crit", Fingerprint: "fp_fim", Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen, Title: "FIM critical"},
+		{ID: "f_cve_med", Fingerprint: "fp_cve", Category: models.CategoryCVE, Severity: models.SeverityMedium, Status: models.FindingStatusOpen, Title: "CVE medium"},
+	}, now); err != nil {
+		t.Fatalf("upsert findings: %v", err)
+	}
+
+	wrapped := &snapshotCountingStore{Store: st}
+	svcs := service.New(service.Options{Store: wrapped, Now: func() time.Time { return now }})
+
+	// Narrow principal with Limit=1 must still receive the allowed CVE even though FIM has higher severity.
+	narrow := &auth.Principal{WorkspaceID: ws, Permissions: []string{models.PermFindingsRead}}
+	items, err := svcs.Finding.ListFindings(ctx, ws, narrow, store.FindingFilter{Status: models.FindingStatusOpen, Limit: 1})
+	if err != nil {
+		t.Fatalf("ListFindings: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "f_cve_med" {
+		t.Fatalf("SQL RBAC pushdown with Limit=1 returned %+v, want [f_cve_med]", items)
+	}
+
+	// Overview and AttackSurface must serve from compact host summaries without reading snapshots.facts_json.
+	admin := &auth.Principal{WorkspaceID: ws, Permissions: []string{models.PermHostsRead, models.PermFindingsRead, models.PermComplianceRead, models.PermRuntimeRead, models.PermFIMRead}}
+	ov, err := svcs.Fleet.GetOverview(ctx, ws, admin, nil)
+	if err != nil {
+		t.Fatalf("GetOverview: %v", err)
+	}
+	if ov.ExposedPortCount != 1 || wrapped.latestSnapshotCalls != 0 {
+		t.Fatalf("GetOverview exposed=%d latestSnapshotCalls=%d, want 1 and 0", ov.ExposedPortCount, wrapped.latestSnapshotCalls)
+	}
+	surface, err := svcs.Fleet.GetAttackSurface(ctx, ws, admin, service.AttackSurfaceFilter{})
+	if err != nil {
+		t.Fatalf("GetAttackSurface: %v", err)
+	}
+	if len(surface) != 1 || surface[0].Port != 443 || wrapped.latestSnapshotCalls != 0 {
+		t.Fatalf("GetAttackSurface len=%d latestSnapshotCalls=%d, want 1 and 0", len(surface), wrapped.latestSnapshotCalls)
 	}
 }

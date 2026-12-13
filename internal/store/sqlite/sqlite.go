@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -24,7 +25,7 @@ import (
 
 const sqlTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
-const poolPragmas = "_pragma=busy_timeout(5000)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
+const poolPragmas = "_pragma=busy_timeout(5000)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(33554432)"
 const pragmaQuery = poolPragmas + "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)"
 
 var _ store.Store = (*SQLiteStore)(nil)
@@ -615,7 +616,10 @@ func (s *SQLiteStore) ListHostsPage(ctx context.Context, workspaceID, afterHostI
 	if limit <= 0 {
 		limit = 50
 	}
-	return s.listHosts(ctx, workspaceID, ` AND (? = '' OR id > ?) ORDER BY id ASC LIMIT ?`, afterHostID, afterHostID, limit)
+	if afterHostID != "" {
+		return s.listHosts(ctx, workspaceID, ` AND id > ? ORDER BY id ASC LIMIT ?`, afterHostID, limit)
+	}
+	return s.listHosts(ctx, workspaceID, ` ORDER BY id ASC LIMIT ?`, limit)
 }
 
 func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
@@ -655,9 +659,51 @@ func (s *SQLiteStore) GetHostTags(ctx context.Context, workspaceID, hostID strin
 	return loadHostTags(ctx, s.reader(), workspaceID, hostID)
 }
 
+func (s *SQLiteStore) unchangedAgentTags(ctx context.Context, workspaceID, hostID string, tags map[string]string) (map[string]string, error) {
+	rows, err := s.reader().QueryContext(ctx, `SELECT h.tags_json, t.key,t.value,t.source FROM hosts h LEFT JOIN host_tags t ON t.workspace_id=h.workspace_id AND t.host_id=h.id WHERE h.workspace_id=? AND h.id=?`, workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	current := map[string]string{}
+	var raw string
+	for rows.Next() {
+		var key, value, source sql.NullString
+		if err := rows.Scan(&raw, &key, &value, &source); err != nil {
+			return nil, err
+		}
+		if !key.Valid {
+			continue
+		}
+		if source.String == models.TagSourceAgent {
+			if v, ok := tags[key.String]; !ok || v != value.String {
+				return nil, nil
+			}
+		}
+		current[key.String] = value.String
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(current) < models.MaxHostTags {
+		for k := range tags {
+			if _, ok := current[k]; !ok {
+				return nil, nil
+			}
+		}
+	}
+	if raw != encodeStringMap(current) {
+		return nil, nil
+	}
+	return current, nil
+}
+
 func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
 	if err := models.ValidateHostTags(tags); err != nil {
 		return nil, err
+	}
+	if current, err := s.unchangedAgentTags(ctx, workspaceID, hostID, tags); err != nil || current != nil {
+		return current, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -948,45 +994,95 @@ func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	cutoff := formatTime(now.UTC().AddDate(0, 0, -retentionDays))
+	return s.pruneChunks(ctx, now.UTC().AddDate(0, 0, -retentionDays),
+		`DELETE FROM snapshots WHERE rowid IN (SELECT s.rowid FROM snapshots s INDEXED BY idx_snapshots_created_at
+WHERE s.created_at < ?
+AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.latest_snapshot_id=s.id)
+AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.snapshot_id=s.id AND j.status IN ('pending','running'))
+AND EXISTS (SELECT 1 FROM snapshots s2 WHERE s2.workspace_id=s.workspace_id AND s2.host_id=s.host_id
+AND (s2.collected_at,s2.created_at,s2.id) > (s.collected_at,s.created_at,s.id)) LIMIT 500)`,
+		`DELETE FROM drift_events WHERE rowid IN (SELECT rowid FROM drift_events WHERE created_at < ? LIMIT 500)`,
+		`DELETE FROM posture_history WHERE rowid IN (SELECT rowid FROM posture_history WHERE recorded_at < ? LIMIT 500)`, pruneOutboxSQL)
+}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	statements := []string{
-		`DELETE FROM snapshots
-		 WHERE created_at < ?
-		   AND id NOT IN (SELECT latest_snapshot_id FROM hosts WHERE latest_snapshot_id <> '')
-		   AND id NOT IN (SELECT snapshot_id FROM analysis_jobs WHERE status IN ('pending', 'running'))
-		   AND id NOT IN (
-		     SELECT id FROM (
-		       SELECT id, ROW_NUMBER() OVER (PARTITION BY workspace_id, host_id ORDER BY collected_at DESC, created_at DESC, id DESC) AS rn
-		       FROM snapshots
-		     ) WHERE rn = 1
-		   )`,
-		`DELETE FROM drift_events WHERE created_at < ?`,
-		`DELETE FROM posture_history WHERE recorded_at < ?`,
-		pruneOutboxSQL,
-	}
+func (s *SQLiteStore) pruneChunks(ctx context.Context, cutoff time.Time, statements ...string) (int64, error) {
+	stamp := formatTime(cutoff)
 	var total int64
 	for _, statement := range statements {
-		res, err := tx.ExecContext(ctx, statement, cutoff)
-		if err != nil {
-			return 0, err
+		for {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			res, err := s.db.ExecContext(ctx, statement, stamp)
+			if err != nil {
+				return total, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return total, err
+			}
+			total += n
+			if n < 500 {
+				break
+			}
+			runtime.Gosched()
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		total += n
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
 	}
 	return total, nil
+}
+
+const summaryAssignments = `has_collector_gap=?,runtime_events_dropped=?,runtime_delivery_dropped=?,exposed_port_count=?,latest_collected_at=?,surface_json=?`
+
+func snapshotSummary(snap models.Snapshot) store.HostSnapshotSummary {
+	facts := snap.Facts
+	summary := store.HostSnapshotSummary{HostID: snap.HostID, LatestCollectedAt: snap.CollectedAt, HasCollectorGap: store.HasCollectorGap(facts)}
+	if r := facts.RuntimeSensor; r != nil {
+		summary.RuntimeEventsDropped = r.EventsDropped
+		summary.RuntimeDeliveryDropped = r.DeliveryDropped
+	}
+	for _, entry := range analyzer.ComputeAttackSurface(models.Host{}, snap, nil) {
+		if entry.Public && entry.FirewallStatus != analyzer.FirewallStatusBlocked {
+			summary.ExposedPortCount++
+		}
+	}
+	type container struct {
+		ID    string                     `json:"id"`
+		Name  string                     `json:"name"`
+		Image string                     `json:"image"`
+		Ports []models.DockerPortBinding `json:"ports"`
+	}
+	containers := make([]container, len(facts.Docker.Containers))
+	for i, c := range facts.Docker.Containers {
+		containers[i] = container{c.ID, c.Name, c.Image, c.Ports}
+	}
+	summary.SurfaceJSON = encodeJSON(map[string]any{"ports": facts.Ports, "firewall": facts.Firewall, "docker": map[string]any{"containers": containers}})
+	return summary
+}
+
+func (s *SQLiteStore) GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]store.HostSnapshotSummary, error) {
+	out := map[string]store.HostSnapshotSummary{}
+	query := `SELECT id,has_collector_gap,runtime_events_dropped,runtime_delivery_dropped,exposed_port_count,latest_collected_at,'' FROM hosts WHERE workspace_id=? AND latest_collected_at <> ''`
+	if includeSurface {
+		query = `SELECT id,has_collector_gap,runtime_events_dropped,runtime_delivery_dropped,exposed_port_count,latest_collected_at,surface_json FROM hosts WHERE workspace_id=? AND latest_collected_at <> ''`
+	}
+	err := forHostBatches(hostIDs, "id", func(filter string, args []any) error {
+		rows, err := s.reader().QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var x store.HostSnapshotSummary
+			var collected string
+			if err := rows.Scan(&x.HostID, &x.HasCollectorGap, &x.RuntimeEventsDropped, &x.RuntimeDeliveryDropped, &x.ExposedPortCount, &collected, &x.SurfaceJSON); err != nil {
+				return err
+			}
+			x.LatestCollectedAt = parseTime(collected)
+			out[x.HostID] = x
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) error {
@@ -1000,7 +1096,9 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 		snap.CollectedAt = snap.CreatedAt
 	}
 	normalizeFacts(&snap.Facts)
-
+	factsJSON := encodeJSON(snap.Facts)
+	summary := snapshotSummary(snap)
+	inv := prepareHostInventory(snap.Facts.Host.Hostname, snap.Facts)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1021,11 +1119,15 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), encodeJSON(snap.Facts)); err != nil {
+		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
 		return mapConflict(err)
 	}
 
-	if err := replaceHostInventoryTx(ctx, tx, snap.WorkspaceID, snap.HostID, hostname, snap.Facts, snap.CollectedAt); err != nil {
+	collected := formatTime(summary.LatestCollectedAt)
+	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET `+summaryAssignments+` WHERE workspace_id=? AND id=? AND (latest_collected_at='' OR ? >= latest_collected_at OR latest_snapshot_id=?)`, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, collected, summary.SurfaceJSON, snap.WorkspaceID, snap.HostID, collected, snap.ID); err != nil {
+		return err
+	}
+	if err := replaceHostInventoryTx(ctx, tx, snap.WorkspaceID, snap.HostID, hostname, inv, snap.CollectedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1262,12 +1364,28 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
 		return nil, err
 	}
-	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ?`
+	where, args := findingWhere(workspaceID, filter)
+	return s.queryFindings(ctx, workspaceID, where+` ORDER BY f.severity_rank DESC, f.last_seen_at DESC`, args, filter.Limit)
+}
+
+func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any) {
+	query := ` WHERE f.workspace_id = ?`
 	args := []any{workspaceID}
 
 	if filter.HostID != "" {
 		query += ` AND f.host_id = ?`
 		args = append(args, filter.HostID)
+	}
+	if len(filter.HostIDs) > 500 {
+		query += ` AND f.host_id IN (SELECT value FROM json_each(?))`
+		args = append(args, encodeJSON(filter.HostIDs))
+	} else if len(filter.HostIDs) > 0 {
+		placeholders := make([]string, len(filter.HostIDs))
+		for i, hid := range filter.HostIDs {
+			placeholders[i] = "?"
+			args = append(args, hid)
+		}
+		query += ` AND f.host_id IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	if filter.Severity != "" {
 		query += ` AND f.severity = ?`
@@ -1280,6 +1398,14 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 	if filter.Category != "" {
 		query += ` AND f.category = ?`
 		args = append(args, string(filter.Category))
+	}
+	if len(filter.Categories) > 0 {
+		placeholders := make([]string, len(filter.Categories))
+		for i, cat := range filter.Categories {
+			placeholders[i] = "?"
+			args = append(args, string(cat))
+		}
+		query += ` AND f.category IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	if filter.Query != "" {
 		q := strings.ToLower(filter.Query)
@@ -1296,12 +1422,31 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 		}
 	}
 
-	query += ` ORDER BY CASE f.severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END DESC, f.last_seen_at DESC`
-	if filter.Limit > 0 {
-		query += ` LIMIT ?`
-		args = append(args, filter.Limit)
-	}
+	return query, args
+}
 
+func (s *SQLiteStore) GetFleetFindingOverview(ctx context.Context, workspaceID string, filter store.FindingFilter, topLimit int) (store.FleetFindingOverview, error) {
+	var out store.FleetFindingOverview
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return out, err
+	}
+	filter.Status = models.FindingStatusOpen
+	where, args := findingWhere(workspaceID, filter)
+	c := &out.Counts
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE severity_rank=5),COUNT(*) FILTER (WHERE severity_rank=4),COUNT(*) FILTER (WHERE severity_rank=3),COUNT(*) FILTER (WHERE severity_rank=2),COUNT(*) FILTER (WHERE severity_rank=1),COUNT(*) FILTER (WHERE category='toxic_combo') FROM findings f`+where, args...).Scan(&c.Critical, &c.High, &c.Medium, &c.Low, &c.Info, &out.ToxicComboCount)
+	if err != nil || topLimit <= 0 {
+		return out, err
+	}
+	out.TopToxicFindings, err = s.queryFindings(ctx, workspaceID, where+` AND (f.category='toxic_combo' OR f.severity_rank>=4) ORDER BY (f.category='toxic_combo') DESC,f.severity_rank DESC,f.last_seen_at DESC`, args, topLimit)
+	return out, err
+}
+
+func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where string, args []any, limit int) ([]models.Finding, error) {
+	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname,'') FROM findings f LEFT JOIN hosts h ON h.workspace_id=f.workspace_id AND h.id=f.host_id` + where
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1854,9 +1999,9 @@ func scanEnrollmentToken(row rowScanner) (models.EnrollmentToken, error) {
 
 func insertFinding(ctx context.Context, q execer, f models.Finding) error {
 	_, err := q.ExecContext(ctx,
-		`INSERT INTO findings(id, workspace_id, host_id, snapshot_id, fingerprint, rule_id, category, severity, status, title, description, evidence_json, remediation, remediation_cmd, toxic_factors_json, cve_ids_json, port, service, first_seen_at, last_seen_at, resolved_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.WorkspaceID, f.HostID, f.SnapshotID, f.Fingerprint, f.RuleID, string(f.Category), string(f.Severity), string(f.Status),
+		`INSERT INTO findings(id, workspace_id, host_id, snapshot_id, fingerprint, rule_id, category, severity, severity_rank, status, title, description, evidence_json, remediation, remediation_cmd, toxic_factors_json, cve_ids_json, port, service, first_seen_at, last_seen_at, resolved_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.WorkspaceID, f.HostID, f.SnapshotID, f.Fingerprint, f.RuleID, string(f.Category), string(f.Severity), models.SeverityRank(f.Severity), string(f.Status),
 		f.Title, f.Description, encodeAnyMap(f.Evidence), f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs),
 		f.Port, f.Service, formatTime(f.FirstSeenAt), formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt))
 	return mapConflict(err)
@@ -1864,8 +2009,8 @@ func insertFinding(ctx context.Context, q execer, f models.Finding) error {
 
 func updateFinding(ctx context.Context, q execer, f models.Finding) error {
 	_, err := q.ExecContext(ctx,
-		`UPDATE findings SET snapshot_id = ?, rule_id = ?, category = ?, severity = ?, status = ?, title = ?, description = ?, evidence_json = ?, remediation = ?, remediation_cmd = ?, toxic_factors_json = ?, cve_ids_json = ?, port = ?, service = ?, first_seen_at = ?, last_seen_at = ?, resolved_at = ? WHERE id = ? AND workspace_id = ? AND host_id = ?`,
-		f.SnapshotID, f.RuleID, string(f.Category), string(f.Severity), string(f.Status), f.Title, f.Description, encodeAnyMap(f.Evidence),
+		`UPDATE findings SET snapshot_id = ?, rule_id = ?, category = ?, severity = ?, severity_rank = ?, status = ?, title = ?, description = ?, evidence_json = ?, remediation = ?, remediation_cmd = ?, toxic_factors_json = ?, cve_ids_json = ?, port = ?, service = ?, first_seen_at = ?, last_seen_at = ?, resolved_at = ? WHERE id = ? AND workspace_id = ? AND host_id = ?`,
+		f.SnapshotID, f.RuleID, string(f.Category), string(f.Severity), models.SeverityRank(f.Severity), string(f.Status), f.Title, f.Description, encodeAnyMap(f.Evidence),
 		f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs), f.Port, f.Service,
 		formatTime(f.FirstSeenAt), formatTime(f.LastSeenAt), timePtrParam(f.ResolvedAt), f.ID, f.WorkspaceID, f.HostID)
 	return err

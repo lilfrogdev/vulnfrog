@@ -1,7 +1,7 @@
-# Vulnfrog v0.15.0 Security Audit
+# Vulnfrog v0.16.0 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 delta
-**Audited release:** `v0.15.0` (`internal/version.Version`)
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 & v0.16.0 deltas
+**Audited release:** `v0.16.0` (`internal/version.Version`)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -897,3 +897,11 @@ Regression coverage: `internal/ebpf.TestSensorDeliveryDroppedSeparateFromCapture
 | **21** | Evidence quality and probe semantics | Closed | `EvidenceConfidence` distinguishes incomplete evidence from service availability. REST, MCP, CLI `status`, `doctor` (still five checks) and offline HTML reports surface confidence. | `GET /api/v1/ready` returns `200` or `503`. `GET /api/v1/health` returns `200` with `ready`, `evidence_level` (pipeline-only), `analysis_pending`, `analysis_failed`, `advisory_status`, plus `readiness_reasons` and `oldest_pending_seconds` when non-empty/non-zero. Neither public probe enumerates hosts. |
 
 All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12.1, v0.13.0, v0.14.0 and v0.15.0.
+
+## 12. v0.16.0 Deep Lightweight Scale delta
+
+- No new `go.mod` dependencies. The pure-Go FIPS 140-3 build (`CGO_ENABLED=0 GOFIPS140=v1.0.0`) and runtime (`GODEBUG=fips140=only`) are unchanged. The interface remains at 37 MCP tools and five `vulnfrog doctor` checks.
+- SQLite migration 15 adds only compact host snapshot summary columns, `findings.severity_rank` and indexes. It creates no `security_logs`, `runtime_events`, `audit_logs` or `raw_logs` tables.
+- SQL applies `Categories` before `LIMIT` using the same RBAC boundaries as `auth.HostDetailProjection`. The application retains its post-filter for defense in depth.
+- The eBPF `openat` allowlist includes configured canary prefixes dynamically. If custom prefixes exceed capacity, filtering falls back to broader collection rather than dropping configured traps. Self-exclusion skips only the agent’s own TGID.
+- Docker collection prefers read-only `GET /containers/{id}/archive` over the Unix socket and falls back to `docker exec -- <id> cat <path>` when the archive endpoint is unavailable or cannot be decoded. Byte caps bound reads and trimming at stanza boundaries discards partial records. The agent remains read-only and `cmd/agent` retains its dependency isolation.

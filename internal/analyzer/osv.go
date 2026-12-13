@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,7 +29,7 @@ const (
 	osvDetailWorkers   = 6
 	osvDetailLimit     = 100
 	osvMaxBodyBytes    = 8 << 20
-	osvMaxCacheEntries = 16384
+	osvMaxCacheEntries = 32768
 )
 
 type Vulnerability struct {
@@ -50,25 +51,50 @@ type OSVClient struct {
 	airgap     bool
 
 	mu              sync.RWMutex
-	cache           map[string]osvCacheEntry
-	advisoryCache   map[string]advisoryCacheEntry
-	rawDetails      map[string]osvDetailEntry
+	cache           lruTTLCache[[]Vulnerability]
+	advisoryCache   lruTTLCache[models.TriageAdvisory]
+	rawDetails      lruTTLCache[osvVuln]
 	maxCacheEntries int
 }
 
-type osvDetailEntry struct {
-	vuln    osvVuln
+type lruTTLCache[V any] struct {
+	entries map[string]*list.Element
+	order   list.List
+}
+type ttlEntry[V any] struct {
+	key     string
+	value   V
 	expires time.Time
 }
 
-type osvCacheEntry struct {
-	vulns   []Vulnerability
-	expires time.Time
+func (c *lruTTLCache[V]) get(key string, now time.Time) (V, bool) {
+	if el := c.entries[key]; el != nil {
+		entry := el.Value.(ttlEntry[V])
+		if now.Before(entry.expires) {
+			c.order.MoveToFront(el)
+			return entry.value, true
+		}
+		delete(c.entries, key)
+		c.order.Remove(el)
+	}
+	var zero V
+	return zero, false
 }
-
-type advisoryCacheEntry struct {
-	advisory models.TriageAdvisory
-	expires  time.Time
+func (c *lruTTLCache[V]) put(key string, val V, expires time.Time, limit int) {
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	entry := ttlEntry[V]{key, val, expires}
+	if el := c.entries[key]; el != nil {
+		el.Value = entry
+		c.order.MoveToFront(el)
+	} else {
+		c.entries[key] = c.order.PushFront(entry)
+	}
+	for len(c.entries) > max(0, limit) {
+		old := c.order.Remove(c.order.Back()).(ttlEntry[V])
+		delete(c.entries, old.key)
+	}
 }
 
 type osvQuery struct {
@@ -156,11 +182,9 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 		httpClient = &cp
 	}
 	return &OSVClient{
-		endpoint:        endpoint,
-		httpClient:      httpClient,
-		cache:           make(map[string]osvCacheEntry),
-		advisoryCache:   make(map[string]advisoryCacheEntry),
-		rawDetails:      make(map[string]osvDetailEntry),
+		endpoint:   endpoint,
+		httpClient: httpClient,
+
 		maxCacheEntries: osvMaxCacheEntries,
 	}
 }
@@ -181,9 +205,9 @@ func (c *OSVClient) ClearCache() {
 		return
 	}
 	c.mu.Lock()
-	c.cache = make(map[string]osvCacheEntry)
-	c.advisoryCache = make(map[string]advisoryCacheEntry)
-	c.rawDetails = make(map[string]osvDetailEntry)
+	c.cache = lruTTLCache[[]Vulnerability]{}
+	c.advisoryCache = lruTTLCache[models.TriageAdvisory]{}
+	c.rawDetails = lruTTLCache[osvVuln]{}
 	c.mu.Unlock()
 }
 
@@ -231,6 +255,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 
 	now := time.Now()
 	seen := make(map[string]struct{}, len(pkgs))
+	c.mu.Lock()
 	var misses []osvQuery
 	for _, pkg := range pkgs {
 		if strings.TrimSpace(pkg.Name) == "" {
@@ -244,15 +269,16 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		}
 		seen[dedupeKey] = struct{}{}
 		if !refresh {
-			if cached, ok := c.cached(ecosystem, pkg, now); ok {
+			if cached, ok := c.cache.get(c.cacheKey(ecosystem, pkg), now); ok {
 				if len(cached) > 0 {
-					out[key] = mergeVulnerabilities(out[key], cached)
+					out[key] = mergeVulnerabilities(out[key], cloneVulnerabilities(cached))
 				}
 				continue
 			}
 		}
 		misses = append(misses, osvQuery{pkg: pkg, ecosystem: ecosystem})
 	}
+	c.mu.Unlock()
 	if len(misses) == 0 {
 		return out, nil
 	}
@@ -338,6 +364,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 	}
 
 	details := c.fetchDetails(ctx, detailIDs)
+	updates := make([]ttlEntry[[]Vulnerability], 0, len(misses))
 
 	for i := range results {
 		chunk := results[i]
@@ -356,13 +383,18 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 					vulns = append(vulns, vulnerabilityFromOSV(v, query.pkg))
 				}
 			}
-			c.store(query.ecosystem, query.pkg, vulns, now)
+			updates = append(updates, ttlEntry[[]Vulnerability]{c.cacheKey(query.ecosystem, query.pkg), cloneVulnerabilities(vulns), now.Add(osvCacheTTL)})
 			if len(vulns) > 0 {
 				out[pkgKey(query.pkg)] = mergeVulnerabilities(out[pkgKey(query.pkg)], vulns)
 			}
 		}
 	}
 
+	c.mu.Lock()
+	for _, u := range updates {
+		c.cache.put(u.key, u.value, u.expires, c.cacheLimit())
+	}
+	c.mu.Unlock()
 	return out, batchErr
 }
 
@@ -395,11 +427,11 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	}
 	key := strings.ToUpper(vulnID)
 	now := time.Now()
-	c.mu.RLock()
-	entry, ok := c.advisoryCache[key]
-	c.mu.RUnlock()
-	if ok && now.Before(entry.expires) {
-		advisory := cloneTriageAdvisory(entry.advisory)
+	c.mu.Lock()
+	entry, ok := c.advisoryCache.get(key, now)
+	c.mu.Unlock()
+	if ok {
+		advisory := cloneTriageAdvisory(entry)
 		return &advisory, nil
 	}
 
@@ -409,13 +441,7 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	}
 	advisory := advisoryFromOSVVuln(vuln, vulnID)
 	c.mu.Lock()
-	if c.advisoryCache == nil {
-		c.advisoryCache = make(map[string]advisoryCacheEntry)
-	}
-	if _, exists := c.advisoryCache[key]; !exists {
-		evictCacheLocked(c.advisoryCache, c.cacheLimit(), now, func(entry advisoryCacheEntry) time.Time { return entry.expires })
-	}
-	c.advisoryCache[key] = advisoryCacheEntry{advisory: cloneTriageAdvisory(advisory), expires: now.Add(osvCacheTTL)}
+	c.advisoryCache.put(key, cloneTriageAdvisory(advisory), now.Add(osvCacheTTL), c.cacheLimit())
 	c.mu.Unlock()
 	return &advisory, nil
 }
@@ -468,60 +494,41 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 	now := time.Now()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, osvDetailWorkers)
 	pending := make([]string, 0, len(ids))
+	c.mu.Lock()
 	for _, id := range ids {
-		if vuln, ok := c.cachedDetail(id, now); ok {
+		if vuln, ok := c.rawDetails.get(id, now); ok {
 			out[id] = vuln
-			continue
+		} else {
+			pending = append(pending, id)
 		}
-		pending = append(pending, id)
 	}
-	for _, id := range pending {
-		id := id
+	c.mu.Unlock()
+	var next atomic.Int64
+	for range min(len(pending), osvDetailWorkers) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(pending) {
+					return
+				}
+				id := pending[i]
+				vuln, err := c.fetchDetail(ctx, id)
+				if err == nil {
+					c.mu.Lock()
+					c.rawDetails.put(id, vuln, now.Add(osvCacheTTL), c.cacheLimit())
+					c.mu.Unlock()
+					mu.Lock()
+					out[id] = vuln
+					mu.Unlock()
+				}
 			}
-			vuln, err := c.fetchDetail(ctx, id)
-			if err != nil {
-				return
-			}
-			c.storeDetail(id, vuln, now)
-			mu.Lock()
-			out[id] = vuln
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()
 	return out
-}
-
-func (c *OSVClient) cachedDetail(id string, now time.Time) (osvVuln, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	entry, ok := c.rawDetails[id]
-	if !ok || !now.Before(entry.expires) {
-		return osvVuln{}, false
-	}
-	return entry.vuln, true
-}
-
-func (c *OSVClient) storeDetail(id string, vuln osvVuln, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.rawDetails == nil {
-		c.rawDetails = make(map[string]osvDetailEntry)
-	}
-	if _, exists := c.rawDetails[id]; !exists {
-		evictCacheLocked(c.rawDetails, c.cacheLimit(), now, func(entry osvDetailEntry) time.Time { return entry.expires })
-	}
-	c.rawDetails[id] = osvDetailEntry{vuln: vuln, expires: now.Add(osvCacheTTL)}
 }
 
 func (c *OSVClient) fetchDetail(ctx context.Context, id string) (osvVuln, error) {
@@ -543,35 +550,6 @@ func (c *OSVClient) fetchDetail(ctx context.Context, id string) (osvVuln, error)
 		return osvVuln{}, err
 	}
 	return vuln, nil
-}
-
-func (c *OSVClient) cached(ecosystem string, pkg models.PackageInfo, now time.Time) ([]Vulnerability, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	entry, ok := c.cache[c.cacheKey(ecosystem, pkg)]
-	if !ok || !now.Before(entry.expires) {
-		return nil, false
-	}
-	return cloneVulnerabilities(entry.vulns), true
-}
-
-func (c *OSVClient) store(ecosystem string, pkg models.PackageInfo, vulns []Vulnerability, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cache == nil {
-		c.cache = make(map[string]osvCacheEntry)
-	}
-	key := c.cacheKey(ecosystem, pkg)
-	if _, exists := c.cache[key]; !exists {
-		evictCacheLocked(c.cache, c.cacheLimit(), now, func(entry osvCacheEntry) time.Time { return entry.expires })
-	}
-	c.cache[key] = osvCacheEntry{
-		vulns:   cloneVulnerabilities(vulns),
-		expires: now.Add(osvCacheTTL),
-	}
 }
 
 func (c *OSVClient) cacheLimit() int {

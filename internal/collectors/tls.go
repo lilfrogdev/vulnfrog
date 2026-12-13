@@ -22,6 +22,8 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
+const tlsProbeTimeout = 3 * time.Second
+
 func ParseCertPEM(pemBytes []byte, target string, now time.Time) ([]models.TLSCertInfo, error) {
 	certificates := []*x509.Certificate{}
 	rest := pemBytes
@@ -59,10 +61,12 @@ func ParseCertPEM(pemBytes []byte, target string, now time.Time) ([]models.TLSCe
 func ProbeTLSEndpoint(ctx context.Context, endpoint string, now time.Time) models.TLSCertInfo {
 	info := models.TLSCertInfo{Source: "probe", Target: endpoint}
 
+	ctx, cancel := context.WithTimeout(ctx, tlsProbeTimeout)
+	defer cancel()
 	address := tlsDialAddress(endpoint)
 
 	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{},
+		NetDialer: &net.Dialer{Timeout: tlsProbeTimeout},
 		Config:    probeTLSConfig(),
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
@@ -163,12 +167,15 @@ patterns:
 		}
 	}
 
+	targets := make([]string, 0, len(endpoints))
 	for _, endpoint := range endpoints {
-		if strings.TrimSpace(endpoint) == "" {
-			continue
+		if strings.TrimSpace(endpoint) != "" {
+			targets = append(targets, endpoint)
 		}
-		certs = append(certs, ProbeTLSEndpoint(ctx, endpoint, now))
 	}
+	probes := make([]models.TLSCertInfo, len(targets))
+	parallelFor(len(targets), 4, func(i int) { probes[i] = ProbeTLSEndpoint(ctx, targets[i], now) })
+	certs = append(certs, probes...)
 
 	if len(certs) == 0 {
 		return certs, firstErr

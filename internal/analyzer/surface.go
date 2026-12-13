@@ -109,60 +109,67 @@ func isInboundRule(rule models.FirewallRule) bool {
 	return false
 }
 
-func ruleMatchesPort(rule models.FirewallRule, port int, protocol string) bool {
-	if !isInboundRule(rule) {
-		return false
+type firewallIndex struct {
+	allowAll bool
+	rules    []indexedRule
+}
+type indexedRule struct {
+	protocol          string
+	openAll, wildcard bool
+	low, high         int
+}
+
+func newFirewallIndex(f models.FirewallPosture) firewallIndex {
+	idx := firewallIndex{allowAll: !f.Active || strings.EqualFold(strings.TrimSpace(f.DefaultInbound), "allow")}
+	if idx.allowAll {
+		return idx
 	}
-	if !protocolMatches(rule.Protocol, protocol) {
-		return false
-	}
-	for _, part := range strings.Split(rule.Port, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
+	for _, rule := range f.Rules {
+		if !isInboundRule(rule) || !isAllowAction(rule.Action) {
 			continue
 		}
-		if index := strings.Index(part, "/"); index >= 0 {
-			if !protocolMatches(part[index+1:], protocol) {
+		proto := normalizeRuleProtocol(rule.Protocol)
+		open := ruleFromOpenAll(rule.From)
+		for _, part := range strings.Split(rule.Port, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
 				continue
 			}
-			part = part[:index]
-		}
-		if portSpecMatches(part, port) {
-			return true
-		}
-	}
-	return false
-}
-
-func protocolMatches(ruleProtocol, socketProtocol string) bool {
-	rule := normalizeRuleProtocol(ruleProtocol)
-	if rule == "" {
-		return true
-	}
-	return rule == normalizeProtocol(socketProtocol)
-}
-
-func portSpecMatches(spec string, port int) bool {
-	spec = strings.ToLower(strings.TrimSpace(spec))
-	switch spec {
-	case "", "any", "all", "*":
-		return true
-	}
-	if value, err := strconv.Atoi(spec); err == nil {
-		return value == port
-	}
-	for _, separator := range []string{":", "-"} {
-		start, end, ok := strings.Cut(spec, separator)
-		if !ok {
-			continue
-		}
-		low, errLow := strconv.Atoi(strings.TrimSpace(start))
-		high, errHigh := strconv.Atoi(strings.TrimSpace(end))
-		if errLow == nil && errHigh == nil {
-			return port >= low && port <= high
+			spec, suffix, _ := strings.Cut(part, "/")
+			p := normalizeRuleProtocol(suffix)
+			if p == "" {
+				p = proto
+			} else if proto != "" && p != proto {
+				continue
+			}
+			r := indexedRule{protocol: p, openAll: open}
+			spec = strings.ToLower(strings.TrimSpace(spec))
+			switch spec {
+			case "", "any", "all", "*":
+				r.wildcard = true
+			default:
+				if v, err := strconv.Atoi(spec); err == nil {
+					r.low, r.high = v, v
+				} else {
+					lo, hi, ok := strings.Cut(spec, ":")
+					if !ok {
+						lo, hi, ok = strings.Cut(spec, "-")
+					}
+					if !ok {
+						continue
+					}
+					a, err1 := strconv.Atoi(strings.TrimSpace(lo))
+					b, err2 := strconv.Atoi(strings.TrimSpace(hi))
+					if err1 != nil || err2 != nil {
+						continue
+					}
+					r.low, r.high = a, b
+				}
+			}
+			idx.rules = append(idx.rules, r)
 		}
 	}
-	return false
+	return idx
 }
 
 func ruleFromOpenAll(from string) bool {
@@ -174,37 +181,28 @@ func ruleFromOpenAll(from string) bool {
 	return strings.HasPrefix(source, "anywhere")
 }
 
-func firewallAllows(firewall models.FirewallPosture, port int, protocol string) (bool, bool) {
-	allowed := false
-	restricted := false
-	for _, rule := range firewall.Rules {
-		if !isAllowAction(rule.Action) || !ruleMatchesPort(rule, port, protocol) {
-			continue
-		}
-		allowed = true
-		if ruleFromOpenAll(rule.From) {
-			return true, false
-		}
-		restricted = true
-	}
-	return allowed, restricted
-}
-
-func firewallStatusFor(socket models.ListeningSocket, firewall models.FirewallPosture) string {
+func (idx firewallIndex) status(socket models.ListeningSocket) string {
 	if !socket.Public {
 		return FirewallStatusLoopback
 	}
-	if !firewall.Active || strings.EqualFold(strings.TrimSpace(firewall.DefaultInbound), "allow") {
+	if idx.allowAll {
 		return FirewallStatusExposed
 	}
-	allowed, restricted := firewallAllows(firewall, socket.Port, socket.Protocol)
-	if !allowed {
-		return FirewallStatusBlocked
+	status := FirewallStatusBlocked
+	p := normalizeProtocol(socket.Protocol)
+	for _, r := range idx.rules {
+		if r.protocol != "" && r.protocol != p || !r.wildcard && (socket.Port < r.low || socket.Port > r.high) {
+			continue
+		}
+		if r.openAll {
+			return FirewallStatusExposed
+		}
+		status = FirewallStatusRestricted
 	}
-	if restricted {
-		return FirewallStatusRestricted
-	}
-	return FirewallStatusExposed
+	return status
+}
+func firewallStatusFor(socket models.ListeningSocket, firewall models.FirewallPosture) string {
+	return newFirewallIndex(firewall).status(socket)
 }
 
 func isPubliclyReachable(socket models.ListeningSocket, firewall models.FirewallPosture) bool {
@@ -306,10 +304,13 @@ func isLoopbackHost(host string) bool {
 }
 
 func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding) []models.AttackSurfaceEntry {
+	return computeAttackSurface(host, snap, findings, newSnapshotIndex(snap.Facts, false))
+}
+func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex) []models.AttackSurfaceEntry {
 	facts := snap.Facts
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
-		status := firewallStatusFor(socket, facts.Firewall)
+		status := idx.fwIdx.status(socket)
 		linked := linkedFindings(socket, findings)
 		risk := models.SeverityInfo
 		if status == FirewallStatusBlocked || status == FirewallStatusRestricted {
@@ -334,7 +335,7 @@ func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 
 		containerName := socket.ContainerName
 		containerImage := ""
-		if container, ok := containerForSocket(socket, facts.Docker.Containers); ok {
+		if container, ok := idx.containerForSocket(socket); ok {
 			if containerName == "" {
 				containerName = container.Name
 			}

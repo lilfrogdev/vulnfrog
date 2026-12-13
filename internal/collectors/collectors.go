@@ -9,7 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -111,7 +114,34 @@ type Options struct {
 	Mode string
 }
 
-// CollectAll runs every collector; Options.Mode "fast" skips slow inventory collectors.
+func parallelFor(count, limit int, fn func(int)) {
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	var once sync.Once
+	var failure any
+	for range min(count, limit) {
+		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					once.Do(func() { failure = r })
+				}
+			}()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= count {
+					return
+				}
+				fn(i)
+			}
+		})
+	}
+	wg.Wait()
+	if failure != nil {
+		panic(failure)
+	}
+}
+
+// CollectAll executes the host security collectors in two bounded-parallel stages and returns normalized snapshot facts.
 func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	if opts.CommandTimeout <= 0 {
 		opts.CommandTimeout = 8 * time.Second
@@ -140,50 +170,66 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		CollectorReports:  make(map[string]models.CollectorReport, 13),
 	}
 
-	record := func(name string, fn func(context.Context) error) {
-		start := time.Now()
-		cctx, cancel := context.WithTimeout(ctx, opts.CommandTimeout)
-		defer cancel()
+	type task struct {
+		status models.CollectorStatus
+		report models.CollectorReport
+		run    func()
+	}
+	tasks := make([]*task, 0, 13)
+	var independent, dependent []*task
+	record := func(name string, stage int, fn func(context.Context) error) *task {
+		t := &task{}
+		tasks = append(tasks, t)
+		if stage == 2 {
+			dependent = append(dependent, t)
+		} else {
+			independent = append(independent, t)
+		}
+		t.run = func() {
+			start := time.Now()
+			cctx, cancel := context.WithTimeout(ctx, opts.CommandTimeout)
+			defer cancel()
 
-		st := models.CollectorStatus{Name: name}
-		err := func() (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("panic: %v", r)
-				}
+			st := models.CollectorStatus{Name: name}
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						err = fmt.Errorf("panic: %v", r)
+					}
+				}()
+				return fn(cctx)
 			}()
-			return fn(cctx)
-		}()
 
-		report := models.CollectorReport{
-			Status:        models.CollectorStatusComplete,
-			CollectedAt:   time.Now().UTC(),
-			Authoritative: true,
-		}
-		var statusErr collectorStatusError
-		switch {
-		case err == nil:
-			st.OK = true
-		case errors.As(err, &statusErr):
-			report.Status = statusErr.status
-			report.Error = truncateRunes(statusErr.Error(), 256)
-			report.Authoritative = statusErr.status == models.CollectorStatusComplete
-			st.OK = report.Authoritative
-			st.Error = report.Error
-		default:
-			report.Status = models.CollectorStatusUnavailable
-			report.Error = truncateRunes(err.Error(), 256)
-			report.Authoritative = false
-			st.OK = false
-			st.Error = report.Error
-		}
-		st.DurationMs = time.Since(start).Milliseconds()
+			report := models.CollectorReport{
+				Status:        models.CollectorStatusComplete,
+				CollectedAt:   time.Now().UTC(),
+				Authoritative: true,
+			}
+			var statusErr collectorStatusError
+			switch {
+			case err == nil:
+				st.OK = true
+			case errors.As(err, &statusErr):
+				report.Status = statusErr.status
+				report.Error = truncateRunes(statusErr.Error(), 256)
+				report.Authoritative = statusErr.status == models.CollectorStatusComplete
+				st.OK = report.Authoritative
+				st.Error = report.Error
+			default:
+				report.Status = models.CollectorStatusUnavailable
+				report.Error = truncateRunes(err.Error(), 256)
+				report.Authoritative = false
+				st.OK = false
+				st.Error = report.Error
+			}
+			st.DurationMs = time.Since(start).Milliseconds()
 
-		facts.Collectors = append(facts.Collectors, st)
-		facts.CollectorReports[name] = report
+			t.status, t.report = st, report
+		}
+		return t
 	}
 
-	record("host", func(ctx context.Context) error {
+	record("host", 1, func(ctx context.Context) error {
 		host, err := CollectHost(ctx)
 		if err != nil {
 			return err
@@ -192,13 +238,13 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
-	record("ports", func(ctx context.Context) error {
+	record("ports", 1, func(ctx context.Context) error {
 		ports, err := CollectPorts(ctx)
 		facts.Ports = ports
 		return err
 	})
 
-	record("firewall", func(ctx context.Context) error {
+	record("firewall", 1, func(ctx context.Context) error {
 		firewall, err := CollectFirewall(ctx)
 		if err != nil {
 			return err
@@ -207,7 +253,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
-	record("ssh", func(ctx context.Context) error {
+	record("ssh", 1, func(ctx context.Context) error {
 		ssh, err := CollectSSH(ctx)
 		if err != nil {
 			return err
@@ -216,25 +262,25 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
-	record("docker", func(ctx context.Context) error {
+	dockerTask := record("docker", 1, func(ctx context.Context) error {
 		docker, err := CollectDocker(ctx, opts.DockerSocket)
 		facts.Docker = docker
 		return err
 	})
 
-	record("processes", func(ctx context.Context) error {
+	record("processes", 1, func(ctx context.Context) error {
 		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
 		facts.Processes = processes
 		return err
 	})
 
-	record("services", func(ctx context.Context) error {
+	servicesTask := record("services", 1, func(ctx context.Context) error {
 		services, err := CollectServices(ctx)
 		facts.Services = services
 		return err
 	})
 
-	record("fim", func(ctx context.Context) error {
+	record("fim", 1, func(ctx context.Context) error {
 		entries, err := CollectFIM(ctx, opts.FIMPaths)
 		if err != nil {
 			return err
@@ -243,8 +289,8 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return nil
 	})
 
-	record("compliance", func(ctx context.Context) error {
-		posture, err := CollectCompliance(ctx, facts.Services)
+	record("compliance", 2, func(ctx context.Context) error {
+		posture, err := collectCompliance(ctx, facts.Services, servicesTask.report.Authoritative)
 		if err != nil {
 			return err
 		}
@@ -253,13 +299,13 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	})
 
 	if full {
-		record("packages", func(ctx context.Context) error {
+		record("packages", 1, func(ctx context.Context) error {
 			packages, err := CollectPackages(ctx)
 			facts.Packages = packages
 			return err
 		})
 
-		record("tls", func(ctx context.Context) error {
+		record("tls", 1, func(ctx context.Context) error {
 			certs, err := CollectTLS(ctx, opts.TLSPaths, opts.TLSEndpoints)
 			if err != nil {
 				return err
@@ -268,8 +314,8 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			return nil
 		})
 
-		record("container_packages", func(ctx context.Context) error {
-			if facts.CollectorReports["docker"].Status == models.CollectorStatusUnsupported {
+		record("container_packages", 2, func(ctx context.Context) error {
+			if dockerTask.report.Status == models.CollectorStatusUnsupported {
 				return statusError(models.CollectorStatusSkipped, errors.New("docker not installed"))
 			}
 			packages, err := CollectContainerPackages(ctx, facts.Docker, opts.DockerSocket)
@@ -277,7 +323,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			return err
 		})
 
-		record("stale_libraries", func(ctx context.Context) error {
+		record("stale_libraries", 2, func(ctx context.Context) error {
 			stale, err := CollectStaleLibraries(ctx, facts.Processes, facts.Services, facts.Ports)
 			facts.StaleLibraries = stale
 			return err
@@ -293,6 +339,21 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		}
 	}
 
+	workers := min(4, max(2, runtime.GOMAXPROCS(0)))
+	sem := make(chan struct{}, workers)
+	for _, stage := range [][]*task{independent, dependent} {
+		var wg sync.WaitGroup
+		for _, t := range stage {
+			sem <- struct{}{}
+			wg.Go(func() { defer func() { <-sem }(); t.run() })
+		}
+		wg.Wait()
+	}
+	facts.Collectors = make([]models.CollectorStatus, len(tasks))
+	for i, t := range tasks {
+		facts.Collectors[i] = t.status
+		facts.CollectorReports[t.status.Name] = t.report
+	}
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)
 	facts.Ports = CorrelateSocketsWithDocker(facts.Ports, facts.Docker)
 	facts.Services = CorrelateServicesWithProcesses(facts.Services, facts.Processes)

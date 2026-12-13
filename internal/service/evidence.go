@@ -5,9 +5,11 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 type EvidenceInput struct {
+	Summaries                         map[string]store.HostSnapshotSummary
 	Now                               time.Time
 	StaleThreshold                    time.Duration
 	Hosts                             []models.Host
@@ -19,20 +21,7 @@ type EvidenceInput struct {
 	LogUploadPending, LogUploadFailed int
 }
 
-func HasCollectorGap(facts models.SnapshotFacts) bool {
-	for name := range facts.CollectorReports {
-		switch facts.CollectorReportFor(name).Status {
-		case models.CollectorStatusUnavailable, models.CollectorStatusPartial:
-			return true
-		}
-	}
-	for _, st := range facts.Collectors {
-		if _, ok := facts.CollectorReports[st.Name]; !ok && !st.OK {
-			return true
-		}
-	}
-	return false
-}
+func HasCollectorGap(facts models.SnapshotFacts) bool { return store.HasCollectorGap(facts) }
 
 func ComputeEvidenceConfidence(in EvidenceInput) models.EvidenceConfidence {
 	if in.Now.IsZero() {
@@ -60,26 +49,26 @@ func ComputeEvidenceConfidence(in EvidenceInput) models.EvidenceConfidence {
 			continue
 		}
 		c.ObservedHosts++
-		snap := in.Snapshots[h.ID]
-		var ts *time.Time
-		if snap != nil && !snap.CollectedAt.IsZero() {
-			ts = &snap.CollectedAt
-		} else {
-			ts = h.LastSnapshotAt
+		summary := in.Summaries[h.ID]
+		if snap := in.Snapshots[h.ID]; snap != nil {
+			summary = store.HostSnapshotSummary{LatestCollectedAt: snap.CollectedAt, HasCollectorGap: HasCollectorGap(snap.Facts)}
+			if r := snap.Facts.RuntimeSensor; r != nil {
+				summary.RuntimeEventsDropped = r.EventsDropped
+				summary.RuntimeDeliveryDropped = r.DeliveryDropped
+			}
 		}
-		if ts != nil && in.Now.Sub(*ts) > in.StaleThreshold {
+		ts := summary.LatestCollectedAt
+		if ts.IsZero() && h.LastSnapshotAt != nil {
+			ts = *h.LastSnapshotAt
+		}
+		if !ts.IsZero() && in.Now.Sub(ts) > in.StaleThreshold {
 			c.StaleHosts++
 		}
-		if snap == nil {
-			continue
-		}
-		if HasCollectorGap(snap.Facts) {
+		if summary.HasCollectorGap {
 			c.CollectorGaps++
 		}
-		if r := snap.Facts.RuntimeSensor; r != nil {
-			c.RuntimeCaptureDropped += r.EventsDropped
-			c.RuntimeDeliveryDropped += r.DeliveryDropped
-		}
+		c.RuntimeCaptureDropped += summary.RuntimeEventsDropped
+		c.RuntimeDeliveryDropped += summary.RuntimeDeliveryDropped
 	}
 	c.Reasons = evidenceReasons(c)
 	switch {

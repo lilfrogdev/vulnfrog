@@ -103,7 +103,7 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 		lastErr  error
 	)
 	for _, def := range probeDefs {
-		spec := buildTracepointProgramSpec(def.name, rbMap.FD(), def.eventType)
+		spec := buildTracepointProgramSpec(def.name, rbMap.FD(), def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
@@ -172,8 +172,10 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 	}()
 	defer close(stopWatcher)
 
+	var rec ringbuf.Record
+	procBuf := make([]byte, 4096)
 	for {
-		rec, err := reader.Read()
+		err := reader.ReadInto(&rec)
 		if err != nil {
 			if !errors.Is(err, ringbuf.ErrClosed) && ctx.Err() == nil && !s.isStopped() {
 				s.setStatus(func(st *models.RuntimeSensorStatus) {
@@ -192,7 +194,7 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		s.eventsCaptured.Add(1)
 		switch evt.Kind {
 		case models.RuntimeKindFileOpen:
-			_, isCanary := MatchesCanaryPath(evt.FilePath, s.opts.CanaryPaths)
+			_, isCanary := matchesNormalizedCanaryPath(evt.FilePath, s.opts.CanaryPaths)
 			if !securityRelevantPath(evt.FilePath) && !isCanary && !isPasswdPath(evt.FilePath) {
 				continue
 			}
@@ -204,8 +206,8 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		default:
 			continue
 		}
-		EnrichFromProc(s.opts.ProcRoot, &evt)
-		if _, _, canaryMatched := EvaluateCanaryAccess(&evt, s.opts.CanaryPaths); canaryMatched {
+		enrichFromProcWithBuf(s.opts.ProcRoot, &evt, procBuf)
+		if _, _, canaryMatched := evaluateCanaryAccessNormalized(&evt, s.opts.CanaryPaths); canaryMatched {
 			RedactRuntimeEvent(&evt)
 			s.Enqueue(evt)
 			continue

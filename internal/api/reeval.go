@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -73,12 +76,13 @@ func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.Advisory
 	results := make([]models.AdvisoryRefreshResult, 0, len(workspaces))
 	var errs []error
 	firstFailure := ""
+	pass := &advisoryPass{}
 	evaluatedAny := false
 	for _, workspace := range workspaces {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
-		result, failureSummary, err := s.reevaluateWorkspace(ctx, workspace.ID, false)
+		result, failureSummary, err := s.reevaluateWorkspace(ctx, workspace.ID, false, pass)
 		result.WorkspacesScanned = len(workspaces)
 		if failureSummary != "" && firstFailure == "" {
 			firstFailure = failureSummary
@@ -130,11 +134,83 @@ func (s *Server) acquireReevalLock(ctx context.Context, workspaceID string) (fun
 
 // ReevaluateWorkspace refreshes advisory feeds and re-analyzes every host without new agent uploads.
 func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (models.AdvisoryRefreshResult, error) {
-	res, _, err := s.reevaluateWorkspace(ctx, workspaceID, true)
+	res, _, err := s.reevaluateWorkspace(ctx, workspaceID, true, &advisoryPass{})
 	return res, err
 }
 
-func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, recordOutcome bool) (models.AdvisoryRefreshResult, string, error) {
+type advisoryPass struct {
+	epss           map[string]analyzer.EPSSScore
+	used, modified bool
+	failure        string
+}
+
+func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
+	if s.offlineBundlePath == "" {
+		return false, nil
+	}
+	s.bundleMu.Lock()
+	defer s.bundleMu.Unlock()
+	info, err := os.Stat(s.offlineBundlePath)
+	if err != nil {
+		return false, err
+	}
+	if s.bundleLoaded && s.bundleSize == info.Size() && s.bundleModTime.Equal(info.ModTime()) {
+		return true, nil
+	}
+	bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
+	if err != nil || bundle == nil {
+		return false, err
+	}
+	if s.osvClient != nil {
+		s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
+	}
+	if s.triage != nil {
+		s.triage.SetOfflineBundle(bundle)
+	}
+	s.bundleLoaded = true
+	s.bundleSize = info.Size()
+	s.bundleModTime = info.ModTime()
+	return true, nil
+}
+func (s *Server) refreshPass(ctx context.Context, p *advisoryPass) {
+	if p.epss != nil {
+		return
+	}
+	p.epss = make(map[string]analyzer.EPSSScore)
+	var err error
+	p.used, err = s.reloadOfflineBundleIfChanged()
+	if err != nil {
+		p.failure = "Offline bundle reload failed"
+		log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
+	}
+	if s.triage != nil {
+		p.modified, err = s.triage.RefreshKEV(ctx)
+		if err != nil {
+			if ctx.Err() == nil && p.failure == "" {
+				p.failure = "KEV refresh failed"
+			}
+			log.Printf("api: advisory reeval KEV refresh: %v", err)
+		}
+	}
+}
+func (s *Server) pageFindings(ctx context.Context, workspaceID string, hosts []models.Host, filter store.FindingFilter) (map[string][]models.Finding, error) {
+	for _, h := range hosts {
+		filter.HostIDs = append(filter.HostIDs, h.ID)
+	}
+	byHost := make(map[string][]models.Finding, len(hosts))
+	if len(hosts) == 0 {
+		return byHost, nil
+	}
+	findings, err := s.store.ListFindings(ctx, workspaceID, filter)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range findings {
+		byHost[f.HostID] = append(byHost[f.HostID], f)
+	}
+	return byHost, nil
+}
+func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, recordOutcome bool, pass *advisoryPass) (models.AdvisoryRefreshResult, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -177,32 +253,11 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		}
 	}
 	if res.SkippedReason == "" {
-		if s.offlineBundlePath != "" {
-			bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
-			if err != nil {
-				recordFailure("Offline bundle reload failed")
-				log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
-			} else if bundle != nil {
-				res.OfflineBundleUsed = true
-				if s.osvClient != nil {
-					s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
-				}
-				if s.triage != nil {
-					s.triage.SetOfflineBundle(bundle)
-				}
-			}
-		}
-
-		if s.triage != nil {
-			modified, err := s.triage.RefreshKEV(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					recordFailure("KEV refresh failed")
-				}
-				log.Printf("api: advisory reeval KEV refresh: %v", err)
-			} else {
-				res.KEVModified = modified
-			}
+		s.refreshPass(ctx, pass)
+		res.OfflineBundleUsed = pass.used
+		res.KEVModified = pass.modified
+		if pass.failure != "" {
+			recordFailure(pass.failure)
 		}
 	}
 	pageSize := s.advisoryReevalPageSize
@@ -211,7 +266,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 	}
 	afterHostID := ""
 	seenPackages := make(map[string]struct{})
-	epssCache := make(map[string]analyzer.EPSSScore)
+	epssCache := pass.epss
 	osvFailed := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -229,6 +284,13 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		if err != nil {
 			return res, failureSummary, err
 		}
+		var byHost map[string][]models.Finding
+		if res.SkippedReason == "" {
+			byHost, err = s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{Status: models.FindingStatusOpen})
+			if err != nil {
+				return res, failureSummary, err
+			}
+		}
 		loaded := make([]advisorySnapshot, 0, len(hosts))
 		for _, host := range hosts {
 			snap := snapshots[host.ID]
@@ -239,15 +301,9 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			if res.SkippedReason != "" {
 				continue
 			}
-			findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
-			if err != nil {
-				return res, failureSummary, err
-			}
 			open := make(map[string]models.Finding)
-			for _, finding := range findings {
-				if finding.Status == models.FindingStatusOpen {
-					open[finding.Fingerprint] = finding
-				}
+			for _, f := range byHost[host.ID] {
+				open[f.Fingerprint] = f
 			}
 			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open})
 		}
@@ -271,13 +327,26 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			item     advisorySnapshot
 			analyzed analyzer.AnalysisResult
 		}
-		analyzedHosts := make([]analyzedHost, 0, len(loaded))
+		analyzedHosts := make([]analyzedHost, len(loaded))
+		workers := min(len(loaded), 4, max(2, runtime.NumCPU()))
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := w; i < len(loaded) && ctx.Err() == nil; i += workers {
+					item := loaded[i]
+					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return res, failureSummary, err
+		}
 		cveSet := make(map[string]struct{})
-		for _, item := range loaded {
-			if err := ctx.Err(); err != nil {
-				return res, failureSummary, err
-			}
-			analyzed := s.analyzer.Analyze(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions)
+		for i, entry := range analyzedHosts {
+			item, analyzed := entry.item, entry.analyzed
 			if analyzed.OSVFailed && ctx.Err() == nil {
 				recordFailure("OSV lookup failed")
 			}
@@ -289,7 +358,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 					}
 				}
 			}
-			analyzedHosts = append(analyzedHosts, analyzedHost{item: item, analyzed: analyzed})
+			analyzedHosts[i].analyzed = analyzed
 		}
 
 		cveIDs := make([]string, 0, len(cveSet))
@@ -538,6 +607,12 @@ func findingCVEIDsForRefresh(finding models.Finding) []string {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, len(finding.CVEIDs))
 	add := func(raw string) {
+		for len(raw) >= 4 && !strings.EqualFold(raw[:4], "cve-") {
+			raw = raw[1:]
+		}
+		if len(raw) < 4 {
+			return
+		}
 		for _, match := range findingCVEPattern.FindAllString(raw, -1) {
 			cve := strings.ToUpper(strings.TrimSpace(match))
 			if _, ok := seen[cve]; ok {
@@ -555,7 +630,10 @@ func findingCVEIDsForRefresh(finding models.Finding) []string {
 	}
 	add(finding.Title)
 	add(finding.Description)
-	for _, value := range finding.Evidence {
+	for key, value := range finding.Evidence {
+		if key == "aliases" || key == "cve_ids" {
+			continue
+		}
 		switch typed := value.(type) {
 		case string:
 			add(typed)

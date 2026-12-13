@@ -126,6 +126,10 @@ func RedactRuntimeEvent(evt *models.RuntimeEvent) {
 
 // EnrichFromProc fills missing process metadata from procfs.
 func EnrichFromProc(procRoot string, evt *models.RuntimeEvent) {
+	enrichFromProcWithBuf(procRoot, evt, make([]byte, 4096))
+}
+
+func enrichFromProcWithBuf(procRoot string, evt *models.RuntimeEvent, buf []byte) {
 	if evt == nil || evt.PID == 0 {
 		return
 	}
@@ -134,7 +138,7 @@ func EnrichFromProc(procRoot string, evt *models.RuntimeEvent) {
 	}
 	base := filepath.Join(procRoot, strconv.FormatUint(uint64(evt.PID), 10))
 	if evt.Args == "" {
-		if raw, err := readLimited(filepath.Join(base, "cmdline"), 2048); err == nil {
+		if raw, err := readLimitedInto(filepath.Join(base, "cmdline"), buf[:min(2048, len(buf))]); err == nil {
 			args := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
 			if args != "" {
 				evt.Args = args
@@ -150,12 +154,12 @@ func EnrichFromProc(procRoot string, evt *models.RuntimeEvent) {
 		}
 	}
 	if evt.PPID == 0 {
-		if raw, err := readLimited(filepath.Join(base, "status"), 4096); err == nil {
+		if raw, err := readLimitedInto(filepath.Join(base, "status"), buf); err == nil {
 			evt.PPID = parsePPID(string(raw))
 		}
 	}
 	if evt.ContainerID == "" {
-		if raw, err := readLimited(filepath.Join(base, "cgroup"), 4096); err == nil {
+		if raw, err := readLimitedInto(filepath.Join(base, "cgroup"), buf); err == nil {
 			evt.ContainerID = parseContainerID(string(raw))
 		}
 	}
@@ -183,17 +187,17 @@ func trimNUL(raw []byte) string {
 	return string(raw)
 }
 
-func readLimited(path string, max int) ([]byte, error) {
+func readLimitedInto(path string, buf []byte) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, int64(max)))
-	if err != nil {
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, err
 	}
-	return data, nil
+	return buf[:n], nil
 }
 
 func parsePPID(status string) uint32 {

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -63,6 +64,10 @@ type stageVisit struct {
 }
 
 type hostBehavior struct {
+	mu             sync.Mutex
+	evicted        atomic.Bool
+	lastSeenUnix   atomic.Int64
+	head, count    int
 	lastSeen       time.Time
 	events         []windowEntry
 	stages         map[string]stageVisit
@@ -73,7 +78,7 @@ type hostBehavior struct {
 
 // BehavioralEngine correlates per-host sliding windows into kill-chain alerts.
 type BehavioralEngine struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	hosts     map[string]*hostBehavior
 	lastSweep time.Time
 }
@@ -110,17 +115,8 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 	allowlisted := MatchesAllowlist(&evt, allowlist)
 	ts := resolveEventTime(evt, now)
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.hosts == nil {
-		e.hosts = make(map[string]*hostBehavior)
-	}
-	h := e.host(hostID)
-	if ts.After(h.lastSeen) {
-		h.lastSeen = ts
-	}
-	e.pruneHostsLocked(ts, hostID)
-	h.prune(h.lastSeen)
+	h := e.lockHost(hostID, ts)
+	defer h.mu.Unlock()
 
 	var alerts []BehavioralAlert
 	var stages []stageVisit
@@ -154,7 +150,7 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 		if probe := reconProbeName(&evt); probe != "" {
 			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindRecon, label: probe})
 			distinct, count := h.reconStats(ts, evt.UID)
-			if len(distinct) >= reconProbeThreshold && h.reconAlertAllowed(evt.UID, ts) {
+			if distinct != nil {
 				match := ruleCatalog[RuleAgenticReconBurst]
 				alerts = append(alerts, BehavioralAlert{
 					Match: match,
@@ -178,7 +174,7 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 		if tool := exploitToolName(&evt); tool != "" {
 			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindExploit, label: tool})
 			count, tools := h.exploitStats(ts, evt.UID)
-			if count >= exploitEventThreshold && h.exploitAlertAllowed(evt.UID, ts) {
+			if tools != nil {
 				match := ruleCatalog[RuleAgenticExploitLoop]
 				alerts = append(alerts, BehavioralAlert{
 					Match: match,
@@ -202,8 +198,10 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 		if stage, ok := stageForRule(evt.RuleID); ok && stage != StageCanaryAccess {
 			stages = append(stages, stageVisit{stage: stage, detail: stageDetail(&evt)})
 		}
-		if evt.RuleID == "" && isOffensiveTooling(&evt) {
-			stages = append(stages, stageVisit{stage: StageOffensiveTool, detail: stageDetail(&evt)})
+		if evt.RuleID == "" {
+			if v := newEvalView(&evt); v.isOffensiveTooling() {
+				stages = append(stages, stageVisit{stage: StageOffensiveTool, detail: stageDetail(&evt)})
+			}
 		}
 	}
 
@@ -223,17 +221,8 @@ func (e *BehavioralEngine) ObserveAuthBurst(hostID, hostname, srcIP string, fail
 		ts = time.Now().UTC()
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.hosts == nil {
-		e.hosts = make(map[string]*hostBehavior)
-	}
-	h := e.host(hostID)
-	if ts.After(h.lastSeen) {
-		h.lastSeen = ts
-	}
-	e.pruneHostsLocked(ts, hostID)
-	h.prune(h.lastSeen)
+	h := e.lockHost(hostID, ts)
+	defer h.mu.Unlock()
 
 	base := models.RuntimeEvent{HostID: hostID, Hostname: hostname, Timestamp: ts, Kind: StageAuthBurst}
 	stage := stageVisit{stage: StageAuthBurst, detail: fmt.Sprintf("src_ip=%s failed=%d", srcIP, failedCount)}
@@ -243,7 +232,36 @@ func (e *BehavioralEngine) ObserveAuthBurst(hostID, hostname, srcIP string, fail
 	return nil
 }
 
-func (e *BehavioralEngine) host(hostID string) *hostBehavior {
+func (e *BehavioralEngine) lockHost(id string, ts time.Time) *hostBehavior {
+	for {
+		e.mu.RLock()
+		h := e.hosts[id]
+		sweep := e.lastSweep.IsZero() || ts.Sub(e.lastSweep) >= time.Second
+		e.mu.RUnlock()
+		if h == nil || sweep {
+			e.mu.Lock()
+			if e.hosts == nil {
+				e.hosts = make(map[string]*hostBehavior)
+			}
+			h = e.host(id, ts)
+			e.pruneHostsLocked(ts, id)
+			e.mu.Unlock()
+		}
+		h.mu.Lock()
+		if h.evicted.Load() {
+			h.mu.Unlock()
+			continue
+		}
+		if ts.After(h.lastSeen) {
+			h.lastSeen = ts
+			h.lastSeenUnix.Store(ts.UnixNano())
+		}
+		h.prune(h.lastSeen)
+		return h
+	}
+}
+
+func (e *BehavioralEngine) host(hostID string, ts time.Time) *hostBehavior {
 	h := e.hosts[hostID]
 	if h == nil {
 		h = &hostBehavior{
@@ -251,6 +269,7 @@ func (e *BehavioralEngine) host(hostID string) *hostBehavior {
 			lastReconAlert: make(map[uint32]time.Time),
 			lastExploit:    make(map[uint32]time.Time),
 		}
+		h.lastSeenUnix.Store(ts.UnixNano())
 		e.hosts[hostID] = h
 	}
 	return h
@@ -279,12 +298,13 @@ func (e *BehavioralEngine) recordStagesLocked(h *hostBehavior, stages []stageVis
 	return &BehavioralAlert{Match: match, Event: base, Evidence: chainEvidence(h)}
 }
 
-// pruneHostsLocked drops idle hosts and enforces the tracked-host cap.
+// pruneHostsLocked drops idle hosts and enforces the tracked-host cap without locking per-host mutexes under e.mu.
 func (e *BehavioralEngine) pruneHostsLocked(ref time.Time, keepID string) {
 	if e.lastSweep.IsZero() || (!ref.Before(e.lastSweep) && ref.Sub(e.lastSweep) >= time.Second) {
 		cutoff := ref.Add(-killChainWindow)
 		for id, h := range e.hosts {
-			if h.lastSeen.Before(cutoff) {
+			if id != keepID && h.lastSeenUnix.Load() < cutoff.UnixNano() {
+				h.evicted.Store(true)
 				delete(e.hosts, id)
 			}
 		}
@@ -294,39 +314,46 @@ func (e *BehavioralEngine) pruneHostsLocked(ref time.Time, keepID string) {
 	}
 	for len(e.hosts) > maxTrackedHosts {
 		var oldestID string
-		var oldest time.Time
+		var oldest int64
+		var victim *hostBehavior
 		for id, h := range e.hosts {
 			if id == keepID {
 				continue
 			}
-			if oldestID == "" || h.lastSeen.Before(oldest) {
-				oldestID, oldest = id, h.lastSeen
+			if seen := h.lastSeenUnix.Load(); victim == nil || seen < oldest {
+				oldestID, oldest, victim = id, seen, h
 			}
 		}
-		if oldestID == "" {
+		if victim == nil {
 			break
 		}
+		victim.evicted.Store(true)
 		delete(e.hosts, oldestID)
 	}
 }
 
 func (h *hostBehavior) addEvent(entry windowEntry) {
-	h.events = append(h.events, entry)
-	if len(h.events) > maxEventsPerHost {
-		h.events = append(h.events[:0], h.events[len(h.events)-maxEventsPerHost:]...)
+	if h.count == len(h.events) && h.count < maxEventsPerHost {
+		grown := make([]windowEntry, min(maxEventsPerHost, max(4, 2*h.count)))
+		n := copy(grown, h.events[h.head:])
+		copy(grown[n:], h.events[:h.head])
+		h.head = 0
+		h.events = grown
+	}
+	h.events[(h.head+h.count)%len(h.events)] = entry
+	if h.count == maxEventsPerHost {
+		h.head = (h.head + 1) % len(h.events)
+	} else {
+		h.count++
 	}
 }
 
 func (h *hostBehavior) prune(ref time.Time) {
 	cutoff := ref.Add(-killChainWindow)
-	if len(h.events) > 0 {
-		drop := 0
-		for drop < len(h.events) && h.events[drop].at.Before(cutoff) {
-			drop++
-		}
-		if drop > 0 {
-			h.events = append(h.events[:0], h.events[drop:]...)
-		}
+	for h.count > 0 && h.events[h.head].at.Before(cutoff) {
+		h.events[h.head] = windowEntry{}
+		h.head = (h.head + 1) % len(h.events)
+		h.count--
 	}
 	for stage, visit := range h.stages {
 		if visit.at.Before(cutoff) {
@@ -374,10 +401,14 @@ func (h *hostBehavior) recordStage(ref time.Time, stage, detail string) bool {
 }
 
 func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) {
+	if !h.reconAlertAllowed(uid, anchor) {
+		return nil, 0
+	}
 	start := anchor.Add(-reconWindow)
 	distinct := make(map[string]struct{})
 	count := 0
-	for _, e := range h.events {
+	for i := 0; i < h.count; i++ {
+		e := h.events[(h.head+i)%len(h.events)]
 		if e.kind != eventKindRecon || e.uid != uid {
 			continue
 		}
@@ -386,6 +417,9 @@ func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) 
 		}
 		count++
 		distinct[e.label] = struct{}{}
+	}
+	if len(distinct) < reconProbeThreshold {
+		return nil, count
 	}
 	names := make([]string, 0, len(distinct))
 	for name := range distinct {
@@ -396,10 +430,14 @@ func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) 
 }
 
 func (h *hostBehavior) exploitStats(anchor time.Time, uid uint32) (int, []string) {
+	if !h.exploitAlertAllowed(uid, anchor) {
+		return 0, nil
+	}
 	start := anchor.Add(-exploitWindow)
 	tools := make(map[string]struct{})
 	count := 0
-	for _, e := range h.events {
+	for i := 0; i < h.count; i++ {
+		e := h.events[(h.head+i)%len(h.events)]
 		if e.kind != eventKindExploit || e.uid != uid {
 			continue
 		}
@@ -408,6 +446,9 @@ func (h *hostBehavior) exploitStats(anchor time.Time, uid uint32) (int, []string
 		}
 		count++
 		tools[e.label] = struct{}{}
+	}
+	if count < exploitEventThreshold {
+		return count, nil
 	}
 	names := make([]string, 0, len(tools))
 	for name := range tools {

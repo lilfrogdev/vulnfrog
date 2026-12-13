@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.15.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.16.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -23,7 +23,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 [ -x "$CLI_BIN" ] || fail "missing CLI binary: $CLI_BIN (run make build)"
 [ -x "$AGENT_BIN" ] || fail "missing agent binary: $AGENT_BIN (run make build)"
-[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; v0.15.0 ships only vulnfrog + vulnfrog-agent"
+[ ! -e "$ROOT/bin/vulnfrog-hub" ] || fail "obsolete bin/vulnfrog-hub exists; expected only vulnfrog + vulnfrog-agent"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
@@ -38,8 +38,9 @@ DECL_SERVER_PID=""
 MOCK_PID=""
 AGENT_PID=""
 UPG_PID=""
+AIRGAP_PID=""
 cleanup() {
-    for pid in "${SERVER_PID}" "${BOOT_SERVER_PID}" "${DECL_SERVER_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
+    for pid in "${AIRGAP_PID}" "${SERVER_PID}" "${BOOT_SERVER_PID}" "${DECL_SERVER_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
         [ -n "${pid}" ] || continue
         if kill -0 "${pid}" 2>/dev/null; then
             {
@@ -93,6 +94,53 @@ BASE_URL="http://127.0.0.1:${PORT}"
 BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
 DECL_URL="http://127.0.0.1:${DECL_PORT}"
 MOCK_BASE="http://127.0.0.1:${MOCK_PORT}"
+
+AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
+USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
+AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
+AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+EXPECTED_VERSION="${VERSION:-0.16.0}"
+env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
+    "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
+    --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &
+AIRGAP_PID=$!
+if ! python3 - "${AIRGAP_URL}" "${EXPECTED_VERSION}" <<'PY'
+import json, sys, time, urllib.request
+
+base, expected_version = sys.argv[1], sys.argv[2]
+for _ in range(75):
+    try:
+        with urllib.request.urlopen(base + '/api/v1/health', timeout=2) as response:
+            health = json.load(response)
+        if health.get('ready') is True and health.get('airgap_mode') is True:
+            break
+    except OSError:
+        pass
+    time.sleep(0.2)
+else:
+    sys.exit('Expected airgap_mode=true and ready=true')
+with urllib.request.urlopen(base + '/', timeout=2) as response:
+    got = json.load(response).get('version')
+    if got != expected_version:
+        sys.exit(f'Expected airgap discovery version {expected_version}, got {got!r}')
+PY
+then
+    printf '%s\n' "--- airgap.log ---" >&2
+    cat "${WORK_DIR}/airgap.log" >&2 || true
+    fail "airgap server verification failed"
+fi
+if kill -0 "${AIRGAP_PID}" 2>/dev/null; then
+    kill "${AIRGAP_PID}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "${AIRGAP_PID}" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "${AIRGAP_PID}" 2>/dev/null; then
+        kill -9 "${AIRGAP_PID}" 2>/dev/null || true
+    fi
+    wait "${AIRGAP_PID}" 2>/dev/null || true
+fi
+AIRGAP_PID=""
 
 # --- demo server runs through `vulnfrog serve` ----------------------------------------------
 env -u VULNFROG_ALLOW_HTTP_BOOTSTRAP -u VULNFROG_SESSION_SECRET \

@@ -264,3 +264,62 @@ func TestS3ParquetStoreBackgroundReconcilerAndClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestS3ParquetStoreConcurrentMultiWorkspaceUploads(t *testing.T) {
+	ctx := context.Background()
+	var inFlight, maxInFlight, totalPuts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		inFlight.Add(-1)
+		totalPuts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	st, err := NewS3ParquetStore(t.TempDir(), newTestS3Config(srv.URL, -1))
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	defer st.Close()
+
+	ts := time.Date(2026, 4, 10, 15, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		ws := string([]byte{'w', 's', '_', byte('a' + i)})
+		wg.Add(1)
+		go func(workspace string, idx int) {
+			defer wg.Done()
+			if err := st.Append(ctx, workspace, []models.SecurityLogEvent{{
+				ID:        workspace + "_evt",
+				HostID:    "h1",
+				Timestamp: ts.Add(time.Duration(idx) * time.Second),
+				Source:    "sshd",
+				Message:   "concurrent upload",
+			}}); err != nil {
+				errCh <- err
+			}
+		}(ws, i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Append failed: %v", err)
+	}
+	if totalPuts.Load() != 4 {
+		t.Fatalf("total PUTs = %d, want 4", totalPuts.Load())
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent cross-workspace uploads, maxInFlight=%d", maxInFlight.Load())
+	}
+	if p, f := st.UploadBacklog(); p != 0 || f != 0 {
+		t.Fatalf("backlog after concurrent uploads = (%d,%d), want (0,0)", p, f)
+	}
+}

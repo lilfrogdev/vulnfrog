@@ -342,7 +342,12 @@ func CarryForwardUnverifiedFindings(res *AnalysisResult, facts models.SnapshotFa
 	}
 }
 
+type AnalyzeOptions struct{ SkipAttackSurface, SkipDrift, SkipFIM bool }
+
 func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, policy models.Policy, suppressions []models.Suppression) AnalysisResult {
+	return a.AnalyzeWithOptions(ctx, workspaceID, host, snap, prev, policy, suppressions, AnalyzeOptions{})
+}
+func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, policy models.Policy, suppressions []models.Suppression, opts AnalyzeOptions) AnalysisResult {
 	if a == nil {
 		a = &Analyzer{}
 	}
@@ -352,6 +357,7 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 	now := time.Now().UTC()
 	facts := snap.Facts
 	hostname := host.Hostname
+	idx := newSnapshotIndex(facts, true)
 	if hostname == "" {
 		hostname = facts.Host.Hostname
 	}
@@ -444,11 +450,11 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		sshPort = 22
 	}
 	sshSocket, sshFound := findSSHSocket(facts.Ports, sshPort)
-	sshExposed := sshFound && isPubliclyReachable(sshSocket, firewall)
+	sshExposed := sshFound && idx.fwIdx.status(sshSocket) == FirewallStatusExposed
 	passwordAuth := isYes(facts.SSH.PasswordAuthentication)
 
 	for _, socket := range sockets {
-		status := firewallStatusFor(socket, firewall)
+		status := idx.fwIdx.status(socket)
 		if isSensitivePort(socket.Port) {
 			service := sensitiveServiceName(socket.Port)
 			if socket.Process != "" {
@@ -686,7 +692,8 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		if cert.Error != "" {
 			continue
 		}
-		public := certificateIsPublic(cert, facts.Ports)
+		port := certTargetPort(cert.Target)
+		public := port != 0 && idx.publicPorts[port]
 		evidence := map[string]any{
 			"source":         cert.Source,
 			"target":         cert.Target,
@@ -832,7 +839,12 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		})
 	}
 
-	var cveFindings []models.Finding
+	type cveExposure struct {
+		finding models.Finding
+		socket  models.ListeningSocket
+		exposed bool
+	}
+	var cveFindings []cveExposure
 	osvFailed := false
 	if policy.EnableOSV && a.osv != nil && len(facts.Packages) > 0 {
 		queryPackages := OSVPackagesForHost(facts.Packages, host, facts)
@@ -872,8 +884,8 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 					"ecosystem":       pkg.Ecosystem,
 					"vulnerabilities": vulnIDs(vulns),
 				}
-				socket, exposed := serviceExposureSocket(pkg.Name, facts)
-				running := packageRunning(pkg.Name, facts)
+				socket, exposed := idx.serviceExposureSocket(pkg.Name)
+				running := idx.packageRunning(pkg.Name)
 				if socket.Port != 0 {
 					running = true
 				}
@@ -895,17 +907,17 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 					Service:          pkg.Name,
 					FingerprintParts: []string{"package", strings.ToLower(pkg.Name), strings.ToLower(pkg.Ecosystem)},
 				})
-				cveFindings = append(cveFindings, finding)
+				cveFindings = append(cveFindings, cveExposure{finding, socket, exposed})
 			}
 		}
 	}
 
 	toxicDockerSeen := make(map[string]struct{})
 	for _, socket := range sockets {
-		if !isPubliclyReachable(socket, firewall) {
+		if idx.fwIdx.status(socket) != FirewallStatusExposed {
 			continue
 		}
-		container, ok := containerForSocket(socket, facts.Docker.Containers)
+		container, ok := idx.containerForSocket(socket)
 		if !ok || (!container.Privileged && !container.DockerSock && !container.RunningAsRoot) {
 			continue
 		}
@@ -947,11 +959,12 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		})
 	}
 
-	for _, cve := range cveFindings {
+	for _, entry := range cveFindings {
+		cve := entry.finding
 		if models.SeverityRank(cve.Severity) < models.SeverityRank(models.SeverityHigh) {
 			continue
 		}
-		socket, ok := serviceExposureSocket(cve.Service, facts)
+		socket, ok := entry.socket, entry.exposed
 		if !ok {
 			continue
 		}
@@ -1004,9 +1017,12 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		findings = append(findings, EvaluateComplianceFindings(workspaceID, host, snap, policy, suppressions)...)
 	}
 
-	// Drift is emitted by ComputeDrift to keep a single source of truth.
-	fimFindings, _, fimLogs := EvaluateFIM(workspaceID, host, snap, prev, suppressions)
-	findings = append(findings, fimFindings...)
+	var fimLogs []models.SecurityLogEvent
+	if !opts.SkipFIM {
+		var fimFindings []models.Finding
+		fimFindings, _, fimLogs = EvaluateFIM(workspaceID, host, snap, prev, suppressions)
+		findings = append(findings, fimFindings...)
+	}
 
 	sort.SliceStable(findings, func(i, j int) bool {
 		left := models.SeverityRank(findings[i].Severity)
@@ -1023,29 +1039,13 @@ func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.
 		return findings[i].Fingerprint < findings[j].Fingerprint
 	})
 
-	for i := range findings {
-		finding := &findings[i]
-		finding.Status = models.FindingStatusOpen
-		for j := range suppressions {
-			suppression := suppressions[j]
-			if suppression.Fingerprint != finding.Fingerprint {
-				continue
-			}
-			if suppression.HostID != "" && suppression.HostID != host.ID {
-				continue
-			}
-			if suppression.ExpiresAt != nil && !suppression.ExpiresAt.After(now) {
-				continue
-			}
-			finding.Status = models.FindingStatusSuppressed
-			finding.Suppression = &suppression
-			break
-		}
+	ApplySuppressions(findings, host.ID, suppressions, now)
+	var surface []models.AttackSurfaceEntry
+	if !opts.SkipAttackSurface {
+		surface = computeAttackSurface(host, snap, findings, idx)
 	}
-
-	surface := ComputeAttackSurface(host, snap, findings)
 	var drift []models.DriftEvent
-	if prev != nil {
+	if prev != nil && !opts.SkipDrift {
 		drift = ComputeDrift(workspaceID, host, *prev, snap)
 	}
 	counts := CountOpenFindings(findings)
@@ -1342,34 +1342,208 @@ func vulnIDs(vulns []Vulnerability) []string {
 	return ids
 }
 
-func serviceExposureSocket(packageName string, facts models.SnapshotFacts) (models.ListeningSocket, bool) {
-	if packageName == "" {
-		return models.ListeningSocket{}, false
+func ApplySuppressions(findings []models.Finding, hostID string, suppressions []models.Suppression, now time.Time) {
+	hostSup := map[string]int{}
+	wildcardSup := map[string]int{}
+	for i := len(suppressions) - 1; i >= 0; i-- {
+		s := suppressions[i]
+		if s.ExpiresAt != nil && !s.ExpiresAt.After(now) {
+			continue
+		}
+		if s.HostID == "" {
+			wildcardSup[s.Fingerprint] = i
+		} else if s.HostID == hostID {
+			hostSup[hostID+"\x00"+s.Fingerprint] = i
+		}
 	}
+	for i := range findings {
+		f := &findings[i]
+		f.Status = models.FindingStatusOpen
+		f.Suppression = nil
+		j, ok := wildcardSup[f.Fingerprint]
+		if k, found := hostSup[hostID+"\x00"+f.Fingerprint]; found && (!ok || k < j) {
+			j, ok = k, true
+		}
+		if ok {
+			s := suppressions[j]
+			f.Status = models.FindingStatusSuppressed
+			f.Suppression = &s
+		}
+	}
+}
+
+type socketKey struct {
+	proto string
+	port  int
+}
+type indexedBinding struct {
+	index int
+	ip    string
+}
+type exposedSocket struct {
+	socket   models.ListeningSocket
+	haystack string
+	tls      bool
+}
+type snapshotIndex struct {
+	fwIdx                                        firewallIndex
+	publicPorts, certPorts                       map[int]bool
+	containers                                   []models.DockerContainer
+	containersByName, containersByID, idPrefixes map[string]int
+	containersByPort                             map[socketKey][]indexedBinding
+	exposedSockets                               []exposedSocket
+	hasOpenSSLListener                           bool
+	running                                      []string
+	runningContainerPkgs                         map[string]struct{}
+}
+
+func newSnapshotIndex(f models.SnapshotFacts, full bool) *snapshotIndex {
+	x := &snapshotIndex{fwIdx: newFirewallIndex(f.Firewall), containers: f.Docker.Containers, containersByName: map[string]int{}, containersByID: map[string]int{}, idPrefixes: map[string]int{}, containersByPort: map[socketKey][]indexedBinding{}}
+	lengths := map[int]bool{}
+	for _, s := range f.Ports {
+		if n := len(s.ContainerID); n > 0 && n <= 64 {
+			lengths[n] = true
+		}
+	}
+	if full {
+		for _, p := range f.ContainerPackages {
+			if n := len(strings.TrimSpace(p.ContainerName)); n > 0 && n <= 64 {
+				lengths[n] = true
+			}
+		}
+	}
+	for i := len(x.containers) - 1; i >= 0; i-- {
+		c := x.containers[i]
+		x.containersByName[strings.ToLower(c.Name)] = i
+		if c.ID != "" {
+			x.containersByID[c.ID] = i
+			for j := range lengths {
+				if j > len(c.ID) {
+					continue
+				}
+				x.idPrefixes[c.ID[:j]] = i
+			}
+		}
+	}
+	for i, c := range x.containers {
+		for _, b := range c.Ports {
+			if b.HostPort != 0 {
+				k := socketKey{normalizeProtocol(b.Protocol), b.HostPort}
+				x.containersByPort[k] = append(x.containersByPort[k], indexedBinding{i, b.HostIP})
+			}
+		}
+	}
+	if !full {
+		return x
+	}
+	x.publicPorts = map[int]bool{}
+	x.certPorts = map[int]bool{}
+	x.runningContainerPkgs = map[string]struct{}{}
+	for _, c := range f.TLSCerts {
+		x.certPorts[certTargetPort(c.Target)] = true
+	}
+	add := func(s string) { x.running = append(x.running, strings.ToLower(strings.TrimSpace(s))) }
+	for _, p := range f.Processes {
+		add(p.Comm + " " + p.Args)
+	}
+	for _, s := range f.Services {
+		if serviceActiveState(s.ActiveState) {
+			add(s.Unit + " " + s.Process + " " + s.Description)
+		}
+	}
+	for _, c := range x.containers {
+		if containerRunningState(c.State) {
+			add(c.Name + " " + c.Image)
+		}
+	}
+	for _, p := range f.ContainerPackages {
+		v := strings.TrimSpace(p.ContainerName)
+		if i := x.containerIndex(v, v); i < len(x.containers) && containerRunningState(x.containers[i].State) {
+			x.runningContainerPkgs[strings.ToLower(p.Name)] = struct{}{}
+		}
+	}
+	for _, s := range f.Ports {
+		tls := x.certPorts[s.Port]
+		switch s.Port {
+		case 22, 443, 8443, 993, 995:
+			tls = true
+		}
+		if s.Process != "" || s.PID != 0 {
+			add(s.Process + " " + s.ContainerName)
+			x.hasOpenSSLListener = x.hasOpenSSLListener || tls
+		}
+		if !s.Public {
+			continue
+		}
+		x.publicPorts[s.Port] = true
+		if x.fwIdx.status(s) != FirewallStatusExposed {
+			continue
+		}
+		h := s.Process + " " + s.ContainerName + " " + portServiceName(s.Port)
+		if c, ok := x.containerForSocket(s); ok {
+			h += " " + c.Image + " " + c.Name
+		}
+		x.exposedSockets = append(x.exposedSockets, exposedSocket{s, strings.ToLower(h), tls})
+	}
+	return x
+}
+func (x *snapshotIndex) containerIndex(name, id string) int {
+	best := len(x.containers)
+	if i, ok := x.containersByName[strings.ToLower(name)]; name != "" && ok {
+		best = i
+	}
+	if id != "" {
+		if i, ok := x.idPrefixes[id]; ok {
+			best = min(best, i)
+		}
+		for j := 1; j <= min(len(id), 64); j++ {
+			if i, ok := x.containersByID[id[:j]]; ok {
+				best = min(best, i)
+			}
+		}
+		if len(id) > 64 {
+			for i, c := range x.containers[:best] {
+				if len(c.ID) > 64 && (strings.HasPrefix(id, c.ID) || strings.HasPrefix(c.ID, id)) {
+					return i
+				}
+			}
+		}
+	}
+	return best
+}
+func (x *snapshotIndex) containerForSocket(s models.ListeningSocket) (models.DockerContainer, bool) {
+	best := x.containerIndex(s.ContainerName, s.ContainerID)
+	for _, b := range x.containersByPort[socketKey{normalizeProtocol(s.Protocol), s.Port}] {
+		if b.index >= best {
+			break
+		}
+		if hostIPMatchesSocket(b.ip, s) {
+			best = b.index
+			break
+		}
+	}
+	if best < len(x.containers) {
+		return x.containers[best], true
+	}
+	return models.DockerContainer{}, false
+}
+func serviceExposureSocket(packageName string, facts models.SnapshotFacts) (models.ListeningSocket, bool) {
+	return newSnapshotIndex(facts, true).serviceExposureSocket(packageName)
+}
+func (x *snapshotIndex) serviceExposureSocket(packageName string) (models.ListeningSocket, bool) {
 	name := strings.ToLower(packageName)
 	openssl := strings.HasPrefix(name, "openssl")
 	keywords := packageServiceKeywords(name)
-	for _, socket := range facts.Ports {
-		if !socket.Public || !isPubliclyReachable(socket, facts.Firewall) {
-			continue
-		}
+	for _, s := range x.exposedSockets {
 		if openssl {
-			switch socket.Port {
-			case 22, 443, 8443, 993, 995:
-				return socket, true
-			}
-			if certServesPort(socket.Port, facts.TLSCerts) {
-				return socket, true
+			if s.tls {
+				return s.socket, true
 			}
 			continue
 		}
-		haystack := strings.ToLower(socket.Process + " " + socket.ContainerName + " " + portServiceName(socket.Port))
-		if container, ok := containerForSocket(socket, facts.Docker.Containers); ok {
-			haystack += " " + strings.ToLower(container.Image+" "+container.Name)
-		}
-		for _, keyword := range keywords {
-			if strings.Contains(haystack, keyword) {
-				return socket, true
+		for _, k := range keywords {
+			if strings.Contains(s.haystack, k) {
+				return s.socket, true
 			}
 		}
 	}
@@ -1410,62 +1584,27 @@ func certServesPort(port int, certs []models.TLSCertInfo) bool {
 }
 
 func packageRunning(name string, facts models.SnapshotFacts) bool {
-	name = strings.TrimSpace(name)
+	return newSnapshotIndex(facts, true).packageRunning(name)
+}
+func (x *snapshotIndex) packageRunning(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
 		return false
 	}
-	lower := strings.ToLower(name)
-	if strings.HasPrefix(lower, "openssl") || strings.Contains(lower, "libssl") {
-		for _, socket := range facts.Ports {
-			if socket.Process == "" && socket.PID == 0 {
-				continue
-			}
-			switch socket.Port {
-			case 22, 443, 8443, 993, 995:
-				return true
-			}
-			if certServesPort(socket.Port, facts.TLSCerts) {
-				return true
-			}
-		}
+	if x.hasOpenSSLListener && (strings.HasPrefix(name, "openssl") || strings.Contains(name, "libssl")) {
+		return true
 	}
-	matches := func(value string) bool { return processMatchesPackage(value, name) }
-	for _, process := range facts.Processes {
-		if matches(process.Comm + " " + process.Args) {
+	if _, ok := x.runningContainerPkgs[name]; ok {
+		return true
+	}
+	keywords := processKeywords(name)
+	for _, v := range x.running {
+		if matchesProcessKeywords(v, name, keywords) {
 			return true
 		}
 	}
-	for _, service := range facts.Services {
-		if !serviceActiveState(service.ActiveState) {
-			continue
-		}
-		if matches(service.Unit + " " + service.Process + " " + service.Description) {
-			return true
-		}
-	}
-	for _, container := range facts.Docker.Containers {
-		if !containerRunningState(container.State) {
-			continue
-		}
-		if matches(container.Name + " " + container.Image) {
-			return true
-		}
-	}
-	for _, pkg := range facts.ContainerPackages {
-		if !packageMatches(pkg.Name, name) {
-			continue
-		}
-		if container, ok := containerByNameOrID(pkg.ContainerName, facts.Docker.Containers); ok {
-			if containerRunningState(container.State) {
-				return true
-			}
-		}
-	}
-	for _, socket := range facts.Ports {
-		if socket.Process == "" && socket.PID == 0 {
-			continue
-		}
-		if matches(socket.Process + " " + socket.ContainerName) {
+	for p := range x.runningContainerPkgs {
+		if packageMatches(p, name) {
 			return true
 		}
 	}

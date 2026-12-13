@@ -18,6 +18,38 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+func BenchmarkAnalyze(b *testing.B) {
+	var snap models.Snapshot
+	f := &snap.Facts
+	f.Firewall.Active = true
+	var sup []models.Suppression
+	var bundle OfflineBundle
+	for i := range 500 {
+		name := fmt.Sprintf("app-%03d", i)
+		f.Packages = append(f.Packages, models.PackageInfo{Name: name, Version: "1.0"})
+		sup = append(sup, models.Suppression{HostID: "host", Fingerprint: name})
+		if i >= 32 {
+			continue
+		}
+		port := 8000 + i
+		f.Ports = append(f.Ports, models.ListeningSocket{Port: port, Protocol: "tcp", Public: true, Process: name})
+		f.Firewall.Rules = append(f.Firewall.Rules, models.FirewallRule{Action: "allow", Port: fmt.Sprintf("%d/tcp", port)})
+		f.Docker.Containers = append(f.Docker.Containers, models.DockerContainer{Name: name, State: "running", Image: name + ":1.0", Ports: []models.DockerPortBinding{{HostPort: port}}})
+		f.Processes = append(f.Processes, models.ProcessInfo{Comm: name})
+		f.Services = append(f.Services, models.ServiceInfo{Unit: name + ".service", ActiveState: "active"})
+		bundle.Advisories = append(bundle.Advisories, models.TriageAdvisory{ID: fmt.Sprintf("CVE-2025-%04d", 1000+i), AffectedPackages: []models.AdvisoryAffectedPackage{{Name: name, Fixed: "2.0"}}})
+	}
+	bundle.index()
+	a := New(&bundle)
+	policy := models.DefaultPolicy("ws")
+	policy.EnableOSV = true
+	host := models.Host{ID: "host", Hostname: "web"}
+	b.ReportAllocs()
+	for b.Loop() {
+		a.Analyze(b.Context(), "ws", host, snap, nil, policy, sup)
+	}
+}
+
 func BenchmarkOfflineBundleQueryBatch(b *testing.B) {
 	var bundle OfflineBundle
 	var packages []models.PackageInfo
@@ -1506,14 +1538,14 @@ func TestOSVCachesStayBoundedUnderHighCardinality(t *testing.T) {
 
 	client.mu.RLock()
 	defer client.mu.RUnlock()
-	if len(client.cache) > limit {
-		t.Errorf("cache entries = %d, want <= %d", len(client.cache), limit)
+	if len(client.cache.entries) > limit {
+		t.Errorf("cache entries = %d, want <= %d", len(client.cache.entries), limit)
 	}
-	if len(client.rawDetails) > limit {
-		t.Errorf("rawDetails entries = %d, want <= %d", len(client.rawDetails), limit)
+	if len(client.rawDetails.entries) > limit {
+		t.Errorf("rawDetails entries = %d, want <= %d", len(client.rawDetails.entries), limit)
 	}
-	if len(client.advisoryCache) > limit {
-		t.Errorf("advisoryCache entries = %d, want <= %d", len(client.advisoryCache), limit)
+	if len(client.advisoryCache.entries) > limit {
+		t.Errorf("advisoryCache entries = %d, want <= %d", len(client.advisoryCache.entries), limit)
 	}
 }
 
@@ -1522,25 +1554,25 @@ func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
 	client.maxCacheEntries = 2
 	now := time.Now()
 	client.mu.Lock()
-	client.cache["go|stale@1.0.0"] = osvCacheEntry{expires: now.Add(-time.Hour)}
-	client.cache["go|live@1.0.0"] = osvCacheEntry{expires: now.Add(time.Hour)}
+	client.cache.put("go|stale@1.0.0", nil, now.Add(-time.Hour), client.cacheLimit())
+	client.cache.put("go|live@1.0.0", nil, now.Add(time.Hour), client.cacheLimit())
 	client.mu.Unlock()
 
-	client.store("Go", models.PackageInfo{Name: "fresh", Version: "1.0.0"}, nil, now)
+	client.cache.put("go|fresh@1.0.0", nil, now.Add(osvCacheTTL), client.cacheLimit())
 
 	client.mu.RLock()
 	defer client.mu.RUnlock()
-	if _, ok := client.cache["go|stale@1.0.0"]; ok {
+	if _, ok := client.cache.entries["go|stale@1.0.0"]; ok {
 		t.Error("expired entry was not swept")
 	}
-	if _, ok := client.cache["go|live@1.0.0"]; !ok {
+	if _, ok := client.cache.entries["go|live@1.0.0"]; !ok {
 		t.Error("live entry was evicted before the expired one")
 	}
-	if _, ok := client.cache["go|fresh@1.0.0"]; !ok {
+	if _, ok := client.cache.entries["go|fresh@1.0.0"]; !ok {
 		t.Error("fresh entry was not stored")
 	}
-	if len(client.cache) > 2 {
-		t.Errorf("cache entries = %d, want <= 2", len(client.cache))
+	if len(client.cache.entries) > 2 {
+		t.Errorf("cache entries = %d, want <= 2", len(client.cache.entries))
 	}
 }
 
@@ -1735,6 +1767,49 @@ func TestOfflineBundleIndexMatchesLinearScan(t *testing.T) {
 			if got[i].ID != want[i].ID {
 				t.Fatalf("pkg %s[%d]: got %s, want %s", pkg.Name, i, got[i].ID, want[i].ID)
 			}
+		}
+	}
+}
+
+func TestAnalyzeWithOptionsSkipFlagsAndParity(t *testing.T) {
+	a := New(nil)
+	host := baseHost()
+	policy := models.DefaultPolicy("ws_1")
+	prev := &models.Snapshot{
+		ID: "snap_prev",
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 22}},
+			FIM:   []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aaa"}},
+		},
+	}
+	curr := models.Snapshot{
+		ID: "snap_curr",
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true, Process: "app"}},
+			FIM:   []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "bbb"}},
+		},
+	}
+
+	full := a.Analyze(context.Background(), "ws_1", host, curr, prev, policy, nil)
+	same := a.AnalyzeWithOptions(context.Background(), "ws_1", host, curr, prev, policy, nil, AnalyzeOptions{})
+	if len(full.Findings) != len(same.Findings) || len(full.Drift) != len(same.Drift) || len(full.AttackSurface) != len(same.AttackSurface) {
+		t.Fatalf("AnalyzeWithOptions(zero) diverged from Analyze: full=%+v same=%+v", full, same)
+	}
+
+	skipped := a.AnalyzeWithOptions(context.Background(), "ws_1", host, curr, prev, policy, nil, AnalyzeOptions{
+		SkipAttackSurface: true,
+		SkipDrift:         true,
+		SkipFIM:           true,
+	})
+	if len(skipped.AttackSurface) != 0 {
+		t.Fatalf("SkipAttackSurface still populated AttackSurface: %+v", skipped.AttackSurface)
+	}
+	if len(skipped.Drift) != 0 {
+		t.Fatalf("SkipDrift still populated Drift: %+v", skipped.Drift)
+	}
+	for _, f := range skipped.Findings {
+		if f.Category == models.CategoryFIM {
+			t.Fatalf("SkipFIM still produced FIM finding: %+v", f)
 		}
 	}
 }

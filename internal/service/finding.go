@@ -22,9 +22,7 @@ func (s *FindingService) ListFindings(ctx context.Context, workspaceID string, p
 		filter.Limit = min(filter.Limit, 2000)
 	}
 	limit := filter.Limit
-	if limit > 0 && !(p.CanReadCompliance && p.CanReadFIM && p.CanReadRuntime && p.CanReadLogs) {
-		filter.Limit = 0
-	}
+	filter.Categories = auth.VisibleFindingCategories(p)
 	rows, err := s.opts.Store.ListFindings(ctx, workspaceID, filter)
 	if err != nil {
 		return nil, err

@@ -14,6 +14,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -29,6 +32,7 @@ type dockerInspectContainer struct {
 	Name            string                 `json:"Name"`
 	Names           []string               `json:"Names"`
 	Image           string                 `json:"Image"`
+	ImageID         string                 `json:"ImageID"`
 	State           json.RawMessage        `json:"State"`
 	Config          *dockerInspectConfig   `json:"Config"`
 	HostConfig      *dockerHostConfig      `json:"HostConfig"`
@@ -144,18 +148,26 @@ func (container dockerInspectContainer) toModel() models.DockerContainer {
 	}
 
 	image := container.Image
+	imageID := strings.TrimSpace(container.ImageID)
 	user := ""
 	if container.Config != nil {
 		if container.Config.Image != "" {
+			if imageID == "" && strings.HasPrefix(container.Image, "sha256:") {
+				imageID = container.Image
+			}
 			image = container.Config.Image
 		}
 		user = container.Config.User
+	}
+	if imageID == "" && strings.HasPrefix(container.Image, "sha256:") {
+		imageID = container.Image
 	}
 
 	result := models.DockerContainer{
 		ID:            shortContainerID(container.ID),
 		Name:          strings.TrimPrefix(name, "/"),
 		Image:         image,
+		ImageID:       imageID,
 		State:         dockerState(container.State),
 		User:          user,
 		RunningAsRoot: isRootUser(user),
@@ -240,15 +252,51 @@ func (container dockerInspectContainer) toModel() models.DockerContainer {
 	return result
 }
 
-func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models.DockerContainer, error) {
-	transport := &http.Transport{
+var dockerClients = struct {
+	sync.Mutex
+	clients map[string]*http.Client
+}{clients: make(map[string]*http.Client)}
+
+func dockerSocketClient(socketPath string) *http.Client {
+	if socketPath == "" {
+		socketPath = "/var/run/docker.sock"
+	}
+	dockerClients.Lock()
+	defer dockerClients.Unlock()
+	if c := dockerClients.clients[socketPath]; c != nil {
+		return c
+	}
+	if len(dockerClients.clients) >= 8 {
+		for path, c := range dockerClients.clients {
+			delete(dockerClients.clients, path)
+			c.CloseIdleConnections()
+			break
+		}
+	}
+	transport := &http.Transport{MaxIdleConns: 4, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second,
 		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
 			var dialer net.Dialer
 			return dialer.DialContext(ctx, "unix", socketPath)
 		},
 	}
 	client := &http.Client{Transport: transport}
-	defer transport.CloseIdleConnections()
+
+	dockerClients.clients[socketPath] = client
+	return client
+}
+func parseDockerSingleContainerJSON(raw []byte) (models.DockerContainer, error) {
+	var source dockerInspectContainer
+	if err := json.Unmarshal(raw, &source); err != nil {
+		return models.DockerContainer{}, err
+	}
+	model := source.toModel()
+	if model.ID == "" {
+		return models.DockerContainer{}, errors.New("empty container inspect payload")
+	}
+	return model, nil
+}
+func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models.DockerContainer, error) {
+	client := dockerSocketClient(socketPath)
 
 	body, err := dockerGet(ctx, client, "http://docker/containers/json")
 	if err != nil {
@@ -263,25 +311,26 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 		containers = containers[:maxDockerContainers]
 	}
 
-	failedInspects := 0
-	for i, container := range containers {
+	var failedInspects atomic.Int32
+	parallelFor(len(containers), 4, func(i int) {
+		container := containers[i]
 		if container.ID == "" {
-			continue
+			return
 		}
 		raw, err := dockerGet(ctx, client, "http://docker/containers/"+url.PathEscape(container.ID)+"/json")
 		if err != nil {
-			failedInspects++
-			continue
+			failedInspects.Add(1)
+			return
 		}
-		parsed, err := ParseDockerInspectJSON(raw)
-		if err != nil || len(parsed) == 0 {
-			failedInspects++
-			continue
+		parsed, err := parseDockerSingleContainerJSON(raw)
+		if err != nil {
+			failedInspects.Add(1)
+			return
 		}
-		containers[i] = parsed[0]
-	}
+		containers[i] = parsed
+	})
 
-	if failedInspects > 0 {
+	if failedInspects := failedInspects.Load(); failedInspects > 0 {
 		return containers, statusError(models.CollectorStatusPartial, fmt.Errorf("failed to inspect %d container(s)", failedInspects))
 	}
 

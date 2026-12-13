@@ -1446,3 +1446,179 @@ func TestClickHouseSkipsCountWhenWithinLimit(t *testing.T) {
 		t.Fatalf("second query executed %d HTTP calls, want 1 (skipping count and reusing cached stats)", len(queries)-beforeSecond)
 	}
 }
+
+func TestParquetCompactPartitionAndWorkspace(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+	defer st.Close()
+	st.disableAutoCompact = true
+
+	day := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 20; i++ {
+		if err := st.Append(ctx, "ws_cmp", []models.SecurityLogEvent{{
+			ID:        fmt.Sprintf("evt_%02d", i),
+			HostID:    "h1",
+			Timestamp: day.Add(time.Duration(i) * time.Second),
+			Source:    "sshd",
+			Category:  "auth",
+			Actor:     "alice",
+			Message:   fmt.Sprintf("login attempt %02d", i),
+			Fields:    map[string]string{"seq": fmt.Sprintf("%d", i)},
+		}}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	partDir := filepath.Join(st.baseDir, "ws_cmp", "dt=2026-04-10")
+	before, err := partitionFiles(partDir)
+	if err != nil || len(before) != 20 {
+		t.Fatalf("before compaction files=%d err=%v, want 20", len(before), err)
+	}
+	// Prime metadata cache before compacting to verify stale entries are evicted.
+	if res := mustQuery(t, st, "ws_cmp", models.LogQuery{Limit: 5}); res.Total != 20 || res.MatchedCount != 20 || len(res.Events) != 5 {
+		t.Fatalf("pre-compact query = total:%d matched:%d len:%d", res.Total, res.MatchedCount, len(res.Events))
+	}
+
+	st.disableAutoCompact = false
+	removed, err := st.CompactWorkspace(ctx, "ws_cmp", 16)
+	if err != nil || removed != 20 {
+		t.Fatalf("CompactWorkspace removed=%d err=%v, want 20", removed, err)
+	}
+	after, err := partitionFiles(partDir)
+	if err != nil || len(after) != 1 {
+		t.Fatalf("after compaction files=%d err=%v, want 1", len(after), err)
+	}
+
+	res := mustQuery(t, st, "ws_cmp", models.LogQuery{Limit: 50})
+	if res.Total != 20 || len(res.Events) != 20 || res.Partial {
+		t.Fatalf("post-compact query = total:%d len:%d partial:%v", res.Total, len(res.Events), res.Partial)
+	}
+	for i := 0; i < 20; i++ {
+		wantSeq := fmt.Sprintf("%d", 19-i)
+		if res.Events[i].Fields["seq"] != wantSeq {
+			t.Fatalf("event[%d] seq=%q, want %q", i, res.Events[i].Fields["seq"], wantSeq)
+		}
+	}
+	stats := mustStats(t, st, "ws_cmp")
+	if stats.TotalEvents != 20 || stats.PartitionCount != 1 {
+		t.Fatalf("stats after compact = %+v", stats)
+	}
+	st.metaMu.Lock()
+	stale := 0
+	for _, oldPath := range before {
+		if _, ok := st.metaPathKey[oldPath]; ok {
+			stale++
+		}
+	}
+	st.metaMu.Unlock()
+	if stale != 0 {
+		t.Fatalf("metaCache retained %d compacted paths", stale)
+	}
+}
+
+func TestParquetConcurrentAppendQueryCompactPrune(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := NewParquetStore(dir)
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldDay := now.AddDate(0, 0, -45)
+	for i := 0; i < 18; i++ {
+		if err := st.Append(ctx, "ws_a", []models.SecurityLogEvent{{
+			ID:        fmt.Sprintf("init_%02d", i),
+			HostID:    "h1",
+			Timestamp: now.Add(-time.Duration(i) * time.Second),
+			Source:    "sshd",
+			Message:   "steady state event",
+		}}); err != nil {
+			t.Fatalf("seed ws_a: %v", err)
+		}
+	}
+	if err := st.Append(ctx, "ws_b", []models.SecurityLogEvent{{
+		ID: "old_1", HostID: "h2", Timestamp: oldDay, Source: "sshd", Message: "expired event",
+	}}); err != nil {
+		t.Fatalf("seed ws_b: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if err := st.Append(ctx, "ws_a", []models.SecurityLogEvent{{
+				ID:        fmt.Sprintf("live_%02d", i),
+				HostID:    "h1",
+				Timestamp: now.Add(time.Duration(i+1) * time.Millisecond),
+				Source:    "sshd",
+				Message:   "live event",
+			}}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 25; i++ {
+			res, err := st.Query(ctx, "ws_a", models.LogQuery{Limit: 10})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if res.Total < len(res.Events) {
+				errCh <- fmt.Errorf("total %d < returned %d", res.Total, len(res.Events))
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			if _, err := st.CompactPartition(ctx, "ws_a", now.Format(partitionDateFmt)); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := st.Prune(ctx, 10); err != nil {
+			errCh <- err
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent op failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("stray temp file left after Close: %s", e.Name())
+		}
+	}
+}
+
+func TestContainsFoldLower(t *testing.T) {
+	if !containsFoldLower("Failed Password for ROOT", "password") {
+		t.Fatal("expected ASCII case-insensitive match")
+	}
+	if containsFoldLower("short", "longer-needle") {
+		t.Fatal("unexpected match for longer needle")
+	}
+	if !containsFoldLower("ÜberAdmin login", "überadmin") {
+		t.Fatal("expected UTF-8 fallback match")
+	}
+}

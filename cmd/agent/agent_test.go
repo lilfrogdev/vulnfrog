@@ -2225,3 +2225,133 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 		}
 	})
 }
+
+func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
+	t.Run("ignores volatile fields without mutating facts", func(t *testing.T) {
+		now := time.Now().UTC()
+		sensorA := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now, EventsCaptured: 10, EventsDropped: 1, DeliveryDropped: 2}
+		a := models.SnapshotFacts{
+			SnapshotMode: models.SnapshotModeFast,
+			Host:         models.HostMetadata{Hostname: "web-1", UptimeSeconds: 100},
+			Ports:        []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22}},
+			Collectors:   []models.CollectorStatus{{Name: "ports", OK: true, DurationMs: 12}},
+			CollectorReports: map[string]models.CollectorReport{
+				"ports": {Status: models.CollectorStatusComplete, CollectedAt: now, Authoritative: true},
+			},
+			RuntimeSensor: sensorA,
+		}
+		sensorB := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now.Add(time.Minute), EventsCaptured: 99, EventsDropped: 5, DeliveryDropped: 7}
+		b := models.SnapshotFacts{
+			SnapshotMode: models.SnapshotModeFast,
+			Host:         models.HostMetadata{Hostname: "web-1", UptimeSeconds: 160},
+			Ports:        []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22}},
+			Collectors:   []models.CollectorStatus{{Name: "ports", OK: true, DurationMs: 45}},
+			CollectorReports: map[string]models.CollectorReport{
+				"ports": {Status: models.CollectorStatusComplete, CollectedAt: now.Add(time.Minute), Authoritative: true},
+			},
+			RuntimeSensor: sensorB,
+		}
+		tags := map[string]string{"env": "prod"}
+		ha := fastSnapshotFingerprint(a, tags)
+		hb := fastSnapshotFingerprint(b, tags)
+		if ha == "" || ha != hb {
+			t.Fatalf("volatile fields changed hash: %q vs %q", ha, hb)
+		}
+		if a.Host.UptimeSeconds != 100 || a.Collectors[0].DurationMs != 12 || a.RuntimeSensor.EventsCaptured != 10 {
+			t.Fatalf("fastSnapshotFingerprint mutated input facts: %+v", a)
+		}
+		b.Ports = append(b.Ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080})
+		if hc := fastSnapshotFingerprint(b, tags); hc == ha {
+			t.Fatal("port change must change fastSnapshotFingerprint")
+		}
+	})
+
+	t.Run("suppresses unchanged fast ticks and uploads on change or ceiling", func(t *testing.T) {
+		origCollect := collectFactsFn
+		origCeiling := unchangedSnapshotCeiling
+		unchangedSnapshotCeiling = 160 * time.Millisecond
+		defer func() {
+			collectFactsFn = origCollect
+			unchangedSnapshotCeiling = origCeiling
+		}()
+
+		var collectCount atomic.Int32
+		var port8080 atomic.Bool
+		collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+			n := collectCount.Add(1)
+			ports := []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 22}}
+			if port8080.Load() {
+				ports = append(ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080})
+			}
+			return models.SnapshotFacts{
+				SnapshotMode: mode,
+				Host:         models.HostMetadata{Hostname: "web-1", UptimeSeconds: int64(n * 10)},
+				Ports:        ports,
+			}
+		}
+
+		var uploads atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case snapshotPath:
+				uploads.Add(1)
+				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
+			case "/api/v1/ingest/heartbeat":
+				_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := config.DefaultAgentConfig()
+		cfg.ServerURL = srv.URL
+		cfg.AgentToken = "agent-tok"
+		cfg.Interval = 20 * time.Millisecond
+		cfg.InventoryInterval = time.Hour
+		cfg.Heartbeat = time.Hour
+		cfg.LogsEnabled = false
+		cfg.EBPFEnabled = false
+
+		done := make(chan int, 1)
+		go func() {
+			done <- runDaemonWithClient(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}))
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && collectCount.Load() < 5 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Startup full scan + first fast baseline = 2 uploads; subsequent unchanged fast ticks must be suppressed.
+		if got := uploads.Load(); got != 2 {
+			cancel()
+			<-done
+			t.Fatalf("after %d collects, uploads = %d, want 2", collectCount.Load(), got)
+		}
+
+		port8080.Store(true)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && uploads.Load() < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if uploads.Load() < 3 {
+			cancel()
+			<-done
+			t.Fatalf("fact change did not trigger immediate upload: uploads=%d", uploads.Load())
+		}
+
+		// Wait past unchangedSnapshotCeiling to verify periodic refresh still uploads.
+		beforeCeiling := uploads.Load()
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && uploads.Load() <= beforeCeiling {
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		if uploads.Load() <= beforeCeiling {
+			t.Fatalf("ceiling did not trigger periodic refresh: uploads remained %d", beforeCeiling)
+		}
+	})
+}

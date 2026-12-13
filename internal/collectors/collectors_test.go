@@ -1,6 +1,8 @@
 package collectors
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -23,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1775,5 +1778,144 @@ func TestRunCommandCappedCapsOutput(t *testing.T) {
 	}
 	if string(full) != "abcdefghij" {
 		t.Fatalf("runCommandCapped under cap = %q", full)
+	}
+}
+
+func makeSingleFileTar(t *testing.T, name, content string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     name,
+		Mode:     0o644,
+		Size:     int64(len(content)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatalf("tar header: %v", err)
+	}
+	if _, err := tw.Write([]byte(content)); err != nil {
+		t.Fatalf("tar write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
+	// Unix socket path must stay short (<104 bytes on macOS).
+	sockDir, err := os.MkdirTemp("", "vf-dock-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "docker.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	dpkgTar := makeSingleFileTar(t, "status", "Package: openssl\nStatus: install ok installed\nVersion: 3.0.11-1~deb12u2\n\n")
+	apkTar := makeSingleFileTar(t, "installed", "P:busybox\nV:1.36.1-r5\n\n")
+	dpkgV2Tar := makeSingleFileTar(t, "status", "Package: openssl\nStatus: install ok installed\nVersion: 3.0.15-1~deb12u1\n\n")
+
+	var debHits, apkHits, v2Hits atomic.Int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Query().Get("path")
+		switch {
+		case strings.Contains(r.URL.Path, "/containers/aaaa11111111/archive") ||
+			strings.Contains(r.URL.Path, "/containers/aaaa22222222/archive") ||
+			strings.Contains(r.URL.Path, "/containers/aaaa33333333/archive"):
+			if path == "/var/lib/dpkg/status" {
+				debHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(dpkgTar)
+				return
+			}
+		case strings.Contains(r.URL.Path, "/containers/bbbb11111111/archive"):
+			if path == "/var/lib/dpkg/status" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"Could not find the file /var/lib/dpkg/status in container bbbb11111111"}`))
+				return
+			}
+			if path == "/lib/apk/db/installed" {
+				apkHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(apkTar)
+				return
+			}
+		case strings.Contains(r.URL.Path, "/containers/cccc11111111/archive"):
+			if path == "/var/lib/dpkg/status" {
+				v2Hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(dpkgV2Tar)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Could not find the file in container"}`))
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	docker := models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{
+			{ID: "aaaa11111111", Name: "web-1", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
+			{ID: "aaaa22222222", Name: "web-2", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
+			{ID: "aaaa33333333", Name: "web-3", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
+			// Same mutable tag app:latest but different ImageID must NOT collapse with sha256:deb1.
+			{ID: "cccc11111111", Name: "web-new", Image: "app:latest", ImageID: "sha256:deb2", State: "running"},
+			{ID: "bbbb11111111", Name: "alpine-1", Image: "alpine:3.19", ImageID: "sha256:apk1", State: "running"},
+		},
+	}
+
+	pkgs, err := CollectContainerPackages(context.Background(), docker, sockPath)
+	if err != nil {
+		t.Fatalf("CollectContainerPackages: %v", err)
+	}
+	if debHits.Load() != 1 || v2Hits.Load() != 1 || apkHits.Load() != 1 {
+		t.Fatalf("archive hits = (deb:%d, v2:%d, apk:%d), want (1, 1, 1)", debHits.Load(), v2Hits.Load(), apkHits.Load())
+	}
+	if len(pkgs) != 5 {
+		t.Fatalf("packages len = %d, want 5: %+v", len(pkgs), pkgs)
+	}
+	byContainer := make(map[string]models.ContainerPackageInfo, len(pkgs))
+	for _, p := range pkgs {
+		byContainer[p.ContainerID] = p
+	}
+	if byContainer["aaaa22222222"].ContainerName != "web-2" || byContainer["aaaa22222222"].Version != "3.0.11-1~deb12u2" {
+		t.Fatalf("deduped replica web-2 wrong: %+v", byContainer["aaaa22222222"])
+	}
+	if byContainer["cccc11111111"].Version != "3.0.15-1~deb12u1" {
+		t.Fatalf("different ImageID with same tag misattributed: %+v", byContainer["cccc11111111"])
+	}
+	if byContainer["bbbb11111111"].Name != "busybox" {
+		t.Fatalf("alpine container package missing: %+v", byContainer["bbbb11111111"])
+	}
+}
+
+func TestCollectAllTwoStageDeterministicOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	facts := CollectAll(ctx, Options{
+		Mode:           models.SnapshotModeFast,
+		CommandTimeout: time.Second,
+		DockerSocket:   filepath.Join(t.TempDir(), "missing.sock"),
+		FIMPaths:       []string{filepath.Join(t.TempDir(), "missing-fim")},
+	})
+	wantOrder := []string{"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim", "compliance"}
+	if len(facts.Collectors) != len(wantOrder) {
+		t.Fatalf("collectors len = %d, want %d (%+v)", len(facts.Collectors), len(wantOrder), facts.Collectors)
+	}
+	for i, name := range wantOrder {
+		if facts.Collectors[i].Name != name {
+			t.Fatalf("collectors[%d] = %q, want %q", i, facts.Collectors[i].Name, name)
+		}
+		if _, ok := facts.CollectorReports[name]; !ok {
+			t.Fatalf("missing CollectorReport for %q", name)
+		}
 	}
 }

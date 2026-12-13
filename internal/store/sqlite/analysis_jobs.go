@@ -31,12 +31,6 @@ func scanAnalysisJob(row rowScanner) (models.AnalysisJob, error) {
 }
 
 func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
 	set := []string{
 		`last_heartbeat_at = ?`,
 		`status = CASE WHEN latest_snapshot_id = '' THEN ? ELSE ? END`,
@@ -56,21 +50,12 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	}
 	args = append(args, workspaceID, hostID)
 
-	res, err := tx.ExecContext(ctx, `UPDATE hosts SET `+strings.Join(set, ", ")+` WHERE workspace_id = ? AND id = ?`, args...)
-	if err != nil {
-		return nil, err
-	}
-	if err := notFoundIfEmpty(res, nil); err != nil {
-		return nil, err
-	}
-
-	row := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+	row := s.db.QueryRowContext(ctx, `UPDATE hosts SET `+strings.Join(set, ", ")+` WHERE workspace_id = ? AND id = ? RETURNING `+hostColumns, args...)
 	host, err := scanHost(row)
-	if err != nil {
-		return nil, err
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
 	}
-
-	if err := tx.Commit(); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return &host, nil
@@ -84,6 +69,24 @@ func (s *SQLiteStore) RecalculateHostPosture(ctx context.Context, workspaceID, h
 }
 
 func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error) {
+	if snap.ID == "" {
+		snap.ID = id.New("snp")
+	}
+	now := snap.CreatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	snap.CreatedAt = now
+	if snap.CollectedAt.IsZero() {
+		snap.CollectedAt = now
+	}
+	snap.WorkspaceID = workspaceID
+	snap.HostID = host.ID
+	normalizeFacts(&snap.Facts)
+
+	factsJSON := encodeJSON(snap.Facts)
+	summary := snapshotSummary(snap)
+	inv := prepareHostInventory(firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname), snap.Facts)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
@@ -123,21 +126,6 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		}
 	}
 
-	if snap.ID == "" {
-		snap.ID = id.New("snp")
-	}
-	now := snap.CreatedAt
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	snap.CreatedAt = now
-	if snap.CollectedAt.IsZero() {
-		snap.CollectedAt = now
-	}
-	snap.WorkspaceID = workspaceID
-	snap.HostID = host.ID
-	normalizeFacts(&snap.Facts)
-
 	hostname := firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname, currentHostname)
 	agentVersion := firstNonEmpty(host.AgentVersion, snap.Facts.Host.AgentVersion)
 	uptime := host.UptimeSeconds
@@ -151,20 +139,20 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-		snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), encodeJSON(snap.Facts)); err != nil {
+		snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
 		return nil, nil, mapConflict(err)
 	}
-	if err := replaceHostInventoryTx(ctx, tx, workspaceID, host.ID, hostname, snap.Facts, snap.CollectedAt); err != nil {
+	if err := replaceHostInventoryTx(ctx, tx, workspaceID, host.ID, hostname, inv, snap.CollectedAt); err != nil {
 		return nil, nil, err
 	}
 
 	newRev := currentRev + 1
 	res, err := tx.ExecContext(ctx,
-		`UPDATE hosts SET hostname = ?, os = ?, distro = ?, distro_version = ?, kernel = ?, arch = ?, uptime_seconds = ?, ips_json = ?, agent_version = ?, status = ?, latest_snapshot_id = ?, last_snapshot_at = ?, last_heartbeat_at = ?, revision = ? WHERE workspace_id = ? AND id = ?`,
+		`UPDATE hosts SET hostname = ?, os = ?, distro = ?, distro_version = ?, kernel = ?, arch = ?, uptime_seconds = ?, ips_json = ?, agent_version = ?, status = ?, latest_snapshot_id = ?, last_snapshot_at = ?, last_heartbeat_at = ?, revision = ?, `+summaryAssignments+` WHERE workspace_id = ? AND id = ?`,
 		hostname, firstNonEmpty(host.OS, snap.Facts.Host.OS), firstNonEmpty(host.Distro, snap.Facts.Host.Distro),
 		firstNonEmpty(host.DistroVersion, snap.Facts.Host.DistroVersion), firstNonEmpty(host.Kernel, snap.Facts.Host.Kernel),
 		firstNonEmpty(host.Arch, snap.Facts.Host.Arch), uptime, encodeStrings(ips), agentVersion,
-		string(models.HostStatusOnline), snap.ID, formatTime(now), formatTime(now), newRev, workspaceID, host.ID)
+		string(models.HostStatusOnline), snap.ID, formatTime(now), formatTime(now), newRev, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, formatTime(summary.LatestCollectedAt), summary.SurfaceJSON, workspaceID, host.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -282,7 +270,7 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 
 func loadHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) ([]models.Finding, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT category, severity, status, evidence_json FROM findings WHERE workspace_id = ? AND host_id = ?`,
+		`SELECT category, severity, status, CASE WHEN category = 'cve' THEN evidence_json ELSE '' END FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'`,
 		workspaceID, hostID)
 	if err != nil {
 		return nil, err
@@ -295,11 +283,15 @@ func loadHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 		if err := rows.Scan(&category, &severity, &status, &evidence); err != nil {
 			return nil, err
 		}
+		var details map[string]any
+		if category == string(models.CategoryCVE) {
+			details = decodeAnyMap(evidence)
+		}
 		findings = append(findings, models.Finding{
 			Category: models.FindingCategory(category),
 			Severity: models.Severity(severity),
 			Status:   models.FindingStatus(status),
-			Evidence: decodeAnyMap(evidence),
+			Evidence: details,
 		})
 	}
 	return findings, rows.Err()

@@ -519,3 +519,48 @@ func TestOSVQueryBatchContextCanceled(t *testing.T) {
 		t.Fatal("QueryBatch did not return after context cancellation")
 	}
 }
+
+func TestOSVLRUEvictionPromotesRecentKey(t *testing.T) {
+	now := time.Now().UTC()
+	exp := now.Add(time.Hour)
+	var c lruTTLCache[int]
+	c.put("k1", 1, exp, 2)
+	c.put("k2", 2, exp, 2)
+	if v, ok := c.get("k1", now); !ok || v != 1 {
+		t.Fatalf("get(k1) = (%d,%v), want (1,true)", v, ok)
+	}
+	// k1 was just touched, so k2 must be evicted when inserting k3 at cap=2.
+	c.put("k3", 3, exp, 2)
+	if _, ok := c.get("k2", now); ok {
+		t.Fatal("expected k2 to be evicted as LRU")
+	}
+	if v, ok := c.get("k1", now); !ok || v != 1 {
+		t.Fatalf("k1 should remain after promotion, got (%d,%v)", v, ok)
+	}
+	if v, ok := c.get("k3", now); !ok || v != 3 {
+		t.Fatalf("k3 should be present, got (%d,%v)", v, ok)
+	}
+}
+
+func TestEPSSBatchCircuitBreakerShortCircuitsAfterThreeFailures(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	engine := NewTriageEngine(TriageOptions{EPSSBaseURL: srv.URL, HTTPClient: srv.Client()})
+	cves := make([]string, 0, 500)
+	for i := 0; i < 500; i++ {
+		cves = append(cves, fmt.Sprintf("CVE-2026-%04d", i+1))
+	}
+	scores := engine.LookupEPSSBatch(context.Background(), cves, true)
+	if len(scores) != 0 {
+		t.Fatalf("scores = %+v, want empty on 502", scores)
+	}
+	// 500 CVEs / 50 per chunk = 10 chunks; breaker opens at 3 failures so remaining chunks skip.
+	if got := hits.Load(); got < 3 || got >= 10 {
+		t.Fatalf("EPSS circuit breaker hit count = %d, want between 3 and 9", got)
+	}
+}

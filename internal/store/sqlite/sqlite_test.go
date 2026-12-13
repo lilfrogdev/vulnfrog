@@ -3538,3 +3538,144 @@ func TestWALReadPoolPostureSummaryAndMoveHostSuppressionCache(t *testing.T) {
 		t.Fatalf("moved open findings = %d (err=%v), want 2 after expired suppression reopened", len(moved), err)
 	}
 }
+
+func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "v15.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	var version int
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 15 {
+		t.Fatalf("schema version = %d (err=%v), want 15", version, err)
+	}
+	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
+	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_findings_host'`).Scan(&hasFindingsHost)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_snapshots_host'`).Scan(&hasSnapshotsHost)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_findings_ws_status_rank'`).Scan(&hasRankIdx)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('security_logs','runtime_events','audit_logs','raw_logs')`).Scan(&rawTables)
+	if hasFindingsHost != 1 || hasSnapshotsHost != 0 || hasRankIdx != 1 || rawTables != 0 {
+		t.Fatalf("schema invariants violated: findings_host=%d snapshots_host=%d rank_idx=%d raw_tables=%d",
+			hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables)
+	}
+
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Second)
+	host := models.Host{ID: "h_v15", WorkspaceID: ws, Hostname: "edge-01", Status: models.HostStatusOnline, CreatedAt: now}
+	if err := s.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+
+	newer := models.Snapshot{
+		ID:          "snap_new",
+		WorkspaceID: ws,
+		HostID:      host.ID,
+		CollectedAt: now,
+		CreatedAt:   now,
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Public: true, Process: "nginx"}},
+			RuntimeSensor: &models.RuntimeSensorStatus{
+				Active:          true,
+				EventsDropped:   7,
+				DeliveryDropped: 2,
+			},
+		},
+	}
+	if err := s.CreateSnapshot(ctx, newer); err != nil {
+		t.Fatalf("CreateSnapshot newer: %v", err)
+	}
+	// Inserting an older snapshot must not overwrite the newer compact summary.
+	older := models.Snapshot{
+		ID:          "snap_old",
+		WorkspaceID: ws,
+		HostID:      host.ID,
+		CollectedAt: now.Add(-time.Hour),
+		CreatedAt:   now.Add(-time.Hour),
+		Facts: models.SnapshotFacts{
+			Ports: []models.ListeningSocket{},
+		},
+	}
+	if err := s.CreateSnapshot(ctx, older); err != nil {
+		t.Fatalf("CreateSnapshot older: %v", err)
+	}
+
+	noSurf, err := s.GetHostSnapshotSummaries(ctx, ws, []string{host.ID}, false)
+	if err != nil {
+		t.Fatalf("GetHostSnapshotSummaries(false): %v", err)
+	}
+	sum := noSurf[host.ID]
+	if sum.ExposedPortCount != 1 || sum.RuntimeEventsDropped != 7 || sum.RuntimeDeliveryDropped != 2 || sum.SurfaceJSON != "" {
+		t.Fatalf("summary(false) = %+v", sum)
+	}
+	withSurf, err := s.GetHostSnapshotSummaries(ctx, ws, []string{host.ID}, true)
+	if err != nil || !strings.Contains(withSurf[host.ID].SurfaceJSON, `"ports"`) {
+		t.Fatalf("summary(true) = %+v, err=%v", withSurf[host.ID], err)
+	}
+
+	// Verify SyncAgentHostTags no-ops cleanly and RecordHostHeartbeat updates via RETURNING.
+	if _, err := s.SyncAgentHostTags(ctx, ws, host.ID, map[string]string{"env": "prod"}, now); err != nil {
+		t.Fatalf("SyncAgentHostTags first: %v", err)
+	}
+	if _, err := s.SyncAgentHostTags(ctx, ws, host.ID, map[string]string{"env": "prod"}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SyncAgentHostTags noop: %v", err)
+	}
+	uptime, agentUptime := int64(500), int64(120)
+	hbHost, err := s.RecordHostHeartbeat(ctx, ws, host.ID, now.Add(2*time.Minute), "0.16.0", &uptime, &agentUptime)
+	if err != nil || hbHost.AgentVersion != "0.16.0" || hbHost.AgentUptimeSeconds != 120 {
+		t.Fatalf("RecordHostHeartbeat = %+v, err=%v", hbHost, err)
+	}
+
+	// Verify GetFleetFindingOverview respects Categories + Tags + topLimit ordering.
+	if _, err := s.ReplaceHostFindings(ctx, ws, host.ID, []models.Finding{
+		{ID: "f_tox", Fingerprint: "fp_tox", RuleID: "r1", Severity: models.SeverityHigh, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen, Title: "toxic"},
+		{ID: "f_fim", Fingerprint: "fp_fim", RuleID: "r2", Severity: models.SeverityCritical, Category: models.CategoryFIM, Status: models.FindingStatusOpen, Title: "fim"},
+		{ID: "f_cve", Fingerprint: "fp_cve", RuleID: "r3", Severity: models.SeverityHigh, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Title: "cve"},
+	}, now); err != nil {
+		t.Fatalf("ReplaceHostFindings: %v", err)
+	}
+	ov, err := s.GetFleetFindingOverview(ctx, ws, store.FindingFilter{
+		Categories: []models.FindingCategory{models.CategoryToxicCombo, models.CategoryCVE},
+		Tags:       map[string]string{"env": "prod"},
+	}, 2)
+	if err != nil {
+		t.Fatalf("GetFleetFindingOverview: %v", err)
+	}
+	if ov.Counts.Critical != 0 || ov.Counts.High != 2 || ov.ToxicComboCount != 1 || len(ov.TopToxicFindings) != 2 || ov.TopToxicFindings[0].ID != "f_tox" {
+		t.Fatalf("overview = %+v", ov)
+	}
+
+	// Verify chunked PruneExpiredHistory (>500 rows) deletes expired snapshots while keeping latest.
+	expiredAt := now.AddDate(0, 0, -60)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin bulk insert: %v", err)
+	}
+	for i := 0; i < 540; i++ {
+		ts := formatTime(expiredAt.Add(time.Duration(i) * time.Second))
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, '{}')`,
+			fmt.Sprintf("snap_exp_%04d", i), ws, host.ID, ts, ts); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert expired %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit bulk insert: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET latest_snapshot_id = 'snap_new' WHERE id = ?`, host.ID); err != nil {
+		t.Fatalf("set latest_snapshot_id: %v", err)
+	}
+	pruned, err := s.PruneExpiredHistory(ctx, 30, now)
+	if err != nil {
+		t.Fatalf("PruneExpiredHistory: %v", err)
+	}
+	if pruned != 540 {
+		t.Fatalf("pruned rows = %d, want 540", pruned)
+	}
+	if _, err := s.GetSnapshot(ctx, ws, "snap_new"); err != nil {
+		t.Fatalf("latest snapshot was pruned: %v", err)
+	}
+}

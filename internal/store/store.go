@@ -45,13 +45,15 @@ type OIDCReconcileResult struct {
 }
 
 type FindingFilter struct {
-	HostID   string
-	Severity models.Severity
-	Status   models.FindingStatus
-	Category models.FindingCategory
-	Query    string
-	Tags     map[string]string
-	Limit    int
+	HostID     string
+	HostIDs    []string
+	Severity   models.Severity
+	Status     models.FindingStatus
+	Category   models.FindingCategory
+	Categories []models.FindingCategory
+	Query      string
+	Tags       map[string]string
+	Limit      int
 }
 
 type InventoryFilter struct {
@@ -61,7 +63,40 @@ type InventoryFilter struct {
 	Limit      int
 }
 
+func HasCollectorGap(facts models.SnapshotFacts) bool {
+	for name := range facts.CollectorReports {
+		switch facts.CollectorReportFor(name).Status {
+		case models.CollectorStatusUnavailable, models.CollectorStatusPartial:
+			return true
+		}
+	}
+	for _, st := range facts.Collectors {
+		if _, ok := facts.CollectorReports[st.Name]; !ok && !st.OK {
+			return true
+		}
+	}
+	return false
+}
+
+type HostSnapshotSummary struct {
+	HostID                 string
+	HasCollectorGap        bool
+	RuntimeEventsDropped   int64
+	RuntimeDeliveryDropped int64
+	ExposedPortCount       int
+	LatestCollectedAt      time.Time
+	SurfaceJSON            string
+}
+
+type FleetFindingOverview struct {
+	Counts           models.SeverityCounts
+	ToxicComboCount  int
+	TopToxicFindings []models.Finding
+}
+
 type Store interface {
+	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
+	GetFleetFindingOverview(ctx context.Context, workspaceID string, filter FindingFilter, topLimit int) (FleetFindingOverview, error)
 	Close() error
 	Ping(ctx context.Context) error
 
