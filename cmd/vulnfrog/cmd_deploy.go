@@ -208,10 +208,11 @@ func filterDeployAgentBinaries(files map[string]string) map[string]string {
 
 func uploadDeployAgents(remote *deployExec, files map[string]string, localDir string) error {
 	var sums strings.Builder
-	var names []string
+	var names, untouched []string
 	for _, name := range strings.Fields(deployAgentAssets) {
 		path, ok := files[name]
 		if !ok {
+			untouched = append(untouched, name)
 			continue
 		}
 		f, err := os.Open(path)
@@ -246,7 +247,14 @@ func uploadDeployAgents(remote *deployExec, files map[string]string, localDir st
 			return err
 		}
 	}
-	script := "trap " + posixQuote(cleanup) + " EXIT && cd " + posixQuote(stage) + " && sudo install -o vulnfrog -g vulnfrog -m 0644 " + strings.Join(names, " ") + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
+	preserve := ""
+	if len(untouched) > 0 {
+		preserve = "for asset in " + strings.Join(untouched, " ") + "; do " +
+			"if sudo test -f " + deployRemoteAgentBinDir + "/\"$asset\" && sudo test -f " + deployRemoteAgentBinDir + "/SHA256SUMS; then " +
+			"sudo awk -v name=\"$asset\" '($2 == name || $2 == \"*\" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print $1 \"  \" name; exit}' " + deployRemoteAgentBinDir + "/SHA256SUMS >> SHA256SUMS; " +
+			"fi; done && "
+	}
+	script := "trap " + posixQuote(cleanup) + " EXIT && cd " + posixQuote(stage) + " && " + preserve + "sudo install -o vulnfrog -g vulnfrog -m 0644 " + strings.Join(names, " ") + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
 	_, err := remote.mustSSH("install agent binaries", script)
 	return err
 }

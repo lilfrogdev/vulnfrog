@@ -689,4 +689,33 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 			t.Fatalf("dry-run output missing skip note:\n%s", out.String())
 		}
 	})
+
+	t.Run("partial local upload preserves untouched architecture checksum", func(t *testing.T) {
+		binDir := t.TempDir()
+		amd64Path := filepath.Join(binDir, "vulnfrog-agent-linux-amd64")
+		if err := os.WriteFile(amd64Path, []byte("amd64-elf"), 0o755); err != nil {
+			t.Fatalf("write amd64 fixture: %v", err)
+		}
+		runner := &mockDeployRunner{
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.LocalAgentBinaries = func() map[string]string {
+			return map[string]string{"vulnfrog-agent-linux-amd64": amd64Path}
+		}
+		opts := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		calls := runner.snapshot()
+		idx := deployFindText(calls, "sudo install -o vulnfrog -g vulnfrog -m 0644 vulnfrog-agent-linux-amd64 SHA256SUMS /var/lib/vulnfrog/agent-bin/")
+		if idx < 0 {
+			t.Fatalf("missing partial agent-bin install step\ncalls: %+v", calls)
+		}
+		installCmd := strings.Join(calls[idx].Args, " ")
+		if !strings.Contains(installCmd, "for asset in vulnfrog-agent-linux-arm64;") || !strings.Contains(installCmd, "/var/lib/vulnfrog/agent-bin/SHA256SUMS >> SHA256SUMS") {
+			t.Fatalf("partial install missing checksum preservation for untouched arm64 binary:\n%s", installCmd)
+		}
+	})
 }
