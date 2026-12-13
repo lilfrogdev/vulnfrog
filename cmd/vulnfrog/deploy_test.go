@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -23,15 +24,25 @@ type deployCall struct {
 }
 
 type mockDeployRunner struct {
-	mu      sync.Mutex
-	calls   []deployCall
-	probe   string
-	initOut string
+	mu       sync.Mutex
+	calls    []deployCall
+	probe    string
+	initOut  string
+	scpFiles map[string][]byte
 }
 
 func (m *mockDeployRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
 	m.mu.Lock()
 	m.calls = append(m.calls, deployCall{Name: name, Args: append([]string(nil), args...)})
+	if name == "scp" && len(args) >= 2 {
+		localPath := args[len(args)-2]
+		if data, err := os.ReadFile(localPath); err == nil {
+			if m.scpFiles == nil {
+				m.scpFiles = map[string][]byte{}
+			}
+			m.scpFiles[filepath.Base(localPath)] = data
+		}
+	}
 	m.mu.Unlock()
 	text := name + " " + strings.Join(args, " ")
 	switch {
@@ -77,12 +88,13 @@ func baseDeployDeps(t *testing.T, runner deployRunner) (deployDeps, string) {
 	t.Helper()
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	return deployDeps{
-		Runner:      runner,
-		Health:      &http.Client{Transport: deployStubTransport{}},
-		Sleep:       func(time.Duration) {},
-		ConfigPath:  configPath,
-		SaveConfig:  saveConfigFile,
-		LocalBinary: func(string, string) string { return "" },
+		Runner:             runner,
+		Health:             &http.Client{Transport: deployStubTransport{}},
+		Sleep:              func(time.Duration) {},
+		ConfigPath:         configPath,
+		SaveConfig:         saveConfigFile,
+		LocalAgentBinaries: func() map[string]string { return nil },
+		LocalBinary:        func(string, string) string { return "" },
 	}, configPath
 }
 
@@ -522,4 +534,159 @@ func TestSetupDeployFlagValidation(t *testing.T) {
 			t.Fatalf("%v exit = %d, want 2", args, code)
 		}
 	}
+
+	code, _, _ = h.run("setup", "--skip-agent-mirror")
+	if code != 2 {
+		t.Fatalf("setup --skip-agent-mirror without --deploy exit = %d, want 2", code)
+	}
+}
+
+type failingAgentMirrorRunner struct {
+	mockDeployRunner
+}
+
+func (f *failingAgentMirrorRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	text := name + " " + strings.Join(args, " ")
+	if name == "ssh" && strings.Contains(text, "/var/lib/vulnfrog/agent-bin/") && strings.Contains(text, "release.sums") {
+		f.mu.Lock()
+		f.calls = append(f.calls, deployCall{Name: name, Args: append([]string(nil), args...)})
+		f.mu.Unlock()
+		return "", "curl: (6) Could not resolve host: github.com", errors.New("exit status 6")
+	}
+	return f.mockDeployRunner.Run(ctx, name, args...)
+}
+
+func TestDeployAgentBinMirrorLocalUploadAndYAML(t *testing.T) {
+	opts := deployOptions{
+		Target:  "root@vps.example.com",
+		SSHPort: 22,
+		TLS:     "none",
+		BaseURL: "http://vps.example.com",
+		Email:   "ops@example.com",
+	}
+	profile := buildDeployProfile(opts, "amd64", false, "", true, false)
+	yamlText, err := renderDeployServerYAML(profile, strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("render server yaml: %v", err)
+	}
+	var doc deployServerYAML
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		t.Fatalf("parse server yaml: %v", err)
+	}
+	if doc.Server.AgentBinaryDir != deployRemoteAgentBinDir {
+		t.Fatalf("agent_binary_dir = %q, want %q", doc.Server.AgentBinaryDir, deployRemoteAgentBinDir)
+	}
+
+	binDir := t.TempDir()
+	amd64Path := filepath.Join(binDir, "vulnfrog-agent-linux-amd64")
+	arm64Path := filepath.Join(binDir, "vulnfrog-agent-linux-arm64")
+	if err := os.WriteFile(amd64Path, []byte("amd64-elf"), 0o755); err != nil {
+		t.Fatalf("write amd64 fixture: %v", err)
+	}
+	if err := os.WriteFile(arm64Path, []byte("arm64-elf"), 0o755); err != nil {
+		t.Fatalf("write arm64 fixture: %v", err)
+	}
+
+	runner := &mockDeployRunner{
+		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+	}
+	deps, _ := baseDeployDeps(t, runner)
+	deps.LocalAgentBinaries = func() map[string]string {
+		return map[string]string{
+			"vulnfrog-agent-linux-amd64": amd64Path,
+			"vulnfrog-agent-linux-arm64": arm64Path,
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+	}
+
+	calls := runner.snapshot()
+	if deployFindSCP(calls, "vulnfrog-agent-linux-amd64") < 0 {
+		t.Fatalf("missing amd64 agent upload\ncalls: %+v", calls)
+	}
+	if deployFindSCP(calls, "vulnfrog-agent-linux-arm64") < 0 {
+		t.Fatalf("missing arm64 agent upload\ncalls: %+v", calls)
+	}
+	if deployFindSCP(calls, "SHA256SUMS") < 0 {
+		t.Fatalf("missing SHA256SUMS upload\ncalls: %+v", calls)
+	}
+	if deployFindText(calls, "sudo install -d -o vulnfrog -g vulnfrog -m 0750 /var/lib/vulnfrog/agent-bin") < 0 {
+		t.Fatalf("missing agent-bin directory creation with vulnfrog:vulnfrog 0750\ncalls: %+v", calls)
+	}
+	if deployFindText(calls, "sudo install -o vulnfrog -g vulnfrog -m 0644 vulnfrog-agent-linux-amd64 vulnfrog-agent-linux-arm64 SHA256SUMS /var/lib/vulnfrog/agent-bin/") < 0 {
+		t.Fatalf("missing agent-bin install step\ncalls: %+v", calls)
+	}
+	wantSums := fmt.Sprintf("%x  vulnfrog-agent-linux-amd64\n%x  vulnfrog-agent-linux-arm64\n",
+		sha256.Sum256([]byte("amd64-elf")), sha256.Sum256([]byte("arm64-elf")))
+	if got := string(runner.scpFiles["SHA256SUMS"]); got != wantSums {
+		t.Fatalf("uploaded SHA256SUMS = %q, want %q", got, wantSums)
+	}
+}
+
+func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
+	t.Run("unrecognized local keys fall through to GitHub fallback", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.LocalAgentBinaries = func() map[string]string {
+			return map[string]string{"unexpected-asset": "/nonexistent"}
+		}
+		var out, errOut bytes.Buffer
+		opts := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com"}
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		if deployFindText(runner.snapshot(), "release.sums") < 0 {
+			t.Fatalf("expected fallback to GitHub Releases when no recognized local agent assets exist")
+		}
+	})
+
+	t.Run("remote mirror failure warns without failing deploy", func(t *testing.T) {
+		runner := &failingAgentMirrorRunner{
+			mockDeployRunner: mockDeployRunner{
+				probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+			},
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		var out, errOut bytes.Buffer
+		opts := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com"}
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy failed on offline agent mirror: code=%d stderr=%s", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "warning: could not mirror agent binaries") {
+			t.Fatalf("expected non-fatal warning on stderr, got: %q", errOut.String())
+		}
+	})
+
+	t.Run("skip-agent-mirror suppresses mirror in live and dry-run", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.LocalAgentBinaries = func() map[string]string {
+			return map[string]string{"vulnfrog-agent-linux-amd64": "/tmp/should-not-upload"}
+		}
+		opts := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com", SkipAgentMirror: true}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		calls := runner.snapshot()
+		if deployFindText(calls, "release.sums") >= 0 || deployFindSCP(calls, "vulnfrog-agent-linux-amd64") >= 0 {
+			t.Fatalf("agent mirror ran despite --skip-agent-mirror")
+		}
+
+		opts.DryRun = true
+		out.Reset()
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("dry-run exit = %d", code)
+		}
+		if !strings.Contains(out.String(), "skipped (--skip-agent-mirror)") {
+			t.Fatalf("dry-run output missing skip note:\n%s", out.String())
+		}
+	})
 }

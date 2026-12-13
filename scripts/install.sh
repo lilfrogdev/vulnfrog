@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the prebuilt vulnfrog CLI from GitHub Releases.
 #
-# Usage: install.sh [--version <ver>] [--dir <dir>] [--sha256 <hex>] [--dry-run]
+# Usage: curl -fsSL https://vulnfrog.com/install.sh | sh
 set -eu
 
 REPO="lilfrogdev/vulnfrog"
@@ -11,6 +11,8 @@ VERSION="latest"
 INSTALL_DIR=""
 SHA256_EXPECTED=""
 DRY_RUN=0
+VERIFY_SIGNATURE=0
+UNINSTALL=0
 
 usage() {
 	cat <<'EOF'
@@ -25,12 +27,17 @@ Options:
                     writable, otherwise $HOME/.local/bin)
   --sha256 <hex>    Pinned SHA-256 of the binary. When set, SHA256SUMS is not
                     downloaded and the download is verified against this digest.
+  --verify-signature Require Cosign verification of SHA256SUMS (automatic when
+                    Cosign is available). Cannot be used with --sha256.
+  --uninstall       Remove the binary from the selected directory.
   --dry-run         Print resolved platform, asset, URLs, checksum and install
                     path, then exit. Makes no network calls and writes nothing.
   -h, --help        Show this help and exit.
 
 Examples:
-  install.sh
+  curl -fsSL https://vulnfrog.com/install.sh | sh
+  install.sh --verify-signature
+  install.sh --uninstall --dry-run
   install.sh --version 0.10.2
   install.sh --dir "$HOME/.local/bin"
   install.sh --sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -166,6 +173,14 @@ while [ "$#" -gt 0 ]; do
 		SHA256_EXPECTED="${1#*=}"
 		shift
 		;;
+	--verify-signature)
+		VERIFY_SIGNATURE=1
+		shift
+		;;
+	--uninstall)
+		UNINSTALL=1
+		shift
+		;;
 	--dry-run)
 		DRY_RUN=1
 		shift
@@ -194,7 +209,7 @@ VER=""
 if [ "$VERSION" = "latest" ]; then
 	VERSION_LABEL="latest"
 else
-	VER="${VERSION#v}"
+	VER="${VERSION#[vV]}"
 	case "$VER" in
 	"" | [!0-9A-Za-z]* | *[!0-9A-Za-z._-]*) die "invalid --version value: $VERSION" ;;
 	esac
@@ -202,18 +217,30 @@ else
 fi
 
 if [ -n "$SHA256_EXPECTED" ]; then
+	[ "$VERIFY_SIGNATURE" -eq 0 ] || die "--verify-signature cannot be combined with --sha256"
 	assert_digest "$SHA256_EXPECTED"
 	SHA256_EXPECTED="$(lower "$SHA256_EXPECTED")"
 fi
 
 # ------------------------------------------------------------- resolution
 
-detect_platform
-
 if [ -z "$INSTALL_DIR" ]; then
 	INSTALL_DIR="$(default_dir)"
 fi
 TARGET="${INSTALL_DIR}/${PROG}"
+if [ "$UNINSTALL" -eq 1 ]; then
+	if [ "$DRY_RUN" -eq 1 ]; then
+		printf 'vulnfrog installer dry run\n  action: uninstall\n  install dir: %s\n  install path: %s\n' "$INSTALL_DIR" "$TARGET"
+	elif [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+		rm -f "$TARGET" || die "cannot remove $TARGET (check permissions or re-run with sudo)"
+		printf 'Removed %s\n' "$TARGET"
+	else
+		printf '%s is not installed\n' "$TARGET"
+	fi
+	exit 0
+fi
+
+detect_platform
 ASSET="${PROG}-${OS}-${ARCH}"
 
 if [ "$VERSION" = "latest" ]; then
@@ -243,6 +270,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
 	if [ -n "$SHA256_EXPECTED" ]; then
 		printf '  expected sha256: %s\n' "$SHA256_EXPECTED"
 	fi
+	if [ "$VERIFY_SIGNATURE" -eq 1 ]; then
+		POLICY="required (cosign)"
+	elif [ -n "$SHA256_EXPECTED" ]; then
+		POLICY="not applicable (pinned digest)"
+	elif command -v cosign >/dev/null 2>&1; then
+		POLICY="automatic (cosign found on PATH)"
+	else
+		POLICY="skipped (cosign not on PATH; pass --verify-signature to require)"
+	fi
+	printf '  signature:       %s\n' "$POLICY"
 	printf '  downloader:      %s\n' "${DOWNLOADER:-none found}"
 	printf '  install dir:     %s\n' "$INSTALL_DIR"
 	printf '  install path:    %s\n' "$TARGET"
@@ -258,12 +295,21 @@ detect_sha_tool
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vulnfrog-install.XXXXXX")" || die "cannot create temporary directory"
 
+TMP_TARGET=""
 cleanup() {
+	if [ -n "$TMP_TARGET" ]; then
+		rm -f "$TMP_TARGET"
+	fi
 	if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
 		rm -rf "$TMP_DIR"
 	fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$VERIFY_SIGNATURE" -eq 1 ]; then
+	command -v cosign >/dev/null 2>&1 || die "--verify-signature requires cosign"
+fi
 
 printf 'Downloading vulnfrog %s (%s)\n' "$VERSION_LABEL" "$ASSET_URL"
 fetch "$ASSET_URL" "${TMP_DIR}/${ASSET}"
@@ -272,7 +318,15 @@ fetch "$ASSET_URL" "${TMP_DIR}/${ASSET}"
 if [ -n "$SHA256_EXPECTED" ]; then
 	EXPECTED="$SHA256_EXPECTED"
 else
-	fetch "$CHECKSUM_URL" "${TMP_DIR}/SHA256SUMS"
+	CHECKSUMS="${TMP_DIR}/SHA256SUMS"
+	fetch "$CHECKSUM_URL" "$CHECKSUMS"
+	if [ "$VERIFY_SIGNATURE" -eq 1 ] || command -v cosign >/dev/null 2>&1; then
+		BUNDLE="${TMP_DIR}/SHA256SUMS.sigstore.json"
+		fetch "${CHECKSUM_URL}.sigstore.json" "$BUNDLE" || die "unable to download signature bundle"
+		cosign verify-blob --bundle "$BUNDLE" \
+			--certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+			--certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$CHECKSUMS" || die "signature verification failed"
+	fi
 	EXPECTED="$(awk -v asset="$ASSET" '$2 == asset { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
 	[ -n "$EXPECTED" ] || die "no checksum entry for ${ASSET} in SHA256SUMS"
 	EXPECTED="$(lower "$EXPECTED")"
@@ -287,9 +341,11 @@ fi
 printf 'Verified SHA-256: %s\n' "$ACTUAL"
 
 mkdir -p "$INSTALL_DIR" || die "cannot create install directory: $INSTALL_DIR"
-if ! install -m 0755 "${TMP_DIR}/${ASSET}" "$TARGET" 2>/dev/null; then
+TMP_TARGET="${INSTALL_DIR}/.${PROG}.tmp.$$"
+if ! install -m 0755 "${TMP_DIR}/${ASSET}" "$TMP_TARGET" 2>/dev/null || ! mv -f "$TMP_TARGET" "$TARGET"; then
 	die "failed to install ${TARGET} (permission denied? use --dir \"\$HOME/.local/bin\" or re-run with sudo)"
 fi
+TMP_TARGET=""
 
 printf '\nInstalled vulnfrog %s -> %s\n' "$VERSION_LABEL" "$TARGET"
 

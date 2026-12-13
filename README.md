@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.16.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.17.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
@@ -17,10 +17,16 @@ FIPS 140-3 builds, with zero telemetry.
 Install the binary, prepare a deployment, and run the server:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh | sh
+curl -fsSL https://vulnfrog.com/install.sh | sh
 vulnfrog setup --mode local        # ./vulnfrog-local/server.yaml + bootstrapped SQLite
 vulnfrog serve --config ./vulnfrog-local/server.yaml
 ```
+
+For coding agents, start with [setup.md](https://vulnfrog.com/setup.md).
+Windows PowerShell (CLI only): `irm https://vulnfrog.com/install.ps1 | iex`.
+GitHub raw fallbacks: [shell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh) and [PowerShell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.ps1).
+[GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases) includes Linux
+`.deb` and `.rpm` packages and a Cosign bundle (`SHA256SUMS.sigstore.json`) for `SHA256SUMS`.
 
 For a fresh VPS, one command provisions it over SSH:
 
@@ -170,6 +176,7 @@ Demo mode is for local evaluation only; never expose it publicly.
 | Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` · `vulnfrog-agent pair --non-blocking` |
 | Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
 | MCP bridge | `vulnfrog mcp` (native stdio bridge) · `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
+| Lifecycle | `vulnfrog upgrade` · `sudo vulnfrog-agent upgrade --restart` · `sh install.sh --uninstall` · `.\install.ps1 -Uninstall` |
 
 Every read command accepts `--json`, and every fleet view accepts repeatable
 `--tag k=v` filters with AND semantics.
@@ -223,6 +230,7 @@ needed.
 
 | Guide | Contents |
 | --- | --- |
+| [docs/QUICKSTART.md](docs/QUICKSTART.md) | Five-minute setup for operators and coding agents (also at `https://vulnfrog.com/setup.md`) |
 | [docs/SETUP.md](docs/SETUP.md) | Install, local/VPS/Docker deployment, agent enrollment, tagging & upgrades |
 | [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO (Okta, Entra ID, Google, Keycloak), RBAC & workspaces |
 | [docs/DETECTION_AND_COMPLIANCE.md](docs/DETECTION_AND_COMPLIANCE.md) | Attack Paths, eBPF/ARTEX, canary traps, stale libraries, proactive CVE/KEV/EPSS, NIST 800-53, `fapolicyd`, CBOM/PQC & OSCAL/POA&M |

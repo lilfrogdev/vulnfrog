@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,15 +25,17 @@ import (
 )
 
 const (
-	deployRemoteBinary  = "/usr/local/bin/vulnfrog"
-	deployRemoteConfig  = "/etc/vulnfrog/server.yaml"
-	deployRemoteDataDir = "/var/lib/vulnfrog"
-	deployRemoteDB      = "/var/lib/vulnfrog/vulnfrog.db"
-	deployRemoteUnit    = "/etc/systemd/system/vulnfrog-server.service"
-	deployRemoteCaddy   = "/etc/vulnfrog/Caddyfile"
-	deployRemoteACMEDir = "/var/lib/vulnfrog/acme-certs"
-	deployInstallURL    = "https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh"
-	deployHealthTries   = 20
+	deployRemoteAgentBinDir   = "/var/lib/vulnfrog/agent-bin"
+	deployReleaseDownloadBase = "https://github.com/lilfrogdev/vulnfrog/releases/latest/download"
+	deployRemoteBinary        = "/usr/local/bin/vulnfrog"
+	deployRemoteConfig        = "/etc/vulnfrog/server.yaml"
+	deployRemoteDataDir       = "/var/lib/vulnfrog"
+	deployRemoteDB            = "/var/lib/vulnfrog/vulnfrog.db"
+	deployRemoteUnit          = "/etc/systemd/system/vulnfrog-server.service"
+	deployRemoteCaddy         = "/etc/vulnfrog/Caddyfile"
+	deployRemoteACMEDir       = "/var/lib/vulnfrog/acme-certs"
+	deployInstallURL          = "https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh"
+	deployHealthTries         = 20
 )
 
 var (
@@ -41,6 +44,7 @@ var (
 )
 
 type deployOptions struct {
+	SkipAgentMirror  bool
 	Target           string
 	SSHPort          int
 	SSHIdentity      string
@@ -58,13 +62,14 @@ type deployRunner interface {
 }
 
 type deployDeps struct {
-	Runner      deployRunner
-	Health      *http.Client
-	Sleep       func(time.Duration)
-	ConfigPath  string
-	SaveConfig  func(path string, cfg CLIConfig) error
-	LocalBinary func(goos, goarch string) string
-	Random      io.Reader
+	LocalAgentBinaries func() map[string]string
+	Runner             deployRunner
+	Health             *http.Client
+	Sleep              func(time.Duration)
+	ConfigPath         string
+	SaveConfig         func(path string, cfg CLIConfig) error
+	LocalBinary        func(goos, goarch string) string
+	Random             io.Reader
 }
 
 type execDeployRunner struct{}
@@ -107,13 +112,14 @@ type deployServerYAML struct {
 }
 
 type deployServerSection struct {
-	ListenAddr    string               `yaml:"listen_addr"`
-	BaseURL       string               `yaml:"base_url"`
-	DBPath        string               `yaml:"db_path"`
-	SessionSecret string               `yaml:"session_secret"`
-	CookieSecure  bool                 `yaml:"cookie_secure"`
-	LogStore      setupLogStoreSection `yaml:"log_store"`
-	TLS           *deployTLSSection    `yaml:"tls,omitempty"`
+	AgentBinaryDir string               `yaml:"agent_binary_dir,omitempty"`
+	ListenAddr     string               `yaml:"listen_addr"`
+	BaseURL        string               `yaml:"base_url"`
+	DBPath         string               `yaml:"db_path"`
+	SessionSecret  string               `yaml:"session_secret"`
+	CookieSecure   bool                 `yaml:"cookie_secure"`
+	LogStore       setupLogStoreSection `yaml:"log_store"`
+	TLS            *deployTLSSection    `yaml:"tls,omitempty"`
 }
 
 type deployTLSSection struct {
@@ -131,15 +137,118 @@ func (a *cliApp) cmdSetupDeploy(opts deployOptions, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 	deps := deployDeps{
-		Runner:      execDeployRunner{},
-		Health:      a.doctorHTTPClient(),
-		Sleep:       a.snooze,
-		ConfigPath:  configPath,
-		SaveConfig:  saveConfigFile,
-		LocalBinary: localVulnfrogBinary,
-		Random:      rand.Reader,
+		Runner:             execDeployRunner{},
+		Health:             a.doctorHTTPClient(),
+		Sleep:              a.snooze,
+		ConfigPath:         configPath,
+		SaveConfig:         saveConfigFile,
+		LocalBinary:        localVulnfrogBinary,
+		LocalAgentBinaries: localAgentBinaries,
+		Random:             rand.Reader,
 	}
 	return runDeploy(context.Background(), opts, deps, a.stdout, a.stderr)
+}
+
+const deployAgentAssets = "vulnfrog-agent-linux-amd64 vulnfrog-agent-linux-arm64"
+
+func localAgentBinaries() map[string]string {
+	files := make(map[string]string)
+	for _, name := range strings.Fields(deployAgentAssets) {
+		path := filepath.Join("bin", name)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			files[name] = path
+		}
+	}
+	return files
+}
+
+func mirrorDeployAgentBinaries(remote *deployExec, deps deployDeps, localDir string, stderr io.Writer) {
+	if deps.LocalAgentBinaries != nil {
+		filtered := filterDeployAgentBinaries(deps.LocalAgentBinaries())
+		if len(filtered) != 0 {
+			if err := uploadDeployAgents(remote, filtered, localDir); err != nil {
+				fmt.Fprintf(stderr, "warning: failed to mirror local agent binaries: %v\n", err)
+			}
+			return
+		}
+	}
+	const script = `set -eu
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+base=` + deployReleaseDownloadBase + `
+curl -fsSL --max-time 60 "$base/SHA256SUMS" -o release.sums
+for asset in ` + deployAgentAssets + `; do
+  curl -fsSL --max-time 120 "$base/$asset" -o "$asset"
+  awk -v name="$asset" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print $1 "  " name; n++} END {exit (n != 1)}' release.sums >> SHA256SUMS
+done
+if command -v sha256sum >/dev/null; then
+  sha256sum -c SHA256SUMS
+else
+  shasum -a 256 -c SHA256SUMS
+fi
+sudo install -o vulnfrog -g vulnfrog -m 0644 ` + deployAgentAssets + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
+	if _, err := remote.mustSSH("mirror agent binaries from GitHub Releases", script); err != nil {
+		fmt.Fprintf(stderr, "warning: could not mirror agent binaries from GitHub Releases (offline/airgapped?): %v\n", err)
+	}
+}
+
+func filterDeployAgentBinaries(files map[string]string) map[string]string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(files))
+	for _, name := range strings.Fields(deployAgentAssets) {
+		if path, ok := files[name]; ok && strings.TrimSpace(path) != "" {
+			out[name] = path
+		}
+	}
+	return out
+}
+
+func uploadDeployAgents(remote *deployExec, files map[string]string, localDir string) error {
+	var sums strings.Builder
+	var names []string
+	for _, name := range strings.Fields(deployAgentAssets) {
+		path, ok := files[name]
+		if !ok {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&sums, "%x  %s\n", h.Sum(nil), name)
+		names = append(names, name)
+	}
+	manifest := filepath.Join(localDir, "SHA256SUMS")
+	if err := os.WriteFile(manifest, []byte(sums.String()), 0600); err != nil {
+		return err
+	}
+	stage := "/tmp/" + filepath.Base(localDir) + "-agents"
+	if _, err := remote.mustSSH("stage agent binaries", "mkdir -m 0700 "+posixQuote(stage)); err != nil {
+		return err
+	}
+	cleanup := "rm -rf " + posixQuote(stage)
+	for _, name := range append(names, "SHA256SUMS") {
+		path := files[name]
+		if name == "SHA256SUMS" {
+			path = manifest
+		}
+		if _, err := remote.mustSCP("upload "+name, path, stage+"/"+name); err != nil {
+			remote.mustSSH("clean up agent staging directory", cleanup)
+			return err
+		}
+	}
+	script := "trap " + posixQuote(cleanup) + " EXIT && cd " + posixQuote(stage) + " && sudo install -o vulnfrog -g vulnfrog -m 0644 " + strings.Join(names, " ") + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
+	_, err := remote.mustSSH("install agent binaries", script)
+	return err
 }
 
 func localVulnfrogBinary(goos, goarch string) string {
@@ -354,12 +463,13 @@ func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, t
 
 func renderDeployServerYAML(profile deployProfile, secret string) (string, error) {
 	doc := deployServerYAML{Server: deployServerSection{
-		ListenAddr:    profile.ListenAddr,
-		BaseURL:       profile.BaseURL,
-		DBPath:        deployRemoteDB,
-		SessionSecret: secret,
-		CookieSecure:  profile.CookieSecure,
-		LogStore:      setupLogStoreSection{RetentionDays: profile.Retention},
+		ListenAddr:     profile.ListenAddr,
+		BaseURL:        profile.BaseURL,
+		DBPath:         deployRemoteDB,
+		AgentBinaryDir: deployRemoteAgentBinDir,
+		SessionSecret:  secret,
+		CookieSecure:   profile.CookieSecure,
+		LogStore:       setupLogStoreSection{RetentionDays: profile.Retention},
 	}}
 	if profile.TLSMode == "acme" {
 		doc.Server.TLS = &deployTLSSection{
@@ -538,6 +648,9 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	if deps.SaveConfig == nil {
 		deps.SaveConfig = saveConfigFile
 	}
+	if deps.LocalAgentBinaries == nil {
+		deps.LocalAgentBinaries = localAgentBinaries
+	}
 	if deps.LocalBinary == nil {
 		deps.LocalBinary = localVulnfrogBinary
 	}
@@ -652,6 +765,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	installLines := []string{
 		"(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true)",
 		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir,
+		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
 		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog",
 	}
 	if profile.TLSMode == "acme" {
@@ -707,6 +821,9 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		return 1
 	}
 
+	if !opts.SkipAgentMirror {
+		mirrorDeployAgentBinaries(remote, deps, localDir, stderr)
+	}
 	serviceCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-server && sudo systemctl restart vulnfrog-server"
 	if _, err := remote.mustSSH("enable and start vulnfrog service", serviceCmd); err != nil {
 		return failAfterInit(err)
@@ -936,6 +1053,7 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	}
 	prepare := "(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true) && " +
 		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir + " && " +
+		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir + " && " +
 		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog"
 	if profile.TLSMode == "acme" {
 		prepare += " && sudo install -d -o vulnfrog -g vulnfrog -m 0700 " + deployRemoteACMEDir
@@ -957,6 +1075,11 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 		steps = append(steps, "initialize database: skipped ("+deployRemoteDB+" already exists)")
 	} else {
 		steps = append(steps, "initialize database (idempotent; skipped when "+deployRemoteDB+" exists): "+formatDeployCommand("ssh", deploySSHArgs(opts, "sudo -u vulnfrog "+deployRemoteBinary+" server init --config "+deployRemoteConfig+" --email "+posixQuote(opts.Email))))
+	}
+	if opts.SkipAgentMirror {
+		steps = append(steps, "mirror agent binaries: skipped (--skip-agent-mirror)")
+	} else {
+		steps = append(steps, "mirror agent binaries: local builds or verified GitHub Releases into "+deployRemoteAgentBinDir+" (best effort)")
 	}
 	steps = append(steps, "enable service: "+formatDeployCommand("ssh", deploySSHArgs(opts, "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-server && sudo systemctl restart vulnfrog-server")))
 	if profile.TLSMode == "tailscale" {

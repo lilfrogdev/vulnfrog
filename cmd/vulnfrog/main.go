@@ -271,6 +271,8 @@ func (a *cliApp) run(args []string) int {
 		return runServerServe(cmdArgs, a.stdout, a.stderr)
 	case "server":
 		return runServerCommand(cmdArgs, a.stdout, a.stderr)
+	case "upgrade":
+		return a.cmdUpgrade(cmdArgs, g)
 	case "setup":
 		return a.cmdSetup(cmdArgs, g)
 	case "doctor":
@@ -393,6 +395,7 @@ Global flags:
 Commands:
   Setup
     setup         Interactive first-run setup
+    upgrade       Upgrade the vulnfrog binary from verified releases
     version       Print CLI version and build info
     login         Sign in with OAuth device flow (or --key for an API key)
     logout        Revoke tokens and clear saved credentials

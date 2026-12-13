@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -126,13 +125,6 @@ func fimMissingReason(err error) string {
 	default:
 		return "error"
 	}
-}
-
-func fimOwner(info os.FileInfo) (int, int) {
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		return int(st.Uid), int(st.Gid)
-	}
-	return 0, 0
 }
 
 // fimMode returns the full 12-bit permission and special bits as a Unix mode.

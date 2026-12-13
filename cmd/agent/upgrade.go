@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -39,6 +41,9 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	targetFlag := fs.String("target", "", "path to the agent binary to replace")
 	dryRun := fs.Bool("dry-run", false, "verify the download without replacing the target")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification")
+	verify := fs.Bool("verify-signature", false, "require Cosign verification of SHA256SUMS")
+	restart := fs.Bool("restart", false, "restart vulnfrog-agent after upgrading")
+	configPath := fs.String("config", "/etc/vulnfrog/agent.yaml", "agent configuration for server discovery")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -70,28 +75,74 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		targetPath = resolved
 	}
 
-	releaseBase := releaseBaseURL(targetVersion)
-	assetURL := resolveUpgradeAssetURL(*downloadURL, releaseBase, asset)
-	checksums := strings.TrimSpace(*checksumsURL)
-	if checksums == "" {
-		checksums = appendURLPath(checksumBaseURL(*downloadURL, releaseBase, asset), "SHA256SUMS")
-	}
-
 	expected := strings.ToLower(strings.TrimSpace(*explicitSHA))
 	if *insecure && expected == "" {
 		fmt.Fprintln(stderr, "upgrade: --insecure requires --sha256; refusing to auto-trust SHA256SUMS fetched over an unverified TLS connection")
 		return 1
 	}
 
+	if *verify && expected != "" {
+		fmt.Fprintln(stderr, "upgrade: --verify-signature cannot be combined with --sha256")
+		return 2
+	}
+	if expected != "" && !validSHA256Hex(expected) {
+		fmt.Fprintf(stderr, "upgrade: invalid SHA-256 digest %q\n", expected)
+		return 1
+	}
+	if expected == "" && strings.TrimSpace(*checksumsURL) != "" {
+		if err := validateUpgradeURL(strings.TrimSpace(*checksumsURL), false); err != nil {
+			fmt.Fprintf(stderr, "upgrade: %v\n", err)
+			return 1
+		}
+	}
 	ctx := context.Background()
 	allowPlainHTTP := expected != ""
 	client := upgradeHTTPClient(*insecure, allowPlainHTTP)
 
-	if err := validateUpgradeURL(assetURL, allowPlainHTTP); err != nil {
+	serverBase := ""
+	if strings.TrimSpace(*downloadURL) == "" && targetVersion == "latest" && !*verify {
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "config" {
+				explicit = true
+			}
+		})
+		server := strings.TrimSpace(os.Getenv("VULNFROG_SERVER_URL"))
+		if _, err := os.Stat(*configPath); explicit || err == nil {
+			cfg, err := config.LoadAgentConfig(*configPath)
+			if err != nil || *configPath == "" {
+				if explicit {
+					fmt.Fprintf(stderr, "upgrade: cannot load config %q: %v\n", *configPath, err)
+					return 1
+				}
+			} else {
+				server = strings.TrimSpace(cfg.ServerURL)
+			}
+		}
+		if server != "" && validateUpgradeURL(server, allowPlainHTTP) == nil {
+			serverBase = appendURLPath(server, "agent")
+		}
+	}
+	base := serverBase
+	if base == "" {
+		base = agentReleaseBaseURL(targetVersion)
+	}
+	assetURL := resolveUpgradeAssetURL(*downloadURL, base, asset)
+	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
+	if serverBase != "" && errors.Is(err, errUpgradeNotFound) {
+		base = agentReleaseBaseURL(targetVersion)
+		assetURL = appendURLPath(base, asset)
+		tmpPath, computed, size, err = downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
+	}
+	if err != nil {
 		fmt.Fprintf(stderr, "upgrade: %v\n", err)
 		return 1
 	}
-
+	defer os.Remove(tmpPath)
+	checksums := strings.TrimSpace(*checksumsURL)
+	if checksums == "" {
+		checksums = appendURLPath(checksumBaseURL(*downloadURL, base, asset), "SHA256SUMS")
+	}
 	if expected == "" {
 		if err := validateUpgradeURL(checksums, allowPlainHTTP); err != nil {
 			fmt.Fprintf(stderr, "upgrade: %v\n", err)
@@ -102,23 +153,16 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "upgrade: fetch checksums: %v\n", err)
 			return 1
 		}
+		if _, err := verifyUpgradeSignature(ctx, client, checksums, raw, *verify); err != nil {
+			fmt.Fprintf(stderr, "upgrade: %v\n", err)
+			return 1
+		}
 		expected, err = parseSHA256Sums(raw, asset)
 		if err != nil {
 			fmt.Fprintf(stderr, "upgrade: %v\n", err)
 			return 1
 		}
 	}
-	if !validSHA256Hex(expected) {
-		fmt.Fprintf(stderr, "upgrade: invalid SHA-256 digest %q\n", expected)
-		return 1
-	}
-
-	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
-	if err != nil {
-		fmt.Fprintf(stderr, "upgrade: %v\n", err)
-		return 1
-	}
-	defer func() { _ = os.Remove(tmpPath) }()
 
 	if !sha256Equal(expected, computed) {
 		fmt.Fprintf(stderr, "upgrade: checksum mismatch: expected %s, got %s\n", expected, computed)
@@ -142,9 +186,71 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "upgrade: replace %s: %v\n", targetPath, err)
 		return 1
 	}
+	if *restart {
+		if agentUpgradeGOOS != "linux" {
+			fmt.Fprintln(stderr, "restart skipped: systemd restart requires Linux")
+		} else if agentUpgradeRunCmd("systemctl", "is-active", "--quiet", "vulnfrog-agent") == nil {
+			if err := agentUpgradeRunCmd("systemctl", "restart", "vulnfrog-agent"); err != nil {
+				fmt.Fprintf(stderr, "upgrade: installed but restart failed: %v\n", err)
+				return 1
+			}
+		} else {
+			fmt.Fprintln(stderr, "vulnfrog-agent not restarted: not active")
+		}
+	}
 	fmt.Fprintf(stdout, "upgraded %s -> %s (%s)\n", version.Version, targetVersion, targetPath)
 	fmt.Fprintf(stdout, "verified sha256: %s\n", computed)
 	return 0
+}
+
+var agentReleaseBaseURL = releaseBaseURL
+var errUpgradeNotFound = errors.New("404 Not Found")
+var (
+	agentUpgradeLookPath = exec.LookPath
+	agentUpgradeRunCmd   = func(name string, args ...string) error { return exec.Command(name, args...).Run() }
+	agentUpgradeGOOS     = runtime.GOOS
+)
+
+func verifyUpgradeSignature(ctx context.Context, client *http.Client, source string, sums []byte, required bool) (bool, error) {
+	if !required && !strings.HasPrefix(source, "https://github.com/lilfrogdev/vulnfrog/releases/") {
+		return false, nil
+	}
+	cosign, err := agentUpgradeLookPath("cosign")
+	if err != nil {
+		if required {
+			return false, fmt.Errorf("cosign required: %w", err)
+		}
+		return false, nil
+	}
+	u, err := url.Parse(source)
+	if err != nil {
+		return false, err
+	}
+	u.Path += ".sigstore.json"
+	if u.RawPath != "" {
+		u.RawPath += ".sigstore.json"
+	}
+	bundle, err := fetchChecksums(ctx, client, u.String())
+	if err != nil {
+		return false, fmt.Errorf("fetch signature bundle: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "vulnfrog-signature-*")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "SHA256SUMS")
+	sig := file + ".sigstore.json"
+	if err := os.WriteFile(file, sums, 0600); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(sig, bundle, 0600); err != nil {
+		return false, err
+	}
+	if err := agentUpgradeRunCmd(cosign, "verify-blob", "--bundle", sig, "--certificate-identity-regexp", `^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$`, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", file); err != nil {
+		return false, fmt.Errorf("cosign verification failed: %w", err)
+	}
+	return true, nil
 }
 
 func normalizeUpgradeVersion(v string) string {
@@ -362,6 +468,9 @@ func downloadAgentBinary(ctx context.Context, client *http.Client, sourceURL, di
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		if resp.StatusCode == http.StatusNotFound {
+			return "", "", 0, fmt.Errorf("download %s: %w", sourceURL, errUpgradeNotFound)
+		}
 		return "", "", 0, fmt.Errorf("download %s: %s: %s", sourceURL, resp.Status, strings.TrimSpace(string(body)))
 	}
 

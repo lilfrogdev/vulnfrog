@@ -1,0 +1,46 @@
+name: vulnfrog-agent
+arch: ${GOARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: Vulnfrog Maintainers <maintainers@vulnfrog.com>
+description: Lightweight read-only Linux security posture and eBPF runtime agent (FIPS 140-3)
+vendor: Vulnfrog
+homepage: https://vulnfrog.com
+license: Apache-2.0
+
+contents:
+  - src: dist/vulnfrog-agent-linux-${GOARCH}
+    dst: /usr/bin/vulnfrog-agent
+    expand: true
+    file_info:
+      mode: 0755
+  - src: packaging/nfpm/vulnfrog-agent.service
+    dst: /usr/lib/systemd/system/vulnfrog-agent.service
+    file_info:
+      mode: 0644
+  - src: vulnfrog.example.yaml
+    dst: /etc/vulnfrog/agent.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0600
+      owner: root
+      group: root
+  - src: deploy/systemd/vulnfrog-agent-ebpf.conf
+    dst: /usr/share/vulnfrog-agent/vulnfrog-agent-ebpf.conf
+    file_info:
+      mode: 0644
+  - dst: /etc/vulnfrog
+    type: dir
+    file_info:
+      mode: 0750
+  - dst: /var/lib/vulnfrog-agent
+    type: dir
+    file_info:
+      mode: 0750
+
+scripts:
+  postinstall: packaging/nfpm/scripts/agent-postinstall.sh
+  preremove: packaging/nfpm/scripts/agent-preremove.sh
+  postremove: packaging/nfpm/scripts/agent-postremove.sh

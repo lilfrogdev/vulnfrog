@@ -39,11 +39,13 @@ jobs:
             exit 1
           fi
 
-      - name: Vet (linux/amd64, linux/arm64, darwin/arm64)
+      - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=linux GOARCH=arm64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./cmd/vulnfrog/...
+          GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
 
       - name: Test (pure-Go FIPS 140-3)
         run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
@@ -70,6 +72,43 @@ jobs:
 
       - name: Build native and Linux binaries with checksums
         run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
+
+      - name: Validate packaging (.deb/.rpm via nfpm) and shell syntax
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          for script in packaging/nfpm/scripts/*.sh; do
+            sh -n "$script"
+          done
+          mkdir -p dist
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp" dist' EXIT
+          (
+            cd "$tmp"
+            curl -fsSL --retry 3 -o nfpm.tar.gz https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz
+            echo '494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz' | sha256sum -c -
+            tar -xzf nfpm.tar.gz nfpm
+          )
+          NFPM="$tmp/nfpm"
+          cp bin/vulnfrog*-linux-* dist/
+          export VERSION=0.17.0
+          for arch in amd64 arm64; do
+            for pkg in deb rpm; do
+              for name in vulnfrog vulnfrog-agent; do
+                output="dist/${name}_${VERSION}_linux_${arch}.${pkg}"
+                GOARCH="$arch" "$NFPM" package -p "$pkg" -f "packaging/nfpm/$name.yaml" -t "$output"
+                test -s "$output"
+              done
+            done
+          done
+
+      - name: Build Windows CLI (amd64 & arm64)
+        run: |
+          set -euo pipefail
+          trap 'rm -f /tmp/vulnfrog-windows-{amd64,arm64}.exe' EXIT
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOFIPS140=v1.0.0 GOOS=windows GOARCH="$arch" go build -o "/tmp/vulnfrog-windows-$arch.exe" ./cmd/vulnfrog
+          done
 
       - name: End-to-end CLI smoke suite
         run: ./scripts/smoke-cli.sh

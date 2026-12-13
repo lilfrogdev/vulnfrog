@@ -3,6 +3,14 @@
 Install Vulnfrog, deploy the server, enroll Linux hosts, and connect your CLI and
 AI agents. For the condensed version, see the [README](../README.md).
 
+## Five-minute setup for operators and coding agents
+
+1. Install the CLI on macOS or Linux with `curl -fsSL https://vulnfrog.com/install.sh | sh` or on Windows with `irm https://vulnfrog.com/install.ps1 | iex`. For native Linux packages, see [Install the binaries](#install-the-binaries).
+2. Point your domain at the VPS, then run `vulnfrog setup --deploy user@vps --tls acme --base-url https://vulnfrog.example.com` with your SSH target and URL. Alternatively, run `vulnfrog setup --mode local`, `--mode remote`, or `--mode docker` and follow the printed steps. For [Docker Compose](#docker-compose-recommended-server-deployment), configure the session secret before starting the server.
+3. Run `vulnfrog login https://vulnfrog.example.com`, complete device authorization, then run `vulnfrog mcp-config --write --client claude` and `vulnfrog doctor`. Use `claude` for Claude Code, `codex` for Codex, `antigravity` for Antigravity, `opencode` for OpenCode, `pi` for Pi or `t3-code` for T3 Code.
+4. Run `vulnfrog enroll command` on the workstation. For pairing without a shared enrollment secret, run `curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --pair` on the Linux host, using **your server**, not vulnfrog.com. Check the host and code before running `vulnfrog enroll approve PAIR-XXXX` on the workstation.
+5. See [signature verification](#cosign-signature-verification) before installing release assets and [upgrades and removal](#agent-upgrades-and-version-drift) for maintenance.
+
 ## Contents
 
 - [Architecture and topology](#architecture-and-topology)
@@ -63,9 +71,11 @@ the server never opens a connection to a monitored host. See
 ### `install.sh` (macOS / Linux)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh | sh
+curl -fsSL https://vulnfrog.com/install.sh | sh
 vulnfrog version
 ```
+
+GitHub fallback: `curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh | sh`.
 
 `scripts/install.sh` downloads the release binary for your OS and architecture and
 verifies it against the release `SHA256SUMS` before installing to `/usr/local/bin`
@@ -75,9 +85,48 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.12.1` | Install a specific release (default: latest stable) |
+| `--version v0.17.0` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
+| `--verify-signature` | Verify the signature on `SHA256SUMS` with Cosign |
+| `--uninstall` | Remove the installed binary |
+
+### Windows CLI (`install.ps1`)
+
+`irm https://vulnfrog.com/install.ps1 | iex` installs the CLI only. The release
+binaries are `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`.
+To pass flags or use the GitHub fallback, download the script first:
+
+```powershell
+irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version v0.17.0 -Dir "$HOME\bin" -VerifySignature -DryRun
+```
+
+Remove `-DryRun` to install. Use `-NoPath` to leave PATH unchanged or `-Uninstall` to remove the CLI.
+
+### Native `.deb` and `.rpm` packages
+
+Download the packages you need from [GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases).
+Choose the command for your distribution. Replace `amd64` with `arm64` on ARM64.
+The packages install `/usr/bin/vulnfrog` and `/usr/bin/vulnfrog-agent` independently.
+
+```bash
+sudo dpkg -i vulnfrog_0.17.0_linux_amd64.deb vulnfrog-agent_0.17.0_linux_amd64.deb
+sudo rpm -Uvh vulnfrog_0.17.0_linux_amd64.rpm vulnfrog-agent_0.17.0_linux_amd64.rpm
+```
+
+### Cosign signature verification
+
+Download the binary, `SHA256SUMS` and its bundle from the same release. Verify the
+signer first, then check the downloaded binary under its original filename:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
 
 ### Verify supply-chain provenance
 
@@ -128,6 +177,7 @@ make demo          # seeded demo fleet at http://localhost:8080
 | --- | --- |
 | `make build` | `bin/vulnfrog` and `bin/vulnfrog-agent` for the current platform, built with `CGO_ENABLED=0 GOFIPS140=v1.0.0` and `FIPSBuild=true` |
 | `make build-linux` | `linux/amd64` and `linux/arm64` builds of both binaries plus `bin/SHA256SUMS` covering all four files, with the same unified FIPS 140-3 defaults |
+| `make build-windows` | Windows CLI binaries for amd64 and arm64 |
 | `make test` | `go vet` and Go tests |
 | `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`server`, host tags, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
 | `make demo` | Builds both binaries and runs `vulnfrog serve --demo` with demo data |
@@ -196,6 +246,7 @@ server, and starts the service. `--tls acme` includes the
 | `--mode remote` | Generates a self-contained remote VPS deploy bundle (`server.yaml`, compose, systemd unit, `Caddyfile`, `.env`) |
 | `--mode docker` | Renders `server.yaml` and compose/env for the container image |
 | `--deploy user@host` | Provisions a remote VPS over SSH from a validated target and ordered deploy plan |
+| `--skip-agent-mirror` | Skip populating `/var/lib/vulnfrog/agent-bin` during `--deploy` (the directory and `agent_binary_dir` config are still created) |
 | `--ssh-port <n>` | SSH port for `--deploy` (default `22`) |
 | `--ssh-identity <path>` | SSH private key for `--deploy` |
 | `--tls acme\|tailscale\|caddy\|none` | TLS strategy for `--deploy`: built-in ACME, Tailscale Serve, an installed `/etc/vulnfrog/Caddyfile` on a loopback-bound server, or HTTP behind your own proxy |
@@ -377,6 +428,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | Command | What it does |
 | --- | --- |
 | `vulnfrog serve [--config server.yaml] [--demo]` | Run the Vulnfrog Server (REST, MCP, OAuth 2.1, `/install.sh`, declarative reconciliation) |
+| `vulnfrog upgrade [--version latest\|vX.Y.Z] [--verify-signature] [--restart] [--dry-run] [--json]` | Preview or apply a CLI/server upgrade |
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |
 | `vulnfrog version` | Print version, commit, build date, and `fips=true` for FIPS 140-3 builds |
@@ -675,6 +727,27 @@ same capability through `list_hosts`, `list_findings`, `get_fleet_overview`,
 
 ## Agent upgrades and version drift
 
+For script installs, preview the CLI upgrade before applying it:
+
+```bash
+vulnfrog upgrade --version latest --dry-run --json
+vulnfrog upgrade --version v0.17.0 --verify-signature
+sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
+```
+
+Use `--restart` when upgrading a running service. For package installs, use your
+package manager for upgrades and removal. For script installs, run `sh install.sh --uninstall`
+with the public CLI installer or `.\install.ps1 -Uninstall` on Windows. For the Linux
+agent, use the installer from **your server** instead:
+
+```bash
+curl -fsSL https://vulnfrog.example.com/install.sh -o agent-install.sh
+sudo sh agent-install.sh --upgrade
+```
+
+To remove the agent instead, run `sudo sh agent-install.sh --uninstall`. Add
+`--purge` only if you also want to delete local configuration and state.
+
 `vulnfrog status` compares every host's reported `agent_version` with the server
 version and prints a `Version Drift` line when they differ. Use
 `vulnfrog hosts --filter drift` (or `--json`) to list only drifted hosts, then
@@ -682,7 +755,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.12.1 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.17.0 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 sudo vulnfrog-agent upgrade --download-url http://mirror.internal/vulnfrog-agent \

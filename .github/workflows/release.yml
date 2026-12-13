@@ -32,11 +32,13 @@ jobs:
             exit 1
           fi
 
-      - name: Vet (linux/amd64, linux/arm64, darwin/arm64)
+      - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=linux GOARCH=arm64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./cmd/vulnfrog/...
+          GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
 
       - name: Test (pure-Go FIPS 140-3)
         run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
@@ -92,12 +94,59 @@ jobs:
             GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" \
               -o "dist/vulnfrog-agent-${os}-${arch}" ./cmd/agent
           done
+          for arch in amd64 arm64; do
+            GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" \
+              -o "dist/vulnfrog-windows-${arch}.exe" ./cmd/vulnfrog
+          done
+
+      - name: Build .deb and .rpm packages (nfpm)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          (
+            cd "$tmp"
+            curl -fsSL --retry 3 -o nfpm.tar.gz https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz
+            echo '494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz' | sha256sum -c -
+            tar -xzf nfpm.tar.gz nfpm
+          )
+          NFPM="$tmp/nfpm"
+          export VERSION="${GITHUB_REF_NAME#v}"
+          for arch in amd64 arm64; do
+            for pkg in deb rpm; do
+              for name in vulnfrog vulnfrog-agent; do
+                output="dist/${name}_${VERSION}_linux_${arch}.${pkg}"
+                GOARCH="$arch" "$NFPM" package -p "$pkg" -f "packaging/nfpm/$name.yaml" -t "$output"
+                test -s "$output"
+              done
+            done
+          done
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
           (cd dist && sha256sum \
             vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 \
             vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64 \
             vulnfrog-darwin-amd64 vulnfrog-agent-darwin-amd64 \
-            vulnfrog-darwin-arm64 vulnfrog-agent-darwin-arm64 > SHA256SUMS)
+            vulnfrog-darwin-arm64 vulnfrog-agent-darwin-arm64 \
+            vulnfrog-windows-amd64.exe vulnfrog-windows-arm64.exe \
+            "vulnfrog_${VERSION}_linux_amd64.deb" "vulnfrog_${VERSION}_linux_arm64.deb" \
+            "vulnfrog_${VERSION}_linux_amd64.rpm" "vulnfrog_${VERSION}_linux_arm64.rpm" \
+            "vulnfrog-agent_${VERSION}_linux_amd64.deb" "vulnfrog-agent_${VERSION}_linux_arm64.deb" \
+            "vulnfrog-agent_${VERSION}_linux_amd64.rpm" "vulnfrog-agent_${VERSION}_linux_arm64.rpm" > SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify SHA256SUMS
+        run: |
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          cosign verify-blob --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            dist/SHA256SUMS
 
       - name: Attest binary build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0

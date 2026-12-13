@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -369,13 +368,6 @@ func parseJournaldStream(data []byte, afterCursor string, limit int, now func() 
 		}
 	}
 	return events, cursor
-}
-
-func fileInode(info os.FileInfo) uint64 {
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		return uint64(st.Ino)
-	}
-	return 0
 }
 
 type syslogFields struct {

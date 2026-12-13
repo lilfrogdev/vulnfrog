@@ -64,6 +64,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	sshPort := p.fs.Int("ssh-port", 22, "SSH port for --deploy")
 	sshIdentity := p.fs.String("ssh-identity", "", "SSH private key identity file for --deploy")
 	tlsMode := p.fs.String("tls", "", "TLS mode for --deploy: acme, tailscale, caddy, or none")
+	skipAgentMirror := p.fs.Bool("skip-agent-mirror", false, "with --deploy, skip populating /var/lib/vulnfrog/agent-bin on the remote host")
 	dryRun := p.fs.Bool("dry-run", false, "with --deploy, print the execution plan without running it")
 	pos, code, ok := p.parse(args)
 	if !ok {
@@ -104,8 +105,8 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		return a.usagef("invalid --tls %q (use acme, tailscale, caddy, or none)", *tlsMode)
 	}
 	if deployTarget == "" {
-		if *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 {
-			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, or --tls")
+		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 {
+			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, or --skip-agent-mirror")
 		}
 	} else {
 		if opts.Mode != "" {
@@ -113,6 +114,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		}
 		deployOpts := deployOptions{
 			Target:           deployTarget,
+			SkipAgentMirror:  *skipAgentMirror,
 			SSHPort:          *sshPort,
 			SSHIdentity:      strings.TrimSpace(*sshIdentity),
 			TLS:              normalizedTLS,

@@ -206,3 +206,64 @@ func TestInstallScriptSelfHostedAndUpgradePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallScriptLifecycleFlagsAndCosign(t *testing.T) {
+	server := NewServer(Options{
+		BaseURL:          "https://hub.example.com/",
+		DisableRateLimit: true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/install.sh")
+	if err != nil {
+		t.Fatalf("install request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read install script: %v", err)
+	}
+	script := string(body)
+
+	for _, want := range []string{
+		"--upgrade",
+		"--version",
+		"--download-url",
+		"--uninstall",
+		"--purge",
+		"--verify-signature",
+		`STAGE_BIN="${BIN}.tmp.$$"`,
+		`mv -f "$STAGE_BIN" "$BIN"`,
+		`elif [ -f "$SENSORS_UNIT" ]; then`,
+		`systemctl is-active --quiet vulnfrog-agent`,
+		`systemctl restart vulnfrog-agent`,
+		`cosign verify-blob --bundle "$BUNDLE_TMP"`,
+		`https://token.actions.githubusercontent.com`,
+		`^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("install script missing %q", want)
+		}
+	}
+
+	if _, err := os.Stat("/bin/sh"); err == nil {
+		scriptPath := filepath.Join(t.TempDir(), "install.sh")
+		if err := os.WriteFile(scriptPath, body, 0o700); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		out, err := exec.Command("/bin/sh", scriptPath, "--help").CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh --help failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "--uninstall") || !strings.Contains(string(out), "--verify-signature") {
+			t.Fatalf("install.sh --help missing lifecycle flags:\n%s", out)
+		}
+		if out, err := exec.Command("/bin/sh", scriptPath, "--purge").CombinedOutput(); err == nil {
+			t.Fatalf("--purge without --uninstall should fail, got: %s", out)
+		}
+		if out, err := exec.Command("/bin/sh", scriptPath, "--verify-signature", "--skip-checksum").CombinedOutput(); err == nil {
+			t.Fatalf("--verify-signature with --skip-checksum should fail, got: %s", out)
+		}
+	}
+}

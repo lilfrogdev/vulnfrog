@@ -17,6 +17,7 @@ var completionCommands = []completionItem{
 	{"setup", "Generate a local, remote, or Docker deployment"},
 	{"doctor", "Diagnose the CLI, server, auth, and fleet"},
 	{"completion", "Print shell completion for bash, zsh, or fish"},
+	{"upgrade", "Upgrade the vulnfrog binary from verified releases"},
 	{"version", "Print CLI version and build info"},
 	{"login", "Sign in with OAuth device flow or an API key"},
 	{"logout", "Revoke tokens and clear saved credentials"},

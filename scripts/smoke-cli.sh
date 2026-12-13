@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.16.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.17.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -99,7 +99,7 @@ AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-EXPECTED_VERSION="${VERSION:-0.16.0}"
+EXPECTED_VERSION="${VERSION:-0.17.0}"
 env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &
@@ -279,6 +279,7 @@ OIDC_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oi
 CLI_VERSION_OUT="$("$CLI_BIN" version 2>&1)" || fail "vulnfrog version failed"
 printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips=${EXPECT_FIPS}" || fail "vulnfrog version does not report fips=${EXPECT_FIPS}"
 CLI_VERSION="$(printf '%s\n' "${CLI_VERSION_OUT}" | awk 'NR==1{print $2}')"
+[ "${CLI_VERSION}" = "${EXPECTED_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != expected ${EXPECTED_VERSION}"
 [ "${CLI_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != server discovery version ${ROOT_VERSION}"
 SERVER_VERSION_OUT="$("$CLI_BIN" server version 2>&1)" || fail "vulnfrog server version failed"
 SERVER_VERSION="$(printf '%s\n' "${SERVER_VERSION_OUT}" | awk 'NR==1{print $2}')"
@@ -634,6 +635,14 @@ done
 # --- v0.10.2 installer dry-run (no network, prints the release asset URL) --------------------
 INSTALLER_OUT="$("$ROOT/scripts/install.sh" --dry-run 2>&1)" || fail "scripts/install.sh --dry-run failed"
 printf '%s\n' "${INSTALLER_OUT}" | grep -q 'vulnfrog-' || fail "install.sh --dry-run did not print a vulnfrog- asset URL"
+
+UPGRADE_HELP="$("$CLI_BIN" upgrade --help 2>&1)" || fail "vulnfrog upgrade --help failed"
+for flag in version verify-signature dry-run; do
+    grep -Eq -- "-${flag}([ =]|$)" <<< "$UPGRADE_HELP" || fail "vulnfrog upgrade --help missing -${flag}"
+done
+
+UNINSTALL_OUT="$("$ROOT/scripts/install.sh" --uninstall --dry-run 2>&1)" || fail "scripts/install.sh --uninstall --dry-run failed"
+grep -q '/vulnfrog$' <<< "$UNINSTALL_OUT" || fail "uninstall dry-run did not print the vulnfrog path"
 
 "$CLI_BIN" report --out "${WORK_DIR}/report.html" >/dev/null || fail "vulnfrog report failed"
 python3 - "${WORK_DIR}/report.html" <<'PY' || fail "HTML report invalid"

@@ -6,7 +6,7 @@ PKG       := github.com/lilfrogdev/vulnfrog
 CLI_CMD   ?= ./cmd/vulnfrog
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.16.0})
+VERSION    ?= $(shell v=$$(git diff --quiet HEAD 2>/dev/null && git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.17.0})
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -21,7 +21,7 @@ LDFLAGS := -s -w \
 
 GO_BUILD := CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)"
 
-.PHONY: all build build-go build-linux test test-cli demo demo-start demo-stop clean
+.PHONY: all build build-go build-linux build-windows test test-cli demo demo-start demo-stop clean
 
 all: build
 
@@ -39,6 +39,11 @@ build-linux:
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-linux-arm64 $(CLI_CMD)
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-agent-linux-arm64 $(AGENT_CMD)
 	cd $(BIN_DIR) && (sha256sum vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64 2>/dev/null || shasum -a 256 vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64) > SHA256SUMS
+
+build-windows:
+	@mkdir -p $(BIN_DIR)
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-windows-amd64.exe $(CLI_CMD)
+	GOOS=windows GOARCH=arm64 CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/vulnfrog-windows-arm64.exe $(CLI_CMD)
 
 test:
 	$(GO) vet ./...

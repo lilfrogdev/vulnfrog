@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -515,4 +516,243 @@ func TestFetchChecksumsRejectsNonLoopbackPlaintextHTTP(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "plaintext http") {
 		t.Fatalf("error = %v, want plaintext http rejection", err)
 	}
+}
+
+func stubAgentUpgradeHooks(t *testing.T) {
+	t.Helper()
+	origRelease := agentReleaseBaseURL
+	origLookPath := agentUpgradeLookPath
+	origRunCmd := agentUpgradeRunCmd
+	origGOOS := agentUpgradeGOOS
+	t.Cleanup(func() {
+		agentReleaseBaseURL = origRelease
+		agentUpgradeLookPath = origLookPath
+		agentUpgradeRunCmd = origRunCmd
+		agentUpgradeGOOS = origGOOS
+	})
+}
+
+func TestUpgradeSelfHostedPrimaryAnd404Fallback(t *testing.T) {
+	stubAgentUpgradeHooks(t)
+	asset := upgradeAssetName()
+	selfBin := testAgentBinary(t)
+	fallbackBin := append(testAgentBinary(t), 0x42)
+
+	t.Run("uses server /agent/ when populated", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/agent/"+asset, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(selfBin)
+		})
+		mux.HandleFunc("/agent/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(upgradeTestSums(asset, selfBin))
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: "+srv.URL+"\n"), 0o600); err != nil {
+			t.Fatalf("write agent.yaml: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		agentReleaseBaseURL = func(string) string {
+			t.Fatal("should not fall back to GitHub when /agent/ succeeds")
+			return ""
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--config", cfgPath, "--target", target}, &stdout, &stderr); code != 0 {
+			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+		}
+		got, _ := os.ReadFile(target)
+		if !bytes.Equal(got, selfBin) {
+			t.Fatalf("target did not match self-hosted binary")
+		}
+	})
+
+	t.Run("falls back to release base on /agent/ 404", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(srv.Close)
+		fallbackSrv := newUpgradeTestServer(t, asset, fallbackBin, upgradeTestSums(asset, fallbackBin))
+		agentReleaseBaseURL = func(string) string { return fallbackSrv.URL }
+
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: "+srv.URL+"\n"), 0o600); err != nil {
+			t.Fatalf("write agent.yaml: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--config", cfgPath, "--target", target}, &stdout, &stderr); code != 0 {
+			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+		}
+		got, _ := os.ReadFile(target)
+		if !bytes.Equal(got, fallbackBin) {
+			t.Fatalf("target did not match fallback binary")
+		}
+	})
+
+	t.Run("fails closed when /agent/ binary succeeds without SHA256SUMS", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/agent/"+asset, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(selfBin)
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		fallbackSrv := newUpgradeTestServer(t, asset, fallbackBin, upgradeTestSums(asset, fallbackBin))
+		agentReleaseBaseURL = func(string) string { return fallbackSrv.URL }
+
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: "+srv.URL+"\n"), 0o600); err != nil {
+			t.Fatalf("write agent.yaml: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--config", cfgPath, "--target", target}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected fail-closed error when self-hosted SHA256SUMS is missing")
+		}
+		got, _ := os.ReadFile(target)
+		if string(got) != "old" {
+			t.Fatalf("target was modified on missing self-hosted SHA256SUMS: %q", got)
+		}
+	})
+
+	t.Run("fails closed when /agent/ SHA256SUMS mismatches binary", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/agent/"+asset, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(selfBin)
+		})
+		mux.HandleFunc("/agent/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(upgradeTestSums(asset, []byte("different-bytes")))
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: "+srv.URL+"\n"), 0o600); err != nil {
+			t.Fatalf("write agent.yaml: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--config", cfgPath, "--target", target}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected checksum mismatch failure")
+		}
+		got, _ := os.ReadFile(target)
+		if string(got) != "old" {
+			t.Fatalf("target modified on self-hosted checksum mismatch: %q", got)
+		}
+	})
+}
+
+func TestUpgradeCosignAndRestart(t *testing.T) {
+	stubAgentUpgradeHooks(t)
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(binary)
+	})
+	mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(upgradeTestSums(asset, binary))
+	})
+	mux.HandleFunc("/SHA256SUMS.sigstore.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"bundle":true}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	t.Run("verify-signature missing cosign fails closed", func(t *testing.T) {
+		agentUpgradeLookPath = func(string) (string, error) { return "", errors.New("not found") }
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--verify-signature"}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected failure when cosign is missing")
+		}
+	})
+
+	t.Run("verify-signature and restart run expected commands", func(t *testing.T) {
+		agentUpgradeGOOS = "linux"
+		var cmds []string
+		agentUpgradeLookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
+		agentUpgradeRunCmd = func(name string, args ...string) error {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			return nil
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--verify-signature", "--restart"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+		}
+		if len(cmds) != 3 || !strings.Contains(cmds[0], "verify-blob") || cmds[1] != "systemctl is-active --quiet vulnfrog-agent" || cmds[2] != "systemctl restart vulnfrog-agent" {
+			t.Fatalf("unexpected commands: %v", cmds)
+		}
+	})
+
+	t.Run("restart skips gracefully on non-linux", func(t *testing.T) {
+		agentUpgradeGOOS = "darwin"
+		agentUpgradeRunCmd = func(name string, args ...string) error {
+			t.Fatalf("unexpected restart command on darwin: %s %v", name, args)
+			return nil
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--restart"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "restart skipped") {
+			t.Fatalf("expected restart skipped notice, got: %q", stderr.String())
+		}
+	})
+
+	t.Run("rejects plaintext non-loopback --checksums-url before downloading binary", func(t *testing.T) {
+		var binaryHits int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&binaryHits, 1)
+			_, _ = w.Write(binary)
+		})
+		hitSrv := httptest.NewServer(mux)
+		t.Cleanup(hitSrv.Close)
+
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--download-url", hitSrv.URL, "--checksums-url", "http://evil.example/SHA256SUMS", "--target", target}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected rejection for plaintext non-loopback --checksums-url")
+		}
+		if atomic.LoadInt32(&binaryHits) != 0 {
+			t.Fatalf("downloaded binary %d times before rejecting invalid --checksums-url", binaryHits)
+		}
+	})
+
+	t.Run("dry-run skips restart", func(t *testing.T) {
+		agentUpgradeRunCmd = func(name string, args ...string) error {
+			t.Fatalf("unexpected command during dry-run: %s %v", name, args)
+			return nil
+		}
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--restart", "--dry-run"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("dry-run = %d, stderr: %s", code, stderr.String())
+		}
+	})
 }
