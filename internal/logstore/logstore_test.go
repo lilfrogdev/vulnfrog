@@ -1516,6 +1516,42 @@ func TestParquetCompactPartitionAndWorkspace(t *testing.T) {
 	if stale != 0 {
 		t.Fatalf("metaCache retained %d compacted paths", stale)
 	}
+
+	// Simulate an interrupted compaction leaving both output and a source file behind alongside .compact-*.json.
+	dupSrc := filepath.Join(partDir, "0000000000000000001-leftover.parquet")
+	compactedData, err := os.ReadFile(after[0])
+	if err != nil {
+		t.Fatalf("read compacted file: %v", err)
+	}
+	if err := os.WriteFile(dupSrc, compactedData, 0o600); err != nil {
+		t.Fatalf("write simulated leftover source: %v", err)
+	}
+	journalPath := filepath.Join(partDir, ".compact-deadbeef.json")
+	if err := writeCompactionRecord(partDir, journalPath, compactionRecord{
+		Output:  filepath.Base(after[0]),
+		Sources: []string{filepath.Base(dupSrc)},
+	}); err != nil {
+		t.Fatalf("write compaction journal: %v", err)
+	}
+	st.invalidateStats("ws_cmp")
+	if live := mustQuery(t, st, "ws_cmp", models.LogQuery{Limit: 50}); live.Total != 20 || len(live.Events) != 20 {
+		t.Fatalf("live query with pending compaction journal = total:%d len:%d, want 20/20", live.Total, len(live.Events))
+	}
+	reopened, err := NewParquetStore(st.baseDir)
+	if err != nil {
+		t.Fatalf("reopen ParquetStore: %v", err)
+	}
+	defer reopened.Close()
+	if _, err := os.Stat(dupSrc); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected startup recovery to delete leftover source, stat err=%v", err)
+	}
+	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected startup recovery to delete completed journal, stat err=%v", err)
+	}
+	recovered := mustQuery(t, reopened, "ws_cmp", models.LogQuery{Limit: 50})
+	if recovered.Total != 20 || len(recovered.Events) != 20 {
+		t.Fatalf("recovered query = total:%d len:%d, want 20/20", recovered.Total, len(recovered.Events))
+	}
 }
 
 func TestParquetConcurrentAppendQueryCompactPrune(t *testing.T) {

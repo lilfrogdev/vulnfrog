@@ -142,9 +142,13 @@ func CollectContainerPackages(ctx context.Context, docker models.DockerPosture, 
 			continue
 		}
 		running++
-		dedupeKey := ctr.ImageID
-		if dedupeKey == "" && strings.Contains(ctr.Image, "@sha256:") {
-			dedupeKey = ctr.Image
+		// Deduplicate by ImageID only when the container rootfs is read-only and package DBs are not bind-mounted.
+		dedupeKey := ""
+		if ctr.ReadOnlyRootfs && !containerMountsPackageDB(ctr.Mounts) {
+			dedupeKey = ctr.ImageID
+			if dedupeKey == "" && strings.Contains(ctr.Image, "@sha256:") {
+				dedupeKey = ctr.Image
+			}
 		}
 		var r *result
 		if dedupeKey != "" {
@@ -229,6 +233,15 @@ func CollectContainerPackages(ctx context.Context, docker models.DockerPosture, 
 			fmt.Errorf("container package scan incomplete: %d read failure(s), %d of %d container(s) checked", failures, checked-canceled, running))
 	}
 	return packages, nil
+}
+
+func containerMountsPackageDB(mounts []string) bool {
+	for _, m := range mounts {
+		if strings.Contains(m, "/var/lib/dpkg") || strings.Contains(m, "/lib/apk") {
+			return true
+		}
+	}
+	return false
 }
 
 var errContainerFileNotFound = errors.New("container file not found")

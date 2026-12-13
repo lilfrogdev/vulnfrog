@@ -105,6 +105,7 @@ func NewParquetStore(baseDir string) (*ParquetStore, error) {
 		return nil, fmt.Errorf("logstore: create base directory: %w", err)
 	}
 	sweepStaleTempFiles(baseDir, time.Now().UTC().Add(-time.Hour))
+	recoverAllCompactions(baseDir)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ParquetStore{baseDir: baseDir, wsLocks: make(map[string]*sync.RWMutex), closeCtx: ctx, cancel: cancel, compactSem: make(chan struct{}, 1),
 		statsCache:  make(map[string]models.LogStoreStats),
@@ -1356,8 +1357,15 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, paths []s
 		h.Write([]byte(n))
 		h.Write([]byte{0})
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%019d-cmp-%s.parquet", meta.maxTS, hex.EncodeToString(h.Sum(nil))[:8]))
+	tag := hex.EncodeToString(h.Sum(nil))[:8]
+	outBase := fmt.Sprintf("%019d-cmp-%s.parquet", meta.maxTS, tag)
+	path := filepath.Join(dir, outBase)
+	journalPath := filepath.Join(dir, ".compact-"+tag+".json")
+	if err := writeCompactionRecord(dir, journalPath, compactionRecord{Output: outBase, Sources: names}); err != nil {
+		return 0, err
+	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
+		_ = os.Remove(journalPath)
 		return 0, err
 	}
 	s.invalidateStats(ws)
@@ -1367,14 +1375,118 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, paths []s
 	removed := 0
 	var removeErr error
 	for _, f := range files {
-		if err := os.Remove(f.path); err != nil {
+		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			removeErr = errors.Join(removeErr, err)
 			continue
 		}
 		s.evictPathMeta(f.path)
 		removed++
 	}
+	if removeErr == nil {
+		_ = os.Remove(journalPath)
+	}
 	return removed, removeErr
+}
+
+type compactionRecord struct {
+	Output  string   `json:"output"`
+	Sources []string `json:"sources"`
+}
+
+func writeCompactionRecord(dir, dst string, rec compactionRecord) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-compact-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func recoverAllCompactions(baseDir string) {
+	wsEntries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return
+	}
+	for _, ws := range wsEntries {
+		if !ws.IsDir() || strings.HasPrefix(ws.Name(), ".") {
+			continue
+		}
+		wsDir := filepath.Join(baseDir, ws.Name())
+		parts, err := os.ReadDir(wsDir)
+		if err != nil {
+			continue
+		}
+		for _, part := range parts {
+			if !part.IsDir() || !strings.HasPrefix(part.Name(), "dt=") {
+				continue
+			}
+			recoverPartitionCompactions(filepath.Join(wsDir, part.Name()))
+		}
+	}
+}
+
+func recoverPartitionCompactions(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	present := make(map[string]struct{}, len(entries))
+	var journals []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".compact-") && strings.HasSuffix(name, ".json") {
+			journals = append(journals, name)
+		} else if !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".parquet") {
+			present[name] = struct{}{}
+		}
+	}
+	for _, jname := range journals {
+		jpath := filepath.Join(dir, jname)
+		raw, err := os.ReadFile(jpath)
+		if err != nil {
+			continue
+		}
+		var rec compactionRecord
+		if err := json.Unmarshal(raw, &rec); err != nil || rec.Output == "" {
+			_ = os.Remove(jpath)
+			continue
+		}
+		if _, ok := present[rec.Output]; !ok {
+			_ = os.Remove(jpath)
+			continue
+		}
+		allRemoved := true
+		for _, src := range rec.Sources {
+			if _, exists := present[src]; exists {
+				if err := os.Remove(filepath.Join(dir, src)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					allRemoved = false
+				}
+			}
+		}
+		if allRemoved {
+			_ = os.Remove(jpath)
+		}
+	}
 }
 
 func (s *ParquetStore) Close() error {
@@ -1419,12 +1531,45 @@ func partitionFiles(dir string) ([]string, error) {
 		}
 		return nil, fmt.Errorf("logstore: list partition files: %w", err)
 	}
-	files := make([]string, 0, len(entries))
+	present := make(map[string]struct{}, len(entries))
+	var journals []string
 	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".parquet") {
+		if entry.IsDir() {
 			continue
 		}
-		files = append(files, filepath.Join(dir, entry.Name()))
+		name := entry.Name()
+		if strings.HasPrefix(name, ".compact-") && strings.HasSuffix(name, ".json") {
+			journals = append(journals, name)
+			continue
+		}
+		if !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".parquet") {
+			present[name] = struct{}{}
+		}
+	}
+	// Exclude superseded source files whenever a committed compaction journal is present.
+	superseded := make(map[string]struct{})
+	for _, jname := range journals {
+		raw, err := os.ReadFile(filepath.Join(dir, jname))
+		if err != nil {
+			continue
+		}
+		var rec compactionRecord
+		if err := json.Unmarshal(raw, &rec); err != nil || rec.Output == "" {
+			continue
+		}
+		if _, ok := present[rec.Output]; !ok {
+			continue
+		}
+		for _, src := range rec.Sources {
+			superseded[src] = struct{}{}
+		}
+	}
+	files := make([]string, 0, len(present))
+	for name := range present {
+		if _, skip := superseded[name]; skip {
+			continue
+		}
+		files = append(files, filepath.Join(dir, name))
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(files)))
 	return files, nil

@@ -526,20 +526,21 @@ type DockerPosture struct {
 }
 
 type DockerContainer struct {
-	ID            string              `json:"id"`
-	Name          string              `json:"name"`
-	Image         string              `json:"image"`
-	ImageID       string              `json:"image_id,omitempty"`
-	State         string              `json:"state"`
-	User          string              `json:"user"`
-	RunningAsRoot bool                `json:"running_as_root"`
-	Privileged    bool                `json:"privileged"`
-	DockerSock    bool                `json:"docker_sock"`
-	HostNetwork   bool                `json:"host_network"`
-	HostPID       bool                `json:"host_pid"`
-	HostIPC       bool                `json:"host_ipc"`
-	Mounts        []string            `json:"mounts,omitempty"`
-	Ports         []DockerPortBinding `json:"ports,omitempty"`
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Image          string              `json:"image"`
+	ImageID        string              `json:"image_id,omitempty"`
+	ReadOnlyRootfs bool                `json:"read_only_rootfs,omitempty"`
+	State          string              `json:"state"`
+	User           string              `json:"user"`
+	RunningAsRoot  bool                `json:"running_as_root"`
+	Privileged     bool                `json:"privileged"`
+	DockerSock     bool                `json:"docker_sock"`
+	HostNetwork    bool                `json:"host_network"`
+	HostPID        bool                `json:"host_pid"`
+	HostIPC        bool                `json:"host_ipc"`
+	Mounts         []string            `json:"mounts,omitempty"`
+	Ports          []DockerPortBinding `json:"ports,omitempty"`
 }
 
 type DockerPortBinding struct {

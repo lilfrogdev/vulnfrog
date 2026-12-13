@@ -1821,7 +1821,7 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 	apkTar := makeSingleFileTar(t, "installed", "P:busybox\nV:1.36.1-r5\n\n")
 	dpkgV2Tar := makeSingleFileTar(t, "status", "Package: openssl\nStatus: install ok installed\nVersion: 3.0.15-1~deb12u1\n\n")
 
-	var debHits, apkHits, v2Hits atomic.Int32
+	var debHits, apkHits, v2Hits, mutHits atomic.Int32
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Query().Get("path")
 		switch {
@@ -1832,6 +1832,13 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 				debHits.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(dpkgTar)
+				return
+			}
+		case strings.Contains(r.URL.Path, "/containers/dddd11111111/archive"):
+			if path == "/var/lib/dpkg/status" {
+				mutHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(dpkgV2Tar)
 				return
 			}
 		case strings.Contains(r.URL.Path, "/containers/bbbb11111111/archive"):
@@ -1863,12 +1870,15 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 	docker := models.DockerPosture{
 		Available: true,
 		Containers: []models.DockerContainer{
-			{ID: "aaaa11111111", Name: "web-1", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
-			{ID: "aaaa22222222", Name: "web-2", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
-			{ID: "aaaa33333333", Name: "web-3", Image: "app:latest", ImageID: "sha256:deb1", State: "running"},
+			// Read-only replicas sharing ImageID safely deduplicate to 1 archive read.
+			{ID: "aaaa11111111", Name: "web-1", Image: "app:latest", ImageID: "sha256:deb1", ReadOnlyRootfs: true, State: "running"},
+			{ID: "aaaa22222222", Name: "web-2", Image: "app:latest", ImageID: "sha256:deb1", ReadOnlyRootfs: true, State: "running"},
+			{ID: "aaaa33333333", Name: "web-3", Image: "app:latest", ImageID: "sha256:deb1", ReadOnlyRootfs: true, State: "running"},
+			// Mutable container with the SAME ImageID must still be read independently to catch writable-layer updates.
+			{ID: "dddd11111111", Name: "web-mutable", Image: "app:latest", ImageID: "sha256:deb1", ReadOnlyRootfs: false, State: "running"},
 			// Same mutable tag app:latest but different ImageID must NOT collapse with sha256:deb1.
-			{ID: "cccc11111111", Name: "web-new", Image: "app:latest", ImageID: "sha256:deb2", State: "running"},
-			{ID: "bbbb11111111", Name: "alpine-1", Image: "alpine:3.19", ImageID: "sha256:apk1", State: "running"},
+			{ID: "cccc11111111", Name: "web-new", Image: "app:latest", ImageID: "sha256:deb2", ReadOnlyRootfs: true, State: "running"},
+			{ID: "bbbb11111111", Name: "alpine-1", Image: "alpine:3.19", ImageID: "sha256:apk1", ReadOnlyRootfs: true, State: "running"},
 		},
 	}
 
@@ -1876,11 +1886,11 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectContainerPackages: %v", err)
 	}
-	if debHits.Load() != 1 || v2Hits.Load() != 1 || apkHits.Load() != 1 {
-		t.Fatalf("archive hits = (deb:%d, v2:%d, apk:%d), want (1, 1, 1)", debHits.Load(), v2Hits.Load(), apkHits.Load())
+	if debHits.Load() != 1 || mutHits.Load() != 1 || v2Hits.Load() != 1 || apkHits.Load() != 1 {
+		t.Fatalf("archive hits = (deb:%d, mut:%d, v2:%d, apk:%d), want (1, 1, 1, 1)", debHits.Load(), mutHits.Load(), v2Hits.Load(), apkHits.Load())
 	}
-	if len(pkgs) != 5 {
-		t.Fatalf("packages len = %d, want 5: %+v", len(pkgs), pkgs)
+	if len(pkgs) != 6 {
+		t.Fatalf("packages len = %d, want 6: %+v", len(pkgs), pkgs)
 	}
 	byContainer := make(map[string]models.ContainerPackageInfo, len(pkgs))
 	for _, p := range pkgs {
@@ -1888,6 +1898,9 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 	}
 	if byContainer["aaaa22222222"].ContainerName != "web-2" || byContainer["aaaa22222222"].Version != "3.0.11-1~deb12u2" {
 		t.Fatalf("deduped replica web-2 wrong: %+v", byContainer["aaaa22222222"])
+	}
+	if byContainer["dddd11111111"].Version != "3.0.15-1~deb12u1" {
+		t.Fatalf("mutable container with same ImageID was wrongly deduped: %+v", byContainer["dddd11111111"])
 	}
 	if byContainer["cccc11111111"].Version != "3.0.15-1~deb12u1" {
 		t.Fatalf("different ImageID with same tag misattributed: %+v", byContainer["cccc11111111"])

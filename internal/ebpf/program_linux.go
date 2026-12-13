@@ -190,16 +190,34 @@ func sanitizeProgramName(name string) string {
 }
 
 func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instructions {
-	// Reject non-absolute paths early; forward non-canonical paths (//, /./, /../) so userspace filepath.Clean sees them.
+	// Forward relative traversal/sensitive paths and non-canonical absolute paths so userspace filepath.Clean sees them.
 	insns = append(insns,
 		asm.LoadMem(asm.R1, asm.R10, -64, asm.Byte),
-		asm.JNE.Imm(asm.R1, '/', "exit"),
+		asm.JEq.Imm(asm.R1, '/', "scan0"),
+		asm.JEq.Imm(asm.R1, '.', "reserve"),
 	)
-	for i := 0; i < 62; i++ {
-		load := asm.LoadMem(asm.R1, asm.R10, int16(i-64), asm.Byte)
-		if i > 0 {
-			load = load.WithSymbol("scan" + strconv.Itoa(i))
+	relSensitive := []string{"etc/", "shadow", "opasswd", "docker.sock", "containerd.sock"}
+	for i, p := range relSensitive {
+		next := "rel" + strconv.Itoa(i+1)
+		if i == len(relSensitive)-1 {
+			next = "exit"
 		}
+		for j := 0; j < len(p); j += 2 {
+			size, value := asm.Byte, int32(p[j])
+			if j+1 < len(p) {
+				size = asm.Half
+				value = int32(binary.LittleEndian.Uint16([]byte(p[j : j+2])))
+			}
+			load := asm.LoadMem(asm.R1, asm.R10, int16(j-64), size)
+			if j == 0 && i > 0 {
+				load = load.WithSymbol("rel" + strconv.Itoa(i))
+			}
+			insns = append(insns, load, asm.JNE.Imm(asm.R1, value, next))
+		}
+		insns = append(insns, asm.Ja.Label("reserve"))
+	}
+	for i := 0; i < 62; i++ {
+		load := asm.LoadMem(asm.R1, asm.R10, int16(i-64), asm.Byte).WithSymbol("scan" + strconv.Itoa(i))
 		next := "open_prefixes"
 		if i < 61 {
 			next = "scan" + strconv.Itoa(i+1)

@@ -32,14 +32,16 @@ func TestBuildTracepointProgramSpecLinuxFilters(t *testing.T) {
 		many = append(many, "/srv/c"+strconv.Itoa(i)+"/trap")
 	}
 	spec := buildTracepointProgramSpec("vf_open_many", 3, RingEventFileOpen, 4242, many)
-	hasOpenPrefixes := false
+	hasOpenPrefixes, hasRelCheck := false, false
 	for _, ins := range spec.Instructions {
 		if ins.Symbol() == "open_prefixes" {
 			hasOpenPrefixes = true
-			break
+		}
+		if ins.Symbol() == "rel1" {
+			hasRelCheck = true
 		}
 	}
-	if !hasOpenPrefixes {
-		t.Fatal("RingEventFileOpen spec missing open_prefixes symbol")
+	if !hasOpenPrefixes || !hasRelCheck {
+		t.Fatalf("RingEventFileOpen spec missing open_prefixes=%v rel1=%v", hasOpenPrefixes, hasRelCheck)
 	}
 }

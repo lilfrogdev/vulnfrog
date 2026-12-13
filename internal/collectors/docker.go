@@ -47,11 +47,12 @@ type dockerInspectConfig struct {
 }
 
 type dockerHostConfig struct {
-	Privileged  bool     `json:"Privileged"`
-	NetworkMode string   `json:"NetworkMode"`
-	PidMode     string   `json:"PidMode"`
-	IpcMode     string   `json:"IpcMode"`
-	Binds       []string `json:"Binds"`
+	Privileged     bool     `json:"Privileged"`
+	ReadonlyRootfs bool     `json:"ReadonlyRootfs"`
+	NetworkMode    string   `json:"NetworkMode"`
+	PidMode        string   `json:"PidMode"`
+	IpcMode        string   `json:"IpcMode"`
+	Binds          []string `json:"Binds"`
 }
 
 type dockerInspectMount struct {
@@ -204,6 +205,7 @@ func (container dockerInspectContainer) toModel() models.DockerContainer {
 			addMount(bind, source+"|"+destination)
 		}
 		result.Privileged = container.HostConfig.Privileged
+		result.ReadOnlyRootfs = container.HostConfig.ReadonlyRootfs
 		result.HostNetwork = strings.EqualFold(container.HostConfig.NetworkMode, "host")
 		result.HostPID = strings.EqualFold(container.HostConfig.PidMode, "host")
 		result.HostIPC = strings.EqualFold(container.HostConfig.IpcMode, "host")
