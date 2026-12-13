@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.15.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.15.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 

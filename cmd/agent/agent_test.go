@@ -2146,14 +2146,15 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 			if len(batch) > maxTelemetryBatchEvents {
 				t.Fatalf("batch count = %d > %d", len(batch), maxTelemetryBatchEvents)
 			}
-			raw, err := json.Marshal(LogsRequest{Events: batch})
+			raw, err := json.Marshal(rawTelemetry(batch))
 			if err != nil {
 				t.Fatalf("marshal batch: %v", err)
 			}
 			if len(raw) > maxTelemetryBatchBytes {
 				t.Fatalf("batch bytes = %d > %d", len(raw), maxTelemetryBatchBytes)
 			}
-			for _, ev := range batch {
+			for _, encoded := range batch {
+				ev := encoded.value
 				if !utf8.ValidString(ev.Message) {
 					t.Fatalf("truncated message is invalid UTF-8: %q", ev.Message)
 				}

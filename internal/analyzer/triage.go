@@ -60,7 +60,7 @@ type TriageEngine struct {
 	offline     bool
 	bundle      *OfflineBundle
 
-	mu                  sync.Mutex
+	mu                  sync.RWMutex
 	kev                 map[string]string
 	kevExpires          time.Time
 	kevRetryAfter       time.Time
@@ -108,6 +108,7 @@ type triageQuery struct {
 }
 
 type hostEvaluation struct {
+	assetKeys      map[string]struct{}
 	query          triageQuery
 	facts          models.SnapshotFacts
 	result         models.TriageHostResult
@@ -180,9 +181,9 @@ func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
+	e.mu.RLock()
 	bundle := e.bundle
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	return bundle
 }
 
@@ -814,11 +815,13 @@ func (ev *hostEvaluation) addReason(format string, args ...any) {
 
 func (ev *hostEvaluation) addAsset(asset models.TriageMatchedAsset) {
 	key := assetKey(asset)
-	for _, existing := range ev.result.MatchedAssets {
-		if assetKey(existing) == key {
-			return
-		}
+	if ev.assetKeys == nil {
+		ev.assetKeys = make(map[string]struct{})
 	}
+	if _, ok := ev.assetKeys[key]; ok {
+		return
+	}
+	ev.assetKeys[key] = struct{}{}
 	ev.result.MatchedAssets = append(ev.result.MatchedAssets, asset)
 }
 
@@ -1191,14 +1194,15 @@ func (e *TriageEngine) IsKEV(cveID string) bool {
 	if cveID == "" {
 		return false
 	}
-	if _, ok := e.bundleSnapshot().LookupKEV(cveID); ok {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if _, ok := e.bundle.LookupKEV(cveID); ok {
 		return true
 	}
 	if advisory, ok := e.demo[cveID]; ok && advisory.KEV {
 		return true
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+
 	if e.kev == nil {
 		return false
 	}
@@ -1227,26 +1231,26 @@ func (e *TriageEngine) kevLookup(ctx context.Context, cveID string) (string, boo
 	}
 	cveID = strings.ToUpper(cveID)
 	now := time.Now()
-	e.mu.Lock()
+	e.mu.RLock()
 	if e.kev != nil && now.Before(e.kevExpires) {
 		date, ok := e.kev[cveID]
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return date, ok
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	e.kevFetchMu.Lock()
 	defer e.kevFetchMu.Unlock()
 	now = time.Now()
-	e.mu.Lock()
+	e.mu.RLock()
 	if e.kev != nil && now.Before(e.kevExpires) {
 		date, ok := e.kev[cveID]
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return date, ok
 	}
 	retryAfter := e.kevRetryAfter
 	etag, lastModified := e.kevETag, e.kevLastModified
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	if now.Before(retryAfter) {
 		return "", false
 	}
@@ -1290,9 +1294,9 @@ func (e *TriageEngine) RefreshKEV(ctx context.Context) (bool, error) {
 	e.kevFetchMu.Lock()
 	defer e.kevFetchMu.Unlock()
 	now := time.Now()
-	e.mu.Lock()
+	e.mu.RLock()
 	etag, lastModified := e.kevETag, e.kevLastModified
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	feed, newETag, newLastModified, notModified, err := e.fetchKEV(ctx, etag, lastModified)
 	if err != nil {
@@ -1375,12 +1379,12 @@ func (e *TriageEngine) epssLookup(ctx context.Context, cveID string) (float64, f
 		return 0, 0, false
 	}
 	now := time.Now()
-	e.mu.Lock()
+	e.mu.RLock()
 	if entry, ok := e.epss[cveID]; ok && now.Before(entry.expires) {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return entry.score, entry.percentile, entry.found
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	score, percentile, found, err := e.fetchEPSS(ctx, cveID)
 	if err != nil {
@@ -1422,7 +1426,7 @@ func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, for
 	seen := make(map[string]struct{}, len(cveIDs))
 	pending := make([]string, 0, len(cveIDs))
 
-	e.mu.Lock()
+	e.mu.RLock()
 	for _, raw := range cveIDs {
 		id, ok := normalizeCVEID(raw)
 		if !ok {
@@ -1450,7 +1454,7 @@ func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, for
 		}
 		pending = append(pending, id)
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	if e.offline || len(pending) == 0 {
 		return out
@@ -1494,14 +1498,15 @@ func (e *TriageEngine) EPSSScore(cveID string) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if score, _, ok := e.bundleSnapshot().LookupEPSS(id); ok {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if score, _, ok := e.bundle.LookupEPSS(id); ok {
 		return score, true
 	}
 	if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
 		return advisory.EPSSScore, true
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+
 	if entry, ok := e.epss[id]; ok && entry.found {
 		return entry.score, true
 	}

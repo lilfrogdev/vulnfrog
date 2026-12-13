@@ -563,6 +563,32 @@ func TestCollectLogsPartialLineHoldsCursor(t *testing.T) {
 	}
 }
 
+func TestCollectLogsIdleCursorUnchangedAndTruncatedJournaldSkipped(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.log")
+	writeLogFile(t, auth, sshFailLine("alice"))
+	opts := logTestOptions(dir, auth)
+
+	first := collectAndSave(t, opts)
+	if !first.CursorChanged {
+		t.Fatal("first tick should mark CursorChanged=true")
+	}
+	second, err := CollectLogs(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("second CollectLogs: %v", err)
+	}
+	if second.CursorChanged || len(second.Events) != 0 {
+		t.Fatalf("idle tick = changed=%v events=%d, want false/0", second.CursorChanged, len(second.Events))
+	}
+
+	good := journalJSONLine(t, map[string]string{"__CURSOR": "cur-1", "MESSAGE": sshFailLine("root")})
+	truncated := `{"__CURSOR":"cur-2","MESSAGE":"unterminated`
+	events, cursor := parseJournaldStream([]byte(good+"\n"+truncated+"\n"), "cur-0", 10, func() time.Time { return testNow })
+	if len(events) != 1 || cursor != "cur-1" {
+		t.Fatalf("journald events=%d cursor=%q, want 1 / cur-1", len(events), cursor)
+	}
+}
+
 func logTestOptions(dir, authPath string) LogCollectorOptions {
 	return LogCollectorOptions{
 		CursorPath:       filepath.Join(dir, "cursor.json"),

@@ -260,7 +260,7 @@ func scanUserRow(row rowScanner) (*models.User, error) {
 }
 
 func (s *SQLiteStore) ListWorkspaces(ctx context.Context) ([]models.Workspace, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at FROM workspaces ORDER BY created_at ASC, name ASC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, name, created_at FROM workspaces ORDER BY created_at ASC, name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +282,7 @@ func (s *SQLiteStore) ListWorkspaces(ctx context.Context) ([]models.Workspace, e
 func (s *SQLiteStore) GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error) {
 	var ws models.Workspace
 	var createdAt string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, name, created_at FROM workspaces WHERE lower(name) = lower(?) LIMIT 1`, name).
 		Scan(&ws.ID, &ws.Name, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -297,11 +297,12 @@ func (s *SQLiteStore) GetWorkspaceByName(ctx context.Context, name string) (*mod
 
 func (s *SQLiteStore) CountWorkspaces(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&n)
 	return n, err
 }
 
 func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) error {
+	defer s.invalidateSuppressionExpiry(workspaceID)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -394,7 +395,12 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 	if _, err := tx.ExecContext(ctx, `DELETE FROM suppressions WHERE workspace_id = ? AND host_id = ?`, fromWorkspaceID, hostID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateSuppressionExpiry(fromWorkspaceID)
+	s.invalidateSuppressionExpiry(toWorkspaceID)
+	return nil
 }
 
 func (s *SQLiteStore) CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error {
@@ -494,7 +500,7 @@ func (s *SQLiteStore) GetWorkspaceRole(ctx context.Context, workspaceID, roleID 
 }
 
 func (s *SQLiteStore) getWorkspaceRole(ctx context.Context, workspaceID, roleID string) (*models.WorkspaceRole, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+workspaceRoleColumns+` FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID)
 	role, err := scanWorkspaceRole(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -507,7 +513,7 @@ func (s *SQLiteStore) getWorkspaceRole(ctx context.Context, workspaceID, roleID 
 }
 
 func (s *SQLiteStore) GetWorkspaceRoleByName(ctx context.Context, workspaceID, name string) (*models.WorkspaceRole, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+workspaceRoleColumns+` FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) LIMIT 1`, workspaceID, name)
 	role, err := scanWorkspaceRole(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -520,7 +526,7 @@ func (s *SQLiteStore) GetWorkspaceRoleByName(ctx context.Context, workspaceID, n
 }
 
 func (s *SQLiteStore) ListWorkspaceRoles(ctx context.Context, workspaceID string) ([]models.WorkspaceRole, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+workspaceRoleColumns+` FROM workspace_roles WHERE workspace_id = ? ORDER BY is_system DESC, lower(name) ASC`, workspaceID)
 	if err != nil {
 		return nil, err
@@ -592,7 +598,7 @@ func (s *SQLiteStore) UpsertWorkspaceMember(ctx context.Context, workspaceID, us
 }
 
 func (s *SQLiteStore) GetWorkspaceMember(ctx context.Context, workspaceID, userID string) (*models.WorkspaceMember, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+workspaceMemberColumns+` FROM workspace_members wm
 		 JOIN users u ON u.id = wm.user_id
 		 JOIN workspace_roles wr ON wr.id = wm.role_id
@@ -608,7 +614,7 @@ func (s *SQLiteStore) GetWorkspaceMember(ctx context.Context, workspaceID, userI
 }
 
 func (s *SQLiteStore) ListWorkspaceMembers(ctx context.Context, workspaceID string) ([]models.WorkspaceMember, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+workspaceMemberColumns+` FROM workspace_members wm
 		 JOIN users u ON u.id = wm.user_id
 		 JOIN workspace_roles wr ON wr.id = wm.role_id
@@ -631,7 +637,7 @@ func (s *SQLiteStore) ListWorkspaceMembers(ctx context.Context, workspaceID stri
 }
 
 func (s *SQLiteStore) ListUserWorkspaces(ctx context.Context, userID string) ([]models.WorkspaceSummary, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT w.id, w.name, wm.role_id, wr.name, wr.permissions_json,
 			(SELECT COUNT(*) FROM hosts h WHERE h.workspace_id = w.id), w.created_at
 		 FROM workspace_members wm
@@ -709,7 +715,7 @@ func (s *SQLiteStore) CreateWorkspaceInvite(ctx context.Context, invite models.W
 		invite.CreatedAt = time.Now().UTC()
 	}
 	var roleExists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_roles WHERE workspace_id = ? AND id = ?`, invite.WorkspaceID, invite.RoleID).Scan(&roleExists); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_roles WHERE workspace_id = ? AND id = ?`, invite.WorkspaceID, invite.RoleID).Scan(&roleExists); err != nil {
 		return err
 	}
 	if roleExists == 0 {
@@ -724,7 +730,7 @@ func (s *SQLiteStore) CreateWorkspaceInvite(ctx context.Context, invite models.W
 }
 
 func (s *SQLiteStore) ListWorkspaceInvites(ctx context.Context, workspaceID string) ([]models.WorkspaceInvite, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+workspaceInviteColumns+` FROM workspace_invites i
 		 LEFT JOIN workspace_roles wr ON wr.id = i.role_id AND wr.workspace_id = i.workspace_id
 		 WHERE i.workspace_id = ?
@@ -746,7 +752,7 @@ func (s *SQLiteStore) ListWorkspaceInvites(ctx context.Context, workspaceID stri
 }
 
 func (s *SQLiteStore) GetWorkspaceInviteByHash(ctx context.Context, tokenHash string) (*models.WorkspaceInvite, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+workspaceInviteColumns+` FROM workspace_invites i
 		 LEFT JOIN workspace_roles wr ON wr.id = i.role_id AND wr.workspace_id = i.workspace_id
 		 WHERE i.token_hash = ?`, tokenHash)
@@ -780,7 +786,7 @@ func (s *SQLiteStore) MarkWorkspaceInviteAccepted(ctx context.Context, inviteID,
 		return nil
 	}
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_invites WHERE id = ?`, inviteID).Scan(&exists); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_invites WHERE id = ?`, inviteID).Scan(&exists); err != nil {
 		return err
 	}
 	if exists == 0 {

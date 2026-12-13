@@ -36,6 +36,7 @@ const (
 )
 
 type Principal struct {
+	permSet          map[string]struct{}
 	Kind             PrincipalKind `json:"kind"`
 	ID               string        `json:"id"`
 	UserID           string        `json:"user_id,omitempty"`
@@ -60,7 +61,22 @@ func (p Principal) HasScope(scope string) bool {
 	return false
 }
 
+func (p *Principal) IndexPermissions() {
+	perms := p.Permissions
+	if len(perms) == 0 && len(p.Scopes) > 0 {
+		perms = models.PermissionsForScopes(p.Scopes)
+	}
+	p.permSet = make(map[string]struct{}, len(perms))
+	for _, perm := range perms {
+		p.permSet[perm] = struct{}{}
+	}
+}
+
 func (p Principal) HasPermission(perm string) bool {
+	if p.permSet != nil {
+		_, ok := p.permSet[perm]
+		return ok
+	}
 	for _, candidate := range p.Permissions {
 		if candidate == perm {
 			return true

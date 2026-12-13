@@ -42,17 +42,18 @@ func CollectFIM(ctx context.Context, extraPaths []string) ([]models.FIMEntry, er
 }
 
 func collectFIMPaths(ctx context.Context, paths []string) ([]models.FIMEntry, error) {
+	buf := make([]byte, 32<<10)
 	entries := make([]models.FIMEntry, 0, len(paths))
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return entries, err
 		}
-		entries = append(entries, collectFIMEntry(path))
+		entries = append(entries, collectFIMEntry(path, buf))
 	}
 	return entries, nil
 }
 
-func collectFIMEntry(path string) models.FIMEntry {
+func collectFIMEntry(path string, buf []byte) models.FIMEntry {
 	entry := models.FIMEntry{Path: path}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -81,7 +82,7 @@ func collectFIMEntry(path string) models.FIMEntry {
 		return entry
 	}
 
-	sum, n, err := hashFIMFile(path)
+	sum, n, err := hashFIMFile(path, buf)
 	switch {
 	case errors.Is(err, errFIMTooLarge):
 		entry.Size = n
@@ -98,7 +99,7 @@ func collectFIMEntry(path string) models.FIMEntry {
 }
 
 // hashFIMFile streams a bounded hash and never keeps file contents.
-func hashFIMFile(path string) (string, int64, error) {
+func hashFIMFile(path string, buf []byte) (string, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
@@ -106,7 +107,7 @@ func hashFIMFile(path string) (string, int64, error) {
 	defer file.Close()
 
 	digest := sha256.New()
-	n, err := io.Copy(digest, io.LimitReader(file, MaxFIMFileSize+1))
+	n, err := io.CopyBuffer(digest, io.LimitReader(file, MaxFIMFileSize+1), buf)
 	if err != nil {
 		return "", n, err
 	}

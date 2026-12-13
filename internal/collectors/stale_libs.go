@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -37,16 +38,23 @@ var staleLibsIgnoredPrefixes = []string{
 
 // ParseDeletedSharedLibs extracts paths of deleted shared objects from /proc/<pid>/maps.
 func ParseDeletedSharedLibs(r io.Reader) []string {
+	return parseDeletedSharedLibs(r, make([]byte, 4096))
+}
+func parseDeletedSharedLibs(r io.Reader, buf []byte) []string {
 	if r == nil {
 		return nil
 	}
 
 	scanner := bufio.NewScanner(io.LimitReader(r, staleLibsMaxMapsBytes))
-	scanner.Buffer(make([]byte, 0, 4<<10), staleLibsMaxLineBytes)
+	scanner.Buffer(buf, staleLibsMaxLineBytes)
 
 	seen := map[string]struct{}{}
-	libs := make([]string, 0, staleLibsMaxLibsPerProc)
+	var libs []string
+	deletedSuffix := []byte("(deleted)")
 	for scanner.Scan() {
+		if !bytes.HasSuffix(bytes.TrimSpace(scanner.Bytes()), deletedSuffix) {
+			continue
+		}
 		lib := parseDeletedSharedLibPath(scanner.Text())
 		if lib == "" {
 			continue
@@ -119,6 +127,7 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 	raw := make([]models.StaleLibraryProcess, 0, rawLimit)
 	permErrors := 0
 	readablePIDs := 0
+	buf := make([]byte, staleLibsMaxLineBytes)
 	for _, pid := range staleLibsScanPIDs(names, selfPID, procs, ports) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -148,7 +157,7 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 			continue
 		}
 		readablePIDs++
-		libs := ParseDeletedSharedLibs(maps)
+		libs := parseDeletedSharedLibs(maps, buf)
 		maps.Close()
 		if len(libs) == 0 {
 			continue

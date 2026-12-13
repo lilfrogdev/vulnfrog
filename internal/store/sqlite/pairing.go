@@ -38,7 +38,7 @@ func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairin
 }
 
 func (s *SQLiteStore) GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error) {
-	p, err := scanHostPairing(s.db.QueryRowContext(ctx,
+	p, err := scanHostPairing(s.reader().QueryRowContext(ctx,
 		`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ? OR pairing_code = ?`, idOrCode, idOrCode))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -62,7 +62,7 @@ func (s *SQLiteStore) ListHostPairings(ctx context.Context, status models.Pairin
 	query += ` ORDER BY created_at DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

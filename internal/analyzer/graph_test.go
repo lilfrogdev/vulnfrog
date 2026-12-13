@@ -9,6 +9,22 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+func BenchmarkBuildAttackPaths(b *testing.B) {
+	inputs := make([]GraphHostInput, 100)
+	for i := range inputs {
+		id := fmt.Sprintf("web-%d", i)
+		finding := graphTestFinding("cve", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+		finding.CVEIDs = []string{"CVE-2024-1111"}
+		finding.Evidence["exposed"] = true
+		inputs[i] = GraphHostInput{Host: graphTestHost(id, id, nil), Snapshot: graphTestSnapshot(id, []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}}, models.FirewallPosture{}), Findings: []models.Finding{finding}}
+	}
+	opts := GraphOptions{Now: graphTestNow()}
+	b.ReportAllocs()
+	for b.Loop() {
+		BuildAttackPaths("ws", inputs, AttackPathFilter{}, opts)
+	}
+}
+
 func graphTestNow() time.Time {
 	return time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 }

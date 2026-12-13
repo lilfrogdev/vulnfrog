@@ -69,14 +69,6 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	if err != nil {
 		return nil, err
 	}
-	tags, err := loadHostTags(ctx, tx, workspaceID, hostID)
-	if err != nil {
-		return nil, err
-	}
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	host.Tags = tags
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -226,14 +218,6 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 	if err != nil {
 		return nil, nil, err
 	}
-	tags, err := loadHostTags(ctx, tx, workspaceID, host.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	updated.Tags = tags
 
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
@@ -289,14 +273,6 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 	if current.Status == models.HostStatusAwaitingFirstSnapshot && current.LatestSnapshotID != "" {
 		current.Status = models.HostStatusOnline
 	}
-	tags, err := loadHostTags(ctx, tx, workspaceID, hostID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	current.Tags = tags
 
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
@@ -476,7 +452,7 @@ func (s *SQLiteStore) AnalysisJobStats(ctx context.Context, workspaceID string, 
 		}
 		var pending, running, failed int
 		var oldest sql.NullString
-		if err := s.db.QueryRowContext(ctx, query+filter, args...).Scan(&pending, &running, &failed, &oldest); err != nil {
+		if err := s.reader().QueryRowContext(ctx, query+filter, args...).Scan(&pending, &running, &failed, &oldest); err != nil {
 			return err
 		}
 		stats.Pending += pending
@@ -511,14 +487,14 @@ func (s *SQLiteStore) CountPendingAnalysisJobs(ctx context.Context, workspaceID 
 		query += ` AND host_id IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	var count int
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
 }
 
 func (s *SQLiteStore) GetHostAnalysisJob(ctx context.Context, workspaceID, hostID string) (*models.AnalysisJob, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+analysisJobColumns+` FROM analysis_jobs WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID)
 	job, err := scanAnalysisJob(row)
 	if errors.Is(err, sql.ErrNoRows) {

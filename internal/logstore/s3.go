@@ -46,20 +46,22 @@ type S3Config struct {
 }
 
 type S3ParquetStore struct {
-	outbox             string
-	outboxMu, uploadMu sync.Mutex
-	pendingCount       atomic.Int64
-	failedCount        atomic.Int64
-	cancel             context.CancelFunc
-	wg                 sync.WaitGroup
-	local              *ParquetStore
-	endpoint           *url.URL
-	prefix             string
-	region             string
-	bucket             string
-	access             string
-	secret             string
-	client             *http.Client
+	outbox                  string
+	outboxMu, uploadMu      sync.Mutex
+	pendingByWS, failedByWS map[string]int64
+	tracked                 map[string]backlogEntry
+	pendingCount            atomic.Int64
+	failedCount             atomic.Int64
+	cancel                  context.CancelFunc
+	wg                      sync.WaitGroup
+	local                   *ParquetStore
+	endpoint                *url.URL
+	prefix                  string
+	region                  string
+	bucket                  string
+	access                  string
+	secret                  string
+	client                  *http.Client
 }
 
 func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
@@ -96,7 +98,7 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: s3DefaultTimeout}
+		client = newLogHTTPClient(s3DefaultTimeout)
 	}
 
 	s := &S3ParquetStore{
@@ -113,7 +115,12 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 	if err := os.MkdirAll(s.outbox, 0750); err != nil {
 		return nil, err
 	}
-	s.refreshBacklogCache()
+	s.pendingByWS = make(map[string]int64)
+	s.failedByWS = make(map[string]int64)
+	s.tracked = make(map[string]backlogEntry)
+	for _, m := range s.readManifestsLocked() {
+		s.trackLocked(m)
+	}
 	interval := cfg.ReconcileInterval
 	if interval == 0 {
 		interval = 30 * time.Second
@@ -209,8 +216,8 @@ func readManifest(name string) (uploadManifest, error) {
 
 func compareRows(a, b parquetRow) int {
 	return cmp.Or(
-		cmp.Compare(a.Timestamp, b.Timestamp),
-		cmp.Compare(a.ID, b.ID),
+		cmp.Compare(b.Timestamp, a.Timestamp),
+		cmp.Compare(b.ID, a.ID),
 		cmp.Compare(a.HostID, b.HostID),
 		cmp.Compare(a.Source, b.Source),
 		cmp.Compare(a.Category, b.Category),
@@ -269,7 +276,7 @@ func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, work
 		base := fmt.Sprintf("%019d-%s.parquet", rows[0].Timestamp, sha256Hex(b)[:16])
 		rel := filepath.Join(workspaceID, "dt="+date, base)
 		var buf bytes.Buffer
-		if err := parquet.Write(&buf, rows); err != nil {
+		if err := parquet.Write(&buf, rows, parquet.Compression(&parquet.Zstd)); err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -284,6 +291,7 @@ func (s *S3ParquetStore) appendDeterministicLocalFiles(ctx context.Context, work
 			CreatedAt:   now,
 			UpdatedAt:   now,
 		}
+		s.local.invalidateStats(workspaceID)
 		if err := s.spool(m, buf.Bytes()); err != nil {
 			return nil, err
 		}
@@ -306,7 +314,7 @@ func (s *S3ParquetStore) spool(m uploadManifest, data []byte) error {
 			m.UpdatedAt = prev.UpdatedAt
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		_ = os.Rename(s.manifestPath(m.ObjectKey), s.manifestPath(m.ObjectKey)+".corrupt")
+		s.quarantineLocked(s.manifestPath(m.ObjectKey))
 	}
 	if err := atomicS3Write(m.LocalPath, data); err != nil {
 		return err
@@ -314,7 +322,7 @@ func (s *S3ParquetStore) spool(m uploadManifest, data []byte) error {
 	if err := s.saveManifest(m); err != nil {
 		return err
 	}
-	s.refreshBacklogLocked()
+	s.trackLocked(m)
 	return nil
 }
 
@@ -336,6 +344,9 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 	defer s.uploadMu.Unlock()
 	s.outboxMu.Lock()
 	m, err := readManifest(name)
+	if errors.Is(err, os.ErrNotExist) {
+		s.untrackLocked(name)
+	}
 	s.outboxMu.Unlock()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -368,13 +379,13 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 		remoteErr = errors.New("logstore: upload checksum mismatch")
 		lastErrLabel = "local parquet checksum mismatch"
 	} else {
-		remoteErr = s.upload(ctx, m.ObjectKey, data)
+		remoteErr = s.upload(ctx, m.ObjectKey, data, m.SHA256)
 	}
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
 	current, err := readManifest(name)
 	if errors.Is(err, os.ErrNotExist) {
-		s.refreshBacklogLocked()
+		s.untrackLocked(name)
 		return remoteErr, nil
 	}
 	if err != nil {
@@ -388,7 +399,9 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 		if errors.Is(rmErr, os.ErrNotExist) {
 			rmErr = nil
 		}
-		s.refreshBacklogLocked()
+		if rmErr == nil {
+			s.untrackLocked(name)
+		}
 		return nil, rmErr
 	}
 	m.Attempts = max(m.Attempts, 0) + 1
@@ -397,34 +410,69 @@ func (s *S3ParquetStore) attempt(ctx context.Context, name string, force bool) (
 	shift := min(max(m.Attempts-1, 0), 8)
 	m.NextRetryAt = m.UpdatedAt.Add(min(2*time.Second<<shift, 5*time.Minute))
 	saveErr := s.saveManifest(m)
-	s.refreshBacklogLocked()
+	if saveErr == nil {
+		s.trackLocked(m)
+	}
 	return remoteErr, saveErr
 }
 
 func (s *S3ParquetStore) quarantineManifest(name string) {
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
-	_ = os.Rename(name, name+".corrupt")
-	s.refreshBacklogLocked()
+	s.quarantineLocked(name)
 }
 
-func (s *S3ParquetStore) refreshBacklogCache() {
-	s.outboxMu.Lock()
-	defer s.outboxMu.Unlock()
-	s.refreshBacklogLocked()
-}
-
-func (s *S3ParquetStore) refreshBacklogLocked() {
-	ms := s.readManifestsLocked()
-	var pending, failed int64
-	for _, m := range ms {
-		pending++
-		if m.Attempts > 0 && m.LastError != "" {
-			failed++
-		}
+func (s *S3ParquetStore) quarantineLocked(name string) {
+	if err := os.Rename(name, name+".corrupt"); err == nil || os.IsNotExist(err) {
+		s.untrackLocked(name)
 	}
-	s.pendingCount.Store(pending)
-	s.failedCount.Store(failed)
+}
+
+type backlogEntry struct {
+	ws     string
+	failed bool
+}
+
+func (s *S3ParquetStore) trackLocked(m uploadManifest) {
+	name := s.manifestPath(m.ObjectKey)
+	e := backlogEntry{m.WorkspaceID, m.Attempts > 0 && m.LastError != ""}
+	if old, ok := s.tracked[name]; ok {
+		if old == e {
+			return
+		}
+		if old.ws == e.ws && e.failed {
+			s.tracked[name] = e
+			s.failedByWS[e.ws]++
+			s.failedCount.Add(1)
+			return
+		}
+		s.untrackLocked(name)
+	}
+	s.tracked[name] = e
+	s.pendingByWS[e.ws]++
+	s.pendingCount.Add(1)
+	if e.failed {
+		s.failedByWS[e.ws]++
+		s.failedCount.Add(1)
+	}
+}
+
+func (s *S3ParquetStore) untrackLocked(name string) {
+	e, ok := s.tracked[name]
+	if !ok {
+		return
+	}
+	delete(s.tracked, name)
+	s.pendingByWS[e.ws]--
+	s.pendingCount.Add(-1)
+	if e.failed {
+		s.failedByWS[e.ws]--
+		s.failedCount.Add(-1)
+	}
+	if s.pendingByWS[e.ws] == 0 {
+		delete(s.pendingByWS, e.ws)
+		delete(s.failedByWS, e.ws)
+	}
 }
 
 func (s *S3ParquetStore) readManifestsLocked() []uploadManifest {
@@ -440,7 +488,7 @@ func (s *S3ParquetStore) readManifestsLocked() []uploadManifest {
 		name := filepath.Join(s.outbox, entry.Name())
 		m, err := readManifest(name)
 		if err != nil || name != s.manifestPath(m.ObjectKey) {
-			_ = os.Rename(name, name+".corrupt")
+			s.quarantineLocked(name)
 			continue
 		}
 		ms = append(ms, m)
@@ -454,8 +502,10 @@ func (s *S3ParquetStore) manifests() []uploadManifest {
 	return s.readManifestsLocked()
 }
 
-func (s *S3ParquetStore) reconcileDueUploads(ctx context.Context)       { _ = s.flush(ctx, false) }
+func (s *S3ParquetStore) reconcileDueUploads(ctx context.Context) { _ = s.flush(ctx, false) }
+
 func (s *S3ParquetStore) FlushPendingUploads(ctx context.Context) error { return s.flush(ctx, true) }
+
 func (s *S3ParquetStore) flush(ctx context.Context, force bool) error {
 	ms := s.manifests()
 	var errs []error
@@ -475,7 +525,7 @@ func (s *S3ParquetStore) flush(ctx context.Context, force bool) error {
 	return errors.Join(errs...)
 }
 
-func (s *S3ParquetStore) upload(ctx context.Context, key string, body []byte) error {
+func (s *S3ParquetStore) upload(ctx context.Context, key string, body []byte, payloadHash string) error {
 	u := *s.endpoint
 	fullPath := path.Join("/", strings.TrimSuffix(s.endpoint.Path, "/"), s.bucket, key)
 	if fullPath == "" {
@@ -489,7 +539,7 @@ func (s *S3ParquetStore) upload(ctx context.Context, key string, body []byte) er
 		return fmt.Errorf("logstore: build s3 request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/vnd.apache.parquet")
-	signS3Request(req, body, s.access, s.secret, s.region, time.Now().UTC())
+	signS3Request(req, payloadHash, s.access, s.secret, s.region, time.Now().UTC())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -497,6 +547,7 @@ func (s *S3ParquetStore) upload(ctx context.Context, key string, body []byte) er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("logstore: s3 upload %s returned HTTP %d", key, resp.StatusCode)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -524,17 +575,12 @@ func (s *S3ParquetStore) Stats(ctx context.Context, workspaceID string) (models.
 }
 
 func (s *S3ParquetStore) backlog(ws string) (pending, failed int) {
-	ms := s.manifests()
-	for _, m := range ms {
-		if ws != "" && ws != m.WorkspaceID {
-			continue
-		}
-		pending++
-		if m.Attempts > 0 && m.LastError != "" {
-			failed++
-		}
+	if ws == "" {
+		return s.UploadBacklog()
 	}
-	return pending, failed
+	s.outboxMu.Lock()
+	defer s.outboxMu.Unlock()
+	return int(s.pendingByWS[ws]), int(s.failedByWS[ws])
 }
 
 func (s *S3ParquetStore) UploadBacklog() (int, int) {
@@ -576,6 +622,7 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 			if protected[part.dir] || !part.date.Before(cutoff) {
 				continue
 			}
+			s.local.invalidateStats(entry.Name())
 			if err := os.RemoveAll(part.dir); err != nil {
 				return deleted, err
 			}
@@ -585,6 +632,7 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 	}
 	return deleted, nil
 }
+
 func (s *S3ParquetStore) Close() error {
 	if s.cancel != nil {
 		s.cancel()
@@ -593,8 +641,7 @@ func (s *S3ParquetStore) Close() error {
 	return s.local.Close()
 }
 
-func signS3Request(req *http.Request, body []byte, accessKey, secretKey, region string, now time.Time) {
-	payloadHash := sha256Hex(body)
+func signS3Request(req *http.Request, payloadHash string, accessKey, secretKey, region string, now time.Time) {
 	dateTime := now.UTC().Format("20060102T150405Z")
 	date := now.UTC().Format("20060102")
 

@@ -1583,3 +1583,86 @@ func TestLoginOrProvisionOIDCOwnerNotDowngraded(t *testing.T) {
 		t.Fatalf("session role = %q, want owner", principal.Role)
 	}
 }
+
+func TestResolvePrincipalWorkspaceEmptyEffectivePermissionsNoLeak(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "multi@example.com", "supersecret")
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_empty_eff", Name: "EmptyEff"}); err != nil {
+		t.Fatalf("ensure ws: %v", err)
+	}
+	viewer, err := st.GetWorkspaceRoleByName(ctx, "ws_empty_eff", models.SystemRoleViewer)
+	if err != nil {
+		t.Fatalf("get viewer role: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, "ws_empty_eff", user.ID, viewer.ID); err != nil {
+		t.Fatalf("upsert member: %v", err)
+	}
+	base := &Principal{
+		Kind:             PrincipalOAuth,
+		ID:               "tok_1",
+		UserID:           user.ID,
+		WorkspaceID:      models.DefaultWorkspaceID,
+		AllWorkspaces:    true,
+		Scopes:           []string{ScopeAdmin},
+		Permissions:      []string{models.PermHostsDelete},
+		TokenPermissions: []string{models.PermHostsDelete},
+	}
+	base.IndexPermissions()
+	resolved, err := a.ResolvePrincipalWorkspace(ctx, base, "ws_empty_eff")
+	if err != nil {
+		t.Fatalf("ResolvePrincipalWorkspace: %v", err)
+	}
+	if len(resolved.Permissions) != 0 || len(resolved.Scopes) != 0 {
+		t.Fatalf("resolved perms=%v scopes=%v, want empty", resolved.Permissions, resolved.Scopes)
+	}
+	if resolved.HasPermission(models.PermHostsRead) || resolved.HasPermission(models.PermHostsDelete) {
+		t.Fatalf("empty effective permissions leaked prior workspace permissions")
+	}
+}
+
+func TestVerifyAPIKeyTouchDebounceAndCachedAEAD(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+
+	created, raw, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "ci", []string{ScopeRead}, nil)
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	if _, err := a.VerifyAPIKey(ctx, raw); err != nil {
+		t.Fatalf("first VerifyAPIKey: %v", err)
+	}
+	k1, err := st.GetAPIKeyByHash(ctx, created.KeyHash)
+	if err != nil || k1.LastUsedAt == nil || !k1.LastUsedAt.Equal(now) {
+		t.Fatalf("first LastUsedAt = %v, want %v (err=%v)", k1, now, err)
+	}
+
+	now = now.Add(2 * time.Minute)
+	if _, err := a.VerifyAPIKey(ctx, raw); err != nil {
+		t.Fatalf("second VerifyAPIKey: %v", err)
+	}
+	k2, err := st.GetAPIKeyByHash(ctx, created.KeyHash)
+	if err != nil || k2.LastUsedAt == nil || !k2.LastUsedAt.Equal(k1.LastUsedAt.UTC()) {
+		t.Fatalf("debounced LastUsedAt changed to %v, want %v", k2.LastUsedAt, k1.LastUsedAt)
+	}
+
+	now = now.Add(3 * time.Minute)
+	if _, err := a.VerifyAPIKey(ctx, raw); err != nil {
+		t.Fatalf("third VerifyAPIKey: %v", err)
+	}
+	k3, err := st.GetAPIKeyByHash(ctx, created.KeyHash)
+	if err != nil || k3.LastUsedAt == nil || !k3.LastUsedAt.Equal(now) {
+		t.Fatalf("post-window LastUsedAt = %v, want %v", k3.LastUsedAt, now)
+	}
+
+	sealed, err := a.SealValue([]byte("secret-payload"))
+	if err != nil {
+		t.Fatalf("SealValue: %v", err)
+	}
+	opened, err := a.OpenValue(sealed)
+	if err != nil || string(opened) != "secret-payload" {
+		t.Fatalf("OpenValue = %q, %v", opened, err)
+	}
+}

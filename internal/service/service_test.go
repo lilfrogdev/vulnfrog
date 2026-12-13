@@ -22,6 +22,27 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
+func BenchmarkFleetServiceGetOverview(b *testing.B) {
+	ctx := context.Background()
+	st, err := sqlite.Open("file:" + b.TempDir() + "/fleet.db")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
+	if _, err := demo.Seed(ctx, st, authenticator); err != nil {
+		b.Fatal(err)
+	}
+	fleet := service.New(service.Options{Store: st, DemoMode: true}).Fleet
+	principal := &auth.Principal{WorkspaceID: models.DefaultWorkspaceID, Permissions: []string{models.PermHostsRead, models.PermFindingsRead, models.PermComplianceRead, models.PermRuntimeRead, models.PermFIMRead}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := fleet.GetOverview(ctx, principal.WorkspaceID, principal, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func callMCPToolJSON(t *testing.T, handler http.Handler, token, name string, args map[string]any) []byte {
 	t.Helper()
 	if args == nil {

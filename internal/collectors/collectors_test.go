@@ -30,6 +30,51 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
+func BenchmarkScrubSecrets(b *testing.B) {
+	for _, tc := range []struct{ name, input string }{
+		{"clean", "/usr/bin/nginx -g daemon off;"},
+		{"secrets", "curl -H 'Authorization: Bearer abcdef1234567890' https://user:password@example.org/api?token=secret"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ScrubSecrets(tc.input)
+			}
+		})
+	}
+}
+
+func BenchmarkParseDpkgStatus(b *testing.B) {
+	var data strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&data, "Package: libexample%d\nStatus: install ok installed\nPriority: optional\nSection: libs\nArchitecture: amd64\nVersion: 1.2.%d-1ubuntu1\nDepends: libc6 (>= 2.34)\nDescription: example library\n Extended description.\n\n", i, i)
+	}
+	raw := data.String()
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		ParseDpkgStatus(raw, models.DockerContainer{})
+	}
+}
+
+func BenchmarkParseDeletedSharedLibs(b *testing.B) {
+	var data strings.Builder
+	for i := range 1000 {
+		suffix := ""
+		if i%100 == 0 {
+			suffix = " (deleted)"
+		}
+		start := 0x7f1020000000 + int64(i)*4096
+		fmt.Fprintf(&data, "%x-%x r-xp 00001000 08:01 %d /usr/lib/x86_64-linux-gnu/libexample%d.so.1%s\n", start, start+4096, 10000+i, i, suffix)
+	}
+	raw := data.String()
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		ParseDeletedSharedLibs(strings.NewReader(raw))
+	}
+}
+
 func TestParseOSRelease(t *testing.T) {
 	content := `PRETTY_NAME="Ubuntu 24.04.1 LTS"
 NAME="Ubuntu"

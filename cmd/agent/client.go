@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -50,6 +51,8 @@ func NewClient(serverURL, token string, insecureSkipTLS bool) *Client {
 		tlsCfg.InsecureSkipVerify = true
 	}
 	transport.TLSClientConfig = tlsCfg
+	transport.MaxIdleConns = 8
+	transport.MaxIdleConnsPerHost = 4
 	return &Client{
 		ServerURL: strings.TrimRight(serverURL, "/"),
 		Token:     token,
@@ -247,7 +250,7 @@ func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollRes
 	if err != nil {
 		return resp, 0, err
 	}
-	defer httpResp.Body.Close()
+	defer drainAndClose(httpResp.Body)
 
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBody))
 	if err != nil {
@@ -308,20 +311,42 @@ func (c *Client) SubmitRuntimeEvents(ctx context.Context, req RuntimeRequest) (R
 	return resp, err
 }
 
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
 func gzipJSON(path string, payload any) (*bytes.Buffer, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("encode %s: %w", path, err)
-	}
 	var compressed bytes.Buffer
-	zw := gzip.NewWriter(&compressed)
-	if _, err := zw.Write(raw); err != nil {
-		return nil, fmt.Errorf("compress %s: %w", path, err)
+	zw := gzipWriters.Get().(*gzip.Writer)
+	zw.Reset(&compressed)
+	defer func() { zw.Reset(io.Discard); gzipWriters.Put(zw) }()
+	if err := json.NewEncoder(zw).Encode(payload); err != nil {
+		return nil, fmt.Errorf("encode %s: %w", path, err)
 	}
 	if err := zw.Close(); err != nil {
 		return nil, fmt.Errorf("compress %s: %w", path, err)
 	}
 	return &compressed, nil
+}
+
+func submitWithRetry[T any](ctx context.Context, client *Client, path string, payload any, timeout time.Duration) (T, error) {
+	var result T
+	body, err := gzipJSON(path, payload)
+	if err != nil {
+		return result, err
+	}
+	err = withRetry(ctx, func() error {
+		var resp T
+		if err := client.sendWithTimeout(ctx, http.MethodPost, path, true, bytes.NewReader(body.Bytes()), "gzip", timeout, &resp); err != nil {
+			return err
+		}
+		result = resp
+		return nil
+	})
+	return result, err
 }
 
 func (c *Client) do(ctx context.Context, method, path string, auth bool, payload, out any) error {
@@ -358,7 +383,7 @@ func (c *Client) sendWithTimeout(ctx context.Context, method, path string, auth 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if err != nil {

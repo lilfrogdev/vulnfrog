@@ -62,8 +62,15 @@ func CollectHost(ctx context.Context) (models.HostMetadata, error) {
 		host.Distro, host.DistroVersion = ParseOSRelease(string(data))
 	}
 
-	if out, err := exec.CommandContext(ctx, "uname", "-r").Output(); err == nil {
-		host.Kernel = strings.TrimSpace(string(out))
+	if runtime.GOOS == "linux" {
+		if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			host.Kernel = strings.TrimSpace(string(data))
+		}
+	}
+	if host.Kernel == "" {
+		if out, err := exec.CommandContext(ctx, "uname", "-r").Output(); err == nil {
+			host.Kernel = strings.TrimSpace(string(out))
+		}
 	}
 
 	if data, err := os.ReadFile("/proc/uptime"); err == nil {

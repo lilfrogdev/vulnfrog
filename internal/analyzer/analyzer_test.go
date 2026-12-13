@@ -18,6 +18,25 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+func BenchmarkOfflineBundleQueryBatch(b *testing.B) {
+	var bundle OfflineBundle
+	var packages []models.PackageInfo
+	for i := 0; i < 10000; i++ {
+		name := fmt.Sprintf("package-%05d", i)
+		bundle.Advisories = append(bundle.Advisories, models.TriageAdvisory{ID: fmt.Sprintf("CVE-2025-%05d", i), AffectedPackages: []models.AdvisoryAffectedPackage{{Name: name, Fixed: "2.0"}}})
+		if i%100 == 0 {
+			packages = append(packages, models.PackageInfo{Name: name, Version: "1.0"})
+		}
+	}
+	bundle.index()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := bundle.QueryBatch(context.Background(), packages); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func ruleFindings(findings []models.Finding, ruleID string) []models.Finding {
 	matches := make([]models.Finding, 0)
 	for _, finding := range findings {
@@ -1673,4 +1692,49 @@ func TestStaleLibraryFindings(t *testing.T) {
 			t.Fatalf("remediation = %q, want process-level restart guidance", finding.Remediation)
 		}
 	})
+}
+
+func TestOfflineBundleIndexMatchesLinearScan(t *testing.T) {
+	raw := []byte(`{
+		"advisories": [
+			{"id":"CVE-2026-0001","severity":"high","affected_packages":[{"name":"openssl","ecosystem":"Debian","fixed":"3.0.15"}]},
+			{"id":"CVE-2026-0002","severity":"critical","affected_packages":[{"name":"libssl3","ecosystem":"Debian","fixed":"3.0.15"}]},
+			{"id":"CVE-2026-0003","severity":"medium","affected_packages":[{"name":"openssh-server","ecosystem":"Debian","fixed":"9.6p1"}]},
+			{"id":"CVE-2026-0004","severity":"high","affected_packages":[{"name":"nginx-core","ecosystem":"Debian","fixed":"1.26.0"}]},
+			{"id":"CVE-2026-0005","severity":"low","affected_packages":[{"name":"curl","ecosystem":"Debian","fixed":"8.6.0"}]}
+		]
+	}`)
+	bundle, err := ParseOfflineBundle(raw)
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle: %v", err)
+	}
+	pkgs := []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.11", Manager: "dpkg"},
+		{Name: "libssl3t64", Version: "3.0.11", Manager: "dpkg"},
+		{Name: "openssh", Version: "9.2p1", Manager: "dpkg"},
+		{Name: "nginx", Version: "1.24.0", Manager: "dpkg"},
+		{Name: "libcurl4", Version: "8.5.0", Manager: "dpkg"},
+		{Name: "unrelated-pkg", Version: "1.0.0", Manager: "dpkg"},
+	}
+	indexed, err := bundle.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("indexed QueryBatch: %v", err)
+	}
+	for _, pkg := range pkgs {
+		var want []Vulnerability
+		for _, adv := range bundle.Advisories {
+			if v, ok := matchBundleAdvisory(adv, pkg); ok {
+				want = mergeVulnerabilities(want, []Vulnerability{v})
+			}
+		}
+		got := indexed[pkgKey(pkg)]
+		if len(got) != len(want) {
+			t.Fatalf("pkg %s: indexed=%v, linear=%v", pkg.Name, got, want)
+		}
+		for i := range want {
+			if got[i].ID != want[i].ID {
+				t.Fatalf("pkg %s[%d]: got %s, want %s", pkg.Name, i, got[i].ID, want[i].ID)
+			}
+		}
+	}
 }

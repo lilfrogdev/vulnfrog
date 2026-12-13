@@ -58,6 +58,10 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	return buildSummary(hosts, latestSnapshots, enriched, policy, now)
+}
+
+func buildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapshot, enriched []models.Finding, policy models.Policy, now time.Time) models.ComplianceSummary {
 
 	baseline := policy.ComplianceBaseline
 	if baseline == "" {
@@ -562,6 +566,21 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsCompliance(enriched, now, nil)
+	return renderOSCAL(summary, hosts, enriched, now)
+}
+
+func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	enriched := cloneFindings(findings)
+	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	summary := buildSummary(hosts, latest, enriched, policy, now)
+	return renderOSCAL(summary, hosts, enriched, now)
+}
+
+func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, now time.Time) ([]byte, error) {
 
 	hostNames := make(map[string]string, len(hosts))
 	for _, host := range hosts {

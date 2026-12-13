@@ -205,6 +205,18 @@ func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth
 	writeJSON(w, http.StatusOK, res)
 }
 
+func filterHostsByID(hosts []models.Host, id string) []models.Host {
+	if id == "" {
+		return hosts
+	}
+	for i := range hosts {
+		if hosts[i].ID == id {
+			return hosts[i : i+1]
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
 	hostFilter := strings.TrimSpace(r.URL.Query().Get("host_id"))
@@ -259,17 +271,16 @@ func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth
 		driftByPath[key] = append(driftByPath[key], event)
 	}
 
+	hosts = filterHostsByID(hosts, hostFilter)
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
 	for _, host := range hosts {
-		if hostFilter != "" && host.ID != hostFilter {
+		snap := snapshots[host.ID]
+		if snap == nil {
 			continue
-		}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
 		}
 
 		summary := models.FIMHostSummary{

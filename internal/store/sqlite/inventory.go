@@ -330,7 +330,7 @@ func (s *SQLiteStore) SearchInventoryPackages(ctx context.Context, workspaceID s
 	query += ` ORDER BY lower(name) ASC, hostname ASC, source ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +367,7 @@ func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID
 	query += ` ORDER BY hostname ASC, lower(name) ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +412,7 @@ func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID s
 	query += ` ORDER BY public DESC, lower(unit_name) ASC, hostname ASC LIMIT ?`
 	args = append(args, inventoryLimit(filter.Limit))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -434,6 +434,37 @@ func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID s
 		services = append(services, svc)
 	}
 	return services, rows.Err()
+}
+
+func (s *SQLiteStore) CountHosts(ctx context.Context, workspaceID string) (int, error) {
+	var n int
+	err := s.reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM hosts WHERE workspace_id = ?", workspaceID).Scan(&n)
+	return n, err
+}
+
+func (s *SQLiteStore) GetWorkspacePostureSummary(ctx context.Context, workspaceID string) (models.PosturePoint, error) {
+	p := models.PosturePoint{WorkspaceID: workspaceID}
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return p, err
+	}
+	var scored, total int
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*),
+COALESCE(SUM(CASE WHEN trim(latest_snapshot_id) <> '' THEN 1 ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN trim(latest_snapshot_id) <> '' AND status = 'online' THEN 1 ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN trim(latest_snapshot_id) <> '' THEN posture_score ELSE 0 END),0)
+FROM hosts WHERE workspace_id = ?`, workspaceID).Scan(&p.HostsTotal, &scored, &p.HostsOnline, &total)
+	if err != nil {
+		return p, err
+	}
+	if p.HostsTotal == 0 {
+		p.PostureScore = 100
+	} else if scored > 0 {
+		p.PostureScore = total / scored
+	}
+	err = s.reader().QueryRowContext(ctx, `SELECT COALESCE(SUM(severity = 'critical'),0),COALESCE(SUM(severity = 'high'),0),
+COALESCE(SUM(severity = 'medium'),0),COALESCE(SUM(severity = 'low'),0),COALESCE(SUM(category = 'toxic_combo'),0)
+FROM findings WHERE workspace_id = ? AND status = 'open'`, workspaceID).Scan(&p.CriticalCount, &p.HighCount, &p.MediumCount, &p.LowCount, &p.ToxicCount)
+	return p, err
 }
 
 func (s *SQLiteStore) RecordPostureHistory(ctx context.Context, point models.PosturePoint) error {
@@ -476,7 +507,7 @@ func (s *SQLiteStore) ListPostureHistory(ctx context.Context, workspaceID string
 		query += ` ORDER BY recorded_at ASC`
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

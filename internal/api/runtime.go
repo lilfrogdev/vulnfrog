@@ -391,10 +391,14 @@ func (s *Server) handleRuntimeSummary(w http.ResponseWriter, r *http.Request, p 
 		Hosts:            []models.RuntimeHostSensorSummary{},
 		RecentDetections: []models.RuntimeEvent{},
 	}
+	hosts = filterHostsByID(hosts, hostFilter)
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
 	for _, host := range hosts {
-		if hostFilter != "" && host.ID != hostFilter {
-			continue
-		}
+		snap := snapshots[host.ID]
 		sensor := models.RuntimeSensorStatus{
 			Enabled:        false,
 			Active:         false,
@@ -402,12 +406,7 @@ func (s *Server) handleRuntimeSummary(w http.ResponseWriter, r *http.Request, p 
 			KernelVersion:  host.Kernel,
 			ProbesAttached: []string{},
 		}
-		snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-			return
-		}
-		if err == nil && snap.Facts.RuntimeSensor != nil {
+		if snap != nil && snap.Facts.RuntimeSensor != nil {
 			sensor = *snap.Facts.RuntimeSensor
 			sensor.ProbesAttached = append([]string{}, snap.Facts.RuntimeSensor.ProbesAttached...)
 		}

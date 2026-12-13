@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ type OfflineBundle struct {
 	KEVCVEs     map[string]string       `json:"kev_cves"`
 	EPSSScores  map[string]OfflineEPSS  `json:"epss_scores"`
 	byID        map[string]models.TriageAdvisory
+	byPackage   map[string][]int
 }
 
 type rawBundle struct {
@@ -148,12 +150,41 @@ func normalizeBundleID(id string) string {
 
 func (b *OfflineBundle) index() {
 	b.byID = make(map[string]models.TriageAdvisory, len(b.Advisories)*2)
-	for _, advisory := range b.Advisories {
+	b.byPackage = make(map[string][]int)
+	for i, advisory := range b.Advisories {
+		for _, affected := range advisory.AffectedPackages {
+			name := normalizePackageName(affected.Name)
+			add := func(key string) {
+				ids := b.byPackage[key]
+				if len(ids) == 0 || ids[len(ids)-1] != i {
+					b.byPackage[key] = append(ids, i)
+				}
+			}
+			add(name)
+			if aliases := packageAliases(name); len(aliases) > 0 {
+				add(aliases[0])
+			}
+
+			for j := 0; j+4 <= len(name); j++ {
+				add("contains:" + name[j:j+4])
+			}
+		}
 		if id := normalizeBundleID(advisory.ID); id != "" {
 			b.byID[id] = advisory
 		}
 	}
-	for _, advisory := range b.Advisories {
+	for i, advisory := range b.Advisories {
+		for _, affected := range advisory.AffectedPackages {
+			name := normalizePackageName(affected.Name)
+			if len(name) < 4 {
+				continue
+			}
+			key := "anchor:" + b.rarestPackageGram(name)
+			ids := b.byPackage[key]
+			if len(ids) == 0 || ids[len(ids)-1] != i {
+				b.byPackage[key] = append(ids, i)
+			}
+		}
 		for _, alias := range advisory.Aliases {
 			if id := normalizeBundleID(alias); id != "" {
 				if _, ok := b.byID[id]; !ok {
@@ -187,6 +218,33 @@ func (b *OfflineBundle) lookupAdvisory(id string) (models.TriageAdvisory, bool) 
 	return models.TriageAdvisory{}, false
 }
 
+func (b *OfflineBundle) rarestPackageGram(name string) string {
+	rarest := name[:4]
+	for j := 1; j+4 <= len(name); j++ {
+		gram := name[j : j+4]
+		if len(b.byPackage["contains:"+gram]) < len(b.byPackage["contains:"+rarest]) {
+			rarest = gram
+		}
+	}
+	return rarest
+}
+
+func (b *OfflineBundle) candidates(name string) []int {
+	name = normalizePackageName(name)
+	ids := append([]int(nil), b.byPackage[name]...)
+	if aliases := packageAliases(name); len(aliases) > 0 && aliases[0] != name {
+		ids = append(ids, b.byPackage[aliases[0]]...)
+	}
+	if len(name) >= 4 {
+		ids = append(ids, b.byPackage["contains:"+b.rarestPackageGram(name)]...)
+		for j := 0; j+4 <= len(name); j++ {
+			ids = append(ids, b.byPackage["anchor:"+name[j:j+4]]...)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 // QueryBatch matches packages against the bundled advisories without any network access.
 func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
 	out := make(map[string][]Vulnerability)
@@ -198,6 +256,11 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 			return out, err
 		}
 	}
+	if b.byPackage == nil && len(b.Advisories) > 0 {
+		copyBundle := *b
+		copyBundle.index()
+		b = &copyBundle
+	}
 	seen := make(map[string]struct{}, len(pkgs))
 	for _, pkg := range pkgs {
 		if strings.TrimSpace(pkg.Name) == "" {
@@ -208,7 +271,8 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 			continue
 		}
 		seen[key] = struct{}{}
-		for _, advisory := range b.Advisories {
+		for _, i := range b.candidates(pkg.Name) {
+			advisory := b.Advisories[i]
 			vuln, ok := matchBundleAdvisory(advisory, pkg)
 			if !ok {
 				continue

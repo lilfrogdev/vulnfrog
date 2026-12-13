@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -171,6 +172,9 @@ func verifyArgon2id(hash, password string) bool {
 }
 
 type LocalAdminAuth struct {
+	sealOnce     sync.Once
+	sealGCM      cipher.AEAD
+	sealErr      error
 	st           store.Store
 	secret       []byte
 	cookieSecure bool
@@ -461,7 +465,7 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 	if err != nil {
 		return nil, err
 	}
-	return &Principal{
+	principal := &Principal{
 		Kind:          PrincipalUser,
 		ID:            user.ID,
 		UserID:        user.ID,
@@ -471,7 +475,9 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 		Role:          role,
 		Scopes:        scopes,
 		Permissions:   perms,
-	}, nil
+	}
+	principal.IndexPermissions()
+	return principal, nil
 }
 
 func (a *LocalAdminAuth) resolveWorkspaceRole(ctx context.Context, workspaceID string, user *models.User) (string, []string, []string, error) {
@@ -536,12 +542,16 @@ func (a *LocalAdminAuth) VerifySignedValue(value, sig string) bool {
 }
 
 func (a *LocalAdminAuth) sealAEAD() (cipher.AEAD, error) {
-	key := sha256.Sum256(append([]byte("vf-seal-v1|"), a.secret...))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCMWithRandomNonce(block)
+	a.sealOnce.Do(func() {
+		key := sha256.Sum256(append([]byte("vf-seal-v1|"), a.secret...))
+		block, err := aes.NewCipher(key[:])
+		if err != nil {
+			a.sealErr = err
+			return
+		}
+		a.sealGCM, a.sealErr = cipher.NewGCMWithRandomNonce(block)
+	})
+	return a.sealGCM, a.sealErr
 }
 
 // SealValue encrypts a value with AES-256-GCM using a random nonce prepended to the ciphertext.
@@ -656,11 +666,14 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	if key.ExpiresAt != nil && a.now().After(*key.ExpiresAt) {
+	now := a.now().UTC()
+	if key.ExpiresAt != nil && now.After(*key.ExpiresAt) {
 		return nil, ErrInvalidToken
 	}
-	_ = a.st.TouchAPIKey(ctx, key.WorkspaceID, key.ID, a.now().UTC())
-	return &Principal{
+	if key.LastUsedAt == nil || now.Sub(*key.LastUsedAt) >= 5*time.Minute {
+		_ = a.st.TouchAPIKey(ctx, key.WorkspaceID, key.ID, now)
+	}
+	p := &Principal{
 		Kind:          PrincipalAPIKey,
 		ID:            key.ID,
 		WorkspaceID:   key.WorkspaceID,
@@ -668,7 +681,9 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 		Name:          key.Name,
 		Scopes:        key.Scopes,
 		Permissions:   models.PermissionsForScopes(key.Scopes),
-	}, nil
+	}
+	p.IndexPermissions()
+	return p, nil
 }
 
 // MintWakeupMCPToken mints a short-lived, read-only service token pinned to one workspace.
@@ -710,7 +725,8 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	if tok.RevokedAt != nil || !a.now().Before(tok.ExpiresAt) {
+	now := a.now().UTC()
+	if tok.RevokedAt != nil || !now.Before(tok.ExpiresAt) {
 		return nil, ErrInvalidToken
 	}
 	if tok.UserID == "" {
@@ -720,9 +736,11 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		if !tok.CreatedAt.IsZero() && tok.ExpiresAt.Sub(tok.CreatedAt) > MaxWakeupTokenTTL {
 			return nil, ErrInvalidToken
 		}
-		_ = a.st.TouchOAuthToken(ctx, tok.ID, a.now().UTC())
+		if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= 5*time.Minute {
+			_ = a.st.TouchOAuthToken(ctx, tok.ID, now)
+		}
 		effPerms := models.IntersectPermissions(models.ReadOnlyPermissions(), tok.Permissions)
-		return &Principal{
+		p := &Principal{
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
 			ClientID:         tok.ClientID,
@@ -733,13 +751,17 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			Scopes:           []string{ScopeRead},
 			Permissions:      effPerms,
 			TokenPermissions: effPerms,
-		}, nil
+		}
+		p.IndexPermissions()
+		return p, nil
 	}
 	user, err := a.st.GetUserByIDGlobal(ctx, tok.UserID)
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	_ = a.st.TouchOAuthToken(ctx, tok.ID, a.now().UTC())
+	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= 5*time.Minute {
+		_ = a.st.TouchOAuthToken(ctx, tok.ID, now)
+	}
 	tokenPerms := append([]string(nil), tok.Permissions...)
 	if tok.WorkspaceID != "" {
 		member, err := a.st.GetWorkspaceMember(ctx, tok.WorkspaceID, user.ID)
@@ -747,7 +769,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			return nil, ErrInvalidToken
 		}
 		effPerms := models.IntersectPermissions(member.Permissions, tok.Permissions)
-		return &Principal{
+		p := &Principal{
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
 			UserID:           user.ID,
@@ -759,7 +781,9 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			Scopes:           models.ScopesFromPermissions(effPerms),
 			Permissions:      effPerms,
 			TokenPermissions: tokenPerms,
-		}, nil
+		}
+		p.IndexPermissions()
+		return p, nil
 	}
 	workspaces, err := a.st.ListUserWorkspaces(ctx, user.ID)
 	if err != nil || len(workspaces) == 0 {
@@ -773,7 +797,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		}
 	}
 	effPerms := models.IntersectPermissions(chosen.Permissions, tok.Permissions)
-	return &Principal{
+	p := &Principal{
 		Kind:             PrincipalOAuth,
 		ID:               tok.ID,
 		UserID:           user.ID,
@@ -785,7 +809,9 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		Scopes:           models.ScopesFromPermissions(effPerms),
 		Permissions:      effPerms,
 		TokenPermissions: tokenPerms,
-	}, nil
+	}
+	p.IndexPermissions()
+	return p, nil
 }
 
 func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Principal, workspaceRef string) (*Principal, error) {
@@ -822,6 +848,7 @@ func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Princ
 	cp.Role = member.RoleName
 	cp.Permissions = effPerms
 	cp.Scopes = models.ScopesFromPermissions(effPerms)
+	cp.IndexPermissions()
 	return &cp, nil
 }
 
@@ -830,14 +857,16 @@ func (a *LocalAdminAuth) VerifyAgentToken(ctx context.Context, rawToken string) 
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	return &Principal{
+	p := &Principal{
 		Kind:        PrincipalAgent,
 		ID:          host.ID,
 		WorkspaceID: host.WorkspaceID,
 		HostID:      host.ID,
 		Name:        host.Hostname,
 		Scopes:      []string{agentScope},
-	}, nil
+	}
+	p.IndexPermissions()
+	return p, nil
 }
 
 func (a *LocalAdminAuth) AuthenticateAgentRequest(r *http.Request) (*Principal, error) {

@@ -43,6 +43,34 @@ func mustStats(t *testing.T, store LogStore, ws string) models.LogStoreStats {
 	return stats
 }
 
+func BenchmarkParquetStoreQuery(b *testing.B) {
+	store, err := NewParquetStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	const ws = "benchmark"
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for batch := 0; batch < 4; batch++ {
+		events := make([]models.SecurityLogEvent, 0, 7*512)
+		for day := 0; day < 7; day++ {
+			for i := 0; i < 512; i++ {
+				events = append(events, models.SecurityLogEvent{ID: fmt.Sprintf("log_%d_%d_%d", day, batch, i), Timestamp: start.AddDate(0, 0, day).Add(time.Duration(batch*512+i) * 30 * time.Second), HostID: fmt.Sprintf("host-%d", i%31), Source: "linux", Category: "auth", Actor: fmt.Sprintf("user-%d", i%19), Message: "Failed password for local account", Fields: map[string]string{"service": "sshd"}})
+			}
+		}
+		if err := store.Append(b.Context(), ws, events); err != nil {
+			b.Fatal(err)
+		}
+	}
+	q := models.LogQuery{Since: start.AddDate(0, 0, 2), Source: "linux", Category: "auth", Actor: "USER-1", Query: "password", Limit: 100}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := store.Query(b.Context(), ws, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestParquetStoreRoundTripIsolationAndFilters(t *testing.T) {
 	ctx := context.Background()
 	store, err := NewParquetStore(t.TempDir())
@@ -624,15 +652,15 @@ func TestS3ParquetStoreUploadsSignedPartitions(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("uploaded rows=%d, want 2", len(rows))
 	}
-	if rows[0].ID != "s1" || rows[0].WorkspaceID != "ws_s3" || rows[0].Timestamp != ts.UnixNano() {
-		t.Fatalf("uploaded row[0]=%+v", rows[0])
-	}
-	if rows[1].ID != "s2" || rows[1].WorkspaceID != "ws_s3" || rows[1].Timestamp != ts.Add(time.Minute).UnixNano() || rows[1].Message != "file changed" {
+	if rows[1].ID != "s1" || rows[1].WorkspaceID != "ws_s3" || rows[1].Timestamp != ts.UnixNano() {
 		t.Fatalf("uploaded row[1]=%+v", rows[1])
 	}
+	if rows[0].ID != "s2" || rows[0].WorkspaceID != "ws_s3" || rows[0].Timestamp != ts.Add(time.Minute).UnixNano() || rows[0].Message != "file changed" {
+		t.Fatalf("uploaded row[0]=%+v", rows[0])
+	}
 	var fields map[string]string
-	if err := json.Unmarshal([]byte(rows[0].FieldsJSON), &fields); err != nil || fields["rule"] != "auth_fail" {
-		t.Fatalf("uploaded fields=%q err=%v", rows[0].FieldsJSON, err)
+	if err := json.Unmarshal([]byte(rows[1].FieldsJSON), &fields); err != nil || fields["rule"] != "auth_fail" {
+		t.Fatalf("uploaded fields=%q err=%v", rows[1].FieldsJSON, err)
 	}
 
 	res := mustQuery(t, store, "ws_s3", models.LogQuery{})
@@ -1347,5 +1375,74 @@ func TestParquetConcurrentAppendQueryStatsPruneNoTempLeak(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), ".tmp-") {
 			t.Fatalf("leaked temp file in baseDir: %s", entry.Name())
 		}
+	}
+}
+
+func TestParquetStatsCacheIncrementalAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+	oldTS := time.Now().UTC().AddDate(0, 0, -10).Truncate(time.Second)
+	newTS := time.Now().UTC().Truncate(time.Second)
+
+	if err := st.Append(ctx, "ws_inc", []models.SecurityLogEvent{{ID: "e1", Timestamp: oldTS, Source: "sshd", Message: "old"}}); err != nil {
+		t.Fatalf("append old: %v", err)
+	}
+	s1 := mustStats(t, st, "ws_inc")
+	if s1.TotalEvents != 1 || s1.PartitionCount != 1 {
+		t.Fatalf("s1 = %+v, want 1 event / 1 partition", s1)
+	}
+	if err := st.Append(ctx, "ws_inc", []models.SecurityLogEvent{{ID: "e2", Timestamp: newTS, Source: "sshd", Message: "new"}}); err != nil {
+		t.Fatalf("append new: %v", err)
+	}
+	s2 := mustStats(t, st, "ws_inc")
+	if s2.TotalEvents != 2 || s2.PartitionCount != 2 || !s2.NewestTimestamp.Equal(newTS) || !s2.OldestTimestamp.Equal(oldTS) {
+		t.Fatalf("s2 = %+v, want 2 events / 2 partitions", s2)
+	}
+	if _, err := st.Prune(ctx, 5); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	s3 := mustStats(t, st, "ws_inc")
+	if s3.TotalEvents != 1 || s3.PartitionCount != 1 {
+		t.Fatalf("s3 after prune = %+v, want 1 event / 1 partition", s3)
+	}
+}
+
+func TestClickHouseSkipsCountWhenWithinLimit(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := string(body)
+		queries = append(queries, q)
+		switch {
+		case strings.Contains(q, "CREATE TABLE"):
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(q, "uniqExact"):
+			_, _ = w.Write([]byte(`{"total_events":1,"partition_count":1,"oldest":"2026-12-12 00:00:00.000","newest":"2026-12-12 00:00:00.000"}` + "\n"))
+		default:
+			_, _ = w.Write([]byte(`{"id":"e1","workspace_id":"ws_1","host_id":"h1","hostname":"web","timestamp":"2026-12-12 00:00:00.000","source":"sshd","category":"auth","severity":"medium","actor":"root","src_ip":"1.2.3.4","process":"sshd","message":"hi","fields_json":"{}"}` + "\n"))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewClickHouseStore: %v", err)
+	}
+	res := mustQuery(t, st, "ws_1", models.LogQuery{Limit: 10})
+	if res.Total != 1 || len(res.Events) != 1 || res.NextCursor != "" {
+		t.Fatalf("query result = %+v", res)
+	}
+	for _, q := range queries {
+		if strings.Contains(q, "SELECT count() AS total ") {
+			t.Fatalf("unexpected count() query executed when len <= limit: %s", q)
+		}
+	}
+	beforeSecond := len(queries)
+	_ = mustQuery(t, st, "ws_1", models.LogQuery{Limit: 10})
+	if len(queries) != beforeSecond+1 {
+		t.Fatalf("second query executed %d HTTP calls, want 1 (skipping count and reusing cached stats)", len(queries)-beforeSecond)
 	}
 }

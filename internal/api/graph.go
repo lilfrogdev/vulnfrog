@@ -98,33 +98,46 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	hosts = filterHostsForGraph(hosts, hostFilter, tagFilter)
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-		return
-	}
-	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
-	for _, host := range hosts {
-		input := analyzer.GraphHostInput{Host: host}
-		if snap := snapshots[host.ID]; snap != nil {
-			input.Snapshot = snap
-			input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)
-		}
-		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list findings")
-			return
-		}
-		s.enrichFindings(findings)
-		input.Findings = findings
-		inputs = append(inputs, input)
-	}
-
 	filter := analyzer.AttackPathFilter{
 		HostID:   hostFilter,
 		Tags:     tagFilter,
 		Severity: severity,
 		Limit:    limit,
+	}
+	if len(hosts) == 0 {
+		writeJSON(w, http.StatusOK, analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()))
+		return
+	}
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
+	hostID := ""
+	if hostFilter != "" && len(hosts) == 1 {
+		hostID = hosts[0].ID
+	}
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID, Status: models.FindingStatusOpen})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+	s.enrichFindings(findings)
+	byHost := make(map[string][]models.Finding, len(hosts))
+	for _, finding := range findings {
+		byHost[finding.HostID] = append(byHost[finding.HostID], finding)
+	}
+	events := make(map[string][]models.RuntimeEvent)
+	for _, event := range s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, hostID, 24*time.Hour) {
+		events[event.HostID] = append(events[event.HostID], event)
+	}
+	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		input := analyzer.GraphHostInput{Host: host, Snapshot: snapshots[host.ID], Findings: byHost[host.ID]}
+		if input.Snapshot != nil {
+			input.RuntimeEvents = events[host.ID]
+		}
+		inputs = append(inputs, input)
 	}
 	response := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, filter, s.graphOptions())
 	writeJSON(w, http.StatusOK, response)

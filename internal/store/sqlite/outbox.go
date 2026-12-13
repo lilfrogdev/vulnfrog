@@ -137,7 +137,7 @@ func (s *SQLiteStore) ListDeadLetterDeliveries(ctx context.Context, workspaceID 
 		query += ` AND workspace_id=?`
 		args = append(args, workspaceID)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY updated_at DESC,id DESC LIMIT ?`, append(args, limit)...)
+	rows, err := s.reader().QueryContext(ctx, query+` ORDER BY updated_at DESC,id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (s *SQLiteStore) DeliveryOutboxStats(ctx context.Context, workspaceID strin
 		query += ` WHERE workspace_id=?`
 		args = append(args, workspaceID)
 	}
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&stats.Pending, &stats.Leased, &stats.Delivered, &stats.DeadLetter)
+	err := s.reader().QueryRowContext(ctx, query, args...).Scan(&stats.Pending, &stats.Leased, &stats.Delivered, &stats.DeadLetter)
 	return stats, err
 }
 

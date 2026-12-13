@@ -62,6 +62,8 @@ type parquetMetaEntry struct {
 	lastUsed           uint64
 }
 type ParquetStore struct {
+	statsMu     sync.Mutex
+	statsCache  map[string]models.LogStoreStats
 	metaMu      sync.Mutex
 	metaCache   map[parquetMetaKey]parquetMetaEntry
 	metaPathKey map[string]parquetMetaKey
@@ -92,6 +94,7 @@ func NewParquetStore(baseDir string) (*ParquetStore, error) {
 	}
 	sweepStaleTempFiles(baseDir, time.Now().UTC().Add(-time.Hour))
 	return &ParquetStore{baseDir: baseDir,
+		statsCache:  make(map[string]models.LogStoreStats),
 		metaCache:   make(map[parquetMetaKey]parquetMetaEntry),
 		metaPathKey: make(map[string]parquetMetaKey),
 	}, nil
@@ -189,12 +192,33 @@ func (s *ParquetStore) appendAndListFiles(ctx context.Context, workspaceID strin
 		}
 		file := &staged[i]
 		dir := filepath.Join(wsDir, "dt="+file.Date)
+		s.statsMu.Lock()
+		stats, cached := s.statsCache[workspaceID]
+		s.statsMu.Unlock()
+		if cached {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				stats.PartitionCount++
+			} else if err != nil {
+				s.invalidateStats(workspaceID)
+				cached = false
+			}
+		}
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			return staged[:committed], fmt.Errorf("logstore: create partition: %w", err)
 		}
 		path := filepath.Join(dir, fmt.Sprintf("%019d-%s.parquet", now.UnixNano(), randomHex(4)))
 		if err := os.Rename(file.Path, path); err != nil {
+			s.invalidateStats(workspaceID)
 			return staged[:committed], fmt.Errorf("logstore: commit partition: %w", err)
+		}
+		if cached {
+			rows := grouped[file.Date]
+			stats.DiskBytes += int64(len(file.Data))
+			stats.TotalEvents += int64(len(rows))
+			extendBounds(&stats, rows[len(rows)-1].Timestamp, rows[0].Timestamp)
+			s.statsMu.Lock()
+			s.statsCache[workspaceID] = stats
+			s.statsMu.Unlock()
 		}
 		file.Path = path
 		committed++
@@ -210,7 +234,7 @@ func encodePartitionBytes(rows []parquetRow) ([]byte, error) {
 		return rows[i].Timestamp > rows[j].Timestamp
 	})
 	var buf bytes.Buffer
-	writer := parquet.NewGenericWriter[parquetRow](&buf)
+	writer := parquet.NewGenericWriter[parquetRow](&buf, parquet.Compression(&parquet.Zstd))
 	if _, err := writer.Write(rows); err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("logstore: write partition: %w", err)
@@ -268,7 +292,7 @@ func eventFromRow(row parquetRow) models.SecurityLogEvent {
 		Process:     row.Process,
 		Message:     row.Message,
 	}
-	if row.FieldsJSON != "" && row.FieldsJSON != "null" {
+	if hasFields(row.FieldsJSON) {
 		fields := make(map[string]string)
 		if err := json.Unmarshal([]byte(row.FieldsJSON), &fields); err == nil && len(fields) > 0 {
 			evt.Fields = fields
@@ -311,7 +335,9 @@ func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.L
 		untilDate = utcDate(q.Until)
 	}
 
-	needle := strings.ToLower(q.Query)
+	prepared := preparedQuery{LogQuery: q}
+	prepared.Query = strings.ToLower(q.Query)
+	prepared.Actor = strings.ToLower(strings.TrimSpace(q.Actor))
 	matched := make([]models.SecurityLogEvent, 0, 64)
 	total, scanned, skipped := 0, 0, 0
 	var lastScannedTS int64
@@ -387,7 +413,7 @@ scan:
 				lastScannedTS = row.Timestamp
 				lastScannedID = row.ID
 			}
-			if matchesQuery(row, q, needle) {
+			if matchesQuery(row, &prepared) {
 				total++
 				matched = append(matched, eventFromRow(row))
 			}
@@ -534,14 +560,18 @@ func (sc *parquetFileScanner) nextEligible(cursorTS time.Time, cursorID string) 
 type parquetScannerHeap []*parquetFileScanner
 
 func (h parquetScannerHeap) Len() int { return len(h) }
+
 func (h parquetScannerHeap) Less(i, j int) bool {
 	if h[i].cur.Timestamp == h[j].cur.Timestamp {
 		return h[i].cur.ID > h[j].cur.ID
 	}
 	return h[i].cur.Timestamp > h[j].cur.Timestamp
 }
+
 func (h parquetScannerHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *parquetScannerHeap) Push(x any)   { *h = append(*h, x.(*parquetFileScanner)) }
+
+func (h *parquetScannerHeap) Push(x any) { *h = append(*h, x.(*parquetFileScanner)) }
+
 func (h *parquetScannerHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -616,7 +646,12 @@ func scanPartitionMerged(ctx context.Context, files []partitionFileMeta, cursorT
 	return nil
 }
 
-func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
+func hasFields(v string) bool { return v != "" && v != "{}" && v != "null" }
+
+type preparedQuery struct{ models.LogQuery }
+
+func matchesQuery(row parquetRow, q *preparedQuery) bool {
+	needle := q.Query
 	if q.HostID != "" && row.HostID != q.HostID {
 		return false
 	}
@@ -632,7 +667,7 @@ func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
 	if q.Severity != "" && !strings.EqualFold(row.Severity, string(q.Severity)) {
 		return false
 	}
-	if actor := strings.ToLower(strings.TrimSpace(q.Actor)); actor != "" && !rowActorMatches(row, actor) {
+	if actor := q.Actor; actor != "" && !rowActorMatches(row, actor) {
 		return false
 	}
 	ts := time.Unix(0, row.Timestamp).UTC()
@@ -645,13 +680,12 @@ func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
 	if needle == "" {
 		return true
 	}
-	haystack := strings.ToLower(strings.Join([]string{
-		row.Message, row.Actor, row.SrcIP, row.Process, row.Hostname, row.Category, row.Source,
-	}, "\x00"))
-	if strings.Contains(haystack, needle) {
-		return true
+	for _, v := range [...]string{row.Message, row.Actor, row.SrcIP, row.Process, row.Hostname, row.Category, row.Source} {
+		if strings.Contains(strings.ToLower(v), needle) {
+			return true
+		}
 	}
-	if row.FieldsJSON == "" || row.FieldsJSON == "null" {
+	if !hasFields(row.FieldsJSON) {
 		return false
 	}
 	var fields map[string]string
@@ -670,7 +704,7 @@ func rowActorMatches(row parquetRow, needle string) bool {
 	if strings.Contains(strings.ToLower(row.Actor), needle) {
 		return true
 	}
-	if row.FieldsJSON == "" || row.FieldsJSON == "null" {
+	if !hasFields(row.FieldsJSON) {
 		return false
 	}
 	var fields map[string]string
@@ -694,7 +728,45 @@ func (s *ParquetStore) Stats(ctx context.Context, workspaceID string) (models.Lo
 	return s.statsLocked(ctx, workspaceID)
 }
 
+func cloneStats(stats models.LogStoreStats) models.LogStoreStats {
+	if stats.OldestTimestamp != nil {
+		v := *stats.OldestTimestamp
+		stats.OldestTimestamp = &v
+	}
+	if stats.NewestTimestamp != nil {
+		v := *stats.NewestTimestamp
+		stats.NewestTimestamp = &v
+	}
+	return stats
+}
+
+func extendBounds(stats *models.LogStoreStats, minTS, maxTS int64) {
+	oldest := time.Unix(0, minTS).UTC()
+	newest := time.Unix(0, maxTS).UTC()
+	if stats.OldestTimestamp == nil || oldest.Before(*stats.OldestTimestamp) {
+		stats.OldestTimestamp = &oldest
+	}
+	if stats.NewestTimestamp == nil || newest.After(*stats.NewestTimestamp) {
+		stats.NewestTimestamp = &newest
+	}
+}
+
+func (s *ParquetStore) invalidateStats(workspaceID string) {
+	s.statsMu.Lock()
+	if workspaceID == "" {
+		clear(s.statsCache)
+	} else {
+		delete(s.statsCache, workspaceID)
+	}
+	s.statsMu.Unlock()
+}
+
 func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (models.LogStoreStats, error) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	if stats, ok := s.statsCache[workspaceID]; ok {
+		return cloneStats(stats), nil
+	}
 	stats := models.LogStoreStats{Driver: DriverParquet}
 	partitions, err := s.listPartitions(workspaceID)
 	if err != nil {
@@ -726,16 +798,13 @@ func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (mod
 			if !ok {
 				continue
 			}
-			oldest := time.Unix(0, minTS).UTC()
-			newest := time.Unix(0, maxTS).UTC()
-			if stats.OldestTimestamp == nil || oldest.Before(*stats.OldestTimestamp) {
-				stats.OldestTimestamp = &oldest
-			}
-			if stats.NewestTimestamp == nil || newest.After(*stats.NewestTimestamp) {
-				stats.NewestTimestamp = &newest
-			}
+			extendBounds(&stats, minTS, maxTS)
 		}
 	}
+	if len(s.statsCache) >= 256 {
+		clear(s.statsCache)
+	}
+	s.statsCache[workspaceID] = cloneStats(stats)
 	return stats, nil
 }
 
@@ -866,7 +935,7 @@ func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
+	s.invalidateStats("")
 	now := time.Now().UTC()
 	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
 

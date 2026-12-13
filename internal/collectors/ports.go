@@ -145,14 +145,23 @@ func CorrelateSocketsWithDocker(sockets []models.ListeningSocket, docker models.
 		return sockets
 	}
 
+	published := indexPublishedPorts(docker.Containers)
 	for i := range sockets {
 		socket := &sockets[i]
 		if socket.ContainerID != "" {
 			continue
 		}
-		if id, name, ok := matchPublishedPort(*socket, docker.Containers); ok {
-			socket.ContainerID = id
-			socket.ContainerName = name
+		key := publishedPort{strings.ToLower(socket.Protocol), socket.Port}
+		matched := false
+		for _, binding := range published[key] {
+			if hostIPMatches(binding.ip, socket.BindAddress) {
+				socket.ContainerID = binding.id
+				socket.ContainerName = binding.name
+				matched = true
+				break
+			}
+		}
+		if matched {
 			continue
 		}
 		if id, name, ok := matchHostNetwork(*socket, docker.Containers); ok {
@@ -169,7 +178,7 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", err))
 	}
 	_, ssFound := lookupSafeBinary("ss")
-	out, ssErr := commandContext(ctx, "ss", "-tulnp").Output()
+	out, ssErr := runCommandCapped(ctx, 8<<20, "ss", "-tulnp")
 	if ssErr == nil {
 		return ParseSSOutput(string(out)), nil
 	}
@@ -290,29 +299,28 @@ func decodeProcIPv6(value string) string {
 	return ip.String()
 }
 
-func matchPublishedPort(socket models.ListeningSocket, containers []models.DockerContainer) (string, string, bool) {
+type publishedPort struct {
+	protocol string
+	port     int
+}
+type publishedBinding struct{ ip, id, name string }
+
+func indexPublishedPorts(containers []models.DockerContainer) map[publishedPort][]publishedBinding {
+	index := make(map[publishedPort][]publishedBinding)
 	for _, container := range containers {
 		if !containerRunning(container) {
 			continue
 		}
 		for _, binding := range container.Ports {
-			if binding.HostPort != socket.Port {
-				continue
-			}
 			proto := strings.ToLower(binding.Protocol)
 			if proto == "" {
 				proto = "tcp"
 			}
-			if proto != strings.ToLower(socket.Protocol) {
-				continue
-			}
-			if !hostIPMatches(binding.HostIP, socket.BindAddress) {
-				continue
-			}
-			return container.ID, container.Name, true
+			key := publishedPort{proto, binding.HostPort}
+			index[key] = append(index[key], publishedBinding{binding.HostIP, container.ID, container.Name})
 		}
 	}
-	return "", "", false
+	return index
 }
 
 func hostIPMatches(hostIP, bindAddress string) bool {

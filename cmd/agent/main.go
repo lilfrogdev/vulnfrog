@@ -817,6 +817,9 @@ func collectAndShipLogs(ctx context.Context, cfg config.AgentConfig, client *Cli
 	if err := shipLogEvents(ctx, client, res.Events); err != nil {
 		return err
 	}
+	if !res.CursorChanged {
+		return nil
+	}
 	return collectors.SaveLogCursor(opts.CursorPath, res.Cursor)
 }
 
@@ -964,22 +967,13 @@ func removePendingPairing(path string) {
 
 func scanAndSubmit(ctx context.Context, cfg config.AgentConfig, client *Client, mode string, sensor *ebpf.Sensor) (SnapshotResponse, error) {
 	facts := collectFactsFn(ctx, cfg, mode, sensor)
-	var resp SnapshotResponse
-	err := withRetry(ctx, func() error {
-		result, err := client.SubmitSnapshot(ctx, SnapshotRequest{
-			CollectedAt:   time.Now().UTC(),
-			Facts:         facts,
-			Tags:          cfg.Tags,
-			SnapshotMode:  facts.SnapshotMode,
-			InventoryHash: facts.InventoryHash,
-		})
-		if err != nil {
-			return err
-		}
-		resp = result
-		return nil
-	})
-	return resp, err
+	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", SnapshotRequest{
+		CollectedAt:   time.Now().UTC(),
+		Facts:         facts,
+		Tags:          cfg.Tags,
+		SnapshotMode:  facts.SnapshotMode,
+		InventoryHash: facts.InventoryHash,
+	}, snapshotSubmitTimeout)
 }
 
 func withRetry(ctx context.Context, fn func() error) error {
@@ -1029,8 +1023,8 @@ func shipLogEvents(ctx context.Context, client *Client, events []models.Security
 		}
 		return shortenTelemetry(&e.Message, &e.Actor, &e.Process, &e.Category, &e.Source)
 	}, drop)
-	_, err := shipTelemetry(ctx, batches, func(batch []models.SecurityLogEvent) error {
-		_, err := client.SubmitLogs(ctx, LogsRequest{Events: batch})
+	_, err := shipTelemetry(ctx, batches, func(batch []encodedEvent[models.SecurityLogEvent]) error {
+		_, err := submitWithRetry[LogsResponse](ctx, client, logsPath, rawTelemetry(batch), eventSubmitTimeout)
 		return err
 	}, drop)
 	return err
@@ -1040,13 +1034,13 @@ func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client)
 	batches := partitionTelemetryBatches(ctx, sensor.DrainEvents(), func(e *models.RuntimeEvent) bool {
 		return shortenTelemetry(&e.Args, &e.Exe, &e.FilePath)
 	}, sensor.RecordDeliveryDropped)
-	remaining, err := shipTelemetry(ctx, batches, func(batch []models.RuntimeEvent) error {
-		_, err := client.SubmitRuntimeEvents(ctx, RuntimeRequest{Events: batch})
+	remaining, err := shipTelemetry(ctx, batches, func(batch []encodedEvent[models.RuntimeEvent]) error {
+		_, err := submitWithRetry[RuntimeResponse](ctx, client, runtimePath, rawTelemetry(batch), eventSubmitTimeout)
 		return err
 	}, sensor.RecordDeliveryDropped)
 	for _, batch := range remaining {
 		for _, event := range batch {
-			sensor.Enqueue(event)
+			sensor.Enqueue(event.value)
 		}
 	}
 	return err
@@ -1070,17 +1064,38 @@ func shortenTelemetry(fields ...*string) bool {
 	return true
 }
 
-func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink func(*T) bool, drop func(int64)) [][]T {
-	const wrapper = len(`{"events":[]}`)
-	var batches [][]T
-	var batch []T
+type encodedEvent[T any] struct {
+	value T
+	raw   json.RawMessage
+}
+
+type rawRequest struct {
+	Events []json.RawMessage `json:"events"`
+}
+
+func rawTelemetry[T any](batch []encodedEvent[T]) rawRequest {
+	req := rawRequest{Events: make([]json.RawMessage, len(batch))}
+	for i, event := range batch {
+		req.Events[i] = event.raw
+	}
+	return req
+}
+
+func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink func(*T) bool, drop func(int64)) [][]encodedEvent[T] {
+	const wrapper = len(`{"events":[]}`) + 1
+	var batches [][]encodedEvent[T]
+	var batch []encodedEvent[T]
 	size := wrapper
 	for i, event := range events {
 		if ctx.Err() != nil {
 			if len(batch) > 0 {
 				batches = append(batches, batch)
 			}
-			return append(batches, events[i:])
+			pending := make([]encodedEvent[T], len(events)-i)
+			for j, v := range events[i:] {
+				pending[j].value = v
+			}
+			return append(batches, pending)
 		}
 		raw, err := json.Marshal(event)
 		for err == nil && wrapper+len(raw) > maxTelemetryBatchBytes && shrink(&event) {
@@ -1099,7 +1114,7 @@ func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink fu
 		if len(batch) > 0 {
 			size++
 		}
-		batch = append(batch, event)
+		batch = append(batch, encodedEvent[T]{value: event, raw: raw})
 		size += len(raw)
 	}
 	if len(batch) > 0 {
@@ -1113,7 +1128,7 @@ func shipTelemetry[T any](ctx context.Context, batches [][]T, post func([]T) err
 		if ctx.Err() != nil {
 			return batches[i:], ctx.Err()
 		}
-		err := withRetry(ctx, func() error { return post(batch) })
+		err := post(batch)
 		if err == nil {
 			continue
 		}

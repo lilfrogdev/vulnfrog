@@ -84,13 +84,13 @@ func (r HostDetailResponse) MarshalJSON() ([]byte, error) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
 	defer cancel()
-	_, payload := s.evaluateHealth(ctx)
+	_, payload := s.evaluateHealth(ctx, false)
 	payload["status"] = "ok"
 	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
-	ready, payload := s.evaluateHealth(r.Context())
+	ready, payload := s.evaluateHealth(r.Context(), true)
 	if !ready {
 		payload["status"] = "not_ready"
 		writeJSON(w, http.StatusServiceUnavailable, payload)
@@ -100,7 +100,42 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) evaluateHealth(ctx context.Context) (bool, map[string]any) {
+type healthSnapshot struct {
+	at               time.Time
+	jobs             models.AnalysisJobStats
+	outbox           models.DeliveryOutboxStats
+	jobsOK, outboxOK bool
+}
+
+func (s *Server) queueHealth(ctx context.Context, fresh bool) healthSnapshot {
+	if !fresh {
+		s.healthMu.Lock()
+		cached := s.healthCache
+		s.healthMu.Unlock()
+		if time.Since(cached.at) < time.Second {
+			return cached
+		}
+	}
+	jobs, jerr := s.store.AnalysisJobStats(ctx, "", nil, time.Now().UTC())
+	outbox, oerr := s.store.DeliveryOutboxStats(ctx, "")
+	snap := healthSnapshot{at: time.Now(), jobsOK: jerr == nil, outboxOK: oerr == nil}
+	if snap.jobsOK {
+		snap.jobs = jobs
+	}
+	if snap.outboxOK {
+		snap.outbox = outbox
+	}
+	if ctx.Err() == nil {
+		s.healthMu.Lock()
+		if !snap.at.Before(s.healthCache.at) {
+			s.healthCache = snap
+		}
+		s.healthMu.Unlock()
+	}
+	return snap
+}
+
+func (s *Server) evaluateHealth(ctx context.Context, fresh bool) (bool, map[string]any) {
 	var reasons []string
 	var jobs models.AnalysisJobStats
 	var outbox models.DeliveryOutboxStats
@@ -112,18 +147,15 @@ func (s *Server) evaluateHealth(ctx context.Context) (bool, map[string]any) {
 		reasons = append(reasons, "server shutting down")
 	}
 	if dbOK {
-		if stats, err := s.store.AnalysisJobStats(ctx, "", nil, time.Now().UTC()); err != nil {
+		snap := s.queueHealth(ctx, fresh)
+		jobs, outbox = snap.jobs, snap.outbox
+		if !snap.jobsOK {
 			reasons = append(reasons, "analysis queue unavailable")
-		} else {
-			jobs = stats
-			if s.asyncMaxPending > 0 && jobs.Pending >= s.asyncMaxPending {
-				reasons = append(reasons, "analysis queue saturated")
-			}
+		} else if s.asyncMaxPending > 0 && jobs.Pending >= s.asyncMaxPending {
+			reasons = append(reasons, "analysis queue saturated")
 		}
-		if stats, err := s.store.DeliveryOutboxStats(ctx, ""); err != nil {
+		if !snap.outboxOK {
 			reasons = append(reasons, "delivery outbox unavailable")
-		} else {
-			outbox = stats
 		}
 	}
 	uploadPending, uploadFailed := 0, 0
@@ -201,7 +233,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		resp.OIDCDisplayName = s.oidc.DisplayName()
 		resp.DisablePasswordLogin = s.oidc.DisablePasswordLogin()
 	}
-	if p, err := s.auth.AuthenticateRequest(r); err == nil {
+	if p, err := s.userPrincipal(r); err == nil {
 		resp.Authenticated = true
 		role := p.Role
 		if p.Kind == auth.PrincipalUser {

@@ -23,6 +23,15 @@ func (s *Server) handleCryptoPosture(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 	hosts = filterHostsByTags(hosts, tagFilter)
+	if hostFilter != "" {
+		selected := hosts[:0]
+		for _, host := range hosts {
+			if host.ID == hostFilter || strings.EqualFold(host.Hostname, hostFilter) {
+				selected = append(selected, host)
+			}
+		}
+		hosts = selected
+	}
 	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")

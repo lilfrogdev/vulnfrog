@@ -603,50 +603,40 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 }
 
 func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now time.Time) {
-	hosts, err := s.store.ListHosts(ctx, workspaceID)
+	s.recordFleetPostureWithDebounce(ctx, workspaceID, now, false)
+}
+
+func (s *Server) recordFleetPostureDebounced(ctx context.Context, workspaceID string, now time.Time) {
+	s.recordFleetPostureWithDebounce(ctx, workspaceID, now, true)
+}
+
+func (s *Server) recordFleetPostureWithDebounce(ctx context.Context, workspaceID string, now time.Time, debounce bool) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if debounce {
+		s.postureMu.Lock()
+		last := s.postureLastAt[workspaceID]
+		s.postureMu.Unlock()
+		if !last.IsZero() && !now.Before(last) && now.Sub(last) < time.Minute {
+			return
+		}
+	}
+	point, err := s.store.GetWorkspacePostureSummary(ctx, workspaceID)
 	if err != nil {
 		return
 	}
-	open, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen})
-	if err != nil {
-		return
-	}
-	point := models.PosturePoint{
-		WorkspaceID:  workspaceID,
-		RecordedAt:   now,
-		HostsTotal:   len(hosts),
-		PostureScore: 100,
-	}
-	if len(hosts) > 0 {
-		total := 0
-		scoredHosts := 0
-		for _, host := range hosts {
-			if host.AwaitingFirstSnapshot() {
-				continue
-			}
-			if host.Status == models.HostStatusOnline {
-				point.HostsOnline++
-			}
-			total += host.PostureScore
-			scoredHosts++
+	point.RecordedAt = now
+	if s.store.RecordPostureHistory(ctx, point) == nil {
+		s.postureMu.Lock()
+		if s.postureLastAt == nil {
+			s.postureLastAt = make(map[string]time.Time)
 		}
-		if scoredHosts > 0 {
-			point.PostureScore = total / scoredHosts
-		} else {
-			point.PostureScore = 0
+		if prev := s.postureLastAt[workspaceID]; prev.IsZero() || now.After(prev) {
+			s.postureLastAt[workspaceID] = now
 		}
+		s.postureMu.Unlock()
 	}
-	counts := analyzer.CountOpenFindings(open)
-	point.CriticalCount = counts.Critical
-	point.HighCount = counts.High
-	point.MediumCount = counts.Medium
-	point.LowCount = counts.Low
-	for _, finding := range open {
-		if finding.Category == models.CategoryToxicCombo {
-			point.ToxicCount++
-		}
-	}
-	_ = s.store.RecordPostureHistory(ctx, point)
 }
 
 // refreshCertExpiry clones carried-forward certs and recomputes expiry against now.

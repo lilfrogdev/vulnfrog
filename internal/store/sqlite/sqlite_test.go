@@ -958,6 +958,7 @@ func TestExpiredSuppressionReadNormalization(t *testing.T) {
 		formatTime(now.Add(-time.Minute)), ws, "fp-stale"); err != nil {
 		t.Fatalf("expire suppression: %v", err)
 	}
+	s.invalidateSuppressionExpiry(ws)
 
 	open, err := s.ListFindings(ctx, ws, store.FindingFilter{Status: models.FindingStatusOpen})
 	if err != nil || len(open) != 1 || open[0].Status != models.FindingStatusOpen || open[0].Suppression != nil {
@@ -3460,5 +3461,80 @@ func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
 	}
 	if err := s.Ping(ctx); err == nil {
 		t.Fatal("Ping on closed db should return error")
+	}
+}
+
+func TestWALReadPoolPostureSummaryAndMoveHostSuppressionCache(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	if s.readDB == nil {
+		t.Fatal("file-backed SQLiteStore should initialize readDB")
+	}
+	var queryOnly int
+	if err := s.reader().QueryRowContext(ctx, `PRAGMA query_only`).Scan(&queryOnly); err != nil || queryOnly != 1 {
+		t.Fatalf("reader PRAGMA query_only = %d, err=%v, want 1", queryOnly, err)
+	}
+	mem, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory: %v", err)
+	}
+	defer mem.Close()
+	if mem.readDB != nil {
+		t.Fatal("in-memory SQLiteStore must not split readDB")
+	}
+
+	const ws = models.DefaultWorkspaceID
+	empty, err := s.GetWorkspacePostureSummary(ctx, ws)
+	if err != nil || empty.HostsTotal != 0 || empty.PostureScore != 100 {
+		t.Fatalf("empty posture summary = %+v, %v", empty, err)
+	}
+
+	now := time.Now().UTC()
+	for _, h := range []models.Host{
+		{ID: "h_scored_1", WorkspaceID: ws, Hostname: "s1", Status: models.HostStatusOnline, PostureScore: 80, LatestSnapshotID: "snap1", CreatedAt: now},
+		{ID: "h_scored_2", WorkspaceID: ws, Hostname: "s2", Status: models.HostStatusOffline, PostureScore: 60, LatestSnapshotID: "snap2", CreatedAt: now},
+		{ID: "h_awaiting", WorkspaceID: ws, Hostname: "a1", Status: models.HostStatusOnline, PostureScore: 100, CreatedAt: now},
+	} {
+		if err := s.UpsertHost(ctx, h); err != nil {
+			t.Fatalf("upsert host %s: %v", h.ID, err)
+		}
+	}
+	if n, err := s.CountHosts(ctx, ws); err != nil || n != 3 {
+		t.Fatalf("CountHosts = %d, %v, want 3", n, err)
+	}
+	if _, err := s.ReplaceHostFindings(ctx, ws, "h_scored_1", []models.Finding{
+		{ID: "f1", Fingerprint: "fp1", RuleID: "r1", Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen, Title: "t1"},
+		{ID: "f2", Fingerprint: "fp2", RuleID: "r2", Severity: models.SeverityHigh, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Title: "t2"},
+	}, now); err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+	summary, err := s.GetWorkspacePostureSummary(ctx, ws)
+	if err != nil {
+		t.Fatalf("GetWorkspacePostureSummary: %v", err)
+	}
+	if summary.HostsTotal != 3 || summary.HostsOnline != 1 || summary.PostureScore != 70 || summary.CriticalCount != 1 || summary.HighCount != 1 || summary.ToxicCount != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+
+	// MoveHost must invalidate destination workspace's suppression expiry cache.
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: "ws_dst", Name: "Dst"}); err != nil {
+		t.Fatalf("ensure ws_dst: %v", err)
+	}
+	if _, err := s.ListFindings(ctx, "ws_dst", store.FindingFilter{}); err != nil {
+		t.Fatalf("prime ws_dst cache: %v", err)
+	}
+	past := now.Add(-time.Hour)
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: "h_scored_1", Fingerprint: "fp2", Reason: "temp", ExpiresAt: &past}); err != nil {
+		t.Fatalf("upsert suppression: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'f2'`, ws); err != nil {
+		t.Fatalf("force suppressed: %v", err)
+	}
+	if err := s.MoveHost(ctx, ws, "ws_dst", "h_scored_1"); err != nil {
+		t.Fatalf("MoveHost: %v", err)
+	}
+	moved, err := s.ListFindings(ctx, "ws_dst", store.FindingFilter{HostID: "h_scored_1", Status: models.FindingStatusOpen})
+	if err != nil || len(moved) != 2 {
+		t.Fatalf("moved open findings = %d (err=%v), want 2 after expired suppression reopened", len(moved), err)
 	}
 }

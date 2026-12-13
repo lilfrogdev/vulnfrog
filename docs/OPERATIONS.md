@@ -10,6 +10,7 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 - [Durable analysis pipeline and host revisions](#durable-analysis-pipeline-and-host-revisions)
 - [Liveness, readiness and evidence confidence](#liveness-readiness-and-evidence-confidence)
 - [Fleet-scale SQLite and Parquet behavior (v0.15.0)](#fleet-scale-sqlite-and-parquet-behavior-v0150)
+- [Performance on small VPSes (v0.15.1)](#performance-on-small-vpses-v0151)
 - [Configuration reference](#configuration-reference)
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
@@ -290,6 +291,22 @@ Migration 14 adds `hosts.inventory_hash` and composite indexes. SQLite still has
 Fleet overview, attack surface, compliance, crypto and attack-path graph queries batch latest-snapshot reads with `GetLatestSnapshots` instead of issuing one query per host. Advisory re-evaluation loads hosts in bounded pages via `ListHostsPage` (50 hosts per page by default), deduplicates package/EPSS lookups across pages, and honors context cancellation.
 
 Parquet uses a bounded in-memory footer metadata cache keyed by `(path, size, modTime)`. `Append` encodes and stages a temporary file before taking the write lock for the atomic rename.
+
+## Performance on small VPSes (v0.15.1)
+
+v0.15.1 targets VPSes with 512 MiB–1 GiB of RAM. SQLite stays at migration 14. No new dependencies are required.
+
+File-backed SQLite in WAL mode uses one writer and up to four `query_only` readers. The cache and mmap PRAGMAs specify 16 MiB and 64 MiB respectively. Suppression matching uses O(1) lookups and ignores expired entries without writing on reads. Host reads use `hosts.tags_json` directly. `GetWorkspacePostureSummary` aggregates with SQL `GROUP BY`. Posture history writes have a 60s debounce.
+
+Rate-limit middleware passes authentication through the request context and evicts entries in batches. `TouchAPIKey` and `TouchOAuthToken` have a 5m debounce. The server caches AEAD instances, pools HTTP gzip response writers and uses a fast path in `readMaybeGzipJSON`. MCP uses compact JSON and caches the tool schema list.
+
+Parquet uses Zstd compression. LogStore caches workspace statistics and updates them incrementally. Records with `FieldsJSON == "{}"` skip JSON parsing. S3 results now sort in descending order and outbox counters take O(1) time to read. ClickHouse skips redundant `SELECT count()` queries and caches statistics with a TTL.
+
+`OfflineBundle` uses an inverted package index. `TriageEngine` uses an `RWMutex` for concurrent reads. Attack paths use `BuildAttackPaths` directly. `/attack-paths`, `/fim`, `/runtime/summary` and MCP batch fleet queries.
+
+On the agent, `ScrubSecrets` has a zero-allocation fast path. `ParseDpkgStatus` scans once and `stale_libs` filters bytes directly. Idle `readLogFile` calls return early and the agent skips `SaveLogCursor` when cursors are unchanged, avoiding cursor `fsync` calls. The agent marshals each telemetry batch once and streams it through a pooled `gzip.Writer`. Kernel release detection checks `/proc/sys/kernel/osrelease` first.
+
+Run `go test -run '^$' -bench . -benchmem ./...` to establish a local performance baseline.
 
 ## Configuration reference
 

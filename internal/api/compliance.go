@@ -55,7 +55,13 @@ func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "invalid tag filter")
 		return
 	}
-	hosts, _, findings, _, err := s.loadComplianceContext(r.Context(), p.WorkspaceID, tagFilter)
+	hosts, err := s.store.ListHosts(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
+		return
+	}
+	hosts = filterHostsByTags(hosts, tagFilter)
+	findings, err := s.store.ListFindings(r.Context(), p.WorkspaceID, store.FindingFilter{Tags: tagFilter})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 		return
@@ -84,9 +90,7 @@ func (s *Server) handleComplianceOSCAL(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	now := time.Now().UTC()
-	s.enrichFindings(findings)
-	summary := compliance.BuildSummary(hosts, latest, findings, policy, now, s.isKEV)
-	data, err := compliance.RenderOSCALAssessmentResults(summary, hosts, findings, now)
+	data, err := compliance.BuildOSCALAssessmentResults(hosts, latest, findings, policy, now, s.isKEV)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to render OSCAL")
 		return

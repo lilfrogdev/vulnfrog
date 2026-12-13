@@ -56,16 +56,17 @@ type graphSignal struct {
 }
 
 type graphBuilder struct {
-	host       models.Host
-	facts      models.SnapshotFacts
-	open       []models.Finding
-	signals    []graphSignal
-	opts       GraphOptions
-	now        time.Time
-	hostID     string
-	hostname   string
-	exposed    []models.ListeningSocket
-	findingIDs map[string]models.Finding
+	rootPrivileged, defenseMissing bool
+	host                           models.Host
+	facts                          models.SnapshotFacts
+	open                           []models.Finding
+	signals                        []graphSignal
+	opts                           GraphOptions
+	now                            time.Time
+	hostID                         string
+	hostname                       string
+	exposed                        []models.ListeningSocket
+	findingIDs                     map[string]models.Finding
 }
 
 func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
@@ -130,6 +131,8 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		}
 		return normalizeProtocol(b.exposed[i].Protocol) < normalizeProtocol(b.exposed[j].Protocol)
 	})
+	b.rootPrivileged = b.hostRootPrivileged()
+	b.defenseMissing = b.missingDefenses()
 	b.signals = b.collectSignals(input.RuntimeEvents)
 	return b
 }
@@ -896,29 +899,6 @@ func graphHighestSeverity(findings []models.Finding, signals []graphSignal) mode
 	return highest
 }
 
-func dedupeSortedGraphSignals(signals []graphSignal) []graphSignal {
-	byKey := make(map[string]graphSignal, len(signals))
-	for _, signal := range signals {
-		if existing, ok := byKey[signal.Key]; ok {
-			if models.SeverityRank(signal.Severity) <= models.SeverityRank(existing.Severity) {
-				continue
-			}
-		}
-		byKey[signal.Key] = signal
-	}
-	out := make([]graphSignal, 0, len(byKey))
-	for _, signal := range byKey {
-		out = append(out, signal)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if !out[i].Timestamp.Equal(out[j].Timestamp) {
-			return out[i].Timestamp.Before(out[j].Timestamp)
-		}
-		return out[i].Key < out[j].Key
-	})
-	return out
-}
-
 func (b *graphBuilder) signalsForService(service string) []graphSignal {
 	service = strings.ToLower(strings.TrimSpace(service))
 	out := make([]graphSignal, 0)
@@ -938,7 +918,7 @@ func (b *graphBuilder) signalsForService(service string) []graphSignal {
 			out = append(out, signal)
 		}
 	}
-	return dedupeSortedGraphSignals(out)
+	return out
 }
 
 func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID string) {
@@ -1166,8 +1146,8 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			KEV:             kev,
 			EPSS:            epss,
 			Runtime:         len(signals) > 0,
-			RootPrivileged:  b.hostRootPrivileged(),
-			MissingDefense:  b.missingDefenses(),
+			RootPrivileged:  b.rootPrivileged,
+			MissingDefense:  b.defenseMissing,
 		})
 		pathSeverity := graphSeverity(score, false, kev && internetExposure, hasToxic && severity == models.SeverityCritical)
 		title := fmt.Sprintf("Internet-exposed %s is vulnerable to %s", service, cappedJoin(cves, 3))
@@ -1292,8 +1272,8 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 			Severity:        severity,
 			InternetExposed: publicSocket,
 			Runtime:         len(signals) > 0,
-			RootPrivileged:  b.hostRootPrivileged(),
-			MissingDefense:  b.missingDefenses(),
+			RootPrivileged:  b.rootPrivileged,
+			MissingDefense:  b.defenseMissing,
 		})
 		pathSeverity := graphSeverity(score, false, false, false)
 		title := fmt.Sprintf("Service %s keeps deleted shared libraries loaded", service)
@@ -1485,7 +1465,7 @@ func (b *graphBuilder) signalsForVector(vector *graphVector) []graphSignal {
 			out = append(out, signal)
 		}
 	}
-	return dedupeSortedGraphSignals(out)
+	return out
 }
 
 func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
@@ -1564,8 +1544,8 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 			Severity:        graphHighestSeverity(vector.findings, signals),
 			InternetExposed: true,
 			Runtime:         len(signals) > 0,
-			RootPrivileged:  b.hostRootPrivileged(),
-			MissingDefense:  vector.key == "firewall" || vector.key == "fapolicyd" || b.missingDefenses(),
+			RootPrivileged:  b.rootPrivileged,
+			MissingDefense:  vector.key == "firewall" || vector.key == "fapolicyd" || b.defenseMissing,
 		})
 		criticalToxic := false
 		for _, finding := range vector.findings {
@@ -1645,7 +1625,7 @@ func (b *graphBuilder) intrusionSignals() []graphSignal {
 			out = append(out, signal)
 		}
 	}
-	return dedupeSortedGraphSignals(out)
+	return out
 }
 
 func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
@@ -1706,8 +1686,8 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 		Severity:        severity,
 		InternetExposed: b.internetExposed(),
 		Runtime:         true,
-		RootPrivileged:  b.hostRootPrivileged(),
-		MissingDefense:  b.missingDefenses(),
+		RootPrivileged:  b.rootPrivileged,
+		MissingDefense:  b.defenseMissing,
 	})
 	pathSeverity := graphSeverity(score, true, false, false)
 	title := fmt.Sprintf("Active intrusion activity detected on %s", b.hostname)
@@ -1871,8 +1851,7 @@ func BuildAttackPaths(workspaceID string, inputs []GraphHostInput, filter Attack
 			continue
 		}
 		response.TotalHosts++
-		explanation := BuildHostRiskExplanation(input, opts)
-		for _, path := range explanation.AttackPaths {
+		for _, path := range newGraphBuilder(input, opts).buildPaths() {
 			if filter.Severity != "" && path.Severity != filter.Severity {
 				continue
 			}

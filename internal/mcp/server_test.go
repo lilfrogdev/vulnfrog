@@ -2,7 +2,8 @@ package mcp
 
 import (
 	"context"
-	"sort"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -159,11 +160,13 @@ func TestGetFleetOverviewAnalysisPending(t *testing.T) {
 	pending := 0
 	var gotWorkspace string
 	var gotHosts []string
+	var gotHostsNil bool
 	s := NewServer(Options{
 		Store: st,
 		Auth:  a,
 		AnalysisPending: func(workspaceID string, hostIDs []string) int {
 			gotWorkspace = workspaceID
+			gotHostsNil = hostIDs == nil
 			gotHosts = append([]string(nil), hostIDs...)
 			return pending
 		},
@@ -181,9 +184,8 @@ func TestGetFleetOverviewAnalysisPending(t *testing.T) {
 	if gotWorkspace != models.DefaultWorkspaceID {
 		t.Errorf("callback workspace = %q, want %q", gotWorkspace, models.DefaultWorkspaceID)
 	}
-	sort.Strings(gotHosts)
-	if len(gotHosts) != 2 || gotHosts[0] != "hst_db" || gotHosts[1] != "hst_web" {
-		t.Errorf("callback host IDs = %v, want [hst_db hst_web]", gotHosts)
+	if !gotHostsNil || len(gotHosts) != 0 {
+		t.Errorf("unfiltered callback host IDs = %v (nil=%v), want nil workspace scope", gotHosts, gotHostsNil)
 	}
 
 	pending = 1
@@ -194,8 +196,8 @@ func TestGetFleetOverviewAnalysisPending(t *testing.T) {
 	if result["analysis_pending"] != float64(1) {
 		t.Errorf("filtered analysis_pending = %v, want 1", result["analysis_pending"])
 	}
-	if len(gotHosts) != 1 || gotHosts[0] != "hst_web" {
-		t.Errorf("filtered callback host IDs = %v, want [hst_web]", gotHosts)
+	if gotHostsNil || len(gotHosts) != 1 || gotHosts[0] != "hst_web" {
+		t.Errorf("filtered callback host IDs = %v (nil=%v), want [hst_web]", gotHosts, gotHostsNil)
 	}
 
 	pending = 0
@@ -206,8 +208,8 @@ func TestGetFleetOverviewAnalysisPending(t *testing.T) {
 	if _, ok := result["analysis_pending"]; ok {
 		t.Errorf("analysis_pending = %v, want omitted when zero", result["analysis_pending"])
 	}
-	if len(gotHosts) != 0 {
-		t.Errorf("unmatched callback host IDs = %v, want none", gotHosts)
+	if gotHostsNil || len(gotHosts) != 0 {
+		t.Errorf("unmatched callback host IDs = %v (nil=%v), want non-nil empty slice", gotHosts, gotHostsNil)
 	}
 
 	result, text, isErr = callTool(t, base, token, "get_fleet_overview", map[string]any{})
@@ -267,5 +269,26 @@ func TestUpsertByIDPreservesMinSeverity(t *testing.T) {
 	}
 	if got := asMap(t, result["wakeup"])["min_severity"]; got != string(models.SeverityCritical) {
 		t.Errorf("wakeup update clobbered min_severity to %v, want critical", got)
+	}
+}
+
+func TestMCPContextAuthAndCompactJSON(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "reader", models.PermHostsRead)
+
+	_, text, isErr := callTool(t, s, token, "list_hosts", map[string]any{})
+	if isErr {
+		t.Fatalf("list_hosts error: %s", text)
+	}
+	if strings.Contains(text, "\n  ") {
+		t.Fatalf("MCP tool output is pretty-printed, want compact JSON: %q", text)
+	}
+
+	agentCtx := auth.WithPrincipal(context.Background(), &auth.Principal{Kind: auth.PrincipalAgent, ID: "hst_1", HostID: "hst_1", WorkspaceID: models.DefaultWorkspaceID})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)).WithContext(agentCtx)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("agent context principal status = %d, want 401", rec.Code)
 	}
 }

@@ -90,7 +90,7 @@ func runCommandCappedStatus(ctx context.Context, maxBytes int, name string, args
 	if err := cmd.Run(); err != nil {
 		return nil, out.truncated, err
 	}
-	return []byte(out.String()), out.truncated, nil
+	return out.buf.Bytes(), out.truncated, nil
 }
 
 func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, error) {

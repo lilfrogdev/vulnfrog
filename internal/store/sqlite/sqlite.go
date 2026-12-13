@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -22,19 +24,24 @@ import (
 
 const sqlTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
-const pragmaQuery = "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
-
-var pragmas = []string{
-	"PRAGMA journal_mode=WAL",
-	"PRAGMA foreign_keys=ON",
-	"PRAGMA busy_timeout=5000",
-	"PRAGMA synchronous=NORMAL",
-}
+const poolPragmas = "_pragma=busy_timeout(5000)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
+const pragmaQuery = poolPragmas + "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)"
 
 var _ store.Store = (*SQLiteStore)(nil)
 
 type SQLiteStore struct {
-	db *sql.DB
+	db                 *sql.DB
+	readDB             *sql.DB
+	suppressionMu      sync.RWMutex
+	suppressionGen     uint64
+	suppressionNextExp map[string]time.Time
+}
+
+func (s *SQLiteStore) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 func Open(path string) (*SQLiteStore, error) {
@@ -60,14 +67,7 @@ func Open(path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, pragma := range pragmas {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
-
-	s := &SQLiteStore{db: db}
+	s := &SQLiteStore{db: db, suppressionNextExp: make(map[string]time.Time)}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -76,10 +76,27 @@ func Open(path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, err
 	}
+	if path != ":memory:" && !strings.Contains(strings.ToLower(path), "mode=memory") && !strings.HasPrefix(path, "file::memory:") {
+		readDB, err := sql.Open("sqlite", sqliteDSN(path, poolPragmas+"&_pragma=query_only(1)"))
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		readDB.SetMaxOpenConns(min(4, max(2, runtime.NumCPU())))
+		readDB.SetMaxIdleConns(2)
+		if err := readDB.Ping(); err != nil {
+			readDB.Close()
+			db.Close()
+			return nil, err
+		}
+		s.readDB = readDB
+	}
 	return s, nil
 }
 
-func buildDSN(path string) string {
+func buildDSN(path string) string { return sqliteDSN(path, pragmaQuery) }
+
+func sqliteDSN(path, pragmaQuery string) string {
 	if path == ":memory:" {
 		return "file:" + id.New("mem") + "?mode=memory&cache=shared&" + pragmaQuery
 	}
@@ -123,7 +140,12 @@ func (s *SQLiteStore) bootstrap(ctx context.Context) error {
 }
 
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	_, _ = s.db.Exec("PRAGMA optimize")
+	var err error
+	if s.readDB != nil {
+		err = s.readDB.Close()
+	}
+	return errors.Join(err, s.db.Close())
 }
 
 func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) error {
@@ -159,7 +181,7 @@ func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) 
 func (s *SQLiteStore) GetWorkspace(ctx context.Context, workspaceID string) (*models.Workspace, error) {
 	var ws models.Workspace
 	var createdAt string
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, created_at FROM workspaces WHERE id = ?`, workspaceID).
+	err := s.reader().QueryRowContext(ctx, `SELECT id, name, created_at FROM workspaces WHERE id = ?`, workspaceID).
 		Scan(&ws.ID, &ws.Name, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -175,7 +197,7 @@ func (s *SQLiteStore) GetPolicy(ctx context.Context, workspaceID string) (*model
 	var p models.Policy
 	var severity, defaultSeverity, baseline, fapolicyd, allowlist, canaryPaths, updatedAt string
 	var osv, fedramp int
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT workspace_id, min_alert_severity, default_alert_severity, alert_cooldown_minutes, cert_warn_days, cert_high_days, heartbeat_offline_mins, enable_osv, fedramp_mode, compliance_baseline, fapolicyd_policy, runtime_allowlist_json, default_triage_prompt, canary_paths_json, updated_at FROM policies WHERE workspace_id = ?`,
 		workspaceID).
 		Scan(&p.WorkspaceID, &severity, &defaultSeverity, &p.AlertCooldownMinutes, &p.CertWarnDays, &p.CertHighDays, &p.HeartbeatOfflineMins, &osv, &fedramp, &baseline, &fapolicyd, &allowlist, &p.DefaultTriagePrompt, &canaryPaths, &updatedAt)
@@ -243,7 +265,7 @@ func (s *SQLiteStore) UpsertPolicy(ctx context.Context, policy models.Policy) er
 
 func (s *SQLiteStore) CountUsers(ctx context.Context, workspaceID string) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&n)
 	return n, err
 }
 
@@ -297,7 +319,7 @@ func (s *SQLiteStore) LinkUserOIDCIdentity(ctx context.Context, userID, issuer, 
 		return nil
 	}
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&count); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&count); err != nil {
 		return err
 	}
 	if count == 0 {
@@ -309,7 +331,7 @@ func (s *SQLiteStore) LinkUserOIDCIdentity(ctx context.Context, userID, issuer, 
 func (s *SQLiteStore) getUser(ctx context.Context, query string, args ...any) (*models.User, error) {
 	var u models.User
 	var createdAt string
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &u.AuthProvider, &u.OIDCIssuer, &u.OIDCSubject, &createdAt)
+	err := s.reader().QueryRowContext(ctx, query, args...).Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.PasswordHash, &u.Role, &u.AuthProvider, &u.OIDCIssuer, &u.OIDCSubject, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -334,7 +356,7 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, key models.APIKey) error
 }
 
 func (s *SQLiteStore) ListAPIKeys(ctx context.Context, workspaceID string) ([]models.APIKey, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`,
 		workspaceID)
 	if err != nil {
@@ -363,7 +385,7 @@ func (s *SQLiteStore) GetAPIKeyByHash(ctx context.Context, keyHash string) (*mod
 	var k models.APIKey
 	var scopes, createdAt string
 	var lastUsed, expires sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE key_hash = ? AND key_hash <> ''`,
 		keyHash).
 		Scan(&k.ID, &k.WorkspaceID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt)
@@ -406,7 +428,7 @@ func (s *SQLiteStore) CreateEnrollmentToken(ctx context.Context, token models.En
 }
 
 func (s *SQLiteStore) ListEnrollmentTokens(ctx context.Context, workspaceID string) ([]models.EnrollmentToken, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, workspace_id, label, token_hash, token_prefix, expires_at, used_at, used_by_host, created_at FROM enrollment_tokens WHERE workspace_id = ? ORDER BY created_at DESC`,
 		workspaceID)
 	if err != nil {
@@ -426,7 +448,7 @@ func (s *SQLiteStore) ListEnrollmentTokens(ctx context.Context, workspaceID stri
 }
 
 func (s *SQLiteStore) GetEnrollmentTokenByHash(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT id, workspace_id, label, token_hash, token_prefix, expires_at, used_at, used_by_host, created_at FROM enrollment_tokens WHERE token_hash = ?`,
 		tokenHash)
 	t, err := scanEnrollmentToken(row)
@@ -454,7 +476,7 @@ func (s *SQLiteStore) MarkEnrollmentTokenUsed(ctx context.Context, workspaceID, 
 		return nil
 	}
 	var exists int
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM enrollment_tokens WHERE workspace_id = ? AND id = ?`, workspaceID, tokenID).Scan(&exists); err != nil {
 		return err
 	}
@@ -534,7 +556,7 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 }
 
 func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
 	h, err := scanHost(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -543,14 +565,11 @@ func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (
 	if err != nil {
 		return nil, err
 	}
-	if err := s.attachHostTags(ctx, &h); err != nil {
-		return nil, err
-	}
 	return &h, nil
 }
 
 func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+hostColumns+` FROM hosts WHERE agent_token_hash = ? AND agent_token_hash <> ''`, tokenHash)
 	h, err := scanHost(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -559,13 +578,18 @@ func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash str
 	if err != nil {
 		return nil, err
 	}
-	if err := s.attachHostTags(ctx, &h); err != nil {
-		return nil, err
-	}
 	return &h, nil
 }
 
-func (s *SQLiteStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	if err := s.db.PingContext(ctx); err != nil {
+		return err
+	}
+	if s.readDB != nil {
+		return s.readDB.PingContext(ctx)
+	}
+	return nil
+}
 
 func forHostBatches(ids []string, column string, visit func(string, []any) error) error {
 	if ids == nil {
@@ -591,15 +615,15 @@ func (s *SQLiteStore) ListHostsPage(ctx context.Context, workspaceID, afterHostI
 	if limit <= 0 {
 		limit = 50
 	}
-	return s.listHosts(ctx, workspaceID, true, ` AND (? = '' OR id > ?) ORDER BY id ASC LIMIT ?`, afterHostID, afterHostID, limit)
+	return s.listHosts(ctx, workspaceID, ` AND (? = '' OR id > ?) ORDER BY id ASC LIMIT ?`, afterHostID, afterHostID, limit)
 }
 
 func (s *SQLiteStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
-	return s.listHosts(ctx, workspaceID, false, ` ORDER BY hostname COLLATE NOCASE ASC, created_at ASC`)
+	return s.listHosts(ctx, workspaceID, ` ORDER BY hostname COLLATE NOCASE ASC, created_at ASC`)
 }
 
-func (s *SQLiteStore) listHosts(ctx context.Context, workspaceID string, scopedTags bool, suffix string, args ...any) ([]models.Host, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ?`+suffix, append([]any{workspaceID}, args...)...)
+func (s *SQLiteStore) listHosts(ctx context.Context, workspaceID string, suffix string, args ...any) ([]models.Host, error) {
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ?`+suffix, append([]any{workspaceID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -616,54 +640,19 @@ func (s *SQLiteStore) listHosts(ctx context.Context, workspaceID string, scopedT
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
-
-	var ids []string
-	if scopedTags {
-		ids = make([]string, len(hosts))
-		for i := range hosts {
-			ids[i] = hosts[i].ID
-		}
-	}
-	byHost := map[string]map[string]string{}
-	err = forHostBatches(ids, "host_id", func(filter string, params []any) error {
-		return loadWorkspaceHostTags(ctx, s.db, workspaceID, filter, params, byHost)
-	})
-	if err != nil {
-		return nil, err
-	}
-	for i := range hosts {
-		if tags, ok := byHost[hosts[i].ID]; ok && tags != nil {
-			hosts[i].Tags = tags
-		} else {
-			hosts[i].Tags = map[string]string{}
-		}
-	}
 	return hosts, nil
-}
-
-func (s *SQLiteStore) attachHostTags(ctx context.Context, h *models.Host) error {
-	tags, err := loadHostTags(ctx, s.db, h.WorkspaceID, h.ID)
-	if err != nil {
-		return err
-	}
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	h.Tags = tags
-	return nil
 }
 
 func (s *SQLiteStore) GetHostTags(ctx context.Context, workspaceID, hostID string) (map[string]string, error) {
 	var exists int
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&exists); err != nil {
 		return nil, err
 	}
 	if exists == 0 {
 		return nil, store.ErrNotFound
 	}
-	return loadHostTags(ctx, s.db, workspaceID, hostID)
+	return loadHostTags(ctx, s.reader(), workspaceID, hostID)
 }
 
 func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
@@ -939,25 +928,6 @@ func loadHostTags(ctx context.Context, q querier, workspaceID, hostID string) (m
 	return tags, rows.Err()
 }
 
-func loadWorkspaceHostTags(ctx context.Context, q querier, workspaceID, filter string, args []any, out map[string]map[string]string) error {
-	rows, err := q.QueryContext(ctx, `SELECT host_id, key, value FROM host_tags WHERE workspace_id = ?`+filter, append([]any{workspaceID}, args...)...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var hostID, key, value string
-		if err := rows.Scan(&hostID, &key, &value); err != nil {
-			return err
-		}
-		if out[hostID] == nil {
-			out[hostID] = map[string]string{}
-		}
-		out[hostID][key] = value
-	}
-	return rows.Err()
-}
-
 func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE hosts SET last_heartbeat_at = ?, status = ? WHERE workspace_id = ? AND id = ?`,
@@ -1062,7 +1032,7 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 }
 
 func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID string) (*models.Snapshot, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+snapshotColumns+` FROM snapshots WHERE workspace_id = ? AND id = ?`, workspaceID, snapshotID)
 	snap, err := scanSnapshot(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1084,7 +1054,7 @@ func (s *SQLiteStore) GetLatestSnapshots(ctx context.Context, workspaceID string
  )
  WHERE h.workspace_id = ?`
 	err := forHostBatches(hostIDs, "h.id", func(filter string, args []any) error {
-		rows, err := s.db.QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
+		rows, err := s.reader().QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
 		if err != nil {
 			return err
 		}
@@ -1105,7 +1075,7 @@ func (s *SQLiteStore) GetLatestSnapshots(ctx context.Context, workspaceID string
 }
 
 func (s *SQLiteStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT s.id,s.workspace_id,s.host_id,s.collected_at,s.created_at,s.facts_json
  FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
  AND s.id=COALESCE(
@@ -1131,7 +1101,7 @@ func (s *SQLiteStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1214,7 +1184,7 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 	if err != nil {
 		return nil, err
 	}
-	suppressionFor := suppressionMatcher(sups, hostID)
+	suppressionFor := suppressionMatcher(sups)
 
 	findings = dedupeFindingsByFingerprint(findings)
 	out := make([]models.Finding, len(findings))
@@ -1249,7 +1219,7 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 			f.FirstSeenAt = now
 		}
 
-		if sup, ok := suppressionFor(f.Fingerprint); ok {
+		if sup, ok := suppressionFor(hostID, f.Fingerprint); ok {
 			supCopy := sup
 			f.Status = models.FindingStatusSuppressed
 			f.Suppression = &supCopy
@@ -1332,7 +1302,7 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 		args = append(args, filter.Limit)
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1350,7 +1320,7 @@ func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filt
 		return nil, err
 	}
 
-	sups, err := loadActiveSuppressions(ctx, s.db, workspaceID, time.Now().UTC())
+	sups, err := loadActiveSuppressions(ctx, s.reader(), workspaceID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -1362,7 +1332,7 @@ func (s *SQLiteStore) GetFinding(ctx context.Context, workspaceID, findingID str
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
 		return nil, err
 	}
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.id = ?`,
 		workspaceID, findingID)
 	return s.findingWithSuppression(ctx, row, workspaceID)
@@ -1372,23 +1342,50 @@ func (s *SQLiteStore) GetFindingByFingerprint(ctx context.Context, workspaceID, 
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
 		return nil, err
 	}
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.fingerprint = ? ORDER BY f.last_seen_at DESC LIMIT 1`,
 		workspaceID, fingerprint)
 	return s.findingWithSuppression(ctx, row, workspaceID)
 }
 
+func (s *SQLiteStore) invalidateSuppressionExpiry(workspaceID string) {
+	s.suppressionMu.Lock()
+	s.suppressionGen++
+	delete(s.suppressionNextExp, workspaceID)
+	s.suppressionMu.Unlock()
+}
+
 func (s *SQLiteStore) expireStaleSuppressions(ctx context.Context, workspaceID string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE findings SET status = ? WHERE workspace_id = ? AND status = ? AND NOT EXISTS (
-			SELECT 1 FROM suppressions sup
-			WHERE sup.workspace_id = findings.workspace_id
-			  AND sup.fingerprint = findings.fingerprint
-			  AND (sup.host_id = '' OR sup.host_id = findings.host_id)
-			  AND (sup.expires_at IS NULL OR sup.expires_at > ?)
-		)`,
-		string(models.FindingStatusOpen), workspaceID, string(models.FindingStatusSuppressed), formatTime(time.Now().UTC()))
-	return err
+	now := time.Now().UTC()
+	s.suppressionMu.RLock()
+	next, known := s.suppressionNextExp[workspaceID]
+	gen := s.suppressionGen
+	s.suppressionMu.RUnlock()
+	if known && (next.IsZero() || now.Before(next)) {
+		return nil
+	}
+	const stale = `workspace_id = ? AND status = 'suppressed' AND NOT EXISTS (
+SELECT 1 FROM suppressions sup WHERE sup.workspace_id = findings.workspace_id
+AND sup.fingerprint = findings.fingerprint AND (sup.host_id = '' OR sup.host_id = findings.host_id)
+AND (sup.expires_at IS NULL OR sup.expires_at > ?))`
+	at := formatTime(now)
+	var expired bool
+	var nextStr sql.NullString
+	if err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM findings WHERE `+stale+`),
+(SELECT MIN(expires_at) FROM suppressions WHERE workspace_id = ? AND expires_at > ?)`, workspaceID, at, workspaceID, at).Scan(&expired, &nextStr); err != nil {
+		return err
+	}
+	if expired {
+		if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'open' WHERE `+stale, workspaceID, at); err != nil {
+			return err
+		}
+	}
+	s.suppressionMu.Lock()
+	if s.suppressionGen == gen {
+		s.suppressionNextExp[workspaceID] = parseTime(nextStr.String)
+	}
+	s.suppressionMu.Unlock()
+	return nil
 }
 
 func (s *SQLiteStore) findingWithSuppression(ctx context.Context, row *sql.Row, workspaceID string) (*models.Finding, error) {
@@ -1399,16 +1396,24 @@ func (s *SQLiteStore) findingWithSuppression(ctx context.Context, row *sql.Row, 
 	if err != nil {
 		return nil, err
 	}
-	sups, err := loadActiveSuppressions(ctx, s.db, workspaceID, time.Now().UTC())
-	if err != nil {
-		return nil, err
+	if f.Status == models.FindingStatusResolved {
+		return &f, nil
 	}
-	list := []models.Finding{f}
-	attachSuppressions(list, sups)
-	return &list[0], nil
+	sup, err := scanSuppression(s.reader().QueryRowContext(ctx, `SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? AND fingerprint = ? AND (host_id = '' OR host_id = ?) AND (expires_at IS NULL OR expires_at > ?) ORDER BY host_id DESC LIMIT 1`, workspaceID, f.Fingerprint, f.HostID, formatTime(time.Now().UTC())))
+	if errors.Is(err, sql.ErrNoRows) {
+		if f.Status == models.FindingStatusSuppressed {
+			f.Status = models.FindingStatusOpen
+		}
+	} else if err != nil {
+		return nil, err
+	} else {
+		f.Suppression = &sup
+	}
+	return &f, nil
 }
 
 func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppression) error {
+	defer s.invalidateSuppressionExpiry(sup.WorkspaceID)
 	now := time.Now().UTC()
 	if sup.ID == "" {
 		sup.ID = id.New("sup")
@@ -1455,7 +1460,7 @@ func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppress
 }
 
 func (s *SQLiteStore) ListSuppressions(ctx context.Context, workspaceID string) ([]models.Suppression, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? ORDER BY created_at DESC`,
 		workspaceID)
 	if err != nil {
@@ -1475,6 +1480,7 @@ func (s *SQLiteStore) ListSuppressions(ctx context.Context, workspaceID string) 
 }
 
 func (s *SQLiteStore) DeleteSuppressionByFingerprint(ctx context.Context, workspaceID, fingerprint string) error {
+	defer s.invalidateSuppressionExpiry(workspaceID)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1539,7 +1545,7 @@ func (s *SQLiteStore) ListDriftEvents(ctx context.Context, workspaceID, hostID s
 	query += ` LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1568,7 +1574,7 @@ func (s *SQLiteStore) UpsertAlertChannel(ctx context.Context, ch models.AlertCha
 		ch.UpdatedAt = now
 	}
 	var existingWorkspace string
-	err := s.db.QueryRowContext(ctx, `SELECT workspace_id FROM alert_channels WHERE id = ?`, ch.ID).Scan(&existingWorkspace)
+	err := s.reader().QueryRowContext(ctx, `SELECT workspace_id FROM alert_channels WHERE id = ?`, ch.ID).Scan(&existingWorkspace)
 	if err == nil && existingWorkspace != ch.WorkspaceID {
 		return store.ErrConflict
 	}
@@ -1593,7 +1599,7 @@ func (s *SQLiteStore) UpsertAlertChannel(ctx context.Context, ch models.AlertCha
 }
 
 func (s *SQLiteStore) GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, channelID)
 	ch, err := scanAlertChannel(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1606,7 +1612,7 @@ func (s *SQLiteStore) GetAlertChannel(ctx context.Context, workspaceID, channelI
 }
 
 func (s *SQLiteStore) ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? ORDER BY name COLLATE NOCASE ASC, created_at ASC`,
 		workspaceID)
 	if err != nil {
@@ -1647,7 +1653,7 @@ func (s *SQLiteStore) ListAlertEvents(ctx context.Context, workspaceID string, l
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+alertEventColumns+` FROM alert_events e LEFT JOIN alert_channels c ON c.workspace_id = e.workspace_id AND c.id = e.channel_id LEFT JOIN hosts h ON h.workspace_id = e.workspace_id AND h.id = e.host_id WHERE e.workspace_id = ? ORDER BY e.sent_at DESC LIMIT ?`,
 		workspaceID, limit)
 	if err != nil {
@@ -1668,7 +1674,7 @@ func (s *SQLiteStore) ListAlertEvents(ctx context.Context, workspaceID string, l
 
 func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error) {
 	var sentAt string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT sent_at FROM alert_events WHERE workspace_id = ? AND channel_id = ? AND fingerprint = ? AND status = 'sent' ORDER BY sent_at DESC LIMIT 1`,
 		workspaceID, channelID, fingerprint).Scan(&sentAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1719,6 +1725,16 @@ func scanHost(row rowScanner) (models.Host, error) {
 	}
 	h.IPs = decodeStrings(ips)
 	h.Tags = decodeStringMap(tags)
+	for key, value := range h.Tags {
+		if models.ValidateHostTagKey(key) != nil || models.ValidateHostTagValue(value) != nil {
+			delete(h.Tags, key)
+		}
+	}
+	if len(h.Tags) > models.MaxHostTags {
+		for _, key := range sortedTagKeys(h.Tags)[models.MaxHostTags:] {
+			delete(h.Tags, key)
+		}
+	}
 	h.Status = models.HostStatus(status)
 	h.FindingCounts = decodeSeverityCounts(counts)
 	h.LastHeartbeatAt = parseTime(heartbeat.String)
@@ -1875,33 +1891,33 @@ func loadActiveSuppressions(ctx context.Context, q querier, workspaceID string, 
 	return sups, rows.Err()
 }
 
-func suppressionMatcher(sups []models.Suppression, hostID string) func(string) (models.Suppression, bool) {
-	return func(fingerprint string) (models.Suppression, bool) {
-		var match models.Suppression
-		found := false
-		for _, sup := range sups {
-			if sup.Fingerprint != fingerprint {
-				continue
-			}
-			if sup.HostID != "" && sup.HostID != hostID {
-				continue
-			}
-			if !found || (match.HostID == "" && sup.HostID != "") {
-				match = sup
-				found = true
-			}
+func suppressionMatcher(sups []models.Suppression) func(string, string) (models.Suppression, bool) {
+	byHost := make(map[string]models.Suppression)
+	wildcard := make(map[string]models.Suppression)
+	for _, sup := range sups {
+		if sup.HostID == "" {
+			wildcard[sup.Fingerprint] = sup
+		} else {
+			byHost[sup.HostID+"\x00"+sup.Fingerprint] = sup
 		}
-		return match, found
+	}
+	return func(hostID, fingerprint string) (models.Suppression, bool) {
+		if sup, ok := byHost[hostID+"\x00"+fingerprint]; ok {
+			return sup, true
+		}
+		sup, ok := wildcard[fingerprint]
+		return sup, ok
 	}
 }
 
 func attachSuppressions(findings []models.Finding, sups []models.Suppression) {
+	match := suppressionMatcher(sups)
 	for i := range findings {
 		if findings[i].Status == models.FindingStatusResolved {
 			findings[i].Suppression = nil
 			continue
 		}
-		if sup, ok := suppressionMatcher(sups, findings[i].HostID)(findings[i].Fingerprint); ok {
+		if sup, ok := match(findings[i].HostID, findings[i].Fingerprint); ok {
 			supCopy := sup
 			findings[i].Suppression = &supCopy
 		} else if findings[i].Status == models.FindingStatusSuppressed {

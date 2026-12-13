@@ -62,8 +62,9 @@ type FileCursor struct {
 }
 
 type LogCollectResult struct {
-	Events []models.SecurityLogEvent
-	Cursor LogCursorState
+	Events        []models.SecurityLogEvent
+	Cursor        LogCursorState
+	CursorChanged bool
 }
 
 type logLineParser func(line string, now time.Time) (models.SecurityLogEvent, bool)
@@ -187,7 +188,8 @@ func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResul
 			prior, hasPrior := cursor.Files[path]
 			res := readLogFile(ctx, path, parse, prior, hasPrior, remainingBytes, maxEvents-len(result.Events), nowFn())
 			remainingBytes -= res.bytesRead
-			if res.hasCursor {
+			if res.hasCursor && (!hasPrior || prior != res.cursor) {
+				result.CursorChanged = true
 				result.Cursor.Files[path] = res.cursor
 			}
 			result.Events = append(result.Events, res.events...)
@@ -209,12 +211,15 @@ func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResul
 	if authAuditReadable == 0 && opts.JournaldFallback && len(result.Events) < maxEvents {
 		events, next := collectJournaldEvents(ctx, cursor.JournalCursor, maxBytes, maxEvents-len(result.Events), nowFn)
 		result.Events = append(result.Events, events...)
-		if next != "" {
+		if next != "" && next != cursor.JournalCursor {
+			result.CursorChanged = true
 			result.Cursor.JournalCursor = next
 		}
 	}
 
-	result.Cursor.UpdatedAt = nowFn().UTC()
+	if result.CursorChanged {
+		result.Cursor.UpdatedAt = nowFn().UTC()
+	}
 	return result, nil
 }
 
@@ -248,8 +253,8 @@ func readLogFile(ctx context.Context, path string, parse logLineParser, prior Fi
 	case size > byteBudget:
 		offset = size - byteBudget
 	}
-	if offset > size {
-		offset = size
+	if hasPrior && offset >= size {
+		return logFileResult{cursor: FileCursor{Inode: inode, Offset: size}, hasCursor: true, readable: true}
 	}
 
 	file, err := os.Open(path)
@@ -262,7 +267,7 @@ func readLogFile(ctx context.Context, path string, parse logLineParser, prior Fi
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return res
 	}
-	buf := make([]byte, byteBudget)
+	buf := make([]byte, min(size-offset, byteBudget))
 	n, err := io.ReadFull(file, buf)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return res
@@ -338,23 +343,28 @@ func collectJournaldEvents(ctx context.Context, afterCursor string, maxBytes int
 		return nil, afterCursor
 	}
 
+	return parseJournaldStream(out.buf.Bytes(), afterCursor, limit, now)
+}
+
+func parseJournaldStream(data []byte, afterCursor string, limit int, now func() time.Time) ([]models.SecurityLogEvent, string) {
 	events := []models.SecurityLogEvent{}
 	cursor := afterCursor
-	for _, line := range strings.Split(out.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
 			continue
 		}
 		if len(events) >= limit {
 			break
 		}
-		var meta struct {
-			Cursor string `json:"__CURSOR"`
+		var entry journalEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			continue
 		}
-		if json.Unmarshal([]byte(line), &meta) == nil && meta.Cursor != "" {
-			cursor = meta.Cursor
+		if entry.Cursor != "" {
+			cursor = entry.Cursor
 		}
-		if event, ok := ParseJournaldJSON(line, now()); ok {
+		if event, ok := entry.event(now()); ok {
 			events = append(events, event)
 		}
 	}
@@ -461,6 +471,9 @@ var (
 
 // ParseAuthLine turns sshd/sudo/account syslog lines into security events.
 func ParseAuthLine(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	if !containsAnyToken(strings.ToLower(line), []string{"failed password for", "invalid user", "accepted ", "sudo", "user", "groupadd", "groupdel", "passwd", "password changed for"}) {
+		return models.SecurityLogEvent{}, false
+	}
 	fields := parseSyslogLine(line, now)
 	msg := fields.message
 	lower := strings.ToLower(msg)
@@ -682,6 +695,9 @@ func auditValue(line, key string) string {
 
 // ParseFirewallLine parses UFW/nftables/iptables drop records.
 func ParseFirewallLine(line string, now time.Time) (models.SecurityLogEvent, bool) {
+	if !containsAnyToken(strings.ToUpper(line), []string{"[UFW BLOCK]", "NFT_DROP", "IPTABLES", "SRC="}) {
+		return models.SecurityLogEvent{}, false
+	}
 	fields := parseSyslogLine(line, now)
 	msg := fields.message
 	upper := strings.ToUpper(msg)
@@ -721,18 +737,24 @@ func ParseFirewallLine(line string, now time.Time) (models.SecurityLogEvent, boo
 	return event, true
 }
 
+type journalEntry struct {
+	Realtime   string `json:"__REALTIME_TIMESTAMP"`
+	Cursor     string `json:"__CURSOR"`
+	Comm       string `json:"_COMM"`
+	Identifier string `json:"SYSLOG_IDENTIFIER"`
+	Message    any    `json:"MESSAGE"`
+}
+
 // ParseJournaldJSON parses `journalctl -o json` output and routes MESSAGE through the file parsers.
 func ParseJournaldJSON(line string, now time.Time) (models.SecurityLogEvent, bool) {
-	var raw struct {
-		Realtime   string          `json:"__REALTIME_TIMESTAMP"`
-		Cursor     string          `json:"__CURSOR"`
-		Comm       string          `json:"_COMM"`
-		Identifier string          `json:"SYSLOG_IDENTIFIER"`
-		Message    json.RawMessage `json:"MESSAGE"`
-	}
+	var raw journalEntry
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		return models.SecurityLogEvent{}, false
 	}
+	return raw.event(now)
+}
+
+func (raw journalEntry) event(now time.Time) (models.SecurityLogEvent, bool) {
 	msg := journalMessage(raw.Message)
 	if msg == "" {
 		return models.SecurityLogEvent{}, false
@@ -793,17 +815,20 @@ func ParseJournaldJSON(line string, now time.Time) (models.SecurityLogEvent, boo
 	return event, true
 }
 
-func journalMessage(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return text
-	}
-	var bytesValue []byte
-	if err := json.Unmarshal(raw, &bytesValue); err == nil {
-		return string(bytesValue)
+func journalMessage(raw any) string {
+	switch value := raw.(type) {
+	case string:
+		return value
+	case []any:
+		buf := make([]byte, len(value))
+		for i, v := range value {
+			n, ok := v.(float64)
+			if !ok || n < 0 || n > 255 || float64(byte(n)) != n {
+				return ""
+			}
+			buf[i] = byte(n)
+		}
+		return string(buf)
 	}
 	return ""
 }

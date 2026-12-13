@@ -98,6 +98,8 @@ type Store interface {
 	UpsertHost(ctx context.Context, host models.Host) error
 	GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error)
 	GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error)
+	CountHosts(ctx context.Context, workspaceID string) (int, error)
+	GetWorkspacePostureSummary(ctx context.Context, workspaceID string) (models.PosturePoint, error)
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
 	ListHostsPage(ctx context.Context, workspaceID, afterHostID string, limit int) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error

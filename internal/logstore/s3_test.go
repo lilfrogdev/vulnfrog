@@ -205,11 +205,11 @@ func TestS3ParquetStoreMissingFileAndCorruptManifestHandling(t *testing.T) {
 	if _, err := st.Stats(ctx, "ws_err"); err != nil {
 		t.Fatalf("Stats failed on corrupt manifest: %v", err)
 	}
+	if _, err := st.Prune(ctx, 1); err != nil {
+		t.Fatalf("Prune failed on corrupt manifest: %v", err)
+	}
 	if _, err := os.Stat(badManifest + ".corrupt"); err != nil {
 		t.Fatalf("corrupt manifest not quarantined: %v", err)
-	}
-	if _, err := st.Prune(ctx, 1); err != nil {
-		t.Fatalf("Prune failed after quarantine: %v", err)
 	}
 }
 

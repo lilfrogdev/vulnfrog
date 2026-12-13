@@ -46,7 +46,7 @@ func (s *SQLiteStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeu
 	}
 
 	var existingWorkspace string
-	err := s.db.QueryRowContext(ctx, `SELECT workspace_id FROM agent_wakeups WHERE id = ?`, w.ID).Scan(&existingWorkspace)
+	err := s.reader().QueryRowContext(ctx, `SELECT workspace_id FROM agent_wakeups WHERE id = ?`, w.ID).Scan(&existingWorkspace)
 	if err == nil && existingWorkspace != w.WorkspaceID {
 		return store.ErrConflict
 	}
@@ -79,7 +79,7 @@ func (s *SQLiteStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeu
 }
 
 func (s *SQLiteStore) GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error) {
-	w, err := scanAgentWakeup(s.db.QueryRowContext(ctx,
+	w, err := scanAgentWakeup(s.reader().QueryRowContext(ctx,
 		`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? AND id = ?`, workspaceID, wakeupID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -91,7 +91,7 @@ func (s *SQLiteStore) GetAgentWakeup(ctx context.Context, workspaceID, wakeupID 
 }
 
 func (s *SQLiteStore) ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? ORDER BY name COLLATE NOCASE ASC, created_at ASC`,
 		workspaceID)
 	if err != nil {
@@ -133,7 +133,7 @@ func (s *SQLiteStore) ListWakeupEvents(ctx context.Context, workspaceID string, 
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+wakeupEventColumns+` FROM wakeup_events e
 		 LEFT JOIN agent_wakeups w ON w.workspace_id = e.workspace_id AND w.id = e.wakeup_id
 		 LEFT JOIN hosts h ON h.workspace_id = e.workspace_id AND h.id = e.host_id
@@ -157,7 +157,7 @@ func (s *SQLiteStore) ListWakeupEvents(ctx context.Context, workspaceID string, 
 
 func (s *SQLiteStore) GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error) {
 	var sentAt string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT sent_at FROM wakeup_events WHERE workspace_id = ? AND wakeup_id = ? AND fingerprint = ? AND status = 'sent' ORDER BY sent_at DESC LIMIT 1`,
 		workspaceID, wakeupID, fingerprint).Scan(&sentAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -172,7 +172,7 @@ func (s *SQLiteStore) GetLastWakeupSentAt(ctx context.Context, workspaceID, wake
 
 func (s *SQLiteStore) CountWakeupEventsSince(ctx context.Context, workspaceID, wakeupID string, since time.Time) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM wakeup_events WHERE workspace_id = ? AND wakeup_id = ? AND status = 'sent' AND sent_at >= ?`,
 		workspaceID, wakeupID, formatTime(since)).Scan(&n)
 	if err != nil {

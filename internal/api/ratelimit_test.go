@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -344,5 +347,95 @@ func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
 		if got := classifyRateLimitTier(req); got != tc.want {
 			t.Errorf("%s %s tier = %q, want %q", tc.method, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestRateLimiterBatchEviction(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)}
+	cfg := DefaultRateLimitConfig()
+	cfg.MaxBuckets = 16
+	l := newRateLimiter(cfg)
+	l.now = clk.Now
+
+	for i := 0; i < 16; i++ {
+		clk.Advance(time.Second)
+		l.allow("public", fmt.Sprintf("public|ip:10.0.0.%d", i))
+	}
+	clk.Advance(time.Second)
+	l.allow("public", "public|ip:10.0.0.99")
+	if got := len(l.buckets); got != 15 {
+		t.Fatalf("bucket count after batch eviction = %d, want 15 (evicted 2, added 1)", got)
+	}
+	if _, ok := l.buckets["public|ip:10.0.0.0"]; ok {
+		t.Fatal("oldest bucket 0 should have been evicted")
+	}
+	if _, ok := l.buckets["public|ip:10.0.0.1"]; ok {
+		t.Fatal("second oldest bucket 1 should have been evicted in batch")
+	}
+}
+
+func TestGzipResponseMiddlewareAndReadMaybeGzipJSON(t *testing.T) {
+	large := strings.Repeat(`{"k":"value"}`, 128)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /large", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(large))
+	})
+	mux.HandleFunc("GET /small", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("GET /sse", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(large))
+	})
+	h := gzipResponseMiddleware(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/large", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("large headers = %+v", rec.Header())
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || string(raw) != large {
+		t.Fatalf("decompressed mismatch: len=%d err=%v", len(raw), err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/small", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("Content-Encoding") != "" || rec.Body.String() != `{"ok":true}` {
+		t.Fatalf("small response compressed unexpectedly: enc=%q body=%q", rec.Header().Get("Content-Encoding"), rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/sse", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("SSE should not be gzipped")
+	}
+
+	var plain map[string]bool
+	plainReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"ok":true}`))
+	if err := readMaybeGzipJSON(httptest.NewRecorder(), plainReq, &plain, 1024, 1024); err != nil || !plain["ok"] {
+		t.Fatalf("plain readMaybeGzipJSON = %v, %v", plain, err)
+	}
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, _ = zw.Write([]byte(`{"data":"` + strings.Repeat("a", 512) + `"}`))
+	_ = zw.Close()
+	bombReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(gzBuf.Bytes()))
+	bombReq.Header.Set("Content-Encoding", "gzip")
+	if err := readMaybeGzipJSON(httptest.NewRecorder(), bombReq, &plain, 1024, 128); err != ErrBodyTooLarge {
+		t.Fatalf("gzip bomb err = %v, want ErrBodyTooLarge", err)
 	}
 }

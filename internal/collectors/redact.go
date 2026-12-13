@@ -56,21 +56,52 @@ func ScrubSecrets(text string) string {
 	if text == "" {
 		return text
 	}
-	text = pemBlockRe.ReplaceAllString(text, RedactedValue)
-	text = unterminatedPEMRe.ReplaceAllString(text, RedactedValue)
-	text = urlUserinfoRe.ReplaceAllString(text, "${1}"+RedactedValue+"@")
-	text = urlSensitiveParamRe.ReplaceAllString(text, "${1}${2}="+RedactedValue)
-	text = httpAuthHeaderRe.ReplaceAllString(text, "${1}${2} "+RedactedValue)
-	text = apiKeyHeaderRe.ReplaceAllString(text, "${1}"+RedactedValue)
-	text = redactStandaloneAuth(text)
-	text = tokenPrefixRe.ReplaceAllString(text, RedactedValue)
-	text = jwtRe.ReplaceAllString(text, RedactedValue)
-	text = redactHeaderFlag(text)
-	text = redactCookieFlag(text)
-	text = redactUserFlag(text)
-	text = longSecretFlagRe.ReplaceAllString(text, "${1}${2}"+RedactedValue)
-	text = redactMysqlPassword(text)
-	return redactEnvAssignments(text)
+	if strings.Contains(text, "-----BEGIN") {
+		text = replaceSubmatches(text, pemBlockRe, redactEntireMatch)
+	}
+	if strings.Contains(text, "-----BEGIN") {
+		text = replaceSubmatches(text, unterminatedPEMRe, redactEntireMatch)
+	}
+	if strings.Contains(text, "://") && strings.Contains(text, "@") {
+		text = replaceSubmatches(text, urlUserinfoRe, func(_ string, sub [5]string) string { return sub[1] + RedactedValue + "@" })
+	}
+	if strings.Contains(text, "=") && strings.ContainsAny(text, "?&") {
+		text = replaceSubmatches(text, urlSensitiveParamRe, func(_ string, sub [5]string) string { return sub[1] + sub[2] + "=" + RedactedValue })
+	}
+	if strings.Contains(text, ":") && strings.ContainsAny(text, "zZ") {
+		text = replaceSubmatches(text, httpAuthHeaderRe, func(_ string, sub [5]string) string { return sub[1] + sub[2] + " " + RedactedValue })
+	}
+	if strings.Contains(text, ":") && strings.Contains(text, "-") {
+		text = replaceSubmatches(text, apiKeyHeaderRe, func(_ string, sub [5]string) string { return sub[1] + RedactedValue })
+	}
+	if len(text) >= 18 && containsAnyToken(text, []string{"ba", "bA", "Ba", "BA", "be", "bE", "Be", "BE"}) && strings.ContainsAny(text, " \t\n\r\f") {
+		text = redactStandaloneAuth(text)
+	}
+	if containsAnyToken(text, []string{"vf_", "vfk_", "vfa_", "vfo_", "vfe_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "npm_", "pypi-", "sk-", "AKIA", "ASIA", "xox"}) {
+		text = replaceSubmatches(text, tokenPrefixRe, redactEntireMatch)
+	}
+	if strings.Contains(text, "eyJ") {
+		text = replaceSubmatches(text, jwtRe, redactEntireMatch)
+	}
+	if strings.Contains(text, "-H") || strings.Contains(text, "--header") {
+		text = redactHeaderFlag(text)
+	}
+	if strings.Contains(text, "-b") {
+		text = redactCookieFlag(text)
+	}
+	if strings.Contains(text, "-u") || strings.Contains(text, "--user") {
+		text = redactUserFlag(text)
+	}
+	if strings.Contains(text, "--") {
+		text = replaceSubmatches(text, longSecretFlagRe, func(_ string, sub [5]string) string { return sub[1] + sub[2] + RedactedValue })
+	}
+	if strings.Contains(text, "-p") {
+		text = redactMysqlPassword(text)
+	}
+	if strings.Contains(text, "=") {
+		return redactEnvAssignments(text)
+	}
+	return text
 }
 
 // RedactProcessArgs scrubs secrets from a process command line while preserving non-secret arguments.
@@ -90,10 +121,42 @@ func SummarizeProcessArgs(comm, rawArgs string, retainArgs bool) string {
 	return truncateRunes(exe, maxProcessArgs)
 }
 
+func redactEntireMatch(string, [5]string) string { return RedactedValue }
+
+func replaceSubmatches(text string, re *regexp.Regexp, replace func(string, [5]string) string) string {
+	matches := re.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	changed := false
+	for _, m := range matches {
+		var sub [5]string
+		for i := 0; i < len(m) && i/2 < len(sub); i += 2 {
+			if m[i] >= 0 {
+				sub[i/2] = text[m[i]:m[i+1]]
+			}
+		}
+		replacement := replace(sub[0], sub)
+		if replacement == sub[0] {
+			continue
+		}
+		b.WriteString(text[last:m[0]])
+		b.WriteString(replacement)
+		last = m[1]
+		changed = true
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
 func redactStandaloneAuth(text string) string {
-	return standaloneAuthRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := standaloneAuthRe.FindStringSubmatch(match)
-		if sub == nil || !looksLikeCredential(sub[2]) {
+	return replaceSubmatches(text, standaloneAuthRe, func(match string, sub [5]string) string {
+		if !looksLikeCredential(sub[2]) {
 			return match
 		}
 		return sub[1] + " " + RedactedValue
@@ -113,11 +176,7 @@ func looksLikeCredential(value string) bool {
 }
 
 func redactHeaderFlag(text string) string {
-	return headerFlagRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := headerFlagRe.FindStringSubmatch(match)
-		if sub == nil {
-			return match
-		}
+	return replaceSubmatches(text, headerFlagRe, func(match string, sub [5]string) string {
 		prefix, value := sub[1], sub[2]
 		if !containsAnyToken(strings.ToLower(value), sensitiveHeaderTokens) {
 			return match
@@ -135,22 +194,14 @@ func redactHeaderFlag(text string) string {
 }
 
 func redactCookieFlag(text string) string {
-	return cookieFlagRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := cookieFlagRe.FindStringSubmatch(match)
-		if sub == nil {
-			return match
-		}
+	return replaceSubmatches(text, cookieFlagRe, func(match string, sub [5]string) string {
 		quote := headerQuote(sub[2])
 		return sub[1] + quote + RedactedValue + quote
 	})
 }
 
 func redactUserFlag(text string) string {
-	return userFlagRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := userFlagRe.FindStringSubmatch(match)
-		if sub == nil {
-			return match
-		}
+	return replaceSubmatches(text, userFlagRe, func(match string, sub [5]string) string {
 		prefix, value := sub[1], sub[2]
 		inner := strings.Trim(value, `"'`)
 		if !strings.Contains(inner, ":") || strings.Contains(inner, "://") {
@@ -162,19 +213,14 @@ func redactUserFlag(text string) string {
 }
 
 func redactMysqlPassword(text string) string {
-	isTar := strings.Contains(strings.ToLower(text), "tar ")
-	return mysqlPasswordRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := mysqlPasswordRe.FindStringSubmatch(match)
-		if sub == nil {
-			return match
-		}
+	return replaceSubmatches(text, mysqlPasswordRe, func(match string, sub [5]string) string {
 		if sub[3] != "" {
 			if !strings.Contains(sub[2], "=") && isPortSpec(strings.Trim(sub[3], `"'`)) {
 				return match
 			}
 			return sub[1] + sub[2] + RedactedValue
 		}
-		if isTar && isTarFlagCluster(sub[4]) {
+		if isTarFlagCluster(sub[4]) && strings.Contains(strings.ToLower(text), "tar ") {
 			return match
 		}
 		return sub[1] + RedactedValue
@@ -211,11 +257,7 @@ func isTarFlagCluster(value string) bool {
 }
 
 func redactEnvAssignments(text string) string {
-	return envAssignmentRe.ReplaceAllStringFunc(text, func(match string) string {
-		sub := envAssignmentRe.FindStringSubmatch(match)
-		if sub == nil {
-			return match
-		}
+	return replaceSubmatches(text, envAssignmentRe, func(match string, sub [5]string) string {
 		if !containsAnyToken(strings.ToUpper(sub[1]), sensitiveEnvTokens) {
 			return match
 		}

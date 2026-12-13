@@ -10,10 +10,13 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
+
+var gzipReaders sync.Pool
 
 var ErrBodyTooLarge = errors.New("request body too large")
 
@@ -32,16 +35,24 @@ func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompr
 		return ErrBodyTooLarge
 	}
 
-	var reader io.Reader = bytes.NewReader(compressed)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(bytes.NewReader(compressed))
-		if err != nil {
-			return err
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		if int64(len(compressed)) > maxDecompressed {
+			return ErrBodyTooLarge
 		}
-		defer gz.Close()
-		reader = io.LimitReader(gz, maxDecompressed+1)
+		return json.Unmarshal(compressed, dst)
 	}
-	raw, err := io.ReadAll(reader)
+	src := bytes.NewReader(compressed)
+	gz, _ := gzipReaders.Get().(*gzip.Reader)
+	if gz == nil {
+		gz, err = gzip.NewReader(src)
+	} else {
+		err = gz.Reset(src)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { gz.Close(); src.Reset(nil); gzipReaders.Put(gz) }()
+	raw, err := io.ReadAll(io.LimitReader(gz, maxDecompressed+1))
 	if err != nil {
 		return err
 	}
@@ -79,7 +90,7 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 		}
 	}
 	now := time.Now().UTC()
-	s.recordFleetPosture(ctx, workspaceID, now)
+	s.recordFleetPostureDebounced(ctx, workspaceID, now)
 	if policy == nil {
 		loaded, err := s.loadWorkspacePolicy(ctx, workspaceID)
 		if err != nil {

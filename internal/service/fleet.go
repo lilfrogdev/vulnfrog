@@ -61,7 +61,7 @@ func (s *FleetService) GetEvidenceHealth(ctx context.Context, workspaceID string
 	if err != nil {
 		return models.EvidenceConfidence{}, err
 	}
-	ids := hostIDs(hosts)
+	var ids []string
 	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, ids)
 	if err != nil {
 		return models.EvidenceConfidence{}, err
@@ -115,7 +115,10 @@ func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, prin
 	}
 	o := summarizeHosts(hosts, tags)
 	o.DemoMode = s.opts.DemoMode
-	ids := hostIDs(o.Hosts)
+	var ids []string
+	if len(tags) > 0 {
+		ids = hostIDs(o.Hosts)
+	}
 	now := s.opts.Now()
 	in := s.evidenceInput(ctx, workspaceID, o.Hosts, ids, now)
 	o.AnalysisPending = in.JobStats.Pending + in.JobStats.Running
@@ -225,7 +228,11 @@ func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string,
 			return nil, err
 		}
 	}
-	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs(hosts))
+	var ids []string
+	if filter.HostID != "" {
+		ids = hostIDs(hosts)
+	}
+	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, ids)
 	if err != nil {
 		return nil, err
 	}

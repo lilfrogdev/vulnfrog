@@ -1,6 +1,7 @@
 package logstore
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,14 +38,45 @@ type ClickHouseConfig struct {
 }
 
 type ClickHouseStore struct {
-	baseURL string
-	db      string
-	user    string
-	pass    string
-	client  *http.Client
+	baseURL    url.URL
+	statsMu    sync.Mutex
+	statsCache map[string]clickHouseCachedStats
+	generation uint64
+	db         string
+	user       string
+	pass       string
+	client     *http.Client
 
 	schemaMu    sync.Mutex
 	schemaReady bool
+}
+
+type clickHouseCachedStats struct {
+	stats   models.LogStoreStats
+	expires time.Time
+}
+
+func newLogHTTPClient(timeout time.Duration) *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return &http.Client{Timeout: timeout, Transport: http.DefaultTransport}
+	}
+	t := base.Clone()
+	t.MaxIdleConns = 32
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Timeout: timeout, Transport: t}
+}
+
+func (c *ClickHouseStore) invalidateStats(ws string) {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	c.generation++
+	if ws == "" {
+		clear(c.statsCache)
+	} else {
+		delete(c.statsCache, ws)
+	}
 }
 
 func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
@@ -70,15 +102,15 @@ func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: clickHouseDefaultTimeout}
+		client = newLogHTTPClient(clickHouseDefaultTimeout)
 	}
 
 	return &ClickHouseStore{
-		baseURL: rawURL,
-		db:      db,
-		user:    cfg.User,
-		pass:    cfg.Password,
-		client:  client,
+		baseURL: *parsed, statsCache: make(map[string]clickHouseCachedStats),
+		db:     db,
+		user:   cfg.User,
+		pass:   cfg.Password,
+		client: client,
 	}, nil
 }
 
@@ -171,6 +203,7 @@ func (c *ClickHouseStore) Append(ctx context.Context, workspaceID string, events
 	params := url.Values{}
 	params.Set("query", insert)
 	_, err := c.post(ctx, "", params, body.Bytes())
+	c.invalidateStats(workspaceID)
 	return err
 }
 
@@ -250,46 +283,39 @@ func (c *ClickHouseStore) Query(ctx context.Context, workspaceID string, q model
 	query := "SELECT id, workspace_id, host_id, hostname, timestamp, source, category, severity, actor, src_ip, process, message, fields_json FROM " +
 		scope + " ORDER BY timestamp DESC, id DESC LIMIT {limit:UInt64} FORMAT JSONEachRow"
 
-	raw, err := c.post(ctx, query, params, nil)
+	events := make([]models.SecurityLogEvent, 0)
+	err = c.stream(ctx, query, params, nil, func(line []byte) error {
+		var row clickHouseLogRow
+		if err := json.Unmarshal(line, &row); err != nil {
+			return fmt.Errorf("logstore: decode clickhouse row: %w", err)
+		}
+		if row.WorkspaceID == workspaceID {
+			events = append(events, row.event())
+		}
+		return nil
+	})
 	if err != nil {
 		return result, err
 	}
-
-	events := make([]models.SecurityLogEvent, 0)
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var row clickHouseLogRow
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			return result, fmt.Errorf("logstore: decode clickhouse row: %w", err)
-		}
-		evt := row.event()
-		if evt.WorkspaceID == "" || evt.WorkspaceID != workspaceID {
-			continue
-		}
-		events = append(events, evt)
-	}
-
+	result.MatchedCount = len(events)
 	if len(events) > limit {
 		result.Truncated = true
 		events = events[:limit]
 		last := events[limit-1]
 		result.NextCursor = EncodeCursor(last.Timestamp, last.ID)
-	}
-	var count struct {
-		Matched *flexInt64 `json:"matched_count"`
-	}
-	raw, err = c.post(ctx, "SELECT count() AS matched_count FROM "+scope+" FORMAT JSONEachRow", params, nil)
-	if err != nil || json.Unmarshal(raw, &count) != nil || count.Matched == nil {
-		result.Partial = true
-		result.Warnings = append(result.Warnings, "unable to determine exact matched_count")
-		result.MatchedCount = len(events)
-	} else {
-		result.MatchedCount = int(*count.Matched)
-		if result.MatchedCount < len(events) {
+		var count struct {
+			Matched *flexInt64 `json:"matched_count"`
+		}
+		raw, err := c.post(ctx, "SELECT count() AS matched_count FROM "+scope+" FORMAT JSONEachRow", params, nil)
+		if err != nil || json.Unmarshal(raw, &count) != nil || count.Matched == nil {
+			result.Partial = true
+			result.Warnings = append(result.Warnings, "unable to determine exact matched_count")
 			result.MatchedCount = len(events)
+		} else {
+			result.MatchedCount = int(*count.Matched)
+			if result.MatchedCount < len(events) {
+				result.MatchedCount = len(events)
+			}
 		}
 	}
 	result.ScannedCount = len(events)
@@ -315,6 +341,14 @@ func (c *ClickHouseStore) Stats(ctx context.Context, workspaceID string) (models
 		return stats, err
 	}
 
+	c.statsMu.Lock()
+	entry, ok := c.statsCache[workspaceID]
+	fresh := ok && time.Now().Before(entry.expires)
+	generation := c.generation
+	c.statsMu.Unlock()
+	if fresh {
+		return cloneStats(entry.stats), nil
+	}
 	query := "SELECT count() AS total_events, uniqExact(toDate(timestamp)) AS partition_count, min(timestamp) AS oldest, max(timestamp) AS newest FROM " +
 		c.qualifiedTable() + " WHERE workspace_id = {ws:String} FORMAT JSONEachRow"
 	params := url.Values{}
@@ -343,6 +377,14 @@ func (c *ClickHouseStore) Stats(ctx context.Context, workspaceID string) (models
 			stats.NewestTimestamp = &ts
 		}
 	}
+	c.statsMu.Lock()
+	if generation == c.generation {
+		if len(c.statsCache) >= 256 {
+			clear(c.statsCache)
+		}
+		c.statsCache[workspaceID] = clickHouseCachedStats{cloneStats(stats), time.Now().Add(30 * time.Second)}
+	}
+	c.statsMu.Unlock()
 	return stats, nil
 }
 
@@ -358,6 +400,7 @@ func (c *ClickHouseStore) Prune(ctx context.Context, retentionDays int) (int, er
 	params := url.Values{}
 	params.Set("param_days", strconv.Itoa(retentionDays))
 	params.Set("mutations_sync", "1")
+	defer c.invalidateStats("")
 	if _, err := c.post(ctx, query, params, nil); err != nil {
 		return 0, err
 	}
@@ -367,10 +410,19 @@ func (c *ClickHouseStore) Prune(ctx context.Context, retentionDays int) (int, er
 func (c *ClickHouseStore) Close() error { return nil }
 
 func (c *ClickHouseStore) post(ctx context.Context, query string, params url.Values, body []byte) ([]byte, error) {
-	u, err := url.Parse(c.baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("logstore: parse clickhouse url: %w", err)
-	}
+	var data []byte
+	err := c.stream(ctx, query, params, body, func(line []byte) error {
+		if data != nil {
+			return errors.New("logstore: unexpected additional clickhouse row")
+		}
+		data = bytes.Clone(line)
+		return nil
+	})
+	return data, err
+}
+
+func (c *ClickHouseStore) stream(ctx context.Context, query string, params url.Values, body []byte, visit func([]byte) error) error {
+	u := c.baseURL
 	if params != nil {
 		q := u.Query()
 		for key, values := range params {
@@ -389,7 +441,7 @@ func (c *ClickHouseStore) post(ctx context.Context, query string, params url.Val
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), reader)
 	if err != nil {
-		return nil, fmt.Errorf("logstore: build clickhouse request: %w", err)
+		return fmt.Errorf("logstore: build clickhouse request: %w", err)
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	if c.user != "" {
@@ -399,21 +451,41 @@ func (c *ClickHouseStore) post(ctx context.Context, query string, params url.Val
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("logstore: clickhouse request: %w", err)
+		return fmt.Errorf("logstore: clickhouse request: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("logstore: read clickhouse response: %w", err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		detail := strings.TrimSpace(string(data))
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		return nil, fmt.Errorf("logstore: clickhouse returned %s: %s", resp.Status, detail)
+		return fmt.Errorf("logstore: clickhouse returned %s: %s", resp.Status, detail[:min(len(detail), 512)])
 	}
-	return data, nil
+	const maxResponse = 256 << 20
+	limited := &io.LimitedReader{R: resp.Body, N: maxResponse + 1}
+	br := bufio.NewReaderSize(limited, 64<<10)
+	for {
+		rawLine, err := br.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			if limited.N == 0 {
+				return errors.New("logstore: clickhouse response too large")
+			}
+			line := bytes.TrimSpace(rawLine)
+			if len(line) > 0 {
+				if verr := visit(line); verr != nil {
+					return verr
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if limited.N == 0 {
+		return errors.New("logstore: clickhouse response too large")
+	}
+	return nil
 }
 
 type clickHouseLogRow struct {
@@ -449,7 +521,7 @@ func (r clickHouseLogRow) event() models.SecurityLogEvent {
 	if ts, ok := parseClickHouseTime(r.Timestamp); ok {
 		evt.Timestamp = ts
 	}
-	if r.FieldsJSON != "" && r.FieldsJSON != "null" {
+	if hasFields(r.FieldsJSON) {
 		fields := make(map[string]string)
 		if err := json.Unmarshal([]byte(r.FieldsJSON), &fields); err == nil && len(fields) > 0 {
 			evt.Fields = fields

@@ -82,7 +82,8 @@ type rateLimiter struct {
 	trustedProxies []netip.Prefix
 	tiers          map[string]RateLimitTier
 	// principalKey returns a verified principal ID, or "" for absent/forged credentials.
-	principalKey func(*http.Request) string
+	principalKey     func(*http.Request) string
+	resolvePrincipal func(*http.Request, string) (string, *http.Request)
 }
 
 func newRateLimiter(cfg RateLimitConfig) *rateLimiter {
@@ -147,22 +148,25 @@ func classifyRateLimitTier(r *http.Request) string {
 // allowRequest keys auth/pairing/public strictly by IP. Agent/API requests with a
 // verified principal get a principal bucket behind a 4x per-IP NAT ceiling; anything
 // unverified or forged shares a single 1x per-IP bucket.
-func (l *rateLimiter) allowRequest(r *http.Request, tier string) (int, float64, bool, int) {
+func (l *rateLimiter) allowRequest(r *http.Request, tier string) (int, float64, bool, int, *http.Request) {
 	ip := netutil.ClientIP(r, l.trustedProxies)
-	if tier != "agent" && tier != "api" {
-		return l.allow(tier, tier+"|ip:"+ip)
+	key := tier + "|ip:" + ip
+	if tier == "api" || tier == "agent" {
+		var pid string
+		if l.resolvePrincipal != nil {
+			pid, r = l.resolvePrincipal(r, tier)
+		} else if l.principalKey != nil {
+			pid = strings.TrimSpace(l.principalKey(r))
+		}
+		if pid != "" {
+			if limit, _, allowed, retry := l.allowScaled(tier, tier+"|nat:"+ip, 4); !allowed {
+				return limit, 0, false, retry, r
+			}
+			key = tier + "|p:" + pid
+		}
 	}
-	pid := ""
-	if l.principalKey != nil {
-		pid = strings.TrimSpace(l.principalKey(r))
-	}
-	if pid == "" {
-		return l.allow(tier, tier+"|ip:"+ip)
-	}
-	if limit, _, allowed, retry := l.allowScaled(tier, tier+"|nat:"+ip, 4); !allowed {
-		return limit, 0, false, retry
-	}
-	return l.allow(tier, tier+"|p:"+pid)
+	limit, remaining, allowed, retry := l.allow(tier, key)
+	return limit, remaining, allowed, retry, r
 }
 
 func hashRateKey(prefix, value string) string {
@@ -254,7 +258,7 @@ func (l *rateLimiter) makeRoom(now time.Time) {
 		entries = append(entries, entry{key: key, seen: bucket.lastSeen})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].seen.Before(entries[j].seen) })
-	overflow := len(l.buckets) - l.maxBuckets + 1
+	overflow := len(l.buckets) - l.maxBuckets + max(1, l.maxBuckets/8)
 	for i := 0; i < overflow && i < len(entries); i++ {
 		delete(l.buckets, entries[i].key)
 	}
@@ -267,7 +271,7 @@ func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tier := classifyRateLimitTier(r)
-		limit, remaining, allowed, retryAfter := limiter.allowRequest(r, tier)
+		limit, remaining, allowed, retryAfter, r := limiter.allowRequest(r, tier)
 		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))
 		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(int(remaining)))
 		if !allowed {

@@ -35,7 +35,7 @@ func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuth
 }
 
 func (s *SQLiteStore) GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthClientColumns+` FROM oauth_clients WHERE client_id = ?`, clientID)
 	client, err := scanOAuthClient(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -62,7 +62,7 @@ func (s *SQLiteStore) CreateOAuthAuthCode(ctx context.Context, code models.OAuth
 }
 
 func (s *SQLiteStore) GetOAuthAuthCode(ctx context.Context, codeHash string) (*models.OAuthAuthCode, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthAuthCodeColumns+` FROM oauth_auth_codes WHERE code_hash = ?`, codeHash)
 	code, err := scanOAuthAuthCode(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -132,7 +132,7 @@ func (s *SQLiteStore) CreateOAuthDeviceCode(ctx context.Context, dc models.OAuth
 }
 
 func (s *SQLiteStore) GetOAuthDeviceCodeByHash(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash)
 	dc, err := scanOAuthDeviceCode(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -145,7 +145,7 @@ func (s *SQLiteStore) GetOAuthDeviceCodeByHash(ctx context.Context, deviceCodeHa
 }
 
 func (s *SQLiteStore) GetOAuthDeviceCodeByUserCode(ctx context.Context, userCode string) (*models.OAuthDeviceCode, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE upper(user_code) = upper(?)`, userCode)
 	dc, err := scanOAuthDeviceCode(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -183,7 +183,7 @@ func (s *SQLiteStore) deviceCodeUpdateResult(ctx context.Context, res sql.Result
 		return nil
 	}
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE user_code = ?`, userCode).Scan(&exists); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE user_code = ?`, userCode).Scan(&exists); err != nil {
 		return err
 	}
 	if exists == 0 {
@@ -329,13 +329,13 @@ func insertOAuthToken(ctx context.Context, db tokenExecer, tok models.OAuthToken
 }
 
 func (s *SQLiteStore) GetOAuthTokenByAccessHash(ctx context.Context, tokenHash string) (*models.OAuthToken, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthTokenColumns+` FROM oauth_tokens WHERE token_hash = ? AND token_hash <> ''`, tokenHash)
 	return tokenOrNotFound(row)
 }
 
 func (s *SQLiteStore) GetOAuthTokenByRefreshHash(ctx context.Context, refreshHash string) (*models.OAuthToken, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+oauthTokenColumns+` FROM oauth_tokens WHERE refresh_token_hash = ? AND refresh_token_hash IS NOT NULL AND refresh_token_hash <> ''`, refreshHash)
 	return tokenOrNotFound(row)
 }

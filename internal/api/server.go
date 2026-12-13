@@ -1,6 +1,7 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -133,8 +134,12 @@ type Server struct {
 	analysisLeaseDuration   time.Duration
 	analysisRetryBackoff    time.Duration
 
-	oidcMu     sync.Mutex
-	oidcUsedTx map[string]time.Time
+	oidcMu        sync.Mutex
+	oidcUsedTx    map[string]time.Time
+	healthMu      sync.Mutex
+	healthCache   healthSnapshot
+	postureMu     sync.Mutex
+	postureLastAt map[string]time.Time
 }
 
 func NewServer(opts Options) *Server {
@@ -235,6 +240,7 @@ func NewServer(opts Options) *Server {
 		disableAnalysisWorkers:  opts.DisableAnalysisWorkers,
 		analysisLeaseDuration:   leaseDuration,
 		analysisRetryBackoff:    retryBackoff,
+		postureLastAt:           make(map[string]time.Time),
 	}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	if s.epssSpikeThreshold <= 0 {
@@ -259,7 +265,7 @@ func NewServer(opts Options) *Server {
 		}
 		if cfg.Enabled {
 			s.rateLimiter = newRateLimiter(cfg)
-			s.rateLimiter.principalKey = s.rateLimitPrincipal
+			s.rateLimiter.resolvePrincipal = s.rateLimitResolvePrincipal
 		}
 	}
 	if s.store != nil && !s.disableAnalysisWorkers {
@@ -309,30 +315,29 @@ func (s *Server) recordAdvisoryOutcome(at time.Time, errMsg string) {
 	}
 }
 
-// rateLimitPrincipal resolves verified credentials via cheap HMAC/indexed lookups only.
-func (s *Server) rateLimitPrincipal(r *http.Request) string {
+func (s *Server) rateLimitResolvePrincipal(r *http.Request, tier string) (string, *http.Request) {
 	if s.auth == nil {
-		return ""
+		return "", r
 	}
-	switch classifyRateLimitTier(r) {
+	switch tier {
 	case "agent":
 		if r.Header.Get("Authorization") == "" {
-			return ""
+			return "", r
 		}
-		if p, err := s.auth.AuthenticateAgentRequest(r); err == nil && p != nil && p.HostID != "" {
-			return "agt:" + p.HostID
+		if p, err := s.auth.AuthenticateAgentRequest(r); err == nil && p != nil && p.Kind == auth.PrincipalAgent && p.HostID != "" {
+			return "agt:" + p.HostID, r.WithContext(auth.WithPrincipal(r.Context(), p))
 		}
 	case "api":
 		_, hasBearer := r.Header["Authorization"]
 		_, cookieErr := r.Cookie(auth.SessionCookieName)
 		if !hasBearer && cookieErr != nil {
-			return ""
+			return "", r
 		}
-		if p, err := s.auth.AuthenticateRequest(r); err == nil && p != nil && p.ID != "" {
-			return "usr:" + p.ID
+		if p, err := s.auth.AuthenticateRequest(r); err == nil && p != nil && p.Kind != auth.PrincipalAgent && p.ID != "" {
+			return "usr:" + p.ID, r.WithContext(auth.WithPrincipal(r.Context(), p))
 		}
 	}
-	return ""
+	return "", r
 }
 
 // WaitBackground blocks until queued background work (wakeups and async analysis) finishes.
@@ -453,6 +458,11 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 		go func() { defer wg.Done(); s.processDelivery(ctx, item) }()
 	}
 	wg.Wait()
+	if len(items) > 0 {
+		s.healthMu.Lock()
+		s.healthCache = healthSnapshot{}
+		s.healthMu.Unlock()
+	}
 	return len(items)
 }
 
@@ -621,14 +631,168 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api", s.handleAPINotFound)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.HandleFunc("/", s.handleRoot)
-	return s.rateLimitMiddleware(mux)
+	return s.rateLimitMiddleware(gzipResponseMiddleware(mux))
+}
+
+const gzipMinBytes = 1024
+
+var gzipWriters = sync.Pool{New: func() any {
+	gz, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return gz
+}}
+
+func acceptsGzip(h http.Header) bool {
+	for _, line := range h.Values("Accept-Encoding") {
+		for item := range strings.SplitSeq(line, ",") {
+			name, params, _ := strings.Cut(item, ";")
+			if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+				continue
+			}
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, _ := strings.Cut(param, "=")
+				if strings.EqualFold(strings.TrimSpace(k), "q") {
+					q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					return err == nil && q > 0 && q <= 1
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func gzipResponseMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || !acceptsGzip(r.Header) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		g := &gzipResponseWriter{ResponseWriter: w}
+		defer g.finish()
+		next.ServeHTTP(g, r)
+	})
+}
+
+func (g *gzipResponseWriter) finish() {
+	g.start(false)
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriters.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	status int
+	dst    io.Writer
+	buf    []byte
+	gz     *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+func compressibleType(value string) bool {
+	kind, _, _ := strings.Cut(value, ";")
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	return (strings.HasPrefix(kind, "text/") && kind != "text/event-stream") || kind == "application/json" || strings.HasSuffix(kind, "+json") || kind == "application/javascript" || kind == "application/xml" || kind == "image/svg+xml"
+}
+
+func (g *gzipResponseWriter) WriteHeader(status int) {
+	if g.status != 0 {
+		return
+	}
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		g.ResponseWriter.WriteHeader(status)
+		return
+	}
+	g.status = status
+	h := g.Header()
+	if status < 200 || status == 204 || status == 304 || status == 206 || h.Get("Content-Encoding") != "" || (h.Get("Content-Type") != "" && !compressibleType(h.Get("Content-Type"))) {
+		g.start(false)
+	}
+}
+
+func (g *gzipResponseWriter) start(compress bool) error {
+	if g.dst != nil {
+		return nil
+	}
+	g.dst = g.ResponseWriter
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	h := g.Header()
+	if h.Get("Content-Type") == "" && len(g.buf) > 0 {
+		h.Set("Content-Type", http.DetectContentType(g.buf))
+	}
+	if compress {
+		if h.Get("Content-Encoding") == "" && compressibleType(h.Get("Content-Type")) {
+			h.Del("Content-Length")
+			h.Set("Content-Encoding", "gzip")
+			g.gz = gzipWriters.Get().(*gzip.Writer)
+			g.gz.Reset(g.ResponseWriter)
+			g.dst = g.gz
+		}
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	if len(g.buf) > 0 {
+		buf := g.buf
+		g.buf = nil
+		_, err := g.dst.Write(buf)
+		return err
+	}
+	return nil
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if g.status == 0 {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.dst != nil {
+		return g.dst.Write(p)
+	}
+	if len(g.buf)+len(p) < gzipMinBytes {
+		g.buf = append(g.buf, p...)
+		return len(p), nil
+	}
+	n := gzipMinBytes - len(g.buf)
+	if len(g.buf) == 0 {
+		g.buf = p[:n]
+	} else {
+		g.buf = append(g.buf, p[:n]...)
+	}
+	if err := g.start(true); err != nil {
+		return 0, err
+	}
+	if n == len(p) {
+		return n, nil
+	}
+	written, err := g.dst.Write(p[n:])
+	return n + written, err
+}
+
+func (g *gzipResponseWriter) Flush() {
+	g.start(false)
+	if g.gz != nil {
+		g.gz.Flush()
+	}
+	http.NewResponseController(g.ResponseWriter).Flush()
+}
+
+func (s *Server) userPrincipal(r *http.Request) (*auth.Principal, error) {
+	if p, ok := auth.PrincipalFromContext(r.Context()); ok && p.Kind != auth.PrincipalAgent {
+		return p, nil
+	}
+	return s.auth.AuthenticateRequest(r)
 }
 
 type userHandler func(http.ResponseWriter, *http.Request, *auth.Principal)
 
 func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.auth.AuthenticateRequest(r)
+		p, err := s.userPrincipal(r)
 		if err != nil {
 			if errors.Is(err, auth.ErrForbidden) {
 				writeError(w, http.StatusForbidden, "forbidden")
@@ -647,7 +811,7 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 
 func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.auth.AuthenticateRequest(r)
+		p, err := s.userPrincipal(r)
 		if err != nil {
 			if errors.Is(err, auth.ErrForbidden) {
 				writeError(w, http.StatusForbidden, "forbidden")
@@ -685,8 +849,12 @@ func (s *Server) effectiveBaseURL(r *http.Request) string {
 
 func (s *Server) withAgent(next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.auth.AuthenticateAgentRequest(r)
-		if err != nil || p.Kind != auth.PrincipalAgent {
+		p, ok := auth.PrincipalFromContext(r.Context())
+		var err error
+		if !ok || p.Kind != auth.PrincipalAgent {
+			p, err = s.auth.AuthenticateAgentRequest(r)
+		}
+		if err != nil || p == nil || p.Kind != auth.PrincipalAgent {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

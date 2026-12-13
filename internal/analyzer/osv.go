@@ -836,17 +836,81 @@ func severityFromCVSS(score string) models.Severity {
 	return ""
 }
 
+func cvssV3AV(v string) (float64, bool) {
+	switch v {
+	case "N":
+		return 0.85, true
+	case "A":
+		return 0.62, true
+	case "L":
+		return 0.55, true
+	case "P":
+		return 0.20, true
+	}
+	return 0, false
+}
+
+func cvssV3AC(v string) (float64, bool) {
+	switch v {
+	case "L":
+		return 0.77, true
+	case "H":
+		return 0.44, true
+	}
+	return 0, false
+}
+
+func cvssV3UI(v string) (float64, bool) {
+	switch v {
+	case "N":
+		return 0.85, true
+	case "R":
+		return 0.62, true
+	}
+	return 0, false
+}
+
+func cvssV3Impact(v string) (float64, bool) {
+	switch v {
+	case "H":
+		return 0.56, true
+	case "L":
+		return 0.22, true
+	case "N":
+		return 0.0, true
+	}
+	return 0, false
+}
+
+func cvssV3Privileges(v string, changed bool) (float64, bool) {
+	switch v {
+	case "N":
+		return 0.85, true
+	case "L":
+		if changed {
+			return 0.68, true
+		}
+		return 0.62, true
+	case "H":
+		if changed {
+			return 0.50, true
+		}
+		return 0.27, true
+	}
+	return 0, false
+}
+
 func cvssV3BaseScore(vector string) (float64, bool) {
 	metrics := cvssMetrics(vector)
-	av, ok := map[string]float64{"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}[metrics["AV"]]
+	av, ok := cvssV3AV(metrics["AV"])
 	if !ok {
 		return 0, false
 	}
-	ac, ok := map[string]float64{"L": 0.77, "H": 0.44}[metrics["AC"]]
+	ac, ok := cvssV3AC(metrics["AC"])
 	if !ok {
 		return 0, false
 	}
-	ui, ok := map[string]float64{"N": 0.85, "R": 0.62}[metrics["UI"]]
+	ui, ok := cvssV3UI(metrics["UI"])
 	if !ok {
 		return 0, false
 	}
@@ -854,16 +918,12 @@ func cvssV3BaseScore(vector string) (float64, bool) {
 	if scope == "" {
 		scope = "U"
 	}
-	privileges := map[string]float64{"N": 0.85, "L": 0.62, "H": 0.27}
-	if scope == "C" {
-		privileges = map[string]float64{"N": 0.85, "L": 0.68, "H": 0.50}
-	}
-	pr, ok := privileges[metrics["PR"]]
+	pr, ok := cvssV3Privileges(metrics["PR"], scope == "C")
 	if !ok {
 		return 0, false
 	}
 	delta := func(metric string) (float64, bool) {
-		value, ok := map[string]float64{"H": 0.56, "L": 0.22, "N": 0.0}[metrics[metric]]
+		value, ok := cvssV3Impact(metrics[metric])
 		return value, ok
 	}
 	confidentiality, okC := delta("C")
@@ -892,22 +952,70 @@ func cvssV3BaseScore(vector string) (float64, bool) {
 	return math.Ceil(score*10) / 10, true
 }
 
+func cvssV2AV(v string) (float64, bool) {
+	switch v {
+	case "L":
+		return 0.395, true
+	case "A":
+		return 0.646, true
+	case "N":
+		return 1.0, true
+	}
+	return 0, false
+}
+
+func cvssV2AC(v string) (float64, bool) {
+	switch v {
+	case "H":
+		return 0.35, true
+	case "M":
+		return 0.61, true
+	case "L":
+		return 0.71, true
+	}
+	return 0, false
+}
+
+func cvssV2Authentication(v string) (float64, bool) {
+	switch v {
+	case "M":
+		return 0.45, true
+	case "S":
+		return 0.56, true
+	case "N":
+		return 0.704, true
+	}
+	return 0, false
+}
+
+func cvssV2Impact(v string) (float64, bool) {
+	switch v {
+	case "N":
+		return 0.0, true
+	case "P":
+		return 0.275, true
+	case "C":
+		return 0.660, true
+	}
+	return 0, false
+}
+
 func cvssV2BaseScore(vector string) (float64, bool) {
 	metrics := cvssMetrics(vector)
-	av, ok := map[string]float64{"L": 0.395, "A": 0.646, "N": 1.0}[metrics["AV"]]
+	av, ok := cvssV2AV(metrics["AV"])
 	if !ok {
 		return 0, false
 	}
-	ac, ok := map[string]float64{"H": 0.35, "M": 0.61, "L": 0.71}[metrics["AC"]]
+	ac, ok := cvssV2AC(metrics["AC"])
 	if !ok {
 		return 0, false
 	}
-	authentication, ok := map[string]float64{"M": 0.45, "S": 0.56, "N": 0.704}[metrics["AU"]]
+	authentication, ok := cvssV2Authentication(metrics["AU"])
 	if !ok {
 		return 0, false
 	}
 	delta := func(metric string) (float64, bool) {
-		value, ok := map[string]float64{"N": 0.0, "P": 0.275, "C": 0.660}[metrics[metric]]
+		value, ok := cvssV2Impact(metrics[metric])
 		return value, ok
 	}
 	confidentiality, okC := delta("C")

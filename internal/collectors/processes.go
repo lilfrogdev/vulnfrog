@@ -50,8 +50,18 @@ func ParseProcessListWithOptions(output string, retainArgs bool) []models.Proces
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
+		var fields [4]string
+		count := 0
+		args := line
+		for field := range strings.FieldsSeq(line) {
+			fields[count] = field
+			count++
+			args = args[strings.Index(args, field)+len(field):]
+			if count == len(fields) {
+				break
+			}
+		}
+		if count < len(fields) {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
@@ -62,9 +72,9 @@ func ParseProcessListWithOptions(output string, retainArgs bool) []models.Proces
 		if err != nil {
 			continue
 		}
-		rawArgs := ""
-		if len(fields) > 4 {
-			rawArgs = strings.Join(fields[4:], " ")
+		rawArgs := strings.TrimSpace(args)
+		if retainArgs {
+			rawArgs = strings.Join(strings.Fields(rawArgs), " ")
 		}
 		processes = append(processes, models.ProcessInfo{
 			PID:  pid,

@@ -57,15 +57,16 @@ type Options struct {
 }
 
 type Server struct {
-	store    store.Store
-	auth     *auth.LocalAdminAuth
-	triage   *analyzer.TriageEngine
-	baseURL  string
-	logStore logstore.LogStore
-	wakeups  *wakeups.Dispatcher
-	services *service.Services
-	tools    map[string]*tool
-	order    []string
+	store       store.Store
+	auth        *auth.LocalAdminAuth
+	triage      *analyzer.TriageEngine
+	baseURL     string
+	logStore    logstore.LogStore
+	wakeups     *wakeups.Dispatcher
+	services    *service.Services
+	tools       map[string]*tool
+	order       []string
+	cachedTools []map[string]any
 }
 
 type tool struct {
@@ -104,6 +105,7 @@ func NewServer(opts Options) *Server {
 		})
 	}
 	s.registerTools()
+	s.cachedTools = s.buildToolList()
 	return s
 }
 
@@ -141,6 +143,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authenticate(r *http.Request) (*auth.Principal, error) {
+	if p, ok := auth.PrincipalFromContext(r.Context()); ok && p != nil {
+		if p.Kind == auth.PrincipalAgent {
+			return nil, auth.ErrUnauthorized
+		}
+		return p, nil
+	}
 	if s.auth == nil {
 		return nil, auth.ErrUnauthorized
 	}
@@ -347,7 +355,9 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 	}
 }
 
-func (s *Server) toolList() []map[string]any {
+func (s *Server) toolList() []map[string]any { return s.cachedTools }
+
+func (s *Server) buildToolList() []map[string]any {
 	tools := make([]map[string]any, 0, len(s.order))
 	for _, name := range s.order {
 		t := s.tools[name]
@@ -821,7 +831,16 @@ func (s *Server) listWorkspaces(ctx context.Context, p *auth.Principal, raw json
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	var count int
+	if c, ok := s.store.(interface {
+		CountHosts(context.Context, string) (int, error)
+	}); ok {
+		count, err = c.CountHosts(ctx, p.WorkspaceID)
+	} else {
+		var hosts []models.Host
+		hosts, err = s.store.ListHosts(ctx, p.WorkspaceID)
+		count = len(hosts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -830,7 +849,7 @@ func (s *Server) listWorkspaces(ctx context.Context, p *auth.Principal, raw json
 		Name:        ws.Name,
 		RoleName:    p.Role,
 		Permissions: p.Permissions,
-		HostCount:   len(hosts),
+		HostCount:   count,
 		CreatedAt:   ws.CreatedAt,
 	}}
 	return map[string]any{"workspaces": list}, nil
@@ -937,18 +956,19 @@ func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json
 		}
 		filter.Severity = severity
 	}
+	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
 	if filter.HostID != "" {
-		hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
-		if err != nil {
-			return nil, err
-		}
 		host, ok := lookupHostReference(hosts, filter.HostID)
 		if !ok {
 			return analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()), nil
 		}
 		filter.HostID = host.ID
+		hosts = []models.Host{host}
 	}
-	inputs, err := s.loadGraphHostInputs(ctx, p.WorkspaceID, filter.HostID, filter.Tags)
+	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, hosts, filter.HostID, filter.Tags)
 	if err != nil {
 		return nil, err
 	}
@@ -973,7 +993,7 @@ func (s *Server) explainHostRisk(ctx context.Context, p *auth.Principal, raw jso
 	if !ok {
 		return nil, fmt.Errorf("host not found: %s", args.HostID)
 	}
-	inputs, err := s.loadGraphHostInputs(ctx, p.WorkspaceID, host.ID, nil)
+	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, []models.Host{host}, host.ID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1015,12 +1035,8 @@ func (s *Server) graphOptions() analyzer.GraphOptions {
 	}
 }
 
-func (s *Server) loadGraphHostInputs(ctx context.Context, workspaceID, hostID string, tags map[string]string) ([]analyzer.GraphHostInput, error) {
+func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID string, allHosts []models.Host, hostID string, tags map[string]string) ([]analyzer.GraphHostInput, error) {
 	now := time.Now().UTC()
-	allHosts, err := s.store.ListHosts(ctx, workspaceID)
-	if err != nil {
-		return nil, err
-	}
 	hosts := make([]models.Host, 0, len(allHosts))
 	for _, host := range allHosts {
 		if hostID != "" && host.ID != hostID {
@@ -1138,29 +1154,33 @@ func (s *Server) searchInventory(ctx context.Context, p *auth.Principal, raw jso
 }
 
 func (s *Server) searchProcesses(ctx context.Context, workspaceID string, filter store.InventoryFilter, limit int) ([]map[string]any, error) {
-	hosts, err := s.store.ListHosts(ctx, workspaceID)
-	if err != nil {
-		return nil, err
-	}
+	var hosts []models.Host
 	if filter.HostID != "" {
 		host, err := s.store.GetHost(ctx, workspaceID, filter.HostID)
 		if err != nil {
 			return nil, notFoundError(err, "host", filter.HostID)
 		}
 		hosts = []models.Host{*host}
+	} else {
+		var err error
+		hosts, err = s.store.ListHosts(ctx, workspaceID)
+		if err != nil {
+			return nil, err
+		}
 	}
-
+	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts, "")
+	if err != nil {
+		return nil, err
+	}
+	query := strings.ToLower(strings.TrimSpace(filter.Query))
 	items := make([]map[string]any, 0)
 	for _, host := range hosts {
 		if len(items) >= limit {
 			break
 		}
-		snapshot, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
+		snapshot := snapshots[host.ID]
+		if snapshot == nil {
 			continue
-		}
-		if err != nil {
-			return nil, err
 		}
 		hostname := host.Hostname
 		if hostname == "" {
@@ -1170,7 +1190,7 @@ func (s *Server) searchProcesses(ctx context.Context, workspaceID string, filter
 			if len(items) >= limit {
 				break
 			}
-			if filter.Query != "" && !processMatchesQuery(proc, hostname, filter.Query) {
+			if query != "" && !processMatchesQuery(proc, hostname, query) {
 				continue
 			}
 			items = append(items, map[string]any{
@@ -2807,7 +2827,7 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
-	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID)
+	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2854,10 +2874,11 @@ func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw js
 	if err != nil {
 		return nil, err
 	}
-	if len(args.Tags) > 0 {
+	filter := strings.TrimSpace(args.Host)
+	if filter != "" || len(args.Tags) > 0 {
 		filtered := make([]models.Host, 0, len(hosts))
 		for _, host := range hosts {
-			if models.MatchHostTags(host.Tags, args.Tags) {
+			if (filter == "" || filter == host.ID || strings.EqualFold(filter, host.Hostname)) && models.MatchHostTags(host.Tags, args.Tags) {
 				filtered = append(filtered, host)
 			}
 		}
@@ -2879,12 +2900,12 @@ func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.Raw
 		return nil, err
 	}
 
-	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID)
+	hosts, _, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, false)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, now, s.isKEV)
+	summary := compliance.BuildSummary(hosts, nil, findings, policy, now, s.isKEV)
 
 	status := strings.ToLower(strings.TrimSpace(args.Status))
 	familyPrefix := ""
@@ -2912,15 +2933,18 @@ func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.Raw
 	}, nil
 }
 
-func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
+func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, includeSnapshots bool) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
 	hosts, err := s.store.ListHosts(ctx, workspaceID)
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
 
-	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts, "")
-	if err != nil {
-		return nil, nil, nil, models.Policy{}, err
+	var snapshots map[string]*models.Snapshot
+	if includeSnapshots {
+		snapshots, err = s.latestSnapshots(ctx, workspaceID, hosts, "")
+		if err != nil {
+			return nil, nil, nil, models.Policy{}, err
+		}
 	}
 
 	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
@@ -3029,7 +3053,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func textResultValue(value any) map[string]any {
-	data, err := json.MarshalIndent(value, "", "  ")
+	data, err := json.Marshal(value)
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
@@ -3143,13 +3167,11 @@ func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts 
 	return s.store.GetLatestSnapshots(ctx, workspaceID, ids)
 }
 
-func processMatchesQuery(proc models.ProcessInfo, hostname, query string) bool {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return true
+func processMatchesQuery(proc models.ProcessInfo, hostname, q string) bool {
+	if strings.Contains(q, " ") {
+		return strings.Contains(strings.ToLower(proc.Comm+" "+proc.Args+" "+proc.User+" "+hostname), q)
 	}
-	haystack := strings.ToLower(strings.Join([]string{proc.Comm, proc.Args, proc.User, hostname}, " "))
-	return strings.Contains(haystack, q)
+	return strings.Contains(strings.ToLower(proc.Comm), q) || strings.Contains(strings.ToLower(proc.Args), q) || strings.Contains(strings.ToLower(proc.User), q) || strings.Contains(strings.ToLower(hostname), q)
 }
 
 func objectSchema(properties map[string]any, required ...string) map[string]any {

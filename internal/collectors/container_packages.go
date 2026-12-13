@@ -24,12 +24,10 @@ var containerIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{6,64}$`)
 // ParseDpkgStatus parses a /var/lib/dpkg/status dump.
 func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerPackageInfo {
 	packages := []models.ContainerPackageInfo{}
-	stanza := map[string]string{}
+	var name, status, version, arch string
 
 	flush := func() {
-		name := stanza["Package"]
-		version := stanza["Version"]
-		if name != "" && version != "" && stanza["Status"] == "install ok installed" {
+		if name != "" && version != "" && status == "install ok installed" {
 			ecosystem := "Debian"
 			if strings.Contains(strings.ToLower(version), "ubuntu") {
 				ecosystem = "Ubuntu"
@@ -40,15 +38,15 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 				Image:         ctr.Image,
 				Name:          name,
 				Version:       version,
-				Arch:          stanza["Architecture"],
+				Arch:          arch,
 				Ecosystem:     ecosystem,
 				Manager:       "dpkg",
 			})
 		}
-		stanza = map[string]string{}
+		name, status, version, arch = "", "", "", ""
 	}
 
-	for _, rawLine := range strings.Split(raw, "\n") {
+	for rawLine := range strings.SplitSeq(raw, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
 		if strings.TrimSpace(line) == "" {
 			flush()
@@ -61,7 +59,16 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 		if !ok {
 			continue
 		}
-		stanza[strings.TrimSpace(key)] = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
+		case "Package":
+			name = strings.TrimSpace(value)
+		case "Status":
+			status = strings.TrimSpace(value)
+		case "Version":
+			version = strings.TrimSpace(value)
+		case "Architecture":
+			arch = strings.TrimSpace(value)
+		}
 	}
 	flush()
 	return packages
@@ -235,7 +242,7 @@ func isMissingPackageDB(err error, path string) bool {
 
 // trimToStanzaBoundary drops a trailing partial package stanza from truncated output.
 func trimToStanzaBoundary(data string) string {
-	last := bytes.LastIndex([]byte(data), []byte("\n\n"))
+	last := strings.LastIndex(data, "\n\n")
 	if last < 0 {
 		return ""
 	}
