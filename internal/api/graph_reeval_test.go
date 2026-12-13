@@ -20,6 +20,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -943,5 +944,129 @@ func TestAdvisoriesRefreshSerializedWithConcurrentIngest(t *testing.T) {
 	}
 	if lastSnapID != "" && host.LatestSnapshotID != lastSnapID {
 		t.Fatalf("LatestSnapshotID regressed: got %q, want %q", host.LatestSnapshotID, lastSnapID)
+	}
+}
+
+func TestAttackPathsBatchedRuntimePreservesPerHostCoverage(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
+	srv := api.NewServer(api.Options{
+		Store:              st,
+		LogStore:           ls,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+
+	noisyHost, noisyTok := env.enrollHost()
+	quietHost, quietTok := env.enrollHost()
+
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts": testSnapshotFacts(),
+		"tags":  map[string]string{"role": "noisy"},
+	}, noisyTok, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	quietFacts := models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "quiet-01", OS: "linux", Distro: "ubuntu", Arch: "amd64"},
+		Ports: []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true},
+		},
+		SSH: models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts": quietFacts,
+		"tags":  map[string]string{"role": "quiet"},
+	}, quietTok, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	now := time.Now().UTC()
+	batch := make([]models.SecurityLogEvent, 0, 2052)
+	// Older runtime signal on quietHost (past both the old 500 cap and page 1's 2000 limit).
+	batch = append(batch, models.SecurityLogEvent{
+		ID:        "evt-quiet-ssh",
+		HostID:    quietHost,
+		Hostname:  "quiet-01",
+		Timestamp: now.Add(-2 * time.Hour),
+		Source:    "ebpf",
+		Category:  "process_exec",
+		Severity:  models.SeverityHigh,
+		Process:   "sshd",
+		Message:   "SSH brute force",
+		Fields: map[string]string{
+			"rule_id":         analyzer.RuleLogsSSHBruteforce,
+			"rule_title":      "SSH brute force",
+			"mitre_technique": "T1110",
+			"comm":            "sshd",
+		},
+	})
+	// 2050 newer events on noisyHost spanning multiple pages.
+	for i := 0; i < 2050; i++ {
+		batch = append(batch, models.SecurityLogEvent{
+			ID:        fmt.Sprintf("evt-noisy-%04d", i),
+			HostID:    noisyHost,
+			Hostname:  "noisy-01",
+			Timestamp: now.Add(-time.Duration(2050-i) * time.Second),
+			Source:    "ebpf",
+			Category:  "process_exec",
+			Severity:  models.SeverityLow,
+			Process:   "cron",
+			Message:   "routine exec",
+			Fields:    map[string]string{"comm": "cron"},
+		})
+	}
+	if err := ls.Append(context.Background(), models.DefaultWorkspaceID, batch); err != nil {
+		t.Fatalf("append ebpf logs: %v", err)
+	}
+
+	var allPaths models.AttackPathsResponse
+	resp = env.request(http.MethodGet, "/api/v1/attack-paths", nil, "", &allPaths)
+	requireStatus(t, resp, http.StatusOK)
+
+	foundQuietRuntime := false
+	for _, path := range allPaths.Paths {
+		if path.HostID == quietHost && (path.Kind == "internet_runtime_chain" || path.Kind == "active_intrusion_chain") {
+			foundQuietRuntime = true
+			break
+		}
+	}
+	if !foundQuietRuntime {
+		t.Fatalf("expected runtime attack path for quietHost despite 550 newer events on noisyHost; got %+v", allPaths.Paths)
+	}
+
+	// Tag-filtered request excluding noisyHost must also preserve quietHost runtime coverage.
+	var taggedPaths models.AttackPathsResponse
+	resp = env.request(http.MethodGet, "/api/v1/attack-paths?tag=role%3Dquiet", nil, "", &taggedPaths)
+	requireStatus(t, resp, http.StatusOK)
+	foundQuietTagged := false
+	for _, path := range taggedPaths.Paths {
+		if path.HostID == quietHost && (path.Kind == "internet_runtime_chain" || path.Kind == "active_intrusion_chain") {
+			foundQuietTagged = true
+			break
+		}
+	}
+	if !foundQuietTagged {
+		t.Fatalf("expected tag-filtered runtime attack path for quietHost; got %+v", taggedPaths.Paths)
 	}
 }
