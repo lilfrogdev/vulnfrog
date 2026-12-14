@@ -28,7 +28,14 @@ func TestOSVQueryBatchParallelConcurrency(t *testing.T) {
 		}
 		batchCalls.Add(1)
 		active := inFlight.Add(1)
-		defer inFlight.Add(-1)
+		decremented := false
+		release := func() {
+			if !decremented {
+				decremented = true
+				inFlight.Add(-1)
+			}
+		}
+		defer release()
 		for {
 			peak := maxInFlight.Load()
 			if active <= peak || maxInFlight.CompareAndSwap(peak, active) {
@@ -58,6 +65,8 @@ func TestOSVQueryBatchParallelConcurrency(t *testing.T) {
 				DatabaseSpecific: map[string]any{"severity": "HIGH"},
 			}}}
 		}
+		// Release before writing response bytes so the client cannot issue the next batch first.
+		release()
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(osvBatchResponse{Results: results}); err != nil {
 			t.Errorf("encode batch response: %v", err)

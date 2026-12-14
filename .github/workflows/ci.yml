@@ -3,11 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'site/**'
   pull_request:
-    paths-ignore:
-      - 'site/**'
 
 permissions:
   contents: read
@@ -17,17 +13,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Detect non-site changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
+            changed="$(git diff --name-only "${PR_BASE}...${PR_HEAD}" || true)"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            changed="$(git diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}" || true)"
+          fi
+          if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -qv '^site/'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    runs-on: ubuntu-latest
+    needs: changes
+    steps:
+      - name: Skip Go checks for site-only changes
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Only site/** files changed; skipping Go and packaging checks."
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.changes.outputs.code == 'true'
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: needs.changes.outputs.code == 'true'
         with:
           go-version: '1.26.2'
           cache: true
 
       - name: Format check
+        if: needs.changes.outputs.code == 'true'
         run: |
           if ! gofmt_output="$(gofmt -l cmd/ internal/)"; then
             echo "gofmt failed" >&2
@@ -40,6 +75,7 @@ jobs:
           fi
 
       - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
+        if: needs.changes.outputs.code == 'true'
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=linux GOARCH=arm64 go vet ./...
@@ -48,15 +84,19 @@ jobs:
           GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
 
       - name: Test (pure-Go FIPS 140-3)
+        if: needs.changes.outputs.code == 'true'
         run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
 
       - name: Test (strict FIPS 140-only runtime)
+        if: needs.changes.outputs.code == 'true'
         run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
 
       - name: Test (race detector)
+        if: needs.changes.outputs.code == 'true'
         run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
 
       - name: Agent dependency isolation
+        if: needs.changes.outputs.code == 'true'
         run: |
           if GOOS=linux GOARCH=amd64 go list -deps ./cmd/agent | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog|golang\.org/x/term'; then
             echo "Agent isolation violated!"
@@ -64,6 +104,7 @@ jobs:
           fi
 
       - name: SQLite zero raw-log/runtime/audit tables
+        if: needs.changes.outputs.code == 'true'
         run: |
           if grep -Eiq 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' internal/store/sqlite/migrations.go; then
             echo "Forbidden raw log/runtime/audit table in SQLite migrations!"
@@ -71,9 +112,11 @@ jobs:
           fi
 
       - name: Build native and Linux binaries with checksums
+        if: needs.changes.outputs.code == 'true'
         run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
 
       - name: Validate packaging (.deb/.rpm via nfpm) and shell syntax
+        if: needs.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           sh -n scripts/install.sh
@@ -103,6 +146,7 @@ jobs:
           done
 
       - name: Build Windows CLI (amd64 & arm64)
+        if: needs.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           trap 'rm -f /tmp/vulnfrog-windows-{amd64,arm64}.exe' EXIT
@@ -111,18 +155,27 @@ jobs:
           done
 
       - name: End-to-end CLI smoke suite
+        if: needs.changes.outputs.code == 'true'
         run: ./scripts/smoke-cli.sh
 
   docker:
     runs-on: ubuntu-latest
+    needs: changes
     permissions:
       contents: read
     steps:
+      - name: Skip Docker build for site-only changes
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Only site/** files changed; skipping Docker image build."
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.changes.outputs.code == 'true'
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: needs.changes.outputs.code == 'true'
 
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        if: needs.changes.outputs.code == 'true'
         with:
           context: .
           push: false
