@@ -38,7 +38,7 @@ jobs:
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
             changed="$(git diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}" || true)"
           fi
-          if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -qv '^site/'; then
+          if [ -z "$changed" ] || grep -v '^site/' <<<"$changed" >/dev/null; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
