@@ -104,7 +104,7 @@ are zero-JS HTML with one-click presets:
 | Button | `decision` | Grants |
 | --- | --- | --- |
 | **Read-only Triage (Recommended)** | `approve_readonly` | Requested `*:read` permissions only |
-| **Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`, without destructive or admin permissions |
+| **Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`; excludes admin scopes including API key management (`keys:manage`), member/role/workspace administration, and host deletion/moves |
 | **Authorize selected** | `approve` | The permissions currently checked in the picker |
 | **Deny** | `deny` | No token; the redirect carries `error=access_denied` |
 
@@ -114,7 +114,10 @@ Destructive** checkboxes for fine-grained downscoping. Presets are intersected
 with both the requested scopes and the user's workspace RBAC, and the server
 fails closed when the intersection is empty. Fleet Operator never grants
 `hosts:delete`, `keys:manage`, `workspace:manage`, role/member administration,
-or host moves.
+or host moves. When you need API-key or admin access from the CLI/MCP, select
+**Authorize selected** during `vulnfrog login` or OAuth consent and check the
+needed admin permissions in the picker, or run `vulnfrog server key create` on the
+server host.
 
 For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
 to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1

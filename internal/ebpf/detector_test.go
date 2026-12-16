@@ -723,6 +723,61 @@ func TestEvaluateOffensiveToolingLauncherArguments(t *testing.T) {
 	}
 }
 
+func TestValidateCanaryPaths(t *testing.T) {
+	got, err := ValidateCanaryPaths([]string{" /etc/secret ", "/root/../root/trap/", "/etc/secret", ""})
+	if err != nil {
+		t.Fatalf("ValidateCanaryPaths valid error: %v", err)
+	}
+	want := []string{"/etc/secret", "/root/trap"}
+	if len(got) != len(want) {
+		t.Fatalf("ValidateCanaryPaths = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ValidateCanaryPaths[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	for name, input := range map[string][]string{
+		"nil":   nil,
+		"empty": {},
+		"blank": {""},
+	} {
+		got, err := ValidateCanaryPaths(input)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("%s: ValidateCanaryPaths = %#v, want non-nil empty slice", name, got)
+		}
+	}
+
+	for _, bad := range []string{
+		"etc/secret",
+		"relative/path",
+		"~/trap",
+		"/",
+		"/etc/a\nb",
+		"/etc/a\rb",
+		"/etc/a\x00b",
+		`/etc/a\b`,
+	} {
+		if _, err := ValidateCanaryPaths([]string{bad}); err == nil {
+			t.Errorf("ValidateCanaryPaths(%q) succeeded, want error", bad)
+		}
+	}
+
+	for _, msys := range []string{"C:/Program Files/Git/etc/secret", `C:\Program Files\Git\etc\secret`} {
+		_, err := ValidateCanaryPaths([]string{msys})
+		if err == nil {
+			t.Fatalf("ValidateCanaryPaths(%q) succeeded, want error", msys)
+		}
+		if !strings.Contains(err.Error(), "MSYS_NO_PATHCONV=1") {
+			t.Errorf("ValidateCanaryPaths(%q) error = %q, want MSYS_NO_PATHCONV=1 hint", msys, err)
+		}
+	}
+}
+
 func TestNormalizeCanaryPathsRejectsRelativePaths(t *testing.T) {
 	got := NormalizeCanaryPaths([]string{"..", "foo/bar", "etc/passwd", "/var/traps/../traps"})
 	want := []string{"/var/traps"}

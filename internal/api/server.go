@@ -603,6 +603,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/alert-events", s.withPerm(models.PermAlertsRead, s.handleListAlertEvents))
 	mux.HandleFunc("GET /api/v1/policy", s.withPerm(models.PermComplianceRead, s.handleGetPolicy))
 	mux.HandleFunc("PUT /api/v1/policy", s.withPerm(models.PermCompliancePolicy, s.handleUpdatePolicy))
+	mux.HandleFunc("PATCH /api/v1/policy", s.withPerm(models.PermCompliancePolicy, s.handleUpdatePolicy))
 	mux.HandleFunc("GET /api/v1/compliance", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
 	mux.HandleFunc("GET /api/v1/compliance/summary", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
 	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withPerm(models.PermComplianceExport, s.handleCompliancePOAMCSV))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.17.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.17.1 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -99,7 +99,7 @@ AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-EXPECTED_VERSION="${VERSION:-0.17.0}"
+EXPECTED_VERSION="${VERSION:-0.17.1}"
 env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &

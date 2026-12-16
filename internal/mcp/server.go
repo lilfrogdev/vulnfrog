@@ -2754,7 +2754,11 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		policy.DefaultTriagePrompt = strings.TrimSpace(*args.DefaultTriagePrompt)
 	}
 	if args.CanaryPaths != nil {
-		policy.CanaryPaths = ebpf.NormalizeCanaryPaths(*args.CanaryPaths)
+		validated, err := ebpf.ValidateCanaryPaths(*args.CanaryPaths)
+		if err != nil {
+			return nil, err
+		}
+		policy.CanaryPaths = validated
 	}
 	policy.UpdatedAt = time.Now().UTC()
 

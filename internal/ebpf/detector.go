@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -597,13 +598,51 @@ func NormalizeCanaryPaths(paths []string) []string {
 	return out
 }
 
+// ValidateCanaryPaths validates, cleans, and deduplicates POSIX canary paths.
+func ValidateCanaryPaths(paths []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if hasControlChar(trimmed) || strings.Contains(trimmed, "\\") || !strings.HasPrefix(trimmed, "/") {
+			msg := fmt.Sprintf("invalid canary path %q: must be an absolute POSIX path without control characters or backslashes", trimmed)
+			if len(trimmed) >= 3 && isASCIILetter(trimmed[0]) && trimmed[1] == ':' && (trimmed[2] == '/' || trimmed[2] == '\\') {
+				msg += " (Git Bash path conversion detected; set MSYS_NO_PATHCONV=1)"
+			}
+			return nil, fmt.Errorf("%s", msg)
+		}
+		clean := path.Clean(trimmed)
+		if clean == "/" || !strings.HasPrefix(clean, "/") {
+			return nil, fmt.Errorf("invalid canary path %q: must be an absolute POSIX path other than /", trimmed)
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out, nil
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // cleanCanaryPath returns a cleaned absolute POSIX path, or "" when invalid.
 func cleanCanaryPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	clean := filepath.Clean(trimmed)
+	clean := path.Clean(trimmed)
 	if !strings.HasPrefix(clean, "/") || clean == "/" {
 		return ""
 	}
@@ -639,7 +678,7 @@ func MatchesCanaryPath(filePath string, canaryPaths []string) (string, bool) {
 }
 
 func matchesNormalizedCanaryPath(filePath string, canaryPaths []string) (string, bool) {
-	cleanFile := filepath.Clean(strings.TrimSpace(filePath))
+	cleanFile := path.Clean(strings.TrimSpace(filePath))
 	if cleanFile == "/" || cleanFile == "." {
 		return "", false
 	}

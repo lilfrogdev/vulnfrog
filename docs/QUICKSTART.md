@@ -70,7 +70,21 @@ vulnfrog mcp-config --write --client claude   # claude | codex | antigravity | o
 vulnfrog doctor
 ```
 
-In T3 Code, run `vulnfrog mcp-config --client t3-code --write` and apply the printed `t3_mcp_server_update` payload (defaults to the native `vulnfrog mcp` stdio bridge with cross-process OAuth refresh). Ask your agent to run `onboard_workspace` first.
+In T3 Code, run `vulnfrog mcp-config --client t3-code --write` and apply the printed `t3_mcp_server_update` payload (defaults to the native `vulnfrog mcp` stdio bridge with cross-process OAuth refresh).
+
+During `vulnfrog login`, the consent presets are: **Read-only Triage** (read-only
+`*:read`), **Fleet Operator** (daily ops — enroll, tags, suppressions, alerts,
+wakeups, policy — but excludes API keys (`keys:manage`), member/role/workspace
+administration, and host deletion/moves), and **Authorize selected** (the
+permissions you check in the picker). Choose **Authorize selected** if you need
+API-key or workspace admin from the CLI/MCP, or run `vulnfrog server key create`
+on the server host.
+
+`onboard_workspace` is an **MCP prompt** (served via `prompts/list` and
+`prompts/get`), not a tool call. Invoke it from your client's MCP prompt picker /
+slash-command or via `prompts/get`. If your client is tool-only, ask your agent
+to start with `get_fleet_overview`, `list_hosts`, and `get_policy` to guide
+workspace setup.
 
 ## 4. Enroll Linux Hosts (Zero-Secret Pairing)
 

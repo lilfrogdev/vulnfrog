@@ -26,12 +26,20 @@ func ParseDpkgQuery(output string) []models.PackageInfo {
 		if strings.TrimSpace(fields[3]) != "install ok installed" {
 			continue
 		}
+		source := ""
+		if len(fields) >= 5 {
+			source = strings.TrimSpace(fields[4])
+			if idx := strings.Index(source, " ("); idx >= 0 {
+				source = strings.TrimSpace(source[:idx])
+			}
+		}
 		packages = append(packages, models.PackageInfo{
 			Name:      strings.TrimSpace(fields[0]),
 			Version:   strings.TrimSpace(fields[1]),
 			Arch:      strings.TrimSpace(fields[2]),
 			Ecosystem: "Ubuntu",
 			Manager:   "dpkg",
+			Source:    source,
 		})
 	}
 	return packages
@@ -92,7 +100,7 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 		args  []string
 		parse func(string) []models.PackageInfo
 	}{
-		{"dpkg-query", []string{"-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n"}, ParseDpkgQuery},
+		{"dpkg-query", []string{"-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\n"}, ParseDpkgQuery},
 		{"apk", []string{"info", "-v"}, ParseApkList},
 		{"rpm", []string{"-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"}, ParseRpmQuery},
 	}
@@ -106,6 +114,9 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 		foundSupported = true
 
 		out, truncated, err := runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, manager.args...)
+		if err != nil && manager.name == "dpkg-query" && ctx.Err() == nil {
+			out, truncated, err = runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n")
+		}
 		if err != nil {
 			lastErr = err
 			continue

@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.17.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.17.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
@@ -84,6 +84,12 @@ vulnfrog mcp-config --write --client claude               # claude, codex, openc
 vulnfrog doctor                                           # 5 checks, including the /mcp endpoint
 ```
 
+The **Fleet Operator** consent preset covers daily operations but excludes
+API-key management (`keys:manage`), member/role/workspace administration, and
+host deletion/moves; choose **Authorize selected** with the needed admin
+permissions checked (subject to your workspace role), or run
+`vulnfrog server key create` on the server host.
+
 `vulnfrog mcp` is a built-in stdio bridge: it relays a local stdio MCP client to
 `<server-url>/mcp` over HTTPS, refreshes OAuth 2.1 tokens under a cross-process
 lock (no refresh-token reuse revocation), and needs no `npx`. The `t3-code`
@@ -92,9 +98,16 @@ config defaults to it (resolved absolute `vulnfrog` binary path, `args: ["mcp"]`
 `t3_mcp_server_update` payload; pass `--transport http` for direct Streamable
 HTTP OAuth or API keys.
 
-Ask the agent to run **`onboard_workspace`**: it reports fleet state first,
-batches the setup questions, and stays read-only-safe (a read-only token skips
-writes and prints the CLI equivalent). Use **`add_server`** to enroll a host.
+`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and `triage_fleet`
+are **MCP prompts** served via `prompts/list` and `prompts/get` (invoke them from
+your client's slash-command or `/mcp` prompt picker) — they are **not** MCP tools
+in `tools/list`, so asking an agent to call them as a tool fails in clients that
+don't expose MCP prompts automatically. `onboard_workspace` reports fleet state
+first, batches the setup questions, and stays read-only-safe (a read-only token
+skips writes and prints the CLI equivalent); `add_server` enrolls a host. If your
+client is tool-only, ask your agent to inspect your fleet with
+`get_fleet_overview`, `list_hosts`, and `get_policy` and walk you through
+workspace setup.
 
 ### 3. Try it instantly in demo mode
 

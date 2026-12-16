@@ -248,6 +248,10 @@ legend{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercas
 .actions button{flex:1 1 140px;min-width:0}
 .preset-actions{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 18px}
 .preset-actions button{flex:1 1 180px;min-width:0}
+.preset-guide{margin:0 0 16px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--muted);font-size:13px;line-height:1.5}
+.preset-guide p{margin:0 0 6px}
+.preset-guide p:last-child{margin-bottom:0}
+.preset-guide strong{color:var(--fg)}
 .perm-details{margin:0 0 18px;padding:0 14px;border:1px solid var(--border);border-radius:10px}
 .perm-details summary{cursor:pointer;padding:12px 0;font-size:14px;font-weight:600;color:var(--muted)}
 .perm-details summary:hover{color:var(--fg)}
@@ -326,6 +330,11 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
       <button class="{{if .ShowReadOnly}}secondary{{else}}primary{{end}}" type="submit" name="decision" value="approve">Authorize selected</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
+    <div class="preset-guide">
+      {{if .ShowReadOnly}}<p><strong>Read-only Triage:</strong> read-only access across hosts, inventory, findings, compliance, crypto, and logs (no writes).</p>{{end}}
+      {{if .ShowOperator}}<p><strong>Fleet Operator:</strong> daily fleet operations (enroll hosts, tag, suppress findings, manage alerts/wakeups/policy, export compliance) — <strong>excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</p>{{end}}
+      <p><strong>Authorize selected:</strong> grants all checked permissions below (includes admin scopes such as API keys, roles, workspaces, and destructive actions when allowed by your workspace role).</p>
+    </div>
     <details class="perm-details">
       <summary>Customize individual permissions ({{.SelectedPermCount}} selected)</summary>
       <input type="hidden" name="perm_picker" value="1">
@@ -372,6 +381,11 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
       {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Fleet Operator</button>{{end}}
       <button class="{{if .ShowReadOnly}}secondary{{else}}primary{{end}}" type="submit" name="decision" value="approve">Authorize selected</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
+    </div>
+    <div class="preset-guide">
+      {{if .ShowReadOnly}}<p><strong>Read-only Triage:</strong> read-only access across hosts, inventory, findings, compliance, crypto, and logs (no writes).</p>{{end}}
+      {{if .ShowOperator}}<p><strong>Fleet Operator:</strong> daily fleet operations (enroll hosts, tag, suppress findings, manage alerts/wakeups/policy, export compliance) — <strong>excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</p>{{end}}
+      <p><strong>Authorize selected:</strong> grants all checked permissions below (includes admin scopes such as API keys, roles, workspaces, and destructive actions when allowed by your workspace role).</p>
     </div>
     <details class="perm-details">
       <summary>Customize individual permissions ({{.SelectedPermCount}} selected)</summary>

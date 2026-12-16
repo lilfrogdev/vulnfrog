@@ -423,6 +423,12 @@ config at `~/.config/vulnfrog/config.yaml` with `0600` permissions. The global
 `--workspace <id-or-name>` flag (or `VULNFROG_WORKSPACE`) selects the target
 workspace; `vulnfrog workspace use` changes the saved default.
 
+The **Fleet Operator** consent preset excludes API-key management (`keys:manage`),
+member/role/workspace administration, and host deletion/moves. If you need those
+permissions from the CLI or MCP, choose **Authorize selected** in the consent
+picker and check the needed permissions, or run `vulnfrog server key create` on
+the server host.
+
 Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 
 | Command | What it does |
@@ -891,7 +897,13 @@ url = "https://vulnfrog.example.com/mcp"
 bearer_token_env_var = "VULNFROG_API_KEY"
 ```
 
-Once connected, ask the agent to run the **`onboard_workspace`** prompt. The
+Once connected, invoke the **`onboard_workspace`** MCP prompt — `onboard_workspace`,
+`add_server`, `setup_alerts_and_wakeups`, and `triage_fleet` are **MCP prompts**
+served via `prompts/list` and `prompts/get`, not MCP tools in `tools/list`. Use your
+client's `/mcp` or slash-command prompt picker (or call `prompts/get` directly);
+asking an agent to call them as tools fails in clients that don't expose MCP prompts
+automatically. If your client is tool-only, ask your agent to start with
+`get_fleet_overview`, `list_hosts`, and `get_policy` to guide workspace setup. The
 companion prompts `add_server`, `setup_alerts_and_wakeups`, and `triage_fleet` cover
 host enrollment, alerting, and fleet triage. The full tool and prompt reference,
 plus the portable agent skill, is in [SKILL.md](../SKILL.md).

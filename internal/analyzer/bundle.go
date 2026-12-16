@@ -327,16 +327,7 @@ func matchBundleAdvisory(advisory models.TriageAdvisory, pkg models.PackageInfo)
 }
 
 func bundleEcosystemMatches(affectedRaw, pkgNorm string) bool {
-	affNorm := strings.ToLower(normalizeEcosystem(affectedRaw))
-	affBase, affRel, affHasRel := strings.Cut(affNorm, ":")
-	pkgBase, pkgRel, pkgHasRel := strings.Cut(pkgNorm, ":")
-	if strings.TrimSpace(affBase) != strings.TrimSpace(pkgBase) {
-		return false
-	}
-	if affHasRel && pkgHasRel && affRel != "" && pkgRel != "" {
-		return affRel == pkgRel
-	}
-	return true
+	return osvEcosystemMatches(affectedRaw, pkgNorm)
 }
 
 // GetAdvisory returns a bundled advisory enriched with bundled KEV/EPSS data, without network access.

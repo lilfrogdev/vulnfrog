@@ -1475,15 +1475,25 @@ func oauthAssertPresetConsentHTML(t *testing.T, body string) {
 		`value="approve"`,
 		`value="deny"`,
 		"Fleet Operator",
+		"Fleet Operator:",
+		"Read-only Triage:",
+		"Authorize selected:",
+		"keys:manage",
+		"excludes",
+		"managing users/roles/workspaces",
+		"host deletion/moves",
+		"admin scopes",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("consent page missing %q: %s", want, body)
 		}
 	}
 	formIdx := strings.Index(body, "<form")
+	presetIdx := strings.Index(body, `class="preset-actions"`)
+	guideIdx := strings.Index(body, `class="preset-guide"`)
 	detailsIdx := strings.Index(body, "<details")
 	formCloseIdx := strings.Index(body, "</form>")
-	if formIdx < 0 || detailsIdx < 0 || formCloseIdx < 0 || !(formIdx < detailsIdx && detailsIdx < formCloseIdx) {
+	if formIdx < 0 || presetIdx < 0 || guideIdx < 0 || detailsIdx < 0 || formCloseIdx < 0 || !(formIdx < presetIdx && presetIdx < guideIdx && guideIdx < detailsIdx && detailsIdx < formCloseIdx) {
 		t.Fatalf("consent form/picker ordering invalid: %s", body)
 	}
 	if strings.Contains(strings.ToLower(body), "<script") {
@@ -1528,6 +1538,23 @@ func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
 		"name":   "operator",
 		"scopes": []string{"read"},
 	}, access, nil), http.StatusForbidden)
+
+	adminVerifier, adminChallenge := oauthPKCE(t)
+	adminParams := oauthAuthorizeValues(clientID, redirectURI, "admin", "admin-approve", adminChallenge)
+	csrf, body = oauthConsentPage(t, env, browser, adminParams, "", "")
+	if !strings.Contains(body, "Authorize selected:") || !strings.Contains(body, "admin scopes") {
+		t.Fatalf("admin consent page missing authorize-selected admin scope description: %s", body)
+	}
+	resp, _ = oauthSubmitConsent(t, env, browser, adminParams, csrf, "approve", nil, false)
+	requireStatus(t, resp, http.StatusFound)
+	adminTokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, adminVerifier)
+	if got := adminTokens["scope"]; got != "admin" {
+		t.Fatalf("admin approve scope = %q, want admin", got)
+	}
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "admin-approved",
+		"scopes": []string{"read"},
+	}, adminTokens["access_token"].(string), nil), http.StatusCreated)
 }
 
 func TestOAuthDeviceOperatorPreset(t *testing.T) {
@@ -1562,6 +1589,10 @@ func TestOAuthDeviceOperatorPreset(t *testing.T) {
 	requireStatus(t, env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{
 		"label": "device-operator",
 	}, access, nil), http.StatusCreated)
+	requireStatus(t, env.request(http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "device-operator",
+		"scopes": []string{"read"},
+	}, access, nil), http.StatusForbidden)
 }
 
 func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
@@ -1580,6 +1611,11 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
 		if !strings.Contains(body, `value="approve_operator"`) {
 			t.Fatalf("member consent page missing operator preset: %s", body)
+		}
+		for _, want := range []string{"Fleet Operator:", "excludes", "keys:manage", "Authorize selected:", "admin scopes"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("member consent page missing preset description %q: %s", want, body)
+			}
 		}
 		resp, _ := oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
 		requireStatus(t, resp, http.StatusFound)
@@ -1606,6 +1642,15 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
 		if strings.Contains(body, `value="approve_operator"`) {
 			t.Fatalf("viewer consent page should not offer the operator preset: %s", body)
+		}
+		if strings.Contains(body, "Fleet Operator") {
+			t.Fatalf("viewer consent page should not render the Fleet Operator description: %s", body)
+		}
+		if !strings.Contains(body, "Read-only Triage:") || !strings.Contains(body, "Authorize selected:") {
+			t.Fatalf("viewer consent page missing available preset descriptions: %s", body)
+		}
+		if strings.Contains(strings.ToLower(body), "<script") {
+			t.Fatalf("viewer consent page must not contain scripts")
 		}
 		resp, _ := oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
 		requireStatus(t, resp, http.StatusFound)

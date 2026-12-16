@@ -42,10 +42,14 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
 - **Fine-grained consent.** `/oauth/authorize` and `/oauth/device` are zero-JS pages
   with one-click presets: **Read-only Triage (Recommended)**
   (`approve_readonly`), **Fleet Operator** (`approve_operator`), **Authorize
-  selected** (`approve`), and **Deny** (`deny`). A collapsible `<details>`
-  permission picker still exposes **Read & Inventory**, **Operations & Triage**,
-  and **Admin & Destructive** checkboxes for downscoping. The server enforces a
-  fail-closed intersection with workspace RBAC and the requested scopes.
+  selected** (`approve`), and **Deny** (`deny`). **Fleet Operator** excludes API
+  keys (`keys:manage`), member/role/workspace administration, and host
+  deletion/moves. Grant admin/key scopes with **Authorize selected** (checking the
+  permissions in the picker, `approve`) or run `vulnfrog server key create` on the
+  server host. A collapsible `<details>` permission picker still exposes **Read &
+  Inventory**, **Operations & Triage**, and **Admin & Destructive** checkboxes for
+  downscoping. The server enforces a fail-closed intersection with workspace RBAC
+  and the requested scopes.
 - **Built-in TLS.** `server.tls` terminates HTTPS with pure-Go ACME (Let's
   Encrypt), manual certificates, or `off`. ACME and manual promote the default
   `listen_addr` from `:8080` to `:443` (an explicit `listen_addr` is respected),
@@ -82,8 +86,11 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   `fips_build`.
 - Call `tools/list` and `prompts/list` once before constructing a call. The tool
   schemas are authoritative; parameter names below are the common contract.
-  Prefer the `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and
-  `triage_fleet` prompts when they match the task.
+  `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and
+  `triage_fleet` are **MCP prompts** (`prompts/list` / `prompts/get`), **not**
+  tools in `tools/list` — never call `onboard_workspace` via `tools/call`. If the
+  host client does not expose MCP prompts, follow the workflow directly using the
+  MCP tools (`get_fleet_overview`, `list_hosts`, `get_policy`, etc.).
 
 Generate a ready-to-paste config with
 `vulnfrog mcp-config --client claude|codex|opencode|antigravity|pi|t3-code`.
@@ -381,10 +388,14 @@ expand to the granular permissions above (`write` includes read).
 
 ## MCP prompts
 
-Call `prompts/list` to discover four named workflows, then `prompts/get` with the
-prompt name and optional arguments. Prefer a prompt over free-form tool
-orchestration for these tasks — it encodes the safe ordering and verification
-steps.
+The four named workflows below are **MCP prompts** (`prompts/list` / `prompts/get`),
+not tools in `tools/list` — never call them via `tools/call`. Call `prompts/list`
+to discover them, then `prompts/get` with the prompt name and optional arguments
+(or use the client's slash-command / `/mcp` prompt picker). Prefer a prompt over
+free-form tool orchestration for these tasks — it encodes the safe ordering and
+verification steps. If the host client does not expose MCP prompts, follow the
+workflow directly using the MCP tools (`get_fleet_overview`, `list_hosts`,
+`get_policy`, etc.).
 
 | Prompt | Use | Arguments |
 | --- | --- | --- |

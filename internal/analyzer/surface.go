@@ -95,7 +95,15 @@ func normalizeRuleProtocol(protocol string) string {
 
 func isAllowAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "allow", "accept", "permit":
+	case "allow", "accept", "permit", "limit":
+		return true
+	}
+	return false
+}
+
+func isDenyAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "deny", "drop", "reject":
 		return true
 	}
 	return false
@@ -110,26 +118,75 @@ func isInboundRule(rule models.FirewallRule) bool {
 }
 
 type firewallIndex struct {
-	allowAll bool
-	rules    []indexedRule
+	inactive     bool
+	defaultAllow bool
+	hasV4        bool
+	hasV6        bool
+	rules        []indexedRule
 }
 type indexedRule struct {
+	allow             bool
 	protocol          string
 	openAll, wildcard bool
+	family            string
 	low, high         int
 }
 
+func looksLikeIPv4(value string) bool {
+	if !strings.Contains(value, ".") {
+		return false
+	}
+	for _, r := range value {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleAddressFamily(rule models.FirewallRule) string {
+	raw := strings.TrimSpace(rule.Raw)
+	lower := strings.ToLower(raw)
+	if strings.Contains(rule.Raw, "(v6)") || strings.HasPrefix(lower, "ip6 ") || strings.Contains(lower, " ip6 ") || strings.Contains(rule.From, ":") {
+		return "v6"
+	}
+	if strings.HasPrefix(lower, "ip ") || strings.Contains(lower, " ip ") || looksLikeIPv4(rule.From) {
+		return "v4"
+	}
+	return ""
+}
+
 func newFirewallIndex(f models.FirewallPosture) firewallIndex {
-	idx := firewallIndex{allowAll: !f.Active || strings.EqualFold(strings.TrimSpace(f.DefaultInbound), "allow")}
-	if idx.allowAll {
-		return idx
+	if !f.Active {
+		return firewallIndex{inactive: true}
+	}
+	idx := firewallIndex{defaultAllow: strings.EqualFold(strings.TrimSpace(f.DefaultInbound), "allow")}
+	isUFW := strings.EqualFold(strings.TrimSpace(f.Backend), "ufw")
+	hasV6Raw := false
+	for _, rule := range f.Rules {
+		if strings.Contains(rule.Raw, "(v6)") || ruleAddressFamily(rule) == "v6" {
+			hasV6Raw = true
+			break
+		}
 	}
 	for _, rule := range f.Rules {
-		if !isInboundRule(rule) || !isAllowAction(rule.Action) {
+		if !isInboundRule(rule) {
 			continue
+		}
+		allow := isAllowAction(rule.Action)
+		if !allow && !isDenyAction(rule.Action) {
+			continue
+		}
+		family := ruleAddressFamily(rule)
+		if family == "" && isUFW && hasV6Raw {
+			family = "v4"
 		}
 		proto := normalizeRuleProtocol(rule.Protocol)
 		open := ruleFromOpenAll(rule.From)
+		if strings.TrimSpace(rule.Port) == "" {
+			idx.rules = append(idx.rules, indexedRule{allow: allow, protocol: proto, openAll: open, wildcard: true, family: family})
+			continue
+		}
 		for _, part := range strings.Split(rule.Port, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
@@ -142,7 +199,7 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 			} else if proto != "" && p != proto {
 				continue
 			}
-			r := indexedRule{protocol: p, openAll: open}
+			r := indexedRule{allow: allow, protocol: p, openAll: open, family: family}
 			spec = strings.ToLower(strings.TrimSpace(spec))
 			switch spec {
 			case "", "any", "all", "*":
@@ -169,7 +226,27 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 			idx.rules = append(idx.rules, r)
 		}
 	}
+	for _, r := range idx.rules {
+		switch r.family {
+		case "v4":
+			idx.hasV4 = true
+		case "v6":
+			idx.hasV6 = true
+		}
+	}
 	return idx
+}
+
+func (idx firewallIndex) effectiveDefaultAllow() bool {
+	if idx.inactive {
+		return false
+	}
+	for _, r := range idx.rules {
+		if r.protocol == "" && r.wildcard && r.openAll && r.family == "" {
+			return r.allow
+		}
+	}
+	return idx.defaultAllow
 }
 
 func ruleFromOpenAll(from string) bool {
@@ -181,25 +258,74 @@ func ruleFromOpenAll(from string) bool {
 	return strings.HasPrefix(source, "anywhere")
 }
 
+func firewallStatusRank(status string) int {
+	switch status {
+	case FirewallStatusExposed:
+		return 3
+	case FirewallStatusRestricted:
+		return 2
+	case FirewallStatusBlocked:
+		return 1
+	}
+	return 0
+}
+
 func (idx firewallIndex) status(socket models.ListeningSocket) string {
 	if !socket.Public {
 		return FirewallStatusLoopback
 	}
-	if idx.allowAll {
+	if idx.inactive {
 		return FirewallStatusExposed
 	}
-	status := FirewallStatusBlocked
+	bind := strings.TrimSpace(socket.BindAddress)
+	if strings.Contains(bind, ":") && bind != "::" {
+		return idx.evaluate(socket, "v6")
+	}
+	if bind != "" && !strings.Contains(bind, ":") {
+		return idx.evaluate(socket, "v4")
+	}
+	if idx.hasV4 && idx.hasV6 {
+		v4 := idx.evaluate(socket, "v4")
+		v6 := idx.evaluate(socket, "v6")
+		if firewallStatusRank(v6) > firewallStatusRank(v4) {
+			return v6
+		}
+		return v4
+	}
+	return idx.evaluate(socket, "")
+}
+
+func (idx firewallIndex) evaluate(socket models.ListeningSocket, family string) string {
 	p := normalizeProtocol(socket.Protocol)
+	restricted := false
 	for _, r := range idx.rules {
+		if family != "" && r.family != "" && r.family != family {
+			continue
+		}
 		if r.protocol != "" && r.protocol != p || !r.wildcard && (socket.Port < r.low || socket.Port > r.high) {
 			continue
 		}
-		if r.openAll {
-			return FirewallStatusExposed
+		if r.allow {
+			if r.openAll {
+				return FirewallStatusExposed
+			}
+			restricted = true
+			continue
 		}
-		status = FirewallStatusRestricted
+		if r.openAll {
+			if restricted {
+				return FirewallStatusRestricted
+			}
+			return FirewallStatusBlocked
+		}
 	}
-	return status
+	if idx.defaultAllow {
+		return FirewallStatusExposed
+	}
+	if restricted {
+		return FirewallStatusRestricted
+	}
+	return FirewallStatusBlocked
 }
 func firewallStatusFor(socket models.ListeningSocket, firewall models.FirewallPosture) string {
 	return newFirewallIndex(firewall).status(socket)

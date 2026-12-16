@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -56,6 +57,9 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 
 	visited := map[string]bool{}
 	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if sub == "get" && hasPolicyFlagVisited(visited) {
+		return a.usagef("policy update flags require 'vulnfrog policy set'")
+	}
 
 	c, _, err := a.client(g)
 	if err != nil {
@@ -134,11 +138,13 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	if visited["canary-paths"] || visited["canary-path"] {
 		paths := splitCSVList(*canaryPaths)
 		for _, raw := range canaryPathList {
-			if v := strings.TrimSpace(raw); v != "" {
-				paths = append(paths, v)
-			}
+			paths = append(paths, splitCSVList(raw)...)
 		}
-		req.CanaryPaths = &paths
+		validated, err := ebpf.ValidateCanaryPaths(paths)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		req.CanaryPaths = &validated
 	}
 
 	if !hasPolicyUpdates(req) {
@@ -159,6 +165,21 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	fmt.Fprintln(a.stdout, "Policy updated")
 	opsPrintPolicy(a.stdout, policy)
 	return 0
+}
+
+func hasPolicyFlagVisited(visited map[string]bool) bool {
+	for _, name := range []string{
+		"min-alert-severity", "alert-severity", "alert-cooldown",
+		"cert-warn-days", "cert-high-days", "heartbeat-offline",
+		"enable-osv", "fedramp-mode", "compliance-baseline",
+		"fapolicyd-policy", "runtime-allowlist", "default-triage-prompt",
+		"canary-paths", "canary-path",
+	} {
+		if visited[name] {
+			return true
+		}
+	}
+	return false
 }
 
 func hasPolicyUpdates(req PolicyUpdateRequest) bool {

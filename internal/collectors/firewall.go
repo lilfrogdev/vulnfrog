@@ -145,7 +145,9 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 		Rules:          []models.FirewallRule{},
 	}
 
+	inChain := false
 	inInput := false
+	skipChain := false
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
 		if idx := strings.Index(line, "#"); idx >= 0 {
@@ -158,19 +160,40 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 		if strings.HasPrefix(line, "chain ") {
 			name := strings.TrimPrefix(line, "chain ")
 			name = strings.TrimSpace(strings.TrimSuffix(name, "{"))
+			inChain = true
 			inInput = strings.EqualFold(name, "input")
-			if inInput {
-				firewall.Active = true
-			}
-			continue
-		}
-
-		if !inInput {
+			skipChain = false
 			continue
 		}
 
 		if line == "}" {
+			inChain = false
 			inInput = false
+			skipChain = false
+			continue
+		}
+
+		if !inChain {
+			continue
+		}
+
+		if strings.HasPrefix(line, "type ") {
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "type filter") && strings.Contains(lower, "hook input") {
+				inInput = true
+				skipChain = false
+				firewall.Active = true
+				if policy := nftPolicy(line); policy != "" {
+					firewall.DefaultInbound = policy
+				}
+			} else {
+				inInput = false
+				skipChain = true
+			}
+			continue
+		}
+
+		if skipChain || !inInput {
 			continue
 		}
 
@@ -178,8 +201,10 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 			if policy := nftPolicy(line); policy != "" {
 				firewall.DefaultInbound = policy
 			}
+			continue
 		}
 
+		firewall.Active = true
 		firewall.Rules = append(firewall.Rules, parseNftRule(line)...)
 	}
 
@@ -193,14 +218,38 @@ func ParseIPTablesSave(output string) models.FirewallPosture {
 		Rules:          []models.FirewallRule{},
 	}
 
+	seenTable := false
+	currentTable := "filter"
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		fields := strings.Fields(line)
+		if strings.HasPrefix(line, "*") {
+			seenTable = true
+			currentTable = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "*")))
+			continue
+		}
+
+		if seenTable && currentTable != "filter" {
+			continue
+		}
+
+		fields := splitShellFields(line)
 		if len(fields) < 2 {
+			continue
+		}
+
+		if strings.HasPrefix(fields[0], ":") {
+			switch strings.ToUpper(strings.TrimPrefix(fields[0], ":")) {
+			case "INPUT":
+				firewall.Active = true
+				firewall.DefaultInbound = iptablesPolicy(fields[1])
+			case "OUTPUT":
+				firewall.Active = true
+				firewall.DefaultOutbound = iptablesPolicy(fields[1])
+			}
 			continue
 		}
 
@@ -311,55 +360,240 @@ func nftPolicy(line string) string {
 	return ""
 }
 
-func parseNftRule(line string) []models.FirewallRule {
-	fields := strings.Fields(line)
-	dport := -1
+func nftVerdict(fields []string) (int, string) {
+	skipNext := false
 	for i, field := range fields {
-		if field == "dport" || field == "dports" {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(field, "\"") || strings.HasPrefix(field, "'") {
+			continue
+		}
+		tok := nftCleanToken(field)
+		if tok == "comment" || tok == "prefix" {
+			skipNext = true
+			continue
+		}
+		switch tok {
+		case "accept":
+			return i, "ACCEPT"
+		case "drop":
+			return i, "DROP"
+		case "reject":
+			return i, "REJECT"
+		}
+	}
+	return -1, ""
+}
+
+func parseNftStates(fields []string, start int) ([]string, int) {
+	states := []string{}
+	j := start
+	if j >= len(fields) {
+		return states, j
+	}
+	if strings.HasPrefix(fields[j], "{") {
+		for j < len(fields) {
+			cleaned := strings.Trim(fields[j], "{};,\"'")
+			for _, part := range strings.Split(cleaned, ",") {
+				if part != "" {
+					states = append(states, strings.ToLower(part))
+				}
+			}
+			last := strings.HasSuffix(fields[j], "}")
+			j++
+			if last {
+				break
+			}
+		}
+		return states, j
+	}
+	cleaned := strings.Trim(fields[j], "{};,\"'")
+	for _, part := range strings.Split(cleaned, ",") {
+		if part != "" {
+			states = append(states, strings.ToLower(part))
+		}
+	}
+	return states, j + 1
+}
+
+func nftStateAllows(action string, states []string) bool {
+	if action != "ACCEPT" {
+		return false
+	}
+	foundNew := false
+	for _, state := range states {
+		switch state {
+		case "new":
+			foundNew = true
+		case "invalid", "related":
+			return false
+		}
+	}
+	return foundNew
+}
+
+func parseNftRule(line string) []models.FirewallRule {
+	fields := nftTokens(line)
+	dport := -1
+	skipNext := false
+	for i, field := range fields {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(field, "\"") || strings.HasPrefix(field, "'") {
+			continue
+		}
+		tok := nftCleanToken(field)
+		if tok == "comment" || tok == "prefix" {
+			skipNext = true
+			continue
+		}
+		if tok == "dport" || tok == "dports" {
 			dport = i
 			break
 		}
 	}
-	if dport < 0 || dport+1 >= len(fields) {
+	if dport < 0 {
+		return parseNftPortlessRule(line, fields)
+	}
+	if dport+1 >= len(fields) {
+		return nil
+	}
+	if fields[dport+1] == "!=" || fields[dport+1] == "!" || (dport > 0 && (fields[dport-1] == "!=" || fields[dport-1] == "!")) {
+		return nil
+	}
+
+	verdictIdx, action := nftVerdict(fields)
+	if action == "" || verdictIdx <= dport {
 		return nil
 	}
 
 	protocol := "any"
-	for _, field := range fields[:dport] {
-		switch field {
+	from := "Anywhere"
+	conditional := false
+	for i := 0; i < verdictIdx; i++ {
+		field := fields[i]
+		if strings.HasPrefix(field, "\"") || strings.HasPrefix(field, "'") {
+			continue
+		}
+		tok := nftCleanToken(field)
+		switch tok {
+		case "dport", "dports":
+			j := i + 1
+			if j < verdictIdx {
+				if strings.HasPrefix(fields[j], "{") {
+					for j < verdictIdx {
+						last := strings.HasSuffix(fields[j], "}")
+						j++
+						if last {
+							break
+						}
+					}
+				} else {
+					j++
+				}
+			}
+			i = j - 1
+		case "sport", "sports", "limit", "meter":
+			return nil
+		case "icmp", "icmpv6", "ipv6-icmp":
+			return nil
 		case "tcp", "udp", "sctp":
-			protocol = field
+			protocol = tok
+		case "ip", "ip6", "meta", "counter", "log":
+		case "saddr":
+			if i+1 < verdictIdx && (nftCleanToken(fields[i+1]) == "!=" || fields[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && (fields[i-1] == "!=" || fields[i-1] == "!") {
+				return nil
+			}
+			if i+1 < verdictIdx {
+				from = strings.Trim(fields[i+1], "{},;\"'")
+				i++
+			}
+		case "daddr":
+			if i+1 < verdictIdx && (nftCleanToken(fields[i+1]) == "!=" || fields[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && (fields[i-1] == "!=" || fields[i-1] == "!") {
+				return nil
+			}
+			if i+1 < verdictIdx {
+				value := strings.Trim(fields[i+1], "{},;\"'")
+				if !isWildcardAddress(value) {
+					return nil
+				}
+				i++
+			}
+		case "iif", "iifname":
+			negated := i > 0 && (fields[i-1] == "!=" || fields[i-1] == "!")
+			j := i + 1
+			if j < verdictIdx && (fields[j] == "!=" || fields[j] == "!") {
+				negated = true
+				j++
+			}
+			if j >= verdictIdx {
+				conditional = true
+				continue
+			}
+			iface := strings.Trim(fields[j], "\"';,")
+			i = j
+			if !negated {
+				if strings.EqualFold(iface, "lo") {
+					return nil
+				}
+				if from == "Anywhere" {
+					from = "on " + iface
+				}
+			}
+		case "ct":
+			if i+1 < verdictIdx && nftCleanToken(fields[i+1]) == "state" {
+				states, next := parseNftStates(fields, i+2)
+				if !nftStateAllows(action, states) {
+					return nil
+				}
+				i = next - 1
+			} else {
+				conditional = true
+			}
+		case "l4proto":
+			if i+1 < verdictIdx && (nftCleanToken(fields[i+1]) == "!=" || fields[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && (fields[i-1] == "!=" || fields[i-1] == "!") {
+				return nil
+			}
+			if i+1 < verdictIdx {
+				value := nftCleanToken(fields[i+1])
+				if proto := nftProtocol(value); proto != "" {
+					protocol = proto
+				} else {
+					conditional = true
+				}
+				i++
+			}
+		case "comment", "prefix", "packets", "bytes", "level", "group", "snaplen", "queue-threshold":
+			if i+1 < verdictIdx {
+				i++
+			}
+		case "", "!=":
+			conditional = true
+		default:
+			if isNftNumber(tok) {
+				continue
+			}
+			conditional = true
 		}
 	}
-
-	action := ""
-	for _, field := range fields[dport+1:] {
-		value := strings.Trim(field, "{},;")
-		switch strings.ToUpper(value) {
-		case "ACCEPT":
-			action = "ACCEPT"
-		case "DROP":
-			action = "DROP"
-		case "REJECT":
-			action = "REJECT"
-		}
-		if action != "" {
-			break
-		}
-	}
-	if action == "" {
+	if conditional {
 		return nil
 	}
 
-	from := "Anywhere"
-	for i, field := range fields {
-		if field == "saddr" && i+1 < len(fields) {
-			from = strings.Trim(fields[i+1], "{},;")
-			break
-		}
-	}
-
-	ports := nftPorts(fields[dport+1:])
+	ports := nftPorts(fields[dport+1 : verdictIdx])
 	rules := make([]models.FirewallRule, 0, len(ports))
 	for _, port := range ports {
 		rules = append(rules, models.FirewallRule{
@@ -374,45 +608,195 @@ func parseNftRule(line string) []models.FirewallRule {
 	return rules
 }
 
-func nftPorts(fields []string) []string {
-	ports := []string{}
-	inSet := false
-	for _, field := range fields {
-		switch {
-		case strings.HasPrefix(field, "{"):
-			inSet = true
-			field = strings.TrimPrefix(field, "{")
+func nftTokens(line string) []string {
+	tokens := []string{}
+	var current strings.Builder
+	inQuote := false
+	for _, r := range line {
+		if r == '"' {
+			inQuote = !inQuote
+			current.WriteRune(r)
+			continue
 		}
-
-		if !inSet {
-			value := strings.Trim(field, "{},;")
-			if value == "accept" || value == "drop" || value == "reject" {
-				return ports
-			}
-			if value != "" && value != "!" && value != "=" && value != "!=" && value != "counter" {
-				ports = append(ports, value)
-				return ports
+		if !inQuote && (r == ' ' || r == '\t') {
+			if current.Len() > 0 {
+				tokens = append(tokens, current.String())
+				current.Reset()
 			}
 			continue
 		}
+		current.WriteRune(r)
+	}
+	if current.Len() > 0 {
+		tokens = append(tokens, current.String())
+	}
+	return tokens
+}
 
-		for _, part := range strings.Split(field, ",") {
-			part = strings.Trim(part, "{} ")
-			if strings.HasSuffix(part, "}") {
-				part = strings.TrimSuffix(part, "}")
-				inSet = false
-			}
-			part = strings.Trim(part, "{},;")
-			if part == "" || part == "accept" || part == "drop" || part == "reject" {
-				if part == "accept" || part == "drop" || part == "reject" {
-					return ports
-				}
-				continue
-			}
-			ports = append(ports, part)
+func nftCleanToken(token string) string {
+	return strings.ToLower(strings.Trim(token, "{},;\"'"))
+}
+
+func isNftNumber(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
 		}
 	}
-	return ports
+	return true
+}
+
+func nftProtocol(value string) string {
+	switch value {
+	case "tcp", "udp", "sctp":
+		return value
+	}
+	return ""
+}
+
+func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
+	verdictIdx, action := nftVerdict(fields)
+	if verdictIdx < 0 {
+		return nil
+	}
+
+	pre := fields[:verdictIdx]
+	protocol := "any"
+	from := "Anywhere"
+	conditional := false
+
+	for i := 0; i < len(pre); i++ {
+		if strings.HasPrefix(pre[i], "\"") || strings.HasPrefix(pre[i], "'") {
+			continue
+		}
+		tok := nftCleanToken(pre[i])
+		switch tok {
+		case "ct":
+			if i+1 < len(pre) && nftCleanToken(pre[i+1]) == "state" {
+				return nil
+			}
+			conditional = true
+		case "iif", "iifname":
+			negated := false
+			j := i + 1
+			if j < len(pre) && pre[j] == "!=" {
+				negated = true
+				j++
+			}
+			if j >= len(pre) {
+				conditional = true
+				continue
+			}
+			iface := strings.Trim(pre[j], "\"';,")
+			i = j
+			if !negated {
+				if strings.EqualFold(iface, "lo") {
+					return nil
+				}
+				if from == "Anywhere" {
+					from = "on " + iface
+				}
+			}
+		case "ip", "ip6", "meta":
+		case "saddr":
+			if i+1 < len(pre) && (nftCleanToken(pre[i+1]) == "!=" || pre[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && nftCleanToken(pre[i-1]) == "!=" {
+				return nil
+			}
+			if i+1 < len(pre) {
+				from = strings.Trim(pre[i+1], "{},;")
+				i++
+			}
+		case "l4proto":
+			if i+1 < len(pre) && (nftCleanToken(pre[i+1]) == "!=" || pre[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && nftCleanToken(pre[i-1]) == "!=" {
+				return nil
+			}
+			if i+1 < len(pre) {
+				value := nftCleanToken(pre[i+1])
+				if proto := nftProtocol(value); proto != "" {
+					protocol = proto
+				} else {
+					conditional = true
+				}
+				i++
+			}
+		case "tcp", "udp", "sctp":
+			protocol = tok
+		case "icmp", "icmpv6", "ipv6-icmp":
+			return nil
+		case "limit", "meter", "sport", "daddr":
+			return nil
+		case "counter", "log":
+		case "packets", "bytes", "prefix", "comment", "level", "group", "snaplen", "queue-threshold":
+			if i+1 < len(pre) {
+				i++
+			}
+		case "", "!=":
+			conditional = true
+		default:
+			if isNftNumber(tok) {
+				continue
+			}
+			conditional = true
+		}
+	}
+	if conditional {
+		return nil
+	}
+
+	return []models.FirewallRule{{
+		Action:    action,
+		Direction: "in",
+		Protocol:  protocol,
+		Port:      "any",
+		From:      from,
+		Raw:       line,
+	}}
+}
+
+func nftPorts(fields []string) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+	if strings.HasPrefix(fields[0], "{") {
+		ports := []string{}
+		for _, field := range fields {
+			part := strings.TrimPrefix(field, "{")
+			closed := strings.Contains(part, "}")
+			if idx := strings.Index(part, "}"); idx >= 0 {
+				part = part[:idx]
+			}
+			for _, entry := range strings.Split(part, ",") {
+				entry = strings.Trim(entry, "{};,\"' ")
+				if entry != "" {
+					ports = append(ports, entry)
+				}
+			}
+			if closed {
+				break
+			}
+		}
+		return ports
+	}
+	for _, field := range fields {
+		value := strings.Trim(field, "{},;\"'")
+		if value == "" || value == "!" || value == "=" || value == "!=" {
+			continue
+		}
+		if value == "accept" || value == "drop" || value == "reject" {
+			return nil
+		}
+		return []string{value}
+	}
+	return nil
 }
 
 func iptablesPolicy(value string) string {
@@ -428,58 +812,256 @@ func iptablesPolicy(value string) string {
 	}
 }
 
+func isWildcardAddress(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "0.0.0.0", "0.0.0.0/0", "::", "::/0", "anywhere", "any", "all":
+		return true
+	}
+	return false
+}
+
+func splitShellFields(line string) []string {
+	fields := []string{}
+	var current strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	flush := func() {
+		if current.Len() > 0 {
+			fields = append(fields, current.String())
+			current.Reset()
+		}
+	}
+	for _, r := range line {
+		if escaped {
+			current.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if r == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (r == ' ' || r == '\t' || r == '\r') {
+			flush()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	flush()
+	return fields
+}
+
 func parseIPTablesRule(fields []string) []models.FirewallRule {
+	start := 0
+	if len(fields) >= 2 && fields[0] == "-A" {
+		start = 2
+	}
+	raw := strings.Join(fields, " ")
 	protocol := "any"
 	from := "Anywhere"
 	action := ""
 	ports := []string{}
+	inIface := ""
+	inNeg := false
+	sNeg := false
+	pNeg := false
+	dportNeg := false
+	conditional := false
+	stateModule := false
+	states := []string{}
+	stateNeg := false
+	destConditional := false
+	negated := false
 
-	for i := 0; i < len(fields); i++ {
-		switch fields[i] {
-		case "-p":
-			if i+1 < len(fields) {
-				protocol = fields[i+1]
-				i++
-			}
-		case "-s":
-			if i+1 < len(fields) {
-				from = fields[i+1]
-				i++
-			}
-		case "--dport", "--dports", "--destination-port", "--destination-ports":
-			if i+1 < len(fields) {
-				ports = append(ports, strings.Split(fields[i+1], ",")...)
-				i++
-			}
-		case "-j":
+	for i := start; i < len(fields); i++ {
+		field := fields[i]
+		if field == "!" {
+			negated = true
+			continue
+		}
+		switch field {
+		case "-j", "--jump":
 			if i+1 < len(fields) {
 				action = strings.ToUpper(fields[i+1])
+			}
+			i = len(fields)
+		case "-p", "--protocol":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			if j < len(fields) {
+				protocol = strings.ToLower(fields[j])
+				pNeg = valNeg
+				i = j
+			}
+		case "-s", "--source":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			if j < len(fields) {
+				from = fields[j]
+				sNeg = valNeg
+				i = j
+			}
+		case "-d", "--destination":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			if j < len(fields) {
+				if valNeg || !isWildcardAddress(fields[j]) {
+					destConditional = true
+				}
+				i = j
+			}
+		case "--dport", "--dports", "--destination-port", "--destination-ports":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			if j < len(fields) {
+				ports = append(ports, strings.Split(fields[j], ",")...)
+				dportNeg = dportNeg || valNeg
+				i = j
+			}
+		case "-i", "--in-interface":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			if j < len(fields) {
+				inIface = fields[j]
+				inNeg = valNeg
+				i = j
+			}
+		case "--sport", "--sports", "--source-port", "--source-ports":
+			conditional = true
+			if i+2 < len(fields) && fields[i+1] == "!" {
+				i += 2
+			} else if i+1 < len(fields) {
 				i++
 			}
+		case "-m", "--match":
+			if i+1 < len(fields) {
+				switch strings.ToLower(fields[i+1]) {
+				case "state", "conntrack":
+					stateModule = true
+				case "tcp", "udp", "sctp", "udplite", "multiport", "comment", "icmp", "icmp6":
+				default:
+					conditional = true
+				}
+				i++
+			}
+		case "--state", "--ctstate":
+			j := i + 1
+			valNeg := negated
+			if j < len(fields) && fields[j] == "!" {
+				valNeg = true
+				j++
+			}
+			stateModule = true
+			if valNeg {
+				stateNeg = true
+			}
+			if j < len(fields) {
+				for _, part := range strings.Split(fields[j], ",") {
+					part = strings.ToLower(strings.TrimSpace(part))
+					if part != "" {
+						states = append(states, part)
+					}
+				}
+				i = j
+			}
+		case "--limit", "--limit-burst", "--hashlimit", "--rcheck", "--update", "--remove", "--set", "--match-set", "--dst-range", "--src-range", "--mac-source", "--icmp-type", "--icmpv6-type", "--tcp-flags", "--ctdir":
+			conditional = true
+			i++
+		case "--syn":
+			conditional = true
+		case "--comment":
+			if i+1 < len(fields) {
+				i++
+			}
+		case "-f", "--fragment":
+			conditional = true
 		}
+		negated = false
 	}
 
 	if action != "ACCEPT" && action != "DROP" && action != "REJECT" {
 		return nil
 	}
-
-	raw := strings.Join(fields, " ")
-	rules := make([]models.FirewallRule, 0, len(ports))
-	for _, port := range ports {
-		port = strings.TrimSpace(port)
-		if port == "" {
-			continue
-		}
-		rules = append(rules, models.FirewallRule{
-			Action:    action,
-			Direction: "in",
-			Protocol:  strings.ToLower(protocol),
-			Port:      port,
-			From:      from,
-			Raw:       raw,
-		})
+	if strings.EqualFold(inIface, "lo") && !inNeg {
+		return nil
 	}
-	return rules
+	stateful := stateModule || len(states) > 0
+
+	if len(ports) > 0 {
+		if dportNeg || pNeg || sNeg || inNeg || destConditional || conditional {
+			return nil
+		}
+		if stateful && (stateNeg || !nftStateAllows(action, states)) {
+			return nil
+		}
+		if inIface != "" && !inNeg && from == "Anywhere" {
+			from = "on " + inIface
+		}
+		rules := make([]models.FirewallRule, 0, len(ports))
+		for _, port := range ports {
+			port = strings.TrimSpace(port)
+			if port == "" {
+				continue
+			}
+			rules = append(rules, models.FirewallRule{
+				Action:    action,
+				Direction: "in",
+				Protocol:  strings.ToLower(protocol),
+				Port:      port,
+				From:      from,
+				Raw:       raw,
+			})
+		}
+		return rules
+	}
+
+	switch protocol {
+	case "icmp", "icmpv6", "ipv6-icmp":
+		return nil
+	}
+	if stateful || conditional || sNeg || pNeg || dportNeg || destConditional {
+		return nil
+	}
+	if inIface != "" && !inNeg && from == "Anywhere" {
+		from = "on " + inIface
+	}
+	return []models.FirewallRule{{
+		Action:    action,
+		Direction: "in",
+		Protocol:  protocol,
+		Port:      "any",
+		From:      from,
+		Raw:       raw,
+	}}
 }
 
 func extractUFWPrivateInterface(toPart string) string {

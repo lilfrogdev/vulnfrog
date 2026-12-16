@@ -235,6 +235,17 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	filtered := make([]models.PackageInfo, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if isLinuxMetaSource(pkg.Source) {
+			continue
+		}
+		filtered = append(filtered, pkg)
+	}
+	pkgs = filtered
+	if len(pkgs) == 0 {
+		return out, nil
+	}
 
 	bundle, airgap := c.offlineConfig()
 	if bundle != nil {
@@ -372,7 +383,13 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 			continue
 		}
 		for queryIdx, query := range chunk.queries {
-			vulns := make([]Vulnerability, 0)
+			type assembledVuln struct {
+				vuln    Vulnerability
+				minimal bool
+			}
+			assembled := make([]assembledVuln, 0)
+			inspectedDetailed := 0
+			matchedDetailed := 0
 			if queryIdx < len(chunk.vulns) {
 				for _, v := range chunk.vulns[queryIdx] {
 					if osvMinimal(v) {
@@ -380,8 +397,26 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 							v = mergeOSVVuln(detail, v)
 						}
 					}
-					vulns = append(vulns, vulnerabilityFromOSV(v, query.pkg))
+					if len(v.Affected) > 0 {
+						inspectedDetailed++
+						matched, fixed := matchOSVVuln(v, query.pkg, query.ecosystem)
+						if !matched {
+							continue
+						}
+						matchedDetailed++
+						assembled = append(assembled, assembledVuln{vuln: vulnerabilityFromOSV(v, fixed)})
+						continue
+					}
+					assembled = append(assembled, assembledVuln{vuln: vulnerabilityFromOSV(v, ""), minimal: osvMinimal(v)})
 				}
+			}
+			dropMinimal := inspectedDetailed > 0 && matchedDetailed == 0
+			vulns := make([]Vulnerability, 0, len(assembled))
+			for _, entry := range assembled {
+				if dropMinimal && entry.minimal {
+					continue
+				}
+				vulns = append(vulns, entry.vuln)
 			}
 			updates = append(updates, ttlEntry[[]Vulnerability]{c.cacheKey(query.ecosystem, query.pkg), cloneVulnerabilities(vulns), now.Add(osvCacheTTL)})
 			if len(vulns) > 0 {
@@ -673,6 +708,66 @@ func normalizeEcosystem(raw string) string {
 	return raw
 }
 
+func isLinuxMetaSource(source string) bool {
+	source = strings.ToLower(strings.TrimSpace(source))
+	return source == "linux-meta" || strings.HasPrefix(source, "linux-meta-")
+}
+
+func osvEcosystemParts(raw string) (base, release string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	parts := strings.Split(raw, ":")
+	head := strings.ToLower(strings.TrimSpace(parts[0]))
+	firstDigitSegment := func() string {
+		for _, seg := range parts[1:] {
+			seg = strings.TrimSpace(seg)
+			if seg != "" && seg[0] >= '0' && seg[0] <= '9' {
+				return seg
+			}
+		}
+		return ""
+	}
+	switch head {
+	case "ubuntu", "apt", "dpkg", "deb":
+		return "ubuntu", firstDigitSegment()
+	case "debian":
+		if len(parts) > 1 {
+			release = strings.TrimSpace(parts[1])
+		}
+		return "debian", release
+	case "alpine", "apk":
+		if len(parts) > 1 {
+			release = strings.TrimSpace(parts[1])
+			release = strings.TrimLeft(release, "vV")
+		}
+		return "alpine", release
+	case "red hat", "redhat", "rhel", "centos", "fedora", "dnf", "yum", "rpm":
+		return "red hat", firstDigitSegment()
+	default:
+		if len(parts) > 1 {
+			release = strings.TrimSpace(parts[1])
+		}
+		return head, release
+	}
+}
+
+func osvEcosystemMatches(affectedEco, queryEco string) bool {
+	if strings.TrimSpace(affectedEco) == "" || strings.TrimSpace(queryEco) == "" {
+		return true
+	}
+	affBase, affRel := osvEcosystemParts(affectedEco)
+	qryBase, qryRel := osvEcosystemParts(queryEco)
+	if affBase != qryBase {
+		return false
+	}
+	if affRel != "" && qryRel != "" {
+		return affRel == qryRel
+	}
+	return true
+}
+
 func cloneVulnerabilities(vulns []Vulnerability) []Vulnerability {
 	if vulns == nil {
 		return nil
@@ -709,7 +804,7 @@ func mergeOSVVuln(detail, batch osvVuln) osvVuln {
 	return detail
 }
 
-func vulnerabilityFromOSV(v osvVuln, pkg models.PackageInfo) Vulnerability {
+func vulnerabilityFromOSV(v osvVuln, fixed string) Vulnerability {
 	summary := v.Summary
 	if summary == "" && v.Details != "" {
 		summary = truncate(v.Details, 240)
@@ -719,7 +814,7 @@ func vulnerabilityFromOSV(v osvVuln, pkg models.PackageInfo) Vulnerability {
 		Summary:  summary,
 		Severity: osvSeverity(v),
 		Aliases:  append([]string(nil), v.Aliases...),
-		Fixed:    osvFixedVersion(v, pkg.Name),
+		Fixed:    fixed,
 	}
 }
 
@@ -739,6 +834,13 @@ func osvSeverity(v osvVuln) models.Severity {
 	for _, entry := range v.Severity {
 		if severity := severityFromCVSS(entry.Score); severity != "" {
 			return severity
+		}
+	}
+	for _, entry := range v.Severity {
+		if strings.EqualFold(strings.TrimSpace(entry.Type), "Ubuntu") {
+			if severity := severityFromLabel(entry.Score); severity != "" {
+				return severity
+			}
 		}
 	}
 	return models.SeverityMedium
@@ -1030,25 +1132,188 @@ func cvssMetrics(vector string) map[string]string {
 	return metrics
 }
 
-func osvFixedVersion(v osvVuln, pkgName string) string {
-	var fallback string
-	for _, affected := range v.Affected {
-		matchesPackage := pkgName != "" &&
-			affected.Package.Name != "" &&
-			strings.EqualFold(affected.Package.Name, pkgName)
-		for _, rng := range affected.Ranges {
-			for _, event := range rng.Events {
-				if event.Fixed == "" {
-					continue
+type osvVersionInterval struct {
+	introduced   string
+	fixed        string
+	lastAffected string
+}
+
+func osvAffectedIntervals(affected osvAffected) []osvVersionInterval {
+	intervals := make([]osvVersionInterval, 0)
+	for _, rng := range affected.Ranges {
+		if strings.EqualFold(strings.TrimSpace(rng.Type), "GIT") {
+			continue
+		}
+		introduced := ""
+		pending := false
+		flush := func(fixed, lastAffected string) {
+			intervals = append(intervals, osvVersionInterval{
+				introduced:   introduced,
+				fixed:        fixed,
+				lastAffected: lastAffected,
+			})
+			introduced = ""
+			pending = false
+		}
+		for _, event := range rng.Events {
+			switch {
+			case event.Introduced != "":
+				if pending {
+					flush("", "")
 				}
-				fallback = event.Fixed
-				if matchesPackage {
-					return event.Fixed
+				introduced = event.Introduced
+				pending = true
+			case event.Fixed != "":
+				flush(event.Fixed, "")
+			case event.LastAffected != "":
+				flush("", event.LastAffected)
+			}
+		}
+		if pending {
+			flush("", "")
+		}
+	}
+	return intervals
+}
+
+func packageVersionSeries(version string) (epochNum, major, minor int, ok bool) {
+	parsed := parsePackageVersion(version)
+	epochNum, err := strconv.Atoi(parsed.epoch)
+	if err != nil {
+		epochNum = 0
+	}
+	parseLeadInt := func(s string) (int, bool) {
+		i := 0
+		for i < len(s) && isASCIIDigit(s[i]) {
+			i++
+		}
+		if i == 0 {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s[:i])
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	segments := strings.Split(parsed.upstream, ".")
+	major, ok = parseLeadInt(segments[0])
+	if !ok {
+		return 0, 0, 0, false
+	}
+	if len(segments) > 1 {
+		minor, _ = parseLeadInt(segments[1])
+	}
+	return epochNum, major, minor, true
+}
+
+func outsideVersionsSeries(installed string, versions []string) bool {
+	instEpoch, instMajor, instMinor, ok := packageVersionSeries(installed)
+	if !ok {
+		return false
+	}
+	maxEpoch, maxMajor, maxMinor := 0, 0, 0
+	found := false
+	for _, candidate := range versions {
+		epoch, major, minor, ok := packageVersionSeries(candidate)
+		if !ok {
+			continue
+		}
+		if !found || epoch > maxEpoch ||
+			(epoch == maxEpoch && (major > maxMajor || (major == maxMajor && minor > maxMinor))) {
+			found = true
+			maxEpoch, maxMajor, maxMinor = epoch, major, minor
+		}
+	}
+	if !found {
+		return false
+	}
+	if instEpoch > maxEpoch {
+		return true
+	}
+	if instEpoch < maxEpoch {
+		return false
+	}
+	return instMajor > maxMajor || (instMajor == maxMajor && instMinor > maxMinor)
+}
+
+func affectedMatchesVersion(affected osvAffected, installed string) (bool, string) {
+	installed = strings.TrimSpace(installed)
+	if installed == "" {
+		return len(affected.Versions) == 0 && len(affected.Ranges) == 0, ""
+	}
+	inVersionsList := false
+	for _, candidate := range affected.Versions {
+		if strings.EqualFold(strings.TrimSpace(candidate), installed) {
+			inVersionsList = true
+			break
+		}
+	}
+	intervals := osvAffectedIntervals(affected)
+	if len(intervals) > 0 {
+		matched := false
+		bestFixed := ""
+		for _, interval := range intervals {
+			if interval.introduced != "" && interval.introduced != "0" &&
+				comparePackageVersion(installed, interval.introduced) < 0 {
+				continue
+			}
+			if interval.fixed != "" && comparePackageVersion(installed, interval.fixed) >= 0 {
+				continue
+			}
+			if interval.lastAffected != "" && comparePackageVersion(installed, interval.lastAffected) > 0 {
+				continue
+			}
+			if interval.fixed == "" && interval.lastAffected == "" &&
+				len(affected.Versions) > 0 && !inVersionsList &&
+				outsideVersionsSeries(installed, affected.Versions) {
+				continue
+			}
+			matched = true
+			if interval.fixed != "" && comparePackageVersion(installed, interval.fixed) < 0 {
+				if bestFixed == "" || comparePackageVersion(interval.fixed, bestFixed) < 0 {
+					bestFixed = interval.fixed
 				}
 			}
 		}
+		return matched, bestFixed
 	}
-	return fallback
+	if len(affected.Versions) > 0 {
+		return inVersionsList, ""
+	}
+	if len(affected.Ranges) > 0 {
+		return false, ""
+	}
+	return true, ""
+}
+
+func matchOSVVuln(v osvVuln, pkg models.PackageInfo, queryEco string) (bool, string) {
+	if len(v.Affected) == 0 {
+		return true, ""
+	}
+	matched := false
+	bestFixed := ""
+	for _, affected := range v.Affected {
+		if pkg.Name != "" && affected.Package.Name != "" &&
+			!strings.EqualFold(strings.TrimSpace(affected.Package.Name), strings.TrimSpace(pkg.Name)) {
+			continue
+		}
+		if !osvEcosystemMatches(affected.Package.Ecosystem, queryEco) {
+			continue
+		}
+		ok, fixed := affectedMatchesVersion(affected, pkg.Version)
+		if !ok {
+			continue
+		}
+		matched = true
+		if fixed != "" && (bestFixed == "" || comparePackageVersion(fixed, bestFixed) < 0) {
+			bestFixed = fixed
+		}
+	}
+	if !matched {
+		return false, ""
+	}
+	return true, bestFixed
 }
 
 func advisoryFromOSVVuln(v osvVuln, fallbackID string) models.TriageAdvisory {

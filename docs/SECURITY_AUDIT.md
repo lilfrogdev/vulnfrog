@@ -261,7 +261,7 @@ workspace and permission boundaries as host records:
 
 **MCP prompts and tools.** `prompts/list` and `prompts/get` serve four fixed,
 versioned plans (`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`,
-`triage_fleet`). Prompt content is static text plus caller-supplied arguments;
+`triage_fleet`) — these are MCP prompts, not tools in `tools/list`. Prompt content is static text plus caller-supplied arguments;
 it never executes a tool, mints a token, or bypasses a permission check. The
 three new tools extend the v0.10.1 32-tool matrix to 35: `get_fleet_overview`
 is read-only (`hosts:read`), `get_agent_install_command` is gated on

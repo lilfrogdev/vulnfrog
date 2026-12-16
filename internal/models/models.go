@@ -556,6 +556,7 @@ type PackageInfo struct {
 	Arch      string `json:"arch,omitempty"`
 	Ecosystem string `json:"ecosystem"`
 	Manager   string `json:"manager"`
+	Source    string `json:"source,omitempty"`
 }
 
 type TLSCertInfo struct {

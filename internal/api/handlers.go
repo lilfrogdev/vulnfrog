@@ -1108,7 +1108,12 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		policy.DefaultTriagePrompt = strings.TrimSpace(*req.DefaultTriagePrompt)
 	}
 	if req.CanaryPaths != nil {
-		policy.CanaryPaths = ebpf.NormalizeCanaryPaths(*req.CanaryPaths)
+		validated, err := ebpf.ValidateCanaryPaths(*req.CanaryPaths)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		policy.CanaryPaths = validated
 	}
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto

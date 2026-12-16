@@ -551,6 +551,336 @@ func TestOSVLRUEvictionPromotesRecentKey(t *testing.T) {
 	}
 }
 
+func TestOSVEcosystemMatching(t *testing.T) {
+	cases := []struct {
+		affected string
+		query    string
+		want     bool
+	}{
+		{"Ubuntu:24.04:LTS", "Ubuntu:24.04", true},
+		{"Ubuntu:Pro:24.04:LTS", "Ubuntu:24.04", true},
+		{"Ubuntu:Pro:FIPS:22.04:LTS", "Ubuntu:22.04", true},
+		{"Ubuntu:16.04:LTS", "Ubuntu:24.04", false},
+		{"Ubuntu:22.04:LTS", "Ubuntu:24.04", false},
+		{"Ubuntu:24.04:LTS", "Ubuntu", true},
+		{"Linux", "Ubuntu:24.04", false},
+		{"", "Ubuntu:24.04", true},
+		{"Ubuntu:24.04", "", true},
+		{"Alpine:v3.20", "Alpine:3.20", true},
+		{"Alpine:v3.19", "Alpine:3.20", false},
+		{"Debian:12", "Debian:12", true},
+		{"Debian:11", "Debian:12", false},
+	}
+	for _, tc := range cases {
+		if got := osvEcosystemMatches(tc.affected, tc.query); got != tc.want {
+			t.Fatalf("osvEcosystemMatches(%q, %q) = %v, want %v", tc.affected, tc.query, got, tc.want)
+		}
+	}
+}
+
+func kernelMultiReleaseAdvisory() osvVuln {
+	return osvVuln{
+		ID:      "UBUNTU-CVE-2015-7837",
+		Summary: "multi-release Ubuntu kernel advisory",
+		Affected: []osvAffected{
+			{
+				Package: osvAffectedPackage{Ecosystem: "Ubuntu:16.04:LTS", Name: "linux"},
+				Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "4.4.0-93.116"}}}},
+			},
+			{
+				Package: osvAffectedPackage{Ecosystem: "Ubuntu:20.04:LTS", Name: "linux-oracle"},
+				Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "5.4.0-1145.155"}}}},
+			},
+			{
+				Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "linux-oracle"},
+				Ranges: []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{
+					{Introduced: "0"},
+					{Fixed: "6.8.0-1025.26"},
+				}}},
+			},
+		},
+	}
+}
+
+func kernelOpenVersionsAdvisory() osvVuln {
+	return osvVuln{
+		ID:      "UBUNTU-CVE-2016-8660",
+		Summary: "open-ended Ubuntu kernel advisory with version list",
+		Affected: []osvAffected{
+			{
+				Package: osvAffectedPackage{Ecosystem: "Ubuntu:16.04:LTS", Name: "linux"},
+				Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "4.4.0-93.116"}}}},
+			},
+			{
+				Package: osvAffectedPackage{Ecosystem: "Ubuntu:20.04:LTS", Name: "linux-oracle"},
+				Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "5.4.0-1145.155"}}}},
+			},
+			{
+				Package:  osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "linux-oracle"},
+				Ranges:   []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}}}},
+				Versions: []string{"6.5.0-1010.10", "6.8.0-1071.75"},
+			},
+		},
+	}
+}
+
+func TestMatchOSVVulnKernelSeriesRejectsNewerRelease(t *testing.T) {
+	for _, vuln := range []osvVuln{kernelMultiReleaseAdvisory(), kernelOpenVersionsAdvisory()} {
+		pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+		if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04"); matched {
+			t.Fatalf("%s: linux-oracle 7.0 on Ubuntu:24.04 matched (fixed %q), want no match", vuln.ID, fixed)
+		}
+		pkg.Ecosystem = "Ubuntu"
+		if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu"); matched {
+			t.Fatalf("%s: linux-oracle 7.0 on bare Ubuntu matched (fixed %q), want no match", vuln.ID, fixed)
+		}
+	}
+}
+
+func TestMatchOSVVulnFixedComesOnlyFromMatchingRelease(t *testing.T) {
+	vuln := kernelMultiReleaseAdvisory()
+	pkg := models.PackageInfo{Name: "linux-oracle", Version: "6.8.0-1015.16", Ecosystem: "Ubuntu:24.04"}
+	matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04")
+	if !matched {
+		t.Fatal("linux-oracle 6.8.0-1015.16 did not match Ubuntu:24.04:LTS advisory")
+	}
+	if fixed != "6.8.0-1025.26" {
+		t.Fatalf("fixed = %q, want 6.8.0-1025.26", fixed)
+	}
+	pkg.Version = "6.8.0-1025.26"
+	if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04"); matched {
+		t.Fatalf("patched 6.8.0-1025.26 matched (fixed %q), want no match", fixed)
+	}
+}
+
+func TestOSVQueryBatchMultiReleaseKernelAdvisories(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		results := make([]osvBatchResult, len(payload.Queries))
+		for i, q := range payload.Queries {
+			list := []osvVuln{kernelMultiReleaseAdvisory()}
+			if q.Version == "7.0" {
+				list = append(list, kernelOpenVersionsAdvisory())
+			}
+			results[i] = osvBatchResult{Vulns: list}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	if got := len(vulns[pkgKey(pkg)]); got != 0 {
+		t.Fatalf("linux-oracle 7.0 vulns = %d, want 0", got)
+	}
+
+	client.ClearCache()
+	pkg.Version = "6.8.0-1015.16"
+	vulns, err = client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	list := vulns[pkgKey(pkg)]
+	if len(list) != 1 || list[0].Fixed != "6.8.0-1025.26" {
+		t.Fatalf("linux-oracle 6.8.0-1015.16 vulns = %+v, want one with fixed 6.8.0-1025.26", list)
+	}
+
+	client.ClearCache()
+	pkg.Version = "6.8.0-1025.26"
+	vulns, err = client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	if got := len(vulns[pkgKey(pkg)]); got != 0 {
+		t.Fatalf("linux-oracle 6.8.0-1025.26 vulns = %d, want 0", got)
+	}
+}
+
+func TestOSVQueryBatchDropsUndetailedTailWhenAllDetailsRejected(t *testing.T) {
+	var detailCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			results := make([]osvBatchResult, len(payload.Queries))
+			for i := range payload.Queries {
+				list := make([]osvVuln, 150)
+				for j := range list {
+					list[j] = osvVuln{ID: fmt.Sprintf("CVE-2024-%04d", j)}
+				}
+				results[i] = osvBatchResult{Vulns: list}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/vulns/"):
+			detailCalls.Add(1)
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvVuln{
+				ID:      id,
+				Summary: "old kernel advisory",
+				Affected: []osvAffected{{
+					Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "linux-oracle"},
+					Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "6.8.0-1025.26"}}}},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	if got := detailCalls.Load(); got != osvDetailLimit {
+		t.Fatalf("detail calls = %d, want %d", got, osvDetailLimit)
+	}
+	if got := len(vulns[pkgKey(pkg)]); got != 0 {
+		t.Fatalf("vulns = %d, want 0 ghost CVEs", got)
+	}
+}
+
+func TestOSVQueryBatchSkipsLinuxMetaSource(t *testing.T) {
+	var queries atomic.Int32
+	var seenMeta atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		results := make([]osvBatchResult, len(payload.Queries))
+		for i, q := range payload.Queries {
+			queries.Add(1)
+			if q.Package.Name == "linux-oracle" {
+				seenMeta.Store(true)
+			}
+			results[i] = osvBatchResult{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+	}))
+	defer server.Close()
+
+	pkgs := []models.PackageInfo{
+		{Name: "linux-oracle", Version: "6.8.0-1015.16", Ecosystem: "Ubuntu:24.04", Source: "linux-meta-oracle"},
+		{Name: "linux-meta", Version: "1.0", Ecosystem: "Ubuntu:24.04", Source: "linux-meta"},
+		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu:24.04", Source: "openssl"},
+	}
+	client := NewOSVClient(server.URL, server.Client())
+	if _, err := client.QueryBatch(context.Background(), pkgs); err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	if seenMeta.Load() {
+		t.Fatal("linux-meta source package was queried against OSV")
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("queries = %d, want 1", got)
+	}
+}
+
+func TestOSVVersionRangeDebianSemantics(t *testing.T) {
+	affected := func(introduced, fixed string) osvAffected {
+		return osvAffected{
+			Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "linux-oracle"},
+			Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: introduced}, {Fixed: fixed}}}},
+		}
+	}
+	cases := []struct {
+		name      string
+		installed string
+		intro     string
+		fixed     string
+		wantMatch bool
+		wantFixed string
+	}{
+		{"epoch newer installed", "1:2.0-1", "1:1.0-1", "1:2.0-1", false, ""},
+		{"epoch before introduced", "2.0-1", "1:1.0-1", "1:2.0-1", false, ""},
+		{"epoch within range", "1:1.5-1", "1:1.0-1", "1:2.0-1", true, "1:2.0-1"},
+		{"tilde prerelease vulnerable", "6.8.0-1015.16~24.04.1", "0", "6.8.0-1015.16", true, "6.8.0-1015.16"},
+		{"tilde prerelease patched at fixed", "6.8.0-1015.16", "0", "6.8.0-1015.16", false, ""},
+		{"multi-digit within range", "6.8.0-1015.16", "6.8.0-1000.1", "6.8.0-2000.1", true, "6.8.0-2000.1"},
+		{"multi-digit below introduced", "6.8.0-999.10", "6.8.0-1000.1", "6.8.0-2000.1", false, ""},
+		{"multi-digit patched over fixed", "6.8.0-1015.16", "6.8.0-900.1", "6.8.0-999.10", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matched, fixed := affectedMatchesVersion(affected(tc.intro, tc.fixed), tc.installed)
+			if matched != tc.wantMatch || fixed != tc.wantFixed {
+				t.Fatalf("affectedMatchesVersion(%q) = (%v, %q), want (%v, %q)", tc.installed, matched, fixed, tc.wantMatch, tc.wantFixed)
+			}
+		})
+	}
+}
+
+func TestOSVRedHatMultiSegmentEcosystem(t *testing.T) {
+	if osvEcosystemMatches("Red Hat:Enterprise Linux:8", "Red Hat:Enterprise Linux:9") {
+		t.Fatal("Red Hat 8 and Red Hat 9 ecosystems matched")
+	}
+	if !osvEcosystemMatches("Red Hat:Enterprise Linux:9", "Red Hat:enterprise_linux:9::appstream") {
+		t.Fatal("Red Hat 9 ecosystem variants did not match")
+	}
+}
+
+func TestOSVVersionSeriesOlderEpochStaysAffected(t *testing.T) {
+	affected := osvAffected{
+		Package:  osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: "openssl"},
+		Ranges:   []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}}}},
+		Versions: []string{"1:1.0"},
+	}
+	if matched, _ := affectedMatchesVersion(affected, "2.0"); !matched {
+		t.Fatal("older epoch version 2.0 should remain affected")
+	}
+	if matched, _ := affectedMatchesVersion(affected, "2:1.0"); matched {
+		t.Fatal("newer epoch version 2:1.0 should be filtered out")
+	}
+}
+
+func TestOSVGITOnlyRangeDoesNotMatchVersion(t *testing.T) {
+	affected := osvAffected{
+		Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: "openssl"},
+		Ranges: []osvRange{{
+			Type:   "GIT",
+			Events: []osvEvent{{Introduced: "0"}, {Fixed: "abc123"}},
+		}},
+	}
+	if matched, _ := affectedMatchesVersion(affected, "1.0"); matched {
+		t.Fatal("GIT-only affected entry should not match a package version")
+	}
+}
+
+func TestOSVSeverityUbuntuLabel(t *testing.T) {
+	v := osvVuln{Severity: []osvSeverityScore{{Type: "Ubuntu", Score: "low"}}}
+	if got := osvSeverity(v); got != models.SeverityLow {
+		t.Fatalf("osvSeverity = %q, want low", got)
+	}
+}
+
 func TestEPSSBatchCircuitBreakerShortCircuitsAfterThreeFailures(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

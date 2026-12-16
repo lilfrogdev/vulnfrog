@@ -534,14 +534,17 @@ func TestParseIPTablesSave(t *testing.T) {
 	if firewall.DefaultInbound != "deny" || firewall.DefaultOutbound != "allow" {
 		t.Errorf("defaults = %q/%q, want deny/allow", firewall.DefaultInbound, firewall.DefaultOutbound)
 	}
-	if len(firewall.Rules) != 5 {
-		t.Fatalf("got %d rules, want 5: %+v", len(firewall.Rules), firewall.Rules)
+	if len(firewall.Rules) != 6 {
+		t.Fatalf("got %d rules, want 6: %+v", len(firewall.Rules), firewall.Rules)
 	}
 	if rule := findRule(t, firewall.Rules, "5432"); rule.From != "10.0.0.0/8" || rule.Protocol != "tcp" {
 		t.Errorf("unexpected 5432 rule: %+v", rule)
 	}
 	if rule := findRule(t, firewall.Rules, "443"); rule.Action != "ACCEPT" {
 		t.Errorf("unexpected 443 rule: %+v", rule)
+	}
+	if rule := firewall.Rules[5]; rule.Action != "DROP" || rule.Port != "any" || rule.Protocol != "any" || rule.From != "Anywhere" {
+		t.Errorf("unexpected catch-all rule: %+v", rule)
 	}
 }
 

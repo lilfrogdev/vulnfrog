@@ -126,7 +126,7 @@ Then batch setup preferences into one or two compact turns. Group the choices be
 
 Optional server-host configuration note: log and history retention (log_store.retention_days, VULNFROG_LOG_RETENTION_DAYS, or vulnfrog setup --log-retention-days) is a server-host setting, not a blocking MCP step. Mention it as an optional note and never gate onboarding on it.
 
-Read-only safety: if the token lacks write permissions, or a write call returns forbidden or a permission error, do not fail or block. Skip that write mutation and print the exact Vulnfrog CLI command the operator can run instead (for example vulnfrog policy set ... or vulnfrog enroll command ...). Keep reporting and planning with the read tools.
+Read-only safety: if the token lacks write permissions, or a write call returns forbidden or a permission error, do not fail or block. Skip that write mutation and print the exact Vulnfrog CLI command the operator can run instead (for example vulnfrog policy set ... or vulnfrog enroll command ...). Keep reporting and planning with the read tools. Permissions note: the OAuth Fleet Operator preset intentionally excludes admin scopes — including API key management (keys:manage), member/role/workspace administration, and host deletion/moves — so if the operator needs to create or manage API keys or workspaces via CLI/MCP, they should re-authorize with Authorize selected (with the needed admin permissions checked in the consent picker, subject to their workspace role) or run vulnfrog server key create on the server host.
 
 After applying the answers, summarize the chosen baseline, allowlisting posture, telemetry, tag taxonomy, alerting, enrollment status, and the optional retention note, then list the next fleet actions.`)
 	return b.String()

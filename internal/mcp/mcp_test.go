@@ -3239,6 +3239,7 @@ func TestMCPPrompts(t *testing.T) {
 		"default_alert_severity", "critical", "high", "medium", "low",
 		"Optional server-host configuration note", "log_store.retention_days", "VULNFROG_LOG_RETENTION_DAYS", "--log-retention-days",
 		"Read-only safety", "forbidden", "vulnfrog policy set", "vulnfrog enroll command",
+		"Fleet Operator", "keys:manage", "Authorize selected", "vulnfrog server key create",
 		"get_agent_install_command", "approve_pairing", "list_pending_pairings",
 		"get_compliance_summary", "get_crypto_posture",
 	} {

@@ -428,7 +428,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			Remediation:    "Enable the host firewall and deny inbound traffic unless it is explicitly required.",
 			RemediationCmd: firewallEnableCommand(firewall.Backend),
 		})
-	} else if firewall.Active && strings.EqualFold(strings.TrimSpace(firewall.DefaultInbound), "allow") {
+	} else if firewall.Active && idx.fwIdx.effectiveDefaultAllow() {
 		add(findingSpec{
 			RuleID:      RuleFirewallDefaultAllow,
 			Category:    models.CategoryFirewall,
