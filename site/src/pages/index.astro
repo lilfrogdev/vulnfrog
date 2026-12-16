@@ -220,22 +220,28 @@ const useCaseTitle = "text-3xl font-semibold tracking-tight text-balance sm:text
   />
 
   <script>
+    const reveal = (el: Element, delayMs = 0) => {
+      if (!(el instanceof HTMLElement) || el.hasAttribute("data-revealed")) return;
+      if (delayMs > 0) el.style.setProperty("--reveal-delay", `${delayMs}ms`);
+      el.setAttribute("data-revealed", "");
+    };
     const io = new IntersectionObserver(
       (entries) => {
         let n = 0;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
-          const el = entry.target;
-          if (!(el instanceof HTMLElement)) continue;
-          if (entry.boundingClientRect.bottom > 0) {
-            el.style.setProperty("--reveal-delay", `${Math.min(n++, 5) * 90}ms`);
-          }
-          el.setAttribute("data-revealed", "");
-          io.unobserve(el);
+          reveal(entry.target, entry.boundingClientRect.bottom > 0 ? Math.min(n++, 5) * 90 : 0);
+          io.unobserve(entry.target);
         }
       },
-      { rootMargin: "100000px 0px -8% 0px" },
+      { rootMargin: "0px 0px -4% 0px", threshold: 0.01 },
     );
-    document.querySelectorAll("[data-reveal]:not([data-revealed])").forEach((el) => io.observe(el));
+    document.querySelectorAll("[data-reveal]:not([data-revealed])").forEach((el) => {
+      if (el.getBoundingClientRect().top < window.innerHeight * 0.98) {
+        reveal(el);
+      } else {
+        io.observe(el);
+      }
+    });
   </script>
 </BaseLayout>
