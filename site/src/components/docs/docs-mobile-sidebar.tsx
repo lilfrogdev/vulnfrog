@@ -32,8 +32,8 @@ export function DocsMobileSidebar({ children }: { children: React.ReactNode }) {
         >
           <Menu aria-hidden className="size-5" />
         </DrawerTrigger>
-        <DrawerBackdrop className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs transition-opacity duration-200 data-starting-style:opacity-0 data-ending-style:opacity-0" />
-        <DrawerContent className="relative mr-auto flex h-full w-[min(90vw,20rem)] flex-col border-r bg-background text-foreground shadow-2xl outline-none">
+        <DrawerBackdrop className="fixed inset-0 z-40 bg-black/40 backdrop-blur-xs transition-opacity duration-200 data-starting-style:opacity-0 data-ending-style:opacity-0" />
+        <DrawerContent className="fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(90vw,20rem)] flex-col border-r bg-background text-foreground shadow-2xl outline-none transition-transform duration-200 ease-out data-starting-style:-translate-x-full data-ending-style:-translate-x-full">
           <div className="flex h-14 shrink-0 items-center justify-between border-b pr-3 pl-5">
             <DrawerTitle className="text-base font-semibold tracking-tight">Vulnfrog Docs</DrawerTitle>
             <DrawerClose
