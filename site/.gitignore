@@ -1,0 +1,9 @@
+/node_modules
+/.astro
+/dist
+/coverage
+.DS_Store
+*.pem
+npm-debug.log*
+.env*
+*.tsbuildinfo

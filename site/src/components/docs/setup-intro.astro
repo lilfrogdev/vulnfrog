@@ -1,0 +1,135 @@
+---
+import { ArrowRight } from "lucide-react";
+import { CopyPromptButton } from "@/components/copy-prompt-button";
+import DocsCodeBlock from "@/components/docs/docs-code-block.astro";
+import { getDocMeta, setupHeadings } from "@/lib/docs";
+import { SETUP_PROMPT } from "@/lib/site";
+
+interface Props {
+  source: string;
+}
+
+const commands = Array.from(Astro.props.source.matchAll(/<code>([^<]+)<\/code>/g), (match) => match[1]);
+function command(prefix: string) {
+  const value = commands.find((text) => text.startsWith(prefix));
+  if (!value) throw new Error(`SETUP.md: missing intro command ${prefix}`);
+  return value;
+}
+
+const [agent, manual, ...headings] = setupHeadings;
+const steps = [
+  {
+    guide: "install",
+    description: "Run the installer on your Mac or Linux workstation.",
+    examples: [{ label: "macOS / Linux", code: command("curl -fsSL https://vulnfrog.com/") }],
+  },
+  {
+    guide: "deploy",
+    description: "Point your domain at the VPS, then substitute your SSH target and server URL.",
+    examples: [{ label: "Workstation", code: command("vulnfrog setup --deploy") }],
+  },
+  {
+    guide: "mcp-cli",
+    description: "Sign in at your server URL, choose your MCP client, and check the connection.",
+    examples: [{
+      label: "Workstation",
+      code: [command("vulnfrog login"), command("vulnfrog mcp-config"), command("vulnfrog doctor")].join("\n"),
+    }],
+  },
+  {
+    guide: "enrollment",
+    description: "Run the installer from your own server, then verify the host and approve its pairing code.",
+    examples: [
+      { label: "Linux host", code: command("curl -fsSL https://vulnfrog.example.com/") },
+      { label: "Workstation", code: command("vulnfrog enroll approve") },
+    ],
+  },
+];
+---
+
+<div class="setup-intro">
+  <section class="rounded-xl border border-brand/25 bg-brand/5 p-5 sm:p-6">
+    <div class="option">Option A</div>
+    <h2 id={agent.slug}>{agent.text}</h2>
+    <div class="mt-4 flex flex-wrap items-center gap-4 rounded-lg border bg-background p-4">
+      <span class="min-w-[min(100%,20rem)] flex-1 font-mono text-sm leading-relaxed">{SETUP_PROMPT}</span>
+      <CopyPromptButton client:load showLogos={false} variant="default" label="Copy prompt" />
+    </div>
+  </section>
+
+  <section class="mt-10">
+    <div class="option">Option B</div>
+    <h2 id={manual.slug}>{manual.text}</h2>
+    {steps.map(({ guide, description, examples }, index) => {
+      const page = getDocMeta(`setup/${guide}`);
+      const heading = headings[index];
+      return (
+        <div class="step">
+          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+            <h3 id={heading.slug}>
+              <span class="number">{index + 1}</span>
+              {heading.text}
+            </h3>
+            <a href={`/docs/${page.slug}`} class="inline-flex items-center gap-1 text-sm">
+              {page.title} <ArrowRight aria-hidden className="size-3.5" />
+            </a>
+          </div>
+          <p>{description}</p>
+          {examples.map(({ label, code }) => (
+            <DocsCodeBlock label={label}>
+              <pre><code>{code}</code></pre>
+            </DocsCodeBlock>
+          ))}
+        </div>
+      );
+    })}
+  </section>
+</div>
+
+<style>
+  .setup-intro {
+    margin-top: 1.75rem;
+  }
+  .option {
+    color: var(--docs-accent);
+    font: 550 0.75rem/1.4 var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .setup-intro h2 {
+    margin: 0.3rem 0 0;
+    padding: 0;
+    border: none;
+  }
+  .step {
+    margin-top: 2rem;
+  }
+  .step h3 {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    margin: 0;
+    font-size: 1.0625rem;
+  }
+  .number {
+    display: grid;
+    width: 1.625rem;
+    aspect-ratio: 1;
+    place-items: center;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+    color: var(--docs-accent);
+    font: 550 0.875rem var(--font-mono);
+  }
+  .step p {
+    margin: 0.625rem 0 0;
+    color: var(--muted-foreground);
+    font-size: 0.9375rem;
+  }
+  .step :global(.docs-code-block) {
+    margin: 0.75rem 0 0;
+  }
+  .step pre {
+    white-space: pre-wrap;
+  }
+</style>

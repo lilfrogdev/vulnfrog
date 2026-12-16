@@ -1,0 +1,57 @@
+---
+import { BookOpen, ChevronRight, Rocket } from "lucide-react";
+import { guideGroups } from "@/lib/docs";
+import { getLatestReleaseVersion } from "@/lib/github";
+import { REPO_URL } from "@/lib/site";
+
+interface Props {
+  currentSlug?: string;
+}
+
+const { currentSlug } = Astro.props;
+const activeFolder = currentSlug?.split("/")[0] ?? "setup";
+const version = await getLatestReleaseVersion();
+---
+
+<nav aria-label="Documentation" class="docs-sidebar flex min-h-full flex-col">
+  <div class="space-y-1">
+    <a href="/docs" aria-current={!currentSlug ? "page" : undefined}>
+      <BookOpen aria-hidden className="size-4" />
+      Overview
+    </a>
+    <a href="/docs/quickstart" aria-current={currentSlug === "quickstart" ? "page" : undefined}>
+      <Rocket aria-hidden className="size-4" />
+      Quickstart
+    </a>
+    <div class="mt-4 space-y-1 border-t pt-4">
+      {guideGroups.map(({ id, title, docs, icon: Icon }) => (
+        <details open={activeFolder === id} class="group">
+          <summary>
+            <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+            {title}
+            <ChevronRight aria-hidden className="ml-auto size-3.5 shrink-0 text-muted-foreground motion-safe:transition-transform group-open:rotate-90" />
+          </summary>
+          <ul class="ml-6 space-y-0.5 pt-1 pb-2">
+            {docs.map((doc) => (
+              <li>
+                <a href={`/docs/${doc.slug}`} aria-current={currentSlug === doc.slug ? "page" : undefined}>
+                  {doc.title}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+    </div>
+  </div>
+  <div class="mt-auto pt-6">
+    <a
+      href={`${REPO_URL}/releases/latest`}
+      target="_blank"
+      rel="noopener noreferrer"
+      class="docs-version"
+    >
+      {version}
+    </a>
+  </div>
+</nav>

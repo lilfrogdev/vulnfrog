@@ -1,0 +1,89 @@
+---
+import { ChevronDown, List } from "lucide-react";
+import type { SearchHeading } from "@/lib/docs";
+
+interface Props {
+  headings: SearchHeading[];
+  compact?: boolean;
+}
+
+const { headings, compact } = Astro.props;
+const Container = compact ? "details" : "aside";
+const Title = compact ? "summary" : "p";
+---
+
+<Container class:list={[
+  "docs-toc",
+  compact
+    ? "group mb-6 rounded-xl border bg-card px-4 xl:hidden"
+    : "docs-scroll sticky top-14 hidden max-h-[calc(100dvh-3.5rem)] overflow-y-auto py-10 xl:block",
+]}>
+  <Title class:list={[
+    "flex items-center gap-2 text-sm font-semibold",
+    compact && "cursor-pointer list-none py-3 [&::-webkit-details-marker]:hidden",
+  ]}>
+    <List aria-hidden className="size-4 text-muted-foreground" />
+    On this page
+    {compact && <ChevronDown aria-hidden className="ml-auto size-4 transition-transform group-open:rotate-180" />}
+  </Title>
+  <nav aria-label="On this page" class={compact ? "docs-scroll max-h-[55dvh] overflow-y-auto pb-4" : "mt-4"}>
+    <ul>
+      {headings.map(({ slug, text, depth }) => (
+        <li>
+          <a
+            href={`#${slug}`}
+            class:list={[
+              "block rounded-lg py-1.5 pr-2 text-muted-foreground transition-colors hover:text-foreground",
+              compact ? "text-sm" : "text-[13px] leading-snug",
+              depth === 3 ? "pl-6" : "pl-3",
+            ]}
+          >
+            {text}
+          </a>
+        </li>
+      ))}
+    </ul>
+  </nav>
+</Container>
+
+<script>
+  const menu = document.querySelector<HTMLDetailsElement>("details.docs-toc");
+  menu?.querySelector("nav")?.addEventListener("click", (event) => {
+    if (event.target instanceof HTMLAnchorElement) menu.open = false;
+  });
+
+  const rail = document.querySelector<HTMLElement>("aside.docs-toc");
+  if (rail) {
+    const sections = Array.from(rail.querySelectorAll<HTMLAnchorElement>("a")).flatMap((link) => {
+      const heading = document.getElementById(decodeURIComponent(link.hash.slice(1)));
+      return heading ? [{ heading, link }] : [];
+    });
+    let active: HTMLAnchorElement | undefined;
+    let pending = false;
+
+    const update = () => {
+      pending = false;
+      if (!rail.clientHeight) return;
+      const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+      const section = atEnd
+        ? sections.at(-1)
+        : sections.findLast(({ heading }) => heading.getBoundingClientRect().top <= 100) ?? sections[0];
+      if (!section || section.link === active) return;
+      active?.removeAttribute("aria-current");
+      active = section.link;
+      active.setAttribute("aria-current", "location");
+      const top = active.offsetTop;
+      if (top < rail.scrollTop || top + active.offsetHeight > rail.scrollTop + rail.clientHeight) {
+        rail.scrollTop = top - rail.clientHeight / 3;
+      }
+    };
+
+    const schedule = () => {
+      if (!pending) requestAnimationFrame(update);
+      pending = true;
+    };
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    update();
+  }
+</script>

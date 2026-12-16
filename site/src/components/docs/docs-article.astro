@@ -1,0 +1,58 @@
+---
+import ArchitectureDiagram from "@/components/docs/architecture-diagram.astro";
+import DocsCodeBlock from "@/components/docs/docs-code-block.astro";
+import SetupIntro from "@/components/docs/setup-intro.astro";
+import { formatDocHeading, setupIntroId, type DocMeta } from "@/lib/docs";
+
+interface Props {
+  page: DocMeta;
+}
+
+const { page } = Astro.props;
+let source = await Astro.slots.render("default");
+const nested = page.slug.includes("/");
+const firstTitle = source.match(/^<h2 [^>]+>(.*?)<\/h2>/)?.[1];
+const useSectionTitle = nested && (page.sections.length === 1 || firstTitle?.toLowerCase() === page.title.toLowerCase());
+if (useSectionTitle) source = source.replace("<h2 ", "<h1 ").replace("</h2>", "</h1>");
+const intro = source.indexOf(`<h2 id="${setupIntroId}">`);
+const introEnd = intro < 0 ? 0 : source.indexOf("<h2 ", intro + 1);
+const blocks = source.slice(introEnd).split(/(<pre\b[^>]*>[\s\S]*?<\/pre>|<table\b[^>]*>[\s\S]*?<\/table>)/g);
+
+function formatProse(html: string) {
+  return html
+    .replace(/(<h[2-4] id="([^"]+)">)(.*?)(<\/h[2-4]>)/gs, (_, start, id, text, end) => {
+      const anchor = `<a class="docs-heading-anchor" href="#${id}" aria-label="Link to section">#</a>`;
+      return `${start}${formatDocHeading(text)}${anchor}${end}`;
+    })
+    .replaceAll("\u2014", "–");
+}
+---
+
+<article class="docs-prose">
+  {nested && !useSectionTitle && <h1>{page.title}</h1>}
+  {intro >= 0 && (
+    <>
+      <Fragment set:html={formatProse(source.slice(0, intro))} />
+      <SetupIntro source={source.slice(intro, introEnd)} />
+    </>
+  )}
+  {blocks.map((html) => {
+    if (html.startsWith("<table")) {
+      return (
+        <div class="docs-table-wrap" tabindex="0" role="group" aria-label="Scrollable table">
+          <Fragment set:html={formatProse(html)} />
+        </div>
+      );
+    }
+    if (!html.startsWith("<pre")) return <Fragment set:html={formatProse(html)} />;
+    if (html.includes("┌─") && html.includes("vulnfrog-agent") && html.includes("vulnfrog serve")) {
+      return <ArchitectureDiagram />;
+    }
+    const language = html.match(/data-language="([^"]+)"/)?.[1] ?? "text";
+    return (
+      <DocsCodeBlock label={language}>
+        <Fragment set:html={html} />
+      </DocsCodeBlock>
+    );
+  })}
+</article>

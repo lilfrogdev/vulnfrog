@@ -1,0 +1,241 @@
+---
+import { ArrowRight } from "lucide-react";
+
+import BaseLayout from "@/layouts/BaseLayout.astro";
+import SiteHeader from "@/components/site-header.astro";
+import { HeroStage } from "@/components/hero-stage";
+import { CopyPromptButton } from "@/components/copy-prompt-button";
+import { AlertLogos, HarnessLogos } from "@/components/logos";
+import { BentoFeatures, type BentoFeature } from "@/components/ui/animated-bento-features";
+import { FaqAccordion, type FaqItem } from "@/components/ui/cue-split-panel-image-synced-faq-features";
+import { FrogFooter, type FooterColumn } from "@/components/ui/frog-footer";
+import { buttonVariants } from "@/components/ui/button";
+import { DOCS_URL, REPO_URL } from "@/lib/site";
+import { cn } from "@/lib/utils";
+
+const NAV = [
+  { id: "use-cases", label: "How it works" },
+  { id: "what-it-catches", label: "Features" },
+  { id: "faq", label: "FAQ" },
+];
+
+const CATCHES: BentoFeature[] = [
+  {
+    art: "paths",
+    title: "Doors left open",
+    body: "Connects open ports, firewall rules, and container privileges to show what an attacker can actually reach and exploit.",
+  },
+  {
+    art: "risk",
+    title: "Known bugs",
+    body: "Flags actively exploited CVEs via OSV, KEV, and EPSS, with exact fix versions.",
+  },
+  {
+    art: "tripwire",
+    title: "Tripwires",
+    body: "Plant decoy secrets. Any read alerts you and your agents.",
+  },
+  {
+    art: "crypto",
+    title: "Broken locks",
+    body: "Catches expiring certs, weak TLS ciphers, and post-quantum gaps.",
+  },
+  {
+    art: "runtime",
+    title: "Attacks in progress",
+    body: "Catches reverse shells, container escapes, crypto miners, and privilege escalations live.",
+  },
+  {
+    art: "audit",
+    title: "Audit paperwork",
+    body: "Maps your servers to NIST, FedRAMP, and STIG controls, ready to export for auditors.",
+  },
+];
+
+const FAQS: FaqItem[] = [
+  {
+    title: "Can the agent modify or touch my servers?",
+    body: "No. The Linux agent is strictly read-only: it only collects and reports posture and runtime telemetry. It takes no remote commands, opens no listening ports, and changes nothing on disk.",
+  },
+  {
+    title: "Where does my data live?",
+    body: "Entirely on your own infrastructure. Your server, your SQLite database, and your Parquet logs. There is no SaaS dependency and zero telemetry sent back to us.",
+  },
+  {
+    title: "Is every change audited?",
+    body: "Yes. Every API, CLI, and MCP write is recorded in a tamper-evident audit log capturing who made the change, how it happened, and what changed.",
+  },
+  {
+    title: "How is access controlled and secured?",
+    body: "Vulnfrog ships locked down by default with OAuth 2.1, OIDC SSO, role-based access control, least-privilege workspace scopes, and pure-Go FIPS 140-3 cryptography.",
+  },
+  {
+    title: "Why is there no web dashboard?",
+    body: "We're building for an agentic future. We believe the future of security work isn't another dashboard, it's the agent interface you already live in. And if you ever want a dashboard, every piece of data is queryable over our API, CLI, and MCP so you can build one in minutes.",
+  },
+];
+
+const FOOTER_COLUMNS: FooterColumn[] = [
+  { title: "On this page", links: NAV.map((item) => ({ label: item.label, href: `#${item.id}` })) },
+  {
+    title: "Docs",
+    links: [
+      { label: "Quickstart", href: "/docs/quickstart" },
+      { label: "Setup", href: "/docs/setup" },
+      { label: "Operations", href: "/docs/operations" },
+      { label: "Authentication", href: "/docs/authentication" },
+      { label: "All docs", href: DOCS_URL },
+    ],
+  },
+  {
+    title: "Project",
+    links: [
+      { label: "GitHub", href: REPO_URL },
+      { label: "Releases", href: `${REPO_URL}/releases` },
+      { label: "Issues", href: `${REPO_URL}/issues` },
+      { label: "Security", href: `${REPO_URL}/security` },
+      { label: "License", href: `${REPO_URL}/blob/main/LICENSE` },
+    ],
+  },
+];
+
+const useCaseTitle = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
+---
+
+<BaseLayout canonicalPath="/">
+  <SiteHeader mode="landing" />
+
+  <main class="flex-1">
+    <HeroStage client:load>
+      <Fragment slot="hero">
+        <p
+          data-enter
+          class="mx-auto mb-4 text-xs font-medium text-muted-foreground [--i:0] sm:text-sm"
+        >
+          Open source · Self-hostable · Zero telemetry
+        </p>
+        <h1 data-enter class="mx-auto max-w-4xl text-[2.125rem] leading-[1.12] font-semibold tracking-tight text-balance [--i:1] sm:text-5xl xl:text-6xl">
+          Built to catch threats. <span class="text-brand">Designed for your agents.</span>
+        </h1>
+        <p data-enter class="mx-auto mt-4 max-w-2xl text-base text-pretty text-muted-foreground [--i:2] sm:mt-5 sm:text-lg">
+          Vulnfrog turns your servers, configurations, and runtime activity into live context your AI agents can query
+          and act on. Everything you need to secure production, right where you already work.
+        </p>
+        <div data-enter class="mt-7 flex flex-wrap items-center justify-center gap-3 [--i:3]">
+          <a href={DOCS_URL} class={cn(buttonVariants(), "h-11 rounded-xl px-5 text-[15px] hover:bg-brand")}>
+            Read the docs <ArrowRight />
+          </a>
+          <CopyPromptButton client:load className="h-11 max-w-full rounded-xl px-3.5 text-sm sm:px-4 sm:text-[15px]" />
+        </div>
+      </Fragment>
+
+      <div slot="ask">
+        <h2 class={useCaseTitle}>Ask your fleet anything.</h2>
+        <p class="mt-3 text-base text-pretty text-muted-foreground sm:text-lg">
+          Type a question the way you'd ask a teammate. Your agent looks it up in Vulnfrog and answers with real facts
+          from your servers.
+        </p>
+      </div>
+
+      <div slot="askFooter" class="mt-6 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+        <span>Works with</span>
+        <HarnessLogos ringClassName="ring-muted dark:ring-[#1c1c1c]" />
+        <span>or the <code class="font-mono text-foreground">vulnfrog</code> CLI.</span>
+      </div>
+
+      <div slot="alert">
+        <h2 class={useCaseTitle}>Get woken up when it matters.</h2>
+        <p class="mt-3 text-base text-pretty text-muted-foreground sm:text-lg">
+          When Vulnfrog spots a real exposure or live attack, it wakes your agent with a 15-minute read-only pass or
+          pings your team. Quiet the rest of the time.
+        </p>
+        <p class="mt-3 text-sm text-pretty text-muted-foreground sm:text-base">
+          The responder prompt is fully customizable: triage only, apply fixes, or run any playbook you need.
+        </p>
+        <div class="mt-6 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <span>Works with</span>
+          <AlertLogos ringClassName="ring-muted dark:ring-[#1c1c1c]" />
+          <span>or use our webhook.</span>
+        </div>
+      </div>
+    </HeroStage>
+
+    <div
+      class="relative z-10 border-t border-border/70 bg-background stage:-mt-[calc(100svh-3.5rem)] stage:rounded-t-[2rem] stage:border-t stage:border-border stage:shadow-[0_-24px_60px_-28px_rgba(0,0,0,.35)] dark:stage:shadow-[0_-24px_60px_-20px_rgba(0,0,0,.8)]"
+    >
+      <BentoFeatures
+        client:visible
+        id="what-it-catches"
+        className="scroll-mt-14"
+        heading="One agent. Every signal that matters."
+        features={CATCHES}
+      />
+
+      <FaqAccordion
+        client:visible
+        id="faq"
+        className="scroll-mt-14"
+        heading="Frequently asked questions"
+        items={FAQS}
+      />
+
+      <section
+        id="get-started"
+        aria-labelledby="get-started-title"
+        class="cta-band relative isolate scroll-mt-14 px-4 py-16 text-center sm:px-6 sm:py-24"
+      >
+        <div aria-hidden="true" class="cta-grid pointer-events-none absolute inset-0 -z-10" />
+        <div class="mx-auto max-w-2xl">
+          <h2
+            id="get-started-title"
+            data-reveal
+            class="text-3xl font-semibold tracking-tight text-balance sm:text-4xl lg:text-[42px] lg:leading-[1.12]"
+          >
+            Get started today.
+          </h2>
+          <p data-reveal class="mx-auto mt-3.5 max-w-xl text-base text-pretty text-foreground/75 sm:text-lg">
+            Paste one prompt into your agent to get Vulnfrog running on your servers in minutes.
+          </p>
+          <div data-reveal class="mt-7 flex justify-center">
+            <CopyPromptButton
+              client:visible
+              logoRingClassName="ring-card"
+              className="h-11.5 max-w-full rounded-[14px] border-border bg-card px-3.5 text-sm shadow-[0_1px_2px_rgba(0,0,0,0.06),0_6px_16px_-8px_rgba(0,0,0,0.18)] hover:border-foreground/25 hover:bg-card sm:px-4 sm:text-[15px] dark:border-white/15 dark:bg-card dark:shadow-[0_1px_2px_rgba(0,0,0,0.3),0_10px_24px_-10px_rgba(0,0,0,0.65)] dark:hover:border-white/30 dark:hover:bg-card/90"
+            />
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <FrogFooter
+    client:visible
+    name="Vulnfrog"
+    tagline="Open-source server security, built for the agents you already use."
+    columns={FOOTER_COLUMNS}
+    note="© 2026 Vulnfrog · Open source under"
+    licenseLabel="Apache-2.0"
+    licenseHref={`${REPO_URL}/blob/main/LICENSE`}
+    rightNote="No cookies · Zero telemetry"
+  />
+
+  <script>
+    const io = new IntersectionObserver(
+      (entries) => {
+        let n = 0;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          if (!(el instanceof HTMLElement)) continue;
+          if (entry.boundingClientRect.bottom > 0) {
+            el.style.setProperty("--reveal-delay", `${Math.min(n++, 5) * 90}ms`);
+          }
+          el.setAttribute("data-revealed", "");
+          io.unobserve(el);
+        }
+      },
+      { rootMargin: "100000px 0px -8% 0px" },
+    );
+    document.querySelectorAll("[data-reveal]:not([data-revealed])").forEach((el) => io.observe(el));
+  </script>
+</BaseLayout>

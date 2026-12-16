@@ -1,0 +1,117 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import type { Loader, LoaderContext } from "astro/loaders";
+import { DOCS_META, OMITTED_DOC_SECTIONS, type SearchHeading } from "./docs.ts";
+import { rewriteDocsHref } from "./docs-links.ts";
+import { REPO_URL } from "./site.ts";
+
+type Rendered = Awaited<ReturnType<LoaderContext["renderMarkdown"]>>;
+interface Section {
+  html: string;
+  headings: SearchHeading[];
+}
+
+// Split after Markdown parsing so fenced examples, reference links and duplicate heading IDs stay intact.
+export function splitDoc(file: string, { html, metadata }: Rendered) {
+  const pages = DOCS_META.filter((page) => page.file === file);
+  const sections = new Map<string, Section>();
+  const [intro, ...blocks] = html.split(/(?=<h2\b)/);
+  const preamble: Section = { html: intro, headings: [] };
+  let section = preamble;
+  for (const heading of metadata?.headings ?? []) {
+    if (heading.depth === 2) {
+      const block = blocks.shift();
+      if (!block?.startsWith(`<h2 id="${heading.slug}">`)) {
+        throw new Error(`${file}: cannot locate section ${heading.slug}`);
+      }
+      section = { html: block, headings: [] };
+      sections.set(heading.slug, section);
+    }
+    section.headings.push(heading);
+  }
+  sections.delete("contents");
+  for (const omitted of OMITTED_DOC_SECTIONS[file] ?? []) {
+    sections.delete(omitted);
+  }
+  const stripVersionTag = (markup: string) =>
+    markup.replace(/(<h[23]\b[^>]*>[^<]*?)\s*\(v\d+\.\d+(?:\.\d+)?\)(<\/h[23]>)/gi, "$1$2");
+  const entries = pages.map(({ slug, sections: ids }, index) => {
+    const parts = index === 0 ? [preamble] : [];
+    for (const id of ids.length ? ids : [...sections.keys()]) {
+      const part = sections.get(id);
+      if (!part) throw new Error(`${file}: missing or repeated section ${id}`);
+      parts.push(part);
+      sections.delete(id);
+    }
+    return {
+      id: slug,
+      html: stripVersionTag(parts.map((part) => part.html).join("\n")),
+      headings: parts.flatMap((part) => part.headings),
+    };
+  });
+  if (sections.size || blocks.length) {
+    throw new Error(`${file}: unmapped sections: ${[...sections.keys()].join(", ")}`);
+  }
+  return entries;
+}
+
+type Page = ReturnType<typeof splitDoc>[number];
+
+export function linkDocPages(pages: Page[]) {
+  const repoDocs = `${REPO_URL}/blob/main/docs/`;
+  const routes = new Map<string, string>();
+  for (const { id, headings } of pages) {
+    const [guide] = id.split("/");
+    for (const { slug } of headings) {
+      routes.set(`${guide}#${slug}`, id);
+      routes.set(`${id}#${slug}`, id);
+    }
+  }
+  return pages.map(({ id, html, headings }) => ({
+    id,
+    headings,
+    html: html.replace(/(<a\b[^>]*?\shref=")([^"]+)"/g, (_, start: string, href: string) => {
+      const url = rewriteDocsHref(href.startsWith(repoDocs) ? href.slice(repoDocs.length) : href);
+      const target = /^(?:\/docs\/([^?#]+))?(\?[^#]*)?#(.+)$/.exec(url);
+      if (!target) return `${start}${url}"`;
+      const [, guide = id.split("/")[0], query = "", anchor] = target;
+      const route = routes.get(`${guide}#${decodeURIComponent(anchor)}`);
+      if (!route) {
+        const meta = DOCS_META.find((d) => d.slug === guide || d.slug.startsWith(`${guide}/`));
+        const omitted = meta ? OMITTED_DOC_SECTIONS[meta.file] ?? [] : [];
+        if (meta && omitted.includes(decodeURIComponent(anchor))) {
+          return `${start}${REPO_URL}/blob/main/docs/${meta.file}#${anchor}"`;
+        }
+        throw new Error(`Unknown docs anchor from ${id}: ${href}`);
+      }
+      return `${start}/docs/${route}${query}#${anchor}"`;
+    }),
+  }));
+}
+
+export const docsLoader: Loader = {
+  name: "vulnfrog-docs",
+  async load({ config, store, renderMarkdown, watcher }) {
+    const files = [...new Set(DOCS_META.map((page) => page.file))];
+    const base = new URL("../docs/", config.root);
+    const paths = files.map((file) => fileURLToPath(new URL(file, base)));
+    async function sync() {
+      const pages: Page[] = [];
+      for (const file of files) {
+        const fileURL = new URL(file, base);
+        const rendered = await renderMarkdown(await readFile(fileURL, "utf8"), { fileURL });
+        pages.push(...splitDoc(file, rendered));
+      }
+      const linked = linkDocPages(pages);
+      store.clear();
+      for (const { id, html, headings } of linked) {
+        store.set({ id, data: {}, rendered: { html, metadata: { headings } } });
+      }
+    }
+    await sync();
+    watcher?.add(paths);
+    watcher?.on("change", (path) => {
+      if (paths.includes(path)) return sync();
+    });
+  },
+};

@@ -1,0 +1,108 @@
+---
+import { DocsSearch } from "@/components/docs/docs-search";
+import { GitHubMark } from "@/components/logos";
+import { MobileNav, type NavItem } from "@/components/mobile-nav";
+import type { SearchDocItem } from "@/lib/docs";
+import { getGitHubStars } from "@/lib/github";
+import { DOCS_URL, REPO_URL } from "@/lib/site";
+
+interface Props {
+  mode?: "landing" | "docs";
+  searchItems?: SearchDocItem[];
+}
+
+const { mode = "landing", searchItems } = Astro.props;
+
+const NAV_LANDING: NavItem[] = [
+  { label: "How it works", href: "#use-cases" },
+  { label: "Features", href: "#what-it-catches" },
+  { label: "FAQ", href: "#faq" },
+];
+
+const stars = await getGitHubStars();
+---
+
+<header
+  data-enter={mode === "landing" ? "" : undefined}
+  class:list={[
+    "sticky top-0 z-20 h-14 border-b bg-background/80 backdrop-blur",
+    mode === "landing" && "[--enter-blur:0px] [--enter-y:-12px]",
+  ]}
+>
+  <nav class:list={[
+    "mx-auto flex h-full items-center justify-between gap-3 px-4 sm:px-6",
+    mode === "docs" ? "max-w-[86rem]" : "max-w-6xl",
+  ]}>
+    {mode === "docs" && <slot name="docs-menu" />}
+    <a href="/" class="flex shrink-0 items-center gap-2 font-semibold">
+      <img
+        src="/vulnfrog-mark.png"
+        alt=""
+        width="28"
+        height="28"
+        decoding="async"
+        fetchpriority="high"
+      />
+      Vulnfrog
+    </a>
+
+    {mode === "docs" ? (
+      <div class="mr-auto flex items-center gap-3 text-sm">
+        <span aria-hidden="true" class="text-lg font-light text-muted-foreground/60">/</span>
+        <a href={DOCS_URL} class="font-medium transition-colors hover:text-brand">Docs</a>
+      </div>
+    ) : (
+      <ul class="hidden items-center text-sm lg:flex">
+        {NAV_LANDING.map((item) => (
+          <li>
+            <a
+              href={item.href}
+              class="rounded-md px-3 py-1.5 text-muted-foreground whitespace-nowrap transition-colors hover:text-foreground"
+            >
+              {item.label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    )}
+
+    <div class="flex shrink-0 items-center gap-1 text-sm">
+      {mode === "docs" && searchItems && (
+        <DocsSearch client:load items={searchItems} />
+      )}
+      {
+        mode === "landing" && (
+          <a
+            href={DOCS_URL}
+            class="hidden rounded-md px-3 py-1.5 text-muted-foreground whitespace-nowrap transition-colors hover:text-foreground sm:block"
+          >
+            Docs
+          </a>
+        )
+      }
+      <a
+        href={REPO_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={stars ? `Vulnfrog on GitHub (${stars} ${stars === "1" ? "star" : "stars"})` : "Vulnfrog on GitHub"}
+        class:list={[
+          "ms-1 items-center gap-1.5 rounded-md py-1.5 text-sm font-medium whitespace-nowrap text-muted-foreground tabular-nums transition-colors hover:text-foreground",
+          mode === "docs" ? "inline-flex px-1 sm:px-2.5" : "hidden px-2.5 sm:inline-flex",
+        ]}
+      >
+        <GitHubMark className="size-4.5 text-foreground" />
+        <span class="hidden sm:inline">{stars ? `${stars} ${stars === "1" ? "star" : "stars"}` : "GitHub"}</span>
+      </a>
+      {mode === "landing" && (
+        <MobileNav
+          client:load
+          items={NAV_LANDING}
+          showDocsCta
+          docsHref={DOCS_URL}
+          repoUrl={REPO_URL}
+          stars={stars}
+        />
+      )}
+    </div>
+  </nav>
+</header>

@@ -1,0 +1,49 @@
+---
+import { getCollection, render, type CollectionEntry } from "astro:content";
+
+import DocsArticle from "@/components/docs/docs-article.astro";
+import DocsLayout from "@/layouts/DocsLayout.astro";
+import { getDocMeta, getDocEditUrl, getDocHeadings } from "@/lib/docs";
+import { getDocsSearchIndex } from "@/lib/docs-search-index";
+
+export async function getStaticPaths() {
+  const entries = await getCollection("docs");
+  return entries.map((entry) => ({
+    params: { slug: entry.id },
+    props: { entry },
+  }));
+}
+
+interface Props {
+  entry: CollectionEntry<"docs">;
+}
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const searchItems = await getDocsSearchIndex();
+const meta = getDocMeta(entry.id);
+const movedSections = searchItems
+  .filter((item) => item.slug.startsWith(`${entry.id}/`))
+  .flatMap((item) => item.headings.map(({ slug }) => [slug, item.href]));
+---
+
+<DocsLayout
+  title={meta.title}
+  description={meta.description}
+  canonicalPath={`/docs/${entry.id}`}
+  currentSlug={entry.id}
+  currentGroup={meta.group}
+  editUrl={getDocEditUrl(meta.file)}
+  headings={getDocHeadings(headings)}
+  searchItems={searchItems}
+>
+  {movedSections.length > 0 && (
+    <script define:vars={{ movedSections }}>
+      const destination = new Map(movedSections).get(location.hash.slice(1));
+      if (destination) location.replace(destination + location.search + location.hash);
+    </script>
+  )}
+  <DocsArticle page={meta}>
+    <Content />
+  </DocsArticle>
+</DocsLayout>

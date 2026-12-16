@@ -1,0 +1,116 @@
+:root {
+  --docs-accent: color-mix(in srgb, var(--brand) 72%, var(--foreground));
+}
+
+.docs-skip:focus {
+  position: fixed;
+  z-index: 40;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: var(--radius);
+  background: var(--popover);
+}
+
+.docs-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.docs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.docs-sidebar summary::-webkit-details-marker {
+  display: none;
+}
+
+.docs-sidebar :is(a, summary) {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.55rem;
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  transition: color 160ms ease, background-color 160ms ease;
+}
+
+.docs-sidebar summary {
+  color: var(--foreground);
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  letter-spacing: -0.01em;
+}
+
+.docs-sidebar :is(a, summary):hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.docs-sidebar a.docs-version {
+  display: inline-flex;
+  width: auto;
+  min-height: 0;
+  padding: 0.25rem 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  opacity: 0.72;
+}
+
+.docs-sidebar a.docs-version:hover {
+  background: transparent;
+  color: var(--foreground);
+  opacity: 1;
+}
+
+.docs-sidebar a[aria-current],
+.docs-toc a[aria-current] {
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+  color: var(--docs-accent);
+  font-weight: 500;
+}
+
+@media (prefers-color-scheme: dark) {
+  .docs-sidebar a[aria-current],
+  .docs-toc a[aria-current] {
+    background: color-mix(in srgb, var(--brand) 15%, transparent);
+  }
+}
+
+@media (width < 64rem) {
+  .docs-sidebar :is(a, summary) {
+    min-height: 2.75rem;
+    font-size: 0.9375rem;
+  }
+}
+
+.docs-prose pre,
+.docs-prose .docs-table-wrap {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--foreground) 20%, transparent) transparent;
+}
+
+.docs-toc {
+  overflow-wrap: anywhere;
+}
+
+.docs-prose h1[id] {
+  scroll-margin-top: 5rem;
+}
+
+aside.docs-toc {
+  padding-right: 0.5rem;
+}
+
+.docs-card {
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.docs-card:is(:hover, :focus-visible) {
+  border-color: color-mix(in srgb, var(--brand) 56%, var(--border));
+  box-shadow: 0 4px 14px -8px color-mix(in srgb, var(--brand) 28%, transparent);
+}

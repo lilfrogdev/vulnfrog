@@ -1,0 +1,128 @@
+---
+import { ArrowLeft, ArrowRight, ChevronRight, SquarePen } from "lucide-react";
+
+import { DocsMobileSidebar } from "@/components/docs/docs-mobile-sidebar";
+import DocsSidebar from "@/components/docs/docs-sidebar.astro";
+import DocsToc from "@/components/docs/docs-toc.astro";
+import SiteHeader from "@/components/site-header.astro";
+import BaseLayout from "@/layouts/BaseLayout.astro";
+import { getDocNeighbors, type SearchDocItem, type SearchHeading } from "@/lib/docs";
+import { REPO_URL } from "@/lib/site";
+import "@/styles/docs.css";
+
+interface Props {
+  title: string;
+  description: string;
+  canonicalPath: string;
+  currentSlug?: string;
+  currentGroup?: string;
+  editUrl?: string;
+  headings?: SearchHeading[];
+  searchItems: SearchDocItem[];
+}
+
+const {
+  title,
+  description,
+  canonicalPath,
+  currentSlug,
+  currentGroup,
+  editUrl,
+  headings = [],
+  searchItems,
+} = Astro.props;
+const { prev, next } = getDocNeighbors(currentSlug ?? "");
+---
+
+<BaseLayout title={`${currentGroup ? `${currentGroup}: ` : ""}${title} | Vulnfrog Docs`} description={description} canonicalPath={canonicalPath}>
+  <a class="docs-skip sr-only focus:not-sr-only" href="#docs-main">Skip to content</a>
+  <SiteHeader mode="docs" searchItems={searchItems}>
+    <DocsMobileSidebar slot="docs-menu" client:load>
+      <DocsSidebar currentSlug={currentSlug} />
+    </DocsMobileSidebar>
+  </SiteHeader>
+
+  <div
+    class:list={[
+      "mx-auto grid w-full max-w-[86rem] flex-1 grid-cols-1 items-start gap-x-8 px-4 sm:px-6 lg:grid-cols-[16.5rem_minmax(0,1fr)] xl:gap-x-10",
+      headings.length > 0 && "xl:grid-cols-[16.5rem_minmax(0,1fr)_14rem]",
+    ]}
+  >
+    <aside class="docs-scroll sticky top-14 hidden h-[calc(100vh-3.5rem)] overflow-y-auto overscroll-contain border-r py-8 pr-4 lg:block">
+      <DocsSidebar currentSlug={currentSlug} />
+    </aside>
+
+    <main id="docs-main" class:list={[
+      "mx-auto w-full min-w-0 pt-7 pb-16 lg:pt-10",
+      currentSlug ? "max-w-[46rem]" : "max-w-5xl",
+    ]}>
+      {currentSlug && (
+        <nav aria-label="Breadcrumb" class="mb-5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm text-muted-foreground">
+          <a href="/docs" class="transition-colors hover:text-foreground">Docs</a>
+          {currentGroup && (
+            <span class="inline-flex items-center gap-1.5">
+              <ChevronRight aria-hidden className="size-3.5" />
+              <a href={`/docs/${currentSlug.split("/")[0]}`} class="transition-colors hover:text-foreground">{currentGroup}</a>
+            </span>
+          )}
+          <span aria-current="page" class="inline-flex items-center gap-1.5 text-foreground">
+            <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+            {title}
+          </span>
+        </nav>
+      )}
+
+      {headings.length > 0 && <DocsToc headings={headings} compact />}
+      <slot />
+
+      {(editUrl || prev || next) && (
+        <footer class="mt-12 border-t pt-5">
+          {editUrl && (
+            <a
+              href={editUrl}
+              target="_blank"
+              rel="noreferrer"
+              class="inline-flex items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <SquarePen aria-hidden className="size-4" />
+              Edit this page on GitHub
+            </a>
+          )}
+          {(prev || next) && (
+            <nav aria-label="Docs pagination" class="mt-6 grid gap-3 sm:grid-cols-2">
+              {prev && (
+                <a href={prev.slug ? `/docs/${prev.slug}` : "/docs"} rel="prev" class="docs-card group rounded-xl border bg-card p-4">
+                  <span class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <ArrowLeft aria-hidden className="size-3.5 transition-transform motion-safe:group-hover:-translate-x-1" />
+                    Previous
+                  </span>
+                  <span class="mt-1 block text-sm font-semibold">{prev.title}</span>
+                </a>
+              )}
+              {next && (
+                <a href={`/docs/${next.slug}`} rel="next" class="docs-card group rounded-xl border bg-card p-4 text-right sm:col-start-2">
+                  <span class="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                    Next
+                    <ArrowRight aria-hidden className="size-3.5 transition-transform motion-safe:group-hover:translate-x-1" />
+                  </span>
+                  <span class="mt-1 block text-sm font-semibold">{next.title}</span>
+                </a>
+              )}
+            </nav>
+          )}
+        </footer>
+      )}
+      <div class="mt-16 flex flex-wrap items-center justify-between gap-4 border-t pt-6 text-sm text-muted-foreground">
+        <a href="/docs" class="font-medium transition-colors hover:text-foreground">Vulnfrog Docs</a>
+        <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
+          <a href="/" class="transition-colors hover:text-foreground">Home</a>
+          <a href={REPO_URL} target="_blank" rel="noopener noreferrer" class="transition-colors hover:text-foreground">GitHub</a>
+          <a href={`${REPO_URL}/releases`} target="_blank" rel="noopener noreferrer" class="transition-colors hover:text-foreground">Releases</a>
+          <a href={`${REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noopener noreferrer" class="transition-colors hover:text-foreground">License</a>
+        </nav>
+      </div>
+    </main>
+
+    {headings.length > 0 && <DocsToc headings={headings} />}
+  </div>
+</BaseLayout>

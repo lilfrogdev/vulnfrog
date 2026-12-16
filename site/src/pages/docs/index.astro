@@ -1,0 +1,71 @@
+---
+import { ArrowRight, ChevronRight } from "lucide-react";
+
+import { CopyPromptButton } from "@/components/copy-prompt-button";
+import ArchitectureDiagram from "@/components/docs/architecture-diagram.astro";
+import { buttonVariants } from "@/components/ui/button";
+import DocsLayout from "@/layouts/DocsLayout.astro";
+import { guideGroups } from "@/lib/docs";
+import { getDocsSearchIndex } from "@/lib/docs-search-index";
+import { cn } from "@/lib/utils";
+
+const intro = "Connect your Linux servers, detect threats, and investigate with AI agents.";
+---
+
+<DocsLayout
+  title="Overview"
+  description={intro}
+  canonicalPath="/docs"
+  searchItems={await getDocsSearchIndex()}
+>
+  <div class="@container">
+    <div class="mb-7 flex flex-col gap-5 @min-[57rem]:flex-row @min-[57rem]:items-center @min-[57rem]:justify-between">
+      <div>
+        <h1 class="text-[2rem] leading-tight font-semibold tracking-[-0.035em] sm:text-[2.5rem]">
+          Vulnfrog Docs
+        </h1>
+        <p class="mt-2 text-base leading-relaxed text-pretty text-muted-foreground">{intro}</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5">
+        <a href="/docs/quickstart" class={cn(buttonVariants(), "h-10 gap-2 px-4 hover:bg-primary/90")}>
+          Quickstart <ArrowRight aria-hidden className="size-4" />
+        </a>
+        <CopyPromptButton client:load label="Copy prompt" showLogos={false} className="h-10 px-4" />
+      </div>
+    </div>
+
+    <ArchitectureDiagram />
+
+    <h2 class="mt-10 mb-4 text-2xl font-semibold tracking-tight">Guides</h2>
+    <div class="grid gap-4 @min-[40rem]:grid-cols-2">
+      {guideGroups.map(({ title, id, description, icon: Icon, docs }) => (
+        <section aria-labelledby={id} class="rounded-xl border bg-card p-5 last:col-span-full">
+          <h3 id={id} class="flex scroll-mt-20 items-center gap-2.5 text-lg font-semibold tracking-tight">
+            <Icon aria-hidden className="size-5 text-[var(--docs-accent)]" strokeWidth={1.75} />
+            {title}
+          </h3>
+          <p class="mt-1.5 text-sm text-pretty text-muted-foreground">{description}</p>
+          <ul class:list={[
+            "mt-4 border-t pt-2",
+            id === "security-audit" && "@min-[47rem]:grid @min-[47rem]:grid-cols-3 @min-[47rem]:gap-x-6",
+          ]}>
+            {docs.map((page) => (
+              <li>
+                <a
+                  href={`/docs/${page.slug}`}
+                  class="group -mx-2 flex items-center justify-between gap-2 rounded-lg px-2 py-2 text-sm font-medium transition-colors hover:bg-brand/5 hover:text-[var(--docs-accent)]"
+                >
+                  {page.title}
+                  <ChevronRight
+                    aria-hidden
+                    className="size-3.5 shrink-0 text-muted-foreground transition-[translate,color] group-hover:text-brand motion-safe:group-hover:translate-x-0.5"
+                  />
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  </div>
+</DocsLayout>
