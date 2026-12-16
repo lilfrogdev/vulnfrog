@@ -1,16 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { formatStarCount } from "./stars";
 
 let cachedStars: Promise<string | null> | undefined;
 let cachedReleaseVersion: Promise<string> | undefined;
 
-export function formatStarCount(count: number): string {
-  if (count >= 100_000) return `${Math.floor(count / 1000)}k`;
-  if (count >= 1000) {
-    const k = Math.floor(count / 100) / 10;
-    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
-  }
-  return String(count);
-}
+export { formatStarCount };
 
 export function getGitHubStars(): Promise<string | null> {
   if (!cachedStars) {

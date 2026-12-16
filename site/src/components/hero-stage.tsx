@@ -74,6 +74,13 @@ export function HeroStage({
     if (!staged) return;
     const trackEl = track.current;
     const stageEl = stageBox.current;
+    const animatedEls = [
+      backdropRef.current,
+      askSlotRef.current,
+      alertSlotRef.current,
+      chatWrapRef.current,
+      phoneWrapRef.current,
+    ];
     if (!trackEl || !stageEl) return;
 
     const metrics = {
@@ -192,6 +199,12 @@ export function HeroStage({
       window.removeEventListener("resize", measure);
       ro.disconnect();
       if (raf) window.cancelAnimationFrame(raf);
+      for (const el of animatedEls) {
+        if (!el) continue;
+        el.style.opacity = "";
+        el.style.transform = "";
+        el.style.pointerEvents = "";
+      }
     };
   }, [staged, reduced]);
 
@@ -248,8 +261,7 @@ export function HeroStage({
                   className="min-w-0 lg:col-span-2 stage:pointer-events-none stage:absolute stage:inset-y-0 stage:left-0 stage:flex stage:w-[37%] stage:items-center stage:opacity-0 stage:will-change-[transform,opacity]"
                 >
                   <div
-                    data-reveal
-                    className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-6 [--enter-x:-48px] [--enter-y:0px] lg:max-w-none lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-x-10 lg:gap-y-0 stage:mx-0 stage:block stage:max-w-none"
+                    className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-6 lg:max-w-none lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-x-10 lg:gap-y-0 stage:mx-0 stage:block stage:max-w-none"
                   >
                     <div className="min-w-0 lg:col-start-1 lg:row-start-1 lg:self-end">
                       {ask}
@@ -301,15 +313,14 @@ export function HeroStage({
                   ref={alertSlotRef}
                   className="lg:col-start-2 lg:row-start-2 lg:self-center stage:pointer-events-none stage:absolute stage:inset-y-0 stage:right-0 stage:flex stage:w-[44%] stage:items-center stage:opacity-0 stage:will-change-[transform,opacity]"
                 >
-                  <div data-reveal className="mx-auto w-full max-w-2xl [--enter-x:48px] [--enter-y:0px] lg:mx-0 lg:max-w-none">
+                  <div className="mx-auto w-full max-w-2xl lg:mx-0 lg:max-w-none">
                     {alert}
                   </div>
                 </div>
 
                 <div
                   ref={flowPhone}
-                  data-reveal
-                  className="flex min-w-0 justify-center [--enter-y:48px] lg:col-start-1 lg:row-start-2 stage:hidden"
+                  className="flex min-w-0 justify-center lg:col-start-1 lg:row-start-2 stage:hidden"
                 >
                   <AlertPhone play={flowPhoneSeen} />
                 </div>

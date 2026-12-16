@@ -84,6 +84,7 @@ const stars = await getGitHubStars();
         href={REPO_URL}
         target="_blank"
         rel="noopener noreferrer"
+        data-gh-stars-link
         aria-label={stars ? `Vulnfrog on GitHub (${stars} ${stars === "1" ? "star" : "stars"})` : "Vulnfrog on GitHub"}
         class:list={[
           "ms-1 items-center gap-1.5 rounded-md py-1.5 text-sm font-medium whitespace-nowrap text-muted-foreground tabular-nums transition-colors hover:text-foreground",
@@ -91,7 +92,7 @@ const stars = await getGitHubStars();
         ]}
       >
         <GitHubMark className="size-4.5 text-foreground" />
-        <span class="hidden sm:inline">{stars ? `${stars} ${stars === "1" ? "star" : "stars"}` : "GitHub"}</span>
+        <span data-gh-stars-label class="hidden sm:inline">{stars ? `${stars} ${stars === "1" ? "star" : "stars"}` : "GitHub"}</span>
       </a>
       {mode === "landing" && (
         <MobileNav
@@ -106,3 +107,18 @@ const stars = await getGitHubStars();
     </div>
   </nav>
 </header>
+
+<script>
+  import { fetchLiveGitHubStars, formatStarLabel } from "@/lib/stars";
+
+  void fetchLiveGitHubStars().then((stars) => {
+    if (!stars) return;
+    const label = formatStarLabel(stars);
+    document.querySelectorAll("[data-gh-stars-label]").forEach((el) => {
+      el.textContent = label;
+    });
+    document.querySelectorAll("[data-gh-stars-link]").forEach((el) => {
+      el.setAttribute("aria-label", `Vulnfrog on GitHub (${label})`);
+    });
+  });
+</script>
