@@ -268,3 +268,62 @@ func TestDefaultDenyCatchAllAllowTriggersDefaultAllow(t *testing.T) {
 	reversedResult := fwTestAnalyze(t, reversed, fwTestPorts())
 	assertNoRule(t, reversedResult.Findings, RuleFirewallDefaultAllow)
 }
+
+func TestNftTableFamilyScopedEvaluation(t *testing.T) {
+	posture := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		drop
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 22 accept
+	}
+}
+`)
+	idx := newFirewallIndex(posture)
+	cases := []struct {
+		name   string
+		socket models.ListeningSocket
+		want   string
+	}{
+		{name: "ipv4 port 22 blocked by table ip drop", socket: models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Public: true}, want: FirewallStatusBlocked},
+		{name: "ipv6 port 22 exposed by table ip6 allow", socket: models.ListeningSocket{Protocol: "tcp", BindAddress: "2001:db8::1", Port: 22, Public: true}, want: FirewallStatusExposed},
+		{name: "dual-stack port 22 exposed via ipv6", socket: models.ListeningSocket{Protocol: "tcp", BindAddress: "::", Port: 22, Public: true}, want: FirewallStatusExposed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := idx.status(tc.socket); got != tc.want {
+				t.Errorf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if !idx.effectiveDefaultAllow() {
+		t.Fatalf("effectiveDefaultAllow = false, want true because table ip6 defaults to accept")
+	}
+
+	ipv4OnlyDrop := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		drop
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+	}
+}
+`)
+	v4Idx := newFirewallIndex(ipv4OnlyDrop)
+	if got := v4Idx.status(models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true}); got != FirewallStatusBlocked {
+		t.Errorf("ipv4 port 5432 = %q, want blocked", got)
+	}
+	if got := v4Idx.status(models.ListeningSocket{Protocol: "tcp", BindAddress: "::", Port: 5432, Public: true}); got != FirewallStatusExposed {
+		t.Errorf("dual-stack port 5432 = %q, want exposed via open ip6", got)
+	}
+	if !v4Idx.effectiveDefaultAllow() {
+		t.Fatalf("effectiveDefaultAllow = false for ipv4-only drop + open ipv6, want true")
+	}
+}

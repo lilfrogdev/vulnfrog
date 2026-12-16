@@ -145,6 +145,12 @@ func looksLikeIPv4(value string) bool {
 }
 
 func ruleAddressFamily(rule models.FirewallRule) string {
+	switch strings.ToLower(strings.TrimSpace(rule.Family)) {
+	case "v4", "ipv4", "ip":
+		return "v4"
+	case "v6", "ipv6", "ip6":
+		return "v6"
+	}
 	raw := strings.TrimSpace(rule.Raw)
 	lower := strings.ToLower(raw)
 	if strings.Contains(rule.Raw, "(v6)") || strings.HasPrefix(lower, "ip6 ") || strings.Contains(lower, " ip6 ") || strings.Contains(rule.From, ":") {
@@ -237,16 +243,32 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 	return idx
 }
 
-func (idx firewallIndex) effectiveDefaultAllow() bool {
-	if idx.inactive {
-		return false
-	}
+func (idx firewallIndex) familyDefaultAllow(family string) bool {
 	for _, r := range idx.rules {
-		if r.protocol == "" && r.wildcard && r.openAll && r.family == "" {
+		if r.protocol != "" || !r.wildcard || !r.openAll {
+			continue
+		}
+		if family == "" {
+			if r.family == "" {
+				return r.allow
+			}
+			continue
+		}
+		if r.family == "" || r.family == family {
 			return r.allow
 		}
 	}
 	return idx.defaultAllow
+}
+
+func (idx firewallIndex) effectiveDefaultAllow() bool {
+	if idx.inactive {
+		return false
+	}
+	if idx.hasV4 || idx.hasV6 {
+		return idx.familyDefaultAllow("v4") || idx.familyDefaultAllow("v6")
+	}
+	return idx.familyDefaultAllow("")
 }
 
 func ruleFromOpenAll(from string) bool {
@@ -284,7 +306,7 @@ func (idx firewallIndex) status(socket models.ListeningSocket) string {
 	if bind != "" && !strings.Contains(bind, ":") {
 		return idx.evaluate(socket, "v4")
 	}
-	if idx.hasV4 && idx.hasV6 {
+	if idx.hasV4 || idx.hasV6 {
 		v4 := idx.evaluate(socket, "v4")
 		v6 := idx.evaluate(socket, "v6")
 		if firewallStatusRank(v6) > firewallStatusRank(v4) {

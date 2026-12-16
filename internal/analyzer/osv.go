@@ -383,42 +383,31 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 			continue
 		}
 		for queryIdx, query := range chunk.queries {
-			type assembledVuln struct {
-				vuln    Vulnerability
-				minimal bool
-			}
-			assembled := make([]assembledVuln, 0)
-			inspectedDetailed := 0
-			matchedDetailed := 0
+			vulns := make([]Vulnerability, 0)
+			failedDetail := false
 			if queryIdx < len(chunk.vulns) {
 				for _, v := range chunk.vulns[queryIdx] {
 					if osvMinimal(v) {
 						if detail, ok := details[v.ID]; ok {
 							v = mergeOSVVuln(detail, v)
+						} else if _, attempted := detailSeen[v.ID]; attempted {
+							failedDetail = true
 						}
 					}
 					if len(v.Affected) > 0 {
-						inspectedDetailed++
 						matched, fixed := matchOSVVuln(v, query.pkg, query.ecosystem)
 						if !matched {
 							continue
 						}
-						matchedDetailed++
-						assembled = append(assembled, assembledVuln{vuln: vulnerabilityFromOSV(v, fixed)})
+						vulns = append(vulns, vulnerabilityFromOSV(v, fixed))
 						continue
 					}
-					assembled = append(assembled, assembledVuln{vuln: vulnerabilityFromOSV(v, ""), minimal: osvMinimal(v)})
+					vulns = append(vulns, vulnerabilityFromOSV(v, ""))
 				}
 			}
-			dropMinimal := inspectedDetailed > 0 && matchedDetailed == 0
-			vulns := make([]Vulnerability, 0, len(assembled))
-			for _, entry := range assembled {
-				if dropMinimal && entry.minimal {
-					continue
-				}
-				vulns = append(vulns, entry.vuln)
+			if !failedDetail {
+				updates = append(updates, ttlEntry[[]Vulnerability]{c.cacheKey(query.ecosystem, query.pkg), cloneVulnerabilities(vulns), now.Add(osvCacheTTL)})
 			}
-			updates = append(updates, ttlEntry[[]Vulnerability]{c.cacheKey(query.ecosystem, query.pkg), cloneVulnerabilities(vulns), now.Add(osvCacheTTL)})
 			if len(vulns) > 0 {
 				out[pkgKey(query.pkg)] = mergeVulnerabilities(out[pkgKey(query.pkg)], vulns)
 			}
@@ -1176,67 +1165,6 @@ func osvAffectedIntervals(affected osvAffected) []osvVersionInterval {
 	return intervals
 }
 
-func packageVersionSeries(version string) (epochNum, major, minor int, ok bool) {
-	parsed := parsePackageVersion(version)
-	epochNum, err := strconv.Atoi(parsed.epoch)
-	if err != nil {
-		epochNum = 0
-	}
-	parseLeadInt := func(s string) (int, bool) {
-		i := 0
-		for i < len(s) && isASCIIDigit(s[i]) {
-			i++
-		}
-		if i == 0 {
-			return 0, false
-		}
-		n, err := strconv.Atoi(s[:i])
-		if err != nil {
-			return 0, false
-		}
-		return n, true
-	}
-	segments := strings.Split(parsed.upstream, ".")
-	major, ok = parseLeadInt(segments[0])
-	if !ok {
-		return 0, 0, 0, false
-	}
-	if len(segments) > 1 {
-		minor, _ = parseLeadInt(segments[1])
-	}
-	return epochNum, major, minor, true
-}
-
-func outsideVersionsSeries(installed string, versions []string) bool {
-	instEpoch, instMajor, instMinor, ok := packageVersionSeries(installed)
-	if !ok {
-		return false
-	}
-	maxEpoch, maxMajor, maxMinor := 0, 0, 0
-	found := false
-	for _, candidate := range versions {
-		epoch, major, minor, ok := packageVersionSeries(candidate)
-		if !ok {
-			continue
-		}
-		if !found || epoch > maxEpoch ||
-			(epoch == maxEpoch && (major > maxMajor || (major == maxMajor && minor > maxMinor))) {
-			found = true
-			maxEpoch, maxMajor, maxMinor = epoch, major, minor
-		}
-	}
-	if !found {
-		return false
-	}
-	if instEpoch > maxEpoch {
-		return true
-	}
-	if instEpoch < maxEpoch {
-		return false
-	}
-	return instMajor > maxMajor || (instMajor == maxMajor && instMinor > maxMinor)
-}
-
 func affectedMatchesVersion(affected osvAffected, installed string) (bool, string) {
 	installed = strings.TrimSpace(installed)
 	if installed == "" {
@@ -1262,11 +1190,6 @@ func affectedMatchesVersion(affected osvAffected, installed string) (bool, strin
 				continue
 			}
 			if interval.lastAffected != "" && comparePackageVersion(installed, interval.lastAffected) > 0 {
-				continue
-			}
-			if interval.fixed == "" && interval.lastAffected == "" &&
-				len(affected.Versions) > 0 && !inVersionsList &&
-				outsideVersionsSeries(installed, affected.Versions) {
 				continue
 			}
 			matched = true

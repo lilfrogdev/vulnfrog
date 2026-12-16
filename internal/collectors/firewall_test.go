@@ -283,3 +283,37 @@ func TestIPTablesPortfulGuards(t *testing.T) {
 		t.Errorf("comment rule = %+v", posture.Rules[1])
 	}
 }
+
+func TestParseNftRulesetPreservesTableFamily(t *testing.T) {
+	posture := ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		drop
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 22 accept
+	}
+}
+table inet global {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 443 accept
+	}
+}
+`)
+	if len(posture.Rules) != 3 {
+		t.Fatalf("rules = %d, want 3: %+v", len(posture.Rules), posture.Rules)
+	}
+	if posture.Rules[0].Family != "v4" || posture.Rules[0].Action != "DROP" {
+		t.Errorf("rule[0] = %+v, want v4 DROP", posture.Rules[0])
+	}
+	if posture.Rules[1].Family != "v6" || posture.Rules[1].Port != "22" {
+		t.Errorf("rule[1] = %+v, want v6 port 22", posture.Rules[1])
+	}
+	if posture.Rules[2].Family != "" || posture.Rules[2].Port != "443" {
+		t.Errorf("rule[2] = %+v, want dual-stack port 443", posture.Rules[2])
+	}
+}

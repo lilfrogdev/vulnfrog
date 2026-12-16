@@ -138,6 +138,46 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 	return firewall
 }
 
+func nftBraceDelta(line string) int {
+	delta := 0
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		if line[i] == '"' && (i == 0 || line[i-1] != '\\') {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		switch line[i] {
+		case '{':
+			delta++
+		case '}':
+			delta--
+		}
+	}
+	return delta
+}
+
+func nftTableFamily(line string) string {
+	fields := strings.Fields(strings.TrimSuffix(strings.TrimSpace(line), "{"))
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "table") {
+		return ""
+	}
+	if len(fields) == 2 {
+		// In nftables syntax, `table <name>` without a family defaults to `ip`.
+		return "v4"
+	}
+	switch strings.ToLower(fields[1]) {
+	case "ip":
+		return "v4"
+	case "ip6":
+		return "v6"
+	default:
+		return ""
+	}
+}
+
 func ParseNftRuleset(output string) models.FirewallPosture {
 	firewall := models.FirewallPosture{
 		Backend:        "nftables",
@@ -145,9 +185,28 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 		Rules:          []models.FirewallRule{},
 	}
 
+	braceDepth := 0
+	tableFamily := ""
 	inChain := false
+	chainDepth := 0
 	inInput := false
 	skipChain := false
+	chainPolicy := ""
+	hasAllowPolicy := false
+	hasDenyPolicy := false
+	var denyPolicyFamilies []string
+
+	closeChain := func() {
+		if inInput && chainPolicy == "deny" && tableFamily != "" {
+			denyPolicyFamilies = append(denyPolicyFamilies, tableFamily)
+		}
+		inChain = false
+		chainDepth = 0
+		inInput = false
+		skipChain = false
+		chainPolicy = ""
+	}
+
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
 		if idx := strings.Index(line, "#"); idx >= 0 {
@@ -157,23 +216,45 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 			continue
 		}
 
-		if strings.HasPrefix(line, "chain ") {
+		depthBefore := braceDepth
+		braceDepth += nftBraceDelta(line)
+		if braceDepth < 0 {
+			braceDepth = 0
+		}
+
+		if depthBefore == 0 && strings.HasPrefix(line, "table ") {
+			tableFamily = nftTableFamily(line)
+			continue
+		}
+
+		if !inChain && strings.HasPrefix(line, "chain ") {
 			name := strings.TrimPrefix(line, "chain ")
 			name = strings.TrimSpace(strings.TrimSuffix(name, "{"))
 			inChain = true
+			chainDepth = depthBefore + 1
 			inInput = strings.EqualFold(name, "input")
 			skipChain = false
+			chainPolicy = ""
+			if braceDepth < chainDepth {
+				closeChain()
+			}
 			continue
 		}
 
 		if line == "}" {
-			inChain = false
-			inInput = false
-			skipChain = false
+			if inChain && braceDepth < chainDepth {
+				closeChain()
+			}
+			if braceDepth == 0 {
+				tableFamily = ""
+			}
 			continue
 		}
 
 		if !inChain {
+			if braceDepth == 0 {
+				tableFamily = ""
+			}
 			continue
 		}
 
@@ -184,28 +265,74 @@ func ParseNftRuleset(output string) models.FirewallPosture {
 				skipChain = false
 				firewall.Active = true
 				if policy := nftPolicy(line); policy != "" {
+					chainPolicy = policy
+					if policy == "allow" {
+						hasAllowPolicy = true
+					} else if policy == "deny" {
+						hasDenyPolicy = true
+					}
 					firewall.DefaultInbound = policy
 				}
 			} else {
 				inInput = false
 				skipChain = true
 			}
+			if braceDepth < chainDepth {
+				closeChain()
+			}
 			continue
 		}
 
 		if skipChain || !inInput {
+			if braceDepth < chainDepth {
+				closeChain()
+			}
 			continue
 		}
 
 		if strings.Contains(line, "policy ") {
 			if policy := nftPolicy(line); policy != "" {
+				chainPolicy = policy
+				if policy == "allow" {
+					hasAllowPolicy = true
+				} else if policy == "deny" {
+					hasDenyPolicy = true
+				}
 				firewall.DefaultInbound = policy
+			}
+			if braceDepth < chainDepth {
+				closeChain()
 			}
 			continue
 		}
 
 		firewall.Active = true
-		firewall.Rules = append(firewall.Rules, parseNftRule(line)...)
+		parsed := parseNftRule(line)
+		if tableFamily != "" {
+			for i := range parsed {
+				if parsed[i].Family == "" {
+					parsed[i].Family = tableFamily
+				}
+			}
+		}
+		firewall.Rules = append(firewall.Rules, parsed...)
+		if braceDepth < chainDepth {
+			closeChain()
+		}
+	}
+
+	if hasAllowPolicy && hasDenyPolicy {
+		firewall.DefaultInbound = "allow"
+		for _, fam := range denyPolicyFamilies {
+			firewall.Rules = append(firewall.Rules, models.FirewallRule{
+				Action:    "DROP",
+				Direction: "in",
+				Protocol:  "any",
+				Port:      "any",
+				From:      "Anywhere",
+				Family:    fam,
+			})
+		}
 	}
 
 	return firewall

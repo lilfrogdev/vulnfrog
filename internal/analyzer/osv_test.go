@@ -625,15 +625,30 @@ func kernelOpenVersionsAdvisory() osvVuln {
 }
 
 func TestMatchOSVVulnKernelSeriesRejectsNewerRelease(t *testing.T) {
-	for _, vuln := range []osvVuln{kernelMultiReleaseAdvisory(), kernelOpenVersionsAdvisory()} {
-		pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
-		if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04"); matched {
-			t.Fatalf("%s: linux-oracle 7.0 on Ubuntu:24.04 matched (fixed %q), want no match", vuln.ID, fixed)
-		}
-		pkg.Ecosystem = "Ubuntu"
-		if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu"); matched {
-			t.Fatalf("%s: linux-oracle 7.0 on bare Ubuntu matched (fixed %q), want no match", vuln.ID, fixed)
-		}
+	vuln := kernelMultiReleaseAdvisory()
+	pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+	if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04"); matched {
+		t.Fatalf("%s: linux-oracle 7.0 on Ubuntu:24.04 matched (fixed %q), want no match", vuln.ID, fixed)
+	}
+	pkg.Ecosystem = "Ubuntu"
+	if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu"); matched {
+		t.Fatalf("%s: linux-oracle 7.0 on bare Ubuntu matched (fixed %q), want no match", vuln.ID, fixed)
+	}
+}
+
+func TestMatchOSVVulnOpenEndedRangeStaysOpen(t *testing.T) {
+	affected := osvAffected{
+		Package:  osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: "openssl"},
+		Ranges:   []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}}}},
+		Versions: []string{"1.2.0"},
+	}
+	if matched, _ := affectedMatchesVersion(affected, "1.3.0"); !matched {
+		t.Fatal("open-ended range introduced:0 must stay open for 1.3.0 even when versions only lists 1.2.0")
+	}
+	vuln := kernelOpenVersionsAdvisory()
+	pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+	if matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04"); !matched || fixed != "" {
+		t.Fatalf("open-ended advisory = (%v, %q), want (true, \"\")", matched, fixed)
 	}
 }
 
@@ -665,12 +680,8 @@ func TestOSVQueryBatchMultiReleaseKernelAdvisories(t *testing.T) {
 			return
 		}
 		results := make([]osvBatchResult, len(payload.Queries))
-		for i, q := range payload.Queries {
-			list := []osvVuln{kernelMultiReleaseAdvisory()}
-			if q.Version == "7.0" {
-				list = append(list, kernelOpenVersionsAdvisory())
-			}
-			results[i] = osvBatchResult{Vulns: list}
+		for i := range payload.Queries {
+			results[i] = osvBatchResult{Vulns: []osvVuln{kernelMultiReleaseAdvisory()}}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
@@ -709,36 +720,43 @@ func TestOSVQueryBatchMultiReleaseKernelAdvisories(t *testing.T) {
 	}
 }
 
-func TestOSVQueryBatchDropsUndetailedTailWhenAllDetailsRejected(t *testing.T) {
-	var detailCalls atomic.Int32
+func TestOSVQueryBatchRetainsUnvalidatedMinimalAndSkipsCacheOnDetailFailure(t *testing.T) {
+	var failSecond atomic.Bool
+	failSecond.Store(true)
+	var batchCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
-			var payload osvBatchRequest
-			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-				t.Errorf("decode batch request: %v", err)
-				return
-			}
-			results := make([]osvBatchResult, len(payload.Queries))
-			for i := range payload.Queries {
-				list := make([]osvVuln, 150)
-				for j := range list {
-					list[j] = osvVuln{ID: fmt.Sprintf("CVE-2024-%04d", j)}
-				}
-				results[i] = osvBatchResult{Vulns: list}
-			}
+			batchCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/vulns/"):
-			detailCalls.Add(1)
-			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{
+				Vulns: []osvVuln{
+					{ID: "CVE-2024-REJECTED"},
+					{ID: "CVE-2024-VALID"},
+				},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2024-REJECTED":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(osvVuln{
-				ID:      id,
-				Summary: "old kernel advisory",
+				ID:      "CVE-2024-REJECTED",
+				Summary: "already fixed",
 				Affected: []osvAffected{{
-					Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "linux-oracle"},
-					Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "6.8.0-1025.26"}}}},
+					Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "openssl"},
+					Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "3.0.10"}}}},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2024-VALID":
+			if failSecond.Load() {
+				http.Error(w, "temporary error", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvVuln{
+				ID:      "CVE-2024-VALID",
+				Summary: "real openssl vulnerability",
+				Affected: []osvAffected{{
+					Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "openssl"},
+					Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}, {Fixed: "3.0.20"}}}},
 				}},
 			})
 		default:
@@ -747,17 +765,28 @@ func TestOSVQueryBatchDropsUndetailedTailWhenAllDetailsRejected(t *testing.T) {
 	}))
 	defer server.Close()
 
-	pkg := models.PackageInfo{Name: "linux-oracle", Version: "7.0", Ecosystem: "Ubuntu:24.04"}
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.15", Ecosystem: "Ubuntu:24.04"}
 	client := NewOSVClient(server.URL, server.Client())
 	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
 	if err != nil {
-		t.Fatalf("QueryBatch error: %v", err)
+		t.Fatalf("first QueryBatch error: %v", err)
 	}
-	if got := detailCalls.Load(); got != osvDetailLimit {
-		t.Fatalf("detail calls = %d, want %d", got, osvDetailLimit)
+	first := vulns[pkgKey(pkg)]
+	if len(first) != 1 || first[0].ID != "CVE-2024-VALID" {
+		t.Fatalf("first vulns = %+v, want unvalidated CVE-2024-VALID retained", first)
 	}
-	if got := len(vulns[pkgKey(pkg)]); got != 0 {
-		t.Fatalf("vulns = %d, want 0 ghost CVEs", got)
+
+	failSecond.Store(false)
+	vulns, err = client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("second QueryBatch error: %v", err)
+	}
+	if got := batchCalls.Load(); got != 2 {
+		t.Fatalf("batch calls = %d, want 2 (incomplete result must not be cached)", got)
+	}
+	second := vulns[pkgKey(pkg)]
+	if len(second) != 1 || second[0].ID != "CVE-2024-VALID" || second[0].Fixed != "3.0.20" {
+		t.Fatalf("second vulns = %+v, want detailed CVE-2024-VALID with fixed 3.0.20", second)
 	}
 }
 
@@ -847,7 +876,7 @@ func TestOSVRedHatMultiSegmentEcosystem(t *testing.T) {
 	}
 }
 
-func TestOSVVersionSeriesOlderEpochStaysAffected(t *testing.T) {
+func TestOSVOpenRangeMatchesAnyEpochWithoutFix(t *testing.T) {
 	affected := osvAffected{
 		Package:  osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: "openssl"},
 		Ranges:   []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}}}},
@@ -856,8 +885,8 @@ func TestOSVVersionSeriesOlderEpochStaysAffected(t *testing.T) {
 	if matched, _ := affectedMatchesVersion(affected, "2.0"); !matched {
 		t.Fatal("older epoch version 2.0 should remain affected")
 	}
-	if matched, _ := affectedMatchesVersion(affected, "2:1.0"); matched {
-		t.Fatal("newer epoch version 2:1.0 should be filtered out")
+	if matched, _ := affectedMatchesVersion(affected, "2:1.0"); !matched {
+		t.Fatal("open-ended range without fixed/last_affected should remain affected for 2:1.0")
 	}
 }
 
