@@ -1698,17 +1698,17 @@ func TestReportHTML(t *testing.T) {
 	requireContains(t, html, "Open Security Findings")
 	requireContains(t, html, "NIST 800-53 Rev 5 Compliance &amp; ConMon SLAs")
 	requireContains(t, html, "Runtime eBPF Detections")
-	requireContains(t, html, "@media print")
-	requireContains(t, html, `:root,:root[data-theme="dark"]{color-scheme:light`)
+	_, printCSS, _ := strings.Cut(html, "@media print")
+	requireContains(t, printCSS, "color-scheme:light")
 	requireContains(t, html, "prefers-color-scheme: dark")
-	requireContains(t, html, "theme-toggle")
+	requireNotContains(t, html, "theme-toggle")
 	requireContains(t, html, "oklch(")
 
 	// Fully offline: zero external references anywhere in the document.
 	requireNotContains(t, html, "http://")
 	requireNotContains(t, html, "https://")
 	requireNotContains(t, html, "<link ")
-	requireNotContains(t, html, "<script src")
+	requireNotContains(t, strings.ToLower(html), "<script")
 	requireNotContains(t, html, "<img ")
 
 	// Adversarial payloads are escaped and never emitted raw.

@@ -336,10 +336,6 @@ func reportBuildData(
 				mode = models.RuntimeModeDisabled
 			}
 		}
-		tags := formatHostTags(host.Tags)
-		if tags == "-" {
-			tags = "—"
-		}
 		data.Hosts = append(data.Hosts, reportHostRow{
 			Hostname:    host.Hostname,
 			Status:      string(host.Status),
@@ -348,7 +344,7 @@ func reportBuildData(
 			Exposure:    exposure,
 			CritHigh:    fmt.Sprintf("%d / %d", host.FindingCounts.Critical, host.FindingCounts.High),
 			RuntimeMode: mode,
-			Tags:        tags,
+			Tags:        formatHostTags(host.Tags),
 		})
 	}
 
@@ -553,129 +549,147 @@ const reportHTMLTemplate = `<!DOCTYPE html>
 <title>Vulnfrog Executive Security &amp; Compliance Report</title>
 <style>
 *,*::before,*::after{box-sizing:border-box}
-:root{color-scheme:light;
---bg:oklch(97.8% .004 255);--surface:oklch(100% 0 0);--surface-2:oklch(96.4% .006 255);
---text:oklch(24% .02 255);--muted:oklch(52% .02 255);--border:oklch(89% .008 255);
---accent:oklch(55% .14 255);--accent-soft:oklch(93% .04 255);
---good:oklch(55% .14 155);--good-soft:oklch(94% .05 155);
---warn:oklch(62% .14 85);--warn-soft:oklch(95% .06 85);
---bad:oklch(52% .2 25);--bad-soft:oklch(94% .05 25);
---crit:oklch(45% .21 15);--crit-soft:oklch(94% .06 15);
---shadow:0 1px 2px oklch(20% .02 255 / .06),0 10px 30px oklch(20% .02 255 / .05)}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;
---bg:oklch(18% .012 255);--surface:oklch(22% .014 255);--surface-2:oklch(26% .016 255);
---text:oklch(94% .006 255);--muted:oklch(70% .014 255);--border:oklch(33% .014 255);
---accent:oklch(72% .12 255);--accent-soft:oklch(30% .05 255);
---good:oklch(76% .13 155);--good-soft:oklch(30% .05 155);
---warn:oklch(80% .13 85);--warn-soft:oklch(32% .05 85);
---bad:oklch(70% .17 25);--bad-soft:oklch(32% .07 25);
---crit:oklch(66% .2 15);--crit-soft:oklch(32% .07 15);
---shadow:0 1px 2px oklch(0% 0 0 / .4)}}
-:root[data-theme="light"]{color-scheme:light;
---bg:oklch(97.8% .004 255);--surface:oklch(100% 0 0);--surface-2:oklch(96.4% .006 255);
---text:oklch(24% .02 255);--muted:oklch(52% .02 255);--border:oklch(89% .008 255);
---accent:oklch(55% .14 255);--accent-soft:oklch(93% .04 255);
---good:oklch(55% .14 155);--good-soft:oklch(94% .05 155);
---warn:oklch(62% .14 85);--warn-soft:oklch(95% .06 85);
---bad:oklch(52% .2 25);--bad-soft:oklch(94% .05 25);
---crit:oklch(45% .21 15);--crit-soft:oklch(94% .06 15)}
-:root[data-theme="dark"]{color-scheme:dark;
---bg:oklch(18% .012 255);--surface:oklch(22% .014 255);--surface-2:oklch(26% .016 255);
---text:oklch(94% .006 255);--muted:oklch(70% .014 255);--border:oklch(33% .014 255);
---accent:oklch(72% .12 255);--accent-soft:oklch(30% .05 255);
---good:oklch(76% .13 155);--good-soft:oklch(30% .05 155);
---warn:oklch(80% .13 85);--warn-soft:oklch(32% .05 85);
---bad:oklch(70% .17 25);--bad-soft:oklch(32% .07 25);
---crit:oklch(66% .2 15);--crit-soft:oklch(32% .07 15)}
-body{margin:0;background:var(--bg);color:var(--text);
-font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
--webkit-font-smoothing:antialiased}
-.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;
-padding:40px clamp(20px,4vw,56px) 28px;border-bottom:1px solid var(--border);
-background:linear-gradient(180deg,var(--surface) 0%,var(--bg) 100%)}
-.eyebrow{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}
-h1{margin:6px 0 8px;font-size:clamp(24px,3vw,36px);letter-spacing:-.02em;line-height:1.15}
-.sub{margin:0;color:var(--muted);font-size:13.5px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.theme-toggle{flex:none;border:1px solid var(--border);background:var(--surface);color:var(--text);
-border-radius:999px;padding:8px 16px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;box-shadow:var(--shadow)}
-.theme-toggle:hover{border-color:var(--accent)}
-main{max-width:1180px;margin:0 auto;padding:32px clamp(16px,4vw,40px) 72px}
-section{margin-top:34px}
-.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin-bottom:12px}
-h2{margin:0;font-size:18px;letter-spacing:-.01em}
-.section-note{margin:0;color:var(--muted);font-size:12.5px}
-.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-top:26px}
-.metric{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 18px;box-shadow:var(--shadow)}
-.metric-label{display:block;font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
-.metric-value{display:block;margin-top:8px;font-size:26px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;box-shadow:var(--shadow)}
-.table-wrap{overflow-x:auto}
+:root{
+  color-scheme:light;
+  --bg:#fafafa;--surface:#fff;--inset:#f7f7f7;--text:#171717;--muted:#666;--border:#e5e5e5;
+  --brand:#3d9a3a;--green:#276f26;--tint:rgba(61,154,58,.08);--line:rgba(61,154,58,.10);
+  --crit:#b91c1c;--high:oklch(48% .16 42);--warn:oklch(45% .10 75);--low:oklch(43% .08 190);
+  --shadow:0 2px 4px rgba(0,0,0,.03),0 8px 22px rgba(20,45,20,.025);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+@media screen and (prefers-color-scheme: dark){
+  :root{
+    color-scheme:dark;
+    --bg:#0a0a0a;--surface:#141414;--inset:#1b1b1b;--text:#fafafa;--muted:#a3a3a3;--border:rgba(255,255,255,.10);
+    --green:#5cc959;--tint:rgba(61,154,58,.12);--line:rgba(61,154,58,.14);
+    --crit:#fca5a5;--high:oklch(80% .14 48);--warn:oklch(84% .13 85);--low:oklch(81% .11 190);
+    --shadow:0 2px 12px rgba(0,0,0,.18);
+  }
+}
+body{
+  margin:0;background:var(--bg);color:var(--text);overflow-wrap:anywhere;
+  font:14px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:"";position:absolute;inset:0 0 auto;height:440px;z-index:-1;
+  background:radial-gradient(ellipse at 50% 0,var(--tint),transparent 70%),
+    linear-gradient(to right,var(--line) 1px,transparent 1px) center top/44px 44px,
+    linear-gradient(to bottom,var(--line) 1px,transparent 1px) center top/44px 44px;
+  mask-image:linear-gradient(#000,transparent);
+}
+header,main,footer{max-width:1240px;margin:auto;padding:0 clamp(14px,4vw,40px)}
+header{padding-top:clamp(24px,4vw,48px)}
+.topbar,.brand,.sub,.section-head,.compliance-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.brand{margin-right:auto;font-size:20px;font-weight:750;letter-spacing:-.045em}
+h1{margin:24px 0 10px;font-size:clamp(26px,4vw,38px);line-height:1.16;letter-spacing:-.04em;text-wrap:balance}
+.sub{margin:0;gap:4px 20px;color:var(--muted);font:12px/1.6 var(--mono)}
+section{margin-top:36px}
+.section-head{justify-content:space-between;gap:4px 14px;margin-bottom:12px}
+h2,h3{margin:0;font-size:clamp(18px,2vw,21px);letter-spacing:-.025em;line-height:1.35;text-wrap:balance}
+h3{font-size:16px;margin:24px 0 10px}
+.section-note{margin:0;color:var(--muted);font:12px/1.5 var(--mono)}
+.card,.metrics{background:var(--surface);border:1px solid var(--border);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:28px}
+.metric{display:flex;flex-direction:column;justify-content:space-between;gap:10px;padding:clamp(14px,2vw,22px)}
+.metric:not(:nth-child(4n+1)){border-left:1px solid var(--border)}
+.metric:nth-child(n+5){border-top:1px solid var(--border)}
+.metric-label{font-size:13px;color:var(--muted);font-weight:500}
+.metric-value{font-size:clamp(21px,2.3vw,28px);line-height:1.2;font-weight:650;letter-spacing:-.035em}
+.metrics::before{content:"";grid-column:1/-1;height:2px;background:linear-gradient(90deg,transparent,var(--brand),#9bd35a,var(--brand),transparent)}
+.table-wrap{overflow-x:auto;overscroll-behavior-inline:contain;border-radius:inherit}
+.table-wrap:focus-visible{outline:2px solid var(--brand);outline-offset:-2px}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th{position:sticky;top:0;text-align:left;font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;
-color:var(--muted);background:var(--surface-2);padding:10px 14px;border-bottom:1px solid var(--border);white-space:nowrap}
-td{padding:10px 14px;border-bottom:1px solid var(--border);vertical-align:top}
-tbody tr:last-child td{border-bottom:0}
-tbody tr:hover{background:var(--surface-2)}
-.num{font-variant-numeric:tabular-nums;white-space:nowrap}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+@media screen{
+  .table-wrap table{min-width:48rem}
+  .table-wrap td{max-width:32rem}
+  .table-wrap td:first-child,.table-wrap .host{min-width:7rem}
+  .table-wrap td.muted{min-width:14rem}
+}
+th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+th{background:var(--inset);font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap}
+td{overflow-wrap:break-word}
+.evidence td{overflow-wrap:anywhere}
+.evidence th{width:22%;background:transparent;white-space:normal;font-size:inherit}
+.evidence ul{margin:0;padding-left:1.2em}
+tbody tr:last-child>*{border-bottom:0}
+tbody tr:hover{background:var(--tint)}
+.num{white-space:nowrap}
+.mono{font:12px/1.65 var(--mono)}
 .muted{color:var(--muted)}
-.empty{padding:20px 18px;margin:0;color:var(--muted);font-size:13.5px}
-.badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 10px;
-font-size:11px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;border:1px solid transparent;white-space:nowrap}
-.badge.ok{color:var(--good);background:var(--good-soft);border-color:color-mix(in oklch,var(--good) 30%,transparent)}
-.badge.warn{color:var(--warn);background:var(--warn-soft);border-color:color-mix(in oklch,var(--warn) 30%,transparent)}
-.badge.bad{color:var(--bad);background:var(--bad-soft);border-color:color-mix(in oklch,var(--bad) 30%,transparent)}
-.badge.neutral{color:var(--muted);background:var(--surface-2);border-color:var(--border)}
-.badge.sev-critical{color:var(--crit);background:var(--crit-soft);border-color:color-mix(in oklch,var(--crit) 35%,transparent)}
-.badge.sev-high{color:var(--bad);background:var(--bad-soft);border-color:color-mix(in oklch,var(--bad) 30%,transparent)}
-.badge.sev-medium{color:var(--warn);background:var(--warn-soft);border-color:color-mix(in oklch,var(--warn) 30%,transparent)}
-.badge.sev-low{color:var(--accent);background:var(--accent-soft);border-color:color-mix(in oklch,var(--accent) 30%,transparent)}
-.badge.sev-info{color:var(--muted);background:var(--surface-2);border-color:var(--border)}
-.compliance-head{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-.stat{display:inline-flex;align-items:baseline;gap:8px;background:var(--surface);border:1px solid var(--border);
-border-radius:10px;padding:8px 12px;font-size:12.5px;color:var(--muted)}
-.stat b{font-size:15px;color:var(--text);font-variant-numeric:tabular-nums}
-footer{max-width:1180px;margin:0 auto;padding:0 clamp(16px,4vw,40px) 56px;color:var(--muted);font-size:12px}
+.empty{padding:20px;margin:0;color:var(--muted)}
+.badge{
+  display:inline-flex;align-items:center;gap:6px;max-width:100%;border-radius:999px;padding:3px 10px;
+  font-size:11px;font-weight:650;letter-spacing:.025em;color:var(--muted);
+  border:1px solid color-mix(in srgb,currentColor 24%,transparent);
+  background:color-mix(in srgb,currentColor 8%,var(--surface));white-space:nowrap;
+}
+.badge::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}
+.ok{color:var(--green)}
+.warn,.sev-medium{color:var(--warn)}
+.bad,.sev-critical{color:var(--crit)}
+.sev-high{color:var(--high)}
+.sev-low{color:var(--low)}
+.compliance-head{margin-bottom:14px}
+.stat{display:inline-flex;align-items:baseline;gap:8px;max-width:100%;background:var(--surface);border:1px solid var(--border);
+  border-radius:9px;padding:6px 10px;font-size:12.5px;color:var(--muted)}
+.stat b{font-weight:600;color:var(--text)}
+footer{padding-top:30px;padding-bottom:44px;color:var(--muted);font-size:12px}
+@media screen and (max-width:900px){
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .metric:nth-child(odd){border-left:0}
+  .metric:nth-child(n+3){border-top:1px solid var(--border)}
+  .metric-label{font-size:12px}
+  th,td{padding:10px 12px}
+  .evidence th{width:32%}
+}
 @media print{
-:root,:root[data-theme="dark"]{color-scheme:light;
---bg:#fff;--surface:#fff;--surface-2:#f2f2f2;--surface-muted:#f2f2f2;
---text:#000;--muted:#333;--border:#bbb;
---accent:#000;--accent-soft:#eee;--good:#000;--good-soft:#eee;
---warn:#000;--warn-soft:#eee;--bad:#000;--bad-soft:#eee;
---crit:#000;--crit-soft:#eee;--shadow:none}
-.theme-toggle{display:none}
-body{background:#fff;color:#000;font-size:11pt}
-.topbar{background:#fff;border-color:#bbb;padding:24px 0 16px}
-main,footer{max-width:100%;padding:0}
-.card,.metric{box-shadow:none;border-color:#bbb}
-.metric{background:#fff}
-section,.metric,.card{break-inside:avoid}
-thead{display:table-header-group}
-tr{break-inside:avoid}
-th{background:#f2f2f2;color:#000}
-td,th{border-color:#ccc}
+  :root{color-scheme:light;--bg:#fff;--text:#000;--muted:#333;--border:#bbb;--shadow:none}
+  body::before{display:none}
+  header,main,footer{max-width:none;padding:0}
+  h1{font-size:20pt;margin-top:12pt}
+  h2,h3{font-size:12pt}
+  section,.metrics{margin-top:16pt}
+  header,.metrics,.section-head,h3,.compliance-head,thead{break-after:avoid}
+  .metrics,.stat,tr{break-inside:avoid}
+  .metric{padding:8pt;gap:4pt}
+  .metric-value{font-size:13pt}
+  .card,.table-wrap{overflow:visible;border-radius:0}
+  thead{display:table-header-group}
+  th,.badge{white-space:normal;overflow-wrap:normal}
+  td,.num{white-space:normal;overflow-wrap:anywhere}
+  .metrics::before{display:none}
+  th,td{min-width:36pt;padding:4pt}
+  th,table,.mono,.metric-label,.section-note,.stat{font-size:8pt}
+  .badge{padding:1pt 3pt;font-size:7pt;border-color:currentColor}
+  .badge::before{display:none}
 }
 </style>
 </head>
 <body>
-<header class="topbar">
-<div>
-<div class="eyebrow">Vulnfrog</div>
+<header>
+<div class="topbar">
+<div class="brand">
+  <svg width="36" height="30" viewBox="0 0 40 32" aria-hidden="true">
+    <path fill="#3d9a3a" d="M2 12a8 8 0 0 1 13-9q5-1 10 0a8 8 0 0 1 13 9c7 9-12 19-18 20C14 31-5 21 2 12Z"/>
+    <path fill="#9bd35a" d="M2 12a8 8 0 0 1 13-9q5-1 10 0a8 8 0 0 1 13 9c4 8-12 16-18 17C14 28-2 20 2 12Z"/>
+    <g fill="#171717"><circle cx="9" cy="8" r="4.5"/><circle cx="31" cy="8" r="4.5"/></g>
+    <g fill="#fff"><circle cx="10.5" cy="6.5" r="1.5"/><circle cx="29.5" cy="6.5" r="1.5"/></g>
+    <path d="M7 16q13 6 26 0M17 12l1 .5m4 0 1-.5" fill="none" stroke="#171717" stroke-width="1.8" stroke-linecap="round"/>
+  </svg>
+  Vulnfrog
+</div>
+<span class="badge {{if .FIPS}}ok{{else}}warn{{end}}">{{.FIPSBadge}}</span>
+{{if .DemoMode}}<span class="badge neutral">demo mode</span>{{end}}
+</div>
 <h1>Executive Security &amp; Compliance Report</h1>
 <p class="sub">
 <span>Generated {{.GeneratedAt}}</span>
-<span>·</span>
 <span>Server {{.ServerVersion}}</span>
-<span>·</span>
-<span class="badge {{if .FIPS}}ok{{else}}warn{{end}}">{{.FIPSBadge}}</span>
-{{if .DemoMode}}<span class="badge neutral">demo mode</span>{{end}}
 </p>
-</div>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle light or dark theme">Toggle theme</button>
 </header>
 <main>
-<section>
-<div class="metrics">
+<section class="metrics" aria-label="Fleet overview">
 <div class="metric"><span class="metric-label">Evidence Confidence &amp; Coverage</span><span class="metric-value">{{with .Evidence}}{{.Level}} · {{.ObservedHosts}}/{{.TotalHosts}}{{else}}n/a{{end}}</span></div>
 <div class="metric"><span class="metric-label">Posture Score</span><span class="metric-value">{{.PostureScore}}</span></div>
 <div class="metric"><span class="metric-label">Hosts Online / Total</span><span class="metric-value">{{.HostsOnline}}</span></div>
@@ -684,7 +698,6 @@ td,th{border-color:#ccc}
 <div class="metric"><span class="metric-label">Compliance Readiness · Overdue SLAs</span><span class="metric-value">{{.ComplianceReadiness}}</span></div>
 <div class="metric"><span class="metric-label">Active eBPF Sensors</span><span class="metric-value">{{.ActiveSensors}}</span></div>
 <div class="metric"><span class="metric-label">PQC Readiness</span><span class="metric-value">{{.PQCReadiness}}</span></div>
-</div>
 </section>
 
 <section>
@@ -692,14 +705,14 @@ td,th{border-color:#ccc}
 {{with .Evidence}}<span class="badge {{if eq .Level "high"}}ok{{else if eq .Level "degraded"}}warn{{else}}bad{{end}}">{{.Level}}</span>{{end}}</div>
 <div class="card">
 {{with .Evidence}}
-<table><tbody>
-<tr><td>Coverage</td><td>{{.ObservedHosts}}/{{.TotalHosts}} hosts observed · {{.StaleHosts}} stale hosts · {{.CollectorGaps}} collector gaps</td></tr>
-<tr><td>Analysis</td><td>{{.AnalysisPending}} pending · {{.AnalysisFailed}} failed</td></tr>
-<tr><td>Advisories</td><td>{{.AdvisoryStatus}}{{with .AdvisoryLastError}} — {{.}}{{end}}</td></tr>
-<tr><td>Runtime drops</td><td>{{.RuntimeCaptureDropped}} capture · {{.RuntimeDeliveryDropped}} delivery</td></tr>
-<tr><td>Outbox</td><td>{{.OutboxPending}} pending · {{.OutboxDeadLetter}} dead letters</td></tr>
-<tr><td>Log uploads</td><td>{{.LogUploadPending}} pending · {{.LogUploadFailed}} failed</td></tr>
-{{with .Reasons}}<tr><td>Reasons</td><td><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></td></tr>{{end}}
+<table class="evidence"><tbody>
+<tr><th scope="row">Coverage</th><td>{{.ObservedHosts}}/{{.TotalHosts}} hosts observed · {{.StaleHosts}} stale hosts · {{.CollectorGaps}} collector gaps</td></tr>
+<tr><th scope="row">Analysis</th><td>{{.AnalysisPending}} pending · {{.AnalysisFailed}} failed</td></tr>
+<tr><th scope="row">Advisories</th><td>{{.AdvisoryStatus}}{{with .AdvisoryLastError}}: {{.}}{{end}}</td></tr>
+<tr><th scope="row">Runtime drops</th><td>{{.RuntimeCaptureDropped}} capture · {{.RuntimeDeliveryDropped}} delivery</td></tr>
+<tr><th scope="row">Outbox</th><td>{{.OutboxPending}} pending · {{.OutboxDeadLetter}} dead letters</td></tr>
+<tr><th scope="row">Log uploads</th><td>{{.LogUploadPending}} pending · {{.LogUploadFailed}} failed</td></tr>
+{{with .Reasons}}<tr><th scope="row">Reasons</th><td><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></td></tr>{{end}}
 </tbody></table>
 {{else}}<p class="empty">Evidence confidence metadata was not reported by the server.</p>{{end}}
 </div>
@@ -709,7 +722,7 @@ td,th{border-color:#ccc}
 <div class="section-head"><h2>Fleet Posture &amp; Trust Boundaries</h2><p class="section-note">{{len .Hosts}} hosts</p></div>
 <div class="card">
 {{if .Hosts}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Fleet posture"><table>
 <thead><tr><th>Hostname</th><th>Status</th><th>Posture</th><th>Trust-Zone IPs</th><th>Public Exposure</th><th>Crit / High</th><th>eBPF Mode</th><th>Tags</th></tr></thead>
 <tbody>
 {{range .Hosts}}<tr>
@@ -740,7 +753,7 @@ td,th{border-color:#ccc}
 </div>
 <div class="card">
 {{if .CryptoEndpoints}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Cryptographic endpoints"><table>
 <thead><tr><th>Host</th><th>Target</th><th>TLS</th><th>Key exchange</th><th>PQC</th><th>Key</th><th>Signature</th><th>Issues</th></tr></thead>
 <tbody>
 {{range .CryptoEndpoints}}<tr>
@@ -766,7 +779,7 @@ td,th{border-color:#ccc}
 <div class="section-head"><h2>Public Attack Surface &amp; Attack Paths</h2><p class="section-note">{{len .Surface}} listening services</p></div>
 <div class="card">
 {{if .Surface}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Public attack surface"><table>
 <thead><tr><th>Host</th><th>Bind</th><th>Process / Container</th><th>Firewall</th><th>Risk</th><th>Attack Path</th></tr></thead>
 <tbody>
 {{range .Surface}}<tr>
@@ -775,7 +788,7 @@ td,th{border-color:#ccc}
 <td>{{.Process}}</td>
 <td>{{.Firewall}}</td>
 <td><span class="badge sev-{{.RiskClass}}">{{.Risk}}</span></td>
-<td>{{if .Toxic}}<span class="badge bad">Attack path</span>{{else}}<span class="muted">—</span>{{end}}</td>
+<td>{{if .Toxic}}<span class="badge bad">Attack path</span>{{else}}<span class="muted">-</span>{{end}}</td>
 </tr>{{end}}
 </tbody>
 </table></div>
@@ -787,15 +800,15 @@ td,th{border-color:#ccc}
 <div class="section-head"><h2>Open Security Findings</h2><p class="section-note">{{.FindingsNote}}</p></div>
 <div class="card">
 {{if .Findings}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Open findings"><table>
 <thead><tr><th>Severity</th><th>Host</th><th>Category</th><th>NIST Controls</th><th>SLA</th><th>Title</th><th>Remediation</th></tr></thead>
 <tbody>
 {{range .Findings}}<tr>
 <td><span class="badge sev-{{.SeverityClass}}">{{.Severity}}</span></td>
-<td>{{.Host}}</td>
+<td class="host">{{.Host}}</td>
 <td>{{.Category}}</td>
 <td class="mono">{{.Controls}}</td>
-<td>{{.SLA}}</td>
+<td class="num">{{.SLA}}</td>
 <td>{{.Title}}</td>
 <td class="muted">{{.Remediation}}</td>
 </tr>{{end}}
@@ -823,7 +836,7 @@ td,th{border-color:#ccc}
 </div>
 <div class="card">
 {{if .Families}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Control families"><table>
 <thead><tr><th>Family</th><th>Name</th><th>Status</th><th>Open</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th></tr></thead>
 <tbody>
 {{range .Families}}<tr>
@@ -841,10 +854,10 @@ td,th{border-color:#ccc}
 {{else}}<p class="empty">No control family data.</p>{{end}}
 </div>
 
-<div class="section-head" style="margin-top:18px"><h2 style="font-size:15px">Host Compliance Matrix</h2></div>
+<h3>Host Compliance Matrix</h3>
 <div class="card">
 {{if .Matrix}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Host compliance matrix"><table>
 <thead><tr><th>Host</th><th>FIPS</th><th>auditd</th><th>MAC</th><th>fapolicyd</th><th>Time sync</th><th>Auto updates</th><th>Checks passing</th></tr></thead>
 <tbody>
 {{range .Matrix}}<tr>
@@ -866,7 +879,7 @@ td,th{border-color:#ccc}
 {{if .HasRuntime}}
 <div class="card">
 {{if .Sensors}}
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Runtime sensors"><table>
 <thead><tr><th>Host</th><th>Status</th><th>Mode</th><th>Active</th><th>BTF</th><th>Kernel</th><th>Open detections</th></tr></thead>
 <tbody>
 {{range .Sensors}}<tr>
@@ -879,9 +892,9 @@ td,th{border-color:#ccc}
 </div>
 
 {{if .MITRE}}
-<div class="section-head" style="margin-top:18px"><h2 style="font-size:15px">MITRE ATT&amp;CK Breakdown</h2></div>
+<h3>MITRE ATT&amp;CK Breakdown</h3>
 <div class="card">
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MITRE ATT&amp;CK breakdown"><table>
 <thead><tr><th>Technique</th><th>Rule</th><th>Severity</th><th>Count</th><th>Title</th></tr></thead>
 <tbody>
 {{range .MITRE}}<tr>
@@ -895,13 +908,13 @@ td,th{border-color:#ccc}
 {{end}}
 
 {{if .Detections}}
-<div class="section-head" style="margin-top:18px"><h2 style="font-size:15px">Recent Detections</h2></div>
+<h3>Recent Detections</h3>
 <div class="card">
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Recent detections"><table>
 <thead><tr><th>Time (UTC)</th><th>Host</th><th>Kind</th><th>Severity</th><th>MITRE</th><th>Rule</th><th>Process</th><th>Detail</th></tr></thead>
 <tbody>
 {{range .Detections}}<tr>
-<td class="mono">{{.Time}}</td><td>{{.Host}}</td><td>{{.Kind}}</td>
+<td class="mono">{{.Time}}</td><td class="host">{{.Host}}</td><td>{{.Kind}}</td>
 <td><span class="badge sev-{{.SeverityClass}}">{{.Severity}}</span></td>
 <td class="mono">{{.MITRE}}</td><td class="mono">{{.Rule}}</td>
 <td class="mono">{{.Process}}</td><td class="muted">{{.Detail}}</td>
@@ -918,32 +931,6 @@ td,th{border-color:#ccc}
 <footer>
 <p>Generated by the Vulnfrog CLI from your self-hosted server. This report is a point-in-time snapshot and contains no external references or remote assets.</p>
 </footer>
-<script>
-(function () {
-  var root = document.documentElement;
-  var button = document.getElementById("theme-toggle");
-  try {
-    var saved = localStorage.getItem("vulnfrog-theme");
-    if (saved === "light" || saved === "dark") {
-      root.setAttribute("data-theme", saved);
-    }
-  } catch (err) {}
-  if (!button) {
-    return;
-  }
-  button.addEventListener("click", function () {
-    var current = root.getAttribute("data-theme");
-    if (current !== "light" && current !== "dark") {
-      current = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    }
-    var next = current === "dark" ? "light" : "dark";
-    root.setAttribute("data-theme", next);
-    try {
-      localStorage.setItem("vulnfrog-theme", next);
-    } catch (err) {}
-  });
-})();
-</script>
 </body>
 </html>
 `
