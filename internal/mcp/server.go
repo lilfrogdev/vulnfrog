@@ -558,7 +558,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_compliance_summary",
-		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags.",
+		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags.",
 		inputSchema: objectSchema(map[string]any{
 			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
 		}),
@@ -567,7 +567,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_crypto_posture",
-		description: "Return the fleet cryptographic bill of materials: PQC readiness, TLS version and endpoint exposure, weak certificates, legacy TLS, and SSH key exchange posture, optionally scoped to one host.",
+		description: "Return the fleet cryptographic bill of materials: legacy PQC readiness plus split evidence-based readiness dimensions (kex_ready, signature_ready, and capability-only library_ready), TLS/SSH posture, weak certificates, legacy TLS, and CNSA 2.0 transition visibility, optionally scoped to one host.",
 		inputSchema: objectSchema(map[string]any{
 			"host": stringSchema("Optional host ID or hostname to scope the posture to a single host."),
 			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
@@ -577,7 +577,7 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "export_poam",
-		description: "Export structured FedRAMP POA&M rows with SLA clocks, NIST 800-53 controls, KEV indicators, and suppression deviation rationales.",
+		description: "Export structured FedRAMP readiness POA&M evidence rows with SLA clocks, NIST 800-53 controls, KEV indicators, and suppression deviation rationales.",
 		inputSchema: objectSchema(map[string]any{
 			"status": enumSchema("Filter POA&M rows by finding status (default all).", "open", "suppressed", "all"),
 			"family": enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),

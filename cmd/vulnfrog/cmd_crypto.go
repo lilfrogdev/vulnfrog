@@ -39,12 +39,34 @@ func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
 	}
 
 	fmt.Fprintf(a.stdout, "PQC readiness:  %.1f%%\n", res.PQCReadinessPct)
+	fmt.Fprintf(a.stdout, "KEX ready:      %s\n", formatPQCMetric(res.KEXReady))
+	fmt.Fprintf(a.stdout, "Signatures:     %s\n", formatPQCMetric(res.SignatureReady))
+	fmt.Fprintf(a.stdout, "Libraries:      %s (capability)\n", formatPQCMetric(res.LibraryReady))
 	fmt.Fprintf(a.stdout, "TLS endpoints:  %d (%d PQC)\n", res.TLSEndpointsTotal, res.TLSPQCEnabled)
 	fmt.Fprintf(a.stdout, "Legacy TLS:     %d\n", res.TLSLegacyCount)
 	fmt.Fprintf(a.stdout, "Weak certs:     %d\n", res.WeakCertCount)
 	fmt.Fprintf(a.stdout, "SSH PQC hosts:  %d/%d\n", res.SSHPQCHosts, res.SSHTotalHosts)
 	fmt.Fprintf(a.stdout, "TLS versions:   %s\n", cryptoVersionSummary(res.TLSVersionCounts))
 	fmt.Fprintln(a.stdout)
+
+	if len(res.Hosts) > 0 {
+		hostRows := make([][]string, 0, len(res.Hosts))
+		for _, h := range res.Hosts {
+			hostname := h.Hostname
+			if hostname == "" {
+				hostname = h.HostID
+			}
+			hostRows = append(hostRows, []string{
+				hostname,
+				formatPQCReady(h.KEXReady),
+				formatPQCReady(h.SignatureReady),
+				formatPQCReady(h.LibraryReady),
+				formatHostPQCBasis(h),
+			})
+		}
+		writeTable(a.stdout, []string{"HOST", "KEX", "SIGNATURES", "LIBRARIES", "BASIS"}, hostRows)
+		fmt.Fprintln(a.stdout)
+	}
 
 	rows := make([][]string, 0, len(res.Endpoints))
 	for _, ep := range res.Endpoints {
@@ -69,6 +91,46 @@ func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
 	}
 	writeTable(a.stdout, []string{"HOST", "TARGET", "TLS", "KEX", "PQC", "KEY", "SIGNATURE", "ISSUES"}, rows)
 	return 0
+}
+
+func formatPQCReady(v *bool) string {
+	if v == nil {
+		return "unknown"
+	}
+	if *v {
+		return "yes"
+	}
+	return "no"
+}
+
+func formatHostPQCBasis(h models.HostCryptoSummary) string {
+	var parts []string
+	if v := strings.TrimSpace(h.KEXBasis); v != "" {
+		parts = append(parts, "kex="+v)
+	}
+	if v := strings.TrimSpace(h.SignatureBasis); v != "" {
+		parts = append(parts, "sig="+v)
+	}
+	if v := strings.TrimSpace(h.LibraryBasis); v != "" {
+		parts = append(parts, "lib="+v)
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatPQCMetric(m models.PQCMetric) string {
+	if m.Pct != nil {
+		if m.Unknown > 0 {
+			return fmt.Sprintf("%.1f%% (%d/%d hosts, %d unknown)", *m.Pct, m.Ready, m.Assessed, m.Unknown)
+		}
+		return fmt.Sprintf("%.1f%% (%d/%d hosts)", *m.Pct, m.Ready, m.Assessed)
+	}
+	if m.Unknown > 0 {
+		return fmt.Sprintf("n/a (0 assessed, %d unknown)", m.Unknown)
+	}
+	return "n/a (0 assessed)"
 }
 
 func cryptoVersionSummary(counts map[string]int) string {

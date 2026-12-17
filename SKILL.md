@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1, OIDC single sign-on, or a scoped API key, using the built-in onboarding prompts and host asset tags. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture, FedRAMP ConMon SLA status, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes (including `auth.sso.login` / `auth.sso.denied` SSO events), read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture and post-quantum (PQC) readiness, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; verify OIDC SSO state with `vulnfrog doctor`; and plan lockout-safe remediation.
+description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1, OIDC single sign-on, or a scoped API key, using the built-in onboarding prompts and host asset tags. Use to review server exposure, findings, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE exploitability, NIST SP 800-53 Rev 5 compliance posture and FedRAMP readiness/ConMon SLA evidence, drift, archived security logs (SSH auth, auditd, firewall, journald), governance audit trails of REST/MCP/declarative writes (including `auth.sso.login` / `auth.sso.denied` SSO events), read-only file integrity (FIM) baselines, fapolicyd application allowlisting posture (`CM-7(5)`), fleet cryptographic posture with CNSA 2.0 transition visibility across KEX, signatures, and libraries, and opt-in Linux CO-RE eBPF runtime detection telemetry and behavioral agentic-attack detection (reverse shells, container escapes, fileless memfd exec, credential access, crypto miners, unexpected privilege escalation, suspicious daemon outbound connections, ARTEX recon bursts, exploitation loops, offensive tooling, five-minute kill-chain correlation, canary trap access); export POA&M; manage suppressions, alert channels (Discord, Slack, Telegram, email, PagerDuty, webhook), external agent wakeups (OpenClaw, Hermes, agent webhook), workspace default triage prompts, canary trap paths, one-time host enrollment tokens, and zero-secret pairing requests; inspect workspaces, roles, and members across multi-workspace RBAC; verify OIDC SSO state with `vulnfrog doctor`; and plan lockout-safe remediation.
 ---
 
 # Vulnfrog
@@ -20,9 +20,11 @@ patterns (ARTEX recon bursts, exploitation loops, offensive tooling, five-minute
 kill-chain correlation), and canary trap file access, mapped to MITRE ATT&CK and
 NIST 800-53 `SI-4`. The server correlates that data into findings, attack paths,
 drift events, alerts, CVE triage, a fleet cryptographic bill of materials with
-post-quantum readiness, NIST SP 800-53 Rev 5 control status with FedRAMP ConMon
-SLAs, POA&M exports, a queryable security log / runtime event / governance audit
-archive, and a fleet posture score.
+CNSA 2.0 transition visibility across KEX, signatures, and libraries, and
+supports FedRAMP readiness and agency ATO evidence through 19 NIST SP 800-53
+Rev 5 controls, ConMon remediation SLAs, and OSCAL/POA&M exports, plus a
+queryable security log / runtime event / governance audit archive and a fleet
+posture score.
 
 Use this skill when the user asks about server exposure, security findings, host
 drift, hardening, SSH brute-force or firewall activity, runtime compromise or
@@ -342,9 +344,9 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |
 | `get_host_drift` | `hosts:read` | Recent changes between snapshots | `host_id`, `limit?` |
-| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, FedRAMP ConMon SLA breakdown, open SLA items, and per-host compliance matrix | `tags?` |
-| `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and PQC readiness: TLS endpoints, PQC-enabled and legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?`, `tags?` |
-| `export_poam` | `compliance:export` | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
+| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, ConMon SLA breakdown, open SLA items, and per-host compliance matrix (FedRAMP readiness and agency ATO evidence) | `tags?` |
+| `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and CNSA 2.0 transition visibility: host-based `kex_ready`, `signature_ready`, and `library_ready` metrics (`{ready, assessed, unknown, pct}`, `pct: null` when `assessed == 0`), per-host nullable booleans with basis fields, legacy `pqc_readiness_pct`, TLS endpoints, PQC-enabled/legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?`, `tags?` |
+| `export_poam` | `compliance:export` | Structured POA&M rows with FedRAMP ConMon SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
 | `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
 | `query_audit_log` | `logs:read` | Query the governance audit trail of REST, MCP, and declarative write actions by action, actor, text, time window, or limit | `action?`, `actor?`, `query?`, `since?`, `limit?` |
 | `verify_audit_log` | `logs:read` | Verify governance audit log SHA-256 hash chain integrity, optionally anchoring to an external checkpoint | `checkpoint?`, `checkpoint_seq?`, `checkpoint_hash?` |
@@ -536,6 +538,11 @@ when that refresh changes exploitability.
 Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 (ConMon), POA&M, audit evidence, or host hardening baselines.
 
+Vulnfrog supports FedRAMP readiness and agency ATO evidence by mapping 19 NIST
+SP 800-53 Rev 5 controls, applying ConMon remediation SLAs, and exporting
+OSCAL 1.1.2 and POA&M artifacts; it does not confer FedRAMP authorization or
+certification.
+
 1. Call `get_compliance_summary`. Read `control_families` for status across AC,
    AU, CM, IA, RA, SC, and SI; `sla` and `sla_items` for the ConMon clock; and
    `host_matrix` for per-host control coverage.
@@ -594,22 +601,47 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 ## Cryptographic posture & PQC
 
 Use this when asked about cryptography, TLS/SSH strength, certificate hygiene,
-or post-quantum readiness.
+CNSA 2.0 transition visibility, or post-quantum readiness. Vulnfrog reports
+transition visibility; it never claims universal January 2027 CNSA 2.0
+compliance.
 
-1. Call `get_crypto_posture` (optionally with `host`). Read
-   `pqc_readiness_pct`, `tls_endpoints_total`, `tls_pqc_enabled`,
-   `tls_legacy_count`, `weak_cert_count`, `ssh_pqc_hosts`, `ssh_total_hosts`,
-   `tls_version_counts`, `hosts`, and `endpoints`.
-2. Prioritize `endpoints` flagged `legacy_tls` or `weak_key`, then endpoints with
+1. Call `get_crypto_posture` (optionally with `host`). Read the three host-based
+   readiness dimensions `kex_ready`, `signature_ready`, and `library_ready`, each
+   with `{ready, assessed, unknown, pct}`; the legacy `pqc_readiness_pct`; and
+   `tls_endpoints_total`, `tls_pqc_enabled`, `tls_legacy_count`,
+   `weak_cert_count`, `ssh_pqc_hosts`, `ssh_total_hosts`, `tls_version_counts`,
+   `hosts`, and `endpoints`.
+2. Treat the dimensions as host-based evidence: `unknown` hosts are excluded
+   from the denominator (`ready / assessed * 100`, 1 decimal), and `pct` is
+   `null` when `assessed == 0`. Per-host `kex_ready`, `signature_ready`, and
+   `library_ready` are nullable booleans with `kex_basis`, `signature_basis`, and
+   `library_basis`; `null` means unassessed, never `false`.
+   - `kex_ready` distinguishes negotiated TLS ML-KEM hybrid groups
+     (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) from
+     explicitly configured OpenSSH PQC KEX (`mlkem768x25519-sha256` /
+     `sntrup761x25519-sha512`). Every assessed endpoint on the host must pass;
+     incomplete probes or non-authoritative collectors stay `unknown`.
+   - `signature_ready` covers ML-DSA / SLH-DSA certificate and key evidence,
+     keeping issuer signature algorithm distinct from leaf key algorithm.
+     Host-key signatures are not collected yet, so SSH signature evidence stays
+     `unknown`.
+   - `library_ready` reports capability only from authoritative,
+     version-normalized package inventory (OpenSSL `>= 3.5` or Go `>= 1.24`),
+     not negotiated wire usage. Skipped, partial, unavailable, or carried-forward
+     non-authoritative package collection stays `unknown`.
+3. The legacy `pqc_readiness_pct` score remains unchanged and combines live TLS
+   PQC endpoints and SSH PQC hosts over total TLS endpoints plus SSH hosts.
+   Report the raw counts and the split dimensions, not just the percentage.
+4. Prioritize `endpoints` flagged `legacy_tls` or `weak_key`, then endpoints with
    `pqc_key_exchange: false`; correlate with `list_findings` rules
    `tls-legacy-protocol`, `tls-weak-key`, and `crypto-no-pqc-kex`.
-3. The readiness score combines TLS PQC endpoints and SSH PQC hosts over total
-   TLS endpoints plus SSH hosts. Report the raw counts, not just the percentage.
-4. Recommend TLS 1.2+ with hybrid ML-KEM groups (`X25519MLKEM768`,
-   `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) and OpenSSH
-   `mlkem768x25519-sha256` / `sntrup761x25519-sha512`. Prefer reload over
-   restart and verify the served chain from outside the host.
-5. `crypto-no-pqc-kex` is advisory (`info`, `low` under `fedramp_high`); do not
+5. Recommend TLS 1.3 with hybrid ML-KEM groups (`X25519MLKEM768`,
+   `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), OpenSSH
+   `mlkem768x25519-sha256` / `sntrup761x25519-sha512`, ML-DSA/SLH-DSA
+   signatures where supported, and OpenSSL 3.5+ or Go 1.24+ for library
+   capability. Prefer reload over restart and verify the served chain from
+   outside the host.
+6. `crypto-no-pqc-kex` is advisory (`info`, `low` under `fedramp_high`); do not
    treat it as an active compromise.
 
 ## Governance audit

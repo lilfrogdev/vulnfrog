@@ -186,6 +186,9 @@ func splitSSHDirective(line string) (string, string) {
 		}
 	} else if len(fields) > 1 {
 		value = strings.Join(fields[1:], " ")
+		if strings.HasPrefix(value, "=") {
+			value = strings.TrimSpace(value[1:])
+		}
 	}
 
 	return strings.ToLower(key), strings.TrimSpace(value)

@@ -197,6 +197,14 @@ type reportCryptoRow struct {
 	Issues    string
 }
 
+type reportCryptoHostRow struct {
+	Host       string
+	KEX        string
+	Signatures string
+	Libraries  string
+	Basis      string
+}
+
 type reportSensorRow struct {
 	Host   string
 	Status string
@@ -261,10 +269,14 @@ type reportHTMLData struct {
 	RuntimeActiveNote     string
 
 	HasCrypto          bool
+	CryptoKEXReady     string
+	CryptoSigReady     string
+	CryptoLibReady     string
 	CryptoPQCEndpoints string
 	CryptoLegacyTLS    string
 	CryptoWeakCerts    string
 	CryptoSSH          string
+	CryptoHosts        []reportCryptoHostRow
 	CryptoEndpoints    []reportCryptoRow
 
 	Hosts    []reportHostRow
@@ -439,10 +451,26 @@ func reportBuildData(
 	if crypto != nil {
 		data.HasCrypto = true
 		data.PQCReadiness = fmt.Sprintf("%.1f%%", crypto.PQCReadinessPct)
+		data.CryptoKEXReady = formatPQCMetric(crypto.KEXReady)
+		data.CryptoSigReady = formatPQCMetric(crypto.SignatureReady)
+		data.CryptoLibReady = formatPQCMetric(crypto.LibraryReady)
 		data.CryptoPQCEndpoints = fmt.Sprintf("%d/%d", crypto.TLSPQCEnabled, crypto.TLSEndpointsTotal)
 		data.CryptoLegacyTLS = fmt.Sprintf("%d", crypto.TLSLegacyCount)
 		data.CryptoWeakCerts = fmt.Sprintf("%d", crypto.WeakCertCount)
 		data.CryptoSSH = fmt.Sprintf("%d/%d", crypto.SSHPQCHosts, crypto.SSHTotalHosts)
+		for _, h := range crypto.Hosts {
+			hostname := h.Hostname
+			if hostname == "" {
+				hostname = h.HostID
+			}
+			data.CryptoHosts = append(data.CryptoHosts, reportCryptoHostRow{
+				Host:       hostname,
+				KEX:        formatPQCReady(h.KEXReady),
+				Signatures: formatPQCReady(h.SignatureReady),
+				Libraries:  formatPQCReady(h.LibraryReady),
+				Basis:      formatHostPQCBasis(h),
+			})
+		}
 		for _, ep := range crypto.Endpoints {
 			hostname := ep.Hostname
 			if hostname == "" {
@@ -746,11 +774,32 @@ footer{padding-top:30px;padding-bottom:44px;color:var(--muted);font-size:12px}
 {{if .HasCrypto}}
 <div class="compliance-head">
 <span class="stat">PQC readiness <b>{{.PQCReadiness}}</b></span>
+<span class="stat">KEX ready <b>{{.CryptoKEXReady}}</b></span>
+<span class="stat">Signatures ready <b>{{.CryptoSigReady}}</b></span>
+<span class="stat">Libraries ready (capability) <b>{{.CryptoLibReady}}</b></span>
 <span class="stat">TLS PQC endpoints <b>{{.CryptoPQCEndpoints}}</b></span>
 <span class="stat">Legacy TLS <b>{{.CryptoLegacyTLS}}</b></span>
 <span class="stat">Weak certs <b>{{.CryptoWeakCerts}}</b></span>
 <span class="stat">SSH PQC hosts <b>{{.CryptoSSH}}</b></span>
 </div>
+{{if .CryptoHosts}}
+<h3>Host PQC Readiness</h3>
+<div class="card">
+<div class="table-wrap" tabindex="0" role="region" aria-label="Host PQC readiness"><table>
+<thead><tr><th>Host</th><th>KEX</th><th>Signatures</th><th>Libraries (capability)</th><th>Evidence basis</th></tr></thead>
+<tbody>
+{{range .CryptoHosts}}<tr>
+<td>{{.Host}}</td>
+<td>{{.KEX}}</td>
+<td>{{.Signatures}}</td>
+<td>{{.Libraries}}</td>
+<td class="mono">{{.Basis}}</td>
+</tr>{{end}}
+</tbody>
+</table></div>
+</div>
+<h3>Cryptographic Endpoints</h3>
+{{end}}
 <div class="card">
 {{if .CryptoEndpoints}}
 <div class="table-wrap" tabindex="0" role="region" aria-label="Cryptographic endpoints"><table>

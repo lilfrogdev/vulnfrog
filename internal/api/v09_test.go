@@ -112,11 +112,20 @@ func TestCryptoPostureEndpoint(t *testing.T) {
 	if posture.PQCReadinessPct != 66.7 {
 		t.Fatalf("pqc readiness = %v, want 66.7", posture.PQCReadinessPct)
 	}
+	if posture.KEXReady.Ready != 0 || posture.KEXReady.Assessed != 1 || posture.KEXReady.Unknown != 0 || posture.KEXReady.Pct == nil || *posture.KEXReady.Pct != 0.0 {
+		t.Fatalf("kex_ready = %+v, want 0/1/0 pct 0", posture.KEXReady)
+	}
+	if posture.SignatureReady.Ready != 0 || posture.SignatureReady.Assessed != 0 || posture.SignatureReady.Unknown != 1 || posture.SignatureReady.Pct != nil {
+		t.Fatalf("signature_ready = %+v, want 0/0/1 null pct", posture.SignatureReady)
+	}
 	if len(posture.Hosts) != 1 || posture.Hosts[0].Hostname != "prod-1" {
 		t.Fatalf("unexpected crypto hosts: %+v", posture.Hosts)
 	}
 	if !posture.Hosts[0].FIPSEnabled || len(posture.Hosts[0].SSHKexAlgorithms) != 2 || !posture.Hosts[0].SSHPQCKex {
 		t.Fatalf("unexpected host crypto summary: %+v", posture.Hosts[0])
+	}
+	if posture.Hosts[0].KEXReady == nil || *posture.Hosts[0].KEXReady {
+		t.Fatalf("host kex_ready = %v, want false", posture.Hosts[0].KEXReady)
 	}
 
 	var filtered models.CryptoPostureResponse
@@ -140,6 +149,170 @@ func TestCryptoPostureEndpoint(t *testing.T) {
 	otherKey := v09CreateScopedKey(t, env.testEnv, "crypto-other", []string{models.PermFindingsRead})
 	resp = env.request(http.MethodGet, "/api/v1/crypto", nil, otherKey, nil)
 	requireStatus(t, resp, http.StatusForbidden)
+}
+
+func TestCryptoPostureSplitDimensionsJSON(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+
+	enroll := func(hostname string) string {
+		t.Helper()
+		var tokenResp struct {
+			RawToken string `json:"raw_token"`
+		}
+		resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": hostname}, "", &tokenResp)
+		requireStatus(t, resp, http.StatusCreated)
+		var enrollResp struct {
+			AgentToken string `json:"agent_token"`
+		}
+		resp = env.request(http.MethodPost, "/api/v1/ingest/enroll", map[string]any{
+			"enrollment_token": tokenResp.RawToken,
+			"hostname":         hostname,
+			"os":               "linux",
+			"arch":             "amd64",
+			"agent_version":    "0.1.0",
+		}, "", &enrollResp)
+		requireStatus(t, resp, http.StatusOK)
+		return enrollResp.AgentToken
+	}
+
+	sshOnlyToken := enroll("ssh-only")
+	sshOnly := testSnapshotFacts()
+	sshOnly.Host.Hostname = "ssh-only"
+	sshOnly.Packages = nil
+	sshOnly.TLSCerts = nil
+	sshOnly.CollectorReports = map[string]models.CollectorReport{
+		"packages": {Status: models.CollectorStatusSkipped},
+	}
+	sshOnly.Compliance = &models.CompliancePosture{
+		SSHKexAlgorithms: []string{"mlkem768x25519-sha256"},
+		SSHPQCKex:        true,
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         sshOnly,
+		"snapshot_mode": models.SnapshotModeFull,
+	}, sshOnlyToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	pqcToken := enroll("pqc-ready")
+	pqcReady := testSnapshotFacts()
+	pqcReady.Host.Hostname = "pqc-ready"
+	pqcReady.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "3.5.0", Ecosystem: "Ubuntu", Manager: "apt"},
+	}
+	pqcReady.TLSCerts = []models.TLSCertInfo{{
+		Source:         "probe",
+		Target:         "pqc-ready:443",
+		TLSVersion:     "TLS 1.3",
+		CipherSuite:    "TLS_AES_256_GCM_SHA384",
+		KeyExchange:    "X25519MLKEM768",
+		PQCKeyExchange: true,
+		PublicKeyAlgo:  "ML-DSA-65",
+		SignatureAlgo:  "ML-DSA-65",
+	}}
+	pqcReady.Compliance = &models.CompliancePosture{
+		SSHKexAlgorithms: []string{"mlkem768x25519-sha256"},
+		SSHPQCKex:        true,
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+		"facts":         pqcReady,
+		"snapshot_mode": models.SnapshotModeFull,
+	}, pqcToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var fleet models.CryptoPostureResponse
+	resp = env.request(http.MethodGet, "/api/v1/crypto", nil, "", &fleet)
+	requireStatus(t, resp, http.StatusOK)
+	if fleet.KEXReady.Ready != 2 || fleet.KEXReady.Assessed != 2 || fleet.KEXReady.Unknown != 0 || fleet.KEXReady.Pct == nil || *fleet.KEXReady.Pct != 100 {
+		t.Fatalf("fleet kex_ready = %+v, want 2/2/0 pct 100", fleet.KEXReady)
+	}
+	if fleet.SignatureReady.Ready != 1 || fleet.SignatureReady.Assessed != 1 || fleet.SignatureReady.Unknown != 1 || fleet.SignatureReady.Pct == nil || *fleet.SignatureReady.Pct != 100 {
+		t.Fatalf("fleet signature_ready = %+v, want 1/1/1 pct 100", fleet.SignatureReady)
+	}
+	if fleet.LibraryReady.Ready != 1 || fleet.LibraryReady.Assessed != 1 || fleet.LibraryReady.Unknown != 1 || fleet.LibraryReady.Pct == nil || *fleet.LibraryReady.Pct != 100 {
+		t.Fatalf("fleet library_ready = %+v, want 1/1/1 pct 100", fleet.LibraryReady)
+	}
+	byName := make(map[string]models.HostCryptoSummary, len(fleet.Hosts))
+	for _, host := range fleet.Hosts {
+		byName[host.Hostname] = host
+	}
+	sshHost, ok := byName["ssh-only"]
+	if !ok {
+		t.Fatalf("missing ssh-only host: %+v", fleet.Hosts)
+	}
+	if sshHost.KEXReady == nil || !*sshHost.KEXReady || sshHost.SignatureReady != nil || sshHost.LibraryReady != nil {
+		t.Fatalf("ssh-only host readiness = kex %v sig %v lib %v", sshHost.KEXReady, sshHost.SignatureReady, sshHost.LibraryReady)
+	}
+	pqcHost, ok := byName["pqc-ready"]
+	if !ok {
+		t.Fatalf("missing pqc-ready host: %+v", fleet.Hosts)
+	}
+	if pqcHost.KEXReady == nil || !*pqcHost.KEXReady || pqcHost.SignatureReady == nil || !*pqcHost.SignatureReady || pqcHost.LibraryReady == nil || !*pqcHost.LibraryReady {
+		t.Fatalf("pqc-ready host readiness = kex %v sig %v lib %v", pqcHost.KEXReady, pqcHost.SignatureReady, pqcHost.LibraryReady)
+	}
+
+	var filtered models.CryptoPostureResponse
+	resp = env.request(http.MethodGet, "/api/v1/crypto?host=ssh-only", nil, "", &filtered)
+	requireStatus(t, resp, http.StatusOK)
+	if filtered.KEXReady.Ready != 1 || filtered.KEXReady.Assessed != 1 || filtered.KEXReady.Unknown != 0 || filtered.KEXReady.Pct == nil || *filtered.KEXReady.Pct != 100 {
+		t.Fatalf("ssh-only filtered kex_ready = %+v, want 1/1/0 pct 100", filtered.KEXReady)
+	}
+	for name, metric := range map[string]models.PQCMetric{
+		"signature_ready": filtered.SignatureReady,
+		"library_ready":   filtered.LibraryReady,
+	} {
+		if metric.Ready != 0 || metric.Assessed != 0 || metric.Unknown != 1 || metric.Pct != nil {
+			t.Fatalf("ssh-only filtered %s = %+v, want 0/0/1 null pct", name, metric)
+		}
+	}
+	if len(filtered.Hosts) != 1 || filtered.Hosts[0].Hostname != "ssh-only" {
+		t.Fatalf("ssh-only filtered hosts = %+v", filtered.Hosts)
+	}
+
+	var raw map[string]any
+	resp = env.request(http.MethodGet, "/api/v1/crypto?host=ssh-only", nil, "", &raw)
+	requireStatus(t, resp, http.StatusOK)
+	for _, dim := range []string{"signature_ready", "library_ready"} {
+		metric, ok := raw[dim].(map[string]any)
+		if !ok {
+			t.Fatalf("%s raw = %#v", dim, raw[dim])
+		}
+		if pct, present := metric["pct"]; !present || pct != nil {
+			t.Fatalf("%s raw pct = %v (present %v), want null", dim, pct, present)
+		}
+	}
+	rawHosts, ok := raw["hosts"].([]any)
+	if !ok || len(rawHosts) != 1 {
+		t.Fatalf("raw hosts = %#v", raw["hosts"])
+	}
+	rawHost, ok := rawHosts[0].(map[string]any)
+	if !ok || rawHost["hostname"] != "ssh-only" {
+		t.Fatalf("raw ssh-only host = %#v", rawHosts[0])
+	}
+	for _, field := range []string{"signature_ready", "library_ready"} {
+		if v, present := rawHost[field]; !present || v != nil {
+			t.Fatalf("ssh-only raw %s = %v (present %v), want null", field, v, present)
+		}
+	}
+	if v, ok := rawHost["kex_ready"].(bool); !ok || !v {
+		t.Fatalf("ssh-only raw kex_ready = %v, want true", rawHost["kex_ready"])
+	}
+	if basis, ok := rawHost["kex_basis"].(string); !ok || !strings.Contains(basis, "ssh:configured(mlkem)") {
+		t.Fatalf("ssh-only raw kex_basis = %v, want SSH configured ML-KEM", rawHost["kex_basis"])
+	}
+
+	var filteredPQC models.CryptoPostureResponse
+	resp = env.request(http.MethodGet, "/api/v1/crypto?host=pqc-ready", nil, "", &filteredPQC)
+	requireStatus(t, resp, http.StatusOK)
+	for name, metric := range map[string]models.PQCMetric{
+		"kex_ready":       filteredPQC.KEXReady,
+		"signature_ready": filteredPQC.SignatureReady,
+		"library_ready":   filteredPQC.LibraryReady,
+	} {
+		if metric.Ready != 1 || metric.Assessed != 1 || metric.Unknown != 0 || metric.Pct == nil || *metric.Pct != 100 {
+			t.Fatalf("%s = %+v, want 1/1/0 pct 100", name, metric)
+		}
+	}
 }
 
 func TestPolicyTriagePromptCanaryRoundTripAndAudit(t *testing.T) {

@@ -2853,6 +2853,37 @@ func TestGetCryptoPosture(t *testing.T) {
 	if result["pqc_readiness_pct"] != float64(50) {
 		t.Errorf("pqc_readiness_pct = %v, want 50", result["pqc_readiness_pct"])
 	}
+	checkMetric := func(res map[string]any, name string, wantReady, wantAssessed, wantUnknown int, wantPct any) {
+		t.Helper()
+		metric, ok := res[name].(map[string]any)
+		if !ok {
+			t.Fatalf("%s = %#v, want object", name, res[name])
+		}
+		if metric["ready"] != float64(wantReady) || metric["assessed"] != float64(wantAssessed) || metric["unknown"] != float64(wantUnknown) {
+			t.Errorf("%s counts = %v/%v/%v, want %d/%d/%d", name, metric["ready"], metric["assessed"], metric["unknown"], wantReady, wantAssessed, wantUnknown)
+		}
+		pct, present := metric["pct"]
+		if !present {
+			t.Errorf("%s missing pct key", name)
+		}
+		if wantPct == nil {
+			if pct != nil {
+				t.Errorf("%s pct = %v, want null", name, pct)
+			}
+		} else if pct != wantPct {
+			t.Errorf("%s pct = %v, want %v", name, pct, wantPct)
+		}
+	}
+	checkMetric(result, "kex_ready", 1, 2, 0, float64(50))
+	checkMetric(result, "signature_ready", 0, 2, 0, float64(0))
+	checkMetric(result, "library_ready", 0, 0, 2, nil)
+	legacyHost, modernHost := asMap(t, hosts[0]), asMap(t, hosts[1])
+	if legacyHost["kex_ready"] != false || legacyHost["signature_ready"] != false || legacyHost["library_ready"] != nil {
+		t.Errorf("web-legacy readiness = kex %v sig %v lib %v", legacyHost["kex_ready"], legacyHost["signature_ready"], legacyHost["library_ready"])
+	}
+	if modernHost["kex_ready"] != true || modernHost["signature_ready"] != false || modernHost["library_ready"] != nil {
+		t.Errorf("web-modern readiness = kex %v sig %v lib %v", modernHost["kex_ready"], modernHost["signature_ready"], modernHost["library_ready"])
+	}
 	versions := asMap(t, result["tls_version_counts"])
 	if versions["TLS 1.0"] != float64(1) || versions["TLS 1.3"] != float64(1) {
 		t.Errorf("tls_version_counts = %+v", versions)
@@ -2873,6 +2904,8 @@ func TestGetCryptoPosture(t *testing.T) {
 	if result["pqc_readiness_pct"] != float64(100) {
 		t.Errorf("filtered pqc_readiness_pct = %v, want 100", result["pqc_readiness_pct"])
 	}
+	checkMetric(result, "kex_ready", 1, 1, 0, float64(100))
+	checkMetric(result, "library_ready", 0, 0, 1, nil)
 
 	hostsReader := createKey(t, a, "hosts-reader", models.PermHostsRead)
 	result, text, isErr = callTool(t, s, hostsReader, "get_crypto_posture", map[string]any{"host": "hst_legacy"})

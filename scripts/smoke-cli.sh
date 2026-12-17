@@ -654,6 +654,9 @@ assert "hosts observed" in html, "missing rendered Evidence Confidence coverage 
 assert "<!DOCTYPE html>" in html, "missing doctype"
 assert "Vulnfrog" in html, "missing Vulnfrog branding"
 assert "PQC" in html, "missing fleet CBOM/PQC readiness"
+assert "KEX ready" in html, "missing split KEX readiness"
+assert "Signatures ready" in html, "missing split signature readiness"
+assert "Libraries ready" in html, "missing split library readiness"
 assert re.search(r'fapolicyd', html, re.I), "missing fapolicyd compliance status"
 assert "platform-team" in html or "owner=platform-team" in html, "missing host tags"
 assert not re.search(r'<script[^>]+src=["\']https?://', html, re.I), "external script reference"
@@ -696,6 +699,14 @@ assert d["tls_legacy_count"] >= 1, d["tls_legacy_count"]
 assert d["weak_cert_count"] >= 1, d["weak_cert_count"]
 assert d["ssh_pqc_hosts"] >= 1, d["ssh_pqc_hosts"]
 assert isinstance(d["endpoints"], list) and d["endpoints"], d["endpoints"]
+for dim in ("kex_ready", "signature_ready", "library_ready"):
+    metric = d.get(dim)
+    assert isinstance(metric, dict), (dim, metric)
+    for field in ("ready", "assessed", "unknown"):
+        assert isinstance(metric.get(field), int), (dim, field, metric)
+    assert "pct" in metric, (dim, metric)
+assert d["kex_ready"]["ready"] >= 1, d["kex_ready"]
+assert d["kex_ready"]["assessed"] >= 2, d["kex_ready"]
 PY
 
 # --- v0.9.0 workspace policy: default triage prompt + canary paths -------------------
@@ -985,9 +996,17 @@ assert not result.get("isError"), result
 content = result.get("content") or []
 assert content, "empty tool content"
 payload = json.loads(content[0]["text"])
-for key in ("pqc_readiness_pct", "tls_pqc_enabled", "ssh_pqc_hosts", "endpoints"):
+for key in ("pqc_readiness_pct", "tls_pqc_enabled", "ssh_pqc_hosts", "endpoints",
+            "kex_ready", "signature_ready", "library_ready"):
     assert key in payload, (key, sorted(payload))
 assert payload["pqc_readiness_pct"] > 0, payload["pqc_readiness_pct"]
+for dim in ("kex_ready", "signature_ready", "library_ready"):
+    metric = payload.get(dim)
+    assert isinstance(metric, dict), (dim, metric)
+    for field in ("ready", "assessed", "unknown", "pct"):
+        assert field in metric, (dim, field, metric)
+    for field in ("ready", "assessed", "unknown"):
+        assert isinstance(metric[field], int), (dim, field, metric)
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"query_audit_log","arguments":{"action":"policy.update","limit":50}}}' \
