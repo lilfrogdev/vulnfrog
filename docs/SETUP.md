@@ -458,6 +458,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog paths [--host <id\|hostname>] [--severity <s>] [--tag k=v]... [--limit N]` | Scored Security Context Graph attack paths across the fleet |
 | `vulnfrog paths explain <host>` | One host's risk graph, attack paths, and ranked remediation |
 | `vulnfrog advisories refresh` | Refresh CISA KEV/EPSS advisories and re-evaluate the fleet now |
+| `vulnfrog bundle keygen\|sign\|verify` | Sign and verify offline bundles: `keygen --private-key <pem> --bundle-pubkey <pem> [--force]`, `sign <bundle> --private-key <pem> [--output <sig>]`, `verify <bundle> --bundle-pubkey <pem> [--sig <sig>]` (ECDSA P-256; uses `--private-key`/`--bundle-pubkey`, not global `--key`) |
 | `vulnfrog findings [--tag k=v]...` | List findings with severity, category, status, host, and tag filters |
 | `vulnfrog finding <id-prefix>` | Show a single finding and its remediation |
 | `vulnfrog suppress <fingerprint> --reason <text> --ttl 1h` | Record accepted risk with an expiry |

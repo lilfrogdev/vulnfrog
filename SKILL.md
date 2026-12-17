@@ -551,8 +551,10 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
    an SLA and appears in POA&M with its rationale; never suppress to clear a
    ConMon clock.
 6. For air-gapped servers, advisory and KEV/EPSS data comes from the offline
-   bundle. Confirm the bundle is current before treating KEV flags or SLA
-   urgency as authoritative.
+   bundle, which is ECDSA P-256 signed and verified (`--bundle-pubkey`,
+   `vulnfrog bundle verify`). Signed `signed_at` timestamps alone do not prevent
+   rollback to an older signed bundle, so confirm the bundle is current before
+   treating KEV flags or SLA urgency as authoritative.
 
 ### Application allowlisting (fapolicyd)
 

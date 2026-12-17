@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,6 +60,149 @@ func TestLoadHubConfigOfflineEnv(t *testing.T) {
 	}
 	if !cfg.AirgapMode {
 		t.Error("AirgapMode = false, want true")
+	}
+}
+
+func unsetHubBundlePubKey(t *testing.T) {
+	t.Helper()
+	t.Setenv("VULNFROG_BUNDLE_PUBKEY", "")
+	if err := os.Unsetenv("VULNFROG_BUNDLE_PUBKEY"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadHubConfigOfflineBundlePubKey(t *testing.T) {
+	unsetHubBundlePubKey(t)
+
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"wrapped": {
+			body: "server:\n  offline_bundle_pubkey: \"/etc/vulnfrog/bundle.pub\"\n",
+			want: "/etc/vulnfrog/bundle.pub",
+		},
+		"direct": {
+			body: "offline_bundle_pubkey: \"/etc/vulnfrog/direct.pub\"\n",
+			want: "/etc/vulnfrog/direct.pub",
+		},
+		"alias": {
+			body: "server:\n  bundle_pubkey: \"/etc/vulnfrog/alias.pub\"\n",
+			want: "/etc/vulnfrog/alias.pub",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.OfflineBundlePubKeyPath != tc.want {
+				t.Errorf("OfflineBundlePubKeyPath = %q, want %q", cfg.OfflineBundlePubKeyPath, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigOfflineBundlePubKeyConflict(t *testing.T) {
+	unsetHubBundlePubKey(t)
+	body := "server:\n  offline_bundle_pubkey: /a.pub\n  bundle_pubkey: /b.pub\n"
+	if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+		t.Fatal("expected error when both offline_bundle_pubkey and bundle_pubkey are set")
+	}
+}
+
+func TestLoadHubConfigOfflineBundlePubKeyEnv(t *testing.T) {
+	body := "server:\n  offline_bundle_pubkey: /yaml.pub\n"
+
+	t.Run("sets", func(t *testing.T) {
+		t.Setenv("VULNFROG_BUNDLE_PUBKEY", "/env.pub")
+		cfg, err := LoadHubConfig(writeHubYAML(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.OfflineBundlePubKeyPath != "/env.pub" {
+			t.Errorf("OfflineBundlePubKeyPath = %q, want env override", cfg.OfflineBundlePubKeyPath)
+		}
+	})
+
+	t.Run("expansion", func(t *testing.T) {
+		unsetHubBundlePubKey(t)
+		t.Setenv("VULNFROG_TEST_PUBKEY", "/expanded.pub")
+		cfg, err := LoadHubConfig(writeHubYAML(t, "offline_bundle_pubkey: \"${VULNFROG_TEST_PUBKEY}\"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.OfflineBundlePubKeyPath != "/expanded.pub" {
+			t.Errorf("OfflineBundlePubKeyPath = %q, want expanded value", cfg.OfflineBundlePubKeyPath)
+		}
+	})
+}
+
+func TestLoadHubConfigOfflineBundlePubKeyFailsClosed(t *testing.T) {
+	cases := map[string]struct {
+		body   string
+		env    string
+		envSet bool
+	}{
+		"unset_expansion":    {body: "server:\n  offline_bundle_pubkey: \"${UNSET_PUBKEY}\"\n"},
+		"direct_expansion":   {body: "offline_bundle_pubkey: \"${UNSET_PUBKEY}\"\n"},
+		"alias_expansion":    {body: "server:\n  bundle_pubkey: \"${UNSET_PUBKEY}\"\n"},
+		"explicit_empty":     {body: "server:\n  offline_bundle_pubkey: \"\"\n"},
+		"alias_empty":        {body: "server:\n  bundle_pubkey: \"\"\n"},
+		"yaml_null":          {body: "server:\n  offline_bundle_pubkey:\n"},
+		"yaml_tilde":         {body: "server:\n  offline_bundle_pubkey: ~\n"},
+		"alias_null":         {body: "server:\n  bundle_pubkey: null\n"},
+		"direct_null":        {body: "offline_bundle_pubkey:\n"},
+		"yaml_alias_null":    {body: "defaults:\n  nil_key: &nil null\nserver:\n  offline_bundle_pubkey: *nil\n"},
+		"yaml_merge_null":    {body: "defaults: &defs\n  bundle_pubkey: null\nserver:\n  <<: *defs\n"},
+		"env_whitespace":     {body: "server:\n  offline_bundle_pubkey: /yaml.pub\n", env: "   ", envSet: true},
+		"env_empty_override": {body: "server:\n  offline_bundle_pubkey: /yaml.pub\n", env: "", envSet: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			unsetHubBundlePubKey(t)
+			t.Setenv("UNSET_PUBKEY", "")
+			if err := os.Unsetenv("UNSET_PUBKEY"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.envSet {
+				t.Setenv("VULNFROG_BUNDLE_PUBKEY", tc.env)
+			}
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatalf("LoadHubConfig returned unexpected error before CLI merge: %v", err)
+			}
+			if !cfg.OfflineBundlePubKeyConfigured || strings.TrimSpace(cfg.OfflineBundlePubKeyPath) != "" {
+				t.Fatalf("expected configured empty pubkey state, got configured=%v path=%q", cfg.OfflineBundlePubKeyConfigured, cfg.OfflineBundlePubKeyPath)
+			}
+			if err := cfg.ValidateOfflineBundlePubKey(); err == nil {
+				t.Fatal("expected configured-but-empty offline_bundle_pubkey to fail closed")
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigOfflineBundlePubKeyUnsetEnvSucceeds(t *testing.T) {
+	unsetHubBundlePubKey(t)
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatalf("LoadHubConfig with no pubkey configured: %v", err)
+	}
+	if cfg.OfflineBundlePubKeyConfigured || cfg.OfflineBundlePubKeyPath != "" {
+		t.Fatalf("unexpected pubkey config: configured=%v path=%q", cfg.OfflineBundlePubKeyConfigured, cfg.OfflineBundlePubKeyPath)
+	}
+}
+
+func TestLoadHubConfigOfflineBundlePubKeySameAliasValueAllowed(t *testing.T) {
+	unsetHubBundlePubKey(t)
+	body := "server:\n  offline_bundle_pubkey: /same.pub\n  bundle_pubkey: \" /same.pub \"\n"
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.OfflineBundlePubKeyConfigured || cfg.OfflineBundlePubKeyPath != "/same.pub" {
+		t.Fatalf("unexpected pubkey config: configured=%v path=%q", cfg.OfflineBundlePubKeyConfigured, cfg.OfflineBundlePubKeyPath)
 	}
 }
 

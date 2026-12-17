@@ -345,6 +345,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdMCPConfig(cmdArgs, g)
 	case "report":
 		return a.cmdReport(cmdArgs, g)
+	case "bundle":
+		return a.cmdBundle(cmdArgs, g)
 	default:
 		fmt.Fprintf(a.stderr, "vulnfrog: unknown command %q\n", command)
 		fmt.Fprintln(a.stderr, "run 'vulnfrog help' for usage")
@@ -450,6 +452,7 @@ Commands:
     mcp           Run stdio MCP bridge for local MCP clients
     mcp-config    Print or write MCP client configuration
     report        Generate a fleet report
+    bundle        Generate keys, sign, and verify offline advisory bundles
 
 Environment:
   VULNFROG_URL         Server base URL

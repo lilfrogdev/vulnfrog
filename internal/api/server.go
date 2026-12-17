@@ -3,6 +3,7 @@ package api
 import (
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"hash/fnv"
@@ -57,6 +58,9 @@ type Options struct {
 	OIDC                    *auth.OIDCClient
 	OSVClient               *analyzer.OSVClient
 	OfflineBundlePath       string
+	OfflineBundlePubKey     *ecdsa.PublicKey
+	OfflineBundlePubKeyPath string
+	OfflineBundleSHA256     string
 	EPSSSpikeThreshold      float64
 	AdvisoryRefreshInterval time.Duration
 	AdvisoryReevalPageSize  int
@@ -109,9 +113,10 @@ type Server struct {
 
 	osvClient               *analyzer.OSVClient
 	offlineBundlePath       string
+	offlineBundlePubKey     *ecdsa.PublicKey
+	offlineBundlePubKeyPath string
+	bundleSHA256            string
 	bundleMu                sync.Mutex
-	bundleModTime           time.Time
-	bundleSize              int64
 	bundleLoaded            bool
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
@@ -122,6 +127,8 @@ type Server struct {
 	advisoryLastRefreshAt   time.Time
 	advisoryLastError       string
 	advisoryDegraded        bool
+	bundleDegraded          bool
+	bundleLastError         string
 	shuttingDown            atomic.Bool
 	logRetentionDays        int
 	reevalLocksMu           sync.Mutex
@@ -232,6 +239,10 @@ func NewServer(opts Options) *Server {
 
 		osvClient:               opts.OSVClient,
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
+		offlineBundlePubKey:     opts.OfflineBundlePubKey,
+		offlineBundlePubKeyPath: strings.TrimSpace(opts.OfflineBundlePubKeyPath),
+		bundleSHA256:            strings.TrimSpace(opts.OfflineBundleSHA256),
+		bundleLoaded:            strings.TrimSpace(opts.OfflineBundleSHA256) != "",
 		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
 		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
 		advisoryReevalPageSize:  opts.AdvisoryReevalPageSize,
@@ -290,7 +301,12 @@ func (s *Server) MarkShuttingDown() { s.shuttingDown.Store(true) }
 func (s *Server) AdvisoryHealth() service.AdvisoryHealth {
 	s.advisoryMu.RLock()
 	at, msg, degraded := s.advisoryLastRefreshAt, s.advisoryLastError, s.advisoryDegraded
+	bundleDegraded, bundleErr := s.bundleDegraded, s.bundleLastError
 	s.advisoryMu.RUnlock()
+	if bundleDegraded {
+		degraded = true
+		msg = bundleErr
+	}
 	a := service.AdvisoryHealth{Status: models.AdvisoryStatusFresh}
 	if !at.IsZero() {
 		a.LastRefreshAt = &at
@@ -318,6 +334,14 @@ func (s *Server) recordAdvisoryOutcome(at time.Time, errMsg string) {
 	if errMsg == "" {
 		s.advisoryLastRefreshAt = at
 	}
+}
+
+func (s *Server) recordBundleOutcome(errMsg string) {
+	summary := []rune(collectors.ScrubSecrets(errMsg))
+	s.advisoryMu.Lock()
+	defer s.advisoryMu.Unlock()
+	s.bundleDegraded = errMsg != ""
+	s.bundleLastError = string(summary[:min(len(summary), 160)])
 }
 
 func (s *Server) rateLimitResolvePrincipal(r *http.Request, tier string) (string, *http.Request) {

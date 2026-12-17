@@ -3,6 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
@@ -29,8 +36,12 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_LISTEN_ADDR",
 		"VULNFROG_LOG_RETENTION_DAYS",
 		"VULNFROG_SESSION_SECRET",
+		"VULNFROG_OFFLINE_BUNDLE",
+		"VULNFROG_BUNDLE_PUBKEY",
+		"VULNFROG_AIRGAP_MODE",
 	} {
 		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
 	}
 }
 
@@ -1124,4 +1135,286 @@ func TestRunRetentionPruneOnceRecordsAuditPruneBoundary(t *testing.T) {
 	if verify.PrunedCount != 1 {
 		t.Fatalf("pruned count = %d, want 1 (result: %+v)", verify.PrunedCount, verify)
 	}
+}
+
+const hubBundleTestJSON = `{"generated_at":"2026-01-01T00:00:00Z","advisories":[],"kev_cves":{},"epss_scores":{}}`
+
+func writeHubBundleFixture(t *testing.T, dir string, signed bool) (bundlePath, pubPath, privPath string) {
+	t.Helper()
+	privPEM, pubPEM, _, err := analyzer.GenerateBundleKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateBundleKeyPair: %v", err)
+	}
+	privPath = filepath.Join(dir, "bundle-key.pem")
+	pubPath = filepath.Join(dir, "bundle-key.pub.pem")
+	bundlePath = filepath.Join(dir, "bundle.json")
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		t.Fatalf("write private key: %v", err)
+	}
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		t.Fatalf("write public key: %v", err)
+	}
+	if err := os.WriteFile(bundlePath, []byte(hubBundleTestJSON), 0o644); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	if signed {
+		priv, err := analyzer.LoadBundlePrivateKey(privPath)
+		if err != nil {
+			t.Fatalf("LoadBundlePrivateKey: %v", err)
+		}
+		sigBytes, _, err := analyzer.SignOfflineBundleFile(bundlePath, priv, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("SignOfflineBundleFile: %v", err)
+		}
+		if err := os.WriteFile(analyzer.DefaultBundleSignaturePath(bundlePath), append(sigBytes, '\n'), 0o644); err != nil {
+			t.Fatalf("write signature: %v", err)
+		}
+	}
+	return bundlePath, pubPath, privPath
+}
+
+func TestLoadStartupOfflineBundle(t *testing.T) {
+	t.Run("air-gap signed bundle with pinned key succeeds", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
+		cfg := config.HubConfig{AirgapMode: true, OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: pubPath}
+		var stderr bytes.Buffer
+		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle: %v", err)
+		}
+		if verified == nil || !verified.Verified || verified.Bundle == nil || verified.Manifest == nil {
+			t.Fatalf("unexpected verified bundle: %+v", verified)
+		}
+		if pub == nil {
+			t.Fatal("expected loaded public key")
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+	})
+
+	t.Run("bundle-free air-gap succeeds", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		_, pubPath, _ := writeHubBundleFixture(t, dir, false)
+		cfg := config.HubConfig{AirgapMode: true, OfflineBundlePubKeyPath: pubPath}
+		var stderr bytes.Buffer
+		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle: %v", err)
+		}
+		if verified != nil || pub == nil {
+			t.Fatalf("got verified=%v pub=%v, want nil verified and non-nil pub", verified, pub)
+		}
+		// Without a pinned key, bundle-free air-gap is still valid.
+		cfg = config.HubConfig{AirgapMode: true}
+		verified, pub, err = loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil || verified != nil || pub != nil {
+			t.Fatalf("bundle-free air-gap without key = (%v, %v, %v), want (nil, nil, nil)", verified, pub, err)
+		}
+	})
+
+	t.Run("unsigned legacy bundle without pubkey warns and succeeds", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		bundlePath, _, _ := writeHubBundleFixture(t, dir, false)
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath}
+		var stderr bytes.Buffer
+		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle: %v", err)
+		}
+		if verified == nil || verified.Verified || verified.Bundle == nil {
+			t.Fatalf("unexpected verified bundle: %+v", verified)
+		}
+		if pub != nil {
+			t.Fatal("expected nil public key without flag")
+		}
+		if !strings.Contains(stderr.String(), "without signature verification") || !strings.Contains(stderr.String(), fmt.Sprintf("%q", bundlePath)) {
+			t.Fatalf("stderr missing unsigned warning:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("pubkey with unsigned bundle fails closed", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, false)
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: pubPath}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil {
+			t.Fatal("expected unsigned bundle with pubkey to fail")
+		}
+	})
+
+	t.Run("pubkey with tampered bundle fails closed", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
+		if err := os.WriteFile(bundlePath, []byte(`{"generated_at":"2026-01-01T00:00:00Z","advisories":[{"id":"CVE-2026-0001"}],"kev_cves":{},"epss_scores":{}}`), 0o644); err != nil {
+			t.Fatalf("tamper bundle: %v", err)
+		}
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: pubPath}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil {
+			t.Fatal("expected tampered bundle to fail")
+		}
+	})
+
+	t.Run("invalid and non-P-256 pubkeys fail fast without bundle", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		invalidPath := filepath.Join(dir, "invalid.pem")
+		if err := os.WriteFile(invalidPath, []byte("not a key"), 0o644); err != nil {
+			t.Fatalf("write invalid key: %v", err)
+		}
+		p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate P-384 key: %v", err)
+		}
+		der, err := x509.MarshalPKIXPublicKey(&p384.PublicKey)
+		if err != nil {
+			t.Fatalf("marshal P-384 key: %v", err)
+		}
+		p384Path := filepath.Join(dir, "p384.pem")
+		if err := os.WriteFile(p384Path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644); err != nil {
+			t.Fatalf("write P-384 key: %v", err)
+		}
+		for _, keyPath := range []string{invalidPath, p384Path} {
+			cfg := config.HubConfig{OfflineBundlePubKeyPath: keyPath}
+			var stderr bytes.Buffer
+			if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil {
+				t.Fatalf("loadStartupOfflineBundle accepted key %q without bundle", keyPath)
+			}
+		}
+	})
+}
+
+func TestServeFailClosedBeforeDatabaseCreation(t *testing.T) {
+	clearHubEnv(t)
+	t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+
+	t.Run("air-gap bundle without pubkey", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath, _, _ := writeHubBundleFixture(t, dir, true)
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--db", dbPath, "--airgap-mode", "--offline-bundle", bundlePath}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "requires a pinned P-256 public key") {
+			t.Fatalf("stderr missing fail-closed message:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("empty bundle-pubkey flag overrides configured key and fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		_, pubPath, _ := writeHubBundleFixture(t, dir, false)
+		cfgPath := filepath.Join(dir, "server.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server:\n  offline_bundle_pubkey: "+pubPath+"\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--config", cfgPath, "--db", dbPath, "--bundle-pubkey="}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "empty path") {
+			t.Fatalf("stderr missing fail-closed message:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("empty bundle-pubkey flag overrides env key and fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		_, pubPath, _ := writeHubBundleFixture(t, dir, false)
+		t.Setenv("VULNFROG_BUNDLE_PUBKEY", pubPath)
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--db", dbPath, "--bundle-pubkey="}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "empty path") {
+			t.Fatalf("stderr missing fail-closed message:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("unset pubkey env expansion fails closed before database", func(t *testing.T) {
+		t.Setenv("UNSET_PUBKEY", "")
+		if err := os.Unsetenv("UNSET_PUBKEY"); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "server.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server:\n  offline_bundle_pubkey: \"${UNSET_PUBKEY}\"\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--config", cfgPath, "--db", dbPath}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1", code)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("tampered bundle with pubkey", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
+		if err := os.WriteFile(bundlePath, []byte(`{"generated_at":"2026-01-01T00:00:00Z","advisories":[{"id":"CVE-2026-0001"}],"kev_cves":{},"epss_scores":{}}`), 0o644); err != nil {
+			t.Fatalf("tamper bundle: %v", err)
+		}
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--db", dbPath, "--offline-bundle", bundlePath, "--bundle-pubkey", pubPath}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "offline bundle") {
+			t.Fatalf("stderr missing bundle error:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("valid CLI bundle-pubkey overrides empty env and empty YAML", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
+		cfgPath := filepath.Join(dir, "server.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server:\n  offline_bundle_pubkey: \"\"\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		t.Setenv("VULNFROG_BUNDLE_PUBKEY", "")
+		cfg, err := config.LoadHubConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadHubConfig failed before CLI override: %v", err)
+		}
+		cfg.OfflineBundlePath = bundlePath
+		cfg.OfflineBundlePubKeyConfigured = true
+		cfg.OfflineBundlePubKeyPath = pubPath
+		cfg.AirgapMode = true
+		var stderr bytes.Buffer
+		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle failed with valid CLI override: %v", err)
+		}
+		if verified == nil || pub == nil {
+			t.Fatalf("expected verified bundle and pubkey, got verified=%v pub=%v", verified != nil, pub != nil)
+		}
+	})
 }

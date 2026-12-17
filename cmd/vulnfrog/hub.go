@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -95,6 +96,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	adminEmail := fs.String("admin-email", "", "bootstrap admin email")
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
 	offlineBundle := fs.String("offline-bundle", "", "path to offline advisory/KEV/EPSS JSON bundle")
+	bundlePubKeyFlag := fs.String("bundle-pubkey", "", "path to P-256 PKIX PEM public key for verifying offline advisory bundles")
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
 	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
@@ -151,6 +153,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if set["offline-bundle"] {
 		cfg.OfflineBundlePath = *offlineBundle
 	}
+	if set["bundle-pubkey"] {
+		cfg.OfflineBundlePubKeyConfigured = true
+		cfg.OfflineBundlePubKeyPath = *bundlePubKeyFlag
+	}
 	if set["airgap-mode"] {
 		cfg.AirgapMode = *airgapMode
 	}
@@ -171,6 +177,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	applyDemoDefaults(&cfg, listenExplicit)
 	applyTLSDefaults(&cfg, listenExplicit)
 	if err := validateServeStartup(&cfg, stderr); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
+		return 1
+	}
+	verifiedBundle, bundlePubKey, err := loadStartupOfflineBundle(&cfg, stderr)
+	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 1
 	}
@@ -272,12 +283,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	var osvQuerier analyzer.OSVQuerier
 	var advisoryFetcher analyzer.AdvisoryFetcher
 	var bundle *analyzer.OfflineBundle
-	if cfg.OfflineBundlePath != "" {
-		bundle, err = analyzer.LoadOfflineBundle(cfg.OfflineBundlePath)
-		if err != nil {
-			log.Printf("load offline bundle: %v", err)
-			return 1
-		}
+	var bundleSHA string
+	if verifiedBundle != nil {
+		bundle = verifiedBundle.Bundle
+		bundleSHA = verifiedBundle.BundleSHA256
 	}
 	if bundle != nil {
 		if !cfg.Demo {
@@ -346,6 +355,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AirgapMode:              cfg.AirgapMode,
 		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
+		OfflineBundlePubKey:     bundlePubKey,
+		OfflineBundlePubKeyPath: cfg.OfflineBundlePubKeyPath,
+		OfflineBundleSHA256:     bundleSHA,
 		AllowHTTPBootstrap:      cfg.AllowHTTPBootstrap,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
@@ -392,6 +404,41 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyzer.VerifiedBundle, *ecdsa.PublicKey, error) {
+	if err := cfg.ValidateOfflineBundlePubKey(); err != nil {
+		return nil, nil, err
+	}
+	pubKeyPath := strings.TrimSpace(cfg.OfflineBundlePubKeyPath)
+	bundlePath := strings.TrimSpace(cfg.OfflineBundlePath)
+	var pubKey *ecdsa.PublicKey
+	if pubKeyPath != "" {
+		key, err := analyzer.LoadBundlePublicKey(pubKeyPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load bundle public key: %w", err)
+		}
+		pubKey = key
+	}
+	if bundlePath == "" {
+		return nil, pubKey, nil
+	}
+	requireSig := cfg.AirgapMode || pubKey != nil
+	if requireSig && pubKey == nil {
+		return nil, nil, errors.New("air-gap mode with offline bundle requires a pinned P-256 public key (--bundle-pubkey, VULNFROG_BUNDLE_PUBKEY, or server.offline_bundle_pubkey)")
+	}
+	verified, err := analyzer.LoadOfflineBundleWithOptions(bundlePath, analyzer.BundleLoadOptions{
+		PublicKey:        pubKey,
+		RequireSignature: requireSig,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("load offline bundle: %w", err)
+	}
+	if !requireSig {
+		fmt.Fprintf(stderr, "warning: loading unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles\n", bundlePath)
+		log.Printf("warning: loading unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles", bundlePath)
+	}
+	return verified, pubKey, nil
 }
 
 func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {

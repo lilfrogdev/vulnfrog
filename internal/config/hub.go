@@ -79,20 +79,22 @@ type TLSConfig struct {
 }
 
 type HubConfig struct {
-	ListenAddr         string `yaml:"listen_addr"`
-	BaseURL            string `yaml:"base_url"`
-	DBPath             string `yaml:"db_path"`
-	SessionSecret      string `yaml:"session_secret"`
-	AdminEmail         string `yaml:"admin_email"`
-	AdminPassword      string `yaml:"admin_password"`
-	Demo               bool   `yaml:"demo"`
-	CookieSecure       bool   `yaml:"cookie_secure"`
-	EnableOSV          bool   `yaml:"enable_osv"`
-	AgentDownloadURL   string `yaml:"agent_download_url"`
-	AgentBinaryDir     string `yaml:"agent_binary_dir"`
-	OfflineBundlePath  string `yaml:"offline_bundle_path"`
-	AirgapMode         bool   `yaml:"airgap_mode"`
-	AllowHTTPBootstrap bool   `yaml:"allow_http_bootstrap"`
+	ListenAddr                    string `yaml:"listen_addr"`
+	BaseURL                       string `yaml:"base_url"`
+	DBPath                        string `yaml:"db_path"`
+	SessionSecret                 string `yaml:"session_secret"`
+	AdminEmail                    string `yaml:"admin_email"`
+	AdminPassword                 string `yaml:"admin_password"`
+	Demo                          bool   `yaml:"demo"`
+	CookieSecure                  bool   `yaml:"cookie_secure"`
+	EnableOSV                     bool   `yaml:"enable_osv"`
+	AgentDownloadURL              string `yaml:"agent_download_url"`
+	AgentBinaryDir                string `yaml:"agent_binary_dir"`
+	OfflineBundlePath             string `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath       string `yaml:"offline_bundle_pubkey"`
+	OfflineBundlePubKeyConfigured bool   `yaml:"-"`
+	AirgapMode                    bool   `yaml:"airgap_mode"`
+	AllowHTTPBootstrap            bool   `yaml:"allow_http_bootstrap"`
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
 	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
@@ -116,6 +118,8 @@ type hubYAML struct {
 	AgentDownloadURL        string            `yaml:"agent_download_url"`
 	AgentBinaryDir          string            `yaml:"agent_binary_dir"`
 	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath yaml.Node         `yaml:"offline_bundle_pubkey"`
+	BundlePubKeyPath        yaml.Node         `yaml:"bundle_pubkey"`
 	AirgapMode              *bool             `yaml:"airgap_mode"`
 	AllowHTTPBootstrap      *bool             `yaml:"allow_http_bootstrap"`
 	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
@@ -125,6 +129,23 @@ type hubYAML struct {
 	RateLimit               *rateLimitYAML    `yaml:"rate_limit"`
 	OIDC                    *oidcYAML         `yaml:"oidc"`
 	TLS                     *tlsYAML          `yaml:"tls"`
+}
+
+func decodeYAMLNodeString(node yaml.Node) (string, bool, error) {
+	if node.Kind == 0 {
+		return "", false, nil
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = *node.Alias
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		return "", true, nil
+	}
+	var v string
+	if err := node.Decode(&v); err != nil {
+		return "", true, err
+	}
+	return v, true, nil
 }
 
 type tlsYAML struct {
@@ -283,6 +304,14 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	return cfg, nil
 }
 
+// ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.
+func (c *HubConfig) ValidateOfflineBundlePubKey() error {
+	if c.OfflineBundlePubKeyConfigured && strings.TrimSpace(c.OfflineBundlePubKeyPath) == "" {
+		return errors.New("server: offline_bundle_pubkey is configured but resolved to an empty path")
+	}
+	return nil
+}
+
 func parseAdvisoryRefreshInterval(raw string) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "0" {
@@ -325,6 +354,27 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if src.OfflineBundlePath != "" {
 		dst.OfflineBundlePath = src.OfflineBundlePath
+	}
+	offlinePub, offlinePubPresent, err := decodeYAMLNodeString(src.OfflineBundlePubKeyPath)
+	if err != nil {
+		return fmt.Errorf("server: offline_bundle_pubkey: %w", err)
+	}
+	aliasPub, aliasPubPresent, err := decodeYAMLNodeString(src.BundlePubKeyPath)
+	if err != nil {
+		return fmt.Errorf("server: bundle_pubkey: %w", err)
+	}
+	if offlinePubPresent && aliasPubPresent {
+		if strings.TrimSpace(offlinePub) != strings.TrimSpace(aliasPub) {
+			return errors.New("server: set either offline_bundle_pubkey or bundle_pubkey, not both")
+		}
+		dst.OfflineBundlePubKeyConfigured = true
+		dst.OfflineBundlePubKeyPath = offlinePub
+	} else if offlinePubPresent {
+		dst.OfflineBundlePubKeyConfigured = true
+		dst.OfflineBundlePubKeyPath = offlinePub
+	} else if aliasPubPresent {
+		dst.OfflineBundlePubKeyConfigured = true
+		dst.OfflineBundlePubKeyPath = aliasPub
 	}
 	if src.Demo != nil {
 		dst.Demo = *src.Demo
@@ -532,6 +582,7 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.AgentDownloadURL = ExpandEnvVars(cfg.AgentDownloadURL)
 	cfg.AgentBinaryDir = ExpandEnvVars(cfg.AgentBinaryDir)
 	cfg.OfflineBundlePath = ExpandEnvVars(cfg.OfflineBundlePath)
+	cfg.OfflineBundlePubKeyPath = ExpandEnvVars(cfg.OfflineBundlePubKeyPath)
 
 	cfg.TLS.Mode = ExpandEnvVars(cfg.TLS.Mode)
 	cfg.TLS.Email = ExpandEnvVars(cfg.TLS.Email)
@@ -622,6 +673,10 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_OFFLINE_BUNDLE"); v != "" {
 		cfg.OfflineBundlePath = v
+	}
+	if v, ok := os.LookupEnv("VULNFROG_BUNDLE_PUBKEY"); ok {
+		cfg.OfflineBundlePubKeyConfigured = true
+		cfg.OfflineBundlePubKeyPath = v
 	}
 	if v := os.Getenv("VULNFROG_AIRGAP_MODE"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

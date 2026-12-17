@@ -352,7 +352,7 @@ agent:
 
 `listen_addr`, `base_url`, `db_path`, `session_secret`, `admin_email`,
 `admin_password`, `demo`, `allow_http_bootstrap`, `cookie_secure`, `enable_osv`,
-`offline_bundle_path`, `agent_download_url`, `agent_binary_dir`, `airgap_mode`,
+`offline_bundle_path`, `offline_bundle_pubkey` (alias `bundle_pubkey`), `agent_download_url`, `agent_binary_dir`, `airgap_mode`,
 `advisory_refresh_interval`, `epss_spike_threshold`, `log_store`, `rate_limit`,
 `tls`, `oidc`, and the top-level `declarative` block.
 
@@ -832,17 +832,94 @@ The same bundle can be refreshed and shipped across the air gap.
 server:
   airgap_mode: true
   offline_bundle_path: "/var/lib/vulnfrog/advisories.bundle"
+  offline_bundle_pubkey: "/etc/vulnfrog/bundle.pub.pem"
 ```
 
 ```bash
 vulnfrog serve --config /etc/vulnfrog/server.yaml \
-  --airgap-mode --offline-bundle /var/lib/vulnfrog/advisories.bundle
+  --airgap-mode --offline-bundle /var/lib/vulnfrog/advisories.bundle \
+  --bundle-pubkey /etc/vulnfrog/bundle.pub.pem
 ```
 
 In air-gap mode the server resolves advisories only from the local bundle, and
 `GET /api/v1/health` reports `airgap_mode: true`. Agents still push snapshots
 inbound; no agent feature requires outbound internet. Package inventory uses the
 local bundle rather than OSV.
+
+### Signed offline bundles
+
+Bundles are signed with detached ECDSA P-256 signatures
+(`ECDSA-P256-SHA256-DER`) using pure-Go stdlib crypto — FIPS 140-3 compliant
+(`GODEBUG=fips140=only`) with no external dependencies. The sidecar
+`<bundle-file>.sig` is a strict JSON envelope:
+
+```json
+{"manifest":{"version":1,"alg":"ECDSA-P256-SHA256-DER","key_id":"<sha256-spki-hex>","signed_at":"<RFC3339-UTC-seconds>","bundle_sha256":"<lowercase-sha256-hex>"},"signature":"<standard-base64-ASN1-DER>"}
+```
+
+The signed message is domain-separated:
+`SHA-256("vulnfrog/bundle/v1\x00" || canonical_manifest_bytes)`. The parser is
+strict: it rejects duplicate/non-canonical fields, unknown fields or algorithms,
+non-P-256 keys, `key_id` mismatches, trailing data, malformed timestamps/hex/base64,
+and `.sig` files over 64 KiB.
+
+Generate a key pair (or use OpenSSL), sign the bundle, and verify it:
+
+```bash
+# Built-in keygen (pass --force to rotate existing files), or OpenSSL:
+#   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out bundle.key.pem
+#   openssl pkey -in bundle.key.pem -pubout -out bundle.pub.pem
+vulnfrog bundle keygen --private-key bundle.key.pem --bundle-pubkey bundle.pub.pem
+
+vulnfrog bundle sign advisories.bundle --private-key bundle.key.pem   # writes advisories.bundle.sig
+vulnfrog bundle sign advisories.bundle --private-key bundle.key.pem --output /path/custom.sig
+
+vulnfrog bundle verify advisories.bundle --bundle-pubkey bundle.pub.pem
+vulnfrog bundle verify advisories.bundle --bundle-pubkey bundle.pub.pem --sig /path/custom.sig
+```
+
+Note: use `--private-key` and `--bundle-pubkey` for these subcommands, not the
+global `--key`.
+
+Pin the operator public key (PKIX PEM) via any of:
+
+```yaml
+server:
+  airgap_mode: true
+  offline_bundle_path: "/var/lib/vulnfrog/advisories.bundle"
+  offline_bundle_pubkey: "/etc/vulnfrog/bundle.pub.pem"   # alias: bundle_pubkey
+```
+
+```bash
+VULNFROG_BUNDLE_PUBKEY=/etc/vulnfrog/bundle.pub.pem vulnfrog serve ...
+vulnfrog serve --config /etc/vulnfrog/server.yaml \
+  --airgap-mode --offline-bundle /var/lib/vulnfrog/advisories.bundle \
+  --bundle-pubkey /etc/vulnfrog/bundle.pub.pem
+```
+
+**Fail-closed verification.**
+
+- Signature verification is required whenever air-gap mode is enabled with an
+  offline bundle (`--airgap-mode` + `--offline-bundle`), **or** a bundle public
+  key is configured (`--bundle-pubkey`, `VULNFROG_BUNDLE_PUBKEY`,
+  `offline_bundle_pubkey`).
+- Bundle-free air-gap operation (`--airgap-mode` without `--offline-bundle`) still
+  boots cleanly.
+- Legacy unsigned online bundles (non-air-gap with no pubkey configured) still
+  load with a clear warning log.
+- Bundle bytes are read once under a 64 MiB cap and cryptographically verified
+  **before** any JSON parsing or indexing, preventing TOCTOU and untrusted parsing.
+- A startup verification failure aborts server startup before database open or
+  declarative reconciliation.
+- Hot reload verifies bundle content and signature on every refresh (no
+  size/mtime-only trust). A failed reload retains the last verified bundle, marks
+  advisory health degraded, logs the error, aborts that refresh pass, and makes
+  zero fallback network requests.
+
+**Rollback caveat:** signed `signed_at` timestamps authenticate when a bundle was
+signed but do not by themselves prevent rollback to an older validly signed
+bundle. Track bundle freshness (version/monotonic counter or expiry policy) if
+rollback resistance is required.
 
 ## Backups and routine operations
 
