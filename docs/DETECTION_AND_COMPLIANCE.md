@@ -1,8 +1,8 @@
 # Detection & Compliance
 
 What Vulnfrog collects, how it turns snapshots into attack paths and detections, and
-how it maps the result to NIST 800-53, FedRAMP, STIG, `fapolicyd`, and
-post-quantum readiness.
+how it maps the result to NIST SP 800-53 Rev 5, FedRAMP readiness and ConMon,
+STIG, `fapolicyd`, and CNSA 2.0 transition visibility.
 
 ## Contents
 
@@ -326,6 +326,11 @@ exposed services and containers, `SC-8`/`SC-12`/`SC-13` for TLS and crypto, and
 FedRAMP ConMon remediation SLAs: `15d` KEV, `30d` Critical/High, `90d` Medium,
 `180d` Low.
 
+Vulnfrog supports FedRAMP readiness and agency ATO evidence by mapping 19 NIST
+SP 800-53 Rev 5 controls, applying these ConMon remediation SLAs, and exporting
+OSCAL 1.1.2 and POA&M artifacts. It does not confer FedRAMP authorization or
+certification; an agency's authorizing official makes that determination.
+
 ## Compliance readiness and evidence coverage
 
 The summary reports four control outcomes instead of a binary pass/fail:
@@ -392,12 +397,47 @@ sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cl
 ## Fleet CBOM and post-quantum readiness
 
 Vulnfrog builds a fleet cryptographic bill of materials (CBOM) from every
-endpoint's TLS probe and SSH compliance facts. `vulnfrog crypto`,
-`GET /api/v1/crypto`, and `get_crypto_posture` return the PQC readiness percentage,
-TLS endpoint and PQC-enabled counts, legacy TLS and weak certificate counts, SSH PQC
-host coverage, TLS version counts, per-host summaries, and per-endpoint detail
-(target, TLS version, cipher suite, key exchange, public-key algorithm and size,
-signature algorithm, expiry).
+endpoint's TLS probe, SSH compliance facts, and host package inventory.
+`vulnfrog crypto`, `GET /api/v1/crypto`, `get_crypto_posture`, and the offline
+HTML report (`vulnfrog report`) surface the same computed view: CNSA 2.0
+transition visibility across three host-based dimensions, the legacy PQC
+readiness percentage, TLS endpoint and PQC-enabled counts, legacy TLS and weak
+certificate counts, SSH PQC host coverage, TLS version counts, per-host summaries,
+and per-endpoint detail (target, TLS version, cipher suite, key exchange,
+public-key algorithm and size, signature algorithm, expiry).
+
+### Split PQC readiness dimensions
+
+PQC readiness is reported as CNSA 2.0 **transition visibility**, not a claim of
+universal January 2027 CNSA 2.0 compliance. Three dimensions are computed once in
+`internal/compliance/crypto.go` and returned consistently by REST
+(`GET /api/v1/crypto`), MCP (`get_crypto_posture`), CLI (`vulnfrog crypto`), and
+offline HTML reports (`vulnfrog report`):
+
+| Dimension | Evidence | Not counted |
+| --- | --- | --- |
+| `kex_ready` | Negotiated TLS ML-KEM hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) or explicitly **configured** OpenSSH PQC key exchange (`mlkem768x25519-sha256` / `sntrup761x25519-sha512`). All assessed endpoints on a host must pass. | Incomplete probes and non-authoritative collectors stay `unknown`. |
+| `signature_ready` | ML-DSA / SLH-DSA certificate and key evidence, keeping the issuer signature algorithm distinct from the leaf key algorithm. | No applicable signature evidence makes the host `unknown`; current collectors do not gather SSH host-key signatures yet, so SSH signature evidence stays `unknown`. |
+| `library_ready` | Authoritative, version-normalized package inventory showing OpenSSL `>= 3.5` or Go `>= 1.24`. This is **capability only**, not negotiated wire usage. | Skipped, partial, unavailable, or carried-forward non-authoritative package collection stays `unknown`, never `false`. |
+
+Each dimension returns `{ready, assessed, unknown, pct}` and each host carries
+nullable booleans `kex_ready`, `signature_ready`, and `library_ready` plus
+`kex_basis`, `signature_basis`, and `library_basis` explaining the evidence
+(`null` means unassessed/`unknown`, never `false`). All three dimensions are
+host-based: `unknown` hosts are excluded from the denominator, `pct` is
+`ready / assessed * 100` rounded to 1 decimal, and `pct` is `null` when
+`assessed == 0`.
+
+Configured versus negotiated KEX matters: an OpenSSH `sshd` config advertising
+PQC KEX is host configuration evidence, while TLS ML-KEM hybrid groups are
+negotiated wire evidence from the probe. Leaf versus issuer signature matters:
+a classical leaf key signed by an ML-DSA issuer is not leaf ML-DSA readiness.
+Library evidence only indicates the package can support PQC, not that a service
+negotiates it.
+
+The legacy `pqc_readiness_pct` score is preserved unchanged for backwards
+compatibility; it combines live TLS PQC endpoints and SSH PQC hosts over total
+TLS endpoints plus SSH hosts and ignores the `unknown` semantics above.
 
 Findings call out `tls-legacy-protocol` (`high`, `SC-8`/`SC-13`), `tls-weak-key`
 (`high`, `SC-12`/`SC-13`), and `crypto-no-pqc-kex` (`info`, raised to `low` under
@@ -415,12 +455,13 @@ vulnfrog crypto --tag env=prod
 ## OSCAL, POA&M and reports
 
 - `vulnfrog compliance poam --out poam.csv` writes an auditor-ready POA&M CSV
-  (FedRAMP ConMon SLAs, control mappings, owners, and status). The `export_poam`
+  (ConMon remediation SLAs, control mappings, owners, and status). The `export_poam`
   MCP tool and REST export return the same data.
 - `vulnfrog compliance oscal --out oscal.json` writes NIST OSCAL 1.1.2 JSON.
 - `vulnfrog report --out report.html` writes a fully self-contained offline HTML
-  executive report: posture, findings, compliance, fleet CBOM/PQC readiness,
-  fapolicyd status, and host tags. No external scripts, fonts, or telemetry.
+  executive report: posture, findings, compliance, fleet CBOM with split PQC
+  transition-visibility dimensions, fapolicyd status, and host tags. No external
+  scripts, fonts, or telemetry.
 
 ## Telemetry API and MCP tools
 
@@ -435,7 +476,7 @@ audit endpoints over the authenticated REST API:
 | `/api/v1/fim` | `GET` | File integrity summary, per-host rollup, monitored paths, and recent changes |
 | `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
 | `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
-| `/api/v1/crypto` | `GET` | Fleet cryptographic bill of materials and PQC readiness, scoped by optional `host` |
+| `/api/v1/crypto` | `GET` | Fleet cryptographic bill of materials and CNSA 2.0 transition readiness (`kex_ready`, `signature_ready`, `library_ready`), scoped by optional `host` |
 | `/api/v1/attack-paths` | `GET` | Fleet Security Context Graph attack paths, filtered by host, tags, and severity |
 | `/api/v1/hosts/{id}/risk-graph` | `GET` | Per-host risk graph, attack paths, and ranked remediation |
 | `/api/v1/advisories/refresh` | `POST` | Refresh KEV/EPSS advisories and re-evaluate the fleet on demand |

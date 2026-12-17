@@ -351,10 +351,38 @@ func TestDetectSSHKexAlgorithms(t *testing.T) {
 			wantPQC: true,
 		},
 		{
-			name:    "negated and duplicate entries",
-			output:  "kexalgorithms -diffie-hellman-group1-sha1,curve25519-sha256,MLKEM768X25519-SHA256\n",
+			name:    "sshd -T deduplicates and normalizes case",
+			output:  "kexalgorithms curve25519-sha256,MLKEM768X25519-SHA256,mlkem768x25519-sha256\n",
 			want:    []string{"curve25519-sha256", "mlkem768x25519-sha256"},
 			wantPQC: true,
+		},
+		{
+			name:    "sshd_config removal list stays unresolved",
+			files:   map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms -sntrup*,mlkem768x25519-sha256\n"},
+			ordered: []string{"/etc/ssh/sshd_config"},
+			want:    []string{},
+			wantPQC: false,
+		},
+		{
+			name:    "sshd_config equals assignment removal list stays unresolved",
+			files:   map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms = -sntrup*,mlkem768x25519-sha256\n"},
+			ordered: []string{"/etc/ssh/sshd_config"},
+			want:    []string{},
+			wantPQC: false,
+		},
+		{
+			name:    "sshd_config additive classical list stays unresolved",
+			files:   map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms +curve25519-sha256\n"},
+			ordered: []string{"/etc/ssh/sshd_config"},
+			want:    []string{},
+			wantPQC: false,
+		},
+		{
+			name:    "sshd_config caret classical list stays unresolved",
+			files:   map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms = ^curve25519-sha256\n"},
+			ordered: []string{"/etc/ssh/sshd_config"},
+			want:    []string{},
+			wantPQC: false,
 		},
 	}
 	for _, tc := range cases {
@@ -365,6 +393,9 @@ func TestDetectSSHKexAlgorithms(t *testing.T) {
 		if pqc != tc.wantPQC {
 			t.Errorf("%s: pqc = %v, want %v", tc.name, pqc, tc.wantPQC)
 		}
+	}
+	if weak := DetectWeakSSHCrypto(map[string]string{"/etc/ssh/sshd_config": "KexAlgorithms = +diffie-hellman-group1-sha1\n"}, []string{"/etc/ssh/sshd_config"}, ""); !reflect.DeepEqual(weak, []string{"kex:diffie-hellman-group1-sha1"}) {
+		t.Errorf("additive weak kex detection = %v, want [kex:diffie-hellman-group1-sha1]", weak)
 	}
 }
 

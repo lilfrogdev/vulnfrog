@@ -8,7 +8,7 @@ compliance evidence, and cryptographic posture — with no web dashboard. It shi
 one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
 FIPS 140-3 builds, with zero telemetry.
 
-`v0.17.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · PQC-ready · CLI + MCP-native
+`v0.17.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · ML-KEM TLS + PQC CBOM · CLI + MCP-native
 
 ## 2-Minute Quickstart
 
@@ -140,9 +140,11 @@ Demo mode is for local evaluation only; never expose it publicly.
   periodic server-side re-evaluation, ETag-cached advisory refresh, EPSS-spike and
   KEV-promotion events, and cooldown or once-mode wakeups to OpenClaw, Hermes, or
   any agent webhook.
-- **Compliance, CBOM & PQC.** NIST 800-53 Rev 5 mapping, FedRAMP Moderate/High and
-  STIG baselines, `fapolicyd` allowlisting posture, a fleet cryptographic bill of
-  materials with TLS/SSH post-quantum readiness, and OSCAL or POA&M exports.
+- **Compliance, CBOM & PQC.** Supports FedRAMP readiness and agency ATO evidence
+  across 19 NIST SP 800-53 Rev 5 controls, FedRAMP Moderate/High and STIG
+  baselines, `fapolicyd` allowlisting posture, a fleet CBOM with CNSA 2.0
+  transition visibility across KEX, signatures, and libraries, and OSCAL or POA&M
+  exports.
 - **OIDC SSO, RBAC & Governance Audit.** OAuth 2.1 with PKCE and RFC 8628 device
   flow, zero-JS consent with one-click **Read-only Triage (Recommended)** and
   **Fleet Operator** presets plus a collapsible granular permission picker, OIDC

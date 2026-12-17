@@ -217,6 +217,7 @@ func DetectWeakSSHCrypto(files map[string]string, orderedPaths []string, sshdTOu
 // DetectSSHKexAlgorithms prefers `sshd -T` output and falls back to sshd_config plus included drop-ins.
 func DetectSSHKexAlgorithms(files map[string]string, orderedPaths []string, sshdTOutput string) ([]string, bool) {
 	value := ""
+	fromConfig := false
 	if strings.TrimSpace(sshdTOutput) != "" {
 		for _, raw := range strings.Split(sshdTOutput, "\n") {
 			key, val := splitSSHDirective(strings.TrimSpace(raw))
@@ -228,6 +229,7 @@ func DetectSSHKexAlgorithms(files map[string]string, orderedPaths []string, sshd
 	}
 	if value == "" {
 		value = sshCryptoFromConfig(files, orderedPaths)["kexalgorithms"]
+		fromConfig = value != ""
 	}
 
 	seen := map[string]bool{}
@@ -241,6 +243,12 @@ func DetectSSHKexAlgorithms(files map[string]string, orderedPaths []string, sshd
 		if alg == "mlkem768x25519-sha256" || alg == "sntrup761x25519-sha512" ||
 			strings.HasPrefix(alg, "mlkem") || strings.HasPrefix(alg, "sntrup761") {
 			pqc = true
+		}
+	}
+	if fromConfig && !pqc {
+		trimmed := strings.Trim(strings.TrimSpace(value), `"'`)
+		if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") {
+			return []string{}, false
 		}
 	}
 	return algorithms, pqc
@@ -296,8 +304,13 @@ func sshCryptoFromConfig(files map[string]string, orderedPaths []string) map[str
 }
 
 func splitSSHAlgorithms(value string) []string {
+	trimmed := strings.Trim(strings.TrimSpace(value), `"'`)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return []string{}
+	}
+	trimmed = strings.TrimLeft(trimmed, "+^")
 	algorithms := []string{}
-	for _, part := range strings.Split(value, ",") {
+	for _, part := range strings.Split(trimmed, ",") {
 		alg := strings.ToLower(strings.Trim(strings.TrimSpace(part), `"'`))
 		if alg == "" || strings.HasPrefix(alg, "-") {
 			continue

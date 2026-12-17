@@ -365,10 +365,24 @@ func newTestHub(t *testing.T) *testHub {
 		crypto: models.CryptoPostureResponse{
 			PQCReadinessPct: 50, TLSEndpointsTotal: 2, TLSPQCEnabled: 1, TLSLegacyCount: 1, WeakCertCount: 1,
 			SSHPQCHosts: 1, SSHTotalHosts: 2,
+			KEXReady:         models.PQCMetric{Ready: 2, Assessed: 3, Unknown: 0, Pct: ptr(66.7)},
+			SignatureReady:   models.PQCMetric{Ready: 0, Assessed: 0, Unknown: 3, Pct: nil},
+			LibraryReady:     models.PQCMetric{Ready: 1, Assessed: 2, Unknown: 1, Pct: ptr(50.0)},
 			TLSVersionCounts: map[string]int{"TLS 1.3": 1, "TLS 1.0": 1},
 			Hosts: []models.HostCryptoSummary{
 				{HostID: "hst_api1", Hostname: "prod-api-1", HostStatus: models.HostStatusOnline,
-					TLSEndpoints: 1, TLSPQCEnabled: 1, SSHPQCKex: true},
+					TLSEndpoints: 1, TLSPQCEnabled: 1,
+					KEXReady: ptr(true), SignatureReady: nil, LibraryReady: ptr(true),
+					KEXBasis: "tls:negotiated", LibraryBasis: "capability:openssl>=3.5"},
+				{HostID: "hst_db1", Hostname: "db-internal", HostStatus: models.HostStatusOnline,
+					TLSEndpoints: 1, TLSPQCEnabled: 0, TLSLegacyCount: 1, WeakCertCount: 1,
+					SSHKexAlgorithms: []string{"curve25519-sha256"}, SSHPQCKex: false,
+					KEXReady: ptr(false), SignatureReady: nil, LibraryReady: ptr(false),
+					KEXBasis: "tls:negotiated_classical,ssh:configured_classical", LibraryBasis: "capability:below_threshold"},
+				{HostID: "hst_bastion1", Hostname: "bastion-ssh", HostStatus: models.HostStatusOnline,
+					SSHKexAlgorithms: []string{"mlkem768x25519-sha256"}, SSHPQCKex: true,
+					KEXReady: ptr(true), SignatureReady: nil, LibraryReady: nil,
+					KEXBasis: "ssh:configured(mlkem)"},
 			},
 			Endpoints: []models.CryptoEndpointSummary{
 				{HostID: "hst_api1", Hostname: "prod-api-1", Target: "api.example.com:443",
@@ -511,6 +525,8 @@ func newTestHub(t *testing.T) *testHub {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func ptr[T any](v T) *T { return &v }
 
 func (h *testHub) url() string { return h.server.URL }
 
@@ -3117,10 +3133,23 @@ func TestCryptoCommands(t *testing.T) {
 	code, out, _ := h.run(append([]string{"crypto"}, base...)...)
 	requireCode(t, code, 0)
 	requireContains(t, out, "PQC readiness")
+	requireContains(t, out, "KEX ready:")
+	requireContains(t, out, "Signatures:")
+	requireContains(t, out, "Libraries:")
+	requireContains(t, out, "66.7% (2/3 hosts)")
+	requireContains(t, out, "50.0% (1/2 hosts, 1 unknown)")
+	requireContains(t, out, "n/a (0 assessed, 3 unknown)")
 	requireContains(t, out, "TLS endpoints")
 	for _, header := range []string{"HOST", "TARGET", "TLS", "KEX", "PQC", "KEY", "SIGNATURE", "ISSUES"} {
 		requireContains(t, out, header)
 	}
+	for _, header := range []string{"HOST", "KEX", "SIGNATURES", "LIBRARIES", "BASIS"} {
+		requireContains(t, out, header)
+	}
+	requireContains(t, out, "tls:negotiated")
+	requireContains(t, out, "ssh:configured_classical")
+	requireContains(t, out, "bastion-ssh")
+	requireContains(t, out, "ssh:configured(mlkem)")
 	requireContains(t, out, "prod-api-1")
 	requireContains(t, out, "X25519MLKEM768")
 	requireContains(t, out, "legacy TLS")
@@ -3129,6 +3158,10 @@ func TestCryptoCommands(t *testing.T) {
 	requireCode(t, code, 0)
 	requireValidJSON(t, out)
 	requireContains(t, out, `"pqc_readiness_pct"`)
+	requireContains(t, out, `"kex_ready"`)
+	requireContains(t, out, `"signature_ready"`)
+	requireContains(t, out, `"library_ready"`)
+	requireContains(t, out, `"pct": null`)
 
 	code, out, _ = h.run(append([]string{"crypto", "--host", "prod-api-1", "--json"}, base...)...)
 	requireCode(t, code, 0)
@@ -4438,7 +4471,18 @@ func TestReportCryptoFapolicydAndTags(t *testing.T) {
 	requireCode(t, code, 0)
 	requireContains(t, out, "Fleet CBOM &amp; PQC Readiness")
 	requireContains(t, out, "PQC readiness")
+	requireContains(t, out, "KEX ready")
+	requireContains(t, out, "Signatures ready")
+	requireContains(t, out, "Libraries ready (capability)")
+	requireContains(t, out, "66.7% (2/3 hosts)")
+	requireContains(t, out, "50.0% (1/2 hosts, 1 unknown)")
+	requireContains(t, out, "n/a (0 assessed, 3 unknown)")
 	requireContains(t, out, "TLS PQC endpoints")
+	requireContains(t, out, "Host PQC Readiness")
+	requireContains(t, out, "Evidence basis")
+	requireContains(t, out, "tls:negotiated")
+	requireContains(t, out, "bastion-ssh")
+	requireContains(t, out, "ssh:configured(mlkem)")
 	requireContains(t, out, "X25519MLKEM768")
 	requireContains(t, out, "fapolicyd")
 	requireContains(t, out, "enforcing (sha256)")
@@ -4457,6 +4501,19 @@ func TestReportCryptoFapolicydAndTags(t *testing.T) {
 	if bundle.Crypto == nil || bundle.Crypto.TLSPQCEnabled != 1 {
 		t.Fatalf("report crypto bundle = %+v", bundle.Crypto)
 	}
+	if bundle.Crypto.PQCReadinessPct != 50 || bundle.Crypto.KEXReady.Pct == nil || *bundle.Crypto.KEXReady.Pct != 66.7 {
+		t.Fatalf("report crypto split metrics = %+v", bundle.Crypto)
+	}
+	if bundle.Crypto.SignatureReady.Pct != nil || bundle.Crypto.SignatureReady.Unknown != 3 {
+		t.Fatalf("report signature metric = %+v", bundle.Crypto.SignatureReady)
+	}
+	if bundle.Crypto.LibraryReady.Pct == nil || *bundle.Crypto.LibraryReady.Pct != 50 {
+		t.Fatalf("report library metric = %+v", bundle.Crypto.LibraryReady)
+	}
+	requireContains(t, out, `"pqc_readiness_pct": 50`)
+	requireContains(t, out, `"kex_ready"`)
+	requireContains(t, out, `"signature_ready"`)
+	requireContains(t, out, `"library_ready"`)
 	requireContains(t, out, `"fapolicyd_mode": "enforcing"`)
 	requireContains(t, out, `"tags": {`)
 }

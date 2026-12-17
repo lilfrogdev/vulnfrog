@@ -8,6 +8,8 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -206,8 +208,72 @@ func certInfo(cert *x509.Certificate, source, target string, now time.Time) mode
 		Expired:       now.After(cert.NotAfter),
 		PublicKeyAlgo: publicKeyAlgo,
 		PublicKeyBits: publicKeyBits,
-		SignatureAlgo: cert.SignatureAlgorithm.String(),
+		SignatureAlgo: signatureAlgoName(cert),
 	}
+}
+
+var certAlgorithmOIDNames = map[string]string{
+	"2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+	"2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+	"2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+	"2.16.840.1.101.3.4.3.20": "SLH-DSA-SHA2-128s",
+	"2.16.840.1.101.3.4.3.21": "SLH-DSA-SHA2-128f",
+	"2.16.840.1.101.3.4.3.22": "SLH-DSA-SHA2-192s",
+	"2.16.840.1.101.3.4.3.23": "SLH-DSA-SHA2-192f",
+	"2.16.840.1.101.3.4.3.24": "SLH-DSA-SHA2-256s",
+	"2.16.840.1.101.3.4.3.25": "SLH-DSA-SHA2-256f",
+	"2.16.840.1.101.3.4.3.26": "SLH-DSA-SHAKE-128s",
+	"2.16.840.1.101.3.4.3.27": "SLH-DSA-SHAKE-128f",
+	"2.16.840.1.101.3.4.3.28": "SLH-DSA-SHAKE-192s",
+	"2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
+	"2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
+	"2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
+	"2.16.840.1.101.3.4.3.32": "HashML-DSA-44-with-SHA512",
+	"2.16.840.1.101.3.4.3.33": "HashML-DSA-65-with-SHA512",
+	"2.16.840.1.101.3.4.3.34": "HashML-DSA-87-with-SHA512",
+	"2.16.840.1.101.3.4.3.35": "HashSLH-DSA-SHA2-128s-with-SHA256",
+	"2.16.840.1.101.3.4.3.36": "HashSLH-DSA-SHA2-128f-with-SHA256",
+	"2.16.840.1.101.3.4.3.37": "HashSLH-DSA-SHA2-192s-with-SHA512",
+	"2.16.840.1.101.3.4.3.38": "HashSLH-DSA-SHA2-192f-with-SHA512",
+	"2.16.840.1.101.3.4.3.39": "HashSLH-DSA-SHA2-256s-with-SHA512",
+	"2.16.840.1.101.3.4.3.40": "HashSLH-DSA-SHA2-256f-with-SHA512",
+	"2.16.840.1.101.3.4.3.41": "HashSLH-DSA-SHAKE-128s-with-SHAKE128",
+	"2.16.840.1.101.3.4.3.42": "HashSLH-DSA-SHAKE-128f-with-SHAKE128",
+	"2.16.840.1.101.3.4.3.43": "HashSLH-DSA-SHAKE-192s-with-SHAKE256",
+	"2.16.840.1.101.3.4.3.44": "HashSLH-DSA-SHAKE-192f-with-SHAKE256",
+	"2.16.840.1.101.3.4.3.45": "HashSLH-DSA-SHAKE-256s-with-SHAKE256",
+	"2.16.840.1.101.3.4.3.46": "HashSLH-DSA-SHAKE-256f-with-SHAKE256",
+	"1.3.101.112":             "Ed25519",
+	"1.3.101.113":             "Ed448",
+}
+
+func certAlgorithmOIDName(oid asn1.ObjectIdentifier) string {
+	return certAlgorithmOIDNames[oid.String()]
+}
+
+func oidOrName(oid asn1.ObjectIdentifier) string {
+	if name := certAlgorithmOIDName(oid); name != "" {
+		return name
+	}
+	if len(oid) > 0 {
+		return "OID " + oid.String()
+	}
+	return ""
+}
+
+func signatureAlgoName(cert *x509.Certificate) string {
+	if cert.SignatureAlgorithm != x509.UnknownSignatureAlgorithm {
+		return cert.SignatureAlgorithm.String()
+	}
+	var rawCert struct {
+		TBSCertificate     asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		SignatureValue     asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(cert.Raw, &rawCert); err != nil {
+		return ""
+	}
+	return oidOrName(rawCert.SignatureAlgorithm.Algorithm)
 }
 
 func publicKeyDetails(cert *x509.Certificate) (string, int) {
@@ -219,6 +285,16 @@ func publicKeyDetails(cert *x509.Certificate) (string, int) {
 	case ed25519.PublicKey:
 		return "Ed25519", 256
 	default:
+		if cert.PublicKeyAlgorithm == x509.UnknownPublicKeyAlgorithm {
+			var spki struct {
+				Algorithm        pkix.AlgorithmIdentifier
+				SubjectPublicKey asn1.BitString
+			}
+			if _, err := asn1.Unmarshal(cert.RawSubjectPublicKeyInfo, &spki); err != nil {
+				return "", 0
+			}
+			return oidOrName(spki.Algorithm.Algorithm), 0
+		}
 		return cert.PublicKeyAlgorithm.String(), 0
 	}
 }

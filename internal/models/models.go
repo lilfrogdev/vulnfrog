@@ -1340,6 +1340,13 @@ type CryptoEndpointSummary struct {
 	Expired        bool   `json:"expired,omitempty"`
 }
 
+type PQCMetric struct {
+	Ready    int      `json:"ready"`
+	Assessed int      `json:"assessed"`
+	Unknown  int      `json:"unknown"`
+	Pct      *float64 `json:"pct"`
+}
+
 type HostCryptoSummary struct {
 	HostID           string     `json:"host_id"`
 	Hostname         string     `json:"hostname"`
@@ -1352,10 +1359,19 @@ type HostCryptoSummary struct {
 	WeakCertCount    int        `json:"weak_cert_count"`
 	SSHKexAlgorithms []string   `json:"ssh_kex_algorithms,omitempty"`
 	SSHPQCKex        bool       `json:"ssh_pqc_kex"`
+	KEXReady         *bool      `json:"kex_ready"`
+	SignatureReady   *bool      `json:"signature_ready"`
+	LibraryReady     *bool      `json:"library_ready"`
+	KEXBasis         string     `json:"kex_basis,omitempty"`
+	SignatureBasis   string     `json:"signature_basis,omitempty"`
+	LibraryBasis     string     `json:"library_basis,omitempty"`
 }
 
 type CryptoPostureResponse struct {
 	PQCReadinessPct   float64                 `json:"pqc_readiness_pct"`
+	KEXReady          PQCMetric               `json:"kex_ready"`
+	SignatureReady    PQCMetric               `json:"signature_ready"`
+	LibraryReady      PQCMetric               `json:"library_ready"`
 	TLSEndpointsTotal int                     `json:"tls_endpoints_total"`
 	TLSPQCEnabled     int                     `json:"tls_pqc_enabled"`
 	TLSLegacyCount    int                     `json:"tls_legacy_count"`
