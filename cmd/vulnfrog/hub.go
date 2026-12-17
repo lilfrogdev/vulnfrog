@@ -407,10 +407,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 }
 
 func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyzer.VerifiedBundle, *ecdsa.PublicKey, error) {
-	pubKeyPath := strings.TrimSpace(cfg.OfflineBundlePubKeyPath)
-	if cfg.OfflineBundlePubKeyConfigured && pubKeyPath == "" {
-		return nil, nil, errors.New("offline bundle public key was configured but resolved to an empty path")
+	if err := cfg.ValidateOfflineBundlePubKey(); err != nil {
+		return nil, nil, err
 	}
+	pubKeyPath := strings.TrimSpace(cfg.OfflineBundlePubKeyPath)
 	bundlePath := strings.TrimSpace(cfg.OfflineBundlePath)
 	var pubKey *ecdsa.PublicKey
 	if pubKeyPath != "" {

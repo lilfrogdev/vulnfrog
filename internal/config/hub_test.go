@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -168,7 +169,14 @@ func TestLoadHubConfigOfflineBundlePubKeyFailsClosed(t *testing.T) {
 			if tc.envSet {
 				t.Setenv("VULNFROG_BUNDLE_PUBKEY", tc.env)
 			}
-			if _, err := LoadHubConfig(writeHubYAML(t, tc.body)); err == nil {
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatalf("LoadHubConfig returned unexpected error before CLI merge: %v", err)
+			}
+			if !cfg.OfflineBundlePubKeyConfigured || strings.TrimSpace(cfg.OfflineBundlePubKeyPath) != "" {
+				t.Fatalf("expected configured empty pubkey state, got configured=%v path=%q", cfg.OfflineBundlePubKeyConfigured, cfg.OfflineBundlePubKeyPath)
+			}
+			if err := cfg.ValidateOfflineBundlePubKey(); err == nil {
 				t.Fatal("expected configured-but-empty offline_bundle_pubkey to fail closed")
 			}
 		})

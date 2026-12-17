@@ -1391,4 +1391,30 @@ func TestServeFailClosedBeforeDatabaseCreation(t *testing.T) {
 			t.Fatalf("failed startup created database (stat err %v)", err)
 		}
 	})
+
+	t.Run("valid CLI bundle-pubkey overrides empty env and empty YAML", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
+		cfgPath := filepath.Join(dir, "server.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server:\n  offline_bundle_pubkey: \"\"\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		t.Setenv("VULNFROG_BUNDLE_PUBKEY", "")
+		cfg, err := config.LoadHubConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadHubConfig failed before CLI override: %v", err)
+		}
+		cfg.OfflineBundlePath = bundlePath
+		cfg.OfflineBundlePubKeyConfigured = true
+		cfg.OfflineBundlePubKeyPath = pubPath
+		cfg.AirgapMode = true
+		var stderr bytes.Buffer
+		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle failed with valid CLI override: %v", err)
+		}
+		if verified == nil || pub == nil {
+			t.Fatalf("expected verified bundle and pubkey, got verified=%v pub=%v", verified != nil, pub != nil)
+		}
+	})
 }

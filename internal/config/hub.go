@@ -289,9 +289,6 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	if err := applyHubEnv(&cfg); err != nil {
 		return cfg, err
 	}
-	if cfg.OfflineBundlePubKeyConfigured && strings.TrimSpace(cfg.OfflineBundlePubKeyPath) == "" {
-		return cfg, errors.New("server: offline_bundle_pubkey is configured but resolved to an empty path")
-	}
 	if err := ValidateTLSConfig(&cfg.TLS); err != nil {
 		return cfg, err
 	}
@@ -305,6 +302,14 @@ func LoadHubConfig(path string) (HubConfig, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.
+func (c *HubConfig) ValidateOfflineBundlePubKey() error {
+	if c.OfflineBundlePubKeyConfigured && strings.TrimSpace(c.OfflineBundlePubKeyPath) == "" {
+		return errors.New("server: offline_bundle_pubkey is configured but resolved to an empty path")
+	}
+	return nil
 }
 
 func parseAdvisoryRefreshInterval(raw string) (time.Duration, error) {
