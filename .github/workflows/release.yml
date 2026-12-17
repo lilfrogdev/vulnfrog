@@ -71,21 +71,34 @@ jobs:
           go-version: '1.26.2'
           cache: true
 
+      - name: Resolve deterministic build metadata
+        run: |
+          set -euo pipefail
+          {
+            echo "TAG=${GITHUB_REF_NAME}"
+            echo "VERSION=${GITHUB_REF_NAME#v}"
+            echo "COMMIT=$(git rev-parse --short=12 HEAD)"
+            SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+            echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+            echo "BUILD_DATE=$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+
       - name: Build FIPS 140-3 release binaries
         env:
           CGO_ENABLED: '0'
           GOFIPS140: v1.0.0
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          COMMIT="$(git rev-parse --short HEAD)"
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w \
             -X github.com/lilfrogdev/vulnfrog/internal/version.Version=${VERSION} \
             -X github.com/lilfrogdev/vulnfrog/internal/version.Commit=${COMMIT} \
             -X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=${BUILD_DATE} \
             -X github.com/lilfrogdev/vulnfrog/internal/version.FIPSBuild=true"
-          mkdir -p dist
+          if [ -e dist ] || [ -L dist ]; then
+            echo "dist already exists before build" >&2
+            exit 1
+          fi
+          mkdir dist
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
@@ -99,6 +112,124 @@ jobs:
               -o "dist/vulnfrog-windows-${arch}.exe" ./cmd/vulnfrog
           done
 
+      - name: Generate and validate CycloneDX 1.6 SBOMs
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          (
+            cd "$tmp"
+            curl -fsSL --retry 3 -o cyclonedx-gomod.tar.gz https://github.com/CycloneDX/cyclonedx-gomod/releases/download/v1.12.0/cyclonedx-gomod_1.12.0_linux_amd64.tar.gz
+            echo '004b9f5cc595b797fb5423e2ae4c97bcf0f18c712ed2faee1640b09e5efd6d15  cyclonedx-gomod.tar.gz' | sha256sum -c -
+            tar -xzf cyclonedx-gomod.tar.gz cyclonedx-gomod
+          )
+          CDX="$tmp/cyclonedx-gomod"
+          for entry in \
+            "vulnfrog-linux-amd64 linux amd64" \
+            "vulnfrog-agent-linux-amd64 linux amd64" \
+            "vulnfrog-linux-arm64 linux arm64" \
+            "vulnfrog-agent-linux-arm64 linux arm64" \
+            "vulnfrog-darwin-amd64 darwin amd64" \
+            "vulnfrog-agent-darwin-amd64 darwin amd64" \
+            "vulnfrog-darwin-arm64 darwin arm64" \
+            "vulnfrog-agent-darwin-arm64 darwin arm64" \
+            "vulnfrog-windows-amd64.exe windows amd64" \
+            "vulnfrog-windows-arm64.exe windows arm64"; do
+            read -r bin os arch <<< "$entry"
+            GOOS="$os" GOARCH="$arch" "$CDX" bin -json -output-version 1.6 -std -noserial -notimestamp -version "$TAG" -output "dist/${bin}.cdx.json" "dist/${bin}"
+          done
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import stat
+          import urllib.parse
+
+          tag = os.environ["TAG"]
+          dist_st = os.lstat("dist")
+          assert not stat.S_ISLNK(dist_st.st_mode), "dist must not be a symlink"
+          assert stat.S_ISDIR(dist_st.st_mode), "dist must be a directory"
+          entries = [
+              ("vulnfrog-linux-amd64", "linux", "amd64", "cmd/vulnfrog"),
+              ("vulnfrog-agent-linux-amd64", "linux", "amd64", "cmd/agent"),
+              ("vulnfrog-linux-arm64", "linux", "arm64", "cmd/vulnfrog"),
+              ("vulnfrog-agent-linux-arm64", "linux", "arm64", "cmd/agent"),
+              ("vulnfrog-darwin-amd64", "darwin", "amd64", "cmd/vulnfrog"),
+              ("vulnfrog-agent-darwin-amd64", "darwin", "amd64", "cmd/agent"),
+              ("vulnfrog-darwin-arm64", "darwin", "arm64", "cmd/vulnfrog"),
+              ("vulnfrog-agent-darwin-arm64", "darwin", "arm64", "cmd/agent"),
+              ("vulnfrog-windows-amd64.exe", "windows", "amd64", "cmd/vulnfrog"),
+              ("vulnfrog-windows-arm64.exe", "windows", "arm64", "cmd/vulnfrog"),
+          ]
+          for name, goos, goarch, subpath in entries:
+              bin_path = pathlib.Path("dist") / name
+              path = pathlib.Path("dist") / f"{name}.cdx.json"
+              for p in (path, bin_path):
+                  st = os.lstat(p)
+                  assert not stat.S_ISLNK(st.st_mode), p
+                  assert stat.S_ISREG(st.st_mode), p
+              doc = json.loads(path.read_text(encoding="utf-8"))
+              assert doc.get("bomFormat") == "CycloneDX", path
+              assert doc.get("specVersion") == "1.6", path
+              assert "serialNumber" not in doc, path
+              assert "timestamp" not in doc.get("metadata", {}), path
+              comp = doc.get("metadata", {}).get("component", {})
+              assert isinstance(comp, dict), path
+              assert comp.get("name") == "github.com/lilfrogdev/vulnfrog", path
+              assert comp.get("version") == tag, path
+              expected_bom_ref = (
+                  f"pkg:golang/github.com/lilfrogdev/vulnfrog@{tag}"
+                  f"?type=module#{subpath}"
+              )
+              assert comp.get("bom-ref") == expected_bom_ref, path
+              purl = comp.get("purl")
+              assert isinstance(purl, str), path
+              u = urllib.parse.urlsplit(purl)
+              assert u.scheme == "pkg", path
+              assert u.path == f"golang/github.com/lilfrogdev/vulnfrog@{tag}", path
+              q = urllib.parse.parse_qsl(
+                  u.query, keep_blank_values=True, strict_parsing=True
+              )
+              assert len(q) == len(dict(q)), path
+              assert dict(q) == {
+                  "goos": goos,
+                  "goarch": goarch,
+                  "type": "module",
+              }, path
+              assert u.fragment == subpath, path
+              raw_props = doc.get("metadata", {}).get("properties")
+              assert isinstance(raw_props, list), path
+              props = {}
+              for p in raw_props:
+                  assert (
+                      isinstance(p, dict)
+                      and isinstance(p.get("name"), str)
+                      and isinstance(p.get("value"), str)
+                  ), path
+                  props.setdefault(p["name"], []).append(p["value"])
+              actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+              assert props.get("cdx:gomod:binary:name") == [name], path
+              assert props.get("cdx:gomod:build:env:GOOS") == [goos], path
+              assert props.get("cdx:gomod:build:env:GOARCH") == [goarch], path
+              assert props.get("cdx:gomod:build:env:CGO_ENABLED") == ["0"], path
+              assert props.get("cdx:gomod:build:tag") == ["fips140v1.0"], path
+              assert props.get("cdx:gomod:binary:hash:SHA-256") == [
+                  actual_sha
+              ], path
+              components = doc.get("components")
+              assert isinstance(components, list) and len(components) > 0, path
+          PY
+
+      - name: Generate OpenVEX document (if reviewed statements apply)
+        run: |
+          ./scripts/generate-vex.sh \
+            --source security/vex.json \
+            --version "$VERSION" \
+            --sbom-dir dist \
+            --timestamp "$BUILD_DATE" \
+            --output "dist/vulnfrog_${VERSION}.openvex.json"
+
       - name: Build .deb and .rpm packages (nfpm)
         run: |
           set -euo pipefail
@@ -111,7 +242,8 @@ jobs:
             tar -xzf nfpm.tar.gz nfpm
           )
           NFPM="$tmp/nfpm"
-          export VERSION="${GITHUB_REF_NAME#v}"
+          export VERSION="${VERSION}"
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}"
           for arch in amd64 arm64; do
             for pkg in deb rpm; do
               for name in vulnfrog vulnfrog-agent; do
@@ -125,17 +257,57 @@ jobs:
       - name: Generate and verify SHA256SUMS
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          (cd dist && sha256sum \
-            vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64 \
-            vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64 \
-            vulnfrog-darwin-amd64 vulnfrog-agent-darwin-amd64 \
-            vulnfrog-darwin-arm64 vulnfrog-agent-darwin-arm64 \
-            vulnfrog-windows-amd64.exe vulnfrog-windows-arm64.exe \
-            "vulnfrog_${VERSION}_linux_amd64.deb" "vulnfrog_${VERSION}_linux_arm64.deb" \
-            "vulnfrog_${VERSION}_linux_amd64.rpm" "vulnfrog_${VERSION}_linux_arm64.rpm" \
-            "vulnfrog-agent_${VERSION}_linux_amd64.deb" "vulnfrog-agent_${VERSION}_linux_arm64.deb" \
-            "vulnfrog-agent_${VERSION}_linux_amd64.rpm" "vulnfrog-agent_${VERSION}_linux_arm64.rpm" > SHA256SUMS)
+          python3 - <<'PY'
+          import os
+          import stat
+
+          dist_st = os.lstat("dist")
+          if stat.S_ISLNK(dist_st.st_mode) or not stat.S_ISDIR(dist_st.st_mode):
+              raise SystemExit("dist must be a real directory")
+          PY
+          assets=(
+            vulnfrog-linux-amd64 vulnfrog-agent-linux-amd64
+            vulnfrog-linux-arm64 vulnfrog-agent-linux-arm64
+            vulnfrog-darwin-amd64 vulnfrog-agent-darwin-amd64
+            vulnfrog-darwin-arm64 vulnfrog-agent-darwin-arm64
+            vulnfrog-windows-amd64.exe vulnfrog-windows-arm64.exe
+            "vulnfrog_${VERSION}_linux_amd64.deb" "vulnfrog_${VERSION}_linux_arm64.deb"
+            "vulnfrog_${VERSION}_linux_amd64.rpm" "vulnfrog_${VERSION}_linux_arm64.rpm"
+            "vulnfrog-agent_${VERSION}_linux_amd64.deb" "vulnfrog-agent_${VERSION}_linux_arm64.deb"
+            "vulnfrog-agent_${VERSION}_linux_amd64.rpm" "vulnfrog-agent_${VERSION}_linux_arm64.rpm"
+            vulnfrog-linux-amd64.cdx.json vulnfrog-agent-linux-amd64.cdx.json
+            vulnfrog-linux-arm64.cdx.json vulnfrog-agent-linux-arm64.cdx.json
+            vulnfrog-darwin-amd64.cdx.json vulnfrog-agent-darwin-amd64.cdx.json
+            vulnfrog-darwin-arm64.cdx.json vulnfrog-agent-darwin-arm64.cdx.json
+            vulnfrog-windows-amd64.exe.cdx.json vulnfrog-windows-arm64.exe.cdx.json
+          )
+          if [ ! -L "dist/vulnfrog_${VERSION}.openvex.json" ] && [ -f "dist/vulnfrog_${VERSION}.openvex.json" ]; then
+            assets+=("vulnfrog_${VERSION}.openvex.json")
+          fi
+          python3 - "${assets[@]}" <<'PY'
+          import os
+          import stat
+          import sys
+
+          expected = set(sys.argv[1:])
+          actual = set()
+          with os.scandir("dist") as entries:
+              for entry in entries:
+                  st = os.lstat(entry.path)
+                  if entry.is_symlink() or not stat.S_ISREG(st.st_mode):
+                      raise SystemExit(
+                          f"dist/ contains non-regular entry: {entry.name}"
+                      )
+                  assert entry.name not in actual, entry.name
+                  actual.add(entry.name)
+          if actual != expected:
+              extra = sorted(actual - expected)
+              missing = sorted(expected - actual)
+              raise SystemExit(
+                  f"dist/ inventory mismatch: extra={extra} missing={missing}"
+              )
+          PY
+          (cd dist && sha256sum "${assets[@]}" > SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -173,10 +345,13 @@ jobs:
 
       - name: Resolve build metadata
         run: |
+          set -euo pipefail
           {
             echo "VERSION=${GITHUB_REF_NAME#v}"
-            echo "COMMIT=$(git rev-parse --short HEAD)"
-            echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "COMMIT=$(git rev-parse --short=12 HEAD)"
+            SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+            echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+            echo "BUILD_DATE=$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_ENV"
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
@@ -209,6 +384,7 @@ jobs:
           build-args: |
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
             BUILD_DATE=${{ env.BUILD_DATE }}
             GOFIPS140=v1.0.0
 

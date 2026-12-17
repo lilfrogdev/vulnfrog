@@ -3,7 +3,8 @@
 FROM golang:1.26.2-alpine AS build
 ARG VERSION=0.17.1
 ARG COMMIT=dev
-ARG BUILD_DATE=unknown
+ARG SOURCE_DATE_EPOCH=0
+ARG BUILD_DATE=
 ARG GOFIPS140=v1.0.0
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -13,10 +14,22 @@ COPY internal ./internal
 RUN set -eu; \
 	fips_build=true; \
 	if [ -z "${GOFIPS140}" ] || [ "${GOFIPS140}" = "off" ]; then fips_build=false; fi; \
+	version="${VERSION:-0.17.1}"; \
+	commit="${COMMIT:-dev}"; \
+	epoch="${SOURCE_DATE_EPOCH:-0}"; \
+	case "${epoch}" in \
+		*[!0-9]*) echo "invalid SOURCE_DATE_EPOCH: ${epoch}" >&2; exit 1 ;; \
+	esac; \
+	epoch="$(printf '%s' "${epoch}" | sed 's/^0*\([0-9]\)/\1/')"; \
+	build_date="${BUILD_DATE}"; \
+	if [ -z "${build_date}" ]; then \
+		build_date="$(date -u -d "@${epoch}" +%Y-%m-%dT%H:%M:%SZ)"; \
+		if [ -z "${build_date}" ]; then echo "failed to convert SOURCE_DATE_EPOCH=${epoch} to UTC BUILD_DATE" >&2; exit 1; fi; \
+	fi; \
 	LDFLAGS="-s -w \
-	-X github.com/lilfrogdev/vulnfrog/internal/version.Version=${VERSION} \
-	-X github.com/lilfrogdev/vulnfrog/internal/version.Commit=${COMMIT} \
-	-X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=${BUILD_DATE} \
+	-X github.com/lilfrogdev/vulnfrog/internal/version.Version=${version} \
+	-X github.com/lilfrogdev/vulnfrog/internal/version.Commit=${commit} \
+	-X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=${build_date} \
 	-X github.com/lilfrogdev/vulnfrog/internal/version.FIPSBuild=${fips_build}"; \
 	CGO_ENABLED=0 GOFIPS140="${GOFIPS140}" go build -trimpath -buildvcs=false -ldflags "${LDFLAGS}" -o /out/vulnfrog ./cmd/vulnfrog; \
 	mkdir -p /out/data && touch /out/data/.keep

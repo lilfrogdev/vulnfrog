@@ -200,7 +200,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Tag mutation requires the host-management permission | The REST mutation routes and `set_host_tags` require `hosts:enroll`; a `hosts:read` key is rejected with `403`. Read filters need only the read permission of the endpoint they refine (`hosts:read`, `findings:read`, `compliance:read`). | `internal/api.TestHostTagPermissions`; `internal/mcp.TestEveryPermissionGatedToolRequiresItsPermission` |
 | MCP prompts are advisory and unprivileged | `prompts/list` and `prompts/get` return static/templated plan text only; they never execute a tool or mint a credential on their own. Every subsequent tool call runs through the normal permission and workspace checks. Prompt arguments are plain strings and are not concatenated into SQL or shell. | `internal/mcp.TestMCPPrompts` |
 | Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read`, with `id-token: write` and `attestations: write` only on the release jobs `binaries` and `docker`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
-| Release artifacts carry SLSA Build Provenance | The release jobs (`binaries` and `docker`) generate provenance with `actions/attest-build-provenance` for the `GOFIPS140=v1.0.0` binaries (eight Linux/macOS binaries in v0.16.0; ten in the current tree with Windows CLI added in v0.17.0) and the multi-arch GHCR image, and publish `SHA256SUMS` alongside them. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5 |
+| Release artifacts carry SLSA v1.0 Build L2 provenance | The release jobs (`binaries` and `docker`) generate **SLSA v1.0 Build L2** provenance with `actions/attest-build-provenance` for all 10 `GOFIPS140=v1.0.0` binaries, 8 Linux `.deb`/`.rpm` packages, 10 per-binary CycloneDX 1.6 SBOMs, optional OpenVEX v0.2.0, `SHA256SUMS` + Cosign bundle, and the multi-arch GHCR image. **SLSA v1.0 Build L3** requires an isolated, trusted reusable builder workflow and is not claimed. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5, §13 |
 
 ### I7. Pure-Go OIDC SSO (v0.10.3 delta)
 
@@ -277,9 +277,12 @@ is read-only (`hosts:read`), `get_agent_install_command` is gated on
 **Supply chain.** CI and release workflows pin every third-party action to a
 commit SHA, so a moved tag cannot execute new code with release credentials. The
 release jobs (`binaries` and `docker`) have least-privilege permissions and emit
-SLSA Build Provenance attestations for the binaries and the GHCR image, in
-addition to `SHA256SUMS`. Provenance is verifiable offline with
-`gh attestation verify`; the container flow is documented in the README.
+**SLSA v1.0 Build L2** provenance attestations (`actions/attest-build-provenance`)
+for the release artifacts and the multi-arch GHCR image, in addition to
+`SHA256SUMS` and its keyless Cosign bundle (`SHA256SUMS.sigstore.json`).
+Provenance is verifiable with `gh attestation verify`; SLSA v1.0 Build L3 requires
+an isolated, trusted reusable builder workflow and is not claimed here. See §13
+for the current reproducible-build, SBOM, and OpenVEX posture.
 
 ### 3.6 v0.10.3 hardening additions
 
@@ -448,7 +451,7 @@ The most relevant packages for this audit:
 - `internal/compliance` — POA&M CSV formula neutralization.
 - `internal/mcp` — 38-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
 - `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
-- `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA provenance attestations.
+- `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations.
 
 ---
 
@@ -918,3 +921,44 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 - SQL applies `Categories` before `LIMIT` using the same RBAC boundaries as `auth.HostDetailProjection`. The application retains its post-filter for defense in depth.
 - The eBPF `openat` allowlist includes configured canary prefixes dynamically. If custom prefixes exceed capacity, filtering falls back to broader collection rather than dropping configured traps. Self-exclusion skips only the agent’s own TGID.
 - Docker collection prefers read-only `GET /containers/{id}/archive` over the Unix socket and falls back to `docker exec -- <id> cat <path>` when the archive endpoint is unavailable or cannot be decoded. Byte caps bound reads and trimming at stanza boundaries discards partial records. The agent remains read-only and `cmd/agent` retains its dependency isolation.
+
+## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
+
+**Release inventory.** Each release publishes 10 pure-Go FIPS 140-3 binaries
+(`vulnfrog` and `vulnfrog-agent` for Linux and macOS `amd64`/`arm64`, plus Windows
+CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.deb`
+and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
+per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
+Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
+document, and the multi-arch GHCR image (`ghcr.io/lilfrogdev/vulnfrog`,
+`linux/amd64` and `linux/arm64`).
+
+**Deterministic reproducible Go builds.** The pure-Go FIPS 140-3 binaries reproduce
+byte-for-byte across clean build directories under identical `SOURCE_DATE_EPOCH`,
+UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, pinned Go toolchain `1.26.2`,
+`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`.
+`scripts/verify-reproducible.sh` (`make verify-reproducible`) builds `vulnfrog` and
+`vulnfrog-agent` in two separate clean temporary directories with isolated Go build
+caches and asserts identical SHA-256 digests. `.deb`/`.rpm` archive metadata and
+container image layers are outside the byte-identical claim unless independently
+verified.
+
+**CycloneDX 1.6 SBOMs.** Every binary has a deterministic CycloneDX 1.6 SBOM
+(`<binary>.cdx.json`) generated with checksum-pinned `cyclonedx-gomod` using
+`-std -noserial -notimestamp`, and validated in the release workflow before
+checksum generation and signing. Each SBOM is covered by `SHA256SUMS` and the
+Cosign signature.
+
+**OpenVEX v0.2.0 policy.** Vulnerability exploitability statements live in
+`security/vex.json` and are human-reviewed. `scripts/generate-vex.sh` emits
+`vulnfrog_<version>.openvex.json` only when reviewed statements apply to the
+release's PURLs; the document is omitted when zero statements apply and is never
+fabricated or emitted empty. `scripts/test-vex.sh` validates the policy and
+generator behavior.
+
+**Checksums, signature, and provenance.** `SHA256SUMS` is generated before Cosign
+signing and covers every binary, `.deb`/`.rpm` package, CycloneDX 1.6 SBOM, and the
+OpenVEX document when emitted; `SHA256SUMS.sigstore.json` is the keyless Cosign
+Sigstore bundle. Release artifacts and GHCR images carry **SLSA v1.0 Build L2**
+provenance attestations (`actions/attest-build-provenance`). SLSA v1.0 Build L3
+requires an isolated, trusted reusable builder workflow and is not claimed.

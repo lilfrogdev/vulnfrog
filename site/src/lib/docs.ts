@@ -127,6 +127,7 @@ export const guideGroups = [
       sections: [
         "4-code-de-duplications-and-binary-size-accounting",
         "5-residual-risks-and-known-gaps", "6-test-and-gate-index",
+        "13-supply-chain-hardening-reproducible-go-binaries-cyclonedx-16-sboms-openvex-v020--slsa-v10-build-l2",
       ],
     },
   ]),

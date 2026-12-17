@@ -1015,10 +1015,11 @@ telemetry and no hosted control plane: diagnostics are local unless you send the
 ## Development
 
 ```bash
-make test       # go vet ./... && go test ./...
-make test-cli   # build binaries, then run scripts/smoke-cli.sh end to end
-make build      # FIPS-default vulnfrog and vulnfrog-agent
-make demo       # seeded fleet at http://localhost:8080 via vulnfrog serve --demo
+make test              # go vet ./... && go test ./...
+make test-cli          # build binaries, then run scripts/smoke-cli.sh end to end
+make build             # FIPS-default vulnfrog and vulnfrog-agent
+make verify-reproducible  # build twice in clean dirs and compare SHA-256 digests
+make demo              # seeded fleet at http://localhost:8080 via vulnfrog serve --demo
 ```
 
 GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
@@ -1026,12 +1027,18 @@ GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
 race-enabled FIPS test suite, a `go list -deps ./cmd/agent` isolation gate, a SQLite
 raw-log/audit/runtime table gate, both Linux binaries with checksum verification, and
 the CLI smoke suite. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-builds ten binaries with `GOFIPS140=v1.0.0` (the CMVP-validated Go
-Cryptographic Module v1.0.0, Certificate #5247) across Linux/macOS
-(`amd64`/`arm64`, server + agent) and Windows (`amd64`/`arm64`, CLI) plus
-`SHA256SUMS`, generates SLSA Build Provenance attestations for
-the binaries and the multi-arch GHCR image, publishes the GitHub release, and pushes
-`ghcr.io/lilfrogdev/vulnfrog` on `v*` tags.
+builds 10 binaries with `GOFIPS140=v1.0.0` (the CMVP-validated Go Cryptographic
+Module v1.0.0, Certificate #5247) across Linux/macOS (`amd64`/`arm64`, CLI and agent)
+and Windows (`amd64`/`arm64`, CLI), 8 Linux `.deb`/`.rpm` packages, and 10 per-binary
+CycloneDX 1.6 SBOMs (`*.cdx.json` via checksum-pinned `cyclonedx-gomod`). It emits the
+optional OpenVEX v0.2.0 document `vulnfrog_<version>.openvex.json` only when reviewed
+statements in `security/vex.json` apply to the release PURLs, generates `SHA256SUMS`
+before Cosign signing (`SHA256SUMS.sigstore.json`), and attests **SLSA v1.0 Build L2**
+provenance for the release assets and the multi-arch GHCR image (SLSA L3 requires an
+isolated reusable builder workflow and is not claimed). `make verify-reproducible`
+verifies the Go binaries reproduce byte-for-byte; `.deb`/`.rpm` packaging metadata
+and container image layers are scoped separately. Release publishes the GitHub release
+and pushes `ghcr.io/lilfrogdev/vulnfrog` on `v*` tags.
 
 Layout:
 
