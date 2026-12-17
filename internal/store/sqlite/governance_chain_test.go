@@ -794,6 +794,60 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 	}
 }
 
+func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	ws := "ws_prune_recover"
+	now := ts(2026, 9, 6, 11, 0, 0)
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Prune Recover", CreatedAt: now}); err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	appendTestAudit(t, s, ws, "aud_rec_1", 1500, now)
+	if err := s.RecordGovernancePruneBoundary(ctx, ws, 2000, -1, now.Add(time.Minute)); err != nil {
+		t.Fatalf("RecordGovernancePruneBoundary: %v", err)
+	}
+
+	// Simulate an abandoned prune marker left behind by a crashed process.
+	crashedAt := now.Add(2 * time.Minute)
+	if _, err := s.BeginGovernancePrune(ctx, ws, crashedAt); err != nil {
+		t.Fatalf("BeginGovernancePrune(crashed): %v", err)
+	}
+	// A subsequent prune after lease expiry resets prune_active to 1 so Finish clears it completely.
+	afterExpiry := crashedAt.Add(store.GovernancePruneLeaseTTL)
+	if _, err := s.BeginGovernancePrune(ctx, ws, afterExpiry); err != nil {
+		t.Fatalf("BeginGovernancePrune(after expiry): %v", err)
+	}
+	if err := s.FinishGovernancePrune(ctx, ws, 0, 0, false, afterExpiry.Add(time.Second)); err != nil {
+		t.Fatalf("FinishGovernancePrune: %v", err)
+	}
+	snap, err := s.GetGovernanceChainSnapshot(ctx, ws)
+	if err != nil {
+		t.Fatalf("snapshot after expired reset: %v", err)
+	}
+	if snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != 0 {
+		t.Fatalf("expired prune marker was not cleared: %+v", snap.Meta)
+	}
+	if snap.Meta.PrunedBeforeMs != 2000 || snap.Meta.PrunedThroughSeq != 1 {
+		t.Fatalf("existing prune boundary altered: %+v", snap.Meta)
+	}
+
+	// Restart recovery clears active markers immediately while preserving recorded boundaries.
+	if _, err := s.BeginGovernancePrune(ctx, ws, afterExpiry.Add(time.Minute)); err != nil {
+		t.Fatalf("BeginGovernancePrune(before restart): %v", err)
+	}
+	recovered, err := s.RecoverAbandonedGovernancePrunes(ctx, afterExpiry.Add(2*time.Minute))
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverAbandonedGovernancePrunes = (%d, %v), want (1, nil)", recovered, err)
+	}
+	snap, err = s.GetGovernanceChainSnapshot(ctx, ws)
+	if err != nil {
+		t.Fatalf("snapshot after restart recovery: %v", err)
+	}
+	if snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != 0 || snap.Meta.PrunedBeforeMs != 2000 || snap.Meta.PrunedThroughSeq != 1 {
+		t.Fatalf("meta after restart recovery = %+v", snap.Meta)
+	}
+}
+
 func TestBootstrapDoesNotResurrectDeletedDefaultWorkspace(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap-deleted-default.db")

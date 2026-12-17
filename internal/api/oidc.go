@@ -12,7 +12,6 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
@@ -183,13 +182,6 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	workspaceID := models.DefaultWorkspaceID
-	if s.store != nil {
-		if _, err := s.store.GetWorkspace(ctx, workspaceID); errors.Is(err, store.ErrNotFound) {
-			if list, listErr := s.store.ListWorkspaces(ctx); listErr == nil && len(list) > 0 {
-				workspaceID = list[0].ID
-			}
-		}
-	}
 
 	if strings.TrimSpace(r.URL.Query().Get("error")) != "" {
 		s.recordOIDCAudit(r, workspaceID, "auth.sso.denied", "denied", "", "", "", s.oidc.IssuerURL(), "", "idp_error", false)

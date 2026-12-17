@@ -12,6 +12,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
@@ -194,7 +195,8 @@ func (s *Service) verifyOnce(ctx context.Context, workspaceID string, opts Verif
 	if err != nil {
 		return res, false, err
 	}
-	pruneOverlap := snap.Meta.PruneActive || snapAfter.Meta.PruneActive ||
+	checkNow := s.now()
+	pruneOverlap := pruneMetaActive(snap.Meta, res.VerifiedAt) || pruneMetaActive(snapAfter.Meta, checkNow) ||
 		snapAfter.Meta.PrunedBeforeMs != snap.Meta.PrunedBeforeMs ||
 		snapAfter.Meta.PrunedThroughSeq != snap.Meta.PrunedThroughSeq ||
 		snapAfter.Meta.PrunedAtMs != snap.Meta.PrunedAtMs
@@ -425,4 +427,11 @@ func (s *Service) verifyOnce(ctx context.Context, workspaceID string, opts Verif
 		res.Valid = true
 	}
 	return res, false, nil
+}
+
+func pruneMetaActive(meta models.GovernanceChainMeta, now time.Time) bool {
+	if !meta.PruneActive || meta.PruneStartedAtMs <= 0 {
+		return false
+	}
+	return now.UTC().UnixMilli()-meta.PruneStartedAtMs < store.GovernancePruneLeaseTTL.Milliseconds()
 }

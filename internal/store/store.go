@@ -122,6 +122,9 @@ func ComputeGovernanceEntryHash(workspaceID string, seq int64, prevHash [32]byte
 	return sha256.Sum256(buf)
 }
 
+// GovernancePruneLeaseTTL bounds an abandoned prune_active marker across crashes.
+const GovernancePruneLeaseTTL = 30 * time.Minute
+
 type GovernanceAuditAppendParams struct {
 	WorkspaceID   string
 	EventID       string
@@ -362,5 +365,6 @@ type Store interface {
 	ListGovernanceChainWorkspaceIDs(ctx context.Context) ([]string, error)
 	BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, error)
 	FinishGovernancePrune(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error
+	RecoverAbandonedGovernancePrunes(ctx context.Context, now time.Time) (int64, error)
 	RecordGovernancePruneBoundary(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, now time.Time) error
 }

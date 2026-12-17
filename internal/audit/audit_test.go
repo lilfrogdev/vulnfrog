@@ -1573,6 +1573,28 @@ func TestVerifyPruneActiveInconclusive(t *testing.T) {
 	if len(res.Issues) != 0 {
 		t.Fatalf("active prune should not report tampering: %+v", res.Issues)
 	}
+
+	// Once the prune lease expires, verification resumes normally and catches missing events.
+	clock.Advance(store.GovernancePruneLeaseTTL)
+	res = mustVerify(t, e.svc, audit.VerifyOptions{})
+	if !res.Valid || res.Inconclusive || res.Status != models.AuditVerifyStatusValid {
+		t.Fatalf("verify after prune lease expiry = %+v, want valid", res)
+	}
+
+	// Delete the underlying Parquet log files; an expired prune marker must not suppress tampering.
+	entries, err := os.ReadDir(e.logDir)
+	if err != nil {
+		t.Fatalf("ReadDir(logDir): %v", err)
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(e.logDir, entry.Name())); err != nil {
+			t.Fatalf("RemoveAll(%s): %v", entry.Name(), err)
+		}
+	}
+	res = mustVerify(t, e.svc, audit.VerifyOptions{})
+	if res.Valid || res.Inconclusive || res.Status != models.AuditVerifyStatusTampered || !hasIssue(res, "missing_event", "aud_pa_1") {
+		t.Fatalf("verify after deletion with expired prune marker = %+v, want tampered/missing_event", res)
+	}
 }
 
 func TestPruneLogsCoversDeletedWorkspacesAndLargeRetention(t *testing.T) {
@@ -1644,7 +1666,7 @@ func TestShortLeaseDeliveryTimeout(t *testing.T) {
 	svc := audit.NewService(audit.ServiceOptions{
 		Store:         e.store,
 		LogStore:      ls,
-		LeaseDuration: 20 * time.Millisecond,
+		LeaseDuration: 2 * time.Second,
 		Now:           clock.Now,
 	})
 	if _, err := svc.Record(context.Background(), mkEvent("aud_short_lease", base, "short lease", nil)); err != nil {
@@ -1653,7 +1675,7 @@ func TestShortLeaseDeliveryTimeout(t *testing.T) {
 	ls.mu.Lock()
 	remaining := ls.remaining
 	ls.mu.Unlock()
-	if remaining <= 0 || remaining > 20*time.Millisecond {
-		t.Fatalf("delivery timeout remaining = %v, want within (0, 20ms]", remaining)
+	if remaining <= 0 || remaining > time.Second {
+		t.Fatalf("delivery timeout remaining = %v, want within (0, 1s]", remaining)
 	}
 }

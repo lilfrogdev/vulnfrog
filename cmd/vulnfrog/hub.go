@@ -209,6 +209,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	if recovered, err := st.RecoverAbandonedGovernancePrunes(ctx, time.Now().UTC()); err != nil {
+		log.Printf("recover abandoned governance prune markers: %v", err)
+		return 1
+	} else if recovered > 0 {
+		log.Printf("recovered %d abandoned governance audit prune marker(s)", recovered)
+	}
 
 	lsCfg := logstore.Config{
 		Driver:             cfg.LogStore.Driver,
