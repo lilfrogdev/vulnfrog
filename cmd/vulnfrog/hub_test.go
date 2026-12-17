@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
+	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
@@ -827,25 +828,25 @@ func TestBootstrapConfiguredAdmin(t *testing.T) {
 	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
 	ctx := context.Background()
 
-	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "s3cret-value"); err != nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, "admin@example.com", "s3cret-value"); err != nil {
 		t.Fatalf("first bootstrap: %v", err)
 	}
-	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "s3cret-value"); err != nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, "admin@example.com", "s3cret-value"); err != nil {
 		t.Fatalf("idempotent bootstrap: %v", err)
 	}
 
-	if err := bootstrapConfiguredAdmin(ctx, authenticator, "not-an-email", "s3cret-value"); err == nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, "not-an-email", "s3cret-value"); err == nil {
 		t.Fatal("accepted an invalid admin email")
 	}
-	if err := bootstrapConfiguredAdmin(ctx, authenticator, "admin@example.com", "short"); err == nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, "admin@example.com", "short"); err == nil {
 		t.Fatal("accepted a weak admin password")
 	}
 	for _, creds := range [][2]string{{"admin@example.com", ""}, {"", "s3cret-value"}} {
-		if err := bootstrapConfiguredAdmin(ctx, authenticator, creds[0], creds[1]); err == nil {
+		if err := bootstrapConfiguredAdmin(ctx, st, authenticator, creds[0], creds[1]); err == nil {
 			t.Fatalf("accepted partial credentials email=%q password=%q", creds[0], creds[1])
 		}
 	}
-	if err := bootstrapConfiguredAdmin(ctx, authenticator, "  ", ""); err != nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, "  ", ""); err != nil {
 		t.Fatalf("empty credentials should be a no-op: %v", err)
 	}
 }
@@ -1024,6 +1025,15 @@ func TestPersistDeclarativeAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
 	}
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_prod", Name: "Prod", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("ensure prod workspace: %v", err)
+	}
 	actions := []config.DeclarativeAuditAction{
 		{
 			WorkspaceID:  models.DefaultWorkspaceID,
@@ -1040,9 +1050,9 @@ func TestPersistDeclarativeAudit(t *testing.T) {
 			Message:      `upserted wakeup "prod-triage"`,
 		},
 	}
-	persistDeclarativeAudit(context.Background(), ls, actions)
+	persistDeclarativeAudit(ctx, st, ls, actions)
 
-	res, err := ls.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit"})
+	res, err := ls.Query(ctx, models.DefaultWorkspaceID, models.LogQuery{Source: "audit"})
 	if err != nil {
 		t.Fatalf("query default audit: %v", err)
 	}
@@ -1054,11 +1064,64 @@ func TestPersistDeclarativeAudit(t *testing.T) {
 		t.Fatalf("unexpected default audit event: %+v", ev)
 	}
 
-	prodRes, err := ls.Query(context.Background(), "ws_prod", models.LogQuery{Source: "audit"})
+	prodRes, err := ls.Query(ctx, "ws_prod", models.LogQuery{Source: "audit"})
 	if err != nil {
 		t.Fatalf("query prod audit: %v", err)
 	}
 	if len(prodRes.Events) != 1 || prodRes.Events[0].Fields["resource_id"] != "wkp_123" {
 		t.Fatalf("unexpected prod audit events: %+v", prodRes.Events)
+	}
+
+	svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls})
+	for _, wsID := range []string{models.DefaultWorkspaceID, "ws_prod"} {
+		verify, err := svc.Verify(ctx, wsID, audit.VerifyOptions{})
+		if err != nil {
+			t.Fatalf("verify %s chain: %v", wsID, err)
+		}
+		if !verify.Valid || verify.VerifiedCount != 1 {
+			t.Fatalf("verify %s = %+v, want valid with 1 verified event", wsID, verify)
+		}
+	}
+}
+
+func TestRunRetentionPruneOnceRecordsAuditPruneBoundary(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+	ctx := context.Background()
+	svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls})
+	old := time.Now().UTC().AddDate(0, 0, -40)
+	if _, err := svc.Record(ctx, models.SecurityLogEvent{
+		ID:          "aud_old",
+		WorkspaceID: models.DefaultWorkspaceID,
+		Timestamp:   old,
+		Source:      "audit",
+		Category:    "policy.update",
+		Severity:    models.SeverityInfo,
+		Actor:       "admin@example.com",
+		Message:     "old audit event",
+	}); err != nil {
+		t.Fatalf("record audit event: %v", err)
+	}
+
+	now := time.Now().UTC()
+	runRetentionPruneOnce(ctx, st, ls, 30, now)
+
+	verify, err := svc.Verify(ctx, models.DefaultWorkspaceID, audit.VerifyOptions{})
+	if err != nil {
+		t.Fatalf("verify chain after prune: %v", err)
+	}
+	if !verify.Valid || verify.Inconclusive {
+		t.Fatalf("verify after prune = %+v, want valid", verify)
+	}
+	if verify.PrunedCount != 1 {
+		t.Fatalf("pruned count = %d, want 1 (result: %+v)", verify.PrunedCount, verify)
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
@@ -272,7 +273,7 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 
 // recordAudit appends a governance audit event; it never records secrets.
 func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, resourceType, resourceID, outcome, message string) {
-	if s.logStore == nil || p == nil {
+	if p == nil {
 		return
 	}
 	actor := "system"
@@ -311,47 +312,11 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 			"outcome":       outcome,
 		},
 	}
-	if err := s.logStore.Append(ctx, p.WorkspaceID, []models.SecurityLogEvent{event}); err != nil {
-		log.Printf("mcp: append audit %s failed: %v", action, err)
-		if s.store == nil {
-			return
-		}
-		payload, marshalErr := json.Marshal(struct {
-			ID        string            `json:"id"`
-			Timestamp time.Time         `json:"timestamp"`
-			Category  string            `json:"category"`
-			Severity  models.Severity   `json:"severity"`
-			Actor     string            `json:"actor"`
-			Process   string            `json:"process"`
-			Message   string            `json:"message"`
-			Fields    map[string]string `json:"fields,omitempty"`
-		}{
-			ID:        event.ID,
-			Timestamp: event.Timestamp,
-			Category:  event.Category,
-			Severity:  event.Severity,
-			Actor:     event.Actor,
-			Process:   event.Process,
-			Message:   event.Message,
-			Fields:    event.Fields,
-		})
-		if marshalErr != nil {
-			log.Printf("mcp: encode audit failed: %v", marshalErr)
-			return
-		}
-		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		if _, enqErr := s.store.EnqueueDelivery(retryCtx, models.DeliveryOutboxItem{
-			WorkspaceID:   p.WorkspaceID,
-			Kind:          models.DeliveryKindAudit,
-			DedupeKey:     "audit:" + event.ID,
-			PayloadJSON:   string(payload),
-			Attempts:      1,
-			NextAttemptAt: time.Now().UTC().Add(5 * time.Second),
-			LastError:     collectors.ScrubSecrets(err.Error()),
-		}); enqErr != nil {
-			log.Printf("mcp: enqueue audit failed: %v", enqErr)
-		}
+	if s.services == nil || s.services.Audit == nil {
+		return
+	}
+	if _, err := s.services.Audit.Record(ctx, event); err != nil {
+		log.Printf("mcp: record audit %s failed: %v", action, collectors.ScrubSecrets(err.Error()))
 	}
 }
 
@@ -649,6 +614,17 @@ func (s *Server) registerTools() {
 		}),
 		perm: models.PermLogsRead,
 		run:  s.queryAuditLog,
+	})
+	s.add(&tool{
+		name:        "verify_audit_log",
+		description: "Verify the cryptographic hash chain of the workspace governance audit trail against the external log store, optionally anchoring to an external checkpoint.",
+		inputSchema: objectSchema(map[string]any{
+			"checkpoint":      stringSchema("Optional external checkpoint in '<seq>:<head_hash>' or '<workspace_id>:<seq>:<head_hash>' format."),
+			"checkpoint_seq":  integerSchema("Optional checkpoint sequence number (must be paired with checkpoint_hash).", 1),
+			"checkpoint_hash": stringSchema("Optional 64-character hex SHA-256 head hash (must be paired with checkpoint_seq)."),
+		}),
+		perm: models.PermLogsRead,
+		run:  s.verifyAuditLog,
 	})
 	s.add(&tool{
 		name:        "get_fim_status",
@@ -1722,6 +1698,46 @@ func sortRuntimeEventsNewest(events []models.RuntimeEvent) {
 		}
 		return events[i].Timestamp.After(events[j].Timestamp)
 	})
+}
+
+func (s *Server) verifyAuditLog(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	var args struct {
+		Checkpoint     *string `json:"checkpoint"`
+		CheckpointSeq  *int64  `json:"checkpoint_seq"`
+		CheckpointHash *string `json:"checkpoint_hash"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	var cp *models.AuditCheckpoint
+	switch {
+	case args.Checkpoint != nil && (args.CheckpointSeq != nil || args.CheckpointHash != nil):
+		return nil, errors.New("checkpoint cannot be combined with checkpoint_seq or checkpoint_hash")
+	case args.Checkpoint != nil:
+		parsed, err := audit.ParseCheckpoint(*args.Checkpoint)
+		if err != nil {
+			return nil, errors.New("invalid checkpoint")
+		}
+		cp = &parsed
+	case args.CheckpointSeq != nil || args.CheckpointHash != nil:
+		if args.CheckpointSeq == nil || args.CheckpointHash == nil {
+			return nil, errors.New("invalid checkpoint")
+		}
+		parsed, err := audit.ParseCheckpoint(strconv.FormatInt(*args.CheckpointSeq, 10) + ":" + strings.TrimSpace(*args.CheckpointHash))
+		if err != nil {
+			return nil, errors.New("invalid checkpoint")
+		}
+		cp = &parsed
+	}
+	if s.services == nil || s.services.Audit == nil {
+		return nil, errors.New("audit service unavailable")
+	}
+	res, err := s.services.Audit.Verify(ctx, p.WorkspaceID, audit.VerifyOptions{Checkpoint: cp})
+	if err != nil {
+		log.Printf("mcp: verify audit log failed: %s", collectors.ScrubSecrets(err.Error()))
+		return nil, errors.New("unable to verify audit log")
+	}
+	return res, nil
 }
 
 func (s *Server) getFIMStatus(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {

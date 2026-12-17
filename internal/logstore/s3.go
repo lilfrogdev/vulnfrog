@@ -629,10 +629,22 @@ func (s *S3ParquetStore) UploadBacklog() (int, int) {
 	return int(s.pendingCount.Load()), int(s.failedCount.Load())
 }
 
+func (s *S3ParquetStore) ScanAuditEvents(ctx context.Context, workspaceID string, visit func(models.SecurityLogEvent) error) (partial bool, warnings []string, err error) {
+	return s.local.ScanAuditEvents(ctx, workspaceID, visit)
+}
+
 func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error) {
 	if retentionDays <= 0 {
 		return 0, nil
 	}
+	cutoff := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -retentionDays)
+	res, err := s.PruneBefore(ctx, cutoff)
+	return res.Deleted, err
+}
+
+func (s *S3ParquetStore) PruneBefore(ctx context.Context, cutoff time.Time) (PruneBeforeResult, error) {
+	cutoffDate := cutoff.UTC().Truncate(24 * time.Hour)
+	result := PruneBeforeResult{Cutoff: cutoffDate, WorkspaceCutoffs: map[string]time.Time{}}
 	s.outboxMu.Lock()
 	for _, m := range s.readManifestsLocked() {
 		s.trackLocked(m)
@@ -641,36 +653,53 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 	entries, err := os.ReadDir(s.local.baseDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, nil
+			return result, nil
 		}
-		return 0, err
+		return result, err
 	}
-	cutoff := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -retentionDays)
 	deleted := 0
 	for _, entry := range entries {
 		if !entry.IsDir() || validateWorkspaceID(entry.Name()) != nil {
 			continue
 		}
-		lock := s.local.wsMu(entry.Name())
+		ws := entry.Name()
+		lock := s.local.wsMu(ws)
 		lock.Lock()
 		protected := map[string]bool{}
+		var minProt time.Time
 		s.outboxMu.Lock()
-		if s.pendingByWS[entry.Name()] > 0 {
+		if s.pendingByWS[ws] > 0 {
 			for _, m := range s.tracked {
-				if m.ws == entry.Name() {
-					protected[filepath.Join(s.local.baseDir, m.ws, "dt="+m.date)] = true
+				if m.ws != ws {
+					continue
+				}
+				protected[filepath.Join(s.local.baseDir, m.ws, "dt="+m.date)] = true
+				if d, parseErr := time.Parse(partitionDateFmt, m.date); parseErr == nil && d.Before(cutoffDate) {
+					if minProt.IsZero() || d.Before(minProt) {
+						minProt = d
+					}
 				}
 			}
 		}
 		s.outboxMu.Unlock()
-		n, err := s.local.pruneLocked(ctx, entry.Name(), cutoff, protected)
+		effectiveCutoff := cutoffDate
+		if !minProt.IsZero() && minProt.Before(effectiveCutoff) {
+			effectiveCutoff = minProt
+		}
+		n, partialCutoff, err := s.local.pruneLocked(ctx, ws, effectiveCutoff, protected)
 		lock.Unlock()
 		deleted += n
 		if err != nil {
-			return deleted, err
+			if n > 0 && !partialCutoff.IsZero() {
+				result.WorkspaceCutoffs[ws] = partialCutoff
+			}
+			result.Deleted = deleted
+			return result, err
 		}
+		result.WorkspaceCutoffs[ws] = effectiveCutoff
 	}
-	return deleted, nil
+	result.Deleted = deleted
+	return result, nil
 }
 
 func (s *S3ParquetStore) Close() error {

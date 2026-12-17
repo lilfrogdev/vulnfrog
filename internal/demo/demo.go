@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -130,13 +131,18 @@ func Seed(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAut
 			}
 		}
 		logEvents = append(logEvents, securityLogs...)
-		logEvents = append(logEvents, seedAuditLogEvents(now)...)
 		runtimeEvents := seedRuntimeEvents(now, seeded)
 		for _, event := range runtimeEvents {
 			logEvents = append(logEvents, ebpf.EventToLogEvent(event))
 		}
 		if err := ls.Append(ctx, wid, logEvents); err != nil {
 			return nil, err
+		}
+		auditSvc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls})
+		for _, event := range seedAuditLogEvents(now) {
+			if _, err := auditSvc.Record(ctx, event); err != nil {
+				return nil, err
+			}
 		}
 		if err := seedRuntimeFindings(ctx, st, wid, runtimeEvents, now); err != nil {
 			return nil, err
@@ -590,6 +596,7 @@ func seedAuditLogEvents(now time.Time) []models.SecurityLogEvent {
 		events = append(events, models.SecurityLogEvent{
 			ID:          fmt.Sprintf("log_demo_audit_%02d", i+1),
 			WorkspaceID: models.DefaultWorkspaceID,
+			Hostname:    "server",
 			Timestamp:   spec.at.UTC(),
 			Source:      "audit",
 			Category:    spec.category,

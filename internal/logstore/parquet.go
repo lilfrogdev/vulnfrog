@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -546,6 +547,123 @@ scan:
 	return result, nil
 }
 
+func (s *ParquetStore) ScanAuditEvents(ctx context.Context, workspaceID string, visit func(models.SecurityLogEvent) error) (partial bool, warnings []string, err error) {
+	if err := validateWorkspaceID(workspaceID); err != nil {
+		return false, nil, err
+	}
+	skipped := 0
+	missingFile := false
+	recordSkip := func(path string, err error) {
+		if errors.Is(err, os.ErrNotExist) {
+			s.evictPathMeta(path)
+			missingFile = true
+			return
+		}
+		partial = true
+		skipped++
+		if skipped <= 5 {
+			warnings = append(warnings, "skipped unreadable partition file "+filepath.Base(path))
+		}
+	}
+
+	type partitionSnapshot struct {
+		dir   string
+		files []string
+	}
+	lock := s.wsMu(workspaceID)
+	lock.RLock()
+	partitions, listErr := s.listPartitions(workspaceID)
+	var snapshot []partitionSnapshot
+	for _, part := range partitions {
+		var files []string
+		files, listErr = partitionFiles(part.dir)
+		if listErr != nil {
+			break
+		}
+		snapshot = append(snapshot, partitionSnapshot{dir: part.dir, files: files})
+	}
+	lock.RUnlock()
+	if listErr != nil {
+		return partial, warnings, listErr
+	}
+
+	var visitErr error
+	for _, ps := range snapshot {
+		files := ps.files
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return partial, warnings, err
+			}
+			beforePartial, beforeSkipped, beforeWarnings := partial, skipped, len(warnings)
+			missingFile = false
+
+			eligible := make([]partitionFileMeta, 0, len(files))
+			for _, path := range files {
+				if err := ctx.Err(); err != nil {
+					return partial, warnings, err
+				}
+				_, minTS, maxTS, _, ok, statErr := s.cachedParquetFileStats(path)
+				if statErr != nil {
+					recordSkip(path, statErr)
+					continue
+				}
+				if !ok {
+					continue
+				}
+				eligible = append(eligible, partitionFileMeta{path: path, minTS: minTS, maxTS: maxTS})
+			}
+			sort.Slice(eligible, func(i, j int) bool {
+				if eligible[i].maxTS == eligible[j].maxTS {
+					return eligible[i].path > eligible[j].path
+				}
+				return eligible[i].maxTS > eligible[j].maxTS
+			})
+
+			if err := scanPartitionMerged(ctx, eligible, time.Time{}, "", recordSkip, func(row parquetRow) bool {
+				if !strings.EqualFold(row.Source, "audit") {
+					return true
+				}
+				if err := visit(eventFromRow(row)); err != nil {
+					visitErr = err
+					return false
+				}
+				return true
+			}); err != nil {
+				return partial, warnings, err
+			}
+			if visitErr != nil {
+				return partial, warnings, visitErr
+			}
+			if !missingFile {
+				break
+			}
+			if attempt == 0 {
+				partial, skipped = beforePartial, beforeSkipped
+				warnings = warnings[:beforeWarnings]
+				lock.RLock()
+				refreshed, listErr := partitionFiles(ps.dir)
+				lock.RUnlock()
+				if listErr != nil {
+					return partial, warnings, listErr
+				}
+				files = refreshed
+				continue
+			}
+			if _, statErr := os.Stat(ps.dir); statErr == nil {
+				partial = true
+				skipped++
+				if skipped <= 5 {
+					warnings = append(warnings, "partition compacted during scan "+filepath.Base(ps.dir))
+				}
+			}
+		}
+	}
+	if skipped > 5 {
+		warnings = append(warnings, fmt.Sprintf("skipped %d additional unreadable partition files", skipped-5))
+	}
+	return partial, warnings, nil
+}
+
 type partitionFileMeta struct {
 	path  string
 	minTS int64
@@ -1057,23 +1175,31 @@ func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error
 	if retentionDays <= 0 {
 		return 0, nil
 	}
+	now := time.Now().UTC()
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
+	res, err := s.PruneBefore(ctx, cutoff)
+	return res.Deleted, err
+}
+
+func (s *ParquetStore) PruneBefore(ctx context.Context, cutoff time.Time) (PruneBeforeResult, error) {
+	cutoffDate := time.Date(cutoff.UTC().Year(), cutoff.UTC().Month(), cutoff.UTC().Day(), 0, 0, 0, 0, time.UTC)
+	result := PruneBeforeResult{Cutoff: cutoffDate, WorkspaceCutoffs: map[string]time.Time{}}
 
 	budget := 4
 	now := time.Now().UTC()
-	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
-
 	workspaces, err := os.ReadDir(s.baseDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, nil
+			return result, nil
 		}
-		return 0, fmt.Errorf("logstore: list workspaces: %w", err)
+		return result, fmt.Errorf("logstore: list workspaces: %w", err)
 	}
 
 	deleted := 0
 	for _, wsEntry := range workspaces {
 		if err := ctx.Err(); err != nil {
-			return deleted, err
+			result.Deleted = deleted
+			return result, err
 		}
 		if !wsEntry.IsDir() || validateWorkspaceID(wsEntry.Name()) != nil {
 			continue
@@ -1081,47 +1207,67 @@ func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error
 		ws := wsEntry.Name()
 		lock := s.wsMu(ws)
 		lock.Lock()
-		n, err := s.pruneLocked(ctx, ws, cutoff, nil)
+		n, partialCutoff, err := s.pruneLocked(ctx, ws, cutoffDate, nil)
 		lock.Unlock()
 		deleted += n
 		if err != nil {
-			return deleted, err
+			if n > 0 && !partialCutoff.IsZero() {
+				result.WorkspaceCutoffs[ws] = partialCutoff
+			}
+			result.Deleted = deleted
+			return result, err
 		}
+		result.WorkspaceCutoffs[ws] = cutoffDate
 		if budget > 0 && !s.disableAutoCompact {
 			attempted, _, err := s.compactWorkspace(ctx, ws, defaultCompactionMinFiles)
 			if attempted {
 				budget--
 			}
 			if err != nil {
-				return deleted, err
+				result.Deleted = deleted
+				return result, err
 			}
 		}
 	}
 	sweepStaleTempFiles(s.baseDir, now.Add(-time.Hour))
-	return deleted, nil
+	result.Deleted = deleted
+	return result, nil
 }
 
-func (s *ParquetStore) pruneLocked(ctx context.Context, ws string, cutoff time.Time, protected map[string]bool) (int, error) {
+func (s *ParquetStore) pruneLocked(ctx context.Context, ws string, cutoff time.Time, protected map[string]bool) (int, time.Time, error) {
 	parts, err := s.listPartitions(ws)
 	if err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
+	// Delete oldest partitions first so partial failures leave a contiguous pruned prefix.
+	sort.Slice(parts, func(i, j int) bool { return parts[i].date.Before(parts[j].date) })
 	n := 0
+	var lastDeleted time.Time
 	for _, part := range parts {
 		if err := ctx.Err(); err != nil {
-			return n, err
+			if n > 0 {
+				return n, lastDeleted.AddDate(0, 0, 1), err
+			}
+			return 0, time.Time{}, err
 		}
 		if protected[part.dir] || !part.date.Before(cutoff) {
 			continue
 		}
 		s.invalidateStats(ws)
 		if err := os.RemoveAll(part.dir); err != nil {
-			return n, err
+			if n > 0 {
+				return n, lastDeleted.AddDate(0, 0, 1), err
+			}
+			return 0, time.Time{}, err
 		}
 		s.evictDirMeta(part.dir)
+		lastDeleted = part.date
 		n++
 	}
-	return n, nil
+	if n > 0 {
+		return n, lastDeleted.AddDate(0, 0, 1), nil
+	}
+	return 0, time.Time{}, nil
 }
 
 func (s *ParquetStore) evictDirMeta(partDir string) {
@@ -1303,6 +1449,7 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, paths []s
 	)
 	var meta parquetMetaEntry
 	var lastID string
+	var sameKeyRows []parquetRow
 	var writeErr error
 	var skipped bool
 	var buf [1]parquetRow
@@ -1310,7 +1457,14 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, paths []s
 		if skipped {
 			return false
 		}
-		if meta.ok && row.Timestamp == meta.minTS && row.ID == lastID {
+		sameKey := meta.ok && row.Timestamp == meta.minTS && row.ID == lastID
+		if !sameKey {
+			sameKeyRows = sameKeyRows[:0]
+		} else if strings.EqualFold(row.Source, "audit") {
+			if slices.Contains(sameKeyRows, row) {
+				return true
+			}
+		} else {
 			return true
 		}
 		if !meta.ok {
@@ -1320,6 +1474,7 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, paths []s
 		meta.minTS = row.Timestamp
 		meta.rows++
 		lastID = row.ID
+		sameKeyRows = append(sameKeyRows, row)
 		buf[0] = row
 		_, writeErr = w.Write(buf[:])
 		return writeErr == nil

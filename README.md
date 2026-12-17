@@ -98,6 +98,9 @@ config defaults to it (resolved absolute `vulnfrog` binary path, `args: ["mcp"]`
 `t3_mcp_server_update` payload; pass `--transport http` for direct Streamable
 HTTP OAuth or API keys.
 
+The server exposes **38 MCP tools** (including `query_audit_log` and
+`verify_audit_log`); see [docs/SETUP.md](docs/SETUP.md#mcp-server) for the full list.
+
 `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and `triage_fleet`
 are **MCP prompts** served via `prompts/list` and `prompts/get` (invoke them from
 your client's slash-command or `/mcp` prompt picker) — they are **not** MCP tools
@@ -144,8 +147,8 @@ Demo mode is for local evaluation only; never expose it publicly.
   flow, zero-JS consent with one-click **Read-only Triage (Recommended)** and
   **Fleet Operator** presets plus a collapsible granular permission picker, OIDC
   SSO for Okta, Entra ID, Google, Keycloak, and Authentik, multi-workspace RBAC
-  with custom roles, and an append-only audit log for every REST, MCP, and
-  declarative write.
+  with custom roles, and a SHA-256 hash-chained, tamper-evident audit log for every
+  REST, MCP, and declarative write (`vulnfrog audit verify`).
 - **One-Command VPS, Built-in TLS.** `vulnfrog setup --deploy user@vps` provisions
   over SSH from a dry-runnable, ordered plan, and `server.tls` adds pure-Go ACME
   (Let's Encrypt) or manual certificate termination with no reverse proxy.
@@ -173,7 +176,8 @@ Demo mode is for local evaluation only; never expose it publicly.
 - **Workspace isolation everywhere.** Tokens, API keys, hosts, findings, logs, and
   audit events are workspace-scoped; cross-workspace access is rejected.
 - **Every write is attributable.** REST, MCP, SSO, and declarative changes append an
-  audit event with actor, transport, resource, and outcome.
+  audit event with actor, transport, resource, and outcome. Audit events are
+  SHA-256 hash-chained, and `vulnfrog audit verify` checks chain integrity.
 
 ## Command Cheatsheet
 
@@ -185,7 +189,7 @@ Demo mode is for local evaluation only; never expose it publicly.
 | Findings | `vulnfrog findings --severity high` · `vulnfrog suppress <fp> --reason "accepted" --ttl 1h` |
 | Compliance | `vulnfrog compliance summary` · `vulnfrog compliance poam --out poam.csv` |
 | Crypto/PQC | `vulnfrog crypto --tag env=prod` |
-| Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` |
+| Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` · `vulnfrog audit verify` |
 | Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` · `vulnfrog-agent pair --non-blocking` |
 | Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
 | MCP bridge | `vulnfrog mcp` (native stdio bridge) · `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -970,7 +971,7 @@ func TestClickHouseAppendQueryStatsAndInjectionSafety(t *testing.T) {
 		t.Fatalf("Prune(7): %v", err)
 	}
 	alter := rec.find(t, "ALTER TABLE")
-	if alter.params.Get("param_days") != "7" || !strings.Contains(alter.sql, "{days:UInt32}") || strings.Contains(alter.sql, "INTERVAL 7") {
+	if alter.params.Get("param_cutoff") == "" || !strings.Contains(alter.sql, "toDateTime64({cutoff:String}, 3, 'UTC')") || strings.Contains(alter.sql, alter.params.Get("param_cutoff")) {
 		t.Fatalf("alter params=%v sql=%s", alter.params, alter.sql)
 	}
 
@@ -1644,6 +1645,87 @@ func TestParquetConcurrentAppendQueryCompactPrune(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".tmp-") {
 			t.Fatalf("stray temp file left after Close: %s", e.Name())
 		}
+	}
+}
+
+func TestClickHousePruneLargeRetentionDoesNotOverflowCutoff(t *testing.T) {
+	ctx := context.Background()
+	rec := &chRecorder{}
+	srv := newClickHouseTestServer(t, rec)
+	defer srv.Close()
+	store, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewClickHouseStore: %v", err)
+	}
+	if _, err := store.Prune(ctx, 200000); err != nil {
+		t.Fatalf("Prune(200000): %v", err)
+	}
+	alter := rec.find(t, "ALTER TABLE")
+	cutoff, ok := parseClickHouseTime(alter.params.Get("param_cutoff"))
+	if !ok {
+		t.Fatalf("invalid clickhouse cutoff %q", alter.params.Get("param_cutoff"))
+	}
+	now := time.Now().UTC()
+	if !cutoff.Before(now) || cutoff.Year() >= now.Year() {
+		t.Fatalf("Prune(200000) cutoff = %v, want a past cutoff before %v", cutoff, now)
+	}
+}
+
+func TestS3PruneBeforeProtectsNewerPartitionBehindOlderPending(t *testing.T) {
+	ctx := context.Background()
+	var failUploads atomic.Bool
+	failUploads.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if failUploads.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := NewS3ParquetStore(t.TempDir(), S3Config{
+		Endpoint:          srv.URL,
+		Bucket:            "vuln-logs",
+		AccessKey:         "AKIDEXAMPLE",
+		SecretKey:         "test-s3-secret-key-0123456789abcdef",
+		ReconcileInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	defer store.Close()
+
+	const ws = "ws_s3_prune"
+	older := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
+	newer := time.Date(2024, 1, 5, 10, 0, 0, 0, time.UTC)
+	if err := store.Append(ctx, ws, []models.SecurityLogEvent{{ID: "older", Timestamp: older, Source: "sshd", Message: "older"}}); err != nil {
+		t.Fatalf("Append older: %v", err)
+	}
+	if pending, _ := store.UploadBacklog(); pending != 1 {
+		t.Fatalf("UploadBacklog pending after failed upload = %d, want 1", pending)
+	}
+	failUploads.Store(false)
+	if err := store.Append(ctx, ws, []models.SecurityLogEvent{{ID: "newer", Timestamp: newer, Source: "sshd", Message: "newer"}}); err != nil {
+		t.Fatalf("Append newer: %v", err)
+	}
+	if pending, _ := store.UploadBacklog(); pending != 1 {
+		t.Fatalf("UploadBacklog pending = %d, want 1", pending)
+	}
+
+	res, err := store.PruneBefore(ctx, time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("PruneBefore: %v", err)
+	}
+	wantCutoff := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	gotCutoff, ok := res.WorkspaceCutoffs[ws]
+	if !ok || !gotCutoff.Equal(wantCutoff) {
+		t.Fatalf("WorkspaceCutoffs[%s] = %v (ok=%v), want %v", ws, gotCutoff, ok, wantCutoff)
+	}
+	stats := mustStats(t, store, ws)
+	if stats.PartitionCount != 2 || stats.TotalEvents != 2 {
+		t.Fatalf("stats after prune = %+v, want 2 partitions / 2 events preserved", stats)
 	}
 }
 

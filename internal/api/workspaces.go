@@ -156,10 +156,28 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	auditWS := p.WorkspaceID
-	if target.ID == p.WorkspaceID {
-		auditWS = models.DefaultWorkspaceID
+	if target.ID == auditWS {
+		auditWS = ""
+		if p.UserID != "" {
+			if memberships, err := s.store.ListUserWorkspaces(ctx, p.UserID); err == nil {
+				for _, m := range memberships {
+					if m.ID == target.ID {
+						continue
+					}
+					if m.ID == models.DefaultWorkspaceID {
+						auditWS = m.ID
+						break
+					}
+					if auditWS == "" {
+						auditWS = m.ID
+					}
+				}
+			}
+		}
 	}
-	s.recordAudit(ctx, auditWS, p, "workspace.delete", "workspace", target.ID, "success", "deleted workspace")
+	if auditWS != "" {
+		s.recordAudit(ctx, auditWS, p, "workspace.delete", "workspace", target.ID, "success", "deleted workspace")
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

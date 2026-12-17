@@ -10,9 +10,10 @@ import (
 )
 
 type migration struct {
-	version     int
-	statements  []string
-	postMigrate func(context.Context, *sql.Tx) error
+	version            int
+	statements         []string
+	postMigrate        func(context.Context, *sql.Tx) error
+	upgradePostMigrate func(context.Context, *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -570,6 +571,64 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_snapshot_status ON analysis_jobs(snapshot_id, status)`,
 		`DROP INDEX IF EXISTS idx_snapshots_host`,
 	}},
+	{version: 16, statements: []string{
+		`CREATE TABLE IF NOT EXISTS governance_chain (
+			workspace_id TEXT NOT NULL,
+			seq INTEGER NOT NULL CHECK(seq >= 1),
+			event_id TEXT NOT NULL,
+			event_time_ms INTEGER NOT NULL,
+			payload_hash BLOB NOT NULL CHECK(typeof(payload_hash) = 'blob' AND length(payload_hash) = 32),
+			prev_hash BLOB NOT NULL CHECK(typeof(prev_hash) = 'blob' AND length(prev_hash) = 32),
+			entry_hash BLOB NOT NULL CHECK(typeof(entry_hash) = 'blob' AND length(entry_hash) = 32),
+			PRIMARY KEY (workspace_id, seq),
+			UNIQUE (workspace_id, event_id)
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_no_update
+		 BEFORE UPDATE ON governance_chain
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain is append-only'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_no_delete
+		 BEFORE DELETE ON governance_chain
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain is append-only'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_no_replace
+		 BEFORE INSERT ON governance_chain
+		 WHEN EXISTS (SELECT 1 FROM governance_chain WHERE workspace_id = NEW.workspace_id AND seq = NEW.seq)
+		   OR EXISTS (SELECT 1 FROM governance_chain WHERE workspace_id = NEW.workspace_id AND event_id = NEW.event_id)
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain is append-only'); END`,
+		`CREATE TABLE IF NOT EXISTS governance_chain_meta (
+			workspace_id TEXT PRIMARY KEY,
+			chain_enabled_at_ms INTEGER NOT NULL DEFAULT 0,
+			pruned_before_ms INTEGER NOT NULL DEFAULT 0,
+			pruned_through_seq INTEGER NOT NULL DEFAULT 0,
+			pruned_at_ms INTEGER NOT NULL DEFAULT 0,
+			prune_active INTEGER NOT NULL DEFAULT 0,
+			prune_started_at_ms INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_meta_no_replace
+		 BEFORE INSERT ON governance_chain_meta
+		 WHEN EXISTS (SELECT 1 FROM governance_chain_meta WHERE workspace_id = NEW.workspace_id)
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain_meta cannot be replaced'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_meta_no_delete
+		 BEFORE DELETE ON governance_chain_meta
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain_meta cannot be deleted'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_governance_chain_meta_monotonic
+		 BEFORE UPDATE ON governance_chain_meta
+		 WHEN NEW.workspace_id != OLD.workspace_id
+		   OR NEW.chain_enabled_at_ms != OLD.chain_enabled_at_ms
+		   OR NEW.pruned_before_ms < OLD.pruned_before_ms
+		   OR NEW.pruned_through_seq < OLD.pruned_through_seq
+		 BEGIN SELECT RAISE(ABORT, 'governance_chain_meta is monotonic'); END`,
+		`CREATE TABLE IF NOT EXISTS governance_chain_dead_letters (
+			workspace_id TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			seq INTEGER NOT NULL CHECK(seq >= 1),
+			event_time_ms INTEGER NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			recorded_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, event_id)
+		) STRICT, WITHOUT ROWID`,
+		`UPDATE delivery_outbox SET payload_json = '' WHERE kind = 'audit' AND status = 'delivered' AND payload_json <> ''`,
+	}, upgradePostMigrate: backfillGovernanceChainMetaTx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -706,6 +765,35 @@ func legacyRoleName(role string, hasOwner bool) string {
 	}
 }
 
+func backfillGovernanceChainMetaTx(ctx context.Context, tx *sql.Tx) error {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM workspaces`)
+	if err != nil {
+		return err
+	}
+	workspaceIDs := []string{}
+	for rows.Next() {
+		var wsID string
+		if err := rows.Scan(&wsID); err != nil {
+			rows.Close()
+			return err
+		}
+		workspaceIDs = append(workspaceIDs, wsID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, wsID := range workspaceIDs {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO governance_chain_meta(workspace_id, chain_enabled_at_ms, pruned_before_ms, pruned_through_seq, pruned_at_ms, prune_active, prune_started_at_ms, updated_at) VALUES(?, ?, 0, 0, 0, 0, 0, ?)`,
+			wsID, now.UnixMilli(), formatTime(now)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *SQLiteStore) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -717,6 +805,11 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		version INTEGER PRIMARY KEY,
 		applied_at TEXT NOT NULL
 	)`); err != nil {
+		return err
+	}
+
+	var prevMaxVersion int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&prevMaxVersion); err != nil {
 		return err
 	}
 
@@ -735,6 +828,11 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		if m.postMigrate != nil {
 			if err := m.postMigrate(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if m.upgradePostMigrate != nil && prevMaxVersion > 0 && prevMaxVersion < m.version {
+			if err := m.upgradePostMigrate(ctx, tx); err != nil {
 				return err
 			}
 		}

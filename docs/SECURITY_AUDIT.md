@@ -34,6 +34,12 @@ introduced in the v0.10.0 two-binary refactor:
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
 | **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v12 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
+Governance audit events are SHA-256 hash-chained per workspace. SQLite's
+`governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
+`entry_hash` values plus chain metadata — zero raw audit payloads. Tamper-evident
+verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
+and MCP `verify_audit_log` (optional checkpoint anchors).
+
 v0.10.3 added a fifth security boundary without changing those four: pure-Go OIDC
 SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
 verification with only the Go standard library (`crypto/rsa`, `crypto/ecdsa`,
@@ -435,7 +441,7 @@ The most relevant packages for this audit:
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
 - `cmd/vulnfrog` — password prompt, version drift, report escaping.
 - `internal/compliance` — POA&M CSV formula neutralization.
-- `internal/mcp` — 37-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
+- `internal/mcp` — 38-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
 - `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
 - `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA provenance attestations.
 

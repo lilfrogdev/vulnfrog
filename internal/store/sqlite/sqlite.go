@@ -122,6 +122,23 @@ func (s *SQLiteStore) bootstrap(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
+	var wsCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&wsCount); err != nil {
+		return err
+	}
+	if wsCount > 0 {
+		return tx.Commit()
+	}
+	var historicalRows int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM governance_chain WHERE workspace_id = ?) + (SELECT COUNT(*) FROM governance_chain_meta WHERE workspace_id = ?)`,
+		models.DefaultWorkspaceID, models.DefaultWorkspaceID).Scan(&historicalRows); err != nil {
+		return err
+	}
+	if historicalRows > 0 {
+		return tx.Commit()
+	}
+
 	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?) ON CONFLICT(id) DO NOTHING`,
@@ -161,6 +178,22 @@ func (s *SQLiteStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) 
 		return err
 	}
 	defer tx.Rollback()
+
+	var existingWorkspace int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, ws.ID).Scan(&existingWorkspace); err != nil {
+		return err
+	}
+	if existingWorkspace == 0 {
+		var historicalRows int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT (SELECT COUNT(*) FROM governance_chain WHERE workspace_id = ?) + (SELECT COUNT(*) FROM governance_chain_meta WHERE workspace_id = ?)`,
+			ws.ID, ws.ID).Scan(&historicalRows); err != nil {
+			return err
+		}
+		if historicalRows > 0 {
+			return store.ErrConflict
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
@@ -994,7 +1027,7 @@ func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return s.pruneChunks(ctx, now.UTC().AddDate(0, 0, -retentionDays),
+	n, err := s.pruneChunks(ctx, now.UTC().AddDate(0, 0, -retentionDays),
 		`DELETE FROM snapshots WHERE rowid IN (SELECT s.rowid FROM snapshots s INDEXED BY idx_snapshots_created_at
 WHERE s.created_at < ?
 AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.latest_snapshot_id=s.id)
@@ -1003,6 +1036,11 @@ AND EXISTS (SELECT 1 FROM snapshots s2 WHERE s2.workspace_id=s.workspace_id AND 
 AND (s2.collected_at,s2.created_at,s2.id) > (s.collected_at,s.created_at,s.id)) LIMIT 500)`,
 		`DELETE FROM drift_events WHERE rowid IN (SELECT rowid FROM drift_events WHERE created_at < ? LIMIT 500)`,
 		`DELETE FROM posture_history WHERE rowid IN (SELECT rowid FROM posture_history WHERE recorded_at < ? LIMIT 500)`, pruneOutboxSQL)
+	if err != nil {
+		return n, err
+	}
+	m, err := s.pruneAuditDeadLetters(ctx)
+	return n + m, err
 }
 
 func (s *SQLiteStore) pruneChunks(ctx context.Context, cutoff time.Time, statements ...string) (int64, error) {

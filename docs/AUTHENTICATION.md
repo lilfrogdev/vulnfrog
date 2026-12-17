@@ -426,6 +426,27 @@ MCP tool. Audit events flow through the same Parquet, S3, or ClickHouse store as
 security logs and runtime telemetry, so retention, backup, and air-gap handling are
 identical. See [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention).
 
+Governance audit events are SHA-256 hash-chained per workspace in SQLite's
+`governance_chain` table, which stores only 32-byte hashes (`payload_hash`,
+`prev_hash`, `entry_hash`) and chain metadata — there are **no raw audit log
+tables in SQLite**. The `delivery_outbox` table transiently holds complete
+scrubbed audit delivery payloads until confirmed written to the external log
+store (at which point the payload is cleared immediately) or pruned. Verify
+chain integrity and optionally anchor an external checkpoint
+(`<seq>:<hash>`, `<workspace_id>:<seq>:<hash>`, or a saved `--json` checkpoint
+file) with:
+
+```bash
+vulnfrog audit verify
+vulnfrog audit verify --json
+vulnfrog audit verify --checkpoint <seq>:<hash>
+```
+
+The same check is available at `GET /api/v1/audit/verify` (requires
+`logs:read`; optional `checkpoint` query parameter) and through the
+`verify_audit_log` MCP tool (among the server's 38 MCP tools). For S3 and S3-Parquet
+log stores, verification covers the local query mirror of the archive.
+
 ## Security notes
 
 - Set a strong `session_secret` of at least 16 bytes (32+ recommended;

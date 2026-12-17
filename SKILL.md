@@ -222,6 +222,7 @@ vulnfrog crypto --host prod-api-1 --json
 vulnfrog audit --action policy.update --limit 50
 vulnfrog audit --action auth.sso.login --since 24h
 vulnfrog audit --action auth.sso.denied --since 24h
+vulnfrog audit verify --checkpoint <seq>:<hash> --json
 vulnfrog policy get
 vulnfrog policy set --default-triage-prompt "Investigate {{rule_id}} on {{host}}" \
   --canary-path /etc/vulnfrog/canary-creds.txt
@@ -296,7 +297,7 @@ and any compliant provider.
 - **Audit.** `auth.sso.login` and `auth.sso.denied` are secret-free audit events
   in the external log store. Query them with `vulnfrog audit --action
   auth.sso.login` / `--action auth.sso.denied`, or `query_audit_log`. SSO does
-  not add MCP tools: the surface remains exactly 37 tools.
+  not add MCP tools: the surface remains exactly 38 tools.
 - **Visibility.** `vulnfrog doctor` runs five checks — CLI config, server
   health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint — and
   reports SSO enablement, the configured display name, and `tls_mode`
@@ -346,6 +347,7 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `export_poam` | `compliance:export` | Structured FedRAMP POA&M rows with SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
 | `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
 | `query_audit_log` | `logs:read` | Query the governance audit trail of REST, MCP, and declarative write actions by action, actor, text, time window, or limit | `action?`, `actor?`, `query?`, `since?`, `limit?` |
+| `verify_audit_log` | `logs:read` | Verify governance audit log SHA-256 hash chain integrity, optionally anchoring to an external checkpoint | `checkpoint?`, `checkpoint_seq?`, `checkpoint_hash?` |
 | `get_fim_status` | `fim:read` | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
 | `get_runtime_summary` | `runtime:read` | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
 | `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
@@ -377,9 +379,9 @@ Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 37 tools: 25 read-only, 11 write, plus `get_agent_install_command`
+The server exposes 38 tools: 26 read-only, 11 write, plus `get_agent_install_command`
 (read-only in default `pair` mode; mints an enrollment token when `use_enroll_token: true`).
-`query_security_logs`, `query_audit_log`, `get_crypto_posture`, `get_fim_status`,
+`query_security_logs`, `query_audit_log`, `verify_audit_log`, `get_crypto_posture`, `get_fim_status`,
 `get_runtime_summary`, `query_runtime_events`, `get_fleet_overview`,
 `list_pending_pairings`, and `list_wakeups` are read-only; the write surface is
 enrollment/pairing approval, host tags, suppressions, alert channels, wakeups,
@@ -627,6 +629,10 @@ suppressed a finding.
 4. Use `vulnfrog audit` for the terminal view and `GET /api/v1/audit` for scripts.
    For SSO investigations, filter `--action auth.sso.login` for success and
    `--action auth.sso.denied` for domain, verification, or role-policy rejections.
+5. Audit events are SHA-256 hash-chained. Call `verify_audit_log` (or
+   `vulnfrog audit verify [--checkpoint <seq>:<hash>|<workspace_id>:<seq>:<hash>|file.json]`
+   or `GET /api/v1/audit/verify`) to check chain integrity and anchor a checkpoint;
+   for S3/S3-Parquet log stores, verification covers the local query mirror.
 
 ## Security logs, runtime detection & file integrity
 

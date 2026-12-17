@@ -374,6 +374,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"export_poam":               true,
 		"query_security_logs":       true,
 		"query_audit_log":           true,
+		"verify_audit_log":          true,
 		"get_fim_status":            true,
 		"get_runtime_summary":       true,
 		"query_runtime_events":      true,
@@ -2231,6 +2232,7 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"export_poam", models.PermComplianceExport},
 		{"query_security_logs", models.PermLogsRead},
 		{"query_audit_log", models.PermLogsRead},
+		{"verify_audit_log", models.PermLogsRead},
 		{"get_fim_status", models.PermFIMRead},
 		{"get_runtime_summary", models.PermRuntimeRead},
 		{"query_runtime_events", models.PermRuntimeRead},
@@ -2244,8 +2246,8 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"delete_wakeup", models.PermAlertsWrite},
 		{"test_wakeup", models.PermAlertsWrite},
 	}
-	if len(cases) != 35 {
-		t.Fatalf("permission-gated tool count = %d, want 35", len(cases))
+	if len(cases) != 36 {
+		t.Fatalf("permission-gated tool count = %d, want 36", len(cases))
 	}
 	for _, tc := range cases {
 		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
@@ -3133,6 +3135,112 @@ func TestQueryAuditLog(t *testing.T) {
 	}
 	if stats := asMap(t, result["stats"]); stats["driver"] != "none" {
 		t.Errorf("no-store audit driver = %v, want none", stats["driver"])
+	}
+}
+
+func TestVerifyAuditLog(t *testing.T) {
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+
+	s, st, a := newTestServerWithLogStore(t, ls)
+	ctx := context.Background()
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other", Name: "Other", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("ensure workspace: %v", err)
+	}
+	writer := createKey(t, a, "verify-writer", auth.ScopeRead, auth.ScopeWrite)
+	reader := createKey(t, a, "verify-reader", models.PermLogsRead)
+	denied := createKey(t, a, "verify-denied", models.PermFindingsRead)
+
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{"default_triage_prompt": "verify chain"}); isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+
+	result, text, isErr := callTool(t, s, reader, "verify_audit_log", map[string]any{})
+	if isErr {
+		t.Fatalf("verify_audit_log error: %s", text)
+	}
+	if result["valid"] != true || result["status"] != models.AuditVerifyStatusValid {
+		t.Fatalf("verify result = %+v", result)
+	}
+	if result["verified_count"].(float64) < 1 || result["head_seq"].(float64) < 1 {
+		t.Fatalf("verify counts = %+v", result)
+	}
+	if result["workspace_id"] != models.DefaultWorkspaceID || result["log_driver"] != logstore.DriverParquet {
+		t.Fatalf("verify metadata = %+v", result)
+	}
+	cp := asMap(t, result["checkpoint"])
+	cpSeq := cp["seq"].(float64)
+	cpHash, _ := cp["head_hash"].(string)
+	if cpSeq < 1 || len(cpHash) != 64 || cp["workspace_id"] != models.DefaultWorkspaceID {
+		t.Fatalf("checkpoint = %+v", cp)
+	}
+
+	checkpointStr := fmt.Sprintf("%d:%s", int64(cpSeq), cpHash)
+	result, text, isErr = callTool(t, s, reader, "verify_audit_log", map[string]any{"checkpoint": checkpointStr})
+	if isErr {
+		t.Fatalf("verify_audit_log checkpoint error: %s", text)
+	}
+	if result["valid"] != true || result["checkpoint_verified"] != true {
+		t.Fatalf("checkpoint verification = %+v", result)
+	}
+	result, text, isErr = callTool(t, s, reader, "verify_audit_log", map[string]any{
+		"checkpoint_seq": int64(cpSeq), "checkpoint_hash": cpHash,
+	})
+	if isErr {
+		t.Fatalf("verify_audit_log checkpoint_seq/hash error: %s", text)
+	}
+	if result["valid"] != true || result["checkpoint_verified"] != true {
+		t.Fatalf("checkpoint_seq/hash verification = %+v", result)
+	}
+
+	badHash := strings.Repeat("0", 64)
+	if badHash == cpHash {
+		badHash = strings.Repeat("1", 64)
+	}
+	result, text, isErr = callTool(t, s, reader, "verify_audit_log", map[string]any{
+		"checkpoint": fmt.Sprintf("%d:%s", int64(cpSeq), badHash),
+	})
+	if isErr {
+		t.Fatalf("verify_audit_log mismatched checkpoint error: %s", text)
+	}
+	if result["valid"] != false || result["status"] != models.AuditVerifyStatusTampered || result["checkpoint_verified"] != false {
+		t.Fatalf("mismatched checkpoint result = %+v", result)
+	}
+
+	for _, args := range []map[string]any{
+		{"checkpoint": "bogus"},
+		{"checkpoint_seq": int64(cpSeq)},
+		{"checkpoint_hash": cpHash},
+		{"checkpoint": checkpointStr, "checkpoint_seq": int64(cpSeq), "checkpoint_hash": cpHash},
+	} {
+		_, text, isErr = callTool(t, s, reader, "verify_audit_log", args)
+		if !isErr || !strings.Contains(text, "checkpoint") {
+			t.Errorf("invalid checkpoint args %+v error = %q isError = %v", args, text, isErr)
+		}
+	}
+
+	_, text, isErr = callTool(t, s, denied, "verify_audit_log", map[string]any{})
+	if !isErr || text != "forbidden: missing permission logs:read" {
+		t.Errorf("verify_audit_log denied error = %q isError = %v", text, isErr)
+	}
+
+	_, otherRaw, err := a.CreateAPIKey(ctx, "ws_other", "verify-other", []string{models.PermLogsRead}, nil)
+	if err != nil {
+		t.Fatalf("create other workspace key: %v", err)
+	}
+	otherResult, text, isErr := callTool(t, s, otherRaw, "verify_audit_log", map[string]any{"workspace": "ws_other"})
+	if isErr {
+		t.Fatalf("verify_audit_log other workspace error: %s", text)
+	}
+	if otherResult["workspace_id"] != "ws_other" || otherResult["valid"] != true || otherResult["head_seq"].(float64) != 0 || otherResult["verified_count"].(float64) != 0 {
+		t.Fatalf("other workspace verify = %+v", otherResult)
+	}
+	otherCP := asMap(t, otherResult["checkpoint"])
+	if otherCP["seq"].(float64) != 0 {
+		t.Fatalf("other workspace checkpoint = %+v", otherCP)
 	}
 }
 
@@ -4273,7 +4381,7 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	s, _, a := newTestServerWithLogStore(t, ls)
 	token := createKey(t, a, "logs-reader", models.AllPermissions()...)
 
-	// Guard exact 37-tool MCP contract.
+	// Guard exact 38-tool MCP contract.
 	listReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
 	listReq.Header.Set("Authorization", "Bearer "+token)
 	listRec := httptest.NewRecorder()
@@ -4289,8 +4397,8 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 37 {
-		t.Fatalf("MCP tool count = %d, want 37", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 38 {
+		t.Fatalf("MCP tool count = %d, want 38", len(listResp.Result.Tools))
 	}
 
 	ts := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)

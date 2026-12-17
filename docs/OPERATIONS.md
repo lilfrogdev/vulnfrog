@@ -925,7 +925,7 @@ internal/config/           server/agent YAML, env config, declarative reconcilia
 internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
 internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
-internal/mcp/              37 MCP tools and 4 prompts over Streamable HTTP
+internal/mcp/              38 MCP tools and 4 prompts over Streamable HTTP
 internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
 internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
 internal/secret/           shared secret masking, merging, and URL sanitization

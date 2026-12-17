@@ -590,7 +590,7 @@ assert first.get("jsonrpc") == "2.0" and first.get("id") == 1, first
 assert "result" in first and "error" not in first, first
 assert second.get("jsonrpc") == "2.0" and second.get("id") == 2, second
 tools = (second.get("result") or {}).get("tools") or []
-assert len(tools) == 37, f"tools/list returned {len(tools)} tools, want 37"
+assert len(tools) == 38, f"tools/list returned {len(tools)} tools, want 38"
 PY
 
 # --- v0.10.2 `mcp-config --write`: back up, preserve unrelated entries, never leak a secret ---
@@ -899,13 +899,13 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 37, f"expected 37 tools, got {len(tools)}"
+assert len(tools) == 38, f"expected 38 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
 for want in (
     "list_workspaces", "list_roles", "list_members",
     "list_pending_pairings", "approve_pairing", "reject_pairing",
     "list_wakeups", "upsert_wakeup", "delete_wakeup", "test_wakeup",
-    "get_crypto_posture", "query_audit_log",
+    "get_crypto_posture", "query_audit_log", "verify_audit_log",
     "set_host_tags", "get_fleet_overview", "get_agent_install_command",
     "get_attack_paths", "explain_host_risk",
 ):
@@ -1004,6 +1004,58 @@ payload = json.loads(content[0]["text"])
 assert "events" in payload and "total" in payload, sorted(payload)
 assert payload["events"], "no audit events returned"
 assert all(e.get("source") == "audit" for e in payload["events"]), payload["events"]
+PY
+
+# --- v0.17.1 governance audit hash chain verification ----------------------------------------
+curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer $API_KEY" \
+    "$BASE_URL/api/v1/audit/verify" -o "${WORK_DIR}/audit-verify.json" \
+    || fail "GET /api/v1/audit/verify failed"
+python3 - "${WORK_DIR}/audit-verify.json" <<'PY' || fail "GET /api/v1/audit/verify invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("status") == "valid", d
+assert d.get("valid") is True, d
+assert d.get("verified_count", 0) >= 1, d
+checkpoint = d.get("checkpoint") or {}
+assert checkpoint.get("head_hash"), checkpoint
+PY
+
+"$CLI_BIN" audit verify --json >"${WORK_DIR}/audit-verify-cli.json" \
+    || fail "vulnfrog audit verify --json failed"
+AUDIT_CHECKPOINT="$(python3 - "${WORK_DIR}/audit-verify-cli.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("valid") is True, d
+cp = d.get("checkpoint") or {}
+head_hash = cp.get("head_hash") or ""
+assert cp.get("seq", 0) >= 1 and head_hash, cp
+print(f"{cp.get('workspace_id')}:{cp['seq']}:{head_hash}")
+PY
+)" || fail "vulnfrog audit verify --json output invalid"
+
+"$CLI_BIN" audit verify --checkpoint "${AUDIT_CHECKPOINT}" --json >"${WORK_DIR}/audit-verify-checkpoint.json" \
+    || fail "vulnfrog audit verify --checkpoint failed"
+python3 - "${WORK_DIR}/audit-verify-checkpoint.json" <<'PY' || fail "vulnfrog audit verify --checkpoint invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("valid") is True, d
+assert d.get("checkpoint_verified") is True, d
+PY
+
+mcp_post '{"jsonrpc":"2.0","id":151,"method":"tools/call","params":{"name":"verify_audit_log","arguments":{}}}' \
+    "${WORK_DIR}/mcp-audit-verify.json" "tools/call verify_audit_log"
+python3 - "${WORK_DIR}/mcp-audit-verify.json" "${WORK_DIR}/audit-verify-cli.json" <<'PY' || fail "MCP tools/call verify_audit_log invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "error" not in d, d["error"]
+result = d.get("result") or {}
+assert not result.get("isError"), result
+content = result.get("content") or []
+assert content, "empty tool content"
+payload = json.loads(content[0]["text"])
+assert payload.get("valid") is True, payload
+cli = json.load(open(sys.argv[2], encoding="utf-8"))
+assert payload.get("checkpoint") == cli.get("checkpoint"), (payload.get("checkpoint"), cli.get("checkpoint"))
 PY
 
 # --- v0.10.2 MCP onboarding prompts ---------------------------------------------------------

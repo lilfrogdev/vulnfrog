@@ -40,7 +40,7 @@ var completionCommands = []completionItem{
 	{"inventory", "Query packages, containers, or services"},
 	{"compliance", "Show compliance summary or export POA&M/OSCAL"},
 	{"crypto", "Show post-quantum and TLS/SSH crypto posture"},
-	{"audit", "Query the audit log"},
+	{"audit", "Query or verify the audit log"},
 	{"policy", "Show or update workspace policy"},
 	{"logs", "Query security logs"},
 	{"fim", "Show file integrity status"},
@@ -90,6 +90,9 @@ var completionSubcommands = map[string][]completionItem{
 		{"packages", "Query packages"},
 		{"containers", "Query containers"},
 		{"services", "Query services"},
+	},
+	"audit": {
+		{"verify", "Verify audit log hash chain integrity"},
 	},
 	"policy": {
 		{"get", "Show the workspace policy"},

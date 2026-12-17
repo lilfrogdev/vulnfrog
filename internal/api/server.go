@@ -259,7 +259,8 @@ func NewServer(opts Options) *Server {
 		s.services = service.New(service.Options{
 			Store: s.store, LogStore: s.logStore, DemoMode: s.demoMode, AirgapMode: s.airgapMode,
 			DisableOSVNetwork: s.disableOSVNetwork, IsKEV: s.isKEV, AdvisoryHealth: s.AdvisoryHealth,
-			StaleSnapshotThreshold: s.staleSnapshotThreshold,
+			StaleSnapshotThreshold: s.staleSnapshotThreshold, OutboxLeaseDuration: s.outboxLeaseDuration,
+			OutboxRetryBackoff: s.outboxRetryBackoff, WakeOutbox: s.wakeDeliveryOutboxWorkers,
 		})
 	}
 	if !opts.DisableRateLimit {
@@ -427,6 +428,8 @@ func (s *Server) wakeDeliveryOutboxWorkers() {
 	}
 }
 
+func (s *Server) WakeDeliveryOutboxWorkers() { s.wakeDeliveryOutboxWorkers() }
+
 func (s *Server) RunDeliveryOutboxLoop(ctx context.Context) {
 	if s.disableOutboxWorkers || s.store == nil {
 		return
@@ -493,10 +496,10 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
 	if err == nil {
-		err = s.store.MarkDeliverySucceeded(save, item.ID, now)
+		err = s.store.MarkDeliverySucceededFenced(save, item.ID, item.Attempts, now)
 	} else {
 		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
-		_, err = s.store.MarkDeliveryRetryOrDeadLetter(save, item.ID, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
+		_, err = s.store.MarkDeliveryRetryOrDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
 	}
 	if err != nil {
 		log.Printf("outbox: update failed for %s: %v", item.ID, err)
@@ -575,6 +578,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/findings", s.withPerm(models.PermFindingsRead, s.handleListFindings))
 	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
 	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))
+	mux.HandleFunc("GET /api/v1/audit/verify", s.withPerm(models.PermLogsRead, s.handleVerifyAudit))
 	mux.HandleFunc("GET /api/v1/crypto", s.withAnyPerm([]string{models.PermComplianceRead, models.PermHostsRead}, s.handleCryptoPosture))
 	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))

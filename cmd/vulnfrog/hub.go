@@ -21,7 +21,9 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
+	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/demo"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -208,16 +210,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	report, err := config.ReconcileDeclarative(ctx, st, cfg.Declarative)
-	if err != nil {
-		log.Printf("reconcile declarative config: %v", err)
-		return 1
-	}
-	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.AlertChannelsUpserted + report.WakeupsUpserted; n > 0 {
-		log.Printf("declarative config reconciled: %d workspaces, %d policies, %d roles, %d alert channels, %d wakeups",
-			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.AlertChannelsUpserted, report.WakeupsUpserted)
-	}
-
 	lsCfg := logstore.Config{
 		Driver:             cfg.LogStore.Driver,
 		Dir:                cfg.LogStore.Dir,
@@ -243,7 +235,19 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer ls.Close()
 
-	persistDeclarativeAudit(ctx, ls, report.Actions)
+	report, err := config.ReconcileDeclarative(ctx, st, cfg.Declarative)
+	if err != nil {
+		if len(report.Actions) > 0 {
+			persistDeclarativeAudit(ctx, st, ls, report.Actions)
+		}
+		log.Printf("reconcile declarative config: %v", collectors.ScrubSecrets(err.Error()))
+		return 1
+	}
+	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.AlertChannelsUpserted + report.WakeupsUpserted; n > 0 {
+		log.Printf("declarative config reconciled: %d workspaces, %d policies, %d roles, %d alert channels, %d wakeups",
+			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.AlertChannelsUpserted, report.WakeupsUpserted)
+	}
+	persistDeclarativeAudit(ctx, st, ls, report.Actions)
 
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
 	if cfg.Demo {
@@ -253,7 +257,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		logDemoBanner(cfg.BaseURL, cfg.DBPath, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
-	} else if err := bootstrapConfiguredAdmin(ctx, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
+	} else if err := bootstrapConfiguredAdmin(ctx, st, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
 		log.Printf("%v", err)
 		return 1
 	}
@@ -305,6 +309,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 				return service.AdvisoryHealth{}
 			}
 			return apiSrv.AdvisoryHealth()
+		},
+		WakeOutbox: func() {
+			if apiSrv != nil {
+				apiSrv.WakeDeliveryOutboxWorkers()
+			}
 		},
 	})
 	mcpSrv := mcp.NewServer(mcp.Options{
@@ -436,7 +445,7 @@ func applyDemoDefaults(cfg *config.HubConfig, listenExplicit bool) {
 	}
 }
 
-func bootstrapConfiguredAdmin(ctx context.Context, authenticator *auth.LocalAdminAuth, email, password string) error {
+func bootstrapConfiguredAdmin(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, email, password string) error {
 	email = strings.TrimSpace(email)
 	if email == "" && password == "" {
 		return nil
@@ -444,7 +453,15 @@ func bootstrapConfiguredAdmin(ctx context.Context, authenticator *auth.LocalAdmi
 	if email == "" || password == "" {
 		return errors.New("admin bootstrap requires both admin_email and admin_password; set both or neither")
 	}
-	if _, err := authenticator.SetupAdmin(ctx, models.DefaultWorkspaceID, email, password); err != nil {
+	targetWS := models.DefaultWorkspaceID
+	if st != nil {
+		if _, err := st.GetWorkspace(ctx, targetWS); errors.Is(err, store.ErrNotFound) {
+			if list, listErr := st.ListWorkspaces(ctx); listErr == nil && len(list) > 0 {
+				targetWS = list[0].ID
+			}
+		}
+	}
+	if _, err := authenticator.SetupAdmin(ctx, targetWS, email, password); err != nil {
 		if errors.Is(err, auth.ErrAlreadySetup) {
 			log.Printf("admin already initialized; skipping bootstrap for %s", email)
 			return nil
@@ -1403,8 +1420,9 @@ func runRetentionPruneOnce(ctx context.Context, st store.Store, ls logstore.LogS
 		return
 	}
 	if ls != nil {
-		if pruned, err := ls.Prune(ctx, retentionDays); err != nil {
-			log.Printf("prune logs: %v", err)
+		svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls, Now: func() time.Time { return now }})
+		if pruned, err := svc.PruneLogs(ctx, retentionDays); err != nil {
+			log.Printf("prune logs: %v", collectors.ScrubSecrets(err.Error()))
 		} else if pruned > 0 {
 			log.Printf("pruned %d expired log partition(s)", pruned)
 		}
@@ -1418,14 +1436,14 @@ func runRetentionPruneOnce(ctx context.Context, st store.Store, ls logstore.LogS
 	}
 }
 
-func persistDeclarativeAudit(ctx context.Context, ls logstore.LogStore, actions []config.DeclarativeAuditAction) {
+func persistDeclarativeAudit(ctx context.Context, st store.Store, ls logstore.LogStore, actions []config.DeclarativeAuditAction) {
 	if ls == nil || len(actions) == 0 {
 		return
 	}
-	grouped := make(map[string][]models.SecurityLogEvent)
+	svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls})
 	now := time.Now().UTC()
 	for _, act := range actions {
-		grouped[act.WorkspaceID] = append(grouped[act.WorkspaceID], models.SecurityLogEvent{
+		ev := models.SecurityLogEvent{
 			ID:          id.New("aud"),
 			WorkspaceID: act.WorkspaceID,
 			Hostname:    "server",
@@ -1444,11 +1462,9 @@ func persistDeclarativeAudit(ctx context.Context, ls logstore.LogStore, actions 
 				"resource_id":   act.ResourceID,
 				"outcome":       "success",
 			},
-		})
-	}
-	for workspaceID, events := range grouped {
-		if err := ls.Append(ctx, workspaceID, events); err != nil {
-			log.Printf("record declarative audit events: %v", err)
+		}
+		if _, err := svc.Record(ctx, ev); err != nil {
+			log.Printf("record declarative audit event: %v", collectors.ScrubSecrets(err.Error()))
 		}
 	}
 }
