@@ -51,6 +51,7 @@ var completionCommands = []completionItem{
 	{"mcp", "Run stdio MCP bridge for local MCP clients"},
 	{"mcp-config", "Print MCP client configuration"},
 	{"report", "Generate a fleet report"},
+	{"bundle", "Generate keys, sign, and verify offline advisory bundles"},
 }
 
 var completionSubcommands = map[string][]completionItem{
@@ -134,6 +135,11 @@ var completionSubcommands = map[string][]completionItem{
 		{"delete", "Delete a wakeup"},
 		{"test", "Send a test wakeup"},
 		{"events", "Show wakeup history"},
+	},
+	"bundle": {
+		{"keygen", "Generate a P-256 signing key pair"},
+		{"sign", "Sign an offline advisory bundle"},
+		{"verify", "Verify a signed offline advisory bundle"},
 	},
 	"completion": {
 		{"bash", "Print bash completion"},

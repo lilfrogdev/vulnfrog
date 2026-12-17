@@ -251,7 +251,7 @@ needed.
 | [docs/SETUP.md](docs/SETUP.md) | Install, local/VPS/Docker deployment, agent enrollment, tagging & upgrades |
 | [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO (Okta, Entra ID, Google, Keycloak), RBAC & workspaces |
 | [docs/DETECTION_AND_COMPLIANCE.md](docs/DETECTION_AND_COMPLIANCE.md) | Attack Paths, eBPF/ARTEX, canary traps, stale libraries, proactive CVE/KEV/EPSS, NIST 800-53, `fapolicyd`, CBOM/PQC & OSCAL/POA&M |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), built-in TLS & agent binary mirroring, async ingest, declarative YAML IaC, alerts & agent wakeups, rate limits, air-gap/offline bundles & `doctor` |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), built-in TLS & agent binary mirroring, async ingest, declarative YAML IaC, alerts & agent wakeups, rate limits, signed air-gap/offline bundles & `doctor` |
 | [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Formal security invariants, FIPS 140-3 & SLSA supply-chain provenance |
 | [SKILL.md](SKILL.md) | Agent integration & MCP tool reference |
 

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"regexp"
 	"runtime"
 	"sort"
@@ -55,7 +54,7 @@ func (s *Server) runAdvisoryReevalPass(ctx context.Context) {
 	}
 	results, err := s.ReevaluateAllWorkspaces(ctx)
 	if err != nil {
-		log.Printf("api: advisory reeval: %v", err)
+		log.Printf("api: advisory reeval: %s", singleLine(err.Error()))
 	}
 	for _, result := range results {
 		log.Printf("api: advisory reeval workspace=%s hosts=%d new=%d kev_promotions=%d epss_spikes=%d kev_modified=%t",
@@ -94,8 +93,11 @@ func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.Advisory
 			errs = append(errs, err)
 		}
 		results = append(results, result)
+		if pass.abort {
+			break
+		}
 	}
-	if ctx.Err() == nil && evaluatedAny {
+	if ctx.Err() == nil && evaluatedAny && !pass.abort {
 		if firstFailure != "" {
 			s.recordAdvisoryOutcome(passNow, firstFailure)
 		} else if len(errs) == 0 {
@@ -142,6 +144,15 @@ type advisoryPass struct {
 	epss           map[string]analyzer.EPSSScore
 	used, modified bool
 	failure        string
+	abort          bool
+	abortErr       error
+}
+
+func (s *Server) requireOfflineBundleSignature() bool {
+	if s.offlineBundlePath == "" {
+		return false
+	}
+	return s.airgapMode || s.offlineBundlePubKey != nil || s.offlineBundlePubKeyPath != ""
 }
 
 func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
@@ -150,28 +161,47 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 	}
 	s.bundleMu.Lock()
 	defer s.bundleMu.Unlock()
-	info, err := os.Stat(s.offlineBundlePath)
+	requireSig := s.requireOfflineBundleSignature()
+	prevSHA := ""
+	if s.bundleLoaded {
+		prevSHA = s.bundleSHA256
+	}
+	verified, changed, err := analyzer.LoadOfflineBundleIfChanged(s.offlineBundlePath, prevSHA, analyzer.BundleLoadOptions{
+		PublicKey:        s.offlineBundlePubKey,
+		PublicKeyPath:    s.offlineBundlePubKeyPath,
+		RequireSignature: requireSig,
+	})
 	if err != nil {
+		s.recordBundleOutcome("Offline bundle reload failed: " + singleLine(err.Error()))
 		return false, err
 	}
-	if s.bundleLoaded && s.bundleSize == info.Size() && s.bundleModTime.Equal(info.ModTime()) {
+	if !changed {
+		s.recordBundleOutcome("")
+		s.bundleLoaded = true
 		return true, nil
 	}
-	bundle, err := analyzer.LoadOfflineBundle(s.offlineBundlePath)
-	if err != nil || bundle == nil {
-		return false, err
+	if verified == nil || verified.Bundle == nil {
+		s.recordBundleOutcome("Offline bundle reload failed: offline bundle reload returned empty bundle")
+		return false, errors.New("offline bundle reload returned empty bundle")
+	}
+	if !requireSig {
+		log.Printf("api: warning: loaded unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles", s.offlineBundlePath)
 	}
 	if s.osvClient != nil {
-		s.osvClient.SetOfflineBundle(bundle, s.airgapMode || s.disableOSVNetwork)
+		s.osvClient.SetOfflineBundle(verified.Bundle, s.airgapMode || s.disableOSVNetwork)
 	}
 	if s.triage != nil {
-		s.triage.SetOfflineBundle(bundle)
+		s.triage.SetOfflineBundle(verified.Bundle)
 	}
 	s.bundleLoaded = true
-	s.bundleSize = info.Size()
-	s.bundleModTime = info.ModTime()
+	s.bundleSHA256 = verified.BundleSHA256
+	s.recordBundleOutcome("")
 	return true, nil
 }
+func singleLine(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+}
+
 func (s *Server) refreshPass(ctx context.Context, p *advisoryPass) {
 	if p.epss != nil {
 		return
@@ -180,8 +210,10 @@ func (s *Server) refreshPass(ctx context.Context, p *advisoryPass) {
 	var err error
 	p.used, err = s.reloadOfflineBundleIfChanged()
 	if err != nil {
-		p.failure = "Offline bundle reload failed"
-		log.Printf("api: reload offline bundle %s: %v", s.offlineBundlePath, err)
+		p.abort = true
+		p.abortErr = fmt.Errorf("offline bundle reload failed: %w", err)
+		log.Printf("api: reload offline bundle %q failed (retaining last verified bundle): %s", s.offlineBundlePath, singleLine(err.Error()))
+		return
 	}
 	if s.triage != nil {
 		p.modified, err = s.triage.RefreshKEV(ctx)
@@ -189,7 +221,7 @@ func (s *Server) refreshPass(ctx context.Context, p *advisoryPass) {
 			if ctx.Err() == nil && p.failure == "" {
 				p.failure = "KEV refresh failed"
 			}
-			log.Printf("api: advisory reeval KEV refresh: %v", err)
+			log.Printf("api: advisory reeval KEV refresh: %s", singleLine(err.Error()))
 		}
 	}
 }
@@ -256,6 +288,9 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		s.refreshPass(ctx, pass)
 		res.OfflineBundleUsed = pass.used
 		res.KEVModified = pass.modified
+		if pass.abort {
+			return res, "", pass.abortErr
+		}
 		if pass.failure != "" {
 			recordFailure(pass.failure)
 		}

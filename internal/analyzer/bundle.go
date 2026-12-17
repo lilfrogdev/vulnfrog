@@ -137,7 +137,7 @@ func parseEPSSList(raw json.RawMessage) (map[string]OfflineEPSS, error) {
 		}
 		var score float64
 		if err := json.Unmarshal(entry, &score); err != nil {
-			return nil, fmt.Errorf("parse epss_scores entry %s: %w", id, err)
+			return nil, fmt.Errorf("parse epss_scores entry %q: %w", id, err)
 		}
 		out[id] = OfflineEPSS{Score: score}
 	}
