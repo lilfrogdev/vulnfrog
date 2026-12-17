@@ -28,8 +28,13 @@ vulnfrog serve --config ./vulnfrog-local/server.yaml
 For coding agents, start with [setup.md](https://vulnfrog.com/setup.md).
 Windows PowerShell (CLI only): `irm https://vulnfrog.com/install.ps1 | iex`.
 GitHub raw fallbacks: [shell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh) and [PowerShell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.ps1).
-[GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases) includes Linux
-`.deb` and `.rpm` packages and a Cosign bundle (`SHA256SUMS.sigstore.json`) for `SHA256SUMS`.
+[GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases) includes 10 pure-Go
+FIPS 140-3 binaries (Linux/macOS `amd64`/`arm64` CLI and agent plus Windows CLI
+`amd64`/`arm64`), 8 Linux `.deb`/`.rpm` packages, 10 per-binary CycloneDX 1.6 SBOMs
+(`<binary>.cdx.json`), `SHA256SUMS` with a keyless Cosign Sigstore bundle
+(`SHA256SUMS.sigstore.json`), optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`)
+when reviewed statements apply, and SLSA v1.0 Build L2 provenance attestations (see
+[docs/SETUP.md](docs/SETUP.md) and [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md)).
 
 For a fresh VPS, one command provisions it over SSH:
 
@@ -260,7 +265,7 @@ needed.
 | [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO (Okta, Entra ID, Google, Keycloak), RBAC & workspaces |
 | [docs/DETECTION_AND_COMPLIANCE.md](docs/DETECTION_AND_COMPLIANCE.md) | Attack Paths, eBPF/ARTEX, canary traps, stale libraries, proactive CVE/KEV/EPSS, NIST 800-53, `fapolicyd`, CBOM/PQC & OSCAL/POA&M |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), built-in TLS & agent binary mirroring, async ingest, declarative YAML IaC, alerts & agent wakeups, rate limits, signed air-gap/offline bundles & `doctor` |
-| [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Formal security invariants, FIPS 140-3 & SLSA supply-chain provenance |
+| [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Formal security invariants, FIPS 140-3 builds, reproducible Go binaries, CycloneDX 1.6 SBOMs, OpenVEX & SLSA v1.0 Build L2 supply-chain provenance |
 | [SKILL.md](SKILL.md) | Agent integration & MCP tool reference |
 
 ## License

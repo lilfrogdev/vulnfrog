@@ -6,22 +6,47 @@ PKG       := github.com/lilfrogdev/vulnfrog
 CLI_CMD   ?= ./cmd/vulnfrog
 AGENT_CMD ?= ./cmd/agent
 
-VERSION    ?= $(shell v=$$(git diff --quiet HEAD 2>/dev/null && git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.17.1})
-COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-
 GOFIPS140 ?= v1.0.0
 FIPS_BUILD := $(if $(filter off,$(or $(strip $(GOFIPS140)),off)),false,true)
 
+# Validate raw unexpanded SOURCE_DATE_EPOCH before any $(shell ...) call.
+RAW_SOURCE_DATE_EPOCH := $(strip $(value SOURCE_DATE_EPOCH))
+ifneq ($(RAW_SOURCE_DATE_EPOCH),)
+EPOCH_NON_DIGITS := $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(RAW_SOURCE_DATE_EPOCH)))))))))))
+ifneq ($(EPOCH_NON_DIGITS),)
+$(error invalid SOURCE_DATE_EPOCH)
+endif
+RESOLVED_SOURCE_DATE_EPOCH := $(RAW_SOURCE_DATE_EPOCH)
+else
+RESOLVED_SOURCE_DATE_EPOCH := $(shell git show -s --format=%ct HEAD 2>/dev/null || echo 0)
+EPOCH_NON_DIGITS := $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(RESOLVED_SOURCE_DATE_EPOCH)))))))))))
+ifeq ($(RESOLVED_SOURCE_DATE_EPOCH),)
+$(error invalid SOURCE_DATE_EPOCH)
+endif
+ifneq ($(EPOCH_NON_DIGITS),)
+$(error invalid SOURCE_DATE_EPOCH)
+endif
+endif
+
+RESOLVED_VERSION := $(or $(strip $(VERSION)),$(shell v=$$(git diff --quiet HEAD 2>/dev/null && git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.17.1}))
+RESOLVED_COMMIT := $(or $(strip $(COMMIT)),$(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev))
+
+# Normalize decimal leading zeros and select the date dialect explicitly.
+NORMALIZED_EPOCH := $(shell printf '%s' '$(RESOLVED_SOURCE_DATE_EPOCH)' | sed 's/^0*\([0-9]\)/\1/')
+RESOLVED_BUILD_DATE := $(if $(strip $(BUILD_DATE)),$(strip $(BUILD_DATE)),$(shell if date -u -d '@0' +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then date -u -d '@$(NORMALIZED_EPOCH)' +%Y-%m-%dT%H:%M:%SZ; elif date -u -r 0 +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then date -u -r '$(NORMALIZED_EPOCH)' +%Y-%m-%dT%H:%M:%SZ; else exit 1; fi))
+ifeq ($(strip $(RESOLVED_BUILD_DATE)),)
+$(error failed to convert SOURCE_DATE_EPOCH=$(RESOLVED_SOURCE_DATE_EPOCH) to UTC BUILD_DATE)
+endif
+
 LDFLAGS := -s -w \
-	-X $(PKG)/internal/version.Version=$(VERSION) \
-	-X $(PKG)/internal/version.Commit=$(COMMIT) \
-	-X $(PKG)/internal/version.BuildDate=$(BUILD_DATE) \
+	-X $(PKG)/internal/version.Version=$(RESOLVED_VERSION) \
+	-X $(PKG)/internal/version.Commit=$(RESOLVED_COMMIT) \
+	-X $(PKG)/internal/version.BuildDate=$(RESOLVED_BUILD_DATE) \
 	-X $(PKG)/internal/version.FIPSBuild=$(FIPS_BUILD)
 
 GO_BUILD := CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)"
 
-.PHONY: all build build-go build-linux build-windows test test-cli demo demo-start demo-stop clean
+.PHONY: all build build-go build-linux build-windows test test-cli verify-reproducible demo demo-start demo-stop clean
 
 all: build
 
@@ -51,6 +76,9 @@ test:
 
 test-cli: build
 	./scripts/smoke-cli.sh
+
+verify-reproducible:
+	./scripts/verify-reproducible.sh
 
 demo: build
 	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs

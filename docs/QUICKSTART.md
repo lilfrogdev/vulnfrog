@@ -134,7 +134,12 @@ curl -fsSL https://vulnfrog.com/install.sh | sh -s -- --uninstall
 
 ## 6. Verify Release Signatures and Provenance
 
-Every release publishes a keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) and GitHub SLSA Build Provenance attestations:
+Every release publishes 10 pure-Go FIPS 140-3 binaries, 8 Linux `.deb`/`.rpm`
+packages, 10 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS`,
+its keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), and SLSA v1.0
+Build L2 provenance attestations. `SHA256SUMS` covers every binary, package, and
+SBOM, plus the optional OpenVEX v0.2.0 document (`vulnfrog_<version>.openvex.json`,
+emitted only when maintainer-reviewed statements apply):
 
 ```bash
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
@@ -144,5 +149,9 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify --repo lilfrogdev/vulnfrog ./vulnfrog-linux-amd64
 ```
+
+Inspect a binary's SBOM with `jq '.components[].name' vulnfrog-linux-amd64.cdx.json`, and
+verify the pure-Go binaries reproduce byte-for-byte locally with
+`make verify-reproducible` (or `./scripts/verify-reproducible.sh`).
 
 Full reference: [docs/SETUP.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/SETUP.md) · [docs/OPERATIONS.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/OPERATIONS.md) · [SKILL.md](https://github.com/lilfrogdev/vulnfrog/blob/main/SKILL.md)

@@ -123,6 +123,10 @@ jobs:
           for script in packaging/nfpm/scripts/*.sh; do
             sh -n "$script"
           done
+          bash -n scripts/verify-reproducible.sh
+          bash -n scripts/generate-vex.sh
+          bash -n scripts/test-vex.sh
+          ./scripts/test-vex.sh
           mkdir -p dist
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp" dist' EXIT
