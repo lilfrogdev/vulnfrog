@@ -36,7 +36,7 @@ async function readLocalVersion(): Promise<string> {
   } catch {
     // Fallback below if running outside repo root.
   }
-  return "v0.17.1";
+  return "v0.18.0";
 }
 
 export function getLatestReleaseVersion(): Promise<string> {
