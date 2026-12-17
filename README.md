@@ -11,7 +11,7 @@ telemetry. Official builds use the CMVP-validated Go Cryptographic Module v1.0.0
 applies to the Go Cryptographic Module under its Security Policy, not an
 independent certification of the Vulnfrog application itself.
 
-`v0.17.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · ML-KEM TLS + PQC CBOM · CLI + MCP-native
+`v0.18.0` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · ML-KEM TLS + PQC CBOM · CLI + MCP-native
 
 ## 2-Minute Quickstart
 

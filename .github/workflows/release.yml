@@ -325,10 +325,43 @@ jobs:
         with:
           subject-path: 'dist/*'
 
+      - name: Extract release notes from CHANGELOG.md
+        id: release_notes
+        run: |
+          python3 - "$GITHUB_REF_NAME" "$RUNNER_TEMP/release-notes.md" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+
+          tag, out_path, gh_output = sys.argv[1], sys.argv[2], sys.argv[3]
+          ver = tag.lstrip("v")
+          if not os.path.isfile("CHANGELOG.md"):
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write("path=\n")
+              sys.exit(0)
+
+          with open("CHANGELOG.md", encoding="utf-8") as fh:
+              text = fh.read()
+
+          pattern = re.compile(
+              rf"^## \[(?:v?{re.escape(ver)})\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          body = match.group(1).strip() if match else ""
+          if body:
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  fh.write(body + "\n")
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write(f"path={out_path}\n")
+          else:
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write("path=\n")
+          PY
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*
+          body_path: ${{ steps.release_notes.outputs.path }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
 
