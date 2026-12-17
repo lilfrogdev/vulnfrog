@@ -348,6 +348,14 @@ func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) e
 	if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_roles WHERE workspace_id = ?`, workspaceID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO governance_chain_dead_letters(workspace_id, event_id, seq, event_time_ms, reason, recorded_at)
+		SELECT gc.workspace_id, gc.event_id, gc.seq, gc.event_time_ms, 'workspace deleted before delivery', ?
+		FROM governance_chain gc
+		JOIN delivery_outbox o ON o.workspace_id = gc.workspace_id AND o.kind = 'audit' AND o.dedupe_key = ('audit:' || gc.event_id)
+		WHERE gc.workspace_id = ? AND o.status IN ('pending', 'leased', 'dead_letter')`,
+		formatTime(time.Now().UTC()), workspaceID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, workspaceID); err != nil {
 		return err
 	}

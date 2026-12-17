@@ -36,42 +36,45 @@ type testHub struct {
 	mu       sync.Mutex
 	requests []hubRequest
 
-	health        HealthResponse
-	overview      models.FleetOverview
-	hosts         []models.Host
-	detail        map[string]HostDetailResponse
-	surface       []models.AttackSurfaceEntry
-	findings      []models.Finding
-	triage        models.TriageResponse
-	compliance    models.ComplianceSummary
-	runtime       models.RuntimeSummaryResponse
-	runtimeEvents models.RuntimeEventsResponse
-	logs          models.LogQueryResult
-	crypto        models.CryptoPostureResponse
-	audit         models.LogQueryResult
-	policy        models.Policy
-	fim           models.FIMStatusResponse
-	tokens        []models.EnrollmentToken
-	createToken   CreateEnrollmentTokenResponse
-	pairings      []models.HostPairing
-	approvedPair  models.HostPairing
-	rejectedPair  models.HostPairing
-	channels      []models.AlertChannel
-	upsertChannel models.AlertChannel
-	alertEvents   []models.AlertEvent
-	alertTest     TestResultResponse
-	wakeups       []models.AgentWakeup
-	upsertWakeup  models.AgentWakeup
-	wakeupEvents  []models.WakeupEvent
-	wakeupTest    WakeupTestResponse
-	poamCSV       []byte
-	oscalJSON     []byte
-	attackPaths   models.AttackPathsResponse
-	riskGraphs    map[string]models.HostRiskExplanation
-	advisories    models.AdvisoryRefreshResult
-	packages      InventoryPackagesResponse
-	containers    InventoryContainersResponse
-	services      InventoryServicesResponse
+	health                       HealthResponse
+	overview                     models.FleetOverview
+	hosts                        []models.Host
+	detail                       map[string]HostDetailResponse
+	surface                      []models.AttackSurfaceEntry
+	findings                     []models.Finding
+	triage                       models.TriageResponse
+	compliance                   models.ComplianceSummary
+	runtime                      models.RuntimeSummaryResponse
+	runtimeEvents                models.RuntimeEventsResponse
+	logs                         models.LogQueryResult
+	crypto                       models.CryptoPostureResponse
+	audit                        models.LogQueryResult
+	auditVerify                  models.AuditVerifyResult
+	auditCheckpointVerifiedNone  bool
+	auditCheckpointVerifiedFalse bool
+	policy                       models.Policy
+	fim                          models.FIMStatusResponse
+	tokens                       []models.EnrollmentToken
+	createToken                  CreateEnrollmentTokenResponse
+	pairings                     []models.HostPairing
+	approvedPair                 models.HostPairing
+	rejectedPair                 models.HostPairing
+	channels                     []models.AlertChannel
+	upsertChannel                models.AlertChannel
+	alertEvents                  []models.AlertEvent
+	alertTest                    TestResultResponse
+	wakeups                      []models.AgentWakeup
+	upsertWakeup                 models.AgentWakeup
+	wakeupEvents                 []models.WakeupEvent
+	wakeupTest                   WakeupTestResponse
+	poamCSV                      []byte
+	oscalJSON                    []byte
+	attackPaths                  models.AttackPathsResponse
+	riskGraphs                   map[string]models.HostRiskExplanation
+	advisories                   models.AdvisoryRefreshResult
+	packages                     InventoryPackagesResponse
+	containers                   InventoryContainersResponse
+	services                     InventoryServicesResponse
 
 	device         DeviceAuthResponse
 	devicePending  int
@@ -387,6 +390,21 @@ func newTestHub(t *testing.T) *testHub {
 			},
 			Total: 1,
 			Stats: models.LogStoreStats{Driver: "parquet"},
+		},
+		auditVerify: models.AuditVerifyResult{
+			WorkspaceID:   models.DefaultWorkspaceID,
+			Status:        models.AuditVerifyStatusValid,
+			Valid:         true,
+			LogDriver:     "parquet",
+			HeadSeq:       1,
+			VerifiedCount: 1,
+			Checkpoint: models.AuditCheckpoint{
+				WorkspaceID: models.DefaultWorkspaceID,
+				Seq:         1,
+				HeadHash:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			},
+			Issues:     []models.AuditVerifyIssue{},
+			VerifiedAt: now,
 		},
 		policy: models.DefaultPolicy(models.DefaultWorkspaceID),
 		attackPaths: models.AttackPathsResponse{
@@ -811,6 +829,41 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(h.crypto)
 	case path == "/api/v1/audit":
 		writeJSON(h.audit)
+	case path == "/api/v1/audit/verify":
+		res := h.auditVerify
+		if ws := strings.TrimSpace(r.Header.Get("X-Workspace-ID")); ws != "" {
+			res.WorkspaceID = ws
+			res.Checkpoint.WorkspaceID = ws
+		}
+		if raw := strings.TrimSpace(query.Get("checkpoint")); raw != "" {
+			parts := strings.Split(raw, ":")
+			var ws, seqPart, hashPart string
+			switch len(parts) {
+			case 2:
+				seqPart, hashPart = parts[0], parts[1]
+			case 3:
+				ws, seqPart, hashPart = parts[0], parts[1], parts[2]
+			}
+			matched := (ws == "" || ws == res.WorkspaceID) &&
+				seqPart == fmt.Sprintf("%d", res.Checkpoint.Seq) &&
+				strings.EqualFold(hashPart, res.Checkpoint.HeadHash)
+			res.CheckpointVerified = &matched
+			if !matched {
+				res.Valid = false
+				res.Status = models.AuditVerifyStatusTampered
+				res.Issues = append(res.Issues, models.AuditVerifyIssue{
+					Kind: "checkpoint_hash_mismatch", Seq: res.Checkpoint.Seq, Detail: "checkpoint head hash does not match chain entry",
+				})
+			}
+			if matched && h.auditCheckpointVerifiedNone {
+				res.CheckpointVerified = nil
+			}
+			if matched && h.auditCheckpointVerifiedFalse {
+				unverified := false
+				res.CheckpointVerified = &unverified
+			}
+		}
+		writeJSON(res)
 	case path == "/api/v1/policy" && r.Method == http.MethodGet:
 		writeJSON(map[string]any{"policy": h.policy})
 	case path == "/api/v1/policy" && r.Method == http.MethodPut:
@@ -3130,6 +3183,100 @@ func TestAuditCommands(t *testing.T) {
 			t.Errorf("audit query %s = %q, want %q", key, got, want)
 		}
 	}
+}
+
+func TestAuditVerifyCommands(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+	checkpoint := models.DefaultWorkspaceID + ":1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	code, out, _ := h.run(append([]string{"audit", "verify"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Status: valid")
+	requireContains(t, out, "Workspace: "+models.DefaultWorkspaceID)
+	requireContains(t, out, "Driver: parquet")
+	requireContains(t, out, "Head seq: 1")
+	requireContains(t, out, "Verified: 1")
+	requireContains(t, out, "Checkpoint: "+checkpoint)
+
+	code, out, _ = h.run(append([]string{"audit", "verify", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"valid": true`)
+	requireContains(t, out, `"head_hash": "0123456789abcdef`)
+
+	code, out, _ = h.run(append([]string{"audit", "verify", "--checkpoint", checkpoint, "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"checkpoint_verified": true`)
+
+	checkpointFile := filepath.Join(t.TempDir(), "verify.json")
+	if err := os.WriteFile(checkpointFile, []byte(out), 0o600); err != nil {
+		t.Fatalf("write checkpoint file: %v", err)
+	}
+	code, out, _ = h.run(append([]string{"audit", "verify", "--checkpoint", checkpointFile, "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"checkpoint_verified": true`)
+
+	code, out, _ = h.run(append([]string{"audit", "verify", "--workspace", "ws_other", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"workspace_id": "ws_other"`)
+
+	reqs := hub.requestsFor("/api/v1/audit/verify")
+	if len(reqs) != 5 {
+		t.Fatalf("audit verify requests = %d, want 5", len(reqs))
+	}
+	params, err := url.ParseQuery(reqs[2].RawQuery)
+	if err != nil {
+		t.Fatalf("parse audit verify query: %v", err)
+	}
+	if got := params.Get("checkpoint"); got != checkpoint {
+		t.Fatalf("audit verify checkpoint = %q, want %q", got, checkpoint)
+	}
+	if reqs[4].Workspace != "ws_other" {
+		t.Fatalf("audit verify workspace header = %q, want ws_other", reqs[4].Workspace)
+	}
+
+	hub.auditVerify.Valid = false
+	hub.auditVerify.Status = models.AuditVerifyStatusTampered
+	hub.auditVerify.Issues = []models.AuditVerifyIssue{{
+		Kind: "entry_hash_mismatch", Seq: 1, EventID: "aud_1", Detail: "recomputed entry hash does not match stored hash",
+	}}
+	code, out, _ = h.run(append([]string{"audit", "verify"}, base...)...)
+	requireCode(t, code, 1)
+	requireContains(t, out, "Status: tampered")
+	requireContains(t, out, "entry_hash_mismatch")
+	requireContains(t, out, "aud_1")
+}
+
+func TestAuditVerifyCheckpointRequirements(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+	checkpoint := models.DefaultWorkspaceID + ":1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	code, _, errOut := h.run(append([]string{"audit", "verify", "--checkpoint="}, base...)...)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "--checkpoint must not be empty")
+	if reqs := hub.requestsFor("/api/v1/audit/verify"); len(reqs) != 0 {
+		t.Fatalf("empty checkpoint made %d request(s), want 0", len(reqs))
+	}
+
+	hub.auditCheckpointVerifiedFalse = true
+	code, out, _ := h.run(append([]string{"audit", "verify", "--checkpoint", checkpoint, "--json"}, base...)...)
+	requireCode(t, code, 1)
+	requireContains(t, out, `"valid": true`)
+	requireContains(t, out, `"checkpoint_verified": false`)
+
+	hub.auditCheckpointVerifiedFalse = false
+	hub.auditCheckpointVerifiedNone = true
+	code, out, _ = h.run(append([]string{"audit", "verify", "--checkpoint", checkpoint, "--json"}, base...)...)
+	requireCode(t, code, 1)
+	requireContains(t, out, `"valid": true`)
+	requireNotContains(t, out, `"checkpoint_verified": true`)
 }
 
 func TestPolicyCommands(t *testing.T) {

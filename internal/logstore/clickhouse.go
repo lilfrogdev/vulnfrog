@@ -388,23 +388,56 @@ func (c *ClickHouseStore) Stats(ctx context.Context, workspaceID string) (models
 	return stats, nil
 }
 
+func (c *ClickHouseStore) ScanAuditEvents(ctx context.Context, workspaceID string, visit func(models.SecurityLogEvent) error) (partial bool, warnings []string, err error) {
+	if err := validateWorkspaceID(workspaceID); err != nil {
+		return false, nil, err
+	}
+	if err := c.EnsureSchema(ctx); err != nil {
+		return false, nil, err
+	}
+	params := url.Values{}
+	params.Set("param_ws", workspaceID)
+	query := "SELECT id, workspace_id, host_id, hostname, timestamp, source, category, severity, actor, src_ip, process, message, fields_json FROM " +
+		c.qualifiedTable() + " WHERE workspace_id = {ws:String} AND lower(source) = 'audit' ORDER BY timestamp DESC, id DESC FORMAT JSONEachRow"
+	err = c.stream(ctx, query, params, nil, func(line []byte) error {
+		var row clickHouseLogRow
+		if err := json.Unmarshal(line, &row); err != nil {
+			return fmt.Errorf("logstore: decode clickhouse row: %w", err)
+		}
+		return visit(row.event())
+	})
+	return false, nil, err
+}
+
 func (c *ClickHouseStore) Prune(ctx context.Context, retentionDays int) (int, error) {
 	if retentionDays <= 0 {
 		return 0, nil
 	}
-	if err := c.EnsureSchema(ctx); err != nil {
-		return 0, err
+	now := time.Now().UTC()
+	maxDays := int(now.Sub(time.Unix(0, 0).UTC()) / (24 * time.Hour))
+	cutoff := time.Unix(0, 0).UTC()
+	if retentionDays < maxDays {
+		cutoff = now.AddDate(0, 0, -retentionDays).Truncate(time.Millisecond)
 	}
+	res, err := c.PruneBefore(ctx, cutoff)
+	return res.Deleted, err
+}
 
-	query := "ALTER TABLE " + c.qualifiedTable() + " DELETE WHERE timestamp < now() - INTERVAL {days:UInt32} DAY"
+func (c *ClickHouseStore) PruneBefore(ctx context.Context, cutoff time.Time) (PruneBeforeResult, error) {
+	cutoff = cutoff.UTC().Truncate(time.Millisecond)
+	result := PruneBeforeResult{Cutoff: cutoff}
+	if err := c.EnsureSchema(ctx); err != nil {
+		return result, err
+	}
+	query := "ALTER TABLE " + c.qualifiedTable() + " DELETE WHERE timestamp < toDateTime64({cutoff:String}, 3, 'UTC')"
 	params := url.Values{}
-	params.Set("param_days", strconv.Itoa(retentionDays))
+	params.Set("param_cutoff", cutoff.Format(clickHouseTimestampFmt))
 	params.Set("mutations_sync", "1")
 	defer c.invalidateStats("")
 	if _, err := c.post(ctx, query, params, nil); err != nil {
-		return 0, err
+		return result, err
 	}
-	return 0, nil
+	return result, nil
 }
 
 func (c *ClickHouseStore) Close() error { return nil }

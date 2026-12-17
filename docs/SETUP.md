@@ -915,11 +915,11 @@ plus the portable agent skill, is in [SKILL.md](../SKILL.md).
 | `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`) and test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, attack surface, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |
 
-The server exposes 37 tools, including `list_hosts`, `get_host_detail`,
+The server exposes 38 tools, including `list_hosts`, `get_host_detail`,
 `get_fleet_overview`, `get_attack_surface`, `get_attack_paths`, `explain_host_risk`,
 `search_inventory`, `assess_cve`, `list_findings`, `get_host_drift`,
 `get_compliance_summary`, `get_crypto_posture`, `export_poam`,
-`query_security_logs`, `query_audit_log`, `get_fim_status`, `get_runtime_summary`,
+`query_security_logs`, `query_audit_log`, `verify_audit_log`, `get_fim_status`, `get_runtime_summary`,
 `query_runtime_events`, `get_agent_install_command`, `create_enrollment_token`,
 `set_host_tags`, `suppress_finding`, `unsuppress_finding`, `list_alert_channels`,
 `upsert_alert_channel`, `get_policy`, `update_policy`, `list_pending_pairings`,

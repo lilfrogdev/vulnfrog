@@ -19,6 +19,20 @@ type UploadBacklogReporter interface {
 	UploadBacklog() (pending int, failed int)
 }
 
+type AuditScanner interface {
+	ScanAuditEvents(ctx context.Context, workspaceID string, visit func(models.SecurityLogEvent) error) (partial bool, warnings []string, err error)
+}
+
+type PruneBeforeResult struct {
+	Deleted          int
+	Cutoff           time.Time
+	WorkspaceCutoffs map[string]time.Time
+}
+
+type CutoffPruner interface {
+	PruneBefore(ctx context.Context, cutoff time.Time) (PruneBeforeResult, error)
+}
+
 const (
 	DriverParquet    = "parquet"
 	DriverS3Parquet  = "s3_parquet"

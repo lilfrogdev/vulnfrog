@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"time"
 
@@ -92,6 +94,60 @@ type FleetFindingOverview struct {
 	Counts           models.SeverityCounts
 	ToxicComboCount  int
 	TopToxicFindings []models.Finding
+}
+
+const GovernanceAuditDomainSeparator = "vulnfrog/audit/v1\x00"
+
+var GovernanceGenesisPrevHash [32]byte
+
+// ComputeGovernanceEntryHash computes the canonical SHA-256 chain link digest.
+func ComputeGovernanceEntryHash(workspaceID string, seq int64, prevHash [32]byte, eventID string, eventTimeMs int64, payloadHash [32]byte) [32]byte {
+	total := len(GovernanceAuditDomainSeparator) + 4 + len(workspaceID) + 8 + 32 + 4 + len(eventID) + 8 + 32
+	var stack [256]byte
+	var buf []byte
+	if total <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, total)
+	}
+	buf = append(buf, GovernanceAuditDomainSeparator...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(workspaceID)))
+	buf = append(buf, workspaceID...)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(seq))
+	buf = append(buf, prevHash[:]...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(eventID)))
+	buf = append(buf, eventID...)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(eventTimeMs))
+	buf = append(buf, payloadHash[:]...)
+	return sha256.Sum256(buf)
+}
+
+// GovernancePruneLeaseTTL bounds an abandoned prune_active marker across crashes.
+const GovernancePruneLeaseTTL = 30 * time.Minute
+
+type GovernanceAuditAppendParams struct {
+	WorkspaceID   string
+	EventID       string
+	EventTimeMs   int64
+	PayloadHash   [32]byte
+	OutboxID      string
+	PayloadJSON   string
+	LeaseDuration time.Duration
+	Now           time.Time
+}
+
+type GovernanceAuditAppendResult struct {
+	Entry            models.GovernanceChainEntry
+	OutboxID         string
+	Attempts         int
+	LeaseAcquired    bool
+	AlreadyDelivered bool
+}
+
+type GovernanceAuditSnapshot struct {
+	Meta         models.GovernanceChainMeta
+	HeadSeq      int64
+	ActiveOutbox map[string]string
 }
 
 type Store interface {
@@ -293,8 +349,22 @@ type Store interface {
 	EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error)
 	ClaimPendingDeliveries(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error)
 	MarkDeliverySucceeded(ctx context.Context, itemID string, deliveredAt time.Time) error
+	MarkDeliverySucceededFenced(ctx context.Context, itemID string, expectedAttempts int, deliveredAt time.Time) error
 	MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID string, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
+	MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
 	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)
 	DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error)
 	PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error)
+
+	// Governance Audit Chain
+	AppendGovernanceAudit(ctx context.Context, params GovernanceAuditAppendParams) (*GovernanceAuditAppendResult, error)
+	GetGovernanceChainEntryByEventID(ctx context.Context, workspaceID, eventID string) (*models.GovernanceChainEntry, error)
+	GetGovernanceChainSnapshot(ctx context.Context, workspaceID string) (GovernanceAuditSnapshot, error)
+	ListGovernanceChainPage(ctx context.Context, workspaceID string, afterSeq, maxSeq int64, limit int) ([]models.GovernanceChainEntry, error)
+	LookupGovernanceChainSeqsByEventIDs(ctx context.Context, workspaceID string, eventIDs []string) (map[string]int64, error)
+	ListGovernanceChainWorkspaceIDs(ctx context.Context) ([]string, error)
+	BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, error)
+	FinishGovernancePrune(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error
+	RecoverAbandonedGovernancePrunes(ctx context.Context, now time.Time) (int64, error)
+	RecordGovernancePruneBoundary(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, now time.Time) error
 }

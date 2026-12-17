@@ -780,6 +780,16 @@ func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, sin
 	return out, err
 }
 
+func (c *hubClient) VerifyAuditLog(ctx context.Context, checkpoint string) (models.AuditVerifyResult, error) {
+	var out models.AuditVerifyResult
+	params := url.Values{}
+	if cp := strings.TrimSpace(checkpoint); cp != "" {
+		params.Set("checkpoint", cp)
+	}
+	err := c.getJSON(ctx, "/api/v1/audit/verify", params, &out, "")
+	return out, err
+}
+
 func (c *hubClient) GetPolicy(ctx context.Context) (models.Policy, error) {
 	var out struct {
 		Policy models.Policy `json:"policy"`

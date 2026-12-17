@@ -1568,3 +1568,64 @@ type EvidenceConfidence struct {
 	LogUploadFailed        int        `json:"log_upload_failed,omitempty"`
 	Reasons                []string   `json:"reasons,omitempty"`
 }
+
+const (
+	AuditVerifyStatusValid        = "valid"
+	AuditVerifyStatusTampered     = "tampered"
+	AuditVerifyStatusInconclusive = "inconclusive"
+)
+
+type GovernanceChainEntry struct {
+	WorkspaceID string `json:"workspace_id"`
+	Seq         int64  `json:"seq"`
+	EventID     string `json:"event_id"`
+	EventTimeMs int64  `json:"event_time_ms"`
+	PayloadHash []byte `json:"payload_hash"`
+	PrevHash    []byte `json:"prev_hash"`
+	EntryHash   []byte `json:"entry_hash"`
+}
+
+type GovernanceChainMeta struct {
+	WorkspaceID      string    `json:"workspace_id"`
+	ChainEnabledAtMs int64     `json:"chain_enabled_at_ms"`
+	PrunedBeforeMs   int64     `json:"pruned_before_ms"`
+	PrunedThroughSeq int64     `json:"pruned_through_seq"`
+	PrunedAtMs       int64     `json:"pruned_at_ms"`
+	PruneActive      bool      `json:"prune_active,omitempty"`
+	PruneStartedAtMs int64     `json:"prune_started_at_ms,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type AuditCheckpoint struct {
+	WorkspaceID string `json:"workspace_id"`
+	Seq         int64  `json:"seq"`
+	HeadHash    string `json:"head_hash"`
+}
+
+type AuditVerifyIssue struct {
+	Kind    string `json:"kind"`
+	Seq     int64  `json:"seq,omitempty"`
+	EventID string `json:"event_id,omitempty"`
+	Detail  string `json:"detail"`
+}
+
+type AuditVerifyResult struct {
+	WorkspaceID           string             `json:"workspace_id"`
+	Status                string             `json:"status"`
+	Valid                 bool               `json:"valid"`
+	Inconclusive          bool               `json:"inconclusive,omitempty"`
+	LogDriver             string             `json:"log_driver"`
+	HeadSeq               int64              `json:"head_seq"`
+	VerifiedCount         int64              `json:"verified_count"`
+	PendingDeliveryCount  int64              `json:"pending_delivery_count"`
+	DeadLetterCount       int64              `json:"dead_letter_count"`
+	PrunedCount           int64              `json:"pruned_count"`
+	LegacyUnverifiedCount int64              `json:"legacy_unverified_count"`
+	PrunedBefore          *time.Time         `json:"pruned_before,omitempty"`
+	ChainEnabledAt        *time.Time         `json:"chain_enabled_at,omitempty"`
+	Checkpoint            AuditCheckpoint    `json:"checkpoint"`
+	CheckpointVerified    *bool              `json:"checkpoint_verified,omitempty"`
+	Issues                []AuditVerifyIssue `json:"issues"`
+	Warnings              []string           `json:"warnings,omitempty"`
+	VerifiedAt            time.Time          `json:"verified_at"`
+}

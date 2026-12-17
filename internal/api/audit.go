@@ -2,13 +2,13 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -132,92 +132,65 @@ func (s *Server) recordSSOAudit(ctx context.Context, workspaceID, action, outcom
 	s.appendAudit(ctx, event)
 }
 
-type auditOutboxPayload struct {
-	ID        string            `json:"id"`
-	Timestamp time.Time         `json:"timestamp"`
-	Category  string            `json:"category"`
-	Severity  models.Severity   `json:"severity"`
-	Actor     string            `json:"actor"`
-	Process   string            `json:"process"`
-	Message   string            `json:"message"`
-	Fields    map[string]string `json:"fields,omitempty"`
-}
-
-func scrubAuditFields(fields map[string]string) map[string]string {
-	if len(fields) == 0 {
-		return nil
+func (s *Server) auditService() *audit.Service {
+	if s.services != nil && s.services.Audit != nil {
+		return s.services.Audit
 	}
-	out := make(map[string]string, len(fields))
-	for k, v := range fields {
-		out[k] = collectors.ScrubSecrets(v)
-	}
-	return out
+	return audit.NewService(audit.ServiceOptions{
+		Store:         s.store,
+		LogStore:      s.logStore,
+		LeaseDuration: s.outboxLeaseDuration,
+		RetryBackoff:  s.outboxRetryBackoff,
+		OnOutboxWake:  s.wakeDeliveryOutboxWorkers,
+	})
 }
 
 func (s *Server) appendAudit(ctx context.Context, event models.SecurityLogEvent) {
-	event.Message = collectors.ScrubSecrets(event.Message)
-	event.Fields = scrubAuditFields(event.Fields)
-	err := s.logStore.Append(ctx, event.WorkspaceID, []models.SecurityLogEvent{event})
-	if err == nil {
-		return
+	if _, err := s.auditService().Record(ctx, event); err != nil {
+		log.Printf("audit: record failed for %s: %v", event.ID, collectors.ScrubSecrets(err.Error()))
 	}
-	if s.store == nil {
-		log.Printf("audit: append failed for %s", event.ID)
-		return
-	}
-	lastError := collectors.ScrubSecrets(err.Error())
-	data, err := json.Marshal(auditOutboxPayload{
-		ID:        event.ID,
-		Timestamp: event.Timestamp,
-		Category:  event.Category,
-		Severity:  event.Severity,
-		Actor:     event.Actor,
-		Process:   event.Process,
-		Message:   event.Message,
-		Fields:    event.Fields,
-	})
-	if err == nil {
-		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_, err = s.store.EnqueueDelivery(save, models.DeliveryOutboxItem{
-			WorkspaceID:   event.WorkspaceID,
-			Kind:          models.DeliveryKindAudit,
-			DedupeKey:     "audit:" + event.ID,
-			PayloadJSON:   string(data),
-			Attempts:      1,
-			NextAttemptAt: time.Now().UTC().Add(5 * time.Second),
-			LastError:     lastError,
-		})
-	}
-	if err != nil {
-		log.Printf("audit: enqueue failed for %s", event.ID)
-		return
-	}
-	s.wakeDeliveryOutboxWorkers()
 }
 
 func (s *Server) deliverAuditOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
-	if s.logStore == nil {
-		return errors.New("audit store unavailable")
+	return s.auditService().DeliverOutboxItem(ctx, item)
+}
+
+func (s *Server) handleVerifyAudit(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	query := r.URL.Query()
+	_, hasCheckpoint := query["checkpoint"]
+	_, hasSeq := query["checkpoint_seq"]
+	_, hasHash := query["checkpoint_hash"]
+	if hasCheckpoint && (hasSeq || hasHash) {
+		writeError(w, http.StatusBadRequest, "invalid checkpoint")
+		return
 	}
-	var p auditOutboxPayload
-	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
-		return err
+	var cp *models.AuditCheckpoint
+	switch {
+	case hasCheckpoint:
+		parsed, err := audit.ParseCheckpoint(query.Get("checkpoint"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid checkpoint")
+			return
+		}
+		cp = &parsed
+	case hasSeq || hasHash:
+		if !hasSeq || !hasHash {
+			writeError(w, http.StatusBadRequest, "invalid checkpoint")
+			return
+		}
+		parsed, err := audit.ParseCheckpoint(strings.TrimSpace(query.Get("checkpoint_seq")) + ":" + strings.TrimSpace(query.Get("checkpoint_hash")))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid checkpoint")
+			return
+		}
+		cp = &parsed
 	}
-	event := models.SecurityLogEvent{
-		ID:          p.ID,
-		WorkspaceID: item.WorkspaceID,
-		Hostname:    "server",
-		Timestamp:   p.Timestamp,
-		Source:      "audit",
-		Category:    p.Category,
-		Severity:    p.Severity,
-		Actor:       p.Actor,
-		Process:     p.Process,
-		Message:     collectors.ScrubSecrets(p.Message),
-		Fields:      scrubAuditFields(p.Fields),
+	res, err := s.auditService().Verify(r.Context(), p.WorkspaceID, audit.VerifyOptions{Checkpoint: cp})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to verify audit log")
+		return
 	}
-	return s.logStore.Append(ctx, item.WorkspaceID, []models.SecurityLogEvent{event})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleQueryAudit(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
