@@ -913,14 +913,17 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"oauth":   "/.well-known/oauth-authorization-server",
 	}
 	response := map[string]any{
-		"name":               "vulnfrog-server",
-		"version":            version.Version,
-		"mode":               "headless",
-		"fips_build":         version.IsFIPS(),
-		"endpoints":          endpoints,
-		"docs":               "https://github.com/lilfrogdev/vulnfrog",
-		"oidc_enabled":       s.oidc != nil,
-		"log_retention_days": s.logRetentionDays,
+		"name":                "vulnfrog-server",
+		"version":             version.Version,
+		"mode":                "headless",
+		"fips_build":          version.IsFIPS(),
+		"fips_enabled":        version.FIPSEnabled(),
+		"fips_enforced":       version.FIPSEnforced(),
+		"fips_module_version": version.FIPSModuleVersion(),
+		"endpoints":           endpoints,
+		"docs":                "https://github.com/lilfrogdev/vulnfrog",
+		"oidc_enabled":        s.oidc != nil,
+		"log_retention_days":  s.logRetentionDays,
 	}
 	if s.oidc != nil {
 		endpoints["oidc_login"] = "/auth/oidc/login"

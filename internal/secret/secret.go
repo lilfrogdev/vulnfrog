@@ -13,13 +13,13 @@ const (
 	redacted = "REDACTED"
 )
 
-// MinHMACSecretBytes is the minimum HMAC key length accepted by Go FIPS 140-3.
+// MinHMACSecretBytes is Vulnfrog's minimum HMAC key length (exceeding Go strict FIPS's 14-byte floor).
 const MinHMACSecretBytes = 16
 
-// ValidateHMACSecret rejects HMAC keys below the Go FIPS 140-3 minimum of 128 bits.
+// ValidateHMACSecret rejects HMAC keys shorter than MinHMACSecretBytes (128 bits).
 func ValidateHMACSecret(name, value string) error {
 	if len(value) < MinHMACSecretBytes {
-		return fmt.Errorf("%s must be at least %d bytes (128 bits) for Go FIPS 140-3 HMAC compliance; 32+ bytes recommended", name, MinHMACSecretBytes)
+		return fmt.Errorf("%s must be at least %d bytes (128 bits) by Vulnfrog policy (Go strict FIPS requires at least 14 bytes / 112 bits); 32+ bytes recommended", name, MinHMACSecretBytes)
 	}
 	return nil
 }

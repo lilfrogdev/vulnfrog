@@ -84,8 +84,12 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   multi-workspace tokens can target another workspace with the optional
   `workspace` tool argument.
 - The server is headless: `GET /` returns JSON discovery (`mode: "headless"`,
-  `fips_build: true`) and `GET /api/v1/health` reports `mode: "headless"` plus
-  `fips_build`.
+  `fips_build: true`, `fips_enabled`, `fips_enforced`, `fips_module_version`) and
+  `GET /api/v1/health` reports `mode: "headless"` plus `fips_build`,
+  `fips_enabled`, `fips_enforced`, and `fips_module_version`. `fips_enabled` is
+  true in the default `on` mode and in strict `only` mode; `fips_enforced` is true
+  only under `GODEBUG=fips140=only`; `fips_module_version` reports the Go
+  Cryptographic Module version (e.g. `v1.0.0`).
 - Call `tools/list` and `prompts/list` once before constructing a call. The tool
   schemas are authoritative; parameter names below are the common contract.
   `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and
@@ -276,7 +280,11 @@ model to agents.
 ## OIDC SSO
 
 Vulnfrog v0.10.3 adds pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
-dependencies, no SAML, FIPS 140-3 compatible) for `vulnfrog login` and MCP OAuth.
+dependencies, no SAML, compatible with the CMVP-validated Go Cryptographic Module
+v1.0.0 / Certificate #5247 and the default `GODEBUG=fips140=on` mode) for
+`vulnfrog login` and MCP OAuth. Under `GODEBUG=fips140=only`, a conservative
+Vulnfrog project policy restricts OIDC ID tokens to RSA and ECDSA (the Go
+Cryptographic Module v1.0.0 itself includes EdDSA).
 It works with Okta, Microsoft Entra ID, Google Workspace, Keycloak, Authentik,
 and any compliant provider.
 

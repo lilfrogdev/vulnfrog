@@ -5,8 +5,11 @@
 Vulnfrog is headless, agent-native security for the Linux servers you actually run:
 exposure and attack-path analysis, opt-in eBPF runtime detection, CVE/KEV triage,
 compliance evidence, and cryptographic posture — with no web dashboard. It ships as
-one pure-Go server/CLI binary plus a lightweight read-only Linux agent, in pure-Go
-FIPS 140-3 builds, with zero telemetry.
+one pure-Go server/CLI binary plus a lightweight read-only Linux agent, with zero
+telemetry. Official builds use the CMVP-validated Go Cryptographic Module v1.0.0
+(Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation
+applies to the Go Cryptographic Module under its Security Policy, not an
+independent certification of the Vulnfrog application itself.
 
 `v0.17.1` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · ML-KEM TLS + PQC CBOM · CLI + MCP-native
 
@@ -161,9 +164,12 @@ Demo mode is for local evaluation only; never expose it publicly.
   `SHA256SUMS` from `/agent/`, so hosts can install without GitHub access;
   `/install.sh` verifies `SHA256SUMS` fail-closed whenever the self-hosted binary
   downloads, falling back to GitHub only on a `404`/download failure.
-- **Zero-Telemetry Binaries.** Two static pure-Go FIPS 140-3 binaries, no CGo, no
-  Node.js toolchain, no external database — local Parquet is the default log store,
-  with S3-compatible object storage or ClickHouse optional.
+- **Zero-Telemetry Binaries.** Two static pure-Go binaries, no CGo, no Node.js
+  toolchain, no external database — local Parquet is the default log store, with
+  S3-compatible object storage or ClickHouse optional. Official builds use the
+  CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS
+  140-3 mode enabled by default; validation covers the Go Cryptographic Module
+  under its Security Policy, not an independent certification of Vulnfrog itself.
 
 ## Design Principles
 

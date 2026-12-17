@@ -300,12 +300,9 @@ func reportBuildData(
 	data := reportHTMLData{
 		GeneratedAt:   now.Format("2006-01-02 15:04:05 UTC"),
 		ServerVersion: strings.TrimSpace(health.Version),
-		FIPS:          health.FIPSBuild,
-		FIPSBadge:     "FIPS 140-3: disabled",
+		FIPS:          health.fipsEffectiveEnabled(),
+		FIPSBadge:     "FIPS 140-3: " + health.fipsStatusLabel(),
 		DemoMode:      health.DemoMode,
-	}
-	if data.FIPS {
-		data.FIPSBadge = "FIPS 140-3: enabled"
 	}
 	if data.ServerVersion == "" {
 		data.ServerVersion = "unknown"

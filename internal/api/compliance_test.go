@@ -114,9 +114,28 @@ func seedOtherWorkspace(t *testing.T, env *testEnv) {
 
 func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 	type health struct {
-		Status     string `json:"status"`
-		FIPSBuild  bool   `json:"fips_build"`
-		AirgapMode bool   `json:"airgap_mode"`
+		Status            string `json:"status"`
+		FIPSBuild         bool   `json:"fips_build"`
+		FIPSEnabled       bool   `json:"fips_enabled"`
+		FIPSEnforced      bool   `json:"fips_enforced"`
+		FIPSModuleVersion string `json:"fips_module_version"`
+		AirgapMode        bool   `json:"airgap_mode"`
+	}
+
+	checkFIPS := func(t *testing.T, got health) {
+		t.Helper()
+		if got.FIPSBuild != version.IsFIPS() {
+			t.Fatalf("fips_build = %t, want %t", got.FIPSBuild, version.IsFIPS())
+		}
+		if got.FIPSEnabled != version.FIPSEnabled() {
+			t.Fatalf("fips_enabled = %t, want %t", got.FIPSEnabled, version.FIPSEnabled())
+		}
+		if got.FIPSEnforced != version.FIPSEnforced() {
+			t.Fatalf("fips_enforced = %t, want %t", got.FIPSEnforced, version.FIPSEnforced())
+		}
+		if got.FIPSModuleVersion != version.FIPSModuleVersion() {
+			t.Fatalf("fips_module_version = %q, want %q", got.FIPSModuleVersion, version.FIPSModuleVersion())
+		}
 	}
 
 	env := newTestEnv(t)
@@ -126,6 +145,7 @@ func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 	if got.Status != "ok" || got.FIPSBuild != version.IsFIPS() || got.AirgapMode {
 		t.Fatalf("unexpected health response: %+v", got)
 	}
+	checkFIPS(t, got)
 
 	airgap := newAirgapTestEnv(t)
 	var hardened health
@@ -134,6 +154,7 @@ func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 	if !hardened.AirgapMode || hardened.FIPSBuild != version.IsFIPS() {
 		t.Fatalf("unexpected airgap health response: %+v", hardened)
 	}
+	checkFIPS(t, hardened)
 }
 
 func TestComplianceSummaryEndpoint(t *testing.T) {

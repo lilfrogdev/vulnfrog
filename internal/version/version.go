@@ -12,3 +12,15 @@ var (
 func IsFIPS() bool {
 	return FIPSBuild == "true" || fips140.Enabled()
 }
+
+func FIPSEnabled() bool {
+	return fips140.Enabled()
+}
+
+func FIPSEnforced() bool {
+	return fips140.Enforced()
+}
+
+func FIPSModuleVersion() string {
+	return fips140.Version()
+}

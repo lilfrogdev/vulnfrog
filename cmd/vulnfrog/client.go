@@ -49,6 +49,9 @@ type HealthResponse struct {
 	Mode                 string   `json:"mode"`
 	DemoMode             bool     `json:"demo_mode"`
 	FIPSBuild            bool     `json:"fips_build"`
+	FIPSEnabled          *bool    `json:"fips_enabled,omitempty"`
+	FIPSEnforced         *bool    `json:"fips_enforced,omitempty"`
+	FIPSModuleVersion    string   `json:"fips_module_version,omitempty"`
 	AirgapMode           bool     `json:"airgap_mode"`
 	LogDriver            string   `json:"log_driver"`
 	LogRetentionDays     *int     `json:"log_retention_days,omitempty"`
@@ -59,6 +62,36 @@ type HealthResponse struct {
 	OutboxDeadLetter     int      `json:"outbox_dead_letter,omitempty"`
 	LogUploadPending     int      `json:"log_upload_pending,omitempty"`
 	LogUploadFailed      int      `json:"log_upload_failed,omitempty"`
+}
+
+func (h HealthResponse) fipsEffectiveEnabled() bool {
+	if h.FIPSEnabled != nil {
+		return *h.FIPSEnabled
+	}
+	return h.FIPSBuild
+}
+
+func (h HealthResponse) fipsEnforced() bool {
+	return h.FIPSEnforced != nil && *h.FIPSEnforced
+}
+
+func (h HealthResponse) fipsStatusLabel() string {
+	if !h.fipsEffectiveEnabled() {
+		if h.FIPSModuleVersion != "" {
+			return fmt.Sprintf("disabled (module %s)", h.FIPSModuleVersion)
+		}
+		return "disabled"
+	}
+	if h.fipsEnforced() {
+		if h.FIPSModuleVersion != "" {
+			return fmt.Sprintf("enabled (enforced, module %s)", h.FIPSModuleVersion)
+		}
+		return "enabled (enforced)"
+	}
+	if h.FIPSModuleVersion != "" {
+		return fmt.Sprintf("enabled (module %s)", h.FIPSModuleVersion)
+	}
+	return "enabled"
 }
 
 type HostDetailResponse struct {

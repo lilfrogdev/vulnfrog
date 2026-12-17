@@ -369,8 +369,10 @@ func TestVersionReportsFIPS(t *testing.T) {
 		if code := runServerCommand(args, &out, &errOut); code != 0 {
 			t.Fatalf("%v exit code = %d, stderr: %s", args, code, errOut.String())
 		}
-		if !strings.Contains(out.String(), "fips=") {
-			t.Fatalf("%v output missing fips flag:\n%s", args, out.String())
+		for _, want := range []string{"fips=", "fips_enabled=", "fips_enforced=", "fips_module_version="} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("%v output missing %s:\n%s", args, want, out.String())
+			}
 		}
 	}
 }

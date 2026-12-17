@@ -573,7 +573,7 @@ func parseOIDCJWK(raw []byte) (oidcJWK, error) {
 			return oidcJWK{}, fmt.Errorf("oidc: unsupported OKP curve %q", doc.Crv)
 		}
 		if fips140.Enforced() {
-			return oidcJWK{}, errors.New("oidc: Ed25519 is not permitted under FIPS 140-3")
+			return oidcJWK{}, errors.New("oidc: Ed25519 is disabled by policy under strict FIPS enforcement")
 		}
 		x, err := decodeJWKBytes(doc.X)
 		if err != nil {
@@ -687,8 +687,9 @@ func (c *OIDCClient) VerifyIDToken(ctx context.Context, rawIDToken, expectedNonc
 	if !supportedOIDCAlg(header.Alg) {
 		return nil, invalidOIDCToken("unsupported signing algorithm")
 	}
+	// Project policy: restrict strict FIPS enforcement to RSA and ECDSA (CMVP #5247 includes EdDSA).
 	if header.Alg == "EdDSA" && fips140.Enforced() {
-		return nil, invalidOIDCToken("EdDSA is not permitted under FIPS 140-3")
+		return nil, invalidOIDCToken("EdDSA is disabled by policy under strict FIPS enforcement")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -1083,7 +1084,7 @@ func verifyOIDCSignature(key oidcJWK, alg string, input, signature []byte) error
 			return errors.New("oidc: key type mismatch")
 		}
 		if fips140.Enforced() {
-			return errors.New("oidc: EdDSA is not permitted under FIPS 140-3")
+			return errors.New("oidc: EdDSA is disabled by policy under strict FIPS enforcement")
 		}
 		if !ed25519.Verify(key.ed, input, signature) {
 			return errors.New("oidc: Ed25519 verification failed")

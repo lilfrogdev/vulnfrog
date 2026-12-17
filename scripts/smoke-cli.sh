@@ -185,26 +185,29 @@ fi
 export XDG_CONFIG_HOME="${WORK_DIR}/xdg"
 export NO_COLOR=1
 
-EXPECT_FIPS=true
-if CLI_VERSION_OUT="$("$CLI_BIN" version 2>/dev/null)"; then
-    case "${CLI_VERSION_OUT}" in
-        *fips=false*) EXPECT_FIPS=false ;;
-        *fips=true*) EXPECT_FIPS=true ;;
-    esac
-elif [ "${GOFIPS140:-v1.0.0}" = "off" ]; then
-    EXPECT_FIPS=false
-fi
+CLI_VERSION_JSON="$("$CLI_BIN" version --json 2>&1)" || fail "vulnfrog version --json failed"
+printf '%s\n' "${CLI_VERSION_JSON}" > "${WORK_DIR}/cli-version.json"
+EXPECT_FIPS="$(python3 - "${WORK_DIR}/cli-version.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for key in ("fips_build", "fips_enabled", "fips_enforced"):
+    assert isinstance(d.get(key), bool), (key, d)
+assert isinstance(d.get("fips_module_version"), str) and d["fips_module_version"], d
+print("true" if d["fips_build"] else "false")
+PY
+)" || fail "vulnfrog version --json invalid"
 
 ROOT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/root.json" -w '%{http_code}' "${BASE_URL}/")" \
     || fail "GET / request failed"
 [ "${ROOT_CODE}" = "200" ] || fail "GET / returned HTTP ${ROOT_CODE}"
-ROOT_VERSION="$(EXPECT_FIPS="${EXPECT_FIPS}" python3 - "${WORK_DIR}/root.json" <<'PY'
-import json, os, sys
+ROOT_VERSION="$(python3 - "${WORK_DIR}/root.json" "${WORK_DIR}/cli-version.json" <<'PY'
+import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
+v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("name") == "vulnfrog-server", d
 assert d.get("mode") == "headless", d
-expected_fips = os.environ["EXPECT_FIPS"] == "true"
-assert d.get("fips_build") is expected_fips, d
+for key in ("fips_build", "fips_enabled", "fips_enforced", "fips_module_version"):
+    assert type(d.get(key)) is type(v.get(key)) and d.get(key) == v.get(key), (key, d, v)
 endpoints = d.get("endpoints") or {}
 for key in ("health", "ready", "api", "mcp", "install", "oauth"):
     assert key in endpoints, (key, endpoints)
@@ -227,12 +230,13 @@ PY
 HEALTH_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/health.json" -w '%{http_code}' "${BASE_URL}/api/v1/health")" \
     || fail "GET /api/v1/health request failed"
 [ "${HEALTH_CODE}" = "200" ] || fail "GET /api/v1/health returned HTTP ${HEALTH_CODE}"
-EXPECT_FIPS="${EXPECT_FIPS}" python3 - "${WORK_DIR}/health.json" <<'PY' || fail "health JSON invalid"
-import json, os, sys
+python3 - "${WORK_DIR}/health.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "health JSON invalid"
+import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-expected_fips = os.environ["EXPECT_FIPS"] == "true"
+v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("mode") == "headless", d
-assert d.get("fips_build") is expected_fips, d
+for key in ("fips_build", "fips_enabled", "fips_enforced", "fips_module_version"):
+    assert type(d.get(key)) is type(v.get(key)) and d.get(key) == v.get(key), (key, d, v)
 assert d.get("ready") is True, d
 assert d.get("evidence_level") in ("high", "degraded", "low", "insufficient"), d
 assert isinstance(d.get("advisory_status"), str) and d["advisory_status"].strip(), d
@@ -247,10 +251,13 @@ PY
 READY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/ready.json" -w '%{http_code}' "${BASE_URL}/api/v1/ready")" \
     || fail "GET /api/v1/ready request failed"
 [ "$READY_CODE" = "200" ] || fail "GET /api/v1/ready returned HTTP $READY_CODE"
-python3 - "$WORK_DIR/ready.json" <<'PY' || fail "readiness JSON invalid"
+python3 - "$WORK_DIR/ready.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "readiness JSON invalid"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
+v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("ready") is True and d.get("status") == "ready", d
+for key in ("fips_build", "fips_enabled", "fips_enforced", "fips_module_version"):
+    assert type(d.get(key)) is type(v.get(key)) and d.get(key) == v.get(key), (key, d, v)
 PY
 
 # --- v0.12.0 ACME without domains fails closed at startup -----------------------------------
@@ -278,6 +285,9 @@ OIDC_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oi
 
 CLI_VERSION_OUT="$("$CLI_BIN" version 2>&1)" || fail "vulnfrog version failed"
 printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips=${EXPECT_FIPS}" || fail "vulnfrog version does not report fips=${EXPECT_FIPS}"
+printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips_enabled=" || fail "vulnfrog version does not report fips_enabled"
+printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips_enforced=" || fail "vulnfrog version does not report fips_enforced"
+printf '%s\n' "${CLI_VERSION_OUT}" | grep -q "fips_module_version=" || fail "vulnfrog version does not report fips_module_version"
 CLI_VERSION="$(printf '%s\n' "${CLI_VERSION_OUT}" | awk 'NR==1{print $2}')"
 [ "${CLI_VERSION}" = "${EXPECTED_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != expected ${EXPECTED_VERSION}"
 [ "${CLI_VERSION}" = "${ROOT_VERSION}" ] || fail "vulnfrog version ${CLI_VERSION} != server discovery version ${ROOT_VERSION}"

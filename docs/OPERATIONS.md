@@ -486,7 +486,7 @@ Detection rules, canaries, and allowlists are documented there as well.
 
 ```bash
 curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-server","mode":"headless",...}
-curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, tls_mode, log_driver, log_retention_days
+curl -fsS https://vulnfrog.example.com/api/v1/health    # status, version, fips_build, fips_enabled, fips_enforced, fips_module_version, tls_mode, log_driver, log_retention_days
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
 ```
@@ -584,9 +584,29 @@ sudo vulnfrog-agent upgrade --version latest --insecure --sha256 <64-hex-digest>
 
 ## Strict FIPS runtime mode
 
-The Go standard library uses the FIPS 140-3 module in FIPS-compatible mode by
-default. To enforce strict runtime FIPS mode — failing closed instead of falling
-back — set:
+Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
+#5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go
+Cryptographic Module under its Security Policy, not an independent certification
+of the Vulnfrog application itself.
+
+For official `GOFIPS140=v1.0.0` builds, the default runtime mode is
+`GODEBUG=fips140=on`, which is active automatically without any `GODEBUG`
+override. Production Docker and systemd units should **not** add unnecessary
+`GODEBUG=fips140=only` overrides.
+
+`GODEBUG=fips140=off` disables runtime FIPS 140-3 mode; `fips_enabled` then
+reports `false` even when `fips_build` is `true`.
+
+### Strict assessment mode (`GODEBUG=fips140=only`)
+
+Per Go's [FIPS 140-3 documentation](https://go.dev/doc/security/fips140),
+`GODEBUG=fips140=only` is a best-effort testing and assessment mode — **not**
+recommended for production — that can return errors or panic on non-approved
+algorithms or weak keys (including HMAC keys shorter than 112 bits / 14 bytes)
+and may produce false positives, false negatives, or crashes. Production
+deployments should stay on the default `GODEBUG=fips140=on` runtime mode.
+Vulnfrog retains `GODEBUG=fips140=only` in CI and release test gates and for
+local assessment runs:
 
 ```bash
 GODEBUG=fips140=only vulnfrog serve --config /etc/vulnfrog/server.yaml
@@ -594,13 +614,36 @@ GODEBUG=fips140=only vulnfrog status
 GODEBUG=fips140=only vulnfrog-agent run
 ```
 
-Run agents and the server with the same discipline in regulated environments, and
-record the health response as build evidence. Under `GODEBUG=fips140=only`, OIDC
-rejects `EdDSA`/Ed25519 ID tokens and keys while retaining the approved RSA and
-ECDSA families, so an SSO deployment inherits the same fail-closed crypto policy as
-the rest of the server. Strict mode also panics on HMAC keys below 112 bits, which
-is why `session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret`
-must be at least 16 bytes (32+ recommended).
+Under `GODEBUG=fips140=only`, a conservative Vulnfrog project policy rejects
+`EdDSA`/Ed25519 OIDC ID tokens and keys, restricting OIDC to the RSA and ECDSA
+families (the Go Cryptographic Module v1.0.0 / CMVP #5247 itself includes EdDSA).
+Strict mode also rejects HMAC keys below 112 bits (14 bytes), while Vulnfrog
+enforces a 16-byte (128-bit) minimum (32+ bytes recommended) for
+`session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret`.
+
+### Runtime introspection fields
+
+`GET /`, `GET /api/v1/health`, and `GET /api/v1/ready` report:
+
+- `fips_build` — legacy compatibility boolean (`version.IsFIPS()`), `true` when
+  compiled with `-X .../internal/version.FIPSBuild=true` **or** when runtime
+  FIPS mode is enabled (`crypto/fips140.Enabled()`); do not rely on `fips_build`
+  alone as proof of a frozen-module build (for example, `GOFIPS140=off GODEBUG=fips140=only`
+  reports `fips_build: true` with `fips_module_version: "latest"`).
+- `fips_enabled` — `crypto/fips140.Enabled()` (`true` in `on` and `only`, `false` in `off`).
+- `fips_enforced` — `crypto/fips140.Enforced()` (`true` only in `only`).
+- `fips_module_version` — `crypto/fips140.Version()` (e.g. `"v1.0.0"` on official
+  `GOFIPS140=v1.0.0` builds, another resolved version for other frozen modules,
+  or `"latest"` when built without a frozen module).
+
+`vulnfrog version`, `vulnfrog version --json`, `vulnfrog server version`,
+`vulnfrog-agent version`, `vulnfrog status --json`, and `vulnfrog doctor`
+(`--json` and `--bundle`) report all four fields (`fips` / `fips_build`,
+`fips_enabled`, `fips_enforced`, and `fips_module_version`). Human-readable
+`vulnfrog status` and API-key `vulnfrog login --key` summarize runtime status,
+enforcement, and module version (e.g. `FIPS 140-3: enabled (module v1.0.0)` or
+`disabled (module v1.0.0)`). Record `fips_enabled`, `fips_enforced`, and
+`fips_module_version` together as runtime/module evidence.
 
 ## Declarative IaC
 
@@ -983,8 +1026,10 @@ GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
 race-enabled FIPS test suite, a `go list -deps ./cmd/agent` isolation gate, a SQLite
 raw-log/audit/runtime table gate, both Linux binaries with checksum verification, and
 the CLI smoke suite. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-builds eight FIPS 140-3 binaries across four platform targets (Linux/macOS
-`amd64`/`arm64`) plus `SHA256SUMS`, generates SLSA Build Provenance attestations for
+builds ten binaries with `GOFIPS140=v1.0.0` (the CMVP-validated Go
+Cryptographic Module v1.0.0, Certificate #5247) across Linux/macOS
+(`amd64`/`arm64`, server + agent) and Windows (`amd64`/`arm64`, CLI) plus
+`SHA256SUMS`, generates SLSA Build Provenance attestations for
 the binaries and the multi-arch GHCR image, publishes the GitHub release, and pushes
 `ghcr.io/lilfrogdev/vulnfrog` on `v*` tags.
 

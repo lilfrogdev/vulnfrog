@@ -636,12 +636,15 @@ func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
 	env := newTestEnv(t)
 
 	var discovery struct {
-		Name      string            `json:"name"`
-		Version   string            `json:"version"`
-		Mode      string            `json:"mode"`
-		FIPSBuild bool              `json:"fips_build"`
-		Endpoints map[string]string `json:"endpoints"`
-		Docs      string            `json:"docs"`
+		Name              string            `json:"name"`
+		Version           string            `json:"version"`
+		Mode              string            `json:"mode"`
+		FIPSBuild         bool              `json:"fips_build"`
+		FIPSEnabled       bool              `json:"fips_enabled"`
+		FIPSEnforced      bool              `json:"fips_enforced"`
+		FIPSModuleVersion string            `json:"fips_module_version"`
+		Endpoints         map[string]string `json:"endpoints"`
+		Docs              string            `json:"docs"`
 	}
 	resp := env.request(http.MethodGet, "/", nil, "", &discovery)
 	requireStatus(t, resp, http.StatusOK)
@@ -661,6 +664,15 @@ func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
 	}
 	if discovery.FIPSBuild != version.IsFIPS() {
 		t.Fatalf("fips_build = %t, want %t", discovery.FIPSBuild, version.IsFIPS())
+	}
+	if discovery.FIPSEnabled != version.FIPSEnabled() {
+		t.Fatalf("fips_enabled = %t, want %t", discovery.FIPSEnabled, version.FIPSEnabled())
+	}
+	if discovery.FIPSEnforced != version.FIPSEnforced() {
+		t.Fatalf("fips_enforced = %t, want %t", discovery.FIPSEnforced, version.FIPSEnforced())
+	}
+	if discovery.FIPSModuleVersion != version.FIPSModuleVersion() {
+		t.Fatalf("fips_module_version = %q, want %q", discovery.FIPSModuleVersion, version.FIPSModuleVersion())
 	}
 
 	_, getBody := env.rawRequest(http.MethodGet, "/", nil, "")

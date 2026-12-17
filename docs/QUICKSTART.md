@@ -1,6 +1,9 @@
 # Vulnfrog Quickstart (`v0.17.0`)
 
-Headless, agent-native Linux security in pure-Go FIPS 140-3 binaries with zero telemetry.
+Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
+Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
+#5247), with FIPS 140-3 mode enabled by default; validation applies to the module
+under its Security Policy, not an independent certification of Vulnfrog itself.
 Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.17.0`).
 
 ## 1. Install the CLI
