@@ -86,7 +86,9 @@ func cmdVersion(args []string) int {
 		fmt.Fprintln(os.Stderr, usageText)
 		return 2
 	}
-	fmt.Printf("vulnfrog-agent %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+	fmt.Printf("vulnfrog-agent %s (commit %s, built %s, fips=%t, fips_enabled=%t, fips_enforced=%t, fips_module_version=%s)\n",
+		version.Version, version.Commit, version.BuildDate,
+		version.IsFIPS(), version.FIPSEnabled(), version.FIPSEnforced(), version.FIPSModuleVersion())
 	return 0
 }
 

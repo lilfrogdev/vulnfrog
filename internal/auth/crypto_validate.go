@@ -2,7 +2,7 @@ package auth
 
 import "github.com/lilfrogdev/vulnfrog/internal/secret"
 
-// MinHMACSecretBytes is the minimum HMAC key length accepted by Go FIPS 140-3.
+// MinHMACSecretBytes is Vulnfrog's minimum HMAC key length (16 bytes; Go strict FIPS requires at least 14).
 const MinHMACSecretBytes = secret.MinHMACSecretBytes
 
 func ValidateHMACSecret(name, value string) error {

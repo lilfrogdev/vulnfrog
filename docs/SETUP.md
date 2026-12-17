@@ -168,15 +168,15 @@ contains the single `vulnfrog` operator binary (CLI + server).
 ### Build from source
 
 ```bash
-make build         # bin/vulnfrog and bin/vulnfrog-agent (FIPS 140-3 defaults)
+make build         # bin/vulnfrog and bin/vulnfrog-agent (GOFIPS140=v1.0.0, FIPS 140-3 on by default)
 make test          # go vet and the Go test suite
 make demo          # seeded demo fleet at http://localhost:8080
 ```
 
 | Target | Result |
 | --- | --- |
-| `make build` | `bin/vulnfrog` and `bin/vulnfrog-agent` for the current platform, built with `CGO_ENABLED=0 GOFIPS140=v1.0.0` and `FIPSBuild=true` |
-| `make build-linux` | `linux/amd64` and `linux/arm64` builds of both binaries plus `bin/SHA256SUMS` covering all four files, with the same unified FIPS 140-3 defaults |
+| `make build` | `bin/vulnfrog` and `bin/vulnfrog-agent` for the current platform, built with `CGO_ENABLED=0 GOFIPS140=v1.0.0` (CMVP-validated Go Cryptographic Module v1.0.0, Certificate #5247; FIPS 140-3 mode enabled by default) and `FIPSBuild=true` |
+| `make build-linux` | `linux/amd64` and `linux/arm64` builds of both binaries plus `bin/SHA256SUMS` covering all four files, with the same `GOFIPS140=v1.0.0` FIPS 140-3 defaults |
 | `make build-windows` | Windows CLI binaries for amd64 and arm64 |
 | `make test` | `go vet` and Go tests |
 | `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`server`, host tags, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
@@ -208,11 +208,38 @@ expose demo mode publicly.
 
 ### FIPS 140-3 builds
 
-FIPS 140-3 is the default, not an extra target. `make build`, `make build-linux`,
-and the `Dockerfile` compile with `CGO_ENABLED=0` and `GOFIPS140=v1.0.0`, while the
-linker sets `FIPSBuild=true`. `vulnfrog version` and `GET /api/v1/health` report
-`fips_build` / `fips=true` accordingly. See
-[OPERATIONS.md](OPERATIONS.md#strict-fips-runtime-mode) for `GODEBUG=fips140=only`.
+FIPS 140-3 is the default, not an extra target. Official builds use the
+CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3
+mode enabled by default. `make build`, `make build-linux`, and the `Dockerfile`
+compile with `CGO_ENABLED=0` and `GOFIPS140=v1.0.0`, while the linker sets
+`FIPSBuild=true`. CMVP validation applies to the Go Cryptographic Module under its
+Security Policy, not an independent certification of the Vulnfrog application
+itself.
+
+For `GOFIPS140=v1.0.0` builds, `GODEBUG=fips140=on` is active automatically at
+runtime with no `GODEBUG` override; production Docker and systemd units should not
+add unnecessary `GODEBUG=fips140=only` overrides. Per Go's
+[FIPS 140-3 documentation](https://go.dev/doc/security/fips140),
+`GODEBUG=fips140=only` is a best-effort testing/assessment mode — not suitable for
+production — that can return errors or panic on non-approved algorithms or weak
+keys (including HMAC keys shorter than 112 bits / 14 bytes) and may produce false
+positives, false negatives, or crashes. `GODEBUG=fips140=off` disables runtime
+FIPS 140-3 mode (`fips_enabled` reports `false` even when `fips_build` is `true`).
+
+Runtime introspection on `GET /`, `GET /api/v1/health`, and `GET /api/v1/ready`
+reports `fips_build` (legacy compatibility flag: linker `FIPSBuild=true` **or**
+`crypto/fips140.Enabled()`, so it alone does not prove a frozen-module build),
+`fips_enabled` (`crypto/fips140.Enabled()` — true in `on` and `only`, false in
+`off`), `fips_enforced` (`crypto/fips140.Enforced()` — true only in `only`), and
+`fips_module_version` (`crypto/fips140.Version()`, e.g. `"v1.0.0"` on official
+`GOFIPS140=v1.0.0` builds, another resolved version for other frozen modules, or
+`"latest"` when built without a frozen module). `vulnfrog version`,
+`vulnfrog version --json`, `vulnfrog server version`, `vulnfrog-agent version`,
+`vulnfrog status --json`, and `vulnfrog doctor` (`--json` and `--bundle`) report
+all four fields (`fips` / `fips_build`, `fips_enabled`, `fips_enforced`,
+`fips_module_version`), while human-readable `vulnfrog status` and API-key
+`vulnfrog login --key` summarize runtime status, enforcement, and module version.
+See [OPERATIONS.md](OPERATIONS.md#strict-fips-runtime-mode) for details.
 
 ## Guided setup
 
@@ -301,8 +328,8 @@ vulnfrog serve --config /etc/vulnfrog/server.yaml
 `vulnfrog server version` prints the server build version. A non-demo server needs
 a session secret: set `session_secret` in `server.yaml` (`openssl rand -hex 32`,
 which yields 32 bytes) or export `VULNFROG_SESSION_SECRET`; `vulnfrog serve` fails
-fast without one. The minimum is 16 bytes (128 bits) for Go FIPS 140-3 HMAC
-compliance, and 32+ bytes is recommended. Server configuration, log storage, and
+fast without one. Vulnfrog enforces a 16-byte (128-bit) minimum (exceeding Go
+strict FIPS mode's 112-bit / 14-byte floor), and 32+ bytes is recommended. Server configuration, log storage, and
 declarative IaC are documented in [OPERATIONS.md](OPERATIONS.md).
 
 ### Reverse proxy and TLS
@@ -437,7 +464,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `-h/--help`.
 | `vulnfrog upgrade [--version latest\|vX.Y.Z] [--verify-signature] [--restart] [--dry-run] [--json]` | Preview or apply a CLI/server upgrade |
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |
-| `vulnfrog version` | Print version, commit, build date, and `fips=true` for FIPS 140-3 builds |
+| `vulnfrog version` | Print version, commit, build date, and FIPS runtime fields: `fips` / `fips_build`, `fips_enabled`, `fips_enforced`, and `fips_module_version` (`--json` emits the same fields) |
 | `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for alert channels and wakeups |
 | `vulnfrog doctor [--bundle]` | Five checks — CLI config, server health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint; `--bundle` prints a zero-telemetry, secret-redacted diagnostic report to stdout |
 | `vulnfrog completion bash\|zsh\|fish` | Print shell completion for the detected shell |

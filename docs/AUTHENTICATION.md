@@ -33,7 +33,7 @@ Discovery and health:
 
 ```bash
 curl -fsS https://vulnfrog.example.com/                 # {"name":"vulnfrog-server","mode":"headless",...}
-curl -fsS https://vulnfrog.example.com/api/v1/health    # {"status":"ok","mode":"headless","fips_build":true,...}
+curl -fsS https://vulnfrog.example.com/api/v1/health    # {"status":"ok","mode":"headless","fips_build":true,"fips_enabled":true,"fips_enforced":false,"fips_module_version":"v1.0.0",...}
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-protected-resource
 curl -fsS https://vulnfrog.example.com/.well-known/oauth-authorization-server
 ```
@@ -184,8 +184,12 @@ Vulnfrog Server ships native OpenID Connect single sign-on for the terminal CLI 
 MCP OAuth. It is **pure Go and stdlib-only** — `crypto/rsa`, `crypto/ecdsa`,
 `crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/aes` + `crypto/cipher`, and the
 shared `internal/netutil` egress policy — with **zero new `go.mod` dependencies**,
-and it is FIPS 140-3 compatible. There is no SAML, no bundled identity provider, and
-no external auth service. Any standards-compliant OpenID Provider works.
+and it is compatible with the CMVP-validated Go Cryptographic Module v1.0.0
+(`GOFIPS140=v1.0.0`, default `GODEBUG=fips140=on`). Under the strict
+`GODEBUG=fips140=only` mode, a conservative Vulnfrog project policy restricts OIDC
+ID tokens to RSA and ECDSA; the Go Cryptographic Module v1.0.0 / CMVP #5247 itself
+includes EdDSA. There is no SAML, no bundled identity provider, and no external
+auth service. Any standards-compliant OpenID Provider works.
 
 **Endpoints.** Register `<base_url>/auth/oidc/callback` as the redirect URI. Sign-in
 starts at `<base_url>/auth/oidc/login` with authorization code + PKCE `S256` and a

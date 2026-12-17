@@ -58,6 +58,12 @@ func formatHostTagsShort(tags map[string]string, max int) string {
 	return truncateText(strings.Join(hostTagPairs(tags), ", "), max)
 }
 
+func formatVersionLine(binary string) string {
+	return fmt.Sprintf("%s %s (commit %s, built %s, fips=%t, fips_enabled=%t, fips_enforced=%t, fips_module_version=%s)",
+		binary, version.Version, version.Commit, version.BuildDate,
+		version.IsFIPS(), version.FIPSEnabled(), version.FIPSEnforced(), version.FIPSModuleVersion())
+}
+
 func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 	p := a.newParser("version", &g)
 	pos, code, ok := p.parse(args)
@@ -68,15 +74,21 @@ func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 		return a.usagef("version takes no arguments")
 	}
 	out := struct {
-		Version   string `json:"version"`
-		Commit    string `json:"commit"`
-		BuildDate string `json:"build_date"`
-		FIPSBuild bool   `json:"fips_build"`
+		Version           string `json:"version"`
+		Commit            string `json:"commit"`
+		BuildDate         string `json:"build_date"`
+		FIPSBuild         bool   `json:"fips_build"`
+		FIPSEnabled       bool   `json:"fips_enabled"`
+		FIPSEnforced      bool   `json:"fips_enforced"`
+		FIPSModuleVersion string `json:"fips_module_version"`
 	}{
-		Version:   version.Version,
-		Commit:    version.Commit,
-		BuildDate: version.BuildDate,
-		FIPSBuild: version.IsFIPS(),
+		Version:           version.Version,
+		Commit:            version.Commit,
+		BuildDate:         version.BuildDate,
+		FIPSBuild:         version.IsFIPS(),
+		FIPSEnabled:       version.FIPSEnabled(),
+		FIPSEnforced:      version.FIPSEnforced(),
+		FIPSModuleVersion: version.FIPSModuleVersion(),
 	}
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, out); err != nil {
@@ -84,7 +96,7 @@ func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 		}
 		return 0
 	}
-	fmt.Fprintf(a.stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", out.Version, out.Commit, out.BuildDate, out.FIPSBuild)
+	fmt.Fprintln(a.stdout, formatVersionLine("vulnfrog"))
 	return 0
 }
 
@@ -206,13 +218,9 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 		return 0
 	}
 
-	fips := "disabled"
-	if health.FIPSBuild {
-		fips = "enabled"
-	}
 	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
 	fmt.Fprintf(a.stdout, "Server: %s\n", url)
-	fmt.Fprintf(a.stdout, "Server version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, fips)
+	fmt.Fprintf(a.stdout, "Server version: %s (mode %s, FIPS 140-3 %s)\n", health.Version, health.Mode, health.fipsStatusLabel())
 	fmt.Fprintf(a.stdout, "Fleet: %d servers\n", overview.HostCount)
 	a.printLoginNextSteps()
 	return 0
@@ -447,14 +455,10 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	}
 
 	color := a.useColor()
-	fips := "disabled"
-	if health.FIPSBuild {
-		fips = "enabled"
-	}
 	fmt.Fprintln(a.stdout, "Vulnfrog Fleet Security Overview")
 	fmt.Fprintf(a.stdout, "  Server:     %s\n", cfg.ServerURL)
 	fmt.Fprintf(a.stdout, "  Version:    %s (mode %s)\n", health.Version, health.Mode)
-	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", fips)
+	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", health.fipsStatusLabel())
 	fmt.Fprintf(a.stdout, "  Log driver: %s\n", health.LogDriver)
 	tags := make([]string, 0, 2)
 	if health.DemoMode {

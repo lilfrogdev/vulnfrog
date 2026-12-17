@@ -17,6 +17,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 type onboardingHarness struct {
@@ -366,6 +367,11 @@ func newDoctorTestServer(t *testing.T, retentionDays int) (*httptest.Server, *ht
 
 func newDoctorTestServerWithMCP(t *testing.T, retentionDays int, mcpHandler http.HandlerFunc) (*httptest.Server, *http.Client) {
 	t.Helper()
+	return newDoctorTestServerWithHealth(t, retentionDays, mcpHandler, nil)
+}
+
+func newDoctorTestServerWithHealth(t *testing.T, retentionDays int, mcpHandler http.HandlerFunc, health *HealthResponse) (*httptest.Server, *http.Client) {
+	t.Helper()
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -375,14 +381,33 @@ func newDoctorTestServerWithMCP(t *testing.T, retentionDays int, mcpHandler http
 		w.Header().Set("X-RateLimit-Limit", "240")
 		w.Header().Set("X-RateLimit-Remaining", "239")
 		w.Header().Set("X-RateLimit-Reset", "1700000000")
-		writeJSON(w, HealthResponse{
+		payload := HealthResponse{
 			Status:           "ok",
 			Version:          "0.10.3",
 			Mode:             "production",
 			LogDriver:        "parquet",
 			LogRetentionDays: &retentionDays,
 			FIPSBuild:        true,
-		})
+		}
+		if health != nil {
+			payload = *health
+			if payload.Status == "" {
+				payload.Status = "ok"
+			}
+			if payload.Version == "" {
+				payload.Version = "0.10.3"
+			}
+			if payload.Mode == "" {
+				payload.Mode = "production"
+			}
+			if payload.LogDriver == "" {
+				payload.LogDriver = "parquet"
+			}
+			if payload.LogRetentionDays == nil {
+				payload.LogRetentionDays = &retentionDays
+			}
+		}
+		writeJSON(w, payload)
 	})
 	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"principal": map[string]any{
@@ -532,6 +557,59 @@ func TestDoctorAndBundle(t *testing.T) {
 		t.Fatalf("doctor --json invalid JSON:\n%s", badJSON)
 	}
 	requireOnboardingNotContains(t, badJSON, "s3cr3tpass")
+}
+
+func TestDoctorPropagatesFIPSState(t *testing.T) {
+	tru := true
+	srv, client := newDoctorTestServerWithHealth(t, 30, nil, &HealthResponse{
+		FIPSBuild:         true,
+		FIPSEnabled:       &tru,
+		FIPSEnforced:      &tru,
+		FIPSModuleVersion: "v1.0.0",
+	})
+	h := newOnboardingHarness(t)
+	h.app.httpClient = client
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: srv.URL, APIKey: "vfk_test"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	code, out, errOut := h.run("doctor")
+	if code != 0 {
+		t.Fatalf("doctor exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"fips_build: true", "fips_enabled: true", "fips_enforced: true", "fips_module_version: v1.0.0"} {
+		requireOnboardingContains(t, out, want)
+	}
+
+	code, bundleText, errOut := h.run("doctor", "--bundle")
+	if code != 0 {
+		t.Fatalf("bundle exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"- fips_enabled: true", "- fips_enforced: true", "- fips_module_version: v1.0.0"} {
+		requireOnboardingContains(t, bundleText, want)
+	}
+
+	code, bundleJSON, errOut := h.run("doctor", "--json")
+	if code != 0 {
+		t.Fatalf("doctor --json exit = %d, stderr = %s", code, errOut)
+	}
+	var bundle doctorBundle
+	if err := json.Unmarshal([]byte(strings.TrimSpace(bundleJSON)), &bundle); err != nil {
+		t.Fatalf("decode bundle json: %v", err)
+	}
+	if bundle.Server == nil || bundle.Server.FIPSEnabled == nil || !*bundle.Server.FIPSEnabled {
+		t.Fatalf("bundle server fips_enabled = %+v, want true", bundle.Server)
+	}
+	if bundle.Server.FIPSEnforced == nil || !*bundle.Server.FIPSEnforced {
+		t.Fatalf("bundle server fips_enforced = %+v, want true", bundle.Server)
+	}
+	if bundle.Server.FIPSModuleVersion != "v1.0.0" {
+		t.Fatalf("bundle server fips_module_version = %q, want v1.0.0", bundle.Server.FIPSModuleVersion)
+	}
+	if bundle.CLI.FIPSEnabled != version.FIPSEnabled() || bundle.CLI.FIPSEnforced != version.FIPSEnforced() || bundle.CLI.FIPSModuleVersion != version.FIPSModuleVersion() {
+		t.Fatalf("bundle cli fips fields = %+v, want enabled=%t enforced=%t module=%q",
+			bundle.CLI, version.FIPSEnabled(), version.FIPSEnforced(), version.FIPSModuleVersion())
+	}
 }
 
 func TestDoctorMCPCheckFailure(t *testing.T) {

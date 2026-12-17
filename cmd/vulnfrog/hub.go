@@ -66,7 +66,7 @@ func runServerCommand(args []string, stdout, stderr io.Writer) int {
 	case "auth":
 		return runAuth(args[1:], stdout, stderr)
 	case "version":
-		fmt.Fprintf(stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
+		fmt.Fprintln(stdout, formatVersionLine("vulnfrog"))
 		return 0
 	}
 	return runServerServe(args, stdout, stderr)
@@ -114,7 +114,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *showVersion {
-		fmt.Fprintf(stdout, "vulnfrog %s (commit %s, built %s, fips=%t)\n", version.Version, version.Commit, version.BuildDate, version.IsFIPS())
+		fmt.Fprintln(stdout, formatVersionLine("vulnfrog"))
 		return 0
 	}
 

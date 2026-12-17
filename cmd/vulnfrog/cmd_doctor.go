@@ -65,29 +65,32 @@ type doctorRateLimitInfo struct {
 }
 
 type doctorServerInfo struct {
-	Ready            *bool                `json:"ready,omitempty"`
-	ReadinessReasons []string             `json:"readiness_reasons,omitempty"`
-	EvidenceLevel    string               `json:"evidence_level,omitempty"`
-	AnalysisPending  int                  `json:"analysis_pending,omitempty"`
-	AnalysisFailed   int                  `json:"analysis_failed,omitempty"`
-	AdvisoryStatus   string               `json:"advisory_status,omitempty"`
-	OutboxPending    int                  `json:"outbox_pending,omitempty"`
-	OutboxDeadLetter int                  `json:"outbox_dead_letter,omitempty"`
-	LogUploadPending int                  `json:"log_upload_pending,omitempty"`
-	LogUploadFailed  int                  `json:"log_upload_failed,omitempty"`
-	URL              string               `json:"url"`
-	Version          string               `json:"version,omitempty"`
-	Mode             string               `json:"mode,omitempty"`
-	LogDriver        string               `json:"log_driver,omitempty"`
-	LogRetentionDays *int                 `json:"log_retention_days,omitempty"`
-	FIPSBuild        bool                 `json:"fips_build"`
-	DemoMode         bool                 `json:"demo_mode"`
-	AirgapMode       bool                 `json:"airgap_mode"`
-	OIDCEnabled      bool                 `json:"oidc_enabled,omitempty"`
-	OIDCDisplayName  string               `json:"oidc_display_name,omitempty"`
-	TLSMode          string               `json:"tls_mode,omitempty"`
-	TLS              *doctorTLSInfo       `json:"tls,omitempty"`
-	RateLimit        *doctorRateLimitInfo `json:"rate_limit,omitempty"`
+	Ready             *bool                `json:"ready,omitempty"`
+	ReadinessReasons  []string             `json:"readiness_reasons,omitempty"`
+	EvidenceLevel     string               `json:"evidence_level,omitempty"`
+	AnalysisPending   int                  `json:"analysis_pending,omitempty"`
+	AnalysisFailed    int                  `json:"analysis_failed,omitempty"`
+	AdvisoryStatus    string               `json:"advisory_status,omitempty"`
+	OutboxPending     int                  `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter  int                  `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending  int                  `json:"log_upload_pending,omitempty"`
+	LogUploadFailed   int                  `json:"log_upload_failed,omitempty"`
+	URL               string               `json:"url"`
+	Version           string               `json:"version,omitempty"`
+	Mode              string               `json:"mode,omitempty"`
+	LogDriver         string               `json:"log_driver,omitempty"`
+	LogRetentionDays  *int                 `json:"log_retention_days,omitempty"`
+	FIPSBuild         bool                 `json:"fips_build"`
+	FIPSEnabled       *bool                `json:"fips_enabled,omitempty"`
+	FIPSEnforced      *bool                `json:"fips_enforced,omitempty"`
+	FIPSModuleVersion string               `json:"fips_module_version,omitempty"`
+	DemoMode          bool                 `json:"demo_mode"`
+	AirgapMode        bool                 `json:"airgap_mode"`
+	OIDCEnabled       bool                 `json:"oidc_enabled,omitempty"`
+	OIDCDisplayName   string               `json:"oidc_display_name,omitempty"`
+	TLSMode           string               `json:"tls_mode,omitempty"`
+	TLS               *doctorTLSInfo       `json:"tls,omitempty"`
+	RateLimit         *doctorRateLimitInfo `json:"rate_limit,omitempty"`
 }
 
 type doctorAuthInfo struct {
@@ -137,10 +140,13 @@ type doctorReport struct {
 }
 
 type doctorCLIInfo struct {
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	BuildDate string `json:"build_date"`
-	FIPS      bool   `json:"fips"`
+	Version           string `json:"version"`
+	Commit            string `json:"commit"`
+	BuildDate         string `json:"build_date"`
+	FIPS              bool   `json:"fips"`
+	FIPSEnabled       bool   `json:"fips_enabled"`
+	FIPSEnforced      bool   `json:"fips_enforced"`
+	FIPSModuleVersion string `json:"fips_module_version"`
 }
 
 type doctorRuntimeInfo struct {
@@ -369,6 +375,9 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.LogDriver = health.LogDriver
 	info.LogRetentionDays = health.LogRetentionDays
 	info.FIPSBuild = health.FIPSBuild
+	info.FIPSEnabled = health.FIPSEnabled
+	info.FIPSEnforced = health.FIPSEnforced
+	info.FIPSModuleVersion = health.FIPSModuleVersion
 	info.DemoMode = health.DemoMode
 	info.AirgapMode = health.AirgapMode
 	info.OIDCEnabled = health.OIDCEnabled
@@ -439,6 +448,15 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 		details = append(details, fmt.Sprintf("retention: %s", formatRetentionDays(health.LogRetentionDays)))
 	}
 	details = append(details, fmt.Sprintf("fips_build: %t", health.FIPSBuild))
+	if health.FIPSEnabled != nil {
+		details = append(details, fmt.Sprintf("fips_enabled: %t", *health.FIPSEnabled))
+	}
+	if health.FIPSEnforced != nil {
+		details = append(details, fmt.Sprintf("fips_enforced: %t", *health.FIPSEnforced))
+	}
+	if health.FIPSModuleVersion != "" {
+		details = append(details, fmt.Sprintf("fips_module_version: %s", health.FIPSModuleVersion))
+	}
 	if health.DemoMode {
 		details = append(details, "demo_mode: true")
 	}
@@ -750,10 +768,13 @@ func (r *doctorReport) bundle() doctorBundle {
 	return doctorBundle{
 		Notice: doctorBundleNotice,
 		CLI: doctorCLIInfo{
-			Version:   version.Version,
-			Commit:    version.Commit,
-			BuildDate: version.BuildDate,
-			FIPS:      version.IsFIPS(),
+			Version:           version.Version,
+			Commit:            version.Commit,
+			BuildDate:         version.BuildDate,
+			FIPS:              version.IsFIPS(),
+			FIPSEnabled:       version.FIPSEnabled(),
+			FIPSEnforced:      version.FIPSEnforced(),
+			FIPSModuleVersion: version.FIPSModuleVersion(),
 		},
 		Runtime: doctorRuntimeInfo{
 			GoVersion: runtime.Version(),
@@ -807,6 +828,9 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 	fmt.Fprintf(w, "- commit: %s\n", version.Commit)
 	fmt.Fprintf(w, "- build date: %s\n", version.BuildDate)
 	fmt.Fprintf(w, "- fips: %t\n", version.IsFIPS())
+	fmt.Fprintf(w, "- fips_enabled: %t\n", version.FIPSEnabled())
+	fmt.Fprintf(w, "- fips_enforced: %t\n", version.FIPSEnforced())
+	fmt.Fprintf(w, "- fips_module_version: %s\n", version.FIPSModuleVersion())
 	fmt.Fprintf(w, "- go: %s\n", runtime.Version())
 	fmt.Fprintf(w, "- platform: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintln(w)
@@ -858,6 +882,15 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 			fmt.Fprintf(w, "- log_retention: %s\n", formatRetentionDays(report.Server.LogRetentionDays))
 		}
 		fmt.Fprintf(w, "- fips_build: %t\n", report.Server.FIPSBuild)
+		if report.Server.FIPSEnabled != nil {
+			fmt.Fprintf(w, "- fips_enabled: %t\n", *report.Server.FIPSEnabled)
+		}
+		if report.Server.FIPSEnforced != nil {
+			fmt.Fprintf(w, "- fips_enforced: %t\n", *report.Server.FIPSEnforced)
+		}
+		if report.Server.FIPSModuleVersion != "" {
+			fmt.Fprintf(w, "- fips_module_version: %s\n", report.Server.FIPSModuleVersion)
+		}
 		fmt.Fprintf(w, "- demo_mode: %t\n", report.Server.DemoMode)
 		fmt.Fprintf(w, "- airgap_mode: %t\n", report.Server.AirgapMode)
 		if report.Server.OIDCEnabled {

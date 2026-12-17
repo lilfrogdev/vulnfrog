@@ -30,7 +30,7 @@ introduced in the v0.10.0 two-binary refactor:
 | Property | Verified evidence |
 | --- | --- |
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
-| **Unified FIPS 140-3 builds** | `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` also observes `crypto/fips140.Enabled()`. |
+| **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
 | **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v12 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
@@ -108,7 +108,7 @@ wc -c bin/vulnfrog-linux-amd64 bin/vulnfrog-agent-linux-amd64
 
 ## 2. Formal invariant verification matrix
 
-All sub-properties below are **Verified**: enforcement code paths and regression tests have been inspected and pass under pure-Go FIPS 140-3 (`CGO_ENABLED=0 GOFIPS140=v1.0.0`), strict FIPS 140-only runtime (`GODEBUG=fips140=only`), and `-race` (`CGO_ENABLED=1`).
+All sub-properties below are **Verified**: enforcement code paths and regression tests have been inspected and pass under the pure-Go `GOFIPS140=v1.0.0` build with default FIPS 140-3 runtime mode (`CGO_ENABLED=0 GOFIPS140=v1.0.0`, `GODEBUG=fips140=on`), strict assessment runtime (`GODEBUG=fips140=only`), and `-race` (`CGO_ENABLED=1`).
 
 ### I1. Tenant and workspace isolation
 
@@ -200,14 +200,14 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Tag mutation requires the host-management permission | The REST mutation routes and `set_host_tags` require `hosts:enroll`; a `hosts:read` key is rejected with `403`. Read filters need only the read permission of the endpoint they refine (`hosts:read`, `findings:read`, `compliance:read`). | `internal/api.TestHostTagPermissions`; `internal/mcp.TestEveryPermissionGatedToolRequiresItsPermission` |
 | MCP prompts are advisory and unprivileged | `prompts/list` and `prompts/get` return static/templated plan text only; they never execute a tool or mint a credential on their own. Every subsequent tool call runs through the normal permission and workspace checks. Prompt arguments are plain strings and are not concatenated into SQL or shell. | `internal/mcp.TestMCPPrompts` |
 | Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read`, with `id-token: write` and `attestations: write` only on the release jobs `binaries` and `docker`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
-| Release artifacts carry SLSA Build Provenance | The release jobs (`binaries` and `docker`) generate provenance with `actions/attest-build-provenance` for the eight FIPS 140-3 binaries and the multi-arch GHCR image, and publish `SHA256SUMS` alongside them. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5 |
+| Release artifacts carry SLSA Build Provenance | The release jobs (`binaries` and `docker`) generate provenance with `actions/attest-build-provenance` for the `GOFIPS140=v1.0.0` binaries (eight Linux/macOS binaries in v0.16.0; ten in the current tree with Windows CLI added in v0.17.0) and the multi-arch GHCR image, and publish `SHA256SUMS` alongside them. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5 |
 
 ### I7. Pure-Go OIDC SSO (v0.10.3 delta)
 
 | Sub-property | Enforcement | Regression tests |
 | --- | --- | --- |
 | Zero new module dependencies; stdlib-only OIDC crypto | `internal/auth/oidc.go` imports `crypto/rsa`, `crypto/ecdsa`, `crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`, `net/http`, and `net/url`, plus `internal/netutil`; `go.mod` is unchanged, so `go mod tidy` would be a no-op and the agent dependency-isolation gate still passes. | `internal/auth.TestOIDCConstructor`, `TestOIDCVerifyAlgorithms`; `go list -deps ./cmd/agent` CI gate |
-| FIPS 140-3 strict enforcement under `GODEBUG=fips140=only` | `fips140.Enforced()` rejects `alg: EdDSA` in `VerifyIDToken` and refuses Ed25519 JWKs in `parseOIDCJWK`/`verifyOIDCSignature`, leaving only the RSA and ECDSA families the Go FIPS 140-3 module approves. The shared `netutil.ClientTLSConfig()` supplies the PQC/FIPS curve set for IdP TLS, and the transaction cookie uses AES-256-GCM through `cipher.NewGCMWithRandomNonce`. | `internal/auth.TestOIDCEdDSA`, `TestOIDCVerifyAlgorithms`; `GODEBUG=fips140=only` suite gate |
+| FIPS 140-3 strict enforcement under `GODEBUG=fips140=only` | `fips140.Enforced()` rejects `alg: EdDSA` in `VerifyIDToken` and refuses Ed25519 JWKs in `parseOIDCJWK`/`verifyOIDCSignature`. This is a conservative Vulnfrog project policy restricting strict-mode OIDC ID tokens to the RSA and ECDSA families; the Go Cryptographic Module v1.0.0 / CMVP #5247 itself includes EdDSA. The shared `netutil.ClientTLSConfig()` supplies the PQC/FIPS curve set for IdP TLS, and the transaction cookie uses AES-256-GCM through `cipher.NewGCMWithRandomNonce`. | `internal/auth.TestOIDCEdDSA`, `TestOIDCVerifyAlgorithms`; `GODEBUG=fips140=only` suite gate |
 | Discovery issuer exact-match and HTTPS enforcement | `NewOIDCClient` and `validateOIDCEndpoint` require `https` unless the host is loopback or `allow_insecure_http` is explicitly set; `fetchDiscovery` requires `doc.Issuer` to match `issuer_url` exactly (trailing slash normalized) and validates `authorization_endpoint`, `token_endpoint`, `jwks_uri`, and `userinfo_endpoint` before use. | `internal/auth.TestOIDCDiscovery`, `TestOIDCDiscoveryIssuerMismatch`, `TestOIDCDiscoveryInsecureEndpoint`, `TestOIDCDiscoveryMissingEndpoints`; `internal/config.TestLoadHubConfigOIDCValidationRejectsPlainHTTPIssuer`, `TestLoadHubConfigOIDCValidationAllowsLoopbackHTTP` |
 | SSRF/metadata egress protection and bounded reads | The default client is `netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfig())`: metadata, link-local, multicast, broadcast, and Azure VIP targets are blocked, DNS results are pinned to the vetted IP, redirects are not followed, and environment proxies are ignored. Every discovery, JWKS, token, and userinfo read is capped at `oidcMaxBody` (256 KiB) with `io.LimitReader` plus an explicit length check. | `internal/auth.TestOIDCDiscoveryOversizedBody`; `internal/netutil` egress suite; `internal/config.TestLoadHubConfigOIDCDefaults` |
 | JWKS singleflight coalescing and rate-limited `kid`-miss rotation | `discInflight` and `keysInflight` channels coalesce concurrent discovery/JWKS fetches; a successful set is cached for `oidcJWKSTTL` (1 hour); an unknown `kid` triggers at most one forced refresh per `oidcJWKSMinRefresh` (30 seconds), so forged tokens cannot hammer the IdP into a DoS. | `internal/auth.TestOIDCKeyRotation`, `TestOIDCConcurrentKidMissCoalesces` |
@@ -288,8 +288,10 @@ party without a new dependency: discovery, JWKS parsing, JWT verification, and
 claim validation use `crypto/rsa`, `crypto/ecdsa`, `crypto/ed25519`,
 `crypto/sha256`/`sha512`, `crypto/fips140`, `crypto/subtle`, and the existing
 `internal/netutil` package. `go.mod` is unchanged, so the agent and server
-dependency surface does not grow. Under `GODEBUG=fips140=only`, `EdDSA` headers
-and Ed25519 JWKs are rejected at verification and key parsing, and the shared
+dependency surface does not grow. Under `GODEBUG=fips140=only`, a conservative
+Vulnfrog project policy rejects `EdDSA` headers and Ed25519 JWKs at verification
+and key parsing, restricting strict-mode OIDC to RSA and ECDSA (the Go
+Cryptographic Module v1.0.0 / CMVP #5247 itself includes EdDSA), and the shared
 `netutil.ClientTLSConfig()` keeps IdP TLS on the PQC/FIPS curve set.
 
 **Discovery and egress.** The issuer URL must be HTTPS unless it is loopback or
@@ -305,8 +307,10 @@ one JWKS refresh per 30 seconds, preventing an attacker from using bogus tokens
 to exhaust the IdP or the server.
 
 **Token and session verification.** The `alg` allowlist is
-`RS256/384/512`, `PS256/384/512`, `ES256/384/512`, and `EdDSA` (the latter only
-outside strict FIPS mode); `alg=none` and HMAC algorithms are rejected. The
+`RS256/384/512`, `PS256/384/512`, `ES256/384/512`, and `EdDSA` (the latter
+rejected in strict `GODEBUG=fips140=only` mode by conservative Vulnfrog project
+policy, even though the Go Cryptographic Module v1.0.0 / CMVP #5247 includes
+EdDSA); `alg=none` and HMAC algorithms are rejected. The
 verifier checks exact `iss`, `aud` membership with `azp` for multi-audience
 tokens, mandatory `exp`, `nbf`/`iat` within 60 seconds of skew, a constant-time
 `nonce`, a strict JSON boolean `email_verified`, and a `userinfo` `sub` that
@@ -353,10 +357,11 @@ and the SQLite schema remains free of raw audit tables.
 | `internal/api/ratelimit.go` | Replaces the ad-hoc pairing limiter with a universal tiered token-bucket limiter. | Five tiers, bounded bucket map, trusted-proxy-aware client IP, standard headers. |
 | `internal/api/body.go` | Shared gzip/JSON body limits (`readMaybeGzipJSON`), scheme parsing (`requestScheme`), and post-ingest fan-out (`afterFindingsPersisted`). | Used by snapshot/log/runtime ingest and install/root URL generation. |
 
-### Binary sizes (`linux/amd64`, unified FIPS build)
+### Binary sizes (`linux/amd64`, unified `GOFIPS140=v1.0.0` build)
 
 Built with the `Makefile` `build-linux` flags: `CGO_ENABLED=0`,
-`GOFIPS140=v1.0.0`, `-trimpath -buildvcs=false -ldflags "-s -w"`.
+`GOFIPS140=v1.0.0` (CMVP-validated Go Cryptographic Module v1.0.0, Certificate
+#5247), `-trimpath -buildvcs=false -ldflags "-s -w"`.
 
 | Artifact | v0.9.0 baseline | v0.10.0 measured | Delta |
 | --- | ---: | ---: | ---: |
@@ -454,8 +459,9 @@ Graph (`internal/analyzer/graph.go`), server-side advisory refresh, stale-librar
 collector, and default alert severity add nothing to `go.mod` and no CGo. The
 OSV, CISA KEV, and EPSS HTTP clients all use `netutil.ClientTLSConfig()`, so
 advisory egress enforces the same FIPS 140-3 TLS 1.2+ / hybrid ML-KEM PQC curve
-set and bounded HTTP timeouts as the rest of the server. `CGO_ENABLED=0 GOFIPS140=v1.0.0` and
-`GODEBUG=fips140=only` remain green, and the `cmd/agent` dependency-isolation gate
+set and bounded HTTP timeouts as the rest of the server. `CGO_ENABLED=0 GOFIPS140=v1.0.0`
+(default `GODEBUG=fips140=on`) and `GODEBUG=fips140=only` remain green, and the
+`cmd/agent` dependency-isolation gate
 is unchanged. CISA KEV refresh sends `If-None-Match` and treats `304 Not
 Modified` as no change, so repeated refreshes do not re-download or re-parse an
 unchanged feed.
@@ -628,8 +634,9 @@ Regression coverage: `internal/auth.TestOIDCRoleHelpers`,
 
 ### Finding 12 — Strict FIPS 140-3 HMAC secret minimum length
 
-Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`) panics when an HMAC key is
-shorter than 112 bits (14 bytes). Vulnfrog enforces a centralized 16-byte
+Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`, a strict assessment/CI testing
+mode per Go's `crypto/fips140` documentation) panics when an HMAC key is shorter
+than 112 bits (14 bytes). Vulnfrog enforces a centralized 16-byte
 (128-bit) minimum, with 32+ bytes recommended, through
 `secret.MinHMACSecretBytes` and `secret.ValidateHMACSecret` /
 `ValidateOptionalHMACSecret`. The rule covers `server.session_secret` (non-demo
@@ -906,7 +913,7 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 12. v0.16.0 Deep Lightweight Scale delta
 
-- No new `go.mod` dependencies. The pure-Go FIPS 140-3 build (`CGO_ENABLED=0 GOFIPS140=v1.0.0`) and runtime (`GODEBUG=fips140=only`) are unchanged. The interface remains at 37 MCP tools and five `vulnfrog doctor` checks.
+- No new `go.mod` dependencies. The pure-Go `GOFIPS140=v1.0.0` build (CMVP-validated Go Cryptographic Module v1.0.0, Certificate #5247; default `GODEBUG=fips140=on`) and strict runtime test mode (`GODEBUG=fips140=only`) are unchanged. The interface remains at 37 MCP tools and five `vulnfrog doctor` checks.
 - SQLite migration 15 adds only compact host snapshot summary columns, `findings.severity_rank` and indexes. It creates no `security_logs`, `runtime_events`, `audit_logs` or `raw_logs` tables.
 - SQL applies `Categories` before `LIMIT` using the same RBAC boundaries as `auth.HostDetailProjection`. The application retains its post-filter for defense in depth.
 - The eBPF `openat` allowlist includes configured canary prefixes dynamically. If custom prefixes exceed capacity, filtering falls back to broader collection rather than dropping configured traps. Self-exclusion skips only the agent’s own TGID.

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 type hubRequest struct {
@@ -1306,6 +1307,85 @@ func TestReadPasswordPrompt(t *testing.T) {
 				t.Fatalf("prompt output = %q, want %q", out.String(), "Password: ")
 			}
 		})
+	}
+}
+
+func TestVersionJSONReportsFIPS(t *testing.T) {
+	h := newCLI(t)
+	code, out, errOut := h.run("version", "--json")
+	requireCode(t, code, 0)
+	if errOut != "" {
+		t.Fatalf("version --json stderr: %s", errOut)
+	}
+	var got struct {
+		FIPSBuild         bool   `json:"fips_build"`
+		FIPSEnabled       bool   `json:"fips_enabled"`
+		FIPSEnforced      bool   `json:"fips_enforced"`
+		FIPSModuleVersion string `json:"fips_module_version"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("decode version json: %v\n%s", err, out)
+	}
+	if got.FIPSBuild != version.IsFIPS() {
+		t.Errorf("fips_build = %t, want %t", got.FIPSBuild, version.IsFIPS())
+	}
+	if got.FIPSEnabled != version.FIPSEnabled() {
+		t.Errorf("fips_enabled = %t, want %t", got.FIPSEnabled, version.FIPSEnabled())
+	}
+	if got.FIPSEnforced != version.FIPSEnforced() {
+		t.Errorf("fips_enforced = %t, want %t", got.FIPSEnforced, version.FIPSEnforced())
+	}
+	if got.FIPSModuleVersion != version.FIPSModuleVersion() {
+		t.Errorf("fips_module_version = %q, want %q", got.FIPSModuleVersion, version.FIPSModuleVersion())
+	}
+}
+
+func TestHealthResponseFIPSStatusLabel(t *testing.T) {
+	tru, fal := true, false
+	cases := []struct {
+		name      string
+		health    HealthResponse
+		wantOn    bool
+		wantLabel string
+	}{
+		{
+			name:      "legacy build flag only",
+			health:    HealthResponse{FIPSBuild: true},
+			wantOn:    true,
+			wantLabel: "enabled",
+		},
+		{
+			name:      "runtime disabled despite build",
+			health:    HealthResponse{FIPSBuild: true, FIPSEnabled: &fal},
+			wantOn:    false,
+			wantLabel: "disabled",
+		},
+		{
+			name:      "runtime disabled with module",
+			health:    HealthResponse{FIPSBuild: true, FIPSEnabled: &fal, FIPSModuleVersion: "v1.0.0"},
+			wantOn:    false,
+			wantLabel: "disabled (module v1.0.0)",
+		},
+		{
+			name:      "enabled with module",
+			health:    HealthResponse{FIPSBuild: true, FIPSEnabled: &tru, FIPSEnforced: &fal, FIPSModuleVersion: "v1.0.0"},
+			wantOn:    true,
+			wantLabel: "enabled (module v1.0.0)",
+		},
+		{
+			name:      "strict enforced with module",
+			health:    HealthResponse{FIPSBuild: true, FIPSEnabled: &tru, FIPSEnforced: &tru, FIPSModuleVersion: "v1.0.0"},
+			wantOn:    true,
+			wantLabel: "enabled (enforced, module v1.0.0)",
+		},
+	}
+	for _, tc := range cases {
+		if got := tc.health.fipsEffectiveEnabled(); got != tc.wantOn {
+			t.Errorf("%s: fipsEffectiveEnabled() = %t, want %t", tc.name, got, tc.wantOn)
+		}
+		if got := tc.health.fipsStatusLabel(); got != tc.wantLabel {
+			t.Errorf("%s: fipsStatusLabel() = %q, want %q", tc.name, got, tc.wantLabel)
+		}
 	}
 }
 
