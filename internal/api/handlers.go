@@ -1098,7 +1098,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			if entry == "" {
 				continue
 			}
-			key := strings.ToLower(entry)
+			key := allowlistDedupKey(entry)
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -1270,4 +1270,22 @@ func validSeverity(value models.Severity) bool {
 		return true
 	}
 	return false
+}
+
+func allowlistDedupKey(entry string) string {
+	scope, pattern := "", entry
+	if idx := strings.IndexByte(entry, ':'); idx > 0 {
+		prefix := entry[:idx]
+		if !strings.ContainsAny(prefix, "/ \t\r\n") && strings.HasPrefix(strings.ToLower(prefix), "runtime-") {
+			scope = strings.ToLower(prefix)
+			pattern = strings.TrimSpace(entry[idx+1:])
+		}
+	}
+	if strings.HasPrefix(pattern, "/") && (strings.Contains(pattern, " -") || strings.Contains(pattern, "\t-")) {
+		if scope != "" {
+			return scope + ":" + pattern
+		}
+		return pattern
+	}
+	return strings.ToLower(entry)
 }

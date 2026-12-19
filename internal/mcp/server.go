@@ -3237,7 +3237,7 @@ func normalizeAllowlist(entries []string) []string {
 		if entry == "" {
 			continue
 		}
-		key := strings.ToLower(entry)
+		key := allowlistDedupKey(entry)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -3245,6 +3245,24 @@ func normalizeAllowlist(entries []string) []string {
 		out = append(out, entry)
 	}
 	return out
+}
+
+func allowlistDedupKey(entry string) string {
+	scope, pattern := "", entry
+	if idx := strings.IndexByte(entry, ':'); idx > 0 {
+		prefix := entry[:idx]
+		if !strings.ContainsAny(prefix, "/ \t\r\n") && strings.HasPrefix(strings.ToLower(prefix), "runtime-") {
+			scope = strings.ToLower(prefix)
+			pattern = strings.TrimSpace(entry[idx+1:])
+		}
+	}
+	if strings.HasPrefix(pattern, "/") && (strings.Contains(pattern, " -") || strings.Contains(pattern, "\t-")) {
+		if scope != "" {
+			return scope + ":" + pattern
+		}
+		return pattern
+	}
+	return strings.ToLower(entry)
 }
 
 func configSchema(description string) map[string]any {

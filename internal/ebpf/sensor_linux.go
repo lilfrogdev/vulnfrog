@@ -174,6 +174,7 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 
 	var rec ringbuf.Record
 	procBuf := make([]byte, 4096)
+	selfPID := uint32(os.Getpid())
 	for {
 		err := reader.ReadInto(&rec)
 		if err != nil {
@@ -207,29 +208,22 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			continue
 		}
 		enrichFromProcWithBuf(s.opts.ProcRoot, &evt, procBuf)
-		if _, _, canaryMatched := evaluateCanaryAccessNormalized(&evt, s.opts.CanaryPaths); canaryMatched {
+		switch classifySensorEvent(&evt, selfPID, s.opts.CanaryPaths) {
+		case sensorActionAlert:
 			RedactRuntimeEvent(&evt)
 			s.Enqueue(evt)
-			continue
-		}
-		_, matched := EvaluateEvent(&evt)
-		if matched {
-			RedactRuntimeEvent(&evt)
-			s.Enqueue(evt)
-			continue
-		}
-		if IsBehavioralCandidate(&evt) {
+		case sensorActionBehavioral:
 			if s.allowBehavioralBurst() {
 				RedactRuntimeEvent(&evt)
 				s.Enqueue(evt)
 			} else {
 				s.eventsDropped.Add(1)
 			}
-			continue
-		}
-		if evt.Kind == models.RuntimeKindExec && s.allowBaseline() {
-			RedactRuntimeEvent(&evt)
-			s.Enqueue(evt)
+		case sensorActionBaseline:
+			if s.allowBaseline() {
+				RedactRuntimeEvent(&evt)
+				s.Enqueue(evt)
+			}
 		}
 	}
 }

@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -51,10 +52,11 @@ type BehavioralAlert struct {
 }
 
 type windowEntry struct {
-	at    time.Time
-	uid   uint32
-	kind  string
-	label string
+	at     time.Time
+	uid    uint32
+	kind   string
+	label  string
+	target string
 }
 
 type stageVisit struct {
@@ -99,6 +101,28 @@ var exploitLoopBinaries = map[string]struct{}{
 	"nc": {}, "ncat": {}, "socat": {}, "bash": {}, "sh": {},
 }
 
+var routineRootReconProbes = map[string]struct{}{
+	"env": {}, "find": {}, "id": {}, "ps": {}, "ss": {}, "uname": {},
+}
+
+var agentCollectorBinaries = map[string]struct{}{
+	"ps": {}, "ss": {}, "uname": {}, "systemctl": {}, "ufw": {},
+	"iptables": {}, "ip6tables": {}, "nft": {}, "dpkg-query": {},
+	"rpm": {}, "apk": {}, "docker": {}, "openssl": {},
+}
+
+func isAgentCollectorChild(evt *models.RuntimeEvent, selfPID uint32) bool {
+	if selfPID == 0 || evt == nil || evt.PPID != selfPID || evt.Kind != models.RuntimeKindExec {
+		return false
+	}
+	name := baseName(evt.Exe)
+	if name == "" {
+		name = baseName(evt.Comm)
+	}
+	_, ok := agentCollectorBinaries[name]
+	return ok
+}
+
 // IsBehavioralCandidate reports whether evt is a recon probe or exploit-loop tool.
 func IsBehavioralCandidate(evt *models.RuntimeEvent) bool {
 	if evt == nil {
@@ -107,12 +131,45 @@ func IsBehavioralCandidate(evt *models.RuntimeEvent) bool {
 	return reconProbeName(evt) != "" || exploitToolName(evt) != ""
 }
 
+type sensorEventAction int
+
+const (
+	sensorActionDrop sensorEventAction = iota
+	sensorActionAlert
+	sensorActionBehavioral
+	sensorActionBaseline
+)
+
+func classifySensorEvent(evt *models.RuntimeEvent, selfPID uint32, canaries []string) sensorEventAction {
+	if evt == nil {
+		return sensorActionDrop
+	}
+	if _, _, ok := evaluateCanaryAccessNormalized(evt, canaries); ok {
+		return sensorActionAlert
+	}
+	if _, ok := EvaluateEvent(evt); ok {
+		return sensorActionAlert
+	}
+	if isAgentCollectorChild(evt, selfPID) {
+		return sensorActionDrop
+	}
+	if IsBehavioralCandidate(evt) {
+		return sensorActionBehavioral
+	}
+	if evt.Kind == models.RuntimeKindExec {
+		return sensorActionBaseline
+	}
+	return sensorActionDrop
+}
+
 // ObserveRuntime feeds a runtime event into the per-host sliding windows.
 func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent, allowlist []string, canaryPaths []string, now time.Time) []BehavioralAlert {
 	if e == nil {
 		return nil
 	}
-	allowlisted := MatchesAllowlist(&evt, allowlist)
+	unscopedPatterns, scopedPatterns := partitionAllowlist(allowlist)
+	m := newAllowlistMatcher(&evt)
+	allowlisted := m.matchesPatterns(unscopedPatterns)
 	ts := resolveEventTime(evt, now)
 
 	h := e.lockHost(hostID, ts)
@@ -147,7 +204,7 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 	}
 
 	if !allowlisted {
-		if probe := reconProbeName(&evt); probe != "" {
+		if probe := reconProbeName(&evt); probe != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticReconBurst]) {
 			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindRecon, label: probe})
 			distinct, count := h.reconStats(ts, evt.UID)
 			if distinct != nil {
@@ -171,8 +228,8 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 			}
 		}
 
-		if tool := exploitToolName(&evt); tool != "" {
-			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindExploit, label: tool})
+		if tool := exploitToolName(&evt); tool != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticExploitLoop]) {
+			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindExploit, label: tool, target: benignLocalScriptTarget(&evt, tool)})
 			count, tools := h.exploitStats(ts, evt.UID)
 			if tools != nil {
 				match := ruleCatalog[RuleAgenticExploitLoop]
@@ -199,7 +256,7 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 			stages = append(stages, stageVisit{stage: stage, detail: stageDetail(&evt)})
 		}
 		if evt.RuleID == "" {
-			if v := newEvalView(&evt); v.isOffensiveTooling() {
+			if v := newEvalView(&evt); v.isOffensiveTooling() && !m.matchesPatterns(scopedPatterns[RuleOffensiveTooling]) {
 				stages = append(stages, stageVisit{stage: StageOffensiveTool, detail: stageDetail(&evt)})
 			}
 		}
@@ -421,6 +478,17 @@ func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) 
 	if len(distinct) < reconProbeThreshold {
 		return nil, count
 	}
+	if uid == 0 {
+		nonRoutine := 0
+		for name := range distinct {
+			if _, ok := routineRootReconProbes[name]; !ok {
+				nonRoutine++
+			}
+		}
+		if nonRoutine < 2 {
+			return nil, count
+		}
+	}
 	names := make([]string, 0, len(distinct))
 	for name := range distinct {
 		names = append(names, name)
@@ -436,6 +504,8 @@ func (h *hostBehavior) exploitStats(anchor time.Time, uid uint32) (int, []string
 	start := anchor.Add(-exploitWindow)
 	tools := make(map[string]struct{})
 	count := 0
+	uniformTarget := ""
+	mixedTarget := false
 	for i := 0; i < h.count; i++ {
 		e := h.events[(h.head+i)%len(h.events)]
 		if e.kind != eventKindExploit || e.uid != uid {
@@ -446,8 +516,20 @@ func (h *hostBehavior) exploitStats(anchor time.Time, uid uint32) (int, []string
 		}
 		count++
 		tools[e.label] = struct{}{}
+		if e.target == "" {
+			mixedTarget = true
+			continue
+		}
+		if uniformTarget == "" {
+			uniformTarget = e.target
+		} else if uniformTarget != e.target {
+			mixedTarget = true
+		}
 	}
 	if count < exploitEventThreshold {
+		return count, nil
+	}
+	if !mixedTarget && uniformTarget != "" {
 		return count, nil
 	}
 	names := make([]string, 0, len(tools))
@@ -579,12 +661,393 @@ func exploitToolName(evt *models.RuntimeEvent) string {
 	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec && evt.Kind != models.RuntimeKindNetConnect {
 		return ""
 	}
+	if isTrustedRootMaintenanceExec(evt) {
+		return ""
+	}
 	for _, name := range binaryNames(evt) {
 		if _, ok := exploitLoopBinaries[name]; ok {
 			return name
 		}
 	}
 	return ""
+}
+
+var maintenanceScriptPrefixes = []string{
+	"/usr/lib/update-notifier/",
+	"/usr/lib/needrestart/",
+	"/usr/lib/apt/",
+	"/usr/share/unattended-upgrades/",
+	"/usr/lib/ubuntu-advantage/",
+}
+
+func isTrustedMaintenanceScript(raw string) bool {
+	if raw == "" || !strings.HasPrefix(raw, "/") || raw != path.Clean(raw) {
+		return false
+	}
+	for _, prefix := range maintenanceScriptPrefixes {
+		if strings.HasPrefix(raw, prefix) && len(raw) > len(prefix) {
+			return true
+		}
+	}
+	switch raw {
+	case "/usr/sbin/needrestart", "/usr/bin/unattended-upgrade":
+		return true
+	}
+	return false
+}
+
+func isMaintenanceInterpreterName(name string) bool {
+	return isRootMaintenanceInterpreter(name)
+}
+
+func isMaintenanceShellName(name string) bool {
+	return name == "sh" || name == "dash" || name == "bash"
+}
+
+func isSafeMaintenanceArg(arg string) bool {
+	if arg == "" {
+		return false
+	}
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '-', '_', '.', '/', ':', '=', '+', ',':
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeMaintenanceArgStrict(arg string) bool {
+	return isSafeMaintenanceArg(arg) && !strings.Contains(arg, "..") && !strings.ContainsAny(arg, ">|&")
+}
+
+func isTrustedMaintenanceScriptToken(s string) bool {
+	return isTrustedMaintenanceScript(s) && isSafeMaintenanceArg(s) && !strings.Contains(s, "..")
+}
+
+func isTrustedMaintenanceShellCommand(raw string) bool {
+	cmd := strings.TrimSpace(raw)
+	if cmd == "" {
+		return false
+	}
+	tokens := strings.Fields(cmd)
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok == "&&" || tok == "||" || tok == "2>/dev/null" {
+			continue
+		}
+		if strings.ContainsAny(tok, "`$;|&<>(){}[]*?\"'\\") {
+			return false
+		}
+	}
+	if len(tokens) >= 2 && tokens[len(tokens)-2] == "||" && tokens[len(tokens)-1] == "true" {
+		tokens = tokens[:len(tokens)-2]
+	}
+	if len(tokens) > 0 && tokens[len(tokens)-1] == "2>/dev/null" {
+		tokens = tokens[:len(tokens)-1]
+	}
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok == "||" || tok == "2>/dev/null" {
+			return false
+		}
+	}
+	if tokens[0] == "test" {
+		if len(tokens) < 5 || tokens[1] != "-x" || tokens[3] != "&&" {
+			return false
+		}
+		script := tokens[2]
+		if !isTrustedMaintenanceScriptToken(script) || tokens[4] != script {
+			return false
+		}
+		return validRootMaintenanceScriptArgs(script, tokens[5:])
+	}
+	script := tokens[0]
+	if !isTrustedMaintenanceScriptToken(script) {
+		return false
+	}
+	return validRootMaintenanceScriptArgs(script, tokens[1:])
+}
+
+func isTrustedMaintenanceInterpreterArgs(identity, interp string, rest []string) bool {
+	i := 0
+	for i < len(rest) && strings.HasPrefix(rest[i], "-") {
+		if !isInterpreterLeadingFlag(interp, rest[i]) {
+			return false
+		}
+		i++
+	}
+	if i >= len(rest) {
+		return false
+	}
+	script := rest[i]
+	i++
+	if script == "/usr/share/debconf/frontend" {
+		if !rootMaintenanceCorroborated(identity, interp, script) {
+			return false
+		}
+		if i >= len(rest) {
+			return false
+		}
+		target := rest[i]
+		if !isTrustedMaintenanceScriptToken(target) {
+			return false
+		}
+		i++
+		script = target
+	} else if !isTrustedMaintenanceScriptToken(script) {
+		return false
+	} else if !rootMaintenanceCorroborated(identity, interp, script) {
+		return false
+	}
+	return validRootMaintenanceScriptArgs(script, rest[i:])
+}
+
+func isTrustedMaintenanceShellArgs(rest []string) bool {
+	if len(rest) == 0 || rest[0] != "-c" {
+		return false
+	}
+	i := 1
+	if i < len(rest) && rest[i] == "--" {
+		i++
+	}
+	if i >= len(rest) {
+		return false
+	}
+	return isTrustedMaintenanceShellCommand(strings.Join(rest[i:], " "))
+}
+
+func isTrustedRootMaintenanceExec(evt *models.RuntimeEvent) bool {
+	if evt == nil || evt.UID != 0 {
+		return false
+	}
+	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+		return false
+	}
+	rawArgs := evt.Args
+	if rawArgs == "" || isTruncatedOrControlArgs(rawArgs) {
+		return false
+	}
+	if strings.ContainsAny(rawArgs, "'\"\\;`$<(){}*?[]") || strings.Contains(rawArgs, "..") {
+		return false
+	}
+	args := strings.TrimSpace(rawArgs)
+	if args == "" {
+		return false
+	}
+	processName := ""
+	if exe := strings.TrimSpace(evt.Exe); exe != "" {
+		exe = strings.TrimSuffix(exe, " (deleted)")
+		if !trustedBinaryPath(exe) {
+			return false
+		}
+		processName = baseName(exe)
+	} else {
+		processName = baseName(evt.Comm)
+	}
+	isShell := isMaintenanceShellName(processName)
+	isInterp := isMaintenanceInterpreterName(processName)
+	if !isShell && !isInterp {
+		return false
+	}
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return false
+	}
+	firstBase := baseName(fields[0])
+	if isMaintenanceInterpreterName(firstBase) {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return false
+		}
+		if !isInterp {
+			return false
+		}
+		return isTrustedMaintenanceInterpreterArgs(processName, firstBase, fields[1:])
+	}
+	if isMaintenanceShellName(firstBase) {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return false
+		}
+		if !isShell {
+			return false
+		}
+		return isTrustedMaintenanceShellArgs(fields[1:])
+	}
+	if isInterp {
+		return isTrustedMaintenanceInterpreterArgs(processName, processName, fields)
+	}
+	if isShell {
+		return isTrustedMaintenanceShellArgs(fields)
+	}
+	return false
+}
+
+var benignLocalScriptMarkers = []string{
+	"http://", "https://", "://", "/dev/tcp/", "/dev/udp/", "/dev/shm/",
+	"/etc/shadow", "/etc/gshadow", "base64", "stratum+",
+	";", "|", "&", "`", "$(", "<", ">", "*", "?", "..",
+}
+
+var benignLocalScriptVolatilePrefixes = []string{
+	"/tmp/", "/var/tmp/", "/dev/shm/", "/memfd:", "/run/", "/proc/", "/dev/",
+}
+
+func benignScriptFlagAllowed(tool, flag string) bool {
+	switch tool {
+	case "python", "python3":
+		switch flag {
+		case "-u", "-B", "-O", "-OO", "-E", "-I", "-s", "-S":
+			return true
+		}
+	case "perl":
+		switch flag {
+		case "-w", "-T", "--":
+			return true
+		}
+	case "php":
+		return flag == "-n"
+	}
+	return false
+}
+
+func benignLocalScriptPathSafe(lower string) bool {
+	for _, prefix := range benignLocalScriptVolatilePrefixes {
+		if strings.Contains(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func benignLocalScriptTokenSafe(tok string) bool {
+	lower := strings.ToLower(tok)
+	if !benignLocalScriptPathSafe(lower) {
+		return false
+	}
+	if _, val, ok := strings.Cut(tok, "="); ok && val != "" {
+		if !benignLocalScriptPathSafe(strings.ToLower(val)) {
+			return false
+		}
+	}
+	for _, marker := range benignLocalScriptMarkers {
+		if strings.Contains(lower, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+func isInterpreterExecFlag(flag string) bool {
+	switch flag {
+	case "-c", "-e", "-E", "-m", "-r", "--command", "--eval":
+		return true
+	}
+	return false
+}
+
+func benignScriptExtensionMatches(script, tool string) bool {
+	lower := strings.ToLower(script)
+	switch tool {
+	case "python", "python3":
+		return strings.HasSuffix(lower, ".py")
+	case "perl":
+		return strings.HasSuffix(lower, ".pl")
+	case "php":
+		return strings.HasSuffix(lower, ".php")
+	case "sh", "bash":
+		return strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".bash")
+	}
+	return false
+}
+
+func benignLocalScriptTarget(evt *models.RuntimeEvent, tool string) string {
+	if evt == nil || tool == "" {
+		return ""
+	}
+	switch tool {
+	case "python", "python3", "perl", "php", "bash", "sh":
+	default:
+		return ""
+	}
+	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec {
+		return ""
+	}
+	rawArgs := evt.Args
+	if isTruncatedOrControlArgs(rawArgs) {
+		return ""
+	}
+	args := strings.TrimSpace(rawArgs)
+	if args == "" {
+		return ""
+	}
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return ""
+	}
+	i := 0
+	switch {
+	case scriptArgv0Matches(fields[0], tool):
+		i = 1
+	case evt.Exe != "" && fields[0] == strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)"):
+		i = 1
+	default:
+		if !strings.HasPrefix(fields[0], "/") ||
+			fields[0] != path.Clean(fields[0]) ||
+			!benignScriptExtensionMatches(fields[0], tool) ||
+			(len(fields) > 1 && isInterpreterExecFlag(fields[1])) {
+			return ""
+		}
+		i = 0
+	}
+	for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+		if !benignScriptFlagAllowed(tool, fields[i]) {
+			return ""
+		}
+		i++
+	}
+	if i >= len(fields) {
+		return ""
+	}
+	script := fields[i]
+	i++
+	if !strings.HasPrefix(script, "/") || script != path.Clean(script) || script == "/" {
+		return ""
+	}
+	if evt.UID == 0 && (script == "/usr/share/debconf/frontend" || isTrustedMaintenanceScriptToken(script)) {
+		return ""
+	}
+	if !benignLocalScriptTokenSafe(script) {
+		return ""
+	}
+	for _, arg := range fields[i:] {
+		if !benignLocalScriptTokenSafe(arg) {
+			return ""
+		}
+	}
+	return tool + ":" + script
+}
+
+func scriptArgv0Matches(raw, tool string) bool {
+	base := baseName(raw)
+	if base == tool {
+		return true
+	}
+	switch tool {
+	case "python3":
+		return isExactOrVersioned(base, "python3")
+	case "perl":
+		return isPerl5Versioned(base)
+	}
+	return false
 }
 
 func stageForRule(ruleID string) (string, bool) {

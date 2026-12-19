@@ -2,7 +2,6 @@ package ebpf
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"path"
 	"path/filepath"
@@ -205,69 +204,298 @@ func EvaluateEvent(evt *models.RuntimeEvent) (DetectionMatch, bool) {
 	return DetectionMatch{}, false
 }
 
-// MatchesAllowlist reports whether evt matches any non-empty allowlist entry.
+// MatchesAllowlist reports whether evt matches any unscoped allowlist entry.
 func MatchesAllowlist(evt *models.RuntimeEvent, allowlist []string) bool {
 	if evt == nil || len(allowlist) == 0 {
 		return false
 	}
-	comm := strings.ToLower(strings.TrimSpace(evt.Comm))
-	exe := strings.ToLower(strings.TrimSpace(evt.Exe))
-	filePath := strings.ToLower(strings.TrimSpace(evt.FilePath))
-	destIP := strings.ToLower(strings.TrimSpace(evt.DestIP))
-	execKind := evt.Kind == "" || evt.Kind == models.RuntimeKindExec
-	var firstArg string
-	if fields := strings.Fields(strings.ToLower(evt.Args)); len(fields) > 0 {
-		firstArg = fields[0]
+	return newAllowlistMatcher(evt).matchesUnscoped(allowlist)
+}
+
+// MatchesAllowlistForRule reports whether any entry matches evt and is unscoped or scoped to ruleID.
+func MatchesAllowlistForRule(evt *models.RuntimeEvent, ruleID string, allowlist []string) bool {
+	if evt == nil || len(allowlist) == 0 {
+		return false
 	}
-	for _, pattern := range allowlist {
-		pattern = strings.ToLower(strings.TrimSpace(pattern))
-		if pattern == "" {
+	m := newAllowlistMatcher(evt)
+	ruleID = strings.ToLower(strings.TrimSpace(ruleID))
+	for _, raw := range allowlist {
+		scope, matcher := parseAllowlistEntry(raw)
+		if matcher == "" {
 			continue
 		}
-		if strings.HasPrefix(pattern, "/") {
-			if strings.HasPrefix(exe, pattern) || strings.HasPrefix(filePath, pattern) {
-				return true
-			}
-			if execKind && firstArg != "" && strings.HasPrefix(firstArg, pattern) {
-				return true
-			}
+		if scope != "" && (ruleID == "" || scope != ruleID) {
 			continue
 		}
-		if isIPPattern(pattern) {
-			if destIP == "" {
-				continue
-			}
-			if destIP == pattern {
-				return true
-			}
-			if evt.DestPort != 0 && fmt.Sprintf("%s:%d", destIP, evt.DestPort) == pattern {
-				return true
-			}
-			continue
-		}
-		if comm != "" && comm == pattern {
+		if m.matchPattern(matcher) {
 			return true
-		}
-		if exe != "" {
-			base := strings.ToLower(filepath.Base(strings.TrimSuffix(exe, " (deleted)")))
-			if base == pattern {
-				return true
-			}
 		}
 	}
 	return false
 }
 
-func isIPPattern(pattern string) bool {
-	if _, err := netip.ParseAddr(pattern); err == nil {
-		return true
+func parseAllowlistEntry(raw string) (ruleScope, matcher string) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return "", ""
 	}
-	if host, _, err := net.SplitHostPort(pattern); err == nil {
-		if _, err := netip.ParseAddr(host); err == nil {
+	if idx := strings.IndexByte(entry, ':'); idx > 0 {
+		prefix := entry[:idx]
+		if !strings.ContainsAny(prefix, "/ \t\r\n") {
+			lower := strings.ToLower(prefix)
+			if _, ok := ruleCatalog[lower]; ok {
+				if lower == RuleCanaryAccess || lower == RuleAgenticAttackChain {
+					return "", ""
+				}
+				rest := strings.TrimSpace(entry[idx+1:])
+				if rest == "" {
+					return "", ""
+				}
+				return lower, rest
+			}
+		}
+	}
+	return "", entry
+}
+
+func partitionAllowlist(allowlist []string) (unscoped []string, scoped map[string][]string) {
+	for _, raw := range allowlist {
+		scope, matcher := parseAllowlistEntry(raw)
+		if matcher == "" {
+			continue
+		}
+		if scope == "" {
+			unscoped = append(unscoped, matcher)
+			continue
+		}
+		if scoped == nil {
+			scoped = make(map[string][]string)
+		}
+		scoped[scope] = append(scoped[scope], matcher)
+	}
+	return unscoped, scoped
+}
+
+type allowlistMatcher struct {
+	evt         *models.RuntimeEvent
+	initialized bool
+	comm        string
+	exe         string
+	filePath    string
+	execKind    bool
+	destAddr    string
+	destValid   bool
+	firstArg    string
+	firstArgSet bool
+	rawArgs     []string
+	rawArgsSet  bool
+	rawArgsOK   bool
+	rawExe      string
+	rawExeSet   bool
+	rawExeOK    bool
+	rawExeKnown bool
+}
+
+func newAllowlistMatcher(evt *models.RuntimeEvent) *allowlistMatcher {
+	return &allowlistMatcher{evt: evt}
+}
+
+func (m *allowlistMatcher) init() {
+	if m.initialized {
+		return
+	}
+	m.initialized = true
+	m.comm = strings.ToLower(strings.TrimSpace(m.evt.Comm))
+	m.exe = strings.ToLower(strings.TrimSpace(m.evt.Exe))
+	m.filePath = strings.ToLower(strings.TrimSpace(m.evt.FilePath))
+	m.execKind = m.evt.Kind == "" || m.evt.Kind == models.RuntimeKindExec
+	if addr, err := netip.ParseAddr(strings.TrimSpace(m.evt.DestIP)); err == nil {
+		m.destAddr = addr.Unmap().String()
+		m.destValid = true
+	}
+}
+
+func (m *allowlistMatcher) rawArgumentFields() ([]string, bool) {
+	if !m.rawArgsSet {
+		m.rawArgsSet = true
+		raw := m.evt.Args
+		if isTruncatedOrControlArgs(raw) {
+			m.rawArgsOK = false
+			return nil, false
+		}
+		m.rawArgsOK = true
+		m.rawArgs = strings.Fields(strings.TrimSpace(raw))
+	}
+	return m.rawArgs, m.rawArgsOK
+}
+
+func (m *allowlistMatcher) rawExecutable() (string, bool) {
+	if !m.rawExeSet {
+		m.rawExeSet = true
+		trimmed := strings.TrimSpace(m.evt.Exe)
+		if trimmed == "" {
+			return "", false
+		}
+		m.rawExeKnown = true
+		exe := strings.TrimSuffix(trimmed, " (deleted)")
+		if exe != "" && exe == path.Clean(exe) {
+			m.rawExe = exe
+			m.rawExeOK = true
+		}
+	}
+	return m.rawExe, m.rawExeOK
+}
+
+func (m *allowlistMatcher) matchesPatterns(patterns []string) bool {
+	if m == nil || m.evt == nil {
+		return false
+	}
+	for _, pattern := range patterns {
+		if m.matchPattern(pattern) {
 			return true
 		}
 	}
 	return false
+}
+
+func (m *allowlistMatcher) matchesUnscoped(allowlist []string) bool {
+	for _, raw := range allowlist {
+		scope, matcher := parseAllowlistEntry(raw)
+		if scope != "" || matcher == "" {
+			continue
+		}
+		if m.matchPattern(matcher) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *allowlistMatcher) matchesScoped(ruleID string, allowlist []string) bool {
+	ruleID = strings.ToLower(strings.TrimSpace(ruleID))
+	if ruleID == "" {
+		return false
+	}
+	for _, raw := range allowlist {
+		scope, matcher := parseAllowlistEntry(raw)
+		if scope == "" || matcher == "" || scope != ruleID {
+			continue
+		}
+		if m.matchPattern(matcher) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *allowlistMatcher) matchPattern(rawMatcher string) bool {
+	if m == nil || m.evt == nil {
+		return false
+	}
+	pattern := strings.TrimSpace(rawMatcher)
+	if pattern == "" {
+		return false
+	}
+	m.init()
+	if strings.HasPrefix(pattern, "/") {
+		if idx := allowlistPathArgsSeparator(pattern); idx >= 0 {
+			return m.matchPathWithArgs(pattern[:idx], strings.Fields(pattern[idx:]))
+		}
+		return m.matchPathPrefix(strings.ToLower(pattern))
+	}
+	if patAddr, err := netip.ParseAddr(pattern); err == nil {
+		return m.destValid && m.destAddr == patAddr.Unmap().String()
+	}
+	if patAP, err := netip.ParseAddrPort(pattern); err == nil {
+		return m.destValid && m.evt.DestPort != 0 && m.destAddr == patAP.Addr().Unmap().String() && m.evt.DestPort == patAP.Port()
+	}
+	lower := strings.ToLower(pattern)
+	if m.comm != "" && m.comm == lower {
+		return true
+	}
+	if m.exe != "" {
+		base := strings.ToLower(filepath.Base(strings.TrimSuffix(m.exe, " (deleted)")))
+		if base == lower {
+			return true
+		}
+	}
+	return false
+}
+
+func allowlistPathArgsSeparator(pattern string) int {
+	best := -1
+	for _, sep := range []string{" -", "\t-"} {
+		if idx := strings.Index(pattern, sep); idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+		}
+	}
+	return best
+}
+
+func (m *allowlistMatcher) matchPathPrefix(pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if strings.HasPrefix(m.exe, pattern) || strings.HasPrefix(m.filePath, pattern) {
+		return true
+	}
+	if m.execKind {
+		if !m.firstArgSet {
+			m.firstArgSet = true
+			fields := strings.Fields(strings.ToLower(strings.TrimSpace(m.evt.Args)))
+			if len(fields) > 0 {
+				m.firstArg = fields[0]
+			}
+		}
+		if m.firstArg != "" && strings.HasPrefix(m.firstArg, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *allowlistMatcher) matchPathWithArgs(pathPrefix string, wantArgs []string) bool {
+	if pathPrefix == "" || len(wantArgs) == 0 || !m.execKind {
+		return false
+	}
+	argsFields, ok := m.rawArgumentFields()
+	if !ok {
+		return false
+	}
+	exe, exeOK := m.rawExecutable()
+	if m.rawExeKnown {
+		if !exeOK || !strings.HasPrefix(exe, pathPrefix) {
+			return false
+		}
+	} else {
+		if len(argsFields) == 0 {
+			return false
+		}
+		arg0 := argsFields[0]
+		if arg0 != path.Clean(arg0) || !strings.HasPrefix(arg0, pathPrefix) {
+			return false
+		}
+	}
+	tail := argsFields
+	if len(tail) > 0 {
+		first := tail[0]
+		strip := strings.HasPrefix(first, pathPrefix)
+		if m.rawExeKnown && (first == exe || filepath.Base(first) == filepath.Base(exe)) {
+			strip = true
+		}
+		if strip {
+			tail = tail[1:]
+		}
+	}
+	if len(tail) != len(wantArgs) {
+		return false
+	}
+	for i := range wantArgs {
+		if tail[i] != wantArgs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // EvaluateEventWithAllowlist suppresses detections matched by allowlist.
@@ -275,14 +503,46 @@ func EvaluateEventWithAllowlist(evt *models.RuntimeEvent, allowlist []string) (D
 	if evt == nil {
 		return DetectionMatch{}, false
 	}
-	if MatchesAllowlist(evt, allowlist) {
+	m := newAllowlistMatcher(evt)
+	if len(allowlist) > 0 && m.matchesUnscoped(allowlist) {
 		evt.RuleID = ""
 		evt.RuleTitle = ""
 		evt.MITRETechnique = ""
 		evt.Severity = models.SeverityInfo
 		return DetectionMatch{}, false
 	}
-	return EvaluateEvent(evt)
+	suppressed := false
+	var skip func(string) bool
+	if len(allowlist) > 0 {
+		skip = func(ruleID string) bool {
+			if m.matchesScoped(ruleID, allowlist) {
+				suppressed = true
+				return true
+			}
+			return false
+		}
+	}
+	match, ok := evaluateWithSkip(evt, skip)
+	if !ok {
+		if suppressed {
+			evt.RuleID = ""
+			evt.RuleTitle = ""
+			evt.MITRETechnique = ""
+			evt.Severity = models.SeverityInfo
+		} else if evt.Severity == "" {
+			evt.Severity = models.SeverityInfo
+		}
+		return DetectionMatch{}, false
+	}
+	evt.RuleID = match.RuleID
+	evt.RuleTitle = match.Title
+	evt.MITRETechnique = match.MITRETechnique
+	if suppressed {
+		evt.Severity = match.Severity
+	} else if evt.Severity == "" || models.SeverityRank(match.Severity) > models.SeverityRank(evt.Severity) {
+		evt.Severity = match.Severity
+	}
+	return match, true
 }
 
 // EvaluateAndRedactEvent evaluates raw arguments first, then scrubs secrets from the event in place.
@@ -345,30 +605,32 @@ func (v *evalView) tokens() []string {
 }
 
 func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
+	return evaluateWithSkip(evt, nil)
+}
+
+func evaluateWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) (DetectionMatch, bool) {
 	v := newEvalView(evt)
-	if v.isReverseShell() {
-		return ruleCatalog[RuleReverseShell], true
+	rules := []struct {
+		id string
+		fn func() bool
+	}{
+		{RuleReverseShell, v.isReverseShell},
+		{RuleContainerEscape, v.isContainerEscape},
+		{RuleMemfdExec, v.isMemfdExec},
+		{RuleOffensiveTooling, v.isOffensiveTooling},
+		{RuleCryptoMiner, v.isCryptoMiner},
+		{RuleCredentialAccess, v.isCredentialAccess},
+		{RuleUnexpectedPrivEsc, v.isUnexpectedPrivEsc},
+		{RuleSuspiciousOutbound, v.isSuspiciousOutbound},
 	}
-	if v.isContainerEscape() {
-		return ruleCatalog[RuleContainerEscape], true
-	}
-	if v.isMemfdExec() {
-		return ruleCatalog[RuleMemfdExec], true
-	}
-	if v.isOffensiveTooling() {
-		return ruleCatalog[RuleOffensiveTooling], true
-	}
-	if v.isCryptoMiner() {
-		return ruleCatalog[RuleCryptoMiner], true
-	}
-	if v.isCredentialAccess() {
-		return ruleCatalog[RuleCredentialAccess], true
-	}
-	if v.isUnexpectedPrivEsc() {
-		return ruleCatalog[RuleUnexpectedPrivEsc], true
-	}
-	if v.isSuspiciousOutbound() {
-		return ruleCatalog[RuleSuspiciousOutbound], true
+	for _, rule := range rules {
+		if !rule.fn() {
+			continue
+		}
+		if skip != nil && skip(rule.id) {
+			continue
+		}
+		return ruleCatalog[rule.id], true
 	}
 	return DetectionMatch{}, false
 }
@@ -458,6 +720,9 @@ func (v *evalView) isCredentialAccess() bool {
 	if v.hasAnyBinary(credentialTrustedBinaries) {
 		return false
 	}
+	if v.isTrustedRootMaintenanceShadowRead() {
+		return false
+	}
 	hay := v.fileHay()
 	if strings.Contains(hay, "/etc/shadow") || strings.Contains(hay, "/etc/gshadow") ||
 		strings.Contains(hay, "/etc/security/opasswd") {
@@ -470,6 +735,324 @@ func (v *evalView) isCredentialAccess() bool {
 		}
 	}
 	return false
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isExactOrVersioned(name, base string) bool {
+	if name == base {
+		return true
+	}
+	return isVersionedAfter(name, base, 1)
+}
+
+func isVersionedAfter(name, base string, maxParts int) bool {
+	if !strings.HasPrefix(name, base+".") {
+		return false
+	}
+	parts := strings.Split(name[len(base)+1:], ".")
+	if len(parts) == 0 || len(parts) > maxParts {
+		return false
+	}
+	for _, part := range parts {
+		if !isDigits(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPerl5Versioned(name string) bool {
+	return isVersionedAfter(name, "perl5", 2)
+}
+
+func isPython3Name(name string) bool {
+	return isExactOrVersioned(name, "python3")
+}
+
+func isPerlInterpreterName(name string) bool {
+	return name == "perl" || isPerl5Versioned(name)
+}
+
+func isPythonInterpreterName(name string) bool {
+	return name == "python" || isPython3Name(name)
+}
+
+func isRootMaintenanceInterpreter(name string) bool {
+	return isPerlInterpreterName(name) || isPythonInterpreterName(name)
+}
+
+func isRootMaintenanceBinary(name string) bool {
+	return isRootMaintenanceInterpreter(name) || name == "needrestart" || name == "unattended-upgrade"
+}
+
+func isPerlCompatibleIdentity(name string) bool {
+	return isPerlInterpreterName(name) || name == "frontend" || name == "needrestart"
+}
+
+func isPythonCompatibleIdentity(name string) bool {
+	return isPythonInterpreterName(name) || name == "unattended-upgr" || name == "unattended-upgrade"
+}
+
+func rootMaintenanceScriptFamily(script string) string {
+	switch script {
+	case "/usr/sbin/needrestart", "/usr/share/debconf/frontend":
+		return "perl"
+	case "/usr/bin/unattended-upgrade", "/usr/share/unattended-upgrades/unattended-upgrade-shutdown":
+		return "python"
+	}
+	switch {
+	case strings.HasPrefix(script, "/usr/lib/needrestart/"):
+		return "perl"
+	case strings.HasPrefix(script, "/usr/lib/update-notifier/"):
+		return "python"
+	}
+	return ""
+}
+
+func rootMaintenanceCorroborated(identity, interp, script string) bool {
+	family := rootMaintenanceScriptFamily(script)
+	switch family {
+	case "perl":
+		if !isPerlCompatibleIdentity(identity) {
+			return false
+		}
+		return interp == "" || isPerlInterpreterName(interp)
+	case "python":
+		if !isPythonCompatibleIdentity(identity) {
+			return false
+		}
+		return interp == "" || isPythonInterpreterName(interp)
+	}
+	if isPerlInterpreterName(interp) {
+		return isPerlCompatibleIdentity(identity)
+	}
+	if isPythonInterpreterName(interp) {
+		return isPythonCompatibleIdentity(identity)
+	}
+	return isRootMaintenanceInterpreter(identity)
+}
+
+func isInterpreterLeadingFlag(interp, flag string) bool {
+	if isPerlInterpreterName(interp) {
+		switch flag {
+		case "-w", "-T", "--":
+			return true
+		}
+		return false
+	}
+	if isPythonInterpreterName(interp) {
+		switch flag {
+		case "-u", "-B", "-s", "-S", "-E", "-I", "--":
+			return true
+		}
+	}
+	return false
+}
+
+func validNeedrestartArgs(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-q", "-v", "-b", "-p", "-k", "-l", "-n":
+		case "-m":
+			if i+1 >= len(args) {
+				return false
+			}
+			switch args[i+1] {
+			case "e", "a", "u", "i", "l":
+			default:
+				return false
+			}
+			i++
+		case "-r":
+			if i+1 >= len(args) {
+				return false
+			}
+			switch args[i+1] {
+			case "i", "a", "l":
+			default:
+				return false
+			}
+			i++
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var unattendedUpgradeAllowedFlags = map[string]struct{}{
+	"-d": {}, "--debug": {}, "-v": {}, "--verbose": {}, "--dry-run": {},
+	"--download-only": {}, "--minimal-upgrade-steps": {}, "--no-minimal-upgrade-steps": {},
+	"--wait-for-signal": {}, "--stop-only": {},
+}
+
+func validUnattendedUpgradeArgs(args []string) bool {
+	for _, arg := range args {
+		if _, ok := unattendedUpgradeAllowedFlags[arg]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+var genericMaintenanceScriptFlags = map[string]struct{}{
+	"--force": {}, "--quiet": {}, "--verbose": {}, "--debug": {}, "--dry-run": {},
+}
+
+func validGenericMaintenanceScriptArgs(args []string) bool {
+	for _, arg := range args {
+		if _, ok := genericMaintenanceScriptFlags[arg]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validRootMaintenanceScriptArgs(script string, args []string) bool {
+	switch script {
+	case "/usr/sbin/needrestart", "/usr/lib/needrestart/apt-pinvoke":
+		return validNeedrestartArgs(args)
+	case "/usr/bin/unattended-upgrade", "/usr/share/unattended-upgrades/unattended-upgrade-shutdown":
+		return validUnattendedUpgradeArgs(args)
+	case "/usr/lib/update-notifier/update-motd-updates-available":
+		return len(args) == 0 || (len(args) == 1 && args[0] == "--force")
+	}
+	switch {
+	case strings.HasPrefix(script, "/usr/lib/update-notifier/"),
+		strings.HasPrefix(script, "/usr/lib/needrestart/"),
+		strings.HasPrefix(script, "/usr/lib/apt/"),
+		strings.HasPrefix(script, "/usr/lib/ubuntu-advantage/"):
+		return validGenericMaintenanceScriptArgs(args)
+	}
+	return false
+}
+
+func isRootMaintenanceDirectScript(raw string) bool {
+	if raw == "" || raw != path.Clean(raw) {
+		return false
+	}
+	switch raw {
+	case "/usr/sbin/needrestart", "/usr/bin/unattended-upgrade", "/usr/share/unattended-upgrades/unattended-upgrade-shutdown":
+		return true
+	}
+	return false
+}
+
+func isRootNeedrestartLibScript(raw string) bool {
+	if raw == "" || raw != path.Clean(raw) || !isSafeMaintenanceArg(raw) {
+		return false
+	}
+	const prefix = "/usr/lib/needrestart/"
+	return strings.HasPrefix(raw, prefix) && len(raw) > len(prefix)
+}
+
+func (v *evalView) rootMaintenanceIdentity() (string, bool) {
+	if v.exe != "" {
+		exe := strings.TrimSuffix(v.exe, " (deleted)")
+		if !trustedBinaryPath(exe) {
+			return "", false
+		}
+		name := baseName(exe)
+		if !isRootMaintenanceBinary(name) {
+			return "", false
+		}
+		return name, true
+	}
+	name := v.baseComm
+	if !isRootMaintenanceBinary(name) && name != "frontend" && name != "unattended-upgr" {
+		return "", false
+	}
+	return name, true
+}
+
+func (v *evalView) isTrustedRootMaintenanceShadowRead() bool {
+	if v.evt.UID != 0 {
+		return false
+	}
+	if v.evt.Kind != models.RuntimeKindFileOpen && !(v.evt.Kind == "" && v.filePath != "") {
+		return false
+	}
+	switch cleanCanaryPath(v.filePath) {
+	case "/etc/shadow", "/etc/gshadow":
+	default:
+		return false
+	}
+	rawArgs := v.evt.Args
+	if isTruncatedOrControlArgs(rawArgs) || strings.ContainsAny(rawArgs, ";|&`$<>") || strings.Contains(rawArgs, "..") {
+		return false
+	}
+	lowerArgs := strings.ToLower(v.args)
+	for _, marker := range []string{"/etc/shadow", "/etc/gshadow", "/etc/security/opasswd", "/root/.ssh/id_"} {
+		if strings.Contains(lowerArgs, marker) {
+			return false
+		}
+	}
+	identity, ok := v.rootMaintenanceIdentity()
+	if !ok {
+		return false
+	}
+	fields := v.arguments()
+	if len(fields) == 0 {
+		return false
+	}
+	i := 0
+	argvInterp := ""
+	if interp := baseName(fields[0]); isRootMaintenanceInterpreter(interp) {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return false
+		}
+		argvInterp = interp
+		i++
+		for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+			if !isInterpreterLeadingFlag(interp, fields[i]) {
+				return false
+			}
+			i++
+		}
+	} else if strings.HasPrefix(fields[0], "-") {
+		return false
+	}
+	if i >= len(fields) {
+		return false
+	}
+	script := fields[i]
+	if script != path.Clean(script) {
+		return false
+	}
+	rest := fields[i+1:]
+	if script == "/usr/share/debconf/frontend" {
+		if !rootMaintenanceCorroborated(identity, argvInterp, script) {
+			return false
+		}
+		if len(rest) == 0 {
+			return false
+		}
+		target := rest[0]
+		if target != path.Clean(target) {
+			return false
+		}
+		if !isRootMaintenanceDirectScript(target) && !isRootNeedrestartLibScript(target) {
+			return false
+		}
+		script = target
+		rest = rest[1:]
+	} else if !isRootMaintenanceDirectScript(script) {
+		return false
+	} else if !rootMaintenanceCorroborated(identity, argvInterp, script) {
+		return false
+	}
+	return validRootMaintenanceScriptArgs(script, rest)
 }
 
 func (v *evalView) isUnexpectedPrivEsc() bool {
@@ -627,6 +1210,10 @@ func ValidateCanaryPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
+func isTruncatedOrControlArgs(raw string) bool {
+	return len(raw) >= maxProcCmdlineBytes || strings.HasSuffix(raw, truncatedCmdlineMarker) || hasControlChar(raw)
+}
+
 func hasControlChar(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] == 0x7f {
@@ -768,6 +1355,9 @@ func (v *evalView) hasAnyBinary(set map[string]struct{}) bool {
 }
 
 func trustedBinaryPath(exe string) bool {
+	if exe == "" || exe != path.Clean(exe) {
+		return false
+	}
 	if exe == "/usr/local/bin/vulnfrog-agent" {
 		return true
 	}

@@ -327,3 +327,314 @@ table ip6 filter {
 		t.Fatalf("effectiveDefaultAllow = false for ipv4-only drop + open ipv6, want true")
 	}
 }
+
+func TestTailscaleMixedSocketOwners(t *testing.T) {
+	tailscaledSocket := models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true}
+	ncSocket := models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Process: "nc", Public: true}
+	cases := []struct {
+		name  string
+		ports []models.ListeningSocket
+	}{
+		{name: "tailscaled first", ports: []models.ListeningSocket{tailscaledSocket, ncSocket}},
+		{name: "nc first", ports: []models.ListeningSocket{ncSocket, tailscaledSocket}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := models.SnapshotFacts{
+				Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+				Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+				Ports:     tc.ports,
+			}
+			snap := models.Snapshot{ID: "snap_ts_mixed", WorkspaceID: "ws_1", Facts: facts}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			findings := ruleFindings(result.Findings, RuleExposurePublicPort)
+			if len(findings) != 1 {
+				t.Fatalf("expected one public port finding, got %v", ruleIDs(result.Findings))
+			}
+			assertSeverity(t, findings[0], models.SeverityMedium)
+			if findings[0].Port != 41641 || findings[0].Service != "nc" {
+				t.Fatalf("finding = %+v, want nc on udp/41641", findings[0])
+			}
+		})
+	}
+
+	emptySocket := models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true}
+	emptyV6Socket := models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true}
+	facts := models.SnapshotFacts{
+		Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+		Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		Ports:     []models.ListeningSocket{emptySocket, emptyV6Socket},
+	}
+	snap := models.Snapshot{ID: "snap_ts_empty", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	if findings := ruleFindings(result.Findings, RuleExposurePublicPort); len(findings) != 0 {
+		t.Fatalf("unexpected public port findings: %v", ruleIDs(result.Findings))
+	}
+}
+
+func TestTailscaleUDP41641Exposure(t *testing.T) {
+	tailscaleHostFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+			Processes: []models.ProcessInfo{
+				{Comm: "tailscaled"},
+			},
+			Services: []models.ServiceInfo{
+				{Unit: "tailscaled.service", Process: "tailscaled"},
+			},
+		}
+	}
+	cases := []struct {
+		name        string
+		facts       models.SnapshotFacts
+		socket      models.ListeningSocket
+		wantFinding bool
+	}{
+		{
+			name:   "tailscaled owned udp 41641 is mesh traffic",
+			facts:  models.SnapshotFacts{Host: models.HostMetadata{Hostname: "vps"}},
+			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+		},
+		{
+			name:   "empty process with tailscaled process on host",
+			facts:  tailscaleHostFacts(),
+			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+		},
+		{
+			name: "empty process with tailscaled service unit only",
+			facts: models.SnapshotFacts{
+				Host:     models.HostMetadata{Hostname: "vps"},
+				Services: []models.ServiceInfo{{Unit: "tailscaled.service"}},
+			},
+			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+		},
+		{
+			name: "empty process with tailscale cgnat ip alone does not suppress",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"100.100.1.20"}},
+			},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
+		},
+		{
+			name: "empty process with tailscale ipv6 prefix",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"fd7a:115c:a1e0::42"}},
+			},
+			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+		},
+		{
+			name: "empty process with tailscale0 firewall rule alone does not suppress",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps"},
+				Firewall: models.FirewallPosture{
+					Backend:        "ufw",
+					Active:         true,
+					DefaultInbound: "allow",
+					Rules: []models.FirewallRule{
+						{Action: "allow", Direction: "in", Protocol: "udp", Port: "41641", From: "tailscale0"},
+					},
+				},
+			},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
+		},
+		{
+			name: "empty process with cgnat ip and tailscale0 firewall rule",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.5"}},
+				Firewall: models.FirewallPosture{
+					Backend:        "ufw",
+					Active:         true,
+					DefaultInbound: "allow",
+					Rules: []models.FirewallRule{
+						{Action: "allow", Direction: "in", Protocol: "udp", Port: "41641", From: "tailscale0"},
+					},
+				},
+			},
+			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+		},
+		{
+			name: "cgnat ip with near-miss interface token does not suppress",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.5"}},
+				Firewall: models.FirewallPosture{
+					Backend:        "ufw",
+					Active:         true,
+					DefaultInbound: "allow",
+					Rules: []models.FirewallRule{
+						{Action: "allow", Direction: "in", Protocol: "udp", Port: "41641", From: "nottailscale0"},
+						{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", Raw: "allow in on eth0 # tailscale0"},
+					},
+				},
+			},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "container-owned udp 41641 still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", ContainerName: "ts", Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "empty process with non-zero pid still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, PID: 4242, Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "tailscaled on non-41641 udp port still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 5555, Process: "tailscaled", Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "empty process without tailscale still exposes",
+			facts:       models.SnapshotFacts{Host: models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10"}}},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "other process on tailscale host still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "nc", Public: true},
+			wantFinding: true,
+		},
+		{
+			name:        "tcp 41641 still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+			wantFinding: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := tc.facts
+			facts.Ports = []models.ListeningSocket{tc.socket}
+			snap := models.Snapshot{ID: "snap_ts", WorkspaceID: "ws_1", Facts: facts}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			findings := ruleFindings(result.Findings, RuleExposurePublicPort)
+			if tc.wantFinding {
+				if len(findings) != 1 {
+					t.Fatalf("expected one public port finding, got %v", ruleIDs(result.Findings))
+				}
+				assertSeverity(t, findings[0], models.SeverityMedium)
+				if findings[0].Port != tc.socket.Port {
+					t.Fatalf("finding port = %d, want %d", findings[0].Port, tc.socket.Port)
+				}
+			} else if len(findings) != 0 {
+				t.Fatalf("unexpected public port finding: %v", ruleIDs(result.Findings))
+			}
+		})
+	}
+}
+
+func TestTailscaleDockerPublishedUDP41641Exposes(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+		Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		Ports: []models.ListeningSocket{
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+		},
+		Docker: models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{
+				{
+					ID:         "abc123",
+					Name:       "ts-relay",
+					Image:      "tailscale/tailscale",
+					State:      "running",
+					Privileged: true,
+					Ports: []models.DockerPortBinding{
+						{HostIP: "0.0.0.0", HostPort: 41641, ContainerPort: 41641, Protocol: "udp"},
+					},
+				},
+			},
+		},
+	}
+	snap := models.Snapshot{ID: "snap_ts_docker", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	toxic := ruleFindings(result.Findings, RuleToxicPublicDocker)
+	if len(toxic) != 1 {
+		t.Fatalf("expected toxic public docker finding, got %v", ruleIDs(result.Findings))
+	}
+	assertSeverity(t, toxic[0], models.SeverityCritical)
+	public := ruleFindings(result.Findings, RuleExposurePublicPort)
+	if len(public) != 1 {
+		t.Fatalf("expected public port finding for docker-published udp/41641, got %v", ruleIDs(result.Findings))
+	}
+	assertSeverity(t, public[0], models.SeverityMedium)
+	for _, entry := range result.AttackSurface {
+		if entry.Port == 41641 && entry.Process == "tailscaled" {
+			t.Fatalf("docker-published udp/41641 relabeled as tailscaled: %+v", entry)
+		}
+	}
+}
+
+func TestTailscaleHostRequiresAuthoritativeActiveDaemon(t *testing.T) {
+	cases := []struct {
+		name  string
+		facts models.SnapshotFacts
+	}{
+		{
+			name: "inactive tailscaled service",
+			facts: models.SnapshotFacts{
+				Host:     models.HostMetadata{Hostname: "vps"},
+				Services: []models.ServiceInfo{{Unit: "tailscaled.service", Process: "tailscaled", ActiveState: "inactive"}},
+			},
+		},
+		{
+			name: "cli process tailscale",
+			facts: models.SnapshotFacts{
+				Host:      models.HostMetadata{Hostname: "vps"},
+				Processes: []models.ProcessInfo{{Comm: "tailscale"}},
+			},
+		},
+		{
+			name: "non-authoritative processes collector",
+			facts: models.SnapshotFacts{
+				Host:             models.HostMetadata{Hostname: "vps"},
+				Processes:        []models.ProcessInfo{{Comm: "tailscaled"}},
+				CollectorReports: map[string]models.CollectorReport{"processes": {Status: models.CollectorStatusUnavailable}},
+			},
+		},
+		{
+			name: "non-authoritative services collector",
+			facts: models.SnapshotFacts{
+				Host:             models.HostMetadata{Hostname: "vps"},
+				Services:         []models.ServiceInfo{{Unit: "tailscaled.service", Process: "tailscaled", ActiveState: "active"}},
+				CollectorReports: map[string]models.CollectorReport{"services": {Status: models.CollectorStatusUnavailable}},
+			},
+		},
+		{
+			name: "iptables comment containing tailscale0",
+			facts: models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.5"}},
+				Firewall: models.FirewallPosture{
+					Backend:        "iptables",
+					Active:         true,
+					DefaultInbound: "allow",
+					Rules: []models.FirewallRule{
+						{Action: "accept", Direction: "in", Protocol: "udp", Port: "41641", Raw: `-A INPUT -p udp --dport 41641 -m comment --comment "tailscale0" -j ACCEPT`},
+					},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := tc.facts
+			facts.Ports = []models.ListeningSocket{
+				{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			}
+			snap := models.Snapshot{ID: "snap_ts_detail", WorkspaceID: "ws_1", Facts: facts}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			findings := ruleFindings(result.Findings, RuleExposurePublicPort)
+			if len(findings) != 1 {
+				t.Fatalf("expected public port finding, got %v", ruleIDs(result.Findings))
+			}
+			assertSeverity(t, findings[0], models.SeverityMedium)
+		})
+	}
+}

@@ -232,6 +232,219 @@ func TestParseProcNet(t *testing.T) {
 	}
 }
 
+func TestParseProcNetInodeEnrichment(t *testing.T) {
+	root := t.TempDir()
+	pidDir := filepath.Join(root, "4321")
+	if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("tailscaled\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[98765]", filepath.Join(pidDir, "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+
+	udp := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:A2A9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 98765 2
+`
+	sockets, inodes := parseProcNetWithInodes(udp, "udp", false)
+	if len(sockets) != 1 || len(inodes) != 1 || inodes[0] != "98765" {
+		t.Fatalf("sockets=%+v inodes=%v", sockets, inodes)
+	}
+	enrichSocketsFromProc(context.Background(), sockets, inodes, root)
+	if sockets[0].Process != "tailscaled" || sockets[0].PID != 4321 || sockets[0].Port != 41641 {
+		t.Fatalf("enriched socket = %+v, want tailscaled/4321 on 41641", sockets[0])
+	}
+}
+
+func TestEnrichSocketsFromProcNumericOrderAndCanceledContext(t *testing.T) {
+	root := t.TempDir()
+	for _, pid := range []string{"10", "2"} {
+		pidDir := filepath.Join(root, pid)
+		if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		comm := "proc" + pid
+		if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[98765]", filepath.Join(pidDir, "fd", "10")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[98765]", filepath.Join(pidDir, "fd", "2")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:[54321]", filepath.Join(pidDir, "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sockets := []models.ListeningSocket{{Protocol: "udp"}, {Protocol: "udp"}}
+	inodes := []string{"98765", "54321"}
+	enrichSocketsFromProc(context.Background(), sockets, inodes, root)
+	if sockets[0].Process != "proc2" || sockets[0].PID != 2 {
+		t.Errorf("socket 0 = %+v, want lowest numeric PID 2", sockets[0])
+	}
+	if sockets[1].Process != "proc2" || sockets[1].PID != 2 {
+		t.Errorf("socket 1 = %+v, want proc2/2 via numeric fd lookup", sockets[1])
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := []models.ListeningSocket{{Protocol: "udp"}}
+	enrichSocketsFromProc(ctx, canceled, []string{"98765"}, root)
+	if canceled[0].Process != "" || canceled[0].PID != 0 {
+		t.Errorf("canceled enrich = %+v, want unchanged", canceled[0])
+	}
+}
+
+func TestParseSSOutputPreservesDistinctOwnersSameBinding(t *testing.T) {
+	tailscaled := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*    users:(("tailscaled",pid=100,fd=3))`
+	nc := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*    users:(("nc",pid=200,fd=4))`
+	for _, lines := range [][]string{{tailscaled, nc}, {nc, tailscaled}} {
+		got := ParseSSOutput(strings.Join(lines, "\n"))
+		if len(got) != 2 {
+			t.Fatalf("got %d sockets, want 2: %+v", len(got), got)
+		}
+		owners := map[string]int{}
+		for _, socket := range got {
+			owners[socket.Process] = socket.PID
+		}
+		if owners["tailscaled"] != 100 || owners["nc"] != 200 {
+			t.Fatalf("owners = %v, want tailscaled=100 and nc=200", owners)
+		}
+	}
+}
+
+func TestProcNetEnrichDedupePreservesDistinctOwnersSameBinding(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		pid   int
+		comm  string
+		fd    string
+		inode string
+	}{
+		{100, "tailscaled", "3", "11111"},
+		{200, "nc", "4", "22222"},
+	} {
+		dir := filepath.Join(root, fmt.Sprintf("%d", tc.pid))
+		if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "comm"), []byte(tc.comm+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:["+tc.inode+"]", filepath.Join(dir, "fd", tc.fd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	row := func(inode string) string {
+		return "   0: 00000000:A2A9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 " + inode + " 2\n"
+	}
+	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	for _, lines := range [][]string{{row("11111"), row("22222")}, {row("22222"), row("11111")}} {
+		sockets, inodes := parseProcNetWithInodes(header+strings.Join(lines, ""), "udp", false)
+		enrichSocketsFromProc(context.Background(), sockets, inodes, root)
+		got := dedupeSockets(sockets)
+		if len(got) != 2 {
+			t.Fatalf("got %d sockets, want 2: %+v", len(got), got)
+		}
+		owners := map[string]int{}
+		for _, socket := range got {
+			owners[socket.Process] = socket.PID
+		}
+		if owners["tailscaled"] != 100 || owners["nc"] != 200 {
+			t.Fatalf("owners = %v, want tailscaled=100 and nc=200", owners)
+		}
+	}
+}
+
+func TestEnrichSocketsFromProcFindsLowNumericFDUnderCap(t *testing.T) {
+	root := t.TempDir()
+	pidDir := filepath.Join(root, "4321")
+	fdDir := filepath.Join(pidDir, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("tailscaled\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[98765]", filepath.Join(fdDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	for fd := 1000; fd < 1300; fd++ {
+		if err := os.WriteFile(filepath.Join(fdDir, fmt.Sprintf("%d", fd)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	udp := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:A2A9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 98765 2
+`
+	sockets, inodes := parseProcNetWithInodes(udp, "udp", false)
+	enrichSocketsFromProc(context.Background(), sockets, inodes, root)
+	if sockets[0].Process != "tailscaled" || sockets[0].PID != 4321 {
+		t.Fatalf("enriched socket = %+v, want tailscaled/4321", sockets[0])
+	}
+}
+
+func TestCorrelateSocketsWithProcessesPreservesExistingAttribution(t *testing.T) {
+	procs := []models.ProcessInfo{{PID: 200, Comm: "tailscaled"}}
+	services := []models.ServiceInfo{{Unit: "tailscaled.service", PID: 999}}
+	sockets := []models.ListeningSocket{
+		{Protocol: "udp", Port: 41641, PID: 999},
+		{Protocol: "udp", Port: 41641, ContainerID: "abc", ContainerName: "tailscale"},
+	}
+	got := CorrelateSocketsWithProcesses(sockets, procs, services)
+	if got[0].Process != "" || got[0].PID != 999 {
+		t.Errorf("existing PID overwritten: %+v", got[0])
+	}
+	if got[1].Process != "" || got[1].PID != 0 || got[1].ContainerID != "abc" || got[1].ContainerName != "tailscale" {
+		t.Errorf("docker attribution overwritten: %+v", got[1])
+	}
+}
+
+func TestCorrelateSocketsWithProcesses(t *testing.T) {
+	procs := []models.ProcessInfo{
+		{PID: 300, Comm: "tailscaled"},
+		{PID: 200, Comm: "tailscaled"},
+		{PID: 400, Comm: "wireguard-go"},
+	}
+	services := []models.ServiceInfo{{Unit: "tailscaled.service", PID: 999}}
+
+	sockets := []models.ListeningSocket{
+		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 51820, Public: true},
+	}
+	got := CorrelateSocketsWithProcesses(sockets, procs, services)
+	if s := findSocket(t, got, "udp", "0.0.0.0", 41641); s.Process != "tailscaled" || s.PID != 200 {
+		t.Errorf("41641 attribution = %+v, want tailscaled/200 (lowest PID)", s)
+	}
+	if s := findSocket(t, got, "udp", "0.0.0.0", 51820); s.Process != "wireguard-go" || s.PID != 400 {
+		t.Errorf("51820 attribution = %+v, want wireguard-go/400", s)
+	}
+
+	serviceOnly := CorrelateSocketsWithProcesses(
+		[]models.ListeningSocket{{Protocol: "udp", Port: 41641}},
+		nil,
+		services,
+	)
+	if serviceOnly[0].Process != "tailscaled" || serviceOnly[0].PID != 999 {
+		t.Errorf("service attribution = %+v, want tailscaled/999", serviceOnly[0])
+	}
+
+	absent := CorrelateSocketsWithProcesses(
+		[]models.ListeningSocket{{Protocol: "udp", Port: 41641}},
+		[]models.ProcessInfo{{PID: 10, Comm: "sshd"}},
+		[]models.ServiceInfo{{Unit: "ssh.service"}},
+	)
+	if absent[0].Process != "" || absent[0].PID != 0 {
+		t.Errorf("absent tailscale attributed=%+v, want empty", absent[0])
+	}
+}
+
 func TestCorrelateSocketsWithDocker(t *testing.T) {
 	sockets := []models.ListeningSocket{
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
@@ -1167,8 +1380,9 @@ func TestCollectAllRecordsCollectorReports(t *testing.T) {
 		if status == nil {
 			t.Fatalf("missing legacy collector status for %q", name)
 		}
-		if status.OK != report.Authoritative {
-			t.Errorf("%s: legacy OK = %v, report authoritative = %v", name, status.OK, report.Authoritative)
+		wantOK := report.Authoritative || report.Status == models.CollectorStatusUnsupported || report.Status == models.CollectorStatusSkipped
+		if status.OK != wantOK {
+			t.Errorf("%s: legacy OK = %v, want %v (status=%q authoritative=%v)", name, status.OK, wantOK, report.Status, report.Authoritative)
 		}
 	}
 

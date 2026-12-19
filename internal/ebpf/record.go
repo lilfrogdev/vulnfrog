@@ -29,6 +29,9 @@ const (
 
 	AFInet  uint16 = 2
 	AFInet6 uint16 = 10
+
+	maxProcCmdlineBytes    = 2048
+	truncatedCmdlineMarker = " [truncated]"
 )
 
 type RingRecord struct {
@@ -138,8 +141,15 @@ func enrichFromProcWithBuf(procRoot string, evt *models.RuntimeEvent, buf []byte
 	}
 	base := filepath.Join(procRoot, strconv.FormatUint(uint64(evt.PID), 10))
 	if evt.Args == "" {
-		if raw, err := readLimitedInto(filepath.Join(base, "cmdline"), buf[:min(2048, len(buf))]); err == nil {
+		if raw, err := readLimitedInto(filepath.Join(base, "cmdline"), buf[:min(maxProcCmdlineBytes+1, len(buf))]); err == nil {
+			truncated := len(raw) > maxProcCmdlineBytes
+			if truncated {
+				raw = raw[:maxProcCmdlineBytes-len(truncatedCmdlineMarker)]
+			}
 			args := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+			if truncated {
+				args += truncatedCmdlineMarker
+			}
 			if args != "" {
 				evt.Args = args
 			}

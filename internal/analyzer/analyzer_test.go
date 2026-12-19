@@ -1813,3 +1813,83 @@ func TestAnalyzeWithOptionsSkipFlagsAndParity(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeAttackSurfaceTailscaleLabeling(t *testing.T) {
+	port := models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true}
+	withoutTailscale := models.Snapshot{
+		ID: "snap_no_ts",
+		Facts: models.SnapshotFacts{
+			Host:  models.HostMetadata{Hostname: "vps"},
+			Ports: []models.ListeningSocket{port},
+		},
+	}
+	entries := ComputeAttackSurface(baseHost(), withoutTailscale, nil)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	if entries[0].Process != "" || !strings.Contains(entries[0].Summary, "unknown-service") {
+		t.Fatalf("entry without tailscale = %+v", entries[0])
+	}
+
+	withTailscale := models.Snapshot{
+		ID: "snap_ts",
+		Facts: models.SnapshotFacts{
+			Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.2"}},
+			Ports:     []models.ListeningSocket{port},
+			Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		},
+	}
+	entries = ComputeAttackSurface(baseHost(), withTailscale, nil)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	if entries[0].Process != "tailscaled" || !strings.Contains(entries[0].Summary, "udp/41641 tailscaled") || strings.Contains(entries[0].Summary, "unknown-service") {
+		t.Fatalf("entry with tailscale = %+v", entries[0])
+	}
+
+	cgnatOnly := models.Snapshot{
+		ID: "snap_cgnat_only",
+		Facts: models.SnapshotFacts{
+			Host:  models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.2"}},
+			Ports: []models.ListeningSocket{port},
+		},
+	}
+	entries = ComputeAttackSurface(baseHost(), cgnatOnly, nil)
+	if len(entries) != 1 || entries[0].Process != "" || !strings.Contains(entries[0].Summary, "unknown-service") {
+		t.Fatalf("entry with cgnat only = %+v", entries)
+	}
+}
+
+func TestComputeAttackSurfaceMixedTailscaleOwners(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+		Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		Ports: []models.ListeningSocket{
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+			{Protocol: "udp", BindAddress: "::", Port: 41641, Process: "nc", Public: true},
+		},
+	}
+	snap := models.Snapshot{ID: "snap_ts_surface_mixed", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	if findings := ruleFindings(result.Findings, RuleExposurePublicPort); len(findings) != 1 {
+		t.Fatalf("expected one public port finding, got %v", ruleIDs(result.Findings))
+	}
+	entries := ComputeAttackSurface(baseHost(), snap, result.Findings)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2: %+v", len(entries), entries)
+	}
+	for _, entry := range entries {
+		switch entry.Process {
+		case "tailscaled":
+			if entry.ExposureRisk != models.SeverityInfo || entry.FindingCount != 0 || len(entry.FindingIDs) != 0 {
+				t.Fatalf("tailscaled entry linked findings: %+v", entry)
+			}
+		case "nc":
+			if entry.FindingCount != 1 || len(entry.FindingIDs) != 1 {
+				t.Fatalf("nc entry did not link finding: %+v", entry)
+			}
+		default:
+			t.Fatalf("unexpected entry process: %+v", entry)
+		}
+	}
+}
