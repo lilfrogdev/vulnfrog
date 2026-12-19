@@ -453,7 +453,16 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	sshExposed := sshFound && idx.fwIdx.status(sshSocket) == FirewallStatusExposed
 	passwordAuth := isYes(facts.SSH.PasswordAuthentication)
 
-	for _, socket := range sockets {
+	tailscaleHost := isTailscaleHost(facts)
+	exposurePorts := make([]models.ListeningSocket, 0, len(facts.Ports))
+	for _, socket := range facts.Ports {
+		_, hasContainer := idx.containerForSocket(socket)
+		if isTailscaleSocket(socket, tailscaleHost) && !hasContainer {
+			continue
+		}
+		exposurePorts = append(exposurePorts, socket)
+	}
+	for _, socket := range groupedSockets(exposurePorts) {
 		status := idx.fwIdx.status(socket)
 		if isSensitivePort(socket.Port) {
 			service := sensitiveServiceName(socket.Port)
@@ -913,7 +922,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 
 	toxicDockerSeen := make(map[string]struct{})
-	for _, socket := range sockets {
+	for _, socket := range facts.Ports {
 		if idx.fwIdx.status(socket) != FirewallStatusExposed {
 			continue
 		}

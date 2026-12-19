@@ -255,6 +255,161 @@ func TestCollectStaleLibrariesFromProcMapsPermissionDenied(t *testing.T) {
 			t.Fatalf("entries = %+v, want only PID 100", got)
 		}
 	})
+
+	t.Run("healthy majority with denied minority", func(t *testing.T) {
+		root := t.TempDir()
+		for pid := 100; pid < 105; pid++ {
+			writeStaleLibsProc(t, root, pid, "svc", staleLibsTestMaps)
+		}
+		for pid := 105; pid < 107; pid++ {
+			writeStaleLibsProc(t, root, pid, "denied", staleLibsTestMaps)
+			denyMapsRead(t, root, pid)
+		}
+
+		got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("entries = %+v, want 5 readable processes", got)
+		}
+	})
+
+	t.Run("only empty kernel maps readable", func(t *testing.T) {
+		root := t.TempDir()
+		for pid := 100; pid < 102; pid++ {
+			dir := filepath.Join(root, strconv.Itoa(pid))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "comm"), []byte("kthread\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "maps"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for pid := 102; pid < 104; pid++ {
+			writeStaleLibsProc(t, root, pid, "denied", staleLibsTestMaps)
+			denyMapsRead(t, root, pid)
+		}
+
+		got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+		if got != nil {
+			t.Fatalf("entries = %+v, want nil", got)
+		}
+		if status := statusOf(t, err); status != models.CollectorStatusUnavailable {
+			t.Fatalf("status = %q, want %q", status, models.CollectorStatusUnavailable)
+		}
+	})
+}
+
+func TestCollectStaleLibrariesFromProcKernelMapsDoNotInflateCoverage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permission modes")
+	}
+	root := t.TempDir()
+	for pid := 100; pid < 150; pid++ {
+		writeStaleLibsProc(t, root, pid, "kworker/0:0", "")
+		dir := filepath.Join(root, strconv.Itoa(pid))
+		if err := os.WriteFile(filepath.Join(dir, "maps"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pid := 150; pid < 152; pid++ {
+		writeStaleLibsProc(t, root, pid, "svc", staleLibsTestMaps)
+	}
+	for pid := 152; pid < 155; pid++ {
+		writeStaleLibsProc(t, root, pid, "denied", staleLibsTestMaps)
+		denyMapsRead(t, root, pid)
+	}
+
+	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+	if status := statusOf(t, err); status != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusPartial)
+	}
+	if len(got) != 2 {
+		t.Fatalf("entries = %+v, want 2 readable processes", got)
+	}
+}
+
+func TestCollectStaleLibrariesFromProcNoReadableUserSpaceMaps(t *testing.T) {
+	root := t.TempDir()
+	for pid := 100; pid < 103; pid++ {
+		dir := filepath.Join(root, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "comm"), []byte("kthread\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "maps"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+	if got != nil {
+		t.Fatalf("entries = %+v, want nil", got)
+	}
+	if status := statusOf(t, err); status != models.CollectorStatusUnavailable {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusUnavailable)
+	}
+}
+
+func TestCollectStaleLibrariesFromProcScannerError(t *testing.T) {
+	longLine := strings.Repeat("a", staleLibsMaxLineBytes+1) + "\n"
+
+	root := t.TempDir()
+	writeStaleLibsProc(t, root, 100, "svc", longLine)
+	writeStaleLibsProc(t, root, 101, "svc", staleLibsTestMaps)
+
+	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+	if status := statusOf(t, err); status != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusPartial)
+	}
+	if len(got) != 1 || got[0].PID != 101 {
+		t.Fatalf("entries = %+v, want only PID 101", got)
+	}
+
+	onlyBadRoot := t.TempDir()
+	writeStaleLibsProc(t, onlyBadRoot, 100, "svc", longLine)
+	got, err = collectStaleLibrariesFromProc(context.Background(), onlyBadRoot, 1, nil, nil, nil)
+	if got != nil {
+		t.Fatalf("entries = %+v, want nil", got)
+	}
+	if status := statusOf(t, err); status != models.CollectorStatusUnavailable {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusUnavailable)
+	}
+}
+
+func TestCollectStaleLibrariesFromProcEmptyProcUnavailable(t *testing.T) {
+	root := t.TempDir()
+	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+	if got != nil {
+		t.Fatalf("entries = %+v, want nil", got)
+	}
+	if status := statusOf(t, err); status != models.CollectorStatusUnavailable {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusUnavailable)
+	}
+}
+
+func TestCollectStaleLibrariesFromProcOversizedMapsPartial(t *testing.T) {
+	root := t.TempDir()
+	line := "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/libfiller.so.1\n"
+	var maps strings.Builder
+	for maps.Len() <= staleLibsMaxMapsBytes {
+		maps.WriteString(line)
+	}
+	writeStaleLibsProc(t, root, 100, "svc", maps.String())
+
+	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
+	if len(got) != 0 {
+		t.Fatalf("entries = %+v, want none", got)
+	}
+	if status := statusOf(t, err); status != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusPartial)
+	}
 }
 
 func denyMapsRead(t *testing.T, root string, pid int) {
@@ -268,9 +423,12 @@ func denyMapsRead(t *testing.T, root string, pid int) {
 
 func TestStaleLibsScanPIDsPrioritizesTrackedThenNumeric(t *testing.T) {
 	names := []string{"100", "20", "3", "2", "not-a-pid"}
-	got := staleLibsScanPIDs(names, 7, []models.ProcessInfo{{PID: 100}}, []models.ListeningSocket{{PID: 30}})
+	got, capped := staleLibsScanPIDs(names, 7, []models.ProcessInfo{{PID: 100}}, []models.ListeningSocket{{PID: 30}})
 	if want := []int{100, 2, 3, 20}; !slices.Equal(got, want) {
 		t.Fatalf("scan pids = %v, want %v", got, want)
+	}
+	if capped {
+		t.Fatal("small PID set should not be capped")
 	}
 }
 
@@ -300,8 +458,8 @@ func TestCollectStaleLibrariesFromProcPrioritizesAndBounds(t *testing.T) {
 	ports := []models.ListeningSocket{{Protocol: "tcp", Port: 6379, PID: portPID}}
 
 	got, err := collectStaleLibrariesFromProc(context.Background(), root, selfPID, procs, nil, ports)
-	if err != nil {
-		t.Fatalf("collect error = %v", err)
+	if status := statusOf(t, err); status != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want %q", status, models.CollectorStatusPartial)
 	}
 	if len(got) != 2 {
 		t.Fatalf("stale entries = %+v, want the two prioritized PIDs", got)

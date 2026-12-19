@@ -184,21 +184,45 @@ The drop-in is required to grant `CAP_BPF` and `CAP_PERFMON` and already sets
 `runtime_interval` / `--runtime-interval` (default `30s`) sets the collection
 cadence.
 
-Detection is tunable per workspace. The detector trusts known system helpers,
-including the `(systemd)` PAM session workers Ubuntu 24.04 uses to read
-`/etc/shadow`, and only from trusted system binary paths. Workspace
-`policy.runtime_allowlist` holds substring entries matched against the process
-command, executable, arguments, file path, and destination `IP:port`; matching
-events are archived as info-level telemetry instead of becoming detections. Manage
+Detection is tunable per workspace. The detector trusts known system helpers
+(including `(systemd)` PAM session workers and verified root package-maintenance
+invocations such as `needrestart` and `unattended-upgrade` reading `/etc/shadow`)
+only from canonical trusted system paths. Behavioral windows require at least
+six distinct probes within 30 seconds for `runtime-agentic-recon-burst` (and for
+`uid=0`, at least two probes beyond routine system plumbing `env`, `find`, `id`,
+`ps`, `ss`, `uname`). `runtime-agentic-exploit-loop` triggers on eight or more
+download, interpreter, or shell exec or network-connect events within 30 seconds, excluding repeated
+invocations of a single non-suspicious local script.
+
+Workspace `policy.runtime_allowlist` holds entries that suppress matching
+non-canary detections, archiving them as info-level telemetry. A pattern
+starting with `/` matches the executable, file path, or (for exec events) first
+argument by path prefix; a destination `IP`, `IP:port`, or `[IPv6]:port` matches
+that destination exactly; any other entry matches the exact command or executable
+basename. Entries may optionally be rule-scoped as `<rule-id>:<pattern>` for any
+single-event runtime rule (`runtime-reverse-shell`, `runtime-container-escape`,
+`runtime-memfd-exec`, `runtime-offensive-tooling`, `runtime-crypto-miner`,
+`runtime-credential-access`, `runtime-unexpected-privesc`,
+`runtime-suspicious-outbound`) or per-event behavioral rule
+(`runtime-agentic-recon-burst`, `runtime-agentic-exploit-loop`), excluding
+`runtime-canary-access` and `runtime-agentic-attack-chain`. Exec patterns with
+arguments (for example
+`runtime-memfd-exec:/dev/shm/hstgr. --top 15 --top-memory 3 --interval 250ms --host --hash-min-cpu 20`)
+match the canonical path prefix and the exact case-sensitive argument list.
+Scoped entries suppress only the named rule so other detections on the same
+event still fire. Canary trap detections (`runtime-canary-access`) are evaluated
+before `runtime_allowlist` and are never bypassed by allowlist entries. Manage
 the list with `PUT /api/v1/policy` or the `update_policy` MCP tool
-(`runtime_allowlist` replaces the list wholesale). Keep entries narrow, such as one
-agent binary or one monitoring process, rather than broad paths.
+(`runtime_allowlist` replaces the list wholesale). Keep entries narrow, such as
+one agent binary, one monitoring process, or one rule-scoped exec path and
+argument list, rather than broad paths.
 
 ## Canary traps
 
 eBPF canary file traps flag reads of decoy credential or honeypot paths. Set
-workspace `policy.canary_paths` (or agent `canary_paths`, `--canary-path`, or
-`VULNFROG_CANARY_PATHS`) to files or directories that normal workloads never touch.
+workspace `policy.canary_paths` (required for server-side verification) and
+configure matching agent `canary_paths`, `--canary-path`, or
+`VULNFROG_CANARY_PATHS` on hosts so the kernel sensor monitors those paths.
 Any `file_open` against a canary path raises `runtime-canary-access` (`critical`,
 `T1083`) and also counts as a kill-chain stage. Canary paths match exactly or by
 directory prefix and never match `/`.
@@ -209,8 +233,9 @@ vulnfrog policy set \
   --canary-path /opt/vulnfrog/honeypot
 ```
 
-Place canaries where an intruder would look for credentials, not where a backup or
-indexer will read them; allowlist legitimate scanners explicitly.
+Place canaries where an intruder would look for credentials, not where a backup
+or indexer will read them — canary trap alerts are evaluated before
+`policy.runtime_allowlist` and cannot be suppressed by allowlist entries.
 
 ## File integrity monitoring
 

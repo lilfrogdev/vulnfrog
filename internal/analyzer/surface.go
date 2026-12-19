@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,115 @@ const (
 	FirewallStatusBlocked    = "blocked"
 	FirewallStatusLoopback   = "loopback"
 )
+
+var (
+	tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailscaleIPv6Prefix  = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+func isTailscaleProcess(name string) bool {
+	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ".service"))
+	return norm == "tailscaled"
+}
+
+func stripRuleComment(raw string) string {
+	lower := strings.ToLower(raw)
+	cut := len(raw)
+	if i := strings.Index(lower, "#"); i >= 0 {
+		cut = i
+	}
+	if i := strings.Index(lower, "comment "); i >= 0 && i < cut {
+		cut = i
+	}
+	return raw[:cut]
+}
+
+func hasTailscaleInterfaceClause(rule models.FirewallRule) bool {
+	fromFields := strings.Fields(strings.ToLower(stripRuleComment(rule.From)))
+	for i, token := range fromFields {
+		if token == "tailscale0" {
+			if i == 0 || fromFields[i-1] == "on" {
+				return true
+			}
+		}
+	}
+	tokens := strings.Fields(strings.ToLower(stripRuleComment(rule.Raw)))
+	for i := 0; i+1 < len(tokens); i++ {
+		next := strings.Trim(tokens[i+1], `"'`)
+		switch tokens[i] {
+		case "on", "-i", "iif":
+			if next == "tailscale0" {
+				return true
+			}
+		case "iifname":
+			if next == "tailscale0" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTailscaleHost(facts models.SnapshotFacts) bool {
+	if facts.CollectorAuthoritative("processes") {
+		for _, proc := range facts.Processes {
+			if isTailscaleProcess(proc.Comm) {
+				return true
+			}
+		}
+	}
+	if facts.CollectorAuthoritative("services") {
+		for _, svc := range facts.Services {
+			if !isTailscaleProcess(svc.Unit) && !isTailscaleProcess(svc.Process) {
+				continue
+			}
+			active := svc.ActiveState == "" || strings.EqualFold(svc.ActiveState, "active")
+			running := svc.SubState == "" || strings.EqualFold(svc.SubState, "running")
+			if active && running {
+				return true
+			}
+		}
+	}
+	if !facts.CollectorAuthoritative("host") {
+		return false
+	}
+	hasCGNAT := false
+	for _, rawIP := range facts.Host.IPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if tailscaleIPv6Prefix.Contains(ip) {
+			return true
+		}
+		if tailscaleCGNATPrefix.Contains(ip) {
+			hasCGNAT = true
+		}
+	}
+	if !hasCGNAT || !facts.CollectorAuthoritative("firewall") {
+		return false
+	}
+	for _, rule := range facts.Firewall.Rules {
+		if hasTailscaleInterfaceClause(rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTailscaleSocket(socket models.ListeningSocket, tailscaleHost bool) bool {
+	if normalizeProtocol(socket.Protocol) != "udp" || socket.Port != 41641 {
+		return false
+	}
+	if strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != "" {
+		return false
+	}
+	if isTailscaleProcess(socket.Process) {
+		return true
+	}
+	return strings.TrimSpace(socket.Process) == "" && socket.PID == 0 && tailscaleHost
+}
 
 var sensitivePorts = map[int]string{
 	3306:  "mysql",
@@ -456,10 +566,15 @@ func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 }
 func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex) []models.AttackSurfaceEntry {
 	facts := snap.Facts
+	tailscaleHost := isTailscaleHost(facts)
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
+		displaySocket := socket
+		if _, hasContainer := idx.containerForSocket(socket); !hasContainer && strings.TrimSpace(displaySocket.Process) == "" && isTailscaleSocket(displaySocket, tailscaleHost) {
+			displaySocket.Process = "tailscaled"
+		}
 		status := idx.fwIdx.status(socket)
-		linked := linkedFindings(socket, findings)
+		linked := linkedFindings(displaySocket, findings)
 		risk := models.SeverityInfo
 		if status == FirewallStatusBlocked || status == FirewallStatusRestricted {
 			risk = models.SeverityLow
@@ -501,7 +616,7 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			Protocol:       normalizeProtocol(socket.Protocol),
 			BindAddress:    socket.BindAddress,
 			Port:           socket.Port,
-			Process:        socket.Process,
+			Process:        displaySocket.Process,
 			PID:            socket.PID,
 			ContainerName:  containerName,
 			ContainerImage: containerImage,
@@ -511,7 +626,7 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			Toxic:          toxic,
 			FindingIDs:     findingIDs,
 			FindingCount:   openFindings,
-			Summary:        surfaceSummary(socket, status, containerName),
+			Summary:        surfaceSummary(displaySocket, status, containerName),
 		})
 	}
 
@@ -539,6 +654,9 @@ func linkedFindings(socket models.ListeningSocket, findings []models.Finding) []
 			continue
 		}
 		if finding.Port != 0 && finding.Port == socket.Port {
+			if (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) && !findingMatchesSocketIdentity(finding, socket) {
+				continue
+			}
 			linked = append(linked, finding)
 			continue
 		}
@@ -547,6 +665,22 @@ func linkedFindings(socket models.ListeningSocket, findings []models.Finding) []
 		}
 	}
 	return linked
+}
+
+func findingMatchesSocketIdentity(finding models.Finding, socket models.ListeningSocket) bool {
+	if proto, ok := finding.Evidence["protocol"].(string); ok && proto != "" && normalizeProtocol(proto) != normalizeProtocol(socket.Protocol) {
+		return false
+	}
+	if proc, ok := finding.Evidence["process"].(string); ok && proc != "" && socket.Process != "" && !strings.EqualFold(proc, socket.Process) {
+		return false
+	}
+	if ctr, ok := finding.Evidence["container"].(string); ok && ctr != "" && socket.ContainerName != "" && !strings.EqualFold(ctr, socket.ContainerName) {
+		return false
+	}
+	if finding.RuleID == RuleExposurePublicPort && isTailscaleProcess(socket.Process) && normalizeProtocol(socket.Protocol) == "udp" && socket.Port == 41641 && strings.TrimSpace(socket.ContainerID) == "" && strings.TrimSpace(socket.ContainerName) == "" {
+		return false
+	}
+	return true
 }
 
 func surfaceSummary(socket models.ListeningSocket, status, containerName string) string {

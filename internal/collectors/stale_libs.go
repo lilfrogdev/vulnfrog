@@ -38,11 +38,12 @@ var staleLibsIgnoredPrefixes = []string{
 
 // ParseDeletedSharedLibs extracts paths of deleted shared objects from /proc/<pid>/maps.
 func ParseDeletedSharedLibs(r io.Reader) []string {
-	return parseDeletedSharedLibs(r, make([]byte, 4096))
+	libs, _, _, _ := parseDeletedSharedLibs(r, make([]byte, 4096))
+	return libs
 }
-func parseDeletedSharedLibs(r io.Reader, buf []byte) []string {
+func parseDeletedSharedLibs(r io.Reader, buf []byte) ([]string, bool, bool, error) {
 	if r == nil {
-		return nil
+		return nil, false, false, nil
 	}
 
 	scanner := bufio.NewScanner(io.LimitReader(r, staleLibsMaxMapsBytes))
@@ -50,9 +51,14 @@ func parseDeletedSharedLibs(r io.Reader, buf []byte) []string {
 
 	seen := map[string]struct{}{}
 	var libs []string
+	hasMappings := false
 	deletedSuffix := []byte("(deleted)")
 	for scanner.Scan() {
-		if !bytes.HasSuffix(bytes.TrimSpace(scanner.Bytes()), deletedSuffix) {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
+		if len(trimmed) > 0 {
+			hasMappings = true
+		}
+		if !bytes.HasSuffix(trimmed, deletedSuffix) {
 			continue
 		}
 		lib := parseDeletedSharedLibPath(scanner.Text())
@@ -65,15 +71,24 @@ func parseDeletedSharedLibs(r io.Reader, buf []byte) []string {
 		seen[lib] = struct{}{}
 		libs = append(libs, lib)
 	}
+	var extra [1]byte
+	truncated := false
+	if n, _ := r.Read(extra[:]); n > 0 {
+		truncated = true
+	}
+	if err := scanner.Err(); err != nil {
+		return libs, hasMappings, truncated, err
+	}
 	if len(libs) == 0 {
-		return nil
+		return nil, hasMappings, truncated, nil
 	}
 
 	sort.Strings(libs)
 	if len(libs) > staleLibsMaxLibsPerProc {
 		libs = libs[:staleLibsMaxLibsPerProc]
+		truncated = true
 	}
-	return libs
+	return libs, hasMappings, truncated, nil
 }
 
 func parseDeletedSharedLibPath(line string) string {
@@ -126,13 +141,19 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 	rawLimit := staleLibsMaxProcesses * 2
 	raw := make([]models.StaleLibraryProcess, 0, rawLimit)
 	permErrors := 0
-	readablePIDs := 0
+	scanErrors := 0
+	attemptedMaps := 0
+	readableMaps := 0
+	rawCapped := false
+	mapsTruncated := false
 	buf := make([]byte, staleLibsMaxLineBytes)
-	for _, pid := range staleLibsScanPIDs(names, selfPID, procs, ports) {
+	scanPIDs, pidCapped := staleLibsScanPIDs(names, selfPID, procs, ports)
+	for _, pid := range scanPIDs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if len(raw) >= rawLimit {
+			rawCapped = true
 			break
 		}
 
@@ -154,11 +175,22 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 			if errors.Is(err, fs.ErrPermission) {
 				permErrors++
 			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				attemptedMaps++
+			}
 			continue
 		}
-		readablePIDs++
-		libs := parseDeletedSharedLibs(maps, buf)
+		attemptedMaps++
+		libs, hasMappings, truncated, scanErr := parseDeletedSharedLibs(maps, buf)
 		maps.Close()
+		if truncated {
+			mapsTruncated = true
+		}
+		if scanErr != nil {
+			scanErrors++
+		} else if hasMappings {
+			readableMaps++
+		}
 		if len(libs) == 0 {
 			continue
 		}
@@ -170,18 +202,31 @@ func collectStaleLibrariesFromProc(ctx context.Context, procRoot string, selfPID
 		})
 	}
 
-	correlated := CorrelateStaleLibraries(raw, procs, services, ports)
-	if readablePIDs == 0 && permErrors > 0 {
-		return nil, statusError(models.CollectorStatusUnavailable, errors.New("/proc maps unreadable: permission denied"))
+	correlated, resultCapped := correlateStaleLibraries(raw, procs, services, ports)
+	if readableMaps == 0 {
+		switch {
+		case permErrors > 0:
+			return nil, statusError(models.CollectorStatusUnavailable, errors.New("/proc maps unreadable: permission denied"))
+		case scanErrors > 0:
+			return nil, statusError(models.CollectorStatusUnavailable, errors.New("/proc maps scan failed"))
+		default:
+			return nil, statusError(models.CollectorStatusUnavailable, errors.New("no readable /proc maps"))
+		}
 	}
-	if readablePIDs > 0 && permErrors > 0 {
+	if permErrors > 0 && permErrors >= readableMaps {
 		return correlated, statusError(models.CollectorStatusPartial, fmt.Errorf("/proc maps permission denied for %d process(es)", permErrors))
+	}
+	if scanErrors > 0 {
+		return correlated, statusError(models.CollectorStatusPartial, fmt.Errorf("/proc maps scan failed for %d process(es)", scanErrors))
+	}
+	if pidCapped || mapsTruncated || rawCapped || resultCapped {
+		return correlated, statusError(models.CollectorStatusPartial, errors.New("/proc maps scan truncated by safety cap"))
 	}
 	return correlated, nil
 }
 
 // staleLibsScanPIDs prioritizes listening/tracked daemons, then numeric order, capped.
-func staleLibsScanPIDs(names []string, selfPID int, procs []models.ProcessInfo, ports []models.ListeningSocket) []int {
+func staleLibsScanPIDs(names []string, selfPID int, procs []models.ProcessInfo, ports []models.ListeningSocket) ([]int, bool) {
 	available := make(map[int]struct{}, len(names))
 	for _, name := range names {
 		pid, err := strconv.Atoi(name)
@@ -229,16 +274,22 @@ func staleLibsScanPIDs(names []string, selfPID int, procs []models.ProcessInfo, 
 	sort.Ints(rest)
 	out = append(out, rest...)
 
-	if len(out) > staleLibsMaxScannedPIDs {
+	capped := len(out) > staleLibsMaxScannedPIDs
+	if capped {
 		out = out[:staleLibsMaxScannedPIDs]
 	}
-	return out
+	return out, capped
 }
 
 // CorrelateStaleLibraries enriches raw probe results with process, service, and port metadata.
 func CorrelateStaleLibraries(raw []models.StaleLibraryProcess, procs []models.ProcessInfo, services []models.ServiceInfo, ports []models.ListeningSocket) []models.StaleLibraryProcess {
+	correlated, _ := correlateStaleLibraries(raw, procs, services, ports)
+	return correlated
+}
+
+func correlateStaleLibraries(raw []models.StaleLibraryProcess, procs []models.ProcessInfo, services []models.ServiceInfo, ports []models.ListeningSocket) ([]models.StaleLibraryProcess, bool) {
 	if len(raw) == 0 {
-		return nil
+		return nil, false
 	}
 
 	procByPID := make(map[int]models.ProcessInfo, len(procs))
@@ -306,8 +357,9 @@ func CorrelateStaleLibraries(raw []models.StaleLibraryProcess, procs []models.Pr
 		out = append(out, entry)
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, false
 	}
+	capped := len(out) > staleLibsMaxProcesses
 
 	// Rank listening and systemd-managed daemons ahead of background processes before capping.
 	sort.Slice(out, func(i, j int) bool {
@@ -325,7 +377,7 @@ func CorrelateStaleLibraries(raw []models.StaleLibraryProcess, procs []models.Pr
 		out = out[:staleLibsMaxProcesses]
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
-	return out
+	return out, capped
 }
 
 func normalizeDeletedLibs(libs []string) []string {

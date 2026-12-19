@@ -211,10 +211,16 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 				st.OK = true
 			case errors.As(err, &statusErr):
 				report.Status = statusErr.status
-				report.Error = truncateRunes(statusErr.Error(), 256)
 				report.Authoritative = statusErr.status == models.CollectorStatusComplete
-				st.OK = report.Authoritative
-				st.Error = report.Error
+				if statusErr.status == models.CollectorStatusUnsupported || statusErr.status == models.CollectorStatusSkipped {
+					st.OK = true
+					st.Error = ""
+					report.Error = ""
+				} else {
+					report.Error = truncateRunes(statusErr.Error(), 256)
+					st.OK = report.Authoritative
+					st.Error = report.Error
+				}
 			default:
 				report.Status = models.CollectorStatusUnavailable
 				report.Error = truncateRunes(err.Error(), 256)
@@ -268,7 +274,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return err
 	})
 
-	record("processes", 1, func(ctx context.Context) error {
+	processesTask := record("processes", 1, func(ctx context.Context) error {
 		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
 		facts.Processes = processes
 		return err
@@ -356,6 +362,15 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	}
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)
 	facts.Ports = CorrelateSocketsWithDocker(facts.Ports, facts.Docker)
+	var corrProcs []models.ProcessInfo
+	if processesTask.report.Authoritative {
+		corrProcs = facts.Processes
+	}
+	var corrServices []models.ServiceInfo
+	if servicesTask.report.Authoritative {
+		corrServices = facts.Services
+	}
+	facts.Ports = CorrelateSocketsWithProcesses(facts.Ports, corrProcs, corrServices)
 	facts.Services = CorrelateServicesWithProcesses(facts.Services, facts.Processes)
 
 	facts.InventoryHash = PackageDBFingerprint(nil)
