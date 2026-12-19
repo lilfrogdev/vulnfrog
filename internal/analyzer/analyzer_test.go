@@ -1893,3 +1893,27 @@ func TestComputeAttackSurfaceMixedTailscaleOwners(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeAttackSurfaceDualStackUnattributedFindingLinks(t *testing.T) {
+	snap := models.Snapshot{
+		ID:          "snap_dual_stack_unattributed",
+		WorkspaceID: "ws_1",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "db-01", IPs: []string{"203.0.113.10"}},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true},
+				{Protocol: "tcp", BindAddress: "::", Port: 5432, Public: true},
+			},
+		},
+	}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	entries := ComputeAttackSurface(baseHost(), snap, result.Findings)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2: %+v", len(entries), entries)
+	}
+	for _, entry := range entries {
+		if entry.FindingCount == 0 || len(entry.FindingIDs) == 0 || entry.ExposureRisk == models.SeverityInfo {
+			t.Fatalf("dual-stack listener %s:%d dropped exposure finding: %+v", entry.BindAddress, entry.Port, entry)
+		}
+	}
+}

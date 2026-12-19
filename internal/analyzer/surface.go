@@ -674,7 +674,10 @@ func findingMatchesSocketIdentity(finding models.Finding, socket models.Listenin
 	if proc, ok := finding.Evidence["process"].(string); ok && proc != "" && socket.Process != "" && !strings.EqualFold(proc, socket.Process) {
 		return false
 	}
-	if bind, ok := finding.Evidence["bind_address"].(string); ok && bind != "" && socket.BindAddress != "" && socket.Process == "" && !strings.EqualFold(bind, socket.BindAddress) {
+	if ctr, ok := finding.Evidence["container"].(string); ok && ctr != "" && socket.ContainerName != "" && !strings.EqualFold(ctr, socket.ContainerName) {
+		return false
+	}
+	if finding.RuleID == RuleExposurePublicPort && isTailscaleProcess(socket.Process) && normalizeProtocol(socket.Protocol) == "udp" && socket.Port == 41641 && strings.TrimSpace(socket.ContainerID) == "" && strings.TrimSpace(socket.ContainerName) == "" {
 		return false
 	}
 	return true
