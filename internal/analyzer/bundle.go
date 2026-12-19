@@ -287,21 +287,38 @@ func matchBundleAdvisory(advisory models.TriageAdvisory, pkg models.PackageInfo)
 	if strings.TrimSpace(advisory.ID) == "" {
 		return Vulnerability{}, false
 	}
+	thirdParty := models.IsThirdPartyDebPackage(pkg)
 	pkgEcoNorm := strings.ToLower(normalizeEcosystem(osvEcosystem(pkg)))
-	ranges := make([]versionRange, 0, len(advisory.AffectedPackages))
+	pkgName := normalizePackageName(pkg.Name)
+	var exactRanges, aliasRanges []versionRange
 	for _, affected := range advisory.AffectedPackages {
-		if !packageMatches(pkg.Name, affected.Name) {
+		exact := pkgName != "" && pkgName == normalizePackageName(affected.Name)
+		if !exact && (len(exactRanges) > 0 || !packageMatches(pkg.Name, affected.Name)) {
 			continue
 		}
-		if affected.Ecosystem != "" && !bundleEcosystemMatches(affected.Ecosystem, pkgEcoNorm) {
-			continue
+		if affected.Ecosystem != "" {
+			if thirdParty {
+				continue
+			}
+			if !bundleEcosystemMatches(affected.Ecosystem, pkgEcoNorm) {
+				continue
+			}
 		}
-		ranges = append(ranges, versionRange{
+		r := versionRange{
 			introduced:   affected.Introduced,
 			fixed:        affected.Fixed,
 			lastAffected: affected.LastAffected,
-			versions:     append([]string(nil), affected.Versions...),
-		})
+			versions:     affected.Versions,
+		}
+		if exact {
+			exactRanges = append(exactRanges, r)
+		} else {
+			aliasRanges = append(aliasRanges, r)
+		}
+	}
+	ranges := exactRanges
+	if len(ranges) == 0 {
+		ranges = aliasRanges
 	}
 	if len(ranges) == 0 {
 		return Vulnerability{}, false
@@ -309,9 +326,6 @@ func matchBundleAdvisory(advisory models.TriageAdvisory, pkg models.PackageInfo)
 	status, fixed, _ := evaluateVersionRanges(ranges, pkg.Version)
 	if status != versionAffected {
 		return Vulnerability{}, false
-	}
-	if fixed == "" && len(advisory.FixedVersions) == 1 {
-		fixed = advisory.FixedVersions[0]
 	}
 	severity := advisory.Severity
 	if severity == "" {

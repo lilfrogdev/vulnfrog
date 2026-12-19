@@ -2,6 +2,8 @@ package ebpf
 
 import (
 	"fmt"
+	"net/netip"
+	"net/url"
 	"path"
 	"sort"
 	"strings"
@@ -109,10 +111,19 @@ var agentCollectorBinaries = map[string]struct{}{
 	"ps": {}, "ss": {}, "uname": {}, "systemctl": {}, "ufw": {},
 	"iptables": {}, "ip6tables": {}, "nft": {}, "dpkg-query": {},
 	"rpm": {}, "apk": {}, "docker": {}, "openssl": {},
+	"journalctl": {}, "sshd": {}, "auditctl": {},
 }
 
 func isAgentCollectorChild(evt *models.RuntimeEvent, selfPID uint32) bool {
-	if selfPID == 0 || evt == nil || evt.PPID != selfPID || evt.Kind != models.RuntimeKindExec {
+	if selfPID == 0 || evt == nil || evt.PPID != selfPID {
+		return false
+	}
+	isExec := evt.Kind == models.RuntimeKindExec
+	isPasswdOpen := evt.Kind == models.RuntimeKindFileOpen && isPasswdPath(evt.FilePath)
+	if !isExec && !isPasswdOpen {
+		return false
+	}
+	if evt.Exe != "" && !trustedBinaryPath(strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")) {
 		return false
 	}
 	name := baseName(evt.Exe)
@@ -142,6 +153,9 @@ const (
 
 func classifySensorEvent(evt *models.RuntimeEvent, selfPID uint32, canaries []string) sensorEventAction {
 	if evt == nil {
+		return sensorActionDrop
+	}
+	if selfPID != 0 && evt.PID == selfPID {
 		return sensorActionDrop
 	}
 	if _, _, ok := evaluateCanaryAccessNormalized(evt, canaries); ok {
@@ -664,12 +678,211 @@ func exploitToolName(evt *models.RuntimeEvent) string {
 	if isTrustedRootMaintenanceExec(evt) {
 		return ""
 	}
+	if isBenignCurlHeadProbe(evt) || isBenignPythonVersionProbe(evt) {
+		return ""
+	}
 	for _, name := range binaryNames(evt) {
 		if _, ok := exploitLoopBinaries[name]; ok {
 			return name
 		}
+		if isPythonInterpreterName(name) {
+			if name == "python" {
+				return "python"
+			}
+			return "python3"
+		}
+		if isPerlInterpreterName(name) {
+			return "perl"
+		}
 	}
 	return ""
+}
+
+func isPositiveDecimal(s string) bool {
+	if !isDigits(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+func isBenignCurlHeadProbe(evt *models.RuntimeEvent) bool {
+	if evt == nil || (evt.Kind != "" && evt.Kind != models.RuntimeKindExec && evt.Kind != models.RuntimeKindNetConnect) {
+		return false
+	}
+	exe := strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")
+	if exe != "" {
+		if !trustedBinaryPath(exe) || baseName(exe) != "curl" {
+			return false
+		}
+	} else if baseName(evt.Comm) != "curl" {
+		return false
+	}
+	raw := evt.Args
+	if raw == "" || isTruncatedOrControlArgs(raw) || strings.ContainsAny(raw, ";|&`$<>(){}[]*?") {
+		return false
+	}
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return false
+	}
+	if baseName(fields[0]) == "curl" {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return false
+		}
+		fields = fields[1:]
+	}
+	if len(fields) == 0 {
+		return false
+	}
+	hasHead := false
+	var positional []string
+	for i := 0; i < len(fields); i++ {
+		tok := fields[i]
+		switch {
+		case tok == "--head":
+			hasHead = true
+		case tok == "--silent" || tok == "--show-error" || tok == "--fail":
+		case tok == "-m" || tok == "--max-time" || tok == "--connect-timeout":
+			i++
+			if i >= len(fields) || !isPositiveDecimal(fields[i]) {
+				return false
+			}
+		case strings.HasPrefix(tok, "-m="):
+			if !isPositiveDecimal(strings.TrimPrefix(tok, "-m=")) {
+				return false
+			}
+		case strings.HasPrefix(tok, "--max-time="):
+			if !isPositiveDecimal(strings.TrimPrefix(tok, "--max-time=")) {
+				return false
+			}
+		case strings.HasPrefix(tok, "--connect-timeout="):
+			if !isPositiveDecimal(strings.TrimPrefix(tok, "--connect-timeout=")) {
+				return false
+			}
+		case strings.HasPrefix(tok, "-m") && !strings.HasPrefix(tok, "--"):
+			if !isPositiveDecimal(strings.TrimPrefix(tok, "-m")) {
+				return false
+			}
+		case tok == "-o" || tok == "--output":
+			i++
+			if i >= len(fields) || fields[i] != "/dev/null" {
+				return false
+			}
+		case strings.HasPrefix(tok, "-o="):
+			if strings.TrimPrefix(tok, "-o=") != "/dev/null" {
+				return false
+			}
+		case strings.HasPrefix(tok, "--output="):
+			if strings.TrimPrefix(tok, "--output=") != "/dev/null" {
+				return false
+			}
+		case strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--"):
+			bundle := tok[1:]
+			if bundle == "" {
+				return false
+			}
+			for j := 0; j < len(bundle); j++ {
+				switch bundle[j] {
+				case 'f', 's', 'S':
+				case 'I':
+					hasHead = true
+				default:
+					return false
+				}
+			}
+		case strings.HasPrefix(tok, "-"):
+			return false
+		default:
+			positional = append(positional, tok)
+		}
+	}
+	if !hasHead || len(positional) != 1 {
+		return false
+	}
+	u, err := url.Parse(positional[0])
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Hostname() == "" {
+		return false
+	}
+	_, err = netip.ParseAddr(u.Hostname())
+	return err != nil
+}
+
+var benignPythonVersionSnippets = map[string]struct{}{
+	`import platform;print(platform.python_version())`:                                                {},
+	`import sys;print(sys.version)`:                                                                   {},
+	`import sys;print(sys.version_info)`:                                                              {},
+	`import sys;print(sys.executable)`:                                                                {},
+	`import sys;print(f"{sys.version_info.major}.{sys.version_info.minor}")`:                          {},
+	`import sys;print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")`: {},
+	`import sys;print(".".join(map(str,sys.version_info[:3])))`:                                       {},
+}
+
+func normalizePythonSnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	for {
+		prev := s
+		s = strings.ReplaceAll(s, "; ", ";")
+		s = strings.ReplaceAll(s, "( ", "(")
+		s = strings.ReplaceAll(s, " )", ")")
+		if s == prev {
+			return s
+		}
+	}
+}
+
+func isBenignPythonVersionProbe(evt *models.RuntimeEvent) bool {
+	if evt == nil || (evt.Kind != "" && evt.Kind != models.RuntimeKindExec) {
+		return false
+	}
+	exe := strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")
+	if exe != "" {
+		if !trustedBinaryPath(exe) || !isPythonInterpreterName(baseName(exe)) {
+			return false
+		}
+	} else if !isPythonInterpreterName(baseName(evt.Comm)) {
+		return false
+	}
+	raw := evt.Args
+	if raw == "" || isTruncatedOrControlArgs(raw) {
+		return false
+	}
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return false
+	}
+	if isPythonInterpreterName(baseName(fields[0])) {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return false
+		}
+		fields = fields[1:]
+	}
+	if len(fields) == 1 && (fields[0] == "--version" || fields[0] == "-V") {
+		return true
+	}
+	i := 0
+	for i < len(fields) {
+		switch fields[i] {
+		case "-I", "-S", "-s", "-E", "-B", "-u":
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(fields) || fields[i] != "-c" || i+1 >= len(fields) {
+		return false
+	}
+	snippet := normalizePythonSnippet(strings.Join(fields[i+1:], " "))
+	_, ok := benignPythonVersionSnippets[snippet]
+	return ok
 }
 
 var maintenanceScriptPrefixes = []string{
@@ -761,6 +974,10 @@ func isTrustedMaintenanceShellCommand(raw string) bool {
 			return false
 		}
 	}
+	if len(tokens) == 2 && (tokens[0] == "touch" || tokens[0] == "/usr/bin/touch") &&
+		tokens[1] == "/var/lib/apt/periodic/update-success-stamp" {
+		return true
+	}
 	if tokens[0] == "test" {
 		if len(tokens) < 5 || tokens[1] != "-x" || tokens[3] != "&&" {
 			return false
@@ -812,7 +1029,22 @@ func isTrustedMaintenanceInterpreterArgs(identity, interp string, rest []string)
 	return validRootMaintenanceScriptArgs(script, rest[i:])
 }
 
+func isTrustedInitramfsSyntaxPath(raw string) bool {
+	if raw == "" || !isSafeMaintenanceArgStrict(raw) || !strings.HasPrefix(raw, "/") || raw != path.Clean(raw) {
+		return false
+	}
+	for _, prefix := range []string{"/usr/share/initramfs-tools/", "/etc/initramfs-tools/", "/usr/lib/initramfs-tools/"} {
+		if strings.HasPrefix(raw, prefix) && len(raw) > len(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isTrustedMaintenanceShellArgs(rest []string) bool {
+	if len(rest) == 2 && rest[0] == "-n" {
+		return isTrustedInitramfsSyntaxPath(rest[1])
+	}
 	if len(rest) == 0 || rest[0] != "-c" {
 		return false
 	}
@@ -826,6 +1058,195 @@ func isTrustedMaintenanceShellArgs(rest []string) bool {
 	return isTrustedMaintenanceShellCommand(strings.Join(rest[i:], " "))
 }
 
+func shellInlineCommand(args string) (string, bool) {
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return "", false
+	}
+	rest := fields
+	if isMaintenanceShellName(baseName(fields[0])) {
+		if strings.Contains(fields[0], "/") && !trustedBinaryPath(fields[0]) {
+			return "", false
+		}
+		rest = fields[1:]
+	} else if !strings.HasPrefix(fields[0], "-") {
+		return "", false
+	}
+	if len(rest) < 2 || rest[0] != "-c" {
+		return "", false
+	}
+	i := 1
+	if rest[i] == "--" {
+		i++
+	}
+	if i >= len(rest) {
+		return "", false
+	}
+	return strings.Join(rest[i:], " "), true
+}
+
+func stripPostInvokeSuffix(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		switch {
+		case strings.HasSuffix(s, "|| true"):
+			s = strings.TrimSuffix(s, "|| true")
+		case strings.HasSuffix(s, "2>/dev/null"):
+			s = strings.TrimSuffix(s, "2>/dev/null")
+		case strings.HasSuffix(s, "> /dev/null"):
+			s = strings.TrimSuffix(s, "> /dev/null")
+		case strings.HasSuffix(s, ">/dev/null"):
+			s = strings.TrimSuffix(s, ">/dev/null")
+		default:
+			return s
+		}
+	}
+}
+
+func isPackageKitReason(tok string) bool {
+	if tok == "" || len(tok) > 32 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+var packageKitPostInvokeNoopSuffixes = []string{
+	"; /bin/echo > /dev/null",
+	"; /bin/echo >/dev/null",
+	"; echo > /dev/null",
+	"; echo >/dev/null",
+	"; true",
+}
+
+var packageKitPostInvokeGuards = map[string]struct{}{
+	"test -e /usr/bin/gdbus":                                                       {},
+	"test -x /usr/bin/gdbus":                                                       {},
+	"test -S /var/run/dbus/system_bus_socket":                                      {},
+	"test -r /var/run/dbus/system_bus_socket":                                      {},
+	"test -e /var/run/dbus/system_bus_socket":                                      {},
+	"test -S /run/dbus/system_bus_socket":                                          {},
+	"test -r /run/dbus/system_bus_socket":                                          {},
+	"test -e /run/dbus/system_bus_socket":                                          {},
+	"test -e /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service": {},
+}
+
+func isTrustedPackageKitGuard(clause string) bool {
+	if strings.HasPrefix(clause, "/usr/bin/test ") {
+		clause = "test " + strings.TrimPrefix(clause, "/usr/bin/test ")
+	}
+	_, ok := packageKitPostInvokeGuards[clause]
+	return ok
+}
+
+func isTrustedPackageKitPostInvoke(raw string) bool {
+	cmd := strings.TrimSpace(raw)
+	if cmd == "" || hasControlChar(cmd) || strings.Contains(cmd, "..") {
+		return false
+	}
+	if strings.ContainsAny(cmd, "`$(){}*?[]'\"\\") {
+		return false
+	}
+	if strings.HasPrefix(cmd, "if ") {
+		parts := strings.Split(cmd, ";")
+		if len(parts) != 3 {
+			return false
+		}
+		if strings.TrimSpace(parts[0]) != "if test -r /var/run/dbus/system_bus_socket -a -x /usr/bin/gdbus" {
+			return false
+		}
+		thenPart := strings.TrimSpace(parts[1])
+		if !strings.HasPrefix(thenPart, "then ") || strings.TrimSpace(parts[2]) != "fi" {
+			return false
+		}
+		return isTrustedPackageKitGdbusCall(strings.TrimSpace(strings.TrimPrefix(thenPart, "then ")))
+	}
+	core := cmd
+	for _, suffix := range packageKitPostInvokeNoopSuffixes {
+		if strings.HasSuffix(core, suffix) {
+			core = strings.TrimSpace(strings.TrimSuffix(core, suffix))
+			break
+		}
+	}
+	if core == "" || strings.ContainsAny(core, ";|`$(){}*?[]'\"\\") {
+		return false
+	}
+	clauses := strings.Split(core, "&&")
+	for _, guard := range clauses[:len(clauses)-1] {
+		if !isTrustedPackageKitGuard(strings.Join(strings.Fields(guard), " ")) {
+			return false
+		}
+	}
+	return isTrustedPackageKitGdbusCall(strings.TrimSpace(clauses[len(clauses)-1]))
+}
+
+func isTrustedPackageKitGdbusCall(inner string) bool {
+	inner = stripPostInvokeSuffix(strings.TrimSpace(inner))
+	if inner == "" || strings.ContainsAny(inner, ";&|<>`$") {
+		return false
+	}
+	tokens := strings.Fields(inner)
+	if len(tokens) < 3 {
+		return false
+	}
+	if tokens[0] != "gdbus" && tokens[0] != "/usr/bin/gdbus" {
+		return false
+	}
+	if tokens[1] != "call" {
+		return false
+	}
+	rest := tokens[2:]
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	seenSystem, seenDest, seenPath, seenMethod := false, false, false, false
+	var positional []string
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case "--system":
+			seenSystem = true
+		case "--dest":
+			if i+1 >= len(rest) || rest[i+1] != "org.freedesktop.PackageKit" {
+				return false
+			}
+			seenDest = true
+			i++
+		case "--object-path":
+			if i+1 >= len(rest) || rest[i+1] != "/org/freedesktop/PackageKit" {
+				return false
+			}
+			seenPath = true
+			i++
+		case "--timeout":
+			if i+1 >= len(rest) || !isDigits(rest[i+1]) {
+				return false
+			}
+			i++
+		case "--method":
+			if i+1 >= len(rest) || rest[i+1] != "org.freedesktop.PackageKit.StateHasChanged" {
+				return false
+			}
+			seenMethod = true
+			i++
+		default:
+			if strings.HasPrefix(rest[i], "-") {
+				return false
+			}
+			positional = append(positional, rest[i])
+		}
+	}
+	if !seenSystem || !seenDest || !seenPath || !seenMethod {
+		return false
+	}
+	return len(positional) == 1 && isPackageKitReason(positional[0])
+}
+
 func isTrustedRootMaintenanceExec(evt *models.RuntimeEvent) bool {
 	if evt == nil || evt.UID != 0 {
 		return false
@@ -835,9 +1256,6 @@ func isTrustedRootMaintenanceExec(evt *models.RuntimeEvent) bool {
 	}
 	rawArgs := evt.Args
 	if rawArgs == "" || isTruncatedOrControlArgs(rawArgs) {
-		return false
-	}
-	if strings.ContainsAny(rawArgs, "'\"\\;`$<(){}*?[]") || strings.Contains(rawArgs, "..") {
 		return false
 	}
 	args := strings.TrimSpace(rawArgs)
@@ -857,6 +1275,14 @@ func isTrustedRootMaintenanceExec(evt *models.RuntimeEvent) bool {
 	isShell := isMaintenanceShellName(processName)
 	isInterp := isMaintenanceInterpreterName(processName)
 	if !isShell && !isInterp {
+		return false
+	}
+	if isShell {
+		if cmd, ok := shellInlineCommand(args); ok && isTrustedPackageKitPostInvoke(cmd) {
+			return true
+		}
+	}
+	if strings.ContainsAny(rawArgs, "'\"\\;`$<(){}*?[]") || strings.Contains(rawArgs, "..") {
 		return false
 	}
 	fields := strings.Fields(args)

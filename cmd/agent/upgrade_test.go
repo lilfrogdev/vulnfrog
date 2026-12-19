@@ -69,6 +69,46 @@ func assertNoUpgradeTempFiles(t *testing.T, dir string) {
 	}
 }
 
+func TestUpgradeDryRunStagesOutsideReadOnlyTargetDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions required")
+	}
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	srv := newUpgradeTestServer(t, asset, binary, upgradeTestSums(asset, binary))
+
+	targetDir := t.TempDir()
+	target := filepath.Join(targetDir, "vulnfrog-agent")
+	if err := os.WriteFile(target, []byte("old binary"), 0o755); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.Chmod(targetDir, 0o555); err != nil {
+		t.Fatalf("chmod target dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(targetDir, 0o755) })
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	var stdout, stderr bytes.Buffer
+	code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("dry-run in read-only dir = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "dry-run: target not modified") {
+		t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+	}
+	assertNoUpgradeTempFiles(t, tmpDir)
+	assertNoUpgradeTempFiles(t, targetDir)
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(got) != "old binary" {
+		t.Fatalf("dry-run modified target: %q", got)
+	}
+}
+
 func TestUpgradeReplacesTargetAtomically(t *testing.T) {
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)

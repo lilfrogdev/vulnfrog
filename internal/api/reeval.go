@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -486,6 +487,9 @@ func preservePriorAdvisoryEvidence(findings []models.Finding, previous map[strin
 		finding := &findings[i]
 		prev, ok := previous[finding.Fingerprint]
 		if !ok {
+			continue
+		}
+		if (len(prev.CVEIDs) > 0 || len(finding.CVEIDs) > 0) && !slices.Equal(prev.CVEIDs, finding.CVEIDs) {
 			continue
 		}
 		restoreKEV := evidenceBool(prev.Evidence, "kev") && !evidenceBool(finding.Evidence, "kev")

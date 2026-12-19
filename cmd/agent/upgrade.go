@@ -128,11 +128,15 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		base = agentReleaseBaseURL(targetVersion)
 	}
 	assetURL := resolveUpgradeAssetURL(*downloadURL, base, asset)
-	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
+	stageDir := filepath.Dir(targetPath)
+	if *dryRun {
+		stageDir = os.TempDir()
+	}
+	tmpPath, computed, size, err := downloadAgentBinary(ctx, client, assetURL, stageDir, allowPlainHTTP)
 	if serverBase != "" && errors.Is(err, errUpgradeNotFound) {
 		base = agentReleaseBaseURL(targetVersion)
 		assetURL = appendURLPath(base, asset)
-		tmpPath, computed, size, err = downloadAgentBinary(ctx, client, assetURL, filepath.Dir(targetPath), allowPlainHTTP)
+		tmpPath, computed, size, err = downloadAgentBinary(ctx, client, assetURL, stageDir, allowPlainHTTP)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "upgrade: %v\n", err)

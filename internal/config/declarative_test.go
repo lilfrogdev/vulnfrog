@@ -976,3 +976,39 @@ func TestDeclarativeDefaultAlertSeverityRejectsInvalid(t *testing.T) {
 		t.Fatal("expected invalid default_alert_severity to fail reconciliation")
 	}
 }
+
+func TestReconcileDeclarativeValidatesRuntimeAllowlistGlobs(t *testing.T) {
+	ctx := context.Background()
+	bad := []string{"/dev/shm/*", "*", "runtime-memfd-exec:/dev/shm/*"}
+	for _, entry := range bad {
+		allowlist := []string{entry}
+		decl := DeclarativeConfig{Workspaces: []DeclarativeWorkspace{{
+			Name:   "GlobBad",
+			Policy: &DeclarativePolicy{RuntimeAllowlist: &allowlist},
+		}}}
+		if _, err := ReconcileDeclarative(ctx, openDeclarativeStore(t), decl); err == nil {
+			t.Errorf("ReconcileDeclarative accepted broad allowlist %q", entry)
+		}
+	}
+
+	allowlist := []string{"runtime-memfd-exec:/dev/shm/hstgr.*/f"}
+	decl := DeclarativeConfig{Workspaces: []DeclarativeWorkspace{{
+		Name:   "GlobGood",
+		Policy: &DeclarativePolicy{RuntimeAllowlist: &allowlist},
+	}}}
+	st := openDeclarativeStore(t)
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("ReconcileDeclarative rejected valid scoped glob: %v", err)
+	}
+	ws, err := st.GetWorkspaceByName(ctx, "GlobGood")
+	if err != nil {
+		t.Fatalf("get workspace: %v", err)
+	}
+	policy, err := st.GetPolicy(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if want := []string{"runtime-memfd-exec:/dev/shm/hstgr.*/f"}; !slices.Equal(policy.RuntimeAllowlist, want) {
+		t.Fatalf("runtime allowlist = %v, want %v", policy.RuntimeAllowlist, want)
+	}
+}

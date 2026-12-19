@@ -33,14 +33,29 @@ func ParseDpkgQuery(output string) []models.PackageInfo {
 				source = strings.TrimSpace(source[:idx])
 			}
 		}
-		packages = append(packages, models.PackageInfo{
+		origin := ""
+		if len(fields) >= 6 {
+			origin = strings.TrimSpace(fields[5])
+		}
+		maintainer := ""
+		if len(fields) >= 7 {
+			maintainer = strings.TrimSpace(fields[6])
+		}
+		pkg := models.PackageInfo{
 			Name:      strings.TrimSpace(fields[0]),
 			Version:   strings.TrimSpace(fields[1]),
 			Arch:      strings.TrimSpace(fields[2]),
 			Ecosystem: "Ubuntu",
 			Manager:   "dpkg",
 			Source:    source,
-		})
+		}
+		if vendor := models.ThirdPartyDebVendor(pkg.Version, origin, maintainer); vendor != "" {
+			pkg.Ecosystem = models.EcosystemThirdParty
+			pkg.Origin = vendor
+		} else if origin != "" && models.ThirdPartyDebVendor(pkg.Version, "", "") != "" {
+			pkg.Origin = origin
+		}
+		packages = append(packages, pkg)
 	}
 	return packages
 }
@@ -100,7 +115,7 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 		args  []string
 		parse func(string) []models.PackageInfo
 	}{
-		{"dpkg-query", []string{"-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\n"}, ParseDpkgQuery},
+		{"dpkg-query", []string{"-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\t${Origin}\t${Maintainer}\n"}, ParseDpkgQuery},
 		{"apk", []string{"info", "-v"}, ParseApkList},
 		{"rpm", []string{"-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"}, ParseRpmQuery},
 	}
@@ -115,7 +130,10 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 
 		out, truncated, err := runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, manager.args...)
 		if err != nil && manager.name == "dpkg-query" && ctx.Err() == nil {
-			out, truncated, err = runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n")
+			out, truncated, err = runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\n")
+			if err != nil && ctx.Err() == nil {
+				out, truncated, err = runCommandCappedStatus(ctx, maxPackageListBytes, manager.name, "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n")
+			}
 		}
 		if err != nil {
 			lastErr = err
@@ -147,6 +165,9 @@ func refinePackageEcosystems(packages []models.PackageInfo, distro, version stri
 		return packages
 	}
 	for i := range packages {
+		if models.IsThirdPartyDebPackage(packages[i]) {
+			continue
+		}
 		packages[i].Ecosystem = ecosystem
 	}
 	return packages

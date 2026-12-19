@@ -120,7 +120,7 @@ func ComputePostureScore(findings []models.Finding) int {
 	var cveExposedCritical, cveExposedHigh, cveExposedMedium, cveExposedLow int
 	var compCritical, compHigh, compMedium, compLow int
 	var toxic int
-	var unexposedRaw float64
+	var unexposedRaw, unexposedUnfixableRaw float64
 
 	for _, finding := range open {
 		if finding.Category == models.CategoryToxicCombo {
@@ -179,6 +179,19 @@ func ComputePostureScore(findings []models.Finding) int {
 			}
 			continue
 		}
+		if isUnfixableBackgroundCVE(finding) {
+			switch finding.Severity {
+			case models.SeverityCritical:
+				unexposedUnfixableRaw += 0.6
+			case models.SeverityHigh:
+				unexposedUnfixableRaw += 0.3
+			case models.SeverityMedium:
+				unexposedUnfixableRaw += 0.15
+			case models.SeverityLow:
+				unexposedUnfixableRaw += 0.05
+			}
+			continue
+		}
 		switch finding.Severity {
 		case models.SeverityCritical:
 			unexposedRaw += 3.0
@@ -209,8 +222,14 @@ func ComputePostureScore(findings []models.Finding) int {
 	penalty += diminishingPenalty(compHigh, []int{7, 5}, 3, 14)
 	penalty += diminishingPenalty(compMedium, []int{3, 2}, 1, 8)
 	penalty += diminishingPenalty(compLow, []int{1}, 1, 3)
-	if unexposedRaw > 0 {
-		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-unexposedRaw/14.0))))
+	if unexposedRaw > 0 || unexposedUnfixableRaw > 0 {
+		const maxUnfixableEffective = 5.6765
+		unfixableEff := 0.0
+		if unexposedUnfixableRaw > 0 {
+			unfixableEff = maxUnfixableEffective * (1.0 - math.Exp(-unexposedUnfixableRaw/12.0))
+		}
+		combined := unexposedRaw + unfixableEff
+		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-combined/14.0))))
 	}
 
 	score := 100 - penalty
@@ -249,6 +268,51 @@ func evidenceBool(evidence map[string]any, key string) bool {
 		return isYes(typed)
 	}
 	return false
+}
+
+func evidenceFloat(evidence map[string]any, key string) float64 {
+	if evidence == nil {
+		return 0
+	}
+	switch typed := evidence[key].(type) {
+	case float64:
+		return typed
+	case float32:
+		return float64(typed)
+	case int:
+		return float64(typed)
+	case int64:
+		return float64(typed)
+	}
+	return 0
+}
+
+func evidenceHasValue(evidence map[string]any, key, value string) bool {
+	if evidence == nil {
+		return false
+	}
+	typed, ok := evidence[key].(string)
+	return ok && strings.EqualFold(strings.TrimSpace(typed), value)
+}
+
+func isUnfixableBackgroundCVE(finding models.Finding) bool {
+	if evidenceBool(finding.Evidence, "exposed") ||
+		finding.KEV || evidenceBool(finding.Evidence, "kev") ||
+		evidenceFloat(finding.Evidence, "epss_score") >= 0.1 {
+		return false
+	}
+	if evidenceHasValue(finding.Evidence, "fix_status", "unknown") {
+		return false
+	}
+	fixAvailable, hasFixAvailable := finding.Evidence["fix_available"].(bool)
+	if hasFixAvailable && !fixAvailable {
+		return true
+	}
+	pkgName, _ := finding.Evidence["package"].(string)
+	fixedVersion, _ := finding.Evidence["fixed_version"].(string)
+	return strings.TrimSpace(pkgName) != "" &&
+		strings.TrimSpace(fixedVersion) == "" &&
+		!(hasFixAvailable && fixAvailable)
 }
 
 // FindingCollectors maps a finding to the collector domains that must be authoritative to resolve it.
@@ -887,6 +951,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				severity := highestVulnerabilitySeverity(vulns)
 				cveIDs := vulnerabilityCVEIDs(vulns)
 				fixed := firstFixedVersion(vulns)
+				fixUnknown := fixed == "" && hasUnknownFixStatus(vulns)
 				evidence := map[string]any{
 					"package":         pkg.Name,
 					"version":         pkg.Version,
@@ -900,8 +965,19 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				evidence["exposed"] = exposed
 				evidence["running"] = running
-				if fixed != "" {
+				remediation := fmt.Sprintf("No distribution patch is available yet for %s %s; monitor upstream advisories or restrict exposure.", pkg.Name, pkg.Version)
+				remediationCmd := ""
+				switch {
+				case fixed != "":
 					evidence["fixed_version"] = fixed
+					evidence["fix_available"] = true
+					remediation = fmt.Sprintf("Update %s to a patched version.", pkg.Name)
+					remediationCmd = packageUpgradeCommand(pkg)
+				case !fixUnknown:
+					evidence["fix_available"] = false
+				default:
+					evidence["fix_status"] = "unknown"
+					remediation = fmt.Sprintf("Advisory fix information for %s %s could not be fully retrieved; verify distribution advisories or restrict exposure.", pkg.Name, pkg.Version)
 				}
 				finding := add(findingSpec{
 					RuleID:           RuleCVEPackage,
@@ -910,8 +986,8 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					Title:            fmt.Sprintf("Vulnerable package: %s %s", pkg.Name, pkg.Version),
 					Description:      fmt.Sprintf("%s %s has %d known vulnerability(ies), including %s.", pkg.Name, pkg.Version, len(vulns), cappedJoin(cveIDs, 8)),
 					Evidence:         evidence,
-					Remediation:      fmt.Sprintf("Update %s to a patched version.", pkg.Name),
-					RemediationCmd:   packageUpgradeCommand(pkg),
+					Remediation:      remediation,
+					RemediationCmd:   remediationCmd,
 					CVEIDs:           cveIDs,
 					Service:          pkg.Name,
 					FingerprintParts: []string{"package", strings.ToLower(pkg.Name), strings.ToLower(pkg.Ecosystem)},
@@ -1202,25 +1278,38 @@ func OSVPackagesForHost(pkgs []models.PackageInfo, host models.Host, facts model
 	if version == "" {
 		version = strings.TrimSpace(facts.Host.DistroVersion)
 	}
-	if version == "" {
-		return pkgs
-	}
-	out := make([]models.PackageInfo, len(pkgs))
-	copy(out, pkgs)
-	changed := false
-	for i := range out {
-		if ecosystem := packageEcosystemWithRelease(out[i], version); ecosystem != "" && ecosystem != out[i].Ecosystem {
+	var out []models.PackageInfo
+	for i, pkg := range pkgs {
+		ecosystem := pkg.Ecosystem
+		if models.IsThirdPartyDebPackage(pkg) {
+			ecosystem = models.EcosystemThirdParty
+		} else if version != "" {
+			if normalized := normalizedPackageEcosystem(pkg, version); normalized != "" {
+				ecosystem = normalized
+			}
+		}
+		if ecosystem != pkg.Ecosystem {
+			if out == nil {
+				out = make([]models.PackageInfo, len(pkgs))
+				copy(out, pkgs)
+			}
 			out[i].Ecosystem = ecosystem
-			changed = true
 		}
 	}
-	if !changed {
+	if out == nil {
 		return pkgs
 	}
 	return out
 }
 
 func packageEcosystemWithRelease(pkg models.PackageInfo, hostVersion string) string {
+	if models.IsThirdPartyDebPackage(pkg) {
+		return pkg.Ecosystem
+	}
+	return normalizedPackageEcosystem(pkg, hostVersion)
+}
+
+func normalizedPackageEcosystem(pkg models.PackageInfo, hostVersion string) string {
 	ecosystem := strings.TrimSpace(pkg.Ecosystem)
 	if ecosystem == "" {
 		ecosystem = strings.TrimSpace(pkg.Manager)
@@ -1338,6 +1427,15 @@ func firstFixedVersion(vulns []Vulnerability) string {
 		}
 	}
 	return ""
+}
+
+func hasUnknownFixStatus(vulns []Vulnerability) bool {
+	for _, vuln := range vulns {
+		if vuln.FixUnknown {
+			return true
+		}
+	}
+	return false
 }
 
 func vulnIDs(vulns []Vulnerability) []string {

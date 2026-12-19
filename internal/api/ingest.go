@@ -322,6 +322,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, res.OSVFailed)
 	s.stampLocalAdvisoryEvidence(res.Findings)
+	preservePriorAdvisoryEvidence(res.Findings, openByFP)
 
 	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, res.Findings, nil, now)
 	if err != nil {
@@ -593,6 +594,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 		}
 	}
 	s.stampLocalAdvisoryEvidence(res.Findings)
+	preservePriorAdvisoryEvidence(res.Findings, openByFP)
 
 	commitNow := time.Now().UTC()
 	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, job.WorkspaceID, host.ID, job.HostRevision, res.Findings, nil, commitNow)

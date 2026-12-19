@@ -544,6 +544,8 @@ func cmdRun(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	reloadCh, stopReload := registerReloadSignal()
+	defer stopReload()
 
 	explicitServer := setFlags(fs)["server"] || strings.TrimSpace(os.Getenv("VULNFROG_SERVER_URL")) != "" || (*rv.configPath != "" && strings.TrimSpace(cfg.ServerURL) != "")
 	if err := resolveAgentTokenWithServerSource(ctx, &cfg, *rv.stateFile, explicitServer); err != nil {
@@ -554,7 +556,7 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
-	return runDaemon(ctx, cfg)
+	return runDaemonWithReload(ctx, cfg, reloadCh)
 }
 
 type runFlagValues struct {
@@ -682,14 +684,14 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 }
 
-func runDaemon(ctx context.Context, cfg config.AgentConfig) int {
+func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-chan os.Signal) int {
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled, CanaryPaths: cfg.CanaryPaths})
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
 	}
 	defer func() { _ = sensor.Stop() }()
-	return runDaemonWithClient(ctx, cfg, client, sensor)
+	return runDaemonWithTrigger(ctx, cfg, client, sensor, reload)
 }
 
 var (
@@ -708,7 +710,19 @@ func readHostUptimeSeconds() int64 {
 	return collectors.ParseProcUptime(string(data))
 }
 
+func registerReloadSignal() (chan os.Signal, func()) {
+	ch := make(chan os.Signal, 1)
+	notifyReloadSignal(ch)
+	return ch, func() { signal.Stop(ch) }
+}
+
 func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Client, sensor *ebpf.Sensor) int {
+	reloadCh, stopReload := registerReloadSignal()
+	defer stopReload()
+	return runDaemonWithTrigger(ctx, cfg, client, sensor, reloadCh)
+}
+
+func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *Client, sensor *ebpf.Sensor, reload <-chan os.Signal) int {
 	agentStartedAt := time.Now()
 	logsState := "disabled"
 	if cfg.LogsEnabled {
@@ -722,11 +736,12 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		runTicks(ctx, cfg.Heartbeat, func() {
+		sendHeartbeat := func() {
+			agentUptime := int64(time.Since(agentStartedAt).Seconds())
 			req := HeartbeatRequest{
 				AgentVersion:       version.Version,
 				UptimeSeconds:      hostUptimeFn(),
-				AgentUptimeSeconds: int64(time.Since(agentStartedAt).Seconds()),
+				AgentUptimeSeconds: &agentUptime,
 			}
 			if err := withRetry(ctx, func() error {
 				_, err := client.Heartbeat(ctx, req)
@@ -734,17 +749,21 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 			}); err != nil {
 				log.Printf("heartbeat: %v", err)
 			}
-		})
+		}
+		sendHeartbeat()
+		if ctx.Err() == nil {
+			runTicks(ctx, cfg.Heartbeat, sendHeartbeat)
+		}
 	})
 	wg.Go(func() {
 		var lastFullScan time.Time
 		var lastUploadAt time.Time
 		var lastPkgFingerprint, lastFastHash string
-		scan := func() {
+		scan := func(forceFull bool) {
 			now := time.Now()
 			currHash := collectors.PackageDBFingerprint(nil)
 			mode := models.SnapshotModeFast
-			if shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
+			if forceFull || shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
 				mode = models.SnapshotModeFull
 			}
 			facts := collectFactsFn(ctx, cfg, mode, sensor)
@@ -773,8 +792,24 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 				lastPkgFingerprint = currHash
 			}
 		}
-		scan()
-		runTicks(ctx, cfg.Interval, scan)
+		scan(false)
+		var tickC <-chan time.Time
+		if cfg.Interval > 0 {
+			ticker := time.NewTicker(cfg.Interval)
+			defer ticker.Stop()
+			tickC = ticker.C
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tickC:
+				scan(false)
+			case <-reload:
+				log.Printf("received SIGHUP: triggering on-demand full snapshot")
+				scan(true)
+			}
+		}
 	})
 	if cfg.LogsEnabled {
 		wg.Go(func() {

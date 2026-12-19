@@ -123,19 +123,38 @@ func TestClientHeartbeat(t *testing.T) {
 		t.Fatalf("Heartbeat() = %+v, want %+v", got, want)
 	}
 
-	captured := <-requests
-	if captured.path != "/api/v1/ingest/heartbeat" {
-		t.Errorf("path = %s, want /api/v1/ingest/heartbeat", captured.path)
+	sent := <-requests
+	if sent.path != "/api/v1/ingest/heartbeat" {
+		t.Errorf("path = %s, want /api/v1/ingest/heartbeat", sent.path)
 	}
-	if auth := captured.header.Get("Authorization"); auth != "Bearer secret-token" {
+	if auth := sent.header.Get("Authorization"); auth != "Bearer secret-token" {
 		t.Errorf("Authorization = %q, want Bearer secret-token", auth)
 	}
-	var sent HeartbeatRequest
-	if err := json.Unmarshal(captured.body, &sent); err != nil {
+	var decoded HeartbeatRequest
+	if err := json.Unmarshal(sent.body, &decoded); err != nil {
 		t.Fatalf("decode request: %v", err)
 	}
-	if sent != req {
-		t.Fatalf("sent request = %+v, want %+v", sent, req)
+	if !reflect.DeepEqual(decoded, req) {
+		t.Fatalf("sent request = %+v, want %+v", decoded, req)
+	}
+}
+
+func TestHeartbeatRequestAgentUptimeZeroIsSerialized(t *testing.T) {
+	zero := int64(0)
+	raw, err := json.Marshal(HeartbeatRequest{AgentVersion: "0.1.0", AgentUptimeSeconds: &zero})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"agent_uptime_seconds":0`) {
+		t.Fatalf("json = %s, want agent_uptime_seconds:0", raw)
+	}
+
+	raw, err = json.Marshal(HeartbeatRequest{AgentVersion: "0.1.0"})
+	if err != nil {
+		t.Fatalf("marshal nil: %v", err)
+	}
+	if strings.Contains(string(raw), "agent_uptime_seconds") {
+		t.Fatalf("json = %s, want omitted nil agent_uptime_seconds", raw)
 	}
 }
 
@@ -2105,8 +2124,182 @@ func TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime(t *testing
 	if len(got) < 2 {
 		t.Fatalf("heartbeats during blocked snapshot = %d, want >= 2", len(got))
 	}
-	if got[0].UptimeSeconds != 90000 || got[0].AgentUptimeSeconds >= 60 {
+	if got[0].UptimeSeconds != 90000 || got[0].AgentUptimeSeconds == nil || *got[0].AgentUptimeSeconds >= 60 {
 		t.Fatalf("heartbeat uptime split wrong: %+v", got[0])
+	}
+}
+
+func TestRunDaemonFirstHeartbeatSendsAgentUptimeZero(t *testing.T) {
+	origCollect := collectFactsFn
+	t.Cleanup(func() { collectFactsFn = origCollect })
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		return models.SnapshotFacts{SnapshotMode: mode}
+	}
+
+	type capturedHeartbeat struct {
+		keys map[string]json.RawMessage
+		req  HeartbeatRequest
+	}
+	heartbeats := make(chan capturedHeartbeat, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case snapshotPath:
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
+		case "/api/v1/ingest/heartbeat":
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read heartbeat: %v", err)
+			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Errorf("decode heartbeat keys: %v", err)
+			}
+			var req HeartbeatRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("decode heartbeat: %v", err)
+			}
+			heartbeats <- capturedHeartbeat{keys: keys, req: req}
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.Heartbeat = time.Hour
+	cfg.Interval = time.Hour
+	cfg.LogsEnabled = false
+	cfg.EBPFEnabled = false
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithClient(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}))
+	}()
+	var stopOnce sync.Once
+	var exitCode int
+	stop := func() int {
+		stopOnce.Do(func() {
+			cancel()
+			exitCode = <-done
+		})
+		return exitCode
+	}
+	defer func() { _ = stop() }()
+
+	select {
+	case got := <-heartbeats:
+		if _, ok := got.keys["agent_uptime_seconds"]; !ok {
+			t.Fatalf("heartbeat JSON missing agent_uptime_seconds: %v", got.keys)
+		}
+		if got.req.AgentUptimeSeconds == nil || *got.req.AgentUptimeSeconds != 0 {
+			t.Fatalf("first heartbeat agent_uptime_seconds = %v, want 0", got.req.AgentUptimeSeconds)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first heartbeat was not sent")
+	}
+	if code := stop(); code != 0 {
+		t.Fatalf("runDaemonWithClient exit = %d, want 0", code)
+	}
+}
+
+func TestRunDaemonTriggerSubmitsImmediateFullSnapshot(t *testing.T) {
+	origCollect := collectFactsFn
+	t.Cleanup(func() { collectFactsFn = origCollect })
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		return models.SnapshotFacts{SnapshotMode: mode, Host: models.HostMetadata{Hostname: "web-1"}}
+	}
+
+	snaps := make(chan SnapshotRequest, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case snapshotPath:
+			zr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("gzip.NewReader: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			raw, err := io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				t.Errorf("read snapshot: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var req SnapshotRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("decode snapshot: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			snaps <- req
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
+		case "/api/v1/ingest/heartbeat":
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.Interval = time.Hour
+	cfg.InventoryInterval = 24 * time.Hour
+	cfg.Heartbeat = time.Hour
+	cfg.LogsEnabled = false
+	cfg.EBPFEnabled = false
+
+	trigger := make(chan os.Signal, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), trigger)
+	}()
+	var stopOnce sync.Once
+	var exitCode int
+	stop := func() int {
+		stopOnce.Do(func() {
+			cancel()
+			exitCode = <-done
+		})
+		return exitCode
+	}
+	defer func() { _ = stop() }()
+
+	waitSnap := func(what string) SnapshotRequest {
+		t.Helper()
+		select {
+		case req := <-snaps:
+			return req
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s snapshot", what)
+			return SnapshotRequest{}
+		}
+	}
+
+	if first := waitSnap("initial"); first.SnapshotMode != models.SnapshotModeFull {
+		t.Fatalf("initial snapshot mode = %q, want full", first.SnapshotMode)
+	}
+	select {
+	case req := <-snaps:
+		t.Fatalf("unexpected snapshot before trigger: mode=%q", req.SnapshotMode)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	trigger <- os.Interrupt
+	if second := waitSnap("triggered"); second.SnapshotMode != models.SnapshotModeFull {
+		t.Fatalf("triggered snapshot mode = %q, want full", second.SnapshotMode)
+	}
+	if code := stop(); code != 0 {
+		t.Fatalf("runDaemonWithTrigger exit = %d, want 0", code)
 	}
 }
 

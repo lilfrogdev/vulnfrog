@@ -568,7 +568,7 @@ if [ "$SYSTEMD" -eq 1 ] || [ -d /etc/systemd/system ]; then
 [Unit]
 Description=Vulnfrog agent
 Documentation=https://github.com/lilfrogdev/vulnfrog
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
@@ -576,6 +576,7 @@ Type=simple
 User=root
 Group=root
 ExecStart=/usr/local/bin/vulnfrog-agent run --config /etc/vulnfrog/agent.yaml --state-file /var/lib/vulnfrog-agent/agent.token
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=10
 TimeoutStopSec=20

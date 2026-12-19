@@ -91,6 +91,7 @@ type versionRange struct {
 	fixed        string
 	lastAffected string
 	versions     []string
+	ecosystem    string
 }
 
 type packageTarget struct {
@@ -110,6 +111,7 @@ type triageQuery struct {
 
 type hostEvaluation struct {
 	assetKeys      map[string]struct{}
+	affectedAssets []models.TriageMatchedAsset
 	query          triageQuery
 	facts          models.SnapshotFacts
 	result         models.TriageHostResult
@@ -350,15 +352,12 @@ func newTriageQuery(req models.TriageRequest, advisory *models.TriageAdvisory) t
 			query.attackVector = attackVectorFromCVSS(advisory.CVSSVector)
 		}
 		for _, affected := range advisory.AffectedPackages {
-			fixed := affected.Fixed
-			if fixed == "" && len(advisory.FixedVersions) == 1 {
-				fixed = advisory.FixedVersions[0]
-			}
 			query.addTarget(affected.Name, versionRange{
 				introduced:   affected.Introduced,
-				fixed:        fixed,
+				fixed:        affected.Fixed,
 				lastAffected: affected.LastAffected,
 				versions:     append([]string(nil), affected.Versions...),
+				ecosystem:    affected.Ecosystem,
 			})
 		}
 	}
@@ -368,7 +367,32 @@ func newTriageQuery(req models.TriageRequest, advisory *models.TriageAdvisory) t
 			if packageMatches(req.Package, query.targets[i].name) {
 				matched = true
 				if req.VersionLT != "" {
-					query.targets[i].ranges = []versionRange{{introduced: "0", fixed: req.VersionLT}}
+					var ecosystems []string
+					hasEmpty := false
+					for _, r := range query.targets[i].ranges {
+						if strings.TrimSpace(r.ecosystem) == "" {
+							hasEmpty = true
+							continue
+						}
+						found := false
+						for _, existing := range ecosystems {
+							if existing == r.ecosystem {
+								found = true
+								break
+							}
+						}
+						if !found {
+							ecosystems = append(ecosystems, r.ecosystem)
+						}
+					}
+					ranges := make([]versionRange, 0, len(ecosystems)+1)
+					if hasEmpty || len(ecosystems) == 0 {
+						ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT})
+					}
+					for _, ecosystem := range ecosystems {
+						ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT, ecosystem: ecosystem})
+					}
+					query.targets[i].ranges = ranges
 				}
 			}
 		}
@@ -393,11 +417,31 @@ func (q *triageQuery) addTarget(name string, r versionRange) {
 	q.targets = append(q.targets, packageTarget{name: name, ranges: []versionRange{r}})
 }
 
-func (q triageQuery) matchTarget(name string) (packageTarget, bool) {
+func (q triageQuery) matchTargetForPackage(pkg models.PackageInfo, hostDistroVersion string) (packageTarget, bool) {
+	norm := normalizePackageName(pkg.Name)
 	for _, target := range q.targets {
-		if packageMatches(name, target.name) {
-			return target, true
+		if normalizePackageName(target.name) != norm {
+			continue
 		}
+		if ranges, keep := filterRangesForPackage(target.ranges, pkg, hostDistroVersion); keep {
+			return packageTarget{name: target.name, ranges: ranges}, true
+		}
+	}
+	var aliasName string
+	var aliasRanges []versionRange
+	for _, target := range q.targets {
+		if !packageMatches(pkg.Name, target.name) {
+			continue
+		}
+		if ranges, keep := filterRangesForPackage(target.ranges, pkg, hostDistroVersion); keep {
+			if aliasName == "" {
+				aliasName = target.name
+			}
+			aliasRanges = append(aliasRanges, ranges...)
+		}
+	}
+	if len(aliasRanges) > 0 {
+		return packageTarget{name: aliasName, ranges: aliasRanges}, true
 	}
 	return packageTarget{}, false
 }
@@ -413,6 +457,37 @@ func (q triageQuery) isSSH() bool {
 		}
 	}
 	return false
+}
+
+func filterRangesForPackage(ranges []versionRange, pkg models.PackageInfo, hostDistroVersion string) ([]versionRange, bool) {
+	thirdParty := models.IsThirdPartyDebPackage(pkg)
+	pkgEco := ""
+	if !thirdParty {
+		pkgEco = strings.TrimSpace(pkg.Ecosystem)
+		if pkgEco == "" && strings.TrimSpace(pkg.Manager) != "" {
+			pkgEco = strings.TrimSpace(pkg.Manager)
+		}
+		if pkgEco != "" && !strings.Contains(pkgEco, ":") && hostDistroVersion != "" {
+			pkgEco = packageEcosystemWithRelease(pkg, hostDistroVersion)
+		}
+		if pkgEco != "" {
+			pkgEco = normalizeEcosystem(pkgEco)
+		}
+	}
+	filtered := make([]versionRange, 0, len(ranges))
+	for _, r := range ranges {
+		if strings.TrimSpace(r.ecosystem) == "" {
+			filtered = append(filtered, r)
+			continue
+		}
+		if thirdParty {
+			continue
+		}
+		if pkgEco == "" || osvEcosystemMatches(r.ecosystem, pkgEco) {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered, len(filtered) > 0
 }
 
 func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostResult {
@@ -453,9 +528,14 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		packageManager: managerFromEcosystem(distro + " " + facts.Host.Distro + " " + facts.Host.OS),
 	}
 
+	hostDistroVersion := host.DistroVersion
+	if hostDistroVersion == "" {
+		hostDistroVersion = facts.Host.DistroVersion
+	}
+
 	var idx *snapshotIndex
 	for _, pkg := range facts.Packages {
-		target, ok := query.matchTarget(pkg.Name)
+		target, ok := query.matchTargetForPackage(pkg, hostDistroVersion)
 		if !ok {
 			continue
 		}
@@ -466,7 +546,9 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 	}
 
 	for _, pkg := range facts.ContainerPackages {
-		target, ok := query.matchTarget(pkg.Name)
+		target, ok := query.matchTargetForPackage(models.PackageInfo{
+			Name: pkg.Name, Version: pkg.Version, Ecosystem: pkg.Ecosystem, Manager: pkg.Manager, Origin: pkg.Origin,
+		}, "")
 		if !ok {
 			continue
 		}
@@ -641,14 +723,16 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, m
 	}
 
 	ev.present = true
-	ev.addAsset(models.TriageMatchedAsset{
+	asset := models.TriageMatchedAsset{
 		Kind:          kind,
 		Name:          name,
 		Version:       version,
 		FixedVersion:  fixed,
 		ContainerName: containerName,
 		Image:         image,
-	})
+	}
+	ev.addAsset(asset)
+	ev.affectedAssets = append(ev.affectedAssets, asset)
 	if fixed != "" {
 		ev.addReason("Installed %s %s is vulnerable (< %s).", name, version, fixed)
 	} else {
@@ -853,13 +937,70 @@ func (ev *hostEvaluation) addAmplifier(value string) {
 }
 
 func (ev *hostEvaluation) remediation() string {
-	for _, asset := range ev.result.MatchedAssets {
-		if asset.Kind == "package" && asset.ContainerName == "" && asset.Name != "" {
+	source := ""
+	if ev.query.advisory != nil {
+		source = ev.query.advisory.Source
+	}
+	var firstPackage *models.TriageMatchedAsset
+	for i := range ev.affectedAssets {
+		asset := ev.affectedAssets[i]
+		if asset.Kind != "package" || asset.ContainerName != "" || asset.Name == "" {
+			continue
+		}
+		if asset.FixedVersion != "" {
 			return packageUpgradeCommand(models.PackageInfo{Name: asset.Name, Manager: ev.packageManager, Ecosystem: ev.packageManager})
 		}
+		if firstPackage == nil {
+			firstPackage = &ev.affectedAssets[i]
+		}
+	}
+	if firstPackage != nil {
+		if source != "zero_day" {
+			subject := firstPackage.Name
+			if version := strings.TrimSpace(firstPackage.Version); version != "" {
+				subject += " " + version
+			}
+			return fmt.Sprintf("No distribution patch is available yet for %s; monitor upstream advisories or restrict exposure.", subject)
+		}
+		return packageUpgradeCommand(models.PackageInfo{Name: firstPackage.Name, Manager: ev.packageManager, Ecosystem: ev.packageManager})
+	}
+	var firstContainerPkg *models.TriageMatchedAsset
+	for i := range ev.affectedAssets {
+		asset := ev.affectedAssets[i]
+		if asset.Kind != "container_package" {
+			continue
+		}
+		if asset.FixedVersion == "" && source != "zero_day" {
+			if firstContainerPkg == nil {
+				firstContainerPkg = &ev.affectedAssets[i]
+			}
+			continue
+		}
+		image := asset.Image
+		if image == "" {
+			image = ev.query.image
+		}
+		if image == "" {
+			image = "the affected image"
+		}
+		name := asset.ContainerName
+		if name == "" {
+			name = asset.Name
+		}
+		return fmt.Sprintf("Rebuild and redeploy container image %s so the patched package is included (docker pull %s; docker stop %s; docker run %s).", image, image, name, image)
+	}
+	if firstContainerPkg != nil {
+		image := firstContainerPkg.Image
+		if image == "" {
+			image = ev.query.image
+		}
+		if image == "" {
+			image = "the affected image"
+		}
+		return fmt.Sprintf("No distribution patch is available yet for %s %s in container image %s; monitor upstream advisories or restrict exposure.", firstContainerPkg.Name, firstContainerPkg.Version, image)
 	}
 	for _, asset := range ev.result.MatchedAssets {
-		if asset.Kind != "container" && asset.Kind != "container_package" {
+		if asset.Kind != "container" {
 			continue
 		}
 		image := asset.Image
@@ -1694,6 +1835,8 @@ func DefaultDemoAdvisories() map[string]models.TriageAdvisory {
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "xz-utils", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
 			{Name: "liblzma5", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "xz-utils", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "liblzma5", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
 		},
 		Source: "demo",
 	}
@@ -1712,6 +1855,8 @@ func DefaultDemoAdvisories() map[string]models.TriageAdvisory {
 		FixedVersions:  []string{"1.1.12"},
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "runc", Ecosystem: "Go", Introduced: "1.0.0", Fixed: "1.1.12"},
+			{Name: "runc", Ecosystem: "Ubuntu", Introduced: "1.0.0", Fixed: "1.1.12"},
+			{Name: "runc", Ecosystem: "Debian", Introduced: "1.0.0", Fixed: "1.1.12"},
 			{Name: "docker.io", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
 			{Name: "containerd", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
 		},

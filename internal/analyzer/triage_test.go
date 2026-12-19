@@ -1234,3 +1234,370 @@ func hasVulnID(vulns []Vulnerability, id string) bool {
 	}
 	return false
 }
+
+func TestTriageContainerThirdPartyAndVersionLTOverrideEcosystem(t *testing.T) {
+	advisory := models.TriageAdvisory{
+		ID:           "CVE-2025-6666",
+		Summary:      "ubuntu nodejs advisory",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name: "nodejs", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "18.19.1+dfsg-6ubuntu5",
+		}},
+	}
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-6666": advisory},
+	})
+
+	thirdPartyFacts := models.SnapshotFacts{
+		ContainerPackages: []models.ContainerPackageInfo{{
+			ContainerID: "c1", ContainerName: "web", Image: "ubuntu:24.04",
+			Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "ThirdParty", Manager: "dpkg",
+		}},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+			ID: "c1", Name: "web", Image: "ubuntu:24.04", State: "running",
+		}}},
+	}
+	officialFacts := models.SnapshotFacts{
+		ContainerPackages: []models.ContainerPackageInfo{{
+			ContainerID: "c2", ContainerName: "api", Image: "ubuntu:24.04",
+			Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu4", Ecosystem: "Ubuntu", Manager: "dpkg",
+		}},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+			ID: "c2", Name: "api", Image: "ubuntu:24.04", State: "running",
+		}}},
+	}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-6666"}, []TriageHostInput{
+		hostInput("third-party-container", thirdPartyFacts),
+		hostInput("official-container", officialFacts),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	results := map[string]models.TriageHostResult{}
+	for _, result := range response.Hosts {
+		results[result.Hostname] = result
+	}
+	if got := results["third-party-container"]; got.Verdict != models.VerdictNotAffected || len(got.MatchedAssets) != 0 {
+		t.Fatalf("third-party container nodejs flagged: verdict=%s assets=%+v", got.Verdict, got.MatchedAssets)
+	}
+	if got := results["official-container"]; got.Verdict == models.VerdictNotAffected || !hasAssetKind(got.MatchedAssets, "container_package") {
+		t.Fatalf("official container nodejs not flagged: verdict=%s assets=%+v", got.Verdict, got.MatchedAssets)
+	}
+
+	overrideFacts := models.SnapshotFacts{
+		ContainerPackages: []models.ContainerPackageInfo{{
+			ContainerID: "c3", ContainerName: "edge", Image: "ubuntu:24.04",
+			Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "ThirdParty", Manager: "dpkg",
+		}},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+			ID: "c3", Name: "edge", Image: "ubuntu:24.04", State: "running",
+		}}},
+	}
+	overridden, err := engine.Evaluate(context.Background(), models.TriageRequest{
+		CVEID: "CVE-2025-6666", Package: "nodejs", VersionLT: "99.0",
+	}, []TriageHostInput{hostInput("override-container", overrideFacts)})
+	if err != nil {
+		t.Fatalf("override Evaluate error: %v", err)
+	}
+	if got := overridden.Hosts[0]; got.Verdict != models.VerdictNotAffected || len(got.MatchedAssets) != 0 {
+		t.Fatalf("override dropped container ecosystem filtering: verdict=%s assets=%+v reasons=%v", got.Verdict, got.MatchedAssets, got.Reasons)
+	}
+	overrideOfficialFacts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{
+			Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu4", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+		}},
+	}
+	overriddenOfficial, err := engine.Evaluate(context.Background(), models.TriageRequest{
+		CVEID: "CVE-2025-6666", Package: "nodejs", VersionLT: "18.19.1+dfsg-6ubuntu5",
+	}, []TriageHostInput{hostInput("override-official", overrideOfficialFacts)})
+	if err != nil {
+		t.Fatalf("override official Evaluate error: %v", err)
+	}
+	if got := overriddenOfficial.Hosts[0]; got.Verdict == models.VerdictNotAffected || !hasAssetKind(got.MatchedAssets, "package") {
+		t.Fatalf("override dropped official package: verdict=%s assets=%+v reasons=%v", got.Verdict, got.MatchedAssets, got.Reasons)
+	}
+}
+
+func TestTriageMultiPackageNoFixBorrowingAndPatchedAssetRemediation(t *testing.T) {
+	advisory := models.TriageAdvisory{
+		ID:            "CVE-2025-7778",
+		Summary:       "multi-package advisory",
+		Severity:      models.SeverityHigh,
+		AttackVector:  "network",
+		Source:        "demo",
+		FixedVersions: []string{"15.8-0ubuntu0.22.04.1"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "15.8-0ubuntu0.22.04.1"},
+			{Name: "redis-server", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+		},
+	}
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-7778": advisory},
+	})
+	// Patched postgresql-15 comes first; affected redis-server has no fix and must not borrow the advisory fix.
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "postgresql-15", Version: "15.8-0ubuntu0.22.04.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+			{Name: "redis-server", Version: "6.0.0", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		},
+	}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-7778"}, []TriageHostInput{hostInput("host", facts)})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	got := response.Hosts[0]
+	if strings.Contains(got.Remediation, "apt-get install --only-upgrade") {
+		t.Fatalf("remediation borrowed unrelated fix or patched asset: %q", got.Remediation)
+	}
+	if !strings.Contains(got.Remediation, "No distribution patch is available yet for redis-server 6.0.0") {
+		t.Fatalf("remediation = %q", got.Remediation)
+	}
+
+	containerAdvisory := models.TriageAdvisory{
+		ID:           "CVE-2025-7779",
+		Summary:      "unfixed container package",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0",
+		}},
+	}
+	containerEngine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-7779": containerAdvisory},
+	})
+	containerFacts := models.SnapshotFacts{
+		ContainerPackages: []models.ContainerPackageInfo{{
+			ContainerID: "c1", ContainerName: "web", Image: "ubuntu:24.04",
+			Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg",
+		}},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
+			ID: "c1", Name: "web", Image: "ubuntu:24.04", State: "running",
+		}}},
+	}
+	containerResponse, err := containerEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-7779"}, []TriageHostInput{hostInput("container-host", containerFacts)})
+	if err != nil {
+		t.Fatalf("container Evaluate error: %v", err)
+	}
+	containerGot := containerResponse.Hosts[0]
+	want := "No distribution patch is available yet for openssl 3.0.12 in container image ubuntu:24.04; monitor upstream advisories or restrict exposure."
+	if containerGot.Remediation != want {
+		t.Fatalf("container remediation = %q, want %q", containerGot.Remediation, want)
+	}
+}
+
+func TestFilterRangesForPackageEcosystems(t *testing.T) {
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.13", Ecosystem: "Ubuntu", Manager: "dpkg"}
+	ranges := []versionRange{
+		{introduced: "0", fixed: "3.0.13-0ubuntu0.22.04.1", ecosystem: "Ubuntu:22.04"},
+		{introduced: "0", fixed: "3.0.13-0+deb12u1", ecosystem: "Debian:12"},
+		{introduced: "0", fixed: "3.0.13-0ubuntu0.24.04.1", ecosystem: "Ubuntu:24.04"},
+	}
+	got, keep := filterRangesForPackage(ranges, pkg, "24.04.1 LTS")
+	if !keep || len(got) != 1 || got[0].ecosystem != "Ubuntu:24.04" {
+		t.Fatalf("filtered ranges = %+v (keep=%v), want only Ubuntu:24.04", got, keep)
+	}
+
+	thirdParty := models.PackageInfo{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: models.EcosystemThirdParty, Manager: "dpkg", Origin: "NodeSource"}
+	thirdPartyRanges := []versionRange{
+		{introduced: "0", fixed: "99.0", ecosystem: "Alpine:v3.20"},
+		{introduced: "0", fixed: "99.0"},
+	}
+	got, keep = filterRangesForPackage(thirdPartyRanges, thirdParty, "24.04.1 LTS")
+	if !keep || len(got) != 1 || got[0].ecosystem != "" {
+		t.Fatalf("third-party filtered ranges = %+v (keep=%v), want only ecosystem-independent range", got, keep)
+	}
+
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true})
+	facts := models.SnapshotFacts{Packages: []models.PackageInfo{thirdParty}}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "nodejs", VersionLT: "99.0"}, []TriageHostInput{hostInput("third-party", facts)})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	if got := response.Hosts[0]; got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 {
+		t.Fatalf("third-party package missed zero-day query: verdict=%s assets=%+v", got.Verdict, got.MatchedAssets)
+	}
+}
+
+func TestTriageExactPackageNameBeforeAlias(t *testing.T) {
+	for _, order := range [][]models.AdvisoryAffectedPackage{
+		{
+			{Name: "postgresql-16", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "16.4-0ubuntu0.24.04.1"},
+			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+		},
+		{
+			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+			{Name: "postgresql-16", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "16.4-0ubuntu0.24.04.1"},
+		},
+	} {
+		advisory := models.TriageAdvisory{
+			ID:               "CVE-2025-9001",
+			Summary:          "postgresql advisory",
+			Severity:         models.SeverityHigh,
+			AttackVector:     "network",
+			Source:           "demo",
+			AffectedPackages: order,
+		}
+		engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9001": advisory}})
+		facts := models.SnapshotFacts{Packages: []models.PackageInfo{{
+			Name: "postgresql-15", Version: "15.5-0ubuntu0.24.04.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+		}}}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9001"}, []TriageHostInput{hostInput("pg", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		got := response.Hosts[0]
+		if got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 {
+			t.Fatalf("postgresql-15 not flagged: verdict=%s assets=%+v", got.Verdict, got.MatchedAssets)
+		}
+		if got.MatchedAssets[0].FixedVersion != "" {
+			t.Fatalf("postgresql-15 borrowed fixed version %q from postgresql-16", got.MatchedAssets[0].FixedVersion)
+		}
+		if strings.Contains(got.Remediation, "apt-get install --only-upgrade") {
+			t.Fatalf("postgresql-15 remediation borrowed fix: %q", got.Remediation)
+		}
+	}
+}
+
+func TestTriageUnfixableRemediationAndThirdPartyPackages(t *testing.T) {
+	unfixable := models.TriageAdvisory{
+		ID:           "CVE-2025-5555",
+		Summary:      "unfixed distro package",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "openssh-server", Ecosystem: "Ubuntu", Introduced: "0"},
+			{Name: "nodejs", Ecosystem: "Ubuntu", Introduced: "0"},
+		},
+	}
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-5555": unfixable},
+	})
+
+	sshFacts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
+		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+	}
+	thirdPartyFacts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{
+			Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "NodeSource",
+		}},
+	}
+	officialFacts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu5", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
+	}
+
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-5555"}, []TriageHostInput{
+		hostInput("ssh-host", sshFacts),
+		hostInput("third-party", thirdPartyFacts),
+		hostInput("official", officialFacts),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	results := map[string]models.TriageHostResult{}
+	for _, result := range response.Hosts {
+		results[result.Hostname] = result
+	}
+
+	ssh := results["ssh-host"]
+	if strings.Contains(ssh.Remediation, "apt-get install --only-upgrade") {
+		t.Fatalf("unfixable remediation emitted upgrade command: %q", ssh.Remediation)
+	}
+	if !strings.Contains(ssh.Remediation, "No distribution patch is available yet for openssh-server 1:9.6p1-3ubuntu13.2") {
+		t.Fatalf("unfixable remediation = %q", ssh.Remediation)
+	}
+
+	thirdParty := results["third-party"]
+	if thirdParty.Verdict != models.VerdictNotAffected || len(thirdParty.MatchedAssets) != 0 {
+		t.Fatalf("third-party nodejs flagged: verdict=%s assets=%+v", thirdParty.Verdict, thirdParty.MatchedAssets)
+	}
+	official := results["official"]
+	if official.Verdict == models.VerdictNotAffected || !hasAssetKind(official.MatchedAssets, "package") {
+		t.Fatalf("official nodejs not flagged: verdict=%s assets=%+v", official.Verdict, official.MatchedAssets)
+	}
+}
+
+func TestTriageAliasMatchingRespectsEcosystemAndVersionLTPreservesUnqualified(t *testing.T) {
+	advisory := models.TriageAdvisory{
+		ID:           "CVE-2025-9101",
+		Summary:      "openssl cross-distro alias ordering",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "libssl3", Ecosystem: "Debian:12", Introduced: "0", Fixed: "3.0.15-1~deb12u1"},
+			{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.5"},
+		},
+	}
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9101": advisory}})
+	facts := models.SnapshotFacts{Packages: []models.PackageInfo{{
+		Name: "libssl3t64", Version: "3.0.13-0ubuntu3.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+	}}}
+	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9101"}, []TriageHostInput{hostInput("ubuntu-host", facts)})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	if got := response.Hosts[0]; got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 || got.MatchedAssets[0].FixedVersion != "3.0.13-0ubuntu3.5" {
+		t.Fatalf("Ubuntu libssl3t64 missed Ubuntu alias after Debian alias: %+v", got)
+	}
+
+	for _, order := range [][]models.AdvisoryAffectedPackage{
+		{
+			{Name: "libssl3", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.1"},
+			{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.5"},
+		},
+		{
+			{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.5"},
+			{Name: "libssl3", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.1"},
+		},
+	} {
+		multiAlias := models.TriageAdvisory{
+			ID:               "CVE-2025-9103",
+			Summary:          "multi-alias same-ecosystem ordering",
+			Severity:         models.SeverityHigh,
+			AttackVector:     "network",
+			Source:           "demo",
+			AffectedPackages: order,
+		}
+		multiEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9103": multiAlias}})
+		resp, err := multiEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9103"}, []TriageHostInput{hostInput("ubuntu-host", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate multi-alias error: %v", err)
+		}
+		if got := resp.Hosts[0]; got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 || got.MatchedAssets[0].FixedVersion != "3.0.13-0ubuntu3.5" {
+			t.Fatalf("multi-alias order %+v gave wrong result: %+v", order, got)
+		}
+	}
+
+	mixed := models.TriageAdvisory{
+		ID:           "CVE-2025-9102",
+		Summary:      "mixed qualified and unqualified ranges",
+		Severity:     models.SeverityHigh,
+		AttackVector: "network",
+		Source:       "demo",
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "nodejs", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "18.19.1+dfsg-6ubuntu6"},
+			{Name: "nodejs", Introduced: "0", Fixed: "22.25.0"},
+		},
+	}
+	mixedEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9102": mixed}})
+	thirdPartyFacts := models.SnapshotFacts{Packages: []models.PackageInfo{{
+		Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: models.EcosystemThirdParty, Manager: "dpkg", Origin: "NodeSource",
+	}}}
+	mixedResp, err := mixedEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9102", Package: "nodejs", VersionLT: "22.25.0"}, []TriageHostInput{hostInput("tp-host", thirdPartyFacts)})
+	if err != nil {
+		t.Fatalf("Evaluate mixed error: %v", err)
+	}
+	if got := mixedResp.Hosts[0]; got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 {
+		t.Fatalf("VersionLT override dropped unqualified range: %+v", got)
+	}
+}

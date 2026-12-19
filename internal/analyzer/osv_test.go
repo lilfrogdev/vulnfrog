@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -930,5 +932,266 @@ func TestEPSSBatchCircuitBreakerShortCircuitsAfterThreeFailures(t *testing.T) {
 	// 500 CVEs / 50 per chunk = 10 chunks; breaker opens at 3 failures so remaining chunks skip.
 	if got := hits.Load(); got < 3 || got >= 10 {
 		t.Fatalf("EPSS circuit breaker hit count = %d, want between 3 and 9", got)
+	}
+}
+
+func TestOSVExactPackageNameBeforeAlias(t *testing.T) {
+	for _, order := range [][]models.AdvisoryAffectedPackage{
+		{
+			{Name: "postgresql-16", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "16.4-0ubuntu0.24.04.1"},
+			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+		},
+		{
+			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+			{Name: "postgresql-16", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "16.4-0ubuntu0.24.04.1"},
+		},
+	} {
+		pkg := models.PackageInfo{Name: "postgresql-15", Version: "15.5-0ubuntu0.24.04.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+		vuln := osvVuln{
+			ID:      "CVE-2025-9001",
+			Summary: "postgresql advisory",
+			Affected: []osvAffected{
+				{Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: order[0].Name}, Ranges: []osvRange{{Type: "ECOSYSTEM", Events: osvEvents(order[0].Introduced, order[0].Fixed)}}},
+				{Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04", Name: order[1].Name}, Ranges: []osvRange{{Type: "ECOSYSTEM", Events: osvEvents(order[1].Introduced, order[1].Fixed)}}},
+			},
+		}
+		matched, fixed := matchOSVVuln(vuln, pkg, "Ubuntu:24.04")
+		if !matched || fixed != "" {
+			t.Fatalf("matchOSVVuln = (%v, %q), want (true, \"\") without borrowed postgresql-16 fix", matched, fixed)
+		}
+
+		bundle := &OfflineBundle{Advisories: []models.TriageAdvisory{{
+			ID:               "CVE-2025-9001",
+			Summary:          "postgresql advisory",
+			Severity:         models.SeverityHigh,
+			Source:           "osv",
+			AffectedPackages: order,
+		}}}
+		vulns, err := bundle.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+		if err != nil {
+			t.Fatalf("QueryBatch error: %v", err)
+		}
+		got := vulns[pkgKey(pkg)]
+		if len(got) != 1 || got[0].Fixed != "" {
+			t.Fatalf("bundle vulns = %+v, want one unfixed vulnerability", got)
+		}
+	}
+}
+
+func osvEvents(introduced, fixed string) []osvEvent {
+	events := []osvEvent{{Introduced: introduced}}
+	if fixed != "" {
+		events = append(events, osvEvent{Fixed: fixed})
+	}
+	return events
+}
+
+func TestOSVQueryBatchSkipsThirdPartyDebPackages(t *testing.T) {
+	var mu sync.Mutex
+	var queried []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		mu.Lock()
+		for _, query := range payload.Queries {
+			queried = append(queried, query.Package.Name+"@"+query.Version)
+		}
+		mu.Unlock()
+		results := make([]osvBatchResult, len(payload.Queries))
+		for i, query := range payload.Queries {
+			results[i] = osvBatchResult{Vulns: []osvVuln{{
+				ID:               "CVE-2025-" + query.Package.Name,
+				Summary:          "fixture",
+				DatabaseSpecific: map[string]any{"severity": "HIGH"},
+			}}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+	}))
+	defer server.Close()
+
+	pkgs := []models.PackageInfo{
+		{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu5", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "openssl", Version: "1.1.1f-1ubuntu2.22+esm1", Ecosystem: "Ubuntu:20.04", Manager: "dpkg"},
+		{Name: "curl", Version: "7.88.1-10+deb12u8", Ecosystem: "Debian:12", Manager: "dpkg"},
+	}
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queried) != 3 {
+		t.Fatalf("queried = %v, want 3 official packages", queried)
+	}
+	for _, q := range queried {
+		if q == "nodejs@22.24.0-1nodesource1" {
+			t.Fatalf("queried = %v, must skip third-party nodejs", queried)
+		}
+	}
+	if _, ok := vulns["nodejs@22.24.0-1nodesource1"]; ok {
+		t.Fatalf("third-party nodejs received OSV matches: %+v", vulns)
+	}
+	for _, pkg := range pkgs[1:] {
+		if len(vulns[pkgKey(pkg)]) == 0 {
+			t.Fatalf("expected vulnerabilities for %s", pkgKey(pkg))
+		}
+	}
+}
+
+func TestOSVQueryBatchMarksFixUnknownOnDetailFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{
+				Vulns: []osvVuln{{ID: "CVE-2025-UNKNOWN"}},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2025-UNKNOWN":
+			http.Error(w, "detail unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu:24.04"}
+	client := NewOSVClient(server.URL, server.Client())
+	vulns, err := client.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	got := vulns[pkgKey(pkg)]
+	if len(got) != 1 || got[0].ID != "CVE-2025-UNKNOWN" || !got[0].FixUnknown || got[0].Fixed != "" {
+		t.Fatalf("vulns = %+v, want CVE-2025-UNKNOWN with FixUnknown=true and no fixed version", got)
+	}
+}
+
+func TestOSVQueryBatchPartialAffectedMissingMarksFixUnknown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"vulns":[{"id":"CVE-2025-PARTIAL","summary":"partial record","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}]}]}`)
+	}))
+	defer server.Close()
+
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu:24.04"}
+	vulns, err := NewOSVClient(server.URL, server.Client()).QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	got := vulns[pkgKey(pkg)]
+	if len(got) != 1 || got[0].ID != "CVE-2025-PARTIAL" || !got[0].FixUnknown {
+		t.Fatalf("vulns = %+v, want CVE-2025-PARTIAL with FixUnknown=true", got)
+	}
+}
+
+func TestOSVQueryBatchDoesNotMarkFixUnknownWhenDetailPresent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/querybatch":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{
+				Vulns: []osvVuln{{ID: "CVE-2025-NOFIX"}},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vulns/CVE-2025-NOFIX":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvVuln{
+				ID:      "CVE-2025-NOFIX",
+				Summary: "known unfixed",
+				Affected: []osvAffected{{
+					Package: osvAffectedPackage{Ecosystem: "Ubuntu:24.04:LTS", Name: "openssl"},
+					Ranges:  []osvRange{{Type: "ECOSYSTEM", Events: []osvEvent{{Introduced: "0"}}}},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu:24.04"}
+	vulns, err := NewOSVClient(server.URL, server.Client()).QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	got := vulns[pkgKey(pkg)]
+	if len(got) != 1 || got[0].FixUnknown || got[0].Fixed != "" {
+		t.Fatalf("vulns = %+v, want known unfixed with FixUnknown=false", got)
+	}
+}
+
+func TestOfflineBundleDoesNotBorrowAdvisoryFixedVersions(t *testing.T) {
+	bundle := &OfflineBundle{
+		Advisories: []models.TriageAdvisory{{
+			ID:            "CVE-2025-8888",
+			Summary:       "multi-package advisory",
+			Severity:      models.SeverityHigh,
+			Source:        "osv",
+			FixedVersions: []string{"3.0.13"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{
+				{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13"},
+				{Name: "curl", Ecosystem: "Ubuntu:24.04", Introduced: "0"},
+			},
+		}},
+	}
+	bundle.index()
+	pkgs := []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "curl", Version: "7.88.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	vulns, err := bundle.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	opensslVulns := vulns[pkgKey(pkgs[0])]
+	if len(opensslVulns) != 1 || opensslVulns[0].Fixed != "3.0.13" {
+		t.Fatalf("openssl vulns = %+v, want fixed 3.0.13", opensslVulns)
+	}
+	curlVulns := vulns[pkgKey(pkgs[1])]
+	if len(curlVulns) != 1 || curlVulns[0].Fixed != "" {
+		t.Fatalf("curl vulns = %+v, must not borrow advisory-wide fixed version", curlVulns)
+	}
+}
+
+func TestOfflineBundleSkipsThirdPartyDebAdvisories(t *testing.T) {
+	bundle := &OfflineBundle{
+		Advisories: []models.TriageAdvisory{{
+			ID:       "CVE-2025-7777",
+			Summary:  "unfixed Ubuntu nodejs advisory",
+			Severity: models.SeverityHigh,
+			Source:   "osv",
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       "nodejs",
+				Ecosystem:  "Ubuntu:24.04",
+				Introduced: "0",
+			}},
+		}},
+	}
+	bundle.index()
+
+	thirdParty := models.PackageInfo{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	official := models.PackageInfo{Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu5", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	vulns, err := bundle.QueryBatch(context.Background(), []models.PackageInfo{thirdParty, official})
+	if err != nil {
+		t.Fatalf("QueryBatch error: %v", err)
+	}
+	if _, ok := vulns[pkgKey(thirdParty)]; ok {
+		t.Fatalf("third-party nodejs matched Ubuntu advisory: %+v", vulns)
+	}
+	if list := vulns[pkgKey(official)]; len(list) != 1 || list[0].ID != "CVE-2025-7777" {
+		t.Fatalf("official nodejs vulns = %+v, want CVE-2025-7777", vulns[pkgKey(official)])
 	}
 }

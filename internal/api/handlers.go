@@ -1121,21 +1121,12 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 	if req.RuntimeAllowlist != nil {
-		seen := make(map[string]struct{}, len(*req.RuntimeAllowlist))
-		allowlist := make([]string, 0, len(*req.RuntimeAllowlist))
-		for _, entry := range *req.RuntimeAllowlist {
-			entry = strings.TrimSpace(entry)
-			if entry == "" {
-				continue
-			}
-			key := allowlistDedupKey(entry)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			allowlist = append(allowlist, entry)
+		validated, err := ebpf.ValidateRuntimeAllowlist(*req.RuntimeAllowlist)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
 		}
-		policy.RuntimeAllowlist = allowlist
+		policy.RuntimeAllowlist = validated
 	}
 	if req.DefaultTriagePrompt != nil {
 		policy.DefaultTriagePrompt = strings.TrimSpace(*req.DefaultTriagePrompt)
@@ -1300,22 +1291,4 @@ func validSeverity(value models.Severity) bool {
 		return true
 	}
 	return false
-}
-
-func allowlistDedupKey(entry string) string {
-	scope, pattern := "", entry
-	if idx := strings.IndexByte(entry, ':'); idx > 0 {
-		prefix := entry[:idx]
-		if !strings.ContainsAny(prefix, "/ \t\r\n") && strings.HasPrefix(strings.ToLower(prefix), "runtime-") {
-			scope = strings.ToLower(prefix)
-			pattern = strings.TrimSpace(entry[idx+1:])
-		}
-	}
-	if strings.HasPrefix(pattern, "/") && (strings.Contains(pattern, " -") || strings.Contains(pattern, "\t-")) {
-		if scope != "" {
-			return scope + ":" + pattern
-		}
-		return pattern
-	}
-	return strings.ToLower(entry)
 }

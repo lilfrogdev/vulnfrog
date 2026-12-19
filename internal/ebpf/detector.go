@@ -258,6 +258,182 @@ func parseAllowlistEntry(raw string) (ruleScope, matcher string) {
 	return "", entry
 }
 
+func hasPathGlob(s string) bool {
+	return strings.ContainsAny(s, "*?[]")
+}
+
+func wildcardLiteralCount(seg string) int {
+	count := 0
+	inClass := false
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+		case '*', '?', ']':
+		default:
+			count++
+		}
+	}
+	return count
+}
+
+// ValidateRuntimeAllowlistEntry rejects malformed or overly broad allowlist entries.
+func ValidateRuntimeAllowlistEntry(raw string) error {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return nil
+	}
+	if hasControlChar(entry) {
+		return fmt.Errorf("invalid runtime allowlist entry %q: control characters are not allowed", entry)
+	}
+	_, pattern := parseAllowlistEntry(entry)
+	if pattern == "" {
+		return nil
+	}
+	pathPart := pattern
+	if idx := allowlistPathArgsSeparator(pattern); idx >= 0 {
+		pathPart = pattern[:idx]
+	}
+	if _, err := netip.ParseAddr(pattern); err == nil {
+		return nil
+	}
+	if _, err := netip.ParseAddrPort(pattern); err == nil {
+		return nil
+	}
+	if !hasPathGlob(pathPart) {
+		return nil
+	}
+	if _, err := parseAllowlistPathGlob(pathPart); err != nil {
+		return fmt.Errorf("invalid runtime allowlist entry %q: %v", entry, err)
+	}
+	return nil
+}
+
+func hasSlashInCharClass(seg string) bool {
+	inClass := false
+	for i := 0; i < len(seg); i++ {
+		switch seg[i] {
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if inClass {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseAllowlistPathGlob(pattern string) ([]string, error) {
+	if !strings.HasPrefix(pattern, "/") || strings.Contains(pattern, "\\") ||
+		strings.Contains(pattern, "..") || strings.Contains(pattern, "**") {
+		return nil, fmt.Errorf("path globs must be clean absolute POSIX paths without traversal")
+	}
+	if pattern != path.Clean(pattern) {
+		return nil, fmt.Errorf("path glob must be normalized")
+	}
+	if hasSlashInCharClass(pattern) {
+		return nil, fmt.Errorf("malformed path pattern")
+	}
+	segs := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+	if len(segs) < 2 || hasPathGlob(segs[0]) {
+		return nil, fmt.Errorf("path glob is too broad")
+	}
+	wildSegs := 0
+	for _, seg := range segs {
+		if !hasPathGlob(seg) {
+			continue
+		}
+		wildSegs++
+		if wildSegs > 1 || wildcardLiteralCount(seg) < 2 {
+			return nil, fmt.Errorf("path glob is too broad")
+		}
+		if _, err := path.Match(seg, "a"); err != nil {
+			return nil, fmt.Errorf("malformed path pattern")
+		}
+	}
+	return segs, nil
+}
+
+// ValidateRuntimeAllowlist trims, validates, and deduplicates runtime allowlist entries.
+func ValidateRuntimeAllowlist(entries []string) ([]string, error) {
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if err := ValidateRuntimeAllowlistEntry(entry); err != nil {
+			return nil, err
+		}
+		key := AllowlistDedupKey(entry)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+// AllowlistDedupKey returns a case-normalized deduplication key for an allowlist entry.
+func AllowlistDedupKey(raw string) string {
+	entry := strings.TrimSpace(raw)
+	scope, pattern := "", entry
+	if idx := strings.IndexByte(entry, ':'); idx > 0 {
+		prefix := entry[:idx]
+		if !strings.ContainsAny(prefix, "/ \t\r\n") && strings.HasPrefix(strings.ToLower(prefix), "runtime-") {
+			scope = strings.ToLower(prefix)
+			pattern = strings.TrimSpace(entry[idx+1:])
+		}
+	}
+	pathPart := pattern
+	if idx := allowlistPathArgsSeparator(pattern); idx >= 0 {
+		pathPart = pattern[:idx]
+	}
+	if strings.HasPrefix(pattern, "/") && (allowlistPathArgsSeparator(pattern) >= 0 || hasPathGlob(pathPart)) {
+		if scope != "" {
+			return scope + ":" + pattern
+		}
+		return pattern
+	}
+	return strings.ToLower(entry)
+}
+
+func matchAllowlistPathGlobSegs(patSegs []string, candidate string) bool {
+	candidate = strings.TrimSuffix(strings.TrimSpace(candidate), " (deleted)")
+	if candidate == "" || !strings.HasPrefix(candidate, "/") || candidate != path.Clean(candidate) {
+		return false
+	}
+	candSegs := strings.Split(strings.TrimPrefix(candidate, "/"), "/")
+	if len(candSegs) != len(patSegs) {
+		return false
+	}
+	for i, pat := range patSegs {
+		if !hasPathGlob(pat) {
+			if candSegs[i] != pat {
+				return false
+			}
+			continue
+		}
+		ok, err := path.Match(pat, candSegs[i])
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func partitionAllowlist(allowlist []string) (unscoped []string, scoped map[string][]string) {
 	for _, raw := range allowlist {
 		scope, matcher := parseAllowlistEntry(raw)
@@ -401,6 +577,9 @@ func (m *allowlistMatcher) matchPattern(rawMatcher string) bool {
 		if idx := allowlistPathArgsSeparator(pattern); idx >= 0 {
 			return m.matchPathWithArgs(pattern[:idx], strings.Fields(pattern[idx:]))
 		}
+		if hasPathGlob(pattern) {
+			return m.matchPathGlob(pattern)
+		}
 		return m.matchPathPrefix(strings.ToLower(pattern))
 	}
 	if patAddr, err := netip.ParseAddr(pattern); err == nil {
@@ -462,9 +641,24 @@ func (m *allowlistMatcher) matchPathWithArgs(pathPrefix string, wantArgs []strin
 	if !ok {
 		return false
 	}
+	glob := hasPathGlob(pathPrefix)
+	var patSegs []string
+	if glob {
+		var err error
+		patSegs, err = parseAllowlistPathGlob(pathPrefix)
+		if err != nil {
+			return false
+		}
+	}
+	pathMatches := func(candidate string) bool {
+		if glob {
+			return matchAllowlistPathGlobSegs(patSegs, candidate)
+		}
+		return strings.HasPrefix(candidate, pathPrefix)
+	}
 	exe, exeOK := m.rawExecutable()
 	if m.rawExeKnown {
-		if !exeOK || !strings.HasPrefix(exe, pathPrefix) {
+		if !exeOK || !pathMatches(exe) {
 			return false
 		}
 	} else {
@@ -472,16 +666,16 @@ func (m *allowlistMatcher) matchPathWithArgs(pathPrefix string, wantArgs []strin
 			return false
 		}
 		arg0 := argsFields[0]
-		if arg0 != path.Clean(arg0) || !strings.HasPrefix(arg0, pathPrefix) {
+		if arg0 != path.Clean(arg0) || !pathMatches(arg0) {
 			return false
 		}
 	}
 	tail := argsFields
 	if len(tail) > 0 {
 		first := tail[0]
-		strip := strings.HasPrefix(first, pathPrefix)
-		if m.rawExeKnown && (first == exe || filepath.Base(first) == filepath.Base(exe)) {
-			strip = true
+		strip := pathMatches(first)
+		if m.rawExeKnown {
+			strip = first == exe || (!strings.Contains(first, "/") && first == filepath.Base(exe))
 		}
 		if strip {
 			tail = tail[1:]
@@ -496,6 +690,37 @@ func (m *allowlistMatcher) matchPathWithArgs(pathPrefix string, wantArgs []strin
 		}
 	}
 	return true
+}
+
+func (m *allowlistMatcher) matchPathGlob(pattern string) bool {
+	patSegs, err := parseAllowlistPathGlob(pattern)
+	if err != nil {
+		return false
+	}
+	if isTruncatedOrControlArgs(m.evt.Args) {
+		return false
+	}
+	exe, exeOK := m.rawExecutable()
+	if m.rawExeKnown {
+		return exeOK && matchAllowlistPathGlobSegs(patSegs, exe)
+	}
+	if filePath := strings.TrimSpace(m.evt.FilePath); filePath != "" && matchAllowlistPathGlobSegs(patSegs, filePath) {
+		return true
+	}
+	if m.execKind {
+		argsFields, ok := m.rawArgumentFields()
+		if !ok || len(argsFields) == 0 {
+			return false
+		}
+		arg0 := argsFields[0]
+		if arg0 != path.Clean(arg0) {
+			return false
+		}
+		if matchAllowlistPathGlobSegs(patSegs, arg0) {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateEventWithAllowlist suppresses detections matched by allowlist.

@@ -457,6 +457,7 @@ type ContainerPackageInfo struct {
 	Arch          string `json:"arch,omitempty"`
 	Ecosystem     string `json:"ecosystem"`
 	Manager       string `json:"manager"`
+	Origin        string `json:"origin,omitempty"`
 }
 
 type CollectorStatus struct {
@@ -558,6 +559,7 @@ type PackageInfo struct {
 	Ecosystem string `json:"ecosystem"`
 	Manager   string `json:"manager"`
 	Source    string `json:"source,omitempty"`
+	Origin    string `json:"origin,omitempty"`
 }
 
 type TLSCertInfo struct {
