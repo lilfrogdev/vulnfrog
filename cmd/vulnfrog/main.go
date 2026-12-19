@@ -315,6 +315,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdSuppress(cmdArgs, g)
 	case "unsuppress":
 		return a.cmdUnsuppress(cmdArgs, g)
+	case "resolve":
+		return a.cmdResolve(cmdArgs, g)
 	case "triage":
 		return a.cmdTriage(cmdArgs, g)
 	case "inventory":
@@ -427,6 +429,7 @@ Commands:
     finding <id>  Show a finding
     suppress      Suppress a finding
     unsuppress    Remove a suppression
+    resolve       Resolve an event-driven finding (logs or runtime)
     triage        Triage a CVE, package, image, service, or port
 
   Inventory and compliance

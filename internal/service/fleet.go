@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -107,15 +108,49 @@ func summarizeHosts(hosts []models.Host, tags map[string]string) models.FleetOve
 }
 
 func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, principal *auth.Principal, tags map[string]string) (models.FleetOverview, error) {
+	return s.GetOverviewWithOptions(ctx, workspaceID, principal, OverviewOptions{Tags: tags})
+}
+
+type OverviewOptions struct {
+	Tags       map[string]string
+	DriftLimit *int
+}
+
+func OtherWorkspaces(ctx context.Context, st store.Store, workspaceID string, principal *auth.Principal) ([]models.WorkspaceHint, error) {
+	if st == nil || principal == nil || !principal.AllWorkspaces || principal.UserID == "" {
+		return nil, nil
+	}
+	list, err := st.ListUserWorkspaces(ctx, principal.UserID)
+	if err != nil {
+		return nil, err
+	}
+	var hints []models.WorkspaceHint
+	for _, ws := range list {
+		if ws.ID == workspaceID {
+			continue
+		}
+		effPerms := models.IntersectPermissions(ws.Permissions, principal.TokenPermissions)
+		if !slices.Contains(effPerms, models.PermHostsRead) {
+			continue
+		}
+		hints = append(hints, models.WorkspaceHint{ID: ws.ID, Name: ws.Name, HostCount: ws.HostCount})
+	}
+	if len(hints) == 0 {
+		return nil, nil
+	}
+	return hints, nil
+}
+
+func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID string, principal *auth.Principal, opts OverviewOptions) (models.FleetOverview, error) {
 	p := auth.HostDetailProjectionFor(principal)
 	hosts, err := s.opts.Store.ListHosts(ctx, workspaceID)
 	if err != nil {
 		return models.FleetOverview{}, err
 	}
-	o := summarizeHosts(hosts, tags)
+	o := summarizeHosts(hosts, opts.Tags)
 	o.DemoMode = s.opts.DemoMode
 	var ids []string
-	if len(tags) > 0 {
+	if len(opts.Tags) > 0 {
 		ids = hostIDs(o.Hosts)
 	}
 	now := s.opts.Now()
@@ -125,7 +160,7 @@ func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, prin
 		o.AnalysisPending = max(o.AnalysisPending, *in.AnalysisPendingOverride)
 	}
 	if p.CanReadFindings {
-		overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p), Tags: tags}, 8)
+		overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p), Tags: opts.Tags}, 8)
 		if err != nil {
 			return models.FleetOverview{}, err
 		}
@@ -152,29 +187,38 @@ func (s *FleetService) GetOverview(ctx context.Context, workspaceID string, prin
 			}
 		}
 	}
-	if p.CanReadDrift {
-		rows, err := s.opts.Store.ListDriftEvents(ctx, workspaceID, "", 15)
+	driftLimit := 15
+	if opts.DriftLimit != nil {
+		driftLimit = *opts.DriftLimit
+		if driftLimit < 0 {
+			driftLimit = 0
+		}
+		if driftLimit > 50 {
+			driftLimit = 50
+		}
+	}
+	if p.CanReadDrift && driftLimit > 0 {
+		var rows []models.DriftEvent
+		if len(opts.Tags) == 0 {
+			rows, err = s.opts.Store.ListDriftEvents(ctx, workspaceID, "", driftLimit)
+		} else if len(ids) > 0 {
+			rows, err = s.opts.Store.ListDriftEventsByHosts(ctx, workspaceID, ids, driftLimit)
+		}
 		if err != nil {
 			return models.FleetOverview{}, err
 		}
-		if len(tags) > 0 {
-			selected := make(map[string]bool, len(ids))
-			for _, id := range ids {
-				selected[id] = true
-			}
-			filtered := make([]models.DriftEvent, 0, len(rows))
-			for _, row := range rows {
-				if selected[row.HostID] {
-					filtered = append(filtered, row)
-				}
-			}
-			rows = filtered
-		}
 		o.RecentDrift = auth.FilterDrift(rows, p)
+		if len(o.RecentDrift) > driftLimit {
+			o.RecentDrift = o.RecentDrift[:driftLimit]
+		}
 	}
 	if p.CanReadSnapshot {
 		conf := ComputeEvidenceConfidence(in)
 		o.EvidenceConfidence = &conf
+	}
+	o.OtherWorkspaces, err = OtherWorkspaces(ctx, s.opts.Store, workspaceID, principal)
+	if err != nil {
+		return models.FleetOverview{}, err
 	}
 	return o, nil
 }

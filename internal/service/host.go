@@ -10,16 +10,27 @@ import (
 )
 
 type HostService struct{ opts Options }
+type HostDetailOptions struct {
+	IncludePreviousSnapshot bool
+	DriftLimit              int
+	ExcludeResolvedFindings bool
+	FindingLimit            int
+}
 type HostDetail struct {
 	Host                             models.Host
 	Projection                       auth.HostDetailProjection
 	LatestSnapshot, PreviousSnapshot *models.Snapshot
 	Findings                         []models.Finding
+	FindingsCapped                   bool
 	AttackSurface                    []models.AttackSurfaceEntry
 	Drift                            []models.DriftEvent
 }
 
 func (s *HostService) GetHostDetail(ctx context.Context, workspaceID, hostID string, principal *auth.Principal) (*HostDetail, error) {
+	return s.GetHostDetailWithOptions(ctx, workspaceID, hostID, principal, HostDetailOptions{IncludePreviousSnapshot: true, DriftLimit: 50})
+}
+
+func (s *HostService) GetHostDetailWithOptions(ctx context.Context, workspaceID, hostID string, principal *auth.Principal, opts HostDetailOptions) (*HostDetail, error) {
 	host, err := s.opts.Store.GetHost(ctx, workspaceID, hostID)
 	if err != nil {
 		return nil, err
@@ -27,22 +38,37 @@ func (s *HostService) GetHostDetail(ctx context.Context, workspaceID, hostID str
 	p := auth.HostDetailProjectionFor(principal)
 	d := &HostDetail{Host: *host, Projection: p}
 	if p.CanReadSnapshot {
-		snaps, err := s.opts.Store.ListHostSnapshots(ctx, workspaceID, hostID, 2)
+		snapLimit := 1
+		if opts.IncludePreviousSnapshot {
+			snapLimit = 2
+		}
+		snaps, err := s.opts.Store.ListHostSnapshots(ctx, workspaceID, hostID, snapLimit)
 		if err != nil {
 			return nil, err
 		}
 		if len(snaps) > 0 {
 			d.LatestSnapshot = auth.ProjectSnapshot(&snaps[0], p)
 		}
-		if len(snaps) > 1 {
+		if opts.IncludePreviousSnapshot && len(snaps) > 1 {
 			d.PreviousSnapshot = auth.ProjectSnapshot(&snaps[1], p)
 		}
 	}
 	if p.CanReadFindings {
 		findings := FindingService{s.opts}
-		d.Findings, err = findings.ListFindings(ctx, workspaceID, principal, store.FindingFilter{HostID: hostID})
+		filter := store.FindingFilter{HostID: hostID}
+		if opts.ExcludeResolvedFindings {
+			filter.ExcludeStatus = models.FindingStatusResolved
+		}
+		if opts.FindingLimit > 0 {
+			filter.Limit = opts.FindingLimit + 1
+		}
+		d.Findings, err = findings.ListFindings(ctx, workspaceID, principal, filter)
 		if err != nil {
 			return nil, err
+		}
+		if opts.FindingLimit > 0 && len(d.Findings) > opts.FindingLimit {
+			d.Findings = d.Findings[:opts.FindingLimit]
+			d.FindingsCapped = true
 		}
 	}
 	if p.CanReadAttackSurface {
@@ -54,7 +80,11 @@ func (s *HostService) GetHostDetail(ctx context.Context, workspaceID, hostID str
 		}
 	}
 	if p.CanReadDrift {
-		d.Drift, err = s.drift(ctx, workspaceID, hostID, p, 50)
+		driftLimit := opts.DriftLimit
+		if driftLimit <= 0 {
+			driftLimit = 50
+		}
+		d.Drift, err = s.drift(ctx, workspaceID, hostID, p, driftLimit)
 		if err != nil {
 			return nil, err
 		}

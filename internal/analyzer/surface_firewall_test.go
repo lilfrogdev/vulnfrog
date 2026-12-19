@@ -572,6 +572,173 @@ func TestTailscaleDockerPublishedUDP41641Exposes(t *testing.T) {
 	}
 }
 
+func TestAttackSurfaceExcludesResolvedFindingIDs(t *testing.T) {
+	snap := models.Snapshot{
+		ID:          "snap_surface_resolved",
+		WorkspaceID: "ws_1",
+		Facts: models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "web1"},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "none", Active: false, DefaultInbound: "allow"},
+		},
+	}
+	findings := []models.Finding{
+		{
+			ID: "fnd_open_ssh", Category: models.CategoryExposure, Severity: models.SeverityHigh,
+			Status: models.FindingStatusOpen, Port: 22, Service: "ssh", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"},
+		},
+		{
+			ID: "fnd_resolved_ssh", Category: models.CategoryExposure, Severity: models.SeverityHigh,
+			Status: models.FindingStatusResolved, Port: 22, Service: "ssh", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"},
+		},
+	}
+	entries := ComputeAttackSurface(baseHost(), snap, findings)
+	var sshEntry *models.AttackSurfaceEntry
+	for i := range entries {
+		if entries[i].Port == 22 {
+			sshEntry = &entries[i]
+			break
+		}
+	}
+	if sshEntry == nil {
+		t.Fatal("missing port 22 attack surface entry")
+	}
+	hasOpen, hasResolved := false, false
+	for _, id := range sshEntry.FindingIDs {
+		switch id {
+		case "fnd_open_ssh":
+			hasOpen = true
+		case "fnd_resolved_ssh":
+			hasResolved = true
+		}
+	}
+	if !hasOpen {
+		t.Fatalf("port 22 FindingIDs = %v, want open finding included", sshEntry.FindingIDs)
+	}
+	if hasResolved {
+		t.Fatalf("port 22 FindingIDs = %v, must exclude resolved findings", sshEntry.FindingIDs)
+	}
+	if sshEntry.FindingCount != 1 {
+		t.Fatalf("port 22 FindingCount = %d, want 1", sshEntry.FindingCount)
+	}
+}
+
+func TestIsSSHPubliclyExposed(t *testing.T) {
+	openFirewall := models.FirewallPosture{Backend: "none", Active: false, DefaultInbound: "allow"}
+	closedFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Ports:    nil,
+			Firewall: models.FirewallPosture{Backend: "nftables", Active: true, DefaultInbound: "deny"},
+			SSH:      models.SSHConfig{Present: false},
+		}
+	}
+	cases := []struct {
+		name          string
+		facts         models.SnapshotFacts
+		wantExposed   bool
+		wantAuthority bool
+	}{
+		{
+			name: "public port 22 on open host",
+			facts: models.SnapshotFacts{
+				Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+				Firewall: openFirewall,
+				SSH:      models.SSHConfig{Present: true, Port: 22},
+			},
+			wantExposed:   true,
+			wantAuthority: true,
+		},
+		{
+			name: "custom ssh port 2222 exposed",
+			facts: models.SnapshotFacts{
+				Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2222, Process: "sshd", Public: true}},
+				Firewall: openFirewall,
+				SSH:      models.SSHConfig{Present: true, Port: 2222},
+			},
+			wantExposed:   true,
+			wantAuthority: true,
+		},
+		{
+			name: "ufw deny blocks port 22",
+			facts: models.SnapshotFacts{
+				Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+				Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", Rules: []models.FirewallRule{
+					{Action: "deny", Direction: "in", Protocol: "tcp", Port: "22", From: "anywhere"},
+				}},
+				SSH: models.SSHConfig{Present: true, Port: 22},
+			},
+			wantExposed:   false,
+			wantAuthority: true,
+		},
+		{
+			name: "tailscale-only allow restricts port 22",
+			facts: models.SnapshotFacts{
+				Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+				Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", Rules: []models.FirewallRule{
+					{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", From: "tailscale0"},
+				}},
+				SSH: models.SSHConfig{Present: true, Port: 22},
+			},
+			wantExposed:   false,
+			wantAuthority: true,
+		},
+		{
+			name: "loopback-only listener is not exposed",
+			facts: models.SnapshotFacts{
+				Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 22, Process: "sshd", Public: false}},
+				Firewall: openFirewall,
+				SSH:      models.SSHConfig{Present: true, Port: 22},
+			},
+			wantExposed:   false,
+			wantAuthority: true,
+		},
+		{
+			name:          "sshd stopped",
+			facts:         closedFacts(),
+			wantExposed:   false,
+			wantAuthority: true,
+		},
+		{
+			name: "non-authoritative ports",
+			facts: func() models.SnapshotFacts {
+				f := closedFacts()
+				f.CollectorReports = map[string]models.CollectorReport{"ports": {Status: models.CollectorStatusPartial}}
+				return f
+			}(),
+			wantExposed:   false,
+			wantAuthority: false,
+		},
+		{
+			name: "non-authoritative firewall",
+			facts: func() models.SnapshotFacts {
+				f := closedFacts()
+				f.CollectorReports = map[string]models.CollectorReport{"firewall": {Status: models.CollectorStatusUnavailable}}
+				return f
+			}(),
+			wantExposed:   false,
+			wantAuthority: false,
+		},
+		{
+			name: "non-authoritative ssh",
+			facts: func() models.SnapshotFacts {
+				f := closedFacts()
+				f.CollectorReports = map[string]models.CollectorReport{"ssh": {Status: models.CollectorStatusPartial}}
+				return f
+			}(),
+			wantExposed:   false,
+			wantAuthority: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exposed, authoritative := IsSSHPubliclyExposed(tc.facts)
+			if exposed != tc.wantExposed || authoritative != tc.wantAuthority {
+				t.Fatalf("IsSSHPubliclyExposed = (%t, %t), want (%t, %t)", exposed, authoritative, tc.wantExposed, tc.wantAuthority)
+			}
+		})
+	}
+}
+
 func TestTailscaleHostRequiresAuthoritativeActiveDaemon(t *testing.T) {
 	cases := []struct {
 		name  string

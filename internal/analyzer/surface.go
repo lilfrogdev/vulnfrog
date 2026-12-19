@@ -467,6 +467,27 @@ func isPubliclyReachable(socket models.ListeningSocket, firewall models.Firewall
 	return firewallStatusFor(socket, firewall) == FirewallStatusExposed
 }
 
+// IsSSHPubliclyExposed reports whether an authoritative snapshot shows an internet-exposed SSH listener.
+func IsSSHPubliclyExposed(facts models.SnapshotFacts) (exposed bool, authoritative bool) {
+	if !facts.CollectorAuthoritative("ports") || !facts.CollectorAuthoritative("firewall") || !facts.CollectorAuthoritative("ssh") {
+		return false, false
+	}
+	sshPort := facts.SSH.Port
+	if sshPort == 0 {
+		sshPort = 22
+	}
+	fwIdx := newFirewallIndex(facts.Firewall)
+	for _, socket := range facts.Ports {
+		if socket.Port != sshPort && socket.Port != 22 && !strings.Contains(strings.ToLower(socket.Process), "ssh") {
+			continue
+		}
+		if fwIdx.status(socket) == FirewallStatusExposed {
+			return true, true
+		}
+	}
+	return false, true
+}
+
 func findSSHSocket(ports []models.ListeningSocket, sshPort int) (models.ListeningSocket, bool) {
 	var fallback *models.ListeningSocket
 	for i := range ports {
@@ -583,6 +604,9 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 		findingIDs := make([]string, 0, len(linked))
 		openFindings := 0
 		for _, finding := range linked {
+			if finding.Status == models.FindingStatusResolved {
+				continue
+			}
 			findingIDs = append(findingIDs, finding.ID)
 			if finding.Status != models.FindingStatusOpen {
 				continue

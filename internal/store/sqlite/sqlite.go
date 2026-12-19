@@ -1433,6 +1433,10 @@ func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any
 		query += ` AND f.status = ?`
 		args = append(args, string(filter.Status))
 	}
+	if filter.ExcludeStatus != "" {
+		query += ` AND f.status <> ?`
+		args = append(args, string(filter.ExcludeStatus))
+	}
 	if filter.Category != "" {
 		query += ` AND f.category = ?`
 		args = append(args, string(filter.Category))
@@ -1447,8 +1451,8 @@ func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any
 	}
 	if filter.Query != "" {
 		q := strings.ToLower(filter.Query)
-		query += ` AND (instr(lower(f.title), ?) > 0 OR instr(lower(f.description), ?) > 0 OR instr(lower(f.rule_id), ?) > 0 OR instr(lower(f.service), ?) > 0 OR instr(lower(f.fingerprint), ?) > 0 OR instr(lower(f.cve_ids_json), ?) > 0)`
-		args = append(args, q, q, q, q, q, q)
+		query += ` AND (instr(lower(f.id), ?) > 0 OR instr(lower(f.title), ?) > 0 OR instr(lower(f.description), ?) > 0 OR instr(lower(f.rule_id), ?) > 0 OR instr(lower(f.service), ?) > 0 OR instr(lower(f.fingerprint), ?) > 0 OR instr(lower(f.cve_ids_json), ?) > 0)`
+		args = append(args, q, q, q, q, q, q, q)
 	}
 	for _, key := range sortedTagKeys(filter.Tags) {
 		if value := filter.Tags[key]; value == "" {
@@ -1529,6 +1533,169 @@ func (s *SQLiteStore) GetFindingByFingerprint(ctx context.Context, workspaceID, 
 		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.fingerprint = ? ORDER BY f.last_seen_at DESC LIMIT 1`,
 		workspaceID, fingerprint)
 	return s.findingWithSuppression(ctx, row, workspaceID)
+}
+
+func (s *SQLiteStore) RefreshHostPosture(ctx context.Context, workspaceID, hostID string) error {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	all, err := loadHostFindingsTx(ctx, tx, workspaceID, hostID)
+	if err != nil {
+		return err
+	}
+	counts := analyzer.CountOpenFindings(all)
+	score := analyzer.ComputePostureScore(all)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ?`,
+		score, encodeJSON(counts), workspaceID, hostID)
+	if err := notFoundIfEmpty(res, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) ResolveFinding(ctx context.Context, workspaceID, findingID string, now time.Time) (*models.Finding, *models.Host, error) {
+	now = now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+findingColumns+`, COALESCE(h.hostname, '') FROM findings f LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id WHERE f.workspace_id = ? AND f.id = ?`,
+		workspaceID, findingID)
+	f, err := scanFinding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if f.Status != models.FindingStatusResolved {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE findings SET status = ?, resolved_at = ? WHERE workspace_id = ? AND id = ?`,
+			string(models.FindingStatusResolved), formatTime(now), workspaceID, findingID); err != nil {
+			return nil, nil, err
+		}
+		f.Status = models.FindingStatusResolved
+		resolvedAt := now
+		f.ResolvedAt = &resolvedAt
+		f.Suppression = nil
+		all, err := loadHostFindingsTx(ctx, tx, workspaceID, f.HostID)
+		if err != nil {
+			return nil, nil, err
+		}
+		counts := analyzer.CountOpenFindings(all)
+		score := analyzer.ComputePostureScore(all)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ?`,
+			score, encodeJSON(counts), workspaceID, f.HostID); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var host *models.Host
+	hrow := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, f.HostID)
+	h, err := scanHost(hrow)
+	if err == nil {
+		host = &h
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &f, host, nil
+}
+
+func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time) (int64, *models.Host, error) {
+	if len(findingIDs) == 0 {
+		return 0, nil, nil
+	}
+	now = now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	maxLastSeen = maxLastSeen.UTC()
+	snapCollectedAt = snapCollectedAt.UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+
+	hrow := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+	current, err := scanHost(hrow)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, store.ErrNotFound
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	if current.Revision != expectedRevision {
+		return 0, nil, store.ErrStaleRevision
+	}
+	var newestCollected string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(collected_at), '') FROM snapshots WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID).Scan(&newestCollected); err != nil {
+		return 0, nil, err
+	}
+	if newestCollected != "" && (snapCollectedAt.IsZero() || parseTime(newestCollected).After(snapCollectedAt)) {
+		return 0, nil, store.ErrStaleRevision
+	}
+
+	var resolvedCount int64
+	for _, fid := range findingIDs {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE findings
+			 SET status = ?, resolved_at = ?
+			 WHERE workspace_id = ? AND host_id = ? AND id = ?
+			   AND rule_id = ? AND category = ?
+			   AND status = ? AND last_seen_at <= ?`,
+			string(models.FindingStatusResolved), formatTime(now),
+			workspaceID, hostID, fid,
+			analyzer.RuleLogsSSHBruteforce, string(models.CategoryLogs),
+			string(models.FindingStatusOpen), formatTime(maxLastSeen))
+		if err != nil {
+			return 0, nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, nil, err
+		}
+		resolvedCount += n
+	}
+
+	var host *models.Host
+	if resolvedCount > 0 {
+		all, err := loadHostFindingsTx(ctx, tx, workspaceID, hostID)
+		if err != nil {
+			return 0, nil, err
+		}
+		counts := analyzer.CountOpenFindings(all)
+		score := analyzer.ComputePostureScore(all)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ? AND revision = ?`,
+			score, encodeJSON(counts), workspaceID, hostID, expectedRevision); err != nil {
+			return 0, nil, err
+		}
+		current.PostureScore = score
+		current.FindingCounts = counts
+		host = &current
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return resolvedCount, host, nil
 }
 
 func (s *SQLiteStore) invalidateSuppressionExpiry(workspaceID string) {
@@ -1715,11 +1882,35 @@ func createDriftEventsTx(ctx context.Context, tx *sql.Tx, events []models.DriftE
 }
 
 func (s *SQLiteStore) ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error) {
+	if hostID != "" {
+		return s.ListDriftEventsByHosts(ctx, workspaceID, []string{hostID}, limit)
+	}
+	return s.listDriftEvents(ctx, workspaceID, nil, limit)
+}
+
+func (s *SQLiteStore) ListDriftEventsByHosts(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error) {
+	if len(hostIDs) == 0 {
+		return []models.DriftEvent{}, nil
+	}
+	return s.listDriftEvents(ctx, workspaceID, hostIDs, limit)
+}
+
+func (s *SQLiteStore) listDriftEvents(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error) {
 	query := `SELECT ` + driftColumns + `, COALESCE(h.hostname, '') FROM drift_events d LEFT JOIN hosts h ON h.workspace_id = d.workspace_id AND h.id = d.host_id WHERE d.workspace_id = ?`
 	args := []any{workspaceID}
-	if hostID != "" {
+	if len(hostIDs) > 500 {
+		query += ` AND d.host_id IN (SELECT value FROM json_each(?))`
+		args = append(args, encodeJSON(hostIDs))
+	} else if len(hostIDs) == 1 {
 		query += ` AND d.host_id = ?`
-		args = append(args, hostID)
+		args = append(args, hostIDs[0])
+	} else if len(hostIDs) > 1 {
+		placeholders := make([]string, len(hostIDs))
+		for i, hid := range hostIDs {
+			placeholders[i] = "?"
+			args = append(args, hid)
+		}
+		query += ` AND d.host_id IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	query += ` ORDER BY d.created_at DESC`
 	if limit <= 0 {

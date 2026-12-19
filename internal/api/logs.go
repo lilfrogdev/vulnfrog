@@ -46,6 +46,22 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	ctx := r.Context()
 	now := time.Now().UTC()
+	for i := range req.Events {
+		if strings.EqualFold(strings.TrimSpace(req.Events[i].Source), "audit") {
+			writeError(w, http.StatusBadRequest, "reserved log source: audit")
+			return
+		}
+	}
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
+	defer func() {
+		if unlockHost != nil {
+			unlockHost()
+		}
+	}()
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -62,10 +78,6 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	for i := range req.Events {
 		event := &req.Events[i]
-		if strings.EqualFold(strings.TrimSpace(event.Source), "audit") {
-			writeError(w, http.StatusBadRequest, "reserved log source: audit")
-			return
-		}
 		if event.ID == "" {
 			event.ID = id.New("log")
 		}
@@ -96,13 +108,21 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	anomalies := analyzer.DetectLogAnomalies(p.WorkspaceID, *host, req.Events, now)
 	anomalies = s.correlateAuthBurst(ctx, p.WorkspaceID, *host, anomalies, now)
+	var persisted []models.Finding
 	if len(anomalies) > 0 {
-		persisted, err := s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, anomalies, now)
+		persisted, err = s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, anomalies, now)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to save findings")
 			return
 		}
-		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, nil, r, true)
+		if rerr := s.recalculateHost(ctx, p.WorkspaceID, host.ID); rerr != nil {
+			log.Printf("api: recalculate host posture: %v", rerr)
+		}
+	}
+	unlockHost()
+	unlockHost = nil
+	if len(persisted) > 0 {
+		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, nil, r, false)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

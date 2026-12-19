@@ -4164,6 +4164,11 @@ func (c *countingStore) ListDriftEvents(ctx context.Context, workspaceID, hostID
 	return c.Store.ListDriftEvents(ctx, workspaceID, hostID, limit)
 }
 
+func (c *countingStore) ListDriftEventsByHosts(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error) {
+	c.drift++
+	return c.Store.ListDriftEventsByHosts(ctx, workspaceID, hostIDs, limit)
+}
+
 func newProjectionTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth, *countingStore) {
 	t.Helper()
 	st, err := sqlite.Open(":memory:")

@@ -752,6 +752,12 @@ func DefaultPolicy(workspaceID string) Policy {
 	}
 }
 
+type WorkspaceHint struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	HostCount int    `json:"host_count"`
+}
+
 type FleetOverview struct {
 	PostureScore          int                 `json:"posture_score"`
 	HostCount             int                 `json:"host_count"`
@@ -767,6 +773,7 @@ type FleetOverview struct {
 	RecentDrift           []DriftEvent        `json:"recent_drift"`
 	DemoMode              bool                `json:"demo_mode"`
 	EvidenceConfidence    *EvidenceConfidence `json:"evidence_confidence,omitempty"`
+	OtherWorkspaces       []WorkspaceHint     `json:"other_workspaces,omitempty"`
 }
 
 type InventoryPackage struct {

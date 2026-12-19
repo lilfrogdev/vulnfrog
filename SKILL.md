@@ -342,9 +342,9 @@ Server config lives under `server.oidc` in `server.yaml`, with
 
 | Tool | Permission | Use | Key arguments |
 | --- | --- | --- | --- |
-| `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts, tags | `tags?` (map of `key: value`; empty value `""` matches any value for key, ANDed) |
-| `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags | `host_id` |
-| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, `analysis_pending` async jobs, and tag groups | `tags?`, `workspace?` |
+| `list_hosts` | `hosts:read` | Fleet inventory, status, posture score, finding counts, tags; includes `other_workspaces` hints for multi-workspace callers | `tags?` (map of `key: value`; empty value `""` matches any value for key, ANDed) |
+| `get_host_detail` | `hosts:read` | Host metadata, latest/previous snapshot, findings, attack surface, drift, tags; `compact: true` returns snapshot summaries, compact active findings, and compact drift | `host_id`, `compact?`, `include_snapshots?` (defaults to `!compact`: `false` when `compact: true`, `true` otherwise) |
+| `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, `analysis_pending` async jobs, tag groups, and `other_workspaces` visibility hints | `tags?`, `compact?`, `drift_limit?` (0-50; defaults to 5 when `compact: true`, 15 otherwise), `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
 | `get_attack_paths` | `findings:read` | Scored Security Context Graph attack paths across the fleet, filtered by host, tags, severity, and limit | `host_id?`, `tags?`, `severity?`, `limit?` |
 | `explain_host_risk` | `hosts:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
@@ -352,7 +352,7 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |
 | `get_host_drift` | `hosts:read` | Recent changes between snapshots | `host_id`, `limit?` |
-| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, ConMon SLA breakdown, open SLA items, and per-host compliance matrix (FedRAMP readiness and agency ATO evidence) | `tags?` |
+| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, ConMon SLA breakdown, open SLA items, and per-host compliance matrix (FedRAMP readiness and agency ATO evidence); `compact: true` returns counts, non-passing controls only, and capped SLA items | `tags?`, `compact?` |
 | `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and CNSA 2.0 transition visibility: host-based `kex_ready`, `signature_ready`, and `library_ready` metrics (`{ready, assessed, unknown, pct}`, `pct: null` when `assessed == 0`), per-host nullable booleans with basis fields, legacy `pqc_readiness_pct`, TLS endpoints, PQC-enabled/legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?`, `tags?` |
 | `export_poam` | `compliance:export` | Structured POA&M rows with FedRAMP ConMon SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
 | `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
@@ -452,7 +452,16 @@ hosts. `set_host_tags` is metadata only; it does not touch the host itself.
 1. **Set scope.** Ask which hosts or time window matters. The OAuth token or API
    key already determines the workspace; call `list_workspaces` when the caller
    may span several, and pass `workspace` only when scoped to one intentionally.
-2. **Read the fleet.** Call `list_hosts`. Rank by critical/high counts, low
+   Check `other_workspaces` on `get_fleet_overview` or `list_hosts` when present
+   to surface related workspaces the caller can also read.
+2. **Read the fleet.** Call `get_fleet_overview` with `compact: true` and/or
+   `list_hosts`. `compact: true` is recommended by default on
+   `get_fleet_overview`, `get_host_detail`, and `get_compliance_summary` to keep
+   tool payloads small during routine triage; tune drift volume with
+   `drift_limit` (0-50; defaults to `5` when `compact: true`, `15` otherwise)
+   and set `include_snapshots: false` (defaults to `!compact`, i.e. `false`
+   when `compact: true`, `true` otherwise) to omit full snapshot bodies while
+   keeping the latest snapshot summary counts. Rank by critical/high counts, low
    posture score, and offline or degraded status. Hosts counted under
    `awaiting_first_snapshot` have enrolled but sent no snapshot yet — point the
    operator at `systemctl status vulnfrog-agent` instead of treating them as

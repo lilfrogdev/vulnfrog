@@ -344,6 +344,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
 		return
 	}
+	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, now)
 	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, policy, r, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -593,7 +594,8 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	s.stampLocalAdvisoryEvidence(res.Findings)
 
-	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, job.WorkspaceID, host.ID, job.HostRevision, res.Findings, nil, time.Now().UTC())
+	commitNow := time.Now().UTC()
+	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, job.WorkspaceID, host.ID, job.HostRevision, res.Findings, nil, commitNow)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
 			complete()
@@ -602,8 +604,74 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 		handleErr(err)
 		return
 	}
+	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
 	complete()
 	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, job.BaseURL, false)
+}
+
+func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID string, host *models.Host, snap models.Snapshot, now time.Time) *models.Host {
+	if host == nil || s.logStore == nil {
+		return host
+	}
+	exposed, authoritative := analyzer.IsSSHPubliclyExposed(snap.Facts)
+	if !authoritative || exposed {
+		return host
+	}
+	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Category: models.CategoryLogs, Status: models.FindingStatusOpen})
+	if err != nil {
+		log.Printf("api: list SSH brute-force findings: %v", err)
+		return host
+	}
+	cutoff := now.UTC().Add(-analyzer.SSHBruteforceQuietWindow)
+	candidates := make([]models.Finding, 0, len(findings))
+	for _, f := range findings {
+		if f.RuleID != analyzer.RuleLogsSSHBruteforce {
+			continue
+		}
+		if f.LastSeenAt.IsZero() || f.LastSeenAt.After(cutoff) {
+			continue
+		}
+		if snap.CollectedAt.IsZero() || snap.CollectedAt.Before(f.LastSeenAt) {
+			continue
+		}
+		if rawMoved, ok := f.Evidence["workspace_moved_at"].(string); ok && strings.TrimSpace(rawMoved) != "" {
+			movedAt, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawMoved))
+			if parseErr != nil || movedAt.After(cutoff) {
+				continue
+			}
+		}
+		candidates = append(candidates, f)
+	}
+	if len(candidates) == 0 {
+		return host
+	}
+	unlockHost, err := s.acquireHostWriteLock(ctx, workspaceID, host.ID)
+	if err != nil {
+		return host
+	}
+	defer unlockHost()
+	res, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{HostID: host.ID, Category: "ssh_failed", Since: cutoff, Limit: 1})
+	if err != nil || res.Partial || res.Truncated || len(res.Events) > 0 {
+		if err != nil {
+			log.Printf("api: query recent SSH failures: %v", err)
+		}
+		return host
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, f := range candidates {
+		ids = append(ids, f.ID)
+	}
+	resolved, updatedHost, err := s.store.ResolveStaleHostFindings(ctx, workspaceID, host.ID, host.Revision, snap.CollectedAt, ids, cutoff, now)
+	if err != nil {
+		if !errors.Is(err, store.ErrStaleRevision) {
+			log.Printf("api: resolve stale SSH brute-force findings: %v", err)
+		}
+		return host
+	}
+	if resolved > 0 && updatedHost != nil {
+		return updatedHost
+	}
+	return host
 }
 
 func (s *Server) recordFleetPosture(ctx context.Context, workspaceID string, now time.Time) {

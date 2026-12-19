@@ -612,6 +612,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/trends", s.withPerm(models.PermHostsRead, s.handleTrends))
 	mux.HandleFunc("POST /api/v1/findings/suppress", s.withPerm(models.PermFindingsSuppress, s.handleSuppressFinding))
 	mux.HandleFunc("POST /api/v1/findings/unsuppress", s.withPerm(models.PermFindingsSuppress, s.handleUnsuppressFinding))
+	mux.HandleFunc("POST /api/v1/findings/{id}/resolve", s.withPerm(models.PermFindingsSuppress, s.handleResolveFinding))
 	mux.HandleFunc("GET /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleListEnrollmentTokens))
 	mux.HandleFunc("POST /api/v1/enrollment-tokens", s.withPerm(models.PermHostsEnroll, s.handleCreateEnrollmentToken))
 	mux.HandleFunc("GET /api/v1/pairings", s.withPerm(models.PermHostsEnroll, s.handleListPairings))

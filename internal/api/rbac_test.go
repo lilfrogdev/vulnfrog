@@ -61,6 +61,13 @@ func (c *countingStore) ListDriftEvents(ctx context.Context, workspaceID, hostID
 	return c.Store.ListDriftEvents(ctx, workspaceID, hostID, limit)
 }
 
+func (c *countingStore) ListDriftEventsByHosts(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error) {
+	c.mu.Lock()
+	c.listDriftCalls++
+	c.mu.Unlock()
+	return c.Store.ListDriftEventsByHosts(ctx, workspaceID, hostIDs, limit)
+}
+
 func (c *countingStore) resetCounts() {
 	c.mu.Lock()
 	c.listFindingsCalls = 0
