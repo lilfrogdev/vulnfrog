@@ -43,6 +43,7 @@ const (
 	offlineCheckInterval = 30 * time.Second
 	logPruneInterval     = 24 * time.Hour
 	authPruneInterval    = 15 * time.Minute
+	signalPruneInterval  = 15 * time.Minute
 )
 
 // runServerCommand dispatches `vulnfrog server` subcommands; a bare invocation prints usage.
@@ -383,6 +384,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if !cfg.Demo {
 		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
 		go runAuthArtifactPruner(ctx, st)
+		go runSignalPruner(ctx, st)
 		if cfg.LogStore.RetentionDays > 0 {
 			go runRetentionPruner(ctx, st, ls, cfg.LogStore.RetentionDays)
 		}
@@ -1398,6 +1400,33 @@ func runAuthArtifactPruner(ctx context.Context, st store.Store) {
 				log.Printf("prune host pairings: %v", err)
 			}
 		}
+	}
+}
+
+func runSignalPruner(ctx context.Context, st store.Store) {
+	if ctx.Err() == nil {
+		runSignalPruneOnce(ctx, st, time.Now().UTC())
+	}
+	ticker := time.NewTicker(signalPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runSignalPruneOnce(ctx, st, time.Now().UTC())
+		}
+	}
+}
+
+func runSignalPruneOnce(ctx context.Context, st store.Store, now time.Time) {
+	if st == nil {
+		return
+	}
+	if pruned, err := st.PruneExpiredSignals(ctx, now); err != nil {
+		log.Printf("prune signals: %v", err)
+	} else if pruned > 0 {
+		log.Printf("pruned %d expired signal(s)", pruned)
 	}
 }
 

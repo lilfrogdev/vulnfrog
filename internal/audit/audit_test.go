@@ -854,9 +854,12 @@ func TestLegacyEventsOnUpgrade(t *testing.T) {
 	}
 	raw := openRawDB(t, dbPath)
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS mcp_signals`,
+		`DROP TABLE IF EXISTS mcp_signal_heads`,
 		`DROP TABLE IF EXISTS governance_chain`,
 		`DROP TABLE IF EXISTS governance_chain_meta`,
-		`DELETE FROM schema_migrations WHERE version = 16`,
+		`DROP TABLE IF EXISTS governance_chain_dead_letters`,
+		`DELETE FROM schema_migrations WHERE version >= 16`,
 	} {
 		if _, err := raw.Exec(stmt); err != nil {
 			t.Fatalf("downgrade v16 stmt %q: %v", stmt, err)
@@ -1513,9 +1516,12 @@ func TestLegacySubMsDuplicateNotConflict(t *testing.T) {
 	}
 	raw := openRawDB(t, dbPath)
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS mcp_signals`,
+		`DROP TABLE IF EXISTS mcp_signal_heads`,
 		`DROP TABLE IF EXISTS governance_chain`,
 		`DROP TABLE IF EXISTS governance_chain_meta`,
-		`DELETE FROM schema_migrations WHERE version = 16`,
+		`DROP TABLE IF EXISTS governance_chain_dead_letters`,
+		`DELETE FROM schema_migrations WHERE version >= 16`,
 	} {
 		if _, err := raw.Exec(stmt); err != nil {
 			t.Fatalf("downgrade v16 stmt %q: %v", stmt, err)

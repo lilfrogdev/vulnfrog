@@ -629,6 +629,32 @@ var migrations = []migration{
 		) STRICT, WITHOUT ROWID`,
 		`UPDATE delivery_outbox SET payload_json = '' WHERE kind = 'audit' AND status = 'delivered' AND payload_json <> ''`,
 	}, upgradePostMigrate: backfillGovernanceChainMetaTx},
+	{version: 17, statements: []string{
+		`CREATE TABLE IF NOT EXISTS mcp_signal_heads (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL,
+			head_seq INTEGER NOT NULL DEFAULT 0 CHECK(head_seq >= 0),
+			floor_seq INTEGER NOT NULL DEFAULT 0 CHECK(floor_seq >= 0),
+			PRIMARY KEY (workspace_id, kind)
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS mcp_signals (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL,
+			seq INTEGER NOT NULL CHECK(seq >= 1),
+			event_id TEXT NOT NULL UNIQUE,
+			occurred_at TEXT NOT NULL,
+			host_id TEXT NOT NULL DEFAULT '',
+			finding_id TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			severity_rank INTEGER NOT NULL DEFAULT 0,
+			rule_id TEXT NOT NULL DEFAULT '',
+			change_kind TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (workspace_id, kind, seq)
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_signals_ws_kind_host_seq ON mcp_signals(workspace_id, kind, host_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_signals_ws_host ON mcp_signals(workspace_id, host_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_signals_occurred_at ON mcp_signals(occurred_at)`,
+	}},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

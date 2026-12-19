@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,6 +119,10 @@ func (s *Server) isKEV(cveID string) bool {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.originAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden origin"})
+		return
+	}
 	principal, err := s.authenticate(r)
 	if err != nil {
 		if errors.Is(err, auth.ErrForbidden) {
@@ -176,29 +181,50 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 		return
 	}
 
-	var req rpcRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeRPC(w, http.StatusBadRequest, json.RawMessage("null"), nil, &rpcError{Code: -32700, Message: "Parse error"})
+	req, modernRequest, errID, omitID, parseErr := parseRawRPCRequest(r, body)
+	if parseErr != nil {
+		status := http.StatusOK
+		if parseErr.Code == -32700 || modernRequest {
+			status = http.StatusBadRequest
+		}
+		writeRPCWithOptions(w, status, errID, nil, parseErr, omitID)
 		return
 	}
 
-	if strings.TrimSpace(req.Method) == "" {
-		writeRPC(w, http.StatusOK, req.ID, nil, &rpcError{Code: -32600, Message: "Invalid Request"})
+	protocolVer, rpcErr := validateProtocolHeaders(r, req)
+	if rpcErr != nil {
+		omitID := modernRequest && len(bytes.TrimSpace(req.ID)) == 0
+		writeRPCWithOptions(w, http.StatusBadRequest, req.ID, nil, rpcErr, omitID)
 		return
 	}
-
-	if len(req.ID) == 0 {
+	if protocolVer == modernProtocolVersion {
+		w.Header().Set("MCP-Protocol-Version", modernProtocolVersion)
+	}
+	if len(bytes.TrimSpace(req.ID)) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-
-	result, rpcErr := s.dispatch(r.Context(), principal, req)
-	writeRPC(w, http.StatusOK, req.ID, result, rpcErr)
+	result, rpcErr := s.dispatch(r.Context(), principal, req, protocolVer)
+	status := http.StatusOK
+	if rpcErr != nil {
+		switch rpcErr.Code {
+		case errCodeHeaderMismatch, errCodeUnsupportedVersion:
+			status = http.StatusBadRequest
+		case -32601:
+			if protocolVer == modernProtocolVersion {
+				status = http.StatusNotFound
+			}
+		}
+	}
+	writeRPC(w, status, req.ID, result, rpcErr)
 }
 
-func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rpcRequest) (any, *rpcError) {
+func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rpcRequest, protocolVer string) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
+		if protocolVer == modernProtocolVersion {
+			return nil, &rpcError{Code: -32601, Message: "Method not found"}
+		}
 		return map[string]any{
 			"protocolVersion": protocolVersion,
 			"capabilities": map[string]any{
@@ -208,15 +234,50 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 			"serverInfo": map[string]any{"name": "vulnfrog", "version": version.Version},
 		}, nil
 	case "ping":
+		if protocolVer == modernProtocolVersion {
+			return nil, &rpcError{Code: -32601, Message: "Method not found"}
+		}
 		return map[string]any{}, nil
+	case "server/discover":
+		return s.discoverResult(), nil
 	case "tools/list":
-		return map[string]any{"tools": s.toolList()}, nil
+		result := map[string]any{"tools": s.toolList()}
+		if protocolVer == modernProtocolVersion {
+			result["resultType"] = "complete"
+			result["ttlMs"] = 0
+			result["cacheScope"] = "private"
+		}
+		return result, nil
 	case "tools/call":
-		return s.callTool(ctx, principal, req.Params)
+		result, rpcErr := s.callTool(ctx, principal, req.Params)
+		if rpcErr == nil && protocolVer == modernProtocolVersion {
+			if m, ok := result.(map[string]any); ok {
+				m["resultType"] = "complete"
+			}
+		}
+		return result, rpcErr
 	case "prompts/list":
-		return map[string]any{"prompts": s.promptList()}, nil
+		result := map[string]any{"prompts": s.promptList()}
+		if protocolVer == modernProtocolVersion {
+			result["resultType"] = "complete"
+			result["ttlMs"] = 0
+			result["cacheScope"] = "private"
+		}
+		return result, nil
 	case "prompts/get":
-		return s.getPrompt(req.Params)
+		result, rpcErr := s.getPrompt(req.Params)
+		if rpcErr == nil && protocolVer == modernProtocolVersion {
+			if m, ok := result.(map[string]any); ok {
+				m["resultType"] = "complete"
+			}
+		}
+		return result, rpcErr
+	case "events/list":
+		return s.listEvents(ctx, principal, req.Params)
+	case "events/poll":
+		return s.pollEvents(ctx, principal, req.Params)
+	case "events/stream", "events/subscribe":
+		return nil, unsupportedDeliveryModeError()
 	default:
 		return nil, &rpcError{Code: -32601, Message: "Method not found"}
 	}
@@ -3142,14 +3203,21 @@ type rpcRequest struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 func writeRPC(w http.ResponseWriter, status int, id json.RawMessage, result any, rpcErr *rpcError) {
+	writeRPCWithOptions(w, status, id, result, rpcErr, false)
+}
+
+func writeRPCWithOptions(w http.ResponseWriter, status int, id json.RawMessage, result any, rpcErr *rpcError, omitID bool) {
 	response := map[string]any{"jsonrpc": "2.0"}
-	if id == nil {
-		response["id"] = nil
-	} else {
-		response["id"] = id
+	if !omitID {
+		if id == nil {
+			response["id"] = nil
+		} else {
+			response["id"] = id
+		}
 	}
 	if rpcErr != nil {
 		response["error"] = rpcErr

@@ -1015,8 +1015,20 @@ func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, host
 }
 
 func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
-	return notFoundIfEmpty(res, err)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+	if err := notFoundIfEmpty(res, err); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_signals WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // PruneExpiredHistory deletes aged snapshots, drift, posture history, and settled outbox rows while keeping active snapshots.
@@ -1288,31 +1300,44 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 
 func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
 	now = now.UTC()
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
 
 	type existingFinding struct {
-		id        string
-		firstSeen time.Time
-		status    models.FindingStatus
-		category  models.FindingCategory
+		id         string
+		firstSeen  time.Time
+		status     models.FindingStatus
+		category   models.FindingCategory
+		rank       int
+		snapshotID string
+		lastSeen   time.Time
+		kev        bool
 	}
 	existing := map[string]existingFinding{}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, fingerprint, first_seen_at, status, category FROM findings WHERE workspace_id = ? AND host_id = ?`,
+		`SELECT id, fingerprint, first_seen_at, status, category, severity, snapshot_id, last_seen_at,
+		        CASE WHEN category = 'cve' THEN COALESCE(CAST(json_extract(evidence_json, '$.kev') AS TEXT), '') ELSE '' END
+		 FROM findings WHERE workspace_id = ? AND host_id = ?`,
 		workspaceID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var id, fingerprint, firstSeen, status, category string
-		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status, &category); err != nil {
+		var id, fingerprint, firstSeen, status, category, severity, snapshotID, lastSeen, prevKEV string
+		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status, &category, &severity, &snapshotID, &lastSeen, &prevKEV); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		existing[fingerprint] = existingFinding{
-			id:        id,
-			firstSeen: parseTime(firstSeen),
-			status:    models.FindingStatus(status),
-			category:  models.FindingCategory(category),
+			id:         id,
+			firstSeen:  parseTime(firstSeen),
+			status:     models.FindingStatus(status),
+			category:   models.FindingCategory(category),
+			rank:       models.SeverityRank(models.Severity(severity)),
+			snapshotID: snapshotID,
+			lastSeen:   parseTime(lastSeen),
+			kev:        isKEVText(prevKEV),
 		}
 	}
 	rows.Close()
@@ -1344,6 +1369,14 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 		if f.CVEIDs == nil {
 			f.CVEIDs = []string{}
 		}
+		if f.Category == models.CategoryCVE && f.KEV && !evidenceBool(f.Evidence, "kev") {
+			cloned := make(map[string]any, len(f.Evidence)+1)
+			for k, v := range f.Evidence {
+				cloned[k] = v
+			}
+			cloned["kev"] = true
+			f.Evidence = cloned
+		}
 
 		if ex, ok := existing[f.Fingerprint]; ok {
 			f.ID = ex.id
@@ -1351,6 +1384,9 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 				f.FirstSeenAt = now
 			} else {
 				f.FirstSeenAt = ex.firstSeen
+			}
+			if ex.lastSeen.After(f.LastSeenAt) {
+				f.LastSeenAt = ex.lastSeen
 			}
 		} else {
 			if f.ID == "" {
@@ -1367,13 +1403,21 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 			f.Status = models.FindingStatusOpen
 		}
 
-		if _, ok := existing[f.Fingerprint]; ok {
+		ex, existed := existing[f.Fingerprint]
+		if existed {
 			if err := updateFinding(ctx, tx, f); err != nil {
 				return nil, err
 			}
 		} else {
 			if err := insertFinding(ctx, tx, f); err != nil {
 				return nil, err
+			}
+		}
+		if f.Status == models.FindingStatusOpen {
+			if kind, change, ok := classifyFindingSignal(f, existed, ex.status, ex.rank, ex.snapshotID, ex.lastSeen, ex.kev, now); ok {
+				if err := emitSignalTx(ctx, tx, workspaceID, kind, hostID, f, change, now); err != nil {
+					return nil, err
+				}
 			}
 		}
 		out[i] = f

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,12 +18,23 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
-const maxMCPLineBytes = 16 << 20
+const (
+	maxMCPLineBytes          = 16 << 20
+	mcpLegacyProtocolVersion = "2025-03-26"
+	mcpModernProtocolVersion = "2026-07-28"
+)
 
 type mcpRPCEnvelope struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpForwardHeaders struct {
+	ProtocolVersion string
+	Method          string
+	Name            string
 }
 
 func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
@@ -63,6 +75,7 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 
 	reader := bufio.NewReaderSize(a.stdin, 64*1024)
 	sessionID := ""
+	protocolVersion := ""
 	ctx := context.Background()
 
 	for {
@@ -81,7 +94,7 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				if len(bytes.TrimSpace(line)) > 0 {
-					a.handleMCPLine(ctx, client, explicitKey, &sessionID, line)
+					a.handleMCPLineState(ctx, client, explicitKey, &sessionID, &protocolVersion, line)
 				}
 				return 0
 			}
@@ -91,7 +104,7 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		a.handleMCPLine(ctx, client, explicitKey, &sessionID, line)
+		a.handleMCPLineState(ctx, client, explicitKey, &sessionID, &protocolVersion, line)
 	}
 }
 
@@ -131,12 +144,109 @@ func trimLineEnding(line []byte) []byte {
 }
 
 func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitKey bool, sessionID *string, line []byte) {
+	protocolVersion := ""
+	a.handleMCPLineState(ctx, client, explicitKey, sessionID, &protocolVersion, line)
+}
+
+func isModernMCPMethod(method string) bool {
+	return method == "server/discover" || strings.HasPrefix(method, "events/")
+}
+
+func mcpRequestTargetName(method string, params json.RawMessage) string {
+	if len(bytes.TrimSpace(params)) == 0 {
+		return ""
+	}
+	switch method {
+	case "tools/call", "prompts/get", "events/poll", "events/stream", "events/subscribe", "events/unsubscribe":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			return p.Name
+		}
+	case "resources/read":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			return p.URI
+		}
+	}
+	return ""
+}
+
+func bodyMetaProtocolVersion(params json.RawMessage) string {
+	if len(bytes.TrimSpace(params)) == 0 {
+		return ""
+	}
+	var p struct {
+		Meta map[string]json.RawMessage `json:"_meta"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.Meta == nil {
+		return ""
+	}
+	var v string
+	if json.Unmarshal(p.Meta["io.modelcontextprotocol/protocolVersion"], &v) != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func encodeMCPHeaderName(name string) string {
+	if name == "" {
+		return ""
+	}
+	needs := strings.HasPrefix(name, "=?base64?") || strings.HasPrefix(name, " ") || strings.HasSuffix(name, " ")
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r > 0x7e {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return name
+	}
+	return "=?base64?" + base64.StdEncoding.EncodeToString([]byte(name)) + "?="
+}
+
+func mcpForwardHeadersFor(env mcpRPCEnvelope, protocolVersion *string) mcpForwardHeaders {
+	bodyVersion := bodyMetaProtocolVersion(env.Params)
+	if env.Method == "initialize" && bodyVersion != mcpModernProtocolVersion && protocolVersion != nil {
+		*protocolVersion = ""
+	}
+	reqVersion := bodyVersion
+	if reqVersion == "" {
+		if isModernMCPMethod(env.Method) {
+			reqVersion = mcpModernProtocolVersion
+		} else if protocolVersion != nil && *protocolVersion != "" && env.Method != "initialize" {
+			reqVersion = *protocolVersion
+		}
+	}
+	var h mcpForwardHeaders
+	if reqVersion == mcpModernProtocolVersion {
+		h.ProtocolVersion = mcpModernProtocolVersion
+	} else if env.Method == "server/discover" && (bodyVersion != "" || reqVersion == mcpModernProtocolVersion) {
+		h.ProtocolVersion = reqVersion
+	}
+	if reqVersion == mcpModernProtocolVersion || env.Method == "server/discover" || strings.HasPrefix(env.Method, "events/") {
+		if env.Method != "" {
+			h.Method = env.Method
+		}
+		if target := mcpRequestTargetName(env.Method, env.Params); target != "" {
+			h.Name = encodeMCPHeaderName(target)
+		}
+	}
+	return h
+}
+
+func (a *cliApp) handleMCPLineState(ctx context.Context, client *hubClient, explicitKey bool, sessionID *string, protocolVersion *string, line []byte) {
 	var env mcpRPCEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
 		a.writeMCPRaw(`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON"}}`)
 		return
 	}
 	hasID := len(bytes.TrimSpace(env.ID)) > 0
+	fwd := mcpForwardHeadersFor(env, protocolVersion)
 
 	baseURL, _, _, _ := client.authSnapshot()
 	if baseURL == "" || client.activeAuthToken() == "" {
@@ -159,7 +269,7 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 		proactiveRefreshed = rerr == nil
 	}
 
-	status, body, contentType, respSession, err := client.mcpPost(ctx, *sessionID, line)
+	status, body, contentType, respSession, respProtocol, err := client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 	if respSession != "" {
 		*sessionID = respSession
 	}
@@ -176,7 +286,7 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 				return
 			} else if rerr == nil {
 				retried = true
-				status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
+				status, body, contentType, respSession, respProtocol, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 				if respSession != "" {
 					*sessionID = respSession
 				}
@@ -195,7 +305,7 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 				}
 			}
 			retried = true
-			status, body, contentType, respSession, err = client.mcpPost(ctx, *sessionID, line)
+			status, body, contentType, respSession, respProtocol, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 			if respSession != "" {
 				*sessionID = respSession
 			}
@@ -210,14 +320,25 @@ func (a *cliApp) handleMCPLine(ctx context.Context, client *hubClient, explicitK
 		}
 	}
 
+	if protocolVersion != nil && hasID && status >= 200 && status < 300 && mcpResponseSucceeded(env.ID, contentType, body) {
+		if env.Method == "server/discover" || (fwd.ProtocolVersion == mcpModernProtocolVersion && respProtocol == mcpModernProtocolVersion) {
+			*protocolVersion = mcpModernProtocolVersion
+		}
+	}
+
 	a.emitMCPResponse(hasID, env.ID, status, body, contentType)
 }
 
 func (c *hubClient) mcpPost(ctx context.Context, sessionID string, payload []byte) (int, []byte, string, string, error) {
+	status, body, contentType, respSession, _, err := c.mcpPostWithHeaders(ctx, sessionID, payload, mcpForwardHeaders{})
+	return status, body, contentType, respSession, err
+}
+
+func (c *hubClient) mcpPostWithHeaders(ctx context.Context, sessionID string, payload []byte, headers mcpForwardHeaders) (int, []byte, string, string, string, error) {
 	baseURL, workspace, bearer, apiKey := c.authSnapshot()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/mcp", bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, "", "", err
+		return 0, nil, "", "", "", err
 	}
 	token := bearer
 	if token == "" {
@@ -235,22 +356,32 @@ func (c *hubClient) mcpPost(ctx context.Context, sessionID string, payload []byt
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
 	}
+	if headers.ProtocolVersion != "" {
+		req.Header.Set("MCP-Protocol-Version", headers.ProtocolVersion)
+	}
+	if headers.Method != "" {
+		req.Header.Set("Mcp-Method", headers.Method)
+	}
+	if headers.Name != "" {
+		req.Header.Set("Mcp-Name", headers.Name)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, "", "", err
+		return 0, nil, "", "", "", err
 	}
 	defer resp.Body.Close()
+	respProtocol := resp.Header.Get("MCP-Protocol-Version")
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), fmt.Errorf("read response: %w", err)
+		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, fmt.Errorf("read response: %w", err)
 	}
 	if len(data) > maxResponseBytes {
-		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"),
+		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol,
 			fmt.Errorf("response exceeds %d byte limit", maxResponseBytes)
 	}
-	return resp.StatusCode, data, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), nil
+	return resp.StatusCode, data, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, nil
 }
 
 func (a *cliApp) emitMCPResponse(hasID bool, id json.RawMessage, status int, body []byte, contentType string) {
@@ -378,6 +509,112 @@ func mcpHTTPMessage(status int, body []byte) string {
 		return msg
 	}
 	return http.StatusText(status)
+}
+
+func mcpResponseSucceeded(reqID json.RawMessage, contentType string, body []byte) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream") {
+		var dataLines []string
+		valid, hasResult := true, false
+		flush := func() {
+			if len(dataLines) == 0 {
+				return
+			}
+			payload := strings.Join(dataLines, "\n")
+			dataLines = dataLines[:0]
+			if strings.TrimSpace(payload) == "" {
+				return
+			}
+			ok, result := mcpJSONRPCResultOK(reqID, []byte(payload))
+			if !ok {
+				valid = false
+				return
+			}
+			if result {
+				hasResult = true
+			}
+		}
+		rem := body
+		for len(rem) > 0 {
+			idx := bytes.IndexByte(rem, '\n')
+			if idx < 0 {
+				if len(dataLines) > 0 || bytes.HasPrefix(rem, []byte("data:")) {
+					return false
+				}
+				break
+			}
+			line := string(bytes.TrimSuffix(rem[:idx], []byte("\r")))
+			rem = rem[idx+1:]
+			if line == "" {
+				flush()
+				if !valid {
+					return false
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimPrefix(line[len("data:"):], " "))
+			}
+		}
+		if len(dataLines) > 0 {
+			return false
+		}
+		return valid && hasResult
+	}
+	ok, hasResult := mcpJSONRPCResultOK(reqID, body)
+	return ok && hasResult
+}
+
+func mcpJSONRPCResultOK(reqID json.RawMessage, data []byte) (bool, bool) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(data), &env); err != nil || env == nil {
+		return false, false
+	}
+	var version string
+	if json.Unmarshal(env["jsonrpc"], &version) != nil || version != "2.0" {
+		return false, false
+	}
+	if _, hasErr := env["error"]; hasErr {
+		return false, false
+	}
+	resRaw, exists := env["result"]
+	if !exists {
+		return true, false
+	}
+	idRaw, hasID := env["id"]
+	if !hasID || !mcpJSONIDEqual(reqID, idRaw) {
+		return false, false
+	}
+	resTrim := bytes.TrimSpace(resRaw)
+	if len(resTrim) == 0 || resTrim[0] != '{' {
+		return false, false
+	}
+	return true, true
+}
+
+func mcpJSONIDEqual(a, b json.RawMessage) bool {
+	var va, vb any
+	decA := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(a)))
+	decA.UseNumber()
+	decB := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(b)))
+	decB.UseNumber()
+	if decA.Decode(&va) != nil || decB.Decode(&vb) != nil {
+		return false
+	}
+	switch x := va.(type) {
+	case string:
+		y, ok := vb.(string)
+		return ok && x == y
+	case json.Number:
+		y, ok := vb.(json.Number)
+		if !ok {
+			return false
+		}
+		xi, xerr := x.Int64()
+		yi, yerr := y.Int64()
+		return xerr == nil && yerr == nil && xi == yi
+	default:
+		return false
+	}
 }
 
 func mcpErrorPayload(body []byte) bool {
