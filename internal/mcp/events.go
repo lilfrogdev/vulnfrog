@@ -86,7 +86,7 @@ func (def eventDefinition) descriptor() map[string]any {
 	return map[string]any{
 		"name":        def.name,
 		"description": def.description,
-		"delivery":    []string{"poll"},
+		"delivery":    []string{"poll", "push"},
 		"inputSchema": map[string]any{
 			"$schema":              minSeveritySchemaURI,
 			"type":                 "object",

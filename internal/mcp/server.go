@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
@@ -56,19 +57,29 @@ type Options struct {
 	AdvisoryHealth         func() service.AdvisoryHealth
 	StaleSnapshotThreshold time.Duration
 	Services               *service.Services
+	ShutdownCtx            context.Context
 }
 
 type Server struct {
-	store       store.Store
-	auth        *auth.LocalAdminAuth
-	triage      *analyzer.TriageEngine
-	baseURL     string
-	logStore    logstore.LogStore
-	wakeups     *wakeups.Dispatcher
-	services    *service.Services
-	tools       map[string]*tool
-	order       []string
-	cachedTools []map[string]any
+	store                  store.Store
+	auth                   *auth.LocalAdminAuth
+	triage                 *analyzer.TriageEngine
+	baseURL                string
+	logStore               logstore.LogStore
+	wakeups                *wakeups.Dispatcher
+	services               *service.Services
+	tools                  map[string]*tool
+	order                  []string
+	cachedTools            []map[string]any
+	broker                 *signalBroker
+	unsubSignals           func()
+	unsubOnce              sync.Once
+	shutdownCh             chan struct{}
+	shutdownOnce           sync.Once
+	streamHeartbeatDefault time.Duration
+	streamHeartbeatMin     time.Duration
+	streamHeartbeatMax     time.Duration
+	streamWriteTimeout     time.Duration
 }
 
 type tool struct {
@@ -82,14 +93,20 @@ type tool struct {
 
 func NewServer(opts Options) *Server {
 	s := &Server{
-		store:    opts.Store,
-		auth:     opts.Auth,
-		triage:   opts.Triage,
-		baseURL:  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		logStore: opts.LogStore,
-		wakeups:  opts.Wakeups,
-		services: opts.Services,
-		tools:    map[string]*tool{},
+		store:                  opts.Store,
+		auth:                   opts.Auth,
+		triage:                 opts.Triage,
+		baseURL:                strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		logStore:               opts.LogStore,
+		wakeups:                opts.Wakeups,
+		services:               opts.Services,
+		tools:                  map[string]*tool{},
+		broker:                 newSignalBroker(defaultMaxStreamsPerPrincipal, defaultMaxStreamsPerWorkspace, defaultMaxStreamsPerServer),
+		shutdownCh:             make(chan struct{}),
+		streamHeartbeatDefault: 30 * time.Second,
+		streamHeartbeatMin:     10 * time.Second,
+		streamHeartbeatMax:     45 * time.Second,
+		streamWriteTimeout:     5 * time.Second,
 	}
 	if s.triage == nil {
 		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
@@ -108,7 +125,65 @@ func NewServer(opts Options) *Server {
 	}
 	s.registerTools()
 	s.cachedTools = s.buildToolList()
+	if notifier, ok := s.store.(store.SignalNotifier); ok {
+		s.unsubSignals = notifier.OnSignalCommitted(s.broker.Notify)
+	}
+	if opts.ShutdownCtx != nil {
+		shutdownCtx := opts.ShutdownCtx
+		go func() {
+			select {
+			case <-shutdownCtx.Done():
+				s.BeginShutdown()
+			case <-s.shutdownCh:
+			}
+		}()
+	}
 	return s
+}
+
+func (s *Server) BeginShutdown() {
+	if s.shutdownCh == nil {
+		return
+	}
+	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
+}
+
+func (s *Server) Close() {
+	s.BeginShutdown()
+	s.unsubOnce.Do(func() {
+		if s.unsubSignals != nil {
+			s.unsubSignals()
+		}
+	})
+}
+
+func (s *Server) isShuttingDown() bool {
+	if s.shutdownCh == nil {
+		return false
+	}
+	select {
+	case <-s.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) NotifySignal(n store.SignalNotification) {
+	if s.broker != nil {
+		s.broker.Notify(n)
+	}
+}
+
+func (s *Server) reauthenticate(ctx context.Context, r *http.Request, workspaceArg string) (*auth.Principal, error) {
+	if s.auth == nil {
+		return nil, auth.ErrUnauthorized
+	}
+	principal, err := s.auth.AuthenticateRequest(r.WithContext(ctx))
+	if err != nil || principal == nil || principal.Kind == auth.PrincipalAgent {
+		return nil, auth.ErrUnauthorized
+	}
+	return s.auth.ResolvePrincipalWorkspace(ctx, principal, workspaceArg)
 }
 
 func (s *Server) isKEV(cveID string) bool {
@@ -204,6 +279,10 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	if req.Method == "events/stream" {
+		s.handleEventStream(w, r, principal, req)
+		return
+	}
 	result, rpcErr := s.dispatch(r.Context(), principal, req, protocolVer)
 	status := http.StatusOK
 	if rpcErr != nil {
@@ -276,7 +355,7 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		return s.listEvents(ctx, principal, req.Params)
 	case "events/poll":
 		return s.pollEvents(ctx, principal, req.Params)
-	case "events/stream", "events/subscribe":
+	case "events/subscribe":
 		return nil, unsupportedDeliveryModeError()
 	default:
 		return nil, &rpcError{Code: -32601, Message: "Method not found"}

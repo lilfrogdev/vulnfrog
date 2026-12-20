@@ -476,6 +476,8 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 		Scopes:        scopes,
 		Permissions:   perms,
 	}
+	exp := time.Unix(p.Exp, 0).UTC()
+	principal.ExpiresAt = &exp
 	principal.IndexPermissions()
 	return principal, nil
 }
@@ -667,7 +669,7 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 		return nil, ErrInvalidToken
 	}
 	now := a.now().UTC()
-	if key.ExpiresAt != nil && now.After(*key.ExpiresAt) {
+	if key.ExpiresAt != nil && !now.Before(*key.ExpiresAt) {
 		return nil, ErrInvalidToken
 	}
 	if key.LastUsedAt == nil || now.Sub(*key.LastUsedAt) >= 5*time.Minute {
@@ -681,6 +683,10 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 		Name:          key.Name,
 		Scopes:        key.Scopes,
 		Permissions:   models.PermissionsForScopes(key.Scopes),
+	}
+	if key.ExpiresAt != nil {
+		exp := key.ExpiresAt.UTC()
+		p.ExpiresAt = &exp
 	}
 	p.IndexPermissions()
 	return p, nil
@@ -740,6 +746,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			_ = a.st.TouchOAuthToken(ctx, tok.ID, now)
 		}
 		effPerms := models.IntersectPermissions(models.ReadOnlyPermissions(), tok.Permissions)
+		exp := tok.ExpiresAt.UTC()
 		p := &Principal{
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
@@ -751,6 +758,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			Scopes:           []string{ScopeRead},
 			Permissions:      effPerms,
 			TokenPermissions: effPerms,
+			ExpiresAt:        &exp,
 		}
 		p.IndexPermissions()
 		return p, nil
@@ -769,6 +777,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			return nil, ErrInvalidToken
 		}
 		effPerms := models.IntersectPermissions(member.Permissions, tok.Permissions)
+		exp := tok.ExpiresAt.UTC()
 		p := &Principal{
 			Kind:             PrincipalOAuth,
 			ID:               tok.ID,
@@ -781,6 +790,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			Scopes:           models.ScopesFromPermissions(effPerms),
 			Permissions:      effPerms,
 			TokenPermissions: tokenPerms,
+			ExpiresAt:        &exp,
 		}
 		p.IndexPermissions()
 		return p, nil
@@ -797,6 +807,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		}
 	}
 	effPerms := models.IntersectPermissions(chosen.Permissions, tok.Permissions)
+	exp := tok.ExpiresAt.UTC()
 	p := &Principal{
 		Kind:             PrincipalOAuth,
 		ID:               tok.ID,
@@ -809,6 +820,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		Scopes:           models.ScopesFromPermissions(effPerms),
 		Permissions:      effPerms,
 		TokenPermissions: tokenPerms,
+		ExpiresAt:        &exp,
 	}
 	p.IndexPermissions()
 	return p, nil

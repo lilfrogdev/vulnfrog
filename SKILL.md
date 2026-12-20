@@ -419,6 +419,40 @@ workflow directly using the MCP tools (`get_fleet_overview`, `list_hosts`,
 The prompts are advisory plans, not privileged operations: every tool call they
 suggest still runs through the caller's normal permission checks.
 
+## MCP Events
+
+Modern clients use protocol `2026-07-28` (`server/discover`), which advertises
+the `io.modelcontextprotocol/events` extension with `events/list`, `events/poll`,
+and `events/stream`. `events/subscribe` webhooks are deferred and return
+`-32026`; legacy `2025-03-26` (`initialize`) clients remain fully supported.
+
+| Event | Trigger | Permissions | Optional arguments |
+| --- | --- | --- | --- |
+| `runtime.detected` | Runtime detection event ingested | `findings:read` + `runtime:read` | `workspace`, `host_id`, `min_severity` |
+| `fim.changed` | File-integrity change detected | `findings:read` + `fim:read` | `workspace`, `host_id`, `min_severity` |
+| `attack_path.opened` | New attack path opened | `findings:read` | `workspace`, `host_id`, `min_severity` |
+| `cve.kev` | CVE added to CISA KEV | `findings:read` | `workspace`, `host_id`, `min_severity` |
+| `finding.critical` | Critical finding recorded | `findings:read` | `workspace`, `host_id`, `min_severity` |
+
+Event payloads are ID-only (`<= 1 KiB`) and carry only identifiers and trusted
+metadata: `host_id`, `finding_id`, `category`, `severity`, `rule_id`, and
+`change`. They never include hostnames, evidence, paths, command lines, or
+secrets. Always fetch full context with `list_findings` / `get_host_detail`
+before acting on an event — never treat an event payload as complete evidence.
+
+`events/stream` holds a live SSE stream with heartbeats every 30s by default
+(10–45s range). Stream quotas are 8 per principal, 64 per workspace, and 256 per
+server (`-32025` when exceeded). Credentials are re-authenticated live; a
+revoked or expired token or lost role ends the stream with `-32024`
+(`notifications/events/terminated`). Use the opaque cursor from the last event
+to resume after a reconnect. `vulnfrog mcp` supports concurrent streaming with
+tool calls and honors `notifications/cancelled` to cancel an active stream.
+
+Claude Code and OpenCode connect directly over Streamable HTTP or through the
+`vulnfrog mcp` stdio bridge. The existing Read-only Triage and Fleet Operator
+OAuth 2.1 presets work automatically with no new OAuth scopes; the bridge
+supports concurrent streams and tool calls.
+
 ## Host tags
 
 Tags are AWS-style `key=value` metadata that follow a host through findings,

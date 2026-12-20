@@ -993,3 +993,100 @@ func TestSignalPruneExpiryQueryPlanUsesOccurredAtIndex(t *testing.T) {
 		t.Fatalf("query plan = %v, want use of idx_mcp_signals_occurred_at", details)
 	}
 }
+
+func TestSignalOnSignalCommittedFiresAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	ws := models.DefaultWorkspaceID
+	mustHost(t, s, ws, "h_notify", "notify")
+	t0 := ts(2026, 1, 1, 10, 0, 0)
+
+	var got []store.SignalNotification
+	var callbackHead store.SignalHead
+	var callbackErr error
+	unsubscribe := s.OnSignalCommitted(func(n store.SignalNotification) {
+		got = append(got, n)
+		callbackHead, callbackErr = s.GetSignalHead(ctx, n.WorkspaceID, n.Kind)
+	})
+	t.Cleanup(unsubscribe)
+
+	expect := func(label string, want ...store.SignalNotification) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s notifications = %+v, want %+v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s notifications = %+v, want %+v", label, got, want)
+			}
+		}
+	}
+
+	upsertFindings(t, s, ws, "h_notify", t0, testFinding("fp-notify-crit", models.CategoryExposure, models.SeverityCritical, "r"))
+	expect("UpsertFindings", store.SignalNotification{WorkspaceID: ws, Kind: store.SignalKindFindingCritical, HeadSeq: 1})
+	if callbackErr != nil || callbackHead.HeadSeq != 1 {
+		t.Fatalf("committed signal not visible in callback: head=%+v err=%v", callbackHead, callbackErr)
+	}
+
+	got = nil
+	if _, err := s.ReplaceHostFindings(ctx, ws, "h_notify", []models.Finding{
+		testFinding("fp-notify-rt", models.CategoryRuntime, models.SeverityHigh, "runtime-exec"),
+	}, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("ReplaceHostFindings: %v", err)
+	}
+	expect("ReplaceHostFindings", store.SignalNotification{WorkspaceID: ws, Kind: store.SignalKindRuntimeDetected, HeadSeq: 1})
+
+	host, err := s.GetHost(ctx, ws, "h_notify")
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	got = nil
+	fim := testFinding("fp-notify-fim", models.CategoryFIM, models.SeverityHigh, "fim-integrity-change")
+	fim.SnapshotID = "snap_notify"
+	snap := models.Snapshot{ID: "snap_notify", CollectedAt: t0.Add(2 * time.Minute), CreatedAt: t0.Add(2 * time.Minute)}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, *host, snap, nil, []models.Finding{fim}, false, "", 0); err != nil {
+		t.Fatalf("AcceptSnapshotAtomic: %v", err)
+	}
+	expect("AcceptSnapshotAtomic", store.SignalNotification{WorkspaceID: ws, Kind: store.SignalKindFIMChanged, HeadSeq: 1})
+
+	got = nil
+	if _, _, err := s.CommitHostAnalysisIfRevision(ctx, ws, host.ID, 1,
+		[]models.Finding{testFinding("fp-notify-commit", models.CategoryExposure, models.SeverityCritical, "r")},
+		nil, t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("CommitHostAnalysisIfRevision: %v", err)
+	}
+	expect("CommitHostAnalysisIfRevision", store.SignalNotification{WorkspaceID: ws, Kind: store.SignalKindFindingCritical, HeadSeq: 2})
+
+	got = nil
+	if _, _, err := s.CommitHostAnalysisIfRevision(ctx, ws, host.ID, 0,
+		[]models.Finding{testFinding("fp-notify-stale", models.CategoryExposure, models.SeverityCritical, "r")},
+		nil, t0.Add(4*time.Minute)); !errors.Is(err, store.ErrStaleRevision) {
+		t.Fatalf("stale revision error = %v, want ErrStaleRevision", err)
+	}
+	expect("stale revision")
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, _, err := syncHostFindingsWithSignalsTx(ctx, tx, ws, "h_notify",
+		[]models.Finding{testFinding("fp-notify-rollback", models.CategoryExposure, models.SeverityCritical, "r")},
+		t0.Add(5*time.Minute), false); err != nil {
+		t.Fatalf("syncHostFindingsWithSignalsTx: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	expect("rollback")
+
+	got = nil
+	unsubscribe()
+	upsertFindings(t, s, ws, "h_notify", t0.Add(6*time.Minute),
+		testFinding("fp-notify-after-unsub", models.CategoryExposure, models.SeverityCritical, "r"))
+	expect("unsubscribed")
+	head, err := s.GetSignalHead(ctx, ws, store.SignalKindFindingCritical)
+	if err != nil || head.HeadSeq != 3 {
+		t.Fatalf("head after unsubscribe = %+v err=%v, want HeadSeq 3", head, err)
+	}
+	s.OnSignalCommitted(nil)()
+}

@@ -73,39 +73,93 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 	client := newHubClientFromConfig(cfg, configPath, httpClient)
 	explicitKey := strings.TrimSpace(g.Key) != "" || strings.TrimSpace(os.Getenv("VULNFROG_API_KEY")) != ""
 
-	reader := bufio.NewReaderSize(a.stdin, 64*1024)
-	sessionID := ""
-	protocolVersion := ""
-	ctx := context.Background()
-
-	for {
-		line, tooLong, err := readLineWithLimit(reader, maxMCPLineBytes)
-		if tooLong {
-			a.writeMCPRaw(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request: message exceeds 16 MiB limit"}}`)
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					return 0
-				}
-				fmt.Fprintf(a.stderr, "vulnfrog mcp: read stdin: %v\n", err)
-				return 1
-			}
-			continue
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if len(bytes.TrimSpace(line)) > 0 {
-					a.handleMCPLineState(ctx, client, explicitKey, &sessionID, &protocolVersion, line)
-				}
-				return 0
-			}
-			fmt.Fprintf(a.stderr, "vulnfrog mcp: read stdin: %v\n", err)
-			return 1
-		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		a.handleMCPLineState(ctx, client, explicitKey, &sessionID, &protocolVersion, line)
+	streamHTTPClient := *httpClient
+	streamHTTPClient.Timeout = 0
+	rootCtx, cancelAll := context.WithCancel(context.Background())
+	bridge := &mcpStdioBridge{
+		app:          a,
+		client:       client,
+		streamClient: client,
+		explicitKey:  explicitKey,
+		rootCtx:      rootCtx,
+		cancelAll:    cancelAll,
+		streamHTTP:   &streamHTTPClient,
+		streams:      make(map[string]*activeMCPStream),
 	}
+	bridge.start()
+	defer cancelAll()
+
+	reader := bufio.NewReaderSize(a.stdin, 64*1024)
+	stdinCh := make(chan stdinReadResult)
+	go func() {
+		for {
+			line, tooLong, err := readLineWithLimit(reader, maxMCPLineBytes)
+			item := stdinReadResult{line: line, tooLong: tooLong, err: err}
+			select {
+			case stdinCh <- item:
+			case <-bridge.outBroken:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	exitCode := 0
+loop:
+	for {
+		select {
+		case <-bridge.outBroken:
+			exitCode = 1
+			break loop
+		default:
+		}
+		select {
+		case <-bridge.outBroken:
+			exitCode = 1
+			break loop
+		case item := <-stdinCh:
+			if item.tooLong {
+				bridge.writeStdoutBounded(rootCtx, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request: message exceeds 16 MiB limit"}}`)
+				if item.err != nil {
+					if errors.Is(item.err, io.EOF) {
+						break loop
+					}
+					bridge.writeStderr("vulnfrog mcp: read stdin: %v\n", item.err)
+					exitCode = 1
+					break loop
+				}
+				continue
+			}
+			if item.err != nil {
+				if errors.Is(item.err, io.EOF) {
+					if len(bytes.TrimSpace(item.line)) > 0 {
+						bridge.handleLine(item.line)
+					}
+					break loop
+				}
+				bridge.writeStderr("vulnfrog mcp: read stdin: %v\n", item.err)
+				exitCode = 1
+				break loop
+			}
+			if len(bytes.TrimSpace(item.line)) == 0 {
+				continue
+			}
+			bridge.handleLine(item.line)
+		}
+	}
+	if err := bridge.closeAndWait(); err != nil {
+		bridge.writeStderr("vulnfrog mcp: %v\n", err)
+		exitCode = 1
+	}
+	return exitCode
+}
+
+type stdinReadResult struct {
+	line    []byte
+	tooLong bool
+	err     error
 }
 
 func readLineWithLimit(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
@@ -258,18 +312,14 @@ func (a *cliApp) handleMCPLineState(ctx context.Context, client *hubClient, expl
 		return
 	}
 
-	proactiveRefreshed := false
-	if client.shouldRefreshWithin(60 * time.Second) {
-		// Persistence failures are fatal; other refresh errors fall through to the request.
-		rerr := client.refreshTokens(ctx)
-		if errors.Is(rerr, errTokenPersist) {
-			a.mcpTransportError(hasID, env.ID, rerr)
-			return
-		}
-		proactiveRefreshed = rerr == nil
+	proactiveAttempted, rerr := client.proactiveRefreshTokens(ctx, 60*time.Second)
+	if errors.Is(rerr, errTokenPersist) {
+		a.mcpTransportError(hasID, env.ID, rerr)
+		return
 	}
+	proactiveRefreshed := proactiveAttempted && rerr == nil
 
-	status, body, contentType, respSession, respProtocol, err := client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
+	status, body, contentType, respSession, respProtocol, usedToken, err := client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 	if respSession != "" {
 		*sessionID = respSession
 	}
@@ -281,12 +331,12 @@ func (a *cliApp) handleMCPLineState(ctx context.Context, client *hubClient, expl
 	if status == http.StatusUnauthorized {
 		retried := false
 		if !proactiveRefreshed && client.hasRefreshToken() {
-			if rerr := client.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
+			if rerr := client.refreshTokensIfMatching(ctx, usedToken); errors.Is(rerr, errTokenPersist) {
 				a.mcpTransportError(hasID, env.ID, rerr)
 				return
 			} else if rerr == nil {
 				retried = true
-				status, body, contentType, respSession, respProtocol, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
+				status, body, contentType, respSession, respProtocol, usedToken, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 				if respSession != "" {
 					*sessionID = respSession
 				}
@@ -298,14 +348,12 @@ func (a *cliApp) handleMCPLineState(ctx context.Context, client *hubClient, expl
 		}
 		// Reload saved credentials once so `vulnfrog login` recovers an already-running bridge.
 		if status == http.StatusUnauthorized && client.reloadFromConfig(explicitKey) {
-			if client.shouldRefreshWithin(60 * time.Second) {
-				if rerr := client.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
-					a.mcpTransportError(hasID, env.ID, rerr)
-					return
-				}
+			if _, rerr := client.proactiveRefreshTokens(ctx, 60*time.Second); errors.Is(rerr, errTokenPersist) {
+				a.mcpTransportError(hasID, env.ID, rerr)
+				return
 			}
 			retried = true
-			status, body, contentType, respSession, respProtocol, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
+			status, body, contentType, respSession, respProtocol, usedToken, err = client.mcpPostWithHeaders(ctx, *sessionID, line, fwd)
 			if respSession != "" {
 				*sessionID = respSession
 			}
@@ -330,15 +378,50 @@ func (a *cliApp) handleMCPLineState(ctx context.Context, client *hubClient, expl
 }
 
 func (c *hubClient) mcpPost(ctx context.Context, sessionID string, payload []byte) (int, []byte, string, string, error) {
-	status, body, contentType, respSession, _, err := c.mcpPostWithHeaders(ctx, sessionID, payload, mcpForwardHeaders{})
+	status, body, contentType, respSession, _, _, err := c.mcpPostWithHeaders(ctx, sessionID, payload, mcpForwardHeaders{})
 	return status, body, contentType, respSession, err
 }
 
-func (c *hubClient) mcpPostWithHeaders(ctx context.Context, sessionID string, payload []byte, headers mcpForwardHeaders) (int, []byte, string, string, string, error) {
+func (c *hubClient) mcpPostWithHeaders(ctx context.Context, sessionID string, payload []byte, headers mcpForwardHeaders) (int, []byte, string, string, string, string, error) {
+	req, usedToken, err := c.newMCPPostRequest(ctx, sessionID, payload, headers)
+	if err != nil {
+		return 0, nil, "", "", "", usedToken, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, "", "", "", usedToken, err
+	}
+	defer resp.Body.Close()
+	respProtocol := resp.Header.Get("MCP-Protocol-Version")
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, usedToken, fmt.Errorf("read response: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, usedToken,
+			fmt.Errorf("response exceeds %d byte limit", maxResponseBytes)
+	}
+	return resp.StatusCode, data, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, usedToken, nil
+}
+
+func (c *hubClient) mcpPostStream(ctx context.Context, streamHTTP *http.Client, sessionID string, payload []byte, headers mcpForwardHeaders) (*http.Response, string, error) {
+	if streamHTTP == nil {
+		streamHTTP = c.httpClient
+	}
+	req, usedToken, err := c.newMCPPostRequest(ctx, sessionID, payload, headers)
+	if err != nil {
+		return nil, usedToken, err
+	}
+	resp, err := streamHTTP.Do(req)
+	return resp, usedToken, err
+}
+
+func (c *hubClient) newMCPPostRequest(ctx context.Context, sessionID string, payload []byte, headers mcpForwardHeaders) (*http.Request, string, error) {
 	baseURL, workspace, bearer, apiKey := c.authSnapshot()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/mcp", bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, "", "", "", err
+		return nil, "", err
 	}
 	token := bearer
 	if token == "" {
@@ -365,23 +448,7 @@ func (c *hubClient) mcpPostWithHeaders(ctx context.Context, sessionID string, pa
 	if headers.Name != "" {
 		req.Header.Set("Mcp-Name", headers.Name)
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, "", "", "", err
-	}
-	defer resp.Body.Close()
-	respProtocol := resp.Header.Get("MCP-Protocol-Version")
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, fmt.Errorf("read response: %w", err)
-	}
-	if len(data) > maxResponseBytes {
-		return resp.StatusCode, nil, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol,
-			fmt.Errorf("response exceeds %d byte limit", maxResponseBytes)
-	}
-	return resp.StatusCode, data, resp.Header.Get("Content-Type"), resp.Header.Get("Mcp-Session-Id"), respProtocol, nil
+	return req, token, nil
 }
 
 func (a *cliApp) emitMCPResponse(hasID bool, id json.RawMessage, status int, body []byte, contentType string) {
@@ -390,7 +457,7 @@ func (a *cliApp) emitMCPResponse(hasID bool, id json.RawMessage, status int, bod
 		return
 	case status < 200 || status >= 300:
 		if !hasID {
-			fmt.Fprintf(a.stderr, "vulnfrog mcp: HTTP %d: %s\n", status, mcpHTTPMessage(status, body))
+			fmt.Fprintf(a.stderr, "vulnfrog mcp: notification rejected: HTTP %d (%s)\n", status, http.StatusText(status))
 			return
 		}
 		if mcpErrorPayload(body) && a.emitMCPJSON(body) {
@@ -420,28 +487,9 @@ func (a *cliApp) emitMCPResponse(hasID bool, id json.RawMessage, status int, bod
 }
 
 func (a *cliApp) emitMCPSSE(body []byte) {
-	var dataLines []string
-	flush := func() {
-		if len(dataLines) == 0 {
-			return
-		}
-		payload := strings.Join(dataLines, "\n")
-		dataLines = dataLines[:0]
-		if strings.TrimSpace(payload) != "" {
-			_ = a.emitMCPJSON([]byte(payload))
-		}
+	for _, payload := range parseStrictSSEPayloads(body) {
+		_ = a.emitMCPJSON(payload)
 	}
-	for _, raw := range strings.Split(string(body), "\n") {
-		line := strings.TrimSuffix(raw, "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimPrefix(line[len("data:"):], " "))
-		}
-	}
-	flush()
 }
 
 func (a *cliApp) emitMCPJSON(data []byte) bool {
@@ -592,29 +640,9 @@ func mcpJSONRPCResultOK(reqID json.RawMessage, data []byte) (bool, bool) {
 }
 
 func mcpJSONIDEqual(a, b json.RawMessage) bool {
-	var va, vb any
-	decA := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(a)))
-	decA.UseNumber()
-	decB := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(b)))
-	decB.UseNumber()
-	if decA.Decode(&va) != nil || decB.Decode(&vb) != nil {
-		return false
-	}
-	switch x := va.(type) {
-	case string:
-		y, ok := vb.(string)
-		return ok && x == y
-	case json.Number:
-		y, ok := vb.(json.Number)
-		if !ok {
-			return false
-		}
-		xi, xerr := x.Int64()
-		yi, yerr := y.Int64()
-		return xerr == nil && yerr == nil && xi == yi
-	default:
-		return false
-	}
+	ka, okA := canonicalRPCIDKey(a)
+	kb, okB := canonicalRPCIDKey(b)
+	return okA && okB && ka == kb
 }
 
 func mcpErrorPayload(body []byte) bool {

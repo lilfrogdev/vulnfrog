@@ -68,6 +68,9 @@ func (f *fakeSignals) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 		if r.WorkspaceID != q.WorkspaceID || r.Kind != q.Kind || r.Seq <= after {
 			continue
 		}
+		if q.MaxSeq > 0 && r.Seq > q.MaxSeq {
+			continue
+		}
 		if q.HostID != "" && r.HostID != q.HostID {
 			continue
 		}
@@ -97,7 +100,11 @@ func (f *fakeSignals) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 	if hasMore {
 		out = filtered[:limit]
 	}
-	nextSeq := head
+	effectiveHead := head
+	if q.MaxSeq > 0 && effectiveHead > q.MaxSeq {
+		effectiveHead = q.MaxSeq
+	}
+	nextSeq := effectiveHead
 	if len(out) > 0 && hasMore {
 		nextSeq = out[len(out)-1].Seq
 	}
@@ -107,7 +114,7 @@ func (f *fakeSignals) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 	records := append([]store.SignalRecord(nil), out...)
 	return store.SignalPage{
 		Records:   records,
-		HeadSeq:   head,
+		HeadSeq:   effectiveHead,
 		FloorSeq:  f.floorSeq,
 		NextSeq:   nextSeq,
 		HasMore:   hasMore,
@@ -836,7 +843,7 @@ func TestProtocolAndHeaderValidation(t *testing.T) {
 		evExpectErrorStatus(t, dupRec, http.StatusBadRequest, -32020, "")
 	}
 
-	for _, method := range []string{"events/stream", "events/subscribe"} {
+	for _, method := range []string{"events/subscribe"} {
 		e := evExpectError(t, evRequest(t, s, token, method, map[string]any{"name": store.SignalKindRuntimeDetected}, evModernHeaders(method, store.SignalKindRuntimeDetected)), -32026, "Unsupported feature: delivery mode not supported")
 		if e.Data["feature"] != "deliveryMode" {
 			t.Fatalf("%s error data = %+v", method, e.Data)
@@ -1112,8 +1119,8 @@ func TestEventsListRBACAndPollAuthorization(t *testing.T) {
 			t.Errorf("%s descriptor missing description", tc.name)
 		}
 		delivery := asStrings(t, first["delivery"])
-		if len(delivery) != 1 || delivery[0] != "poll" {
-			t.Errorf("%s descriptor delivery = %v, want [poll]", tc.name, delivery)
+		if len(delivery) != 2 || delivery[0] != "poll" || delivery[1] != "push" {
+			t.Errorf("%s descriptor delivery = %v, want [poll push]", tc.name, delivery)
 		}
 		schema := asMap(t, first["inputSchema"])
 		if schema["$schema"] != "https://json-schema.org/draft/2020-12/schema" || schema["type"] != "object" || schema["additionalProperties"] != false {

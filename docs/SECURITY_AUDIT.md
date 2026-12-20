@@ -217,6 +217,16 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Password-login lockdown and auth-tier rate limiting | OIDC-provisioned users carry no local password hash and are rejected by password login. `disable_password_login: true` returns HTTP `403` on password endpoints while API keys and local CLI bootstrap (`server init`, `server auth approve`) still work. OIDC login/callback/device routes are classified in the existing `auth` rate-limit tier (20/min, burst 10). | `internal/auth.TestOIDCResolveAccess`; v0.10.3 `internal/api` password-lockdown tests; `internal/api.TestClassifyRateLimitTierCoversRoutes` |
 | Secret-free SSO audit events | Each attempt appends `auth.sso.login` or `auth.sso.denied` to the external `logstore.LogStore` with action, actor, `transport: "oidc"`, issuer, subject, mapped role, and outcome; tokens, authorization codes, ID-token assertions, and client secrets are never recorded. There are still zero raw audit tables in SQLite (CI gate). | v0.10.3 `internal/api` SSO audit tests; `.github/workflows/ci.yml` raw-audit-table gate |
 
+### I8. MCP Events (SEP-3415) authorization, payloads, and streaming bounds
+
+| Sub-property | Enforcement | Regression tests |
+| --- | --- | --- |
+| Event payloads are ID-only and minimal | Every catalog event (`runtime.detected`, `fim.changed`, `attack_path.opened`, `cve.kev`, `finding.critical`) emits a `<= 1 KiB` payload built from a trusted enum/rule allowlist with zero hostnames, evidence, paths, command lines, or secrets, mitigating data leakage and indirect prompt injection. | `internal/mcp.TestMinimalEventPayload`, `TestEventPayloadCatalogAndIdentifierValidation`; `internal/store/sqlite/signals_test.go` |
+| Event cursors are purpose-bound and tamper-evident | Opaque AES-256-GCM cursors bind `workspace_id`, canonical subject, event name, args hash, and sequence, preventing cross-workspace/cross-principal replay and tampering (invalid cursors return `-32602`). | `internal/mcp.TestEventCursorSecurity`, `TestEventsPollValidationAndArguments` |
+| Event storage preserves the SQLite raw-log invariant | Migration 17 (`mcp_signal_heads`, `mcp_signals`) stores only bounded signals and heads, preserving the zero-raw-log SQLite invariant; host replay rows are purged on host deletion and move, and history is bounded to 24h, 2,000 rows per workspace+kind, and 10,000 rows per workspace. | `internal/store/sqlite/signals_test.go`; raw-audit-table CI gate |
+| Stream push is authenticated and bounded | Origin validation rejects untrusted origins with `403`; auth and quota checks run before SSE starts (8/principal, 64/workspace, 256/server -> `-32025`); `auth.AuthenticateRequest` re-authenticates live before batches and heartbeats (revocation/expiry/role loss emits `notifications/events/terminated` with `-32024`); writes use rolling 5s deadlines with gzip bypass; non-blocking coalesced wakeups ensure slow consumers cannot stall ingest. | `internal/mcp.TestOriginValidation`, `TestStreamActiveHeartbeatEventAndResume`, `TestStreamGapDuringDelivery`, `TestStreamTokenExpiryRevocationAndRoleLoss`, `TestStreamConcurrentLimitsAndSlotRelease`, `TestStreamSlowConsumerCannotBlockIngest`, `TestStreamNoGzipAndRollingWriteDeadline`, `TestStreamDisconnectAndGracefulShutdown`; `cmd/vulnfrog.TestMCPStdioConcurrentStreamsAndToolCalls`, `TestMCPStdioCancellationAndEOF`, `TestMCPStdioStreamingOAuthRefreshAndFrameBounds` |
+| Webhook subscriptions remain disabled | `events/subscribe` requests are rejected with `-32026` (`Unsupported feature: delivery mode not supported`). | `internal/mcp.TestProtocolAndHeaderValidation` |
+
 ---
 
 ## 3. Counterexamples discovered and fixed in v0.10.0
@@ -423,6 +433,13 @@ leave it `false`; the server does not otherwise downgrade an `https` issuer, and
 a plaintext issuer is rejected during config validation unless the switch or a
 loopback host is present.
 
+**G8 — MCP stream concurrency quotas and wakeup broker are per process.** The
+8/principal, 64/workspace, and 256/server stream quotas and the in-memory
+wakeup broker live in one server process, the same deployment model as G1
+(`rateLimiter`). Multi-replica deployments do not share stream counts or wakeup
+fan-out; run a single server process or coordinate shared stream quotas
+externally when strict global workspace/server bounds are required.
+
 ---
 
 ## 6. Test and gate index
@@ -441,15 +458,15 @@ The most relevant packages for this audit:
 - `internal/secret` — masking, merging, URL sanitization.
 - `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite` — migrations 1–12, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning, monotonic host revisions, and the durable `analysis_jobs` queue.
+- `internal/store/sqlite` — migrations 1–17, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors (migration 17 `mcp_signal_heads`/`mcp_signals`).
 - `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, and 16-byte HMAC secret validation.
 - `internal/analyzer`, `internal/ebpf` — bounded caches, behavioral state, and runtime-event argument redaction.
 - `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds, default process-argument stripping, and the shared secret scrubber (`redact.go`).
 - `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
-- `cmd/vulnfrog` — password prompt, version drift, report escaping.
+- `cmd/vulnfrog` — password prompt, version drift, report escaping, and the concurrent `vulnfrog mcp` stdio bridge (parallel streams + tool calls, cancellation).
 - `internal/compliance` — POA&M CSV formula neutralization.
-- `internal/mcp` — 38-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only.
+- `internal/mcp` — 38-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
 - `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
 - `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations.
 
