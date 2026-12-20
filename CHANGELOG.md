@@ -2,6 +2,18 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.19.0] - 2026-12-20
+
+### Highlights
+- **MCP Events (`SEP-3415`, `io.modelcontextprotocol/events`) (#29, #31):** Added dual-revision MCP protocol negotiation (`2025-03-26` + `2026-07-28`), durable workspace signal storage (`mcp_signals` / `mcp_signal_heads`, schema v17) emitting five high-signal security events (`runtime.detected`, `fim.changed`, `attack_path.opened`, `cve.kev`, `finding.critical`) with ID-only `<= 1 KiB` payloads, `server/discover`, `events/list`, `events/poll` with AES-256-GCM cursors, and authorized `events/stream` live SSE push with live re-authentication, bounded stream quotas (8/principal, 64/workspace, 256/server), and a concurrent `vulnfrog mcp` stdio bridge.
+- **Compact MCP payloads, multi-workspace visibility & event lifecycle (#28):** Added backwards-compatible `compact: true` / `include_snapshots` / `drift_limit` parameters to `get_fleet_overview`, `get_host_detail`, and `get_compliance_summary`, added RBAC-scoped `other_workspaces` hints on `get_fleet_overview` and `list_hosts`, added stale `logs-ssh-bruteforce` auto-resolution, and added manual finding resolution via `POST /api/v1/findings/{id}/resolve` and `vulnfrog resolve`.
+- **Third-party `.deb` CVE accuracy & unfixable posture calibration (#30):** Filtered third-party vendor `.deb` packages (NodeSource, Docker, PGDG, Sury, MariaDB, Percona, plus Ubuntu container distro inference) out of Ubuntu/Debian distro OSV queries while retaining air-gap and zero-day matching. Updated `fixed=None` OS CVEs with honest remediation guidance and calibrated monotonic posture scoring.
+- **Runtime detection tuning, scoped glob allowlists & agent ergonomics (#27, #30):** Narrowly exempted verified root Ubuntu maintenance activity (`needrestart`/`debconf`/`update-motd`) and routine root plumbing from noisy runtime false positives, added rule-scoped and single-segment glob `policy.runtime_allowlist` matching, marked non-Docker hosts `docker`/`container_packages` as N/A, tolerated minority EACCES on `stale_libraries`, attributed Tailscale `udp/41641`, fixed `agent_uptime_seconds` zero-reset on reboot, staged `vulnfrog-agent upgrade --dry-run` in temp dir for non-root use, added `SIGHUP` on-demand snapshot push, and added soft `After=tailscaled.service` systemd ordering.
+
+### Upgrade Notes
+- **Automatic schema migration (v17):** Existing databases migrate automatically to add `mcp_signal_heads` and `mcp_signals` for durable MCP event cursors and live streaming.
+- **MCP Events opt-in:** Existing `2025-03-26` MCP clients continue working unchanged; clients negotiating `2026-07-28` can discover, poll, and stream security events with existing workspace and read RBAC permissions.
+
 ## [v0.18.0] - 2026-12-17
 
 ### Highlights
