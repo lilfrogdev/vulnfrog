@@ -347,9 +347,11 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_host_detail",
-		description: "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift.",
+		description: "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift. Pass compact: true for routine agent triage to get snapshot summaries and compact findings instead of full payloads.",
 		inputSchema: objectSchema(map[string]any{
-			"host_id": stringSchema("Host ID to inspect."),
+			"host_id":           stringSchema("Host ID to inspect."),
+			"compact":           boolSchema("When true, replace full snapshots with metadata summaries and return compact active findings and drift (recommended for routine triage)."),
+			"include_snapshots": boolSchema("Include full latest_snapshot and previous_snapshot payloads (defaults to true when compact is false, false when compact is true)."),
 		}, "host_id"),
 		perm: models.PermHostsRead,
 		run:  s.getHostDetail,
@@ -479,9 +481,11 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_fleet_overview",
-		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift.",
+		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift. Pass compact: true for routine agent triage to keep payloads small.",
 		inputSchema: objectSchema(map[string]any{
-			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"tags":        configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"compact":     boolSchema("When true, return a compact posture summary with trimmed top_toxic_findings and recent_drift (recommended for routine triage)."),
+			"drift_limit": map[string]any{"type": "integer", "description": "Maximum number of recent drift events to return (0-50; defaults to 5 when compact is true, 15 otherwise).", "minimum": 0, "maximum": 50},
 		}),
 		perm: models.PermHostsRead,
 		run:  s.getFleetOverview,
@@ -558,9 +562,10 @@ func (s *Server) registerTools() {
 	})
 	s.add(&tool{
 		name:        "get_compliance_summary",
-		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags.",
+		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags. Pass compact: true for routine agent triage to keep payloads small.",
 		inputSchema: objectSchema(map[string]any{
-			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"tags":    configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"compact": boolSchema("When true, return readiness summary, control family counts, non-passing controls only, and top urgent SLA items without passing control metadata (recommended for routine triage)."),
 		}),
 		perm: models.PermComplianceRead,
 		run:  s.getComplianceSummary,
@@ -787,7 +792,15 @@ func (s *Server) listHosts(ctx context.Context, p *auth.Principal, raw json.RawM
 		}
 		hosts = filtered
 	}
-	return map[string]any{"hosts": hosts}, nil
+	otherWorkspaces, err := service.OtherWorkspaces(ctx, s.store, p.WorkspaceID, p)
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{"hosts": hosts}
+	if len(otherWorkspaces) > 0 {
+		res["other_workspaces"] = otherWorkspaces
+	}
+	return res, nil
 }
 
 func (s *Server) listWorkspaces(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -849,7 +862,9 @@ func (s *Server) listMembers(ctx context.Context, p *auth.Principal, raw json.Ra
 
 func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		HostID string `json:"host_id"`
+		HostID           string `json:"host_id"`
+		Compact          bool   `json:"compact"`
+		IncludeSnapshots *bool  `json:"include_snapshots"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -858,23 +873,78 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		return nil, err
 	}
 
-	detail, err := s.services.Host.GetHostDetail(ctx, p.WorkspaceID, args.HostID, p)
+	includeSnapshots := !args.Compact
+	if args.IncludeSnapshots != nil {
+		includeSnapshots = *args.IncludeSnapshots
+	}
+	driftLimit := 50
+	if args.Compact {
+		driftLimit = compactHostDriftCap + 1
+	}
+	opts := service.HostDetailOptions{
+		IncludePreviousSnapshot: includeSnapshots,
+		DriftLimit:              driftLimit,
+	}
+	if args.Compact {
+		opts.ExcludeResolvedFindings = true
+		opts.FindingLimit = compactHostFindingFetchLimit
+	}
+	detail, err := s.services.Host.GetHostDetailWithOptions(ctx, p.WorkspaceID, args.HostID, p, opts)
 	if err != nil {
 		return nil, notFoundError(err, "host", args.HostID)
 	}
 	result := map[string]any{"host": &detail.Host}
+	if args.Compact {
+		result["compact"] = true
+	}
 	if detail.Projection.CanReadSnapshot {
-		result["latest_snapshot"] = detail.LatestSnapshot
-		result["previous_snapshot"] = detail.PreviousSnapshot
+		if includeSnapshots {
+			result["latest_snapshot"] = detail.LatestSnapshot
+			result["previous_snapshot"] = detail.PreviousSnapshot
+		} else {
+			result["latest_snapshot_summary"] = summarizeSnapshot(detail.LatestSnapshot, detail.Projection)
+		}
 	}
 	if detail.Projection.CanReadFindings {
-		result["findings"] = detail.Findings
+		if args.Compact {
+			compact := make([]compactFinding, 0, min(len(detail.Findings), compactHostFindingCap))
+			for _, f := range detail.Findings {
+				if len(compact) < compactHostFindingCap {
+					compact = append(compact, toCompactFinding(f))
+				}
+			}
+			result["findings"] = compact
+			if len(detail.Findings) > compactHostFindingCap {
+				if !detail.FindingsCapped {
+					result["findings_total"] = len(detail.Findings)
+				}
+				result["findings_truncated"] = true
+			}
+		} else {
+			result["findings"] = detail.Findings
+		}
 	}
 	if detail.Projection.CanReadAttackSurface {
 		result["attack_surface"] = detail.AttackSurface
+		if detail.FindingsCapped {
+			result["attack_surface_incomplete"] = true
+		}
 	}
 	if detail.Projection.CanReadDrift {
-		result["drift"] = detail.Drift
+		if args.Compact {
+			drift := detail.Drift
+			if len(drift) > compactHostDriftCap {
+				drift = drift[:compactHostDriftCap]
+				result["drift_truncated"] = true
+			}
+			compact := make([]compactDrift, 0, len(drift))
+			for _, d := range drift {
+				compact = append(compact, toCompactDrift(d))
+			}
+			result["drift"] = compact
+		} else {
+			result["drift"] = detail.Drift
+		}
 	}
 	return result, nil
 }
@@ -2237,7 +2307,9 @@ func (s *Server) setHostTags(ctx context.Context, p *auth.Principal, raw json.Ra
 
 func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		Tags map[string]string `json:"tags"`
+		Tags       map[string]string `json:"tags"`
+		Compact    bool              `json:"compact"`
+		DriftLimit *int              `json:"drift_limit"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -2245,7 +2317,29 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
-	return s.services.Fleet.GetOverview(ctx, p.WorkspaceID, p, args.Tags)
+	if args.DriftLimit != nil && *args.DriftLimit < 0 {
+		return nil, errors.New("drift_limit must be zero or greater")
+	}
+	driftLimit := 15
+	if args.DriftLimit != nil {
+		driftLimit = *args.DriftLimit
+		if driftLimit > 50 {
+			driftLimit = 50
+		}
+	} else if args.Compact {
+		driftLimit = 5
+	}
+	overview, err := s.services.Fleet.GetOverviewWithOptions(ctx, p.WorkspaceID, p, service.OverviewOptions{
+		Tags:       args.Tags,
+		DriftLimit: &driftLimit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !args.Compact {
+		return overview, nil
+	}
+	return compactFleetOverviewView(overview), nil
 }
 
 func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2818,7 +2912,7 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 		}
 		merged := make([]models.Finding, 0, len(existing)+9)
 		for _, finding := range existing {
-			if finding.Category == models.CategoryCompliance {
+			if finding.Category == models.CategoryCompliance || finding.Category == models.CategoryLogs || finding.Category == models.CategoryRuntime {
 				continue
 			}
 			if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
@@ -2839,7 +2933,8 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 
 func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		Tags map[string]string `json:"tags"`
+		Tags    map[string]string `json:"tags"`
+		Compact bool              `json:"compact"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -2876,7 +2971,11 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 		snapshots = filteredSnapshots
 		findings = filteredFindings
 	}
-	return compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV), nil
+	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV)
+	if !args.Compact {
+		return summary, nil
+	}
+	return compactComplianceSummaryView(summary), nil
 }
 
 func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -3027,13 +3126,7 @@ func (s *Server) recalcFingerprintHosts(ctx context.Context, workspaceID, finger
 }
 
 func (s *Server) recalcHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error) {
-	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: hostID})
-	if err != nil {
-		return nil, err
-	}
-	counts := analyzer.CountOpenFindings(findings)
-	score := analyzer.ComputePostureScore(findings)
-	if err := s.store.RecalculateHostPosture(ctx, workspaceID, hostID, score, counts); err != nil {
+	if err := s.store.RefreshHostPosture(ctx, workspaceID, hostID); err != nil {
 		return nil, err
 	}
 	return s.store.GetHost(ctx, workspaceID, hostID)

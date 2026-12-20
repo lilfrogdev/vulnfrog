@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -531,6 +532,15 @@ func ptr[T any](v T) *T { return &v }
 
 func (h *testHub) url() string { return h.server.URL }
 
+func findingMatchesQuery(f models.Finding, q string) bool {
+	for _, field := range []string{f.ID, f.Title, f.Description, f.RuleID, f.Service, f.Fingerprint} {
+		if strings.Contains(strings.ToLower(field), q) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *testHub) record(r *http.Request) []byte {
 	body, _ := io.ReadAll(r.Body)
 	h.mu.Lock()
@@ -802,7 +812,40 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(map[string]bool{"ok": true})
 	case path == "/api/v1/findings/unsuppress" && r.Method == http.MethodPost:
 		writeJSON(map[string]bool{"ok": true})
+	case strings.HasPrefix(path, "/api/v1/findings/") && strings.HasSuffix(path, "/resolve") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/findings/"), "/resolve")
+		h.mu.Lock()
+		idx := -1
+		for i := range h.findings {
+			if h.findings[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		var finding models.Finding
+		if idx >= 0 {
+			finding = h.findings[idx]
+		}
+		h.mu.Unlock()
+		if idx < 0 {
+			notFound()
+			return
+		}
+		if finding.Category != models.CategoryLogs && finding.Category != models.CategoryRuntime {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"only event-driven findings (logs, runtime) can be resolved manually; use suppress for posture findings"}`))
+			return
+		}
+		resolvedAt := time.Now().UTC()
+		finding.Status = models.FindingStatusResolved
+		finding.ResolvedAt = &resolvedAt
+		h.mu.Lock()
+		h.findings[idx] = finding
+		h.mu.Unlock()
+		writeJSON(map[string]any{"ok": true, "finding": finding})
 	case path == "/api/v1/findings":
+		q := strings.ToLower(strings.TrimSpace(query.Get("q")))
 		filtered := make([]models.Finding, 0, len(h.findings))
 		for _, f := range h.findings {
 			if v := query.Get("status"); v != "" && !strings.EqualFold(string(f.Status), v) {
@@ -817,7 +860,15 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 			if v := query.Get("host_id"); v != "" && f.HostID != v {
 				continue
 			}
+			if q != "" && !findingMatchesQuery(f, q) {
+				continue
+			}
 			filtered = append(filtered, f)
+		}
+		if raw := query.Get("limit"); raw != "" {
+			if limit, err := strconv.Atoi(raw); err == nil && limit > 0 && len(filtered) > limit {
+				filtered = filtered[:limit]
+			}
 		}
 		writeJSON(map[string]any{"findings": filtered})
 	case path == "/api/v1/triage" && r.Method == http.MethodPost:
@@ -1464,6 +1515,218 @@ func TestHostsVersionDrift(t *testing.T) {
 	requireContains(t, out, `"server_version": "0.6.0"`)
 	requireContains(t, out, `"agent_version": "0.5.2"`)
 	requireContains(t, out, `"version_drift": true`)
+}
+
+func TestResolveFindingCommand(t *testing.T) {
+	hub := newTestHub(t)
+	now := time.Now().UTC()
+	hub.findings = append(hub.findings,
+		models.Finding{
+			ID: "fnd_logs_resolve", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-logs-resolve", RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "SSH brute-force burst from 203.0.113.9", FirstSeenAt: now.Add(-48 * time.Hour), LastSeenAt: now.Add(-48 * time.Hour),
+		},
+		models.Finding{
+			ID: "fnd_runtime_resolve", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-runtime-resolve", RuleID: "runtime.reverse_shell", Category: models.CategoryRuntime,
+			Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Title: "Reverse shell detected", FirstSeenAt: now, LastSeenAt: now,
+		},
+	)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"resolve", "fnd_logs_resolve"}, base...)
+	code, out, errOut := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Resolved fnd_logs_resolve (SSH brute-force burst from 203.0.113.9)")
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+	if reqs := hub.requestsFor("/api/v1/findings/fnd_logs_resolve/resolve"); len(reqs) != 1 || reqs[0].Method != http.MethodPost {
+		t.Fatalf("resolve requests = %+v", reqs)
+	}
+
+	args = append([]string{"resolve", "fnd_runtime", "--json"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var jsonOut struct {
+		OK      bool           `json:"ok"`
+		Finding models.Finding `json:"finding"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &jsonOut); err != nil {
+		t.Fatalf("decode resolve json: %v: %s", err, out)
+	}
+	if !jsonOut.OK || jsonOut.Finding.ID != "fnd_runtime_resolve" || jsonOut.Finding.Status != models.FindingStatusResolved {
+		t.Fatalf("resolve json = %+v", jsonOut)
+	}
+	if reqs := hub.requestsFor("/api/v1/findings/fnd_runtime_resolve/resolve"); len(reqs) != 1 || reqs[0].Method != http.MethodPost {
+		t.Fatalf("prefix resolve requests = %+v", reqs)
+	}
+
+	args = append([]string{"resolve", "fp-fw-003"}, base...)
+	code, _, errOut = h.run(args...)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "cannot resolve finding")
+	requireContains(t, errOut, "only event-driven findings")
+}
+
+func TestResolveFindingCommandDirectAndPrefixFallback(t *testing.T) {
+	hub := newTestHub(t)
+	now := time.Now().UTC()
+	hub.findings = append(hub.findings,
+		models.Finding{
+			ID: "fnd_logs_direct", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-logs-direct", RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Direct brute force", FirstSeenAt: now, LastSeenAt: now,
+		},
+		models.Finding{
+			ID: "fnd_prefix_unique", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-prefix-unique", RuleID: "runtime.reverse_shell", Category: models.CategoryRuntime,
+			Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Title: "Unique prefix runtime", FirstSeenAt: now, LastSeenAt: now,
+		},
+		models.Finding{
+			ID: "fnd_ambig_alpha", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-ambig-1", RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Ambiguous alpha", FirstSeenAt: now, LastSeenAt: now,
+		},
+		models.Finding{
+			ID: "fnd_ambig_beta", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-ambig-2", RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Ambiguous beta", FirstSeenAt: now, LastSeenAt: now,
+		},
+	)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	args := append([]string{"resolve", "fnd_logs_direct"}, base...)
+	code, out, errOut := h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Resolved fnd_logs_direct (Direct brute force)")
+	if len(hub.requestsFor("/api/v1/findings")) != 0 {
+		t.Fatalf("exact resolve listed findings: %+v", hub.requestsFor("/api/v1/findings"))
+	}
+	if errOut != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+
+	args = append([]string{"resolve", "fnd_prefix_uni"}, base...)
+	code, out, _ = h.run(args...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Resolved fnd_prefix_unique (Unique prefix runtime)")
+	if reqs := hub.requestsFor("/api/v1/findings/fnd_prefix_uni/resolve"); len(reqs) != 1 {
+		t.Fatalf("direct prefix attempt requests = %+v", reqs)
+	}
+	listReqs := hub.requestsFor("/api/v1/findings")
+	if len(listReqs) != 1 || !strings.Contains(listReqs[0].RawQuery, "q=fnd_prefix_uni") {
+		t.Fatalf("fallback list requests = %+v", listReqs)
+	}
+
+	args = append([]string{"resolve", "fnd_ambig_"}, base...)
+	code, out, errOut = h.run(args...)
+	requireCode(t, code, 2)
+	requireContains(t, errOut, "ambiguous")
+	requireContains(t, errOut, "fnd_ambig_alpha")
+	requireContains(t, errOut, "fnd_ambig_beta")
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("unexpected stdout: %s", out)
+	}
+	hub.mu.Lock()
+	for _, f := range hub.findings {
+		if (f.ID == "fnd_ambig_alpha" || f.ID == "fnd_ambig_beta") && f.Status != models.FindingStatusOpen {
+			hub.mu.Unlock()
+			t.Fatalf("ambiguous prefix resolved %s: %+v", f.ID, f)
+		}
+	}
+	hub.mu.Unlock()
+
+	listBefore := len(hub.requestsFor("/api/v1/findings"))
+	args = append([]string{"resolve", "fp-fw-003"}, base...)
+	code, _, errOut = h.run(args...)
+	requireCode(t, code, 1)
+	requireContains(t, errOut, "cannot resolve finding")
+	if len(hub.requestsFor("/api/v1/findings")) != listBefore {
+		t.Fatalf("non-404 resolve error fell back to listing findings")
+	}
+}
+
+func TestResolveFindingCommandRefusesTruncatedList(t *testing.T) {
+	hub := newTestHub(t)
+	now := time.Now().UTC()
+	findings := make([]models.Finding, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		id := fmt.Sprintf("fnd_cap_%04d", i)
+		findings = append(findings, models.Finding{
+			ID: id, WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+			Fingerprint: "fp-" + id, RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Cap finding", FirstSeenAt: now, LastSeenAt: now,
+		})
+	}
+	hub.findings = findings
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, errOut := h.run(append([]string{"resolve", "fnd_cap_"}, base...)...)
+	requireCode(t, code, 1)
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("unexpected stdout: %s", out)
+	}
+	requireContains(t, errOut, "matched too many results")
+
+	hub.mu.Lock()
+	requests := append([]hubRequest(nil), hub.requests...)
+	stillOpen := true
+	for _, f := range hub.findings {
+		if f.Status != models.FindingStatusOpen {
+			stillOpen = false
+		}
+	}
+	hub.mu.Unlock()
+	if !stillOpen {
+		t.Fatal("truncated prefix list resolved a finding")
+	}
+	resolvePosts := 0
+	for _, req := range requests {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.Path, "/resolve") {
+			resolvePosts++
+			if req.Path != "/api/v1/findings/fnd_cap_/resolve" {
+				t.Fatalf("unexpected resolve request %+v", req)
+			}
+		}
+	}
+	if resolvePosts != 1 {
+		t.Fatalf("resolve POSTs = %d, want only the direct prefix attempt", resolvePosts)
+	}
+}
+
+func TestResolveFindingSanitizesTerminalSequences(t *testing.T) {
+	hub := newTestHub(t)
+	now := time.Now().UTC()
+	hub.findings = append(hub.findings, models.Finding{
+		ID: "fnd_escape_title", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_api1", Hostname: "prod-api-1",
+		Fingerprint: "fp-escape-title", RuleID: "logs-ssh-bruteforce", Category: models.CategoryLogs,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Title: "SSH \x1b]0;owned\x07burst\x1b[2J from 203.0.113.9", FirstSeenAt: now, LastSeenAt: now,
+	})
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, errOut := h.run(append([]string{"resolve", "fnd_escape_title"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Resolved fnd_escape_title (SSH burst from 203.0.113.9)")
+	requireNotContains(t, out, "\x1b]0;")
+	requireNotContains(t, out, "owned")
+	requireNotContains(t, out, "\x1b[2J")
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
 }
 
 func TestFindingsCommands(t *testing.T) {

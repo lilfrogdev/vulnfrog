@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -369,12 +370,12 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 	}
 	defer tx.Rollback()
 
-	var hostExists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts WHERE workspace_id = ? AND id = ?`, fromWorkspaceID, hostID).Scan(&hostExists); err != nil {
+	var oldRev int64
+	if err := tx.QueryRowContext(ctx, `SELECT revision FROM hosts WHERE workspace_id = ? AND id = ?`, fromWorkspaceID, hostID).Scan(&oldRev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
 		return err
-	}
-	if hostExists == 0 {
-		return store.ErrNotFound
 	}
 
 	var targetExists int
@@ -389,11 +390,56 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 		return tx.Commit()
 	}
 
-	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET workspace_id = ? WHERE workspace_id = ? AND id = ?`, toWorkspaceID, fromWorkspaceID, hostID); err != nil {
+	newRev := oldRev + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET workspace_id = ?, revision = ? WHERE workspace_id = ? AND id = ?`, toWorkspaceID, newRev, fromWorkspaceID, hostID); err != nil {
 		return err
 	}
 	for _, table := range []string{"snapshots", "findings", "drift_events", "inventory_packages", "inventory_containers", "inventory_services", "alert_events", "host_tags", "analysis_jobs"} {
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET workspace_id = ? WHERE workspace_id = ? AND host_id = ?`, toWorkspaceID, fromWorkspaceID, hostID); err != nil {
+			return err
+		}
+	}
+	movedAt := formatTime(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE analysis_jobs SET host_revision = ?, updated_at = ? WHERE workspace_id = ? AND host_id = ? AND status = ? AND host_revision = ?`,
+		newRev, movedAt, toWorkspaceID, hostID, models.AnalysisJobStatusPending, oldRev); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE analysis_jobs SET id = ?, host_revision = ?, status = ?, attempts = 0, lease_until = NULL, last_error = '', updated_at = ? WHERE workspace_id = ? AND host_id = ? AND status = ? AND host_revision = ?`,
+		id.New("job"), newRev, string(models.AnalysisJobStatusPending), movedAt, toWorkspaceID, hostID, string(models.AnalysisJobStatusRunning), oldRev); err != nil {
+		return err
+	}
+	frows, err := tx.QueryContext(ctx,
+		`SELECT id, evidence_json FROM findings WHERE workspace_id = ? AND host_id = ? AND rule_id = ? AND category = ? AND status IN (?, ?)`,
+		toWorkspaceID, hostID, analyzer.RuleLogsSSHBruteforce, string(models.CategoryLogs), string(models.FindingStatusOpen), string(models.FindingStatusSuppressed))
+	if err != nil {
+		return err
+	}
+	type evidenceUpdate struct {
+		id  string
+		raw string
+	}
+	var updates []evidenceUpdate
+	for frows.Next() {
+		var fid, evJSON string
+		if err := frows.Scan(&fid, &evJSON); err != nil {
+			frows.Close()
+			return err
+		}
+		ev := decodeAnyMap(evJSON)
+		if ev == nil {
+			ev = map[string]any{}
+		}
+		ev["workspace_moved_at"] = movedAt
+		updates = append(updates, evidenceUpdate{id: fid, raw: encodeAnyMap(ev)})
+	}
+	frows.Close()
+	if err := frows.Err(); err != nil {
+		return err
+	}
+	for _, upd := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET evidence_json = ? WHERE workspace_id = ? AND id = ?`, upd.raw, toWorkspaceID, upd.id); err != nil {
 			return err
 		}
 	}

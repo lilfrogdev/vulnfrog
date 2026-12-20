@@ -709,6 +709,47 @@ func (s *Server) handleUnsuppressFinding(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleResolveFinding(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	findingID := strings.TrimSpace(r.PathValue("id"))
+	if findingID == "" {
+		writeError(w, http.StatusBadRequest, "finding id is required")
+		return
+	}
+	ctx := r.Context()
+	f, err := s.store.GetFinding(ctx, p.WorkspaceID, findingID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "finding not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load finding")
+		return
+	}
+	if len(auth.FilterFindings([]models.Finding{*f}, auth.HostDetailProjectionFor(p))) == 0 {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if f.Category != models.CategoryLogs && f.Category != models.CategoryRuntime {
+		writeError(w, http.StatusBadRequest, "only event-driven findings (logs, runtime) can be resolved manually; use suppress for posture findings")
+		return
+	}
+	resolved, updatedHost, err := s.store.ResolveFinding(ctx, p.WorkspaceID, findingID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "finding not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to resolve finding")
+		return
+	}
+	s.recordAudit(ctx, p.WorkspaceID, p, "finding.resolve", "finding", findingID, "success", "resolved finding")
+	resp := map[string]any{"ok": true, "finding": resolved}
+	if updatedHost != nil && p.HasPermission(models.PermHostsRead) {
+		resp["host"] = updatedHost
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) recalculateFindingHosts(ctx context.Context, workspaceID, fingerprint, hostID string) error {
 	if hostID == "" {
 		finding, err := s.store.GetFindingByFingerprint(ctx, workspaceID, fingerprint)
@@ -724,18 +765,7 @@ func (s *Server) recalculateFindingHosts(ctx context.Context, workspaceID, finge
 }
 
 func (s *Server) recalculateHost(ctx context.Context, workspaceID, hostID string) error {
-	if _, err := s.store.GetHost(ctx, workspaceID, hostID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		return err
-	}
-	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: hostID})
-	if err != nil {
-		return err
-	}
-	counts := analyzer.CountOpenFindings(findings)
-	err = s.store.RecalculateHostPosture(ctx, workspaceID, hostID, analyzer.ComputePostureScore(findings), counts)
+	err := s.store.RefreshHostPosture(ctx, workspaceID, hostID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
@@ -1178,7 +1208,7 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 			existing := byHost[host.ID]
 			merged := make([]models.Finding, 0, len(existing)+9)
 			for _, finding := range existing {
-				if finding.Category == models.CategoryCompliance {
+				if finding.Category == models.CategoryCompliance || finding.Category == models.CategoryLogs || finding.Category == models.CategoryRuntime {
 					continue
 				}
 				if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {

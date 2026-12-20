@@ -212,7 +212,14 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	hostID := r.PathValue("id")
-	if err := s.store.MoveHost(ctx, p.WorkspaceID, target.ID, hostID); err != nil {
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, hostID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
+	err = s.store.MoveHost(ctx, p.WorkspaceID, target.ID, hostID)
+	unlockHost()
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
 			return
@@ -221,6 +228,7 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	now := time.Now().UTC()
+	s.wakeAnalysisWorkers()
 	s.recordFleetPosture(ctx, p.WorkspaceID, now)
 	s.recordFleetPosture(ctx, target.ID, now)
 	s.recordAudit(ctx, p.WorkspaceID, p, "host.move", "host", hostID, "success", "moved host to another workspace")

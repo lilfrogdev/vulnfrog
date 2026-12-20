@@ -47,15 +47,16 @@ type OIDCReconcileResult struct {
 }
 
 type FindingFilter struct {
-	HostID     string
-	HostIDs    []string
-	Severity   models.Severity
-	Status     models.FindingStatus
-	Category   models.FindingCategory
-	Categories []models.FindingCategory
-	Query      string
-	Tags       map[string]string
-	Limit      int
+	HostID        string
+	HostIDs       []string
+	Severity      models.Severity
+	Status        models.FindingStatus
+	ExcludeStatus models.FindingStatus
+	Category      models.FindingCategory
+	Categories    []models.FindingCategory
+	Query         string
+	Tags          map[string]string
+	Limit         int
 }
 
 type InventoryFilter struct {
@@ -198,6 +199,7 @@ type Store interface {
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
+	RefreshHostPosture(ctx context.Context, workspaceID, hostID string) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
 
 	// Durable Analysis Jobs
@@ -230,6 +232,8 @@ type Store interface {
 	ListFindings(ctx context.Context, workspaceID string, filter FindingFilter) ([]models.Finding, error)
 	GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error)
 	GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error)
+	ResolveFinding(ctx context.Context, workspaceID, findingID string, now time.Time) (*models.Finding, *models.Host, error)
+	ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time) (int64, *models.Host, error)
 
 	// Suppressions
 	UpsertSuppression(ctx context.Context, sup models.Suppression) error
@@ -239,6 +243,7 @@ type Store interface {
 	// Drift Events
 	CreateDriftEvents(ctx context.Context, events []models.DriftEvent) error
 	ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error)
+	ListDriftEventsByHosts(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error)
 
 	// Alert Channels & Events
 	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error

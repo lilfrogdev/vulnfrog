@@ -697,6 +697,20 @@ func (c *hubClient) UnsuppressFinding(ctx context.Context, fingerprint string) e
 	return c.postJSON(ctx, "/api/v1/findings/unsuppress", body, nil)
 }
 
+func (c *hubClient) ResolveFinding(ctx context.Context, findingID string) (*models.Finding, error) {
+	var out struct {
+		OK      bool            `json:"ok"`
+		Finding *models.Finding `json:"finding"`
+	}
+	if err := c.postJSON(ctx, "/api/v1/findings/"+url.PathEscape(findingID)+"/resolve", struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	if out.Finding == nil {
+		return nil, fmt.Errorf("resolve response missing finding")
+	}
+	return out.Finding, nil
+}
+
 func (c *hubClient) Triage(ctx context.Context, req models.TriageRequest) (models.TriageResponse, error) {
 	var out models.TriageResponse
 	err := c.postJSON(ctx, "/api/v1/triage", req, &out)

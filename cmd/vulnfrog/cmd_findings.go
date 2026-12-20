@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -98,6 +100,102 @@ func (a *cliApp) cmdFindings(args []string, g globalFlags) int {
 	return 0
 }
 
+func (a *cliApp) cmdResolve(args []string, g globalFlags) int {
+	p := a.newParser("resolve", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) != 1 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog resolve <id-or-prefix>")
+		return 2
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	rawRef := strings.TrimSpace(pos[0])
+	if rawRef == "" {
+		fmt.Fprintln(a.stderr, "finding reference must not be empty")
+		return 2
+	}
+	if resolved, err := c.ResolveFinding(ctx, rawRef); err == nil {
+		return a.outputResolvedFinding(resolved, g.JSON)
+	} else {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			return a.errf("cannot resolve finding: %v", err)
+		}
+	}
+	ref := strings.ToLower(rawRef)
+	findings, err := c.ListFindings(ctx, "", "", "", "", rawRef, 2000)
+	if err != nil {
+		return a.errf("cannot list findings: %v", err)
+	}
+	exactMatches := make([]models.Finding, 0)
+	prefixMatches := make([]models.Finding, 0)
+	for i := range findings {
+		f := &findings[i]
+		if strings.EqualFold(f.ID, ref) || strings.EqualFold(f.Fingerprint, ref) {
+			exactMatches = append(exactMatches, *f)
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(f.ID), ref) || strings.HasPrefix(strings.ToLower(f.Fingerprint), ref) {
+			prefixMatches = append(prefixMatches, *f)
+		}
+	}
+	var target *models.Finding
+	switch {
+	case len(exactMatches) == 1:
+		target = &exactMatches[0]
+	case len(exactMatches) > 1:
+		return a.reportAmbiguousFinding(pos[0], exactMatches)
+	case len(findings) == 2000:
+		return a.errf("finding prefix %q matched too many results; pass the full finding ID", pos[0])
+	case len(prefixMatches) == 1:
+		target = &prefixMatches[0]
+	case len(prefixMatches) == 0:
+		return a.errf("finding %q not found", pos[0])
+	default:
+		return a.reportAmbiguousFinding(pos[0], prefixMatches)
+	}
+
+	resolved, err := c.ResolveFinding(ctx, target.ID)
+	if err != nil {
+		return a.errf("cannot resolve finding: %v", err)
+	}
+	return a.outputResolvedFinding(resolved, g.JSON)
+}
+
+func (a *cliApp) reportAmbiguousFinding(ref string, matches []models.Finding) int {
+	fmt.Fprintf(a.stderr, "finding %q is ambiguous:\n", ref)
+	n := len(matches)
+	if n > 10 {
+		n = 10
+	}
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(a.stderr, "  %s  %s  %s\n", sanitizeTerminal(matches[i].ID), sanitizeTerminal(matches[i].Fingerprint), sanitizeTerminal(matches[i].Title))
+	}
+	return 2
+}
+
+func (a *cliApp) outputResolvedFinding(resolved *models.Finding, asJSON bool) int {
+	if asJSON {
+		out := struct {
+			OK      bool            `json:"ok"`
+			Finding *models.Finding `json:"finding"`
+		}{true, resolved}
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Resolved %s (%s)\n", sanitizeTerminal(resolved.ID), sanitizeTerminal(resolved.Title))
+	return 0
+}
+
 func (a *cliApp) cmdFinding(args []string, g globalFlags) int {
 	p := a.newParser("finding", &g)
 	pos, code, ok := p.parse(args)
@@ -149,7 +247,7 @@ func (a *cliApp) cmdFinding(args []string, g globalFlags) int {
 			n = 10
 		}
 		for i := 0; i < n; i++ {
-			fmt.Fprintf(a.stderr, "  %s  %s  %s\n", matches[i].ID, matches[i].Fingerprint, matches[i].Title)
+			fmt.Fprintf(a.stderr, "  %s  %s  %s\n", sanitizeTerminal(matches[i].ID), sanitizeTerminal(matches[i].Fingerprint), sanitizeTerminal(matches[i].Title))
 		}
 		return 2
 	}

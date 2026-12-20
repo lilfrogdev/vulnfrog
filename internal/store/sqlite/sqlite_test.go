@@ -3679,3 +3679,227 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 		t.Fatalf("latest snapshot was pruned: %v", err)
 	}
 }
+
+func TestResolveFindingUpdatesStatusAndHostPosture(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_resolve", "resolve")
+
+	t0 := ts(2026, 8, 1, 10, 0, 0)
+	persisted, err := s.UpsertFindings(ctx, ws, "host_resolve", []models.Finding{
+		{Fingerprint: "fp-resolve-logs", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs, Severity: models.SeverityHigh, Title: "SSH brute force"},
+		{Fingerprint: "fp-resolve-runtime", RuleID: "runtime.reverse_shell", Category: models.CategoryRuntime, Severity: models.SeverityCritical, Title: "Reverse shell"},
+	}, t0)
+	if err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
+	var logsID string
+	for _, f := range persisted {
+		if f.Category == models.CategoryLogs {
+			logsID = f.ID
+		}
+	}
+	if logsID == "" {
+		t.Fatalf("seeded findings missing logs finding: %+v", persisted)
+	}
+	initialCounts := analyzer.CountOpenFindings(persisted)
+	initialScore := analyzer.ComputePostureScore(persisted)
+	if err := s.RecalculateHostPosture(ctx, ws, "host_resolve", initialScore, initialCounts); err != nil {
+		t.Fatalf("set initial posture: %v", err)
+	}
+
+	now := t0.Add(time.Hour)
+	resolved, host, err := s.ResolveFinding(ctx, ws, logsID, now)
+	if err != nil {
+		t.Fatalf("ResolveFinding: %v", err)
+	}
+	if resolved.Status != models.FindingStatusResolved || resolved.ResolvedAt == nil || !resolved.ResolvedAt.Equal(now) {
+		t.Fatalf("resolved finding = %+v", resolved)
+	}
+	if host == nil {
+		t.Fatal("ResolveFinding returned nil host")
+	}
+	remaining, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_resolve", Status: models.FindingStatusOpen})
+	if err != nil {
+		t.Fatalf("list remaining findings: %v", err)
+	}
+	wantCounts := analyzer.CountOpenFindings(remaining)
+	wantScore := analyzer.ComputePostureScore(remaining)
+	if host.FindingCounts != wantCounts {
+		t.Fatalf("host counts = %+v, want %+v", host.FindingCounts, wantCounts)
+	}
+	if host.PostureScore != wantScore || host.PostureScore == initialScore {
+		t.Fatalf("host posture = %d, want %d (initial %d)", host.PostureScore, wantScore, initialScore)
+	}
+	stored, err := s.GetFinding(ctx, ws, logsID)
+	if err != nil {
+		t.Fatalf("reload finding: %v", err)
+	}
+	if stored.Status != models.FindingStatusResolved || stored.ResolvedAt == nil || !stored.ResolvedAt.Equal(now) {
+		t.Fatalf("stored finding = %+v", stored)
+	}
+
+	again, _, err := s.ResolveFinding(ctx, ws, logsID, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ResolveFinding again: %v", err)
+	}
+	if again.ResolvedAt == nil || !again.ResolvedAt.Equal(now) {
+		t.Fatalf("idempotent resolve changed resolved_at: %+v", again)
+	}
+	if _, _, err := s.ResolveFinding(ctx, ws, "fnd_missing", now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing ResolveFinding error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestResolveStaleHostFindingsGuardsAndPosture(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_stale", "stale")
+
+	t0 := ts(2026, 8, 2, 10, 0, 0)
+	if err := s.UpsertSuppression(ctx, models.Suppression{
+		WorkspaceID: ws, HostID: "host_stale", Fingerprint: "fp-stale-suppressed", Reason: "accepted", CreatedBy: "tester",
+	}); err != nil {
+		t.Fatalf("seed suppression: %v", err)
+	}
+	seeded, err := s.UpsertFindings(ctx, ws, "host_stale", []models.Finding{
+		{Fingerprint: "fp-stale-open", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs, Severity: models.SeverityHigh, Title: "stale brute force"},
+		{Fingerprint: "fp-stale-suppressed", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs, Severity: models.SeverityHigh, Title: "suppressed brute force"},
+	}, t0)
+	if err != nil {
+		t.Fatalf("seed stale findings: %v", err)
+	}
+	refreshed, err := s.UpsertFindings(ctx, ws, "host_stale", []models.Finding{
+		{Fingerprint: "fp-stale-refreshed", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs, Severity: models.SeverityHigh, Title: "refreshed brute force"},
+	}, t0.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("seed refreshed finding: %v", err)
+	}
+	var staleID, suppressedID string
+	for _, f := range seeded {
+		switch f.Fingerprint {
+		case "fp-stale-open":
+			staleID = f.ID
+		case "fp-stale-suppressed":
+			suppressedID = f.ID
+		}
+	}
+	if staleID == "" || suppressedID == "" || len(refreshed) != 1 {
+		t.Fatalf("seeded IDs stale=%q suppressed=%q refreshed=%+v", staleID, suppressedID, refreshed)
+	}
+	refreshedID := refreshed[0].ID
+	initialOpen, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_stale", Status: models.FindingStatusOpen})
+	if err != nil {
+		t.Fatalf("list initial open: %v", err)
+	}
+	initialScore := analyzer.ComputePostureScore(initialOpen)
+	if err := s.RecalculateHostPosture(ctx, ws, "host_stale", initialScore, analyzer.CountOpenFindings(initialOpen)); err != nil {
+		t.Fatalf("set initial posture: %v", err)
+	}
+
+	maxLastSeen := t0.Add(time.Hour)
+	now := t0.Add(3 * time.Hour)
+	count, host, err := s.ResolveStaleHostFindings(ctx, ws, "host_stale", 0, now, []string{staleID, refreshedID, suppressedID}, maxLastSeen, now)
+	if err != nil {
+		t.Fatalf("ResolveStaleHostFindings: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("resolved count = %d, want 1", count)
+	}
+	if host == nil {
+		t.Fatal("ResolveStaleHostFindings returned nil host")
+	}
+	stale, err := s.GetFinding(ctx, ws, staleID)
+	if err != nil {
+		t.Fatalf("get stale finding: %v", err)
+	}
+	if stale.Status != models.FindingStatusResolved || stale.ResolvedAt == nil || !stale.ResolvedAt.Equal(now) {
+		t.Fatalf("stale finding = %+v", stale)
+	}
+	stillRefreshed, err := s.GetFinding(ctx, ws, refreshedID)
+	if err != nil {
+		t.Fatalf("get refreshed finding: %v", err)
+	}
+	if stillRefreshed.Status != models.FindingStatusOpen || stillRefreshed.ResolvedAt != nil {
+		t.Fatalf("refreshed finding was resolved: %+v", stillRefreshed)
+	}
+	stillSuppressed, err := s.GetFinding(ctx, ws, suppressedID)
+	if err != nil {
+		t.Fatalf("get suppressed finding: %v", err)
+	}
+	if stillSuppressed.Status != models.FindingStatusSuppressed || stillSuppressed.ResolvedAt != nil {
+		t.Fatalf("suppressed finding changed: %+v", stillSuppressed)
+	}
+	remaining, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_stale", Status: models.FindingStatusOpen})
+	if err != nil {
+		t.Fatalf("list remaining open: %v", err)
+	}
+	if host.FindingCounts != analyzer.CountOpenFindings(remaining) {
+		t.Fatalf("host counts = %+v, want %+v", host.FindingCounts, analyzer.CountOpenFindings(remaining))
+	}
+	if host.PostureScore != analyzer.ComputePostureScore(remaining) || host.PostureScore == initialScore {
+		t.Fatalf("host posture = %d, want %d (initial %d)", host.PostureScore, analyzer.ComputePostureScore(remaining), initialScore)
+	}
+	if count, host, err := s.ResolveStaleHostFindings(ctx, ws, "host_stale", 0, now, nil, maxLastSeen, now); err != nil || count != 0 || host != nil {
+		t.Fatalf("empty ids = (%d, %v, %v), want (0, nil, nil)", count, host, err)
+	}
+
+	raceSeeded, err := s.UpsertFindings(ctx, ws, "host_stale", []models.Finding{
+		{Fingerprint: "fp-stale-race", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs, Severity: models.SeverityHigh, Title: "raced brute force"},
+	}, t0)
+	if err != nil || len(raceSeeded) != 1 {
+		t.Fatalf("seed raced finding: %+v, %v", raceSeeded, err)
+	}
+	raceFinding := raceSeeded[0]
+	currentHost, err := s.GetHost(ctx, ws, "host_stale")
+	if err != nil {
+		t.Fatalf("load current host: %v", err)
+	}
+	count, staleHost, err := s.ResolveStaleHostFindings(ctx, ws, "host_stale", currentHost.Revision+1, now, []string{raceFinding.ID}, maxLastSeen, now)
+	if !errors.Is(err, store.ErrStaleRevision) {
+		t.Fatalf("stale revision error = %v, want ErrStaleRevision", err)
+	}
+	if count != 0 || staleHost != nil {
+		t.Fatalf("stale revision result = (%d, %+v), want (0, nil)", count, staleHost)
+	}
+	stillOpen, err := s.GetFinding(ctx, ws, raceFinding.ID)
+	if err != nil {
+		t.Fatalf("get raced finding: %v", err)
+	}
+	if stillOpen.Status != models.FindingStatusOpen || stillOpen.ResolvedAt != nil {
+		t.Fatalf("raced finding resolved on stale revision: %+v", stillOpen)
+	}
+}
+
+func TestListDriftEventsByHostsFiltersBeforeLimit(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_drift_selected", "selected")
+	mustHost(t, s, ws, "host_drift_noisy", "noisy")
+
+	base := ts(2026, 8, 2, 10, 0, 0)
+	events := make([]models.DriftEvent, 0, 201)
+	events = append(events, models.DriftEvent{
+		ID: "drift_selected", WorkspaceID: ws, HostID: "host_drift_selected", Kind: "port_opened",
+		Severity: models.SeverityHigh, Title: "selected host drift", CreatedAt: base,
+	})
+	for i := 0; i < 205; i++ {
+		events = append(events, models.DriftEvent{
+			ID: fmt.Sprintf("drift_noisy_%03d", i), WorkspaceID: ws, HostID: "host_drift_noisy", Kind: "port_opened",
+			Severity: models.SeverityLow, Title: "newer noisy drift", CreatedAt: base.Add(time.Duration(i+1) * time.Minute),
+		})
+	}
+	if err := s.CreateDriftEvents(ctx, events); err != nil {
+		t.Fatalf("create drift events: %v", err)
+	}
+	got, err := s.ListDriftEventsByHosts(ctx, ws, []string{"host_drift_selected"}, 10)
+	if err != nil {
+		t.Fatalf("ListDriftEventsByHosts: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "drift_selected" {
+		t.Fatalf("selected host drift = %+v, want drift_selected", got)
+	}
+}

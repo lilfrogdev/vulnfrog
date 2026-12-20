@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	SSHBruteforceThreshold = 10
+	SSHBruteforceThreshold   = 10
+	SSHBruteforceQuietWindow = 24 * time.Hour
 
 	ldSoPreloadPath = "/etc/ld.so.preload"
 	sshActorCap     = 5
