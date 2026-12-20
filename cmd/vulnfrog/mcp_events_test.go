@@ -906,18 +906,20 @@ func TestMCPStdioStreamingOAuthRefreshAndFrameBounds(t *testing.T) {
 		}
 
 		s.send(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"slow-tool","arguments":{}}}`)
-		slowResp := s.nextLine()
-		if slowResp["id"] != float64(9) {
-			t.Fatalf("slow tool response id = %v, want 9", slowResp["id"])
+		var slowResp, event map[string]any
+		for range 2 {
+			msg := s.nextLine()
+			if msg["id"] == float64(9) && slowResp == nil {
+				slowResp = msg
+			} else if msg["method"] == "notifications/events/event" && event == nil {
+				event = msg
+			} else {
+				t.Fatalf("unexpected stdout message after slow tool call = %v", msg)
+			}
 		}
 		errObj, ok := slowResp["error"].(map[string]any)
 		if !ok || errObj["code"] != float64(-32000) {
 			t.Fatalf("ordinary RPC response = %v, want timeout -32000 error", slowResp)
-		}
-
-		event := s.nextLine()
-		if event["method"] != "notifications/events/event" {
-			t.Fatalf("stream event after ordinary timeout = %v, want notifications/events/event", event)
 		}
 		params, _ = event["params"].(map[string]any)
 		if params["name"] != "stream-timeout-ok" {
