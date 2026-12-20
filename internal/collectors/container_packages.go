@@ -29,17 +29,26 @@ var containerIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{6,64}$`)
 func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerPackageInfo {
 	packages := []models.ContainerPackageInfo{}
 	var name, status, version, arch, origin, maintainer string
+	containerUbuntu := strings.Contains(strings.ToLower(ctr.Image), "ubuntu")
+	inferredFallback := make([]bool, 0)
 
 	flush := func() {
 		if name != "" && version != "" && status == "install ok installed" {
 			ecosystem := "Debian"
 			originLower := strings.ToLower(strings.TrimSpace(origin))
-			if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(strings.ToLower(version), "ubuntu") {
+			maintLower := strings.ToLower(strings.TrimSpace(maintainer))
+			verLower := strings.ToLower(version)
+			inferred := false
+			if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
 				ecosystem = "Ubuntu"
+				containerUbuntu = true
+			} else if !strings.HasPrefix(originLower, "debian") && !strings.Contains(verLower, "deb") && !strings.Contains(maintLower, "debian") {
+				inferred = true
 			}
 			preservedOrigin := ""
 			if models.ThirdPartyDebVendor(version, origin, maintainer) != "" {
 				ecosystem = models.EcosystemThirdParty
+				inferred = false
 			} else if origin != "" && models.ThirdPartyDebVendor(version, "", "") != "" {
 				preservedOrigin = origin
 			}
@@ -54,6 +63,7 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 				Manager:       "dpkg",
 				Origin:        preservedOrigin,
 			})
+			inferredFallback = append(inferredFallback, inferred)
 		}
 		name, status, version, arch, origin, maintainer = "", "", "", "", "", ""
 	}
@@ -87,6 +97,13 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 		}
 	}
 	flush()
+	if containerUbuntu {
+		for i, inferred := range inferredFallback {
+			if inferred && packages[i].Ecosystem == "Debian" {
+				packages[i].Ecosystem = "Ubuntu"
+			}
+		}
+	}
 	return packages
 }
 

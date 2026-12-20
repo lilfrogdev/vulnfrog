@@ -1449,3 +1449,21 @@ func TestAllowlistPathGlobRejectsMalformedArgsForNonExecEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowlistFilePathGlobMatchesWithKnownExecutable(t *testing.T) {
+	evt := models.RuntimeEvent{
+		Kind:     models.RuntimeKindFileOpen,
+		Comm:     "cat",
+		Exe:      "/usr/bin/cat",
+		FilePath: "/root/.ssh/id_rsa",
+		Args:     "cat /root/.ssh/id_rsa",
+		UID:      1000,
+	}
+	allowlist := []string{RuleCredentialAccess + ":/root/.ssh/id_*"}
+	if !MatchesAllowlistForRule(&evt, RuleCredentialAccess, allowlist) {
+		t.Fatal("file-path glob failed to match FilePath when Exe was populated")
+	}
+	if _, ok := EvaluateEventWithAllowlist(&evt, allowlist); ok {
+		t.Fatal("credential access event matching scoped file-path glob was not suppressed")
+	}
+}

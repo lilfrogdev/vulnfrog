@@ -700,12 +700,12 @@ func (m *allowlistMatcher) matchPathGlob(pattern string) bool {
 	if isTruncatedOrControlArgs(m.evt.Args) {
 		return false
 	}
+	if filePath := strings.TrimSpace(m.evt.FilePath); filePath != "" && matchAllowlistPathGlobSegs(patSegs, filePath) {
+		return true
+	}
 	exe, exeOK := m.rawExecutable()
 	if m.rawExeKnown {
 		return exeOK && matchAllowlistPathGlobSegs(patSegs, exe)
-	}
-	if filePath := strings.TrimSpace(m.evt.FilePath); filePath != "" && matchAllowlistPathGlobSegs(patSegs, filePath) {
-		return true
 	}
 	if m.execKind {
 		argsFields, ok := m.rawArgumentFields()

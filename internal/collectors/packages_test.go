@@ -132,6 +132,13 @@ func TestParseDpkgStatusThirdPartyDetection(t *testing.T) {
 	if got[1].Ecosystem != models.EcosystemThirdParty || got[2].Ecosystem != models.EcosystemThirdParty {
 		t.Fatalf("nodejs ecosystems = %q, %q, want ThirdParty", got[1].Ecosystem, got[2].Ecosystem)
 	}
+
+	ubuntuRaw := "Package: apt\nStatus: install ok installed\nVersion: 2.8.3\nArchitecture: amd64\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n\n" +
+		"Package: base-files\nStatus: install ok installed\nVersion: 13ubuntu10\nArchitecture: amd64\n"
+	ubuntuPkgs := ParseDpkgStatus(ubuntuRaw, models.DockerContainer{ID: "c2", Name: "app", Image: "myregistry/custom:latest"})
+	if len(ubuntuPkgs) != 2 || ubuntuPkgs[0].Ecosystem != "Ubuntu" || ubuntuPkgs[1].Ecosystem != "Ubuntu" {
+		t.Fatalf("Ubuntu container packages misclassified: %+v", ubuntuPkgs)
+	}
 }
 
 func TestRefinePackageEcosystemsPreservesThirdParty(t *testing.T) {

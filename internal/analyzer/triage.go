@@ -545,9 +545,34 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
 	}
 
+	ubuntuContainers := make(map[string]bool)
 	for _, pkg := range facts.ContainerPackages {
+		key := pkg.ContainerID
+		if key == "" {
+			key = pkg.ContainerName
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pkg.Ecosystem)), "ubuntu") ||
+			strings.Contains(strings.ToLower(pkg.Image), "ubuntu") ||
+			strings.Contains(strings.ToLower(pkg.Version), "ubuntu") {
+			ubuntuContainers[key] = true
+		}
+	}
+
+	for _, pkg := range facts.ContainerPackages {
+		pkgEco := pkg.Ecosystem
+		key := pkg.ContainerID
+		if key == "" {
+			key = pkg.ContainerName
+		}
+		if strings.EqualFold(strings.TrimSpace(pkgEco), "Debian") &&
+			strings.EqualFold(strings.TrimSpace(pkg.Manager), "dpkg") &&
+			strings.TrimSpace(pkg.Origin) == "" &&
+			!strings.Contains(strings.ToLower(pkg.Version), "deb") &&
+			ubuntuContainers[key] {
+			pkgEco = "Ubuntu"
+		}
 		target, ok := query.matchTargetForPackage(models.PackageInfo{
-			Name: pkg.Name, Version: pkg.Version, Ecosystem: pkg.Ecosystem, Manager: pkg.Manager, Origin: pkg.Origin,
+			Name: pkg.Name, Version: pkg.Version, Ecosystem: pkgEco, Manager: pkg.Manager, Origin: pkg.Origin,
 		}, "")
 		if !ok {
 			continue
