@@ -3548,8 +3548,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 16 {
-		t.Fatalf("schema version = %d (err=%v), want 16", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 17 {
+		t.Fatalf("schema version = %d (err=%v), want 17", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int

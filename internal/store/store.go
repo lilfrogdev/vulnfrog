@@ -340,6 +340,9 @@ type Store interface {
 	// Retention
 	PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error)
 
+	// Durable Finding Signals
+	SignalReader
+
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
 	GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error)
