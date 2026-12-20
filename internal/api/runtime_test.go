@@ -567,3 +567,80 @@ func TestRuntimeIngestRedactsSecretsAfterDetection(t *testing.T) {
 		t.Fatalf("persisted runtime data was not redacted: %s", text)
 	}
 }
+
+func TestRuntimeAllowlistPathGlob(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	hostID, agentToken := env.enrollHost()
+
+	for _, bad := range []string{"*", "/dev/shm/*", "runtime-memfd-exec:/dev/shm/*"} {
+		resp := env.request(http.MethodPut, "/api/v1/policy", map[string]any{
+			"runtime_allowlist": []string{bad},
+		}, "", nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("allowlist %q: status = %d, want 400", bad, resp.StatusCode)
+		}
+	}
+
+	var policyResp struct {
+		Policy models.Policy `json:"policy"`
+	}
+	resp := env.request(http.MethodPut, "/api/v1/policy", map[string]any{
+		"runtime_allowlist": []string{"runtime-memfd-exec:/dev/shm/hstgr.*/f --top 15 --top-memory 3 --interval 250ms --host --hash-min-cpu 20"},
+	}, "", &policyResp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid glob allowlist rejected: status %d", resp.StatusCode)
+	}
+
+	events := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, PID: 601, UID: 0, Comm: "f", Exe: "/dev/shm/hstgr.ab12/f", Args: "f --top 15 --top-memory 3 --interval 250ms --host --hash-min-cpu 20"},
+		{Kind: models.RuntimeKindExec, PID: 602, UID: 0, Comm: "evil", Exe: "/dev/shm/evil"},
+	}
+	var ingest struct {
+		Accepted        int `json:"accepted"`
+		FindingsCreated int `json:"findings_created"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{"events": events}, agentToken, &ingest)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+	if ingest.Accepted != 2 || ingest.FindingsCreated != 1 {
+		t.Fatalf("unexpected ingest response: %+v", ingest)
+	}
+
+	var findingsResp struct {
+		Findings []models.Finding `json:"findings"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/findings?category=runtime&status=open", nil, "", &findingsResp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("findings status = %d", resp.StatusCode)
+	}
+	if len(findingsResp.Findings) != 1 {
+		t.Fatalf("expected only non-allowlisted event to create a finding: %+v", findingsResp.Findings)
+	}
+	finding := findingsResp.Findings[0]
+	if finding.RuleID != ebpf.RuleMemfdExec || finding.Severity != models.SeverityCritical || finding.HostID != hostID {
+		t.Fatalf("unexpected finding: %+v", finding)
+	}
+	if finding.Evidence["exe"] != "/dev/shm/evil" {
+		t.Fatalf("finding came from the allowlisted event: %+v", finding.Evidence)
+	}
+}
+
+func TestRuntimeAllowlistBracketedIPv6(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	want := []string{"[2001:db8::1]:443", "runtime-suspicious-outbound:[2001:db8::1]:443"}
+	var policyResp struct {
+		Policy models.Policy `json:"policy"`
+	}
+	resp := env.request(http.MethodPut, "/api/v1/policy", map[string]any{
+		"runtime_allowlist": want,
+	}, "", &policyResp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bracketed IPv6 allowlist rejected: status %d", resp.StatusCode)
+	}
+	if !reflect.DeepEqual(policyResp.Policy.RuntimeAllowlist, want) {
+		t.Fatalf("runtime allowlist = %v, want %v", policyResp.Policy.RuntimeAllowlist, want)
+	}
+}

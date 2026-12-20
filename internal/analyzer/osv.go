@@ -33,11 +33,12 @@ const (
 )
 
 type Vulnerability struct {
-	ID       string
-	Summary  string
-	Severity models.Severity
-	Aliases  []string
-	Fixed    string
+	ID         string
+	Summary    string
+	Severity   models.Severity
+	Aliases    []string
+	Fixed      string
+	FixUnknown bool
 }
 
 type OSVQuerier interface {
@@ -269,7 +270,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 	c.mu.Lock()
 	var misses []osvQuery
 	for _, pkg := range pkgs {
-		if strings.TrimSpace(pkg.Name) == "" {
+		if strings.TrimSpace(pkg.Name) == "" || models.IsThirdPartyDebPackage(pkg) {
 			continue
 		}
 		key := pkgKey(pkg)
@@ -387,7 +388,8 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 			failedDetail := false
 			if queryIdx < len(chunk.vulns) {
 				for _, v := range chunk.vulns[queryIdx] {
-					if osvMinimal(v) {
+					wasMinimal := osvMinimal(v)
+					if wasMinimal {
 						if detail, ok := details[v.ID]; ok {
 							v = mergeOSVVuln(detail, v)
 						} else if _, attempted := detailSeen[v.ID]; attempted {
@@ -402,7 +404,9 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 						vulns = append(vulns, vulnerabilityFromOSV(v, fixed))
 						continue
 					}
-					vulns = append(vulns, vulnerabilityFromOSV(v, ""))
+					vuln := vulnerabilityFromOSV(v, "")
+					vuln.FixUnknown = true
+					vulns = append(vulns, vuln)
 				}
 			}
 			if !failedDetail {
@@ -1220,6 +1224,11 @@ func matchOSVVuln(v osvVuln, pkg models.PackageInfo, queryEco string) (bool, str
 		if pkg.Name != "" && affected.Package.Name != "" &&
 			!strings.EqualFold(strings.TrimSpace(affected.Package.Name), strings.TrimSpace(pkg.Name)) {
 			continue
+		}
+		if models.IsThirdPartyDebPackage(pkg) {
+			if affBase, _ := osvEcosystemParts(affected.Package.Ecosystem); affBase == "ubuntu" || affBase == "debian" {
+				continue
+			}
 		}
 		if !osvEcosystemMatches(affected.Package.Ecosystem, queryEco) {
 			continue

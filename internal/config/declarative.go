@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -614,7 +615,11 @@ func applyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy) erro
 		policy.FapolicydPolicy = fapolicydPolicy
 	}
 	if spec.RuntimeAllowlist != nil {
-		policy.RuntimeAllowlist = normalizeAllowlist(*spec.RuntimeAllowlist)
+		validated, err := ebpf.ValidateRuntimeAllowlist(*spec.RuntimeAllowlist)
+		if err != nil {
+			return fmt.Errorf("declarative policy: invalid runtime_allowlist: %w", err)
+		}
+		policy.RuntimeAllowlist = validated
 	}
 	if spec.DefaultTriagePrompt != nil {
 		policy.DefaultTriagePrompt = strings.TrimSpace(*spec.DefaultTriagePrompt)
@@ -894,23 +899,6 @@ func normalizeDeclarativeOpenClawURL(u *url.URL, endpointMode string) string {
 		}
 	}
 	return clone.String()
-}
-
-func normalizeAllowlist(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, entry := range in {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		if _, ok := seen[entry]; ok {
-			continue
-		}
-		seen[entry] = struct{}{}
-		out = append(out, entry)
-	}
-	return out
 }
 
 func slugify(s string) string {

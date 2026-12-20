@@ -363,6 +363,7 @@ func TestToxicPublicServiceCVE(t *testing.T) {
 			Summary:  "regreSSHion",
 			Severity: models.SeverityCritical,
 			Aliases:  []string{"CVE-2024-6387"},
+			Fixed:    "8.9p1-3ubuntu0.10",
 		}},
 	}}
 	facts := models.SnapshotFacts{
@@ -406,6 +407,282 @@ func TestToxicPublicServiceCVE(t *testing.T) {
 		assertNoRule(t, blocked.Findings, RuleToxicPublicService)
 		assertNoRule(t, blocked.Findings, RuleToxicPublicSSH)
 	})
+}
+
+func TestUnfixableCVERemediation(t *testing.T) {
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{
+		"openssl@3.0.0": {{
+			ID:       "CVE-2024-0001",
+			Summary:  "unfixed distro CVE",
+			Severity: models.SeverityHigh,
+			Aliases:  []string{"CVE-2024-0001"},
+		}},
+	}}
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if cve.RemediationCmd != "" {
+		t.Fatalf("unfixable remediation cmd = %q, want empty", cve.RemediationCmd)
+	}
+	if got, ok := cve.Evidence["fix_available"].(bool); !ok || got {
+		t.Fatalf("fix_available = %v, want false", cve.Evidence["fix_available"])
+	}
+	if _, ok := cve.Evidence["fixed_version"]; ok {
+		t.Fatalf("unfixable evidence unexpectedly has fixed_version: %+v", cve.Evidence)
+	}
+	want := "No distribution patch is available yet for openssl 3.0.0; monitor upstream advisories or restrict exposure."
+	if cve.Remediation != want {
+		t.Fatalf("remediation = %q, want %q", cve.Remediation, want)
+	}
+
+	fake.vulns["openssl@3.0.0"][0].Fixed = "3.0.13-0ubuntu3.2"
+	fixable := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_2", Facts: facts}, nil, policy, nil)
+	fixed := mustRule(t, fixable.Findings, RuleCVEPackage)
+	if fixed.RemediationCmd != "sudo apt-get update && sudo apt-get install --only-upgrade openssl" {
+		t.Fatalf("fixable remediation cmd = %q", fixed.RemediationCmd)
+	}
+	if got, ok := fixed.Evidence["fix_available"].(bool); !ok || !got {
+		t.Fatalf("fixable fix_available = %v, want true", fixed.Evidence["fix_available"])
+	}
+	if fixed.Evidence["fixed_version"] != "3.0.13-0ubuntu3.2" {
+		t.Fatalf("fixable fixed_version = %v", fixed.Evidence["fixed_version"])
+	}
+}
+
+func TestUnknownFixStatusRemediationAndPosture(t *testing.T) {
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{
+		"openssl@3.0.0": {{
+			ID:         "CVE-2025-UNKNOWN",
+			Summary:    "detail lookup failed",
+			Severity:   models.SeverityHigh,
+			Aliases:    []string{"CVE-2025-UNKNOWN"},
+			FixUnknown: true,
+		}},
+	}}
+	facts := models.SnapshotFacts{
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if cve.RemediationCmd != "" {
+		t.Fatalf("unknown fix remediation cmd = %q, want empty", cve.RemediationCmd)
+	}
+	if _, ok := cve.Evidence["fix_available"]; ok {
+		t.Fatalf("unknown fix evidence unexpectedly has fix_available: %+v", cve.Evidence)
+	}
+	if cve.Evidence["fix_status"] != "unknown" {
+		t.Fatalf("fix_status = %v, want unknown", cve.Evidence["fix_status"])
+	}
+	want := "Advisory fix information for openssl 3.0.0 could not be fully retrieved; verify distribution advisories or restrict exposure."
+	if cve.Remediation != want {
+		t.Fatalf("remediation = %q, want %q", cve.Remediation, want)
+	}
+	fullPenalty := ComputePostureScore([]models.Finding{{
+		Category: models.CategoryCVE,
+		Severity: models.SeverityHigh,
+		Status:   models.FindingStatusOpen,
+		Evidence: map[string]any{"fix_available": true, "exposed": false},
+	}})
+	if result.PostureScore != fullPenalty {
+		t.Fatalf("posture score = %d, want full unexposed penalty %d", result.PostureScore, fullPenalty)
+	}
+}
+
+func TestAnalyzeSkipsThirdPartyDebPackages(t *testing.T) {
+	var queried []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Queries []struct {
+				Package struct {
+					Name      string `json:"name"`
+					Ecosystem string `json:"ecosystem"`
+				} `json:"package"`
+				Version string `json:"version"`
+			} `json:"queries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode querybatch: %v", err)
+		}
+		results := make([]map[string]any, len(payload.Queries))
+		for i, q := range payload.Queries {
+			queried = append(queried, q.Package.Name+"@"+q.Version+"|"+q.Package.Ecosystem)
+			if q.Package.Name == "nodejs" && q.Version == "18.19.1+dfsg-6ubuntu5" {
+				results[i] = map[string]any{"vulns": []map[string]any{{
+					"id":       "UBUNTU-CVE-2024-0002",
+					"aliases":  []string{"CVE-2024-0002"},
+					"severity": []map[string]string{{"type": "Ubuntu", "score": "HIGH"}},
+					"affected": []map[string]any{{
+						"package": map[string]string{"name": "nodejs", "ecosystem": "Ubuntu:24.04"},
+						"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]string{{"introduced": "0"}}}},
+					}},
+				}}}
+			} else {
+				results[i] = map[string]any{"vulns": []any{}}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer server.Close()
+
+	client := NewOSVClient(server.URL, server.Client())
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "web1", DistroVersion: "24.04.1 LTS"},
+		Packages: []models.PackageInfo{
+			{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "NodeSource"},
+			{Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu5", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(client).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	if len(queried) != 1 || queried[0] != "nodejs@18.19.1+dfsg-6ubuntu5|Ubuntu:24.04" {
+		t.Fatalf("live OSV queries = %v, want only Ubuntu nodejs", queried)
+	}
+	cves := ruleFindings(result.Findings, RuleCVEPackage)
+	if len(cves) != 1 || !strings.Contains(cves[0].Title, "18.19.1+dfsg-6ubuntu5") {
+		t.Fatalf("cve findings = %+v, want only Ubuntu nodejs", cves)
+	}
+
+	bundle, err := ParseOfflineBundle([]byte(`{
+		"advisories": [
+			{"id":"CVE-2024-0001","severity":"high","affected_packages":[{"name":"nodejs","ecosystem":"Ubuntu:24.04","introduced":"0"}]},
+			{"id":"CVE-2025-7777","severity":"critical","affected_packages":[{"name":"nodejs","introduced":"22.0.0","fixed":"22.25.0"}]}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle: %v", err)
+	}
+	airgapClient := NewOSVClient(server.URL, server.Client())
+	airgapClient.SetOfflineBundle(bundle, true)
+	airgap := New(airgapClient).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_2", Facts: facts}, nil, policy, nil)
+	airgapCVEs := ruleFindings(airgap.Findings, RuleCVEPackage)
+	if len(airgapCVEs) != 2 {
+		t.Fatalf("airgap cve findings = %+v, want Ubuntu advisory + ecosystem-independent advisory for third-party nodejs", airgapCVEs)
+	}
+	for _, f := range airgapCVEs {
+		if strings.Contains(f.Title, "22.24.0-1nodesource1") && !containsString(f.CVEIDs, "CVE-2025-7777") {
+			t.Fatalf("third-party nodejs airgap finding = %+v, want CVE-2025-7777 only", f)
+		}
+		if strings.Contains(f.Title, "22.24.0-1nodesource1") && containsString(f.CVEIDs, "CVE-2024-0001") {
+			t.Fatalf("third-party nodejs matched Ubuntu advisory in airgap bundle: %+v", f)
+		}
+	}
+}
+
+func TestComputePostureScoreUnfixableCalibration(t *testing.T) {
+	makeCVEs := func(count int, evidence map[string]any) []models.Finding {
+		out := make([]models.Finding, 0, count)
+		for i := 0; i < count; i++ {
+			ev := make(map[string]any, len(evidence))
+			for k, v := range evidence {
+				ev[k] = v
+			}
+			out = append(out, models.Finding{
+				Severity: models.SeverityCritical,
+				Category: models.CategoryCVE,
+				Status:   models.FindingStatusOpen,
+				Evidence: ev,
+			})
+		}
+		return out
+	}
+
+	unfixableBackground := map[string]any{
+		"exposed": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+	}
+	fixable := map[string]any{
+		"exposed": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.13-0ubuntu3.2", "epss_score": 0.01,
+	}
+	highEPSS := map[string]any{
+		"exposed": false, "package": "libssl3", "fix_available": false, "epss_score": 0.2,
+	}
+	kevEvidence := map[string]any{
+		"exposed": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01, "kev": true,
+	}
+
+	lowUnexposed := ComputePostureScore(makeCVEs(25, unfixableBackground))
+	if lowUnexposed >= 100 || lowUnexposed < 94 {
+		t.Fatalf("25 unexposed unfixable low-EPSS score = %d, want 94..99", lowUnexposed)
+	}
+
+	unfixable := ComputePostureScore(makeCVEs(25, unfixableBackground))
+	actionable := ComputePostureScore(makeCVEs(25, fixable))
+	if actionable >= unfixable-5 {
+		t.Fatalf("fixable score = %d, unfixable score = %d; fixable must penalize significantly more", actionable, unfixable)
+	}
+
+	highEPSSCore := ComputePostureScore(makeCVEs(25, highEPSS))
+	if highEPSSCore >= unfixable {
+		t.Fatalf("high-EPSS unfixable score = %d, low-EPSS unfixable score = %d; high EPSS must penalize more", highEPSSCore, unfixable)
+	}
+	kevFindings := makeCVEs(25, kevEvidence)
+	kevFindings[0].KEV = true
+	kevScore := ComputePostureScore(kevFindings)
+	if kevScore >= unfixable {
+		t.Fatalf("KEV unfixable score = %d, low-EPSS unfixable score = %d; KEV must penalize more", kevScore, unfixable)
+	}
+
+	exposedUnfixable := ComputePostureScore([]models.Finding{{
+		Severity: models.SeverityCritical,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: map[string]any{"exposed": true, "package": "libssl3", "fix_available": false},
+	}})
+	exposedFixable := ComputePostureScore([]models.Finding{{
+		Severity: models.SeverityCritical,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: map[string]any{"exposed": true, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.13"},
+	}})
+	if exposedUnfixable != exposedFixable || exposedUnfixable >= 90 {
+		t.Fatalf("exposed unfixable score = %d, exposed fixable score = %d; exposed must keep full penalty", exposedUnfixable, exposedFixable)
+	}
+}
+
+func TestComputePostureScoreUnexposedPenaltyMonotonic(t *testing.T) {
+	cveFinding := func(evidence map[string]any) models.Finding {
+		return models.Finding{
+			Severity: models.SeverityCritical,
+			Category: models.CategoryCVE,
+			Status:   models.FindingStatusOpen,
+			Evidence: evidence,
+		}
+	}
+	actionable := func() models.Finding {
+		return cveFinding(map[string]any{
+			"exposed": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.13-0ubuntu3.2", "epss_score": 0.01,
+		})
+	}
+	unfixable := func() models.Finding {
+		return cveFinding(map[string]any{
+			"exposed": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+		})
+	}
+	base := make([]models.Finding, 0, 10)
+	for range 8 {
+		base = append(base, actionable())
+	}
+	base = append(base, unfixable(), unfixable())
+	baseScore := ComputePostureScore(base)
+
+	promoted := make([]models.Finding, len(base))
+	copy(promoted, base)
+	promoted[8].KEV = true
+	promotedScore := ComputePostureScore(promoted)
+	if promotedScore > baseScore {
+		t.Fatalf("promoting unfixable CVE to KEV raised posture score from %d to %d", baseScore, promotedScore)
+	}
 }
 
 func TestComputeAttackSurface(t *testing.T) {
@@ -826,6 +1103,32 @@ func TestOSVEcosystemReleaseSuffix(t *testing.T) {
 				t.Fatalf("normalized = %q, want %q", normalized, tc.expected)
 			}
 		})
+	}
+}
+
+func TestAnalyzePreservesOriginalEcosystemFingerprint(t *testing.T) {
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"openssl@3.0.0": {{ID: "CVE-2024-0001", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-0001"}}},
+	}}
+	host := baseHost()
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1", DistroVersion: "24.04.1 LTS"},
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu"}},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	result := New(rec).Analyze(context.Background(), "ws_1", host, models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
+	if len(rec.packages) != 1 || rec.packages[0].Ecosystem != "Ubuntu:24.04" {
+		t.Fatalf("queried packages = %+v, want Ubuntu:24.04", rec.packages)
+	}
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	wantFingerprint := Fingerprint(host.ID, RuleCVEPackage, "package", "openssl", "ubuntu")
+	if cve.Fingerprint != wantFingerprint {
+		t.Fatalf("fingerprint = %s, want %s", cve.Fingerprint, wantFingerprint)
+	}
+	if cve.Evidence["ecosystem"] != "Ubuntu" {
+		t.Fatalf("evidence ecosystem = %v, want Ubuntu", cve.Evidence["ecosystem"])
 	}
 }
 

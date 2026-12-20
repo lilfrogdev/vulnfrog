@@ -28,13 +28,29 @@ var containerIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{6,64}$`)
 // ParseDpkgStatus parses a /var/lib/dpkg/status dump.
 func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerPackageInfo {
 	packages := []models.ContainerPackageInfo{}
-	var name, status, version, arch string
+	var name, status, version, arch, origin, maintainer string
+	containerUbuntu := strings.Contains(strings.ToLower(ctr.Image), "ubuntu")
+	inferredFallback := make([]bool, 0)
 
 	flush := func() {
 		if name != "" && version != "" && status == "install ok installed" {
 			ecosystem := "Debian"
-			if strings.Contains(strings.ToLower(version), "ubuntu") {
+			originLower := strings.ToLower(strings.TrimSpace(origin))
+			maintLower := strings.ToLower(strings.TrimSpace(maintainer))
+			verLower := strings.ToLower(version)
+			inferred := false
+			if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
 				ecosystem = "Ubuntu"
+				containerUbuntu = true
+			} else if !strings.HasPrefix(originLower, "debian") && !strings.Contains(verLower, "deb") && !strings.Contains(maintLower, "debian") {
+				inferred = true
+			}
+			preservedOrigin := ""
+			if models.ThirdPartyDebVendor(version, origin, maintainer) != "" {
+				ecosystem = models.EcosystemThirdParty
+				inferred = false
+			} else if origin != "" && models.ThirdPartyDebVendor(version, "", "") != "" {
+				preservedOrigin = origin
 			}
 			packages = append(packages, models.ContainerPackageInfo{
 				ContainerID:   ctr.ID,
@@ -45,9 +61,11 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 				Arch:          arch,
 				Ecosystem:     ecosystem,
 				Manager:       "dpkg",
+				Origin:        preservedOrigin,
 			})
+			inferredFallback = append(inferredFallback, inferred)
 		}
-		name, status, version, arch = "", "", "", ""
+		name, status, version, arch, origin, maintainer = "", "", "", "", "", ""
 	}
 
 	for rawLine := range strings.SplitSeq(raw, "\n") {
@@ -72,9 +90,20 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 			version = strings.TrimSpace(value)
 		case "Architecture":
 			arch = strings.TrimSpace(value)
+		case "Origin":
+			origin = strings.TrimSpace(value)
+		case "Maintainer":
+			maintainer = strings.TrimSpace(value)
 		}
 	}
 	flush()
+	if containerUbuntu {
+		for i, inferred := range inferredFallback {
+			if inferred && packages[i].Ecosystem == "Debian" {
+				packages[i].Ecosystem = "Ubuntu"
+			}
+		}
+	}
 	return packages
 }
 
