@@ -48,6 +48,16 @@ type SignalRecord struct {
 	ChangeKind   string
 }
 
+type SignalNotification struct {
+	WorkspaceID string
+	Kind        string
+	HeadSeq     int64
+}
+
+type SignalNotifier interface {
+	OnSignalCommitted(fn func(SignalNotification)) func()
+}
+
 type SignalHead struct {
 	WorkspaceID string
 	Kind        string
@@ -59,6 +69,7 @@ type SignalQuery struct {
 	WorkspaceID     string
 	Kind            string
 	AfterSeq        int64
+	MaxSeq          int64
 	HasCursor       bool
 	HostID          string
 	MinSeverityRank int

@@ -36,6 +36,14 @@ type SQLiteStore struct {
 	suppressionMu      sync.RWMutex
 	suppressionGen     uint64
 	suppressionNextExp map[string]time.Time
+	signalObserverMu   sync.RWMutex
+	signalObserverSeq  uint64
+	signalObservers    []signalObserverEntry
+}
+
+type signalObserverEntry struct {
+	id uint64
+	fn func(store.SignalNotification)
 }
 
 func (s *SQLiteStore) reader() *sql.DB {
@@ -1288,20 +1296,26 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 	}
 	defer tx.Rollback()
 
-	out, err := syncHostFindingsTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing)
+	out, emitted, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.notifySignals(emitted)
 	return out, nil
 }
 
 func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
+	out, _, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing)
+	return out, err
+}
+
+func syncHostFindingsWithSignalsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, []store.SignalNotification, error) {
 	now = now.UTC()
 	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	type existingFinding struct {
@@ -1321,13 +1335,13 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 		 FROM findings WHERE workspace_id = ? AND host_id = ?`,
 		workspaceID, hostID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for rows.Next() {
 		var id, fingerprint, firstSeen, status, category, severity, snapshotID, lastSeen, prevKEV string
 		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status, &category, &severity, &snapshotID, &lastSeen, &prevKEV); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		existing[fingerprint] = existingFinding{
 			id:         id,
@@ -1342,18 +1356,19 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sups, err := loadActiveSuppressions(ctx, tx, workspaceID, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	suppressionFor := suppressionMatcher(sups)
 
 	findings = dedupeFindingsByFingerprint(findings)
 	out := make([]models.Finding, len(findings))
 	incoming := make(map[string]bool, len(findings))
+	var emitted map[string]int64
 	for i, f := range findings {
 		f.WorkspaceID = workspaceID
 		f.HostID = hostID
@@ -1406,17 +1421,26 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 		ex, existed := existing[f.Fingerprint]
 		if existed {
 			if err := updateFinding(ctx, tx, f); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		} else {
 			if err := insertFinding(ctx, tx, f); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if f.Status == models.FindingStatusOpen {
 			if kind, change, ok := classifyFindingSignal(f, existed, ex.status, ex.rank, ex.snapshotID, ex.lastSeen, ex.kev, now); ok {
-				if err := emitSignalTx(ctx, tx, workspaceID, kind, hostID, f, change, now); err != nil {
-					return nil, err
+				seq, err := emitSignalTx(ctx, tx, workspaceID, kind, hostID, f, change, now)
+				if err != nil {
+					return nil, nil, err
+				}
+				if seq > 0 {
+					if emitted == nil {
+						emitted = map[string]int64{}
+					}
+					if seq > emitted[kind] {
+						emitted[kind] = seq
+					}
 				}
 			}
 		}
@@ -1435,11 +1459,23 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE findings SET status = ?, resolved_at = ? WHERE workspace_id = ? AND host_id = ? AND fingerprint = ?`,
 				string(models.FindingStatusResolved), formatTime(now), workspaceID, hostID, fingerprint); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	return out, nil
+	var notifications []store.SignalNotification
+	if len(emitted) > 0 {
+		kinds := make([]string, 0, len(emitted))
+		for kind := range emitted {
+			kinds = append(kinds, kind)
+		}
+		sort.Strings(kinds)
+		notifications = make([]store.SignalNotification, 0, len(kinds))
+		for _, kind := range kinds {
+			notifications = append(notifications, store.SignalNotification{WorkspaceID: workspaceID, Kind: kind, HeadSeq: emitted[kind]})
+		}
+	}
+	return out, notifications, nil
 }
 
 func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -1664,5 +1665,132 @@ func TestVerifyAPIKeyTouchDebounceAndCachedAEAD(t *testing.T) {
 	opened, err := a.OpenValue(sealed)
 	if err != nil || string(opened) != "secret-payload" {
 		t.Fatalf("OpenValue = %q, %v", opened, err)
+	}
+}
+
+func TestPrincipalExpiresAt(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAuth(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+
+	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "exp@example.com", "supersecret")
+	sessionToken, err := a.CreateSessionToken(*user)
+	if err != nil {
+		t.Fatalf("CreateSessionToken: %v", err)
+	}
+	session, err := a.VerifySessionToken(ctx, sessionToken)
+	if err != nil {
+		t.Fatalf("VerifySessionToken: %v", err)
+	}
+	if session.ExpiresAt == nil || !session.ExpiresAt.Equal(now.Add(sessionTTL)) || session.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("session ExpiresAt = %v, want %v UTC", session.ExpiresAt, now.Add(sessionTTL))
+	}
+
+	expiresAt := now.Add(time.Hour).In(time.FixedZone("PST", -8*3600))
+	_, expiringRaw, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "expiring", []string{ScopeRead}, &expiresAt)
+	if err != nil {
+		t.Fatalf("CreateAPIKey expiring: %v", err)
+	}
+	expiringPrincipal, err := a.VerifyAPIKey(ctx, expiringRaw)
+	if err != nil {
+		t.Fatalf("VerifyAPIKey expiring: %v", err)
+	}
+	if expiringPrincipal.ExpiresAt == nil || !expiringPrincipal.ExpiresAt.Equal(expiresAt) || expiringPrincipal.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("expiring API key ExpiresAt = %v, want %v UTC", expiringPrincipal.ExpiresAt, expiresAt)
+	}
+	a.now = func() time.Time { return expiresAt.UTC() }
+	if _, err := a.VerifyAPIKey(ctx, expiringRaw); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("API key at exact expiry error = %v, want ErrInvalidToken", err)
+	}
+	a.now = func() time.Time { return now }
+
+	_, permanentRaw, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "permanent", []string{ScopeRead}, nil)
+	if err != nil {
+		t.Fatalf("CreateAPIKey permanent: %v", err)
+	}
+	permanentPrincipal, err := a.VerifyAPIKey(ctx, permanentRaw)
+	if err != nil {
+		t.Fatalf("VerifyAPIKey permanent: %v", err)
+	}
+	if permanentPrincipal.ExpiresAt != nil {
+		t.Fatalf("non-expiring API key ExpiresAt = %v, want nil", permanentPrincipal.ExpiresAt)
+	}
+
+	a2, st2, user2 := setupMultiWorkspace(t)
+	now2 := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	a2.now = func() time.Time { return now2 }
+
+	wakeupExp := now2.Add(time.Minute)
+	wakeupRaw := seedOAuthToken(t, a2, st2, models.OAuthToken{
+		ID:          "tok_exp_wakeup",
+		ClientID:    WakeupOAuthClientID,
+		WorkspaceID: "ws_a",
+		Permissions: models.ReadOnlyPermissions(),
+		CreatedAt:   now2,
+		ExpiresAt:   wakeupExp,
+	})
+	wakeupPrincipal, err := a2.VerifyOAuthToken(ctx, wakeupRaw)
+	if err != nil {
+		t.Fatalf("VerifyOAuthToken wakeup: %v", err)
+	}
+	if wakeupPrincipal.ExpiresAt == nil || !wakeupPrincipal.ExpiresAt.Equal(wakeupExp) || wakeupPrincipal.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("wakeup ExpiresAt = %v, want %v UTC", wakeupPrincipal.ExpiresAt, wakeupExp)
+	}
+
+	pinnedExp := now2.Add(30 * time.Minute)
+	pinnedRaw := seedOAuthToken(t, a2, st2, models.OAuthToken{
+		ID:          "tok_exp_pinned",
+		UserID:      user2.ID,
+		WorkspaceID: "ws_a",
+		Permissions: []string{models.PermHostsRead},
+		ExpiresAt:   pinnedExp,
+	})
+	pinnedPrincipal, err := a2.VerifyOAuthToken(ctx, pinnedRaw)
+	if err != nil {
+		t.Fatalf("VerifyOAuthToken pinned: %v", err)
+	}
+	if pinnedPrincipal.ExpiresAt == nil || !pinnedPrincipal.ExpiresAt.Equal(pinnedExp) || pinnedPrincipal.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("pinned OAuth ExpiresAt = %v, want %v UTC", pinnedPrincipal.ExpiresAt, pinnedExp)
+	}
+
+	multiExp := now2.Add(45 * time.Minute)
+	multiRaw := seedOAuthToken(t, a2, st2, models.OAuthToken{
+		ID:          "tok_exp_multi",
+		UserID:      user2.ID,
+		Permissions: []string{models.PermHostsRead},
+		ExpiresAt:   multiExp,
+	})
+	multiPrincipal, err := a2.VerifyOAuthToken(ctx, multiRaw)
+	if err != nil {
+		t.Fatalf("VerifyOAuthToken multi: %v", err)
+	}
+	if multiPrincipal.ExpiresAt == nil || !multiPrincipal.ExpiresAt.Equal(multiExp) || multiPrincipal.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("multi OAuth ExpiresAt = %v, want %v UTC", multiPrincipal.ExpiresAt, multiExp)
+	}
+	resolved, err := a2.ResolvePrincipalWorkspace(ctx, multiPrincipal, "ws_b")
+	if err != nil {
+		t.Fatalf("ResolvePrincipalWorkspace: %v", err)
+	}
+	if resolved.ExpiresAt == nil || !resolved.ExpiresAt.Equal(multiExp) {
+		t.Fatalf("resolved ExpiresAt = %v, want %v", resolved.ExpiresAt, multiExp)
+	}
+
+	for label, principal := range map[string]*Principal{
+		"session":   session,
+		"api_key":   expiringPrincipal,
+		"permanent": permanentPrincipal,
+		"wakeup":    wakeupPrincipal,
+		"pinned":    pinnedPrincipal,
+		"multi":     multiPrincipal,
+		"resolved":  resolved,
+	} {
+		raw, err := json.Marshal(principal)
+		if err != nil {
+			t.Fatalf("json.Marshal(%s): %v", label, err)
+		}
+		if strings.Contains(string(raw), "expires_at") || strings.Contains(string(raw), "ExpiresAt") {
+			t.Fatalf("%s JSON leaked expiry: %s", label, raw)
+		}
 	}
 }

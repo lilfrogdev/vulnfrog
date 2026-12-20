@@ -92,6 +92,7 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	var signalNotifications []store.SignalNotification
 
 	var currentRev int64
 	var currentHostname string
@@ -168,9 +169,11 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		}
 	}
 	if len(fimFindings) > 0 {
-		if _, err := syncHostFindingsTx(ctx, tx, workspaceID, host.ID, fimFindings, now, false); err != nil {
+		_, emitted, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, host.ID, fimFindings, now, false)
+		if err != nil {
 			return nil, nil, err
 		}
+		signalNotifications = emitted
 	}
 
 	var job *models.AnalysisJob
@@ -210,6 +213,7 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
+	s.notifySignals(signalNotifications)
 	return &updated, job, nil
 }
 
@@ -232,7 +236,7 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 		return nil, nil, store.ErrStaleRevision
 	}
 
-	persisted, err := syncHostFindingsTx(ctx, tx, workspaceID, hostID, findings, now, true)
+	persisted, signalNotifications, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, hostID, findings, now, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,6 +269,7 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
+	s.notifySignals(signalNotifications)
 	return persisted, &current, nil
 }
 

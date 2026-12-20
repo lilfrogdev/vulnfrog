@@ -976,3 +976,45 @@ The server exposes 38 tools, including `list_hosts`, `get_host_detail`,
 `delete_wakeup`, `test_wakeup`, `list_workspaces`, `list_roles`, and
 `list_members`. Each tool enforces the same granular permissions as REST; see
 [AUTHENTICATION.md](AUTHENTICATION.md#roles-and-permissions).
+
+### MCP Events (SEP-3415)
+
+The `/mcp` endpoint supports two protocol revisions side by side. Legacy
+`2025-03-26` (`initialize`) remains fully backwards-compatible. Modern
+`2026-07-28` (`server/discover`) advertises
+`capabilities.extensions["io.modelcontextprotocol/events"]` with `events/list`,
+`events/poll`, and `events/stream`. `events/list` descriptors advertise
+`delivery: ["poll", "push"]` (supporting `events/poll` and `events/stream`);
+webhook subscriptions (`events/subscribe`) remain unsupported and return
+`-32026` (`Unsupported feature: delivery mode not supported`).
+
+| Event | Trigger | Required permissions |
+| --- | --- | --- |
+| `runtime.detected` | Runtime detection event ingested | `findings:read` + `runtime:read` |
+| `fim.changed` | File-integrity change detected | `findings:read` + `fim:read` |
+| `attack_path.opened` | New attack path opened | `findings:read` |
+| `cve.kev` | CVE added to CISA KEV | `findings:read` |
+| `finding.critical` | Critical finding recorded | `findings:read` |
+
+`events/list` returns only the events the caller can read. Optional arguments
+`workspace`, `host_id`, and `min_severity` narrow a subscription. Event payloads
+are ID-only and minimal (`<= 1 KiB`): they carry identifiers and trusted
+enum/rule metadata only — never hostnames, evidence, command lines, or secrets.
+Opaque AES-GCM cursors bind the workspace, canonical principal, event name, and
+arguments, so a cursor cannot be replayed across workspaces or principals.
+
+`events/stream` keeps a live SSE stream open with heartbeats every 30s by
+default (clamped to 10–45s between configured values). Concurrency quotas are 8
+streams per principal, 64 per workspace, and 256 per server; exceeding a quota
+returns `-32025`. Credentials are re-authenticated live, and revocation,
+expiry, or role loss terminates the stream with a
+`notifications/events/terminated` notification carrying `-32024`. `vulnfrog mcp`
+runs a concurrent stdio bridge: streams stay open alongside tool calls,
+`notifications/cancelled` cancels an in-flight stream, and active streams are not
+subject to the 60s request timeout.
+
+Client setup is unchanged for Claude Code and OpenCode: both can connect
+directly over Streamable HTTP (`claude mcp add --transport http vulnfrog ...`
+or `opencode.json` remote MCP) or through the `vulnfrog mcp` stdio bridge. The
+existing Read-only Triage and Fleet Operator OAuth 2.1 presets work with zero
+new OAuth scopes.

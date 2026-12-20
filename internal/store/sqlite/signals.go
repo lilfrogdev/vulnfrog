@@ -15,6 +15,49 @@ import (
 )
 
 var _ store.SignalReader = (*SQLiteStore)(nil)
+var _ store.SignalNotifier = (*SQLiteStore)(nil)
+
+func (s *SQLiteStore) OnSignalCommitted(fn func(store.SignalNotification)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	s.signalObserverMu.Lock()
+	s.signalObserverSeq++
+	observerID := s.signalObserverSeq
+	s.signalObservers = append(s.signalObservers, signalObserverEntry{id: observerID, fn: fn})
+	s.signalObserverMu.Unlock()
+	return func() {
+		s.signalObserverMu.Lock()
+		defer s.signalObserverMu.Unlock()
+		for i, entry := range s.signalObservers {
+			if entry.id == observerID {
+				s.signalObservers = append(s.signalObservers[:i], s.signalObservers[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (s *SQLiteStore) notifySignals(notifications []store.SignalNotification) {
+	if len(notifications) == 0 {
+		return
+	}
+	s.signalObserverMu.RLock()
+	if len(s.signalObservers) == 0 {
+		s.signalObserverMu.RUnlock()
+		return
+	}
+	observers := make([]func(store.SignalNotification), len(s.signalObservers))
+	for i, entry := range s.signalObservers {
+		observers[i] = entry.fn
+	}
+	s.signalObserverMu.RUnlock()
+	for _, fn := range observers {
+		for _, notification := range notifications {
+			fn(notification)
+		}
+	}
+}
 
 func isKEVText(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -141,10 +184,10 @@ func validSignalChange(change string) bool {
 	return false
 }
 
-func emitSignalTx(ctx context.Context, tx *sql.Tx, workspaceID, kind, hostID string, f models.Finding, change string, now time.Time) error {
+func emitSignalTx(ctx context.Context, tx *sql.Tx, workspaceID, kind, hostID string, f models.Finding, change string, now time.Time) (int64, error) {
 	rank := models.SeverityRank(f.Severity)
 	if !validSignalCategory(f.Category) || rank < 1 || rank > 5 || !validSignalChange(change) {
-		return nil
+		return 0, nil
 	}
 	ruleID := ""
 	if builtin := strings.TrimSpace(f.RuleID); store.IsBuiltinSignalRuleID(builtin) {
@@ -157,13 +200,15 @@ func emitSignalTx(ctx context.Context, tx *sql.Tx, workspaceID, kind, hostID str
 		 ON CONFLICT(workspace_id, kind) DO UPDATE SET head_seq = mcp_signal_heads.head_seq + 1
 		 RETURNING head_seq`,
 		workspaceID, kind).Scan(&seq); err != nil {
-		return err
+		return 0, err
 	}
-	_, err := tx.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO mcp_signals(workspace_id, kind, seq, event_id, occurred_at, host_id, finding_id, category, severity_rank, rule_id, change_kind)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		workspaceID, kind, seq, id.New("evt"), formatTime(now.UTC()), hostID, f.ID, string(f.Category), rank, ruleID, change)
-	return err
+		workspaceID, kind, seq, id.New("evt"), formatTime(now.UTC()), hostID, f.ID, string(f.Category), rank, ruleID, change); err != nil {
+		return 0, err
+	}
+	return seq, nil
 }
 
 type rowQuerier interface {
@@ -236,13 +281,22 @@ func (s *SQLiteStore) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 		page.NextSeq = head.HeadSeq
 		return page, nil
 	}
-	if afterSeq == head.HeadSeq {
-		page.NextSeq = head.HeadSeq
+	effectiveHead := head.HeadSeq
+	if q.MaxSeq > 0 && effectiveHead > q.MaxSeq {
+		effectiveHead = q.MaxSeq
+	}
+	page.HeadSeq = effectiveHead
+	if afterSeq >= effectiveHead {
+		page.NextSeq = afterSeq
 		return page, nil
 	}
 
 	filters := []string{"workspace_id = ?", "kind = ?", "seq > ?"}
 	filterArgs := []any{q.WorkspaceID, q.Kind, afterSeq}
+	if q.MaxSeq > 0 {
+		filters = append(filters, "seq <= ?")
+		filterArgs = append(filterArgs, q.MaxSeq)
+	}
 	if q.HostID != "" {
 		filters = append(filters, "host_id = ?")
 		filterArgs = append(filterArgs, q.HostID)
@@ -301,7 +355,7 @@ func (s *SQLiteStore) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 		records = records[:limit]
 		page.NextSeq = records[limit-1].Seq
 	} else {
-		page.NextSeq = head.HeadSeq
+		page.NextSeq = effectiveHead
 		if page.NextSeq < afterSeq {
 			page.NextSeq = afterSeq
 		}

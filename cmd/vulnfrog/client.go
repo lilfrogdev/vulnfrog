@@ -400,9 +400,35 @@ func tokenRotatedUsable(expiresAt string, current time.Time) bool {
 }
 
 func (c *hubClient) refreshTokens(ctx context.Context) error {
+	return c.refreshTokensIfMatching(ctx, "")
+}
+
+func (c *hubClient) refreshTokensIfMatching(ctx context.Context, failedAccessToken string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
+	return c.refreshTokensLocked(ctx, failedAccessToken)
+}
 
+func (c *hubClient) proactiveRefreshTokens(ctx context.Context, window time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if !c.shouldRefreshWithin(window) {
+		return false, nil
+	}
+	err := c.refreshTokensLocked(ctx, "")
+	return true, err
+}
+
+func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	oldAccess := c.bearerToken
 	oldRefresh := c.refreshToken
@@ -412,6 +438,10 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 	dirty := c.tokensDirty
 	c.mu.Unlock()
 
+	if failedAccessToken != "" && oldAccess != "" && oldAccess != failedAccessToken && !dirty &&
+		(curExpires.IsZero() || time.Now().UTC().Before(curExpires)) {
+		return nil
+	}
 	if strings.TrimSpace(oldRefresh) == "" {
 		return fmt.Errorf("no refresh token available")
 	}
@@ -450,7 +480,10 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 			}
 		}
 
-		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		tok, err := c.RefreshOAuthToken(refreshCtx, refreshTokenToUse)
 		if err != nil {
@@ -470,7 +503,13 @@ func (c *hubClient) refreshTokens(ctx context.Context) error {
 		c.refreshToken = nextRefresh
 		c.tokenExpiresAt = expiresAt
 		c.mu.Unlock()
-		return c.persistTokens(access, nextRefresh, expiresAt)
+		if err := c.persistTokens(access, nextRefresh, expiresAt); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	if configPath != "" {

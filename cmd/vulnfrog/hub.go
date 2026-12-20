@@ -333,14 +333,16 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		},
 	})
 	mcpSrv := mcp.NewServer(mcp.Options{
-		Store:    st,
-		LogStore: ls,
-		Auth:     authenticator,
-		Triage:   triageEngine,
-		BaseURL:  cfg.BaseURL,
-		Wakeups:  wakeupDispatcher,
-		Services: svcs,
+		Store:       st,
+		LogStore:    ls,
+		Auth:        authenticator,
+		Triage:      triageEngine,
+		BaseURL:     cfg.BaseURL,
+		Wakeups:     wakeupDispatcher,
+		Services:    svcs,
+		ShutdownCtx: ctx,
 	})
+	defer mcpSrv.Close()
 
 	apiSrv = api.NewServer(api.Options{
 		Store:                   st,
@@ -374,6 +376,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	go func() {
 		<-ctx.Done()
 		apiSrv.MarkShuttingDown()
+		mcpSrv.BeginShutdown()
 	}()
 	go apiSrv.RunAnalysisRecoveryLoop(ctx)
 	outboxCtx, stopOutbox := context.WithCancel(ctx)

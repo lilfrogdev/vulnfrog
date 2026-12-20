@@ -50,6 +50,7 @@ type Principal struct {
 	Scopes           []string      `json:"scopes"`
 	Permissions      []string      `json:"permissions"`
 	TokenPermissions []string      `json:"-"`
+	ExpiresAt        *time.Time    `json:"-"`
 }
 
 func (p Principal) HasScope(scope string) bool {
