@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -831,6 +833,12 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ttl must not exceed 168 hours")
 		return
 	}
+	serverURL := s.effectiveBaseURL(r)
+	installCmd, err := curlInstallCmd(serverURL+"/install.sh", s.allowHTTPBootstrap)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	raw, hash, prefix, err := s.auth.GenerateToken("vfe")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to generate token")
@@ -851,9 +859,11 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
-	serverURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
-	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL %s/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", raw, serverURL)
-	pairCommand := fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- --pair", serverURL)
+	command := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", shellSingleQuote(raw), installCmd)
+	pairCommand := fmt.Sprintf("%s | sudo sh -s -- --pair", installCmd)
+	if p.WorkspaceID != "" {
+		pairCommand += " --workspace " + shellSingleQuote(p.WorkspaceID)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":           token,
 		"raw_token":       raw,
@@ -1315,4 +1325,30 @@ func validSeverity(value models.Severity) bool {
 		return true
 	}
 	return false
+}
+
+func curlInstallCmd(installURL string, allowHTTP bool) (string, error) {
+	if strings.ContainsFunc(installURL, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	u, err := url.Parse(installURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid install URL: %w", err)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	quoted := shellSingleQuote(installURL)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "curl -fsSL --proto '=https' --proto-redir '=https' " + quoted, nil
+	case "http":
+		if allowHTTP || netutil.IsLoopbackHost(host) {
+			return "curl -fsSL --proto '=http,https' --proto-redir '=https' " + quoted, nil
+		}
+		return "", fmt.Errorf("refusing to generate install command for plaintext HTTP server URL")
+	default:
+		return "", fmt.Errorf("unsupported server URL scheme")
+	}
 }

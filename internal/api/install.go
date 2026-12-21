@@ -70,6 +70,7 @@ STAGE_BIN=""
 TMP_CFG=""
 TMP_UNIT=""
 TMP_DROPIN=""
+HDR_TMP=""
 
 die() {
     printf 'vulnfrog-install: %s\n' "$*" >&2
@@ -77,7 +78,7 @@ die() {
 }
 
 cleanup() {
-    for tmp in "$TMP_FILE" "$CHECKSUM_TMP" "$BUNDLE_TMP" "$STAGE_BIN" "$TMP_CFG" "$TMP_UNIT" "$TMP_DROPIN"; do
+    for tmp in "$TMP_FILE" "$CHECKSUM_TMP" "$BUNDLE_TMP" "$STAGE_BIN" "$TMP_CFG" "$TMP_UNIT" "$TMP_DROPIN" "$HDR_TMP"; do
         if [ -n "$tmp" ]; then
             rm -f "$tmp"
         fi
@@ -93,23 +94,322 @@ has_newline() {
     return 1
 }
 
+has_unsafe_chars() {
+    case "$1" in
+        *" "*|*"	"*|*"$NL"*|*"$CR"*) return 0 ;;
+    esac
+    cleaned=$(printf '%s' "$1" | LC_ALL=C tr -d '[:print:]')
+    [ -n "$cleaned" ]
+}
+
+validate_http_url() {
+    label=$1
+    value=$2
+    require_https=$3
+    [ -n "$value" ] || die "$label must not be empty"
+    if has_unsafe_chars "$value"; then
+        die "$label must not contain whitespace or control characters"
+    fi
+    case "$value" in
+        https://*) rest=${value#https://} ;;
+        http://*)
+            if [ "$require_https" -eq 1 ]; then
+                die "$label must use https://"
+            fi
+            rest=${value#http://}
+            ;;
+        *) die "$label must use https:// (unsupported scheme)" ;;
+    esac
+    host=${rest%%/*}
+    host=${host%%\?*}
+    host=${host%%#*}
+    [ -n "$host" ] || die "$label is missing a host"
+    case "$host" in
+        *@*) die "$label is missing a host" ;;
+    esac
+}
+
 yaml_quote() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/^/"/' -e 's/$/"/'
+}
+
+wget_supports_safe_redirects() {
+    wget_help=$(wget --help 2>&1 || true)
+    case "$wget_help" in
+        *--https-only*) ;;
+        *) return 1 ;;
+    esac
+    case "$wget_help" in
+        *--max-redirect*) return 0 ;;
+    esac
+    return 1
+}
+
+normalize_url_path() {
+    printf '%s' "$1" | awk '
+    function normalize(path,    n, i, parts, out_n, out, seg, res, leading) {
+        leading = (substr(path, 1, 1) == "/")
+        n = split(path, parts, "/")
+        out_n = 0
+        for (i = 1; i <= n; i++) {
+            seg = parts[i]
+            if (i == 1 && seg == "" && leading) continue
+            if (seg == ".") {
+                if (i == n) out[++out_n] = ""
+                continue
+            }
+            if (seg == "..") {
+                if (out_n > 0) out_n--
+                if (i == n) out[++out_n] = ""
+                continue
+            }
+            out[++out_n] = seg
+        }
+        res = ""
+        for (i = 1; i <= out_n; i++) {
+            if (i > 1) res = res "/"
+            res = res out[i]
+        }
+        if (leading) res = "/" res
+        if (res == "") res = leading ? "/" : "."
+        return res
+    }
+    {
+        s = $0
+        f = ""
+        fi = index(s, "#")
+        if (fi > 0) {
+            f = substr(s, fi)
+            s = substr(s, 1, fi - 1)
+        }
+        q = ""
+        qi = index(s, "?")
+        if (qi > 0) {
+            q = substr(s, qi)
+            s = substr(s, 1, qi - 1)
+        }
+        print normalize(s) q f
+    }'
+}
+
+resolve_redirect_url() {
+    __rr_cur=$1
+    __rr_loc=$2
+    __rr_allow_http=$3
+    if has_unsafe_chars "$__rr_loc"; then
+        die "refusing unsafe redirect target: $__rr_loc"
+    fi
+    [ -n "$__rr_loc" ] || die "refusing empty redirect target"
+    __rr_cur_scheme=https
+    case "$__rr_cur" in
+        http://*) __rr_cur_scheme=http ;;
+    esac
+    if [ "$__rr_cur_scheme" = "http" ] && [ "$__rr_allow_http" -ne 1 ]; then
+        die "refusing plaintext http download: $__rr_cur"
+    fi
+    __rr_nofrag=${__rr_cur%%#*}
+    __rr_noquery=${__rr_nofrag%%\?*}
+    __rr_rest=${__rr_noquery#*://}
+    __rr_auth=${__rr_rest%%/*}
+    __rr_origin="${__rr_cur_scheme}://${__rr_auth}"
+    if [ "$__rr_noquery" = "$__rr_origin" ]; then
+        __rr_cur_path="/"
+    else
+        __rr_cur_path="/${__rr_rest#*/}"
+    fi
+    __rr_cur_dir_path=${__rr_cur_path%/*}/
+    case "$__rr_loc" in
+        https://?*)
+            __rr_next=$__rr_loc
+            ;;
+        http://?*)
+            if [ "$__rr_cur_scheme" = "https" ] || [ "$__rr_allow_http" -ne 1 ]; then
+                die "refusing protocol-downgrading redirect to $__rr_loc"
+            fi
+            __rr_next=$__rr_loc
+            ;;
+        //?*)
+            __rr_next="${__rr_cur_scheme}:${__rr_loc}"
+            ;;
+        /*)
+            __rr_next="${__rr_origin}${__rr_loc}"
+            ;;
+        \?*)
+            __rr_next="${__rr_noquery}${__rr_loc}"
+            ;;
+        \#*)
+            die "refusing fragment-only redirect target: $__rr_loc"
+            ;;
+        *)
+            __rr_prefix=${__rr_loc%%/*}
+            __rr_prefix=${__rr_prefix%%\?*}
+            __rr_prefix=${__rr_prefix%%#*}
+            case "$__rr_prefix" in
+                *:*) die "refusing redirect to unsupported scheme: $__rr_loc" ;;
+            esac
+            __rr_next="${__rr_origin}${__rr_cur_dir_path}${__rr_loc}"
+            ;;
+    esac
+    __rr_scheme=${__rr_next%%://*}
+    __rr_tail_rest=${__rr_next#*://}
+    __rr_authority=${__rr_tail_rest%%/*}
+    __rr_authority=${__rr_authority%%\?*}
+    __rr_authority=${__rr_authority%%\#*}
+    __rr_path_tail=${__rr_tail_rest#"$__rr_authority"}
+    case "$__rr_path_tail" in
+        /*)
+            __rr_normalized=$(normalize_url_path "$__rr_path_tail")
+            __rr_next="${__rr_scheme}://${__rr_authority}${__rr_normalized}"
+            ;;
+    esac
+    case "$__rr_next" in
+        https://*)
+            validate_http_url "redirect target" "$__rr_next" 1
+            ;;
+        http://*)
+            if [ "$__rr_cur_scheme" = "https" ] || [ "$__rr_allow_http" -ne 1 ]; then
+                die "refusing protocol-downgrading redirect to $__rr_loc"
+            fi
+            validate_http_url "redirect target" "$__rr_next" 0
+            ;;
+        *)
+            die "refusing redirect to unsupported scheme: $__rr_loc"
+            ;;
+    esac
+    RESOLVED_URL=$__rr_next
+}
+
+curl_pinned_http_download() {
+    url=$1
+    dest=$2
+    cur_url=$url
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        case "$cur_url" in
+            https://*)
+                curl -fsSL --proto '=https' --proto-redir '=https' -o "$dest" -- "$cur_url" 2>/dev/null
+                return $?
+                ;;
+        esac
+        HDR_TMP=$(mktemp)
+        if ! curl -fsS --proto '=http' --max-redirs 0 -D "$HDR_TMP" -o "$dest" -- "$cur_url" 2>/dev/null; then
+            rm -f "$HDR_TMP"
+            HDR_TMP=""
+            return 1
+        fi
+        status=$(awk 'tolower($1) ~ /^http\// { code=$2 } END { print code }' "$HDR_TMP" | tr -d '\r')
+        loc=$(awk '
+            tolower($0) ~ /^[[:space:]]*location:/ {
+                line=$0
+                sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line)
+                sub(/\r$/, "", line)
+                print line
+                exit
+            }' "$HDR_TMP")
+        rm -f "$HDR_TMP"
+        HDR_TMP=""
+        case "$status" in
+            2??)
+                return 0
+                ;;
+            301|302|303|307|308) ;;
+            *) return 1 ;;
+        esac
+        [ -n "$loc" ] || return 1
+        : > "$dest"
+        resolve_redirect_url "$cur_url" "$loc" 1
+        hops=$((hops + 1))
+        [ "$hops" -le 10 ] || die "too many redirects while downloading $url"
+        cur_url=$RESOLVED_URL
+    done
+    return 1
+}
+
+wget_download() {
+    url=$1
+    dest=$2
+    allow_http=$3
+    cur_url=$url
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        cur_scheme=https
+        case "$cur_url" in
+            http://*) cur_scheme=http ;;
+        esac
+        HDR_TMP=$(mktemp)
+        if [ "$cur_scheme" = "https" ]; then
+            if wget -q --https-only --max-redirect=0 -S -O "$dest" -- "$cur_url" 2>"$HDR_TMP"; then
+                rm -f "$HDR_TMP"
+                HDR_TMP=""
+                return 0
+            fi
+        else
+            if wget -q --max-redirect=0 -S -O "$dest" -- "$cur_url" 2>"$HDR_TMP"; then
+                rm -f "$HDR_TMP"
+                HDR_TMP=""
+                return 0
+            fi
+        fi
+        status=$(awk 'tolower($1) ~ /^http\// { code=$2 } END { print code }' "$HDR_TMP" | tr -d '\r')
+        loc=$(awk '
+            tolower($0) ~ /^[[:space:]]*location:/ {
+                line=$0
+                sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line)
+                sub(/\r$/, "", line)
+                print line
+                exit
+            }' "$HDR_TMP")
+        rm -f "$HDR_TMP"
+        HDR_TMP=""
+        case "$status" in
+            301|302|303|307|308) ;;
+            *) return 1 ;;
+        esac
+        [ -n "$loc" ] || return 1
+        resolve_redirect_url "$cur_url" "$loc" "$allow_http"
+        next_url=$RESOLVED_URL
+        hops=$((hops + 1))
+        [ "$hops" -le 10 ] || die "too many redirects while downloading $url"
+        cur_url=$next_url
+    done
+    return 1
 }
 
 download() {
     url=$1
     dest=$2
-    try_download "$url" "$dest" || die "unable to download $url"
+    allow_http=${3:-0}
+    try_download "$url" "$dest" "$allow_http" || die "unable to download $url"
 }
 
 try_download() {
     url=$1
     dest=$2
+    allow_http=${3:-0}
+    if has_unsafe_chars "$url"; then
+        die "download URL contains unsafe characters"
+    fi
+    case "$url" in
+        https://*) use_http=0 ;;
+        http://*)
+            if [ "$allow_http" -ne 1 ]; then
+                die "refusing plaintext http download: $url"
+            fi
+            use_http=1
+            ;;
+        *) die "unsupported download URL scheme: $url" ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -o "$dest" -- "$url" 2>/dev/null
+        if [ "$use_http" -eq 1 ]; then
+            curl_pinned_http_download "$url" "$dest"
+        else
+            curl -fsSL --proto '=https' --proto-redir '=https' -o "$dest" -- "$url" 2>/dev/null
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" -- "$url" 2>/dev/null
+        if ! wget_supports_safe_redirects; then
+            die "installed wget cannot enforce safe redirect limits (missing --https-only/--max-redirect); install curl or GNU wget"
+        fi
+        wget_download "$url" "$dest" "$use_http"
     else
         die "curl or wget is required to download the agent"
     fi
@@ -185,9 +485,9 @@ usage() {
 Vulnfrog agent installer
 
 Usage:
-  curl -fsSL <server>/install.sh | sudo sh -s -- --pair
-  curl -fsSL <server>/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
-  curl -fsSL <server>/install.sh -o /tmp/install.sh && printf '%s\n' "$TOKEN" | sudo sh /tmp/install.sh --enroll-stdin && rm -f /tmp/install.sh
+  curl -fsSL --proto '=https' --proto-redir '=https' <server>/install.sh | sudo sh -s -- --pair
+  curl -fsSL --proto '=https' --proto-redir '=https' <server>/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
+  curl -fsSL --proto '=https' --proto-redir '=https' <server>/install.sh -o /tmp/install.sh && printf '%s\n' "$TOKEN" | sudo sh /tmp/install.sh --enroll-stdin && rm -f /tmp/install.sh
 
 Modes:
   --pair                      Zero-secret pairing: runs "vulnfrog-agent pair" and
@@ -212,6 +512,7 @@ Options:
   --uninstall                 Remove the service and binary, retaining config and state
   --purge                     Also remove config and state (requires --uninstall)
   --server <url>              Server base URL (default: @SERVER_URL@)
+  --workspace <id>            Workspace ID for --pair (default: $VULNFROG_WORKSPACE)
   --interval <duration>       Fast scan interval (default: 5m)
   --inventory-interval <d>    Full inventory interval (default: 60m)
   --tag <key[=value]>         Host tag (repeatable; key-only sets an empty value)
@@ -226,11 +527,11 @@ Options:
 
 Examples:
   # Mode A: zero-secret, operator-approved pairing
-  curl -fsSL https://server.example.com/install.sh | sudo sh -s -- --pair --enable-ebpf
+  curl -fsSL --proto '=https' --proto-redir '=https' https://server.example.com/install.sh | sudo sh -s -- --pair --enable-ebpf
 
   # Mode B: enrollment token via environment, logs enabled
   export VULNFROG_ENROLL_TOKEN=...
-  curl -fsSL https://server.example.com/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
+  curl -fsSL --proto '=https' --proto-redir '=https' https://server.example.com/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh
 EOF
 }
 
@@ -255,10 +556,12 @@ CHANGED=0
 INTERVAL="5m"
 INVENTORY_INTERVAL="60m"
 TAGS_BLOCK=""
+WORKSPACE_ID=${VULNFROG_WORKSPACE:-}
+WORKSPACE_FLAG_SET=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version=*|--download-url=*|--sha256=*|--checksums-url=*)
+        --version=*|--download-url=*|--sha256=*|--checksums-url=*|--workspace=*)
             option=${1%%=*}
             value=${1#*=}
             shift
@@ -355,6 +658,13 @@ while [ $# -gt 0 ]; do
             SERVER_URL=$2
             shift 2
             ;;
+        --workspace)
+            [ $# -ge 2 ] || die "--workspace requires a value"
+            [ -n "$2" ] || die "--workspace must not be empty"
+            WORKSPACE_ID=$2
+            WORKSPACE_FLAG_SET=1
+            shift 2
+            ;;
         --interval)
             [ $# -ge 2 ] || die "--interval requires a duration"
             INTERVAL=$2
@@ -436,6 +746,29 @@ SERVER_URL=${SERVER_URL%/}
 [ -n "$INTERVAL" ] || die "interval must not be empty"
 [ -n "$INVENTORY_INTERVAL" ] || die "inventory interval must not be empty"
 
+if [ "$UNINSTALL" -eq 0 ] && { [ "$PAIR_MODE" -eq 1 ] || [ "$WORKSPACE_FLAG_SET" -eq 1 ]; }; then
+    if [ -n "$WORKSPACE_ID" ]; then
+        if has_unsafe_chars "$WORKSPACE_ID"; then
+            die "--workspace must not contain whitespace or control characters"
+        fi
+        [ "${#WORKSPACE_ID}" -le 128 ] || die "--workspace is too long"
+    fi
+fi
+
+if [ "$UNINSTALL" -eq 0 ]; then
+    validate_http_url "--server" "$SERVER_URL" 0
+    if [ "$CHECKSUMS_URL_SET" -eq 1 ]; then
+        validate_http_url "--checksums-url" "$CHECKSUMS_URL" 1
+    elif [ "$SKIP_CHECKSUM" -eq 0 ] && [ -z "$SHA256" ]; then
+        validate_http_url "--checksums-url" "$CHECKSUMS_URL" 1
+    fi
+    if [ -n "$SHA256" ]; then
+        validate_http_url "--download-url" "$DOWNLOAD_BASE" 0
+    else
+        validate_http_url "--download-url" "$DOWNLOAD_BASE" 1
+    fi
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     die "must be run as root (try: sudo sh)"
 fi
@@ -494,36 +827,49 @@ USE_SELF_HOSTED=1
 if [ "$EXPLICIT_DOWNLOAD" -eq 1 ] || [ "$CHECKSUMS_URL_SET" -eq 1 ] || [ "$VERIFY_SIGNATURE" -eq 1 ]; then
     USE_SELF_HOSTED=0
 fi
+if [ "$USE_SELF_HOSTED" -eq 1 ]; then
+    case "$SERVER_URL" in
+        https://*) ;;
+        *)
+            if [ -z "$SHA256" ]; then
+                USE_SELF_HOSTED=0
+            fi
+            ;;
+    esac
+fi
+
+BIN_ALLOW_HTTP=0
+if [ -n "$SHA256" ]; then BIN_ALLOW_HTTP=1; fi
 
 SELF_CHECKSUMS_URL="${SERVER_URL}/agent/SHA256SUMS"
 SELF_CHECKSUMS_FOUND=0
 if [ "$SKIP_CHECKSUM" -eq 0 ] && [ -z "$SHA256" ]; then
     CHECKSUM_TMP=$(mktemp)
     if [ "$USE_SELF_HOSTED" -eq 1 ]; then
-        if try_download "$SELF_CHECKSUMS_URL" "$CHECKSUM_TMP"; then
+        if try_download "$SELF_CHECKSUMS_URL" "$CHECKSUM_TMP" 0; then
             SELF_CHECKSUMS_FOUND=1
             read_checksums "$SELF_CHECKSUMS_URL" probe
         fi
     else
-        try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" || die "unable to download checksums from $CHECKSUMS_URL"
+        try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 || die "unable to download checksums from $CHECKSUMS_URL"
         read_checksums "$CHECKSUMS_URL"
     fi
 fi
 
 if [ "$NEED_INSTALL" -eq 1 ]; then
     TMP_FILE=$(mktemp)
-    if [ "$USE_SELF_HOSTED" -eq 1 ] && try_download "${SERVER_URL}/agent/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE"; then
+    if [ "$USE_SELF_HOSTED" -eq 1 ] && try_download "${SERVER_URL}/agent/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP"; then
         if [ -n "$CHECKSUM_TMP" ]; then
             [ "$SELF_CHECKSUMS_FOUND" -eq 1 ] || die "unable to download checksums from $SELF_CHECKSUMS_URL"
             [ -n "$EXPECTED" ] || die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $SELF_CHECKSUMS_URL"
         fi
     else
         if [ -n "$CHECKSUM_TMP" ] && [ "$USE_SELF_HOSTED" -eq 1 ]; then
-            try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" || die "unable to download checksums from $CHECKSUMS_URL"
+            try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 || die "unable to download checksums from $CHECKSUMS_URL"
             read_checksums "$CHECKSUMS_URL"
         fi
         if [ "$NEED_INSTALL" -eq 1 ]; then
-            download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE"
+            download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP"
         fi
     fi
 fi
@@ -628,7 +974,13 @@ fi
 
 if [ ! -f "$TOKEN_FILE" ]; then
     if [ "$PAIR_MODE" -eq 1 ]; then
-        if [ "$SYSTEMD" -eq 1 ]; then
+        if [ -n "$WORKSPACE_ID" ]; then
+            if [ "$SYSTEMD" -eq 1 ]; then
+                "$BIN" pair --non-blocking --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE" --workspace "$WORKSPACE_ID"
+            else
+                "$BIN" pair --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE" --workspace "$WORKSPACE_ID"
+            fi
+        elif [ "$SYSTEMD" -eq 1 ]; then
             "$BIN" pair --non-blocking --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"
         else
             "$BIN" pair --server "$SERVER_URL" --config "$CONFIG_FILE" --state-file "$TOKEN_FILE"

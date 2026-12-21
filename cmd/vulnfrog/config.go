@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,8 +194,10 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 		}
 		cfg = loaded
 	}
+	loadedURL := normalizeServerURL(cfg.ServerURL)
 
 	explicitKey := false
+	explicitWorkspace := false
 	if v := strings.TrimSpace(os.Getenv("VULNFROG_URL")); v != "" {
 		cfg.ServerURL = v
 	}
@@ -204,6 +207,7 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 	}
 	if v := strings.TrimSpace(os.Getenv("VULNFROG_WORKSPACE")); v != "" {
 		cfg.Workspace = v
+		explicitWorkspace = true
 	}
 	if v := strings.TrimSpace(flagURL); v != "" {
 		cfg.ServerURL = v
@@ -214,6 +218,7 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 	}
 	if v := strings.TrimSpace(flagWorkspace); v != "" {
 		cfg.Workspace = v
+		explicitWorkspace = true
 	}
 
 	// An explicit API key always overrides any saved OAuth session.
@@ -224,6 +229,17 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 	}
 
 	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
+	if loadedURL != "" && cfg.ServerURL != "" && !sameServerOrigin(loadedURL, cfg.ServerURL) {
+		if !explicitKey {
+			cfg.APIKey = ""
+			cfg.AccessToken = ""
+			cfg.RefreshToken = ""
+			cfg.TokenExpiresAt = ""
+		}
+		if !explicitWorkspace {
+			cfg.Workspace = ""
+		}
+	}
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
 	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
@@ -234,4 +250,35 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 
 func normalizeServerURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func sameServerOrigin(a, b string) bool {
+	au, err := url.Parse(strings.TrimSpace(a))
+	if err != nil {
+		return false
+	}
+	bu, err := url.Parse(strings.TrimSpace(b))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(au.Scheme, bu.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(au.Hostname(), bu.Hostname()) {
+		return false
+	}
+	return serverEffectivePort(au) == serverEffectivePort(bu)
+}
+
+func serverEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
 }

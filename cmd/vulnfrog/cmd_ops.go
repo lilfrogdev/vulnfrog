@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
@@ -609,6 +612,11 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("%v", err)
 		}
+		serverURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+		installCmd, err := curlInstallCmd(serverURL + "/install.sh")
+		if err != nil {
+			return a.errf("%v", err)
+		}
 		resp, err := c.CreateEnrollmentToken(ctx, *label, ttlMinutes)
 		if err != nil {
 			return a.errf("create enrollment token: %v", err)
@@ -619,16 +627,24 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 			}
 			return 0
 		}
-		serverURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
-		installURL := opsShellQuote(serverURL + "/install.sh")
 		install := strings.TrimSpace(resp.InstallCommand)
-		if install == "" && strings.TrimSpace(resp.RawToken) != "" {
-			install = fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
-				opsShellQuote(resp.RawToken), installURL)
-		}
 		pair := strings.TrimSpace(resp.PairCommand)
+		if install == "" && strings.TrimSpace(resp.RawToken) != "" {
+			install = fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh",
+				opsShellQuote(resp.RawToken), installCmd)
+		}
 		if pair == "" {
-			pair = fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --pair", installURL)
+			ws := strings.TrimSpace(resp.Token.WorkspaceID)
+			if ws == "" {
+				ws = strings.TrimSpace(g.Workspace)
+			}
+			if ws == "" {
+				ws = strings.TrimSpace(cfg.Workspace)
+			}
+			pair = fmt.Sprintf("%s | sudo sh -s -- --pair", installCmd)
+			if ws != "" && validCLWorkspaceID(ws) {
+				pair += " --workspace " + opsShellQuote(ws)
+			}
 		}
 		fmt.Fprintln(a.stdout, "Enrollment token created")
 		fmt.Fprintf(a.stdout, "  Token ID:  %s\n", resp.Token.ID)
@@ -678,8 +694,29 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		if serverURL == "" {
 			return a.errf("server URL not configured: run 'vulnfrog login <server-url>' or set VULNFROG_URL")
 		}
-		setup := opsEnrollSetupParts(!*useToken, *enableLogs, *enableEBPF, canaryPaths, fimPaths, tags)
-		install := "curl -fsSL " + opsShellQuote(serverURL+"/install.sh")
+		install, err := curlInstallCmd(serverURL + "/install.sh")
+		if err != nil {
+			return a.errf("%v", err)
+		}
+		ws := strings.TrimSpace(g.Workspace)
+		if ws == "" {
+			ws = strings.TrimSpace(cfg.Workspace)
+		}
+		if !*useToken {
+			if cfg.APIKey != "" || cfg.AccessToken != "" {
+				me, err := c.AuthMe(ctx)
+				if err != nil {
+					return a.errf("resolve workspace: %v", err)
+				}
+				ws = strings.TrimSpace(me.Principal.WorkspaceID)
+				if !validCLWorkspaceID(ws) {
+					return a.errf("invalid workspace %q returned by server", ws)
+				}
+			} else if ws != "" && !validCLWorkspaceID(ws) {
+				return a.usagef("invalid workspace %q", ws)
+			}
+		}
+		setup := opsEnrollSetupParts(!*useToken, *enableLogs, *enableEBPF, ws, canaryPaths, fimPaths, tags)
 		result := map[string]any{"mode": "pair", "server_url": serverURL, "tags": tags}
 		var command string
 		if *useToken {
@@ -1157,10 +1194,13 @@ func (p *opsPathFlags) Set(v string) error {
 	return nil
 }
 
-func opsEnrollSetupParts(pairMode, enableLogs, enableEBPF bool, canaryPaths, fimPaths []string, tags map[string]string) []string {
-	parts := make([]string, 0, 4+len(canaryPaths)+len(fimPaths))
+func opsEnrollSetupParts(pairMode, enableLogs, enableEBPF bool, workspaceID string, canaryPaths, fimPaths []string, tags map[string]string) []string {
+	parts := make([]string, 0, 6+len(canaryPaths)+len(fimPaths))
 	if pairMode {
 		parts = append(parts, "--pair")
+		if workspaceID != "" {
+			parts = append(parts, "--workspace", opsShellQuote(workspaceID))
+		}
 	}
 	if enableLogs {
 		parts = append(parts, "--enable-logs")
@@ -1182,6 +1222,44 @@ func opsEnrollSetupParts(pairMode, enableLogs, enableEBPF bool, canaryPaths, fim
 
 func opsShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func validCLWorkspaceID(ws string) bool {
+	if ws == "" || len(ws) > 128 {
+		return false
+	}
+	for i := 0; i < len(ws); i++ {
+		if ws[i] < 0x21 || ws[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func curlInstallCmd(installURL string) (string, error) {
+	if strings.ContainsFunc(installURL, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	u, err := url.Parse(installURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid install URL: %v", err)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	quoted := opsShellQuote(installURL)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "curl -fsSL --proto '=https' --proto-redir '=https' " + quoted, nil
+	case "http":
+		if netutil.IsLoopbackHost(host) {
+			return "curl -fsSL --proto '=http,https' --proto-redir '=https' " + quoted, nil
+		}
+		return "", fmt.Errorf("refusing to generate install command for plaintext HTTP server URL")
+	default:
+		return "", fmt.Errorf("unsupported server URL scheme")
+	}
 }
 
 func opsJSONSnippet(v any) (string, error) {

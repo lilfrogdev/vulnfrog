@@ -96,6 +96,7 @@ type testHub struct {
 	acceptedInvite AcceptInviteResponse
 	moveHost       MoveHostResponse
 
+	authMeFail           bool
 	failPaths            map[string]bool
 	overviewUnauthorized int
 }
@@ -608,10 +609,26 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(h.overview)
 	case path == "/api/v1/auth/me":
+		h.mu.Lock()
+		authMeFail := h.authMeFail
+		h.mu.Unlock()
+		if authMeFail {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"auth unavailable"}`))
+			return
+		}
+		workspaceID := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+		if workspaceID == "Pairing Team" {
+			workspaceID = "ws_pairing_team"
+		}
+		if workspaceID == "" {
+			workspaceID = models.DefaultWorkspaceID
+		}
 		writeJSON(map[string]any{
 			"principal": map[string]any{
 				"kind": "api_key", "id": "key_1", "user_id": "usr_1", "email": "admin@example.com",
-				"name": "Admin", "workspace_id": models.DefaultWorkspaceID, "role": "owner",
+				"name": "Admin", "workspace_id": workspaceID, "role": "owner",
 				"permissions": []string{"hosts:read", "hosts:write"}, "all_workspaces": false,
 			},
 		})
@@ -4173,16 +4190,22 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	h := newCLI(t)
 	base := []string{"--url", hub.url(), "--key", "test-key"}
 
+	httpCurl := "curl -fsSL --proto '=http,https' --proto-redir '=https' '" + hub.url() + "/install.sh'"
 	code, out, _ := h.run(append([]string{"enroll", "command", "--enable-logs", "--enable-ebpf",
 		"--canary-path", "/etc/a b", "--fim-path", "/etc/passwd", "--tag", "env=prod", "--tag", "edge"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "curl -fsSL '"+hub.url()+"/install.sh' | sudo sh -s -- --pair")
+	requireContains(t, out, httpCurl+" | sudo sh -s -- --pair --workspace 'ws_default'")
 	requireContains(t, out, "--enable-logs")
 	requireContains(t, out, "--enable-ebpf")
 	requireContains(t, out, "--canary-path '/etc/a b'")
 	requireContains(t, out, "--fim-path '/etc/passwd'")
 	requireContains(t, out, "--tag 'edge' --tag 'env=prod'")
 	requireNotContains(t, out, "VULNFROG_ENROLL_TOKEN")
+
+	code, out, _ = h.run(append([]string{"enroll", "command", "--workspace", "ws_team"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, httpCurl)
+	requireContains(t, out, "sudo sh -s -- --pair --workspace 'ws_team'")
 	if got := len(hub.requestsFor("/api/v1/enrollment-tokens")); got != 0 {
 		t.Fatalf("enroll command minted %d tokens, want 0", got)
 	}
@@ -4198,14 +4221,14 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	// Regression: --token must never emit --pair, with or without extra flags.
 	code, out, _ = h.run(append([]string{"enroll", "command", "--token"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh\n")
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh\n")
 	requireNotContains(t, out, "--pair")
 	requireNotContains(t, out, "-s --")
 
 	code, out, _ = h.run(append([]string{"enroll", "command", "--token", "--label", "edge", "--ttl", "1h",
 		"--tag", "env=prod"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && curl -fsSL '"+hub.url()+"/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --tag 'env=prod'")
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --tag 'env=prod'")
 	requireNotContains(t, out, "--pair")
 	var tokenBody struct {
 		Label      string `json:"label"`
@@ -4228,6 +4251,124 @@ func TestEnrollCommandGeneration(t *testing.T) {
 			t.Errorf("%v exit code = %d, want 2", tc, code)
 		}
 	}
+}
+
+func TestEnrollCommandOriginOverrideDropsSavedCredentials(t *testing.T) {
+	hubA := newTestHub(t)
+	hubB := newTestHub(t)
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: hubA.url(), APIKey: "hub-a-secret", Workspace: "ws_hub_a"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	code, out, errOut := h.run("enroll", "command", "--url", hubB.url())
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+	requireContains(t, out, "curl -fsSL --proto '=http,https' --proto-redir '=https' '"+hubB.url()+"/install.sh'")
+	requireNotContains(t, out, "ws_hub_a")
+
+	if n := len(hubA.requestsFor("/api/v1/auth/me")); n != 0 {
+		t.Fatalf("hubA received %d auth/me requests, want 0", n)
+	}
+	hubB.mu.Lock()
+	authMeCount := 0
+	for _, req := range hubB.requests {
+		if req.Path == "/api/v1/auth/me" {
+			authMeCount++
+		}
+		if req.Auth != "" {
+			hubB.mu.Unlock()
+			t.Fatalf("hubB received Authorization header %q on %s %s", req.Auth, req.Method, req.Path)
+		}
+	}
+	hubB.mu.Unlock()
+	if authMeCount != 0 {
+		t.Fatalf("hubB received %d auth/me requests, want 0", authMeCount)
+	}
+
+	// Cross-origin redirect from hubA must never forward Authorization to hubB.
+	redirectHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hubB.url()+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(redirectHub.Close)
+	code, _, errOut = h.run("enroll", "command", "--url", redirectHub.URL, "--key", "redirect-secret")
+	if code == 0 {
+		t.Fatal("enroll command followed cross-origin redirect")
+	}
+	requireContains(t, errOut, "cross-origin redirect")
+	hubB.mu.Lock()
+	defer hubB.mu.Unlock()
+	for _, req := range hubB.requests {
+		if req.Auth != "" {
+			t.Fatalf("hubB received Authorization header %q after cross-origin redirect", req.Auth)
+		}
+	}
+}
+
+func TestEnrollCommandWorkspaceResolution(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+
+	code, out, _ := h.run("enroll", "command", "--workspace", "Pairing Team", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 0)
+	requireContains(t, out, "sudo sh -s -- --pair --workspace 'ws_pairing_team'")
+	meReqs := hub.requestsFor("/api/v1/auth/me")
+	if len(meReqs) != 1 || meReqs[0].Workspace != "Pairing Team" {
+		t.Fatalf("auth/me requests = %+v", meReqs)
+	}
+
+	hub.mu.Lock()
+	hub.authMeFail = true
+	hub.mu.Unlock()
+	code, _, errOut := h.run("enroll", "command", "--url", hub.url(), "--key", "test-key")
+	if code == 0 {
+		t.Fatal("enroll command succeeded when auth/me failed")
+	}
+	requireContains(t, errOut, "resolve workspace")
+}
+
+func TestEnrollCommandTokenModeSkipsWorkspaceValidation(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+
+	code, out, _ := h.run("enroll", "command", "--token", "--workspace", "Pairing Team", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 0)
+	requireContains(t, out, "VULNFROG_ENROLL_TOKEN=")
+	requireNotContains(t, out, "--pair")
+	requireNotContains(t, out, "--workspace")
+	if n := len(hub.requestsFor("/api/v1/auth/me")); n != 0 {
+		t.Fatalf("token mode called auth/me %d times, want 0", n)
+	}
+}
+
+func TestEnrollCommandRejectsRemotePlaintextHTTP(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+
+	code, _, errOut := h.run("enroll", "command", "--url", "http://remote.example.com", "--key", "test-key")
+	if code == 0 {
+		t.Fatal("enroll command accepted remote plaintext HTTP server URL")
+	}
+	requireContains(t, errOut, "plaintext HTTP")
+
+	code, _, errOut = h.run("enroll", "create", "--url", "http://remote.example.com", "--key", "test-key", "--json")
+	if code == 0 {
+		t.Fatal("enroll create accepted remote plaintext HTTP server URL")
+	}
+	requireContains(t, errOut, "plaintext HTTP")
+
+	code, out, _ := h.run("enroll", "command", "--url", "https://hub.example.com")
+	requireCode(t, code, 0)
+	requireContains(t, out, "curl -fsSL --proto '=https' --proto-redir '=https' 'https://hub.example.com/install.sh'")
+
+	code, out, _ = h.run("enroll", "command", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 0)
+	requireContains(t, out, "curl -fsSL --proto '=http,https' --proto-redir '=https' '"+hub.url()+"/install.sh'")
+
+	code, _, _ = h.run("enroll", "command", "--url", "https://hub.example.com", "--workspace", "bad ws")
+	requireCode(t, code, 2)
 }
 
 func TestMCPConfigWriteJSONClients(t *testing.T) {
@@ -4907,9 +5048,34 @@ func TestNewHubClientConfiguresPQCTLS(t *testing.T) {
 		t.Fatalf("curve preferences %v contain no ML-KEM hybrid", transport.TLSClientConfig.CurvePreferences)
 	}
 
-	custom := &http.Client{}
-	if got := newHubClient("https://hub.example", "key", custom); got.httpClient != custom {
-		t.Fatal("newHubClient replaced a caller-supplied client")
+	customTransport := &http.Transport{}
+	prevCalled := false
+	custom := &http.Client{
+		Timeout:   7 * time.Second,
+		Transport: customTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			prevCalled = true
+			return nil
+		},
+	}
+	got := newHubClient("https://hub.example", "key", custom)
+	if got.httpClient == custom {
+		t.Fatal("newHubClient mutated caller-supplied client instead of cloning")
+	}
+	if got.httpClient.Timeout != custom.Timeout || got.httpClient.Transport != customTransport {
+		t.Fatal("newHubClient did not preserve caller-supplied client settings")
+	}
+	sameReq, _ := http.NewRequest(http.MethodGet, "https://hub.example/next", nil)
+	if err := got.httpClient.CheckRedirect(sameReq, nil); err != nil || !prevCalled {
+		t.Fatalf("same-origin redirect err=%v prevCalled=%v, want nil/true", err, prevCalled)
+	}
+	prevCalled = false
+	crossReq, _ := http.NewRequest(http.MethodGet, "https://evil.example/next", nil)
+	if err := got.httpClient.CheckRedirect(crossReq, nil); err == nil || prevCalled {
+		t.Fatalf("cross-origin redirect err=%v prevCalled=%v, want error/false", err, prevCalled)
+	}
+	if err := custom.CheckRedirect(crossReq, nil); err != nil || !prevCalled {
+		t.Fatalf("original client CheckRedirect mutated: err=%v prevCalled=%v", err, prevCalled)
 	}
 }
 

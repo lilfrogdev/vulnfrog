@@ -275,6 +275,7 @@ func validateServerURL(raw string) error {
 }
 
 func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
+	normalized := normalizeServerURL(baseURL)
 	if httpClient == nil {
 		transport := &http.Transport{}
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -282,9 +283,25 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 		}
 		transport.TLSClientConfig = netutil.ClientTLSConfig()
 		httpClient = &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	} else {
+		cloned := *httpClient
+		httpClient = &cloned
+	}
+	prevCheck := httpClient.CheckRedirect
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if normalized != "" && !sameServerOrigin(normalized, req.URL.String()) {
+			return fmt.Errorf("refusing cross-origin redirect to %s", redactURLCredentials(req.URL.String()))
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
 	return &hubClient{
-		baseURL:    normalizeServerURL(baseURL),
+		baseURL:    normalized,
 		apiKey:     strings.TrimSpace(apiKey),
 		httpClient: httpClient,
 	}

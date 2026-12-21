@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -398,30 +399,30 @@ func TestHostPairingLifecycle(t *testing.T) {
 		t.Fatalf("create older pairing: %v", err)
 	}
 
-	pending, err := s.ListHostPairings(ctx, models.PairingStatusPending, 0)
+	pending, err := s.ListHostPairings(ctx, models.DefaultWorkspaceID, models.PairingStatusPending, base, 0)
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("pending pairings = %+v, %v", pending, err)
 	}
 	if pending[0].PairingCode != "ABCD-1234" {
 		t.Fatalf("pending order = %+v, want newest first", pending)
 	}
-	limited, err := s.ListHostPairings(ctx, "", 1)
+	limited, err := s.ListHostPairings(ctx, models.DefaultWorkspaceID, "", base, 1)
 	if err != nil || len(limited) != 1 || limited[0].PairingCode != "ABCD-1234" {
 		t.Fatalf("limited pairings = %+v, %v", limited, err)
 	}
-	approvedList, err := s.ListHostPairings(ctx, models.PairingStatusApproved, 0)
+	approvedList, err := s.ListHostPairings(ctx, models.DefaultWorkspaceID, models.PairingStatusApproved, base, 0)
 	if err != nil || approvedList == nil || len(approvedList) != 0 {
 		t.Fatalf("approved pairings = %+v, %v", approvedList, err)
 	}
 
-	approved, err := s.ApproveHostPairing(ctx, "abcd-1234", "ws_approved", "usr_admin", base.Add(time.Minute))
+	approved, err := s.ApproveHostPairing(ctx, "abcd-1234", models.DefaultWorkspaceID, "usr_admin", base.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("approve pairing: %v", err)
 	}
-	if approved.Status != models.PairingStatusApproved || approved.WorkspaceID != "ws_approved" || approved.ApprovedBy != "usr_admin" {
+	if approved.Status != models.PairingStatusApproved || approved.WorkspaceID != models.DefaultWorkspaceID || approved.ApprovedBy != "usr_admin" {
 		t.Fatalf("approved pairing = %+v", approved)
 	}
-	if _, err := s.ApproveHostPairing(ctx, got.ID, "ws_approved", "usr_admin", base.Add(time.Minute)); !errors.Is(err, store.ErrConflict) {
+	if _, err := s.ApproveHostPairing(ctx, got.ID, models.DefaultWorkspaceID, "usr_admin", base.Add(time.Minute)); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("re-approve error = %v, want ErrConflict", err)
 	}
 
@@ -447,11 +448,11 @@ func TestHostPairingLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create rejected pairing: %v", err)
 	}
-	rejected, err := s.RejectHostPairing(ctx, "rej-0001", "usr_admin", base.Add(time.Minute))
+	rejected, err := s.RejectHostPairing(ctx, "rej-0001", models.DefaultWorkspaceID, "usr_admin", base.Add(time.Minute))
 	if err != nil || rejected.Status != models.PairingStatusRejected || rejected.ApprovedBy != "usr_admin" {
 		t.Fatalf("rejected pairing = %+v, %v", rejected, err)
 	}
-	if _, err := s.ApproveHostPairing(ctx, "REJ-0001", "ws_approved", "usr_admin", base.Add(2*time.Minute)); !errors.Is(err, store.ErrConflict) {
+	if _, err := s.ApproveHostPairing(ctx, "REJ-0001", models.DefaultWorkspaceID, "usr_admin", base.Add(2*time.Minute)); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("approve rejected pairing error = %v, want ErrConflict", err)
 	}
 	if _, err := s.ConsumeHostPairing(ctx, rejected.ID, "secret-rej", "host_2", base.Add(2*time.Minute)); !errors.Is(err, store.ErrConflict) {
@@ -463,7 +464,7 @@ func TestHostPairingLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create expired pairing: %v", err)
 	}
-	if _, err := s.ApproveHostPairing(ctx, "EXP-0001", "ws_approved", "usr_admin", base); !errors.Is(err, store.ErrConflict) {
+	if _, err := s.ApproveHostPairing(ctx, "EXP-0001", models.DefaultWorkspaceID, "usr_admin", base); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("approve expired pairing error = %v, want ErrConflict", err)
 	}
 
@@ -472,7 +473,7 @@ func TestHostPairingLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create soon-expired pairing: %v", err)
 	}
-	expPairing, err := s.ApproveHostPairing(ctx, "EXP-0002", "ws_approved", "usr_admin", base)
+	expPairing, err := s.ApproveHostPairing(ctx, "EXP-0002", models.DefaultWorkspaceID, "usr_admin", base)
 	if err != nil {
 		t.Fatalf("approve soon-expired pairing: %v", err)
 	}
@@ -659,6 +660,36 @@ func TestWakeupEventsQueries(t *testing.T) {
 	}
 }
 
+func TestLegacyUnboundPairingRequiresMatchingWorkspace(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.CreateHostPairing(ctx, models.HostPairing{
+		ID: "pair_unbound", PairingCode: "UNBN-0001", SecretHash: "secret-unbound",
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("create unbound pairing: %v", err)
+	}
+
+	const missingWS = "ws_nonexistent"
+	if pending, err := s.ListHostPairings(ctx, missingWS, models.PairingStatusPending, now, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("ListHostPairings(%q, pending) = %+v, %v, want empty", missingWS, pending, err)
+	}
+	if all, err := s.ListHostPairings(ctx, missingWS, "", now, 10); err != nil || len(all) != 0 {
+		t.Fatalf("ListHostPairings(%q, all) = %+v, %v, want empty", missingWS, all, err)
+	}
+	if _, err := s.ApproveHostPairing(ctx, "pair_unbound", missingWS, "admin", now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ApproveHostPairing(%q) error = %v, want ErrNotFound", missingWS, err)
+	}
+	if _, err := s.RejectHostPairing(ctx, "pair_unbound", missingWS, "admin", now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("RejectHostPairing(%q) error = %v, want ErrNotFound", missingWS, err)
+	}
+	stored, err := s.GetHostPairing(ctx, "pair_unbound")
+	if err != nil || stored.Status != models.PairingStatusPending || stored.WorkspaceID != "" {
+		t.Fatalf("unbound pairing after denied transitions = %+v, %v", stored, err)
+	}
+}
+
 func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -675,8 +706,8 @@ func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
 		t.Fatalf("create bound pairing: %v", err)
 	}
 
-	if _, err := s.ApproveHostPairing(ctx, "pair_bound", models.DefaultWorkspaceID, "usr_admin", now); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("cross-workspace approval error = %v, want ErrConflict", err)
+	if _, err := s.ApproveHostPairing(ctx, "pair_bound", models.DefaultWorkspaceID, "usr_admin", now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-workspace approval error = %v, want ErrNotFound", err)
 	}
 	pending, err := s.GetHostPairing(ctx, "pair_bound")
 	if err != nil || pending.Status != models.PairingStatusPending || pending.WorkspaceID != boundWS {
@@ -689,6 +720,161 @@ func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
 	}
 	if approved.Status != models.PairingStatusApproved || approved.WorkspaceID != boundWS {
 		t.Fatalf("approved pairing = %+v", approved)
+	}
+}
+
+func TestHostPairingWorkspaceIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: "ws_a", Name: "A"}); err != nil {
+		t.Fatalf("ensure ws_a: %v", err)
+	}
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: "ws_b", Name: "B"}); err != nil {
+		t.Fatalf("ensure ws_b: %v", err)
+	}
+	pairings := []models.HostPairing{
+		{ID: "pair_a_pending", PairingCode: "AAAA-0001", SecretHash: "s-a-p", WorkspaceID: "ws_a", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-5 * time.Minute)},
+		{ID: "pair_a_approved", PairingCode: "AAAA-0002", SecretHash: "s-a-a", Status: models.PairingStatusApproved, WorkspaceID: "ws_a", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-6 * time.Minute)},
+		{ID: "pair_b_pending", PairingCode: "BBBB-0001", SecretHash: "s-b-p", WorkspaceID: "ws_b", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute)},
+		{ID: "pair_b_approved", PairingCode: "BBBB-0002", SecretHash: "s-b-a", Status: models.PairingStatusApproved, WorkspaceID: "ws_b", ExpiresAt: now.Add(time.Hour), CreatedAt: now},
+		{ID: "pair_unbound", PairingCode: "UNBD-0001", SecretHash: "s-u", ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(time.Minute)},
+	}
+	for _, p := range pairings {
+		if err := s.CreateHostPairing(ctx, p); err != nil {
+			t.Fatalf("create pairing %s: %v", p.ID, err)
+		}
+	}
+	ids := func(list []models.HostPairing) map[string]bool {
+		out := map[string]bool{}
+		for _, p := range list {
+			out[p.ID] = true
+		}
+		return out
+	}
+
+	if _, err := s.ListHostPairings(ctx, "  ", "", now, 0); err == nil {
+		t.Fatal("ListHostPairings accepted empty workspace")
+	}
+	pendingA, err := s.ListHostPairings(ctx, "ws_a", models.PairingStatusPending, now, 10)
+	if err != nil {
+		t.Fatalf("list ws_a pending: %v", err)
+	}
+	if got := ids(pendingA); len(got) != 1 || !got["pair_a_pending"] {
+		t.Fatalf("ws_a pending = %+v", pendingA)
+	}
+	allA, err := s.ListHostPairings(ctx, "ws_a", "", now, 1)
+	if err != nil || len(allA) != 1 || allA[0].ID != "pair_a_pending" {
+		t.Fatalf("ws_a all limit 1 = %+v, %v (ws_b must not starve ws_a)", allA, err)
+	}
+	pendingB, err := s.ListHostPairings(ctx, "ws_b", models.PairingStatusPending, now, 10)
+	if err != nil || len(pendingB) != 1 || pendingB[0].ID != "pair_b_pending" {
+		t.Fatalf("ws_b pending = %+v, %v", pendingB, err)
+	}
+	approvedA, err := s.ListHostPairings(ctx, "ws_a", models.PairingStatusApproved, now, 10)
+	if err != nil || len(approvedA) != 1 || approvedA[0].ID != "pair_a_approved" {
+		t.Fatalf("ws_a approved = %+v, %v", approvedA, err)
+	}
+	approvedB, err := s.ListHostPairings(ctx, "ws_b", models.PairingStatusApproved, now, 10)
+	if err != nil || len(approvedB) != 1 || approvedB[0].ID != "pair_b_approved" {
+		t.Fatalf("ws_b approved = %+v, %v", approvedB, err)
+	}
+
+	crossCases := []struct {
+		label string
+		run   func() error
+		want  error
+	}{
+		{"approve unbound in ws_a", func() error {
+			_, err := s.ApproveHostPairing(ctx, "pair_unbound", "ws_a", "admin", now)
+			return err
+		}, store.ErrNotFound},
+		{"reject unbound in ws_a", func() error {
+			_, err := s.RejectHostPairing(ctx, "pair_unbound", "ws_a", "admin", now)
+			return err
+		}, store.ErrNotFound},
+		{"approve ws_b pairing in ws_a", func() error {
+			_, err := s.ApproveHostPairing(ctx, "pair_b_pending", "ws_a", "admin", now)
+			return err
+		}, store.ErrNotFound},
+		{"reject ws_b pairing in ws_a", func() error {
+			_, err := s.RejectHostPairing(ctx, "pair_b_pending", "ws_a", "admin", now)
+			return err
+		}, store.ErrNotFound},
+		{"approve ws_a pairing in ws_b", func() error {
+			_, err := s.ApproveHostPairing(ctx, "pair_a_pending", "ws_b", "admin", now)
+			return err
+		}, store.ErrNotFound},
+		{"reject ws_a pairing in ws_b", func() error {
+			_, err := s.RejectHostPairing(ctx, "pair_a_pending", "ws_b", "admin", now)
+			return err
+		}, store.ErrNotFound},
+	}
+	for _, tc := range crossCases {
+		if err := tc.run(); !errors.Is(err, tc.want) {
+			t.Errorf("%s error = %v, want %v", tc.label, err, tc.want)
+		}
+	}
+	if _, err := s.ApproveHostPairing(ctx, "pair_unbound", " ", "admin", now); err == nil {
+		t.Error("approve with empty workspace error = nil, want error")
+	}
+	if _, err := s.RejectHostPairing(ctx, "pair_unbound", "", "admin", now); err == nil {
+		t.Error("reject with empty workspace error = nil, want error")
+	}
+	unbound, err := s.GetHostPairing(ctx, "pair_unbound")
+	if err != nil || unbound.Status != models.PairingStatusPending || unbound.WorkspaceID != "" {
+		t.Fatalf("unbound pairing after cross-workspace attempts = %+v, %v", unbound, err)
+	}
+	boundB, err := s.GetHostPairing(ctx, "pair_b_pending")
+	if err != nil || boundB.Status != models.PairingStatusPending || boundB.WorkspaceID != "ws_b" {
+		t.Fatalf("ws_b pairing after cross-workspace attempts = %+v, %v", boundB, err)
+	}
+
+	rejected, err := s.RejectHostPairing(ctx, "pair_a_pending", "ws_a", "admin", now)
+	if err != nil || rejected.Status != models.PairingStatusRejected || rejected.WorkspaceID != "ws_a" {
+		t.Fatalf("reject ws_a pairing = %+v, %v", rejected, err)
+	}
+}
+
+func TestApproveHostPairingConcurrentRace(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC()
+	if err := s.CreateHostPairing(ctx, models.HostPairing{
+		ID: "pair_race", PairingCode: "RACE-0001", SecretHash: "secret-race", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create pairing: %v", err)
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	successes := 0
+	conflicts := 0
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.ApproveHostPairing(ctx, "RACE-0001", models.DefaultWorkspaceID, "admin", now)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				successes++
+			case errors.Is(err, store.ErrConflict):
+				conflicts++
+			default:
+				t.Errorf("unexpected approval error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if successes != 1 || conflicts != workers-1 {
+		t.Fatalf("race results: successes=%d conflicts=%d, want 1/%d", successes, conflicts, workers-1)
+	}
+	stored, err := s.GetHostPairing(ctx, "pair_race")
+	if err != nil || stored.Status != models.PairingStatusApproved || stored.WorkspaceID != models.DefaultWorkspaceID {
+		t.Fatalf("stored pairing after race = %+v, %v", stored, err)
 	}
 }
 

@@ -138,6 +138,7 @@ type PairStartRequest struct {
 	IPs           []string          `json:"ips"`
 	AgentVersion  string            `json:"agent_version"`
 	Tags          map[string]string `json:"tags,omitempty"`
+	WorkspaceID   string            `json:"workspace_id,omitempty"`
 }
 
 type PairStartResponse struct {

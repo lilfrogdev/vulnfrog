@@ -358,9 +358,9 @@ type Store interface {
 	// Host Pairings
 	CreateHostPairing(ctx context.Context, pairing models.HostPairing) error
 	GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error)
-	ListHostPairings(ctx context.Context, status models.PairingStatus, limit int) ([]models.HostPairing, error)
+	ListHostPairings(ctx context.Context, workspaceID string, status models.PairingStatus, now time.Time, limit int) ([]models.HostPairing, error)
 	ApproveHostPairing(ctx context.Context, idOrCode, workspaceID, approvedBy string, now time.Time) (*models.HostPairing, error)
-	RejectHostPairing(ctx context.Context, idOrCode, rejectedBy string, now time.Time) (*models.HostPairing, error)
+	RejectHostPairing(ctx context.Context, idOrCode, workspaceID, rejectedBy string, now time.Time) (*models.HostPairing, error)
 	ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error)
 	PruneExpiredHostPairings(ctx context.Context, now time.Time) error
 

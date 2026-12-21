@@ -68,6 +68,19 @@ reject_unsafe() {
 	fi
 }
 
+has_unsafe_url_chars() {
+	_value="$1"
+	case "$_value" in
+	*' '* | *'	'*)
+		return 0
+		;;
+	esac
+	if [ "$(printf '%s' "$_value" | LC_ALL=C tr -d '[:print:]' | LC_ALL=C wc -c | LC_ALL=C tr -d '[:space:]')" != "0" ]; then
+		return 0
+	fi
+	return 1
+}
+
 lower() {
 	printf '%s' "$1" | tr 'A-F' 'a-f'
 }
@@ -108,12 +121,181 @@ detect_downloader() {
 	fi
 }
 
+wget_supports_https_only() {
+	_help="$(wget --help 2>&1 || true)"
+	case "$_help" in
+	*--https-only*) ;;
+	*) return 1 ;;
+	esac
+	case "$_help" in
+	*--max-redirect*) return 0 ;;
+	esac
+	return 1
+}
+
+normalize_url_path() {
+	printf '%s' "$1" | awk '
+	function normalize(path,    n, i, parts, out_n, out, seg, res, leading) {
+		leading = (substr(path, 1, 1) == "/")
+		n = split(path, parts, "/")
+		out_n = 0
+		for (i = 1; i <= n; i++) {
+			seg = parts[i]
+			if (i == 1 && seg == "" && leading) continue
+			if (seg == ".") {
+				if (i == n) out[++out_n] = ""
+				continue
+			}
+			if (seg == "..") {
+				if (out_n > 0) out_n--
+				if (i == n) out[++out_n] = ""
+				continue
+			}
+			out[++out_n] = seg
+		}
+		res = ""
+		for (i = 1; i <= out_n; i++) {
+			if (i > 1) res = res "/"
+			res = res out[i]
+		}
+		if (leading) res = "/" res
+		if (res == "") res = leading ? "/" : "."
+		return res
+	}
+	{
+		s = $0
+		f = ""
+		fi = index(s, "#")
+		if (fi > 0) {
+			f = substr(s, fi)
+			s = substr(s, 1, fi - 1)
+		}
+		q = ""
+		qi = index(s, "?")
+		if (qi > 0) {
+			q = substr(s, qi)
+			s = substr(s, 1, qi - 1)
+		}
+		print normalize(s) q f
+	}'
+}
+
+wget_https_download() {
+	_orig_url="$1"
+	_wget_url="$1"
+	_wget_dest="$2"
+	_hops=0
+	while [ "$_hops" -le 10 ]; do
+		_cur_scheme=https
+		case "$_wget_url" in
+		http://*) _cur_scheme=http ;;
+		esac
+		_hdr="${TMP_DIR}/wget-headers.$$"
+		if [ "$_cur_scheme" = "https" ]; then
+			if wget -q --https-only --max-redirect=0 -S -O "$_wget_dest" -- "$_wget_url" 2>"$_hdr"; then
+				rm -f "$_hdr"
+				return 0
+			fi
+		else
+			if wget -q --max-redirect=0 -S -O "$_wget_dest" -- "$_wget_url" 2>"$_hdr"; then
+				rm -f "$_hdr"
+				return 0
+			fi
+		fi
+		_status="$(awk 'tolower($1) ~ /^http\// { code=$2 } END { print code }' "$_hdr" | tr -d '\r')"
+		_loc="$(awk '
+			tolower($0) ~ /^[[:space:]]*location:/ {
+				line=$0
+				sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line)
+				sub(/\r$/, "", line)
+				print line
+				exit
+			}' "$_hdr")"
+		rm -f "$_hdr"
+		case "$_status" in
+		301|302|303|307|308) ;;
+		*) return 1 ;;
+		esac
+		[ -n "$_loc" ] || return 1
+		if has_unsafe_url_chars "$_loc"; then
+			die "refusing unsafe redirect target: $_loc"
+		fi
+		_cur_nofrag=${_wget_url%%#*}
+		_cur_noquery=${_cur_nofrag%%\?*}
+		_cur_rest=${_cur_noquery#*://}
+		_cur_auth=${_cur_rest%%/*}
+		_cur_origin="${_cur_scheme}://${_cur_auth}"
+		if [ "$_cur_noquery" = "$_cur_origin" ]; then
+			_cur_dir=$_cur_origin
+		else
+			_cur_dir=${_cur_noquery%/*}
+		fi
+		case "$_loc" in
+		https://?*)
+			_next="$_loc"
+			;;
+		http://?*)
+			die "refusing protocol-downgrading redirect to $_loc"
+			;;
+		//?*)
+			_next="${_cur_scheme}:${_loc}"
+			;;
+		/*)
+			_next="${_cur_origin}${_loc}"
+			;;
+		\?*)
+			_next="${_cur_noquery}${_loc}"
+			;;
+		\#*)
+			die "refusing fragment-only redirect target: $_loc"
+			;;
+		*)
+			_loc_prefix=${_loc%%/*}
+			_loc_prefix=${_loc_prefix%%\?*}
+			_loc_prefix=${_loc_prefix%%#*}
+			case "$_loc_prefix" in
+			*:*) die "refusing redirect to unsupported scheme: $_loc" ;;
+			esac
+			_next="${_cur_dir}/${_loc}"
+			;;
+		esac
+		_next_scheme=${_next%%://*}
+		_next_rest=${_next#*://}
+		_next_auth=${_next_rest%%/*}
+		_next_auth=${_next_auth%%\?*}
+		_next_auth=${_next_auth%%\#*}
+		_next_tail=${_next_rest#"$_next_auth"}
+		case "$_next_tail" in
+		/*)
+			_next_norm="$(normalize_url_path "$_next_tail")"
+			_next="${_next_scheme}://${_next_auth}${_next_norm}"
+			;;
+		esac
+		_hops=$((_hops + 1))
+		[ "$_hops" -le 10 ] || die "too many redirects while downloading $_orig_url"
+		_wget_url="$_next"
+	done
+	return 1
+}
+
 fetch() {
 	_url="$1"
 	_dest="$2"
+	case "$_url" in
+	https://*) ;;
+	*) die "refusing non-https download URL: $_url" ;;
+	esac
+	if has_unsafe_url_chars "$_url"; then
+		die "download URL contains unsafe characters"
+	fi
 	case "${DOWNLOADER:-}" in
-	curl) curl -fsSL -o "$_dest" "$_url" ;;
-	wget) wget -qO "$_dest" "$_url" ;;
+	curl) curl -fsSL --proto '=https' --proto-redir '=https' -o "$_dest" -- "$_url" || die "unable to download $_url" ;;
+	wget)
+		if ! wget_supports_https_only; then
+			die "installed wget cannot prevent HTTPS-to-HTTP redirect downgrades (missing --https-only/--max-redirect); install curl or GNU wget"
+		fi
+		wget_https_download "$_url" "$_dest" || die "unable to download $_url"
+		;;
 	*) die "neither curl nor wget is available" ;;
 	esac
 }

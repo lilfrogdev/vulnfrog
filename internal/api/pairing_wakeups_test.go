@@ -177,7 +177,7 @@ func TestHostPairingEndToEnd(t *testing.T) {
 	env.setupAdmin()
 	wsID := env.createWorkspace(t, "Pairing Team", "pairing-team")
 
-	start := startPairing(t, env, "pair-host")
+	start := startPairingWithWorkspace(t, env, "pair-host", wsID)
 
 	var pending pairPollResponse
 	resp := pollPairing(t, env, start.PairingID, start.PollSecret, &pending)
@@ -189,7 +189,7 @@ func TestHostPairingEndToEnd(t *testing.T) {
 	var list struct {
 		Pairings []models.HostPairing `json:"pairings"`
 	}
-	resp = env.request(http.MethodGet, "/api/v1/pairings", nil, "", &list)
+	resp = env.wsRequest(env.client, http.MethodGet, "/api/v1/pairings", nil, "", wsID, &list)
 	requireStatus(t, resp, http.StatusOK)
 	found := false
 	for _, p := range list.Pairings {
@@ -293,7 +293,7 @@ func TestPairingAuthorization(t *testing.T) {
 	otherAdmin, _ := env.createWorkspaceUser(t, wsB, "pair-admin@example.com", "admin", "supersecret")
 	viewer, _ := env.createWorkspaceUser(t, wsB, "pair-viewer@example.com", "viewer", "supersecret")
 
-	start := startPairing(t, env, "cross-host")
+	start := startPairingWithWorkspace(t, env, "cross-host", wsB)
 
 	// Cross-workspace approval is rejected for a principal that is not a member of the target workspace.
 	resp := env.wsRequest(otherAdmin, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/approve", map[string]any{
@@ -326,13 +326,13 @@ func TestPairingListIsolatesFinishedPairingsByWorkspace(t *testing.T) {
 	adminA, _ := env.createWorkspaceUser(t, wsA, "pair-iso-a@example.com", "admin", "supersecret")
 	adminB, _ := env.createWorkspaceUser(t, wsB, "pair-iso-b@example.com", "admin", "supersecret")
 
-	startA := startPairing(t, env, "iso-host-a")
+	startA := startPairingWithWorkspace(t, env, "iso-host-a", wsA)
 	resp := env.wsRequest(adminA, http.MethodPost, "/api/v1/pairings/"+startA.PairingCode+"/approve", map[string]any{
 		"workspace_id": wsA,
 	}, "", wsA, nil)
 	requireStatus(t, resp, http.StatusOK)
 
-	startB := startPairing(t, env, "iso-host-b")
+	startB := startPairingWithWorkspace(t, env, "iso-host-b", wsB)
 	resp = env.wsRequest(adminB, http.MethodPost, "/api/v1/pairings/"+startB.PairingCode+"/approve", map[string]any{
 		"workspace_id": wsB,
 	}, "", wsB, nil)
@@ -354,6 +354,217 @@ func TestPairingListIsolatesFinishedPairingsByWorkspace(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if len(listedB.Pairings) != 1 || listedB.Pairings[0].ID != startB.PairingID || listedB.Pairings[0].WorkspaceID != wsB {
 		t.Fatalf("workspace B pairings = %+v", listedB.Pairings)
+	}
+}
+
+func TestPairStartWorkspaceValidation(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+
+	for _, ws := range []string{"bad workspace", "bad\nworkspace", strings.Repeat("w", 129), "ws_missing"} {
+		resp, raw := env.rawRequest(http.MethodPost, "/api/v1/agents/pair/start", map[string]any{
+			"hostname":     "h",
+			"workspace_id": ws,
+		}, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("workspace %q status = %d, want 400", ws, resp.StatusCode)
+		}
+		var out map[string]string
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode error body: %v: %s", err, raw)
+		}
+		if out["error"] != "invalid workspace" {
+			t.Fatalf("workspace %q error = %q, want invalid workspace", ws, out["error"])
+		}
+	}
+}
+
+func TestPairStartAutoBindsSingleWorkspace(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+
+	start := startPairing(t, env, "auto-host")
+	paired, err := env.store.GetHostPairing(t.Context(), start.PairingID)
+	if err != nil {
+		t.Fatalf("load auto-bound pairing: %v", err)
+	}
+	if paired.WorkspaceID != models.DefaultWorkspaceID {
+		t.Fatalf("auto-bound workspace = %q, want %q", paired.WorkspaceID, models.DefaultWorkspaceID)
+	}
+
+	wsSecond := env.createWorkspace(t, "Second", "second")
+	resp, raw := env.rawRequest(http.MethodPost, "/api/v1/agents/pair/start", map[string]any{"hostname": "h"}, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("pair start without workspace in multi-workspace hub status = %d, want 400", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.Unmarshal(raw, &errBody); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if errBody["error"] != "invalid workspace" {
+		t.Fatalf("multi-workspace error = %q", errBody["error"])
+	}
+
+	adminSecond, _ := env.createWorkspaceUser(t, wsSecond, "second-admin@example.com", "admin", "supersecret")
+	for _, action := range []string{"approve", "reject"} {
+		var out map[string]string
+		resp = env.wsRequest(adminSecond, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/"+action, nil, "", wsSecond, &out)
+		requireStatus(t, resp, http.StatusNotFound)
+		if out["error"] != "pairing not found" {
+			t.Fatalf("second workspace %s error = %q", action, out["error"])
+		}
+	}
+
+	var rejected struct {
+		Pairing models.HostPairing `json:"pairing"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/reject", nil, "", &rejected)
+	requireStatus(t, resp, http.StatusOK)
+	if rejected.Pairing.WorkspaceID != models.DefaultWorkspaceID {
+		t.Fatalf("rejected pairing workspace = %q, want default", rejected.Pairing.WorkspaceID)
+	}
+}
+
+func TestPairingWorkspaceIsolationNoOracle(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Iso A", "iso-a")
+	wsB := env.createWorkspace(t, "Iso B", "iso-b")
+	adminA, _ := env.createWorkspaceUser(t, wsA, "iso-a@example.com", "admin", "supersecret")
+	adminB, _ := env.createWorkspaceUser(t, wsB, "iso-b@example.com", "admin", "supersecret")
+
+	now := time.Now().UTC()
+	seeded := []models.HostPairing{
+		{ID: "pair_unbound", PairingCode: "UNBD-0001", SecretHash: "s-unbound", Status: models.PairingStatusPending, ExpiresAt: now.Add(time.Hour), CreatedAt: now},
+		{ID: "pair_a_pending", PairingCode: "AAAA-0001", SecretHash: "s-a-pending", Status: models.PairingStatusPending, WorkspaceID: wsA, ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(time.Minute)},
+		{ID: "pair_a_expired", PairingCode: "AAAA-0002", SecretHash: "s-a-expired", Status: models.PairingStatusPending, WorkspaceID: wsA, ExpiresAt: now.Add(-time.Minute), CreatedAt: now.Add(-time.Minute)},
+		{ID: "pair_a_approved", PairingCode: "AAAA-0003", SecretHash: "s-a-approved", Status: models.PairingStatusApproved, WorkspaceID: wsA, ExpiresAt: now.Add(time.Hour), CreatedAt: now.Add(-2 * time.Minute)},
+	}
+	for _, p := range seeded {
+		if err := env.store.CreateHostPairing(t.Context(), p); err != nil {
+			t.Fatalf("seed pairing %s: %v", p.ID, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		label  string
+		client *http.Client
+		wsID   string
+		want   []string
+	}{
+		{"A pending", adminA, wsA, []string{"pair_a_pending"}},
+		{"B pending", adminB, wsB, nil},
+	} {
+		var list struct {
+			Pairings []models.HostPairing `json:"pairings"`
+		}
+		resp := env.wsRequest(tc.client, http.MethodGet, "/api/v1/pairings", nil, "", tc.wsID, &list)
+		requireStatus(t, resp, http.StatusOK)
+		if len(list.Pairings) != len(tc.want) {
+			t.Fatalf("%s pairings = %+v, want %v", tc.label, list.Pairings, tc.want)
+		}
+		for i, want := range tc.want {
+			if list.Pairings[i].ID != want {
+				t.Fatalf("%s pairing[%d] = %q, want %q", tc.label, i, list.Pairings[i].ID, want)
+			}
+		}
+	}
+	var allB struct {
+		Pairings []models.HostPairing `json:"pairings"`
+	}
+	resp := env.wsRequest(adminB, http.MethodGet, "/api/v1/pairings?status=all", nil, "", wsB, &allB)
+	requireStatus(t, resp, http.StatusOK)
+	if len(allB.Pairings) != 0 {
+		t.Fatalf("B all pairings = %+v, want none", allB.Pairings)
+	}
+
+	hiddenCodes := []string{"UNBD-0001", "AAAA-0001", "AAAA-0002", "AAAA-0003"}
+	for _, client := range []*http.Client{adminB} {
+		for _, code := range hiddenCodes {
+			for _, action := range []string{"approve", "reject"} {
+				var out map[string]string
+				resp := env.wsRequest(client, http.MethodPost, "/api/v1/pairings/"+code+"/"+action, nil, "", wsB, &out)
+				requireStatus(t, resp, http.StatusNotFound)
+				if out["error"] != "pairing not found" {
+					t.Fatalf("B %s %s error = %q, want pairing not found", action, code, out["error"])
+				}
+			}
+		}
+	}
+	for _, action := range []string{"approve", "reject"} {
+		var out map[string]string
+		resp := env.wsRequest(adminA, http.MethodPost, "/api/v1/pairings/UNBD-0001/"+action, nil, "", wsA, &out)
+		requireStatus(t, resp, http.StatusNotFound)
+		if out["error"] != "pairing not found" {
+			t.Fatalf("A %s unbound error = %q, want pairing not found", action, out["error"])
+		}
+	}
+
+	unbound, err := env.store.GetHostPairing(t.Context(), "pair_unbound")
+	if err != nil || unbound.Status != models.PairingStatusPending || unbound.WorkspaceID != "" {
+		t.Fatalf("unbound pairing changed = %+v, %v", unbound, err)
+	}
+	expired, err := env.store.GetHostPairing(t.Context(), "pair_a_expired")
+	if err != nil || expired.Status != models.PairingStatusPending {
+		t.Fatalf("expired pairing changed = %+v, %v", expired, err)
+	}
+	approved, err := env.store.GetHostPairing(t.Context(), "pair_a_approved")
+	if err != nil || approved.Status != models.PairingStatusApproved || approved.WorkspaceID != wsA {
+		t.Fatalf("approved pairing changed = %+v, %v", approved, err)
+	}
+}
+
+func TestConcurrentPairingApproveRace(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	start := startPairing(t, env, "race-host")
+
+	const workers = 6
+	statuses := make(chan int, workers)
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/pairings/"+start.PairingCode+"/approve", strings.NewReader(`{}`))
+			if err != nil {
+				statuses <- -1
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := env.client.Do(req)
+			if err != nil {
+				statuses <- -1
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	close(gate)
+	wg.Wait()
+	close(statuses)
+
+	ok, conflict := 0, 0
+	for status := range statuses {
+		switch status {
+		case http.StatusOK:
+			ok++
+		case http.StatusConflict:
+			conflict++
+		default:
+			t.Fatalf("unexpected approve status %d", status)
+		}
+	}
+	if ok != 1 || conflict != workers-1 {
+		t.Fatalf("approve race ok=%d conflict=%d, want 1/%d", ok, conflict, workers-1)
+	}
+	stored, err := env.store.GetHostPairing(t.Context(), start.PairingID)
+	if err != nil || stored.Status != models.PairingStatusApproved || stored.WorkspaceID != models.DefaultWorkspaceID {
+		t.Fatalf("stored pairing after race = %+v, %v", stored, err)
 	}
 }
 
