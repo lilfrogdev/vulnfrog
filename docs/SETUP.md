@@ -59,7 +59,7 @@ the server never opens a connection to a monitored host. See
 
 - **Server:** Linux, macOS, or any platform Go targets; a static `vulnfrog` binary,
   a writable data directory, and TLS termination at a reverse proxy.
-- **Build from source:** Go 1.26.2+ and optionally Docker. No Node.js or frontend
+- **Build from source:** Go 1.26.12+ and optionally Docker. No Node.js or frontend
   toolchain is required.
 - **Agent:** Linux with systemd for the shipped unit. Runtime detection needs a
   kernel with BTF and eBPF support.
@@ -156,7 +156,7 @@ make verify-reproducible        # or ./scripts/verify-reproducible.sh
 ```
 
 Reproducibility requires identical `SOURCE_DATE_EPOCH`, `BUILD_DATE`, `COMMIT`
-(12-char SHA), `VERSION`, pinned Go 1.26.2, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`,
+(12-char SHA), `VERSION`, pinned Go 1.26.12, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`,
 and `-trimpath -buildvcs=false`. `.deb`/`.rpm` archive metadata and container
 image layers are not claimed byte-for-byte identical.
 

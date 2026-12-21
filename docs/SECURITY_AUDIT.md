@@ -4,7 +4,7 @@
 **Audited release:** `v0.16.0` (`internal/version.Version`)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
-**Toolchain:** Go `1.26.2`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
+**Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
 **Scope:** Vulnfrog Server (`cmd/vulnfrog`), Vulnfrog Agent (`cmd/agent`),
 REST/MCP/OAuth, OIDC SSO, SQLite schema, alert and wakeup egress, collector and
 log-store boundaries, host-tag governance, CI gates, and release provenance.
@@ -952,7 +952,7 @@ document, and the multi-arch GHCR image (`ghcr.io/lilfrogdev/vulnfrog`,
 
 **Deterministic reproducible Go builds.** The pure-Go FIPS 140-3 binaries reproduce
 byte-for-byte across clean build directories under identical `SOURCE_DATE_EPOCH`,
-UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, pinned Go toolchain `1.26.2`,
+UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, pinned Go toolchain `1.26.12`,
 `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`.
 `scripts/verify-reproducible.sh` (`make verify-reproducible`) builds `vulnfrog` and
 `vulnfrog-agent` in two separate clean temporary directories with isolated Go build
