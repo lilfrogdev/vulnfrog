@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
-const oauthClientColumns = `client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at`
+const oauthClientColumns = `client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at, is_dynamic`
 
 const oauthAuthCodeColumns = `code_hash, client_id, user_id, workspace_id, redirect_uri, scope, permissions_json, code_challenge, code_challenge_method, expires_at, used_at, created_at`
 
@@ -29,9 +30,88 @@ func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuth
 		client.TokenEndpointAuthMethod = "none"
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
-		client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt))
+		`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at, is_dynamic) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt), boolInt(client.Dynamic))
 	return mapConflict(err)
+}
+
+const oauthDynamicClientStaleRetention = 24 * time.Hour
+
+func pruneStaleDynamicOAuthClientsTx(ctx context.Context, tx *sql.Tx, staleCutoff, now time.Time) (int64, error) {
+	nowStr := formatTime(now.UTC())
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM oauth_clients WHERE is_dynamic = 1 AND created_at < ?
+		 AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes ac WHERE ac.client_id = oauth_clients.client_id AND ac.used_at IS NULL AND ac.expires_at > ?)
+		 AND NOT EXISTS (SELECT 1 FROM oauth_device_codes dc WHERE dc.client_id = oauth_clients.client_id AND dc.status IN ('pending', 'approved') AND dc.expires_at > ?)
+		 AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oauth_clients.client_id AND t.revoked_at IS NULL AND (t.expires_at > ? OR (t.refresh_expires_at IS NOT NULL AND t.refresh_expires_at > ?)))`,
+		formatTime(staleCutoff.UTC()), nowStr, nowStr, nowStr, nowStr)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *SQLiteStore) PruneStaleDynamicOAuthClients(ctx context.Context, staleCutoff, now time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	n, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *SQLiteStore) RegisterDynamicOAuthClient(ctx context.Context, client models.OAuthClient, maxClients int, staleCutoff time.Time, now time.Time) error {
+	client.Dynamic = true
+	if client.CreatedAt.IsZero() {
+		client.CreatedAt = now.UTC()
+	}
+	if client.TokenEndpointAuthMethod == "" {
+		client.TokenEndpointAuthMethod = "none"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if maxClients > 0 {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxClients {
+			pruned, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now)
+			if err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxClients {
+				if pruned > 0 {
+					if err := tx.Commit(); err != nil {
+						return err
+					}
+				}
+				return store.ErrOAuthClientLimitReached
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at, is_dynamic) VALUES(?, ?, ?, ?, ?, ?, 1)`,
+		client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt)); err != nil {
+		return mapConflict(err)
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error) {
@@ -59,6 +139,27 @@ func (s *SQLiteStore) CreateOAuthAuthCode(ctx context.Context, code models.OAuth
 		code.CodeHash, code.ClientID, code.UserID, code.WorkspaceID, code.RedirectURI, code.Scope, encodeStrings(code.Permissions),
 		code.CodeChallenge, code.CodeChallengeMethod, formatTime(code.ExpiresAt), timePtrParam(code.UsedAt), formatTime(code.CreatedAt))
 	return mapConflict(err)
+}
+
+func (s *SQLiteStore) CreateOAuthAuthCodeIfPasswordHash(ctx context.Context, code models.OAuthAuthCode, expectedPasswordHash string) error {
+	if code.CreatedAt.IsZero() {
+		code.CreatedAt = time.Now().UTC()
+	}
+	if code.CodeChallengeMethod == "" {
+		code.CodeChallengeMethod = "S256"
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO oauth_auth_codes(code_hash, client_id, user_id, workspace_id, redirect_uri, scope, permissions_json, code_challenge, code_challenge_method, expires_at, used_at, created_at)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		 FROM users
+		 WHERE id = ? AND password_hash = ?`,
+		code.CodeHash, code.ClientID, code.UserID, code.WorkspaceID, code.RedirectURI, code.Scope, encodeStrings(code.Permissions),
+		code.CodeChallenge, code.CodeChallengeMethod, formatTime(code.ExpiresAt), timePtrParam(code.UsedAt), formatTime(code.CreatedAt),
+		code.UserID, expectedPasswordHash)
+	if err != nil {
+		return mapConflict(err)
+	}
+	return conflictIfUnchanged(res)
 }
 
 func (s *SQLiteStore) GetOAuthAuthCode(ctx context.Context, codeHash string) (*models.OAuthAuthCode, error) {
@@ -224,6 +325,62 @@ func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash
 		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
 	if err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &dc, nil
+}
+
+func (s *SQLiteStore) ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHash string, now time.Time, tok models.OAuthToken) (*models.OAuthDeviceCode, error) {
+	liveClock := now.IsZero()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if liveClock {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ? AND expires_at > ?`,
+		models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		var status, expiresAt string
+		err := tx.QueryRowContext(ctx,
+			`SELECT status, expires_at FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&status, &expiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !now.Before(parseTime(expiresAt)) {
+			return nil, store.ErrTokenExpired
+		}
+		return nil, store.ErrConflict
+	}
+
+	dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
+		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
+	if err != nil {
+		return nil, err
+	}
+	if liveClock && !time.Now().UTC().Before(dc.ExpiresAt) {
+		return nil, store.ErrTokenExpired
+	}
+	if err := insertOAuthToken(ctx, tx, tok); err != nil {
+		return nil, fmt.Errorf("insert oauth token: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -405,6 +562,9 @@ func (s *SQLiteStore) PruneExpiredOAuthArtifacts(ctx context.Context, now time.T
 		expiredBefore, expiredBefore); err != nil {
 		return err
 	}
+	if _, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, now.Add(-oauthDynamicClientStaleRetention), now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -419,15 +579,204 @@ func tokenOrNotFound(row *sql.Row) (*models.OAuthToken, error) {
 	return &tok, nil
 }
 
+func strictIntersect(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(b))
+	for _, p := range b {
+		allowed[p] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(a))
+	out := make([]string, 0, len(a))
+	for _, p := range a {
+		if _, ok := allowed[p]; !ok {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func permContains(list []string, target string) bool {
+	for _, candidate := range list {
+		if candidate == target {
+			return true
+		}
+	}
+	return false
+}
+
+func permCovers(have, need []string) bool {
+	for _, perm := range need {
+		if !permContains(have, perm) {
+			return false
+		}
+	}
+	return true
+}
+
+// MintWakeupOAuthTokenAtomic re-verifies wakeup delegation and inserts the token in one transaction.
+func (s *SQLiteStore) MintWakeupOAuthTokenAtomic(ctx context.Context, params store.WakeupTokenMintParams) error {
+	if params.WorkspaceID == "" || params.WakeupID == "" {
+		return fmt.Errorf("%w: missing workspace or wakeup id", store.ErrWakeupDelegationDenied)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	w, err := scanAgentWakeup(tx.QueryRowContext(ctx,
+		`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? AND id = ?`,
+		params.WorkspaceID, params.WakeupID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: wakeup no longer exists", store.ErrWakeupDelegationDenied)
+	}
+	if err != nil {
+		return err
+	}
+	if !w.IncludeMCPToken {
+		return fmt.Errorf("%w: wakeup token delegation disabled", store.ErrWakeupDelegationDenied)
+	}
+	if !params.ExpectedUpdatedAt.IsZero() && !w.UpdatedAt.Equal(params.ExpectedUpdatedAt) {
+		return fmt.Errorf("%w: wakeup was modified before token mint", store.ErrWakeupDelegationDenied)
+	}
+	if params.ExpectedURL != "" && strings.TrimSpace(w.Config["url"]) != strings.TrimSpace(params.ExpectedURL) {
+		return fmt.Errorf("%w: wakeup destination changed", store.ErrWakeupDelegationDenied)
+	}
+
+	required := models.ReadOnlyPermissions()
+	if len(w.DelegatedPerms) == 0 {
+		return fmt.Errorf("%w: missing delegated permissions", store.ErrWakeupDelegationDenied)
+	}
+	var now time.Time
+	switch {
+	case params.NowFunc != nil:
+		now = params.NowFunc().UTC()
+	case !params.Now.IsZero():
+		now = params.Now.UTC()
+	default:
+		now = time.Now().UTC()
+	}
+	var eff []string
+	switch w.DelegatedByType {
+	case models.WakeupDelegatorSession, models.WakeupDelegatorOAuth:
+		uid := strings.TrimSpace(w.DelegatedByUserID)
+		if uid == "" {
+			return fmt.Errorf("%w: missing delegator user", store.ErrWakeupDelegationDenied)
+		}
+		if err := requireUserTx(ctx, tx, uid); err != nil {
+			return err
+		}
+		live, err := memberPermissionsTx(ctx, tx, w.WorkspaceID, uid)
+		if err != nil {
+			return err
+		}
+		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
+			return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+		}
+		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
+	case models.WakeupDelegatorAPIKey:
+		kid := strings.TrimSpace(w.DelegatedByKeyID)
+		if kid == "" {
+			return fmt.Errorf("%w: missing delegator api key", store.ErrWakeupDelegationDenied)
+		}
+		var scopesJSON string
+		var expiresAt sql.NullString
+		err := tx.QueryRowContext(ctx,
+			`SELECT scopes_json, expires_at FROM api_keys WHERE workspace_id = ? AND id = ?`,
+			w.WorkspaceID, kid).Scan(&scopesJSON, &expiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: delegator api key not found", store.ErrWakeupDelegationDenied)
+		}
+		if err != nil {
+			return err
+		}
+		if exp := parseNullTime(expiresAt); exp != nil && !now.Before(*exp) {
+			return fmt.Errorf("%w: delegator api key expired", store.ErrWakeupDelegationDenied)
+		}
+		live := models.PermissionsForScopes(decodeStrings(scopesJSON))
+		if uid := strings.TrimSpace(w.DelegatedByUserID); uid != "" {
+			if err := requireUserTx(ctx, tx, uid); err != nil {
+				return err
+			}
+			memberPerms, err := memberPermissionsTx(ctx, tx, w.WorkspaceID, uid)
+			if err != nil {
+				return err
+			}
+			live = strictIntersect(live, memberPerms)
+		}
+		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
+			return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+		}
+		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
+	case models.WakeupDelegatorDeclarative:
+		if strings.TrimSpace(w.DelegatedByUserID) != "" || strings.TrimSpace(w.DelegatedByKeyID) != "" {
+			return fmt.Errorf("%w: invalid declarative delegator provenance", store.ErrWakeupDelegationDenied)
+		}
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM workspaces WHERE id = ?`, w.WorkspaceID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: workspace not found", store.ErrWakeupDelegationDenied)
+		}
+		if err != nil {
+			return err
+		}
+		eff = strictIntersect(w.DelegatedPerms, required)
+	default:
+		return fmt.Errorf("%w: missing or unsupported delegator provenance", store.ErrWakeupDelegationDenied)
+	}
+	if !permCovers(eff, required) {
+		return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+	}
+	tok := params.Token
+	tok.Permissions = eff
+	if err := insertOAuthToken(ctx, tx, tok); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func requireUserTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	var exists int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: delegator user not found", store.ErrWakeupDelegationDenied)
+	}
+	return err
+}
+
+func memberPermissionsTx(ctx context.Context, tx *sql.Tx, workspaceID, userID string) ([]string, error) {
+	var permsJSON string
+	err := tx.QueryRowContext(ctx,
+		`SELECT wr.permissions_json FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id WHERE wm.workspace_id = ? AND wm.user_id = ?`,
+		workspaceID, userID).Scan(&permsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: delegator is not a workspace member", store.ErrWakeupDelegationDenied)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeStrings(permsJSON), nil
+}
+
 func scanOAuthClient(row rowScanner) (models.OAuthClient, error) {
 	var c models.OAuthClient
 	var redirects, grants, createdAt string
-	if err := row.Scan(&c.ClientID, &c.ClientName, &redirects, &grants, &c.TokenEndpointAuthMethod, &createdAt); err != nil {
+	var isDynamic int
+	if err := row.Scan(&c.ClientID, &c.ClientName, &redirects, &grants, &c.TokenEndpointAuthMethod, &createdAt, &isDynamic); err != nil {
 		return c, err
 	}
 	c.RedirectURIs = decodeStrings(redirects)
 	c.GrantTypes = decodeStrings(grants)
 	c.CreatedAt = parseTime(createdAt)
+	c.Dynamic = isDynamic != 0
 	return c, nil
 }
 

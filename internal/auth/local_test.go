@@ -909,7 +909,8 @@ func TestMintWakeupMCPToken(t *testing.T) {
 	}
 
 	before := time.Now().UTC()
-	raw, expiresAt, err := a.MintWakeupMCPToken(ctx, "  "+ws+"  ", 0)
+	wakeup := persistWakeup(t, st, declarativeWakeup(ws))
+	raw, expiresAt, err := a.MintWakeupMCPToken(ctx, "  "+ws+"  ", wakeup, 0)
 	if err != nil {
 		t.Fatalf("MintWakeupMCPToken: %v", err)
 	}
@@ -942,7 +943,7 @@ func TestMintWakeupMCPToken(t *testing.T) {
 		ttl  time.Duration
 	}{{"negative", -time.Minute}, {"oversized", 2 * time.Hour}} {
 		start := time.Now().UTC()
-		_, exp, err := a.MintWakeupMCPToken(ctx, ws, tc.ttl)
+		_, exp, err := a.MintWakeupMCPToken(ctx, ws, wakeup, tc.ttl)
 		if err != nil {
 			t.Fatalf("MintWakeupMCPToken(%s): %v", tc.name, err)
 		}
@@ -951,9 +952,167 @@ func TestMintWakeupMCPToken(t *testing.T) {
 		}
 	}
 
-	if _, _, err := a.MintWakeupMCPToken(ctx, "   ", time.Minute); !errors.Is(err, ErrInvalidWorkspace) {
+	if _, _, err := a.MintWakeupMCPToken(ctx, "   ", wakeup, time.Minute); !errors.Is(err, ErrInvalidWorkspace) {
 		t.Fatalf("empty workspace error = %v, want ErrInvalidWorkspace", err)
 	}
+}
+
+func declarativeWakeup(workspaceID string) models.AgentWakeup {
+	return models.AgentWakeup{
+		WorkspaceID:     workspaceID,
+		Name:            "declarative wakeup",
+		TargetType:      models.WakeupTargetAgentWebhook,
+		Enabled:         true,
+		IncludeMCPToken: true,
+		Config:          map[string]string{"url": "https://hooks.example.com/wakeup"},
+		DelegatedByType: models.WakeupDelegatorDeclarative,
+		DelegatedPerms:  models.ReadOnlyPermissions(),
+	}
+}
+
+func persistWakeup(t *testing.T, st *sqlite.SQLiteStore, w models.AgentWakeup) models.AgentWakeup {
+	t.Helper()
+	if w.ID == "" {
+		w.ID = id.New("wkp")
+	}
+	if w.Config == nil {
+		w.Config = map[string]string{"url": "https://hooks.example.com/wakeup"}
+	}
+	if err := st.UpsertAgentWakeup(context.Background(), w); err != nil {
+		t.Fatalf("UpsertAgentWakeup: %v", err)
+	}
+	stored, err := st.GetAgentWakeup(context.Background(), w.WorkspaceID, w.ID)
+	if err != nil {
+		t.Fatalf("GetAgentWakeup: %v", err)
+	}
+	return *stored
+}
+
+func TestCreateSessionTokenRequiresWorkspace(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	if _, err := a.CreateSessionTokenContext(ctx, models.User{ID: "usr_no_ws", Email: "a@example.com", Role: "admin"}); !errors.Is(err, ErrInvalidWorkspace) {
+		t.Fatalf("empty workspace error = %v, want ErrInvalidWorkspace", err)
+	}
+	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	sid := "ses_wrong_ws"
+	now := time.Now().UTC()
+	if err := st.CreateAuthSession(ctx, models.AuthSession{
+		ID: sid, UserID: user.ID, WorkspaceID: models.DefaultWorkspaceID,
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateAuthSession: %v", err)
+	}
+	payload, err := json.Marshal(sessionPayload{
+		SID: sid, UID: user.ID, WID: "ws_other", Email: user.Email, Role: user.Role, Exp: now.Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("marshal session payload: %v", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(payload) + "." + a.sign(payload)
+	if _, err := a.VerifySessionToken(ctx, token); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("mismatched session workspace error = %v, want ErrInvalidToken", err)
+	}
+}
+
+type rotatePasswordStore struct {
+	*sqlite.SQLiteStore
+}
+
+func (s *rotatePasswordStore) GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error) {
+	user, err := s.SQLiteStore.GetUserByEmail(ctx, workspaceID, email)
+	if err == nil && user != nil {
+		if uerr := s.SQLiteStore.UpdateUserPasswordHash(ctx, user.ID, "rotated-password-hash", time.Now().UTC()); uerr != nil {
+			return nil, uerr
+		}
+	}
+	return user, err
+}
+
+func TestLoginRejectsSessionWhenPasswordChangesDuringLogin(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	a.st = &rotatePasswordStore{SQLiteStore: st}
+
+	user, token, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	if !errors.Is(err, ErrInvalidCreds) {
+		t.Fatalf("Login error = %v, want ErrInvalidCreds", err)
+	}
+	if user != nil || token != "" {
+		t.Fatalf("Login minted a session after password rotation: user=%v token=%q", user, token)
+	}
+}
+
+type mintErrorStore struct {
+	*sqlite.SQLiteStore
+	err error
+}
+
+func (m *mintErrorStore) MintWakeupOAuthTokenAtomic(context.Context, store.WakeupTokenMintParams) error {
+	return m.err
+}
+
+func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
+	ctx := context.Background()
+	newEnv := func(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore, string, models.AgentWakeup) {
+		t.Helper()
+		a, st := newTestAuth(t)
+		ws := "ws_wakeup"
+		if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Wakeup"}); err != nil {
+			t.Fatalf("EnsureWorkspace: %v", err)
+		}
+		w := persistWakeup(t, st, declarativeWakeup(ws))
+		return a, st, ws, w
+	}
+
+	t.Run("stale updated_at", func(t *testing.T) {
+		a, st, ws, w := newEnv(t)
+		updated := w
+		updated.UpdatedAt = w.UpdatedAt.Add(time.Second)
+		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
+			t.Fatalf("UpsertAgentWakeup: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, ws, w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("stale wakeup error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+
+	t.Run("changed url", func(t *testing.T) {
+		a, st, ws, w := newEnv(t)
+		updated := w
+		updated.Config = map[string]string{"url": "https://hooks.example.com/moved"}
+		updated.UpdatedAt = w.UpdatedAt.Add(time.Second)
+		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
+			t.Fatalf("UpsertAgentWakeup: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, ws, w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("changed url error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+
+	t.Run("deleted wakeup", func(t *testing.T) {
+		a, st, ws, w := newEnv(t)
+		if err := st.DeleteAgentWakeup(ctx, ws, w.ID); err != nil {
+			t.Fatalf("DeleteAgentWakeup: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, ws, w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("deleted wakeup error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+
+	t.Run("transient store error preserved", func(t *testing.T) {
+		a, st, ws, w := newEnv(t)
+		transient := errors.New("transient db failure")
+		a.st = &mintErrorStore{SQLiteStore: st, err: transient}
+		_, _, err := a.MintWakeupMCPToken(ctx, ws, w, time.Minute)
+		if !errors.Is(err, transient) {
+			t.Fatalf("transient error = %v, want %v", err, transient)
+		}
+		if errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("transient error was wrapped as delegation denial: %v", err)
+		}
+	})
 }
 
 func TestWakeupTokenAuthentication(t *testing.T) {
@@ -964,7 +1123,7 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 		t.Fatalf("EnsureWorkspace: %v", err)
 	}
 
-	raw, _, err := a.MintWakeupMCPToken(ctx, ws, 0)
+	raw, _, err := a.MintWakeupMCPToken(ctx, ws, persistWakeup(t, st, declarativeWakeup(ws)), 0)
 	if err != nil {
 		t.Fatalf("MintWakeupMCPToken: %v", err)
 	}
@@ -1073,7 +1232,7 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 		t.Fatalf("revoked wakeup token error = %v, want ErrInvalidToken", err)
 	}
 
-	expiringRaw, expiringAt, err := a.MintWakeupMCPToken(ctx, ws, 0)
+	expiringRaw, expiringAt, err := a.MintWakeupMCPToken(ctx, ws, persistWakeup(t, st, declarativeWakeup(ws)), 0)
 	if err != nil {
 		t.Fatalf("MintWakeupMCPToken: %v", err)
 	}
@@ -1102,6 +1261,285 @@ func TestWakeupTokenRejectsExcessiveLifetime(t *testing.T) {
 	})
 	if _, err := a.VerifyOAuthToken(ctx, raw); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("tampered lifetime error = %v, want ErrInvalidToken", err)
+	}
+}
+
+func TestRevokeSessionToken(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAuth(t)
+	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	_, token, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if _, err := a.VerifySessionToken(ctx, token); err != nil {
+		t.Fatalf("VerifySessionToken before revoke: %v", err)
+	}
+	if err := a.RevokeSessionToken(ctx, token); err != nil {
+		t.Fatalf("RevokeSessionToken: %v", err)
+	}
+	if _, err := a.VerifySessionToken(ctx, token); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("VerifySessionToken after revoke error = %v, want ErrInvalidToken", err)
+	}
+	if err := a.RevokeSessionToken(ctx, "not-a-token"); err != nil {
+		t.Fatalf("RevokeSessionToken invalid token: %v", err)
+	}
+}
+
+func TestLegacySessionTokenWithoutSIDRejected(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAuth(t)
+	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	payload, err := json.Marshal(sessionPayload{
+		UID:   user.ID,
+		WID:   user.WorkspaceID,
+		Email: user.Email,
+		Role:  user.Role,
+		Exp:   time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("marshal session payload: %v", err)
+	}
+	legacy := base64.RawURLEncoding.EncodeToString(payload) + "." + a.sign(payload)
+	if _, err := a.VerifySessionToken(ctx, legacy); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("legacy sid-less token error = %v, want ErrInvalidToken", err)
+	}
+}
+
+func TestChangeUserPasswordRevokesUserSessions(t *testing.T) {
+	ctx := context.Background()
+	a, st := newTestAuth(t)
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_b", Name: "Beta"}); err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	if err := st.EnsureSystemRoles(ctx, "ws_b"); err != nil {
+		t.Fatalf("EnsureSystemRoles: %v", err)
+	}
+	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	mustSetupAdmin(t, a, "ws_b", "other@example.com", "supersecret")
+
+	_, firstToken, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	if err != nil {
+		t.Fatalf("Login first: %v", err)
+	}
+	_, secondToken, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	if err != nil {
+		t.Fatalf("Login second: %v", err)
+	}
+	_, otherToken, err := a.Login(ctx, "ws_b", "other@example.com", "supersecret")
+	if err != nil {
+		t.Fatalf("Login other: %v", err)
+	}
+	user, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	if err := a.ChangeUserPassword(ctx, user.ID, "short"); !errors.Is(err, ErrWeakPassword) {
+		t.Fatalf("weak password error = %v, want ErrWeakPassword", err)
+	}
+	if err := a.ChangeUserPassword(ctx, user.ID, "newpassword123"); err != nil {
+		t.Fatalf("ChangeUserPassword: %v", err)
+	}
+	for _, token := range []string{firstToken, secondToken} {
+		if _, err := a.VerifySessionToken(ctx, token); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("changed user's token error = %v, want ErrInvalidToken", err)
+		}
+	}
+	if _, err := a.VerifySessionToken(ctx, otherToken); err != nil {
+		t.Fatalf("other user's session should remain valid: %v", err)
+	}
+	if _, _, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret"); !errors.Is(err, ErrInvalidCreds) {
+		t.Fatalf("old password login error = %v, want ErrInvalidCreds", err)
+	}
+	if _, _, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "newpassword123"); err != nil {
+		t.Fatalf("new password login: %v", err)
+	}
+}
+
+func assertWakeupTokenReadOnly(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStore, ctx context.Context, workspaceID string, w models.AgentWakeup) {
+	t.Helper()
+	w = persistWakeup(t, st, w)
+	raw, _, err := a.MintWakeupMCPToken(ctx, workspaceID, w, time.Minute)
+	if err != nil {
+		t.Fatalf("MintWakeupMCPToken(%s): %v", w.DelegatedByType, err)
+	}
+	if !strings.HasPrefix(raw, "vfo_") {
+		t.Fatalf("token = %q, want vfo_ prefix", raw)
+	}
+	p, err := a.VerifyOAuthToken(ctx, raw)
+	if err != nil {
+		t.Fatalf("VerifyOAuthToken: %v", err)
+	}
+	if p.WorkspaceID != workspaceID || !slices.Equal(p.Permissions, models.ReadOnlyPermissions()) {
+		t.Fatalf("unexpected wakeup principal: workspace=%q perms=%v", p.WorkspaceID, p.Permissions)
+	}
+}
+
+func TestMintWakeupMCPTokenLiveReverification(t *testing.T) {
+	ctx := context.Background()
+	t.Run("authorized delegators", func(t *testing.T) {
+		a, st, owner := setupMultiWorkspace(t)
+		key, _, err := a.CreateAPIKey(ctx, "ws_a", "delegator", []string{ScopeRead, ScopeWrite}, nil)
+		if err != nil {
+			t.Fatalf("CreateAPIKey: %v", err)
+		}
+		readOnly := models.ReadOnlyPermissions()
+		cases := []models.AgentWakeup{
+			{WorkspaceID: "ws_a", IncludeMCPToken: true, DelegatedByType: models.WakeupDelegatorSession, DelegatedByUserID: owner.ID, DelegatedPerms: readOnly},
+			{WorkspaceID: "ws_a", IncludeMCPToken: true, DelegatedByType: models.WakeupDelegatorOAuth, DelegatedByUserID: owner.ID, DelegatedPerms: readOnly},
+			{WorkspaceID: "ws_a", IncludeMCPToken: true, DelegatedByType: models.WakeupDelegatorAPIKey, DelegatedByKeyID: key.ID, DelegatedByUserID: owner.ID, DelegatedPerms: readOnly},
+			{WorkspaceID: "ws_a", IncludeMCPToken: true, DelegatedByType: models.WakeupDelegatorAPIKey, DelegatedByKeyID: key.ID, DelegatedPerms: readOnly},
+			declarativeWakeup("ws_a"),
+		}
+		for i := range cases {
+			assertWakeupTokenReadOnly(t, a, st, ctx, "ws_a", cases[i])
+		}
+	})
+
+	t.Run("legacy provenance fails closed", func(t *testing.T) {
+		a, st, _ := setupMultiWorkspace(t)
+		w := models.AgentWakeup{WorkspaceID: "ws_a", IncludeMCPToken: true, DelegatedPerms: models.ReadOnlyPermissions()}
+		w = persistWakeup(t, st, w)
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("legacy wakeup error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+
+	t.Run("membership removal and role downgrade", func(t *testing.T) {
+		a, st, _ := setupMultiWorkspace(t)
+		user, err := a.CreateUserWithPassword(ctx, "ws_a", "member@example.com", "supersecret", models.SystemRoleAdmin)
+		if err != nil {
+			t.Fatalf("CreateUserWithPassword: %v", err)
+		}
+		adminRole, err := st.GetWorkspaceRoleByName(ctx, "ws_a", models.SystemRoleAdmin)
+		if err != nil {
+			t.Fatalf("GetWorkspaceRoleByName admin: %v", err)
+		}
+		if err := st.UpsertWorkspaceMember(ctx, "ws_a", user.ID, adminRole.ID); err != nil {
+			t.Fatalf("UpsertWorkspaceMember admin: %v", err)
+		}
+		w := models.AgentWakeup{
+			WorkspaceID:       "ws_a",
+			IncludeMCPToken:   true,
+			DelegatedByType:   models.WakeupDelegatorSession,
+			DelegatedByUserID: user.ID,
+			DelegatedPerms:    models.ReadOnlyPermissions(),
+		}
+		w = persistWakeup(t, st, w)
+		assertWakeupTokenReadOnly(t, a, st, ctx, "ws_a", w)
+
+		viewerRole, err := st.GetWorkspaceRoleByName(ctx, "ws_a", models.SystemRoleViewer)
+		if err != nil {
+			t.Fatalf("GetWorkspaceRoleByName viewer: %v", err)
+		}
+		if err := st.UpsertWorkspaceMember(ctx, "ws_a", user.ID, viewerRole.ID); err != nil {
+			t.Fatalf("UpsertWorkspaceMember viewer: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("viewer downgrade error = %v, want ErrWakeupDelegationDenied", err)
+		}
+
+		missingHostRead := make([]string, 0, len(models.ReadOnlyPermissions()))
+		for _, perm := range models.ReadOnlyPermissions() {
+			if perm != models.PermHostsRead {
+				missingHostRead = append(missingHostRead, perm)
+			}
+		}
+		missingHostRead = append(missingHostRead, models.PermAlertsWrite)
+		customRole := models.WorkspaceRole{
+			ID:          "rol_missing_host_read",
+			WorkspaceID: "ws_a",
+			Name:        "missing-host-read",
+			Permissions: missingHostRead,
+		}
+		if err := st.CreateWorkspaceRole(ctx, customRole); err != nil {
+			t.Fatalf("CreateWorkspaceRole: %v", err)
+		}
+		if err := st.UpsertWorkspaceMember(ctx, "ws_a", user.ID, customRole.ID); err != nil {
+			t.Fatalf("UpsertWorkspaceMember custom: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("missing read perm error = %v, want ErrWakeupDelegationDenied", err)
+		}
+
+		if err := st.UpsertWorkspaceMember(ctx, "ws_a", user.ID, adminRole.ID); err != nil {
+			t.Fatalf("restore admin role: %v", err)
+		}
+		assertWakeupTokenReadOnly(t, a, st, ctx, "ws_a", w)
+		if err := st.DeleteWorkspaceMember(ctx, "ws_a", user.ID); err != nil {
+			t.Fatalf("DeleteWorkspaceMember: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("membership removal error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+
+	t.Run("API key deletion and expiry", func(t *testing.T) {
+		a, st, _ := setupMultiWorkspace(t)
+		key, _, err := a.CreateAPIKey(ctx, "ws_a", "delegator", []string{ScopeRead, ScopeWrite}, nil)
+		if err != nil {
+			t.Fatalf("CreateAPIKey: %v", err)
+		}
+		w := models.AgentWakeup{
+			WorkspaceID:      "ws_a",
+			IncludeMCPToken:  true,
+			DelegatedByType:  models.WakeupDelegatorAPIKey,
+			DelegatedByKeyID: key.ID,
+			DelegatedPerms:   models.ReadOnlyPermissions(),
+		}
+		w = persistWakeup(t, st, w)
+		assertWakeupTokenReadOnly(t, a, st, ctx, "ws_a", w)
+		if err := st.DeleteAPIKey(ctx, "ws_a", key.ID); err != nil {
+			t.Fatalf("DeleteAPIKey: %v", err)
+		}
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("deleted key error = %v, want ErrWakeupDelegationDenied", err)
+		}
+
+		now := time.Now().UTC()
+		keyExpiry := now.Add(time.Hour)
+		expiring, _, err := a.CreateAPIKey(ctx, "ws_a", "expiring", []string{ScopeRead, ScopeWrite}, &keyExpiry)
+		if err != nil {
+			t.Fatalf("CreateAPIKey expiring: %v", err)
+		}
+		w.DelegatedByKeyID = expiring.ID
+		w = persistWakeup(t, st, w)
+		assertWakeupTokenReadOnly(t, a, st, ctx, "ws_a", w)
+		originalNow := a.now
+		a.now = func() time.Time { return now.Add(48 * time.Hour) }
+		defer func() { a.now = originalNow }()
+		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", w, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
+			t.Fatalf("expired key error = %v, want ErrWakeupDelegationDenied", err)
+		}
+	})
+}
+
+func TestApplyWakeupDelegation(t *testing.T) {
+	readOnly := models.ReadOnlyPermissions()
+	admin := &Principal{Kind: PrincipalUser, ID: "usr_1", WorkspaceID: "ws_a", Permissions: append([]string{models.PermAlertsWrite}, readOnly...)}
+	w := models.AgentWakeup{IncludeMCPToken: true}
+	if err := ApplyWakeupDelegation(&w, admin); err != nil {
+		t.Fatalf("ApplyWakeupDelegation: %v", err)
+	}
+	if w.DelegatedByType != models.WakeupDelegatorSession || w.DelegatedByUserID != "usr_1" || w.DelegatedByKeyID != "" || !slices.Equal(w.DelegatedPerms, readOnly) {
+		t.Fatalf("unexpected delegation: %+v", w)
+	}
+	if err := ApplyWakeupDelegation(&w, &Principal{Kind: PrincipalAPIKey, ID: "key_1", UserID: "usr_1", Permissions: admin.Permissions}); err != nil {
+		t.Fatalf("ApplyWakeupDelegation api key: %v", err)
+	}
+	if w.DelegatedByType != models.WakeupDelegatorAPIKey || w.DelegatedByKeyID != "key_1" || w.DelegatedByUserID != "usr_1" {
+		t.Fatalf("unexpected api key delegation: %+v", w)
+	}
+	viewer := &Principal{Kind: PrincipalUser, ID: "usr_1", Permissions: readOnly}
+	if err := ApplyWakeupDelegation(&w, viewer); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("viewer delegation error = %v, want ErrForbidden", err)
+	}
+	disabled := models.AgentWakeup{IncludeMCPToken: false}
+	if err := ApplyWakeupDelegation(&disabled, nil); err != nil || disabled.DelegatedPerms != nil || disabled.DelegatedByType != "" {
+		t.Fatalf("disabled delegation: err=%v wakeup=%+v", err, disabled)
+	}
+	if err := ApplyWakeupDelegation(nil, admin); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("nil wakeup error = %v, want ErrForbidden", err)
 	}
 }
 

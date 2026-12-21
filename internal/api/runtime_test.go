@@ -162,7 +162,7 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 	}
 	sort.Strings(tables)
 	wantTables := []string{
-		"agent_wakeups", "alert_channels", "alert_events", "analysis_jobs", "api_keys", "delivery_outbox", "drift_events", "enrollment_tokens",
+		"agent_wakeups", "alert_channels", "alert_events", "analysis_jobs", "api_keys", "auth_sessions", "delivery_outbox", "drift_events", "enrollment_tokens",
 		"findings", "governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "host_pairings", "host_tags", "hosts", "inventory_containers", "inventory_packages", "inventory_services",
 		"mcp_signal_heads", "mcp_signals",
 		"oauth_auth_codes", "oauth_clients", "oauth_device_codes", "oauth_tokens",

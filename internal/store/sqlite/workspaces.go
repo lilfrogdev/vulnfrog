@@ -753,12 +753,18 @@ func (s *SQLiteStore) DeleteWorkspaceMember(ctx context.Context, workspaceID, us
 		}
 	}
 
+	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE oauth_tokens SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
-		formatTime(time.Now().UTC()), userID, workspaceID); err != nil {
+		nowStr, userID, workspaceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+		nowStr, userID, workspaceID); err != nil {
 		return err
 	}
 	return tx.Commit()

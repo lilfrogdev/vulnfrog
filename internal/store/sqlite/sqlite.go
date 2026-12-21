@@ -444,6 +444,32 @@ func (s *SQLiteStore) GetAPIKeyByHash(ctx context.Context, keyHash string) (*mod
 	return &k, nil
 }
 
+func (s *SQLiteStore) UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+		formatTime(now.UTC()), userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) TouchAPIKey(ctx context.Context, workspaceID, keyID string, usedAt time.Time) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE api_keys SET last_used_at = ? WHERE workspace_id = ? AND id = ?`,

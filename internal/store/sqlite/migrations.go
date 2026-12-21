@@ -655,6 +655,29 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_mcp_signals_ws_host ON mcp_signals(workspace_id, host_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_mcp_signals_occurred_at ON mcp_signals(occurred_at)`,
 	}},
+	{version: 18, statements: []string{
+		`ALTER TABLE agent_wakeups ADD COLUMN delegated_by_user_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_wakeups ADD COLUMN delegated_by_type TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_wakeups ADD COLUMN delegated_by_key_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_wakeups ADD COLUMN delegated_perms_json TEXT NOT NULL DEFAULT '[]'`,
+		`CREATE TABLE IF NOT EXISTS auth_sessions (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			workspace_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			revoked_at TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_revoked ON auth_sessions(revoked_at) WHERE revoked_at IS NOT NULL`,
+		`ALTER TABLE oauth_clients ADD COLUMN is_dynamic INTEGER NOT NULL DEFAULT 0`,
+		`UPDATE oauth_clients SET is_dynamic = 1 WHERE client_id GLOB 'cli_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_clients_dynamic_created ON oauth_clients(is_dynamic, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_client ON oauth_auth_codes(client_id, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_device_codes_client ON oauth_device_codes(client_id, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id)`,
+	}},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

@@ -75,6 +75,7 @@ type Options struct {
 	DisableAnalysisWorkers  bool
 	AnalysisLeaseDuration   time.Duration
 	AnalysisRetryBackoff    time.Duration
+	MaxDynamicOAuthClients  int
 }
 
 const (
@@ -144,6 +145,8 @@ type Server struct {
 	disableAnalysisWorkers  bool
 	analysisLeaseDuration   time.Duration
 	analysisRetryBackoff    time.Duration
+	maxDynamicOAuthClients  int
+	crossOrigin             *http.CrossOriginProtection
 
 	oidcMu        sync.Mutex
 	oidcUsedTx    map[string]time.Time
@@ -255,7 +258,12 @@ func NewServer(opts Options) *Server {
 		disableAnalysisWorkers:  opts.DisableAnalysisWorkers,
 		analysisLeaseDuration:   leaseDuration,
 		analysisRetryBackoff:    retryBackoff,
+		maxDynamicOAuthClients:  opts.MaxDynamicOAuthClients,
+		crossOrigin:             http.NewCrossOriginProtection(),
 		postureLastAt:           make(map[string]time.Time),
+	}
+	if s.maxDynamicOAuthClients <= 0 {
+		s.maxDynamicOAuthClients = defaultMaxDynamicOAuthClients
 	}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	if s.epssSpikeThreshold <= 0 {
@@ -521,6 +529,8 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	defer stop()
 	if err == nil {
 		err = s.store.MarkDeliverySucceededFenced(save, item.ID, item.Attempts, now)
+	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) {
+		err = s.store.MarkDeliveryDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now)
 	} else {
 		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
 		_, err = s.store.MarkDeliveryRetryOrDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
@@ -824,6 +834,18 @@ func (s *Server) userPrincipal(r *http.Request) (*auth.Principal, error) {
 
 type userHandler func(http.ResponseWriter, *http.Request, *auth.Principal)
 
+func (s *Server) checkCrossOrigin(r *http.Request) error {
+	cop := s.crossOrigin
+	if cop == nil {
+		cop = http.NewCrossOriginProtection()
+	}
+	return cop.Check(r)
+}
+
+func crossOriginBlocked(r *http.Request, p *auth.Principal) bool {
+	return p != nil && p.Kind == auth.PrincipalUser && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+}
+
 func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.userPrincipal(r)
@@ -834,6 +856,12 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 			}
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		if crossOriginBlocked(r, p) {
+			if err := s.checkCrossOrigin(r); err != nil {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
 		}
 		if perm != "" && !p.HasPermission(perm) {
 			writeError(w, http.StatusForbidden, "forbidden: missing permission "+perm)
@@ -853,6 +881,12 @@ func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc 
 			}
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		if crossOriginBlocked(r, p) {
+			if err := s.checkCrossOrigin(r); err != nil {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
 		}
 		allowed := false
 		for _, perm := range perms {

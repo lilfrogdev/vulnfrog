@@ -258,6 +258,10 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if rejectUnsafeAuthRequest(w, r) {
 		return
 	}
+	if err := s.checkCrossOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	if s.oidcDisablesPasswordLogin() {
 		writeError(w, http.StatusForbidden, "password login disabled; use SSO")
 		return
@@ -289,12 +293,15 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	token, err := s.auth.CreateSessionToken(*user)
+	token, err := s.auth.CreateSessionTokenContext(r.Context(), *user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to create session")
 		return
 	}
-	s.auth.SetSessionCookie(w, token)
+	if err := s.commitSessionCookie(w, r, token); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to replace session")
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"user": userView{ID: user.ID, Email: user.Email, WorkspaceID: user.WorkspaceID, Role: user.Role},
 	})
@@ -302,6 +309,10 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if rejectUnsafeAuthRequest(w, r) {
+		return
+	}
+	if err := s.checkCrossOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	if s.oidcDisablesPasswordLogin() {
@@ -329,13 +340,26 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.auth.SetSessionCookie(w, token)
+	if err := s.commitSessionCookie(w, r, token); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to replace session")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": userView{ID: user.ID, Email: user.Email, WorkspaceID: user.WorkspaceID, Role: user.Role},
 	})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.checkCrossOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
+		if err := s.auth.RevokeSessionToken(r.Context(), cookie.Value); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to revoke session")
+			return
+		}
+	}
 	s.auth.ClearSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

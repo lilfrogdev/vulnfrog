@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -277,4 +278,170 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	if got := int(health["outbox_dead_letter"].(float64)); got != 1 {
 		t.Fatalf("health outbox_dead_letter = %d, want 1", got)
 	}
+}
+
+func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
+	t.Helper()
+	dbPath := t.TempDir() + "/vulnfrog.db"
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	dispatcher := wakeups.NewDispatcher(st, a, httpClient)
+	server := api.NewServer(api.Options{
+		Store:                st,
+		Auth:                 a,
+		Analyzer:             analyzer.New(nil),
+		Wakeups:              dispatcher,
+		BaseURL:              "http://hub.test",
+		DisableRateLimit:     true,
+		DisableOutboxWorkers: true,
+		OutboxRetryBackoff:   time.Millisecond,
+		AllowHTTPBootstrap:   true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+	return env, server, dbPath
+}
+
+func wakeupOutboxPayload(t *testing.T, wakeupID, eventID, baseURL string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"wakeup_id": wakeupID,
+		"event_id":  eventID,
+		"trigger":   models.WakeupEventFindingOpened,
+		"base_url":  baseURL,
+		"host":      map[string]any{"id": "hst_outbox", "hostname": "web-01"},
+		"finding": map[string]any{
+			"id":          "fnd_outbox",
+			"fingerprint": "fp-outbox-1",
+			"severity":    "high",
+			"category":    "exposure",
+			"title":       "Outbox wakeup",
+			"description": "desc",
+		},
+		"first_seen_at": time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("encode wakeup outbox payload: %v", err)
+	}
+	return string(raw)
+}
+
+func countOAuthTokens(t *testing.T, dbPath string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM oauth_tokens`).Scan(&n); err != nil {
+		t.Fatalf("count oauth_tokens: %v", err)
+	}
+	return n
+}
+
+func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("revoked delegator dead letters without HTTP or minted tokens", func(t *testing.T) {
+		var requests atomic.Int32
+		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer wakeupSrv.Close()
+		env, server, dbPath := newWakeupOutboxEnv(t)
+
+		delegatorPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
+		role := env.createRole(t, models.DefaultWorkspaceID, "wakeup-delegator", delegatorPerms)
+		userClient, userID := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name, "supersecret")
+		var created wakeupResponse
+		resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("revoked-delegator", true, wakeupSrv.URL), "", "", &created)
+		requireStatus(t, resp, http.StatusCreated)
+		resp = env.request(http.MethodDelete, "/api/v1/members/"+userID, nil, "", nil)
+		requireStatus(t, resp, http.StatusOK)
+
+		if _, err := env.store.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+			ID:            "dlv_wakeup_dead",
+			WorkspaceID:   models.DefaultWorkspaceID,
+			Kind:          models.DeliveryKindWakeup,
+			DedupeKey:     "wakeup:dead:1",
+			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_dead", "http://hub.test"),
+			MaxAttempts:   5,
+			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
+		}); err != nil {
+			t.Fatalf("enqueue wakeup dead-letter item: %v", err)
+		}
+		if processed := server.ProcessDeliveryOutboxOnce(ctx); processed != 1 {
+			t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want 1", processed)
+		}
+		stats, err := env.store.DeliveryOutboxStats(ctx, models.DefaultWorkspaceID)
+		if err != nil {
+			t.Fatalf("DeliveryOutboxStats: %v", err)
+		}
+		if stats.DeadLetter != 1 || stats.Pending != 0 {
+			t.Fatalf("stats = %+v, want DeadLetter=1 Pending=0", stats)
+		}
+		dead, err := env.store.ListDeadLetterDeliveries(ctx, models.DefaultWorkspaceID, 10)
+		if err != nil || len(dead) != 1 || dead[0].Attempts != 1 {
+			t.Fatalf("dead letters = %+v, err=%v, want 1 item with 1 attempt", dead, err)
+		}
+		if requests.Load() != 0 {
+			t.Fatalf("revoked wakeup made %d HTTP request(s), want 0", requests.Load())
+		}
+		if n := countOAuthTokens(t, dbPath); n != 0 {
+			t.Fatalf("revoked wakeup minted %d token(s), want 0", n)
+		}
+	})
+
+	t.Run("transient HTTP 500 stays pending for retry", func(t *testing.T) {
+		var requests atomic.Int32
+		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer wakeupSrv.Close()
+		env, server, _ := newWakeupOutboxEnv(t)
+
+		var created wakeupResponse
+		resp := env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("transient", true, wakeupSrv.URL), "", &created)
+		requireStatus(t, resp, http.StatusCreated)
+		if _, err := env.store.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+			ID:            "dlv_wakeup_retry",
+			WorkspaceID:   models.DefaultWorkspaceID,
+			Kind:          models.DeliveryKindWakeup,
+			DedupeKey:     "wakeup:retry:1",
+			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_retry", "http://hub.test"),
+			MaxAttempts:   5,
+			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
+		}); err != nil {
+			t.Fatalf("enqueue wakeup retry item: %v", err)
+		}
+		if processed := server.ProcessDeliveryOutboxOnce(ctx); processed != 1 {
+			t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want 1", processed)
+		}
+		if requests.Load() != 1 {
+			t.Fatalf("wakeup HTTP requests = %d, want 1", requests.Load())
+		}
+		stats, err := env.store.DeliveryOutboxStats(ctx, models.DefaultWorkspaceID)
+		if err != nil {
+			t.Fatalf("DeliveryOutboxStats: %v", err)
+		}
+		if stats.Pending != 1 || stats.DeadLetter != 0 {
+			t.Fatalf("stats = %+v, want Pending=1 DeadLetter=0", stats)
+		}
+	})
 }

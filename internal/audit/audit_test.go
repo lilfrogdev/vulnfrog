@@ -854,6 +854,16 @@ func TestLegacyEventsOnUpgrade(t *testing.T) {
 	}
 	raw := openRawDB(t, dbPath)
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS auth_sessions`,
+		`DROP INDEX IF EXISTS idx_oauth_clients_dynamic_created`,
+		`DROP INDEX IF EXISTS idx_oauth_auth_codes_client`,
+		`DROP INDEX IF EXISTS idx_oauth_device_codes_client`,
+		`DROP INDEX IF EXISTS idx_oauth_tokens_client`,
+		`ALTER TABLE oauth_clients DROP COLUMN is_dynamic`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_user_id`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_type`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_key_id`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_perms_json`,
 		`DROP TABLE IF EXISTS mcp_signals`,
 		`DROP TABLE IF EXISTS mcp_signal_heads`,
 		`DROP TABLE IF EXISTS governance_chain`,
@@ -1516,6 +1526,16 @@ func TestLegacySubMsDuplicateNotConflict(t *testing.T) {
 	}
 	raw := openRawDB(t, dbPath)
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS auth_sessions`,
+		`DROP INDEX IF EXISTS idx_oauth_clients_dynamic_created`,
+		`DROP INDEX IF EXISTS idx_oauth_auth_codes_client`,
+		`DROP INDEX IF EXISTS idx_oauth_device_codes_client`,
+		`DROP INDEX IF EXISTS idx_oauth_tokens_client`,
+		`ALTER TABLE oauth_clients DROP COLUMN is_dynamic`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_user_id`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_type`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_by_key_id`,
+		`ALTER TABLE agent_wakeups DROP COLUMN delegated_perms_json`,
 		`DROP TABLE IF EXISTS mcp_signals`,
 		`DROP TABLE IF EXISTS mcp_signal_heads`,
 		`DROP TABLE IF EXISTS governance_chain`,

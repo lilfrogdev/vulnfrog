@@ -40,6 +40,19 @@ const (
 	oauthUserCodeCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
+const (
+	oauthRegisterBodyLimit         int64 = 16 << 10
+	defaultMaxDynamicOAuthClients        = 1000
+	oauthDynamicClientStaleTTL           = 24 * time.Hour
+	oauthRegisterMaxClientNameLen        = 128
+	oauthRegisterMaxRedirectURIs         = 10
+	oauthRegisterMaxRedirectURILen       = 512
+	oauthRegisterMaxGrantTypes           = 4
+	oauthRegisterMaxResponseTypes        = 4
+	oauthRegisterMaxAuthMethodLen        = 32
+	oauthRegisterMaxScopeLen             = 512
+)
+
 var (
 	oauthSupportScopes = append([]string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, models.AllPermissions()...)
 	oauthSchemePattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*$`)
@@ -127,50 +140,113 @@ type oauthRegisterRequest struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	Scope                   string   `json:"scope"`
 }
 
 func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
-	var req oauthRegisterRequest
-	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, oauthRegisterBodyLimit))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeOAuthError(w, http.StatusRequestEntityTooLarge, "invalid_client_metadata", "request body too large")
+			return
+		}
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(req.ClientName) == "" {
+	var req oauthRegisterRequest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&req); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
+		return
+	}
+
+	req.ClientName = strings.TrimSpace(req.ClientName)
+	if req.ClientName == "" {
 		req.ClientName = "MCP Client"
 	}
-	if len(req.GrantTypes) == 0 {
-		req.GrantTypes = []string{"authorization_code", "refresh_token"}
+	if len(req.ClientName) > oauthRegisterMaxClientNameLen {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "client_name is too long")
+		return
 	}
+
+	req.TokenEndpointAuthMethod = strings.TrimSpace(req.TokenEndpointAuthMethod)
 	if req.TokenEndpointAuthMethod == "" {
 		req.TokenEndpointAuthMethod = "none"
 	}
-	if req.TokenEndpointAuthMethod != "none" {
+	if len(req.TokenEndpointAuthMethod) > oauthRegisterMaxAuthMethodLen || req.TokenEndpointAuthMethod != "none" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only public PKCE clients are supported")
 		return
 	}
 
-	hasAuthCode := false
+	if len(req.GrantTypes) > oauthRegisterMaxGrantTypes {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "too many grant_types")
+		return
+	}
+	if len(req.GrantTypes) == 0 {
+		req.GrantTypes = []string{"authorization_code", "refresh_token"}
+	}
+	grants := make([]string, 0, len(req.GrantTypes))
+	seenGrants := make(map[string]struct{}, len(req.GrantTypes))
 	for _, grant := range req.GrantTypes {
 		switch grant {
-		case "authorization_code":
-			hasAuthCode = true
-		case "refresh_token", oauthDeviceGrantType:
+		case "authorization_code", "refresh_token", oauthDeviceGrantType:
 		default:
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", fmt.Sprintf("unsupported grant_type %q", grant))
 			return
 		}
+		if _, ok := seenGrants[grant]; ok {
+			continue
+		}
+		seenGrants[grant] = struct{}{}
+		grants = append(grants, grant)
 	}
-	if hasAuthCode && len(req.RedirectURIs) == 0 {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "at least one redirect URI is required")
+	hasAuthCode := slices.Contains(grants, "authorization_code")
+
+	if len(req.ResponseTypes) > oauthRegisterMaxResponseTypes {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "too many response_types")
+		return
+	}
+	for _, rt := range req.ResponseTypes {
+		if strings.TrimSpace(rt) != "code" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", fmt.Sprintf("unsupported response_type %q", rt))
+			return
+		}
+	}
+
+	req.Scope = strings.TrimSpace(req.Scope)
+	if len(req.Scope) > oauthRegisterMaxScopeLen {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "scope is too long")
+		return
+	}
+	if req.Scope != "" {
+		if _, err := oauthPermissionsForScope(req.Scope); err != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
+			return
+		}
+	}
+
+	if len(req.RedirectURIs) > oauthRegisterMaxRedirectURIs || (hasAuthCode && len(req.RedirectURIs) == 0) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris must contain between 1 and 10 entries")
 		return
 	}
 	redirects := make([]string, 0, len(req.RedirectURIs))
+	seenRedirects := make(map[string]struct{}, len(req.RedirectURIs))
 	for _, raw := range req.RedirectURIs {
-		if !validOAuthRedirectURI(raw) {
+		if len(raw) == 0 || len(raw) > oauthRegisterMaxRedirectURILen || !validOAuthRedirectURI(raw) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("redirect URI %q is not allowed", raw))
 			return
 		}
+		if _, ok := seenRedirects[raw]; ok {
+			continue
+		}
+		seenRedirects[raw] = struct{}{}
 		redirects = append(redirects, raw)
 	}
 
@@ -179,11 +255,20 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		ClientID:                id.New("cli"),
 		ClientName:              req.ClientName,
 		RedirectURIs:            redirects,
-		GrantTypes:              req.GrantTypes,
+		GrantTypes:              grants,
 		TokenEndpointAuthMethod: "none",
+		Dynamic:                 true,
 		CreatedAt:               now,
 	}
-	if err := s.store.CreateOAuthClient(r.Context(), client); err != nil {
+	maxClients := s.maxDynamicOAuthClients
+	if maxClients <= 0 {
+		maxClients = defaultMaxDynamicOAuthClients
+	}
+	if err := s.store.RegisterDynamicOAuthClient(r.Context(), client, maxClients, now.Add(-oauthDynamicClientStaleTTL), now); err != nil {
+		if errors.Is(err, store.ErrOAuthClientLimitReached) {
+			writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "dynamic client registration limit reached")
+			return
+		}
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to register client")
 		return
 	}
@@ -325,8 +410,9 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 	action := strings.TrimSpace(form.Get("action"))
 	decision := strings.TrimSpace(form.Get("decision"))
 	email := strings.TrimSpace(form.Get("email"))
+	sessionUser := s.oauthSessionUser(r)
 
-	if s.oidcDisablesPasswordLogin() && (action == "login" || s.oauthSessionUser(r) == nil) {
+	if s.oidcDisablesPasswordLogin() && (action == "login" || sessionUser == nil) {
 		s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Password login is disabled; use SSO.")
 		return
 	}
@@ -346,27 +432,48 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 			return
 		}
-		if token, err := s.auth.CreateSessionToken(*user); err == nil {
-			s.auth.SetSessionCookie(w, token)
+		if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
+			if errors.Is(err, auth.ErrInvalidCreds) {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
+			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete sign in", "The session could not be created.", "")
+			return
 		}
 		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
 		return
 	}
 
 	if decision == "deny" {
-		if _, err := s.oauthAuthenticate(r, form); err != nil {
-			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
-			return
+		if sessionUser == nil {
+			if email == "" || form.Get("password") == "" {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
+			if _, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password")); err != nil {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
 		}
 		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "access_denied", "The resource owner denied the request")
 		return
 	}
 
 	if decision == "approve" || decision == "approve_readonly" || decision == "approve_operator" {
-		user, err := s.oauthAuthenticate(r, form)
-		if err != nil {
-			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
-			return
+		user := sessionUser
+		authenticatedViaPassword := false
+		if user == nil {
+			if email == "" || form.Get("password") == "" {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
+			u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+			if err != nil {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
+			user = u
+			authenticatedViaPassword = true
 		}
 		wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
 		if err != nil {
@@ -401,7 +508,17 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			CodeChallengeMethod: p.CodeChallengeMethod,
 			ExpiresAt:           time.Now().UTC().Add(oauthAuthCodeTTL),
 		}
-		if err := s.store.CreateOAuthAuthCode(r.Context(), code); err != nil {
+		var createErr error
+		if authenticatedViaPassword {
+			createErr = s.store.CreateOAuthAuthCodeIfPasswordHash(r.Context(), code, user.PasswordHash)
+		} else {
+			createErr = s.store.CreateOAuthAuthCode(r.Context(), code)
+		}
+		if createErr != nil {
+			if authenticatedViaPassword && errors.Is(createErr, store.ErrConflict) {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
 			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete authorization", "The authorization code could not be stored.", "")
 			return
 		}
@@ -413,8 +530,8 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if user := s.oauthSessionUser(r); user != nil {
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
+	if sessionUser != nil {
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, sessionUser, "", "", nil)
 		return
 	}
 	if email != "" && form.Get("password") != "" {
@@ -423,13 +540,43 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 			return
 		}
-		if token, err := s.auth.CreateSessionToken(*user); err == nil {
-			s.auth.SetSessionCookie(w, token)
+		if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
+			if errors.Is(err, auth.ErrInvalidCreds) {
+				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
+				return
+			}
+			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete sign in", "The session could not be created.", "")
+			return
 		}
 		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
 		return
 	}
 	s.renderAuthorizeLogin(w, r, http.StatusOK, p, client, email, "")
+}
+
+func (s *Server) commitSessionCookie(w http.ResponseWriter, r *http.Request, token string) error {
+	if prev, err := r.Cookie(auth.SessionCookieName); err == nil && prev.Value != "" && prev.Value != token {
+		if err := s.auth.RevokeSessionToken(r.Context(), prev.Value); err != nil {
+			_ = s.auth.RevokeSessionToken(r.Context(), token)
+			return err
+		}
+	}
+	s.auth.SetSessionCookie(w, token)
+	return nil
+}
+
+func (s *Server) establishSession(w http.ResponseWriter, r *http.Request, user models.User, expectedPasswordHash string) error {
+	var token string
+	var err error
+	if expectedPasswordHash != "" {
+		token, err = s.auth.CreateSessionTokenWithPasswordHash(r.Context(), user, expectedPasswordHash)
+	} else {
+		token, err = s.auth.CreateSessionTokenContext(r.Context(), user)
+	}
+	if err != nil {
+		return err
+	}
+	return s.commitSessionCookie(w, r, token)
 }
 
 func (s *Server) oauthSessionUser(r *http.Request) *models.User {
@@ -446,18 +593,6 @@ func (s *Server) oauthSessionUser(r *http.Request) *models.User {
 		return nil
 	}
 	return user
-}
-
-func (s *Server) oauthAuthenticate(r *http.Request, form url.Values) (*models.User, error) {
-	if user := s.oauthSessionUser(r); user != nil {
-		return user, nil
-	}
-	email := strings.TrimSpace(form.Get("email"))
-	password := form.Get("password")
-	if email == "" || password == "" {
-		return nil, auth.ErrInvalidCreds
-	}
-	return s.auth.AuthenticateCredentials(r.Context(), email, password)
 }
 
 func (s *Server) oauthResolveWorkspace(ctx context.Context, userID, ref string) (string, error) {
@@ -802,8 +937,9 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	userCode := normalizeOAuthUserCode(form.Get("user_code"))
 	email := strings.TrimSpace(form.Get("email"))
 	action := strings.TrimSpace(form.Get("action"))
-	if s.oidcDisablesPasswordLogin() && (action == "login" || s.oauthSessionUser(r) == nil) {
-		s.renderAuthorizeDevice(w, r, http.StatusForbidden, userCode, "", "Password login is disabled; use SSO.", "", nil)
+	sessionUser := s.oauthSessionUser(r)
+	if s.oidcDisablesPasswordLogin() && (action == "login" || sessionUser == nil) {
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, userCode, "", "Password login is disabled; use SSO.", "", nil)
 		return
 	}
 	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
@@ -813,25 +949,50 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), userCode)
 	now := time.Now().UTC()
 	if err != nil || dc == nil || !now.Before(dc.ExpiresAt) || dc.Status != models.DeviceCodeStatusPending {
-		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This code is invalid or has expired.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "This code is invalid or has expired.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
+	var user *models.User
+	authenticatedViaPassword := false
 	if action == "login" {
-		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
-		if err != nil {
-			s.renderAuthorizeDevice(w, r, http.StatusUnauthorized, userCode, email, "Invalid email or password.", "", nil)
-			return
+		if sessionUser != nil {
+			user = sessionUser
+		} else {
+			u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+			if err != nil {
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", "", nil)
+				return
+			}
+			user = u
+			authenticatedViaPassword = true
 		}
-		if token, err := s.auth.CreateSessionToken(*user); err == nil {
-			s.auth.SetSessionCookie(w, token)
+		if authenticatedViaPassword {
+			if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
+				if errors.Is(err, auth.ErrInvalidCreds) {
+					s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", "", nil)
+					return
+				}
+				s.renderOAuthMessage(w, http.StatusInternalServerError, "Device login", "Unable to complete sign in", "The session could not be created.", "")
+				return
+			}
 		}
 		s.renderAuthorizeDeviceForUser(w, r, http.StatusOK, user, dc.UserCode, user.Email, "", "", nil)
 		return
 	}
-	user, err := s.oauthAuthenticate(r, form)
-	if err != nil {
-		s.renderAuthorizeDevice(w, r, http.StatusUnauthorized, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
-		return
+	if sessionUser != nil {
+		user = sessionUser
+	} else {
+		if email == "" || form.Get("password") == "" {
+			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			return
+		}
+		u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
+		if err != nil {
+			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			return
+		}
+		user = u
+		authenticatedViaPassword = true
 	}
 	decision := strings.TrimSpace(form.Get("decision"))
 	switch decision {
@@ -841,30 +1002,37 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		return
 	case "approve", "approve_readonly", "approve_operator":
 	default:
-		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "A valid decision is required.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "A valid decision is required.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
 	if err != nil {
-		s.renderAuthorizeDevice(w, r, http.StatusForbidden, userCode, email, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, userCode, email, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	requestedPerms, err := oauthPermissionsForScope(dc.Scope)
 	if err != nil {
-		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	allowedPerms := models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), requestedPerms)
 	perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
 	if errMsg != "" {
-		s.renderAuthorizeDevice(w, r, http.StatusBadRequest, userCode, email, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
-	if token, err := s.auth.CreateSessionToken(*user); err == nil {
-		s.auth.SetSessionCookie(w, token)
+	if authenticatedViaPassword {
+		if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
+			if errors.Is(err, auth.ErrInvalidCreds) {
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+				return
+			}
+			s.renderOAuthMessage(w, http.StatusInternalServerError, "Device login", "Unable to complete sign in", "The session could not be created.", "")
+			return
+		}
 	}
 	if err := s.store.ApproveOAuthDeviceCode(r.Context(), dc.UserCode, user.ID, wsID, perms); err != nil {
-		s.renderAuthorizeDevice(w, r, http.StatusConflict, userCode, email, "This code can no longer be approved.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusConflict, user, userCode, email, "This code can no longer be approved.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device approved", "You can close this tab and return to your terminal.", "")
@@ -1014,8 +1182,12 @@ func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, va
 	}
 	now := time.Now().UTC()
 	dc, err := s.store.GetOAuthDeviceCodeByHash(r.Context(), s.auth.HashToken(deviceCode))
-	if err != nil || dc == nil {
+	if errors.Is(err, store.ErrNotFound) || (err == nil && dc == nil) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code is invalid")
+		return
+	}
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to load device code")
 		return
 	}
 	if !now.Before(dc.ExpiresAt) {
@@ -1037,14 +1209,20 @@ func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, va
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code is not usable")
 		return
 	}
-	consumed, err := s.store.ConsumeOAuthDeviceCode(r.Context(), dc.DeviceCodeHash)
-	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code could not be consumed")
-		return
-	}
-	pair, err := s.mintOAuthToken(r.Context(), consumed.ClientID, consumed.UserID, consumed.WorkspaceID, oauthGrantedScope(consumed.Scope, consumed.Permissions), consumed.Permissions, id.New("fam"), "")
+	tok, pair, err := s.generateOAuthTokenPair(dc.ClientID, dc.UserID, dc.WorkspaceID, oauthGrantedScope(dc.Scope, dc.Permissions), dc.Permissions, id.New("fam"), "")
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		return
+	}
+	if _, err := s.store.ExchangeOAuthDeviceCode(r.Context(), dc.DeviceCodeHash, time.Time{}, tok); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTokenExpired):
+			writeOAuthError(w, http.StatusBadRequest, "expired_token", "device code has expired")
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrConflict):
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code could not be consumed")
+		default:
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, pair)
@@ -1056,17 +1234,6 @@ type oauthTokenPair struct {
 	ExpiresIn    int    `json:"expires_in"`
 	RefreshToken string `json:"refresh_token"`
 	Scope        string `json:"scope,omitempty"`
-}
-
-func (s *Server) mintOAuthToken(ctx context.Context, clientID, userID, workspaceID, scope string, perms []string, familyID, authCodeHash string) (*oauthTokenPair, error) {
-	tok, pair, err := s.generateOAuthTokenPair(clientID, userID, workspaceID, scope, perms, familyID, authCodeHash)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.store.CreateOAuthToken(ctx, tok); err != nil {
-		return nil, err
-	}
-	return pair, nil
 }
 
 func (s *Server) generateOAuthTokenPair(clientID, userID, workspaceID, scope string, perms []string, familyID, authCodeHash string) (models.OAuthToken, *oauthTokenPair, error) {

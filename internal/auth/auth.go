@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
@@ -24,6 +26,8 @@ var (
 	ErrAlreadySetup  = errors.New("admin user already exists")
 	ErrInvalidCreds  = errors.New("invalid email or password")
 	ErrInvalidToken  = errors.New("invalid or expired token")
+
+	ErrWakeupDelegationDenied = store.ErrWakeupDelegationDenied
 )
 
 type PrincipalKind string
@@ -73,6 +77,16 @@ func (p *Principal) IndexPermissions() {
 	}
 }
 
+func (p Principal) EffectivePermissions() []string {
+	if len(p.Permissions) > 0 {
+		return append([]string(nil), p.Permissions...)
+	}
+	if len(p.Scopes) > 0 {
+		return models.PermissionsForScopes(p.Scopes)
+	}
+	return nil
+}
+
 func (p Principal) HasPermission(perm string) bool {
 	if p.permSet != nil {
 		_, ok := p.permSet[perm]
@@ -91,6 +105,72 @@ func (p Principal) HasPermission(perm string) bool {
 		}
 	}
 	return false
+}
+
+func CanDelegateWakeupMCPToken(p *Principal) bool {
+	if p == nil || !p.HasPermission(models.PermAlertsWrite) {
+		return false
+	}
+	for _, perm := range models.ReadOnlyPermissions() {
+		if !p.HasPermission(perm) {
+			return false
+		}
+	}
+	return true
+}
+
+func ApplyWakeupDelegation(w *models.AgentWakeup, p *Principal) error {
+	if w == nil {
+		return ErrForbidden
+	}
+	if !w.IncludeMCPToken {
+		w.DelegatedByUserID = ""
+		w.DelegatedByType = ""
+		w.DelegatedByKeyID = ""
+		w.DelegatedPerms = nil
+		return nil
+	}
+	if !CanDelegateWakeupMCPToken(p) {
+		return ErrForbidden
+	}
+	required := models.ReadOnlyPermissions()
+	delegated := strictIntersectPermissions(p.EffectivePermissions(), required)
+	if !permCovers(delegated, required) {
+		return ErrForbidden
+	}
+	switch p.Kind {
+	case PrincipalUser:
+		uid := strings.TrimSpace(p.UserID)
+		if uid == "" {
+			uid = strings.TrimSpace(p.ID)
+		}
+		if uid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WakeupDelegatorSession
+		w.DelegatedByUserID = uid
+		w.DelegatedByKeyID = ""
+	case PrincipalOAuth:
+		uid := strings.TrimSpace(p.UserID)
+		if uid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WakeupDelegatorOAuth
+		w.DelegatedByUserID = uid
+		w.DelegatedByKeyID = ""
+	case PrincipalAPIKey:
+		kid := strings.TrimSpace(p.ID)
+		if kid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WakeupDelegatorAPIKey
+		w.DelegatedByUserID = strings.TrimSpace(p.UserID)
+		w.DelegatedByKeyID = kid
+	default:
+		return ErrForbidden
+	}
+	w.DelegatedPerms = delegated
+	return nil
 }
 
 type Authenticator interface {

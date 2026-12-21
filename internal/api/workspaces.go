@@ -603,6 +603,12 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	if p, err := s.auth.AuthenticateRequest(r); err == nil {
 		caller = p
 	}
+	if caller != nil && caller.Kind == auth.PrincipalUser {
+		if err := s.checkCrossOrigin(r); err != nil {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
 	result, status, msg := s.acceptInvite(r.Context(), req.Token, req.Password, caller, s.effectiveBaseURL(r))
 	if msg != "" {
 		if status == http.StatusTooManyRequests {
