@@ -10,6 +10,7 @@ interface Props {
   description?: string;
   canonicalPath?: string;
   ogType?: string;
+  noindex?: boolean;
 }
 
 const DEFAULT_TITLE = "Vulnfrog: Built to catch threats. Designed for your agents.";
@@ -21,6 +22,7 @@ const {
   description = DEFAULT_DESCRIPTION,
   canonicalPath = "/",
   ogType = "website",
+  noindex = false,
 } = Astro.props;
 
 const canonicalUrl = new URL(canonicalPath, SITE_URL).toString();
@@ -35,7 +37,9 @@ const ogImageAlt = "Vulnfrog: Built to catch threats. Designed for your agents."
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    {noindex && <meta name="robots" content="noindex" />}
     <link rel="canonical" href={canonicalUrl} />
+    <link rel="sitemap" href="/sitemap.xml" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" href="/vulnfrog-mark.png" />
     <link rel="apple-touch-icon" href="/vulnfrog-mark.png" />
