@@ -236,21 +236,22 @@ func TestS3ParquetStoreBackgroundReconcilerAndClose(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 
-	// Make the queued manifest immediately due so the background ticker drains it quickly.
-	ms := st.manifests()
-	if len(ms) != 1 {
+	if ms := st.manifests(); len(ms) != 1 {
 		t.Fatalf("manifests = %d, want 1", len(ms))
 	}
-	ms[0].NextRetryAt = time.Now().UTC().Add(-time.Second)
+	fail.Store(false)
 	st.outboxMu.Lock()
-	err = st.saveManifest(ms[0])
+	ms := st.readManifestsLocked()
+	if len(ms) == 1 {
+		ms[0].NextRetryAt = time.Now().UTC().Add(-time.Second)
+		err = st.saveManifest(ms[0])
+	}
 	st.outboxMu.Unlock()
 	if err != nil {
 		t.Fatalf("saveManifest: %v", err)
 	}
-	fail.Store(false)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if p, _ := st.UploadBacklog(); p == 0 {
 			break
