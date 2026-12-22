@@ -2,6 +2,16 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.19.2] - 2026-12-22
+
+### Security & Detection Accuracy
+- **Atomic governance audit on workspace deletion & bounded MCP stream IDs (#39):** Committed workspace deletion, `governance_chain` append, and durable `delivery_outbox` insertion atomically in one transaction (`DeleteWorkspaceWithAudit`), with surviving-workspace fallback and redacted actor/hashed workspace identifiers for API-key and single-membership deletions; enforced a 256-byte cap on raw and reflected JSON-RPC / `events/stream` request IDs (`-32600 Invalid Request`, `id: null`) to prevent SSE heartbeat amplification.
+- **Firewall exposure, PQC certificate validation, VPN socket ownership & critical CVE posture (#40):** Scoped nftables, iptables, UFW, and analyzer `"on <iface>"` restrictions strictly to private interfaces so public-interface allow rules remain classified as Internet-exposed; enforced exact NIST FIPS 204/205 OID allowlists (`.17..31`), DER structure, and exact public-key/signature byte lengths before marking certificates PQC signature-ready; added targeted `/proc/<pid>/fd` inode verification for VPN daemons (`tailscaled`, `wireguard-go`, `boringtun`) beyond the 512-PID scan cap and removed blind host-wide attribution/suppression of ownerless `udp/41641` listeners; guaranteed a non-zero minimum posture penalty for open critical unfixable CVEs.
+- **Test stability (#38, #41):** Eliminated timing races in S3 Parquet background reconciler and concurrent multi-workspace upload tests.
+
+### Upgrade Notes
+- **Drop-in patch release:** No database schema migration (`v18` unchanged).
+
 ## [v0.19.1] - 2026-12-21
 
 ### Security & Highlights
