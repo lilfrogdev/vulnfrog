@@ -1021,6 +1021,94 @@ func TestPairCommandApproved(t *testing.T) {
 	}
 }
 
+func TestPairCommandWorkspaceSelection(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+		args []string
+		want string
+	}{
+		{name: "flag", env: "", args: []string{"--workspace", "ws_flag"}, want: "ws_flag"},
+		{name: "env", env: "ws_env", want: "ws_env"},
+		{name: "flag overrides env", env: "ws_env", args: []string{"--workspace", "ws_flag"}, want: "ws_flag"},
+		{name: "trimmed env", env: "  ws_trimmed  ", want: "ws_trimmed"},
+		{name: "none", env: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VULNFROG_WORKSPACE", tc.env)
+			var mu sync.Mutex
+			var startReq PairStartRequest
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path != pairStartPath {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				var req PairStartRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				startReq = req
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(PairStartResponse{
+					PairingID:       "pair-1",
+					PairingCode:     "PAIR-1234",
+					PollSecret:      "poll-secret",
+					ExpiresAt:       time.Now().Add(time.Minute),
+					IntervalSeconds: 5,
+				})
+			}))
+			defer srv.Close()
+
+			stateFile := filepath.Join(t.TempDir(), "agent.token")
+			args := []string{"pair", "--server", srv.URL, "--state-file", stateFile, "--non-blocking"}
+			args = append(args, tc.args...)
+			code, _, stderr := captureCLIOutput(t, func() int {
+				return runCLI(args)
+			})
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+			}
+			mu.Lock()
+			got := startReq.WorkspaceID
+			mu.Unlock()
+			if got != tc.want {
+				t.Fatalf("workspace_id = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPairCommandRejectsInvalidWorkspace(t *testing.T) {
+	invalid := []string{"bad workspace", "bad\nworkspace", strings.Repeat("w", 129)}
+	for _, ws := range invalid {
+		code, _, stderr := captureCLIOutput(t, func() int {
+			return runCLI([]string{"pair", "--workspace", ws})
+		})
+		if code != 2 {
+			t.Errorf("workspace %q exit = %d, want 2", ws, code)
+		}
+		if !strings.Contains(stderr, "invalid --workspace") {
+			t.Errorf("workspace %q stderr = %q, want invalid --workspace", ws, stderr)
+		}
+	}
+	t.Setenv("VULNFROG_WORKSPACE", "bad env")
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair"})
+	})
+	if code != 2 || !strings.Contains(stderr, "invalid --workspace") {
+		t.Errorf("invalid env exit = %d stderr = %q, want exit 2 and invalid --workspace", code, stderr)
+	}
+
+	t.Setenv("VULNFROG_WORKSPACE", "ws_env")
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"pair", "--workspace", ""})
+	})
+	if code != 2 || !strings.Contains(stderr, "--workspace must not be empty") {
+		t.Errorf("empty explicit workspace exit = %d stderr = %q, want exit 2 and --workspace must not be empty", code, stderr)
+	}
+}
+
 func TestPairPollUnexpectedStatusIsError(t *testing.T) {
 	srv, requests := captureServer(t, http.StatusInternalServerError, map[string]string{"error": "boom"})
 	client := NewClient(srv.URL, "", false)

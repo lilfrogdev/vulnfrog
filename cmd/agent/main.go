@@ -102,6 +102,7 @@ func cmdPair(args []string) int {
 	nonBlocking := fs.Bool("non-blocking", false, "start pairing and exit; `vulnfrog-agent run` completes approval in the background")
 	background := fs.Bool("background", false, "alias for --non-blocking")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
+	workspace := fs.String("workspace", "", "target workspace ID (default: VULNFROG_WORKSPACE)")
 	var tags tagFlags
 	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -118,13 +119,27 @@ func cmdPair(args []string) int {
 		fmt.Fprintln(os.Stderr, "pair: --non-blocking/--background require --state-file")
 		return 2
 	}
+	set := setFlags(fs)
+	var workspaceID string
+	if set["workspace"] {
+		workspaceID = strings.TrimSpace(*workspace)
+		if workspaceID == "" {
+			fmt.Fprintln(os.Stderr, "pair: --workspace must not be empty")
+			return 2
+		}
+	} else {
+		workspaceID = strings.TrimSpace(os.Getenv("VULNFROG_WORKSPACE"))
+	}
+	if workspaceID != "" && !validAgentWorkspaceID(workspaceID) {
+		fmt.Fprintln(os.Stderr, "pair: invalid --workspace: must be 1-128 printable characters without whitespace")
+		return 2
+	}
 
 	cfg, err := config.LoadAgentConfig(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	set := setFlags(fs)
 	if set["server"] {
 		cfg.ServerURL = *server
 	}
@@ -149,7 +164,7 @@ func cmdPair(args []string) int {
 		return 1
 	}
 	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
-	start, err := client.PairStart(ctx, pairStartRequest(host, cfg.Tags))
+	start, err := client.PairStart(ctx, pairStartRequest(host, cfg.Tags, workspaceID))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pair start: %v\n", err)
 		return 1
@@ -247,7 +262,19 @@ func pairInterval(seconds int) time.Duration {
 	return pairDefaultInterval
 }
 
-func pairStartRequest(host models.HostMetadata, tags map[string]string) PairStartRequest {
+func validAgentWorkspaceID(wsID string) bool {
+	if wsID == "" || len(wsID) > 128 {
+		return false
+	}
+	for i := 0; i < len(wsID); i++ {
+		if wsID[i] < 0x21 || wsID[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func pairStartRequest(host models.HostMetadata, tags map[string]string, workspaceID string) PairStartRequest {
 	if tags == nil {
 		tags = map[string]string{}
 	}
@@ -264,6 +291,7 @@ func pairStartRequest(host models.HostMetadata, tags map[string]string) PairStar
 		IPs:           host.IPs,
 		AgentVersion:  version.Version,
 		Tags:          tags,
+		WorkspaceID:   workspaceID,
 	}
 }
 

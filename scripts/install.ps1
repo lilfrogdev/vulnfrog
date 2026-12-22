@@ -17,6 +17,89 @@ $ErrorActionPreference = 'Stop'
 foreach ($Value in @($Version, $Dir, $DownloadUrl, $ChecksumsUrl, $Sha256)) {
     if ($Value -match '\p{Cc}') { throw 'Arguments must not contain control characters.' }
 }
+foreach ($UrlValue in @($DownloadUrl, $ChecksumsUrl)) {
+    if ($UrlValue -match '[\s\p{Cc}]') { throw 'URL arguments must not contain whitespace or control characters.' }
+}
+
+function Assert-SafeUrl([string]$Label, [string]$Url, [bool]$RequireHttps) {
+    if ([string]::IsNullOrWhiteSpace($Url)) { throw "$Label must not be empty." }
+    if ($Url -match '[\s\p{Cc}]') { throw "$Label must not contain whitespace or control characters." }
+    $Parsed = [System.Uri]$null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$Parsed)) {
+        throw "$Label is not a valid absolute URL."
+    }
+    if ([string]::IsNullOrWhiteSpace($Parsed.Host)) { throw "$Label is missing a host." }
+    if ($Url -match '^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@') { throw "$Label is missing a host." }
+    if ($RequireHttps) {
+        if ($Parsed.Scheme -ne 'https') { throw "$Label must use https://." }
+    } elseif ($Parsed.Scheme -notin @('https', 'http')) {
+        throw "$Label must use https:// or http://."
+    }
+    return $Parsed
+}
+
+function Invoke-SafeDownload([string]$Uri, [string]$OutFile, [bool]$AllowHttp) {
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Add-Type -AssemblyName System.Net.Http
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+    $CurrentUri = [System.Uri]$Uri
+    if ($CurrentUri.Scheme -notin @('https', 'http')) { throw "Unsupported download URL scheme: $CurrentUri" }
+    if (-not $AllowHttp -and $CurrentUri.Scheme -ne 'https') { throw "Refusing plaintext http download: $CurrentUri" }
+    $Handler = [System.Net.Http.HttpClientHandler]::new()
+    $Handler.AllowAutoRedirect = $false
+    $Client = [System.Net.Http.HttpClient]::new($Handler)
+    $Client.Timeout = [TimeSpan]::FromSeconds(120)
+    $Cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(120))
+    try {
+        for ($Hop = 0; $Hop -le 10; $Hop++) {
+            $Response = $null
+            try {
+                $Response = $Client.GetAsync($CurrentUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $Cts.Token).GetAwaiter().GetResult()
+                $StatusCode = [int]$Response.StatusCode
+                if ($StatusCode -in @(301, 302, 303, 307, 308)) {
+                    $Location = $Response.Headers.Location
+                    if ($null -eq $Location) { throw "Redirect from $CurrentUri is missing a Location header." }
+                    if ($Hop -ge 10) { throw "Too many redirects while downloading $Uri." }
+                    $NextUri = if ($Location.IsAbsoluteUri) { $Location } else { [System.Uri]::new($CurrentUri, $Location) }
+                    if ([string]::IsNullOrWhiteSpace($NextUri.Host)) { throw "Redirect from $CurrentUri is missing a host." }
+                    if ($CurrentUri.Scheme -eq 'https' -and $NextUri.Scheme -ne 'https') {
+                        throw "Refusing protocol-downgrading redirect from $CurrentUri to $NextUri."
+                    }
+                    if ($NextUri.Scheme -notin @('https', 'http')) {
+                        throw "Refusing redirect to unsupported scheme: $NextUri"
+                    }
+                    if (-not $AllowHttp -and $NextUri.Scheme -ne 'https') {
+                        throw "Refusing plaintext http redirect: $NextUri"
+                    }
+                    $CurrentUri = $NextUri
+                    continue
+                }
+                if ($StatusCode -lt 200 -or $StatusCode -ge 300) {
+                    throw "Download failed for $CurrentUri with HTTP status $StatusCode."
+                }
+                $ContentStream = $null
+                $Stream = $null
+                try {
+                    $ContentStream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    $Stream = [System.IO.File]::Create($OutFile)
+                    $ContentStream.CopyToAsync($Stream, 81920, $Cts.Token).GetAwaiter().GetResult()
+                } finally {
+                    if ($null -ne $Stream) { $Stream.Dispose() }
+                    if ($null -ne $ContentStream) { $ContentStream.Dispose() }
+                }
+                return
+            } finally {
+                if ($null -ne $Response) { $Response.Dispose() }
+            }
+        }
+        throw "Too many redirects while downloading $Uri."
+    } finally {
+        $Cts.Dispose()
+        $Client.Dispose()
+        $Handler.Dispose()
+    }
+}
 if ($Version -notmatch '^[vV]?[0-9A-Za-z][0-9A-Za-z._-]*$') { throw 'Invalid -Version.' }
 if ($Sha256 -and $Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw '-Sha256 requires 64 hexadecimal characters.' }
 if ($VerifySignature -and $Sha256) { throw 'Cannot combine -VerifySignature with -Sha256.' }
@@ -92,6 +175,11 @@ if ($Version -eq 'latest') {
 }
 $AssetUrl = if ($DownloadUrl) { $DownloadUrl } else { "$BaseUrl/$Asset" }
 $ResolvedChecksumsUrl = if ($ChecksumsUrl) { $ChecksumsUrl } else { "$BaseUrl/SHA256SUMS" }
+if (-not $Uninstall) {
+    if ($ChecksumsUrl) { $null = Assert-SafeUrl '-ChecksumsUrl' $ChecksumsUrl $true }
+    if ($DownloadUrl) { $null = Assert-SafeUrl '-DownloadUrl' $DownloadUrl (-not [bool]$Sha256) }
+    if (-not $Sha256) { $null = Assert-SafeUrl 'checksums URL' $ResolvedChecksumsUrl $true }
+}
 $ChecksumSource = if ($Sha256) { "pinned SHA-256 $Sha256" } else { $ResolvedChecksumsUrl }
 $Cosign = Get-Command cosign -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $CheckSignature = $VerifySignature -or (-not $Sha256 -and $Cosign -and $ResolvedChecksumsUrl.StartsWith("$Releases/", [StringComparison]::OrdinalIgnoreCase))
@@ -101,27 +189,25 @@ if ($DryRun) {
     return
 }
 if ($CheckSignature -and -not $Cosign) { throw 'Install cosign to use -VerifySignature.' }
-if ($PSVersionTable.PSVersion.Major -eq 5) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-}
 
 $TempDir = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $TempDir | Out-Null
 try {
     $TmpBin = Join-Path $TempDir $Asset
-    Invoke-WebRequest -UseBasicParsing -Uri $AssetUrl -OutFile $TmpBin
+    $AllowHttpBinary = [bool]($Sha256 -and ([Uri]$AssetUrl).Scheme -eq 'http')
+    Invoke-SafeDownload $AssetUrl $TmpBin $AllowHttpBinary
     if (-not (Test-Path -LiteralPath $TmpBin -PathType Leaf) -or (Get-Item -LiteralPath $TmpBin).Length -eq 0) {
         throw 'Downloaded binary is missing or empty.'
     }
     $Actual = (Get-FileHash -LiteralPath $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
     if (-not $Sha256) {
         $ChecksumsPath = Join-Path $TempDir 'SHA256SUMS'
-        Invoke-WebRequest -UseBasicParsing -Uri $ResolvedChecksumsUrl -OutFile $ChecksumsPath
+        Invoke-SafeDownload $ResolvedChecksumsUrl $ChecksumsPath $false
         if ($CheckSignature) {
             $BundlePath = "$ChecksumsPath.sigstore.json"
             $BundleUriBuilder = [UriBuilder]::new($ResolvedChecksumsUrl)
             $BundleUriBuilder.Path = "$($BundleUriBuilder.Path).sigstore.json"
-            Invoke-WebRequest -UseBasicParsing -Uri $BundleUriBuilder.Uri.AbsoluteUri -OutFile $BundlePath
+            Invoke-SafeDownload $BundleUriBuilder.Uri.AbsoluteUri $BundlePath $false
             & $Cosign.Source verify-blob --bundle $BundlePath `
                 --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' `
                 --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' $ChecksumsPath

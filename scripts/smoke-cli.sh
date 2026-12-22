@@ -1913,6 +1913,7 @@ PY
 
 # --- v0.8.0 zero-secret agent pairing: `vulnfrog-agent pair` + `vulnfrog enroll approve` -----
 "$AGENT_BIN" pair --server "${BOOT_URL}" --state-file "${WORK_DIR}/paired.token" \
+    --workspace ws_default \
     --tag env=agent-val --tag ephemeral=yes \
     >"${WORK_DIR}/agent-pair.log" 2>&1 &
 AGENT_PID=$!
@@ -2000,7 +2001,7 @@ PAIR_HEARTBEAT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR
 [ "${PAIR_HEARTBEAT_CODE}" = "200" ] || fail "paired agent heartbeat returned HTTP ${PAIR_HEARTBEAT_CODE}, want 200"
 
 # --- v0.12.0 non-blocking pairing: --non-blocking writes a 0600 .pending file ---------------
-NB_PAIR_OUTPUT="$("$AGENT_BIN" pair --non-blocking --server "${BOOT_URL}" --state-file "${WORK_DIR}/nb-agent.token" 2>&1)" \
+NB_PAIR_OUTPUT="$("$AGENT_BIN" pair --non-blocking --server "${BOOT_URL}" --state-file "${WORK_DIR}/nb-agent.token" --workspace ws_default 2>&1)" \
     || { printf '%s\n' "${NB_PAIR_OUTPUT}" >&2; fail "vulnfrog-agent pair --non-blocking failed"; }
 printf '%s\n' "${NB_PAIR_OUTPUT}" | grep -Eq 'PAIR-[A-Z0-9]{4,}' \
     || fail "pair --non-blocking did not print a PAIR-XXXX code"
@@ -2021,7 +2022,7 @@ assert d.get("pairing_id"), d
 assert d.get("poll_secret"), d
 PY
 
-BG_PAIR_OUTPUT="$("$AGENT_BIN" pair --background --server "${BOOT_URL}" --state-file "${WORK_DIR}/bg-agent.token" 2>&1)" \
+BG_PAIR_OUTPUT="$("$AGENT_BIN" pair --background --server "${BOOT_URL}" --state-file "${WORK_DIR}/bg-agent.token" --workspace ws_default 2>&1)" \
     || { printf '%s\n' "${BG_PAIR_OUTPUT}" >&2; fail "vulnfrog-agent pair --background failed"; }
 printf '%s\n' "${BG_PAIR_OUTPUT}" | grep -Eq 'PAIR-[A-Z0-9]{4,}' \
     || fail "pair --background did not print a PAIR-XXXX code"

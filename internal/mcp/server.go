@@ -9,11 +9,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -25,6 +27,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -2262,6 +2265,10 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 		return nil, errors.New("token lifetime must not exceed 168 hours")
 	}
 	ttl := time.Duration(ttlMinutes) * time.Minute
+	installCmd, err := curlInstallCmd(strings.TrimRight(s.baseURL, "/") + "/install.sh")
+	if err != nil {
+		return nil, err
+	}
 
 	rawToken, hash, prefix, err := s.auth.GenerateToken("vfe")
 	if err != nil {
@@ -2282,13 +2289,16 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 	}
 	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
 
-	installURL := shellQuote(strings.TrimRight(s.baseURL, "/") + "/install.sh")
-	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && curl -fsSL %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", shellQuote(rawToken), installURL)
+	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", shellQuote(rawToken), installCmd)
+	pairCommand := fmt.Sprintf("%s | sudo sh -s -- --pair", installCmd)
+	if p.WorkspaceID != "" {
+		pairCommand += " --workspace " + shellQuote(p.WorkspaceID)
+	}
 	return map[string]any{
 		"token":           token,
 		"raw_token":       rawToken,
 		"install_command": install,
-		"pair_command":    fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --pair", installURL),
+		"pair_command":    pairCommand,
 		"server_url":      s.baseURL,
 	}, nil
 }
@@ -2345,15 +2355,22 @@ func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, 
 		flags = append(flags, "--fim-path "+shellQuote(path))
 	}
 
+	installCmd, err := curlInstallCmd(strings.TrimRight(s.baseURL, "/") + "/install.sh")
+	if err != nil {
+		return nil, err
+	}
 	result := map[string]any{"server_url": s.baseURL}
 	if len(args.Tags) > 0 {
 		result["tags"] = args.Tags
 	}
-	installURL := shellQuote(s.baseURL + "/install.sh")
 	if !args.UseEnrollToken {
-		command := append([]string{"--pair"}, flags...)
+		command := []string{"--pair"}
+		if p.WorkspaceID != "" {
+			command = append(command, "--workspace "+shellQuote(p.WorkspaceID))
+		}
+		command = append(command, flags...)
 		result["mode"] = "pair"
-		result["install_command"] = "curl -fsSL " + installURL + " | sudo sh -s -- " + strings.Join(command, " ")
+		result["install_command"] = installCmd + " | sudo sh -s -- " + strings.Join(command, " ")
 		result["next_steps"] = []string{
 			"Run the command on the remote Linux host; never enroll the operator laptop or the server host.",
 			"Read the printed PAIR-XXXX code, then approve it with approve_pairing (list_pending_pairings lists pending codes).",
@@ -2391,7 +2408,7 @@ func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, 
 	}
 	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
 
-	command := "export VULNFROG_ENROLL_TOKEN=" + shellQuote(rawToken) + " && curl -fsSL " + installURL + " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
+	command := "export VULNFROG_ENROLL_TOKEN=" + shellQuote(rawToken) + " && " + installCmd + " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
 	if len(flags) > 0 {
 		command += " -s -- " + strings.Join(flags, " ")
 	}
@@ -2670,26 +2687,11 @@ func (s *Server) listPendingPairings(ctx context.Context, p *auth.Principal, raw
 		return nil, fmt.Errorf("invalid status %q", args.Status)
 	}
 
-	pairings, err := s.store.ListHostPairings(ctx, filter, limit)
+	pairings, err := s.store.ListHostPairings(ctx, p.WorkspaceID, filter, time.Now().UTC(), limit)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	items := make([]models.HostPairing, 0, len(pairings))
-	for _, pairing := range pairings {
-		if pairing.Status == models.PairingStatusPending {
-			if !pairing.ExpiresAt.After(now) {
-				continue
-			}
-			if pairing.WorkspaceID != "" && pairing.WorkspaceID != p.WorkspaceID {
-				continue
-			}
-		} else if pairing.WorkspaceID != p.WorkspaceID {
-			continue
-		}
-		items = append(items, pairing)
-	}
-	return map[string]any{"pairings": items}, nil
+	return map[string]any{"pairings": pairings}, nil
 }
 
 func (s *Server) approvePairing(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2707,7 +2709,11 @@ func (s *Server) approvePairing(ctx context.Context, p *auth.Principal, raw json
 	if err != nil {
 		return nil, pairingTransitionError(err, code)
 	}
-	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
+	wsCount, err := s.store.CountWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !(existing.WorkspaceID == p.WorkspaceID || (existing.WorkspaceID == "" && wsCount == 1)) {
 		return nil, fmt.Errorf("pairing %q not found", code)
 	}
 	pairing, err := s.store.ApproveHostPairing(ctx, code, p.WorkspaceID, pairingActor(p), time.Now().UTC())
@@ -2733,10 +2739,14 @@ func (s *Server) rejectPairing(ctx context.Context, p *auth.Principal, raw json.
 	if err != nil {
 		return nil, pairingTransitionError(err, code)
 	}
-	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
+	wsCount, err := s.store.CountWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !(existing.WorkspaceID == p.WorkspaceID || (existing.WorkspaceID == "" && wsCount == 1)) {
 		return nil, fmt.Errorf("pairing %q not found", code)
 	}
-	pairing, err := s.store.RejectHostPairing(ctx, code, pairingActor(p), time.Now().UTC())
+	pairing, err := s.store.RejectHostPairing(ctx, code, p.WorkspaceID, pairingActor(p), time.Now().UTC())
 	if err != nil {
 		return nil, pairingTransitionError(err, code)
 	}
@@ -3390,6 +3400,32 @@ func cleanInstallPaths(flag string, paths []string) ([]string, error) {
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func curlInstallCmd(installURL string) (string, error) {
+	if strings.ContainsFunc(installURL, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	u, err := url.Parse(installURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid install URL: %w", err)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid install URL")
+	}
+	quoted := shellQuote(installURL)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "curl -fsSL --proto '=https' --proto-redir '=https' " + quoted, nil
+	case "http":
+		if netutil.IsLoopbackHost(host) {
+			return "curl -fsSL --proto '=http,https' --proto-redir '=https' " + quoted, nil
+		}
+		return "", fmt.Errorf("refusing to generate install command for plaintext HTTP server URL")
+	default:
+		return "", fmt.Errorf("unsupported server URL scheme")
+	}
 }
 
 func notFoundError(err error, kind, id string) error {

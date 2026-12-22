@@ -64,14 +64,38 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	workspaceID := strings.TrimSpace(req.WorkspaceID)
 	if workspaceID != "" {
+		if !isValidPairingWorkspaceID(workspaceID) {
+			writeError(w, http.StatusBadRequest, "invalid workspace")
+			return
+		}
 		if _, err := s.store.GetWorkspace(ctx, workspaceID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusBadRequest, "workspace not found")
+				writeError(w, http.StatusBadRequest, "invalid workspace")
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "unable to load workspace")
 			return
 		}
+	} else {
+		wsCount, err := s.store.CountWorkspaces(ctx)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load workspaces")
+			return
+		}
+		if wsCount != 1 {
+			writeError(w, http.StatusBadRequest, "invalid workspace")
+			return
+		}
+		workspaces, err := s.store.ListWorkspaces(ctx)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load workspaces")
+			return
+		}
+		if len(workspaces) != 1 {
+			writeError(w, http.StatusBadRequest, "invalid workspace")
+			return
+		}
+		workspaceID = workspaces[0].ID
 	}
 	now := time.Now().UTC()
 	for attempt := 0; attempt < 5; attempt++ {
@@ -236,28 +260,24 @@ func (s *Server) handleListPairings(w http.ResponseWriter, r *http.Request, p *a
 	}
 
 	now := time.Now().UTC()
-	pairings, err := s.store.ListHostPairings(r.Context(), status, limit)
+	pairings, err := s.store.ListHostPairings(r.Context(), p.WorkspaceID, status, now, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list pairings")
 		return
 	}
-	visible := make([]models.HostPairing, 0, len(pairings))
-	for _, candidate := range pairings {
-		if !pairingVisibleTo(candidate, p.WorkspaceID, now) {
-			continue
-		}
-		visible = append(visible, candidate)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"pairings": nonNil(visible)})
+	writeJSON(w, http.StatusOK, map[string]any{"pairings": nonNil(pairings)})
 }
 
-// Pending pairings are visible to their bound workspace (or any workspace when unbound).
-func pairingVisibleTo(pairing models.HostPairing, workspaceID string, now time.Time) bool {
-	if pairing.Status == models.PairingStatusPending {
-		return pairing.ExpiresAt.After(now) &&
-			(pairing.WorkspaceID == "" || pairing.WorkspaceID == workspaceID)
+func isValidPairingWorkspaceID(wsID string) bool {
+	if wsID == "" || len(wsID) > 128 {
+		return false
 	}
-	return pairing.WorkspaceID == workspaceID
+	for i := 0; i < len(wsID); i++ {
+		if wsID[i] < 0x21 || wsID[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func pairingActor(p *auth.Principal) string {
@@ -298,7 +318,7 @@ func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, p 
 		targetWSID = ws.ID
 		targetP, err := s.auth.ResolvePrincipalWorkspace(ctx, p, ws.ID)
 		if err != nil || !targetP.HasPermission(models.PermHostsEnroll) {
-			writeError(w, http.StatusForbidden, "forbidden: missing permission "+models.PermHostsEnroll)
+			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 	}
@@ -313,7 +333,12 @@ func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load pairing")
 		return
 	}
-	if existing.WorkspaceID != "" && existing.WorkspaceID != targetWSID {
+	wsCount, err := s.store.CountWorkspaces(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load workspaces")
+		return
+	}
+	if !(existing.WorkspaceID == targetWSID || (existing.WorkspaceID == "" && wsCount == 1)) {
 		writeError(w, http.StatusNotFound, "pairing not found")
 		return
 	}
@@ -355,6 +380,15 @@ func (s *Server) handleRejectPairing(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "unable to load pairing")
 		return
 	}
+	wsCount, err := s.store.CountWorkspaces(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load workspaces")
+		return
+	}
+	if !(existing.WorkspaceID == p.WorkspaceID || (existing.WorkspaceID == "" && wsCount == 1)) {
+		writeError(w, http.StatusNotFound, "pairing not found")
+		return
+	}
 	now := time.Now().UTC()
 	if !existing.ExpiresAt.After(now) {
 		writeError(w, http.StatusGone, "pairing expired")
@@ -364,12 +398,8 @@ func (s *Server) handleRejectPairing(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusConflict, "pairing is not pending")
 		return
 	}
-	if existing.WorkspaceID != "" && existing.WorkspaceID != p.WorkspaceID {
-		writeError(w, http.StatusNotFound, "pairing not found")
-		return
-	}
 
-	updated, err := s.store.RejectHostPairing(ctx, code, pairingActor(p), now)
+	updated, err := s.store.RejectHostPairing(ctx, code, p.WorkspaceID, pairingActor(p), now)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):

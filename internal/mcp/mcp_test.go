@@ -988,11 +988,11 @@ func TestWriteTools(t *testing.T) {
 		t.Errorf("raw_token = %q, want vfe_ prefix", rawToken)
 	}
 	install, _ := result["install_command"].(string)
-	wantInstall := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL 'https://vulnfrog.test/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", rawToken)
+	wantInstall := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN='%s' && curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", rawToken)
 	if install != wantInstall {
 		t.Errorf("install_command = %q, want %q", install, wantInstall)
 	}
-	if result["pair_command"] != "curl -fsSL 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair" {
+	if result["pair_command"] != "curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default'" {
 		t.Errorf("pair_command = %v", result["pair_command"])
 	}
 	if result["server_url"] != "https://vulnfrog.test" {
@@ -2628,6 +2628,88 @@ func TestPairingTools(t *testing.T) {
 	}
 }
 
+func TestPairingToolsWorkspaceIsolation(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_a", Name: "A", CreatedAt: now}); err != nil {
+		t.Fatalf("ensure ws_a: %v", err)
+	}
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_b", Name: "B", CreatedAt: now}); err != nil {
+		t.Fatalf("ensure ws_b: %v", err)
+	}
+	_, rawA, err := a.CreateAPIKey(ctx, "ws_a", "enroller-a", []string{models.PermHostsEnroll}, nil)
+	if err != nil {
+		t.Fatalf("create key ws_a: %v", err)
+	}
+	_, rawB, err := a.CreateAPIKey(ctx, "ws_b", "enroller-b", []string{models.PermHostsEnroll}, nil)
+	if err != nil {
+		t.Fatalf("create key ws_b: %v", err)
+	}
+	seed := []models.HostPairing{
+		{ID: "pair_a", PairingCode: "PAIR-A", SecretHash: "hash-a", Hostname: "a-host", WorkspaceID: "ws_a", ExpiresAt: now.Add(time.Hour)},
+		{ID: "pair_unbound", PairingCode: "PAIR-UNBOUND", SecretHash: "hash-u", Hostname: "u-host", ExpiresAt: now.Add(time.Hour)},
+	}
+	for _, p := range seed {
+		if err := st.CreateHostPairing(ctx, p); err != nil {
+			t.Fatalf("seed pairing %s: %v", p.ID, err)
+		}
+	}
+
+	result, text, isErr := callTool(t, s, rawB, "list_pending_pairings", map[string]any{})
+	if isErr {
+		t.Fatalf("list_pending_pairings ws_b error: %s", text)
+	}
+	if pairings := asSlice(t, result["pairings"]); len(pairings) != 0 {
+		t.Fatalf("ws_b pending pairings = %+v, want none", pairings)
+	}
+	result, text, isErr = callTool(t, s, rawB, "list_pending_pairings", map[string]any{"status": "all"})
+	if isErr {
+		t.Fatalf("list_pending_pairings ws_b all error: %s", text)
+	}
+	if pairings := asSlice(t, result["pairings"]); len(pairings) != 0 {
+		t.Fatalf("ws_b all pairings = %+v, want none", pairings)
+	}
+	result, text, isErr = callTool(t, s, rawA, "list_pending_pairings", map[string]any{})
+	if isErr {
+		t.Fatalf("list_pending_pairings ws_a error: %s", text)
+	}
+	pairings := asSlice(t, result["pairings"])
+	if len(pairings) != 1 || asMap(t, pairings[0])["pairing_code"] != "PAIR-A" {
+		t.Fatalf("ws_a pending pairings = %+v, want only PAIR-A", pairings)
+	}
+
+	for _, code := range []string{"PAIR-A", "PAIR-UNBOUND"} {
+		for _, tool := range []string{"approve_pairing", "reject_pairing"} {
+			_, text, isErr = callTool(t, s, rawB, tool, map[string]any{"code": code})
+			if !isErr || !strings.Contains(text, "not found") {
+				t.Errorf("ws_b %s %s error = %q isError = %v, want not found", tool, code, text, isErr)
+			}
+		}
+	}
+	unbound, err := st.GetHostPairing(ctx, "pair_unbound")
+	if err != nil || unbound.Status != models.PairingStatusPending || unbound.WorkspaceID != "" {
+		t.Fatalf("unbound pairing changed = %+v, %v", unbound, err)
+	}
+
+	result, text, isErr = callTool(t, s, rawB, "get_agent_install_command", map[string]any{})
+	if isErr {
+		t.Fatalf("get_agent_install_command ws_b error: %s", text)
+	}
+	wantCommand := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_b'`
+	if result["install_command"] != wantCommand {
+		t.Errorf("install_command = %q, want %q", result["install_command"], wantCommand)
+	}
+	result, text, isErr = callTool(t, s, rawB, "create_enrollment_token", map[string]any{"label": "ws-b-token"})
+	if isErr {
+		t.Fatalf("create_enrollment_token ws_b error: %s", text)
+	}
+	wantPair := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_b'`
+	if result["pair_command"] != wantPair {
+		t.Errorf("pair_command = %q, want %q", result["pair_command"], wantPair)
+	}
+}
+
 func newWakeupTarget(t *testing.T) (*httptest.Server, <-chan map[string]any) {
 	t.Helper()
 	received := make(chan map[string]any, 4)
@@ -3930,6 +4012,46 @@ func TestMCPPrompts(t *testing.T) {
 	}
 }
 
+func TestInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
+	cases := []struct {
+		baseURL string
+		wantErr bool
+	}{
+		{baseURL: "http://remote.example.com", wantErr: true},
+		{baseURL: "https://vulnfrog.test", wantErr: false},
+		{baseURL: "http://127.0.0.1:8080", wantErr: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.baseURL, func(t *testing.T) {
+			st, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+			s := NewServer(Options{Store: st, Auth: a, BaseURL: tc.baseURL})
+			token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+
+			for _, tool := range []string{"get_agent_install_command", "create_enrollment_token"} {
+				_, text, isErr := callTool(t, s, token, tool, map[string]any{"label": "host"})
+				if isErr != tc.wantErr {
+					t.Fatalf("%s error = %v (%s), want error=%v", tool, isErr, text, tc.wantErr)
+				}
+				if tc.wantErr && !strings.Contains(text, "plaintext HTTP") {
+					t.Errorf("%s error = %q, want plaintext HTTP refusal", tool, text)
+				}
+			}
+			tokens, err := st.ListEnrollmentTokens(context.Background(), models.DefaultWorkspaceID)
+			if err != nil {
+				t.Fatalf("list enrollment tokens: %v", err)
+			}
+			if tc.wantErr && len(tokens) != 0 {
+				t.Fatalf("rejected requests created %d enrollment token(s)", len(tokens))
+			}
+		})
+	}
+}
+
 func TestGetAgentInstallCommand(t *testing.T) {
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -3958,7 +4080,7 @@ func TestGetAgentInstallCommand(t *testing.T) {
 	if result["server_url"] != "https://vulnfrog.test" {
 		t.Errorf("server_url = %v", result["server_url"])
 	}
-	wantCommand := `curl -fsSL 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --enable-logs --enable-ebpf --tag 'env=prod' --tag 'region' --tag 'role=api' --canary-path '/etc/vulnfrog/canary creds.txt' --canary-path '/tmp/it'\''s-canary' --fim-path '/etc/app conf'`
+	wantCommand := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default' --enable-logs --enable-ebpf --tag 'env=prod' --tag 'region' --tag 'role=api' --canary-path '/etc/vulnfrog/canary creds.txt' --canary-path '/tmp/it'\''s-canary' --fim-path '/etc/app conf'`
 	if result["install_command"] != wantCommand {
 		t.Errorf("install_command = %q\nwant %q", result["install_command"], wantCommand)
 	}
@@ -4007,7 +4129,7 @@ func TestGetAgentInstallCommand(t *testing.T) {
 	if tokenView["label"] != "vps-1" {
 		t.Errorf("token label = %v, want vps-1", tokenView["label"])
 	}
-	wantTokenCommand := `export VULNFROG_ENROLL_TOKEN='` + rawToken + `' && curl -fsSL 'https://vulnfrog.test/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --enable-ebpf`
+	wantTokenCommand := `export VULNFROG_ENROLL_TOKEN='` + rawToken + `' && curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --enable-ebpf`
 	if result["install_command"] != wantTokenCommand {
 		t.Errorf("token install_command = %q\nwant %q", result["install_command"], wantTokenCommand)
 	}

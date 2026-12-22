@@ -918,11 +918,12 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 	}
 	resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, "", &out)
 	requireStatus(t, resp, http.StatusCreated)
-	want := "export VULNFROG_ENROLL_TOKEN='" + out.RawToken + "' && curl -fsSL http://hub.test/install.sh | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
+	httpCurl := "curl -fsSL --proto '=http,https' --proto-redir '=https' 'http://hub.test/install.sh'"
+	want := "export VULNFROG_ENROLL_TOKEN='" + out.RawToken + "' && " + httpCurl + " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
 	if out.InstallCommand != want {
 		t.Fatalf("install command = %q, want %q", out.InstallCommand, want)
 	}
-	if wantPair := "curl -fsSL http://hub.test/install.sh | sudo sh -s -- --pair"; out.PairCommand != wantPair {
+	if wantPair := httpCurl + " | sudo sh -s -- --pair --workspace 'ws_default'"; out.PairCommand != wantPair {
 		t.Fatalf("pair command = %q, want %q", out.PairCommand, wantPair)
 	}
 	if strings.Contains(out.InstallCommand, "--enroll") {
@@ -943,6 +944,103 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 	ttl = out.Token.ExpiresAt.Sub(out.Token.CreatedAt)
 	if ttl < 167*time.Hour+59*time.Minute || ttl > 168*time.Hour+time.Minute {
 		t.Fatalf("max ttl = %s, want ~168h", ttl)
+	}
+}
+
+func TestEnrollmentTokenInstallCommandHTTPS(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:              st,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		BaseURL:            "https://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+
+	var out struct {
+		RawToken       string                 `json:"raw_token"`
+		InstallCommand string                 `json:"install_command"`
+		PairCommand    string                 `json:"pair_command"`
+		Token          models.EnrollmentToken `json:"token"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	httpsCurl := "curl -fsSL --proto '=https' --proto-redir '=https' 'https://hub.test/install.sh'"
+	want := "export VULNFROG_ENROLL_TOKEN='" + out.RawToken + "' && " + httpsCurl + " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh"
+	if out.InstallCommand != want {
+		t.Fatalf("install command = %q, want %q", out.InstallCommand, want)
+	}
+	if wantPair := httpsCurl + " | sudo sh -s -- --pair --workspace 'ws_default'"; out.PairCommand != wantPair {
+		t.Fatalf("pair command = %q, want %q", out.PairCommand, wantPair)
+	}
+}
+
+func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
+	cases := []struct {
+		name       string
+		baseURL    string
+		allowHTTP  bool
+		wantStatus int
+	}{
+		{name: "remote http rejected", baseURL: "http://remote.example.com", allowHTTP: false, wantStatus: http.StatusBadRequest},
+		{name: "https allowed", baseURL: "https://hub.test", allowHTTP: false, wantStatus: http.StatusCreated},
+		{name: "loopback http allowed", baseURL: "http://127.0.0.1:8080", allowHTTP: false, wantStatus: http.StatusCreated},
+		{name: "explicit allow http", baseURL: "http://remote.example.com", allowHTTP: true, wantStatus: http.StatusCreated},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+			if _, err := a.SetupAdmin(context.Background(), models.DefaultWorkspaceID, "admin@example.com", "supersecret"); err != nil {
+				t.Fatalf("setup admin: %v", err)
+			}
+			_, rawKey, err := a.CreateAPIKey(context.Background(), models.DefaultWorkspaceID, "test", []string{auth.ScopeAdmin}, nil)
+			if err != nil {
+				t.Fatalf("create api key: %v", err)
+			}
+			server := api.NewServer(api.Options{
+				Store:              st,
+				Auth:               a,
+				Analyzer:           analyzer.New(nil),
+				BaseURL:            tc.baseURL,
+				DisableRateLimit:   true,
+				AllowHTTPBootstrap: tc.allowHTTP,
+			})
+			ts := httptest.NewServer(server.Handler())
+			t.Cleanup(ts.Close)
+			env := &testEnv{t: t, server: ts, client: &http.Client{}, store: st}
+
+			resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, rawKey, nil)
+			requireStatus(t, resp, tc.wantStatus)
+			if tc.wantStatus == http.StatusBadRequest {
+				tokens, err := st.ListEnrollmentTokens(context.Background(), models.DefaultWorkspaceID)
+				if err != nil {
+					t.Fatalf("list enrollment tokens: %v", err)
+				}
+				if len(tokens) != 0 {
+					t.Fatalf("rejected request created %d enrollment token(s)", len(tokens))
+				}
+			}
+		})
 	}
 }
 

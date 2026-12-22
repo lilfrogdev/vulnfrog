@@ -49,18 +49,42 @@ func (s *SQLiteStore) GetHostPairing(ctx context.Context, idOrCode string) (*mod
 	return &p, nil
 }
 
-func (s *SQLiteStore) ListHostPairings(ctx context.Context, status models.PairingStatus, limit int) ([]models.HostPairing, error) {
+func (s *SQLiteStore) ListHostPairings(ctx context.Context, workspaceID string, status models.PairingStatus, now time.Time, limit int) ([]models.HostPairing, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return nil, errors.New("pairing: workspace is required")
+	}
 	if limit <= 0 {
 		limit = 100
 	}
-	query := `SELECT ` + hostPairingColumns + ` FROM host_pairings`
-	args := []any{}
-	if status != "" {
-		query += ` WHERE status = ?`
-		args = append(args, string(status))
+	nowStr := formatTime(now.UTC())
+	var query string
+	var args []any
+	switch status {
+	case "":
+		query = `SELECT ` + hostPairingColumns + ` FROM host_pairings
+			WHERE (
+				status = 'pending' AND expires_at > ? AND (
+					workspace_id = ? OR (workspace_id = '' AND (SELECT COUNT(*) FROM workspaces) = 1 AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?))
+				)
+			) OR (
+				status != 'pending' AND workspace_id = ?
+			)
+			ORDER BY created_at DESC LIMIT ?`
+		args = []any{nowStr, workspaceID, workspaceID, workspaceID, limit}
+	case models.PairingStatusPending:
+		query = `SELECT ` + hostPairingColumns + ` FROM host_pairings
+			WHERE status = ? AND expires_at > ? AND (
+				workspace_id = ? OR (workspace_id = '' AND (SELECT COUNT(*) FROM workspaces) = 1 AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?))
+			)
+			ORDER BY created_at DESC LIMIT ?`
+		args = []any{string(status), nowStr, workspaceID, workspaceID, limit}
+	default:
+		query = `SELECT ` + hostPairingColumns + ` FROM host_pairings
+			WHERE status = ? AND workspace_id = ?
+			ORDER BY created_at DESC LIMIT ?`
+		args = []any{string(status), workspaceID, limit}
 	}
-	query += ` ORDER BY created_at DESC LIMIT ?`
-	args = append(args, limit)
 
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
@@ -84,13 +108,18 @@ func (s *SQLiteStore) ApproveHostPairing(ctx context.Context, idOrCode, workspac
 	if workspaceID == "" {
 		return nil, errors.New("pairing: workspace is required")
 	}
-	return s.transitionHostPairing(ctx, idOrCode, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
-		if p.WorkspaceID != "" && p.WorkspaceID != workspaceID {
-			return store.ErrConflict
+	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
+		var res sql.Result
+		var err error
+		if p.WorkspaceID != "" {
+			res, err = tx.ExecContext(ctx,
+				`UPDATE host_pairings SET status = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ? AND workspace_id = ? AND expires_at > ?`,
+				string(models.PairingStatusApproved), approvedBy, at, p.ID, string(models.PairingStatusPending), workspaceID, at)
+		} else {
+			res, err = tx.ExecContext(ctx,
+				`UPDATE host_pairings SET status = ?, workspace_id = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ? AND workspace_id = '' AND expires_at > ? AND (SELECT COUNT(*) FROM workspaces) = 1 AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?)`,
+				string(models.PairingStatusApproved), workspaceID, approvedBy, at, p.ID, string(models.PairingStatusPending), at, workspaceID)
 		}
-		res, err := tx.ExecContext(ctx,
-			`UPDATE host_pairings SET status = ?, workspace_id = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ?`,
-			string(models.PairingStatusApproved), workspaceID, approvedBy, at, p.ID, string(models.PairingStatusPending))
 		if err != nil {
 			return err
 		}
@@ -98,11 +127,15 @@ func (s *SQLiteStore) ApproveHostPairing(ctx context.Context, idOrCode, workspac
 	})
 }
 
-func (s *SQLiteStore) RejectHostPairing(ctx context.Context, idOrCode, rejectedBy string, now time.Time) (*models.HostPairing, error) {
-	return s.transitionHostPairing(ctx, idOrCode, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
+func (s *SQLiteStore) RejectHostPairing(ctx context.Context, idOrCode, workspaceID, rejectedBy string, now time.Time) (*models.HostPairing, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return nil, errors.New("pairing: workspace is required")
+	}
+	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE host_pairings SET status = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ?`,
-			string(models.PairingStatusRejected), rejectedBy, at, p.ID, string(models.PairingStatusPending))
+			`UPDATE host_pairings SET status = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ? AND expires_at > ? AND (workspace_id = ? OR (workspace_id = '' AND (SELECT COUNT(*) FROM workspaces) = 1 AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?)))`,
+			string(models.PairingStatusRejected), rejectedBy, at, p.ID, string(models.PairingStatusPending), at, workspaceID, workspaceID)
 		if err != nil {
 			return err
 		}
@@ -110,7 +143,7 @@ func (s *SQLiteStore) RejectHostPairing(ctx context.Context, idOrCode, rejectedB
 	})
 }
 
-func (s *SQLiteStore) transitionHostPairing(ctx context.Context, idOrCode string, now time.Time, apply func(context.Context, *sql.Tx, models.HostPairing, string) error) (*models.HostPairing, error) {
+func (s *SQLiteStore) transitionHostPairing(ctx context.Context, idOrCode, workspaceID string, now time.Time, apply func(context.Context, *sql.Tx, models.HostPairing, string) error) (*models.HostPairing, error) {
 	now = now.UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -125,6 +158,14 @@ func (s *SQLiteStore) transitionHostPairing(ctx context.Context, idOrCode string
 	}
 	if err != nil {
 		return nil, err
+	}
+	var wsCount int
+	var onlyWSID string
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(id), '') FROM workspaces`).Scan(&wsCount, &onlyWSID); err != nil {
+		return nil, err
+	}
+	if !(p.WorkspaceID == workspaceID || (p.WorkspaceID == "" && wsCount == 1 && onlyWSID == workspaceID)) {
+		return nil, store.ErrNotFound
 	}
 	if p.Status != models.PairingStatusPending || !p.ExpiresAt.After(now) {
 		return nil, store.ErrConflict
