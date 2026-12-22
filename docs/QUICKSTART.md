@@ -1,10 +1,10 @@
-# Vulnfrog Quickstart (`v0.19.0`)
+# Vulnfrog Quickstart (`v0.19.1`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
 Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
 #5247), with FIPS 140-3 mode enabled by default; validation applies to the module
 under its Security Policy, not an independent certification of Vulnfrog itself.
-Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.19.0`).
+Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.19.1`).
 
 ## 1. Install the CLI
 
@@ -30,12 +30,12 @@ Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com
 
 ```bash
 # Debian / Ubuntu (replace amd64 with arm64 on ARM64)
-sudo dpkg -i vulnfrog_0.19.0_linux_amd64.deb
-sudo dpkg -i vulnfrog-agent_0.19.0_linux_amd64.deb
+sudo dpkg -i vulnfrog_0.19.1_linux_amd64.deb
+sudo dpkg -i vulnfrog-agent_0.19.1_linux_amd64.deb
 
 # RHEL / Rocky / Alma / Fedora
-sudo rpm -Uvh vulnfrog_0.19.0_linux_amd64.rpm
-sudo rpm -Uvh vulnfrog-agent_0.19.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog_0.19.1_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog-agent_0.19.1_linux_amd64.rpm
 ```
 
 ## 2. Deploy the Server

@@ -2,6 +2,19 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.19.1] - 2026-12-21
+
+### Security & Highlights
+- **Wakeup MCP token delegation, revocable sessions & OAuth registration hardening (#35):** Enforced full read-permission delegation checks and atomic live mint-time re-verification on `include_mcp_token: true` wakeups across REST, MCP, and declarative config; added server-side `auth_sessions` revocation (schema v18) on logout, password change, and member removal with `http.CrossOriginProtection` on cookie-backed mutations; tightened `POST /oauth/register` with a 16 KiB body cap, field/URI bounds, a persistent dynamic client quota, stale unused dynamic client pruning, and atomic device-code exchange.
+- **Host pairing tenant isolation & installer transport hardening (#36):** Added workspace-bound pairing (`--workspace` / `VULNFROG_WORKSPACE`), SQL-level workspace filtering and atomic approval/rejection to prevent cross-workspace enumeration or hijacking of unbound agent pairings, and HTTPS-only plus anti-downgrade redirect enforcement across `/install.sh`, `scripts/install.sh`, and `scripts/install.ps1` (allowing plaintext HTTP mirrors only when pinned with an independent `--sha256`).
+- **Toolchain & dependency security (#34):** Upgraded Go `1.26.2 → 1.26.12` (resolving 31 Go stdlib `govulncheck` CVEs while keeping `GOFIPS140=v1.0.0` CMVP #5247) and `golang.org/x/net v0.63.0 → v0.64.0` (`GO-2026-7051`, `GO-2026-7052`).
+- **Site crawler & discovery files (#33):** Added `robots.txt`, dynamic `sitemap.xml`, `llms.txt`, and a branded `404` page to `vulnfrog.com`.
+
+### Upgrade Notes
+- **Automatic schema migration (v18):** Existing databases migrate automatically to add `auth_sessions`, wakeup delegator provenance columns on `agent_wakeups`, and `is_dynamic` on `oauth_clients`.
+- **Browser sessions & token-bearing wakeups:** Existing stateless `vf_session` browser cookies issued before `v0.19.1` require a fresh sign-in; legacy `include_mcp_token: true` wakeups fail closed on token minting until re-saved by a principal holding full delegated read permissions.
+- **Multi-workspace agent pairing:** Multi-workspace hubs require `--workspace <id>` / `VULNFROG_WORKSPACE` when starting a pairing (automatically embedded in generated install commands).
+
 ## [v0.19.0] - 2026-12-20
 
 ### Highlights
