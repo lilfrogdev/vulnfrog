@@ -650,6 +650,74 @@ func TestComputePostureScoreUnfixableCalibration(t *testing.T) {
 	}
 }
 
+func TestComputePostureScoreUnfixableCriticalNeverFullScore(t *testing.T) {
+	makeCVEs := func(count int, kevFirst bool) []models.Finding {
+		out := make([]models.Finding, 0, count)
+		for i := 0; i < count; i++ {
+			out = append(out, models.Finding{
+				Severity: models.SeverityCritical,
+				Category: models.CategoryCVE,
+				Status:   models.FindingStatusOpen,
+				KEV:      kevFirst && i == 0,
+				Evidence: map[string]any{
+					"exposed": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+				},
+			})
+		}
+		return out
+	}
+
+	if score := ComputePostureScore(makeCVEs(1, false)); score >= 100 || score > 99 {
+		t.Fatalf("1 unexposed unfixable critical CVE score = %d, want <= 99", score)
+	}
+
+	prev := 100
+	for _, count := range []int{1, 2, 3, 5, 10, 25} {
+		score := ComputePostureScore(makeCVEs(count, false))
+		if score == 100 {
+			t.Fatalf("%d unexposed unfixable critical CVE score = 100, must be < 100", count)
+		}
+		if score > prev {
+			t.Fatalf("score increased from %d to %d at %d critical CVEs", prev, score, count)
+		}
+		prev = score
+	}
+	want := map[int]int{1: 99, 2: 98, 3: 97, 25: 95}
+	for count, expected := range want {
+		if got := ComputePostureScore(makeCVEs(count, false)); got != expected {
+			t.Fatalf("%d unexposed unfixable critical CVE score = %d, want %d", count, got, expected)
+		}
+	}
+
+	for _, count := range []int{1, 2, 3} {
+		baseScore := ComputePostureScore(makeCVEs(count, false))
+		promotedScore := ComputePostureScore(makeCVEs(count, true))
+		if promotedScore > baseScore {
+			t.Fatalf("promoting 1 of %d critical unfixable CVEs to KEV raised score from %d to %d", count, baseScore, promotedScore)
+		}
+	}
+
+	exposedFour := make([]models.Finding, 0, 5)
+	for range 4 {
+		exposedFour = append(exposedFour, models.Finding{
+			Severity: models.SeverityCritical,
+			Category: models.CategoryCVE,
+			Status:   models.FindingStatusOpen,
+			Evidence: map[string]any{"exposed": true, "package": "libssl3", "fix_available": false},
+		})
+	}
+	withFifthUnexposed := append(append([]models.Finding(nil), exposedFour...), makeCVEs(1, false)[0])
+	withFifthExposed := append(append([]models.Finding(nil), exposedFour...), models.Finding{
+		Severity: models.SeverityCritical,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: map[string]any{"exposed": true, "package": "libssl3", "fix_available": false},
+	})
+	if ComputePostureScore(withFifthExposed) > ComputePostureScore(withFifthUnexposed) {
+		t.Fatalf("exposing 5th critical CVE at cap raised score from %d to %d", ComputePostureScore(withFifthUnexposed), ComputePostureScore(withFifthExposed))
+	}
+}
+
 func TestComputePostureScoreUnexposedPenaltyMonotonic(t *testing.T) {
 	cveFinding := func(evidence map[string]any) models.Finding {
 		return models.Finding{
@@ -815,6 +883,32 @@ func TestComputeDrift(t *testing.T) {
 	for _, check := range checks {
 		if !hasDriftEvent(events, check.kind, check.severity, check.title) {
 			t.Fatalf("missing drift event kind=%s severity=%s title=%q in %+v", check.kind, check.severity, check.title, events)
+		}
+	}
+}
+
+func TestComputeDriftIgnoresMalformedCertErrorEntries(t *testing.T) {
+	prev := models.Snapshot{
+		ID: "snap_prev_malformed_cert",
+		Facts: models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "web1"},
+			TLSCerts: []models.TLSCertInfo{{Source: "file", Target: "/etc/ssl/app.pem", DaysRemaining: 90}},
+		},
+	}
+	curr := models.Snapshot{
+		ID: "snap_curr_malformed_cert",
+		Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			TLSCerts: []models.TLSCertInfo{
+				{Source: "file", Target: "/etc/ssl/app.pem", DaysRemaining: 90},
+				{Source: "file", Target: "/etc/ssl/app.pem", DaysRemaining: 0, Error: "malformed cert"},
+			},
+		},
+	}
+	events := ComputeDrift("ws_1", baseHost(), prev, curr)
+	for _, event := range events {
+		if event.Kind == "tls_cert" {
+			t.Fatalf("unexpected tls_cert drift event from malformed cert entry: %+v", event)
 		}
 	}
 }
@@ -2146,8 +2240,21 @@ func TestComputeAttackSurfaceTailscaleLabeling(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
-	if entries[0].Process != "tailscaled" || !strings.Contains(entries[0].Summary, "udp/41641 tailscaled") || strings.Contains(entries[0].Summary, "unknown-service") {
-		t.Fatalf("entry with tailscale = %+v", entries[0])
+	if entries[0].Process != "" || !strings.Contains(entries[0].Summary, "unknown-service") {
+		t.Fatalf("ownerless entry on tailscale host must not be relabeled: %+v", entries[0])
+	}
+
+	ownedSnapshot := models.Snapshot{
+		ID: "snap_ts_owned",
+		Facts: models.SnapshotFacts{
+			Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.2"}},
+			Ports:     []models.ListeningSocket{{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true}},
+			Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		},
+	}
+	entries = ComputeAttackSurface(baseHost(), ownedSnapshot, nil)
+	if len(entries) != 1 || entries[0].Process != "tailscaled" || !strings.Contains(entries[0].Summary, "udp/41641 tailscaled") {
+		t.Fatalf("owned tailscaled entry = %+v", entries)
 	}
 
 	cgnatOnly := models.Snapshot{

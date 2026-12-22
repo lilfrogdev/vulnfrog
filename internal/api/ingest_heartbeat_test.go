@@ -111,8 +111,8 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 	}{
 		{name: "sync-preserves-unchanged-cve", mode: "sync", secondCVE: "CVE-2024-1111", wantPreserve: true, wantScore: 97},
 		{name: "async-preserves-unchanged-cve", mode: "async", secondCVE: "CVE-2024-1111", wantPreserve: true, wantScore: 97},
-		{name: "sync-drops-changed-cve", mode: "sync", secondCVE: "CVE-2024-2222", wantPreserve: false, wantScore: 100},
-		{name: "async-drops-changed-cve", mode: "async", secondCVE: "CVE-2024-2222", wantPreserve: false, wantScore: 100},
+		{name: "sync-drops-changed-cve", mode: "sync", secondCVE: "CVE-2024-2222", wantPreserve: false, wantScore: 99},
+		{name: "async-drops-changed-cve", mode: "async", secondCVE: "CVE-2024-2222", wantPreserve: false, wantScore: 99},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

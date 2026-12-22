@@ -445,6 +445,9 @@ func packageMap(pkgs []models.PackageInfo) map[string]models.PackageInfo {
 func certMap(certs []models.TLSCertInfo) map[string]models.TLSCertInfo {
 	out := make(map[string]models.TLSCertInfo, len(certs))
 	for _, cert := range certs {
+		if cert.Error != "" {
+			continue
+		}
 		key := cert.Source + "|" + cert.Target
 		if cert.Source == "" && cert.Target == "" {
 			key = cert.Subject

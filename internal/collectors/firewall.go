@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 type ufwPort struct {
@@ -66,13 +67,17 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 			continue
 		}
 
-		action, index := findUFWAction(line)
+		parseLine := line
+		if idx := strings.Index(parseLine, "#"); idx >= 0 {
+			parseLine = strings.TrimSpace(parseLine[:idx])
+		}
+		action, index := findUFWAction(parseLine)
 		if action == "" || index == 0 {
 			continue
 		}
 
-		toPart := strings.TrimSpace(line[:index])
-		fromPart := strings.TrimSpace(line[index+len(action):])
+		toPart := strings.TrimSpace(parseLine[:index])
+		fromPart := strings.TrimSpace(parseLine[index+len(action):])
 		if toPart == "" || strings.HasPrefix(toPart, "To") || strings.HasPrefix(toPart, "--") {
 			continue
 		}
@@ -93,13 +98,24 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 			protocol = strings.ToLower(toField[slash+1:])
 		}
 
-		from := strings.TrimSuffix(fromPart, " (v6)")
-		from = strings.TrimSpace(from)
-		if from == "" {
+		isV6 := strings.Contains(toPart, "(v6)") || strings.HasSuffix(fromPart, "(v6)")
+		from := strings.TrimSpace(strings.TrimSuffix(fromPart, "(v6)"))
+		family := addressFamily(from)
+		if isV6 {
+			family = "v6"
+		}
+		if isWildcardAddress(from) {
 			from = "Anywhere"
 		}
-		if iface := extractUFWPrivateInterface(toPart); iface != "" && strings.EqualFold(from, "Anywhere") {
-			from = "on " + iface
+		if iface := extractUFWInterface(toPart); iface != "" && from == "Anywhere" {
+			act := ufwActionName(action)
+			if act == "ALLOW" || act == "LIMIT" {
+				if isPrivateInterface(iface) {
+					from = "on " + iface
+				}
+			} else {
+				from = "on " + iface
+			}
 		}
 
 		direction := "in"
@@ -120,6 +136,7 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 					Port:      entry.port,
 					From:      from,
 					Raw:       line,
+					Family:    family,
 				})
 			}
 			continue
@@ -132,6 +149,7 @@ func ParseUFWStatus(output string) models.FirewallPosture {
 			Port:      port,
 			From:      from,
 			Raw:       line,
+			Family:    family,
 		})
 	}
 
@@ -599,7 +617,9 @@ func parseNftRule(line string) []models.FirewallRule {
 	}
 
 	protocol := "any"
-	from := "Anywhere"
+	source := "Anywhere"
+	family := ""
+	inIface := ""
 	conditional := false
 	for i := 0; i < verdictIdx; i++ {
 		field := fields[i]
@@ -639,7 +659,23 @@ func parseNftRule(line string) []models.FirewallRule {
 				return nil
 			}
 			if i+1 < verdictIdx {
-				from = strings.Trim(fields[i+1], "{},;\"'")
+				value := strings.Trim(fields[i+1], "{},;\"'")
+				if fam := addressFamily(value); fam != "" && family == "" {
+					family = fam
+				}
+				if i > 0 && family == "" {
+					switch nftCleanToken(fields[i-1]) {
+					case "ip":
+						family = "v4"
+					case "ip6":
+						family = "v6"
+					}
+				}
+				if isWildcardAddress(value) {
+					source = "Anywhere"
+				} else {
+					source = value
+				}
 				i++
 			}
 		case "daddr":
@@ -651,32 +687,34 @@ func parseNftRule(line string) []models.FirewallRule {
 			}
 			if i+1 < verdictIdx {
 				value := strings.Trim(fields[i+1], "{},;\"'")
-				if !isWildcardAddress(value) {
+				if fam := addressFamily(value); fam != "" && family == "" {
+					family = fam
+				}
+				if i > 0 && family == "" {
+					switch nftCleanToken(fields[i-1]) {
+					case "ip":
+						family = "v4"
+					case "ip6":
+						family = "v6"
+					}
+				}
+				if !isWildcardCIDR(value) {
 					return nil
 				}
 				i++
 			}
 		case "iif", "iifname":
 			negated := i > 0 && (fields[i-1] == "!=" || fields[i-1] == "!")
-			j := i + 1
-			if j < verdictIdx && (fields[j] == "!=" || fields[j] == "!") {
-				negated = true
-				j++
+			scope, skip, cond, end := nftInterfaceScope(fields, i, verdictIdx, negated, action)
+			i = end
+			if skip {
+				return nil
 			}
-			if j >= verdictIdx {
+			if cond {
 				conditional = true
 				continue
 			}
-			iface := strings.Trim(fields[j], "\"';,")
-			i = j
-			if !negated {
-				if strings.EqualFold(iface, "lo") {
-					return nil
-				}
-				if from == "Anywhere" {
-					from = "on " + iface
-				}
-			}
+			inIface = scope
 		case "ct":
 			if i+1 < verdictIdx && nftCleanToken(fields[i+1]) == "state" {
 				states, next := parseNftStates(fields, i+2)
@@ -720,6 +758,10 @@ func parseNftRule(line string) []models.FirewallRule {
 		return nil
 	}
 
+	from := source
+	if from == "Anywhere" && inIface != "" && (action != "ACCEPT" || isPrivateInterface(inIface)) {
+		from = "on " + inIface
+	}
 	ports := nftPorts(fields[dport+1 : verdictIdx])
 	rules := make([]models.FirewallRule, 0, len(ports))
 	for _, port := range ports {
@@ -730,6 +772,7 @@ func parseNftRule(line string) []models.FirewallRule {
 			Port:      port,
 			From:      from,
 			Raw:       line,
+			Family:    family,
 		})
 	}
 	return rules
@@ -792,7 +835,9 @@ func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
 
 	pre := fields[:verdictIdx]
 	protocol := "any"
-	from := "Anywhere"
+	source := "Anywhere"
+	family := ""
+	inIface := ""
 	conditional := false
 
 	for i := 0; i < len(pre); i++ {
@@ -807,36 +852,43 @@ func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
 			}
 			conditional = true
 		case "iif", "iifname":
-			negated := false
-			j := i + 1
-			if j < len(pre) && pre[j] == "!=" {
-				negated = true
-				j++
+			negated := i > 0 && (pre[i-1] == "!=" || pre[i-1] == "!")
+			scope, skip, cond, end := nftInterfaceScope(pre, i, len(pre), negated, action)
+			i = end
+			if skip {
+				return nil
 			}
-			if j >= len(pre) {
+			if cond {
 				conditional = true
 				continue
 			}
-			iface := strings.Trim(pre[j], "\"';,")
-			i = j
-			if !negated {
-				if strings.EqualFold(iface, "lo") {
-					return nil
-				}
-				if from == "Anywhere" {
-					from = "on " + iface
-				}
-			}
+			inIface = scope
 		case "ip", "ip6", "meta":
 		case "saddr":
 			if i+1 < len(pre) && (nftCleanToken(pre[i+1]) == "!=" || pre[i+1] == "!") {
 				return nil
 			}
-			if i > 0 && nftCleanToken(pre[i-1]) == "!=" {
+			if i > 0 && (nftCleanToken(pre[i-1]) == "!=" || pre[i-1] == "!") {
 				return nil
 			}
 			if i+1 < len(pre) {
-				from = strings.Trim(pre[i+1], "{},;")
+				value := strings.Trim(pre[i+1], "{},;\"'")
+				if fam := addressFamily(value); fam != "" && family == "" {
+					family = fam
+				}
+				if i > 0 && family == "" {
+					switch nftCleanToken(pre[i-1]) {
+					case "ip":
+						family = "v4"
+					case "ip6":
+						family = "v6"
+					}
+				}
+				if isWildcardAddress(value) {
+					source = "Anywhere"
+				} else {
+					source = value
+				}
 				i++
 			}
 		case "l4proto":
@@ -857,9 +909,34 @@ func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
 			}
 		case "tcp", "udp", "sctp":
 			protocol = tok
+		case "daddr":
+			if i+1 < len(pre) && (nftCleanToken(pre[i+1]) == "!=" || pre[i+1] == "!") {
+				return nil
+			}
+			if i > 0 && (pre[i-1] == "!=" || pre[i-1] == "!") {
+				return nil
+			}
+			if i+1 < len(pre) {
+				value := strings.Trim(pre[i+1], "{},;\"'")
+				if fam := addressFamily(value); fam != "" && family == "" {
+					family = fam
+				}
+				if i > 0 && family == "" {
+					switch nftCleanToken(pre[i-1]) {
+					case "ip":
+						family = "v4"
+					case "ip6":
+						family = "v6"
+					}
+				}
+				if !isWildcardCIDR(value) {
+					return nil
+				}
+				i++
+			}
 		case "icmp", "icmpv6", "ipv6-icmp":
 			return nil
-		case "limit", "meter", "sport", "daddr":
+		case "limit", "meter", "sport":
 			return nil
 		case "counter", "log":
 		case "packets", "bytes", "prefix", "comment", "level", "group", "snaplen", "queue-threshold":
@@ -879,6 +956,11 @@ func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
 		return nil
 	}
 
+	from := source
+	if from == "Anywhere" && inIface != "" && (action != "ACCEPT" || isPrivateInterface(inIface)) {
+		from = "on " + inIface
+	}
+
 	return []models.FirewallRule{{
 		Action:    action,
 		Direction: "in",
@@ -886,6 +968,7 @@ func parseNftPortlessRule(line string, fields []string) []models.FirewallRule {
 		Port:      "any",
 		From:      from,
 		Raw:       line,
+		Family:    family,
 	}}
 }
 
@@ -937,6 +1020,102 @@ func iptablesPolicy(value string) string {
 	default:
 		return strings.ToLower(value)
 	}
+}
+
+func addressFamily(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.Contains(value, ":") {
+		return "v6"
+	}
+	if strings.Contains(value, ".") {
+		return "v4"
+	}
+	return ""
+}
+
+func parseNftInterfaces(fields []string, start, limit int) ([]string, int, bool) {
+	if start >= limit {
+		return nil, start, false
+	}
+	if strings.HasPrefix(fields[start], "{") {
+		ifaces := []string{}
+		closed := false
+		last := start
+		for j := start; j < limit; j++ {
+			last = j
+			token := strings.Trim(fields[j], "{};,\"'")
+			for _, part := range strings.Split(token, ",") {
+				part = strings.Trim(part, "{};,\"'")
+				if part != "" {
+					ifaces = append(ifaces, part)
+				}
+			}
+			if strings.Contains(fields[j], "}") {
+				closed = true
+				break
+			}
+		}
+		if !closed || len(ifaces) == 0 {
+			return nil, limit, false
+		}
+		return ifaces, last, true
+	}
+	iface := strings.Trim(fields[start], "\"';,")
+	if iface == "" {
+		return nil, start, false
+	}
+	return []string{iface}, start, true
+}
+
+func nftInterfaceScope(fields []string, i, limit int, negated bool, action string) (string, bool, bool, int) {
+	j := i + 1
+	if j < limit && (fields[j] == "!=" || fields[j] == "!") {
+		negated = true
+		j++
+	}
+	ifaces, end, ok := parseNftInterfaces(fields, j, limit)
+	if !ok {
+		return "", false, true, end
+	}
+	inIface := ""
+	if !negated {
+		nonLo := []string{}
+		for _, iface := range ifaces {
+			if !strings.EqualFold(iface, "lo") {
+				nonLo = append(nonLo, iface)
+			}
+		}
+		if len(nonLo) == 0 {
+			return "", true, false, end
+		}
+		allPrivate := true
+		for _, iface := range nonLo {
+			if !isPrivateInterface(iface) {
+				allPrivate = false
+				break
+			}
+		}
+		if action == "ACCEPT" {
+			if allPrivate {
+				inIface = nonLo[0]
+			}
+		} else {
+			inIface = nonLo[0]
+		}
+	} else if action != "ACCEPT" {
+		if len(ifaces) != 1 || !strings.EqualFold(ifaces[0], "lo") {
+			return "", true, false, end
+		}
+	}
+	return inIface, false, false, end
+}
+
+func isWildcardCIDR(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "0.0.0.0/0", "::/0":
+		return true
+	}
+	return false
 }
 
 func isWildcardAddress(value string) bool {
@@ -994,7 +1173,8 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 	}
 	raw := strings.Join(fields, " ")
 	protocol := "any"
-	from := "Anywhere"
+	source := "Anywhere"
+	family := ""
 	action := ""
 	ports := []string{}
 	inIface := ""
@@ -1041,7 +1221,14 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 				j++
 			}
 			if j < len(fields) {
-				from = fields[j]
+				if fam := addressFamily(fields[j]); fam != "" && family == "" {
+					family = fam
+				}
+				if isWildcardAddress(fields[j]) {
+					source = "Anywhere"
+				} else {
+					source = fields[j]
+				}
 				sNeg = valNeg
 				i = j
 			}
@@ -1053,6 +1240,9 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 				j++
 			}
 			if j < len(fields) {
+				if fam := addressFamily(fields[j]); fam != "" && family == "" {
+					family = fam
+				}
 				if valNeg || !isWildcardAddress(fields[j]) {
 					destConditional = true
 				}
@@ -1142,6 +1332,10 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 		return nil
 	}
 	stateful := stateModule || len(states) > 0
+	from := source
+	if from == "Anywhere" && inIface != "" && !inNeg && (action != "ACCEPT" || isPrivateInterface(inIface)) {
+		from = "on " + inIface
+	}
 
 	if len(ports) > 0 {
 		if dportNeg || pNeg || sNeg || inNeg || destConditional || conditional {
@@ -1149,9 +1343,6 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 		}
 		if stateful && (stateNeg || !nftStateAllows(action, states)) {
 			return nil
-		}
-		if inIface != "" && !inNeg && from == "Anywhere" {
-			from = "on " + inIface
 		}
 		rules := make([]models.FirewallRule, 0, len(ports))
 		for _, port := range ports {
@@ -1166,6 +1357,7 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 				Port:      port,
 				From:      from,
 				Raw:       raw,
+				Family:    family,
 			})
 		}
 		return rules
@@ -1175,11 +1367,11 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 	case "icmp", "icmpv6", "ipv6-icmp":
 		return nil
 	}
-	if stateful || conditional || sNeg || pNeg || dportNeg || destConditional {
+	if inNeg && !strings.EqualFold(inIface, "lo") && action != "ACCEPT" {
 		return nil
 	}
-	if inIface != "" && !inNeg && from == "Anywhere" {
-		from = "on " + inIface
+	if stateful || conditional || sNeg || pNeg || dportNeg || destConditional {
+		return nil
 	}
 	return []models.FirewallRule{{
 		Action:    action,
@@ -1188,15 +1380,16 @@ func parseIPTablesRule(fields []string) []models.FirewallRule {
 		Port:      "any",
 		From:      from,
 		Raw:       raw,
+		Family:    family,
 	}}
 }
 
-func extractUFWPrivateInterface(toPart string) string {
+func extractUFWInterface(toPart string) string {
 	fields := strings.Fields(toPart)
 	for i := 0; i < len(fields)-1; i++ {
 		if strings.EqualFold(fields[i], "on") {
 			iface := strings.ToLower(strings.TrimSpace(fields[i+1]))
-			if isPrivateInterface(iface) {
+			if iface != "" {
 				return iface
 			}
 		}
@@ -1205,15 +1398,7 @@ func extractUFWPrivateInterface(toPart string) string {
 }
 
 func isPrivateInterface(iface string) bool {
-	if iface == "lo" {
-		return true
-	}
-	for _, prefix := range []string{"tailscale", "wg", "zt", "nebula", "docker", "br-"} {
-		if strings.HasPrefix(iface, prefix) {
-			return true
-		}
-	}
-	return false
+	return netutil.IsPrivateInterface(iface)
 }
 
 func stripUFWTargetQualifiers(toPart string) string {

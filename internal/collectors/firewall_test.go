@@ -168,7 +168,7 @@ func TestParseScopedAndConditionalIPTablesRules(t *testing.T) {
 	if rule := firewall.Rules[3]; rule.From != "10.0.0.0/8" || rule.Action != "ACCEPT" || rule.Port != "any" || rule.Protocol != "any" {
 		t.Errorf("subnet-scoped accept = %+v", rule)
 	}
-	if rule := firewall.Rules[4]; rule.From != "on eth0" || rule.Port != "8080" || rule.Protocol != "tcp" || rule.Action != "ACCEPT" {
+	if rule := firewall.Rules[4]; rule.From != "Anywhere" || rule.Port != "8080" || rule.Protocol != "tcp" || rule.Action != "ACCEPT" {
 		t.Errorf("interface-scoped port accept = %+v", rule)
 	}
 	for _, rule := range firewall.Rules {
@@ -206,7 +206,7 @@ func TestNftPortfulGuards(t *testing.T) {
 	if len(posture.Rules) != 3 {
 		t.Fatalf("rules = %d, want 3: %+v", len(posture.Rules), posture.Rules)
 	}
-	if posture.Rules[0].Port != "22" || posture.Rules[0].From != "on eth0" || posture.Rules[0].Action != "ACCEPT" {
+	if posture.Rules[0].Port != "22" || posture.Rules[0].From != "Anywhere" || posture.Rules[0].Action != "ACCEPT" {
 		t.Errorf("interface rule = %+v", posture.Rules[0])
 	}
 	for _, rule := range posture.Rules[1:] {
@@ -315,5 +315,320 @@ table inet global {
 	}
 	if posture.Rules[2].Family != "" || posture.Rules[2].Port != "443" {
 		t.Errorf("rule[2] = %+v, want dual-stack port 443", posture.Rules[2])
+	}
+}
+
+func TestPublicInterfaceAllowRulesStayOpen(t *testing.T) {
+	t.Run("nft portful", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iif "tailscale0" tcp dport 22 accept
+  iifname "wg0" tcp dport 443 accept
+  iif "docker0" tcp dport 8080 accept
+  iif "eth0" tcp dport 3306 accept
+  iifname "ens3" tcp dport 5432 accept
+ }
+}`)
+		if len(posture.Rules) != 5 {
+			t.Fatalf("rules = %+v, want 5", posture.Rules)
+		}
+		want := []string{"on tailscale0", "on wg0", "on docker0", "Anywhere", "Anywhere"}
+		for i, w := range want {
+			if posture.Rules[i].From != w {
+				t.Errorf("rule[%d] (%s) From = %q, want %q", i, posture.Rules[i].Port, posture.Rules[i].From, w)
+			}
+		}
+	})
+
+	t.Run("nft portless", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iif "tailscale0" accept
+  iifname "wg0" accept
+  iif "docker0" accept
+  iif "eth0" accept
+  iifname "ens3" accept
+  iif "eth1" drop
+ }
+}`)
+		if len(posture.Rules) != 6 {
+			t.Fatalf("rules = %+v, want 6", posture.Rules)
+		}
+		want := []string{"on tailscale0", "on wg0", "on docker0", "Anywhere", "Anywhere", "on eth1"}
+		for i, w := range want {
+			if posture.Rules[i].From != w {
+				t.Errorf("rule[%d] (%s) From = %q, want %q", i, posture.Rules[i].Action, posture.Rules[i].From, w)
+			}
+		}
+	})
+
+	t.Run("iptables portful", func(t *testing.T) {
+		posture := ParseIPTablesSave(`-P INPUT DROP
+-A INPUT -i tailscale0 -p tcp --dport 22 -j ACCEPT
+-A INPUT -i wg0 -p tcp --dport 443 -j ACCEPT
+-A INPUT -i docker0 -p tcp --dport 8080 -j ACCEPT
+-A INPUT -i eth0 -p tcp --dport 3306 -j ACCEPT
+-A INPUT -i ens3 -p tcp --dport 5432 -j ACCEPT
+`)
+		if len(posture.Rules) != 5 {
+			t.Fatalf("rules = %+v, want 5", posture.Rules)
+		}
+		want := []string{"on tailscale0", "on wg0", "on docker0", "Anywhere", "Anywhere"}
+		for i, w := range want {
+			if posture.Rules[i].From != w {
+				t.Errorf("rule[%d] (%s) From = %q, want %q", i, posture.Rules[i].Port, posture.Rules[i].From, w)
+			}
+		}
+	})
+
+	t.Run("iptables portless", func(t *testing.T) {
+		posture := ParseIPTablesSave(`-P INPUT DROP
+-A INPUT -i tailscale0 -j ACCEPT
+-A INPUT -i wg0 -j ACCEPT
+-A INPUT -i docker0 -j ACCEPT
+-A INPUT -i eth0 -j ACCEPT
+-A INPUT -i ens3 -j ACCEPT
+-A INPUT -i eth1 -j DROP
+`)
+		if len(posture.Rules) != 6 {
+			t.Fatalf("rules = %+v, want 6", posture.Rules)
+		}
+		want := []string{"on tailscale0", "on wg0", "on docker0", "Anywhere", "Anywhere", "on eth1"}
+		for i, w := range want {
+			if posture.Rules[i].From != w {
+				t.Errorf("rule[%d] (%s) From = %q, want %q", i, posture.Rules[i].Action, posture.Rules[i].From, w)
+			}
+		}
+	})
+}
+
+func TestNegatedInterfaceRulesDoNotBecomeGlobalDenies(t *testing.T) {
+	nftRejected := []string{
+		`iifname != "eth0" drop`,
+		`iifname != "eth0" tcp dport 5432 drop`,
+		`iif != "eth0" reject`,
+	}
+	for _, rule := range nftRejected {
+		t.Run("nft "+rule, func(t *testing.T) {
+			posture := ParseNftRuleset("table inet filter {\n chain input {\n  type filter hook input priority filter; policy drop;\n  " + rule + "\n }\n}")
+			if len(posture.Rules) != 0 {
+				t.Fatalf("rules = %+v, want none", posture.Rules)
+			}
+		})
+	}
+
+	nftAllowed := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iif != "lo" drop
+ }
+}`)
+	if len(nftAllowed.Rules) != 1 || nftAllowed.Rules[0].From != "Anywhere" {
+		t.Fatalf("nft !lo drop = %+v, want one Anywhere rule", nftAllowed.Rules)
+	}
+
+	iptRejected := ParseIPTablesSave("-P INPUT DROP\n-A INPUT ! -i eth0 -j DROP\n")
+	if len(iptRejected.Rules) != 0 {
+		t.Fatalf("iptables ! eth0 drop = %+v, want none", iptRejected.Rules)
+	}
+
+	iptAllowed := ParseIPTablesSave("-P INPUT DROP\n-A INPUT ! -i lo -j DROP\n")
+	if len(iptAllowed.Rules) != 1 || iptAllowed.Rules[0].From != "Anywhere" || iptAllowed.Rules[0].Action != "DROP" {
+		t.Fatalf("iptables ! lo drop = %+v, want one Anywhere DROP rule", iptAllowed.Rules)
+	}
+}
+
+func TestWildcardSourcePreservesInterfaceScope(t *testing.T) {
+	nftPortful := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iif "tailscale0" ip saddr 0.0.0.0/0 tcp dport 5432 accept
+ }
+}`)
+	if len(nftPortful.Rules) != 1 || nftPortful.Rules[0].From != "on tailscale0" || nftPortful.Rules[0].Port != "5432" {
+		t.Fatalf("nft wildcard saddr portful = %+v, want From on tailscale0 port 5432", nftPortful.Rules)
+	}
+
+	nftPortless := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  ip saddr 0.0.0.0/0 iif "eth1" drop
+ }
+}`)
+	if len(nftPortless.Rules) != 1 || nftPortless.Rules[0].From != "on eth1" || nftPortless.Rules[0].Action != "DROP" {
+		t.Fatalf("nft wildcard saddr portless = %+v, want From on eth1 DROP", nftPortless.Rules)
+	}
+
+	ipt := ParseIPTablesSave("-P INPUT DROP\n-A INPUT -i eth1 -s 0.0.0.0/0 -j DROP\n")
+	if len(ipt.Rules) != 1 || ipt.Rules[0].From != "on eth1" || ipt.Rules[0].Action != "DROP" {
+		t.Fatalf("iptables wildcard source = %+v, want From on eth1 DROP", ipt.Rules)
+	}
+}
+
+func TestUFWInterfaceScopedRules(t *testing.T) {
+	output := `Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                      Action      From
+--                      ------      ----
+Anywhere on eth1        DENY IN     Anywhere
+5432/tcp on eth0        ALLOW IN    Anywhere
+5432/tcp on tailscale0  ALLOW IN    Anywhere
+`
+	posture := ParseUFWStatus(output)
+	if len(posture.Rules) != 3 {
+		t.Fatalf("rules = %+v, want 3", posture.Rules)
+	}
+	if posture.Rules[0].From != "on eth1" || posture.Rules[0].Action != "DENY" {
+		t.Errorf("eth1 deny = %+v, want From on eth1 DENY", posture.Rules[0])
+	}
+	if posture.Rules[1].From != "Anywhere" || posture.Rules[1].Action != "ALLOW" {
+		t.Errorf("eth0 allow = %+v, want From Anywhere ALLOW", posture.Rules[1])
+	}
+	if posture.Rules[2].From != "on tailscale0" || posture.Rules[2].Action != "ALLOW" {
+		t.Errorf("tailscale0 allow = %+v, want From on tailscale0 ALLOW", posture.Rules[2])
+	}
+}
+
+func TestUFWInlineCommentsAndFamily(t *testing.T) {
+	output := `Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                       Action      From
+--                       ------      ----
+Anywhere on eth1         DENY IN     Anywhere # guest
+5432/tcp on eth0         ALLOW IN    Anywhere # db
+22/tcp (v6)              ALLOW IN    Anywhere (v6)
+`
+	posture := ParseUFWStatus(output)
+	if len(posture.Rules) != 3 {
+		t.Fatalf("rules = %+v, want 3", posture.Rules)
+	}
+	if posture.Rules[0].From != "on eth1" || posture.Rules[0].Action != "DENY" {
+		t.Errorf("comment-scoped deny = %+v, want From on eth1 DENY", posture.Rules[0])
+	}
+	if posture.Rules[0].Raw != "Anywhere on eth1         DENY IN     Anywhere # guest" {
+		t.Errorf("raw = %q, want original line with comment", posture.Rules[0].Raw)
+	}
+	if posture.Rules[1].From != "Anywhere" || posture.Rules[1].Action != "ALLOW" {
+		t.Errorf("public eth0 allow = %+v, want From Anywhere ALLOW", posture.Rules[1])
+	}
+	if posture.Rules[2].Family != "v6" || posture.Rules[2].From != "Anywhere" {
+		t.Errorf("v6 allow = %+v, want v6 From Anywhere", posture.Rules[2])
+	}
+}
+
+func TestWildcardSourceFamilyPreservation(t *testing.T) {
+	iptV4 := ParseIPTablesSave("-P INPUT DROP\n-A INPUT -s 0.0.0.0/0 -j DROP\n")
+	if len(iptV4.Rules) != 1 || iptV4.Rules[0].Family != "v4" || iptV4.Rules[0].From != "Anywhere" {
+		t.Errorf("iptables v4 wildcard = %+v, want v4 From Anywhere", iptV4.Rules)
+	}
+	iptV6 := ParseIPTablesSave("-P INPUT DROP\n-A INPUT -s ::/0 -j DROP\n")
+	if len(iptV6.Rules) != 1 || iptV6.Rules[0].Family != "v6" || iptV6.Rules[0].From != "Anywhere" {
+		t.Errorf("iptables v6 wildcard = %+v, want v6 From Anywhere", iptV6.Rules)
+	}
+
+	nftV4 := ParseNftRuleset(`table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ip saddr 0.0.0.0/0 drop
+	}
+}`)
+	if len(nftV4.Rules) != 1 || nftV4.Rules[0].Family != "v4" || nftV4.Rules[0].From != "Anywhere" {
+		t.Errorf("nft inet ip wildcard = %+v, want v4 From Anywhere", nftV4.Rules)
+	}
+	nftV6 := ParseNftRuleset(`table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ip6 saddr ::/0 drop
+	}
+}`)
+	if len(nftV6.Rules) != 1 || nftV6.Rules[0].Family != "v6" || nftV6.Rules[0].From != "Anywhere" {
+		t.Errorf("nft inet ip6 wildcard = %+v, want v6 From Anywhere", nftV6.Rules)
+	}
+}
+
+func TestNftInterfaceSets(t *testing.T) {
+	t.Run("public set accept stays open", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname { "eth0", "ens3" } tcp dport 5432 accept
+ }
+}`)
+		if len(posture.Rules) != 1 || posture.Rules[0].Port != "5432" || posture.Rules[0].From != "Anywhere" || posture.Rules[0].Action != "ACCEPT" {
+			t.Fatalf("rules = %+v, want Anywhere ACCEPT port 5432", posture.Rules)
+		}
+	})
+
+	t.Run("mixed set accept stays open", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname { "tailscale0", "eth0" } tcp dport 5432 accept
+ }
+}`)
+		if len(posture.Rules) != 1 || posture.Rules[0].From != "Anywhere" {
+			t.Fatalf("rules = %+v, want From Anywhere", posture.Rules)
+		}
+	})
+
+	t.Run("private set accept scoped", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname { "tailscale0", "wg0" } tcp dport 5432 accept
+ }
+}`)
+		if len(posture.Rules) != 1 || posture.Rules[0].From != "on tailscale0" {
+			t.Fatalf("rules = %+v, want From on tailscale0", posture.Rules)
+		}
+	})
+
+	t.Run("drop set scoped not global", func(t *testing.T) {
+		posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname { "eth0", "ens3" } drop
+ }
+}`)
+		if len(posture.Rules) != 1 || posture.Rules[0].From != "on eth0" || posture.Rules[0].Action != "DROP" {
+			t.Fatalf("rules = %+v, want From on eth0 DROP", posture.Rules)
+		}
+	})
+}
+
+func TestBridgeInterfaceNaming(t *testing.T) {
+	posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname "br-wan" tcp dport 5432 accept
+  iifname "br-0123456789ab" tcp dport 5432 accept
+ }
+}`)
+	if len(posture.Rules) != 2 {
+		t.Fatalf("rules = %+v, want 2", posture.Rules)
+	}
+	if posture.Rules[0].From != "Anywhere" {
+		t.Errorf("br-wan rule = %+v, want From Anywhere", posture.Rules[0])
+	}
+	if posture.Rules[1].From != "on br-0123456789ab" {
+		t.Errorf("docker bridge rule = %+v, want From on br-0123456789ab", posture.Rules[1])
+	}
+}
+
+func TestNftPortlessWildcardDaddrPreserved(t *testing.T) {
+	posture := ParseNftRuleset(`table inet filter {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname "eth0" ip6 daddr ::/0 accept
+  ip daddr 0.0.0.0 drop
+  ip6 daddr :: drop
+ }
+}`)
+	if len(posture.Rules) != 1 || posture.Rules[0].Action != "ACCEPT" || posture.Rules[0].From != "Anywhere" || posture.Rules[0].Family != "v6" {
+		t.Fatalf("rules = %+v, want only v6 ACCEPT Anywhere", posture.Rules)
 	}
 }

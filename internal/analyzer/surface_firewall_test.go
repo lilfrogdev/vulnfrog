@@ -328,6 +328,79 @@ table ip6 filter {
 	}
 }
 
+func TestSSHExposureNotSocketOrderDependent(t *testing.T) {
+	posture := collectors.ParseUFWStatus(`Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   DENY IN     Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+`)
+	blockedV4 := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}
+	exposedV6 := models.ListeningSocket{Protocol: "tcp", BindAddress: "2001:db8::1", Port: 22, Process: "sshd", Public: true}
+	cases := []struct {
+		name  string
+		ports []models.ListeningSocket
+	}{
+		{name: "blocked first", ports: []models.ListeningSocket{blockedV4, exposedV6}},
+		{name: "exposed first", ports: []models.ListeningSocket{exposedV6, blockedV4}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := models.Snapshot{
+				ID:          "snap_ssh_order",
+				WorkspaceID: "ws_1",
+				Facts: models.SnapshotFacts{
+					Host:     models.HostMetadata{Hostname: "web1"},
+					Ports:    tc.ports,
+					Firewall: posture,
+					SSH: models.SSHConfig{
+						Present:                true,
+						Port:                   22,
+						PermitRootLogin:        "yes",
+						PasswordAuthentication: "yes",
+					},
+				},
+			}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			mustRule(t, result.Findings, RuleToxicPublicSSH)
+			assertSeverity(t, mustRule(t, result.Findings, RuleSSHRootLogin), models.SeverityCritical)
+			assertSeverity(t, mustRule(t, result.Findings, RuleSSHPasswordAuth), models.SeverityHigh)
+		})
+	}
+}
+
+func TestLegacyBridgeAllowDistinguishesWANFromDockerBridge(t *testing.T) {
+	posture := models.FirewallPosture{
+		Backend:        "ufw",
+		Active:         true,
+		DefaultInbound: "deny",
+		Rules: []models.FirewallRule{
+			{Action: "ALLOW", Direction: "in", Protocol: "tcp", Port: "5432", From: "on br-wan"},
+			{Action: "ALLOW", Direction: "in", Protocol: "tcp", Port: "8080", From: "on br-0123456789ab"},
+		},
+	}
+	idx := newFirewallIndex(posture)
+	wan := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true}
+	if got := idx.status(wan); got != FirewallStatusExposed {
+		t.Errorf("br-wan allow status = %q, want %q", got, FirewallStatusExposed)
+	}
+	dockerBridge := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true}
+	if got := idx.status(dockerBridge); got != FirewallStatusRestricted {
+		t.Errorf("br-0123456789ab allow status = %q, want %q", got, FirewallStatusRestricted)
+	}
+}
+
+func assertNotRelabeledTailscaled(t *testing.T, entries []models.AttackSurfaceEntry, port int) {
+	t.Helper()
+	for _, entry := range entries {
+		if entry.Port == port && entry.Process == "tailscaled" {
+			t.Fatalf("ownerless udp/%d relabeled as tailscaled: %+v", port, entry)
+		}
+	}
+}
+
 func TestTailscaleMixedSocketOwners(t *testing.T) {
 	tailscaledSocket := models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true}
 	ncSocket := models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Process: "nc", Public: true}
@@ -367,9 +440,12 @@ func TestTailscaleMixedSocketOwners(t *testing.T) {
 	}
 	snap := models.Snapshot{ID: "snap_ts_empty", WorkspaceID: "ws_1", Facts: facts}
 	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
-	if findings := ruleFindings(result.Findings, RuleExposurePublicPort); len(findings) != 0 {
-		t.Fatalf("unexpected public port findings: %v", ruleIDs(result.Findings))
+	findings := ruleFindings(result.Findings, RuleExposurePublicPort)
+	if len(findings) != 1 {
+		t.Fatalf("expected one public port finding for ownerless udp/41641, got %v", ruleIDs(result.Findings))
 	}
+	assertSeverity(t, findings[0], models.SeverityMedium)
+	assertNotRelabeledTailscaled(t, result.AttackSurface, 41641)
 }
 
 func TestTailscaleUDP41641Exposure(t *testing.T) {
@@ -396,17 +472,19 @@ func TestTailscaleUDP41641Exposure(t *testing.T) {
 			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
 		},
 		{
-			name:   "empty process with tailscaled process on host",
-			facts:  tailscaleHostFacts(),
-			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			name:        "empty process with tailscaled process on host still exposes",
+			facts:       tailscaleHostFacts(),
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
 		},
 		{
-			name: "empty process with tailscaled service unit only",
+			name: "empty process with tailscaled service unit only still exposes",
 			facts: models.SnapshotFacts{
 				Host:     models.HostMetadata{Hostname: "vps"},
 				Services: []models.ServiceInfo{{Unit: "tailscaled.service"}},
 			},
-			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+			wantFinding: true,
 		},
 		{
 			name: "empty process with tailscale cgnat ip alone does not suppress",
@@ -417,11 +495,12 @@ func TestTailscaleUDP41641Exposure(t *testing.T) {
 			wantFinding: true,
 		},
 		{
-			name: "empty process with tailscale ipv6 prefix",
+			name: "empty process with tailscale ipv6 prefix still exposes",
 			facts: models.SnapshotFacts{
 				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"fd7a:115c:a1e0::42"}},
 			},
-			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, Public: true},
+			wantFinding: true,
 		},
 		{
 			name: "empty process with tailscale0 firewall rule alone does not suppress",
@@ -440,7 +519,7 @@ func TestTailscaleUDP41641Exposure(t *testing.T) {
 			wantFinding: true,
 		},
 		{
-			name: "empty process with cgnat ip and tailscale0 firewall rule",
+			name: "empty process with cgnat ip and tailscale0 firewall rule still exposes",
 			facts: models.SnapshotFacts{
 				Host: models.HostMetadata{Hostname: "vps", IPs: []string{"100.64.0.5"}},
 				Firewall: models.FirewallPosture{
@@ -452,7 +531,8 @@ func TestTailscaleUDP41641Exposure(t *testing.T) {
 					},
 				},
 			},
-			socket: models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			socket:      models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Public: true},
+			wantFinding: true,
 		},
 		{
 			name: "cgnat ip with near-miss interface token does not suppress",
@@ -522,6 +602,9 @@ func TestTailscaleUDP41641Exposure(t *testing.T) {
 				assertSeverity(t, findings[0], models.SeverityMedium)
 				if findings[0].Port != tc.socket.Port {
 					t.Fatalf("finding port = %d, want %d", findings[0].Port, tc.socket.Port)
+				}
+				if tc.socket.Process == "" {
+					assertNotRelabeledTailscaled(t, result.AttackSurface, tc.socket.Port)
 				}
 			} else if len(findings) != 0 {
 				t.Fatalf("unexpected public port finding: %v", ruleIDs(result.Findings))
@@ -739,7 +822,7 @@ func TestIsSSHPubliclyExposed(t *testing.T) {
 	}
 }
 
-func TestTailscaleHostRequiresAuthoritativeActiveDaemon(t *testing.T) {
+func TestTailscaleOwnerlessUDP41641NeverSuppressed(t *testing.T) {
 	cases := []struct {
 		name  string
 		facts models.SnapshotFacts
@@ -802,6 +885,436 @@ func TestTailscaleHostRequiresAuthoritativeActiveDaemon(t *testing.T) {
 				t.Fatalf("expected public port finding, got %v", ruleIDs(result.Findings))
 			}
 			assertSeverity(t, findings[0], models.SeverityMedium)
+			assertNotRelabeledTailscaled(t, result.AttackSurface, 41641)
 		})
+	}
+}
+
+func TestFirewallInterfaceScopedAllowsExpose(t *testing.T) {
+	cases := []struct {
+		name    string
+		posture models.FirewallPosture
+	}{
+		{
+			name: "nftables eth0 allows",
+			posture: collectors.ParseNftRuleset(`table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "eth0" tcp dport 5432 accept
+		iifname "eth0" tcp dport 8080 accept
+	}
+}`),
+		},
+		{
+			name: "iptables eth0 allows",
+			posture: collectors.ParseIPTablesSave(`-P INPUT DROP
+-P OUTPUT ACCEPT
+-A INPUT -i eth0 -p tcp --dport 5432 -j ACCEPT
+-A INPUT -i eth0 -p tcp --dport 8080 -j ACCEPT
+`),
+		},
+		{
+			name: "legacy on eth0 allow",
+			posture: models.FirewallPosture{
+				Backend:        "ufw",
+				Active:         true,
+				DefaultInbound: "deny",
+				Rules: []models.FirewallRule{
+					{Action: "ACCEPT", Direction: "in", Protocol: "tcp", Port: "5432", From: "on eth0"},
+					{Action: "ACCEPT", Direction: "in", Protocol: "tcp", Port: "8080", From: "on eth0"},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := fwTestAnalyze(t, tc.posture, fwTestPorts())
+			statuses := fwTestStatuses(t, result.AttackSurface)
+			if statuses[5432] != FirewallStatusExposed {
+				t.Errorf("port 5432 status = %q, want exposed", statuses[5432])
+			}
+			if statuses[8080] != FirewallStatusExposed {
+				t.Errorf("port 8080 status = %q, want exposed", statuses[8080])
+			}
+			sensitive := ruleFindings(result.Findings, RuleExposureSensitive)
+			if len(sensitive) != 1 || sensitive[0].Port != 5432 {
+				t.Fatalf("sensitive findings = %+v, want one on port 5432", sensitive)
+			}
+			assertSeverity(t, sensitive[0], models.SeverityCritical)
+			public := ruleFindings(result.Findings, RuleExposurePublicPort)
+			found8080 := false
+			for _, finding := range public {
+				if finding.Port == 8080 {
+					found8080 = true
+				}
+			}
+			if !found8080 {
+				t.Fatalf("expected public port finding on 8080, got %v", ruleIDs(result.Findings))
+			}
+		})
+	}
+}
+
+func TestFirewallInterfaceDropIsNotGlobalCatchAll(t *testing.T) {
+	posture := collectors.ParseIPTablesSave(`-P INPUT DROP
+-P OUTPUT ACCEPT
+-A INPUT -i eth1 -j DROP
+-A INPUT -p tcp --dport 8080 -j ACCEPT
+`)
+	result := fwTestAnalyze(t, posture, fwTestPorts())
+	statuses := fwTestStatuses(t, result.AttackSurface)
+	if statuses[8080] != FirewallStatusExposed {
+		t.Fatalf("port 8080 status = %q, want exposed", statuses[8080])
+	}
+	if statuses[5432] != FirewallStatusBlocked {
+		t.Fatalf("port 5432 status = %q, want blocked", statuses[5432])
+	}
+}
+
+func TestDualStackSocketGroupingOrderedByFirewallExposure(t *testing.T) {
+	posture := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 5432 drop
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 5432 accept
+	}
+}
+`)
+	v4 := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true}
+	v6 := models.ListeningSocket{Protocol: "tcp", BindAddress: "2001:db8::1", Port: 5432, Process: "postgres", Public: true}
+	cases := []struct {
+		name  string
+		ports []models.ListeningSocket
+	}{
+		{name: "v4 blocked first", ports: []models.ListeningSocket{v4, v6}},
+		{name: "v6 exposed first", ports: []models.ListeningSocket{v6, v4}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := fwTestAnalyze(t, posture, tc.ports)
+			sensitive := ruleFindings(result.Findings, RuleExposureSensitive)
+			if len(sensitive) != 1 || sensitive[0].Port != 5432 {
+				t.Fatalf("sensitive findings = %+v, want one critical on 5432", sensitive)
+			}
+			assertSeverity(t, sensitive[0], models.SeverityCritical)
+		})
+	}
+}
+
+func TestTailscaleDockerPublishedSocketLinksAttackSurfaceFinding(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Host:      models.HostMetadata{Hostname: "vps", IPs: []string{"203.0.113.10", "100.64.0.5"}},
+		Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+		Ports: []models.ListeningSocket{
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+		},
+		Docker: models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{
+				{
+					ID:    "abc123",
+					Name:  "ts-relay",
+					Image: "tailscale/tailscale",
+					State: "running",
+					Ports: []models.DockerPortBinding{
+						{HostIP: "0.0.0.0", HostPort: 41641, ContainerPort: 41641, Protocol: "udp"},
+					},
+				},
+			},
+		},
+	}
+	snap := models.Snapshot{ID: "snap_ts_docker_link", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	public := ruleFindings(result.Findings, RuleExposurePublicPort)
+	if len(public) != 1 {
+		t.Fatalf("expected one public port finding, got %v", ruleIDs(result.Findings))
+	}
+	assertSeverity(t, public[0], models.SeverityMedium)
+	for _, entry := range result.AttackSurface {
+		if entry.Port != 41641 {
+			continue
+		}
+		if entry.FindingCount < 1 || len(entry.FindingIDs) < 1 {
+			t.Fatalf("attack surface entry did not link public finding: %+v", entry)
+		}
+		found := false
+		for _, id := range entry.FindingIDs {
+			if id == public[0].ID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("attack surface FindingIDs = %v, want %s", entry.FindingIDs, public[0].ID)
+		}
+		return
+	}
+	t.Fatalf("missing attack surface entry for udp/41641")
+}
+
+func TestLegacyEmptyInterfaceQualifier(t *testing.T) {
+	allowPosture := models.FirewallPosture{
+		Backend:        "ufw",
+		Active:         true,
+		DefaultInbound: "deny",
+		Rules: []models.FirewallRule{
+			{Action: "ALLOW", Direction: "in", Protocol: "tcp", Port: "5432", From: "on "},
+		},
+	}
+	result := fwTestAnalyze(t, allowPosture, fwTestPorts())
+	statuses := fwTestStatuses(t, result.AttackSurface)
+	if statuses[5432] != FirewallStatusExposed {
+		t.Fatalf("port 5432 status = %q, want exposed for allow from empty interface qualifier", statuses[5432])
+	}
+
+	denyPosture := models.FirewallPosture{
+		Backend:        "ufw",
+		Active:         true,
+		DefaultInbound: "allow",
+		Rules: []models.FirewallRule{
+			{Action: "DENY", Direction: "in", From: "on "},
+		},
+	}
+	if ruleFromOpenAll("on ", false) {
+		t.Fatalf("deny from empty interface qualifier must not be a global block")
+	}
+	denyIdx := newFirewallIndex(denyPosture)
+	if got := denyIdx.status(models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true}); got != FirewallStatusExposed {
+		t.Fatalf("port 5432 status = %q, want exposed because deny from empty interface qualifier is not a global block", got)
+	}
+}
+
+func TestTailscaleAndUnresolvedUDP41641BothOrdersExpose(t *testing.T) {
+	tailscaled := models.ListeningSocket{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true}
+	unresolved := models.ListeningSocket{Protocol: "udp", BindAddress: "::", Port: 41641, PID: 0, Public: true}
+	cases := []struct {
+		name  string
+		ports []models.ListeningSocket
+	}{
+		{name: "tailscaled first", ports: []models.ListeningSocket{tailscaled, unresolved}},
+		{name: "unresolved first", ports: []models.ListeningSocket{unresolved, tailscaled}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := models.SnapshotFacts{
+				Host:      models.HostMetadata{Hostname: "vps"},
+				Processes: []models.ProcessInfo{{Comm: "tailscaled"}},
+				Ports:     tc.ports,
+			}
+			snap := models.Snapshot{ID: "snap_ts_unresolved", WorkspaceID: "ws_1", Facts: facts}
+			result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+			public := ruleFindings(result.Findings, RuleExposurePublicPort)
+			if len(public) != 1 || public[0].Port != 41641 {
+				t.Fatalf("expected one public port finding on udp/41641, got %v", ruleIDs(result.Findings))
+			}
+			assertSeverity(t, public[0], models.SeverityMedium)
+		})
+	}
+}
+
+func TestFirewallPrivateInterfaceAllowsRestricted(t *testing.T) {
+	cases := []struct {
+		name    string
+		posture models.FirewallPosture
+	}{
+		{
+			name: "nftables tailscale0 allow",
+			posture: collectors.ParseNftRuleset(`table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "tailscale0" tcp dport 5432 accept
+		iifname "tailscale0" tcp dport 8080 accept
+	}
+}`),
+		},
+		{
+			name: "iptables wg0 allow",
+			posture: collectors.ParseIPTablesSave(`-P INPUT DROP
+-P OUTPUT ACCEPT
+-A INPUT -i wg0 -p tcp --dport 5432 -j ACCEPT
+-A INPUT -i wg0 -p tcp --dport 8080 -j ACCEPT
+`),
+		},
+		{
+			name: "legacy on docker0 allow",
+			posture: models.FirewallPosture{
+				Backend:        "ufw",
+				Active:         true,
+				DefaultInbound: "deny",
+				Rules: []models.FirewallRule{
+					{Action: "ACCEPT", Direction: "in", Protocol: "tcp", Port: "5432", From: "on docker0"},
+					{Action: "ACCEPT", Direction: "in", Protocol: "tcp", Port: "8080", From: "on docker0"},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := fwTestAnalyze(t, tc.posture, fwTestPorts())
+			statuses := fwTestStatuses(t, result.AttackSurface)
+			if statuses[5432] != FirewallStatusRestricted {
+				t.Errorf("port 5432 status = %q, want restricted", statuses[5432])
+			}
+			if statuses[8080] != FirewallStatusRestricted {
+				t.Errorf("port 8080 status = %q, want restricted", statuses[8080])
+			}
+			assertNoRule(t, result.Findings, RuleExposureSensitive)
+			assertNoRule(t, result.Findings, RuleExposurePublicPort)
+			firewalled := mustRule(t, result.Findings, RuleExposureFirewalled)
+			if firewalled.Port != 5432 {
+				t.Fatalf("firewalled port = %d, want 5432", firewalled.Port)
+			}
+			assertSeverity(t, firewalled, models.SeverityMedium)
+		})
+	}
+}
+
+func TestUFWCommentWithV6DoesNotHideIPv4Exposure(t *testing.T) {
+	posture := collectors.ParseUFWStatus(`Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+5432/tcp                   ALLOW IN    Anywhere # also allow (v6)
+`)
+	idx := newFirewallIndex(posture)
+	if got := idx.status(models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true}); got != FirewallStatusExposed {
+		t.Fatalf("ipv4 port 5432 status = %q, want exposed", got)
+	}
+}
+
+func TestSSWildcardBindEvaluatesDualStack(t *testing.T) {
+	posture := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 5432 accept
+	}
+}
+`)
+	idx := newFirewallIndex(posture)
+	if got := idx.status(models.ListeningSocket{Protocol: "tcp", BindAddress: "*", Port: 5432, Public: true}); got != FirewallStatusExposed {
+		t.Fatalf("wildcard *:5432 status = %q, want exposed via ipv6", got)
+	}
+}
+
+func TestSSHIgnoresUDP22AndDualStackSurfaceLinksMatchStatus(t *testing.T) {
+	posture := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		udp dport 22 accept
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 5432 accept
+	}
+}
+`)
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1"},
+		Firewall: posture,
+		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+		Ports: []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true},
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 22, Process: "udp22", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true},
+			{Protocol: "tcp", BindAddress: "2001:db8::1", Port: 5432, Process: "postgres", Public: true},
+		},
+	}
+	if exposed, auth := IsSSHPubliclyExposed(facts); exposed || !auth {
+		t.Fatalf("IsSSHPubliclyExposed = (%t, %t), want (false, true)", exposed, auth)
+	}
+	snap := models.Snapshot{ID: "snap_ssh_udp_dual", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	assertNoRule(t, result.Findings, RuleToxicPublicSSH)
+	for _, entry := range result.AttackSurface {
+		if entry.Port == 5432 && entry.BindAddress == "0.0.0.0" {
+			if entry.FirewallStatus != FirewallStatusBlocked {
+				t.Fatalf("ipv4 5432 status = %q, want blocked", entry.FirewallStatus)
+			}
+			if entry.ExposureRisk == models.SeverityCritical || entry.FindingCount != 0 {
+				t.Fatalf("blocked ipv4 5432 inherited exposed ipv6 finding: %+v", entry)
+			}
+		}
+		if entry.Port == 5432 && entry.BindAddress == "2001:db8::1" {
+			if entry.FirewallStatus != FirewallStatusExposed || entry.ExposureRisk != models.SeverityCritical || entry.FindingCount == 0 {
+				t.Fatalf("exposed ipv6 5432 missing critical finding link: %+v", entry)
+			}
+		}
+	}
+}
+
+func TestSurfaceLinkageIsolatesBlockedSSHSiblingsAndContainerPorts(t *testing.T) {
+	posture := collectors.ParseNftRuleset(`table ip filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		udp dport 22 accept
+		tcp dport 8080 accept
+	}
+}
+table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 22 accept
+	}
+}
+`)
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1"},
+		Firewall: posture,
+		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+		Docker: models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{{
+				ID: "ctr1", Name: "web", Image: "nginx", State: "running", Privileged: true,
+				Ports: []models.DockerPortBinding{
+					{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"},
+					{HostIP: "0.0.0.0", HostPort: 8443, ContainerPort: 443, Protocol: "tcp"},
+				},
+			}},
+		},
+		Ports: []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true},
+			{Protocol: "tcp", BindAddress: "2001:db8::1", Port: 22, Process: "sshd", Public: true},
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 22, Process: "udp22", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, ContainerID: "ctr1", ContainerName: "web", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, ContainerID: "ctr1", ContainerName: "web", Public: true},
+		},
+	}
+	snap := models.Snapshot{ID: "snap_link_iso", WorkspaceID: "ws_1", Facts: facts}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	for _, entry := range result.AttackSurface {
+		switch {
+		case entry.Port == 22 && entry.Protocol == "tcp" && entry.BindAddress == "0.0.0.0":
+			if entry.ExposureRisk == models.SeverityCritical || entry.Toxic {
+				t.Fatalf("blocked ipv4 ssh inherited exposed ssh finding: %+v", entry)
+			}
+		case entry.Port == 22 && entry.Protocol == "udp":
+			if entry.ExposureRisk == models.SeverityCritical || entry.Toxic {
+				t.Fatalf("udp/22 inherited ssh finding: %+v", entry)
+			}
+		case entry.Port == 22 && entry.Protocol == "tcp" && entry.BindAddress == "2001:db8::1":
+			if entry.ExposureRisk != models.SeverityCritical || !entry.Toxic {
+				t.Fatalf("exposed ipv6 ssh missing critical/toxic link: %+v", entry)
+			}
+		case entry.Port == 8443:
+			if entry.FirewallStatus != FirewallStatusBlocked || entry.Toxic {
+				t.Fatalf("blocked container port 8443 inherited toxic finding from exposed 8080: %+v", entry)
+			}
+		case entry.Port == 8080:
+			if !entry.Toxic {
+				t.Fatalf("exposed container port 8080 missing toxic finding link: %+v", entry)
+			}
+		}
 	}
 }

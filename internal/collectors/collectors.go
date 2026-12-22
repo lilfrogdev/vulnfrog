@@ -274,7 +274,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return err
 	})
 
-	processesTask := record("processes", 1, func(ctx context.Context) error {
+	record("processes", 1, func(ctx context.Context) error {
 		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
 		facts.Processes = processes
 		return err
@@ -362,15 +362,6 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	}
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)
 	facts.Ports = CorrelateSocketsWithDocker(facts.Ports, facts.Docker)
-	var corrProcs []models.ProcessInfo
-	if processesTask.report.Authoritative {
-		corrProcs = facts.Processes
-	}
-	var corrServices []models.ServiceInfo
-	if servicesTask.report.Authoritative {
-		corrServices = facts.Services
-	}
-	facts.Ports = CorrelateSocketsWithProcesses(facts.Ports, corrProcs, corrServices)
 	facts.Services = CorrelateServicesWithProcesses(facts.Services, facts.Processes)
 
 	facts.InventoryHash = PackageDBFingerprint(nil)

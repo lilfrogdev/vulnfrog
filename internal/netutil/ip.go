@@ -347,3 +347,30 @@ func prefixContains(prefixes []netip.Prefix, addr netip.Addr) bool {
 	}
 	return false
 }
+
+// IsPrivateInterface reports whether a Linux interface name is a known loopback, VPN, or container-private interface.
+func IsPrivateInterface(iface string) bool {
+	name := strings.ToLower(strings.TrimSpace(iface))
+	if name == "lo" || isDockerBridgeInterface(name) {
+		return true
+	}
+	for _, prefix := range []string{"tailscale", "wg", "zt", "nebula", "docker", "cni", "flannel", "cali", "veth", "podman"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDockerBridgeInterface(name string) bool {
+	if !strings.HasPrefix(name, "br-") || len(name) != 15 {
+		return false
+	}
+	for i := 3; i < len(name); i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}

@@ -398,30 +398,34 @@ const (
 )
 
 var pqcSignatureAlgos = map[string]bool{
-	"MLDSA44": true, "MLDSA65": true, "MLDSA87": true,
-	"IDMLDSA44": true, "IDMLDSA65": true, "IDMLDSA87": true,
-	"HASHMLDSA44WITHSHA512": true, "HASHMLDSA65WITHSHA512": true, "HASHMLDSA87WITHSHA512": true,
-	"IDHASHMLDSA44WITHSHA512": true, "IDHASHMLDSA65WITHSHA512": true, "IDHASHMLDSA87WITHSHA512": true,
-	"SLHDSASHA2128S": true, "SLHDSASHA2128F": true, "SLHDSASHA2192S": true, "SLHDSASHA2192F": true,
-	"SLHDSASHA2256S": true, "SLHDSASHA2256F": true,
-	"SLHDSASHAKE128S": true, "SLHDSASHAKE128F": true, "SLHDSASHAKE192S": true, "SLHDSASHAKE192F": true,
-	"SLHDSASHAKE256S": true, "SLHDSASHAKE256F": true,
-	"IDSLHDSASHA2128S": true, "IDSLHDSASHA2128F": true, "IDSLHDSASHA2192S": true, "IDSLHDSASHA2192F": true,
-	"IDSLHDSASHA2256S": true, "IDSLHDSASHA2256F": true,
-	"IDSLHDSASHAKE128S": true, "IDSLHDSASHAKE128F": true, "IDSLHDSASHAKE192S": true, "IDSLHDSASHAKE192F": true,
-	"IDSLHDSASHAKE256S": true, "IDSLHDSASHAKE256F": true,
-	"HASHSLHDSASHA2128SWITHSHA256": true, "HASHSLHDSASHA2128FWITHSHA256": true,
-	"HASHSLHDSASHA2192SWITHSHA512": true, "HASHSLHDSASHA2192FWITHSHA512": true,
-	"HASHSLHDSASHA2256SWITHSHA512": true, "HASHSLHDSASHA2256FWITHSHA512": true,
-	"HASHSLHDSASHAKE128SWITHSHAKE128": true, "HASHSLHDSASHAKE128FWITHSHAKE128": true,
-	"HASHSLHDSASHAKE192SWITHSHAKE256": true, "HASHSLHDSASHAKE192FWITHSHAKE256": true,
-	"HASHSLHDSASHAKE256SWITHSHAKE256": true, "HASHSLHDSASHAKE256FWITHSHAKE256": true,
-	"IDHASHSLHDSASHA2128SWITHSHA256": true, "IDHASHSLHDSASHA2128FWITHSHA256": true,
-	"IDHASHSLHDSASHA2192SWITHSHA512": true, "IDHASHSLHDSASHA2192FWITHSHA512": true,
-	"IDHASHSLHDSASHA2256SWITHSHA512": true, "IDHASHSLHDSASHA2256FWITHSHA512": true,
-	"IDHASHSLHDSASHAKE128SWITHSHAKE128": true, "IDHASHSLHDSASHAKE128FWITHSHAKE128": true,
-	"IDHASHSLHDSASHAKE192SWITHSHAKE256": true, "IDHASHSLHDSASHAKE192FWITHSHAKE256": true,
-	"IDHASHSLHDSASHAKE256SWITHSHAKE256": true, "IDHASHSLHDSASHAKE256FWITHSHAKE256": true,
+	"ML-DSA-44": true, "ML-DSA-65": true, "ML-DSA-87": true,
+	"id-ml-dsa-44": true, "id-ml-dsa-65": true, "id-ml-dsa-87": true,
+	"SLH-DSA-SHA2-128s": true, "SLH-DSA-SHA2-128f": true, "SLH-DSA-SHA2-192s": true, "SLH-DSA-SHA2-192f": true,
+	"SLH-DSA-SHA2-256s": true, "SLH-DSA-SHA2-256f": true,
+	"SLH-DSA-SHAKE-128s": true, "SLH-DSA-SHAKE-128f": true, "SLH-DSA-SHAKE-192s": true, "SLH-DSA-SHAKE-192f": true,
+	"SLH-DSA-SHAKE-256s": true, "SLH-DSA-SHAKE-256f": true,
+	"id-slh-dsa-sha2-128s": true, "id-slh-dsa-sha2-128f": true, "id-slh-dsa-sha2-192s": true, "id-slh-dsa-sha2-192f": true,
+	"id-slh-dsa-sha2-256s": true, "id-slh-dsa-sha2-256f": true,
+	"id-slh-dsa-shake-128s": true, "id-slh-dsa-shake-128f": true, "id-slh-dsa-shake-192s": true, "id-slh-dsa-shake-192f": true,
+	"id-slh-dsa-shake-256s": true, "id-slh-dsa-shake-256f": true,
+}
+
+var pqcSignatureOIDs = map[string]bool{
+	"2.16.840.1.101.3.4.3.17": true,
+	"2.16.840.1.101.3.4.3.18": true,
+	"2.16.840.1.101.3.4.3.19": true,
+	"2.16.840.1.101.3.4.3.20": true,
+	"2.16.840.1.101.3.4.3.21": true,
+	"2.16.840.1.101.3.4.3.22": true,
+	"2.16.840.1.101.3.4.3.23": true,
+	"2.16.840.1.101.3.4.3.24": true,
+	"2.16.840.1.101.3.4.3.25": true,
+	"2.16.840.1.101.3.4.3.26": true,
+	"2.16.840.1.101.3.4.3.27": true,
+	"2.16.840.1.101.3.4.3.28": true,
+	"2.16.840.1.101.3.4.3.29": true,
+	"2.16.840.1.101.3.4.3.30": true,
+	"2.16.840.1.101.3.4.3.31": true,
 }
 
 var classicalSignatureOIDs = map[string]bool{
@@ -451,6 +455,15 @@ var classicalSignatureAlgos = map[string]bool{
 }
 
 func classifySignatureAlgo(alg string) signatureAlgoClass {
+	if alg == "" {
+		return algoUnknown
+	}
+	if pqcSignatureOIDs[alg] || pqcSignatureAlgos[alg] {
+		return algoPQC
+	}
+	if oid, ok := strings.CutPrefix(alg, "OID "); ok && pqcSignatureOIDs[oid] {
+		return algoPQC
+	}
 	upper := strings.ToUpper(strings.TrimSpace(alg))
 	if upper == "" {
 		return algoUnknown
@@ -462,22 +475,14 @@ func classifySignatureAlgo(alg string) signatureAlgoClass {
 	const oidPrefix = "2.16.840.1.101.3.4.3."
 	if strings.HasPrefix(oid, oidPrefix) {
 		suffix := strings.TrimPrefix(oid, oidPrefix)
-		if n, rest, ok := readNumberPrefix(suffix); ok && rest == "" {
-			if n >= 17 && n <= 46 {
-				return algoPQC
-			}
-			if n >= 1 && n <= 16 {
-				return algoClassical
-			}
+		if n, rest, ok := readNumberPrefix(suffix); ok && rest == "" && n >= 1 && n <= 16 {
+			return algoClassical
 		}
 	}
 	if classicalSignatureOIDs[oid] {
 		return algoClassical
 	}
 	compact := sigAlgoReplacer.Replace(upper)
-	if pqcSignatureAlgos[compact] {
-		return algoPQC
-	}
 	if classicalSignatureAlgos[compact] {
 		return algoClassical
 	}
