@@ -122,6 +122,14 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		if normalizeProtocol(socket.Protocol) == "" || socket.Port <= 0 {
 			continue
 		}
+		if container, ok := containerForSocket(socket, b.facts.Docker.Containers); ok {
+			if socket.ContainerID == "" {
+				socket.ContainerID = container.ID
+			}
+			if socket.ContainerName == "" {
+				socket.ContainerName = container.Name
+			}
+		}
 		if isPubliclyReachable(socket, b.facts.Firewall) {
 			b.exposed = append(b.exposed, socket)
 		}
@@ -510,8 +518,8 @@ func isMeshVPNSocket(socket models.ListeningSocket) bool {
 	if normalizeProtocol(socket.Protocol) != "udp" {
 		return false
 	}
-	if socket.Port == 41641 || socket.Port == 51820 {
-		return true
+	if strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != "" {
+		return false
 	}
 	switch strings.ToLower(strings.TrimSuffix(strings.TrimSpace(socket.Process), ".service")) {
 	case "tailscaled", "tailscale", "wireguard", "wireguard-go", "boringtun", "wg", "wg-quick":
@@ -541,19 +549,18 @@ func meshServiceBindsSocket(socket models.ListeningSocket, service string) bool 
 	if normalizeProtocol(socket.Protocol) != "udp" {
 		return false
 	}
+	if strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != "" {
+		return false
+	}
 	process := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(socket.Process), ".service"))
 	if service == "tailscale" || strings.HasPrefix(service, "tailscale-") {
-		if process == "tailscaled" || process == "tailscale" {
-			return true
-		}
-		return socket.Port == 41641
+		return process == "tailscaled" || process == "tailscale"
 	}
 	if service == "wireguard" || strings.HasPrefix(service, "wireguard-") || service == "wg" || service == "wg-quick" || service == "boringtun" {
 		switch process {
 		case "wireguard", "wireguard-go", "wg", "wg-quick", "boringtun":
 			return true
 		}
-		return socket.Port == 51820
 	}
 	return false
 }
@@ -1382,7 +1389,7 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 			if sshPort == 0 {
 				sshPort = 22
 			}
-			if socket, ok := findSSHSocket(b.facts.Ports, sshPort); ok && isPubliclyReachable(socket, b.facts.Firewall) {
+			if socket, ok := findSSHSocket(b.facts.Ports, sshPort, newFirewallIndex(b.facts.Firewall)); ok && isPubliclyReachable(socket, b.facts.Firewall) {
 				vector.port = socket.Port
 				vector.socket = socket
 				vector.hasSocket = true

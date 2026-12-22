@@ -94,8 +94,8 @@ func ParseSSOutput(output string) []models.ListeningSocket {
 }
 
 func ParseProcNet(content string, proto string, ipv6 bool) []models.ListeningSocket {
-	sockets, _ := parseProcNetWithInodes(content, proto, ipv6)
-	return dedupeSockets(sockets)
+	sockets, inodes := parseProcNetWithInodes(content, proto, ipv6)
+	return dedupeSocketsWithInodes(sockets, inodes)
 }
 
 func parseProcNetWithInodes(content string, proto string, ipv6 bool) ([]models.ListeningSocket, []string) {
@@ -177,50 +177,80 @@ func enrichSocketsFromProc(ctx context.Context, sockets []models.ListeningSocket
 	if procRoot == "/proc" {
 		skipPID = os.Getpid()
 	}
-	pids, _ := readSmallestNumericEntries(ctx, procRoot, 512, 8192, skipPID)
-	for _, pid := range pids {
-		if ctx.Err() != nil {
+	pids, _ := readSmallestNumericEntries(ctx, procRoot, 8192, 8192, skipPID)
+	passOne := pids
+	if len(passOne) > 512 {
+		passOne = passOne[:512]
+	}
+	for _, pid := range passOne {
+		if ctx.Err() != nil || len(wanted) == 0 {
 			return
 		}
 		if pid <= 0 {
 			continue
 		}
-		fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
-		fds, _ := readSmallestNumericEntries(ctx, fdDir, 256, 4096, -1)
-		for _, fd := range fds {
-			if ctx.Err() != nil || len(wanted) == 0 {
-				return
-			}
-			target, err := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fd)))
-			if err != nil {
-				continue
-			}
-			if !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
-				continue
-			}
-			inode := target[len("socket:[") : len(target)-1]
-			indices, ok := wanted[inode]
-			if !ok {
-				continue
-			}
+		inspectPIDSocketFDs(ctx, procRoot, pid, "", sockets, wanted)
+	}
+	if len(wanted) == 0 || ctx.Err() != nil || len(pids) <= 512 {
+		return
+	}
+	for _, pid := range pids[512:] {
+		if ctx.Err() != nil || len(wanted) == 0 {
+			return
+		}
+		if pid <= 0 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "comm"))
+		if err != nil {
+			continue
+		}
+		comm := strings.TrimSpace(string(data))
+		switch strings.ToLower(comm) {
+		case "tailscaled", "wireguard-go", "boringtun":
+			inspectPIDSocketFDs(ctx, procRoot, pid, comm, sockets, wanted)
+		}
+	}
+}
+
+func inspectPIDSocketFDs(ctx context.Context, procRoot string, pid int, comm string, sockets []models.ListeningSocket, wanted map[string][]int) {
+	fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
+	fds, _ := readSmallestNumericEntries(ctx, fdDir, 256, 4096, -1)
+	for _, fd := range fds {
+		if ctx.Err() != nil || len(wanted) == 0 {
+			return
+		}
+		target, err := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fd)))
+		if err != nil {
+			continue
+		}
+		if !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+			continue
+		}
+		inode := target[len("socket:[") : len(target)-1]
+		indices, ok := wanted[inode]
+		if !ok {
+			continue
+		}
+		if comm == "" {
 			data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "comm"))
 			if err != nil {
 				continue
 			}
-			comm := strings.TrimSpace(string(data))
-			if comm == "" {
-				continue
+			comm = strings.TrimSpace(string(data))
+		}
+		if comm == "" {
+			continue
+		}
+		for _, idx := range indices {
+			if sockets[idx].Process == "" && sockets[idx].PID == 0 && sockets[idx].ContainerID == "" && sockets[idx].ContainerName == "" {
+				sockets[idx].Process = comm
+				sockets[idx].PID = pid
 			}
-			for _, idx := range indices {
-				if sockets[idx].Process == "" && sockets[idx].PID == 0 && sockets[idx].ContainerID == "" && sockets[idx].ContainerName == "" {
-					sockets[idx].Process = comm
-					sockets[idx].PID = pid
-				}
-			}
-			delete(wanted, inode)
-			if len(wanted) == 0 {
-				return
-			}
+		}
+		delete(wanted, inode)
+		if len(wanted) == 0 {
+			return
 		}
 	}
 }
@@ -233,7 +263,11 @@ func readSmallestNumericEntries(ctx context.Context, dir string, limit, maxScan,
 	defer f.Close()
 
 	var namesErr error
-	nums := make([]int, 0, limit+1)
+	initCap := min(limit, 256)
+	if initCap < 16 {
+		initCap = 16
+	}
+	nums := make([]int, 0, initCap)
 	scanned := 0
 	for scanned < maxScan {
 		if ctx.Err() != nil {
@@ -297,70 +331,7 @@ func CorrelateSocketsWithDocker(sockets []models.ListeningSocket, docker models.
 }
 
 func CorrelateSocketsWithProcesses(sockets []models.ListeningSocket, procs []models.ProcessInfo, services []models.ServiceInfo) []models.ListeningSocket {
-	for i := range sockets {
-		socket := &sockets[i]
-		if socket.Process != "" || socket.PID > 0 || socket.ContainerID != "" || socket.ContainerName != "" || !strings.EqualFold(socket.Protocol, "udp") {
-			continue
-		}
-		switch socket.Port {
-		case 41641:
-			if proc, ok := lowestProcessByComm(procs, "tailscaled"); ok {
-				socket.Process = proc.Comm
-				socket.PID = proc.PID
-				continue
-			}
-			if svc, ok := findTailscaleService(services); ok {
-				socket.Process = "tailscaled"
-				if svc.PID > 0 {
-					socket.PID = svc.PID
-				}
-			}
-		case 51820:
-			if proc, ok := lowestProcessByComm(procs, "wireguard-go", "boringtun"); ok {
-				socket.Process = proc.Comm
-				socket.PID = proc.PID
-			}
-		}
-	}
 	return sockets
-}
-
-func lowestProcessByComm(procs []models.ProcessInfo, names ...string) (models.ProcessInfo, bool) {
-	var best models.ProcessInfo
-	found := false
-	for _, proc := range procs {
-		comm := strings.ToLower(strings.TrimSpace(proc.Comm))
-		matched := false
-		for _, name := range names {
-			if comm == name {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		if !found || proc.PID < best.PID {
-			best = proc
-			found = true
-		}
-	}
-	return best, found
-}
-
-func findTailscaleService(services []models.ServiceInfo) (models.ServiceInfo, bool) {
-	for _, svc := range services {
-		if strings.ToLower(strings.TrimSpace(svc.Unit)) != "tailscaled.service" &&
-			!strings.EqualFold(strings.TrimSpace(svc.Process), "tailscaled") {
-			continue
-		}
-		active := svc.ActiveState == "" || strings.EqualFold(svc.ActiveState, "active")
-		running := svc.SubState == "" || strings.EqualFold(svc.SubState, "running")
-		if active && running {
-			return svc, true
-		}
-	}
-	return models.ServiceInfo{}, false
 }
 
 func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
@@ -407,7 +378,7 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 	}
 
 	enrichSocketsFromProc(ctx, sockets, inodes, "/proc")
-	deduped := dedupeSockets(sockets)
+	deduped := dedupeSocketsWithInodes(sockets, inodes)
 	if readable == 0 {
 		if !ssFound && missing == len(sources) {
 			return []models.ListeningSocket{}, statusError(models.CollectorStatusUnsupported, fmt.Errorf("listening sockets unsupported: %w", lastErr))
@@ -456,56 +427,157 @@ func socketUnattributed(socket models.ListeningSocket) bool {
 	return socket.Process == "" && socket.PID == 0 && socket.ContainerID == ""
 }
 
+func sameKnownInode(a, b string) bool {
+	return a != "" && b != "" && a == b
+}
+
+func distinctInodes(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
+func sameSocketOwner(a, b models.ListeningSocket) bool {
+	return strings.EqualFold(a.Process, b.Process) &&
+		(a.PID == b.PID || a.PID == 0 || b.PID == 0) &&
+		strings.EqualFold(a.ContainerID, b.ContainerID)
+}
+
+func mergeSocketMissing(dst *models.ListeningSocket, src models.ListeningSocket) {
+	if dst.PID == 0 && src.PID != 0 {
+		dst.PID = src.PID
+	}
+	if dst.Process == "" && src.Process != "" {
+		dst.Process = src.Process
+	}
+	if dst.ContainerID == "" && src.ContainerID != "" {
+		dst.ContainerID = src.ContainerID
+		dst.ContainerName = src.ContainerName
+	}
+}
+
+func ownerKey(process string, pid int, containerID string) string {
+	return strings.ToLower(process) + "\x00" + strconv.Itoa(pid) + "\x00" + strings.ToLower(containerID)
+}
+
 func dedupeSockets(sockets []models.ListeningSocket) []models.ListeningSocket {
+	return dedupeSocketsWithInodes(sockets, nil)
+}
+
+func dedupeSocketsWithInodes(sockets []models.ListeningSocket, inodes []string) []models.ListeningSocket {
 	out := make([]models.ListeningSocket, 0, len(sockets))
-	byBinding := make(map[string][]int, len(sockets))
-	for _, socket := range sockets {
+	outInodes := make([]string, 0, len(sockets))
+	byBindingInode := make(map[string]int, len(sockets))
+	unattributedNoInode := make(map[string]bool)
+	byExactOwner := make(map[string]int, len(sockets))
+	byNoPIDOwner := make(map[string]int, len(sockets))
+	byAnyPIDOwner := make(map[string]int, len(sockets))
+	for i, socket := range sockets {
+		inode := ""
+		if i < len(inodes) {
+			inode = strings.TrimSpace(inodes[i])
+			if inode == "0" {
+				inode = ""
+			}
+		}
 		key := fmt.Sprintf("%s|%s|%d", socket.Protocol, socket.BindAddress, socket.Port)
-		indices := byBinding[key]
+		inodeKey := ""
+		if inode != "" {
+			inodeKey = key + "\x00" + inode
+		}
 		if socketUnattributed(socket) {
-			if len(indices) > 0 {
+			if inode != "" {
+				if _, exists := byBindingInode[inodeKey]; exists {
+					continue
+				}
+				idx := len(out)
+				out = append(out, socket)
+				outInodes = append(outInodes, inode)
+				byBindingInode[inodeKey] = idx
 				continue
 			}
-			byBinding[key] = append(indices, len(out))
+			if inodes == nil {
+				if unattributedNoInode[key] {
+					continue
+				}
+				unattributedNoInode[key] = true
+			}
 			out = append(out, socket)
+			outInodes = append(outInodes, inode)
 			continue
 		}
 
-		upgraded := false
-		merged := false
-		for _, idx := range indices {
-			if socketUnattributed(out[idx]) {
-				out[idx].Process = socket.Process
-				out[idx].PID = socket.PID
-				out[idx].ContainerID = socket.ContainerID
-				out[idx].ContainerName = socket.ContainerName
-				upgraded = true
-				break
-			}
-			sameOwner := strings.EqualFold(out[idx].Process, socket.Process) &&
-				(out[idx].PID == socket.PID || out[idx].PID == 0 || socket.PID == 0) &&
-				strings.EqualFold(out[idx].ContainerID, socket.ContainerID)
-			if !sameOwner {
+		noPIDKey := key + "\x00" + ownerKey(socket.Process, 0, socket.ContainerID)
+		if inode != "" {
+			if idx, exists := byBindingInode[inodeKey]; exists {
+				if socketUnattributed(out[idx]) {
+					out[idx].Process = socket.Process
+					out[idx].PID = socket.PID
+					out[idx].ContainerID = socket.ContainerID
+					out[idx].ContainerName = socket.ContainerName
+					if _, existsAny := byAnyPIDOwner[noPIDKey]; !existsAny {
+						byAnyPIDOwner[noPIDKey] = idx
+					}
+					if out[idx].PID != 0 {
+						byExactOwner[key+"\x00"+ownerKey(out[idx].Process, out[idx].PID, out[idx].ContainerID)] = idx
+					} else {
+						byNoPIDOwner[noPIDKey] = idx
+					}
+					continue
+				}
+				if sameSocketOwner(out[idx], socket) {
+					prevPID := out[idx].PID
+					mergeSocketMissing(&out[idx], socket)
+					if prevPID == 0 && out[idx].PID != 0 {
+						if cur, ok := byNoPIDOwner[noPIDKey]; ok && cur == idx {
+							delete(byNoPIDOwner, noPIDKey)
+						}
+						byExactOwner[key+"\x00"+ownerKey(out[idx].Process, out[idx].PID, out[idx].ContainerID)] = idx
+					}
+				}
 				continue
 			}
-			if out[idx].PID == 0 && socket.PID != 0 {
-				out[idx].PID = socket.PID
-			}
-			if out[idx].Process == "" && socket.Process != "" {
-				out[idx].Process = socket.Process
-			}
-			if out[idx].ContainerID == "" && socket.ContainerID != "" {
-				out[idx].ContainerID = socket.ContainerID
-				out[idx].ContainerName = socket.ContainerName
-			}
-			merged = true
-			break
 		}
-		if upgraded || merged {
+
+		mergedIdx := -1
+		if socket.PID != 0 {
+			exactKey := key + "\x00" + ownerKey(socket.Process, socket.PID, socket.ContainerID)
+			if idx, ok := byExactOwner[exactKey]; ok && !distinctInodes(outInodes[idx], inode) {
+				mergedIdx = idx
+			} else if idx, ok := byNoPIDOwner[noPIDKey]; ok && !distinctInodes(outInodes[idx], inode) {
+				mergedIdx = idx
+			}
+		} else {
+			if idx, ok := byNoPIDOwner[noPIDKey]; ok && !distinctInodes(outInodes[idx], inode) {
+				mergedIdx = idx
+			} else if idx, ok := byAnyPIDOwner[noPIDKey]; ok && !distinctInodes(outInodes[idx], inode) {
+				mergedIdx = idx
+			}
+		}
+		if mergedIdx >= 0 {
+			prevPID := out[mergedIdx].PID
+			mergeSocketMissing(&out[mergedIdx], socket)
+			if prevPID == 0 && out[mergedIdx].PID != 0 {
+				if cur, ok := byNoPIDOwner[noPIDKey]; ok && cur == mergedIdx {
+					delete(byNoPIDOwner, noPIDKey)
+				}
+				byExactOwner[key+"\x00"+ownerKey(out[mergedIdx].Process, out[mergedIdx].PID, out[mergedIdx].ContainerID)] = mergedIdx
+			}
 			continue
 		}
-		byBinding[key] = append(indices, len(out))
+
+		idx := len(out)
 		out = append(out, socket)
+		outInodes = append(outInodes, inode)
+		if inode != "" {
+			byBindingInode[inodeKey] = idx
+		}
+		if _, existsAny := byAnyPIDOwner[noPIDKey]; !existsAny {
+			byAnyPIDOwner[noPIDKey] = idx
+		}
+		if socket.PID != 0 {
+			byExactOwner[key+"\x00"+ownerKey(socket.Process, socket.PID, socket.ContainerID)] = idx
+		} else {
+			byNoPIDOwner[noPIDKey] = idx
+		}
 	}
 	return out
 }

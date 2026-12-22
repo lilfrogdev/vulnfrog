@@ -527,6 +527,65 @@ func TestGraphGenericPublicPortBeatsMeshSocket(t *testing.T) {
 	}
 }
 
+func TestGraphMeshVPNSocketRequiresProvenProcess(t *testing.T) {
+	notMesh := []struct {
+		name   string
+		socket models.ListeningSocket
+	}{
+		{name: "ownerless udp 41641", socket: models.ListeningSocket{Protocol: "udp", Port: 41641, Public: true}},
+		{name: "nc owned udp 41641", socket: models.ListeningSocket{Protocol: "udp", Port: 41641, Process: "nc", Public: true}},
+		{name: "container owned tailscaled udp 41641", socket: models.ListeningSocket{Protocol: "udp", Port: 41641, Process: "tailscaled", ContainerID: "abc123", ContainerName: "ts", Public: true}},
+		{name: "container owned wireguard udp 51820", socket: models.ListeningSocket{Protocol: "udp", Port: 51820, Process: "wireguard", ContainerName: "wg", Public: true}},
+	}
+	for _, tc := range notMesh {
+		t.Run(tc.name, func(t *testing.T) {
+			if isMeshVPNSocket(tc.socket) {
+				t.Fatalf("isMeshVPNSocket(%+v) = true, want false", tc.socket)
+			}
+			if meshServiceBindsSocket(tc.socket, "tailscale") {
+				t.Fatalf("meshServiceBindsSocket(%+v, tailscale) = true, want false", tc.socket)
+			}
+		})
+	}
+	tailscaled := models.ListeningSocket{Protocol: "udp", Port: 41641, Process: "tailscaled", Public: true}
+	if !isMeshVPNSocket(tailscaled) {
+		t.Fatalf("isMeshVPNSocket(proven tailscaled udp/41641) = false, want true")
+	}
+	if !meshServiceBindsSocket(tailscaled, "tailscale") {
+		t.Fatalf("meshServiceBindsSocket(proven tailscaled udp/41641, tailscale) = false, want true")
+	}
+	wireguard := models.ListeningSocket{Protocol: "udp", Port: 51820, Process: "wireguard", Public: true}
+	if !isMeshVPNSocket(wireguard) {
+		t.Fatalf("isMeshVPNSocket(proven wireguard udp/51820) = false, want true")
+	}
+	if !meshServiceBindsSocket(wireguard, "wireguard") {
+		t.Fatalf("meshServiceBindsSocket(proven wireguard udp/51820, wireguard) = false, want true")
+	}
+}
+
+func TestGraphInfersContainerOwnershipForMeshSocket(t *testing.T) {
+	snap := graphTestSnapshot("snap_ts_container", []models.ListeningSocket{
+		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	snap.Facts.Docker.Containers = []models.DockerContainer{{
+		ID:    "c_ts",
+		Name:  "tailscale",
+		Image: "tailscale/tailscale",
+		Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 41641, ContainerPort: 41641, Protocol: "udp"}},
+	}}
+	b := newGraphBuilder(GraphHostInput{Host: graphTestHost("host_ts_container", "ts1", nil), Snapshot: snap}, GraphOptions{Now: graphTestNow()})
+	if len(b.exposed) != 1 {
+		t.Fatalf("exposed sockets = %d, want 1: %+v", len(b.exposed), b.exposed)
+	}
+	socket := b.exposed[0]
+	if socket.ContainerID != "c_ts" || socket.ContainerName != "tailscale" {
+		t.Fatalf("exposed socket = %+v, want inferred container ownership", socket)
+	}
+	if isMeshVPNSocket(socket) {
+		t.Fatalf("isMeshVPNSocket(%+v) = true, want false for container-owned socket", socket)
+	}
+}
+
 func TestGraphIsolatesPerCVEAdvisoryMetadata(t *testing.T) {
 	host := graphTestHost("host_multi_cve", "web1", nil)
 	snap := graphTestSnapshot("snap_multi_cve", []models.ListeningSocket{

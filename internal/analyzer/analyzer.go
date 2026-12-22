@@ -121,6 +121,7 @@ func ComputePostureScore(findings []models.Finding) int {
 	var compCritical, compHigh, compMedium, compLow int
 	var toxic int
 	var unexposedRaw, unexposedUnfixableRaw float64
+	var unexposedUnfixableCritical int
 
 	for _, finding := range open {
 		if finding.Category == models.CategoryToxicCombo {
@@ -183,6 +184,7 @@ func ComputePostureScore(findings []models.Finding) int {
 			switch finding.Severity {
 			case models.SeverityCritical:
 				unexposedUnfixableRaw += 0.6
+				unexposedUnfixableCritical++
 			case models.SeverityHigh:
 				unexposedUnfixableRaw += 0.3
 			case models.SeverityMedium:
@@ -230,6 +232,12 @@ func ComputePostureScore(findings []models.Finding) int {
 		}
 		combined := unexposedRaw + unfixableEff
 		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-combined/14.0))))
+	}
+	if unexposedUnfixableCritical > 0 {
+		minCriticalPenalty := min(unexposedUnfixableCritical, 3)
+		if penalty < minCriticalPenalty {
+			penalty = minCriticalPenalty
+		}
 	}
 
 	score := 100 - penalty
@@ -463,7 +471,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 
 	firewall := facts.Firewall
-	sockets := groupedSockets(facts.Ports)
+	sockets := groupedSockets(facts.Ports, idx.fwIdx)
 
 	// An unavailable or partial firewall collector cannot prove the firewall is inactive.
 	firewallUnavailable := !facts.CollectorAuthoritative("firewall") && !firewall.Active
@@ -513,20 +521,19 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	if sshPort == 0 {
 		sshPort = 22
 	}
-	sshSocket, sshFound := findSSHSocket(facts.Ports, sshPort)
+	sshSocket, sshFound := findSSHSocket(facts.Ports, sshPort, idx.fwIdx)
 	sshExposed := sshFound && idx.fwIdx.status(sshSocket) == FirewallStatusExposed
 	passwordAuth := isYes(facts.SSH.PasswordAuthentication)
 
-	tailscaleHost := isTailscaleHost(facts)
 	exposurePorts := make([]models.ListeningSocket, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
 		_, hasContainer := idx.containerForSocket(socket)
-		if isTailscaleSocket(socket, tailscaleHost) && !hasContainer {
+		if isTailscaleSocket(socket) && !hasContainer {
 			continue
 		}
 		exposurePorts = append(exposurePorts, socket)
 	}
-	for _, socket := range groupedSockets(exposurePorts) {
+	for _, socket := range groupedSockets(exposurePorts, idx.fwIdx) {
 		status := idx.fwIdx.status(socket)
 		if isSensitivePort(socket.Port) {
 			service := sensitiveServiceName(socket.Port)
@@ -1145,13 +1152,15 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 }
 
-func groupedSockets(ports []models.ListeningSocket) []models.ListeningSocket {
+func groupedSockets(ports []models.ListeningSocket, fwIdx firewallIndex) []models.ListeningSocket {
 	index := make(map[string]int, len(ports))
 	out := make([]models.ListeningSocket, 0, len(ports))
 	for _, socket := range ports {
 		key := fmt.Sprintf("%s/%d", normalizeProtocol(socket.Protocol), socket.Port)
 		if existing, ok := index[key]; ok {
-			if !out[existing].Public && socket.Public {
+			socketRank := firewallStatusRank(fwIdx.status(socket))
+			existingRank := firewallStatusRank(fwIdx.status(out[existing]))
+			if socketRank > existingRank || (socketRank == existingRank && !out[existing].Public && socket.Public) {
 				out[existing] = socket
 			}
 			continue

@@ -1,11 +1,20 @@
 package compliance
 
 import (
+	"context"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -548,14 +557,14 @@ func TestAssessHostSignatureDimensions(t *testing.T) {
 			wantBasis: "tls:mixed_pqc_classical",
 		},
 		{
-			name: "hash slhdsa name and oid ready",
+			name: "hash slhdsa name and oid unknown",
 			facts: models.SnapshotFacts{
 				TLSCerts: []models.TLSCertInfo{
 					{Source: "probe", PublicKeyAlgo: "HashSLH-DSA-SHA2-128s-with-SHA256", SignatureAlgo: "2.16.840.1.101.3.4.3.35"},
 				},
 			},
-			wantReady: boolPtr(true),
-			wantBasis: "tls:leaf+issuer_pqc",
+			wantReady: nil,
+			wantBasis: "",
 		},
 		{
 			name: "ed448 oid classical",
@@ -851,5 +860,316 @@ func TestFinalizePQCMetricRoundingTie(t *testing.T) {
 	finalizePQCMetric(&m)
 	if m.Pct == nil || *m.Pct != 50.3 {
 		t.Fatalf("Pct = %v, want 50.3", m.Pct)
+	}
+}
+
+type pqcTestCertOpts struct {
+	spkiOID        asn1.ObjectIdentifier
+	tbsSigOID      asn1.ObjectIdentifier
+	outerSigOID    asn1.ObjectIdentifier
+	pubKeyBytes    []byte
+	sigBytes       []byte
+	spkiParams     []byte
+	tbsSigParams   []byte
+	outerSigParams []byte
+}
+
+func buildPQCTestCertPEM(t *testing.T, opts pqcTestCertOpts) []byte {
+	t.Helper()
+	params := func(raw []byte) asn1.RawValue {
+		if raw == nil {
+			return asn1.RawValue{}
+		}
+		return asn1.RawValue{FullBytes: raw}
+	}
+	var tbs struct {
+		Version            int `asn1:"optional,explicit,default:0,tag:0"`
+		SerialNumber       *big.Int
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Issuer             pkix.RDNSequence
+		Validity           struct {
+			NotBefore time.Time
+			NotAfter  time.Time
+		}
+		Subject              pkix.RDNSequence
+		SubjectPublicKeyInfo struct {
+			Algorithm        pkix.AlgorithmIdentifier
+			SubjectPublicKey asn1.BitString
+		}
+	}
+	tbs.Version = 2
+	tbs.SerialNumber = big.NewInt(1)
+	tbs.SignatureAlgorithm = pkix.AlgorithmIdentifier{Algorithm: opts.tbsSigOID, Parameters: params(opts.tbsSigParams)}
+	tbs.Issuer = pkix.RDNSequence{{{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "pqc issuer"}}}
+	tbs.Validity.NotBefore = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	tbs.Validity.NotAfter = time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+	tbs.Subject = pkix.RDNSequence{{{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "pqc.test"}}}
+	tbs.SubjectPublicKeyInfo.Algorithm = pkix.AlgorithmIdentifier{Algorithm: opts.spkiOID, Parameters: params(opts.spkiParams)}
+	tbs.SubjectPublicKeyInfo.SubjectPublicKey = asn1.BitString{Bytes: opts.pubKeyBytes, BitLength: len(opts.pubKeyBytes) * 8}
+	tbsDER, err := asn1.Marshal(tbs)
+	if err != nil {
+		t.Fatalf("marshal tbs: %v", err)
+	}
+	var cert struct {
+		TBSCertificate     asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		SignatureValue     asn1.BitString
+	}
+	cert.TBSCertificate = asn1.RawValue{FullBytes: tbsDER}
+	cert.SignatureAlgorithm = pkix.AlgorithmIdentifier{Algorithm: opts.outerSigOID, Parameters: params(opts.outerSigParams)}
+	cert.SignatureValue = asn1.BitString{Bytes: opts.sigBytes, BitLength: len(opts.sigBytes) * 8}
+	der, err := asn1.Marshal(cert)
+	if err != nil {
+		t.Fatalf("marshal cert: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestClassifySignatureAlgoRejectsMalformedPQC(t *testing.T) {
+	badAlgs := []string{
+		"ML--DSA__6 5",
+		"MLDSA65",
+		"2.16.840.1.101.3.4.3.17 ",
+		" 2.16.840.1.101.3.4.3.17",
+		"OID  2.16.840.1.101.3.4.3.17",
+		"oid 2.16.840.1.101.3.4.3.17",
+		"ML-D\u017fA-65",
+		"ml-dsa-65",
+	}
+	for _, alg := range badAlgs {
+		if got := classifySignatureAlgo(alg); got != algoUnknown {
+			t.Errorf("classifySignatureAlgo(%q) = %v, want algoUnknown", alg, got)
+		}
+		hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
+		snaps := map[string]*models.Snapshot{
+			"h1": {HostID: "h1", Facts: models.SnapshotFacts{
+				TLSCerts: []models.TLSCertInfo{{Source: "probe", PublicKeyAlgo: alg, SignatureAlgo: alg}},
+			}},
+		}
+		resp := BuildCryptoPosture(hosts, snaps, "")
+		if resp.Hosts[0].SignatureReady != nil {
+			t.Errorf("alg %q: SignatureReady = %v, want nil", alg, derefBool(resp.Hosts[0].SignatureReady))
+		}
+	}
+}
+
+func TestBuildCryptoPostureMalformedCertFileBlocksReadiness(t *testing.T) {
+	pqcOID := func(n int) asn1.ObjectIdentifier {
+		return asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, n}
+	}
+	fill := func(n int, v byte) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = v
+		}
+		return b
+	}
+	valid := pqcTestCertOpts{
+		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
+		pubKeyBytes: fill(1952, 0x01), sigBytes: fill(3309, 0x02),
+	}
+	malformed := valid
+	malformed.tbsSigOID = pqcOID(17)
+
+	t.Run("malformed cert alongside valid blocks readiness", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "valid.pem"), buildPQCTestCertPEM(t, valid), 0o600); err != nil {
+			t.Fatalf("write valid: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bad.pem"), buildPQCTestCertPEM(t, malformed), 0o600); err != nil {
+			t.Fatalf("write bad: %v", err)
+		}
+		certs, err := collectors.CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
+		if err != nil {
+			t.Fatalf("CollectTLS: %v", err)
+		}
+		hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
+		snaps := map[string]*models.Snapshot{
+			"h1": {HostID: "h1", Facts: models.SnapshotFacts{TLSCerts: certs}},
+		}
+		resp := BuildCryptoPosture(hosts, snaps, "")
+		if resp.Hosts[0].SignatureReady != nil {
+			t.Errorf("SignatureReady = %v, want nil", derefBool(resp.Hosts[0].SignatureReady))
+		}
+	})
+
+	for name, pemBytes := range map[string][]byte{
+		"unterminated cert PEM alongside valid":   []byte("-----BEGIN CERTIFICATE-----\nAAAA\n"),
+		"invalid base64 cert PEM alongside valid": []byte("-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n"),
+	} {
+		t.Run(name+" blocks readiness", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "valid.pem"), buildPQCTestCertPEM(t, valid), 0o600); err != nil {
+				t.Fatalf("write valid: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "bad.pem"), pemBytes, 0o600); err != nil {
+				t.Fatalf("write bad: %v", err)
+			}
+			certs, err := collectors.CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
+			if err != nil {
+				t.Fatalf("CollectTLS: %v", err)
+			}
+			hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
+			snaps := map[string]*models.Snapshot{
+				"h1": {HostID: "h1", Facts: models.SnapshotFacts{TLSCerts: certs}},
+			}
+			resp := BuildCryptoPosture(hosts, snaps, "")
+			if resp.Hosts[0].SignatureReady != nil {
+				t.Errorf("SignatureReady = %v, want nil", derefBool(resp.Hosts[0].SignatureReady))
+			}
+		})
+	}
+
+	t.Run("private key only alongside valid keeps readiness", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "valid.pem"), buildPQCTestCertPEM(t, valid), 0o600); err != nil {
+			t.Fatalf("write valid: %v", err)
+		}
+		priv := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+		if err := os.WriteFile(filepath.Join(dir, "privkey.pem"), priv, 0o600); err != nil {
+			t.Fatalf("write priv: %v", err)
+		}
+		certs, err := collectors.CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
+		if err != nil {
+			t.Fatalf("CollectTLS: %v", err)
+		}
+		hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
+		snaps := map[string]*models.Snapshot{
+			"h1": {HostID: "h1", Facts: models.SnapshotFacts{TLSCerts: certs}},
+		}
+		resp := BuildCryptoPosture(hosts, snaps, "")
+		if !reflect.DeepEqual(resp.Hosts[0].SignatureReady, boolPtr(true)) {
+			t.Errorf("SignatureReady = %v, want true", derefBool(resp.Hosts[0].SignatureReady))
+		}
+	})
+}
+
+func TestBuildCryptoPosturePQCVerifiedCert(t *testing.T) {
+	pqcOID := func(n int) asn1.ObjectIdentifier {
+		return asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, n}
+	}
+	fill := func(n int, v byte) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = v
+		}
+		return b
+	}
+	valid := pqcTestCertOpts{
+		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
+		pubKeyBytes: fill(1952, 0x01), sigBytes: fill(3309, 0x02),
+	}
+	with := func(fn func(*pqcTestCertOpts)) pqcTestCertOpts {
+		o := valid
+		fn(&o)
+		return o
+	}
+	asn1Null := []byte{0x05, 0x00}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		opts      pqcTestCertOpts
+		wantReady *bool
+		wantBasis string
+	}{
+		{
+			name:      "structurally valid ML-DSA-65 ready",
+			opts:      valid,
+			wantReady: boolPtr(true),
+			wantBasis: "tls:leaf+issuer_pqc",
+		},
+		{
+			name: "placeholder key and signature rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.pubKeyBytes = []byte{1, 2, 3, 4}
+				o.sigBytes = []byte{1}
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "all zero key and signature rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.pubKeyBytes = make([]byte, 1952)
+				o.sigBytes = make([]byte, 3309)
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "mismatched TBS OID rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.tbsSigOID = pqcOID(17)
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "non-empty SPKI parameters rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.spkiParams = asn1Null
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "non-empty outer signature parameters rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.outerSigParams = asn1Null
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "out of range .35 OID rejected",
+			opts: with(func(o *pqcTestCertOpts) {
+				o.spkiOID = pqcOID(35)
+				o.tbsSigOID = pqcOID(35)
+				o.outerSigOID = pqcOID(35)
+			}),
+			wantReady: nil,
+			wantBasis: "",
+		},
+		{
+			name: "valid Ed448 cert classified classical",
+			opts: pqcTestCertOpts{
+				spkiOID:     asn1.ObjectIdentifier{1, 3, 101, 113},
+				tbsSigOID:   asn1.ObjectIdentifier{1, 3, 101, 113},
+				outerSigOID: asn1.ObjectIdentifier{1, 3, 101, 113},
+				pubKeyBytes: fill(57, 0x01), sigBytes: fill(114, 0x02),
+			},
+			wantReady: boolPtr(false),
+			wantBasis: "tls:classical",
+		},
+	}
+
+	if classifySignatureAlgo("id-ml-dsa-65") != algoPQC {
+		t.Errorf("id-ml-dsa-65 = %v, want algoPQC", classifySignatureAlgo("id-ml-dsa-65"))
+	}
+	if classifySignatureAlgo("id-ML-DSA-65") != algoUnknown {
+		t.Errorf("id-ML-DSA-65 = %v, want algoUnknown", classifySignatureAlgo("id-ML-DSA-65"))
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pemBytes := buildPQCTestCertPEM(t, tc.opts)
+			certs, err := collectors.ParseCertPEM(pemBytes, "test.pem", now)
+			if err != nil {
+				certs = nil
+			}
+			hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
+			snaps := map[string]*models.Snapshot{
+				"h1": {HostID: "h1", Facts: models.SnapshotFacts{TLSCerts: certs}},
+			}
+			resp := BuildCryptoPosture(hosts, snaps, "")
+			h := resp.Hosts[0]
+			if !reflect.DeepEqual(h.SignatureReady, tc.wantReady) {
+				t.Errorf("SignatureReady = %v, want %v", derefBool(h.SignatureReady), derefBool(tc.wantReady))
+			}
+			if h.SignatureBasis != tc.wantBasis {
+				t.Errorf("SignatureBasis = %q, want %q", h.SignatureBasis, tc.wantBasis)
+			}
+		})
 	}
 }

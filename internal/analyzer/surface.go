@@ -2,7 +2,6 @@ package analyzer
 
 import (
 	"fmt"
-	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,113 +17,19 @@ const (
 	FirewallStatusLoopback   = "loopback"
 )
 
-var (
-	tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	tailscaleIPv6Prefix  = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
-)
-
 func isTailscaleProcess(name string) bool {
 	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ".service"))
 	return norm == "tailscaled"
 }
 
-func stripRuleComment(raw string) string {
-	lower := strings.ToLower(raw)
-	cut := len(raw)
-	if i := strings.Index(lower, "#"); i >= 0 {
-		cut = i
-	}
-	if i := strings.Index(lower, "comment "); i >= 0 && i < cut {
-		cut = i
-	}
-	return raw[:cut]
-}
-
-func hasTailscaleInterfaceClause(rule models.FirewallRule) bool {
-	fromFields := strings.Fields(strings.ToLower(stripRuleComment(rule.From)))
-	for i, token := range fromFields {
-		if token == "tailscale0" {
-			if i == 0 || fromFields[i-1] == "on" {
-				return true
-			}
-		}
-	}
-	tokens := strings.Fields(strings.ToLower(stripRuleComment(rule.Raw)))
-	for i := 0; i+1 < len(tokens); i++ {
-		next := strings.Trim(tokens[i+1], `"'`)
-		switch tokens[i] {
-		case "on", "-i", "iif":
-			if next == "tailscale0" {
-				return true
-			}
-		case "iifname":
-			if next == "tailscale0" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isTailscaleHost(facts models.SnapshotFacts) bool {
-	if facts.CollectorAuthoritative("processes") {
-		for _, proc := range facts.Processes {
-			if isTailscaleProcess(proc.Comm) {
-				return true
-			}
-		}
-	}
-	if facts.CollectorAuthoritative("services") {
-		for _, svc := range facts.Services {
-			if !isTailscaleProcess(svc.Unit) && !isTailscaleProcess(svc.Process) {
-				continue
-			}
-			active := svc.ActiveState == "" || strings.EqualFold(svc.ActiveState, "active")
-			running := svc.SubState == "" || strings.EqualFold(svc.SubState, "running")
-			if active && running {
-				return true
-			}
-		}
-	}
-	if !facts.CollectorAuthoritative("host") {
-		return false
-	}
-	hasCGNAT := false
-	for _, rawIP := range facts.Host.IPs {
-		ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-		if err != nil {
-			continue
-		}
-		ip = ip.Unmap()
-		if tailscaleIPv6Prefix.Contains(ip) {
-			return true
-		}
-		if tailscaleCGNATPrefix.Contains(ip) {
-			hasCGNAT = true
-		}
-	}
-	if !hasCGNAT || !facts.CollectorAuthoritative("firewall") {
-		return false
-	}
-	for _, rule := range facts.Firewall.Rules {
-		if hasTailscaleInterfaceClause(rule) {
-			return true
-		}
-	}
-	return false
-}
-
-func isTailscaleSocket(socket models.ListeningSocket, tailscaleHost bool) bool {
+func isTailscaleSocket(socket models.ListeningSocket) bool {
 	if normalizeProtocol(socket.Protocol) != "udp" || socket.Port != 41641 {
 		return false
 	}
 	if strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != "" {
 		return false
 	}
-	if isTailscaleProcess(socket.Process) {
-		return true
-	}
-	return strings.TrimSpace(socket.Process) == "" && socket.PID == 0 && tailscaleHost
+	return isTailscaleProcess(socket.Process)
 }
 
 var sensitivePorts = map[int]string{
@@ -254,6 +159,13 @@ func looksLikeIPv4(value string) bool {
 	return false
 }
 
+func stripInlineComment(s string) string {
+	if idx := strings.Index(s, "#"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
 func ruleAddressFamily(rule models.FirewallRule) string {
 	switch strings.ToLower(strings.TrimSpace(rule.Family)) {
 	case "v4", "ipv4", "ip":
@@ -261,9 +173,9 @@ func ruleAddressFamily(rule models.FirewallRule) string {
 	case "v6", "ipv6", "ip6":
 		return "v6"
 	}
-	raw := strings.TrimSpace(rule.Raw)
+	raw := stripInlineComment(rule.Raw)
 	lower := strings.ToLower(raw)
-	if strings.Contains(rule.Raw, "(v6)") || strings.HasPrefix(lower, "ip6 ") || strings.Contains(lower, " ip6 ") || strings.Contains(rule.From, ":") {
+	if strings.Contains(raw, "(v6)") || strings.HasPrefix(lower, "ip6 ") || strings.Contains(lower, " ip6 ") || strings.Contains(rule.From, ":") {
 		return "v6"
 	}
 	if strings.HasPrefix(lower, "ip ") || strings.Contains(lower, " ip ") || looksLikeIPv4(rule.From) {
@@ -280,7 +192,7 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 	isUFW := strings.EqualFold(strings.TrimSpace(f.Backend), "ufw")
 	hasV6Raw := false
 	for _, rule := range f.Rules {
-		if strings.Contains(rule.Raw, "(v6)") || ruleAddressFamily(rule) == "v6" {
+		if strings.Contains(stripInlineComment(rule.Raw), "(v6)") || ruleAddressFamily(rule) == "v6" {
 			hasV6Raw = true
 			break
 		}
@@ -298,7 +210,7 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 			family = "v4"
 		}
 		proto := normalizeRuleProtocol(rule.Protocol)
-		open := ruleFromOpenAll(rule.From)
+		open := ruleFromOpenAll(rule.From, allow)
 		if strings.TrimSpace(rule.Port) == "" {
 			idx.rules = append(idx.rules, indexedRule{allow: allow, protocol: proto, openAll: open, wildcard: true, family: family})
 			continue
@@ -381,8 +293,15 @@ func (idx firewallIndex) effectiveDefaultAllow() bool {
 	return idx.familyDefaultAllow("")
 }
 
-func ruleFromOpenAll(from string) bool {
+func ruleFromOpenAll(from string, allow bool) bool {
 	source := strings.ToLower(strings.TrimSpace(from))
+	fields := strings.Fields(source)
+	if len(fields) > 0 && fields[0] == "on" {
+		if !allow {
+			return false
+		}
+		return len(fields) < 2 || !netutil.IsPrivateInterface(fields[1])
+	}
 	switch source {
 	case "", "any", "anywhere", "all", "0.0.0.0", "0.0.0.0/0", "::", "::/0", "internet":
 		return true
@@ -410,10 +329,10 @@ func (idx firewallIndex) status(socket models.ListeningSocket) string {
 		return FirewallStatusExposed
 	}
 	bind := strings.TrimSpace(socket.BindAddress)
-	if strings.Contains(bind, ":") && bind != "::" {
+	if strings.Contains(bind, ":") && bind != "::" && bind != "0:0:0:0:0:0:0:0" {
 		return idx.evaluate(socket, "v6")
 	}
-	if bind != "" && !strings.Contains(bind, ":") {
+	if bind != "" && bind != "*" && !strings.Contains(bind, ":") {
 		return idx.evaluate(socket, "v4")
 	}
 	if idx.hasV4 || idx.hasV6 {
@@ -478,6 +397,9 @@ func IsSSHPubliclyExposed(facts models.SnapshotFacts) (exposed bool, authoritati
 	}
 	fwIdx := newFirewallIndex(facts.Firewall)
 	for _, socket := range facts.Ports {
+		if normalizeProtocol(socket.Protocol) != "tcp" {
+			continue
+		}
 		if socket.Port != sshPort && socket.Port != 22 && !strings.Contains(strings.ToLower(socket.Process), "ssh") {
 			continue
 		}
@@ -488,27 +410,27 @@ func IsSSHPubliclyExposed(facts models.SnapshotFacts) (exposed bool, authoritati
 	return false, true
 }
 
-func findSSHSocket(ports []models.ListeningSocket, sshPort int) (models.ListeningSocket, bool) {
-	var fallback *models.ListeningSocket
-	for i := range ports {
-		socket := ports[i]
+func findSSHSocket(ports []models.ListeningSocket, sshPort int, fwIdx firewallIndex) (models.ListeningSocket, bool) {
+	var best models.ListeningSocket
+	bestRank := -1
+	found := false
+	for _, socket := range ports {
+		if normalizeProtocol(socket.Protocol) != "tcp" {
+			continue
+		}
 		matchesPort := sshPort > 0 && socket.Port == sshPort
 		matchesProcess := strings.Contains(strings.ToLower(socket.Process), "ssh")
 		if !matchesPort && !matchesProcess {
 			continue
 		}
-		if socket.Public {
-			return socket, true
-		}
-		if fallback == nil {
-			copy := socket
-			fallback = &copy
+		rank := firewallStatusRank(fwIdx.status(socket))
+		if !found || rank > bestRank || (rank == bestRank && socket.Public && !best.Public) {
+			best = socket
+			bestRank = rank
+			found = true
 		}
 	}
-	if fallback != nil {
-		return *fallback, true
-	}
-	return models.ListeningSocket{}, false
+	return best, found
 }
 
 func certTargetPort(target string) int {
@@ -587,15 +509,20 @@ func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 }
 func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex) []models.AttackSurfaceEntry {
 	facts := snap.Facts
-	tailscaleHost := isTailscaleHost(facts)
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
-		displaySocket := socket
-		if _, hasContainer := idx.containerForSocket(socket); !hasContainer && strings.TrimSpace(displaySocket.Process) == "" && isTailscaleSocket(displaySocket, tailscaleHost) {
-			displaySocket.Process = "tailscaled"
+		container, hasContainer := idx.containerForSocket(socket)
+		effectiveSocket := socket
+		if hasContainer {
+			if effectiveSocket.ContainerID == "" {
+				effectiveSocket.ContainerID = container.ID
+			}
+			if effectiveSocket.ContainerName == "" {
+				effectiveSocket.ContainerName = container.Name
+			}
 		}
-		status := idx.fwIdx.status(socket)
-		linked := linkedFindings(displaySocket, findings)
+		status := idx.fwIdx.status(effectiveSocket)
+		linked := linkedFindings(effectiveSocket, status, findings)
 		risk := models.SeverityInfo
 		if status == FirewallStatusBlocked || status == FirewallStatusRestricted {
 			risk = models.SeverityLow
@@ -620,9 +547,9 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			}
 		}
 
-		containerName := socket.ContainerName
+		containerName := effectiveSocket.ContainerName
 		containerImage := ""
-		if container, ok := idx.containerForSocket(socket); ok {
+		if hasContainer {
 			if containerName == "" {
 				containerName = container.Name
 			}
@@ -637,20 +564,20 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			HostID:         host.ID,
 			Hostname:       hostname,
 			HostStatus:     host.Status,
-			Protocol:       normalizeProtocol(socket.Protocol),
-			BindAddress:    socket.BindAddress,
-			Port:           socket.Port,
-			Process:        displaySocket.Process,
-			PID:            socket.PID,
+			Protocol:       normalizeProtocol(effectiveSocket.Protocol),
+			BindAddress:    effectiveSocket.BindAddress,
+			Port:           effectiveSocket.Port,
+			Process:        effectiveSocket.Process,
+			PID:            effectiveSocket.PID,
 			ContainerName:  containerName,
 			ContainerImage: containerImage,
-			Public:         socket.Public,
+			Public:         effectiveSocket.Public,
 			FirewallStatus: status,
 			ExposureRisk:   risk,
 			Toxic:          toxic,
 			FindingIDs:     findingIDs,
 			FindingCount:   openFindings,
-			Summary:        surfaceSummary(displaySocket, status, containerName),
+			Summary:        surfaceSummary(effectiveSocket, status, containerName),
 		})
 	}
 
@@ -671,27 +598,44 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 	return entries
 }
 
-func linkedFindings(socket models.ListeningSocket, findings []models.Finding) []models.Finding {
+func linkedFindings(socket models.ListeningSocket, status string, findings []models.Finding) []models.Finding {
 	linked := make([]models.Finding, 0)
 	for _, finding := range findings {
 		if !socket.Public && (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) {
 			continue
 		}
 		if finding.Port != 0 && finding.Port == socket.Port {
-			if (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) && !findingMatchesSocketIdentity(finding, socket) {
+			if !findingMatchesSocketIdentity(finding, socket, status) {
 				continue
 			}
 			linked = append(linked, finding)
 			continue
 		}
 		if socket.ContainerName != "" && finding.Service != "" && strings.EqualFold(finding.Service, socket.ContainerName) {
+			if finding.Port != 0 && finding.Port != socket.Port {
+				continue
+			}
+			if !findingMatchesSocketIdentity(finding, socket, status) {
+				continue
+			}
 			linked = append(linked, finding)
 		}
 	}
 	return linked
 }
 
-func findingMatchesSocketIdentity(finding models.Finding, socket models.ListeningSocket) bool {
+func findingMatchesSocketIdentity(finding models.Finding, socket models.ListeningSocket, status string) bool {
+	if finding.Category == models.CategorySSH {
+		if normalizeProtocol(socket.Protocol) != "tcp" {
+			return false
+		}
+		if evidenceBool(finding.Evidence, "ssh_publicly_reachable") && status != FirewallStatusExposed {
+			return false
+		}
+	}
+	if finding.Category != models.CategoryExposure && finding.Category != models.CategoryToxicCombo {
+		return true
+	}
 	if proto, ok := finding.Evidence["protocol"].(string); ok && proto != "" && normalizeProtocol(proto) != normalizeProtocol(socket.Protocol) {
 		return false
 	}
@@ -701,7 +645,25 @@ func findingMatchesSocketIdentity(finding models.Finding, socket models.Listenin
 	if ctr, ok := finding.Evidence["container"].(string); ok && ctr != "" && socket.ContainerName != "" && !strings.EqualFold(ctr, socket.ContainerName) {
 		return false
 	}
-	if finding.RuleID == RuleExposurePublicPort && isTailscaleProcess(socket.Process) && normalizeProtocol(socket.Protocol) == "udp" && socket.Port == 41641 && strings.TrimSpace(socket.ContainerID) == "" && strings.TrimSpace(socket.ContainerName) == "" {
+	if finding.Category == models.CategoryExposure {
+		if evStatus, ok := finding.Evidence["firewall_status"].(string); ok && evStatus != "" && !strings.EqualFold(evStatus, status) {
+			return false
+		}
+		switch finding.RuleID {
+		case RuleExposureSensitive, RuleExposurePublicPort:
+			if status != FirewallStatusExposed {
+				return false
+			}
+		case RuleExposureFirewalled:
+			if status != FirewallStatusBlocked && status != FirewallStatusRestricted {
+				return false
+			}
+		}
+	}
+	if finding.Category == models.CategoryToxicCombo && status != FirewallStatusExposed {
+		return false
+	}
+	if finding.RuleID == RuleExposurePublicPort && isTailscaleSocket(socket) {
 		return false
 	}
 	return true
