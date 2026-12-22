@@ -15,7 +15,7 @@ trim() {
 VERSION="$(trim "${VERSION-}")"
 if [ -z "$VERSION" ]; then
 	VERSION="$( (git -C "$REPO_ROOT" diff --quiet HEAD 2>/dev/null && git -C "$REPO_ROOT" describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//') || true )"
-	VERSION="${VERSION:-0.19.1}"
+	VERSION="${VERSION:-0.19.2}"
 fi
 
 COMMIT="$(trim "${COMMIT-}")"

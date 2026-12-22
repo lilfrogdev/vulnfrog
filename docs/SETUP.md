@@ -85,7 +85,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.19.1` | Install a specific release (default: latest stable) |
+| `--version v0.19.2` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 | `--verify-signature` | Verify the signature on `SHA256SUMS` with Cosign |
@@ -99,7 +99,7 @@ To pass flags or use the GitHub fallback, download the script first:
 
 ```powershell
 irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version v0.19.1 -Dir "$HOME\bin" -VerifySignature -DryRun
+.\install.ps1 -Version v0.19.2 -Dir "$HOME\bin" -VerifySignature -DryRun
 ```
 
 Remove `-DryRun` to install. Use `-NoPath` to leave PATH unchanged or `-Uninstall` to remove the CLI.
@@ -111,8 +111,8 @@ Choose the command for your distribution. Replace `amd64` with `arm64` on ARM64.
 The packages install `/usr/bin/vulnfrog` and `/usr/bin/vulnfrog-agent` independently.
 
 ```bash
-sudo dpkg -i vulnfrog_0.19.1_linux_amd64.deb vulnfrog-agent_0.19.1_linux_amd64.deb
-sudo rpm -Uvh vulnfrog_0.19.1_linux_amd64.rpm vulnfrog-agent_0.19.1_linux_amd64.rpm
+sudo dpkg -i vulnfrog_0.19.2_linux_amd64.deb vulnfrog-agent_0.19.2_linux_amd64.deb
+sudo rpm -Uvh vulnfrog_0.19.2_linux_amd64.rpm vulnfrog-agent_0.19.2_linux_amd64.rpm
 ```
 
 ### Cosign signature verification
@@ -786,7 +786,7 @@ For script installs, preview the CLI upgrade before applying it:
 
 ```bash
 vulnfrog upgrade --version latest --dry-run --json
-vulnfrog upgrade --version v0.19.1 --verify-signature
+vulnfrog upgrade --version v0.19.2 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
@@ -810,7 +810,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.19.1 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.19.2 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 sudo vulnfrog-agent upgrade --download-url http://mirror.internal/vulnfrog-agent \
