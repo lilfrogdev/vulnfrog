@@ -95,7 +95,7 @@ func scanGovernanceChainEntry(row rowScanner) (models.GovernanceChainEntry, erro
 	return e, err
 }
 
-func (s *SQLiteStore) AppendGovernanceAudit(ctx context.Context, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+func appendGovernanceAuditConn(ctx context.Context, conn *sql.Conn, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
 	if params.WorkspaceID == "" {
 		return nil, fmt.Errorf("governance audit: workspace_id is required")
 	}
@@ -117,106 +117,109 @@ func (s *SQLiteStore) AppendGovernanceAudit(ctx context.Context, params store.Go
 		outboxID = id.New("dlv")
 	}
 
+	existing, err := scanGovernanceChainEntry(conn.QueryRowContext(ctx,
+		`SELECT `+governanceChainColumns+` FROM governance_chain WHERE workspace_id = ? AND event_id = ?`,
+		params.WorkspaceID, params.EventID))
+	switch {
+	case err == nil:
+		if existing.EventTimeMs != params.EventTimeMs || !bytes.Equal(existing.PayloadHash, params.PayloadHash[:]) {
+			return nil, store.ErrConflict
+		}
+		var (
+			existingOutboxID string
+			status           string
+			attempts         int
+			maxAttempts      int
+			leaseUntil       sql.NullString
+		)
+		err = conn.QueryRowContext(ctx,
+			`SELECT id, status, attempts, max_attempts, lease_until FROM delivery_outbox WHERE workspace_id = ? AND kind = ? AND dedupe_key = ?`,
+			params.WorkspaceID, models.DeliveryKindAudit, "audit:"+params.EventID).
+			Scan(&existingOutboxID, &status, &attempts, &maxAttempts, &leaseUntil)
+		if errors.Is(err, sql.ErrNoRows) {
+			var deadMarker int
+			if markerErr := conn.QueryRowContext(ctx,
+				`SELECT 1 FROM governance_chain_dead_letters WHERE workspace_id = ? AND event_id = ?`,
+				params.WorkspaceID, params.EventID).Scan(&deadMarker); markerErr == nil {
+				return &store.GovernanceAuditAppendResult{Entry: existing}, nil
+			} else if !errors.Is(markerErr, sql.ErrNoRows) {
+				return nil, markerErr
+			}
+			return &store.GovernanceAuditAppendResult{Entry: existing, AlreadyDelivered: true}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if status == models.DeliveryStatusDelivered {
+			return &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts, AlreadyDelivered: true}, nil
+		}
+		reclaimable := status == models.DeliveryStatusPending ||
+			(status == models.DeliveryStatusLeased && (!leaseUntil.Valid || leaseUntil.String == "" || leaseUntil.String <= formatTime(now)))
+		if reclaimable && attempts < maxAttempts {
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?, updated_at=? WHERE id=?`,
+				formatTime(now.Add(leaseDuration)), formatTime(now), existingOutboxID); err != nil {
+				return nil, err
+			}
+			return &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts + 1, LeaseAcquired: true}, nil
+		}
+		return &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts}, nil
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return nil, err
+	}
+
+	nextSeq := int64(1)
+	prevHash := store.GovernanceGenesisPrevHash
+	var tailSeq int64
+	var tailHash []byte
+	err = conn.QueryRowContext(ctx,
+		`SELECT seq, entry_hash FROM governance_chain WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1`,
+		params.WorkspaceID).Scan(&tailSeq, &tailHash)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return nil, err
+	default:
+		if len(tailHash) != 32 {
+			return nil, fmt.Errorf("governance audit: corrupt tail hash length %d", len(tailHash))
+		}
+		nextSeq = tailSeq + 1
+		copy(prevHash[:], tailHash)
+	}
+
+	entryHash := store.ComputeGovernanceEntryHash(params.WorkspaceID, nextSeq, prevHash, params.EventID, params.EventTimeMs, params.PayloadHash)
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO governance_chain (workspace_id, seq, event_id, event_time_ms, payload_hash, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		params.WorkspaceID, nextSeq, params.EventID, params.EventTimeMs, params.PayloadHash[:], prevHash[:], entryHash[:]); err != nil {
+		return nil, mapConflict(err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO delivery_outbox (id, workspace_id, kind, dedupe_key, payload_json, status, attempts, max_attempts, next_attempt_at, lease_until, last_error, created_at, updated_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 1, 5, ?, ?, '', ?, ?, NULL)`,
+		outboxID, params.WorkspaceID, models.DeliveryKindAudit, "audit:"+params.EventID, params.PayloadJSON, models.DeliveryStatusLeased,
+		formatTime(now), formatTime(now.Add(leaseDuration)), formatTime(now), formatTime(now)); err != nil {
+		return nil, mapConflict(err)
+	}
+	entry := models.GovernanceChainEntry{
+		WorkspaceID: params.WorkspaceID,
+		Seq:         nextSeq,
+		EventID:     params.EventID,
+		EventTimeMs: params.EventTimeMs,
+		PayloadHash: append([]byte(nil), params.PayloadHash[:]...),
+		PrevHash:    append([]byte(nil), prevHash[:]...),
+		EntryHash:   append([]byte(nil), entryHash[:]...),
+	}
+	return &store.GovernanceAuditAppendResult{Entry: entry, OutboxID: outboxID, Attempts: 1, LeaseAcquired: true}, nil
+}
+
+func (s *SQLiteStore) AppendGovernanceAudit(ctx context.Context, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
 	var result *store.GovernanceAuditAppendResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		existing, err := scanGovernanceChainEntry(conn.QueryRowContext(ctx,
-			`SELECT `+governanceChainColumns+` FROM governance_chain WHERE workspace_id = ? AND event_id = ?`,
-			params.WorkspaceID, params.EventID))
-		switch {
-		case err == nil:
-			if existing.EventTimeMs != params.EventTimeMs || !bytes.Equal(existing.PayloadHash, params.PayloadHash[:]) {
-				return store.ErrConflict
-			}
-			var (
-				existingOutboxID string
-				status           string
-				attempts         int
-				maxAttempts      int
-				leaseUntil       sql.NullString
-			)
-			err = conn.QueryRowContext(ctx,
-				`SELECT id, status, attempts, max_attempts, lease_until FROM delivery_outbox WHERE workspace_id = ? AND kind = ? AND dedupe_key = ?`,
-				params.WorkspaceID, models.DeliveryKindAudit, "audit:"+params.EventID).
-				Scan(&existingOutboxID, &status, &attempts, &maxAttempts, &leaseUntil)
-			if errors.Is(err, sql.ErrNoRows) {
-				var deadMarker int
-				if markerErr := conn.QueryRowContext(ctx,
-					`SELECT 1 FROM governance_chain_dead_letters WHERE workspace_id = ? AND event_id = ?`,
-					params.WorkspaceID, params.EventID).Scan(&deadMarker); markerErr == nil {
-					result = &store.GovernanceAuditAppendResult{Entry: existing}
-					return nil
-				} else if !errors.Is(markerErr, sql.ErrNoRows) {
-					return markerErr
-				}
-				result = &store.GovernanceAuditAppendResult{Entry: existing, AlreadyDelivered: true}
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if status == models.DeliveryStatusDelivered {
-				result = &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts, AlreadyDelivered: true}
-				return nil
-			}
-			reclaimable := status == models.DeliveryStatusPending ||
-				(status == models.DeliveryStatusLeased && (!leaseUntil.Valid || leaseUntil.String == "" || leaseUntil.String <= formatTime(now)))
-			if reclaimable && attempts < maxAttempts {
-				if _, err := conn.ExecContext(ctx,
-					`UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?, updated_at=? WHERE id=?`,
-					formatTime(now.Add(leaseDuration)), formatTime(now), existingOutboxID); err != nil {
-					return err
-				}
-				result = &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts + 1, LeaseAcquired: true}
-				return nil
-			}
-			result = &store.GovernanceAuditAppendResult{Entry: existing, OutboxID: existingOutboxID, Attempts: attempts}
-			return nil
-		case errors.Is(err, sql.ErrNoRows):
-		default:
+		res, err := appendGovernanceAuditConn(ctx, conn, params)
+		if err != nil {
 			return err
 		}
-
-		nextSeq := int64(1)
-		prevHash := store.GovernanceGenesisPrevHash
-		var tailSeq int64
-		var tailHash []byte
-		err = conn.QueryRowContext(ctx,
-			`SELECT seq, entry_hash FROM governance_chain WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1`,
-			params.WorkspaceID).Scan(&tailSeq, &tailHash)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return err
-		default:
-			if len(tailHash) != 32 {
-				return fmt.Errorf("governance audit: corrupt tail hash length %d", len(tailHash))
-			}
-			nextSeq = tailSeq + 1
-			copy(prevHash[:], tailHash)
-		}
-
-		entryHash := store.ComputeGovernanceEntryHash(params.WorkspaceID, nextSeq, prevHash, params.EventID, params.EventTimeMs, params.PayloadHash)
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO governance_chain (workspace_id, seq, event_id, event_time_ms, payload_hash, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			params.WorkspaceID, nextSeq, params.EventID, params.EventTimeMs, params.PayloadHash[:], prevHash[:], entryHash[:]); err != nil {
-			return mapConflict(err)
-		}
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO delivery_outbox (id, workspace_id, kind, dedupe_key, payload_json, status, attempts, max_attempts, next_attempt_at, lease_until, last_error, created_at, updated_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, 1, 5, ?, ?, '', ?, ?, NULL)`,
-			outboxID, params.WorkspaceID, models.DeliveryKindAudit, "audit:"+params.EventID, params.PayloadJSON, models.DeliveryStatusLeased,
-			formatTime(now), formatTime(now.Add(leaseDuration)), formatTime(now), formatTime(now)); err != nil {
-			return mapConflict(err)
-		}
-		entry := models.GovernanceChainEntry{
-			WorkspaceID: params.WorkspaceID,
-			Seq:         nextSeq,
-			EventID:     params.EventID,
-			EventTimeMs: params.EventTimeMs,
-			PayloadHash: append([]byte(nil), params.PayloadHash[:]...),
-			PrevHash:    append([]byte(nil), prevHash[:]...),
-			EntryHash:   append([]byte(nil), entryHash[:]...),
-		}
-		result = &store.GovernanceAuditAppendResult{Entry: entry, OutboxID: outboxID, Attempts: 1, LeaseAcquired: true}
+		result = res
 		return nil
 	})
 	if err != nil {

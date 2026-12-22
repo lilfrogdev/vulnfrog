@@ -3,8 +3,11 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -12,7 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/parquet-go/parquet-go"
 
@@ -22,6 +27,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -388,5 +394,649 @@ func TestDeleteDefaultWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
 	}
 	if !foundDelete {
 		t.Fatalf("workspace.delete audit event not recorded on surviving workspace: %+v", q.Events)
+	}
+}
+
+func TestAPIKeyDeleteOwnWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Team A", "teama")
+
+	var keyResp struct {
+		RawKey string        `json:"raw_key"`
+		APIKey models.APIKey `json:"api_key"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "ws-a-admin",
+		"scopes": []string{"admin"},
+	}, "", wsA, &keyResp)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.wsRequest(&http.Client{}, http.MethodDelete, "/api/v1/workspaces/"+wsA, nil, keyResp.RawKey, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if _, err := env.store.GetWorkspace(context.Background(), wsA); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetWorkspace(%s) after delete err = %v, want ErrNotFound", wsA, err)
+	}
+
+	status, res := auditVerifyRequest(t, env.testEnv, "/api/v1/audit/verify", "")
+	if status != http.StatusOK || !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 || res.VerifiedCount < 1 {
+		t.Fatalf("surviving workspace verify status=%d result=%+v", status, res)
+	}
+
+	q, err := env.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query surviving workspace audit: %v", err)
+	}
+	wantResourceID := opaqueTestWorkspaceID(wsA)
+	found := false
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" {
+			if ev.Actor != keyResp.APIKey.ID || ev.Actor == "ws-a-admin" || ev.Actor == "admin@example.com" {
+				t.Fatalf("workspace.delete actor = %q, want opaque API key id %q", ev.Actor, keyResp.APIKey.ID)
+			}
+			if ev.Fields["resource_id"] != wantResourceID || ev.Fields["resource_id"] == wsA || strings.Contains(ev.Fields["resource_id"], "teama") {
+				t.Fatalf("workspace.delete resource_id = %q, want opaque %q", ev.Fields["resource_id"], wantResourceID)
+			}
+			if ev.Fields["actor_type"] != "api_key" || ev.Fields["actor_id"] != keyResp.APIKey.ID || ev.Fields["outcome"] != "success" {
+				t.Fatalf("workspace.delete audit fields = %+v", ev.Fields)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("workspace.delete audit event missing for API key delete: %+v", q.Events)
+	}
+}
+
+func TestSingleMembershipUserDeleteWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	wsSolo := env.createWorkspace(t, "Team Solo", "solo")
+	soloClient, soloUserID := env.createWorkspaceUser(t, wsSolo, "solo@example.com", models.SystemRoleOwner, "solopassword")
+
+	resp := env.wsRequest(soloClient, http.MethodDelete, "/api/v1/workspaces/"+wsSolo, nil, "", "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if _, err := env.store.GetWorkspace(context.Background(), wsSolo); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetWorkspace(%s) after delete err = %v, want ErrNotFound", wsSolo, err)
+	}
+
+	var res models.AuditVerifyResult
+	resp = env.request(http.MethodGet, "/api/v1/audit/verify", nil, "", &res)
+	requireStatus(t, resp, http.StatusOK)
+	if !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 {
+		t.Fatalf("surviving workspace verify result = %+v", res)
+	}
+
+	q, err := env.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query surviving workspace audit: %v", err)
+	}
+	wantResourceID := opaqueTestWorkspaceID(wsSolo)
+	found := false
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" {
+			if ev.Actor != soloUserID || ev.Actor == "solo@example.com" {
+				t.Fatalf("workspace.delete actor = %q, want opaque user id %q", ev.Actor, soloUserID)
+			}
+			if ev.Fields["resource_id"] != wantResourceID || ev.Fields["resource_id"] == wsSolo || strings.Contains(ev.Fields["resource_id"], "solo") {
+				t.Fatalf("workspace.delete resource_id = %q, want opaque %q", ev.Fields["resource_id"], wantResourceID)
+			}
+			if ev.Fields["actor_type"] != "user" || ev.Fields["actor_id"] != soloUserID || ev.Fields["outcome"] != "success" {
+				t.Fatalf("workspace.delete audit fields = %+v", ev.Fields)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("workspace.delete audit event missing for single-membership user delete: %+v", q.Events)
+	}
+}
+
+func TestDeleteLastWorkspaceStillRejectedBeforeMutation(t *testing.T) {
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+
+	resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+models.DefaultWorkspaceID, nil, "", nil)
+	requireStatus(t, resp, http.StatusBadRequest)
+	if _, err := env.store.GetWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("last workspace was mutated: %v", err)
+	}
+	q, err := env.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query audit log: %v", err)
+	}
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" {
+			t.Fatalf("rejected last-workspace delete recorded audit event: %+v", ev)
+		}
+	}
+}
+
+type auditDeleteFaultStore struct {
+	store.Store
+	getWorkspaceErrFor    string
+	getWorkspaceErr       error
+	listUserWorkspacesErr error
+	listWorkspacesErr     error
+	deleteCalls           atomic.Int64
+	deleteWithAuditCalls  atomic.Int64
+	deleteWithAuditHook   func(ctx context.Context, workspaceID string, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error)
+}
+
+func (s *auditDeleteFaultStore) GetWorkspace(ctx context.Context, workspaceID string) (*models.Workspace, error) {
+	if s.getWorkspaceErr != nil && (s.getWorkspaceErrFor == "" || workspaceID == s.getWorkspaceErrFor) {
+		return nil, s.getWorkspaceErr
+	}
+	return s.Store.GetWorkspace(ctx, workspaceID)
+}
+
+func (s *auditDeleteFaultStore) ListUserWorkspaces(ctx context.Context, userID string) ([]models.WorkspaceSummary, error) {
+	if s.listUserWorkspacesErr != nil {
+		return nil, s.listUserWorkspacesErr
+	}
+	return s.Store.ListUserWorkspaces(ctx, userID)
+}
+
+func (s *auditDeleteFaultStore) ListWorkspaces(ctx context.Context) ([]models.Workspace, error) {
+	if s.listWorkspacesErr != nil {
+		return nil, s.listWorkspacesErr
+	}
+	return s.Store.ListWorkspaces(ctx)
+}
+
+func (s *auditDeleteFaultStore) DeleteWorkspace(ctx context.Context, workspaceID string) error {
+	s.deleteCalls.Add(1)
+	return s.Store.DeleteWorkspace(ctx, workspaceID)
+}
+
+func (s *auditDeleteFaultStore) DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+	s.deleteWithAuditCalls.Add(1)
+	if s.deleteWithAuditHook != nil {
+		return s.deleteWithAuditHook(ctx, workspaceID, params)
+	}
+	return s.Store.DeleteWorkspaceWithAudit(ctx, workspaceID, params)
+}
+
+func newAuditFaultEnv(t *testing.T, logs logstore.LogStore) (*testEnv, *api.Server, *auditDeleteFaultStore, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "vulnfrog.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	wrapped := &auditDeleteFaultStore{Store: st}
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:                wrapped,
+		Auth:                 a,
+		Analyzer:             analyzer.New(nil),
+		Alerts:               alerts.NewRouter(st, nil),
+		BaseURL:              "http://hub.test",
+		LogStore:             logs,
+		DisableRateLimit:     true,
+		DisableOutboxWorkers: true,
+		OutboxRetryBackoff:   time.Millisecond,
+		AllowHTTPBootstrap:   true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+	return env, server, wrapped, dbPath
+}
+
+func TestDeleteWorkspaceFailsClosedWhenAuditLookupFails(t *testing.T) {
+	t.Run("GetWorkspace", func(t *testing.T) {
+		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
+		wsTarget := env.createWorkspace(t, "Team Target", "target")
+		wrapped.getWorkspaceErrFor = models.DefaultWorkspaceID
+		wrapped.getWorkspaceErr = errors.New("injected get workspace failure")
+
+		resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", nil)
+		requireStatus(t, resp, http.StatusInternalServerError)
+		if wrapped.deleteCalls.Load() != 0 || wrapped.deleteWithAuditCalls.Load() != 0 {
+			t.Fatalf("delete called on audit lookup failure: delete=%d deleteWithAudit=%d", wrapped.deleteCalls.Load(), wrapped.deleteWithAuditCalls.Load())
+		}
+		if _, err := env.store.GetWorkspace(context.Background(), wsTarget); err != nil {
+			t.Fatalf("target workspace mutated on GetWorkspace lookup failure: %v", err)
+		}
+	})
+
+	t.Run("ListUserWorkspaces", func(t *testing.T) {
+		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
+		wsTarget := env.createWorkspace(t, "Team Solo Target", "solotarget")
+		soloClient, _ := env.createWorkspaceUser(t, wsTarget, "solo@example.com", models.SystemRoleOwner, "solopassword")
+		wrapped.listUserWorkspacesErr = errors.New("injected list user workspaces failure")
+
+		resp := env.wsRequest(soloClient, http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", "", nil)
+		requireStatus(t, resp, http.StatusInternalServerError)
+		if wrapped.deleteCalls.Load() != 0 || wrapped.deleteWithAuditCalls.Load() != 0 {
+			t.Fatalf("delete called on audit lookup failure: delete=%d deleteWithAudit=%d", wrapped.deleteCalls.Load(), wrapped.deleteWithAuditCalls.Load())
+		}
+		if _, err := env.store.GetWorkspace(context.Background(), wsTarget); err != nil {
+			t.Fatalf("target workspace mutated on ListUserWorkspaces lookup failure: %v", err)
+		}
+	})
+
+	t.Run("ListWorkspaces", func(t *testing.T) {
+		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
+		wsTarget := env.createWorkspace(t, "Team Key Target", "keytarget")
+		var keyResp struct {
+			RawKey string `json:"raw_key"`
+		}
+		resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/api-keys", map[string]any{
+			"name":   "target-admin",
+			"scopes": []string{"admin"},
+		}, "", wsTarget, &keyResp)
+		requireStatus(t, resp, http.StatusCreated)
+		wrapped.listWorkspacesErr = errors.New("injected list workspaces failure")
+
+		resp = env.wsRequest(&http.Client{}, http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, keyResp.RawKey, "", nil)
+		requireStatus(t, resp, http.StatusInternalServerError)
+		if wrapped.deleteCalls.Load() != 0 || wrapped.deleteWithAuditCalls.Load() != 0 {
+			t.Fatalf("delete called on audit lookup failure: delete=%d deleteWithAudit=%d", wrapped.deleteCalls.Load(), wrapped.deleteWithAuditCalls.Load())
+		}
+		if _, err := env.store.GetWorkspace(context.Background(), wsTarget); err != nil {
+			t.Fatalf("target workspace mutated on ListWorkspaces lookup failure: %v", err)
+		}
+	})
+}
+
+func TestDeleteWorkspaceAuditTargetTieBreaking(t *testing.T) {
+	t.Run("EqualCreatedAtPicksSmallestID", func(t *testing.T) {
+		parquetStore, err := logstore.NewParquetStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("open parquet store: %v", err)
+		}
+		env, _, _, _ := newAuditFaultEnv(t, parquetStore)
+		sameTime := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+		for _, ws := range []struct{ id, name string }{
+			{"ws_zeta", "Alpha"},
+			{"ws_alpha", "Zeta"},
+		} {
+			if err := env.store.EnsureWorkspace(context.Background(), models.Workspace{ID: ws.id, Name: ws.name, CreatedAt: sameTime}); err != nil {
+				t.Fatalf("EnsureWorkspace(%s): %v", ws.id, err)
+			}
+		}
+
+		resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+models.DefaultWorkspaceID, nil, "", nil)
+		requireStatus(t, resp, http.StatusOK)
+
+		alpha, err := parquetStore.Query(context.Background(), "ws_alpha", models.LogQuery{Source: "audit", Limit: 50})
+		if err != nil {
+			t.Fatalf("query ws_alpha audit: %v", err)
+		}
+		if len(alpha.Events) != 1 || alpha.Events[0].Category != "workspace.delete" || alpha.Events[0].Fields["resource_id"] != opaqueTestWorkspaceID(models.DefaultWorkspaceID) {
+			t.Fatalf("ws_alpha audit events = %+v, want single workspace.delete with opaque resource_id", alpha.Events)
+		}
+		zeta, err := parquetStore.Query(context.Background(), "ws_zeta", models.LogQuery{Source: "audit", Limit: 50})
+		if err != nil {
+			t.Fatalf("query ws_zeta audit: %v", err)
+		}
+		if len(zeta.Events) != 0 {
+			t.Fatalf("ws_zeta unexpectedly received audit events: %+v", zeta.Events)
+		}
+	})
+
+	t.Run("DefaultWorkspacePreferred", func(t *testing.T) {
+		parquetStore, err := logstore.NewParquetStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("open parquet store: %v", err)
+		}
+		env, _, _, _ := newAuditFaultEnv(t, parquetStore)
+		wsTarget := env.createWorkspace(t, "Team Target", "target")
+		if err := env.store.EnsureWorkspace(context.Background(), models.Workspace{
+			ID: "ws_early", Name: "Early", CreatedAt: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
+		}); err != nil {
+			t.Fatalf("EnsureWorkspace(ws_early): %v", err)
+		}
+		var keyResp struct {
+			RawKey string `json:"raw_key"`
+		}
+		resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/api-keys", map[string]any{
+			"name":   "target-admin",
+			"scopes": []string{"admin"},
+		}, "", wsTarget, &keyResp)
+		requireStatus(t, resp, http.StatusCreated)
+
+		resp = env.wsRequest(&http.Client{}, http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, keyResp.RawKey, "", nil)
+		requireStatus(t, resp, http.StatusOK)
+
+		q, err := parquetStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+		if err != nil {
+			t.Fatalf("query default audit: %v", err)
+		}
+		wantResourceID := opaqueTestWorkspaceID(wsTarget)
+		found := false
+		for _, ev := range q.Events {
+			if ev.Category == "workspace.delete" && ev.Fields["resource_id"] == wantResourceID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("default workspace did not receive workspace.delete: %+v", q.Events)
+		}
+		early, err := parquetStore.Query(context.Background(), "ws_early", models.LogQuery{Source: "audit", Limit: 50})
+		if err != nil {
+			t.Fatalf("query ws_early audit: %v", err)
+		}
+		if len(early.Events) != 0 {
+			t.Fatalf("ws_early unexpectedly received audit events: %+v", early.Events)
+		}
+	})
+}
+
+func TestDeleteWorkspaceRecoversFromConcurrentAuditDestinationDeletion(t *testing.T) {
+	parquetStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	env, _, wrapped, _ := newAuditFaultEnv(t, parquetStore)
+	wsTarget := env.createWorkspace(t, "Team Target", "target")
+	wsC := env.createWorkspace(t, "Team C", "c")
+	var keyResp struct {
+		RawKey string `json:"raw_key"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "ws-c-reader",
+		"scopes": []string{models.PermLogsRead},
+	}, "", wsC, &keyResp)
+	requireStatus(t, resp, http.StatusCreated)
+
+	var first atomic.Bool
+	wrapped.deleteWithAuditHook = func(ctx context.Context, workspaceID string, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+		if first.CompareAndSwap(false, true) {
+			if err := wrapped.Store.DeleteWorkspace(ctx, models.DefaultWorkspaceID); err != nil {
+				return nil, err
+			}
+			return nil, store.ErrAuditWorkspaceNotFound
+		}
+		return wrapped.Store.DeleteWorkspaceWithAudit(ctx, workspaceID, params)
+	}
+
+	resp = env.request(http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if wrapped.deleteWithAuditCalls.Load() != 2 {
+		t.Fatalf("DeleteWorkspaceWithAudit calls = %d, want 2", wrapped.deleteWithAuditCalls.Load())
+	}
+	if _, err := env.store.GetWorkspace(context.Background(), wsTarget); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetWorkspace(%s) after delete err = %v, want ErrNotFound", wsTarget, err)
+	}
+
+	status, res := auditVerifyRequest(t, env, "/api/v1/audit/verify", keyResp.RawKey)
+	if status != http.StatusOK || !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 {
+		t.Fatalf("ws_c verify status=%d result=%+v", status, res)
+	}
+	q, err := parquetStore.Query(context.Background(), wsC, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query ws_c audit: %v", err)
+	}
+	found := false
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" && ev.Fields["resource_id"] == wsTarget {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ws_c missing workspace.delete audit event: %+v", q.Events)
+	}
+}
+
+func TestDeleteWorkspacePreCommitAuditFailureRollsBack(t *testing.T) {
+	parquetStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	env, _, wrapped, _ := newAuditFaultEnv(t, parquetStore)
+	wsTarget := env.createWorkspace(t, "Team Target", "target")
+	wrapped.deleteWithAuditHook = func(context.Context, string, store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+		return nil, errors.New("injected audit append failure")
+	}
+
+	resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", nil)
+	requireStatus(t, resp, http.StatusInternalServerError)
+	if wrapped.deleteWithAuditCalls.Load() != 1 {
+		t.Fatalf("DeleteWorkspaceWithAudit calls = %d, want 1", wrapped.deleteWithAuditCalls.Load())
+	}
+	if _, err := env.store.GetWorkspace(context.Background(), wsTarget); err != nil {
+		t.Fatalf("target workspace deleted despite audit failure: %v", err)
+	}
+	q, err := parquetStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query default audit: %v", err)
+	}
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" {
+			t.Fatalf("workspace.delete audit event recorded despite failure: %+v", ev)
+		}
+	}
+}
+
+func TestDeleteWorkspaceCommittedAuditDeliveryFailureRetriesWithoutDuplicate(t *testing.T) {
+	parquetStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	flakey := &flakeyLogStore{LogStore: parquetStore}
+	env, server, _, dbPath := newAuditFaultEnv(t, flakey)
+	wsTarget := env.createWorkspace(t, "Team Target", "target")
+
+	flakey.failAppend.Store(true)
+	resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if _, err := env.store.GetWorkspace(context.Background(), wsTarget); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetWorkspace(%s) after delete err = %v, want ErrNotFound", wsTarget, err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	var deleteEventID string
+	if err := db.QueryRow(
+		`SELECT dedupe_key FROM delivery_outbox
+		 WHERE workspace_id = ? AND kind = 'audit' AND payload_json LIKE '%"category":"workspace.delete"%'`,
+		models.DefaultWorkspaceID).Scan(&deleteEventID); err != nil {
+		t.Fatalf("find workspace.delete outbox row: %v", err)
+	}
+	deleteEventID = strings.TrimPrefix(deleteEventID, "audit:")
+	countDeleteChainEntries := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM governance_chain WHERE workspace_id = ? AND event_id = ?`,
+			models.DefaultWorkspaceID, deleteEventID).Scan(&n); err != nil {
+			t.Fatalf("count workspace.delete chain entries: %v", err)
+		}
+		return n
+	}
+	if got := countDeleteChainEntries(); got != 1 {
+		t.Fatalf("workspace.delete governance chain entries = %d, want 1", got)
+	}
+
+	flakey.failAppend.Store(false)
+	makeOutboxDue(t, dbPath)
+	if processed := server.ProcessDeliveryOutboxOnce(context.Background()); processed < 1 {
+		t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want >= 1", processed)
+	}
+	if got := countDeleteChainEntries(); got != 1 {
+		t.Fatalf("workspace.delete governance chain entries after retry = %d, want 1", got)
+	}
+	status, res := auditVerifyRequest(t, env, "/api/v1/audit/verify", "")
+	if status != http.StatusOK || !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 {
+		t.Fatalf("audit verify after retry status=%d result=%+v", status, res)
+	}
+	q, err := parquetStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query default audit: %v", err)
+	}
+	deleteEvents := 0
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" && ev.Fields["resource_id"] == wsTarget {
+			deleteEvents++
+		}
+	}
+	if deleteEvents != 1 {
+		t.Fatalf("workspace.delete delivered events = %d, want 1: %+v", deleteEvents, q.Events)
+	}
+}
+
+func opaqueTestWorkspaceID(workspaceID string) string {
+	sum := sha256.Sum256([]byte("workspace:" + workspaceID))
+	return "ws_sha256_" + hex.EncodeToString(sum[:16])
+}
+
+func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "vulnfrog.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	nilServer := api.NewServer(api.Options{
+		Store:                st,
+		Auth:                 a,
+		Analyzer:             analyzer.New(nil),
+		Alerts:               alerts.NewRouter(st, nil),
+		BaseURL:              "http://hub.test",
+		DisableRateLimit:     true,
+		AllowHTTPBootstrap:   true,
+		DisableOutboxWorkers: true,
+		OutboxLeaseDuration:  5 * time.Second,
+		OutboxRetryBackoff:   5 * time.Millisecond,
+	})
+	ts := httptest.NewServer(nilServer.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env.setupAdmin()
+	wsTarget := env.createWorkspace(t, "Team Deferred", "deferred")
+
+	resp := env.request(http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	now := time.Now().UTC()
+	if _, err := st.EnqueueDelivery(context.Background(), models.DeliveryOutboxItem{
+		ID:            "dlv_alert_still_runs",
+		WorkspaceID:   models.DefaultWorkspaceID,
+		Kind:          models.DeliveryKindAlert,
+		DedupeKey:     "alert:test-nil-logstore",
+		PayloadJSON:   `{}`,
+		Status:        models.DeliveryStatusPending,
+		MaxAttempts:   3,
+		NextAttemptAt: now.Add(-time.Second),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("EnqueueDelivery alert: %v", err)
+	}
+
+	expireOutbox := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open raw sqlite: %v", err)
+		}
+		defer db.Close()
+		past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+		if _, err := db.Exec(`UPDATE delivery_outbox SET next_attempt_at = ?, lease_until = ?`, past, past); err != nil {
+			t.Fatalf("expire outbox rows: %v", err)
+		}
+	}
+
+	expireOutbox()
+	if processed := nilServer.ProcessDeliveryOutboxOnce(context.Background()); processed != 1 {
+		t.Fatalf("first ProcessDeliveryOutboxOnce = %d, want 1 (alert only)", processed)
+	}
+	for i := 0; i < 6; i++ {
+		expireOutbox()
+		_ = nilServer.ProcessDeliveryOutboxOnce(context.Background())
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	var auditStatus string
+	var auditAttempts int
+	if err := db.QueryRow(
+		`SELECT status, attempts FROM delivery_outbox
+		 WHERE workspace_id = ? AND kind = 'audit' AND payload_json LIKE '%"category":"workspace.delete"%'`,
+		models.DefaultWorkspaceID).Scan(&auditStatus, &auditAttempts); err != nil {
+		t.Fatalf("query deferred audit outbox row: %v", err)
+	}
+	if auditStatus != models.DeliveryStatusLeased || auditAttempts != 1 {
+		t.Fatalf("deferred audit row = (status=%q, attempts=%d), want (leased, 1)", auditStatus, auditAttempts)
+	}
+	var alertAttempts int
+	if err := db.QueryRow(`SELECT attempts FROM delivery_outbox WHERE id = 'dlv_alert_still_runs'`).Scan(&alertAttempts); err != nil {
+		t.Fatalf("query alert outbox row: %v", err)
+	}
+	if alertAttempts < 1 {
+		t.Fatalf("alert outbox attempts = %d, want >= 1", alertAttempts)
+	}
+
+	parquetStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	recoveredServer := api.NewServer(api.Options{
+		Store:                st,
+		Auth:                 a,
+		Analyzer:             analyzer.New(nil),
+		Alerts:               alerts.NewRouter(st, nil),
+		LogStore:             parquetStore,
+		BaseURL:              "http://hub.test",
+		DisableRateLimit:     true,
+		AllowHTTPBootstrap:   true,
+		DisableOutboxWorkers: true,
+		OutboxLeaseDuration:  5 * time.Second,
+		OutboxRetryBackoff:   5 * time.Millisecond,
+	})
+	expireOutbox()
+	if processed := recoveredServer.ProcessDeliveryOutboxOnce(context.Background()); processed < 1 {
+		t.Fatalf("recovered ProcessDeliveryOutboxOnce = %d, want >= 1", processed)
+	}
+
+	if err := db.QueryRow(
+		`SELECT status FROM delivery_outbox WHERE workspace_id = ? AND kind = 'audit'`,
+		models.DefaultWorkspaceID).Scan(&auditStatus); err != nil {
+		t.Fatalf("query recovered audit outbox row: %v", err)
+	}
+	if auditStatus != models.DeliveryStatusDelivered {
+		t.Fatalf("recovered audit status = %q, want delivered", auditStatus)
+	}
+
+	tsRec := httptest.NewServer(recoveredServer.Handler())
+	t.Cleanup(tsRec.Close)
+	envRec := &testEnv{t: t, server: tsRec, client: env.client, store: st}
+	status, res := auditVerifyRequest(t, envRec, "/api/v1/audit/verify", "")
+	if status != http.StatusOK || !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 {
+		t.Fatalf("recovered audit verify status=%d result=%+v", status, res)
+	}
+	q, err := parquetStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Source: "audit", Limit: 50})
+	if err != nil {
+		t.Fatalf("query recovered audit log: %v", err)
+	}
+	found := false
+	for _, ev := range q.Events {
+		if ev.Category == "workspace.delete" && ev.Fields["resource_id"] == wsTarget {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("recovered audit log missing workspace.delete event: %+v", q.Events)
 	}
 }

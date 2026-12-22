@@ -267,10 +267,10 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 		return
 	}
 
-	req, modernRequest, errID, omitID, parseErr := parseRawRPCRequest(r, body)
+	req, modernRequest, errID, omitID, badRequest, parseErr := parseRawRPCRequest(r, body)
 	if parseErr != nil {
 		status := http.StatusOK
-		if parseErr.Code == -32700 || modernRequest {
+		if badRequest {
 			status = http.StatusBadRequest
 		}
 		writeRPCWithOptions(w, status, errID, nil, parseErr, omitID)

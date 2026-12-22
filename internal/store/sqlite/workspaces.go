@@ -302,31 +302,8 @@ func (s *SQLiteStore) CountWorkspaces(ctx context.Context) (int, error) {
 	return n, err
 }
 
-func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) error {
-	defer s.invalidateSuppressionExpiry(workspaceID)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&exists); err != nil {
-		return err
-	}
-	if exists == 0 {
-		return store.ErrNotFound
-	}
-
-	var total int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&total); err != nil {
-		return err
-	}
-	if total <= 1 {
-		return store.ErrLastWorkspace
-	}
-
-	if _, err := tx.ExecContext(ctx,
+func deleteWorkspaceMutationsConn(ctx context.Context, conn *sql.Conn, workspaceID string) error {
+	if _, err := conn.ExecContext(ctx,
 		`UPDATE users
 		 SET workspace_id = (
 			SELECT wm.workspace_id FROM workspace_members wm
@@ -342,14 +319,14 @@ func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) e
 	}
 
 	for _, table := range []string{"workspace_invites", "workspace_members", "oauth_auth_codes", "oauth_device_codes", "oauth_tokens"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE workspace_id = ?`, workspaceID); err != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM `+table+` WHERE workspace_id = ?`, workspaceID); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_roles WHERE workspace_id = ?`, workspaceID); err != nil {
+	if _, err := conn.ExecContext(ctx, `DELETE FROM workspace_roles WHERE workspace_id = ?`, workspaceID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO governance_chain_dead_letters(workspace_id, event_id, seq, event_time_ms, reason, recorded_at)
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO governance_chain_dead_letters(workspace_id, event_id, seq, event_time_ms, reason, recorded_at)
 		SELECT gc.workspace_id, gc.event_id, gc.seq, gc.event_time_ms, 'workspace deleted before delivery', ?
 		FROM governance_chain gc
 		JOIN delivery_outbox o ON o.workspace_id = gc.workspace_id AND o.kind = 'audit' AND o.dedupe_key = ('audit:' || gc.event_id)
@@ -357,10 +334,73 @@ func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) e
 		formatTime(time.Now().UTC()), workspaceID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, workspaceID); err != nil {
-		return err
+	_, err := conn.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, workspaceID)
+	return err
+}
+
+func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) error {
+	defer s.invalidateSuppressionExpiry(workspaceID)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			return store.ErrNotFound
+		}
+		var total int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&total); err != nil {
+			return err
+		}
+		if total <= 1 {
+			return store.ErrLastWorkspace
+		}
+		return deleteWorkspaceMutationsConn(ctx, conn, workspaceID)
+	})
+}
+
+func (s *SQLiteStore) DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, auditParams store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+	defer s.invalidateSuppressionExpiry(workspaceID)
+	var result *store.GovernanceAuditAppendResult
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			return store.ErrNotFound
+		}
+		var total int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces`).Scan(&total); err != nil {
+			return err
+		}
+		if total <= 1 {
+			return store.ErrLastWorkspace
+		}
+		if auditParams.WorkspaceID == "" || auditParams.WorkspaceID == workspaceID {
+			return store.ErrAuditWorkspaceNotFound
+		}
+		var auditExists int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, auditParams.WorkspaceID).Scan(&auditExists); err != nil {
+			return err
+		}
+		if auditExists == 0 {
+			return store.ErrAuditWorkspaceNotFound
+		}
+		if err := deleteWorkspaceMutationsConn(ctx, conn, workspaceID); err != nil {
+			return err
+		}
+		res, err := appendGovernanceAuditConn(ctx, conn, auditParams)
+		if err != nil {
+			return err
+		}
+		result = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return tx.Commit()
+	return result, nil
 }
 
 func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error {

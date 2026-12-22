@@ -2106,3 +2106,119 @@ func TestPolicyUpdatePreservesRuntimeFindings(t *testing.T) {
 		t.Fatal("runtime finding missing after policy update")
 	}
 }
+
+func TestRPCIDLengthLimit(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "rpc-id-length", auth.ScopeRead)
+	headers := evModernHeaders("tools/list", "")
+	meta := `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}`
+	assertIDNull := func(t *testing.T, body []byte) {
+		t.Helper()
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("decode envelope: %v body=%s", err, body)
+		}
+		if string(raw["id"]) != "null" {
+			t.Fatalf("id = %s, want null; body=%s", raw["id"], body)
+		}
+	}
+	assertNoHTMLEcho := func(t *testing.T, body []byte) {
+		t.Helper()
+		if strings.Contains(string(body), "<") || strings.Contains(string(body), `\u003c`) {
+			t.Fatalf("response echoed HTML-sensitive id payload: %s", body)
+		}
+	}
+
+	validIDs := []struct {
+		name  string
+		idRaw string
+	}{
+		{name: "256 byte string", idRaw: `"` + strings.Repeat("x", 254) + `"`},
+		{name: "256 digit integer", idRaw: strings.Repeat("7", 256)},
+		{name: "42 angle brackets", idRaw: `"` + strings.Repeat("<", 42) + `"`},
+	}
+	for _, tc := range validIDs {
+		t.Run("modern/valid/"+tc.name, func(t *testing.T) {
+			body := `{"jsonrpc":"2.0","id":` + tc.idRaw + `,"method":"tools/list","params":` + meta + `}`
+			rec := evRawRequest(t, s, token, body, headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			env := evDecode(t, rec)
+			if env.Error != nil {
+				t.Fatalf("unexpected rpc error: %+v", env.Error)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name     string
+		idRaw    string
+		payload  string
+		htmlEcho bool
+	}{
+		{name: "257 byte string", idRaw: `"` + strings.Repeat("x", 255) + `"`, payload: strings.Repeat("x", 255)},
+		{name: "257 digit integer", idRaw: strings.Repeat("9", 257), payload: strings.Repeat("9", 257)},
+		{name: "43 angle brackets", idRaw: `"` + strings.Repeat("<", 43) + `"`, payload: strings.Repeat("<", 43), htmlEcho: true},
+		{name: "254 angle brackets", idRaw: `"` + strings.Repeat("<", 254) + `"`, payload: strings.Repeat("<", 254), htmlEcho: true},
+	}
+	for _, tc := range rejected {
+		t.Run("modern/"+tc.name, func(t *testing.T) {
+			body := `{"jsonrpc":"2.0","id":` + tc.idRaw + `,"method":"tools/list","params":` + meta + `}`
+			rec := evRawRequest(t, s, token, body, headers)
+			evExpectErrorStatus(t, rec, http.StatusBadRequest, -32600, "Invalid Request")
+			assertIDNull(t, rec.Body.Bytes())
+			if strings.Contains(rec.Body.String(), tc.payload) {
+				t.Fatalf("response echoed oversized id payload")
+			}
+			if tc.htmlEcho {
+				assertNoHTMLEcho(t, rec.Body.Bytes())
+			}
+		})
+	}
+
+	legacyValid := []struct {
+		name  string
+		idRaw string
+	}{
+		{name: "null id", idRaw: "null"},
+		{name: "256 byte string", idRaw: `"` + strings.Repeat("x", 254) + `"`},
+		{name: "256 digit integer", idRaw: strings.Repeat("7", 256)},
+	}
+	for _, tc := range legacyValid {
+		t.Run("legacy/"+tc.name, func(t *testing.T) {
+			body := `{"jsonrpc":"2.0","id":` + tc.idRaw + `,"method":"tools/list"}`
+			rec := evRawRequest(t, s, token, body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			env := evDecode(t, rec)
+			if env.Error != nil {
+				t.Fatalf("unexpected rpc error: %+v", env.Error)
+			}
+		})
+	}
+
+	t.Run("legacy/257 byte string", func(t *testing.T) {
+		payload := strings.Repeat("x", 255)
+		body := `{"jsonrpc":"2.0","id":"` + payload + `","method":"tools/list"}`
+		rec := evRawRequest(t, s, token, body, nil)
+		evExpectErrorStatus(t, rec, http.StatusBadRequest, -32600, "Invalid Request")
+		assertIDNull(t, rec.Body.Bytes())
+		if strings.Contains(rec.Body.String(), payload) {
+			t.Fatalf("response echoed oversized id payload")
+		}
+	})
+
+	t.Run("legacy/254 angle brackets", func(t *testing.T) {
+		payload := strings.Repeat("<", 254)
+		body := `{"jsonrpc":"2.0","id":"` + payload + `","method":"tools/list"}`
+		rec := evRawRequest(t, s, token, body, nil)
+		evExpectErrorStatus(t, rec, http.StatusBadRequest, -32600, "Invalid Request")
+		assertIDNull(t, rec.Body.Bytes())
+		if strings.Contains(rec.Body.String(), payload) {
+			t.Fatalf("response echoed oversized id payload")
+		}
+		assertNoHTMLEcho(t, rec.Body.Bytes())
+	})
+}

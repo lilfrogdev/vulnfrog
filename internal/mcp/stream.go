@@ -153,6 +153,10 @@ func terminatedStreamFrame(subID json.RawMessage) map[string]any {
 }
 
 func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request, principal *auth.Principal, req rpcRequest) {
+	if !isValidModernRPCID(req.ID) {
+		writeRPC(w, http.StatusBadRequest, json.RawMessage("null"), nil, &rpcError{Code: -32600, Message: "Invalid Request"})
+		return
+	}
 	invalid := func(rpcErr *rpcError) {
 		writeRPC(w, http.StatusOK, req.ID, nil, rpcErr)
 	}

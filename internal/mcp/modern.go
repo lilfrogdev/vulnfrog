@@ -17,6 +17,7 @@ import (
 const (
 	modernProtocolVersion = "2026-07-28"
 	eventsExtensionID     = "io.modelcontextprotocol/events"
+	maxModernRPCIDBytes   = 256
 )
 
 const (
@@ -407,9 +408,17 @@ func validateProtocolHeaders(r *http.Request, req rpcRequest) (string, *rpcError
 	return modernProtocolVersion, nil
 }
 
+func isEncodedRPCIDWithinLimit(trimmed []byte) bool {
+	if len(trimmed) == 0 || len(trimmed) > maxModernRPCIDBytes {
+		return false
+	}
+	encoded, err := json.Marshal(json.RawMessage(trimmed))
+	return err == nil && len(encoded) <= maxModernRPCIDBytes
+}
+
 func isValidModernRPCID(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if !isEncodedRPCIDWithinLimit(trimmed) {
 		return false
 	}
 	if trimmed[0] == '"' {
@@ -431,14 +440,14 @@ func isValidModernRPCID(raw json.RawMessage) bool {
 	return true
 }
 
-func parseRawRPCRequest(r *http.Request, body []byte) (rpcRequest, bool, json.RawMessage, bool, *rpcError) {
+func parseRawRPCRequest(r *http.Request, body []byte) (rpcRequest, bool, json.RawMessage, bool, bool, *rpcError) {
 	if !json.Valid(body) {
-		return rpcRequest{}, false, json.RawMessage("null"), false, &rpcError{Code: -32700, Message: "Parse error"}
+		return rpcRequest{}, false, json.RawMessage("null"), false, true, &rpcError{Code: -32700, Message: "Parse error"}
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
 		modern := hasModernProtocolHeader(r)
-		return rpcRequest{}, modern, json.RawMessage("null"), false, &rpcError{Code: -32600, Message: "Invalid Request"}
+		return rpcRequest{}, modern, json.RawMessage("null"), false, modern, &rpcError{Code: -32600, Message: "Invalid Request"}
 	}
 	var req rpcRequest
 	if rawID, ok := fields["id"]; ok {
@@ -464,20 +473,29 @@ func parseRawRPCRequest(r *http.Request, body []byte) (rpcRequest, bool, json.Ra
 	isNotification := len(trimID) == 0
 	if modern {
 		if !isNotification && !isValidModernRPCID(trimID) {
-			return req, true, json.RawMessage("null"), false, &rpcError{Code: -32600, Message: "Invalid Request"}
+			return req, true, json.RawMessage("null"), false, true, &rpcError{Code: -32600, Message: "Invalid Request"}
+		}
+		if !isNotification {
+			req.ID = trimID
 		}
 		if !jsonrpcOK || req.JSONRPC != "2.0" || !methodOK || strings.TrimSpace(req.Method) == "" {
 			if isNotification {
-				return req, true, nil, true, &rpcError{Code: -32600, Message: "Invalid Request"}
+				return req, true, nil, true, true, &rpcError{Code: -32600, Message: "Invalid Request"}
 			}
-			return req, true, req.ID, false, &rpcError{Code: -32600, Message: "Invalid Request"}
+			return req, true, req.ID, false, true, &rpcError{Code: -32600, Message: "Invalid Request"}
 		}
-		return req, true, req.ID, isNotification, nil
+		return req, true, req.ID, isNotification, false, nil
+	}
+	if !isNotification && !isEncodedRPCIDWithinLimit(trimID) {
+		return req, false, json.RawMessage("null"), false, true, &rpcError{Code: -32600, Message: "Invalid Request"}
+	}
+	if !isNotification {
+		req.ID = trimID
 	}
 	if !methodOK || strings.TrimSpace(req.Method) == "" || (fields["jsonrpc"] != nil && !jsonrpcOK) {
-		return req, false, req.ID, false, &rpcError{Code: -32600, Message: "Invalid Request"}
+		return req, false, req.ID, false, false, &rpcError{Code: -32600, Message: "Invalid Request"}
 	}
-	return req, false, req.ID, isNotification, nil
+	return req, false, req.ID, isNotification, false, nil
 }
 
 func hasModernProtocolHeader(r *http.Request) bool {

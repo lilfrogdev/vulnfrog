@@ -160,6 +160,35 @@ func doStreamRequest(t *testing.T, ts *httptest.Server, token, eventName, idRaw 
 	return resp, cancel
 }
 
+func rawStreamBody(idRaw, eventName string) string {
+	name, _ := json.Marshal(eventName)
+	return `{"jsonrpc":"2.0","id":` + idRaw + `,"method":"events/stream","params":{"name":` + string(name) + `,"_meta":{"io.modelcontextprotocol/protocolVersion":"` + modernProtocolVersion + `","io.modelcontextprotocol/clientCapabilities":{}}}}`
+}
+
+func doRawStreamRequest(t *testing.T, ts *httptest.Server, token, eventName, body string, headers map[string]string) (*http.Response, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		cancel()
+		t.Fatalf("build raw stream request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("MCP-Protocol-Version", modernProtocolVersion)
+	req.Header.Set("Mcp-Method", "events/stream")
+	req.Header.Set("Mcp-Name", eventName)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("raw stream request: %v", err)
+	}
+	return resp, cancel
+}
+
 type sseFrame struct {
 	Raw     []byte
 	JSONRPC string
@@ -1720,5 +1749,156 @@ func TestStreamMaxAgeZeroLiveDelivery(t *testing.T) {
 			t.Fatalf("delivered frames = %d, want 62 (active + 60 replay + 1 live commit with older timestamp)", gotCount)
 		}
 		waitBrokerActive(t, s.broker, 0, 2*time.Second)
+	})
+}
+
+func TestEventStreamRPCIDSizeBounds(t *testing.T) {
+	t.Run("valid 256 byte string id", func(t *testing.T) {
+		s, _, a := newTestServer(t)
+		s.streamHeartbeatMin = 20 * time.Millisecond
+		s.streamHeartbeatDefault = 25 * time.Millisecond
+		s.streamHeartbeatMax = time.Second
+		token := createKey(t, a, "stream-id-limit-valid", auth.ScopeRead)
+		ts := httptest.NewServer(s)
+		t.Cleanup(ts.Close)
+
+		value := strings.Repeat("a", 254)
+		idRaw := `"` + value + `"`
+		if len(idRaw) != maxModernRPCIDBytes {
+			t.Fatalf("encoded id length = %d, want %d", len(idRaw), maxModernRPCIDBytes)
+		}
+		stream := openSSEStream(t, ts, token, store.SignalKindRuntimeDetected, idRaw, nil)
+		active := stream.expectFrame("notifications/events/active", 2*time.Second)
+		assertFrameSubIDString(t, active, value)
+		heartbeat := stream.expectFrame("notifications/events/heartbeat", 2*time.Second)
+		assertFrameSubIDString(t, heartbeat, value)
+		stream.close()
+		waitBrokerActive(t, s.broker, 0, 2*time.Second)
+	})
+
+	rejected := []struct {
+		name      string
+		idRaw     string
+		payload   string
+		forbidRaw string
+	}{
+		{name: "257 byte string", idRaw: `"` + strings.Repeat("a", 255) + `"`, payload: strings.Repeat("a", 255)},
+		{name: "64 KiB string", idRaw: `"` + strings.Repeat("b", 65536) + `"`, payload: strings.Repeat("b", 65536)},
+		{name: "257 digit integer", idRaw: strings.Repeat("9", 257), payload: strings.Repeat("9", 257)},
+		{name: "254 angle brackets", idRaw: `"` + strings.Repeat("<", 254) + `"`, payload: strings.Repeat("<", 254), forbidRaw: "<"},
+		{name: "43 angle brackets", idRaw: `"` + strings.Repeat("<", 43) + `"`, payload: strings.Repeat("<", 43), forbidRaw: "<"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, a := newTestServer(t)
+			token := createKey(t, a, "stream-id-limit-reject", auth.ScopeRead)
+			ts := httptest.NewServer(s)
+			t.Cleanup(ts.Close)
+
+			resp, cancel := doRawStreamRequest(t, ts, token, store.SignalKindRuntimeDetected, rawStreamBody(tc.idRaw, store.SignalKindRuntimeDetected), nil)
+			defer cancel()
+			if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "text/event-stream") {
+				resp.Body.Close()
+				t.Fatalf("content-type = %q, want JSON rejection (status=%d)", ct, resp.StatusCode)
+			}
+			if resp.StatusCode != http.StatusBadRequest {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				resp.Body.Close()
+				t.Fatalf("status = %d, want 400; body=%s", resp.StatusCode, body)
+			}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(body, &raw); err != nil {
+				t.Fatalf("decode response: %v body=%s", err, body)
+			}
+			if string(raw["id"]) != "null" {
+				t.Fatalf("id = %s, want null; body=%s", raw["id"], body)
+			}
+			var env evEnvelope
+			if err := json.Unmarshal(body, &env); err != nil {
+				t.Fatalf("decode envelope: %v body=%s", err, body)
+			}
+			if env.Error == nil || env.Error.Code != -32600 || env.Error.Message != "Invalid Request" {
+				t.Fatalf("response = %s, want -32600 Invalid Request", body)
+			}
+			if strings.Contains(string(body), tc.payload) {
+				t.Fatalf("response echoed oversized id payload")
+			}
+			if tc.forbidRaw != "" && (strings.Contains(string(body), tc.forbidRaw) || strings.Contains(string(body), `\u003c`)) {
+				t.Fatalf("response echoed HTML-sensitive id payload: %s", body)
+			}
+			if got := s.broker.ActiveCount(); got != 0 {
+				t.Fatalf("broker active count = %d, want 0", got)
+			}
+		})
+	}
+
+	t.Run("42 angle brackets accepted", func(t *testing.T) {
+		s, _, a := newTestServer(t)
+		s.streamHeartbeatMin = 20 * time.Millisecond
+		s.streamHeartbeatDefault = 25 * time.Millisecond
+		s.streamHeartbeatMax = time.Second
+		token := createKey(t, a, "stream-id-limit-angle-ok", auth.ScopeRead)
+		ts := httptest.NewServer(s)
+		t.Cleanup(ts.Close)
+
+		want := strings.Repeat("<", 42)
+		resp, cancel := doRawStreamRequest(t, ts, token, store.SignalKindRuntimeDetected, rawStreamBody(`"`+want+`"`, store.SignalKindRuntimeDetected), nil)
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, body)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("content-type = %q, want text/event-stream; body=%s", ct, body)
+		}
+		stream := newSSEStream(t, resp, cancel)
+		active := stream.expectFrame("notifications/events/active", 2*time.Second)
+		assertFrameSubIDString(t, active, want)
+		stream.close()
+		waitBrokerActive(t, s.broker, 0, 2*time.Second)
+	})
+
+	t.Run("direct handleEventStream guard", func(t *testing.T) {
+		s, _, a := newTestServer(t)
+		token := createKey(t, a, "stream-id-limit-direct", auth.ScopeRead)
+		reqHTTP := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		reqHTTP.Header.Set("Authorization", "Bearer "+token)
+		principal, err := s.auth.AuthenticateRequest(reqHTTP)
+		if err != nil {
+			t.Fatalf("authenticate: %v", err)
+		}
+		payload := strings.Repeat("a", 255)
+		rpcReq := rpcRequest{JSONRPC: "2.0", ID: json.RawMessage(`"` + payload + `"`), Method: "events/stream"}
+		rec := httptest.NewRecorder()
+		s.handleEventStream(rec, reqHTTP, principal, rpcReq)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode response: %v body=%s", err, rec.Body.String())
+		}
+		if string(raw["id"]) != "null" {
+			t.Fatalf("id = %s, want null; body=%s", raw["id"], rec.Body.String())
+		}
+		env := evDecode(t, rec)
+		if env.Error == nil || env.Error.Code != -32600 || env.Error.Message != "Invalid Request" {
+			t.Fatalf("response = %s, want -32600 Invalid Request", rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), payload) {
+			t.Fatalf("response echoed oversized id payload")
+		}
+		if got := s.broker.ActiveCount(); got != 0 {
+			t.Fatalf("broker active count = %d, want 0", got)
+		}
 	})
 }

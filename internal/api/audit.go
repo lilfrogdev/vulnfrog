@@ -16,11 +16,8 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-// recordAudit appends one REST audit event; callers must never pass secrets.
-func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Principal, action, resourceType, resourceID, outcome, message string) {
-	if s.logStore == nil {
-		return
-	}
+// buildAuditEvent constructs one REST audit event; callers must never pass secrets.
+func (s *Server) buildAuditEvent(workspaceID string, p *auth.Principal, action, resourceType, resourceID, outcome, message string, redactActorDisplay bool) models.SecurityLogEvent {
 	actor := "system"
 	actorType := "system"
 	actorID := ""
@@ -43,6 +40,16 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 		}
 		clientID = p.ClientID
 	}
+	if redactActorDisplay {
+		switch {
+		case strings.TrimSpace(actorID) != "":
+			actor = actorID
+		case strings.TrimSpace(clientID) != "":
+			actor = clientID
+		default:
+			actor = "system"
+		}
+	}
 
 	fields := map[string]string{
 		"actor_type":    actorType,
@@ -56,7 +63,7 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 		fields["client_id"] = clientID
 	}
 
-	event := models.SecurityLogEvent{
+	return models.SecurityLogEvent{
 		ID:          id.New("aud"),
 		WorkspaceID: workspaceID,
 		Hostname:    "server",
@@ -69,6 +76,14 @@ func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Pr
 		Message:     message,
 		Fields:      fields,
 	}
+}
+
+// recordAudit appends one REST audit event; callers must never pass secrets.
+func (s *Server) recordAudit(ctx context.Context, workspaceID string, p *auth.Principal, action, resourceType, resourceID, outcome, message string) {
+	if s.logStore == nil {
+		return
+	}
+	event := s.buildAuditEvent(workspaceID, p, action, resourceType, resourceID, outcome, message, false)
 	s.appendAudit(ctx, event)
 }
 
