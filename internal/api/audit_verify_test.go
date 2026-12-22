@@ -910,7 +910,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		DisableRateLimit:     true,
 		AllowHTTPBootstrap:   true,
 		DisableOutboxWorkers: true,
-		OutboxLeaseDuration:  20 * time.Millisecond,
+		OutboxLeaseDuration:  5 * time.Second,
 		OutboxRetryBackoff:   5 * time.Millisecond,
 	})
 	ts := httptest.NewServer(nilServer.Handler())
@@ -1002,7 +1002,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		DisableRateLimit:     true,
 		AllowHTTPBootstrap:   true,
 		DisableOutboxWorkers: true,
-		OutboxLeaseDuration:  20 * time.Millisecond,
+		OutboxLeaseDuration:  5 * time.Second,
 		OutboxRetryBackoff:   5 * time.Millisecond,
 	})
 	expireOutbox()
