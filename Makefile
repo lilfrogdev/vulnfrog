@@ -28,7 +28,7 @@ $(error invalid SOURCE_DATE_EPOCH)
 endif
 endif
 
-RESOLVED_VERSION := $(or $(strip $(VERSION)),$(shell v=$$(git diff --quiet HEAD 2>/dev/null && git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.19.0}))
+RESOLVED_VERSION := $(or $(strip $(VERSION)),$(shell v=$$(git diff --quiet HEAD 2>/dev/null && git describe --tags --abbrev=0 --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.19.1}))
 RESOLVED_COMMIT := $(or $(strip $(COMMIT)),$(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev))
 
 # Normalize decimal leading zeros and select the date dialect explicitly.
