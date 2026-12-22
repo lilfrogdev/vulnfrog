@@ -883,6 +883,67 @@ func TestBootstrapDoesNotResurrectDeletedDefaultWorkspace(t *testing.T) {
 	}
 }
 
+func TestDeleteWorkspaceWithAuditAtomicity(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := ts(2026, 9, 7, 10, 0, 0)
+	for _, ws := range []struct{ id, name string }{
+		{"ws_del_ok", "Delete Ok"},
+		{"ws_audit", "Audit Target"},
+		{"ws_del_missing", "Delete Missing"},
+		{"ws_del_conflict", "Delete Conflict"},
+	} {
+		if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws.id, Name: ws.name, CreatedAt: now}); err != nil {
+			t.Fatalf("EnsureWorkspace(%s): %v", ws.id, err)
+		}
+	}
+	makeParams := func(wsID, eventID, payloadSeed string) store.GovernanceAuditAppendParams {
+		return store.GovernanceAuditAppendParams{
+			WorkspaceID: wsID,
+			EventID:     eventID,
+			EventTimeMs: 7000,
+			PayloadHash: testHash(payloadSeed),
+			PayloadJSON: fmt.Sprintf(`{"event_id":%q}`, eventID),
+			Now:         now,
+		}
+	}
+
+	res, err := s.DeleteWorkspaceWithAudit(ctx, "ws_del_ok", makeParams("ws_audit", "aud_ws_delete", "payload:ws_delete"))
+	if err != nil {
+		t.Fatalf("DeleteWorkspaceWithAudit normal: %v", err)
+	}
+	if res.Entry.WorkspaceID != "ws_audit" || res.Entry.Seq != 1 || !res.LeaseAcquired {
+		t.Fatalf("DeleteWorkspaceWithAudit result = %+v", res)
+	}
+	if _, err := s.GetWorkspace(ctx, "ws_del_ok"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetWorkspace(ws_del_ok) err = %v, want ErrNotFound", err)
+	}
+	entry, err := s.GetGovernanceChainEntryByEventID(ctx, "ws_audit", "aud_ws_delete")
+	if err != nil || entry.Seq != 1 || entry.WorkspaceID != "ws_audit" {
+		t.Fatalf("GetGovernanceChainEntryByEventID = %+v, err=%v", entry, err)
+	}
+
+	if _, err := s.DeleteWorkspaceWithAudit(ctx, "ws_del_missing", makeParams("ws_missing", "aud_ws_missing", "payload:missing")); !errors.Is(err, store.ErrAuditWorkspaceNotFound) {
+		t.Fatalf("DeleteWorkspaceWithAudit missing audit workspace err = %v, want ErrAuditWorkspaceNotFound", err)
+	}
+	if _, err := s.GetWorkspace(ctx, "ws_del_missing"); err != nil {
+		t.Fatalf("ws_del_missing was deleted despite ErrAuditWorkspaceNotFound: %v", err)
+	}
+	if _, err := s.GetGovernanceChainEntryByEventID(ctx, "ws_missing", "aud_ws_missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("aud_ws_missing chain entry in ws_missing err = %v, want ErrNotFound", err)
+	}
+
+	if _, err := s.AppendGovernanceAudit(ctx, makeParams("ws_audit", "aud_ws_conflict", "payload:original")); err != nil {
+		t.Fatalf("seed conflicting governance entry: %v", err)
+	}
+	if _, err := s.DeleteWorkspaceWithAudit(ctx, "ws_del_conflict", makeParams("ws_audit", "aud_ws_conflict", "payload:different")); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("DeleteWorkspaceWithAudit conflict err = %v, want ErrConflict", err)
+	}
+	if _, err := s.GetWorkspace(ctx, "ws_del_conflict"); err != nil {
+		t.Fatalf("ws_del_conflict was deleted despite governance conflict: %v", err)
+	}
+}
+
 func TestPruneDeliveryOutboxPreservesDeadLetterMarkersUntilPruneBoundary(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

@@ -75,19 +75,11 @@ type outboxPayload struct {
 	Fields      map[string]string `json:"fields,omitempty"`
 }
 
-func (s *Service) Record(ctx context.Context, event models.SecurityLogEvent) (*models.GovernanceChainEntry, error) {
-	if s == nil || s.logStore == nil {
-		return nil, nil
-	}
+func (s *Service) PrepareGovernanceAudit(event models.SecurityLogEvent) (models.SecurityLogEvent, store.GovernanceAuditAppendParams, error) {
 	event = NormalizeAndScrubEvent(event, s.now())
-	if s.store == nil {
-		err := s.logStore.Append(ctx, event.WorkspaceID, []models.SecurityLogEvent{event})
-		return nil, err
-	}
-
 	payloadHash, err := ComputePayloadHash(event)
 	if err != nil {
-		return nil, err
+		return event, store.GovernanceAuditAppendParams{}, err
 	}
 	data, err := json.Marshal(outboxPayload{
 		ID:          event.ID,
@@ -105,12 +97,9 @@ func (s *Service) Record(ctx context.Context, event models.SecurityLogEvent) (*m
 		Fields:      event.Fields,
 	})
 	if err != nil {
-		return nil, err
+		return event, store.GovernanceAuditAppendParams{}, err
 	}
-
-	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelRecord()
-	res, err := s.store.AppendGovernanceAudit(recordCtx, store.GovernanceAuditAppendParams{
+	return event, store.GovernanceAuditAppendParams{
 		WorkspaceID:   event.WorkspaceID,
 		EventID:       event.ID,
 		EventTimeMs:   event.Timestamp.UnixMilli(),
@@ -118,10 +107,12 @@ func (s *Service) Record(ctx context.Context, event models.SecurityLogEvent) (*m
 		OutboxID:      id.New("dlv"),
 		PayloadJSON:   string(data),
 		LeaseDuration: s.leaseDuration,
-		Now:           s.now(),
-	})
-	if err != nil {
-		return nil, err
+	}, nil
+}
+
+func (s *Service) DeliverRecorded(ctx context.Context, event models.SecurityLogEvent, res *store.GovernanceAuditAppendResult) (*models.GovernanceChainEntry, error) {
+	if s == nil || s.logStore == nil || res == nil {
+		return nil, nil
 	}
 	if res.AlreadyDelivered || !res.LeaseAcquired {
 		return &res.Entry, nil
@@ -149,6 +140,29 @@ func (s *Service) Record(ctx context.Context, event models.SecurityLogEvent) (*m
 		s.onOutboxWake()
 	}
 	return &res.Entry, appendErr
+}
+
+func (s *Service) Record(ctx context.Context, event models.SecurityLogEvent) (*models.GovernanceChainEntry, error) {
+	if s == nil || s.logStore == nil {
+		return nil, nil
+	}
+	if s.store == nil {
+		event = NormalizeAndScrubEvent(event, s.now())
+		err := s.logStore.Append(ctx, event.WorkspaceID, []models.SecurityLogEvent{event})
+		return nil, err
+	}
+	normEvent, params, err := s.PrepareGovernanceAudit(event)
+	if err != nil {
+		return nil, err
+	}
+	params.Now = s.now()
+	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelRecord()
+	res, err := s.store.AppendGovernanceAudit(recordCtx, params)
+	if err != nil {
+		return nil, err
+	}
+	return s.DeliverRecorded(ctx, normEvent, res)
 }
 
 func (s *Service) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {

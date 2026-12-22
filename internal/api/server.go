@@ -484,7 +484,16 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	if s.store == nil || ctx.Err() != nil {
 		return 0
 	}
-	items, err := s.store.ClaimPendingDeliveries(ctx, time.Now().UTC(), s.outboxLeaseDuration, s.outboxMaxWorkers)
+	var (
+		items []models.DeliveryOutboxItem
+		err   error
+	)
+	now := time.Now().UTC()
+	if s.logStore != nil {
+		items, err = s.store.ClaimPendingDeliveries(ctx, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
+	} else {
+		items, err = s.store.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindAlert, models.DeliveryKindWakeup}, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("outbox: claim failed: %v", err)

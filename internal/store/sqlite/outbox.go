@@ -77,6 +77,10 @@ func readDeliveries(rows *sql.Rows) ([]models.DeliveryOutboxItem, error) {
 }
 
 func (s *SQLiteStore) ClaimPendingDeliveries(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error) {
+	return s.ClaimPendingDeliveriesByKinds(ctx, nil, now, leaseDuration, limit)
+}
+
+func (s *SQLiteStore) ClaimPendingDeliveriesByKinds(ctx context.Context, kinds []string, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error) {
 	if limit <= 0 {
 		limit = 16
 	}
@@ -86,9 +90,20 @@ func (s *SQLiteStore) ClaimPendingDeliveries(ctx context.Context, now time.Time,
 	}
 	defer tx.Rollback()
 	stamp := formatTime(now)
-	rows, err := tx.QueryContext(ctx, `SELECT `+deliveryColumns+` FROM delivery_outbox
- WHERE (status='pending' AND next_attempt_at<=?) OR (status='leased' AND (lease_until IS NULL OR lease_until<=?))
- ORDER BY next_attempt_at,created_at,id LIMIT ?`, stamp, stamp, min(limit, 100))
+	query := `SELECT ` + deliveryColumns + ` FROM delivery_outbox
+ WHERE ((status='pending' AND next_attempt_at<=?) OR (status='leased' AND (lease_until IS NULL OR lease_until<=?)))`
+	args := []any{stamp, stamp}
+	if len(kinds) > 0 {
+		placeholders := make([]string, len(kinds))
+		for i, kind := range kinds {
+			placeholders[i] = "?"
+			args = append(args, kind)
+		}
+		query += ` AND kind IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	query += ` ORDER BY next_attempt_at,created_at,id LIMIT ?`
+	args = append(args, min(limit, 100))
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

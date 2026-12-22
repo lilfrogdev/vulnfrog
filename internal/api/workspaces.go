@@ -2,14 +2,18 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -144,41 +148,124 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if err := s.store.DeleteWorkspace(ctx, target.ID); err != nil {
-		switch {
-		case errors.Is(err, store.ErrLastWorkspace):
-			writeError(w, http.StatusBadRequest, "cannot delete the last workspace")
-		case errors.Is(err, store.ErrNotFound):
-			writeError(w, http.StatusNotFound, "workspace not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "unable to delete workspace")
+	const maxAuditDestRetries = 16
+	excluded := map[string]struct{}{}
+	for attempt := 0; attempt < maxAuditDestRetries; attempt++ {
+		auditWS, globalFallback, err := s.resolveDeleteWorkspaceAuditTarget(ctx, p, target.ID, excluded)
+		if err != nil {
+			if errors.Is(err, store.ErrLastWorkspace) {
+				writeError(w, http.StatusBadRequest, "cannot delete the last workspace")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to resolve audit workspace")
+			return
 		}
+		resourceID := target.ID
+		if globalFallback {
+			resourceID = opaqueDeletedWorkspaceID(target.ID)
+		}
+		event := s.buildAuditEvent(auditWS, p, "workspace.delete", "workspace", resourceID, "success", "deleted workspace", globalFallback)
+		normEvent, auditParams, err := s.auditService().PrepareGovernanceAudit(event)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to delete workspace")
+			return
+		}
+		res, err := s.store.DeleteWorkspaceWithAudit(ctx, target.ID, auditParams)
+		if errors.Is(err, store.ErrAuditWorkspaceNotFound) {
+			excluded[auditWS] = struct{}{}
+			continue
+		}
+		if err != nil {
+			switch {
+			case errors.Is(err, store.ErrLastWorkspace):
+				writeError(w, http.StatusBadRequest, "cannot delete the last workspace")
+			case errors.Is(err, store.ErrNotFound):
+				writeError(w, http.StatusNotFound, "workspace not found")
+			default:
+				writeError(w, http.StatusInternalServerError, "unable to delete workspace")
+			}
+			return
+		}
+		if entry, deliverErr := s.auditService().DeliverRecorded(ctx, normEvent, res); deliverErr != nil {
+			eventID := normEvent.ID
+			if entry != nil {
+				eventID = entry.EventID
+			}
+			log.Printf("audit: immediate delivery failed for %s: %v", eventID, collectors.ScrubSecrets(deliverErr.Error()))
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	auditWS := p.WorkspaceID
-	if target.ID == auditWS {
-		auditWS = ""
-		if p.UserID != "" {
-			if memberships, err := s.store.ListUserWorkspaces(ctx, p.UserID); err == nil {
-				for _, m := range memberships {
-					if m.ID == target.ID {
-						continue
-					}
-					if m.ID == models.DefaultWorkspaceID {
-						auditWS = m.ID
-						break
-					}
-					if auditWS == "" {
-						auditWS = m.ID
-					}
-				}
+	log.Printf("audit: workspace.delete exhausted audit destinations for %s", target.ID)
+	writeError(w, http.StatusInternalServerError, "unable to delete workspace")
+}
+
+func opaqueDeletedWorkspaceID(workspaceID string) string {
+	sum := sha256.Sum256([]byte("workspace:" + workspaceID))
+	return "ws_sha256_" + hex.EncodeToString(sum[:16])
+}
+
+func (s *Server) resolveDeleteWorkspaceAuditTarget(ctx context.Context, p *auth.Principal, deletedWorkspaceID string, excluded map[string]struct{}) (string, bool, error) {
+	isExcluded := func(wsID string) bool {
+		if wsID == "" || wsID == deletedWorkspaceID {
+			return true
+		}
+		_, skip := excluded[wsID]
+		return skip
+	}
+	type candidate struct {
+		id        string
+		createdAt time.Time
+	}
+	selectBest := func(candidates []candidate) string {
+		best := ""
+		var bestAt time.Time
+		for _, c := range candidates {
+			if isExcluded(c.id) {
+				continue
+			}
+			if c.id == models.DefaultWorkspaceID {
+				return c.id
+			}
+			if best == "" || c.createdAt.Before(bestAt) || (c.createdAt.Equal(bestAt) && c.id < best) {
+				best, bestAt = c.id, c.createdAt
 			}
 		}
+		return best
 	}
-	if auditWS != "" {
-		s.recordAudit(ctx, auditWS, p, "workspace.delete", "workspace", target.ID, "success", "deleted workspace")
+
+	if p != nil && !isExcluded(p.WorkspaceID) {
+		if _, err := s.store.GetWorkspace(ctx, p.WorkspaceID); err == nil {
+			return p.WorkspaceID, false, nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return "", false, err
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if p != nil && p.UserID != "" {
+		memberships, err := s.store.ListUserWorkspaces(ctx, p.UserID)
+		if err != nil {
+			return "", false, err
+		}
+		candidates := make([]candidate, 0, len(memberships))
+		for _, m := range memberships {
+			candidates = append(candidates, candidate{id: m.ID, createdAt: m.CreatedAt})
+		}
+		if best := selectBest(candidates); best != "" {
+			return best, false, nil
+		}
+	}
+	workspaces, err := s.store.ListWorkspaces(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	candidates := make([]candidate, 0, len(workspaces))
+	for _, ws := range workspaces {
+		candidates = append(candidates, candidate{id: ws.ID, createdAt: ws.CreatedAt})
+	}
+	if best := selectBest(candidates); best != "" {
+		return best, true, nil
+	}
+	return "", false, store.ErrLastWorkspace
 }
 
 func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {

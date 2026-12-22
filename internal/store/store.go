@@ -18,6 +18,8 @@ var (
 	ErrLastOwner     = errors.New("cannot remove or demote the last workspace owner")
 	ErrLastWorkspace = errors.New("cannot delete the last remaining workspace")
 
+	ErrAuditWorkspaceNotFound = errors.New("audit workspace not found")
+
 	ErrForbidden              = errors.New("forbidden")
 	ErrWakeupDelegationDenied = errors.New("wakeup token delegation denied")
 
@@ -289,6 +291,7 @@ type Store interface {
 	ListWorkspaces(ctx context.Context) ([]models.Workspace, error)
 	GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error)
 	DeleteWorkspace(ctx context.Context, workspaceID string) error
+	DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, auditParams GovernanceAuditAppendParams) (*GovernanceAuditAppendResult, error)
 	CountWorkspaces(ctx context.Context) (int, error)
 
 	// Users (extended)
@@ -385,6 +388,7 @@ type Store interface {
 	// Delivery Outbox
 	EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error)
 	ClaimPendingDeliveries(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error)
+	ClaimPendingDeliveriesByKinds(ctx context.Context, kinds []string, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error)
 	MarkDeliverySucceeded(ctx context.Context, itemID string, deliveredAt time.Time) error
 	MarkDeliverySucceededFenced(ctx context.Context, itemID string, expectedAttempts int, deliveredAt time.Time) error
 	MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID string, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
