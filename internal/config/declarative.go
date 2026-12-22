@@ -465,6 +465,17 @@ func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeC
 			RepeatMode:      repeatMode,
 			Config:          maps.Clone(w.Config),
 		}
+		if includeMCPToken {
+			model.DelegatedByType = models.WakeupDelegatorDeclarative
+			model.DelegatedByUserID = ""
+			model.DelegatedByKeyID = ""
+			model.DelegatedPerms = models.ReadOnlyPermissions()
+		} else {
+			model.DelegatedByType = ""
+			model.DelegatedByUserID = ""
+			model.DelegatedByKeyID = ""
+			model.DelegatedPerms = nil
+		}
 		if err := validateDeclarativeWakeup(&model); err != nil {
 			return nil, err
 		}

@@ -215,6 +215,36 @@ func decodeEnvelope(t *testing.T, rec *httptest.ResponseRecorder) rpcEnvelope {
 func callTool(t *testing.T, s *Server, token, name string, args any) (map[string]any, string, bool) {
 	t.Helper()
 	rec := rpc(t, s, token, "tools/call", map[string]any{"name": name, "arguments": args})
+	return parseToolCall(t, rec, name)
+}
+
+func callToolWithSession(t *testing.T, s *Server, sessionToken, name string, args any) (map[string]any, string, bool) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	})
+	if err != nil {
+		t.Fatalf("marshal tools/call: %v", err)
+	}
+	rec := mcpRequestWithCookie(t, s, sessionToken, body)
+	return parseToolCall(t, rec, name)
+}
+
+func mcpRequestWithCookie(t *testing.T, s *Server, sessionToken string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req.Header.Set("Cookie", auth.SessionCookieName+"="+sessionToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func parseToolCall(t *testing.T, rec *httptest.ResponseRecorder, name string) (map[string]any, string, bool) {
+	t.Helper()
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tools/call %s status = %d, body %s", name, rec.Code, rec.Body.String())
 	}
@@ -2616,7 +2646,7 @@ func TestWakeupTools(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	ctx := context.Background()
-	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
 	reader := createKey(t, a, "wakeup-reader", models.PermAlertsRead)
 	ts, received := newWakeupTarget(t)
 
@@ -2730,7 +2760,7 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	host, _ := seedHost(t, st)
-	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
 	ts, received := newWakeupTarget(t)
 
 	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
@@ -2787,6 +2817,459 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	_, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "ws_other"})
 	if !isErr || text != "forbidden: unauthorized workspace" {
 		t.Errorf("wakeup token cross-workspace error = %q isError = %v", text, isErr)
+	}
+}
+
+func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
+	s, st, a := newTestServer(t)
+	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	ctx := context.Background()
+	ts, received := newWakeupTarget(t)
+	alertsWriter := createKey(t, a, "alerts-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	delegator := createKey(t, a, "wakeup-delegator", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
+
+	result, text, isErr := callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"name": "plain wakeup", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("alerts:write create plain wakeup error: %s", text)
+	}
+	plainID, _ := asMap(t, result["wakeup"])["id"].(string)
+	if plainID == "" {
+		t.Fatal("upsert_wakeup returned empty id")
+	}
+	if _, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"id": plainID, "name": "plain wakeup v2", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	}); isErr {
+		t.Fatalf("alerts:write update plain wakeup error: %s", text)
+	}
+	if _, text, isErr = callTool(t, s, alertsWriter, "test_wakeup", map[string]any{"id": plainID}); isErr {
+		t.Fatalf("alerts:write test plain wakeup error: %s", text)
+	}
+	<-received
+	if _, text, isErr = callTool(t, s, alertsWriter, "delete_wakeup", map[string]any{"id": plainID}); isErr {
+		t.Fatalf("alerts:write delete plain wakeup error: %s", text)
+	}
+
+	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write create include_mcp_token wakeup error = %q isError = %v", text, isErr)
+	}
+	if result, text, isErr = callTool(t, s, alertsWriter, "list_wakeups", map[string]any{}); isErr {
+		t.Fatalf("list_wakeups error: %s", text)
+	}
+	if list := asSlice(t, result["wakeups"]); len(list) != 0 {
+		t.Errorf("forbidden create persisted wakeups = %+v", list)
+	}
+
+	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
+		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("delegator create include_mcp_token wakeup error: %s", text)
+	}
+	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+	if wakeupID == "" {
+		t.Fatal("upsert_wakeup returned empty id")
+	}
+	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("get wakeup: %v", err)
+	}
+	if !stored.IncludeMCPToken || stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" {
+		t.Errorf("delegated wakeup provenance = %+v", stored)
+	}
+	result, text, isErr = callTool(t, s, delegator, "test_wakeup", map[string]any{"id": wakeupID})
+	if isErr {
+		t.Fatalf("delegator test_wakeup error: %s", text)
+	}
+	if token, _ := asMap(t, (<-received)["mcp"])["token"].(string); !strings.HasPrefix(token, "vfo_") {
+		t.Errorf("delegator test_wakeup token = %q, want vfo_ prefix", token)
+	}
+
+	result, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"name": "upgrade target", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("create upgrade target error: %s", text)
+	}
+	upgradeID, _ := asMap(t, result["wakeup"])["id"].(string)
+	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"id": upgradeID, "name": "upgrade target", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write enable include_mcp_token on update error = %q isError = %v", text, isErr)
+	}
+	if stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, upgradeID); err != nil {
+		t.Fatalf("get upgrade target: %v", err)
+	}
+	if stored.IncludeMCPToken {
+		t.Error("forbidden update persisted include_mcp_token")
+	}
+
+	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "hijacked", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write update delegated wakeup error = %q isError = %v", text, isErr)
+	}
+	if stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID); err != nil {
+		t.Fatalf("get delegated wakeup: %v", err)
+	}
+	if stored.Name != "token wakeup" {
+		t.Errorf("forbidden update changed wakeup name to %q", stored.Name)
+	}
+
+	_, text, isErr = callTool(t, s, alertsWriter, "test_wakeup", map[string]any{"id": wakeupID})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write test delegated wakeup error = %q isError = %v", text, isErr)
+	}
+	select {
+	case payload := <-received:
+		t.Fatalf("forbidden wakeup test delivered payload: %+v", payload)
+	default:
+	}
+}
+
+func TestWakeupToolsAlertsWriteOnlyAndProvenance(t *testing.T) {
+	s, st, a := newTestServer(t)
+	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	ctx := context.Background()
+	ts, received := newWakeupTarget(t)
+	writeOnly := createKey(t, a, "alerts-write-only", models.PermAlertsWrite)
+	delegator := createKey(t, a, "wakeup-delegator", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
+
+	result, text, isErr := callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"name": "plain wakeup", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("alerts:write-only create plain wakeup error: %s", text)
+	}
+	plainID, _ := asMap(t, result["wakeup"])["id"].(string)
+	if plainID == "" {
+		t.Fatal("upsert_wakeup returned empty id")
+	}
+	if _, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"id": plainID, "name": "plain wakeup v2", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	}); isErr {
+		t.Fatalf("alerts:write-only update plain wakeup error: %s", text)
+	}
+	if _, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": plainID}); isErr {
+		t.Fatalf("alerts:write-only test plain wakeup error: %s", text)
+	}
+	<-received
+	if _, text, isErr = callTool(t, s, writeOnly, "delete_wakeup", map[string]any{"id": plainID}); isErr {
+		t.Fatalf("alerts:write-only delete plain wakeup error: %s", text)
+	}
+
+	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only create include_mcp_token wakeup error = %q isError = %v", text, isErr)
+	}
+
+	result, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"name": "upgrade target", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("create upgrade target error: %s", text)
+	}
+	upgradeID, _ := asMap(t, result["wakeup"])["id"].(string)
+	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"id": upgradeID, "name": "upgrade target", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only enable include_mcp_token on update error = %q isError = %v", text, isErr)
+	}
+	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, upgradeID)
+	if err != nil {
+		t.Fatalf("get upgrade target: %v", err)
+	}
+	if stored.IncludeMCPToken {
+		t.Error("forbidden update persisted include_mcp_token")
+	}
+
+	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
+		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("delegator create include_mcp_token wakeup error: %s", text)
+	}
+	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+
+	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "hijacked", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only update token wakeup error = %q isError = %v", text, isErr)
+	}
+	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("get token wakeup: %v", err)
+	}
+	if stored.Name != "token wakeup" {
+		t.Errorf("forbidden update changed wakeup name to %q", stored.Name)
+	}
+	_, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": wakeupID})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only test token wakeup error = %q isError = %v", text, isErr)
+	}
+	select {
+	case payload := <-received:
+		t.Fatalf("forbidden wakeup test delivered payload: %+v", payload)
+	default:
+	}
+
+	declarativeID := "wkp_declarative"
+	if err := st.UpsertAgentWakeup(ctx, models.AgentWakeup{
+		ID: declarativeID, WorkspaceID: models.DefaultWorkspaceID, Name: "declarative wakeup",
+		TargetType: models.WakeupTargetAgentWebhook, Enabled: true,
+		Config: map[string]string{"url": ts.URL}, IncludeMCPToken: true,
+		DelegatedByType: models.WakeupDelegatorDeclarative,
+		DelegatedPerms:  models.ReadOnlyPermissions(),
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed declarative wakeup: %v", err)
+	}
+	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
+		"id": declarativeID, "name": "hijacked", "target_type": "agent_webhook",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only update declarative token wakeup error = %q isError = %v", text, isErr)
+	}
+	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeID)
+	if err != nil {
+		t.Fatalf("get declarative wakeup: %v", err)
+	}
+	if stored.Name != "declarative wakeup" {
+		t.Errorf("forbidden update changed declarative wakeup name to %q", stored.Name)
+	}
+	_, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": declarativeID})
+	if !isErr || !strings.Contains(text, "forbidden:") {
+		t.Errorf("alerts:write-only test declarative token wakeup error = %q isError = %v", text, isErr)
+	}
+	select {
+	case payload := <-received:
+		t.Fatalf("forbidden declarative wakeup test delivered payload: %+v", payload)
+	default:
+	}
+
+	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
+		"name": "spoof wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"delegated_by_type": "declarative", "delegated_perms": models.ReadOnlyPermissions(),
+		"delegated_by_user_id": "usr_spoof", "delegated_by_key_id": "key_spoof",
+		"config": map[string]string{"url": ts.URL},
+	})
+	if isErr {
+		t.Fatalf("create spoof wakeup error: %s", text)
+	}
+	spoofID, _ := asMap(t, result["wakeup"])["id"].(string)
+	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, spoofID)
+	if err != nil {
+		t.Fatalf("get spoof wakeup: %v", err)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" || stored.DelegatedByUserID != "" {
+		t.Errorf("spoofed provenance persisted = %+v", stored)
+	}
+
+	if _, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
+		"id": declarativeID, "name": "declarative wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		"config": map[string]string{"url": ts.URL},
+	}); isErr {
+		t.Fatalf("delegator update declarative wakeup error: %s", text)
+	}
+	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeID)
+	if err != nil {
+		t.Fatalf("get updated declarative wakeup: %v", err)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" {
+		t.Errorf("declarative wakeup edit provenance = %+v, want caller api key provenance", stored)
+	}
+}
+
+func TestMCPCookieCrossOriginRejected(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "crossorigin@example.com", "supersecret", models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	role, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("get owner role: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID, role.ID); err != nil {
+		t.Fatalf("upsert workspace member: %v", err)
+	}
+	sessionToken, err := a.CreateSessionToken(*user)
+	if err != nil {
+		t.Fatalf("create session token: %v", err)
+	}
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_wakeups","arguments":{}}}`)
+
+	crossOrigin := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		req.Header.Set("Cookie", auth.SessionCookieName+"="+sessionToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-site")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := crossOrigin(); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin cookie MCP status = %d, want %d, body %s", rec.Code, http.StatusForbidden, rec.Body.String())
+	}
+	if rec := mcpRequestWithCookie(t, s, sessionToken, body); rec.Code != http.StatusOK {
+		t.Fatalf("same-origin cookie MCP status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	apiKey := createKey(t, a, "same-site-bearer", auth.ScopeRead)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-site bearer MCP status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+}
+
+func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
+	scopes := append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)
+
+	t.Run("api key deleted", func(t *testing.T) {
+		s, st, a := newTestServer(t)
+		s.wakeups = wakeups.NewDispatcher(st, a, nil)
+		ctx := context.Background()
+		ts, received := newWakeupTarget(t)
+		delegator := createKey(t, a, "wakeup-delegator", scopes...)
+		other := createKey(t, a, "wakeup-other", scopes...)
+		key, err := st.GetAPIKeyByHash(ctx, a.HashToken(delegator))
+		if err != nil {
+			t.Fatalf("get delegator key: %v", err)
+		}
+		result, text, isErr := callTool(t, s, delegator, "upsert_wakeup", map[string]any{
+			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+			"config": map[string]string{"url": ts.URL},
+		})
+		if isErr {
+			t.Fatalf("create include_mcp_token wakeup error: %s", text)
+		}
+		wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+		if _, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID}); isErr {
+			t.Fatalf("test_wakeup before revocation error: %s", text)
+		}
+		<-received
+		if err := st.DeleteAPIKey(ctx, models.DefaultWorkspaceID, key.ID); err != nil {
+			t.Fatalf("delete delegator api key: %v", err)
+		}
+		_, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID})
+		if !isErr || !strings.Contains(text, "delegator api key not found") {
+			t.Errorf("test_wakeup after delegator key deletion = %q isError = %v", text, isErr)
+		}
+		select {
+		case payload := <-received:
+			t.Fatalf("wakeup delivered after delegator key deletion: %+v", payload)
+		default:
+		}
+	})
+
+	t.Run("workspace membership removed", func(t *testing.T) {
+		s, st, a := newTestServer(t)
+		s.wakeups = wakeups.NewDispatcher(st, a, nil)
+		ctx := context.Background()
+		ts, received := newWakeupTarget(t)
+		user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "delegator@example.com", "supersecret", models.SystemRoleAdmin)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+		role, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, models.SystemRoleAdmin)
+		if err != nil {
+			t.Fatalf("get admin role: %v", err)
+		}
+		if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID, role.ID); err != nil {
+			t.Fatalf("upsert workspace member: %v", err)
+		}
+		session, err := a.CreateSessionToken(*user)
+		if err != nil {
+			t.Fatalf("create session token: %v", err)
+		}
+		other := createKey(t, a, "wakeup-other", scopes...)
+		result, text, isErr := callToolWithSession(t, s, session, "upsert_wakeup", map[string]any{
+			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+			"config": map[string]string{"url": ts.URL},
+		})
+		if isErr {
+			t.Fatalf("create include_mcp_token wakeup error: %s", text)
+		}
+		wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+		if _, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID}); isErr {
+			t.Fatalf("test_wakeup before membership removal error: %s", text)
+		}
+		<-received
+		if err := st.DeleteWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID); err != nil {
+			t.Fatalf("delete workspace member: %v", err)
+		}
+		_, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID})
+		if !isErr || !strings.Contains(text, "delegator is not a workspace member") {
+			t.Errorf("test_wakeup after membership removal = %q isError = %v", text, isErr)
+		}
+		select {
+		case payload := <-received:
+			t.Fatalf("wakeup delivered after membership removal: %+v", payload)
+		default:
+		}
+	})
+}
+
+func TestMCPSessionRevocationAfterLogout(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "session@example.com", "supersecret", models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	role, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("get owner role: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID, role.ID); err != nil {
+		t.Fatalf("upsert workspace member: %v", err)
+	}
+	sessionToken, err := a.CreateSessionToken(*user)
+	if err != nil {
+		t.Fatalf("create session token: %v", err)
+	}
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_wakeups","arguments":{}}}`)
+	rec := mcpRequestWithCookie(t, s, sessionToken, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MCP with session cookie status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if err := a.RevokeSessionToken(ctx, sessionToken); err != nil {
+		t.Fatalf("revoke session token: %v", err)
+	}
+	replay := mcpRequestWithCookie(t, s, sessionToken, body)
+	if replay.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed revoked session cookie status = %d, want %d, body %s", replay.Code, http.StatusUnauthorized, replay.Body.String())
 	}
 }
 

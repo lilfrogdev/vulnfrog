@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -293,7 +294,7 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 	}
 	sessionUser := *user
 	sessionUser.WorkspaceID = sessionWS
-	token, err := a.CreateSessionToken(sessionUser)
+	token, err := a.createSessionTokenWithOptions(ctx, sessionUser, user.PasswordHash)
 	if err != nil {
 		return nil, "", err
 	}
@@ -395,7 +396,7 @@ func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspace
 	}
 
 	sessionUser := result.User
-	token, err := a.CreateSessionToken(sessionUser)
+	token, err := a.CreateSessionTokenContext(ctx, sessionUser)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -408,6 +409,7 @@ func (a *LocalAdminAuth) VerifyPasswordContext(ctx context.Context, hash, passwo
 }
 
 type sessionPayload struct {
+	SID   string `json:"sid"`
 	UID   string `json:"uid"`
 	WID   string `json:"wid"`
 	Email string `json:"email"`
@@ -416,12 +418,52 @@ type sessionPayload struct {
 }
 
 func (a *LocalAdminAuth) CreateSessionToken(user models.User) (string, error) {
+	return a.CreateSessionTokenContext(context.Background(), user)
+}
+
+func (a *LocalAdminAuth) CreateSessionTokenContext(ctx context.Context, user models.User) (string, error) {
+	return a.createSessionTokenWithOptions(ctx, user, "")
+}
+
+func (a *LocalAdminAuth) CreateSessionTokenWithPasswordHash(ctx context.Context, user models.User, expectedPasswordHash string) (string, error) {
+	return a.createSessionTokenWithOptions(ctx, user, expectedPasswordHash)
+}
+
+func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user models.User, expectedPasswordHash string) (string, error) {
+	if strings.TrimSpace(user.WorkspaceID) == "" {
+		return "", ErrInvalidWorkspace
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	sid := "ses_" + base64.RawURLEncoding.EncodeToString(buf)
+	now := a.now().UTC()
+	expiresAt := now.Add(sessionTTL)
+	sess := models.AuthSession{
+		ID:          sid,
+		UserID:      user.ID,
+		WorkspaceID: user.WorkspaceID,
+		CreatedAt:   now,
+		ExpiresAt:   expiresAt,
+	}
+	if expectedPasswordHash != "" {
+		if err := a.st.CreateAuthSessionIfPasswordHash(ctx, sess, expectedPasswordHash); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return "", ErrInvalidCreds
+			}
+			return "", err
+		}
+	} else if err := a.st.CreateAuthSession(ctx, sess); err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(sessionPayload{
+		SID:   sid,
 		UID:   user.ID,
 		WID:   user.WorkspaceID,
 		Email: user.Email,
 		Role:  user.Role,
-		Exp:   a.now().Add(sessionTTL).Unix(),
+		Exp:   expiresAt.Unix(),
 	})
 	if err != nil {
 		return "", err
@@ -429,7 +471,7 @@ func (a *LocalAdminAuth) CreateSessionToken(user models.User) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + a.sign(payload), nil
 }
 
-func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (*Principal, error) {
+func (a *LocalAdminAuth) parseSessionToken(token string) (*sessionPayload, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
 		return nil, ErrInvalidToken
@@ -448,10 +490,29 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 		return nil, ErrInvalidToken
 	}
 	var p sessionPayload
-	if err := json.Unmarshal(payload, &p); err != nil || p.UID == "" || p.WID == "" {
+	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil, ErrInvalidToken
 	}
-	if !a.now().Before(time.Unix(p.Exp, 0)) {
+	return &p, nil
+}
+
+func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (*Principal, error) {
+	p, err := a.parseSessionToken(token)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	if p.SID == "" || p.UID == "" || p.WID == "" {
+		return nil, ErrInvalidToken
+	}
+	now := a.now().UTC()
+	if !now.Before(time.Unix(p.Exp, 0)) {
+		return nil, ErrInvalidToken
+	}
+	sess, err := a.st.GetAuthSession(ctx, p.SID)
+	if err != nil || sess == nil {
+		return nil, ErrInvalidToken
+	}
+	if sess.UserID != p.UID || sess.WorkspaceID != p.WID || sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
 		return nil, ErrInvalidToken
 	}
 	user, err := a.st.GetUserByIDGlobal(ctx, p.UID)
@@ -480,6 +541,32 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 	principal.ExpiresAt = &exp
 	principal.IndexPermissions()
 	return principal, nil
+}
+
+func (a *LocalAdminAuth) RevokeSessionToken(ctx context.Context, token string) error {
+	p, err := a.parseSessionToken(token)
+	if err != nil || p.SID == "" {
+		return nil
+	}
+	return a.st.RevokeAuthSession(ctx, p.SID, a.now().UTC())
+}
+
+func (a *LocalAdminAuth) RevokeUserSessions(ctx context.Context, userID string) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	return a.st.RevokeUserAuthSessions(ctx, userID, a.now().UTC())
+}
+
+func (a *LocalAdminAuth) ChangeUserPassword(ctx context.Context, userID, newPassword string) error {
+	if len(newPassword) < 8 {
+		return ErrWeakPassword
+	}
+	hash, err := hashPasswordWithSlot(ctx, newPassword)
+	if err != nil {
+		return err
+	}
+	return a.st.UpdateUserPasswordHash(ctx, userID, hash, a.now().UTC())
 }
 
 func (a *LocalAdminAuth) resolveWorkspaceRole(ctx context.Context, workspaceID string, user *models.User) (string, []string, []string, error) {
@@ -692,11 +779,56 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 	return p, nil
 }
 
+func strictIntersectPermissions(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(b))
+	for _, p := range b {
+		allowed[p] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(a))
+	out := make([]string, 0, len(a))
+	for _, p := range a {
+		if _, ok := allowed[p]; !ok {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func permContains(list []string, perm string) bool {
+	for _, candidate := range list {
+		if candidate == perm {
+			return true
+		}
+	}
+	return false
+}
+
+func permCovers(list, required []string) bool {
+	for _, perm := range required {
+		if !permContains(list, perm) {
+			return false
+		}
+	}
+	return true
+}
+
 // MintWakeupMCPToken mints a short-lived, read-only service token pinned to one workspace.
-func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error) {
+func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
 		return "", time.Time{}, ErrInvalidWorkspace
+	}
+	if !wakeup.IncludeMCPToken || strings.TrimSpace(wakeup.ID) == "" || (wakeup.WorkspaceID != "" && wakeup.WorkspaceID != workspaceID) {
+		return "", time.Time{}, fmt.Errorf("%w: wakeup token delegation is not enabled for workspace", ErrWakeupDelegationDenied)
 	}
 	if ttl <= 0 {
 		ttl = DefaultWakeupTokenTTL
@@ -710,17 +842,23 @@ func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID str
 	}
 	now := a.now().UTC()
 	expiresAt := now.Add(ttl)
-	tok := models.OAuthToken{
-		ID:          id.New("otok"),
-		TokenHash:   hash,
-		ClientID:    WakeupOAuthClientID,
-		WorkspaceID: workspaceID,
-		Scope:       ScopeRead,
-		Permissions: models.ReadOnlyPermissions(),
-		ExpiresAt:   expiresAt,
-		CreatedAt:   now,
+	params := store.WakeupTokenMintParams{
+		WorkspaceID:       workspaceID,
+		WakeupID:          wakeup.ID,
+		ExpectedUpdatedAt: wakeup.UpdatedAt,
+		ExpectedURL:       strings.TrimSpace(wakeup.Config["url"]),
+		Token: models.OAuthToken{
+			ID:          id.New("otok"),
+			TokenHash:   hash,
+			ClientID:    WakeupOAuthClientID,
+			WorkspaceID: workspaceID,
+			Scope:       ScopeRead,
+			ExpiresAt:   expiresAt,
+			CreatedAt:   now,
+		},
+		NowFunc: a.now,
 	}
-	if err := a.st.CreateOAuthToken(ctx, tok); err != nil {
+	if err := a.st.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
 		return "", time.Time{}, err
 	}
 	return raw, expiresAt, nil

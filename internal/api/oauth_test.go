@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2850,4 +2852,563 @@ func TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable(t *testing.
 	}
 	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, accessToken, &hosts)
 	requireStatus(t, resp, http.StatusOK)
+}
+
+type oauthCapEnv struct {
+	*testEnv
+	dbPath string
+}
+
+func newOAuthCapEnv(t *testing.T, maxDynamicClients int) *oauthCapEnv {
+	t.Helper()
+	dbPath := t.TempDir() + "/vulnfrog.db"
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:                  st,
+		Auth:                   a,
+		Analyzer:               analyzer.New(nil),
+		Alerts:                 alerts.NewRouter(st, nil),
+		BaseURL:                "http://hub.test",
+		DisableRateLimit:       true,
+		AllowHTTPBootstrap:     true,
+		MaxDynamicOAuthClients: maxDynamicClients,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	return &oauthCapEnv{
+		testEnv: &testEnv{
+			t:      t,
+			server: ts,
+			client: &http.Client{Jar: jar},
+			store:  st,
+		},
+		dbPath: dbPath,
+	}
+}
+
+func (e *oauthCapEnv) countDynamicClients(t *testing.T) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&n); err != nil {
+		t.Fatalf("count dynamic clients: %v", err)
+	}
+	return n
+}
+
+func TestOAuthRegisterRejectsOversizedAndInvalidMetadata(t *testing.T) {
+	env := newTestEnv(t)
+	validURI := "https://app.example/cb"
+
+	t.Run("oversized body", func(t *testing.T) {
+		var out map[string]any
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   strings.Repeat("a", 17<<10),
+			"redirect_uris": []string{validURI},
+		}, "", &out)
+		requireStatus(t, resp, http.StatusRequestEntityTooLarge)
+		if out["error"] != "invalid_client_metadata" {
+			t.Fatalf("error = %v, want invalid_client_metadata", out["error"])
+		}
+	})
+
+	t.Run("oversized client_name", func(t *testing.T) {
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   strings.Repeat("a", 129),
+			"redirect_uris": []string{validURI},
+		}, "", nil)
+		requireStatus(t, resp, http.StatusBadRequest)
+	})
+
+	t.Run("redirect_uris bounds", func(t *testing.T) {
+		cases := []struct {
+			name string
+			uris []string
+		}{
+			{name: "empty", uris: []string{}},
+			{name: "too many", uris: func() []string {
+				out := make([]string, 11)
+				for i := range out {
+					out[i] = fmt.Sprintf("https://app.example/cb%d", i)
+				}
+				return out
+			}()},
+			{name: "too long", uris: []string{"https://app.example/" + strings.Repeat("a", 520)}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var out map[string]any
+				resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+					"client_name":   "Bad URI",
+					"redirect_uris": tc.uris,
+				}, "", &out)
+				requireStatus(t, resp, http.StatusBadRequest)
+				if out["error"] != "invalid_redirect_uri" {
+					t.Fatalf("error = %v, want invalid_redirect_uri", out["error"])
+				}
+			})
+		}
+	})
+
+	t.Run("duplicate redirect_uris deduplicated", func(t *testing.T) {
+		var out map[string]any
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   "Dup",
+			"redirect_uris": []string{validURI, validURI},
+		}, "", &out)
+		requireStatus(t, resp, http.StatusCreated)
+		redirects, ok := out["redirect_uris"].([]any)
+		if !ok || len(redirects) != 1 || redirects[0] != validURI {
+			t.Fatalf("redirect_uris = %#v, want deduplicated", out["redirect_uris"])
+		}
+	})
+
+	t.Run("invalid metadata fields", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload map[string]any
+		}{
+			{
+				name: "too many grant_types",
+				payload: map[string]any{
+					"client_name":   "Bad",
+					"redirect_uris": []string{validURI},
+					"grant_types":   []string{"authorization_code", "refresh_token", "refresh_token", "refresh_token", "refresh_token"},
+				},
+			},
+			{
+				name: "oversized scope",
+				payload: map[string]any{
+					"client_name":   "Bad",
+					"redirect_uris": []string{validURI},
+					"scope":         strings.Repeat("a", 513),
+				},
+			},
+			{
+				name: "invalid scope",
+				payload: map[string]any{
+					"client_name":   "Bad",
+					"redirect_uris": []string{validURI},
+					"scope":         "not-a-real-scope",
+				},
+			},
+			{
+				name: "invalid response_types",
+				payload: map[string]any{
+					"client_name":    "Bad",
+					"redirect_uris":  []string{validURI},
+					"response_types": []string{"token"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var out map[string]any
+				resp := env.request(http.MethodPost, "/oauth/register", tc.payload, "", &out)
+				requireStatus(t, resp, http.StatusBadRequest)
+				if out["error"] != "invalid_client_metadata" {
+					t.Fatalf("error = %v, want invalid_client_metadata", out["error"])
+				}
+			})
+		}
+	})
+}
+
+func TestOAuthRegisterDeviceOnlyClientAllowsNoRedirectURIs(t *testing.T) {
+	env := newTestEnv(t)
+
+	var out map[string]any
+	resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+		"client_name":   "Device Client",
+		"grant_types":   []string{"urn:ietf:params:oauth:grant-type:device_code"},
+		"redirect_uris": []string{},
+	}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	if out["client_id"] == nil || out["client_id"] == "" {
+		t.Fatalf("device-only registration missing client_id: %+v", out)
+	}
+
+	out = nil
+	resp = env.request(http.MethodPost, "/oauth/register", map[string]any{
+		"client_name":   "Auth Code Client",
+		"grant_types":   []string{"authorization_code"},
+		"redirect_uris": []string{},
+	}, "", &out)
+	requireStatus(t, resp, http.StatusBadRequest)
+	if out["error"] != "invalid_redirect_uri" {
+		t.Fatalf("auth code zero redirect error = %v, want invalid_redirect_uri", out["error"])
+	}
+}
+
+func TestOAuthRegisterDynamicClientCap(t *testing.T) {
+	env := newOAuthCapEnv(t, 2)
+	redirectURI := "https://app.example/cb"
+	first := oauthRegisterClient(t, env.testEnv, redirectURI)
+	second := oauthRegisterClient(t, env.testEnv, redirectURI)
+
+	var out map[string]any
+	resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+		"client_name":   "Overflow",
+		"redirect_uris": []string{redirectURI},
+	}, "", &out)
+	requireStatus(t, resp, http.StatusTooManyRequests)
+	if out["error"] != "temporarily_unavailable" {
+		t.Fatalf("error = %v, want temporarily_unavailable", out["error"])
+	}
+	if got := env.countDynamicClients(t); got != 2 {
+		t.Fatalf("dynamic clients = %d, want 2 (no row inserted on limit)", got)
+	}
+	for _, id := range []string{first["client_id"].(string), second["client_id"].(string)} {
+		if _, err := env.store.GetOAuthClient(context.Background(), id); err != nil {
+			t.Fatalf("existing client %s missing: %v", id, err)
+		}
+	}
+}
+
+func TestOAuthRegisterDynamicClientPrunesStale(t *testing.T) {
+	ctx := context.Background()
+	redirectURI := "https://app.example/cb"
+	now := time.Now().UTC()
+	stale := now.Add(-48 * time.Hour)
+
+	newEnv := func(t *testing.T) (*oauthCapEnv, string) {
+		env := newOAuthCapEnv(t, 2)
+		env.setupAdmin()
+		user, err := env.store.GetUserByEmailGlobal(ctx, "admin@example.com")
+		if err != nil {
+			t.Fatalf("get admin user: %v", err)
+		}
+		return env, user.ID
+	}
+	seedStale := func(t *testing.T, env *oauthCapEnv, id string) {
+		t.Helper()
+		if err := env.store.RegisterDynamicOAuthClient(ctx, models.OAuthClient{
+			ClientID:     id,
+			ClientName:   id,
+			RedirectURIs: []string{redirectURI},
+			GrantTypes:   []string{"authorization_code", "refresh_token"},
+			CreatedAt:    stale,
+		}, 0, now.Add(-24*time.Hour), stale); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+
+	t.Run("preserves stale client with active auth code", func(t *testing.T) {
+		env, userID := newEnv(t)
+		seedStale(t, env, "cli_stale_code")
+		seedStale(t, env, "cli_stale_unused")
+		if err := env.store.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+			CodeHash:      "code_hash_stale",
+			ClientID:      "cli_stale_code",
+			UserID:        userID,
+			WorkspaceID:   models.DefaultWorkspaceID,
+			RedirectURI:   redirectURI,
+			CodeChallenge: "challenge",
+			ExpiresAt:     now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create auth code: %v", err)
+		}
+		var out map[string]any
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   "Fresh",
+			"redirect_uris": []string{redirectURI},
+		}, "", &out)
+		requireStatus(t, resp, http.StatusCreated)
+		if _, err := env.store.GetOAuthClient(ctx, "cli_stale_code"); err != nil {
+			t.Fatalf("stale client with active auth code pruned: %v", err)
+		}
+		if _, err := env.store.GetOAuthClient(ctx, "cli_stale_unused"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("stale unused client not pruned: %v", err)
+		}
+	})
+
+	t.Run("preserves stale client with active token", func(t *testing.T) {
+		env, userID := newEnv(t)
+		seedStale(t, env, "cli_stale_token")
+		seedStale(t, env, "cli_stale_unused")
+		if err := env.store.CreateOAuthToken(ctx, models.OAuthToken{
+			TokenHash:   "token_hash_stale",
+			ClientID:    "cli_stale_token",
+			UserID:      userID,
+			WorkspaceID: models.DefaultWorkspaceID,
+			ExpiresAt:   now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create token: %v", err)
+		}
+		var out map[string]any
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   "Fresh",
+			"redirect_uris": []string{redirectURI},
+		}, "", &out)
+		requireStatus(t, resp, http.StatusCreated)
+		if _, err := env.store.GetOAuthClient(ctx, "cli_stale_token"); err != nil {
+			t.Fatalf("stale client with active token pruned: %v", err)
+		}
+		if _, err := env.store.GetOAuthClient(ctx, "cli_stale_unused"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("stale unused client not pruned: %v", err)
+		}
+	})
+
+	t.Run("429 when only stale clients are protected", func(t *testing.T) {
+		env, userID := newEnv(t)
+		seedStale(t, env, "cli_stale_code")
+		seedStale(t, env, "cli_stale_token")
+		if err := env.store.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+			CodeHash:      "code_hash_stale",
+			ClientID:      "cli_stale_code",
+			UserID:        userID,
+			WorkspaceID:   models.DefaultWorkspaceID,
+			RedirectURI:   redirectURI,
+			CodeChallenge: "challenge",
+			ExpiresAt:     now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create auth code: %v", err)
+		}
+		if err := env.store.CreateOAuthToken(ctx, models.OAuthToken{
+			TokenHash:   "token_hash_stale",
+			ClientID:    "cli_stale_token",
+			UserID:      userID,
+			WorkspaceID: models.DefaultWorkspaceID,
+			ExpiresAt:   now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create token: %v", err)
+		}
+		var out map[string]any
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name":   "Overflow",
+			"redirect_uris": []string{redirectURI},
+		}, "", &out)
+		requireStatus(t, resp, http.StatusTooManyRequests)
+		if out["error"] != "temporarily_unavailable" {
+			t.Fatalf("error = %v, want temporarily_unavailable", out["error"])
+		}
+		for _, id := range []string{"cli_stale_code", "cli_stale_token"} {
+			if _, err := env.store.GetOAuthClient(ctx, id); err != nil {
+				t.Fatalf("protected stale client %s pruned: %v", id, err)
+			}
+		}
+	})
+}
+
+func TestOAuthDeviceApproveReusesActiveSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	browser := oauthBrowser(t)
+	resp, _ := env.rawRequestWithClient(browser, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"email":    "admin@example.com",
+		"password": "supersecret",
+	}, "")
+	requireStatus(t, resp, http.StatusOK)
+	originalSID := ""
+	for _, c := range resp.Cookies() {
+		if c.Name == auth.SessionCookieName {
+			originalSID = c.Value
+		}
+	}
+	if originalSID == "" {
+		t.Fatalf("login response missing %s cookie", auth.SessionCookieName)
+	}
+
+	var device map[string]any
+	resp = env.request(http.MethodPost, "/oauth/device", map[string]any{
+		"client_id": "vulnfrog-cli",
+		"scope":     "read",
+	}, "", &device)
+	requireStatus(t, resp, http.StatusOK)
+	userCode := device["user_code"].(string)
+
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/device?user_code="+url.QueryEscape(userCode))
+	requireStatus(t, resp, http.StatusOK)
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", url.Values{
+		"csrf_token":   {oauthCSRF(t, body)},
+		"user_code":    {userCode},
+		"workspace_id": {""},
+		"decision":     {"approve"},
+	})
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, "Device approved") {
+		t.Fatalf("unexpected approval page: %s", body)
+	}
+
+	serverURL, err := url.Parse(env.server.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	afterSID := ""
+	for _, c := range browser.Jar.Cookies(serverURL) {
+		if c.Name == auth.SessionCookieName {
+			afterSID = c.Value
+		}
+	}
+	if afterSID != originalSID {
+		t.Fatalf("device approval replaced active session: got %q, want %q", afterSID, originalSID)
+	}
+
+	resp = env.wsRequest(browser, http.MethodPost, "/api/v1/auth/logout", nil, "", "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", originalSID, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+}
+
+func TestOAuthRegisterConcurrentClientCap(t *testing.T) {
+	env := newOAuthCapEnv(t, 5)
+	payload := []byte(`{"client_name":"Concurrent","redirect_uris":["https://app.example/cb"]}`)
+
+	const attempts = 20
+	start := make(chan struct{})
+	statuses := make(chan int, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := http.Post(env.server.URL+"/oauth/register", "application/json", bytes.NewReader(payload))
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(statuses)
+
+	created, limited := 0, 0
+	for status := range statuses {
+		switch status {
+		case http.StatusCreated:
+			created++
+		case http.StatusTooManyRequests:
+			limited++
+		default:
+			t.Errorf("concurrent registration status = %d, want 201 or 429", status)
+		}
+	}
+	if created != 5 || limited != attempts-5 {
+		t.Fatalf("created=%d limited=%d, want created=5 limited=%d", created, limited, attempts-5)
+	}
+	if got := env.countDynamicClients(t); got != 5 {
+		t.Fatalf("dynamic clients = %d, want 5", got)
+	}
+}
+
+type failingDeviceExchangeStore struct {
+	store.Store
+	failLookup   atomic.Bool
+	forceDupHash atomic.Bool
+	dupHash      string
+}
+
+func (f *failingDeviceExchangeStore) GetOAuthDeviceCodeByHash(ctx context.Context, hash string) (*models.OAuthDeviceCode, error) {
+	if f.failLookup.CompareAndSwap(true, false) {
+		return nil, errors.New("simulated lookup error")
+	}
+	return f.Store.GetOAuthDeviceCodeByHash(ctx, hash)
+}
+
+func (f *failingDeviceExchangeStore) ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHash string, now time.Time, tok models.OAuthToken) (*models.OAuthDeviceCode, error) {
+	if f.forceDupHash.CompareAndSwap(true, false) {
+		tok.TokenHash = f.dupHash
+	}
+	return f.Store.ExchangeOAuthDeviceCode(ctx, deviceCodeHash, now, tok)
+}
+
+func TestOAuthDeviceExchangeDBFailureReturns500AndAllowsRetry(t *testing.T) {
+	ctx := context.Background()
+	baseStore, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	wrapped := &failingDeviceExchangeStore{Store: baseStore, dupHash: "existing-device-tok-hash"}
+	a := auth.NewLocalAdminAuth(wrapped, "test-session-secret", false)
+	server := api.NewServer(api.Options{
+		Store:              wrapped,
+		Auth:               a,
+		Analyzer:           analyzer.New(nil),
+		Alerts:             alerts.NewRouter(wrapped, nil),
+		BaseURL:            "http://hub.test",
+		DisableRateLimit:   true,
+		AllowHTTPBootstrap: true,
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore}
+	env.setupAdmin()
+	user, err := baseStore.GetUserByEmailGlobal(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatalf("get admin: %v", err)
+	}
+
+	if err := baseStore.CreateOAuthToken(ctx, models.OAuthToken{
+		ID: "otok_dup_seed", TokenHash: wrapped.dupHash, ClientID: "vulnfrog-cli", UserID: user.ID,
+		WorkspaceID: models.DefaultWorkspaceID, Scope: "read", Permissions: models.ReadOnlyPermissions(),
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed token: %v", err)
+	}
+
+	var devResp map[string]any
+	resp := env.request(http.MethodPost, "/oauth/device", map[string]any{"scope": "read"}, "", &devResp)
+	requireStatus(t, resp, http.StatusOK)
+	deviceCode := devResp["device_code"].(string)
+	userCode := devResp["user_code"].(string)
+	if err := baseStore.ApproveOAuthDeviceCode(ctx, userCode, user.ID, models.DefaultWorkspaceID, models.ReadOnlyPermissions()); err != nil {
+		t.Fatalf("approve device code: %v", err)
+	}
+
+	exchange := func() (*http.Response, map[string]any) {
+		var out map[string]any
+		r := env.request(http.MethodPost, "/oauth/token", map[string]any{
+			"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+			"device_code": deviceCode,
+		}, "", &out)
+		return r, out
+	}
+
+	wrapped.failLookup.Store(true)
+	resp, out := exchange()
+	requireStatus(t, resp, http.StatusInternalServerError)
+	if out["error"] != "server_error" {
+		t.Fatalf("lookup failure error = %v, want server_error", out["error"])
+	}
+
+	wrapped.forceDupHash.Store(true)
+	resp, out = exchange()
+	requireStatus(t, resp, http.StatusInternalServerError)
+	if out["error"] != "server_error" {
+		t.Fatalf("token insert failure error = %v, want server_error", out["error"])
+	}
+
+	resp, out = exchange()
+	requireStatus(t, resp, http.StatusOK)
+	if out["access_token"] == nil || out["access_token"] == "" {
+		t.Fatalf("retry exchange missing access_token: %+v", out)
+	}
 }

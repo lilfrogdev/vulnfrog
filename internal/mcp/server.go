@@ -80,6 +80,7 @@ type Server struct {
 	streamHeartbeatMin     time.Duration
 	streamHeartbeatMax     time.Duration
 	streamWriteTimeout     time.Duration
+	crossOrigin            *http.CrossOriginProtection
 }
 
 type tool struct {
@@ -107,6 +108,7 @@ func NewServer(opts Options) *Server {
 		streamHeartbeatMin:     10 * time.Second,
 		streamHeartbeatMax:     45 * time.Second,
 		streamWriteTimeout:     5 * time.Second,
+		crossOrigin:            http.NewCrossOriginProtection(),
 	}
 	if s.triage == nil {
 		s.triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
@@ -206,6 +208,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if principal.Kind == auth.PrincipalUser &&
+		r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+		s.crossOrigin != nil && s.crossOrigin.Check(r) != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden cross-origin request"})
 		return
 	}
 
@@ -2823,8 +2831,10 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if args.MaxPerHour != nil {
 		w.MaxPerHour = *args.MaxPerHour
 	}
+	var existing *models.AgentWakeup
 	if w.ID != "" {
-		existing, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, w.ID)
+		var err error
+		existing, err = s.store.GetAgentWakeup(ctx, p.WorkspaceID, w.ID)
 		if err != nil {
 			return nil, notFoundError(err, "wakeup", w.ID)
 		}
@@ -2840,6 +2850,14 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if args.RepeatMode != nil {
 		w.RepeatMode = *args.RepeatMode
 	}
+	if (existing != nil && existing.IncludeMCPToken) || w.IncludeMCPToken {
+		if !auth.CanDelegateWakeupMCPToken(p) {
+			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+		}
+	}
+	if err := auth.ApplyWakeupDelegation(&w, p); err != nil {
+		return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+	}
 	defaultSeverity := models.SeverityHigh
 	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
 	if err == nil {
@@ -2850,7 +2868,10 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if err := wakeups.ValidateWakeupWithDefault(&w, defaultSeverity); err != nil {
 		return nil, err
 	}
-	if err := s.store.UpsertAgentWakeup(ctx, w); err != nil {
+	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, w, auth.CanDelegateWakeupMCPToken(p)); err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+		}
 		return nil, err
 	}
 	s.recordAudit(ctx, p, "wakeup.upsert", "wakeup", w.ID, "success", "upserted wakeup")
@@ -2888,6 +2909,10 @@ func (s *Server) testWakeup(ctx context.Context, p *auth.Principal, raw json.Raw
 	if err != nil {
 		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup not found")
 		return nil, notFoundError(err, "wakeup", args.ID)
+	}
+	if w.IncludeMCPToken && !auth.CanDelegateWakeupMCPToken(p) {
+		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "forbidden: missing read permissions for include_mcp_token wakeup")
+		return nil, errors.New("forbidden: testing an include_mcp_token wakeup requires alerts:write and all workspace read permissions")
 	}
 	if s.wakeups == nil {
 		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup dispatcher not configured")

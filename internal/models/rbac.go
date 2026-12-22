@@ -399,6 +399,7 @@ type OAuthClient struct {
 	GrantTypes              []string  `json:"grant_types"`
 	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method"`
 	CreatedAt               time.Time `json:"created_at"`
+	Dynamic                 bool      `json:"-"`
 }
 
 type OAuthAuthCode struct {

@@ -724,3 +724,264 @@ func TestPruneExpiredHostPairings(t *testing.T) {
 		t.Fatalf("expired approved pairing still present: %+v, %v", approved, err)
 	}
 }
+
+func TestMigrationV18WakeupDelegatorProvenanceAndLegacyUpgrade(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v18.db")
+
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		raw.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, m := range migrations {
+		if m.version >= 18 {
+			break
+		}
+		tx, err := raw.BeginTx(ctx, nil)
+		if err != nil {
+			raw.Close()
+			t.Fatalf("begin v%d: %v", m.version, err)
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				tx.Rollback()
+				raw.Close()
+				t.Fatalf("apply v%d statement: %v", m.version, err)
+			}
+		}
+		if m.postMigrate != nil {
+			if err := m.postMigrate(ctx, tx); err != nil {
+				tx.Rollback()
+				raw.Close()
+				t.Fatalf("v%d post-migrate: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(now)); err != nil {
+			tx.Rollback()
+			raw.Close()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			raw.Close()
+			t.Fatalf("commit v%d: %v", m.version, err)
+		}
+	}
+	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES(?, ?, ?)`, "ws_legacy", "Legacy", formatTime(now)); err != nil {
+		raw.Close()
+		t.Fatalf("insert legacy workspace: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, 1, ?, '[]', 30, 10, 0, 'cooldown', '{}', ?, ?)`,
+		"wkp_legacy", "ws_legacy", "Legacy", string(models.WakeupTargetOpenClaw), string(models.SeverityHigh), formatTime(now), formatTime(now)); err != nil {
+		raw.Close()
+		t.Fatalf("insert legacy wakeup: %v", err)
+	}
+	for _, clientID := range []string{"cli_dynamic", "cli_0123456789abcdef01234567", "cli_static", "CLI_STATIC", "cli_0123456789ABCDEF01234567"} {
+		if _, err := raw.Exec(`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at) VALUES(?, ?, '[]', '[]', 'none', ?)`, clientID, clientID, formatTime(now)); err != nil {
+			raw.Close()
+			t.Fatalf("insert legacy oauth client %s: %v", clientID, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open upgraded: %v", err)
+	}
+	defer s.Close()
+
+	legacy, err := s.GetAgentWakeup(ctx, "ws_legacy", "wkp_legacy")
+	if err != nil {
+		t.Fatalf("get legacy wakeup: %v", err)
+	}
+	if legacy.DelegatedByType != "" || len(legacy.DelegatedPerms) != 0 {
+		t.Fatalf("legacy provenance = %q/%v, want empty", legacy.DelegatedByType, legacy.DelegatedPerms)
+	}
+	for _, clientID := range []string{"cli_dynamic", "cli_static", "CLI_STATIC", "cli_0123456789ABCDEF01234567"} {
+		c, err := s.GetOAuthClient(ctx, clientID)
+		if err != nil || c.Dynamic {
+			t.Fatalf("legacy client %s dynamic = %+v, %v; want static", clientID, c, err)
+		}
+	}
+	legacyClient, err := s.GetOAuthClient(ctx, "cli_0123456789abcdef01234567")
+	if err != nil || !legacyClient.Dynamic {
+		t.Fatalf("legacy dynamic client = %+v, %v", legacyClient, err)
+	}
+
+	updated := *legacy
+	updated.DelegatedByUserID = "usr_1"
+	updated.DelegatedByType = models.WakeupDelegatorOAuth
+	updated.DelegatedByKeyID = "key_1"
+	updated.DelegatedPerms = []string{"hosts:read", "findings:read"}
+	if err := s.UpsertAgentWakeup(ctx, updated); err != nil {
+		t.Fatalf("upsert wakeup provenance: %v", err)
+	}
+	got, err := s.GetAgentWakeup(ctx, "ws_legacy", "wkp_legacy")
+	if err != nil {
+		t.Fatalf("get wakeup: %v", err)
+	}
+	if got.DelegatedByUserID != "usr_1" || got.DelegatedByType != models.WakeupDelegatorOAuth || got.DelegatedByKeyID != "key_1" || len(got.DelegatedPerms) != 2 || got.DelegatedPerms[1] != "findings:read" {
+		t.Fatalf("wakeup provenance not persisted: %+v", got)
+	}
+}
+
+func TestUpsertAgentWakeupIfAuthorizedProtectsTokenWakeup(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+
+	tokenWakeup := models.AgentWakeup{ID: "wkp_token", WorkspaceID: ws, Name: "Token", TargetType: models.WakeupTargetOpenClaw, IncludeMCPToken: true}
+	if err := s.UpsertAgentWakeup(ctx, tokenWakeup); err != nil {
+		t.Fatalf("create token wakeup: %v", err)
+	}
+	overwrite := tokenWakeup
+	overwrite.Name = "Hijacked"
+	overwrite.IncludeMCPToken = false
+	if err := s.UpsertAgentWakeupIfAuthorized(ctx, overwrite, false); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("overwrite token wakeup err = %v, want ErrForbidden", err)
+	}
+	got, err := s.GetAgentWakeup(ctx, ws, "wkp_token")
+	if err != nil || got.Name != "Token" || !got.IncludeMCPToken {
+		t.Fatalf("token wakeup changed: %+v, %v", got, err)
+	}
+
+	plain := models.AgentWakeup{ID: "wkp_plain", WorkspaceID: ws, Name: "Plain", TargetType: models.WakeupTargetOpenClaw}
+	if err := s.UpsertAgentWakeupIfAuthorized(ctx, plain, false); err != nil {
+		t.Fatalf("create plain wakeup: %v", err)
+	}
+	escalate := plain
+	escalate.IncludeMCPToken = true
+	if err := s.UpsertAgentWakeupIfAuthorized(ctx, escalate, false); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("escalate plain wakeup err = %v, want ErrForbidden", err)
+	}
+	plain.Name = "Renamed"
+	if err := s.UpsertAgentWakeupIfAuthorized(ctx, plain, false); err != nil {
+		t.Fatalf("update plain wakeup: %v", err)
+	}
+	cross := plain
+	cross.WorkspaceID = "ws_other"
+	if err := s.UpsertAgentWakeupIfAuthorized(ctx, cross, true); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-workspace upsert err = %v, want ErrConflict", err)
+	}
+}
+
+func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Second)
+
+	mustUser(t, s, ws, "usr_delegator", "delegator@example.com")
+	mustUser(t, s, ws, "usr_viewer", "viewer@example.com")
+	adminRole := mustRoleID(t, s, ws, models.SystemRoleAdmin)
+	viewerRole := mustRoleID(t, s, ws, models.SystemRoleViewer)
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_delegator", adminRole); err != nil {
+		t.Fatalf("add delegator member: %v", err)
+	}
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_viewer", viewerRole); err != nil {
+		t.Fatalf("add viewer member: %v", err)
+	}
+	if err := s.CreateAPIKey(ctx, models.APIKey{ID: "key_1", WorkspaceID: ws, Name: "Key", KeyHash: "key-hash", KeyPrefix: "vf_", Scopes: []string{"read", "write"}}); err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+
+	wakeup := models.AgentWakeup{
+		ID: "wkp_mint", WorkspaceID: ws, Name: "Mint", TargetType: models.WakeupTargetOpenClaw,
+		IncludeMCPToken: true, Config: map[string]string{"url": "https://hooks.example.com/a"},
+		DelegatedByType: models.WakeupDelegatorSession, DelegatedByUserID: "usr_delegator",
+		DelegatedPerms: models.ReadOnlyPermissions(),
+	}
+	if err := s.UpsertAgentWakeup(ctx, wakeup); err != nil {
+		t.Fatalf("create wakeup: %v", err)
+	}
+	stored, err := s.GetAgentWakeup(ctx, ws, "wkp_mint")
+	if err != nil {
+		t.Fatalf("get wakeup: %v", err)
+	}
+	token := func() models.OAuthToken {
+		return models.OAuthToken{ID: "otok_mint", TokenHash: "mint-hash", ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)}
+	}
+	params := store.WakeupTokenMintParams{
+		WorkspaceID: ws, WakeupID: "wkp_mint", ExpectedUpdatedAt: stored.UpdatedAt,
+		ExpectedURL: "https://hooks.example.com/a", Token: token(), Now: now,
+	}
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
+		t.Fatalf("mint token: %v", err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "mint-hash"); err != nil {
+		t.Fatalf("minted token missing: %v", err)
+	}
+
+	stale := params
+	stale.Token = token()
+	stale.Token.ID, stale.Token.TokenHash = "otok_stale", "stale-hash"
+	stale.ExpectedUpdatedAt = stored.UpdatedAt.Add(-time.Second)
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, stale); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("stale updated_at err = %v, want ErrWakeupDelegationDenied", err)
+	}
+	changedURL := params
+	changedURL.Token = token()
+	changedURL.Token.ID, changedURL.Token.TokenHash = "otok_url", "url-hash"
+	changedURL.ExpectedURL = "https://evil.example.com"
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, changedURL); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("changed url err = %v, want ErrWakeupDelegationDenied", err)
+	}
+
+	demoted := params
+	demoted.Token = token()
+	demoted.Token.ID, demoted.Token.TokenHash = "otok_demoted", "demoted-hash"
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_delegator", viewerRole); err != nil {
+		t.Fatalf("demote delegator: %v", err)
+	}
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, demoted); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("revoked delegator err = %v, want ErrWakeupDelegationDenied", err)
+	}
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_delegator", adminRole); err != nil {
+		t.Fatalf("restore delegator: %v", err)
+	}
+
+	apiKeyWakeup := wakeup
+	apiKeyWakeup.ID = "wkp_apikey"
+	apiKeyWakeup.DelegatedByType = models.WakeupDelegatorAPIKey
+	apiKeyWakeup.DelegatedByKeyID = "key_1"
+	if err := s.UpsertAgentWakeup(ctx, apiKeyWakeup); err != nil {
+		t.Fatalf("create api key wakeup: %v", err)
+	}
+	apiKeyStored, err := s.GetAgentWakeup(ctx, ws, "wkp_apikey")
+	if err != nil {
+		t.Fatalf("get api key wakeup: %v", err)
+	}
+	apiKeyParams := store.WakeupTokenMintParams{
+		WorkspaceID: ws, WakeupID: "wkp_apikey", ExpectedUpdatedAt: apiKeyStored.UpdatedAt,
+		ExpectedURL: "https://hooks.example.com/a", Token: token(), Now: now,
+	}
+	apiKeyParams.Token.ID, apiKeyParams.Token.TokenHash = "otok_key", "key-token-hash"
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, apiKeyParams); err != nil {
+		t.Fatalf("mint api key token: %v", err)
+	}
+	if err := s.DeleteAPIKey(ctx, ws, "key_1"); err != nil {
+		t.Fatalf("delete api key: %v", err)
+	}
+	apiKeyParams.Token.ID, apiKeyParams.Token.TokenHash = "otok_key2", "key-token-hash2"
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, apiKeyParams); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("deleted api key err = %v, want ErrWakeupDelegationDenied", err)
+	}
+
+	if err := s.DeleteAgentWakeup(ctx, ws, "wkp_mint"); err != nil {
+		t.Fatalf("delete wakeup: %v", err)
+	}
+	deleted := params
+	deleted.Token = token()
+	deleted.Token.ID, deleted.Token.TokenHash = "otok_deleted", "deleted-hash"
+	if err := s.MintWakeupOAuthTokenAtomic(ctx, deleted); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("deleted wakeup err = %v, want ErrWakeupDelegationDenied", err)
+	}
+}

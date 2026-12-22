@@ -1310,6 +1310,27 @@ type AgentWakeup struct {
 	Config          map[string]string `json:"config"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
+
+	DelegatedByUserID string   `json:"-"`
+	DelegatedByType   string   `json:"-"`
+	DelegatedByKeyID  string   `json:"-"`
+	DelegatedPerms    []string `json:"-"`
+}
+
+const (
+	WakeupDelegatorSession     = "session"
+	WakeupDelegatorAPIKey      = "api_key"
+	WakeupDelegatorOAuth       = "oauth"
+	WakeupDelegatorDeclarative = "declarative"
+)
+
+type AuthSession struct {
+	ID          string     `json:"id"`
+	UserID      string     `json:"user_id"`
+	WorkspaceID string     `json:"workspace_id,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
 }
 
 type WakeupEvent struct {

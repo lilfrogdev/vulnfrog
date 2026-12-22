@@ -207,6 +207,34 @@ func (s *SQLiteStore) MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, i
 	return status == models.DeliveryStatusDeadLetter, nil
 }
 
+func (s *SQLiteStore) MarkDeliveryDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, now time.Time) error {
+	if len(errMsg) > 1024 {
+		errMsg = errMsg[:1024]
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE delivery_outbox
+		 SET status='dead_letter', lease_until=NULL, last_error=?, updated_at=?
+		 WHERE id=? AND status='leased' AND (? <= 0 OR attempts=?)`,
+		errMsg, formatTime(now), itemID, expectedAttempts, expectedAttempts)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error) {
 	if limit <= 0 {
 		limit = 100

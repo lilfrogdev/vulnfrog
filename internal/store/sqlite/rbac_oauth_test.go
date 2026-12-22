@@ -1171,3 +1171,394 @@ func TestReconcileOIDCUser(t *testing.T) {
 		t.Fatalf("invalid role created an identity: %v", err)
 	}
 }
+
+func TestAuthSessionsLifecycleAndPasswordRevocation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustUser(t, s, ws, "usr_a", "a@example.com")
+	mustUser(t, s, ws, "usr_b", "b@example.com")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_1", UserID: "usr_a", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_2", UserID: "usr_a", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatalf("create session 2: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_other", UserID: "usr_b", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatalf("create other session: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "", UserID: "usr_a", ExpiresAt: now}); err == nil {
+		t.Fatal("empty session id accepted")
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_x", UserID: "", ExpiresAt: now}); err == nil {
+		t.Fatal("empty user id accepted")
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_y", UserID: "usr_a", WorkspaceID: "  ", ExpiresAt: now}); err == nil {
+		t.Fatal("empty workspace id accepted")
+	}
+
+	got, err := s.GetAuthSession(ctx, "ses_1")
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if got.UserID != "usr_a" || got.WorkspaceID != ws || got.RevokedAt != nil || !got.ExpiresAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("session = %+v", got)
+	}
+	if _, err := s.GetAuthSession(ctx, "ses_missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing session err = %v", err)
+	}
+
+	revokedAt := now.Add(time.Minute)
+	if err := s.RevokeAuthSession(ctx, "ses_1", revokedAt); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	if err := s.RevokeAuthSession(ctx, "ses_1", revokedAt.Add(time.Minute)); err != nil {
+		t.Fatalf("idempotent revoke: %v", err)
+	}
+	if err := s.RevokeAuthSession(ctx, "ses_missing", revokedAt); err != nil {
+		t.Fatalf("revoke missing: %v", err)
+	}
+	revoked, err := s.GetAuthSession(ctx, "ses_1")
+	if err != nil || revoked.RevokedAt == nil || !revoked.RevokedAt.Equal(revokedAt) {
+		t.Fatalf("revoked session = %+v, %v", revoked, err)
+	}
+
+	if err := s.UpdateUserPasswordHash(ctx, "usr_missing", "hash", now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing user password update err = %v", err)
+	}
+	if err := s.UpdateUserPasswordHash(ctx, "usr_a", "new-hash", now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("update password hash: %v", err)
+	}
+	user, err := s.GetUserByID(ctx, ws, "usr_a")
+	if err != nil || user.PasswordHash != "new-hash" {
+		t.Fatalf("user password hash = %+v, %v", user, err)
+	}
+	ses2, err := s.GetAuthSession(ctx, "ses_2")
+	if err != nil || ses2.RevokedAt == nil {
+		t.Fatalf("ses_2 not revoked: %+v, %v", ses2, err)
+	}
+	other, err := s.GetAuthSession(ctx, "ses_other")
+	if err != nil || other.RevokedAt != nil {
+		t.Fatalf("other user session revoked: %+v, %v", other, err)
+	}
+
+	if err := s.RevokeUserAuthSessions(ctx, "usr_b", now); err != nil {
+		t.Fatalf("revoke user sessions: %v", err)
+	}
+	other, _ = s.GetAuthSession(ctx, "ses_other")
+	if other.RevokedAt == nil {
+		t.Fatal("usr_b session not revoked")
+	}
+
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_expired", UserID: "usr_b", WorkspaceID: ws, ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatalf("create expired: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_old_revoked", UserID: "usr_b", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour), RevokedAt: ptrTime(now.Add(-25 * time.Hour))}); err != nil {
+		t.Fatalf("create old revoked: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_new_revoked", UserID: "usr_b", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour), RevokedAt: ptrTime(now.Add(-time.Hour))}); err != nil {
+		t.Fatalf("create new revoked: %v", err)
+	}
+	if err := s.CreateAuthSession(ctx, models.AuthSession{ID: "ses_active", UserID: "usr_b", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatalf("create active: %v", err)
+	}
+	if err := s.PruneAuthSessions(ctx, now); err != nil {
+		t.Fatalf("prune sessions: %v", err)
+	}
+	for _, id := range []string{"ses_expired", "ses_old_revoked"} {
+		if _, err := s.GetAuthSession(ctx, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s not pruned: %v", id, err)
+		}
+	}
+	for _, id := range []string{"ses_new_revoked", "ses_active"} {
+		if _, err := s.GetAuthSession(ctx, id); err != nil {
+			t.Fatalf("%s pruned unexpectedly: %v", id, err)
+		}
+	}
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestDynamicOAuthClientCapPruningAndPreservation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustUser(t, s, ws, "usr_oauth", "oauth@example.com")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	stale := now.Add(-48 * time.Hour)
+
+	if err := s.CreateOAuthClient(ctx, models.OAuthClient{ClientID: "static_client", ClientName: "Static", CreatedAt: stale}); err != nil {
+		t.Fatalf("create static client: %v", err)
+	}
+	recent := now.Add(-2 * time.Hour)
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_1", ClientName: "One"}, 2, now.Add(-24*time.Hour), recent); err != nil {
+		t.Fatalf("register cli_1: %v", err)
+	}
+	client, err := s.GetOAuthClient(ctx, "cli_1")
+	if err != nil || !client.Dynamic || client.TokenEndpointAuthMethod != "none" || !client.CreatedAt.Equal(recent) {
+		t.Fatalf("cli_1 = %+v, %v", client, err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_2", ClientName: "Two"}, 2, now.Add(-24*time.Hour), now); err != nil {
+		t.Fatalf("register cli_2: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_3", ClientName: "Three"}, 2, now.Add(-24*time.Hour), now); !errors.Is(err, store.ErrOAuthClientLimitReached) {
+		t.Fatalf("cap err = %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE oauth_clients SET created_at = ? WHERE client_id = ?`, formatTime(stale), "cli_1"); err != nil {
+		t.Fatalf("backdate cli_1: %v", err)
+	}
+
+	// Registering cli_4 prunes stale cli_1 atomically to free a slot.
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_4", ClientName: "Four"}, 2, now.Add(-24*time.Hour), now); err != nil {
+		t.Fatalf("register cli_4 after prune: %v", err)
+	}
+	if _, err := s.GetOAuthClient(ctx, "cli_1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale cli_1 not pruned: %v", err)
+	}
+
+	// Active auth code, pending device code, and active token keep clients alive.
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_code", ClientName: "Code"}, 0, now.Add(-24*time.Hour), stale); err != nil {
+		t.Fatalf("register cli_code: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_token", ClientName: "Token"}, 0, now.Add(-24*time.Hour), stale); err != nil {
+		t.Fatalf("register cli_token: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_device", ClientName: "Device"}, 0, now.Add(-24*time.Hour), stale); err != nil {
+		t.Fatalf("register cli_device: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_unused", ClientName: "Unused"}, 0, now.Add(-24*time.Hour), stale); err != nil {
+		t.Fatalf("register cli_unused: %v", err)
+	}
+	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
+		CodeHash: "code_hash", ClientID: "cli_code", UserID: "usr_oauth", WorkspaceID: ws,
+		RedirectURI: "http://localhost/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create auth code: %v", err)
+	}
+	if err := s.CreateOAuthToken(ctx, models.OAuthToken{
+		TokenHash: "token_hash", ClientID: "cli_token", UserID: "usr_oauth", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	if err := s.CreateOAuthDeviceCode(ctx, models.OAuthDeviceCode{
+		DeviceCodeHash: "device_hash", UserCode: "ABCD", ClientID: "cli_device", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create device code: %v", err)
+	}
+
+	if err := s.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
+		t.Fatalf("prune oauth artifacts: %v", err)
+	}
+	for _, id := range []string{"cli_code", "cli_token", "cli_device", "static_client"} {
+		if _, err := s.GetOAuthClient(ctx, id); err != nil {
+			t.Fatalf("%s pruned unexpectedly: %v", id, err)
+		}
+	}
+	if _, err := s.GetOAuthClient(ctx, "cli_unused"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cli_unused not pruned: %v", err)
+	}
+	if _, err := s.GetOAuthClient(ctx, "cli_2"); err != nil {
+		t.Fatalf("recent cli_2 pruned unexpectedly: %v", err)
+	}
+	static, err := s.GetOAuthClient(ctx, "static_client")
+	if err != nil || static.Dynamic {
+		t.Fatalf("static client = %+v, %v", static, err)
+	}
+
+	n, err := s.PruneStaleDynamicOAuthClients(ctx, now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatalf("prune stale dynamic: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("pruned %d active dynamic clients, want 0", n)
+	}
+}
+
+func TestCreateAuthSessionIfPasswordHashAndDeviceCodeExchange(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	if err := s.CreateUser(ctx, models.User{ID: "usr_pw", WorkspaceID: ws, Email: "pw@example.com", PasswordHash: "hash-v1", Role: "member"}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	session := models.AuthSession{ID: "ses_pw", UserID: "usr_pw", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}
+	if err := s.CreateAuthSessionIfPasswordHash(ctx, session, "wrong-hash"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("mismatched password hash err = %v, want ErrConflict", err)
+	}
+	if err := s.UpdateUserPasswordHash(ctx, "usr_pw", "hash-v2", now); err != nil {
+		t.Fatalf("rotate password hash: %v", err)
+	}
+	if err := s.CreateAuthSessionIfPasswordHash(ctx, session, "hash-v1"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale password hash err = %v, want ErrConflict", err)
+	}
+	if err := s.CreateAuthSessionIfPasswordHash(ctx, session, "hash-v2"); err != nil {
+		t.Fatalf("matching password hash: %v", err)
+	}
+	if _, err := s.GetAuthSession(ctx, "ses_pw"); err != nil {
+		t.Fatalf("get created session: %v", err)
+	}
+	if err := s.CreateAuthSessionIfPasswordHash(ctx, models.AuthSession{ID: "ses_bad", UserID: "usr_pw", WorkspaceID: " ", ExpiresAt: now}, "hash-v2"); err == nil {
+		t.Fatal("empty workspace id accepted")
+	}
+
+	dc := models.OAuthDeviceCode{DeviceCodeHash: "dc_hash", UserCode: "EXCH-0001", ClientID: "cli_x", Scope: "read", ExpiresAt: now.Add(time.Minute)}
+	if err := s.CreateOAuthDeviceCode(ctx, dc); err != nil {
+		t.Fatalf("create device code: %v", err)
+	}
+	tok := models.OAuthToken{ID: "otok_dc", TokenHash: "dc-access", ClientID: "cli_x", UserID: "usr_pw", WorkspaceID: ws, Scope: "read", Permissions: models.ReadOnlyPermissions(), ExpiresAt: now.Add(time.Hour)}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_hash", now, tok); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("pending device exchange err = %v, want ErrConflict", err)
+	}
+	if err := s.ApproveOAuthDeviceCode(ctx, "EXCH-0001", "usr_pw", ws, models.ReadOnlyPermissions()); err != nil {
+		t.Fatalf("approve device code: %v", err)
+	}
+	consumed, err := s.ExchangeOAuthDeviceCode(ctx, "dc_hash", now, tok)
+	if err != nil {
+		t.Fatalf("exchange approved device code: %v", err)
+	}
+	if consumed.Status != models.DeviceCodeStatusConsumed || consumed.UserID != "usr_pw" {
+		t.Fatalf("exchanged device code = %+v", consumed)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "dc-access"); err != nil {
+		t.Fatalf("token not inserted: %v", err)
+	}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_hash", now, tok); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("replayed device exchange err = %v, want ErrConflict", err)
+	}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_missing", now, tok); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing device exchange err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestExchangeOAuthDeviceCodeRejectsExpiredApprovedCode(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.CreateOAuthDeviceCode(ctx, models.OAuthDeviceCode{
+		DeviceCodeHash: "dc_expired", UserCode: "EXPD-0001", ClientID: "cli_x", Scope: "read", ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("create device code: %v", err)
+	}
+	if err := s.ApproveOAuthDeviceCode(ctx, "EXPD-0001", "usr_pw", models.DefaultWorkspaceID, models.ReadOnlyPermissions()); err != nil {
+		t.Fatalf("approve device code: %v", err)
+	}
+	tok := models.OAuthToken{ID: "otok_expired", TokenHash: "expired-access", ClientID: "cli_x", UserID: "usr_pw", WorkspaceID: models.DefaultWorkspaceID, Scope: "read", Permissions: models.ReadOnlyPermissions(), ExpiresAt: now.Add(time.Hour)}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_expired", now, tok); !errors.Is(err, store.ErrTokenExpired) {
+		t.Fatalf("expired device exchange err = %v, want ErrTokenExpired", err)
+	}
+	if _, err := s.GetOAuthTokenByAccessHash(ctx, "expired-access"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired device exchange inserted token: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDynamicOAuthClientApprovedDeviceCodeAndPruneCommitOnLimit(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	staleCutoff := now.Add(-24 * time.Hour)
+	stale := now.Add(-48 * time.Hour)
+
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_approved", ClientName: "Approved"}, 0, staleCutoff, stale); err != nil {
+		t.Fatalf("register cli_approved: %v", err)
+	}
+	if err := s.CreateOAuthDeviceCode(ctx, models.OAuthDeviceCode{
+		DeviceCodeHash: "approved_hash", UserCode: "APPR-0001", ClientID: "cli_approved", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create device code: %v", err)
+	}
+	if err := s.ApproveOAuthDeviceCode(ctx, "APPR-0001", "usr_x", models.DefaultWorkspaceID, models.ReadOnlyPermissions()); err != nil {
+		t.Fatalf("approve device code: %v", err)
+	}
+	if _, err := s.PruneStaleDynamicOAuthClients(ctx, staleCutoff, now); err != nil {
+		t.Fatalf("prune stale clients: %v", err)
+	}
+	if _, err := s.GetOAuthClient(ctx, "cli_approved"); err != nil {
+		t.Fatalf("approved device code client pruned: %v", err)
+	}
+
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_stale", ClientName: "Stale"}, 0, staleCutoff, stale); err != nil {
+		t.Fatalf("register cli_stale: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_fresh", ClientName: "Fresh"}, 0, staleCutoff, now); err != nil {
+		t.Fatalf("register cli_fresh: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE oauth_clients SET created_at = ? WHERE client_id = ?`, formatTime(now), "cli_approved"); err != nil {
+		t.Fatalf("freshen cli_approved: %v", err)
+	}
+	if err := s.RegisterDynamicOAuthClient(ctx, models.OAuthClient{ClientID: "cli_new", ClientName: "New"}, 2, staleCutoff, now); !errors.Is(err, store.ErrOAuthClientLimitReached) {
+		t.Fatalf("limit err = %v, want ErrOAuthClientLimitReached", err)
+	}
+	if _, err := s.GetOAuthClient(ctx, "cli_stale"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale client not committed as pruned: %v", err)
+	}
+	for _, id := range []string{"cli_approved", "cli_fresh", "cli_new"} {
+		_, err := s.GetOAuthClient(ctx, id)
+		if id == "cli_new" {
+			if !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("cli_new should not exist: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s missing: %v", id, err)
+		}
+	}
+}
+
+func TestExchangeOAuthDeviceCodeRollbackAndAuthCodePasswordGuard(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	mustUser(t, s, models.DefaultWorkspaceID, "usr_exch", "exch@example.com")
+	if err := s.UpdateUserPasswordHash(ctx, "usr_exch", "hash-v1", now); err != nil {
+		t.Fatalf("set password hash: %v", err)
+	}
+
+	if err := s.CreateOAuthAuthCodeIfPasswordHash(ctx, models.OAuthAuthCode{
+		CodeHash: "code_stale", ClientID: "cli_x", UserID: "usr_exch", WorkspaceID: models.DefaultWorkspaceID,
+		RedirectURI: "https://app.example/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Hour),
+	}, "hash-old"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale password auth code err = %v, want ErrConflict", err)
+	}
+	if err := s.CreateOAuthAuthCodeIfPasswordHash(ctx, models.OAuthAuthCode{
+		CodeHash: "code_ok", ClientID: "cli_x", UserID: "usr_exch", WorkspaceID: models.DefaultWorkspaceID,
+		RedirectURI: "https://app.example/cb", CodeChallenge: "challenge", ExpiresAt: now.Add(time.Hour),
+	}, "hash-v1"); err != nil {
+		t.Fatalf("valid password auth code err = %v", err)
+	}
+
+	if err := s.CreateOAuthToken(ctx, models.OAuthToken{
+		ID: "otok_existing", TokenHash: "dup-access", ClientID: "cli_x", UserID: "usr_exch",
+		WorkspaceID: models.DefaultWorkspaceID, Scope: "read", Permissions: models.ReadOnlyPermissions(), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed existing token: %v", err)
+	}
+	if err := s.CreateOAuthDeviceCode(ctx, models.OAuthDeviceCode{
+		DeviceCodeHash: "dc_rollback", UserCode: "ROLL-0001", ClientID: "cli_x", ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create device code: %v", err)
+	}
+	if err := s.ApproveOAuthDeviceCode(ctx, "ROLL-0001", "usr_exch", models.DefaultWorkspaceID, models.ReadOnlyPermissions()); err != nil {
+		t.Fatalf("approve device code: %v", err)
+	}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_rollback", now, models.OAuthToken{
+		ID: "otok_fail", TokenHash: "dup-access", ClientID: "cli_x", UserID: "usr_exch",
+		WorkspaceID: models.DefaultWorkspaceID, Scope: "read", Permissions: models.ReadOnlyPermissions(), ExpiresAt: now.Add(time.Hour),
+	}); err == nil {
+		t.Fatal("expected duplicate token hash insert to fail")
+	}
+	dc, err := s.GetOAuthDeviceCodeByHash(ctx, "dc_rollback")
+	if err != nil || dc.Status != models.DeviceCodeStatusApproved {
+		t.Fatalf("device code after rollback = %+v, err=%v, want approved", dc, err)
+	}
+	if _, err := s.ExchangeOAuthDeviceCode(ctx, "dc_rollback", now, models.OAuthToken{
+		ID: "otok_retry", TokenHash: "fresh-access", ClientID: "cli_x", UserID: "usr_exch",
+		WorkspaceID: models.DefaultWorkspaceID, Scope: "read", Permissions: models.ReadOnlyPermissions(), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("retry exchange after rollback failed: %v", err)
+	}
+}

@@ -6,17 +6,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
@@ -108,7 +113,7 @@ type fakeMinter struct {
 	calls int
 }
 
-func (m *fakeMinter) MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error) {
+func (m *fakeMinter) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
 	m.calls++
 	return m.token, fixedNow.Add(ttl), nil
 }
@@ -1330,6 +1335,295 @@ func TestDispatchScrubsOutboundSecretsPreservingMCPToken(t *testing.T) {
 	}
 	if !strings.Contains(events[0].Title, collectors.RedactedValue) {
 		t.Fatalf("wakeup event title not scrubbed: %q", events[0].Title)
+	}
+}
+
+type countingMinter struct {
+	*auth.LocalAdminAuth
+	attempts int
+	minted   int
+}
+
+func (m *countingMinter) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
+	m.attempts++
+	token, expiresAt, err := m.LocalAdminAuth.MintWakeupMCPToken(ctx, workspaceID, wakeup, ttl)
+	if err == nil && token != "" {
+		m.minted++
+	}
+	return token, expiresAt, err
+}
+
+func setupWakeupAuthEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteStore, string, *models.User) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "wakeups-auth.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := auth.NewLocalAdminAuth(st, "test-session-secret-16b", false)
+	const ws = "ws_deleg"
+	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Delegation"}); err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	if err := st.EnsureSystemRoles(ctx, ws); err != nil {
+		t.Fatalf("EnsureSystemRoles: %v", err)
+	}
+	user, err := a.CreateUserWithPassword(ctx, ws, "delegator@example.com", "supersecret", models.SystemRoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUserWithPassword: %v", err)
+	}
+	adminRole, err := st.GetWorkspaceRoleByName(ctx, ws, models.SystemRoleAdmin)
+	if err != nil {
+		t.Fatalf("GetWorkspaceRoleByName: %v", err)
+	}
+	if err := st.UpsertWorkspaceMember(ctx, ws, user.ID, adminRole.ID); err != nil {
+		t.Fatalf("UpsertWorkspaceMember: %v", err)
+	}
+	return a, st, ws, user
+}
+
+func delegatedWakeup(workspaceID, userID, rawURL string) models.AgentWakeup {
+	w := baseWakeup(models.WakeupTargetAgentWebhook, rawURL)
+	w.ID = "wk_deleg"
+	w.WorkspaceID = workspaceID
+	w.IncludeMCPToken = true
+	w.DelegatedByType = models.WakeupDelegatorSession
+	w.DelegatedByUserID = userID
+	w.DelegatedPerms = models.ReadOnlyPermissions()
+	return w
+}
+
+func TestDispatchDelegatedWakeupDeliversMintedToken(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	a, st, ws, user := setupWakeupAuthEnv(t)
+	w := delegatedWakeup(ws, user.ID, srv.URL)
+	if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+		t.Fatalf("UpsertAgentWakeup: %v", err)
+	}
+	minter := &countingMinter{LocalAdminAuth: a}
+	d := newTestDispatcher(st, minter, srv.Client())
+	events := d.DispatchFindings(ctx, ws, testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != statusSent {
+		t.Fatalf("events = %+v, want one sent delivery", events)
+	}
+	if minter.minted != 1 {
+		t.Fatalf("minted tokens = %d, want 1", minter.minted)
+	}
+	req := requireCaptured(t, requests)
+	var payload incidentPayload
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if !strings.HasPrefix(payload.MCP.Token, "vfo_") || payload.MCP.TokenExpiresAt == "" {
+		t.Fatalf("mcp payload = %+v", payload.MCP)
+	}
+	if !strings.Contains(payload.Prompt, payload.MCP.Token) {
+		t.Fatalf("prompt missing minted token: %q", payload.Prompt)
+	}
+	p, err := a.VerifyOAuthToken(ctx, payload.MCP.Token)
+	if err != nil {
+		t.Fatalf("VerifyOAuthToken: %v", err)
+	}
+	if p.WorkspaceID != ws || !slices.Equal(p.Permissions, models.ReadOnlyPermissions()) {
+		t.Fatalf("unexpected token principal: workspace=%q perms=%v", p.WorkspaceID, p.Permissions)
+	}
+}
+
+func TestDelegatedWakeupFailsClosedAfterRevocation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, st *sqlite.SQLiteStore, ws, userID string)
+	}{
+		{
+			name: "membership removed",
+			mutate: func(t *testing.T, st *sqlite.SQLiteStore, ws, userID string) {
+				if err := st.DeleteWorkspaceMember(context.Background(), ws, userID); err != nil {
+					t.Fatalf("DeleteWorkspaceMember: %v", err)
+				}
+			},
+		},
+		{
+			name: "role downgraded",
+			mutate: func(t *testing.T, st *sqlite.SQLiteStore, ws, userID string) {
+				viewer, err := st.GetWorkspaceRoleByName(context.Background(), ws, models.SystemRoleViewer)
+				if err != nil {
+					t.Fatalf("GetWorkspaceRoleByName viewer: %v", err)
+				}
+				if err := st.UpsertWorkspaceMember(context.Background(), ws, userID, viewer.ID); err != nil {
+					t.Fatalf("UpsertWorkspaceMember viewer: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+			a, st, ws, user := setupWakeupAuthEnv(t)
+			w := delegatedWakeup(ws, user.ID, srv.URL)
+			if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+				t.Fatalf("UpsertAgentWakeup: %v", err)
+			}
+			tc.mutate(t, st, ws, user.ID)
+			minter := &countingMinter{LocalAdminAuth: a}
+			d := newTestDispatcher(st, minter, srv.Client())
+
+			events := d.DispatchFindings(ctx, ws, testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+			if len(events) != 1 || events[0].Status != statusFailed {
+				t.Fatalf("events = %+v, want one failed delivery", events)
+			}
+			assertNoRequest(t, requests)
+			if minter.minted != 0 {
+				t.Fatalf("minted tokens = %d, want 0", minter.minted)
+			}
+			outbox, err := st.ClaimPendingDeliveries(ctx, fixedNow.Add(time.Hour), time.Minute, 10)
+			if err != nil {
+				t.Fatalf("ClaimPendingDeliveries: %v", err)
+			}
+			if len(outbox) != 0 {
+				t.Fatalf("outbox len = %d, want 0 for delegation denial", len(outbox))
+			}
+
+			ev, err := d.TestWakeup(ctx, ws, w, "https://vulnfrog.example")
+			if !errors.Is(err, auth.ErrWakeupDelegationDenied) {
+				t.Fatalf("TestWakeup error = %v, want ErrWakeupDelegationDenied", err)
+			}
+			if ev == nil || ev.Status != statusFailed {
+				t.Fatalf("TestWakeup event = %+v, want failed", ev)
+			}
+			assertNoRequest(t, requests)
+			if minter.minted != 0 {
+				t.Fatalf("minted tokens after TestWakeup = %d, want 0", minter.minted)
+			}
+		})
+	}
+}
+
+type mutateOnListStore struct {
+	*sqlite.SQLiteStore
+	mutate func(context.Context, models.AgentWakeup) error
+	done   bool
+}
+
+func (s *mutateOnListStore) ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error) {
+	list, err := s.SQLiteStore.ListAgentWakeups(ctx, workspaceID)
+	if err != nil || s.done || len(list) == 0 {
+		return list, err
+	}
+	s.done = true
+	if err := s.mutate(ctx, list[0]); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func TestOutboxRetryFailsClosedAfterDelegatorRevocation(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
+	a, st, ws, user := setupWakeupAuthEnv(t)
+	w := delegatedWakeup(ws, user.ID, srv.URL)
+	if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+		t.Fatalf("UpsertAgentWakeup: %v", err)
+	}
+	minter := &countingMinter{LocalAdminAuth: a}
+	d := newTestDispatcher(st, minter, srv.Client())
+	events := d.DispatchFindings(ctx, ws, testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != statusFailed {
+		t.Fatalf("dispatch events = %+v, want one failed delivery", events)
+	}
+	requireCaptured(t, requests)
+	if minter.minted != 1 {
+		t.Fatalf("initial minted tokens = %d, want 1", minter.minted)
+	}
+
+	if err := st.DeleteWorkspaceMember(ctx, ws, user.ID); err != nil {
+		t.Fatalf("DeleteWorkspaceMember: %v", err)
+	}
+	minter.minted = 0
+	outbox, err := st.ClaimPendingDeliveries(ctx, fixedNow.Add(time.Hour), time.Minute, 10)
+	if err != nil {
+		t.Fatalf("ClaimPendingDeliveries: %v", err)
+	}
+	if len(outbox) != 1 {
+		t.Fatalf("outbox len = %d, want 1", len(outbox))
+	}
+	err = d.DeliverOutboxItem(ctx, outbox[0])
+	if !errors.Is(err, auth.ErrWakeupDelegationDenied) {
+		t.Fatalf("DeliverOutboxItem error = %v, want ErrWakeupDelegationDenied", err)
+	}
+	assertNoRequest(t, requests)
+	if minter.minted != 0 {
+		t.Fatalf("post-revocation minted tokens = %d, want 0", minter.minted)
+	}
+	stored, err := st.ListWakeupEvents(ctx, ws, 10)
+	if err != nil {
+		t.Fatalf("ListWakeupEvents: %v", err)
+	}
+	if len(stored) != 2 {
+		t.Fatalf("wakeup events = %d, want 2", len(stored))
+	}
+	for _, ev := range stored {
+		if ev.Status != statusFailed {
+			t.Fatalf("wakeup event status = %q, want failed", ev.Status)
+		}
+	}
+}
+
+func TestWakeupMidBatchMutationFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*models.AgentWakeup, string)
+	}{
+		{
+			name: "url changed",
+			mutate: func(w *models.AgentWakeup, newURL string) {
+				w.Config = map[string]string{"url": newURL}
+			},
+		},
+		{
+			name: "include token disabled",
+			mutate: func(w *models.AgentWakeup, _ string) {
+				w.IncludeMCPToken = false
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			staleSrv, staleRequests := newCaptureServer(t, http.StatusOK, `{}`)
+			movedSrv, movedRequests := newCaptureServer(t, http.StatusOK, `{}`)
+			a, st, ws, user := setupWakeupAuthEnv(t)
+			w := delegatedWakeup(ws, user.ID, staleSrv.URL)
+			if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+				t.Fatalf("UpsertAgentWakeup: %v", err)
+			}
+			wrapper := &mutateOnListStore{
+				SQLiteStore: st,
+				mutate: func(ctx context.Context, wsWakeup models.AgentWakeup) error {
+					updated := wsWakeup
+					tc.mutate(&updated, movedSrv.URL)
+					return st.UpsertAgentWakeup(ctx, updated)
+				},
+			}
+			minter := &countingMinter{LocalAdminAuth: a}
+			d := newTestDispatcher(wrapper, minter, staleSrv.Client())
+			events := d.DispatchFindings(ctx, ws, testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+			if len(events) != 1 || events[0].Status != statusFailed {
+				t.Fatalf("events = %+v, want one failed delivery", events)
+			}
+			if minter.attempts != 1 || minter.minted != 0 {
+				t.Fatalf("mint attempts=%d minted=%d, want attempts=1 minted=0", minter.attempts, minter.minted)
+			}
+			assertNoRequest(t, staleRequests)
+			assertNoRequest(t, movedRequests)
+			outbox, err := st.ClaimPendingDeliveries(ctx, fixedNow.Add(time.Hour), time.Minute, 10)
+			if err != nil {
+				t.Fatalf("ClaimPendingDeliveries: %v", err)
+			}
+			if len(outbox) != 0 {
+				t.Fatalf("outbox len = %d, want 0 for delegation denial", len(outbox))
+			}
+		})
 	}
 }
 

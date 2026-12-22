@@ -230,7 +230,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auth.SetSessionCookie(w, sessionToken)
+	if err := s.commitSessionCookie(w, r, sessionToken); err != nil {
+		s.renderOAuthMessage(w, http.StatusInternalServerError, "SSO error", "Sign-in failed", "Unable to complete sign in. Try again.", "")
+		return
+	}
 	s.recordOIDCAudit(r, workspaceID, "auth.sso.login", "success", user.Email, user.ID, role, claims.Issuer, claims.Subject, "", provisioned)
 
 	returnTo, ok := validateOIDCReturnTo(tx.ReturnTo)

@@ -210,6 +210,13 @@ declarative:
 	if want := []string{models.WakeupEventRuntimeDetection}; !slices.Equal(openClaw.Events, want) {
 		t.Errorf("OpenClaw events = %v, want %v", openClaw.Events, want)
 	}
+	if openClaw.DelegatedByType != models.WakeupDelegatorDeclarative ||
+		openClaw.DelegatedByUserID != "" ||
+		openClaw.DelegatedByKeyID != "" ||
+		!slices.Equal(openClaw.DelegatedPerms, models.ReadOnlyPermissions()) {
+		t.Errorf("unexpected OpenClaw delegation: type=%q user=%q key=%q perms=%v",
+			openClaw.DelegatedByType, openClaw.DelegatedByUserID, openClaw.DelegatedByKeyID, openClaw.DelegatedPerms)
+	}
 
 	hermes := findWakeupByName(wakeupList, "Hermes")
 	if hermes == nil {
@@ -220,6 +227,9 @@ declarative:
 	}
 	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
 		t.Errorf("Hermes secret = %q, want expanded secret", got)
+	}
+	if hermes.DelegatedByType != "" || len(hermes.DelegatedPerms) != 0 {
+		t.Errorf("Hermes delegation = type=%q perms=%v, want empty", hermes.DelegatedByType, hermes.DelegatedPerms)
 	}
 
 	firstRoleID := role.ID

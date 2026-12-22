@@ -18,14 +18,28 @@ var (
 	ErrLastOwner     = errors.New("cannot remove or demote the last workspace owner")
 	ErrLastWorkspace = errors.New("cannot delete the last remaining workspace")
 
-	ErrAlreadyInitialized     = errors.New("already initialized")
-	ErrOIDCUserNotProvisioned = errors.New("oidc user not provisioned")
-	ErrOIDCIdentityConflict   = errors.New("oidc identity conflict")
-	ErrStaleRevision          = errors.New("stale host revision")
-	ErrQueueFull              = errors.New("analysis queue full")
-	ErrTokenExpired           = errors.New("token expired")
-	ErrTokenAlreadyRevoked    = errors.New("token already revoked")
+	ErrForbidden              = errors.New("forbidden")
+	ErrWakeupDelegationDenied = errors.New("wakeup token delegation denied")
+
+	ErrAlreadyInitialized      = errors.New("already initialized")
+	ErrOIDCUserNotProvisioned  = errors.New("oidc user not provisioned")
+	ErrOIDCIdentityConflict    = errors.New("oidc identity conflict")
+	ErrStaleRevision           = errors.New("stale host revision")
+	ErrQueueFull               = errors.New("analysis queue full")
+	ErrTokenExpired            = errors.New("token expired")
+	ErrTokenAlreadyRevoked     = errors.New("token already revoked")
+	ErrOAuthClientLimitReached = errors.New("dynamic oauth client limit reached")
 )
+
+type WakeupTokenMintParams struct {
+	WorkspaceID       string
+	WakeupID          string
+	ExpectedUpdatedAt time.Time
+	ExpectedURL       string
+	Token             models.OAuthToken
+	Now               time.Time
+	NowFunc           func() time.Time
+}
 
 // OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
 type OIDCReconcileParams struct {
@@ -168,6 +182,7 @@ type Store interface {
 	CreateUser(ctx context.Context, user models.User) error
 	GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error)
 	GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error)
+	UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, now time.Time) error
 
 	// Initial admin bootstrap & OIDC reconciliation
 	BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error
@@ -179,6 +194,14 @@ type Store interface {
 	GetAPIKeyByHash(ctx context.Context, keyHash string) (*models.APIKey, error)
 	TouchAPIKey(ctx context.Context, workspaceID, keyID string, usedAt time.Time) error
 	DeleteAPIKey(ctx context.Context, workspaceID, keyID string) error
+
+	// Auth Sessions
+	CreateAuthSession(ctx context.Context, session models.AuthSession) error
+	CreateAuthSessionIfPasswordHash(ctx context.Context, session models.AuthSession, expectedPasswordHash string) error
+	GetAuthSession(ctx context.Context, sessionID string) (*models.AuthSession, error)
+	RevokeAuthSession(ctx context.Context, sessionID string, revokedAt time.Time) error
+	RevokeUserAuthSessions(ctx context.Context, userID string, revokedAt time.Time) error
+	PruneAuthSessions(ctx context.Context, now time.Time) error
 
 	// Enrollment Tokens
 	CreateEnrollmentToken(ctx context.Context, token models.EnrollmentToken) error
@@ -304,8 +327,11 @@ type Store interface {
 	// OAuth 2.1 & Device Flow
 	CreateOAuthClient(ctx context.Context, client models.OAuthClient) error
 	GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error)
+	RegisterDynamicOAuthClient(ctx context.Context, client models.OAuthClient, maxClients int, staleCutoff time.Time, now time.Time) error
+	PruneStaleDynamicOAuthClients(ctx context.Context, staleCutoff time.Time, now time.Time) (int64, error)
 
 	CreateOAuthAuthCode(ctx context.Context, code models.OAuthAuthCode) error
+	CreateOAuthAuthCodeIfPasswordHash(ctx context.Context, code models.OAuthAuthCode, expectedPasswordHash string) error
 	GetOAuthAuthCode(ctx context.Context, codeHash string) (*models.OAuthAuthCode, error)
 	ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error)
 	ExchangeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error
@@ -316,6 +342,7 @@ type Store interface {
 	ApproveOAuthDeviceCode(ctx context.Context, userCode, userID, workspaceID string, perms []string) error
 	DenyOAuthDeviceCode(ctx context.Context, userCode string) error
 	ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error)
+	ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHash string, now time.Time, tok models.OAuthToken) (*models.OAuthDeviceCode, error)
 
 	CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error
 	RotateOAuthRefreshToken(ctx context.Context, oldTokenID string, newTok models.OAuthToken, now time.Time) error
@@ -345,6 +372,8 @@ type Store interface {
 
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
+	UpsertAgentWakeupIfAuthorized(ctx context.Context, wakeup models.AgentWakeup, allowTokenWakeup bool) error
+	MintWakeupOAuthTokenAtomic(ctx context.Context, params WakeupTokenMintParams) error
 	GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error)
 	ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error)
 	DeleteAgentWakeup(ctx context.Context, workspaceID, wakeupID string) error
@@ -360,6 +389,7 @@ type Store interface {
 	MarkDeliverySucceededFenced(ctx context.Context, itemID string, expectedAttempts int, deliveredAt time.Time) error
 	MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID string, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
 	MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
+	MarkDeliveryDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, now time.Time) error
 	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)
 	DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error)
 	PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error)

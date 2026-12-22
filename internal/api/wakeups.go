@@ -86,9 +86,11 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 	}
 
 	created := true
+	var existing *models.AgentWakeup
 	if wakeup.ID != "" {
-		existing, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, wakeup.ID)
+		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, wakeup.ID)
 		if err == nil {
+			existing = loaded
 			created = false
 			wakeup.CreatedAt = existing.CreatedAt
 			wakeup.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
@@ -103,12 +105,26 @@ func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *a
 	if wakeup.ID == "" {
 		wakeup.ID = id.New("wkp")
 	}
+	if (existing != nil && existing.IncludeMCPToken) || wakeup.IncludeMCPToken {
+		if !auth.CanDelegateWakeupMCPToken(p) {
+			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+			return
+		}
+	}
+	if err := auth.ApplyWakeupDelegation(&wakeup, p); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+		return
+	}
 
 	if err := wakeups.ValidateWakeupWithDefault(&wakeup, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpsertAgentWakeup(ctx, wakeup); err != nil {
+	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, wakeup, auth.CanDelegateWakeupMCPToken(p)); err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+			return
+		}
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "wakeup id belongs to another workspace")
 			return
@@ -175,12 +191,30 @@ func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *a
 		updated.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
 	}
 	updated.UpdatedAt = time.Now().UTC()
+	if existing.IncludeMCPToken || updated.IncludeMCPToken {
+		if !auth.CanDelegateWakeupMCPToken(p) {
+			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+			return
+		}
+	}
+	if err := auth.ApplyWakeupDelegation(&updated, p); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+		return
+	}
 
 	if err := wakeups.ValidateWakeupWithDefault(&updated, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpsertAgentWakeup(ctx, updated); err != nil {
+	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, updated, auth.CanDelegateWakeupMCPToken(p)); err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "wakeup id belongs to another workspace")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "unable to save wakeup")
 		return
 	}
@@ -211,6 +245,10 @@ func (s *Server) handleTestWakeup(w http.ResponseWriter, r *http.Request, p *aut
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "unable to load wakeup")
+		return
+	}
+	if wakeup.IncludeMCPToken && !auth.CanDelegateWakeupMCPToken(p) {
+		writeError(w, http.StatusForbidden, "forbidden: testing an include_mcp_token wakeup requires alerts:write and all workspace read permissions")
 		return
 	}
 	if s.wakeups == nil {

@@ -1402,6 +1402,9 @@ func runAuthArtifactPruner(ctx context.Context, st store.Store) {
 			if err := st.PruneExpiredHostPairings(ctx, now); err != nil {
 				log.Printf("prune host pairings: %v", err)
 			}
+			if err := st.PruneAuthSessions(ctx, now); err != nil {
+				log.Printf("prune auth sessions: %v", err)
+			}
 		}
 	}
 }

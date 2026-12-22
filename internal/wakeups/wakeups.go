@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -41,7 +42,7 @@ const (
 )
 
 type TokenMinter interface {
-	MintWakeupMCPToken(ctx context.Context, workspaceID string, ttl time.Duration) (string, time.Time, error)
+	MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error)
 }
 
 type Dispatcher struct {
@@ -432,8 +433,10 @@ func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, h
 			}
 
 			if err := d.deliver(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, &ev); err != nil {
-				if err := d.enqueueWakeup(ctx, w, ev, host, f, baseURL, workspacePrompt); err != nil {
-					log.Printf("wakeup: enqueue failed for %s", ev.ID)
+				if !errors.Is(err, auth.ErrWakeupDelegationDenied) && !errors.Is(err, auth.ErrForbidden) {
+					if err := d.enqueueWakeup(ctx, w, ev, host, f, baseURL, workspacePrompt); err != nil {
+						log.Printf("wakeup: enqueue failed for %s", ev.ID)
+					}
 				}
 			}
 			_ = d.st.CreateWakeupEvent(ctx, ev)
@@ -671,10 +674,7 @@ func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.Delivery
 	}
 	err = d.deliverWithKey(ctx, item.WorkspaceID, *w, h, f, p.Trigger, p.BaseURL, p.WorkspacePrompt, p.EventID, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
-	if err != nil {
-		return errors.New(ev.Error)
-	}
-	return nil
+	return err
 }
 
 type wakeupHostPayload struct {
@@ -732,7 +732,10 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 		return "", nil, nil, errors.New("wakeup: config.url is required")
 	}
 
-	mcpURL, mcpToken, mcpExpires := d.mcpAccess(ctx, workspaceID, w, baseURL)
+	mcpURL, mcpToken, mcpExpires, err := d.mcpAccess(ctx, workspaceID, w, baseURL)
+	if err != nil {
+		return "", nil, nil, err
+	}
 	brief := incidentBrief{
 		Title:          collectors.ScrubSecrets(f.Title),
 		Severity:       f.Severity,
@@ -871,19 +874,26 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 	}
 }
 
-func (d *Dispatcher) mcpAccess(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (string, string, string) {
+func (d *Dispatcher) mcpAccess(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (string, string, string, error) {
 	mcpURL := ""
 	if baseURL != "" {
 		mcpURL = strings.TrimRight(baseURL, "/") + "/mcp"
 	}
-	if !w.IncludeMCPToken || d.minter == nil {
-		return mcpURL, "", ""
+	if !w.IncludeMCPToken {
+		return mcpURL, "", "", nil
 	}
-	token, expiresAt, err := d.minter.MintWakeupMCPToken(ctx, workspaceID, wakeupMCPTokenTTL)
-	if err != nil || token == "" {
-		return mcpURL, "", ""
+	if d.minter == nil {
+		return mcpURL, "", "", fmt.Errorf("wakeup: %w: mcp token minter is not configured", auth.ErrWakeupDelegationDenied)
 	}
-	return mcpURL, token, expiresAt.UTC().Format(time.RFC3339)
+	token, expiresAt, err := d.minter.MintWakeupMCPToken(ctx, workspaceID, w, wakeupMCPTokenTTL)
+	if err != nil {
+		log.Printf("wakeup: mcp token mint denied for wakeup %s: %v", w.ID, err)
+		return mcpURL, "", "", fmt.Errorf("wakeup: %w", err)
+	}
+	if token == "" {
+		return mcpURL, "", "", fmt.Errorf("wakeup: %w: empty token minted", auth.ErrWakeupDelegationDenied)
+	}
+	return mcpURL, token, expiresAt.UTC().Format(time.RFC3339), nil
 }
 
 func renderPrompt(template string, b incidentBrief) string {

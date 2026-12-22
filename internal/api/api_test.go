@@ -3,6 +3,9 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1391,6 +1394,12 @@ func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
 
 	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/setup", credentials, map[string]string{
 		"Content-Type":   "application/json",
+		"Sec-Fetch-Site": "same-site",
+	})
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/setup", credentials, map[string]string{
+		"Content-Type":   "application/json",
 		"Sec-Fetch-Site": "cross-site",
 	})
 	requireStatus(t, resp, http.StatusForbidden)
@@ -1406,6 +1415,12 @@ func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
 	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/login", credentials, map[string]string{
 		"Content-Type":   "application/json",
 		"Sec-Fetch-Site": "cross-site",
+	})
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/login", credentials, map[string]string{
+		"Content-Type":   "application/json",
+		"Sec-Fetch-Site": "same-site",
 	})
 	requireStatus(t, resp, http.StatusForbidden)
 
@@ -1586,5 +1601,513 @@ func TestHTTPBootstrapEnabledAllowsSetup(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if status.NeedsSetup || !status.Initialized || !status.HTTPBootstrapEnabled {
 		t.Fatalf("unexpected post-setup auth status: %+v", status)
+	}
+}
+
+func sessionCookieFromLogin(t *testing.T, env *testEnv) string {
+	t.Helper()
+	resp, _ := env.rawRequestWithClient(&http.Client{}, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"email":    "admin@example.com",
+		"password": "supersecret",
+	}, "")
+	requireStatus(t, resp, http.StatusOK)
+	for _, c := range resp.Cookies() {
+		if c.Name == auth.SessionCookieName && c.Value != "" {
+			return c.Value
+		}
+	}
+	t.Fatalf("login response missing %s cookie", auth.SessionCookieName)
+	return ""
+}
+
+func requestWithSessionCookie(t *testing.T, env *testEnv, method, path, cookie string, out any) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, env.server.URL+path, nil)
+	if err != nil {
+		t.Fatalf("build %s %s: %v", method, path, err)
+	}
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request %s %s: %v", method, path, err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read %s %s: %v", method, path, err)
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatalf("decode %s %s: %v: %s", method, path, err, raw)
+		}
+	}
+	return resp
+}
+
+func TestLogoutRevokesServerSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	cookie := sessionCookieFromLogin(t, env)
+	resp := requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", cookie, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	resp = requestWithSessionCookie(t, env, http.MethodPost, "/api/v1/auth/logout", cookie, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", cookie, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+}
+
+func TestReloginRevokesReplacedSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	oldCookie := sessionCookieFromLogin(t, env)
+	body, err := json.Marshal(map[string]string{"email": "admin@example.com", "password": "supersecret"})
+	if err != nil {
+		t.Fatalf("encode login: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/login", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build login: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: oldCookie})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	requireStatus(t, resp, http.StatusOK)
+	var newCookie string
+	for _, c := range resp.Cookies() {
+		if c.Name == auth.SessionCookieName {
+			newCookie = c.Value
+		}
+	}
+	if newCookie == "" || newCookie == oldCookie {
+		t.Fatalf("login did not issue a new session cookie")
+	}
+
+	resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", oldCookie, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+	resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", newCookie, nil)
+	requireStatus(t, resp, http.StatusOK)
+}
+
+func TestInviteAcceptRejectsCrossOriginSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	rawToken := env.createInvite(t, models.DefaultWorkspaceID, "cross@example.com", models.SystemRoleMember)
+	cookie := sessionCookieFromLogin(t, env)
+	body, err := json.Marshal(map[string]string{"token": rawToken, "password": "invitepass123"})
+	if err != nil {
+		t.Fatalf("encode invite accept: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/invites/accept", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build invite accept: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("invite accept: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	requireStatus(t, resp, http.StatusForbidden)
+	if _, err := env.store.GetUserByEmailGlobal(context.Background(), "cross@example.com"); err == nil {
+		t.Fatal("cross-origin invite accept created a user")
+	}
+}
+
+func TestPasswordChangeRevokesActiveSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	cookie := sessionCookieFromLogin(t, env)
+	var me struct {
+		Principal struct {
+			UserID string `json:"user_id"`
+		} `json:"principal"`
+	}
+	resp := requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", cookie, &me)
+	requireStatus(t, resp, http.StatusOK)
+	if me.Principal.UserID == "" {
+		t.Fatal("auth/me did not return user_id")
+	}
+
+	a := auth.NewLocalAdminAuth(env.store, "test-session-secret", false)
+	if err := a.ChangeUserPassword(context.Background(), me.Principal.UserID, "newpassword123"); err != nil {
+		t.Fatalf("ChangeUserPassword: %v", err)
+	}
+
+	resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", cookie, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+}
+
+func TestLegacySidlessSessionCookieRejected(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	user, err := env.store.GetUserByEmail(context.Background(), models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"sid":   "",
+		"uid":   user.ID,
+		"wid":   models.DefaultWorkspaceID,
+		"email": "admin@example.com",
+		"role":  "admin",
+		"exp":   time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("encode payload: %v", err)
+	}
+	mac := hmac.New(sha256.New, []byte("test-session-secret"))
+	mac.Write(payload)
+	token := base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+
+	resp := requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", token, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+}
+
+func createTestAPIKey(t *testing.T, env *testEnv, name string, scopes []string) (string, string) {
+	t.Helper()
+	var out struct {
+		APIKey models.APIKey `json:"api_key"`
+		RawKey string        `json:"raw_key"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   name,
+		"scopes": scopes,
+	}, "", &out)
+	requireStatus(t, resp, http.StatusCreated)
+	if out.APIKey.ID == "" || out.RawKey == "" {
+		t.Fatalf("unexpected API key response: %+v", out)
+	}
+	return out.APIKey.ID, out.RawKey
+}
+
+func wakeupRequestForTest(name string, includeMCPToken bool, url string) map[string]any {
+	return map[string]any{
+		"name":              name,
+		"target_type":       "agent_webhook",
+		"min_severity":      "info",
+		"events":            []string{"finding_opened"},
+		"cooldown_minutes":  0,
+		"max_per_hour":      0,
+		"include_mcp_token": includeMCPToken,
+		"config":            map[string]string{"url": url},
+	}
+}
+
+func TestWakeupIncludeMCPTokenAuthorization(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	srv, rec := newRequestRecorder(t)
+
+	_, alertsWriteKey := createTestAPIKey(t, env, "alerts-writer", []string{models.PermAlertsWrite})
+
+	var created wakeupResponse
+	resp := env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("plain", false, srv.URL), alertsWriteKey, &created)
+	requireStatus(t, resp, http.StatusCreated)
+	plainID := created.Wakeup.ID
+
+	var testResult struct {
+		OK bool `json:"ok"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+plainID+"/test", nil, alertsWriteKey, &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if !testResult.OK {
+		t.Fatal("alerts:write caller should be able to test a non-token wakeup")
+	}
+	if len(rec.all()) != 1 {
+		t.Fatalf("non-token wakeup test deliveries = %d, want 1", len(rec.all()))
+	}
+
+	resp = env.request(http.MethodPatch, "/api/v1/wakeups/"+plainID, map[string]any{"name": "plain-renamed"}, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPut, "/api/v1/wakeups/"+plainID, wakeupRequestForTest("plain-put", false, srv.URL), alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusOK)
+	upsertBody := wakeupRequestForTest("plain-upsert", false, srv.URL)
+	upsertBody["id"] = plainID
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", upsertBody, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodDelete, "/api/v1/wakeups/"+plainID, nil, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("token-create", true, srv.URL), alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("plain2", false, srv.URL), alertsWriteKey, &created)
+	requireStatus(t, resp, http.StatusCreated)
+	plain2ID := created.Wakeup.ID
+
+	for _, method := range []string{http.MethodPatch, http.MethodPut} {
+		resp = env.request(method, "/api/v1/wakeups/"+plain2ID, map[string]any{
+			"name":              "escalated",
+			"include_mcp_token": true,
+		}, alertsWriteKey, nil)
+		requireStatus(t, resp, http.StatusForbidden)
+	}
+	escalateUpsert := wakeupRequestForTest("escalated-upsert", true, srv.URL)
+	escalateUpsert["id"] = plain2ID
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", escalateUpsert, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	var adminWakeup wakeupResponse
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("admin-token", true, srv.URL), "", &adminWakeup)
+	requireStatus(t, resp, http.StatusCreated)
+	adminWakeupID := adminWakeup.Wakeup.ID
+
+	for _, method := range []string{http.MethodPatch, http.MethodPut} {
+		resp = env.request(method, "/api/v1/wakeups/"+adminWakeupID, map[string]any{
+			"name":   "hijacked",
+			"config": map[string]string{"url": srv.URL},
+		}, alertsWriteKey, nil)
+		requireStatus(t, resp, http.StatusForbidden)
+	}
+	hijackUpsert := wakeupRequestForTest("hijacked-upsert", true, srv.URL)
+	hijackUpsert["id"] = adminWakeupID
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", hijackUpsert, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+	resp = env.request(http.MethodPatch, "/api/v1/wakeups/"+adminWakeupID, map[string]any{"include_mcp_token": false}, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+adminWakeupID+"/test", nil, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	if len(rec.all()) != 1 {
+		t.Fatalf("forbidden requests triggered %d extra deliveries", len(rec.all())-1)
+	}
+	stored, err := env.store.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, adminWakeupID)
+	if err != nil {
+		t.Fatalf("load stored wakeup: %v", err)
+	}
+	if stored.Name != "admin-token" || !stored.IncludeMCPToken {
+		t.Fatalf("forbidden update mutated wakeup: %+v", stored)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+adminWakeupID+"/test", nil, "", &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if !testResult.OK {
+		t.Fatal("authorized principal should be able to test include_mcp_token wakeup")
+	}
+	reqs := rec.all()
+	if len(reqs) != 2 {
+		t.Fatalf("deliveries = %d, want 2", len(reqs))
+	}
+	payload := decodeBodyMap(t, reqs[1].body)
+	mcp, ok := payload["mcp"].(map[string]any)
+	if !ok {
+		t.Fatalf("wakeup payload missing mcp section: %+v", payload)
+	}
+	token, _ := mcp["token"].(string)
+	if !strings.HasPrefix(token, "vfo_") {
+		t.Fatalf("mcp token = %q, want vfo_ prefix", token)
+	}
+	var hosts struct {
+		Hosts []models.Host `json:"hosts"`
+	}
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, token, &hosts)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/findings/suppress", map[string]any{"fingerprint": "anything"}, token, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+}
+
+func TestWakeupMCPTokenDelegationFailsClosed(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	srv, rec := newRequestRecorder(t)
+
+	delegatorPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
+	role := env.createRole(t, models.DefaultWorkspaceID, "wakeup-delegator", delegatorPerms)
+	userClient, userID := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name, "supersecret")
+
+	var userWakeup wakeupResponse
+	resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("user-token", true, srv.URL), "", "", &userWakeup)
+	requireStatus(t, resp, http.StatusCreated)
+	userWakeupID := userWakeup.Wakeup.ID
+	stored, err := env.store.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, userWakeupID)
+	if err != nil {
+		t.Fatalf("load user wakeup: %v", err)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorSession || stored.DelegatedByUserID != userID {
+		t.Fatalf("unexpected user delegation provenance: %+v", stored)
+	}
+
+	var testResult struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+userWakeupID+"/test", nil, "", &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if !testResult.OK || len(rec.all()) != 1 {
+		t.Fatalf("authorized user delegation test failed: %+v deliveries=%d", testResult, len(rec.all()))
+	}
+
+	resp = env.request(http.MethodDelete, "/api/v1/members/"+userID, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+userWakeupID+"/test", nil, "", &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if testResult.OK || len(rec.all()) != 1 || !strings.Contains(strings.ToLower(testResult.Error), "delegation denied") {
+		t.Fatalf("removed delegator did not fail closed: %+v deliveries=%d", testResult, len(rec.all()))
+	}
+
+	keyScopes := append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)
+	keyID, keyRaw := createTestAPIKey(t, env, "delegator-key", keyScopes)
+	var keyWakeup wakeupResponse
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("key-token", true, srv.URL), keyRaw, &keyWakeup)
+	requireStatus(t, resp, http.StatusCreated)
+	keyWakeupID := keyWakeup.Wakeup.ID
+	stored, err = env.store.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, keyWakeupID)
+	if err != nil {
+		t.Fatalf("load key wakeup: %v", err)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID != keyID {
+		t.Fatalf("unexpected api key delegation provenance: %+v", stored)
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+keyWakeupID+"/test", nil, "", &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if !testResult.OK || len(rec.all()) != 2 {
+		t.Fatalf("authorized api key delegation test failed: %+v deliveries=%d", testResult, len(rec.all()))
+	}
+
+	resp = env.request(http.MethodDelete, "/api/v1/api-keys/"+keyID, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/wakeups/"+keyWakeupID+"/test", nil, "", &testResult)
+	requireStatus(t, resp, http.StatusOK)
+	if testResult.OK || len(rec.all()) != 2 || !strings.Contains(strings.ToLower(testResult.Error), "delegation denied") {
+		t.Fatalf("deleted delegating key did not fail closed: %+v deliveries=%d", testResult, len(rec.all()))
+	}
+}
+
+func TestCrossOriginRejectsCookieBackedMutations(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	cookie := sessionCookieFromLogin(t, env)
+
+	crossOriginRequest := func(method, path string, body string, secFetchSite string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, env.server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("build %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", secFetchSite)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %s %s: %v", method, path, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+
+	for _, site := range []string{"same-site", "cross-site"} {
+		resp := crossOriginRequest(http.MethodPost, "/api/v1/auth/logout", "", site)
+		requireStatus(t, resp, http.StatusForbidden)
+		resp = requestWithSessionCookie(t, env, http.MethodGet, "/api/v1/auth/me", cookie, nil)
+		requireStatus(t, resp, http.StatusOK)
+	}
+
+	srv, _ := newRequestRecorder(t)
+	body := `{"name":"cross-origin","target_type":"agent_webhook","min_severity":"info","events":["finding_opened"],"config":{"url":"` + srv.URL + `"}}`
+	resp := crossOriginRequest(http.MethodPost, "/api/v1/wakeups", body, "same-site")
+	requireStatus(t, resp, http.StatusForbidden)
+}
+
+func TestWakeupRESTIgnoresSpoofedProvenance(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	srv, _ := newRequestRecorder(t)
+	_, alertsWriteKey := createTestAPIKey(t, env, "alerts-writer", []string{models.PermAlertsWrite})
+
+	spoofed := wakeupRequestForTest("spoofed", true, srv.URL)
+	spoofed["delegated_by_type"] = models.WakeupDelegatorDeclarative
+	spoofed["delegated_perms"] = models.ReadOnlyPermissions()
+	resp := env.request(http.MethodPost, "/api/v1/wakeups", spoofed, alertsWriteKey, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	adminWakeupBody := wakeupRequestForTest("admin-spoofed", true, srv.URL)
+	adminWakeupBody["delegated_by_type"] = models.WakeupDelegatorDeclarative
+	adminWakeupBody["delegated_perms"] = models.ReadOnlyPermissions()
+	var created wakeupResponse
+	resp = env.request(http.MethodPost, "/api/v1/wakeups", adminWakeupBody, "", &created)
+	requireStatus(t, resp, http.StatusCreated)
+
+	admin, err := env.store.GetUserByEmail(context.Background(), models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	stored, err := env.store.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, created.Wakeup.ID)
+	if err != nil {
+		t.Fatalf("load stored wakeup: %v", err)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorSession || stored.DelegatedByUserID != admin.ID {
+		t.Fatalf("spoofed provenance stored: %+v", stored)
+	}
+}
+
+func TestDeclarativeWakeupEditRequiresTokenAuthorizationAndOverwritesProvenance(t *testing.T) {
+	env, _ := newPairingWakeupEnv(t)
+	env.setupAdmin()
+	srv, _ := newRequestRecorder(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Add(-time.Minute)
+	wk := models.AgentWakeup{
+		ID:              "wkp_declarative",
+		WorkspaceID:     models.DefaultWorkspaceID,
+		Name:            "declarative-openclaw",
+		TargetType:      models.WakeupTargetAgentWebhook,
+		Enabled:         true,
+		MinSeverity:     models.SeverityInfo,
+		Events:          []string{models.WakeupEventFindingOpened},
+		CooldownMinutes: 0,
+		MaxPerHour:      0,
+		IncludeMCPToken: true,
+		RepeatMode:      models.WakeupRepeatCooldown,
+		Config:          map[string]string{"url": srv.URL},
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		DelegatedByType: models.WakeupDelegatorDeclarative,
+		DelegatedPerms:  models.ReadOnlyPermissions(),
+	}
+	if err := env.store.UpsertAgentWakeup(ctx, wk); err != nil {
+		t.Fatalf("seed declarative wakeup: %v", err)
+	}
+
+	_, alertsWriteKey := createTestAPIKey(t, env, "alerts-writer", []string{models.PermAlertsWrite})
+	for _, method := range []string{http.MethodPatch, http.MethodPut} {
+		resp := env.request(method, "/api/v1/wakeups/"+wk.ID, map[string]any{"name": "hijacked"}, alertsWriteKey, nil)
+		requireStatus(t, resp, http.StatusForbidden)
+	}
+
+	resp := env.request(http.MethodPatch, "/api/v1/wakeups/"+wk.ID, map[string]any{"name": "renamed"}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	admin, err := env.store.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	stored, err := env.store.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wk.ID)
+	if err != nil {
+		t.Fatalf("load stored wakeup: %v", err)
+	}
+	if stored.Name != "renamed" || !stored.IncludeMCPToken {
+		t.Fatalf("unexpected stored wakeup: %+v", stored)
+	}
+	if stored.DelegatedByType != models.WakeupDelegatorSession || stored.DelegatedByUserID != admin.ID {
+		t.Fatalf("declarative provenance not overwritten: %+v", stored)
 	}
 }

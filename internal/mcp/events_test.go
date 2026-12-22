@@ -1643,11 +1643,26 @@ func TestEventCursorSecurity(t *testing.T) {
 		"arguments": map[string]any{"workspace": "ws_cursor_other"},
 	}, evModernHeaders("events/poll", store.SignalKindRuntimeDetected)), -32602, "Invalid cursor")
 
-	wakeupToken1, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, time.Minute)
+	declarativeWakeup := models.AgentWakeup{
+		ID:              "wkp_ev_test",
+		WorkspaceID:     models.DefaultWorkspaceID,
+		Name:            "declarative wakeup",
+		TargetType:      models.WakeupTargetAgentWebhook,
+		Enabled:         true,
+		Config:          map[string]string{"url": "https://agent.example/hook"},
+		IncludeMCPToken: true,
+		DelegatedByType: models.WakeupDelegatorDeclarative,
+		DelegatedPerms:  models.ReadOnlyPermissions(),
+		UpdatedAt:       now,
+	}
+	if err := st.UpsertAgentWakeup(ctx, declarativeWakeup); err != nil {
+		t.Fatalf("UpsertAgentWakeup: %v", err)
+	}
+	wakeupToken1, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, declarativeWakeup, time.Minute)
 	if err != nil {
 		t.Fatalf("MintWakeupMCPToken 1: %v", err)
 	}
-	wakeupToken2, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, time.Minute)
+	wakeupToken2, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, declarativeWakeup, time.Minute)
 	if err != nil {
 		t.Fatalf("MintWakeupMCPToken 2: %v", err)
 	}
