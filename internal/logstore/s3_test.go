@@ -269,6 +269,8 @@ func TestS3ParquetStoreBackgroundReconcilerAndClose(t *testing.T) {
 func TestS3ParquetStoreConcurrentMultiWorkspaceUploads(t *testing.T) {
 	ctx := context.Background()
 	var inFlight, maxInFlight, totalPuts atomic.Int32
+	concurrent := make(chan struct{})
+	var markConcurrent sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cur := inFlight.Add(1)
 		for {
@@ -277,7 +279,15 @@ func TestS3ParquetStoreConcurrentMultiWorkspaceUploads(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(40 * time.Millisecond)
+		if cur >= 2 {
+			markConcurrent.Do(func() { close(concurrent) })
+		} else {
+			select {
+			case <-concurrent:
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		}
 		inFlight.Add(-1)
 		totalPuts.Add(1)
 		w.WriteHeader(http.StatusOK)
