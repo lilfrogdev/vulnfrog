@@ -1,0 +1,26 @@
+{
+  "vulnfrog-prose-and-release-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/release-and-prose-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/release-and-prose-guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
