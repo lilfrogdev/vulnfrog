@@ -250,7 +250,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 			writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
 			return
 		}
-		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.effectiveBaseURL(r), s.asyncMaxPending)
+		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.configuredBaseURL(), s.asyncMaxPending)
 		if err != nil {
 			if errors.Is(err, store.ErrQueueFull) {
 				w.Header().Set("Retry-After", "5")

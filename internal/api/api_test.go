@@ -900,9 +900,37 @@ func TestInstallScriptEndpoint(t *testing.T) {
 		t.Fatalf("read derived install script: %v", err)
 	}
 	requireStatus(t, dresp, http.StatusOK)
-	wantServer := "DEFAULT_SERVER_URL='https://" + strings.TrimPrefix(dts.URL, "http://") + "'"
-	if !strings.Contains(string(dbody), wantServer) {
-		t.Fatalf("derived server URL %q missing from script", wantServer)
+	wantUntrusted := "DEFAULT_SERVER_URL='" + dts.URL + "'"
+	if !strings.Contains(string(dbody), wantUntrusted) {
+		t.Fatalf("untrusted X-Forwarded-Proto should be ignored; want %q in script", wantUntrusted)
+	}
+
+	trustedDerived := api.NewServer(api.Options{
+		Store:          st,
+		Auth:           a,
+		Analyzer:       analyzer.New(nil),
+		TrustedProxies: []string{"loopback"},
+	})
+	tts := httptest.NewServer(trustedDerived.Handler())
+	t.Cleanup(tts.Close)
+	treq, err := http.NewRequest(http.MethodGet, tts.URL+"/install.sh", nil)
+	if err != nil {
+		t.Fatalf("build trusted derived request: %v", err)
+	}
+	treq.Header.Set("X-Forwarded-Proto", "https")
+	tresp, err := http.DefaultClient.Do(treq)
+	if err != nil {
+		t.Fatalf("trusted derived install request: %v", err)
+	}
+	tbody, err := io.ReadAll(tresp.Body)
+	tresp.Body.Close()
+	if err != nil {
+		t.Fatalf("read trusted derived install script: %v", err)
+	}
+	requireStatus(t, tresp, http.StatusOK)
+	wantServer := "DEFAULT_SERVER_URL='https://" + strings.TrimPrefix(tts.URL, "http://") + "'"
+	if !strings.Contains(string(tbody), wantServer) {
+		t.Fatalf("trusted derived server URL %q missing from script", wantServer)
 	}
 }
 

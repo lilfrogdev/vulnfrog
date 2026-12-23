@@ -749,7 +749,7 @@ func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   s.auth.CookieSecure(),
+		Secure:   s.isSecureCookieRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int((15 * time.Minute) / time.Second),
 	})
@@ -1525,7 +1525,7 @@ func (s *Server) handleInvitePagePost(w http.ResponseWriter, r *http.Request) {
 	}
 	loginCommand := result.LoginCommand
 	if strings.TrimSpace(loginCommand) == "" {
-		loginCommand = "vulnfrog login " + s.oauthBaseURL(r)
+		loginCommand = "vulnfrog login " + shellSingleQuote(s.oauthBaseURL(r))
 	}
 	s.renderOAuthMessage(w, http.StatusOK, "Invitation accepted", "You're in", "Your account is ready and your workspace membership is active.", loginCommand)
 }

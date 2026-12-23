@@ -16,6 +16,10 @@ import (
 const hostPairingColumns = `id, pairing_code, secret_hash, hostname, os, distro, distro_version, kernel, arch, ips_json, agent_version, tags_json, status, workspace_id, approved_by, host_id, expires_at, created_at, updated_at`
 
 func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairing) error {
+	return s.CreateHostPairingForCaller(ctx, p, true)
+}
+
+func (s *SQLiteStore) CreateHostPairingForCaller(ctx context.Context, p models.HostPairing, authorized bool) error {
 	if p.ID == "" {
 		p.ID = id.New("pair")
 	}
@@ -29,12 +33,48 @@ func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairin
 	if p.Status == "" {
 		p.Status = models.PairingStatusPending
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO host_pairings(id, pairing_code, secret_hash, hostname, os, distro, distro_version, kernel, arch, ips_json, agent_version, tags_json, status, workspace_id, approved_by, host_id, expires_at, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.PairingCode, p.SecretHash, p.Hostname, p.OS, p.Distro, p.DistroVersion, p.Kernel, p.Arch,
-		encodeStrings(p.IPs), p.AgentVersion, encodeStringMap(p.Tags), string(p.Status), p.WorkspaceID, p.ApprovedBy, p.HostID,
-		formatTime(p.ExpiresAt), formatTime(p.CreatedAt), formatTime(p.UpdatedAt))
-	return mapConflict(err)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		txNow := time.Now().UTC()
+		if p.Status == models.PairingStatusPending {
+			nowStr := formatTime(txNow)
+			pruneBeforeStr := formatTime(txNow.Add(-store.ExpiredPairingRetention))
+			if _, err := conn.ExecContext(ctx,
+				`DELETE FROM host_pairings WHERE status IN (?, ?) AND expires_at <= ?`,
+				string(models.PairingStatusPending), string(models.PairingStatusApproved), pruneBeforeStr); err != nil {
+				return err
+			}
+			wsCap := store.MaxPendingPairingsPerWorkspace
+			globalCap := store.MaxPendingPairingsGlobal
+			if !authorized {
+				wsCap = store.MaxUnauthPendingPairingsPerWorkspace
+				globalCap = store.MaxUnauthPendingPairingsGlobal
+			}
+			var wsCount int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM host_pairings WHERE status = ? AND expires_at > ? AND workspace_id = ?`,
+				string(models.PairingStatusPending), nowStr, p.WorkspaceID).Scan(&wsCount); err != nil {
+				return err
+			}
+			if wsCount >= wsCap {
+				return store.ErrPairingCapacity
+			}
+			var globalCount int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM host_pairings WHERE status = ? AND expires_at > ?`,
+				string(models.PairingStatusPending), nowStr).Scan(&globalCount); err != nil {
+				return err
+			}
+			if globalCount >= globalCap {
+				return store.ErrPairingCapacity
+			}
+		}
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO host_pairings(id, pairing_code, secret_hash, hostname, os, distro, distro_version, kernel, arch, ips_json, agent_version, tags_json, status, workspace_id, approved_by, host_id, expires_at, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, p.PairingCode, p.SecretHash, p.Hostname, p.OS, p.Distro, p.DistroVersion, p.Kernel, p.Arch,
+			encodeStrings(p.IPs), p.AgentVersion, encodeStringMap(p.Tags), string(p.Status), p.WorkspaceID, p.ApprovedBy, p.HostID,
+			formatTime(p.ExpiresAt), formatTime(p.CreatedAt), formatTime(p.UpdatedAt))
+		return mapConflict(err)
+	})
 }
 
 func (s *SQLiteStore) GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error) {

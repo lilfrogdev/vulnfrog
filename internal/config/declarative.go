@@ -728,6 +728,12 @@ func validateDeclarativeAlertChannel(name string, chType models.AlertChannelType
 			return err
 		}
 	}
+	if chType == models.AlertChannelEmail {
+		if err := netutil.ValidateSMTPConfig(cfg["smtp_host"], cfg["smtp_port"], cfg["require_starttls"]); err != nil {
+			return fmt.Errorf("declarative alert channel %q: %w", name, err)
+		}
+		return nil
+	}
 	var field string
 	switch chType {
 	case models.AlertChannelWebhook:

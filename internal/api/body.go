@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 var gzipReaders sync.Pool
@@ -62,12 +63,17 @@ func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompr
 	return json.Unmarshal(raw, dst)
 }
 
-// requestScheme only accepts http/https from X-Forwarded-Proto, blocking arbitrary scheme injection.
+// requestScheme only accepts http/https from X-Forwarded-Proto on trusted proxy peers.
 func (s *Server) requestScheme(r *http.Request) string {
-	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
-		scheme := strings.ToLower(proto)
-		if scheme == "http" || scheme == "https" {
-			return scheme
+	if r == nil {
+		return "http"
+	}
+	if netutil.IsTrustedProxy(r, s.trustedProxies) {
+		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
+			scheme := strings.ToLower(proto)
+			if scheme == "http" || scheme == "https" {
+				return scheme
+			}
 		}
 	}
 	if r.TLS != nil {
@@ -76,11 +82,21 @@ func (s *Server) requestScheme(r *http.Request) string {
 	return "http"
 }
 
-func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
-	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.effectiveBaseURL(r), recalcHost)
+func (s *Server) isSecureCookieRequest(r *http.Request) bool {
+	if s.auth != nil && s.auth.CookieSecure() {
+		return true
+	}
+	if strings.HasPrefix(s.configuredBaseURL(), "https://") {
+		return true
+	}
+	return s.requestScheme(r) == "https"
 }
 
-func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, baseURL string, recalcHost bool) {
+func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
+	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.configuredBaseURL(), recalcHost)
+}
+
+func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, _ string, recalcHost bool) {
 	if host == nil {
 		return
 	}
@@ -99,11 +115,12 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 			policy = loaded
 		}
 	}
+	configured := s.configuredBaseURL()
 	if s.alerts != nil && policy != nil {
 		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.baseURL)
+		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, configured)
 		cancel()
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, configured)
 	s.wakeDeliveryOutboxWorkers()
 }

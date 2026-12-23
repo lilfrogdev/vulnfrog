@@ -1674,3 +1674,331 @@ func TestWakeupRepeatOnceCoalescedAcrossOutageRetries(t *testing.T) {
 		t.Fatalf("receiver hits after recovery = %d, want 1", got)
 	}
 }
+
+func TestTokenBearingWakeupFailsClosedWithoutTrustedBaseURL(t *testing.T) {
+	ctx := context.Background()
+	t.Run("dispatch with no base url", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		minter := &fakeMinter{token: "vfo_never_minted"}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.IncludeMCPToken = true
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, minter, srv.Client())
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed delivery", events)
+		}
+		if minter.calls != 0 {
+			t.Fatalf("minter calls = %d, want 0 without trusted base URL", minter.calls)
+		}
+		assertNoRequest(t, requests)
+		if len(st.outbox) != 0 {
+			t.Fatalf("outbox len = %d, want 0 for delegation denial", len(st.outbox))
+		}
+	})
+
+	t.Run("dispatch ignores supplied url when provider is empty", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		minter := &fakeMinter{token: "vfo_never_minted"}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.IncludeMCPToken = true
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, minter, srv.Client())
+		d.SetBaseURLProvider(func() string { return "   " })
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, srv.URL)
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed delivery", events)
+		}
+		if minter.calls != 0 {
+			t.Fatalf("minter calls = %d, want 0 when provider has no URL", minter.calls)
+		}
+		assertNoRequest(t, requests)
+	})
+
+	t.Run("outbox retry ignores stale base url when provider is empty", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
+		st := &fakeStore{}
+		minter := &fakeMinter{token: "vfo_stale_token"}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.IncludeMCPToken = true
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, minter, srv.Client())
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://stale.example")
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("initial events = %+v, want one failed delivery", events)
+		}
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		requireCaptured(t, requests)
+		if minter.calls != 1 {
+			t.Fatalf("initial minter calls = %d, want 1", minter.calls)
+		}
+		stale := st.outbox[0]
+		if !strings.Contains(stale.PayloadJSON, "https://stale.example") {
+			t.Fatalf("outbox payload missing stale base url: %s", stale.PayloadJSON)
+		}
+
+		minter.calls = 0
+		minter.token = "vfo_should_not_mint"
+		d.SetBaseURLProvider(func() string { return "" })
+		if err := d.DeliverOutboxItem(ctx, stale); !errors.Is(err, auth.ErrWakeupDelegationDenied) {
+			t.Fatalf("DeliverOutboxItem error = %v, want ErrWakeupDelegationDenied", err)
+		}
+		if minter.calls != 0 {
+			t.Fatalf("outbox retry minter calls = %d, want 0", minter.calls)
+		}
+		assertNoRequest(t, requests)
+	})
+}
+
+func TestOutboxRetryUsesLiveBaseURLProvider(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	fail.Store(true)
+	requests := make(chan capturedRequest, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- capturedRequest{path: r.URL.Path, headers: r.Header.Clone(), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	st := &fakeStore{}
+	minter := &fakeMinter{token: "vfo_live_token"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.IncludeMCPToken = true
+	st.wakeups = []models.AgentWakeup{w}
+	d := newTestDispatcher(st, minter, srv.Client())
+
+	events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://stale.example")
+	if len(events) != 1 || events[0].Status != statusFailed {
+		t.Fatalf("initial events = %+v, want one failed delivery", events)
+	}
+	if len(st.outbox) != 1 {
+		t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+	}
+	initialReq := requireCaptured(t, requests)
+	var initialPayload incidentPayload
+	if err := json.Unmarshal(initialReq.body, &initialPayload); err != nil {
+		t.Fatalf("decode initial payload: %v", err)
+	}
+	if initialPayload.MCP.URL != "https://stale.example/mcp" {
+		t.Fatalf("initial mcp.url = %q, want stale base url", initialPayload.MCP.URL)
+	}
+
+	fail.Store(false)
+	d.SetBaseURLProvider(func() string { return "https://live.example/" })
+	if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err != nil {
+		t.Fatalf("DeliverOutboxItem: %v", err)
+	}
+	retryReq := requireCaptured(t, requests)
+	var retryPayload incidentPayload
+	if err := json.Unmarshal(retryReq.body, &retryPayload); err != nil {
+		t.Fatalf("decode retry payload: %v", err)
+	}
+	if retryPayload.MCP.URL != "https://live.example/mcp" {
+		t.Fatalf("retry mcp.url = %q, want live provider url", retryPayload.MCP.URL)
+	}
+	if strings.Contains(string(retryReq.body), "stale.example") {
+		t.Fatalf("retry payload kept stale base url: %s", retryReq.body)
+	}
+}
+
+func TestTokenBearingOutboxRetryRequiresLiveProviderAndValidURL(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	st := &fakeStore{}
+	minter := &fakeMinter{token: "vfo_should_not_mint"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.IncludeMCPToken = true
+	st.wakeups = []models.AgentWakeup{w}
+
+	payloadJSON, err := json.Marshal(WakeupOutboxPayload{
+		WakeupID: w.ID,
+		EventID:  "wke_retry_nil_provider",
+		Trigger:  models.WakeupEventFindingOpened,
+		BaseURL:  "https://stale.example",
+		Host:     wakeupHostPayload{ID: "host_1", Hostname: "web-01"},
+		Finding:  wakeupFindingPayload{ID: "f_1", Fingerprint: "fp-1", Severity: string(models.SeverityHigh), Title: "test"},
+	})
+	if err != nil {
+		t.Fatalf("marshal outbox payload: %v", err)
+	}
+	item := models.DeliveryOutboxItem{
+		ID:          "dlv_nil_provider",
+		WorkspaceID: "ws_1",
+		Kind:        models.DeliveryKindWakeup,
+		PayloadJSON: string(payloadJSON),
+	}
+
+	d := newTestDispatcher(st, minter, srv.Client())
+	if err := d.DeliverOutboxItem(ctx, item); !errors.Is(err, auth.ErrWakeupDelegationDenied) {
+		t.Fatalf("DeliverOutboxItem without provider = %v, want ErrWakeupDelegationDenied", err)
+	}
+	if minter.calls != 0 {
+		t.Fatalf("nil-provider minter calls = %d, want 0", minter.calls)
+	}
+	assertNoRequest(t, requests)
+
+	for _, badURL := range []string{
+		"https://:8080",
+		"https://999.999.999.999",
+		"https://hub.example.com?",
+		"https://hub.example.com#",
+		"https://hub.example.com:0",
+		"https://hub.example.com:99999",
+	} {
+		minter.calls = 0
+		d.SetBaseURLProvider(func() string { return badURL })
+		if err := d.DeliverOutboxItem(ctx, item); !errors.Is(err, auth.ErrWakeupDelegationDenied) {
+			t.Fatalf("DeliverOutboxItem(%q) = %v, want ErrWakeupDelegationDenied", badURL, err)
+		}
+		if minter.calls != 0 {
+			t.Fatalf("invalid-url %q minter calls = %d, want 0", badURL, minter.calls)
+		}
+		assertNoRequest(t, requests)
+	}
+}
+
+func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
+	ctx := context.Background()
+	const fallback = "http://request-host.invalid"
+
+	decodeMCPURL := func(t *testing.T, req capturedRequest) incidentPayload {
+		t.Helper()
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		return payload
+	}
+
+	t.Run("dispatch ignores request fallback when provider is empty", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, nil, srv.Client())
+		d.SetBaseURLProvider(func() string { return "" })
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, fallback)
+		if len(events) != 1 || events[0].Status != statusSent {
+			t.Fatalf("events = %+v, want one sent delivery", events)
+		}
+		req := requireCaptured(t, requests)
+		payload := decodeMCPURL(t, req)
+		if payload.MCP.URL != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("mcp.url = %q (body=%s), want empty without configured provider", payload.MCP.URL, req.body)
+		}
+		if payload.MCP.Token != "" {
+			t.Fatalf("mcp.token = %q, want empty", payload.MCP.Token)
+		}
+	})
+
+	t.Run("dispatch prefers configured provider over fallback", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, nil, srv.Client())
+		d.SetBaseURLProvider(func() string { return "https://configured.example/" })
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, fallback)
+		if len(events) != 1 || events[0].Status != statusSent {
+			t.Fatalf("events = %+v, want one sent delivery", events)
+		}
+		payload := decodeMCPURL(t, requireCaptured(t, requests))
+		if payload.MCP.URL != "https://configured.example/mcp" {
+			t.Fatalf("mcp.url = %q, want configured provider url", payload.MCP.URL)
+		}
+	})
+
+	t.Run("outbox retry ignores stored fallback when provider is empty", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, nil, srv.Client())
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, fallback)
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed delivery", events)
+		}
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		requireCaptured(t, requests)
+
+		d.SetBaseURLProvider(func() string { return "" })
+		if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err == nil {
+			t.Fatal("DeliverOutboxItem error = nil, want failed delivery")
+		}
+		req := requireCaptured(t, requests)
+		payload := decodeMCPURL(t, req)
+		if payload.MCP.URL != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("retry mcp.url = %q (body=%s), want empty without configured provider", payload.MCP.URL, req.body)
+		}
+	})
+
+	t.Run("outbox retry prefers configured provider over fallback", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
+		st := &fakeStore{}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, nil, srv.Client())
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, fallback)
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed delivery", events)
+		}
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		requireCaptured(t, requests)
+
+		d.SetBaseURLProvider(func() string { return "https://configured.example/" })
+		if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err == nil {
+			t.Fatal("DeliverOutboxItem error = nil, want failed delivery")
+		}
+		req := requireCaptured(t, requests)
+		payload := decodeMCPURL(t, req)
+		if payload.MCP.URL != "https://configured.example/mcp" {
+			t.Fatalf("retry mcp.url = %q, want configured provider url", payload.MCP.URL)
+		}
+		if strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("retry payload kept fallback url: %s", req.body)
+		}
+	})
+
+	t.Run("token-bearing wakeup still fails closed on fallback", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{}
+		minter := &fakeMinter{token: "vfo_never_minted"}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.IncludeMCPToken = true
+		st.wakeups = []models.AgentWakeup{w}
+		d := newTestDispatcher(st, minter, srv.Client())
+		d.SetBaseURLProvider(func() string { return "" })
+
+		events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, fallback)
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed delivery", events)
+		}
+		if minter.calls != 0 {
+			t.Fatalf("minter calls = %d, want 0 without trusted base URL", minter.calls)
+		}
+		assertNoRequest(t, requests)
+	})
+}

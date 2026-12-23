@@ -97,6 +97,16 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		}
 		workspaceID = workspaces[0].ID
 	}
+	authorized := false
+	if s.auth != nil {
+		if p, err := s.userPrincipal(r); err == nil && p != nil {
+			if !crossOriginBlocked(r, p) || s.checkCrossOrigin(r) == nil {
+				if targetP, rerr := s.auth.ResolvePrincipalWorkspace(ctx, p, workspaceID); rerr == nil && targetP != nil && targetP.HasPermission(models.PermHostsEnroll) {
+					authorized = true
+				}
+			}
+		}
+	}
 	now := time.Now().UTC()
 	for attempt := 0; attempt < 5; attempt++ {
 		pollSecret, secretHash, _, err := s.auth.GenerateToken("vfp")
@@ -128,7 +138,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		}
-		err = s.store.CreateHostPairing(ctx, p)
+		err = s.store.CreateHostPairingForCaller(ctx, p, authorized)
 		if err == nil {
 			writeJSON(w, http.StatusCreated, map[string]any{
 				"pairing_id":       p.ID,
@@ -137,6 +147,11 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 				"expires_at":       p.ExpiresAt,
 				"interval_seconds": pairPollSeconds,
 			})
+			return
+		}
+		if errors.Is(err, store.ErrPairingCapacity) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "too many pending host pairings; try again later")
 			return
 		}
 		if !errors.Is(err, store.ErrConflict) {

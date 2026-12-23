@@ -369,13 +369,6 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	ctx := r.Context()
-	if _, err := s.store.GetWorkspaceRoleByName(ctx, p.WorkspaceID, name); err == nil {
-		writeError(w, http.StatusConflict, "role already exists")
-		return
-	} else if !errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusInternalServerError, "unable to check role")
-		return
-	}
 	now := time.Now().UTC()
 	role := models.WorkspaceRole{
 		ID:          id.New("rol"),
@@ -386,16 +379,20 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request, p *aut
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.store.CreateWorkspaceRole(ctx, role); err != nil {
-		if errors.Is(err, store.ErrConflict) {
+	created, err := s.store.CreateWorkspaceRoleAuthorized(ctx, s.mutationActorFromRequest(r, p), role)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, store.ErrConflict):
 			writeError(w, http.StatusConflict, "role already exists")
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to create role")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to create role")
 		return
 	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "role.create", "role", role.ID, "success", "created role")
-	writeJSON(w, http.StatusCreated, map[string]any{"role": role})
+	s.recordAudit(ctx, p.WorkspaceID, p, "role.create", "role", created.ID, "success", "created role")
+	writeJSON(w, http.StatusCreated, map[string]any{"role": created})
 }
 
 func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -408,21 +405,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	ctx := r.Context()
-	existing, err := s.store.GetWorkspaceRole(ctx, p.WorkspaceID, r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "role not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load role")
-		return
-	}
-	if existing.IsSystem {
-		writeError(w, http.StatusBadRequest, "system role cannot be modified")
-		return
-	}
-	updated := *existing
+	patch := store.RolePatch{Description: req.Description}
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
 		if name == "" {
@@ -433,10 +416,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 			writeError(w, http.StatusConflict, "role name is reserved")
 			return
 		}
-		updated.Name = name
-	}
-	if req.Description != nil {
-		updated.Description = strings.TrimSpace(*req.Description)
+		patch.Name = &name
 	}
 	if req.Permissions != nil {
 		perms, err := models.NormalizePermissions(*req.Permissions)
@@ -448,14 +428,20 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 			writeError(w, http.StatusBadRequest, "at least one permission is required")
 			return
 		}
-		updated.Permissions = perms
+		if !callerCanGrantPermissions(p, perms) {
+			writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
+			return
+		}
+		patch.Permissions = &perms
 	}
-	if !callerCanGrantPermissions(p, updated.Permissions) {
-		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
-		return
-	}
-	if err := s.store.UpdateWorkspaceRole(ctx, updated); err != nil {
+	ctx := r.Context()
+	updated, err := s.store.UpdateWorkspaceRoleAuthorized(ctx, s.mutationActorFromRequest(r, p), p.WorkspaceID, r.PathValue("id"), patch)
+	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, store.ErrRoleHasPendingInvites):
+			writeError(w, http.StatusConflict, "cannot expand role permissions while pending invitations exist; revoke or reissue invites first")
 		case errors.Is(err, store.ErrSystemRole):
 			writeError(w, http.StatusBadRequest, "system role cannot be modified")
 		case errors.Is(err, store.ErrConflict):
@@ -475,9 +461,11 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 
 func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	roleID := r.PathValue("id")
-	err := s.store.DeleteWorkspaceRole(r.Context(), p.WorkspaceID, roleID)
+	err := s.store.DeleteWorkspaceRoleAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, roleID)
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
 		case errors.Is(err, store.ErrNotFound):
 			writeError(w, http.StatusNotFound, "role not found")
 		case errors.Is(err, store.ErrSystemRole):
@@ -522,20 +510,15 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	userID := r.PathValue("user_id")
-	if _, err := s.store.GetWorkspaceMember(ctx, p.WorkspaceID, userID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "member not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load member")
-		return
-	}
 	if !callerCanGrantPermissions(p, role.Permissions) {
 		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
 		return
 	}
-	if err := s.store.UpsertWorkspaceMember(ctx, p.WorkspaceID, userID, role.ID); err != nil {
+	member, err := s.store.UpdateWorkspaceMemberAuthorized(ctx, s.mutationActorFromRequest(r, p), p.WorkspaceID, userID, role.ID)
+	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
 		case errors.Is(err, store.ErrLastOwner):
 			writeError(w, http.StatusConflict, "cannot demote the last workspace owner")
 		case errors.Is(err, store.ErrNotFound):
@@ -545,20 +528,17 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *a
 		}
 		return
 	}
-	member, err := s.store.GetWorkspaceMember(ctx, p.WorkspaceID, userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load member")
-		return
-	}
 	s.recordAudit(ctx, p.WorkspaceID, p, "member.update", "member", userID, "success", "updated workspace member")
 	writeJSON(w, http.StatusOK, map[string]any{"member": member})
 }
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	userID := r.PathValue("user_id")
-	err := s.store.DeleteWorkspaceMember(r.Context(), p.WorkspaceID, userID)
+	err := s.store.DeleteWorkspaceMemberAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, userID)
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
 		case errors.Is(err, store.ErrNotFound):
 			writeError(w, http.StatusNotFound, "member not found")
 		case errors.Is(err, store.ErrLastOwner):
@@ -645,18 +625,24 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
 		CreatedAt:   now,
 	}
-	if err := s.store.CreateWorkspaceInvite(ctx, invite); err != nil {
-		if errors.Is(err, store.ErrConflict) {
+	created, err := s.store.CreateWorkspaceInviteAuthorized(ctx, s.mutationActorFromRequest(r, p), invite)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, store.ErrConflict):
 			writeError(w, http.StatusConflict, "invite already exists")
-			return
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusBadRequest, "role not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to create invite")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to create invite")
 		return
 	}
 	baseURL := s.effectiveBaseURL(r)
-	s.recordAudit(ctx, p.WorkspaceID, p, "invite.create", "invite", invite.ID, "success", "created workspace invite")
+	s.recordAudit(ctx, p.WorkspaceID, p, "invite.create", "invite", created.ID, "success", "created workspace invite")
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"invite":     invite,
+		"invite":     created,
 		"raw_token":  raw,
 		"invite_url": baseURL + "/invite/" + raw,
 	})
@@ -664,13 +650,16 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 
 func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	inviteID := r.PathValue("id")
-	err := s.store.DeleteWorkspaceInvite(r.Context(), p.WorkspaceID, inviteID)
+	err := s.store.DeleteWorkspaceInviteAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, inviteID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		switch {
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, store.ErrNotFound):
 			writeError(w, http.StatusNotFound, "invite not found")
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to delete invite")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to delete invite")
 		return
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "invite.revoke", "invite", inviteID, "success", "revoked workspace invite")
@@ -759,61 +748,114 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, http.StatusInternalServerError, "unable to load account"
 		}
-		if len(password) < 8 {
-			return nil, http.StatusBadRequest, "password must be at least 8 characters"
-		}
-		user, err = s.auth.CreateUserWithPassword(ctx, inv.WorkspaceID, inv.Email, password, role.Name)
-		if err != nil {
-			if errors.Is(err, auth.ErrAuthBusy) {
+		prepared, perr := s.auth.PrepareUserForInvite(ctx, inv.WorkspaceID, inv.Email, password, role.Name)
+		if perr != nil {
+			if errors.Is(perr, auth.ErrAuthBusy) {
 				return nil, http.StatusTooManyRequests, "authentication temporarily overloaded"
 			}
-			if errors.Is(err, auth.ErrInvalidEmail) || errors.Is(err, auth.ErrWeakPassword) {
-				return nil, http.StatusBadRequest, err.Error()
+			if errors.Is(perr, auth.ErrInvalidEmail) || errors.Is(perr, auth.ErrWeakPassword) {
+				return nil, http.StatusBadRequest, perr.Error()
 			}
 			return nil, http.StatusInternalServerError, "unable to create account"
 		}
+		if cerr := s.store.AcceptWorkspaceInviteWithNewUser(ctx, inv.ID, inv.WorkspaceID, inv.RoleID, *prepared, time.Now().UTC()); cerr != nil {
+			switch {
+			case errors.Is(cerr, store.ErrConflict):
+				return nil, http.StatusConflict, "invite already accepted"
+			case errors.Is(cerr, store.ErrNotFound):
+				return nil, http.StatusNotFound, "invite not found"
+			default:
+				return nil, http.StatusInternalServerError, "unable to accept invite"
+			}
+		}
+		user = prepared
 		created = true
 	} else if user == nil {
 		return nil, http.StatusInternalServerError, "unable to load account"
-	} else if !(caller != nil && strings.EqualFold(caller.Email, inv.Email)) {
-		if password == "" {
-			return nil, http.StatusUnauthorized, "existing account password required"
-		}
-		ok, verr := s.auth.VerifyPasswordContext(ctx, user.PasswordHash, password)
-		if verr != nil {
-			if errors.Is(verr, auth.ErrAuthBusy) {
-				return nil, http.StatusTooManyRequests, "authentication temporarily overloaded"
+	} else {
+		if !(caller != nil && strings.EqualFold(caller.Email, inv.Email)) {
+			if password == "" {
+				return nil, http.StatusUnauthorized, "existing account password required"
 			}
-			return nil, http.StatusInternalServerError, "unable to verify password"
+			ok, verr := s.auth.VerifyPasswordContext(ctx, user.PasswordHash, password)
+			if verr != nil {
+				if errors.Is(verr, auth.ErrAuthBusy) {
+					return nil, http.StatusTooManyRequests, "authentication temporarily overloaded"
+				}
+				return nil, http.StatusInternalServerError, "unable to verify password"
+			}
+			if !ok {
+				return nil, http.StatusUnauthorized, "existing account password required"
+			}
 		}
-		if !ok {
-			return nil, http.StatusUnauthorized, "existing account password required"
+		if err := s.store.AcceptWorkspaceInvite(ctx, inv.ID, inv.WorkspaceID, user.ID, inv.RoleID, time.Now().UTC()); err != nil {
+			switch {
+			case errors.Is(err, store.ErrConflict):
+				return nil, http.StatusConflict, "invite already accepted"
+			case errors.Is(err, store.ErrLastOwner):
+				return nil, http.StatusConflict, "cannot demote the last workspace owner"
+			case errors.Is(err, store.ErrNotFound):
+				return nil, http.StatusNotFound, "invite not found"
+			default:
+				return nil, http.StatusInternalServerError, "unable to accept invite"
+			}
 		}
 	}
 
-	if err := s.store.AcceptWorkspaceInvite(ctx, inv.ID, inv.WorkspaceID, user.ID, inv.RoleID, now); err != nil {
-		switch {
-		case errors.Is(err, store.ErrConflict):
-			return nil, http.StatusConflict, "invite already accepted"
-		case errors.Is(err, store.ErrLastOwner):
-			return nil, http.StatusConflict, "cannot demote the last workspace owner"
-		case errors.Is(err, store.ErrNotFound):
-			return nil, http.StatusNotFound, "invite not found"
-		default:
-			return nil, http.StatusInternalServerError, "unable to accept invite"
-		}
-	}
 	return &acceptInviteResult{
 		Workspace:    *ws,
 		Role:         role.Name,
 		Email:        user.Email,
 		UserID:       user.ID,
 		Created:      created,
-		LoginCommand: fmt.Sprintf("vulnfrog login %s", baseURL),
+		LoginCommand: fmt.Sprintf("vulnfrog login %s", shellSingleQuote(baseURL)),
 	}, http.StatusOK, ""
 }
 
 var errMissingRole = errors.New("role reference is required")
+
+func (s *Server) mutationActorFromRequest(r *http.Request, p *auth.Principal) store.MutationActor {
+	actor := mutationActorFromPrincipal(p)
+	if p != nil && p.Kind == auth.PrincipalUser && s.auth != nil {
+		actor.SessionID = s.auth.SessionIDFromRequest(r, p.UserID)
+	}
+	return actor
+}
+
+func mutationActorFromPrincipal(p *auth.Principal) store.MutationActor {
+	if p == nil {
+		return store.MutationActor{}
+	}
+	switch p.Kind {
+	case auth.PrincipalUser:
+		return store.MutationActor{
+			Kind:          store.MutationActorUser,
+			ID:            p.ID,
+			UserID:        p.UserID,
+			WorkspaceID:   p.WorkspaceID,
+			AllWorkspaces: p.AllWorkspaces,
+			PermCeiling:   append([]string(nil), p.TokenPermissions...),
+		}
+	case auth.PrincipalOAuth:
+		return store.MutationActor{
+			Kind:          store.MutationActorOAuth,
+			ID:            p.ID,
+			UserID:        p.UserID,
+			WorkspaceID:   p.WorkspaceID,
+			AllWorkspaces: p.AllWorkspaces,
+			PermCeiling:   append([]string(nil), p.TokenPermissions...),
+		}
+	case auth.PrincipalAPIKey:
+		return store.MutationActor{
+			Kind:        store.MutationActorAPIKey,
+			ID:          p.ID,
+			WorkspaceID: p.WorkspaceID,
+			PermCeiling: p.EffectivePermissions(),
+		}
+	default:
+		return store.MutationActor{}
+	}
+}
 
 // callerCanGrantPermissions reports whether the caller holds every permission being granted.
 func callerCanGrantPermissions(p *auth.Principal, perms []string) bool {

@@ -31,7 +31,42 @@ var (
 	ErrTokenExpired            = errors.New("token expired")
 	ErrTokenAlreadyRevoked     = errors.New("token already revoked")
 	ErrOAuthClientLimitReached = errors.New("dynamic oauth client limit reached")
+
+	ErrPairingCapacity       = errors.New("pending pairing capacity reached")
+	ErrRoleHasPendingInvites = errors.New("cannot expand role permissions while pending invitations exist")
 )
+
+const (
+	MaxPendingPairingsPerWorkspace       = 256
+	MaxPendingPairingsGlobal             = 4096
+	MaxUnauthPendingPairingsPerWorkspace = 192
+	MaxUnauthPendingPairingsGlobal       = 3072
+	ExpiredPairingRetention              = 15 * time.Minute
+)
+
+type MutationActorKind string
+
+const (
+	MutationActorUser   MutationActorKind = "user"
+	MutationActorOAuth  MutationActorKind = "oauth"
+	MutationActorAPIKey MutationActorKind = "api_key"
+)
+
+type MutationActor struct {
+	Kind          MutationActorKind
+	ID            string
+	SessionID     string
+	UserID        string
+	WorkspaceID   string
+	AllWorkspaces bool
+	PermCeiling   []string
+}
+
+type RolePatch struct {
+	Name        *string
+	Description *string
+	Permissions *[]string
+}
 
 type WakeupTokenMintParams struct {
 	WorkspaceID       string
@@ -319,6 +354,14 @@ type Store interface {
 	ListUserWorkspaces(ctx context.Context, userID string) ([]models.WorkspaceSummary, error)
 	DeleteWorkspaceMember(ctx context.Context, workspaceID, userID string) error
 
+	CreateWorkspaceRoleAuthorized(ctx context.Context, actor MutationActor, role models.WorkspaceRole) (*models.WorkspaceRole, error)
+	UpdateWorkspaceRoleAuthorized(ctx context.Context, actor MutationActor, workspaceID, roleID string, patch RolePatch) (*models.WorkspaceRole, error)
+	DeleteWorkspaceRoleAuthorized(ctx context.Context, actor MutationActor, workspaceID, roleID string) error
+	UpdateWorkspaceMemberAuthorized(ctx context.Context, actor MutationActor, workspaceID, userID, roleID string) (*models.WorkspaceMember, error)
+	DeleteWorkspaceMemberAuthorized(ctx context.Context, actor MutationActor, workspaceID, userID string) error
+	CreateWorkspaceInviteAuthorized(ctx context.Context, actor MutationActor, invite models.WorkspaceInvite) (*models.WorkspaceInvite, error)
+	DeleteWorkspaceInviteAuthorized(ctx context.Context, actor MutationActor, workspaceID, inviteID string) error
+
 	// Workspace Invites
 	CreateWorkspaceInvite(ctx context.Context, invite models.WorkspaceInvite) error
 	ListWorkspaceInvites(ctx context.Context, workspaceID string) ([]models.WorkspaceInvite, error)
@@ -326,6 +369,7 @@ type Store interface {
 	DeleteWorkspaceInvite(ctx context.Context, workspaceID, inviteID string) error
 	MarkWorkspaceInviteAccepted(ctx context.Context, inviteID, userID string, acceptedAt time.Time) error
 	AcceptWorkspaceInvite(ctx context.Context, inviteID, workspaceID, userID, roleID string, acceptedAt time.Time) error
+	AcceptWorkspaceInviteWithNewUser(ctx context.Context, inviteID, workspaceID, roleID string, user models.User, acceptedAt time.Time) error
 
 	// OAuth 2.1 & Device Flow
 	CreateOAuthClient(ctx context.Context, client models.OAuthClient) error
@@ -360,6 +404,7 @@ type Store interface {
 
 	// Host Pairings
 	CreateHostPairing(ctx context.Context, pairing models.HostPairing) error
+	CreateHostPairingForCaller(ctx context.Context, pairing models.HostPairing, authorized bool) error
 	GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error)
 	ListHostPairings(ctx context.Context, workspaceID string, status models.PairingStatus, now time.Time, limit int) ([]models.HostPairing, error)
 	ApproveHostPairing(ctx context.Context, idOrCode, workspaceID, approvedBy string, now time.Time) (*models.HostPairing, error)

@@ -191,6 +191,25 @@ func (e *testEnv) createWorkspaceUser(t *testing.T, workspaceID, email, roleName
 	return e.loginAs(t, email, password), out.UserID
 }
 
+func (e *testEnv) memberIDByEmail(t *testing.T, workspaceID, email string) string {
+	t.Helper()
+	var out struct {
+		Members []struct {
+			UserID string `json:"user_id"`
+			Email  string `json:"email"`
+		} `json:"members"`
+	}
+	resp := e.wsRequest(e.client, http.MethodGet, "/api/v1/members", nil, "", workspaceID, &out)
+	requireStatus(t, resp, http.StatusOK)
+	for _, member := range out.Members {
+		if member.Email == email {
+			return member.UserID
+		}
+	}
+	t.Fatalf("member %q not found in workspace %s", email, workspaceID)
+	return ""
+}
+
 func TestWorkspaceCRUDAndIsolation(t *testing.T) {
 	env := newTestEnv(t)
 	env.setupAdmin()
@@ -482,7 +501,7 @@ func TestWorkspaceInviteFlowAndPermissions(t *testing.T) {
 	if !accepted.Created || accepted.Email != "auditor@example.com" || accepted.Role != "auditor" {
 		t.Fatalf("unexpected accept response: %+v", accepted)
 	}
-	if accepted.Workspace.ID != wsA || accepted.LoginCommand != "vulnfrog login http://hub.test" {
+	if accepted.Workspace.ID != wsA || accepted.LoginCommand != "vulnfrog login 'http://hub.test'" {
 		t.Fatalf("unexpected accept response: %+v", accepted)
 	}
 
@@ -895,6 +914,88 @@ func TestRevokedInviteLeavesNoMembership(t *testing.T) {
 	}
 }
 
+func TestFailedInviteAcceptLeavesNoOrphanAccount(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Invite Retry", "invite-retry")
+	ctx := context.Background()
+
+	t.Run("revoked invite", func(t *testing.T) {
+		email := "revoked-orphan@example.com"
+		var created struct {
+			Invite   inviteJSON `json:"invite"`
+			RawToken string     `json:"raw_token"`
+		}
+		resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/invites", map[string]any{
+			"email":     email,
+			"role_name": models.SystemRoleMember,
+		}, "", wsA, &created)
+		requireStatus(t, resp, http.StatusCreated)
+
+		resp = env.wsRequest(env.client, http.MethodDelete, "/api/v1/invites/"+created.Invite.ID, nil, "", wsA, nil)
+		requireStatus(t, resp, http.StatusOK)
+
+		resp = env.wsRequest(newJarClient(t), http.MethodPost, "/api/v1/invites/accept", map[string]any{
+			"token":    created.RawToken,
+			"password": "supersecret",
+		}, "", "", nil)
+		requireStatus(t, resp, http.StatusNotFound)
+		if _, err := env.store.GetUserByEmailGlobal(ctx, email); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("revoked invite created an orphan account: %v", err)
+		}
+
+		raw := env.createInvite(t, wsA, email, models.SystemRoleMember)
+		var accepted acceptInviteJSON
+		resp = env.wsRequest(newJarClient(t), http.MethodPost, "/api/v1/invites/accept", map[string]any{
+			"token":    raw,
+			"password": "supersecret",
+		}, "", "", &accepted)
+		requireStatus(t, resp, http.StatusOK)
+		if !accepted.Created || accepted.Email != email {
+			t.Fatalf("reissued invite did not create account cleanly: %+v", accepted)
+		}
+	})
+
+	t.Run("expired invite", func(t *testing.T) {
+		email := "expired-orphan@example.com"
+		rawExpired := "vfi_expired_orphan-token"
+		sum := sha256.Sum256([]byte(rawExpired))
+		now := time.Now().UTC()
+		if err := env.store.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+			ID:          "inv_expired_orphan",
+			WorkspaceID: wsA,
+			Email:       email,
+			RoleID:      roleIDByName(t, env, wsA, models.SystemRoleMember),
+			TokenHash:   hex.EncodeToString(sum[:]),
+			TokenPrefix: rawExpired[:12],
+			ExpiresAt:   now.Add(-time.Hour),
+			CreatedAt:   now.Add(-2 * time.Hour),
+		}); err != nil {
+			t.Fatalf("create expired invite: %v", err)
+		}
+
+		resp := env.wsRequest(newJarClient(t), http.MethodPost, "/api/v1/invites/accept", map[string]any{
+			"token":    rawExpired,
+			"password": "supersecret",
+		}, "", "", nil)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if _, err := env.store.GetUserByEmailGlobal(ctx, email); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expired invite created an orphan account: %v", err)
+		}
+
+		raw := env.createInvite(t, wsA, email, models.SystemRoleMember)
+		var accepted acceptInviteJSON
+		resp = env.wsRequest(newJarClient(t), http.MethodPost, "/api/v1/invites/accept", map[string]any{
+			"token":    raw,
+			"password": "supersecret",
+		}, "", "", &accepted)
+		requireStatus(t, resp, http.StatusOK)
+		if !accepted.Created || accepted.Email != email {
+			t.Fatalf("reissued invite did not create account cleanly: %+v", accepted)
+		}
+	})
+}
+
 func TestMoveHostUnknownTargetWorkspaceIsForbidden(t *testing.T) {
 	env := newTestEnv(t)
 	env.setupAdmin()
@@ -904,4 +1005,287 @@ func TestMoveHostUnknownTargetWorkspaceIsForbidden(t *testing.T) {
 		"target_workspace_id": "ws_missing",
 	}, "", nil)
 	requireStatus(t, resp, http.StatusForbidden)
+}
+
+func TestWorkspaceAdminCannotManageHigherAuthority(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Team A", "teama")
+	adminClient, _ := env.createWorkspaceUser(t, wsA, "wsadmin@example.com", models.SystemRoleAdmin, "supersecret")
+	_, memberID := env.createWorkspaceUser(t, wsA, "member@example.com", models.SystemRoleMember, "supersecret")
+	_, admin2ID := env.createWorkspaceUser(t, wsA, "wsadmin2@example.com", models.SystemRoleAdmin, "supersecret")
+	_, admin3ID := env.createWorkspaceUser(t, wsA, "wsadmin3@example.com", models.SystemRoleAdmin, "supersecret")
+	ownerID := env.memberIDByEmail(t, wsA, "admin@example.com")
+	wsManager := env.createRole(t, wsA, "workspace-manager", []string{models.PermWorkspaceManage, models.PermHostsRead})
+
+	var ownerInvite struct {
+		Invite inviteJSON `json:"invite"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "pending-owner@example.com",
+		"role_name": models.SystemRoleOwner,
+	}, "", wsA, &ownerInvite)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/members/"+memberID, map[string]any{
+		"role_name": models.SystemRoleOwner,
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/members/"+ownerID, map[string]any{
+		"role_name": models.SystemRoleMember,
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/members/"+ownerID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/roles/"+wsManager.ID, map[string]any{
+		"description": "hijacked",
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/roles/"+wsManager.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "newowner@example.com",
+		"role_name": models.SystemRoleOwner,
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/invites/"+ownerInvite.Invite.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	ctx := context.Background()
+	roleAfter, err := env.store.GetWorkspaceRole(ctx, wsA, wsManager.ID)
+	if err != nil {
+		t.Fatalf("load workspace manager role: %v", err)
+	}
+	if roleAfter.Description != "" || len(roleAfter.Permissions) != 2 {
+		t.Fatalf("admin mutated privileged role: %+v", roleAfter)
+	}
+	ownerMember, err := env.store.GetWorkspaceMember(ctx, wsA, ownerID)
+	if err != nil || ownerMember.RoleName != models.SystemRoleOwner {
+		t.Fatalf("owner membership changed: %+v, %v", ownerMember, err)
+	}
+	invites, err := env.store.ListWorkspaceInvites(ctx, wsA)
+	if err != nil {
+		t.Fatalf("list workspace invites: %v", err)
+	}
+	foundOwnerInvite := false
+	for _, inv := range invites {
+		if inv.ID == ownerInvite.Invite.ID {
+			foundOwnerInvite = true
+		}
+	}
+	if !foundOwnerInvite {
+		t.Fatal("admin revoked privileged invite")
+	}
+
+	var promoted struct {
+		Member struct {
+			RoleName string `json:"role_name"`
+		} `json:"member"`
+	}
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/members/"+memberID, map[string]any{
+		"role_name": models.SystemRoleAdmin,
+	}, "", wsA, &promoted)
+	requireStatus(t, resp, http.StatusOK)
+	if promoted.Member.RoleName != models.SystemRoleAdmin {
+		t.Fatalf("promoted member role = %q, want admin", promoted.Member.RoleName)
+	}
+
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/members/"+admin2ID, map[string]any{
+		"role_name": models.SystemRoleMember,
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/members/"+admin3ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var createdRole struct {
+		Role roleJSON `json:"role"`
+	}
+	resp = env.wsRequest(adminClient, http.MethodPost, "/api/v1/roles", map[string]any{
+		"name":        "analyst",
+		"permissions": []string{models.PermHostsRead, models.PermFindingsRead},
+	}, "", wsA, &createdRole)
+	requireStatus(t, resp, http.StatusCreated)
+
+	var updatedRole struct {
+		Role roleJSON `json:"role"`
+	}
+	resp = env.wsRequest(adminClient, http.MethodPatch, "/api/v1/roles/"+createdRole.Role.ID, map[string]any{
+		"description": "Read-only analyst",
+		"permissions": []string{models.PermHostsRead},
+	}, "", wsA, &updatedRole)
+	requireStatus(t, resp, http.StatusOK)
+	if updatedRole.Role.Description != "Read-only analyst" || len(updatedRole.Role.Permissions) != 1 {
+		t.Fatalf("unexpected updated analyst role: %+v", updatedRole.Role)
+	}
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/roles/"+createdRole.Role.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var memberInvite struct {
+		Invite inviteJSON `json:"invite"`
+	}
+	resp = env.wsRequest(adminClient, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "newmember@example.com",
+		"role_name": models.SystemRoleMember,
+	}, "", wsA, &memberInvite)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.wsRequest(adminClient, http.MethodDelete, "/api/v1/invites/"+memberInvite.Invite.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+}
+
+func TestWorkspaceMemberUpdateRequiresExistingMembership(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Team A", "teama")
+	wsB := env.createWorkspace(t, "Team B", "teamb")
+	_, outsiderID := env.createWorkspaceUser(t, wsA, "outsider@example.com", models.SystemRoleMember, "supersecret")
+
+	resp := env.wsRequest(env.client, http.MethodPatch, "/api/v1/members/"+outsiderID, map[string]any{
+		"role_name": models.SystemRoleAdmin,
+	}, "", wsB, nil)
+	requireStatus(t, resp, http.StatusNotFound)
+
+	if _, err := env.store.GetWorkspaceMember(context.Background(), wsB, outsiderID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("PATCH upserted absent membership: %v", err)
+	}
+}
+
+func TestWorkspaceOAuthTokenCannotGrantBeyondCeiling(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Team A", "teama")
+	ownerID := env.memberIDByEmail(t, wsA, "admin@example.com")
+	alertRole := env.createRole(t, wsA, "alert-writer", []string{models.PermHostsRead, models.PermAlertsWrite})
+	env.createRole(t, wsA, "hosts-reader", []string{models.PermHostsRead})
+	scopedRole := env.createRole(t, wsA, "scoped-member", []string{models.PermHostsRead, models.PermMembersManage})
+	_, memberID := env.createWorkspaceUser(t, wsA, "member@example.com", "hosts-reader", "supersecret")
+
+	tokenPerms := []string{models.PermMembersManage, models.PermHostsRead}
+	rawToken := "vfo_restricted-mutation-token"
+	sum := sha256.Sum256([]byte(rawToken))
+	now := time.Now().UTC()
+	if err := env.store.CreateOAuthToken(t.Context(), models.OAuthToken{
+		ID:          "otok_restricted",
+		TokenHash:   hex.EncodeToString(sum[:]),
+		ClientID:    "cli_test",
+		UserID:      ownerID,
+		WorkspaceID: wsA,
+		Scope:       "read",
+		Permissions: tokenPerms,
+		ExpiresAt:   now.Add(time.Hour),
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create oauth token: %v", err)
+	}
+	tokenClient := &http.Client{}
+
+	resp := env.wsRequest(tokenClient, http.MethodPatch, "/api/v1/members/"+memberID, map[string]any{
+		"role_id": alertRole.ID,
+	}, rawToken, wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(tokenClient, http.MethodPatch, "/api/v1/members/"+memberID, map[string]any{
+		"role_name": models.SystemRoleOwner,
+	}, rawToken, wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	resp = env.wsRequest(tokenClient, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "newowner@example.com",
+		"role_name": models.SystemRoleOwner,
+	}, rawToken, wsA, nil)
+	requireStatus(t, resp, http.StatusForbidden)
+
+	var updated struct {
+		Member struct {
+			RoleName string `json:"role_name"`
+		} `json:"member"`
+	}
+	resp = env.wsRequest(tokenClient, http.MethodPatch, "/api/v1/members/"+memberID, map[string]any{
+		"role_id": scopedRole.ID,
+	}, rawToken, wsA, &updated)
+	requireStatus(t, resp, http.StatusOK)
+	if updated.Member.RoleName != "scoped-member" {
+		t.Fatalf("member role = %q, want scoped-member", updated.Member.RoleName)
+	}
+}
+
+func TestWorkspaceRoleExpansionBlockedByPendingInvite(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Team A", "teama")
+	ops := env.createRole(t, wsA, "ops", []string{models.PermHostsRead, models.PermLogsRead})
+
+	var created struct {
+		Invite inviteJSON `json:"invite"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/invites", map[string]any{
+		"email":     "pending@example.com",
+		"role_name": "ops",
+	}, "", wsA, &created)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/roles/"+ops.ID, map[string]any{
+		"permissions": []string{models.PermHostsRead, models.PermLogsRead, models.PermFindingsRead},
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusConflict)
+
+	var shrunk struct {
+		Role roleJSON `json:"role"`
+	}
+	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/roles/"+ops.ID, map[string]any{
+		"permissions": []string{models.PermHostsRead},
+	}, "", wsA, &shrunk)
+	requireStatus(t, resp, http.StatusOK)
+	if len(shrunk.Role.Permissions) != 1 || shrunk.Role.Permissions[0] != models.PermHostsRead {
+		t.Fatalf("shrunk role permissions = %v", shrunk.Role.Permissions)
+	}
+
+	resp = env.wsRequest(env.client, http.MethodDelete, "/api/v1/invites/"+created.Invite.ID, nil, "", wsA, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var expanded struct {
+		Role roleJSON `json:"role"`
+	}
+	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/roles/"+ops.ID, map[string]any{
+		"permissions": []string{models.PermHostsRead, models.PermFindingsRead},
+	}, "", wsA, &expanded)
+	requireStatus(t, resp, http.StatusOK)
+	if len(expanded.Role.Permissions) != 2 {
+		t.Fatalf("expanded role permissions = %v", expanded.Role.Permissions)
+	}
+}
+
+func TestWorkspaceMutationRejectsRevokedSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Revoked Session", "revoked-session")
+	role := env.createRole(t, wsA, "ops", []string{models.PermHostsRead})
+
+	ctx := context.Background()
+	admin, err := env.store.GetUserByEmailGlobal(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin user: %v", err)
+	}
+	if err := env.store.RevokeUserAuthSessions(ctx, admin.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("revoke admin sessions: %v", err)
+	}
+
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/roles", map[string]any{
+		"name":        "revoked-create",
+		"permissions": []string{models.PermHostsRead},
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+
+	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/roles/"+role.ID, map[string]any{
+		"name": "revoked-update",
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
 }

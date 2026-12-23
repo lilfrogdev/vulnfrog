@@ -266,20 +266,39 @@ func ParseTrustedProxies(raw []string) ([]netip.Prefix, error) {
 			continue
 		}
 		if strings.Contains(e, "/") {
+			if strings.Contains(e, "%") {
+				return nil, fmt.Errorf("netutil: invalid trusted proxy %q", entry)
+			}
 			prefix, err := netip.ParsePrefix(e)
 			if err != nil {
 				return nil, fmt.Errorf("netutil: invalid trusted proxy %q: %w", entry, err)
 			}
-			out = append(out, prefix.Masked())
+			prefix = prefix.Masked()
+			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked()
+			}
+			out = append(out, prefix)
 			continue
 		}
-		addr, ok := ParseAddr(e)
-		if !ok {
+		if strings.Contains(e, "%") {
 			return nil, fmt.Errorf("netutil: invalid trusted proxy %q", entry)
 		}
+		addr, err := netip.ParseAddr(e)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("netutil: invalid trusted proxy %q", entry)
+		}
+		addr = addr.Unmap()
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return out, nil
+}
+
+// IsTrustedProxy reports whether the request's direct peer matches trustedProxies; empty trusts none.
+func IsTrustedProxy(r *http.Request, trustedProxies []netip.Prefix) bool {
+	if r == nil || len(trustedProxies) == 0 {
+		return false
+	}
+	return withinTrusted(remoteHost(r.RemoteAddr), trustedProxies)
 }
 
 // ClientIP trusts forwarding headers only when RemoteAddr is a trusted proxy.

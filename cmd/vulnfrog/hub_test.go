@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,7 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_ADMIN_PASSWORD",
 		"VULNFROG_DB_PATH",
 		"VULNFROG_BASE_URL",
+		"VULNFROG_PUBLIC_URL",
 		"VULNFROG_DEMO",
 		"VULNFROG_LISTEN_ADDR",
 		"VULNFROG_LOG_RETENTION_DAYS",
@@ -55,7 +57,7 @@ func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {
 	}
 
 	output := out.String()
-	if !strings.Contains(output, "vulnfrog login --url http://hub.test --key ") {
+	if !strings.Contains(output, "vulnfrog login --url 'http://hub.test' --key '") {
 		t.Fatalf("init output missing login command:\n%s", output)
 	}
 	if !strings.Contains(output, "http://hub.test/mcp") || !strings.Contains(output, "Authorization: Bearer ") {
@@ -80,6 +82,178 @@ func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {
 	}
 	if !principal.HasScope(auth.ScopeAdmin) {
 		t.Fatalf("minted key is not admin-scoped: %v", principal.Scopes)
+	}
+}
+
+func TestInitUsesPublicURLAndShellQuotesBootstrapCommands(t *testing.T) {
+	clearHubEnv(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "server.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server:\n  base_url: https://base.example.com\n  public_url: https://public.example.com/\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	dbPath := filepath.Join(dir, "hub.db")
+	var out, errOut bytes.Buffer
+	code := runServerCommand([]string{"init", "--config", cfgPath, "--db", dbPath, "--email", "admin@example.com"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
+	}
+	output := out.String()
+	rawKey := extractKey(t, output)
+	if !strings.Contains(output, "vulnfrog login --url 'https://public.example.com' --key '"+rawKey+"'") {
+		t.Fatalf("init output missing quoted public login command:\n%s", output)
+	}
+	if !strings.Contains(output, "export VULNFROG_URL='https://public.example.com'") {
+		t.Fatalf("init output missing quoted export:\n%s", output)
+	}
+	if !strings.Contains(output, "export VULNFROG_API_KEY='"+rawKey+"'") {
+		t.Fatalf("init output missing quoted key export:\n%s", output)
+	}
+	if strings.Contains(output, "base.example.com") {
+		t.Fatalf("init output used base_url instead of public_url:\n%s", output)
+	}
+}
+
+func TestInitRejectsInvalidBaseURLBeforeOpeningDB(t *testing.T) {
+	clearHubEnv(t)
+	for _, raw := range []string{"https://:8080", "", "   ", "\t"} {
+		dbPath := filepath.Join(t.TempDir(), "should-not-exist.db")
+		var out, errOut bytes.Buffer
+		code := runServerCommand([]string{"init", "--db", dbPath, "--base-url", raw, "--email", "admin@example.com"}, &out, &errOut)
+		if code == 0 {
+			t.Fatalf("init with invalid --base-url %q exited 0, stdout:\n%s", raw, out.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("invalid --base-url %q created database file %s (stat err=%v)", raw, dbPath, err)
+		}
+	}
+}
+
+func TestBaseURLFlagOverridesInvalidConfiguredBaseURL(t *testing.T) {
+	clearHubEnv(t)
+	t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+
+	sources := map[string]struct {
+		env  string
+		yaml string
+	}{
+		"stale env":    {env: "http://[bad]"},
+		"invalid yaml": {yaml: "server:\n  base_url: \"https://example.com#frag\"\n"},
+	}
+	for name, src := range sources {
+		t.Run(name, func(t *testing.T) {
+			configPath := ""
+			if src.yaml != "" {
+				configPath = filepath.Join(t.TempDir(), "server.yaml")
+				if err := os.WriteFile(configPath, []byte(src.yaml), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			if src.env != "" {
+				t.Setenv("VULNFROG_BASE_URL", src.env)
+			}
+
+			t.Run("serve accepts valid base-url override", func(t *testing.T) {
+				cfg, err := config.LoadHubConfig(configPath)
+				if err != nil {
+					t.Fatalf("LoadHubConfig: %v", err)
+				}
+				cfg.BaseURL = "https://hub.example.com/"
+				var stderr bytes.Buffer
+				if err := validateServeStartup(&cfg, &stderr); err != nil {
+					t.Fatalf("validateServeStartup: %v", err)
+				}
+				if cfg.BaseURL != "https://hub.example.com" {
+					t.Fatalf("BaseURL = %q, want normalized https://hub.example.com", cfg.BaseURL)
+				}
+			})
+
+			t.Run("serve rejects invalid configured base_url without flag", func(t *testing.T) {
+				cfg, err := config.LoadHubConfig(configPath)
+				if err != nil {
+					t.Fatalf("LoadHubConfig: %v", err)
+				}
+				var stderr bytes.Buffer
+				err = validateServeStartup(&cfg, &stderr)
+				if err == nil || !strings.Contains(err.Error(), "base_url") {
+					t.Fatalf("validateServeStartup error = %v, want error mentioning base_url", err)
+				}
+
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runServerServe([]string{"--config", configPath, "--db", dbPath}, &out, &errOut)
+				if code != 1 {
+					t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+				}
+				if !strings.Contains(errOut.String(), "base_url") {
+					t.Fatalf("serve stderr missing base_url error:\n%s", errOut.String())
+				}
+				if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+					t.Fatalf("failed serve created database (stat err %v)", err)
+				}
+			})
+
+			t.Run("serve rejects empty explicit base-url flag", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runServerServe([]string{"--config", configPath, "--db", dbPath, "--base-url="}, &out, &errOut)
+				if code != 2 {
+					t.Fatalf("serve exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+				}
+			})
+
+			t.Run("init accepts valid base-url override", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runInitWithOptions([]string{"--config", configPath, "--db", dbPath, "--email", "admin@example.com", "--base-url", "https://hub.example.com/"}, strings.NewReader(""), &out, &errOut, false)
+				if code != 0 {
+					t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
+				}
+				if !strings.Contains(out.String(), "vulnfrog login --url 'https://hub.example.com' --key '") {
+					t.Fatalf("init output missing normalized login url:\n%s", out.String())
+				}
+			})
+
+			t.Run("init rejects invalid configured base_url without flag", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runInitWithOptions([]string{"--config", configPath, "--db", dbPath, "--email", "admin@example.com"}, strings.NewReader(""), &out, &errOut, false)
+				if code != 2 {
+					t.Fatalf("init exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+				}
+				if !strings.Contains(errOut.String(), "base_url") {
+					t.Fatalf("init stderr missing base_url error:\n%s", errOut.String())
+				}
+				if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+					t.Fatalf("failed init created database (stat err %v)", err)
+				}
+			})
+		})
+	}
+}
+
+func TestLogDemoBannerShellQuotesArguments(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	})
+
+	logDemoBanner("https://demo.example.com", "/tmp/my db'$(id).db", "admin@example.com", "pw", "vfk_a'b$c", true)
+	out := buf.String()
+	if !strings.Contains(out, "export VULNFROG_URL='https://demo.example.com' VULNFROG_API_KEY='vfk_a'\\''b$c'") {
+		t.Fatalf("demo banner did not quote env exports:\n%s", out)
+	}
+
+	buf.Reset()
+	logDemoBanner("https://demo.example.com", "/tmp/my db'$(id).db", "", "", "", false)
+	out = buf.String()
+	if !strings.Contains(out, "vulnfrog server key create --db '/tmp/my db'\\''$(id).db' --name demo") {
+		t.Fatalf("demo banner did not quote db path:\n%s", out)
 	}
 }
 
@@ -549,7 +723,7 @@ func TestInitCreatesWorkspaceWithOwnerAndKey(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "vulnfrog login --url http://hub.test --key ") {
+	if !strings.Contains(out.String(), "vulnfrog login --url 'http://hub.test' --key '") {
 		t.Fatalf("init output missing login command:\n%s", out.String())
 	}
 	rawKey := extractKey(t, out.String())
@@ -963,7 +1137,7 @@ func TestServerCommandRoutesAllSubcommands(t *testing.T) {
 	if code := runBinary("vulnfrog", []string{"server", "init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut); code != 0 {
 		t.Fatalf("server init exit code = %d, stderr: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "vulnfrog login --url http://hub.test --key ") {
+	if !strings.Contains(out.String(), "vulnfrog login --url 'http://hub.test' --key '") {
 		t.Fatalf("server init output missing login command:\n%s", out.String())
 	}
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -138,6 +139,63 @@ func TestAgentBinaryRejectsSymlink(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET symlinked agent status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestAgentBinaryRejectsZeroByteFile(t *testing.T) {
+	dir := t.TempDir()
+	writeAgentFixture(t, dir, "vulnfrog-agent-linux-amd64", nil)
+	ts := newAgentDistServer(t, dir)
+
+	resp, err := http.Get(ts.URL + "/agent/vulnfrog-agent-linux-amd64")
+	if err != nil {
+		t.Fatalf("GET zero-byte agent: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET zero-byte agent status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestAgentBinaryRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "vulnfrog-agent-linux-amd64"), 0o755); err != nil {
+		t.Fatalf("mkdir agent directory: %v", err)
+	}
+	ts := newAgentDistServer(t, dir)
+
+	resp, err := http.Get(ts.URL + "/agent/vulnfrog-agent-linux-amd64")
+	if err != nil {
+		t.Fatalf("GET agent directory: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET agent directory status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestAgentBinaryRejectsWorldWritableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("world-writable permission bits are POSIX-specific")
+	}
+	dir := t.TempDir()
+	name := "vulnfrog-agent-linux-amd64"
+	writeAgentFixture(t, dir, name, []byte{0x7f, 'E', 'L', 'F'})
+	if err := os.Chmod(filepath.Join(dir, name), 0o666); err != nil {
+		t.Fatalf("chmod world-writable: %v", err)
+	}
+	ts := newAgentDistServer(t, dir)
+
+	resp, err := http.Get(ts.URL + "/agent/" + name)
+	if err != nil {
+		t.Fatalf("GET world-writable agent: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET world-writable agent status = %d, want 404", resp.StatusCode)
 	}
 }
 

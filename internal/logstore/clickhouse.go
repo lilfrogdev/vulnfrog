@@ -56,16 +56,29 @@ type clickHouseCachedStats struct {
 	expires time.Time
 }
 
+func noRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func withRedirectPolicy(client *http.Client) *http.Client {
+	if client == nil {
+		return nil
+	}
+	clone := *client
+	clone.CheckRedirect = noRedirects
+	return &clone
+}
+
 func newLogHTTPClient(timeout time.Duration) *http.Client {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
-		return &http.Client{Timeout: timeout, Transport: http.DefaultTransport}
+		return &http.Client{Timeout: timeout, Transport: http.DefaultTransport, CheckRedirect: noRedirects}
 	}
 	t := base.Clone()
 	t.MaxIdleConns = 32
 	t.MaxIdleConnsPerHost = 16
 	t.IdleConnTimeout = 90 * time.Second
-	return &http.Client{Timeout: timeout, Transport: t}
+	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: noRedirects}
 }
 
 func (c *ClickHouseStore) invalidateStats(ws string) {
@@ -100,7 +113,7 @@ func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
 		return nil, fmt.Errorf("logstore: invalid clickhouse database %q", db)
 	}
 
-	client := cfg.HTTPClient
+	client := withRedirectPolicy(cfg.HTTPClient)
 	if client == nil {
 		client = newLogHTTPClient(clickHouseDefaultTimeout)
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -196,4 +197,47 @@ func WithPrincipal(ctx context.Context, p *Principal) context.Context {
 func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	p, ok := ctx.Value(principalCtxKey{}).(*Principal)
 	return p, ok && p != nil
+}
+
+// SessionIDFromRequest extracts the verified session ID from the session cookie for userID.
+func (a *LocalAdminAuth) SessionIDFromRequest(r *http.Request, userID string) string {
+	if a == nil || r == nil {
+		return ""
+	}
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return ""
+	}
+	p, err := a.parseSessionToken(cookie.Value)
+	if err != nil || p.SID == "" || p.UID == "" {
+		return ""
+	}
+	if userID != "" && p.UID != userID {
+		return ""
+	}
+	return p.SID
+}
+
+// PrepareUserForInvite validates and hashes credentials outside DB write locks.
+func (a *LocalAdminAuth) PrepareUserForInvite(ctx context.Context, workspaceID, email, password, roleName string) (*models.User, error) {
+	email = normalizeEmail(email)
+	if !strings.Contains(email, "@") {
+		return nil, ErrInvalidEmail
+	}
+	if len(password) < 8 {
+		return nil, ErrWeakPassword
+	}
+	hash, err := hashPasswordWithSlot(ctx, password)
+	if err != nil {
+		return nil, err
+	}
+	return &models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  workspaceID,
+		Email:        email,
+		PasswordHash: hash,
+		Role:         roleName,
+		AuthProvider: "local",
+		CreatedAt:    a.now().UTC(),
+	}, nil
 }

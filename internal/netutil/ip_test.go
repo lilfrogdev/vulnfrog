@@ -222,10 +222,96 @@ func TestParseTrustedProxies(t *testing.T) {
 	if got, err := ParseTrustedProxies(nil); err != nil || got != nil {
 		t.Errorf("ParseTrustedProxies(nil) = %v, %v", got, err)
 	}
-	for _, bad := range []string{"nonsense", "10.0.0.0/33", "1.2.3.4/abc"} {
+	for _, bad := range []string{
+		"nonsense", "10.0.0.0/33", "1.2.3.4/abc",
+		"[10.0.0.1", "10.0.0.1]", "[::1]",
+		"10.0.0.1%eth0", "fe80::1%eth0",
+		"10.0.0.0/8%eth0", "fe80::/10%eth0",
+	} {
 		if _, err := ParseTrustedProxies([]string{bad}); err == nil {
 			t.Errorf("ParseTrustedProxies(%q) = nil error, want error", bad)
 		}
+	}
+	mapped, err := ParseTrustedProxies([]string{"::ffff:10.0.0.1"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies mapped ipv6: %v", err)
+	}
+	if len(mapped) != 1 || mapped[0] != netip.MustParsePrefix("10.0.0.1/32") {
+		t.Errorf("mapped prefixes = %v, want [10.0.0.1/32]", mapped)
+	}
+}
+
+func TestParseTrustedProxiesIPv4MappedNormalization(t *testing.T) {
+	prefixes, err := ParseTrustedProxies([]string{"::ffff:10.0.0.0/104", "::ffff:192.168.1.5/128"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	want := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("192.168.1.5/32"),
+	}
+	if len(prefixes) != len(want) {
+		t.Fatalf("got %d prefixes, want %d: %v", len(prefixes), len(want), prefixes)
+	}
+	for i := range want {
+		if prefixes[i] != want[i] {
+			t.Errorf("prefix[%d] = %v, want %v", i, prefixes[i], want[i])
+		}
+	}
+
+	cases := []struct {
+		name   string
+		remote string
+		wantIP string
+	}{
+		{"ipv4 subnet peer", "10.0.0.7:443", "203.0.113.9"},
+		{"mapped subnet peer", "[::ffff:10.0.0.7]:443", "203.0.113.9"},
+		{"ipv4 exact peer", "192.168.1.5:443", "203.0.113.9"},
+		{"mapped exact peer", "[::ffff:192.168.1.5]:443", "203.0.113.9"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &http.Request{
+				RemoteAddr: tc.remote,
+				Header:     http.Header{"X-Forwarded-For": {"203.0.113.9"}},
+			}
+			if !IsTrustedProxy(r, prefixes) {
+				t.Fatalf("IsTrustedProxy(%q) = false, want true", tc.remote)
+			}
+			if got := ClientIP(r, prefixes); got != tc.wantIP {
+				t.Fatalf("ClientIP(%q) = %q, want %q", tc.remote, got, tc.wantIP)
+			}
+		})
+	}
+}
+
+func TestIsTrustedProxy(t *testing.T) {
+	prefixes := []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+	cases := []struct {
+		name    string
+		req     *http.Request
+		proxies []netip.Prefix
+		want    bool
+	}{
+		{"nil request", nil, prefixes, false},
+		{"empty trusted proxies", &http.Request{RemoteAddr: "127.0.0.1:4444"}, nil, false},
+		{"loopback IPv4", &http.Request{RemoteAddr: "127.0.0.1:4444"}, prefixes, true},
+		{"loopback IPv6", &http.Request{RemoteAddr: "[::1]:4444"}, prefixes, true},
+		{"CIDR match", &http.Request{RemoteAddr: "10.20.30.40:9000"}, prefixes, true},
+		{"untrusted peer", &http.Request{RemoteAddr: "203.0.113.9:1234"}, prefixes, false},
+		{"untrusted IPv6 peer", &http.Request{RemoteAddr: "[2001:db8::1]:1234"}, prefixes, false},
+		{"malformed remote addr", &http.Request{RemoteAddr: "not-a-peer"}, prefixes, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsTrustedProxy(tc.req, tc.proxies); got != tc.want {
+				t.Fatalf("IsTrustedProxy = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -1020,5 +1022,157 @@ func TestReconcileDeclarativeValidatesRuntimeAllowlistGlobs(t *testing.T) {
 	}
 	if want := []string{"runtime-memfd-exec:/dev/shm/hstgr.*/f"}; !slices.Equal(policy.RuntimeAllowlist, want) {
 		t.Fatalf("runtime allowlist = %v, want %v", policy.RuntimeAllowlist, want)
+	}
+}
+
+func TestDeclarativeEmailChannelValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     map[string]string
+		wantErr bool
+	}{
+		{"valid public relay", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587", "require_starttls": "true"}, false},
+		{"valid private relay", map[string]string{"smtp_host": "10.0.0.10", "smtp_port": "2525", "require_starttls": "false"}, false},
+		{"valid loopback relay", map[string]string{"smtp_host": "127.0.0.1", "smtp_port": "1025"}, false},
+		{"valid port only", map[string]string{"smtp_port": "587"}, false},
+		{"reject metadata ip", map[string]string{"smtp_host": "169.254.169.254"}, true},
+		{"reject metadata hostname", map[string]string{"smtp_host": "metadata.google.internal"}, true},
+		{"reject scheme", map[string]string{"smtp_host": "smtps://smtp.example.com"}, true},
+		{"reject path", map[string]string{"smtp_host": "smtp.example.com/path"}, true},
+		{"reject userinfo", map[string]string{"smtp_host": "user@smtp.example.com"}, true},
+		{"reject invalid port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "99999"}, true},
+		{"reject invalid port only", map[string]string{"smtp_port": "notaport"}, true},
+		{"reject invalid require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "sometimes"}, true},
+		{"reject control smtp_host", map[string]string{"smtp_host": "smtp.example.com\r\n"}, true},
+		{"reject control smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587\n"}, true},
+		{"reject control require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "true\r\n"}, true},
+		{"reject masked prefix smtp_host", map[string]string{"smtp_host": "****smtp.example.com"}, true},
+		{"reject masked smtp_host", map[string]string{"smtp_host": secret.Masked}, true},
+		{"reject masked prefix smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "****\r\n"}, true},
+		{"reject masked smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": secret.Masked}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateDeclarativeAlertChannel("Email", models.AlertChannelEmail, tc.cfg)
+			if tc.wantErr && err == nil {
+				t.Fatalf("validateDeclarativeAlertChannel(%v) = nil, want error", tc.cfg)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validateDeclarativeAlertChannel(%v) = %v, want nil", tc.cfg, err)
+			}
+		})
+	}
+}
+
+func TestReconcileDeclarativeEmailChannel(t *testing.T) {
+	st := openDeclarativeStore(t)
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name: "Email",
+			Type: "email",
+			Config: map[string]string{
+				"smtp_host":        "smtp.example.com",
+				"smtp_port":        "587",
+				"require_starttls": "true",
+				"from":             "alerts@example.com",
+				"to":               "ops@example.com",
+			},
+		}},
+	}
+	if _, err := ReconcileDeclarative(context.Background(), st, decl); err != nil {
+		t.Fatalf("ReconcileDeclarative: %v", err)
+	}
+	channels, err := st.ListAlertChannels(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := findAlertChannelByName(channels, "Email")
+	if ch == nil {
+		t.Fatal("Email channel not found")
+	}
+	if ch.Type != models.AlertChannelEmail || ch.Config["smtp_host"] != "smtp.example.com" || ch.Config["require_starttls"] != "true" {
+		t.Fatalf("stored email channel = %+v", ch)
+	}
+}
+
+func TestReconcileDeclarativeRoleExpansionRevokesPendingInvites(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	initial := DeclarativeConfig{
+		Roles: []DeclarativeRole{
+			{
+				Name:        "responder",
+				Description: "Incident responders",
+				Permissions: []string{models.PermHostsRead},
+			},
+			{
+				Name:        "auditor",
+				Description: "Auditors",
+				Permissions: []string{models.PermLogsRead},
+			},
+		},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, initial); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	responder, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get responder role: %v", err)
+	}
+	auditor, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "auditor")
+	if err != nil {
+		t.Fatalf("get auditor role: %v", err)
+	}
+
+	if err := st.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+		WorkspaceID: models.DefaultWorkspaceID,
+		Email:       "pending-responder@example.com",
+		RoleID:      responder.ID,
+		TokenHash:   "decl_inv_pending_responder",
+		TokenPrefix: "vfi_decl",
+		InvitedBy:   "usr_admin",
+		ExpiresAt:   now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create pending responder invite: %v", err)
+	}
+	if err := st.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+		WorkspaceID: models.DefaultWorkspaceID,
+		Email:       "pending-auditor@example.com",
+		RoleID:      auditor.ID,
+		TokenHash:   "decl_inv_pending_auditor",
+		TokenPrefix: "vfi_decl",
+		InvitedBy:   "usr_admin",
+		ExpiresAt:   now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create pending auditor invite: %v", err)
+	}
+
+	expanded := DeclarativeConfig{
+		Roles: []DeclarativeRole{
+			{
+				Name:        "responder",
+				Description: "Incident responders",
+				Permissions: []string{models.PermHostsRead, models.PermFindingsRead},
+			},
+		},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, expanded); err != nil {
+		t.Fatalf("declarative role expansion failed with active invite: %v", err)
+	}
+
+	updated, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get expanded responder role: %v", err)
+	}
+	if !slices.Equal(updated.Permissions, []string{models.PermFindingsRead, models.PermHostsRead}) {
+		t.Fatalf("expanded responder permissions = %v", updated.Permissions)
+	}
+	if _, err := st.GetWorkspaceInviteByHash(ctx, "decl_inv_pending_responder"); !errors.Is(err, models.ErrNotFound) {
+		t.Fatalf("pending responder invite after expansion = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetWorkspaceInviteByHash(ctx, "decl_inv_pending_auditor"); err != nil {
+		t.Fatalf("unrelated auditor invite should remain intact: %v", err)
 	}
 }
