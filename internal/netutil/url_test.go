@@ -12,7 +12,7 @@ func TestValidateBaseURL(t *testing.T) {
 	}{
 		{"https://hub.example.com/", "https://hub.example.com"},
 		{"HTTP://localhost:8080/", "http://localhost:8080"},
-		{"https://127.0.0.1:8443/sub", "https://127.0.0.1:8443/sub"},
+		{"https://127.0.0.1:8443/", "https://127.0.0.1:8443"},
 		{"https://[::1]:8443/", "https://[::1]:8443"},
 		{"https://hub.example.com:65535", "https://hub.example.com:65535"},
 		{"https://123.example.com", "https://123.example.com"},
@@ -39,6 +39,9 @@ func TestValidateBaseURL(t *testing.T) {
 		"https://999.999.999.999",
 		"https://127.0.0.1.5",
 		"https://12345",
+		"https://hub.example.com/vulnfrog",
+		"https://hub.example.com//",
+		"https://hub.example.com/%2f",
 		"https://hub.example.com?",
 		"https://hub.example.com?a=1",
 		"https://hub.example.com#",

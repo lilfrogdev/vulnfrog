@@ -1249,7 +1249,6 @@ func TestValidateBaseURL(t *testing.T) {
 	}{
 		{"https://vulnfrog.example.com", "https://vulnfrog.example.com"},
 		{" http://localhost:8080/ ", "http://localhost:8080"},
-		{"https://vulnfrog.example.com/base/", "https://vulnfrog.example.com/base"},
 	}
 	for _, tc := range valid {
 		got, err := ValidateBaseURL(tc.raw)
@@ -1268,6 +1267,8 @@ func TestValidateBaseURL(t *testing.T) {
 		"ftp://vulnfrog.example.com",
 		"https://",
 		"https:///path",
+		"https://vulnfrog.example.com/base",
+		"https://vulnfrog.example.com/base/",
 		"http:example.com",
 		"https://user:pass@vulnfrog.example.com",
 		"https://vulnfrog.example.com?token=1",

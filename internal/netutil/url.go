@@ -10,7 +10,7 @@ import (
 	"unicode"
 )
 
-// ValidateBaseURL validates an http/https origin or base URL and strips trailing slashes.
+// ValidateBaseURL validates an origin-only http/https URL and strips an optional trailing slash.
 func ValidateBaseURL(raw string) (string, error) {
 	for _, r := range raw {
 		if r <= 0x1f || r == 0x7f {
@@ -42,6 +42,9 @@ func ValidateBaseURL(raw string) (string, error) {
 	}
 	if u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", errors.New("netutil: invalid url authority or components")
+	}
+	if u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("netutil: url must not include a path")
 	}
 	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("netutil: url host is required")
