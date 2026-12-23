@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -338,8 +340,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 20 {
-		t.Fatalf("fresh schema version = %d (err=%v), want 20", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 21 {
+		t.Fatalf("fresh schema version = %d (err=%v), want 21", version, err)
 	}
 	for _, table := range []string{"cases", "case_findings", "case_changes", "case_proofs", "maintenance_windows", "snapshot_evidence_meta"} {
 		var sqlText string
@@ -442,8 +444,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 20 {
-		t.Fatalf("upgraded version = %d (err=%v), want 20", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 21 {
+		t.Fatalf("upgraded version = %d (err=%v), want 21", version, err)
 	}
 	legacyTok, err := upgraded.GetOAuthTokenByAccessHash(ctx, "legacy-hash")
 	if err != nil {
@@ -2700,26 +2702,41 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
-	plan := func(query string, args ...any) string {
+	type planRow struct {
+		id, parent int
+		detail     string
+	}
+	planRows := func(query string, args ...any) []planRow {
 		t.Helper()
 		rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
 			t.Fatalf("explain query plan: %v", err)
 		}
 		defer rows.Close()
-		var details []string
+		var out []planRow
 		for rows.Next() {
 			var id, parent, notUsed int
 			var detail string
 			if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
 				t.Fatalf("scan query plan: %v", err)
 			}
-			details = append(details, detail)
+			out = append(out, planRow{id: id, parent: parent, detail: detail})
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatalf("query plan rows: %v", err)
 		}
+		return out
+	}
+	joinPlan := func(rows []planRow) string {
+		details := make([]string, 0, len(rows))
+		for _, row := range rows {
+			details = append(details, row.detail)
+		}
 		return strings.Join(details, " | ")
+	}
+	plan := func(query string, args ...any) string {
+		t.Helper()
+		return joinPlan(planRows(query, args...))
 	}
 
 	outboxPlan := plan(deleteDetachedCaseWakeupRangeSQL, models.DefaultWorkspaceID, models.DeliveryKindCaseWakeup, "case_wakeup:case_x:", "case_wakeup:case_x;")
@@ -2730,13 +2747,124 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 		t.Fatalf("detach outbox cancellation plan uses temp b-tree: %s", outboxPlan)
 	}
 
+	casePlans := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"list cases without cursor", func() string { q, _ := listCasesQuery(models.DefaultWorkspaceID, store.CaseFilter{}, 0, ""); return q }(), func() []any { _, a := listCasesQuery(models.DefaultWorkspaceID, store.CaseFilter{}, 0, ""); return a }()},
+	}
+	for _, tc := range casePlans {
+		got := plan(tc.query, tc.args...)
+		if !strings.Contains(got, "idx_cases_ws_updated_id") {
+			t.Fatalf("%s plan = %s, want idx_cases_ws_updated_id", tc.name, got)
+		}
+		if strings.Contains(strings.ToUpper(got), "TEMP B-TREE") {
+			t.Fatalf("%s plan uses temp b-tree: %s", tc.name, got)
+		}
+	}
+	cursorQuery, cursorArgs := listCasesQuery(models.DefaultWorkspaceID, store.CaseFilter{Cursor: "case_x"}, 100, "case_x")
+	cursorPlan := plan(cursorQuery, cursorArgs...)
+	for _, want := range []string{
+		"idx_cases_ws_updated_id (workspace_id=? AND updated_ms=? AND id>?)",
+		"idx_cases_ws_updated_id (workspace_id=? AND updated_ms<?)",
+	} {
+		if !strings.Contains(cursorPlan, want) {
+			t.Fatalf("list cases with cursor plan = %s, want %s", cursorPlan, want)
+		}
+	}
+	if strings.Contains(cursorPlan, "SCAN c ") || strings.Contains(cursorPlan, "SCAN cases") {
+		t.Fatalf("list cases with cursor plan scans cases: %s", cursorPlan)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"list host cases active", listHostCasesQuery(false)},
+		{"list host cases all", listHostCasesQuery(true)},
+	} {
+		got := plan(tc.query, models.DefaultWorkspaceID, "host_x")
+		want := "SEARCH c USING INDEX idx_cases_ws_host_updated_id (workspace_id=? AND host_id=?)"
+		if !strings.Contains(got, want) {
+			t.Fatalf("%s plan = %s, want %s", tc.name, got, want)
+		}
+		if strings.Contains(got, "SCAN c ") || strings.Contains(got, "SCAN cases") || strings.Contains(strings.ToUpper(got), "TEMP B-TREE") {
+			t.Fatalf("%s plan scans or sorts: %s", tc.name, got)
+		}
+	}
+	maxEpisodePlan := plan(listHostCaseMaxEpisodesQuery, models.DefaultWorkspaceID, "host_x")
+	if want := "SEARCH cases USING COVERING INDEX idx_cases_ws_host_key_episode (workspace_id=? AND host_id=?)"; !strings.Contains(maxEpisodePlan, want) {
+		t.Fatalf("list host case max episodes plan = %s, want %s", maxEpisodePlan, want)
+	}
+	if strings.Contains(maxEpisodePlan, "SCAN cases") || strings.Contains(strings.ToUpper(maxEpisodePlan), "TEMP B-TREE") {
+		t.Fatalf("list host case max episodes plan scans or sorts: %s", maxEpisodePlan)
+	}
+	hostListQuery, hostListArgs := listCasesQuery(models.DefaultWorkspaceID, store.CaseFilter{HostID: "host_x"}, 0, "")
+	hostListPlan := plan(hostListQuery, hostListArgs...)
+	if want := "SEARCH c USING INDEX idx_cases_ws_host_updated_id (workspace_id=? AND host_id=?)"; !strings.Contains(hostListPlan, want) {
+		t.Fatalf("list cases host plan = %s, want %s", hostListPlan, want)
+	}
+	if strings.Contains(hostListPlan, "idx_cases_ws_updated_id") || strings.Contains(hostListPlan, "SCAN c ") || strings.Contains(strings.ToUpper(hostListPlan), "TEMP B-TREE") {
+		t.Fatalf("list cases host plan scans or uses workspace index: %s", hostListPlan)
+	}
+	hostCursorQuery, hostCursorArgs := listCasesQuery(models.DefaultWorkspaceID, store.CaseFilter{HostID: "host_x", Cursor: "case_x"}, 100, "case_x")
+	hostCursorPlan := plan(hostCursorQuery, hostCursorArgs...)
+	for _, want := range []string{
+		"idx_cases_ws_host_updated_id (workspace_id=? AND host_id=? AND updated_ms=? AND id>?)",
+		"idx_cases_ws_host_updated_id (workspace_id=? AND host_id=? AND updated_ms<?)",
+	} {
+		if !strings.Contains(hostCursorPlan, want) {
+			t.Fatalf("list cases host cursor plan = %s, want %s", hostCursorPlan, want)
+		}
+	}
+	if strings.Contains(hostCursorPlan, "idx_cases_ws_updated_id") || strings.Contains(hostCursorPlan, "SCAN c ") {
+		t.Fatalf("list cases host cursor plan scans or uses workspace index: %s", hostCursorPlan)
+	}
+
+	batchPlans := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"findings by ids", findingsByIDsQuery, []any{encodeJSON([]string{"fnd_x"}), models.DefaultWorkspaceID}},
+		{"case findings by case ids active", listCaseFindingsByCaseIDsQuery(true), []any{encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID}},
+		{"case findings by case ids all", listCaseFindingsByCaseIDsQuery(false), []any{encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID}},
+		{"case finding categories", listCaseFindingCategoriesQuery, []any{encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID}},
+		{"case changes by ids", getCaseChangesByIDsQuery, []any{encodeJSON([]string{"chg_x"}), models.DefaultWorkspaceID}},
+	}
+	for _, tc := range batchPlans {
+		got := plan(tc.query, tc.args...)
+		if !strings.Contains(got, "SCAN req VIRTUAL TABLE INDEX") {
+			t.Fatalf("%s plan = %s, want driver on json_each", tc.name, got)
+		}
+		if strings.Contains(got, "idx_findings_fingerprint") {
+			t.Fatalf("%s plan uses idx_findings_fingerprint: %s", tc.name, got)
+		}
+		if strings.Contains(got, "SCAN f ") || strings.Contains(got, "SCAN cf ") || strings.Contains(got, "SCAN cc ") {
+			t.Fatalf("%s plan scans workspace table: %s", tc.name, got)
+		}
+	}
+	if got := plan(findingsByIDsQuery, encodeJSON([]string{"fnd_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH f USING INDEX sqlite_autoindex_findings_1 (id=?)") {
+		t.Fatalf("findings by ids plan = %s, want findings primary key seek", got)
+	}
+	if got := plan(listCaseFindingsByCaseIDsQuery(true), encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH cf USING INDEX sqlite_autoindex_case_findings_1 (workspace_id=? AND case_id=?)") {
+		t.Fatalf("case findings by case ids plan = %s, want case_findings primary key seek", got)
+	}
+	if got := plan(listCaseFindingCategoriesQuery, encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH f USING INDEX sqlite_autoindex_findings_1 (id=?) LEFT-JOIN") {
+		t.Fatalf("case finding categories plan = %s, want findings primary key seek", got)
+	}
+	if got := plan(getCaseChangesByIDsQuery, encodeJSON([]string{"chg_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH cc USING INDEX sqlite_autoindex_case_changes_1 (workspace_id=? AND id=?)") {
+		t.Fatalf("case changes by ids plan = %s, want case_changes primary key seek", got)
+	}
+
 	proofPlans := []struct {
 		name  string
 		query string
 		args  []any
 	}{
 		{"page without cursor", workspaceVerifiedProofsPageQuery(false), []any{models.DefaultWorkspaceID, 10}},
-		{"page with cursor", workspaceVerifiedProofsPageQuery(true), []any{models.DefaultWorkspaceID, int64(100), int64(100), "prf_x", 10}},
+		{"page with cursor", workspaceVerifiedProofsPageQuery(true), []any{models.DefaultWorkspaceID, int64(100), "prf_x", 10}},
 	}
 	for _, tc := range proofPlans {
 		got := plan(tc.query, tc.args...)
@@ -2748,28 +2876,142 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 		}
 	}
 
-	pendingPlans := []struct {
-		name  string
-		query string
-		args  []any
-	}{
-		{"pending cases without cursor", pendingCaseHostsQuery(false), []any{int64(100), 10}},
-		{"pending cases with cursor", pendingCaseHostsQuery(true), []any{int64(100), models.DefaultWorkspaceID, models.DefaultWorkspaceID, "hst_x", 10}},
+	probePlan := plan(pendingExpiredProbeQuery, int64(100), 257)
+	if want := "SEARCH cases USING INDEX idx_cases_accepted_risk_expiry (state=? AND accepted_until_ms<?)"; !strings.Contains(probePlan, want) {
+		t.Fatalf("pending expired-risk probe plan = %s, want %s", probePlan, want)
 	}
-	for _, tc := range pendingPlans {
-		got := plan(tc.query, tc.args...)
-		if !strings.Contains(got, "idx_hosts_case_pending") {
-			t.Fatalf("%s plan = %s, want idx_hosts_case_pending", tc.name, got)
+	if strings.Contains(probePlan, "SCAN cases") {
+		t.Fatalf("pending expired-risk probe plan scans cases: %s", probePlan)
+	}
+
+	pendingModes := []struct {
+		name       string
+		mode       pendingExpiredMode
+		want       []string
+		avoid      []string
+		queryWant  []string
+		queryAvoid []string
+	}{
+		{
+			name:       "none",
+			mode:       pendingExpiredNone,
+			want:       []string{"idx_hosts_case_pending", "idx_cases_accepted_risk_expiry", "SEARCH h USING"},
+			avoid:      []string{"idx_cases_accepted_risk_ws_host_expiry"},
+			queryAvoid: []string{"accepted_until_ms <= ?", "idx_cases_accepted_risk_ws_host_expiry"},
+		},
+		{
+			name: "sparse",
+			mode: pendingExpiredSparse,
+			want: []string{
+				"idx_hosts_case_pending",
+				"SEARCH c USING INDEX idx_cases_accepted_risk_expiry (state=? AND accepted_until_ms<?)",
+				"SEARCH h USING",
+			},
+			avoid:      []string{"idx_cases_accepted_risk_ws_host_expiry", "TEMP B-TREE FOR GROUP BY"},
+			queryWant:  []string{"INDEXED BY idx_cases_accepted_risk_expiry"},
+			queryAvoid: []string{"+c.accepted_until_ms", "idx_cases_accepted_risk_ws_host_expiry"},
+		},
+		{
+			name: "dense",
+			mode: pendingExpiredDense,
+			want: []string{
+				"idx_hosts_case_pending",
+				"idx_cases_accepted_risk_expiry",
+				"USING INDEX idx_cases_accepted_risk_ws_host_expiry",
+				"SEARCH h USING",
+			},
+			avoid:     []string{"TEMP B-TREE FOR DISTINCT", "TEMP B-TREE FOR GROUP BY"},
+			queryWant: []string{"INDEXED BY idx_cases_accepted_risk_ws_host_expiry", "+c.accepted_until_ms <= ?"},
+		},
+	}
+	for _, pm := range pendingModes {
+		for _, hasCursor := range []bool{false, true} {
+			afterWS, afterHost := "", ""
+			if hasCursor {
+				afterWS, afterHost = models.DefaultWorkspaceID, "hst_x"
+			}
+			name := pm.name + " without cursor"
+			if hasCursor {
+				name = pm.name + " with cursor"
+			}
+			query := pendingCaseHostsQuery(hasCursor, pm.mode)
+			for _, want := range pm.queryWant {
+				if !strings.Contains(query, want) {
+					t.Fatalf("%s query = %s, want %s", name, query, want)
+				}
+			}
+			for _, avoid := range pm.queryAvoid {
+				if strings.Contains(query, avoid) {
+					t.Fatalf("%s query contains %q: %s", name, avoid, query)
+				}
+			}
+			args := pendingCaseHostsArgs(hasCursor, pm.mode, afterWS, afterHost, 100, 10)
+			rows := planRows(query, args...)
+			got := joinPlan(rows)
+			for _, want := range pm.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("%s plan = %s, want %s", name, got, want)
+				}
+			}
+			for _, avoid := range append([]string{"SCAN h ", "SCAN cases"}, pm.avoid...) {
+				if strings.Contains(got, avoid) {
+					t.Fatalf("%s plan contains %q: %s", name, avoid, got)
+				}
+			}
 		}
-		if !strings.Contains(got, "idx_cases_accepted_risk_expiry") {
-			t.Fatalf("%s plan = %s, want idx_cases_accepted_risk_expiry", tc.name, got)
+	}
+
+	for _, hasCursor := range []bool{false, true} {
+		for _, bounded := range []bool{false, true} {
+			afterWS, afterHost := "", ""
+			if hasCursor {
+				afterWS, afterHost = models.DefaultWorkspaceID, "hst_x"
+			}
+			upperWS, upperHost := "", ""
+			if bounded {
+				upperWS, upperHost = models.DefaultWorkspaceID, "hst_z"
+			}
+			query := pendingExpiredDenseHostsQuery(hasCursor, bounded)
+			args := pendingExpiredDenseHostsArgs(hasCursor, bounded, afterWS, afterHost, upperWS, upperHost, 100, 10)
+			got := plan(query, args...)
+			if !strings.Contains(got, "USING INDEX idx_cases_accepted_risk_ws_host_expiry") {
+				t.Fatalf("dense expired hosts cursor=%t bounded=%t plan = %s, want idx_cases_accepted_risk_ws_host_expiry", hasCursor, bounded, got)
+			}
+			if !strings.Contains(got, "SEARCH h EXISTS USING COVERING INDEX idx_hosts_ws_id (workspace_id=? AND id=?)") {
+				t.Fatalf("dense expired hosts cursor=%t bounded=%t plan = %s, want hosts EXISTS seek", hasCursor, bounded, got)
+			}
+			if hasCursor && !strings.Contains(got, "(workspace_id,host_id)>(?,?)") {
+				t.Fatalf("dense expired hosts cursor=%t bounded=%t plan = %s, want cursor range", hasCursor, bounded, got)
+			}
+			if bounded && !strings.Contains(got, "(workspace_id,host_id)<(?,?)") {
+				t.Fatalf("dense expired hosts cursor=%t bounded=%t plan = %s, want upper range", hasCursor, bounded, got)
+			}
+			wantScan := "SCAN c USING INDEX idx_cases_accepted_risk_ws_host_expiry"
+			if hasCursor || bounded {
+				wantScan = "SEARCH c USING INDEX idx_cases_accepted_risk_ws_host_expiry"
+			}
+			if !strings.Contains(got, wantScan) {
+				t.Fatalf("dense expired hosts cursor=%t bounded=%t plan = %s, want %s", hasCursor, bounded, got, wantScan)
+			}
+			for _, avoid := range []string{"TEMP B-TREE", "SCAN h "} {
+				if strings.Contains(got, avoid) {
+					t.Fatalf("dense expired hosts cursor=%t bounded=%t plan contains %q: %s", hasCursor, bounded, avoid, got)
+				}
+			}
 		}
-		if !strings.Contains(got, "SEARCH h USING") {
-			t.Fatalf("%s plan does not seek hosts by candidate key: %s", tc.name, got)
-		}
-		if strings.Contains(got, "SCAN h ") || strings.Contains(got, "SCAN cases") {
-			t.Fatalf("%s plan performs full table scan: %s", tc.name, got)
-		}
+	}
+
+	epochPlan := plan(deploymentEpochReuseQuery, models.DefaultWorkspaceID, "host_x", "epoch_x")
+	if !strings.Contains(epochPlan, "idx_case_changes_ws_epoch_case") {
+		t.Fatalf("deployment epoch plan = %s, want idx_case_changes_ws_epoch_case", epochPlan)
+	}
+	if !strings.Contains(epochPlan, "idx_snapshot_evidence_meta_ws_host_epoch") {
+		t.Fatalf("deployment epoch plan = %s, want idx_snapshot_evidence_meta_ws_host_epoch", epochPlan)
+	}
+
+	dedupePlan := plan(hasDeliveryDedupeKeyQuery, models.DefaultWorkspaceID, "dedupe_x")
+	if !strings.Contains(dedupePlan, "idx_delivery_outbox_ws_dedupe") {
+		t.Fatalf("delivery dedupe plan = %s, want idx_delivery_outbox_ws_dedupe", dedupePlan)
 	}
 }
 
@@ -3072,14 +3314,15 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 		"chan_resolve":   {DedupKey: "d4", Triggered: true, DesiredAction: "resolve"},
 		"chan_idle":      {DedupKey: "d5"},
 	})
+	ackNowMs := time.Now().UTC().UnixMilli() + 1
 	acked, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
-		WorkspaceID: ws, CaseID: "case_ack", ExpectedCaseVersion: 1, Actor: "alice", NowMs: nowMs + 1,
+		WorkspaceID: ws, CaseID: "case_ack", ExpectedCaseVersion: 1, Actor: "alice", NowMs: ackNowMs,
 	})
 	if err != nil {
 		t.Fatalf("ack case: %v", err)
 	}
 	for _, channelID := range []string{"chan_triggered", "chan_desired"} {
-		if st := acked.DeliveryState[channelID]; st.DesiredAction != "acknowledge" || st.LastActionAtMs != nowMs+1 {
+		if st := acked.DeliveryState[channelID]; st.DesiredAction != "acknowledge" || st.LastActionAtMs != ackNowMs {
 			t.Fatalf("%s after ack = %+v", channelID, st)
 		}
 	}
@@ -3113,15 +3356,16 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 	if st := stillOpen.DeliveryState["chan_triggered"]; st.DesiredAction != "" || st.LastActionAtMs != 0 {
 		t.Fatalf("delivery state mutated after failed resolve: %+v", st)
 	}
+	resNowMs := time.Now().UTC().UnixMilli() + 3
 	resolved, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
 		WorkspaceID: ws, CaseID: "case_res", ExpectedCaseVersion: 1, Actor: "alice",
-		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: nowMs + 3,
+		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: resNowMs,
 	})
 	if err != nil {
 		t.Fatalf("resolve case: %v", err)
 	}
 	for _, channelID := range []string{"chan_triggered", "chan_desired"} {
-		if st := resolved.DeliveryState[channelID]; st.DesiredAction != "resolve" || st.LastActionAtMs != nowMs+3 {
+		if st := resolved.DeliveryState[channelID]; st.DesiredAction != "resolve" || st.LastActionAtMs != resNowMs {
 			t.Fatalf("%s after resolve = %+v", channelID, st)
 		}
 	}
@@ -3616,5 +3860,1197 @@ func TestCountPendingDeliveriesByKind(t *testing.T) {
 		if counts[kind] != n {
 			t.Fatalf("pending delivery counts = %v, want %v", counts, want)
 		}
+	}
+}
+
+func insertCaseTestRow(t *testing.T, s *SQLiteStore, ws, hostID, caseID, keySeed, state string, episode int, updatedMs int64, acceptedUntilMs, closedMs *int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(context.Background(),
+		`INSERT INTO cases(workspace_id, id, host_id, case_key, episode, kind, target_json, state, severity, version, member_hash, created_ms, updated_ms, last_seen_ms, accepted_until_ms, closed_ms, delivery_state_json, open_notified, open_notified_severity)
+		 VALUES(?, ?, ?, ?, ?, 'fallback', '{}', ?, 'high', 1, ?, ?, ?, ?, ?, ?, '{}', 0, '')`,
+		ws, caseID, hostID, caseTestHash(keySeed), episode, state, caseTestHash("member-"+caseID),
+		updatedMs, updatedMs, updatedMs, nullableInt64Ptr(acceptedUntilMs), nullableInt64Ptr(closedMs)); err != nil {
+		t.Fatalf("insert case %s: %v", caseID, err)
+	}
+}
+
+func TestCaseBatchLoaders(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_batch"
+	const otherHost = "host_batch_other"
+	mustHost(t, s, ws, hostID, "batch-host")
+	mustHost(t, s, ws, otherHost, "batch-other-host")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	for _, f := range []models.Finding{
+		{ID: "fnd_b1", Fingerprint: "fp_b1", RuleID: "rule_b1", Category: models.CategoryTLS, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "b1"},
+		{ID: "fnd_b2", Fingerprint: "fp_b2", RuleID: "rule_b2", Category: models.CategoryTLS, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "b2"},
+		{ID: "fnd_b3", Fingerprint: "fp_b3", RuleID: "rule_b3", Category: models.CategoryTLS, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "b3"},
+		{ID: "fnd_exp", Fingerprint: "fp_exp", RuleID: "rule_exp", Category: models.CategoryTLS, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "exp"},
+	} {
+		f.WorkspaceID = ws
+		f.HostID = hostID
+		f.FirstSeenAt = now
+		f.LastSeenAt = now
+		if err := insertFinding(ctx, s.db, f); err != nil {
+			t.Fatalf("insert finding %s: %v", f.ID, err)
+		}
+	}
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: hostID, Fingerprint: "fp_b1", Reason: "expired", ExpiresAt: &past, CreatedAt: now}); err != nil {
+		t.Fatalf("upsert expired suppression: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'fnd_b1'`, ws); err != nil {
+		t.Fatalf("force suppressed fnd_b1: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: hostID, Fingerprint: "fp_b2", Reason: "active", ExpiresAt: &future, CreatedAt: now}); err != nil {
+		t.Fatalf("upsert active suppression: %v", err)
+	}
+	found, err := s.GetFindingsByIDs(ctx, ws, []string{" fnd_b1 ", "fnd_b1", "fnd_b2", "fnd_missing", "", "   "})
+	if err != nil || len(found) != 2 {
+		t.Fatalf("GetFindingsByIDs = %+v, %v; want 2 findings", found, err)
+	}
+	f1, ok := found["fnd_b1"]
+	if !ok || f1.Status != models.FindingStatusOpen || f1.Suppression != nil {
+		t.Fatalf("fnd_b1 after expiry = %+v, present=%t; want open without suppression", f1, ok)
+	}
+	f2, ok := found["fnd_b2"]
+	if !ok || f2.Status != models.FindingStatusSuppressed || f2.Suppression == nil || f2.Suppression.ID == "" {
+		t.Fatalf("fnd_b2 = %+v, present=%t; want suppressed with suppression", f2, ok)
+	}
+	if _, ok := found["fnd_missing"]; ok {
+		t.Fatal("missing finding should be absent")
+	}
+	var status string
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM findings WHERE workspace_id = ? AND id = 'fnd_b1'`, ws).Scan(&status); err != nil || status != string(models.FindingStatusOpen) {
+		t.Fatalf("stored fnd_b1 status = %q, %v; want open", status, err)
+	}
+	emptyFindings, err := s.GetFindingsByIDs(ctx, ws, nil)
+	if err != nil || emptyFindings == nil || len(emptyFindings) != 0 {
+		t.Fatalf("empty GetFindingsByIDs = %+v, %v", emptyFindings, err)
+	}
+	manyIDs := make([]string, 0, 505)
+	for i := 0; i < 504; i++ {
+		manyIDs = append(manyIDs, fmt.Sprintf("fnd_missing_%03d", i))
+	}
+	manyIDs = append(manyIDs, "fnd_b3")
+	chunkedFindings, err := s.GetFindingsByIDs(ctx, ws, manyIDs)
+	if err != nil || len(chunkedFindings) != 1 {
+		t.Fatalf("chunked GetFindingsByIDs = %d findings, %v; want 1", len(chunkedFindings), err)
+	}
+	if _, ok := chunkedFindings["fnd_b3"]; !ok {
+		t.Fatal("chunked GetFindingsByIDs missing fnd_b3")
+	}
+
+	oldClosed := nowMs - 1000
+	insertCaseTestRow(t, s, ws, hostID, "case_batch_old", "keyA", "closed", 1, nowMs, nil, &oldClosed)
+	insertCaseTestRow(t, s, ws, hostID, "case_batch_1", "keyA", "open", 3, nowMs, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_batch_2", "keyB", "open", 1, nowMs, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_batch_3", "keyC", "open", 1, nowMs, nil, nil)
+	insertCaseTestRow(t, s, ws, otherHost, "case_batch_other", "keyD", "open", 5, nowMs, nil, nil)
+	episodes, err := s.ListHostCaseMaxEpisodes(ctx, ws, hostID)
+	if err != nil || len(episodes) != 3 {
+		t.Fatalf("ListHostCaseMaxEpisodes = %v, %v; want 3 entries", episodes, err)
+	}
+	if episodes[hex.EncodeToString(caseTestHash("keyA"))] != 3 ||
+		episodes[hex.EncodeToString(caseTestHash("keyB"))] != 1 ||
+		episodes[hex.EncodeToString(caseTestHash("keyC"))] != 1 {
+		t.Fatalf("ListHostCaseMaxEpisodes = %v", episodes)
+	}
+	otherEpisodes, err := s.ListHostCaseMaxEpisodes(ctx, ws, otherHost)
+	if err != nil || len(otherEpisodes) != 1 || otherEpisodes[hex.EncodeToString(caseTestHash("keyD"))] != 5 {
+		t.Fatalf("other host ListHostCaseMaxEpisodes = %v, %v", otherEpisodes, err)
+	}
+	noneEpisodes, err := s.ListHostCaseMaxEpisodes(ctx, ws, "host_missing_episodes")
+	if err != nil || len(noneEpisodes) != 0 {
+		t.Fatalf("missing host ListHostCaseMaxEpisodes = %v, %v", noneEpisodes, err)
+	}
+
+	insertCaseFinding := func(caseID, findingID, fingerprint, ruleID, category string, firstSeen int64, active int) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ws, caseID, findingID, fingerprint, ruleID, category, caseTestHash("target-"+caseID+"-"+findingID), firstSeen, firstSeen+10, active); err != nil {
+			t.Fatalf("insert case finding %s/%s: %v", caseID, findingID, err)
+		}
+	}
+	insertCaseFinding("case_batch_1", "fnd_b2", "fp_b2", "rule_b2", string(models.CategoryCVE), 100, 1)
+	insertCaseFinding("case_batch_1", "fnd_b1", "fp_b1", "rule_b1", string(models.CategoryCVE), 100, 1)
+	insertCaseFinding("case_batch_1", "fnd_b3", "fp_b3", "rule_b3", string(models.CategoryCVE), 300, 0)
+	insertCaseFinding("case_batch_2", "fnd_b4", "fp_b4", "rule_b4", string(models.CategoryTLS), 150, 1)
+	insertCaseFinding("case_batch_3", "fnd_b3", "fp_b3", "rule_b3", string(models.CategoryCVE), 75, 1)
+
+	activeCases, err := s.ListCaseFindingsByCaseIDs(ctx, ws, []string{" case_batch_1 ", "case_batch_1", "case_batch_2", "case_missing", "", "  "}, true)
+	if err != nil || len(activeCases) != 2 {
+		t.Fatalf("ListCaseFindingsByCaseIDs active = %+v, %v; want 2 cases", activeCases, err)
+	}
+	if got := activeCases["case_batch_1"]; len(got) != 2 || got[0].FindingID != "fnd_b1" || got[1].FindingID != "fnd_b2" || !got[0].Active || !got[1].Active {
+		t.Fatalf("case_batch_1 active findings = %+v", got)
+	}
+	if got := activeCases["case_batch_2"]; len(got) != 1 || got[0].FindingID != "fnd_b4" || !got[0].Active {
+		t.Fatalf("case_batch_2 active findings = %+v", got)
+	}
+	if _, ok := activeCases["case_missing"]; ok {
+		t.Fatal("missing case should be absent from active map")
+	}
+	allCases, err := s.ListCaseFindingsByCaseIDs(ctx, ws, []string{"case_batch_1", "case_batch_2"}, false)
+	if err != nil || len(allCases) != 2 {
+		t.Fatalf("ListCaseFindingsByCaseIDs all = %+v, %v", allCases, err)
+	}
+	if got := allCases["case_batch_1"]; len(got) != 3 || got[0].FindingID != "fnd_b1" || got[1].FindingID != "fnd_b2" || got[2].FindingID != "fnd_b3" || got[2].Active {
+		t.Fatalf("case_batch_1 all findings = %+v", got)
+	}
+	emptyCaseFindings, err := s.ListCaseFindingsByCaseIDs(ctx, ws, nil, true)
+	if err != nil || emptyCaseFindings == nil || len(emptyCaseFindings) != 0 {
+		t.Fatalf("empty ListCaseFindingsByCaseIDs = %+v, %v", emptyCaseFindings, err)
+	}
+	manyCaseIDs := make([]string, 0, 505)
+	for i := 0; i < 504; i++ {
+		manyCaseIDs = append(manyCaseIDs, fmt.Sprintf("case_missing_%03d", i))
+	}
+	manyCaseIDs = append(manyCaseIDs, "case_batch_2")
+	chunkedCases, err := s.ListCaseFindingsByCaseIDs(ctx, ws, manyCaseIDs, true)
+	if err != nil || len(chunkedCases) != 1 || len(chunkedCases["case_batch_2"]) != 1 {
+		t.Fatalf("chunked ListCaseFindingsByCaseIDs = %+v, %v", chunkedCases, err)
+	}
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: hostID, Fingerprint: "fp_exp", Reason: "expired", ExpiresAt: &past, CreatedAt: now}); err != nil {
+		t.Fatalf("upsert expiry suppression: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'fnd_exp'`, ws); err != nil {
+		t.Fatalf("force suppressed fnd_exp: %v", err)
+	}
+	cats, err := s.ListCaseFindingCategories(ctx, ws, []string{"case_batch_1", "case_batch_2", "case_batch_3", "case_missing"})
+	if err != nil || len(cats) != 3 {
+		t.Fatalf("ListCaseFindingCategories = %+v, %v; want 3 cases", cats, err)
+	}
+	c1Cats := cats["case_batch_1"]
+	if len(c1Cats) != 3 ||
+		c1Cats[0].FindingID != "fnd_b1" || !c1Cats[0].Active || c1Cats[0].LinkCategory != models.CategoryCVE || !c1Cats[0].FindingExists || c1Cats[0].FindingCategory != models.CategoryTLS ||
+		c1Cats[1].FindingID != "fnd_b2" || !c1Cats[1].Active || c1Cats[1].LinkCategory != models.CategoryCVE || !c1Cats[1].FindingExists || c1Cats[1].FindingCategory != models.CategoryTLS ||
+		c1Cats[2].FindingID != "fnd_b3" || c1Cats[2].Active || c1Cats[2].LinkCategory != models.CategoryCVE || !c1Cats[2].FindingExists || c1Cats[2].FindingCategory != models.CategoryTLS {
+		t.Fatalf("case_batch_1 categories = %+v", c1Cats)
+	}
+	if c2Cats := cats["case_batch_2"]; len(c2Cats) != 1 || c2Cats[0].FindingID != "fnd_b4" || !c2Cats[0].Active ||
+		c2Cats[0].LinkCategory != models.CategoryTLS || c2Cats[0].FindingExists || c2Cats[0].FindingCategory != "" {
+		t.Fatalf("case_batch_2 categories = %+v", c2Cats)
+	}
+	if c3Cats := cats["case_batch_3"]; len(c3Cats) != 1 || c3Cats[0].FindingID != "fnd_b3" || !c3Cats[0].Active || !c3Cats[0].FindingExists || c3Cats[0].FindingCategory != models.CategoryTLS {
+		t.Fatalf("case_batch_3 categories = %+v", c3Cats)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM findings WHERE workspace_id = ? AND id = 'fnd_exp'`, ws).Scan(&status); err != nil || status != string(models.FindingStatusOpen) {
+		t.Fatalf("stored fnd_exp status after categories load = %q, %v; want open", status, err)
+	}
+	emptyCats, err := s.ListCaseFindingCategories(ctx, ws, nil)
+	if err != nil || emptyCats == nil || len(emptyCats) != 0 {
+		t.Fatalf("empty ListCaseFindingCategories = %+v, %v", emptyCats, err)
+	}
+	manyCatsIDs := make([]string, 0, 505)
+	for i := 0; i < 504; i++ {
+		manyCatsIDs = append(manyCatsIDs, fmt.Sprintf("case_missing_cat_%03d", i))
+	}
+	manyCatsIDs = append(manyCatsIDs, "case_batch_1")
+	chunkedCats, err := s.ListCaseFindingCategories(ctx, ws, manyCatsIDs)
+	if err != nil || len(chunkedCats) != 1 || len(chunkedCats["case_batch_1"]) != 3 {
+		t.Fatalf("chunked ListCaseFindingCategories = %+v, %v", chunkedCats, err)
+	}
+
+	insertCaseChange := func(id, caseID string) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_changes(workspace_id, id, case_id, idempotency_key, request_hash, kind, repository_ref, change_ref, commit_digest, phase, actor_kind, actor_id, created_ms)
+			 VALUES(?, ?, ?, ?, ?, 'commit', 'repo', 'ref', 'sha1:abc', 'proposed', 'user', 'alice', ?)`,
+			ws, id, caseID, "idem-"+id, caseTestHash("req-"+id), nowMs); err != nil {
+			t.Fatalf("insert case change %s: %v", id, err)
+		}
+	}
+	insertCaseChange("chg_b1", "case_batch_1")
+	insertCaseChange("chg_b2", "case_batch_2")
+	changes, err := s.GetCaseChangesByIDs(ctx, ws, []string{" chg_b1 ", "chg_b1", "chg_b2", "chg_missing", ""})
+	if err != nil || len(changes) != 2 {
+		t.Fatalf("GetCaseChangesByIDs = %+v, %v; want 2 changes", changes, err)
+	}
+	if ch, ok := changes["chg_b1"]; !ok || ch.CaseID != "case_batch_1" || ch.Kind != models.CaseChangeKindCommit || ch.Phase != models.CaseChangePhaseProposed || ch.CreatedMs != nowMs {
+		t.Fatalf("chg_b1 = %+v, present=%t", ch, ok)
+	}
+	if _, ok := changes["chg_b2"]; !ok {
+		t.Fatal("GetCaseChangesByIDs missing chg_b2")
+	}
+	if _, ok := changes["chg_missing"]; ok {
+		t.Fatal("missing change should be absent")
+	}
+	emptyChanges, err := s.GetCaseChangesByIDs(ctx, ws, nil)
+	if err != nil || emptyChanges == nil || len(emptyChanges) != 0 {
+		t.Fatalf("empty GetCaseChangesByIDs = %+v, %v", emptyChanges, err)
+	}
+	otherChanges, err := s.GetCaseChangesByIDs(ctx, "ws_other", []string{"chg_b1"})
+	if err != nil || len(otherChanges) != 0 {
+		t.Fatalf("other workspace GetCaseChangesByIDs = %+v, %v", otherChanges, err)
+	}
+	manyChangeIDs := make([]string, 0, 505)
+	for i := 0; i < 504; i++ {
+		manyChangeIDs = append(manyChangeIDs, fmt.Sprintf("chg_missing_%03d", i))
+	}
+	manyChangeIDs = append(manyChangeIDs, "chg_b2")
+	chunkedChanges, err := s.GetCaseChangesByIDs(ctx, ws, manyChangeIDs)
+	if err != nil || len(chunkedChanges) != 1 {
+		t.Fatalf("chunked GetCaseChangesByIDs = %+v, %v", chunkedChanges, err)
+	}
+	if _, ok := chunkedChanges["chg_b2"]; !ok {
+		t.Fatal("chunked GetCaseChangesByIDs missing chg_b2")
+	}
+}
+
+func TestCaseFindingCategoriesPreserveFindingExistence(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_cat_presence"
+	mustHost(t, s, ws, hostID, "cat-presence-host")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	insertCaseTestRow(t, s, ws, hostID, "case_cat_presence", "cat-presence", "open", 1, nowMs, nil, nil)
+	for _, f := range []models.Finding{
+		{ID: "fnd_cat_empty", Fingerprint: "fp_cat_empty", RuleID: "rule_cat_empty", Category: "", Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "empty category", FirstSeenAt: now, LastSeenAt: now},
+		{ID: "fnd_cat_tls", Fingerprint: "fp_cat_tls", RuleID: "rule_cat_tls", Category: models.CategoryTLS, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "tls", FirstSeenAt: now, LastSeenAt: now},
+	} {
+		f.WorkspaceID = ws
+		f.HostID = hostID
+		if err := insertFinding(ctx, s.db, f); err != nil {
+			t.Fatalf("insert finding %s: %v", f.ID, err)
+		}
+	}
+	for i, findingID := range []string{"fnd_cat_empty", "fnd_cat_missing", "fnd_cat_tls"} {
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
+			 VALUES(?, 'case_cat_presence', ?, ?, ?, 'cve', ?, ?, ?, 1)`,
+			ws, findingID, "fp-"+findingID, "rule-"+findingID, caseTestHash("target-cat-"+findingID), int64(100+i), nowMs); err != nil {
+			t.Fatalf("insert case finding %s: %v", findingID, err)
+		}
+	}
+	cats, err := s.ListCaseFindingCategories(ctx, ws, []string{"case_cat_presence"})
+	if err != nil {
+		t.Fatalf("ListCaseFindingCategories: %v", err)
+	}
+	got := cats["case_cat_presence"]
+	if len(got) != 3 {
+		t.Fatalf("categories = %+v, want 3", got)
+	}
+	if !got[0].FindingExists || got[0].FindingID != "fnd_cat_empty" || got[0].FindingCategory != "" {
+		t.Fatalf("existing finding with empty category = %+v", got[0])
+	}
+	if got[1].FindingExists || got[1].FindingID != "fnd_cat_missing" || got[1].FindingCategory != "" {
+		t.Fatalf("missing finding = %+v", got[1])
+	}
+	if !got[2].FindingExists || got[2].FindingID != "fnd_cat_tls" || got[2].FindingCategory != models.CategoryTLS {
+		t.Fatalf("existing tls finding = %+v", got[2])
+	}
+}
+
+func TestCaseAndProofCursorPaginationWithTies(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_cursor_ties"
+	mustHost(t, s, ws, hostID, "cursor-ties-host")
+	insertCaseTestRow(t, s, ws, hostID, "case_c_1", "k1", "open", 1, 200, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_c_2", "k2", "open", 1, 200, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_c_3", "k3", "open", 1, 100, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_c_4", "k4", "open", 1, 300, nil, nil)
+	caseIDs := func(cases []models.Case) []string {
+		out := make([]string, 0, len(cases))
+		for _, c := range cases {
+			out = append(out, c.ID)
+		}
+		return out
+	}
+	page1, err := s.ListCases(ctx, ws, store.CaseFilter{Limit: 2})
+	if err != nil || strings.Join(caseIDs(page1), ",") != "case_c_4,case_c_1" {
+		t.Fatalf("case page 1 = %v, %v; want [case_c_4 case_c_1]", caseIDs(page1), err)
+	}
+	page2, err := s.ListCases(ctx, ws, store.CaseFilter{Limit: 2, Cursor: page1[1].ID})
+	if err != nil || strings.Join(caseIDs(page2), ",") != "case_c_2,case_c_3" {
+		t.Fatalf("case page 2 = %v, %v; want [case_c_2 case_c_3]", caseIDs(page2), err)
+	}
+	page3, err := s.ListCases(ctx, ws, store.CaseFilter{Limit: 2, Cursor: page2[1].ID})
+	if err != nil || len(page3) != 0 {
+		t.Fatalf("case page 3 = %v, %v; want empty", caseIDs(page3), err)
+	}
+	missingCursor, err := s.ListCases(ctx, ws, store.CaseFilter{Limit: 2, Cursor: "case_missing"})
+	if err != nil || len(missingCursor) != 0 {
+		t.Fatalf("missing cursor page = %v, %v; want empty", caseIDs(missingCursor), err)
+	}
+
+	insertCaseTestRow(t, s, ws, hostID, "case_proof_ties", "kproof", "open", 1, 500, nil, nil)
+	verifiedByID := map[string]int64{"prf_a": 100, "prf_b": 100, "prf_c": 50, "prf_d": 200}
+	for _, id := range []string{"prf_a", "prf_b", "prf_c", "prf_d"} {
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_proofs(workspace_id, id, case_id, change_id, snapshot_id, host_revision, predicate_version,
+			 verifier_version, observed_ms, verified_ms, member_hash, evidence_hash, payload_json, payload_hash,
+			 signature_der, signing_key_id, governance_event_id, governance_seq, governance_entry_hash)
+			 VALUES(?, ?, 'case_proof_ties', 'chg_ties', ?, 1, 1, 'v1', ?, ?, ?, ?, '{}', ?, ?, 'key-1', ?, 1, ?)`,
+			ws, id, "snap_"+id, verifiedByID[id], verifiedByID[id],
+			caseTestHash("m-"+id), caseTestHash("e-"+id), caseTestHash("p-"+id), []byte("sig"), "aud_"+id, caseTestHash("g-"+id)); err != nil {
+			t.Fatalf("insert proof %s: %v", id, err)
+		}
+	}
+	proofIDs := func(proofs []models.CaseProof) []string {
+		out := make([]string, 0, len(proofs))
+		for _, p := range proofs {
+			out = append(out, p.ID)
+		}
+		return out
+	}
+	proofPage1, err := s.ListWorkspaceVerifiedProofsPage(ctx, ws, 0, "", 2)
+	if err != nil || strings.Join(proofIDs(proofPage1), ",") != "prf_d,prf_b" {
+		t.Fatalf("proof page 1 = %v, %v; want [prf_d prf_b]", proofIDs(proofPage1), err)
+	}
+	proofPage2, err := s.ListWorkspaceVerifiedProofsPage(ctx, ws, 100, "prf_b", 2)
+	if err != nil || strings.Join(proofIDs(proofPage2), ",") != "prf_a,prf_c" {
+		t.Fatalf("proof page 2 = %v, %v; want [prf_a prf_c]", proofIDs(proofPage2), err)
+	}
+	proofPage3, err := s.ListWorkspaceVerifiedProofsPage(ctx, ws, 50, "prf_c", 2)
+	if err != nil || len(proofPage3) != 0 {
+		t.Fatalf("proof page 3 = %v, %v; want empty", proofIDs(proofPage3), err)
+	}
+	legacy, err := s.ListWorkspaceVerifiedProofs(ctx, ws, 10)
+	if err != nil || strings.Join(proofIDs(legacy), ",") != "prf_d,prf_a,prf_b,prf_c" {
+		t.Fatalf("legacy proofs = %v, %v; want [prf_d prf_a prf_b prf_c]", proofIDs(legacy), err)
+	}
+}
+
+func TestCaseCursorPaginationManyTimestampTies(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_cursor_many_ties"
+	mustHost(t, s, ws, hostID, "cursor-many-ties-host")
+	const tied = 12
+	insertCaseTestRow(t, s, ws, hostID, "case_many_new", "knew", "open", 1, 300, nil, nil)
+	for i := 0; i < tied; i++ {
+		id := fmt.Sprintf("case_many_tie_%02d", i)
+		insertCaseTestRow(t, s, ws, hostID, id, "ktie-"+id, "open", 1, 200, nil, nil)
+	}
+	insertCaseTestRow(t, s, ws, hostID, "case_many_old_a", "kold-a", "open", 1, 100, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_many_old_b", "kold-b", "open", 1, 100, nil, nil)
+	want := []string{"case_many_new"}
+	for i := 0; i < tied; i++ {
+		want = append(want, fmt.Sprintf("case_many_tie_%02d", i))
+	}
+	want = append(want, "case_many_old_a", "case_many_old_b")
+	var got []string
+	seen := map[string]bool{}
+	cursor := ""
+	for pages := 0; pages < 20; pages++ {
+		page, err := s.ListCases(ctx, ws, store.CaseFilter{Limit: 4, Cursor: cursor})
+		if err != nil {
+			t.Fatalf("list cases page %d: %v", pages, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, c := range page {
+			if seen[c.ID] {
+				t.Fatalf("duplicate case %s across cursor pages", c.ID)
+			}
+			seen[c.ID] = true
+			got = append(got, c.ID)
+		}
+		cursor = page[len(page)-1].ID
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("tie pagination = %v, want %v", got, want)
+	}
+}
+
+func TestListHostsWithPendingCasesAtAfterFiltersAndPages(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	for _, hid := range []string{"host_a_pending", "host_b_null", "host_c_expired", "host_d_both", "host_e_future"} {
+		mustHost(t, s, ws, hid, hid+"-host")
+	}
+	for _, hid := range []string{"host_a_pending", "host_d_both"} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET case_pending = 1 WHERE workspace_id = ? AND id = ?`, ws, hid); err != nil {
+			t.Fatalf("mark pending %s: %v", hid, err)
+		}
+	}
+	expiredUntil := nowMs - 100
+	soonUntil := nowMs - 50
+	futureUntil := nowMs + 1000
+	insertCaseTestRow(t, s, ws, "host_b_null", "case_b_null", "pkey1", "accepted_risk", 1, nowMs, nil, nil)
+	insertCaseTestRow(t, s, ws, "host_b_null", "case_b_exp", "pkey2", "accepted_risk", 1, nowMs, &soonUntil, nil)
+	insertCaseTestRow(t, s, ws, "host_c_expired", "case_c_exp", "pkey3", "accepted_risk", 1, nowMs, &expiredUntil, nil)
+	insertCaseTestRow(t, s, ws, "host_d_both", "case_d_null", "pkey4", "accepted_risk", 1, nowMs, nil, nil)
+	insertCaseTestRow(t, s, ws, "host_e_future", "case_e_future", "pkey5", "accepted_risk", 1, nowMs, &futureUntil, nil)
+	insertCaseTestRow(t, s, ws, "host_f_orphan", "case_f_orphan", "pkey6", "accepted_risk", 1, nowMs, nil, nil)
+
+	all, err := s.ListHostsWithPendingCasesAtAfter(ctx, "", "", nowMs, 50)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("pending hosts = %+v, %v; want 4", all, err)
+	}
+	wantIDs := []string{"host_a_pending", "host_b_null", "host_c_expired", "host_d_both"}
+	pendingByID := map[string]bool{"host_a_pending": true, "host_b_null": false, "host_c_expired": false, "host_d_both": true}
+	for i, st := range all {
+		if st.HostID != wantIDs[i] || st.CasePending != pendingByID[st.HostID] {
+			t.Fatalf("pending host %d = %+v, want %s pending=%t", i, st, wantIDs[i], pendingByID[wantIDs[i]])
+		}
+	}
+	page1, err := s.ListHostsWithPendingCasesAtAfter(ctx, "", "", nowMs, 2)
+	if err != nil || len(page1) != 2 || page1[0].HostID != "host_a_pending" || page1[1].HostID != "host_b_null" {
+		t.Fatalf("pending page 1 = %+v, %v", page1, err)
+	}
+	page2, err := s.ListHostsWithPendingCasesAtAfter(ctx, page1[1].WorkspaceID, page1[1].HostID, nowMs, 2)
+	if err != nil || len(page2) != 2 || page2[0].HostID != "host_c_expired" || page2[1].HostID != "host_d_both" {
+		t.Fatalf("pending page 2 = %+v, %v", page2, err)
+	}
+	page3, err := s.ListHostsWithPendingCasesAtAfter(ctx, page2[1].WorkspaceID, page2[1].HostID, nowMs, 2)
+	if err != nil || len(page3) != 0 {
+		t.Fatalf("pending page 3 = %+v, %v; want empty", page3, err)
+	}
+}
+
+func TestListHostsWithPendingCasesExpiredRiskPaginationAndFutureScan(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	expiredUntil := nowMs - 1000
+	futureUntil := nowMs + int64(time.Hour/time.Millisecond)
+	mustHostWithPending := func(id string, pending bool) {
+		mustHost(t, s, ws, id, id+"-host")
+		if pending {
+			if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET case_pending = 1 WHERE workspace_id = ? AND id = ?`, ws, id); err != nil {
+				t.Fatalf("mark pending %s: %v", id, err)
+			}
+		}
+	}
+	var want []string
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("host_a_pending_%02d", i)
+		mustHostWithPending(id, true)
+		want = append(want, id)
+	}
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("host_b_null_%02d", i)
+		mustHostWithPending(id, false)
+		insertCaseTestRow(t, s, ws, id, fmt.Sprintf("case_b_null_%02d_a", i), fmt.Sprintf("bnull-%02d-a", i), "accepted_risk", 1, nowMs, nil, nil)
+		insertCaseTestRow(t, s, ws, id, fmt.Sprintf("case_b_null_%02d_b", i), fmt.Sprintf("bnull-%02d-b", i), "accepted_risk", 2, nowMs, nil, nil)
+		want = append(want, id)
+	}
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("host_c_expired_%02d", i)
+		mustHostWithPending(id, false)
+		insertCaseTestRow(t, s, ws, id, fmt.Sprintf("case_c_expired_%02d_a", i), fmt.Sprintf("cexp-%02d-a", i), "accepted_risk", 1, nowMs, &expiredUntil, nil)
+		insertCaseTestRow(t, s, ws, id, fmt.Sprintf("case_c_expired_%02d_b", i), fmt.Sprintf("cexp-%02d-b", i), "accepted_risk", 2, nowMs, &expiredUntil, nil)
+		want = append(want, id)
+	}
+	for i := 0; i < 80; i++ {
+		id := fmt.Sprintf("host_d_future_%02d", i)
+		mustHostWithPending(id, false)
+		for j := 0; j < 3; j++ {
+			insertCaseTestRow(t, s, ws, id, fmt.Sprintf("case_d_future_%02d_%d", i, j), fmt.Sprintf("dfuture-%02d-%d", i, j), "accepted_risk", j+1, nowMs, &futureUntil, nil)
+		}
+	}
+	mustHostWithPending("host_e_closed", false)
+	insertCaseTestRow(t, s, ws, "host_e_closed", "case_e_closed", "eclosed", "accepted_risk", 1, nowMs, &expiredUntil, &nowMs)
+	insertCaseTestRow(t, s, ws, "host_f_orphan", "case_f_orphan", "forphan", "accepted_risk", 1, nowMs, &expiredUntil, nil)
+
+	var got []string
+	afterWS, afterHost := "", ""
+	for pages := 0; pages < 20; pages++ {
+		page, err := s.ListHostsWithPendingCasesAtAfter(ctx, afterWS, afterHost, nowMs, 2)
+		if err != nil {
+			t.Fatalf("pending expired-risk page %d: %v", pages, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		if len(page) > 2 {
+			t.Fatalf("pending expired-risk page %d size = %d, want <= 2", pages, len(page))
+		}
+		for _, st := range page {
+			got = append(got, st.HostID)
+		}
+		last := page[len(page)-1]
+		afterWS, afterHost = last.WorkspaceID, last.HostID
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("expired-risk cursor pages = %v, want %v", got, want)
+	}
+	legacy, err := s.ListPendingCaseHosts(ctx, 50)
+	if err != nil || len(legacy) != len(want) {
+		t.Fatalf("legacy pending hosts = %d, %v; want %d", len(legacy), err, len(want))
+	}
+	for i, st := range legacy {
+		if st.HostID != want[i] {
+			t.Fatalf("legacy pending host %d = %+v, want %s", i, st, want[i])
+		}
+	}
+	beforeExpiry, err := s.ListHostsWithPendingCasesAtAfter(ctx, "", "", nowMs-int64(2*time.Hour/time.Millisecond), 50)
+	if err != nil || len(beforeExpiry) != 6 {
+		t.Fatalf("pending hosts before expiry = %d (%+v), %v; want 6 non-expired hosts", len(beforeExpiry), beforeExpiry, err)
+	}
+}
+
+func TestListHostsWithPendingCasesSparseAndDenseExpirationModes(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	expiredUntil := nowMs - 1000
+	futureUntil := nowMs + int64(time.Hour/time.Millisecond)
+
+	t.Run("sparse", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		ws := models.DefaultWorkspaceID
+		mustHost(t, s, ws, "host_a_expired_before", "expired-before-host")
+		mustHost(t, s, ws, "host_z_expired_after", "expired-after-host")
+		insertCaseTestRow(t, s, ws, "host_a_expired_before", "case_expired_before", "sparse-before", "accepted_risk", 1, nowMs, &expiredUntil, nil)
+		insertCaseTestRow(t, s, ws, "host_z_expired_after", "case_expired_after", "sparse-after", "accepted_risk", 1, nowMs, &expiredUntil, nil)
+		for i := 0; i < 50; i++ {
+			hostID := fmt.Sprintf("host_b_future_%02d", i)
+			mustHost(t, s, ws, hostID, hostID+"-host")
+			for j := 0; j < 10; j++ {
+				insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_future_%02d_%d", i, j), fmt.Sprintf("sparse-future-%02d-%d", i, j), "accepted_risk", j+1, nowMs, &futureUntil, nil)
+			}
+		}
+		mode, err := s.pendingExpiredMode(ctx, nowMs, 2)
+		if err != nil || mode != pendingExpiredSparse {
+			t.Fatalf("pending expired mode = %v, %v; want sparse", mode, err)
+		}
+		all, err := s.ListHostsWithPendingCasesAtAfter(ctx, "", "", nowMs, 10)
+		if err != nil || len(all) != 2 || all[0].HostID != "host_a_expired_before" || all[1].HostID != "host_z_expired_after" {
+			t.Fatalf("sparse full list = %+v, %v", all, err)
+		}
+		afterBefore, err := s.ListHostsWithPendingCasesAtAfter(ctx, ws, "host_a_expired_before", nowMs, 10)
+		if err != nil || len(afterBefore) != 1 || afterBefore[0].HostID != "host_z_expired_after" {
+			t.Fatalf("sparse after before-cursor = %+v, %v", afterBefore, err)
+		}
+		var got []string
+		afterWS, afterHost := "", ""
+		for pages := 0; pages < 10; pages++ {
+			page, err := s.ListHostsWithPendingCasesAtAfter(ctx, afterWS, afterHost, nowMs, 1)
+			if err != nil {
+				t.Fatalf("sparse page %d: %v", pages, err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			if len(page) > 1 {
+				t.Fatalf("sparse page %d size = %d, want <= 1", pages, len(page))
+			}
+			got = append(got, page[0].HostID)
+			afterWS, afterHost = page[0].WorkspaceID, page[0].HostID
+		}
+		if strings.Join(got, ",") != "host_a_expired_before,host_z_expired_after" {
+			t.Fatalf("sparse cursor pages = %v", got)
+		}
+	})
+
+	t.Run("dense", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		ws := models.DefaultWorkspaceID
+		var want []string
+		for i := 0; i < 160; i++ {
+			hostID := fmt.Sprintf("host_d_expired_%03d", i)
+			mustHost(t, s, ws, hostID, hostID+"-host")
+			until := expiredUntil - int64(i)
+			insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_d_expired_%03d_a", i), fmt.Sprintf("dense-%03d-a", i), "accepted_risk", 1, nowMs, &until, nil)
+			insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_d_expired_%03d_b", i), fmt.Sprintf("dense-%03d-b", i), "accepted_risk", 2, nowMs, &until, nil)
+			want = append(want, hostID)
+		}
+		for i := 0; i < 20; i++ {
+			hostID := fmt.Sprintf("host_e_future_%02d", i)
+			mustHost(t, s, ws, hostID, hostID+"-host")
+			insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_e_future_%02d", i), fmt.Sprintf("dense-future-%02d", i), "accepted_risk", 1, nowMs, &futureUntil, nil)
+		}
+		mode, err := s.pendingExpiredMode(ctx, nowMs, 7)
+		if err != nil || mode != pendingExpiredDense {
+			t.Fatalf("pending expired mode = %v, %v; want dense", mode, err)
+		}
+		full, err := s.ListHostsWithPendingCasesAtAfter(ctx, "", "", nowMs, 1000)
+		if err != nil || len(full) != len(want) {
+			t.Fatalf("dense full list = %d rows, %v; want %d", len(full), err, len(want))
+		}
+		for i, st := range full {
+			if st.HostID != want[i] {
+				t.Fatalf("dense full host %d = %s, want %s", i, st.HostID, want[i])
+			}
+		}
+		var got []string
+		afterWS, afterHost := "", ""
+		for pages := 0; pages < 100; pages++ {
+			page, err := s.ListHostsWithPendingCasesAtAfter(ctx, afterWS, afterHost, nowMs, 7)
+			if err != nil {
+				t.Fatalf("dense page %d: %v", pages, err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			if len(page) > 7 {
+				t.Fatalf("dense page %d size = %d, want <= 7", pages, len(page))
+			}
+			for _, st := range page {
+				got = append(got, st.HostID)
+			}
+			last := page[len(page)-1]
+			afterWS, afterHost = last.WorkspaceID, last.HostID
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("dense cursor pages = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestListHostsWithPendingCasesDenseSkipsOrphanExpiredRisk(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	expiredUntil := nowMs - 1000
+	const limit = 32
+	for i := 0; i < 32; i++ {
+		hostID := fmt.Sprintf("host_a_orphan_%02d", i)
+		insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_a_orphan_%02d", i), fmt.Sprintf("orphan-%02d", i), "accepted_risk", 1, nowMs, &expiredUntil, nil)
+	}
+	var want []string
+	for i := 0; i < 260; i++ {
+		hostID := fmt.Sprintf("host_b_valid_%03d", i)
+		mustHost(t, s, ws, hostID, hostID+"-host")
+		insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_b_valid_%03d", i), fmt.Sprintf("valid-%03d", i), "accepted_risk", 1, nowMs, &expiredUntil, nil)
+		want = append(want, hostID)
+	}
+	mode, err := s.pendingExpiredMode(ctx, nowMs, limit)
+	if err != nil || mode != pendingExpiredDense {
+		t.Fatalf("pending expired mode = %v, %v; want dense", mode, err)
+	}
+	direct, err := s.queryPendingCaseHosts(ctx, pendingCaseHostsQuery(false, pendingExpiredDense), pendingCaseHostsArgs(false, pendingExpiredDense, "", "", nowMs, limit)...)
+	if err != nil || len(direct) != limit {
+		t.Fatalf("dense query first page = %d rows, %v; want %d", len(direct), err, limit)
+	}
+	for i, st := range direct {
+		if st.HostID != want[i] {
+			t.Fatalf("dense query first page row %d = %s, want %s", i, st.HostID, want[i])
+		}
+	}
+	var got []string
+	afterWS, afterHost := "", ""
+	for pages := 0; pages < 20; pages++ {
+		page, err := s.ListHostsWithPendingCasesAtAfter(ctx, afterWS, afterHost, nowMs, limit)
+		if err != nil {
+			t.Fatalf("dense orphan page %d: %v", pages, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		if len(page) > limit {
+			t.Fatalf("dense orphan page %d size = %d, want <= %d", pages, len(page), limit)
+		}
+		for _, st := range page {
+			got = append(got, st.HostID)
+		}
+		last := page[len(page)-1]
+		afterWS, afterHost = last.WorkspaceID, last.HostID
+	}
+	if len(got) != len(want) {
+		t.Fatalf("dense orphan pages = %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("dense orphan host %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+}
+
+func TestListHostsWithPendingCasesDenseBoundsExpiredScanOnPendingPages(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	expiredUntil := nowMs - 1000
+	futureUntil := nowMs + int64(time.Hour/time.Millisecond)
+	const limit = 8
+	const pendingCount = 40
+	const futureCount = 1008
+	const expiredCount = 260
+	var want []string
+	for i := 0; i < pendingCount; i++ {
+		hostID := fmt.Sprintf("host_a_pending_%02d", i)
+		mustHost(t, s, ws, hostID, hostID+"-host")
+		if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET case_pending = 1 WHERE workspace_id = ? AND id = ?`, ws, hostID); err != nil {
+			t.Fatalf("mark pending %s: %v", hostID, err)
+		}
+		want = append(want, hostID)
+	}
+	for i := 0; i < futureCount; i++ {
+		hostID := fmt.Sprintf("host_b_future_%04d", i)
+		mustHost(t, s, ws, hostID, hostID+"-host")
+		insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_b_future_%04d", i), fmt.Sprintf("future-%04d", i), "accepted_risk", 1, nowMs, &futureUntil, nil)
+	}
+	for i := 0; i < expiredCount; i++ {
+		hostID := fmt.Sprintf("host_c_expired_%03d", i)
+		mustHost(t, s, ws, hostID, hostID+"-host")
+		insertCaseTestRow(t, s, ws, hostID, fmt.Sprintf("case_c_expired_%03d", i), fmt.Sprintf("expired-%03d", i), "accepted_risk", 1, nowMs, &expiredUntil, nil)
+		want = append(want, hostID)
+	}
+	mode, err := s.pendingExpiredMode(ctx, nowMs, limit)
+	if err != nil || mode != pendingExpiredDense {
+		t.Fatalf("pending expired mode = %v, %v; want dense", mode, err)
+	}
+	afterWS, afterHost := ws, fmt.Sprintf("host_a_pending_%02d", limit-1)
+	baseQuery := pendingCaseHostsQuery(true, pendingExpiredNone)
+	baseArgs := pendingCaseHostsArgs(true, pendingExpiredNone, afterWS, afterHost, nowMs, limit)
+	base, err := s.queryPendingCaseHosts(ctx, baseQuery, baseArgs...)
+	if err != nil || len(base) != limit {
+		t.Fatalf("base pending page = %d rows, %v; want %d", len(base), err, limit)
+	}
+	boundedQuery, boundedArgs := selectPendingExpiredDenseQuery(true, base, afterWS, afterHost, nowMs, limit)
+	for _, snippet := range []string{"(c.workspace_id, c.host_id) > (?, ?)", "(c.workspace_id, c.host_id) < (?, ?)"} {
+		if !strings.Contains(boundedQuery, snippet) {
+			t.Fatalf("production dense query missing %q: %s", snippet, boundedQuery)
+		}
+	}
+	wantUpperHost := fmt.Sprintf("host_a_pending_%02d", limit*2-1)
+	wantArgs := []any{nowMs, afterWS, afterHost, ws, wantUpperHost, limit}
+	if !slices.Equal(boundedArgs, wantArgs) {
+		t.Fatalf("production dense args = %v, want %v", boundedArgs, wantArgs)
+	}
+	bounded, err := s.queryPendingCaseHosts(ctx, boundedQuery, boundedArgs...)
+	if err != nil || len(bounded) != 0 {
+		t.Fatalf("bounded expired scan across future hosts = %d rows, %v; want 0", len(bounded), err)
+	}
+	unboundedQuery, unboundedArgs := selectPendingExpiredDenseQuery(true, base[:limit-1], afterWS, afterHost, nowMs, limit)
+	if strings.Contains(unboundedQuery, "(c.workspace_id, c.host_id) < (?, ?)") {
+		t.Fatalf("partial base page should not bound upper range: %s", unboundedQuery)
+	}
+	if !slices.Equal(unboundedArgs, []any{nowMs, afterWS, afterHost, limit}) {
+		t.Fatalf("unbounded dense args = %v", unboundedArgs)
+	}
+	var got []string
+	afterWS, afterHost = "", ""
+	for pages := 0; pages < 60; pages++ {
+		page, err := s.ListHostsWithPendingCasesAtAfter(ctx, afterWS, afterHost, nowMs, limit)
+		if err != nil {
+			t.Fatalf("dense future page %d: %v", pages, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		if len(page) > limit {
+			t.Fatalf("dense future page %d size = %d, want <= %d", pages, len(page), limit)
+		}
+		for _, st := range page {
+			got = append(got, st.HostID)
+		}
+		last := page[len(page)-1]
+		afterWS, afterHost = last.WorkspaceID, last.HostID
+	}
+	if len(got) != len(want) {
+		t.Fatalf("dense future pages = %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("dense future host %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+}
+
+func TestApplyHostCaseReconciliationBatchedFindings(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_rec_batch"
+	mustHost(t, s, ws, hostID, "rec-batch-host")
+	c1 := makeCaseForReconcile(ws, hostID, "case_rec_a", "key-rec-a")
+	c2 := makeCaseForReconcile(ws, hostID, "case_rec_b", "key-rec-b")
+	initialFindings := []models.CaseFinding{
+		{WorkspaceID: ws, CaseID: "case_rec_a", FindingID: "fnd_rec_00", Fingerprint: "fp-fnd_rec_00", RuleID: "rule-fnd_rec_00", Category: models.CategoryCVE, TargetHash: caseTestHash("target-fnd_rec_00"), FirstSeenMs: 1000, LastSeenMs: 1000, Active: true},
+		{WorkspaceID: ws, CaseID: "case_rec_a", FindingID: "fnd_rec_01", Fingerprint: "fp-fnd_rec_01", RuleID: "rule-fnd_rec_01", Category: models.CategoryCVE, TargetHash: caseTestHash("target-fnd_rec_01"), FirstSeenMs: 2000, LastSeenMs: 2000, Active: true},
+	}
+	applyInitialReconcile(t, s, ws, hostID, []models.Case{c1, c2}, map[string][]models.CaseFinding{"case_rec_a": initialFindings})
+	host, err := s.GetHost(ctx, ws, hostID)
+	if err != nil {
+		t.Fatalf("get host: %v", err)
+	}
+	state, err := s.GetHostCaseState(ctx, ws, hostID)
+	if err != nil {
+		t.Fatalf("get host state: %v", err)
+	}
+	c1Update := c1
+	c1Update.Version = 1
+	c1Update.Severity = models.SeverityMedium
+	c2Update := c2
+	c2Update.Version = 1
+	bigFindings := make([]models.CaseFinding, 0, 70)
+	for i := 0; i < 70; i++ {
+		fid := fmt.Sprintf("fnd_rec_%02d", i)
+		firstSeen := int64(1000 + i)
+		if fid == "fnd_rec_01" {
+			firstSeen = 999999
+		}
+		cf := models.CaseFinding{
+			WorkspaceID: ws, CaseID: "case_rec_a", FindingID: fid, Fingerprint: "fp-" + fid,
+			RuleID: "rule-" + fid, Category: models.CategoryCVE, TargetHash: caseTestHash("target-" + fid),
+			FirstSeenMs: firstSeen, LastSeenMs: firstSeen, Active: true,
+		}
+		if i == 1 {
+			cf.EvidenceHash = caseTestHash("evidence-01")
+		}
+		bigFindings = append(bigFindings, cf)
+	}
+	c2Findings := []models.CaseFinding{{
+		WorkspaceID: ws, CaseID: "case_rec_b", FindingID: "fnd_rec_00", Fingerprint: "fp-fnd_rec_00-moved",
+		RuleID: "rule-fnd_rec_00-moved", Category: models.CategoryTLS, TargetHash: caseTestHash("target-moved-00"),
+		FirstSeenMs: 3000, LastSeenMs: 3000, Active: true,
+	}}
+	for i := 70; i < 76; i++ {
+		fid := fmt.Sprintf("fnd_rec_%02d", i)
+		c2Findings = append(c2Findings, models.CaseFinding{
+			WorkspaceID: ws, CaseID: "case_rec_b", FindingID: fid, Fingerprint: "fp-" + fid,
+			RuleID: "rule-" + fid, Category: models.CategoryTLS, TargetHash: caseTestHash("target-" + fid),
+			FirstSeenMs: 3000 + int64(i), LastSeenMs: 3000 + int64(i), Active: true,
+		})
+	}
+	if err := s.ApplyHostCaseReconciliation(ctx, store.CaseReconcileHostUpdate{
+		WorkspaceID:                ws,
+		HostID:                     hostID,
+		ExpectedCaseGeneration:     state.CaseGeneration,
+		ExpectedHostRevision:       host.Revision,
+		ExpectedSnapshotID:         state.VerificationSnapshotID,
+		ExpectedActiveCaseVersions: map[string]int64{"case_rec_a": 1, "case_rec_b": 1},
+		UpsertCases:                []models.Case{c1Update, c2Update},
+		CaseFindings:               map[string][]models.CaseFinding{"case_rec_a": bigFindings, "case_rec_b": c2Findings},
+	}); err != nil {
+		t.Fatalf("batched reconciliation: %v", err)
+	}
+	findByID := func(list []models.CaseFinding, fid string) *models.CaseFinding {
+		for i := range list {
+			if list[i].FindingID == fid {
+				return &list[i]
+			}
+		}
+		return nil
+	}
+	activeMap, err := s.ListCaseFindingsByCaseIDs(ctx, ws, []string{"case_rec_a", "case_rec_b"}, true)
+	if err != nil {
+		t.Fatalf("list active findings: %v", err)
+	}
+	activeA := activeMap["case_rec_a"]
+	activeB := activeMap["case_rec_b"]
+	if len(activeA) != 69 || len(activeB) != 7 {
+		t.Fatalf("active finding counts = a:%d b:%d, want 69/7", len(activeA), len(activeB))
+	}
+	if findByID(activeA, "fnd_rec_00") != nil {
+		t.Fatal("fnd_rec_00 should have transferred off case_rec_a")
+	}
+	movedFrom := findByID(activeA, "fnd_rec_01")
+	if movedFrom == nil || movedFrom.FirstSeenMs != 2000 || len(movedFrom.EvidenceHash) != 32 {
+		t.Fatalf("fnd_rec_01 after update = %+v", movedFrom)
+	}
+	transferred := findByID(activeB, "fnd_rec_00")
+	if transferred == nil || !transferred.Active || transferred.Fingerprint != "fp-fnd_rec_00-moved" ||
+		transferred.RuleID != "rule-fnd_rec_00-moved" || transferred.Category != models.CategoryTLS || transferred.FirstSeenMs != 3000 {
+		t.Fatalf("transferred fnd_rec_00 = %+v", transferred)
+	}
+	if findByID(activeB, "fnd_rec_75") == nil {
+		t.Fatal("fnd_rec_75 missing from case_rec_b")
+	}
+	allMap, err := s.ListCaseFindingsByCaseIDs(ctx, ws, []string{"case_rec_a"}, false)
+	if err != nil {
+		t.Fatalf("list all case_rec_a findings: %v", err)
+	}
+	oldLink := findByID(allMap["case_rec_a"], "fnd_rec_00")
+	if oldLink == nil || oldLink.Active || oldLink.Fingerprint != "fp-fnd_rec_00" || oldLink.FirstSeenMs != 1000 {
+		t.Fatalf("historical fnd_rec_00 link = %+v", oldLink)
+	}
+	gotA, err := s.GetCase(ctx, ws, "case_rec_a")
+	if err != nil || gotA.Version != 2 || gotA.Severity != models.SeverityMedium {
+		t.Fatalf("case_rec_a after upsert = %+v, %v", gotA, err)
+	}
+	gotB, err := s.GetCase(ctx, ws, "case_rec_b")
+	if err != nil || gotB.Version != 2 {
+		t.Fatalf("case_rec_b after upsert = %+v, %v", gotB, err)
+	}
+
+	const otherHost = "host_rec_other"
+	mustHost(t, s, ws, otherHost, "rec-other-host")
+	cOther := makeCaseForReconcile(ws, otherHost, "case_rec_other", "key-rec-other")
+	applyInitialReconcile(t, s, ws, otherHost, []models.Case{cOther}, nil)
+	hostNow, err := s.GetHost(ctx, ws, hostID)
+	if err != nil {
+		t.Fatalf("get host for cross-host checks: %v", err)
+	}
+	stateNow, err := s.GetHostCaseState(ctx, ws, hostID)
+	if err != nil {
+		t.Fatalf("get host state for cross-host checks: %v", err)
+	}
+	call := func(update store.CaseReconcileHostUpdate) error {
+		update.WorkspaceID = ws
+		update.HostID = hostID
+		update.ExpectedCaseGeneration = stateNow.CaseGeneration
+		update.ExpectedHostRevision = hostNow.Revision
+		update.ExpectedSnapshotID = stateNow.VerificationSnapshotID
+		return s.ApplyHostCaseReconciliation(ctx, update)
+	}
+	crossID := makeCaseForReconcile(ws, hostID, "case_rec_other", "key-cross-new")
+	crossID.Version = 0
+	if err := call(store.CaseReconcileHostUpdate{UpsertCases: []models.Case{crossID}}); !errors.Is(err, store.ErrStaleCaseVersion) {
+		t.Fatalf("cross-host id collision err = %v, want ErrStaleCaseVersion", err)
+	}
+	crossKey := makeCaseForReconcile(ws, hostID, "case_rec_cross_key", "key-rec-other")
+	crossKey.Version = 0
+	if err := call(store.CaseReconcileHostUpdate{UpsertCases: []models.Case{crossKey}}); !errors.Is(err, store.ErrStaleCaseVersion) {
+		t.Fatalf("cross-host key collision err = %v, want ErrStaleCaseVersion", err)
+	}
+}
+
+func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T) {
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+	buildParams := func(fx *verifiableCaseFixture, signer caseTestSigner, closed []models.CaseProofClosureFinding) store.CommitCaseVerificationParams {
+		return store.CommitCaseVerificationParams{
+			WorkspaceID: ws, SigningPublicKey: &signer.priv.PublicKey, CaseID: fx.caseID,
+			ExpectedCaseVersion: fx.deployed.Case.Version, ExpectedHostRev: fx.hostState.Revision,
+			ExpectedSnapshotID: fx.snapshotID, ExpectedChangeID: fx.changeID,
+			ExpectedCaseGeneration: fx.hostState.CaseGeneration, ExpectedEvidenceEpoch: fx.epoch,
+			ExpectedMemberHash: fx.deployed.Case.MemberHash,
+			Proof: buildSignedCaseProof(t, signedProofParams{
+				signer: signer, workspaceID: ws, caseID: fx.caseID, changeID: fx.changeID, hostID: fx.hostID,
+				snapshotID: fx.snapshotID, governanceEventID: "aud_" + fx.caseID, proofID: "prf_" + fx.caseID,
+				hostRevision: fx.hostState.Revision, memberHash: fx.deployed.Case.MemberHash,
+				evidenceHash: caseTestHash("evidence-" + fx.caseID), observedMs: fx.nowMs, verifiedMs: fx.nowMs,
+				predicates: fx.predicates, closureFindings: closed,
+			}),
+			NowMs: fx.nowMs,
+			GovernanceAudit: store.GovernanceAuditAppendParams{
+				WorkspaceID: ws, EventID: "aud_" + fx.caseID, EventTimeMs: fx.nowMs,
+				PayloadHash: caseTestHashArray("audit-" + fx.caseID), PayloadJSON: `{"event":"case.verified"}`,
+			},
+		}
+	}
+	t.Run("multi finding success", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		frozen := []models.FrozenPredicate{
+			{ID: "pred-1", Family: "package", FindingID: "fnd_a"},
+			{ID: "pred-2", Family: "package", FindingID: "fnd_b"},
+			{ID: "pred-3", Family: "package", FindingID: "fnd_c"},
+		}
+		fx := setupVerifiableCaseFixture(t, s, ws, "host_ver_batch", "case_ver_batch", "chg_ver_batch", "snap_ver_batch", "epoch-ver-batch", now, frozen...)
+		signer := newCaseTestSigner(t)
+		res, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, fx.closureFindings))
+		if err != nil {
+			t.Fatalf("commit multi-finding verification: %v", err)
+		}
+		if res.Case.State != models.CaseStateVerified || res.Case.Version != fx.deployed.Case.Version+1 || res.Case.ResolutionKind != models.CaseResolutionVerified {
+			t.Fatalf("verified case = %+v", res.Case)
+		}
+		proofs, err := s.ListCaseProofs(ctx, ws, fx.caseID)
+		if err != nil || len(proofs) != 1 {
+			t.Fatalf("case proofs = %+v, %v", proofs, err)
+		}
+		var parsed []models.CaseProofClosureFinding
+		if err := json.Unmarshal([]byte(proofs[0].ClosureFindingsJSON), &parsed); err != nil || len(parsed) != 3 {
+			t.Fatalf("stored closure findings = %+v, %v", parsed, err)
+		}
+	})
+	t.Run("closure error precedence", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		frozen := []models.FrozenPredicate{
+			{ID: "pred-1", Family: "package", FindingID: "fnd_a"},
+			{ID: "pred-2", Family: "package", FindingID: "fnd_b"},
+			{ID: "pred-3", Family: "package", FindingID: "fnd_c"},
+		}
+		fx := setupVerifiableCaseFixture(t, s, ws, "host_ver_order", "case_ver_order", "chg_ver_order", "snap_ver_order", "epoch-ver-order", now, frozen...)
+		signer := newCaseTestSigner(t)
+		closed := append([]models.CaseProofClosureFinding(nil), fx.closureFindings...)
+		closed[0].RuleID = "rule-wrong"
+		closed[2].Title = "wrong-title"
+		if _, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, closed)); !errors.Is(err, store.ErrInvalidTransition) ||
+			!strings.Contains(err.Error(), `closure finding "fnd_a" does not match case finding`) {
+			t.Fatalf("first closure error = %v", err)
+		}
+		closed = append([]models.CaseProofClosureFinding(nil), fx.closureFindings...)
+		closed[0].Title = "wrong-title"
+		closed[1].RuleID = "rule-wrong"
+		if _, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, closed)); !errors.Is(err, store.ErrInvalidTransition) ||
+			!strings.Contains(err.Error(), `closure finding "fnd_a" does not match persisted finding`) {
+			t.Fatalf("ordered closure error = %v", err)
+		}
+		params := buildParams(fx, signer, closed)
+		params.ExpectedCaseVersion++
+		if _, err := s.CommitCaseVerification(ctx, params); !errors.Is(err, store.ErrStaleCaseVersion) {
+			t.Fatalf("precondition precedence err = %v, want ErrStaleCaseVersion", err)
+		}
+	})
+	t.Run("missing case finding", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		frozen := []models.FrozenPredicate{
+			{ID: "pred-1", Family: "package", FindingID: "fnd_a"},
+			{ID: "pred-2", Family: "package", FindingID: "fnd_b"},
+		}
+		fx := setupVerifiableCaseFixture(t, s, ws, "host_ver_miss_cf", "case_ver_miss_cf", "chg_ver_miss_cf", "snap_ver_miss_cf", "epoch-ver-miss-cf", now, frozen...)
+		signer := newCaseTestSigner(t)
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM case_findings WHERE workspace_id = ? AND case_id = ? AND finding_id = 'fnd_b'`,
+			ws, fx.caseID); err != nil {
+			t.Fatalf("delete case finding: %v", err)
+		}
+		if _, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, fx.closureFindings)); !errors.Is(err, store.ErrInvalidTransition) ||
+			!strings.Contains(err.Error(), `closure finding "fnd_b" does not belong to case`) {
+			t.Fatalf("missing case finding err = %v", err)
+		}
+	})
+	t.Run("missing persisted finding", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		frozen := []models.FrozenPredicate{
+			{ID: "pred-1", Family: "package", FindingID: "fnd_a"},
+			{ID: "pred-2", Family: "package", FindingID: "fnd_b"},
+		}
+		fx := setupVerifiableCaseFixture(t, s, ws, "host_ver_miss_f", "case_ver_miss_f", "chg_ver_miss_f", "snap_ver_miss_f", "epoch-ver-miss-f", now, frozen...)
+		signer := newCaseTestSigner(t)
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM findings WHERE workspace_id = ? AND id = 'fnd_b'`, ws); err != nil {
+			t.Fatalf("delete finding: %v", err)
+		}
+		closed := append([]models.CaseProofClosureFinding(nil), fx.closureFindings...)
+		closed[0].RuleID = "rule-wrong"
+		if _, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, closed)); !errors.Is(err, store.ErrInvalidTransition) ||
+			!strings.Contains(err.Error(), `closure finding "fnd_a" does not match case finding`) {
+			t.Fatalf("earlier closure error = %v", err)
+		}
+		if _, err := s.CommitCaseVerification(ctx, buildParams(fx, signer, fx.closureFindings)); !errors.Is(err, store.ErrInvalidTransition) ||
+			!strings.Contains(err.Error(), `missing finding "fnd_b"`) {
+			t.Fatalf("missing persisted finding err = %v", err)
+		}
+	})
+}
+
+func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+
+	seedCase := func(t *testing.T, s *SQLiteStore, id string) (models.Case, int64, int64) {
+		t.Helper()
+		hostID := "hst_" + id
+		mustHost(t, s, ws, hostID, "host-"+id)
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "host-" + id, Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("upsert host: %v", err)
+		}
+		c := makeCaseForReconcile(ws, hostID, id, "key-"+id)
+		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
+		baseMs := c.UpdatedMs
+		advancedMs := baseMs + 5000
+		// Advance cases.updated_ms without bumping version via real alert delivery completion.
+		if _, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
+			WorkspaceID: ws,
+			CaseID:      id,
+			ChannelID:   "ch_1",
+			Action:      "trigger",
+			DedupKey:    "dedup-" + id,
+			NowMs:       advancedMs,
+		}); err != nil {
+			t.Fatalf("CompleteCaseAlertDelivery: %v", err)
+		}
+		loaded, err := s.GetCase(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetCase: %v", err)
+		}
+		if loaded.Version != 1 || loaded.UpdatedMs != advancedMs || !loaded.DeliveryState["ch_1"].Triggered {
+			t.Fatalf("seeded case version=%d updated_ms=%d delivery=%+v, want 1 / %d / triggered", loaded.Version, loaded.UpdatedMs, loaded.DeliveryState["ch_1"], advancedMs)
+		}
+		return *loaded, baseMs, advancedMs
+	}
+
+	s := newTestStore(t)
+	defer s.Close()
+
+	cAck, baseAck, advAck := seedCase(t, s, "case_mono_ack")
+	acked, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cAck.ID,
+		ExpectedCaseVersion: cAck.Version,
+		Actor:               "usr_1",
+		NowMs:               baseAck + 1000,
+	})
+	if err != nil {
+		t.Fatalf("AcknowledgeCase: %v", err)
+	}
+	if acked.UpdatedMs < advAck || acked.AcknowledgedMs == nil || *acked.AcknowledgedMs < advAck || acked.DeliveryState["ch_1"].LastActionAtMs < advAck {
+		t.Fatalf("AcknowledgeCase moved timestamp backward: updated_ms=%d acknowledged_ms=%v delivery=%+v, want >= %d", acked.UpdatedMs, acked.AcknowledgedMs, acked.DeliveryState["ch_1"], advAck)
+	}
+
+	cRes, baseRes, advRes := seedCase(t, s, "case_mono_res")
+	resolved, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRes.ID,
+		ExpectedCaseVersion: cRes.Version,
+		Actor:               "usr_1",
+		ResolutionKind:      models.CaseResolutionMitigated,
+		Reason:              "mitigated",
+		NowMs:               baseRes + 1000,
+	})
+	if err != nil {
+		t.Fatalf("ResolveCaseManual: %v", err)
+	}
+	if resolved.UpdatedMs < advRes || resolved.ClosedMs == nil || *resolved.ClosedMs < advRes || resolved.DeliveryState["ch_1"].LastActionAtMs < advRes {
+		t.Fatalf("ResolveCaseManual moved timestamp backward: updated_ms=%d closed_ms=%v delivery=%+v, want >= %d", resolved.UpdatedMs, resolved.ClosedMs, resolved.DeliveryState["ch_1"], advRes)
+	}
+
+	cRisk, baseRisk, advRisk := seedCase(t, s, "case_mono_risk")
+	staleUntilMs := advRisk - 1
+	if _, err := s.AcceptCaseRisk(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRisk.ID,
+		ExpectedCaseVersion: cRisk.Version,
+		Actor:               "usr_1",
+		Reason:              "stale deadline",
+		AcceptedUntilMs:     &staleUntilMs,
+		NowMs:               baseRisk + 1000,
+	}); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("AcceptCaseRisk with accepted_until_ms <= c.UpdatedMs err = %v, want ErrInvalidTransition", err)
+	}
+	untilMs := advRisk + 60_000
+	accepted, err := s.AcceptCaseRisk(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRisk.ID,
+		ExpectedCaseVersion: cRisk.Version,
+		Actor:               "usr_1",
+		Reason:              "accepted",
+		AcceptedUntilMs:     &untilMs,
+		NowMs:               baseRisk + 1000,
+	})
+	if err != nil {
+		t.Fatalf("AcceptCaseRisk: %v", err)
+	}
+	if accepted.UpdatedMs < advRisk {
+		t.Fatalf("AcceptCaseRisk moved timestamp backward: updated_ms=%d, want >= %d", accepted.UpdatedMs, advRisk)
 	}
 }

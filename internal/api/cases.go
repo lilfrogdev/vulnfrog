@@ -126,24 +126,6 @@ func validateBoundedRef(name, value string, maxRunes int) (string, error) {
 	return trimmed, nil
 }
 
-func (s *Server) projectCaseForPrincipal(ctx context.Context, p *auth.Principal, caseID string) (cases.ProjectedCase, bool, error) {
-	c, err := s.store.GetCase(ctx, p.WorkspaceID, caseID)
-	if errors.Is(err, store.ErrNotFound) {
-		return cases.ProjectedCase{}, false, nil
-	}
-	if err != nil {
-		return cases.ProjectedCase{}, false, err
-	}
-	proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *c)
-	if err != nil {
-		return cases.ProjectedCase{}, false, err
-	}
-	if !proj.Visible {
-		return cases.ProjectedCase{}, false, nil
-	}
-	return proj, true, nil
-}
-
 func projectedCaseFindings(proj cases.ProjectedCase) []models.Finding {
 	out := make([]models.Finding, 0, len(proj.VisibleActive)+len(proj.VisibleHistorical))
 	out = append(out, proj.VisibleActive...)
@@ -198,13 +180,17 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request, p *auth
 	}
 
 	ctx := r.Context()
+	const minCaseListBatchLimit = 32
 	out := make([]models.Case, 0, limit)
 	nextCursor := ""
 	cursor := filter.Cursor
 	for len(out) <= limit {
-		batchLimit := 100
-		if remaining := limit + 1 - len(out); remaining < batchLimit {
-			batchLimit = remaining
+		batchLimit := limit + 1 - len(out)
+		if batchLimit < minCaseListBatchLimit {
+			batchLimit = minCaseListBatchLimit
+		}
+		if batchLimit > 100 {
+			batchLimit = 100
 		}
 		batchFilter := filter
 		batchFilter.Cursor = cursor
@@ -217,13 +203,12 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request, p *auth
 		if len(batch) == 0 {
 			break
 		}
-		for _, c := range batch {
-			caseCopy := c
-			proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, caseCopy)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "unable to list cases")
-				return
-			}
+		projected, err := cases.ProjectCasesForPrincipal(ctx, s.store, p, batch)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to list cases")
+			return
+		}
+		for _, proj := range projected {
 			if !proj.Visible {
 				continue
 			}
@@ -250,25 +235,10 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request, p *auth
 	})
 }
 
-func (s *Server) authorizedCaseProofs(ctx context.Context, p *auth.Principal, proofs []models.CaseProof) ([]models.CaseProof, error) {
-	out := make([]models.CaseProof, 0, len(proofs))
-	for _, pr := range proofs {
-		authorized, err := cases.ProofAuthorizedForPrincipal(ctx, s.store, p, pr, nil)
-		if err != nil {
-			return nil, err
-		}
-		if !authorized {
-			continue
-		}
-		out = append(out, pr)
-	}
-	return out, nil
-}
-
 func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	ctx := r.Context()
 	caseID := strings.TrimSpace(r.PathValue("id"))
-	caseProj, visible, err := s.projectCaseForPrincipal(ctx, p, caseID)
+	caseProj, visible, err := cases.LoadProjectedCase(ctx, s.store, p, caseID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case")
 		return
@@ -295,19 +265,13 @@ func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request, p *auth.P
 		writeError(w, http.StatusInternalServerError, "unable to load case proofs")
 		return
 	}
-	authorizedProofs, err := s.authorizedCaseProofs(ctx, p, proofs)
+	authorizedProofs, err := cases.AuthorizedProofs(ctx, s.store, p, proofs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case proofs")
 		return
 	}
 	if p.HasPermission(models.PermComplianceExport) {
 		resp["proofs"] = nonNil(authorizedProofs)
-	} else if len(authorizedProofs) > 0 {
-		ids := make([]string, 0, len(authorizedProofs))
-		for _, pr := range authorizedProofs {
-			ids = append(ids, pr.ID)
-		}
-		resp["proof_ids"] = ids
 	}
 	attackPaths := []models.AttackPath{}
 	detailProj := auth.HostDetailProjectionFor(p)
@@ -356,56 +320,15 @@ func (s *Server) handleAcknowledgeCase(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, "invalid expected_case_version")
 		return
 	}
-	ctx := r.Context()
-	caseID := strings.TrimSpace(r.PathValue("id"))
-	caseProj, visible, err := s.projectCaseForPrincipal(ctx, p, caseID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load case")
-		return
-	}
-	if !visible {
-		writeError(w, http.StatusNotFound, "case not found")
-		return
-	}
-	c := caseProj.Case
-	now := time.Now().UTC()
-	hostVal := models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
-	host, herr := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
-	if herr != nil && !errors.Is(herr, store.ErrNotFound) {
-		writeError(w, http.StatusInternalServerError, "unable to load host")
-		return
-	}
-	if herr == nil && host != nil {
-		hostVal = *host
-	}
-	configured := s.configuredBaseURL()
-	ackOutbox := alerts.BuildCaseAcknowledgeOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
-	updated, err := s.store.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
-		WorkspaceID:         p.WorkspaceID,
-		CaseID:              c.ID,
-		ExpectedCaseVersion: req.ExpectedCaseVersion,
-		Actor:               principalActor(p),
-		NowMs:               now.UnixMilli(),
-		OutboxItems:         ackOutbox,
-		BuildChannelOutboxItem: func(liveCase models.Case, channelID string) *models.DeliveryOutboxItem {
-			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, alerts.CaseAlertActionAcknowledge, configured, now)
-		},
+	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
+		caseID:              strings.TrimSpace(r.PathValue("id")),
+		expectedCaseVersion: req.ExpectedCaseVersion,
+		alertAction:         alerts.CaseAlertActionAcknowledge,
+		auditAction:         "case.acknowledge",
+		auditMessage:        "acknowledged case",
+		wakeOutbox:          true,
+		transition:          s.store.AcknowledgeCase,
 	})
-	if err != nil {
-		writeCaseLifecycleError(w, err)
-		return
-	}
-	if s.metrics != nil && updated != nil && updated.State != c.State {
-		s.metrics.IncCaseTransition(string(updated.State))
-	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "case.acknowledge", "case", c.ID, "success", "acknowledged case")
-	s.wakeDeliveryOutboxWorkers()
-	proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *updated)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load case")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"case": proj.Case})
 }
 
 func (s *Server) handleResolveCase(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -432,59 +355,18 @@ func (s *Server) handleResolveCase(w http.ResponseWriter, r *http.Request, p *au
 		writeError(w, http.StatusBadRequest, "invalid expected_case_version")
 		return
 	}
-	ctx := r.Context()
-	caseID := strings.TrimSpace(r.PathValue("id"))
-	caseProj, visible, err := s.projectCaseForPrincipal(ctx, p, caseID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load case")
-		return
-	}
-	if !visible {
-		writeError(w, http.StatusNotFound, "case not found")
-		return
-	}
-	c := caseProj.Case
-	now := time.Now().UTC()
-	hostVal := models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
-	host, herr := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
-	if herr != nil && !errors.Is(herr, store.ErrNotFound) {
-		writeError(w, http.StatusInternalServerError, "unable to load host")
-		return
-	}
-	if herr == nil && host != nil {
-		hostVal = *host
-	}
-	configured := s.configuredBaseURL()
-	outbox := alerts.BuildCaseResolveOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
-	updated, err := s.store.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
-		WorkspaceID:         p.WorkspaceID,
-		CaseID:              c.ID,
-		ExpectedCaseVersion: req.ExpectedCaseVersion,
-		Actor:               principalActor(p),
-		Reason:              reason,
-		ResolutionKind:      resolutionKind,
-		NowMs:               now.UnixMilli(),
-		OutboxItems:         outbox,
-		BuildChannelOutboxItem: func(liveCase models.Case, channelID string) *models.DeliveryOutboxItem {
-			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, alerts.CaseAlertActionResolve, configured, now)
-		},
+	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
+		caseID:              strings.TrimSpace(r.PathValue("id")),
+		expectedCaseVersion: req.ExpectedCaseVersion,
+		reason:              reason,
+		resolutionKind:      resolutionKind,
+		alertAction:         alerts.CaseAlertActionResolve,
+		revokeOAuthTokens:   true,
+		auditAction:         "case.resolve",
+		auditMessage:        "resolved case manually",
+		wakeOutbox:          true,
+		transition:          s.store.ResolveCaseManual,
 	})
-	if err != nil {
-		writeCaseLifecycleError(w, err)
-		return
-	}
-	if s.metrics != nil && updated != nil && updated.State != c.State {
-		s.metrics.IncCaseTransition(string(updated.State))
-	}
-	_ = s.store.RevokeCaseOAuthTokens(ctx, p.WorkspaceID, c.ID, now)
-	s.recordAudit(ctx, p.WorkspaceID, p, "case.resolve", "case", c.ID, "success", "resolved case manually")
-	s.wakeDeliveryOutboxWorkers()
-	proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *updated)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load case")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"case": proj.Case})
 }
 
 func (s *Server) handleAcceptCaseRisk(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -522,9 +404,36 @@ func (s *Server) handleAcceptCaseRisk(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusBadRequest, "accepted_until must be in the future and within 365 days")
 		return
 	}
+	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
+		caseID:              strings.TrimSpace(r.PathValue("id")),
+		expectedCaseVersion: req.ExpectedCaseVersion,
+		now:                 now,
+		reason:              reason,
+		acceptedUntilMs:     &untilMs,
+		auditAction:         "case.accept_risk",
+		auditMessage:        "accepted case risk",
+		transition:          s.store.AcceptCaseRisk,
+	})
+}
+
+type caseLifecyclePlan struct {
+	caseID              string
+	expectedCaseVersion int64
+	now                 time.Time
+	reason              string
+	resolutionKind      string
+	acceptedUntilMs     *int64
+	alertAction         string
+	revokeOAuthTokens   bool
+	auditAction         string
+	auditMessage        string
+	wakeOutbox          bool
+	transition          func(context.Context, store.CaseLifecycleTransitionParams) (*models.Case, error)
+}
+
+func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *auth.Principal, plan caseLifecyclePlan) {
 	ctx := r.Context()
-	caseID := strings.TrimSpace(r.PathValue("id"))
-	caseProj, visible, err := s.projectCaseForPrincipal(ctx, p, caseID)
+	caseProj, visible, err := cases.LoadProjectedCase(ctx, s.store, p, plan.caseID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case")
 		return
@@ -534,15 +443,44 @@ func (s *Server) handleAcceptCaseRisk(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	c := caseProj.Case
-	updated, err := s.store.AcceptCaseRisk(ctx, store.CaseLifecycleTransitionParams{
+	var hostVal models.Host
+	if plan.alertAction != "" {
+		hostVal = models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
+		host, herr := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
+		if herr != nil && !errors.Is(herr, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "unable to load host")
+			return
+		}
+		if herr == nil && host != nil {
+			hostVal = *host
+		}
+	}
+	now := plan.now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	params := store.CaseLifecycleTransitionParams{
 		WorkspaceID:         p.WorkspaceID,
 		CaseID:              c.ID,
-		ExpectedCaseVersion: req.ExpectedCaseVersion,
+		ExpectedCaseVersion: plan.expectedCaseVersion,
 		Actor:               principalActor(p),
-		Reason:              reason,
-		AcceptedUntilMs:     &untilMs,
+		Reason:              plan.reason,
+		ResolutionKind:      plan.resolutionKind,
+		AcceptedUntilMs:     plan.acceptedUntilMs,
 		NowMs:               now.UnixMilli(),
-	})
+	}
+	if plan.alertAction != "" {
+		configured := s.configuredBaseURL()
+		if plan.alertAction == alerts.CaseAlertActionAcknowledge {
+			params.OutboxItems = alerts.BuildCaseAcknowledgeOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
+		} else {
+			params.OutboxItems = alerts.BuildCaseResolveOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
+		}
+		params.BuildChannelOutboxItem = func(liveCase models.Case, channelID string) *models.DeliveryOutboxItem {
+			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, plan.alertAction, configured, now)
+		}
+	}
+	updated, err := plan.transition(ctx, params)
 	if err != nil {
 		writeCaseLifecycleError(w, err)
 		return
@@ -550,7 +488,13 @@ func (s *Server) handleAcceptCaseRisk(w http.ResponseWriter, r *http.Request, p 
 	if s.metrics != nil && updated != nil && updated.State != c.State {
 		s.metrics.IncCaseTransition(string(updated.State))
 	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "case.accept_risk", "case", c.ID, "success", "accepted case risk")
+	if plan.revokeOAuthTokens {
+		_ = s.store.RevokeCaseOAuthTokens(ctx, p.WorkspaceID, c.ID, now)
+	}
+	s.recordAudit(ctx, p.WorkspaceID, p, plan.auditAction, "case", c.ID, "success", plan.auditMessage)
+	if plan.wakeOutbox {
+		s.wakeDeliveryOutboxWorkers()
+	}
 	proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *updated)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case")
@@ -750,17 +694,20 @@ func (s *Server) handleLinkCaseChange(w http.ResponseWriter, r *http.Request, p 
 			writeError(w, http.StatusInternalServerError, "unable to load case findings")
 			return
 		}
+		findingIDs := make([]string, 0, len(activeLinks))
+		for _, cf := range activeLinks {
+			findingIDs = append(findingIDs, cf.FindingID)
+		}
+		findingsByID, err := s.store.GetFindingsByIDs(ctx, p.WorkspaceID, findingIDs)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load case findings")
+			return
+		}
 		activeFindings := make([]models.Finding, 0, len(activeLinks))
 		for _, cf := range activeLinks {
-			f, ferr := s.store.GetFinding(ctx, p.WorkspaceID, cf.FindingID)
-			if errors.Is(ferr, store.ErrNotFound) {
-				continue
+			if f, ok := findingsByID[cf.FindingID]; ok {
+				activeFindings = append(activeFindings, f)
 			}
-			if ferr != nil {
-				writeError(w, http.StatusInternalServerError, "unable to load case findings")
-				return
-			}
-			activeFindings = append(activeFindings, *f)
 		}
 		policy, perr := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
 		if perr != nil {
@@ -829,7 +776,7 @@ func (s *Server) handleListCaseProofs(w http.ResponseWriter, r *http.Request, p 
 	}
 	ctx := r.Context()
 	caseID := strings.TrimSpace(r.PathValue("id"))
-	_, visible, err := s.projectCaseForPrincipal(ctx, p, caseID)
+	_, visible, err := cases.LoadProjectedCase(ctx, s.store, p, caseID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case")
 		return
@@ -843,7 +790,7 @@ func (s *Server) handleListCaseProofs(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load case proofs")
 		return
 	}
-	authorized, err := s.authorizedCaseProofs(ctx, p, proofs)
+	authorized, err := cases.AuthorizedProofs(ctx, s.store, p, proofs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case proofs")
 		return

@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"math"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -306,6 +311,163 @@ func TestGroupHostFindingsDeterministicGroupingAndExclusions(t *testing.T) {
 	// Attack path with findings in two cases must appear in both without merging them.
 	if len(kinds[models.CaseKindPackage]) == 0 || len(kinds[models.CaseKindSSH]) == 0 {
 		t.Fatal("missing expected groups")
+	}
+}
+
+func TestGroupHostFindingsLargeInventoryAndMetadataConflicts(t *testing.T) {
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+	digestD := "sha256:" + strings.Repeat("d", 64)
+	digestE := "sha256:" + strings.Repeat("e", 64)
+	bgDigest := func(i int) string {
+		return "sha256:" + strings.Repeat("0", 60) + fmt.Sprintf("%04x", i+1)
+	}
+
+	packages := []models.PackageInfo{
+		{Name: "samepkg", Version: "1.0", Ecosystem: "debian:12", Manager: "apt", Arch: "amd64"},
+		{Name: "SamePkg", Version: "1.1", Ecosystem: " Debian:12 ", Manager: "APT", Arch: " AMD64 "},
+		{Name: "conflictpkg", Version: "1.0", Ecosystem: "debian:12", Manager: "apt", Arch: "amd64"},
+		{Name: "conflictpkg", Version: "2.0", Ecosystem: "alpine", Manager: "apk", Arch: "arm64"},
+	}
+	for i := 0; i < 1200; i++ {
+		packages = append(packages, models.PackageInfo{
+			Name: fmt.Sprintf("noise-pkg-%04d", i), Version: "1.0", Ecosystem: "debian:12", Manager: "apt", Arch: "amd64",
+		})
+	}
+
+	containers := []models.DockerContainer{
+		{ID: "cid1", Name: "web", Image: "nginx:latest", ImageID: digestA, State: "running"},
+		{ID: "cid2", Name: "api", Image: "nginx:latest", ImageID: digestB, State: "running"},
+		{ID: "cid3", Name: "worker", Image: "alpine:3.20", ImageID: digestC, State: "running"},
+		{ID: "shared-1", Name: "shared", Image: "shared:latest", ImageID: digestD, State: "running"},
+		{ID: "shared-2", Name: "shared", Image: "shared:latest", ImageID: digestB, State: "running"},
+		{ID: "mm1", Name: "canary", Image: "conflict:e", ImageID: digestE, State: "running"},
+		{ID: "mm2", Name: "mirror", Image: "conflict:e", ImageID: digestE, State: "running"},
+	}
+	for i := 0; i < 800; i++ {
+		containers = append(containers, models.DockerContainer{
+			ID: fmt.Sprintf("bg-%04d", i), Name: fmt.Sprintf("bg-container-%04d", i),
+			Image: "busybox:latest", ImageID: bgDigest(i), State: "running",
+		})
+	}
+
+	containerPackages := []models.ContainerPackageInfo{
+		{ContainerID: "cid1", ContainerName: "web", Image: digestA, Name: "libssl", Version: "3.0.0", Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64"},
+		{ContainerID: "cid3", ContainerName: "worker", Image: digestC, Name: "libssl", Version: "3.0.0", Ecosystem: "alpine:v3.20", Manager: "apk", Arch: "arm64"},
+		{ContainerID: "mm1", ContainerName: "canary", Image: digestE, Name: "libssl", Version: "3.0.0", Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64"},
+		{ContainerID: "mm2", ContainerName: "mirror", Image: digestE, Name: "libssl", Version: "3.0.0", Ecosystem: "alpine:v3.20", Manager: "apk", Arch: "arm64"},
+	}
+	for i := 0; i < 1500; i++ {
+		idx := i % 800
+		containerPackages = append(containerPackages, models.ContainerPackageInfo{
+			ContainerID: fmt.Sprintf("bg-%04d", idx), ContainerName: fmt.Sprintf("bg-container-%04d", idx),
+			Image: bgDigest(idx), Name: fmt.Sprintf("bg-pkg-%04d", i), Version: "1.0", Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64",
+		})
+	}
+
+	snap := &models.Snapshot{Facts: models.SnapshotFacts{
+		Packages:          packages,
+		Docker:            models.DockerPosture{Available: true, Containers: containers},
+		ContainerPackages: containerPackages,
+	}}
+
+	fHostSame := finding("f_host_same", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{"package": "SamePkg"})
+	fHostConflict := finding("f_host_conflict", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{"package": "conflictpkg"})
+	fContainerID := finding("f_container_id", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "container_id": "cid1", "image_id": digestA,
+	})
+	fContainerConflict := finding("f_container_conflict", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "ecosystem": "debian",
+		"image_id": digestE,
+	})
+	fContainerNameAmbig := finding("f_container_name_ambig", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "container_name": "shared",
+	})
+	fContainerImageAmbig := finding("f_container_image_ambig", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "image": "shared:latest",
+	})
+	fContainerMissing := finding("f_container_missing", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "container_id": "missing", "image_id": digestA,
+	})
+	findings := []models.Finding{fHostSame, fHostConflict, fContainerID, fContainerConflict, fContainerNameAmbig, fContainerImageAmbig, fContainerMissing}
+
+	sameTarget := ClassifyFindingTarget(fHostSame, snap)
+	if sameTarget.Kind != models.CaseKindPackage || sameTarget.PackageName != "samepkg" ||
+		sameTarget.Ecosystem != "debian:12" || sameTarget.Manager != "apt" || sameTarget.Arch != "amd64" {
+		t.Fatalf("same package metadata target = %+v", sameTarget)
+	}
+	conflictTarget := ClassifyFindingTarget(fHostConflict, snap)
+	if conflictTarget.Kind != models.CaseKindPackage || conflictTarget.PackageName != "conflictpkg" ||
+		conflictTarget.Ecosystem != "" || conflictTarget.Manager != "" || conflictTarget.Arch != "" {
+		t.Fatalf("conflicting host metadata target = %+v", conflictTarget)
+	}
+	cidTarget := ClassifyFindingTarget(fContainerID, snap)
+	if cidTarget.Kind != models.CaseKindContainerPackage || cidTarget.ImageID != digestA || cidTarget.PackageName != "libssl" ||
+		cidTarget.Ecosystem != "debian:12" || cidTarget.Manager != "dpkg" || cidTarget.Arch != "amd64" {
+		t.Fatalf("container id target = %+v", cidTarget)
+	}
+	containerConflictTarget := ClassifyFindingTarget(fContainerConflict, snap)
+	if containerConflictTarget.Kind != models.CaseKindContainerPackage || containerConflictTarget.ImageID != digestE ||
+		containerConflictTarget.PackageName != "libssl" || containerConflictTarget.Ecosystem != "debian" ||
+		containerConflictTarget.Manager != "" || containerConflictTarget.Arch != "" {
+		t.Fatalf("conflicting container metadata target = %+v", containerConflictTarget)
+	}
+	for _, f := range []models.Finding{fContainerNameAmbig, fContainerImageAmbig, fContainerMissing} {
+		if target := ClassifyFindingTarget(f, snap); target.Kind != models.CaseKindFallback || target.Fingerprint != strings.TrimSpace(f.Fingerprint) {
+			t.Fatalf("ambiguous container finding %s target = %+v", f.ID, target)
+		}
+	}
+
+	grouped, err := GroupHostFindings("ws_1", "host_1", findings, snap, nil)
+	if err != nil {
+		t.Fatalf("GroupHostFindings large inventory: %v", err)
+	}
+	if len(grouped) != len(findings) {
+		t.Fatalf("grouped cases = %d, want %d", len(grouped), len(findings))
+	}
+	byKey := make(map[string]GroupedCase, len(grouped))
+	for _, g := range grouped {
+		byKey[g.CaseKeyHex] = g
+	}
+	for _, f := range findings {
+		canonical, targetJSON, err := canonicalTargetJSON(ClassifyFindingTarget(f, snap))
+		if err != nil {
+			t.Fatalf("canonical target %s: %v", f.ID, err)
+		}
+		_, _, key, keyHex, err := computeCaseKeyWithTarget("ws_1", "host_1", ClassifyFindingTarget(f, snap))
+		if err != nil {
+			t.Fatalf("case key %s: %v", f.ID, err)
+		}
+		g, ok := byKey[keyHex]
+		if !ok {
+			t.Fatalf("finding %s key %s not grouped", f.ID, keyHex)
+		}
+		if !bytes.Equal(g.CaseKey, key) || g.TargetJSON != targetJSON || g.Target != canonical {
+			t.Fatalf("finding %s grouped target mismatch: got %+v want %+v", f.ID, g.Target, canonical)
+		}
+	}
+}
+
+func TestParseAdvisoryFixValueFastPathMatchesFallback(t *testing.T) {
+	item := map[string]any{
+		"advisory_id": "CVE-1", "ecosystem": "debian", "package_name": "openssl",
+		"manager": "apt", "arch": "amd64", "required_fixed_version": "3.0.0", "source_identity": "dsa",
+	}
+	fast := parseAdvisoryFixValue([]any{item, nil})
+	mapped := parseAdvisoryFixValue([]map[string]any{item})
+	if len(fast) != 1 || len(mapped) != 1 || fast[0] != mapped[0] {
+		t.Fatalf("[]any fast path = %+v, []map = %+v", fast, mapped)
+	}
+	type fixStruct struct {
+		AdvisoryID           string `json:"advisory_id"`
+		Ecosystem            string `json:"ecosystem"`
+		PackageName          string `json:"package_name"`
+		RequiredFixedVersion string `json:"required_fixed_version"`
+	}
+	fallback := parseAdvisoryFixValue([]any{fixStruct{AdvisoryID: "CVE-2", Ecosystem: "debian", PackageName: "curl", RequiredFixedVersion: "1.0.0"}})
+	if len(fallback) != 1 || fallback[0].AdvisoryID != "CVE-2" || fallback[0].PackageName != "curl" {
+		t.Fatalf("struct fallback = %+v", fallback)
 	}
 }
 
@@ -1102,4 +1264,594 @@ func TestImageOnlyFindingResolvesTaggedPackage(t *testing.T) {
 	if got := ClassifyFindingTarget(f, snap); got.Kind != models.CaseKindFallback {
 		t.Fatalf("malformed image target: %+v", got)
 	}
+}
+
+func TestParseAdvisoryFixValueJSONNumberParity(t *testing.T) {
+	rawEvidence := map[string]any{
+		"package":   "openssl",
+		"ecosystem": "debian",
+		"advisory_fixes": []any{map[string]any{
+			"advisory_id":   "CVE-2026-0001",
+			"ecosystem":     "debian",
+			"package_name":  "openssl",
+			"manager":       "apt",
+			"arch":          "amd64",
+			"fixed_version": json.Number("2"),
+		}},
+	}
+	encoded, err := json.Marshal(rawEvidence)
+	if err != nil {
+		t.Fatalf("marshal evidence: %v", err)
+	}
+	var roundTripped map[string]any
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatalf("unmarshal evidence: %v", err)
+	}
+
+	jsonNumberFinding := finding("f_fix", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, rawEvidence)
+	jsonNumberFinding.CVEIDs = []string{"CVE-2026-0001"}
+	roundTripFinding := jsonNumberFinding
+	roundTripFinding.Evidence = roundTripped
+	c := models.Case{
+		Kind: models.CaseKindPackage,
+		Target: models.CaseTarget{
+			Kind: models.CaseKindPackage, Ecosystem: "debian", PackageName: "openssl", Manager: "apt", Arch: "amd64",
+		},
+	}
+	setA, err := FreezePredicates(c, []models.Finding{jsonNumberFinding}, nil, nil)
+	if err != nil {
+		t.Fatalf("FreezePredicates json.Number: %v", err)
+	}
+	setB, err := FreezePredicates(c, []models.Finding{roundTripFinding}, nil, nil)
+	if err != nil {
+		t.Fatalf("FreezePredicates round tripped: %v", err)
+	}
+	if !reflect.DeepEqual(setA, setB) {
+		t.Fatalf("json.Number predicate mismatch:\njson.Number=%+v\nroundTrip=%+v", setA, setB)
+	}
+	if len(setA.Predicates) != 1 || setA.Predicates[0].UnsupportedReason != "unresolved_fix" {
+		t.Fatalf("json.Number predicate = %+v, want unresolved_fix", setA.Predicates)
+	}
+	hashA := memberHash([]models.Finding{jsonNumberFinding})
+	hashB := memberHash([]models.Finding{roundTripFinding})
+	if !bytes.Equal(hashA, hashB) {
+		t.Fatalf("json.Number member hash mismatch: %x vs %x", hashA, hashB)
+	}
+}
+
+func TestContainerImageMetadataSingleImageScalability(t *testing.T) {
+	const (
+		findingCount = 500
+		packageCount = 512
+	)
+	digest := "sha256:" + strings.Repeat("a", 64)
+	build := func(ambiguous bool) (*models.Snapshot, []models.Finding) {
+		pkgs := make([]models.ContainerPackageInfo, 0, packageCount)
+		for i := 0; i < packageCount; i++ {
+			eco, manager, arch := "debian:12", "dpkg", "amd64"
+			if ambiguous && i%2 == 1 {
+				eco, manager, arch = "alpine:v3.20", "apk", "arm64"
+			}
+			pkgs = append(pkgs, models.ContainerPackageInfo{
+				ContainerID: "cid_shared", ContainerName: "web", Image: "app:latest",
+				Name: "libssl", Version: fmt.Sprintf("1.%d", i),
+				Ecosystem: eco, Manager: manager, Arch: arch,
+			})
+		}
+		snap := &models.Snapshot{Facts: models.SnapshotFacts{
+			Docker: models.DockerPosture{Containers: []models.DockerContainer{{
+				ID: "cid_shared", Name: "web", Image: "app:latest", ImageID: digest,
+			}}},
+			ContainerPackages: pkgs,
+		}}
+		findings := make([]models.Finding, 0, findingCount)
+		for i := 0; i < findingCount; i++ {
+			findings = append(findings, finding(fmt.Sprintf("f_%03d", i), models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+				"package": "libssl", "image_id": digest,
+			}))
+		}
+		return snap, findings
+	}
+
+	t.Run("consistent metadata resolves every finding", func(t *testing.T) {
+		snap, findings := build(false)
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindContainerPackage || target.ImageID != digest ||
+				target.PackageName != "libssl" || target.Ecosystem != "debian:12" ||
+				target.Manager != "dpkg" || target.Arch != "amd64" {
+				t.Fatalf("finding %s target = %+v", f.ID, target)
+			}
+		}
+		elapsed := time.Since(start)
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 2<<20 {
+			t.Fatalf("classification allocated %d bytes for %d findings, want <= %d", allocated, findingCount, 2<<20)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("classification took %s for %d findings, want <= 2s", elapsed, findingCount)
+		}
+	})
+
+	t.Run("conflicting metadata stays ambiguous", func(t *testing.T) {
+		snap, findings := build(true)
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindContainerPackage || target.ImageID != digest ||
+				target.PackageName != "libssl" || target.Ecosystem != "" ||
+				target.Manager != "" || target.Arch != "" {
+				t.Fatalf("ambiguous finding %s target = %+v", f.ID, target)
+			}
+		}
+	})
+}
+
+func TestContainerImageSharedImageManyContainersScalability(t *testing.T) {
+	const containerCount = 250
+	digest := "sha256:" + strings.Repeat("a", 64)
+	build := func(ambiguous bool) (*models.Snapshot, []models.Finding) {
+		containers := make([]models.DockerContainer, 0, containerCount)
+		pkgs := make([]models.ContainerPackageInfo, 0, containerCount)
+		findings := make([]models.Finding, 0, containerCount)
+		for i := 0; i < containerCount; i++ {
+			cid := fmt.Sprintf("cid_%d", i)
+			cname := fmt.Sprintf("cname_%d", i)
+			containers = append(containers, models.DockerContainer{
+				ID: cid, Name: cname, Image: "app:latest", ImageID: digest, State: "running",
+			})
+			ecosystem, manager, arch := "debian:12", "dpkg", "amd64"
+			if ambiguous && i%2 == 1 {
+				ecosystem, manager, arch = "alpine:v3.20", "apk", "arm64"
+			}
+			pkgs = append(pkgs, models.ContainerPackageInfo{
+				ContainerID: cid, ContainerName: cname, Image: digest,
+				Name: "libssl", Version: fmt.Sprintf("1.%d", i),
+				Ecosystem: ecosystem, Manager: manager, Arch: arch,
+			})
+			findings = append(findings, finding(fmt.Sprintf("f_%03d", i), models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+				"package": "libssl", "image_id": digest, "container_id": cid, "container_name": cname,
+			}))
+		}
+		snap := &models.Snapshot{Facts: models.SnapshotFacts{
+			Docker:            models.DockerPosture{Available: true, Containers: containers},
+			ContainerPackages: pkgs,
+		}}
+		return snap, findings
+	}
+
+	t.Run("consistent metadata resolves and groups shared image containers", func(t *testing.T) {
+		snap, findings := build(false)
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindContainerPackage || target.ImageID != digest ||
+				target.PackageName != "libssl" || target.Ecosystem != "debian:12" ||
+				target.Manager != "dpkg" || target.Arch != "amd64" {
+				t.Fatalf("finding %s target = %+v", f.ID, target)
+			}
+		}
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+			t.Fatalf("classification allocated %d bytes for %d findings, want <= %d", allocated, containerCount, 1<<20)
+		}
+		if len(idx.imageMatcherCache) != 1 || len(idx.imageMetaCache) != 1 {
+			t.Fatalf("image caches = matcher %d meta %d, want 1 each", len(idx.imageMatcherCache), len(idx.imageMetaCache))
+		}
+		if len(idx.containerMatcherCache) > 1 || len(idx.containerImageMetaCache) > 1 || len(idx.containerPackageMetaCache) > 1 {
+			t.Fatalf("container caches = matcher %d image %d package %d, want <= 1 each",
+				len(idx.containerMatcherCache), len(idx.containerImageMetaCache), len(idx.containerPackageMetaCache))
+		}
+		imageMatcher := idx.imageMatcherCache[digest]
+		if len(imageMatcher.ids) != containerCount || len(imageMatcher.names) != containerCount {
+			t.Fatalf("image matcher set sizes = %d ids, %d names, want %d each", len(imageMatcher.ids), len(imageMatcher.names), containerCount)
+		}
+		grouped, err := groupHostFindingsWithIndex("ws_1", "host_1", findings, nil, idx)
+		if err != nil {
+			t.Fatalf("groupHostFindingsWithIndex: %v", err)
+		}
+		if len(grouped) != 1 || len(grouped[0].Findings) != containerCount {
+			t.Fatalf("grouped cases = %d, want 1 with %d findings", len(grouped), containerCount)
+		}
+		wantTarget := models.CaseTarget{
+			Kind: models.CaseKindContainerPackage, ImageID: digest,
+			Ecosystem: "debian:12", PackageName: "libssl", Arch: "amd64",
+		}
+		if grouped[0].Target != wantTarget {
+			t.Fatalf("grouped target = %+v, want %+v", grouped[0].Target, wantTarget)
+		}
+	})
+
+	t.Run("ambiguous metadata stays ambiguous across shared image containers", func(t *testing.T) {
+		snap, findings := build(true)
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindContainerPackage || target.ImageID != digest ||
+				target.PackageName != "libssl" || target.Ecosystem != "" ||
+				target.Manager != "" || target.Arch != "" {
+				t.Fatalf("finding %s target = %+v", f.ID, target)
+			}
+		}
+		if len(idx.imageMatcherCache) != 1 || len(idx.imageMetaCache) != 1 {
+			t.Fatalf("image caches = matcher %d meta %d, want 1 each", len(idx.imageMatcherCache), len(idx.imageMetaCache))
+		}
+		grouped, err := groupHostFindingsWithIndex("ws_1", "host_1", findings, nil, idx)
+		if err != nil {
+			t.Fatalf("groupHostFindingsWithIndex: %v", err)
+		}
+		if len(grouped) != 1 || len(grouped[0].Findings) != containerCount {
+			t.Fatalf("grouped cases = %d, want 1 with %d findings", len(grouped), containerCount)
+		}
+		wantTarget := models.CaseTarget{
+			Kind: models.CaseKindContainerPackage, ImageID: digest, PackageName: "libssl",
+		}
+		if grouped[0].Target != wantTarget {
+			t.Fatalf("grouped target = %+v, want %+v", grouped[0].Target, wantTarget)
+		}
+	})
+}
+
+func TestContainerImageRefResolutionCacheScalability(t *testing.T) {
+	const containerCount = 250
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	build := func(ambiguous bool) (*models.Snapshot, []models.Finding) {
+		containers := make([]models.DockerContainer, 0, containerCount)
+		pkgs := make([]models.ContainerPackageInfo, 0, containerCount)
+		findings := make([]models.Finding, 0, containerCount)
+		for i := 0; i < containerCount; i++ {
+			cid := fmt.Sprintf("cid_%d", i)
+			cname := fmt.Sprintf("cname_%d", i)
+			imageID := digestA
+			if ambiguous && i == 0 {
+				imageID = digestB
+			}
+			containers = append(containers, models.DockerContainer{
+				ID: cid, Name: cname, Image: "nginx:1.25", ImageID: imageID, State: "running",
+			})
+			pkgs = append(pkgs, models.ContainerPackageInfo{
+				ContainerID: cid, ContainerName: cname, Image: imageID,
+				Name: "libssl", Version: fmt.Sprintf("1.%d", i),
+				Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64",
+			})
+			findings = append(findings, finding(fmt.Sprintf("f_%03d", i), models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+				"package": "libssl", "image": "nginx:1.25",
+			}))
+		}
+		snap := &models.Snapshot{Facts: models.SnapshotFacts{
+			Docker:            models.DockerPosture{Available: true, Containers: containers},
+			ContainerPackages: pkgs,
+		}}
+		return snap, findings
+	}
+
+	t.Run("shared image ref resolves once with cached digest", func(t *testing.T) {
+		snap, findings := build(false)
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindContainerPackage || target.ImageID != digestA ||
+				target.PackageName != "libssl" || target.Ecosystem != "debian:12" ||
+				target.Manager != "dpkg" || target.Arch != "amd64" {
+				t.Fatalf("finding %s target = %+v", f.ID, target)
+			}
+		}
+		elapsed := time.Since(start)
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+			t.Fatalf("classification allocated %d bytes for %d findings, want <= %d", allocated, containerCount, 1<<20)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("classification took %s for %d findings, want <= 2s", elapsed, containerCount)
+		}
+		if len(idx.imageRefResolvedCache) != 1 {
+			t.Fatalf("image ref cache size = %d, want 1", len(idx.imageRefResolvedCache))
+		}
+		if resolved, ok := idx.resolveImageByRef("nginx:1.25"); !ok || resolved != digestA {
+			t.Fatalf("resolveImageByRef = %q, %v, want %q, true", resolved, ok, digestA)
+		}
+		if len(idx.imageRefResolvedCache) != 1 {
+			t.Fatalf("image ref cache grew to %d entries", len(idx.imageRefResolvedCache))
+		}
+	})
+
+	t.Run("ambiguous image ref is cached as unresolved", func(t *testing.T) {
+		snap, findings := build(true)
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		idx := newSnapshotIndex(snap)
+		for _, f := range findings {
+			target := classifyFindingTargetWithIndex(f, idx)
+			if target.Kind != models.CaseKindFallback || target.Fingerprint != strings.TrimSpace(f.Fingerprint) {
+				t.Fatalf("finding %s target = %+v, want fallback", f.ID, target)
+			}
+		}
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+			t.Fatalf("classification allocated %d bytes for %d findings, want <= %d", allocated, containerCount, 1<<20)
+		}
+		if len(idx.imageRefResolvedCache) != 1 {
+			t.Fatalf("image ref cache size = %d, want 1", len(idx.imageRefResolvedCache))
+		}
+		if resolved, ok := idx.resolveImageByRef("nginx:1.25"); ok || resolved != "" {
+			t.Fatalf("resolveImageByRef = %q, %v, want empty, false", resolved, ok)
+		}
+		if len(idx.imageRefResolvedCache) != 1 {
+			t.Fatalf("image ref cache grew to %d entries", len(idx.imageRefResolvedCache))
+		}
+	})
+}
+
+func TestContainerImageDistinctImagesSharedPackageScalability(t *testing.T) {
+	const imageCount = 250
+	ambiguousDigest := "sha256:" + strings.Repeat("f", 64)
+	digestFor := func(i int) string {
+		return fmt.Sprintf("sha256:%064x", i+1)
+	}
+	ecoFor := func(i int) string { return fmt.Sprintf("eco:%03d", i) }
+	mgrFor := func(i int) string { return fmt.Sprintf("mgr:%03d", i) }
+	archFor := func(i int) string { return fmt.Sprintf("arch:%03d", i) }
+
+	containers := make([]models.DockerContainer, 0, imageCount+1)
+	pkgs := make([]models.ContainerPackageInfo, 0, imageCount+2)
+	findings := make([]models.Finding, 0, imageCount+1)
+	for i := 0; i < imageCount; i++ {
+		cid := fmt.Sprintf("cid_%03d", i)
+		cname := fmt.Sprintf("cname_%03d", i)
+		digest := digestFor(i)
+		containers = append(containers, models.DockerContainer{
+			ID: cid, Name: cname, Image: fmt.Sprintf("app:%03d", i), ImageID: digest, State: "running",
+		})
+		pkgs = append(pkgs, models.ContainerPackageInfo{
+			ContainerID: cid, ContainerName: cname, Image: digest,
+			Name: "libssl", Version: "3.0.0",
+			Ecosystem: ecoFor(i), Manager: mgrFor(i), Arch: archFor(i),
+		})
+		findings = append(findings, finding(fmt.Sprintf("f_%03d", i), models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+			"package": "libssl", "image_id": digest,
+		}))
+	}
+	containers = append(containers, models.DockerContainer{
+		ID: "cid_ambiguous", Name: "cname_ambiguous", Image: "app:ambiguous", ImageID: ambiguousDigest, State: "running",
+	})
+	pkgs = append(pkgs,
+		models.ContainerPackageInfo{
+			ContainerID: "cid_ambiguous", ContainerName: "cname_ambiguous", Image: ambiguousDigest,
+			Name: "libssl", Version: "1.0.0", Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64",
+		},
+		models.ContainerPackageInfo{
+			ContainerID: "cid_ambiguous", ContainerName: "cname_ambiguous", Image: ambiguousDigest,
+			Name: "libssl", Version: "1.0.0", Ecosystem: "alpine:v3.20", Manager: "apk", Arch: "arm64",
+		},
+	)
+	findings = append(findings, finding("f_ambiguous", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "libssl", "image_id": ambiguousDigest,
+	}))
+	snap := &models.Snapshot{Facts: models.SnapshotFacts{
+		Docker:            models.DockerPosture{Available: true, Containers: containers},
+		ContainerPackages: pkgs,
+	}}
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	idx := newSnapshotIndex(snap)
+	for i, f := range findings {
+		target := classifyFindingTargetWithIndex(f, idx)
+		if target.Kind != models.CaseKindContainerPackage || target.PackageName != "libssl" {
+			t.Fatalf("finding %s target = %+v", f.ID, target)
+		}
+		if i == imageCount {
+			if target.ImageID != ambiguousDigest || target.Ecosystem != "" || target.Manager != "" || target.Arch != "" {
+				t.Fatalf("ambiguous finding target = %+v", target)
+			}
+			continue
+		}
+		if target.ImageID != digestFor(i) || target.Ecosystem != ecoFor(i) ||
+			target.Manager != mgrFor(i) || target.Arch != archFor(i) {
+			t.Fatalf("finding %s target = %+v", f.ID, target)
+		}
+	}
+	elapsed := time.Since(start)
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 2<<20 {
+		t.Fatalf("classification allocated %d bytes for %d findings, want <= %d", allocated, len(findings), 2<<20)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("classification took %s for %d findings, want <= 2s", elapsed, len(findings))
+	}
+	if len(idx.containerPackageMetaCache) != imageCount+1 {
+		t.Fatalf("package metadata cache size = %d, want %d", len(idx.containerPackageMetaCache), imageCount+1)
+	}
+}
+
+func TestSnapshotIndexLazyContainerIndexes(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	const containerPackageCount = 1000
+	containers := make([]models.DockerContainer, 0, containerPackageCount)
+	containerPackages := make([]models.ContainerPackageInfo, 0, containerPackageCount)
+	for i := 0; i < containerPackageCount; i++ {
+		cid := fmt.Sprintf("cid_%04d", i)
+		cname := fmt.Sprintf("cname_%04d", i)
+		containers = append(containers, models.DockerContainer{
+			ID: cid, Name: cname, Image: "app:latest", ImageID: digest, State: "running",
+		})
+		containerPackages = append(containerPackages, models.ContainerPackageInfo{
+			ContainerID: cid, ContainerName: cname, Image: digest,
+			Name: "libssl", Version: "3.0.0", Ecosystem: "debian:12", Manager: "dpkg", Arch: "amd64",
+		})
+	}
+	snap := &models.Snapshot{Facts: models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.0", Ecosystem: "debian:12", Manager: "apt", Arch: "amd64"},
+		},
+		Docker:            models.DockerPosture{Available: true, Containers: containers},
+		ContainerPackages: containerPackages,
+	}}
+	idx := newSnapshotIndex(snap)
+	if idx.hostPackagesByName != nil || idx.hostPackageMeta != nil {
+		t.Fatal("snapshot index eagerly built host package maps")
+	}
+	noContainerMaps := func() {
+		t.Helper()
+		if idx.containersByID != nil || idx.containersByName != nil || idx.containersByImageID != nil || idx.containersByImageRef != nil {
+			t.Fatal("snapshot index built container maps before use")
+		}
+		if idx.containerPackagesByName != nil || idx.containerPackagesByContainerID != nil ||
+			idx.containerPackagesByContainerName != nil || idx.containerPackagesByImage != nil ||
+			idx.containerPackagesByCIDPkg != nil || idx.containerPackagesByCNamePkg != nil ||
+			idx.containerPackagesByImagePkg != nil {
+			t.Fatal("snapshot index built container package maps before use")
+		}
+	}
+	noContainerMaps()
+	if ecosystem, manager, arch := idx.resolveHostPackageMetadata("openssl"); ecosystem != "debian:12" || manager != "apt" || arch != "amd64" {
+		t.Fatalf("host metadata = %q, %q, %q", ecosystem, manager, arch)
+	}
+	if idx.hostPackagesByName == nil || idx.hostPackageMeta == nil {
+		t.Fatal("host package maps not built on host metadata lookup")
+	}
+	noContainerMaps()
+
+	f := finding("f_host", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "openssl", "ecosystem": "debian:12", "fixed_version": "3.0.0",
+	})
+	f.CVEIDs = []string{"CVE-2026-0001"}
+	c := models.Case{
+		Kind: models.CaseKindPackage,
+		Target: models.CaseTarget{
+			Kind: models.CaseKindPackage, Ecosystem: "debian:12", PackageName: "openssl", Manager: "apt", Arch: "amd64",
+		},
+	}
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	set, err := FreezePredicatesWithPolicy(c, []models.Finding{f}, snap, nil, models.Policy{CertWarnDays: 14})
+	if err != nil {
+		t.Fatalf("FreezePredicatesWithPolicy: %v", err)
+	}
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
+		t.Fatalf("host-only freeze allocated %d bytes with %d container packages, want <= %d", allocated, containerPackageCount, 64<<10)
+	}
+	if len(set.Predicates) != 1 || set.Predicates[0].Package == nil || len(set.Predicates[0].Package) != 1 {
+		t.Fatalf("predicates = %+v", set.Predicates)
+	}
+
+	if idx.hasUnattributedContainerPackages() {
+		t.Fatal("unexpected unattributed container package")
+	}
+	if len(idx.containerPackagesByName["libssl"]) != containerPackageCount {
+		t.Fatalf("container package name index size = %d, want %d", len(idx.containerPackagesByName["libssl"]), containerPackageCount)
+	}
+	if idx.containerPackagesByContainerID != nil || idx.containerPackagesByContainerName != nil ||
+		idx.containerPackagesByImage != nil || idx.containerPackagesByCIDPkg != nil ||
+		idx.containerPackagesByCNamePkg != nil || idx.containerPackagesByImagePkg != nil {
+		t.Fatal("container package name index built unrelated container package maps")
+	}
+}
+
+func TestParseAdvisoryFixValueRejectsNonFiniteAndCyclic(t *testing.T) {
+	assertRejected := func(t *testing.T, raw []any) {
+		t.Helper()
+		if got := parseAdvisoryFixValue(raw); got != nil {
+			t.Fatalf("parseAdvisoryFixValue = %+v, want nil", got)
+		}
+		f := finding("f_fix", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+			"package": "openssl", "ecosystem": "debian", "advisory_fixes": raw,
+		})
+		f.CVEIDs = []string{"CVE-2026-0001"}
+		c := models.Case{
+			Kind: models.CaseKindPackage,
+			Target: models.CaseTarget{
+				Kind: models.CaseKindPackage, Ecosystem: "debian", PackageName: "openssl",
+			},
+		}
+		set, err := FreezePredicates(c, []models.Finding{f}, nil, nil)
+		if err != nil {
+			t.Fatalf("FreezePredicates: %v", err)
+		}
+		if len(set.Predicates) != 1 || set.Predicates[0].UnsupportedReason != "unresolved_fix" {
+			t.Fatalf("predicate = %+v, want unresolved_fix", set.Predicates)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"NaN", math.NaN()},
+		{"positive infinity", math.Inf(1)},
+		{"negative infinity", math.Inf(-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []any{map[string]any{
+				"advisory_id":            "CVE-2026-0001",
+				"ecosystem":              "debian",
+				"package_name":           "openssl",
+				"manager":                "apt",
+				"arch":                   "amd64",
+				"required_fixed_version": "3.0.0",
+				"score":                  tc.value,
+			}}
+			if _, err := json.Marshal(raw); err == nil {
+				t.Fatal("expected json.Marshal to reject nonfinite float")
+			}
+			assertRejected(t, raw)
+		})
+	}
+
+	t.Run("cyclic map in slice", func(t *testing.T) {
+		cyclic := map[string]any{
+			"advisory_id":            "CVE-2026-0001",
+			"ecosystem":              "debian",
+			"package_name":           "openssl",
+			"manager":                "apt",
+			"arch":                   "amd64",
+			"required_fixed_version": "3.0.0",
+		}
+		cyclic["self"] = cyclic
+		raw := []any{cyclic}
+		if _, err := json.Marshal(raw); err == nil {
+			t.Fatal("expected json.Marshal to reject cyclic map")
+		}
+		assertRejected(t, raw)
+	})
+
+	t.Run("cyclic slice in map", func(t *testing.T) {
+		cyclicSlice := make([]any, 1)
+		cyclicSlice[0] = cyclicSlice
+		raw := []any{map[string]any{
+			"advisory_id":            "CVE-2026-0001",
+			"ecosystem":              "debian",
+			"package_name":           "openssl",
+			"required_fixed_version": "3.0.0",
+			"nested":                 cyclicSlice,
+		}}
+		if _, err := json.Marshal(raw); err == nil {
+			t.Fatal("expected json.Marshal to reject cyclic slice")
+		}
+		assertRejected(t, raw)
+	})
 }

@@ -156,7 +156,7 @@ func FilterFindings(findings []models.Finding, proj HostDetailProjection) []mode
 	}
 	out := make([]models.Finding, 0, len(findings))
 	for _, finding := range findings {
-		if !findingCategoryVisible(finding.Category, proj) {
+		if !FindingCategoryVisible(finding.Category, proj) {
 			continue
 		}
 		if finding.Reachability != nil {
@@ -450,18 +450,21 @@ func VisibleFindingCategories(proj HostDetailProjection) []models.FindingCategor
 	}
 	var visible []models.FindingCategory
 	for _, cat := range []models.FindingCategory{models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime} {
-		if findingCategoryVisible(cat, proj) {
+		if FindingCategoryVisible(cat, proj) {
 			visible = append(visible, cat)
 		}
 	}
 	return visible
 }
 
-func findingCategoryVisible(category models.FindingCategory, proj HostDetailProjection) bool {
+func FindingCategoryVisible(category models.FindingCategory, proj HostDetailProjection) bool {
+	if !proj.CanReadFindings {
+		return false
+	}
 	switch category {
 	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH,
 		models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS:
-		return proj.CanReadFindings
+		return true
 	case models.CategoryCompliance:
 		return proj.CanReadCompliance
 	case models.CategoryFIM:

@@ -23,32 +23,159 @@ type ProjectedCase struct {
 }
 
 func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Principal, c models.Case) (ProjectedCase, error) {
-	if st == nil || p == nil {
-		return ProjectedCase{}, nil
-	}
-	if p.IsCaseToken() {
-		if p.CaseBinding == nil || p.CaseBinding.CaseID != c.ID {
-			return ProjectedCase{}, nil
-		}
-		return projectBoundCaseToken(ctx, st, p.WorkspaceID, c)
-	}
-	links, err := st.ListCaseFindings(ctx, p.WorkspaceID, c.ID, false)
+	projected, err := ProjectCasesForPrincipal(ctx, st, p, []models.Case{c})
 	if err != nil {
 		return ProjectedCase{}, err
 	}
+	if len(projected) == 0 {
+		return ProjectedCase{}, nil
+	}
+	return projected[0], nil
+}
+
+func ProjectCasesForPrincipal(ctx context.Context, st store.Store, p *auth.Principal, caseList []models.Case) ([]ProjectedCase, error) {
+	out := make([]ProjectedCase, len(caseList))
+	if st == nil || p == nil || len(caseList) == 0 {
+		return out, nil
+	}
+	if p.IsCaseToken() {
+		boundIdx := make([]int, 0, len(caseList))
+		boundIDs := make([]string, 0, len(caseList))
+		seenCase := make(map[string]struct{}, len(caseList))
+		for i, c := range caseList {
+			if p.CaseBinding == nil || p.CaseBinding.CaseID != c.ID {
+				continue
+			}
+			boundIdx = append(boundIdx, i)
+			if _, ok := seenCase[c.ID]; !ok {
+				seenCase[c.ID] = struct{}{}
+				boundIDs = append(boundIDs, c.ID)
+			}
+		}
+		if len(boundIdx) == 0 {
+			return out, nil
+		}
+		linksByCase, err := st.ListCaseFindingsByCaseIDs(ctx, p.WorkspaceID, boundIDs, false)
+		if err != nil {
+			return nil, err
+		}
+		findingIDs := collectLinkFindingIDs(boundIDs, linksByCase)
+		findingsByID := map[string]models.Finding{}
+		if len(findingIDs) > 0 {
+			findingsByID, err = st.GetFindingsByIDs(ctx, p.WorkspaceID, findingIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, idx := range boundIdx {
+			c := caseList[idx]
+			out[idx] = projectBoundCaseTokenFromLoaded(c, linksByCase[c.ID], findingsByID)
+		}
+		return out, nil
+	}
+
+	caseIDs := make([]string, 0, len(caseList))
+	seenCase := make(map[string]struct{}, len(caseList))
+	for _, c := range caseList {
+		if _, ok := seenCase[c.ID]; ok {
+			continue
+		}
+		seenCase[c.ID] = struct{}{}
+		caseIDs = append(caseIDs, c.ID)
+	}
+	linksByCase := map[string][]models.CaseFinding{}
+	var err error
+	if len(caseIDs) > 0 {
+		linksByCase, err = st.ListCaseFindingsByCaseIDs(ctx, p.WorkspaceID, caseIDs, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	findingIDs := collectLinkFindingIDs(caseIDs, linksByCase)
+	findingsByID := map[string]models.Finding{}
+	if len(findingIDs) > 0 {
+		findingsByID, err = st.GetFindingsByIDs(ctx, p.WorkspaceID, findingIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	proj := auth.HostDetailProjectionFor(p)
+	needChange := make([]int, 0)
+	changeIDs := make([]string, 0)
+	seenChange := make(map[string]struct{})
+	for i, c := range caseList {
+		projected, checkChange := projectCaseFromLoaded(p, proj, c, linksByCase[c.ID], findingsByID)
+		out[i] = projected
+		if !checkChange {
+			continue
+		}
+		needChange = append(needChange, i)
+		changeID := projected.Case.ActiveChangeID
+		if _, ok := seenChange[changeID]; !ok {
+			seenChange[changeID] = struct{}{}
+			changeIDs = append(changeIDs, changeID)
+		}
+	}
+	if len(changeIDs) == 0 {
+		return out, nil
+	}
+	changesByID, err := st.GetCaseChangesByIDs(ctx, p.WorkspaceID, changeIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, i := range needChange {
+		projected := out[i]
+		activeChangeID := projected.Case.ActiveChangeID
+		ch, ok := changesByID[activeChangeID]
+		if !ok || ch.CaseID != projected.Case.ID {
+			projected.Case.ActiveChangeID = ""
+			out[i] = projected
+			continue
+		}
+		_, visibleChangeIDs := FilterChangesForPrincipal([]models.CaseChange{ch}, projected.VisibleFindingIDs, false)
+		if _, ok := visibleChangeIDs[activeChangeID]; !ok {
+			projected.Case.ActiveChangeID = ""
+		}
+		out[i] = projected
+	}
+	return out, nil
+}
+
+func collectLinkFindingIDs(caseIDs []string, linksByCase map[string][]models.CaseFinding) []string {
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, caseID := range caseIDs {
+		for _, link := range linksByCase[caseID] {
+			fid := strings.TrimSpace(link.FindingID)
+			if fid == "" {
+				continue
+			}
+			if _, ok := seen[fid]; ok {
+				continue
+			}
+			seen[fid] = struct{}{}
+			ids = append(ids, fid)
+		}
+	}
+	return ids
+}
+
+func projectCaseFromLoaded(p *auth.Principal, proj auth.HostDetailProjection, c models.Case, links []models.CaseFinding, findingsByID map[string]models.Finding) (ProjectedCase, bool) {
+	if p == nil {
+		return ProjectedCase{}, false
+	}
 	if len(links) == 0 {
 		if !p.HasPermission(models.PermFindingsRead) && !p.HasPermission(models.PermComplianceExport) {
-			return ProjectedCase{}, nil
+			return ProjectedCase{}, false
 		}
 		return ProjectedCase{
 			Case:              c,
 			Visible:           true,
 			AllMembersVisible: true,
 			VisibleFindingIDs: map[string]struct{}{},
-		}, nil
+		}, false
 	}
 
-	proj := auth.HostDetailProjectionFor(p)
 	visibleActive := make([]models.Finding, 0, len(links))
 	visibleHistorical := make([]models.Finding, 0, len(links))
 	visibleIDs := make(map[string]struct{}, len(links))
@@ -68,10 +195,6 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 		if link.Active {
 			totalActive++
 		}
-		finding, err := st.GetFinding(ctx, p.WorkspaceID, fid)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return ProjectedCase{}, err
-		}
 		candidate := models.Finding{
 			ID:          fid,
 			WorkspaceID: p.WorkspaceID,
@@ -80,8 +203,8 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 			RuleID:      link.RuleID,
 			Category:    link.Category,
 		}
-		if finding != nil {
-			candidate = *finding
+		if finding, ok := findingsByID[fid]; ok {
+			candidate = finding
 		}
 		if len(auth.FilterFindings([]models.Finding{candidate}, proj)) == 0 {
 			allVisible = false
@@ -89,13 +212,7 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 		}
 		visibleIDs[fid] = struct{}{}
 		if link.Active {
-			if finding != nil {
-				visibleActive = append(visibleActive, *finding)
-			} else {
-				visibleActive = append(visibleActive, candidate)
-			}
-		} else if finding != nil {
-			visibleHistorical = append(visibleHistorical, *finding)
+			visibleActive = append(visibleActive, candidate)
 		} else {
 			visibleHistorical = append(visibleHistorical, candidate)
 		}
@@ -108,7 +225,7 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 		visible = len(visibleHistorical) > 0
 	}
 	if !visible {
-		return ProjectedCase{}, nil
+		return ProjectedCase{}, false
 	}
 
 	projected := c
@@ -120,17 +237,7 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 		projected.ActiveFindingCount = 0
 	}
 
-	if !allVisible && projected.ActiveChangeID != "" {
-		changes, err := st.ListCaseChanges(ctx, p.WorkspaceID, c.ID)
-		if err != nil {
-			return ProjectedCase{}, err
-		}
-		_, visibleChangeIDs := FilterChangesForPrincipal(changes, visibleIDs, false)
-		if _, ok := visibleChangeIDs[projected.ActiveChangeID]; !ok {
-			projected.ActiveChangeID = ""
-		}
-	}
-
+	needChangeCheck := !allVisible && projected.ActiveChangeID != ""
 	return ProjectedCase{
 		Case:              projected,
 		Visible:           true,
@@ -138,14 +245,10 @@ func ProjectCaseForPrincipal(ctx context.Context, st store.Store, p *auth.Princi
 		VisibleActive:     visibleActive,
 		VisibleHistorical: visibleHistorical,
 		VisibleFindingIDs: visibleIDs,
-	}, nil
+	}, needChangeCheck
 }
 
-func projectBoundCaseToken(ctx context.Context, st store.Store, workspaceID string, c models.Case) (ProjectedCase, error) {
-	links, err := st.ListCaseFindings(ctx, workspaceID, c.ID, false)
-	if err != nil {
-		return ProjectedCase{}, err
-	}
+func projectBoundCaseTokenFromLoaded(c models.Case, links []models.CaseFinding, findingsByID map[string]models.Finding) ProjectedCase {
 	active := make([]models.Finding, 0, len(links))
 	historical := make([]models.Finding, 0, len(links))
 	ids := make(map[string]struct{}, len(links))
@@ -155,17 +258,14 @@ func projectBoundCaseToken(ctx context.Context, st store.Store, workspaceID stri
 			continue
 		}
 		ids[fid] = struct{}{}
-		finding, err := st.GetFinding(ctx, workspaceID, fid)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return ProjectedCase{}, err
-		}
-		if finding == nil {
+		finding, ok := findingsByID[fid]
+		if !ok {
 			continue
 		}
 		if link.Active {
-			active = append(active, *finding)
+			active = append(active, finding)
 		} else {
-			historical = append(historical, *finding)
+			historical = append(historical, finding)
 		}
 	}
 	projected := c
@@ -177,7 +277,94 @@ func projectBoundCaseToken(ctx context.Context, st store.Store, workspaceID stri
 		VisibleActive:     active,
 		VisibleHistorical: historical,
 		VisibleFindingIDs: ids,
-	}, nil
+	}
+}
+
+func LoadProjectedCase(ctx context.Context, st store.Store, p *auth.Principal, caseID string) (ProjectedCase, bool, error) {
+	if st == nil || p == nil {
+		return ProjectedCase{}, false, nil
+	}
+	c, err := st.GetCase(ctx, p.WorkspaceID, caseID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ProjectedCase{}, false, nil
+		}
+		return ProjectedCase{}, false, err
+	}
+	if c == nil {
+		return ProjectedCase{}, false, nil
+	}
+	projected, err := ProjectCaseForPrincipal(ctx, st, p, *c)
+	if err != nil {
+		return ProjectedCase{}, false, err
+	}
+	return projected, projected.Visible, nil
+}
+
+func VisibleCaseIDsForPrincipal(ctx context.Context, st store.Store, p *auth.Principal, caseList []models.Case) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if st == nil || p == nil || len(caseList) == 0 {
+		return out, nil
+	}
+	if p.IsCaseToken() {
+		for _, c := range caseList {
+			if p.CaseBinding != nil && p.CaseBinding.CaseID == c.ID {
+				out[c.ID] = true
+			}
+		}
+		return out, nil
+	}
+	caseIDs := make([]string, len(caseList))
+	for i, c := range caseList {
+		caseIDs[i] = c.ID
+	}
+	rowsByCase, err := st.ListCaseFindingCategories(ctx, p.WorkspaceID, caseIDs)
+	if err != nil {
+		return nil, err
+	}
+	proj := auth.HostDetailProjectionFor(p)
+	for _, c := range caseList {
+		rows := rowsByCase[c.ID]
+		if len(rows) == 0 {
+			if p.HasPermission(models.PermFindingsRead) || p.HasPermission(models.PermComplianceExport) {
+				out[c.ID] = true
+			}
+			continue
+		}
+		seen := make(map[string]struct{}, len(rows))
+		totalActive := 0
+		visibleActive := 0
+		visibleHistorical := 0
+		for _, row := range rows {
+			fid := strings.TrimSpace(row.FindingID)
+			if fid == "" {
+				continue
+			}
+			if _, dup := seen[fid]; dup {
+				continue
+			}
+			seen[fid] = struct{}{}
+			if row.Active {
+				totalActive++
+			}
+			category := row.FindingCategory
+			if !row.FindingExists {
+				category = row.LinkCategory
+			}
+			if !auth.FindingCategoryVisible(category, proj) {
+				continue
+			}
+			if row.Active {
+				visibleActive++
+			} else {
+				visibleHistorical++
+			}
+		}
+		if (totalActive > 0 && visibleActive > 0) || (totalActive == 0 && visibleHistorical > 0) {
+			out[c.ID] = true
+		}
+	}
+	return out, nil
 }
 
 func FilterChangesForPrincipal(changes []models.CaseChange, visibleFindingIDs map[string]struct{}, allMembersVisible bool) ([]models.CaseChange, map[string]struct{}) {
@@ -312,6 +499,200 @@ func ProofAuthorizedForPrincipal(ctx context.Context, st store.Store, p *auth.Pr
 		}
 	}
 	return checkedAny, nil
+}
+
+func AuthorizedProofs(ctx context.Context, st store.Store, p *auth.Principal, proofs []models.CaseProof) ([]models.CaseProof, error) {
+	out := make([]models.CaseProof, 0, len(proofs))
+	if st == nil || p == nil || p.IsCaseToken() {
+		return out, nil
+	}
+	if !p.HasPermission(models.PermComplianceExport) || !p.HasPermission(models.PermFindingsRead) {
+		return out, nil
+	}
+	proj := auth.HostDetailProjectionFor(p)
+
+	type pendingProof struct {
+		pr         models.CaseProof
+		payload    proof.Payload
+		checkedAny bool
+	}
+	pending := make([]pendingProof, 0, len(proofs))
+	for _, pr := range proofs {
+		checkedAny := false
+		denied := false
+		if closures, ok := ProofClosureFindings(pr); ok {
+			for _, cf := range closures {
+				checkedAny = true
+				probe := models.Finding{
+					ID:       cf.FindingID,
+					RuleID:   cf.RuleID,
+					Category: cf.Category,
+				}
+				if len(auth.FilterFindings([]models.Finding{probe}, proj)) == 0 {
+					denied = true
+					break
+				}
+			}
+		}
+		if denied {
+			continue
+		}
+		var payload proof.Payload
+		if err := json.Unmarshal([]byte(pr.PayloadJSON), &payload); err != nil || len(payload.Predicates) == 0 {
+			continue
+		}
+		pending = append(pending, pendingProof{pr: pr, payload: payload, checkedAny: checkedAny})
+	}
+	if len(pending) == 0 {
+		return out, nil
+	}
+
+	changeIDs := make([]string, 0)
+	seenChange := make(map[string]struct{})
+	caseIDs := make([]string, 0)
+	seenCase := make(map[string]struct{})
+	for _, pp := range pending {
+		if pp.pr.ChangeID != "" {
+			if _, ok := seenChange[pp.pr.ChangeID]; !ok {
+				seenChange[pp.pr.ChangeID] = struct{}{}
+				changeIDs = append(changeIDs, pp.pr.ChangeID)
+			}
+		}
+		if _, ok := seenCase[pp.pr.CaseID]; !ok {
+			seenCase[pp.pr.CaseID] = struct{}{}
+			caseIDs = append(caseIDs, pp.pr.CaseID)
+		}
+	}
+	changesByID := map[string]models.CaseChange{}
+	var err error
+	if len(changeIDs) > 0 {
+		changesByID, err = st.GetCaseChangesByIDs(ctx, p.WorkspaceID, changeIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	linksByCase, err := st.ListCaseFindingsByCaseIDs(ctx, p.WorkspaceID, caseIDs, false)
+	if err != nil {
+		return nil, err
+	}
+
+	linkMaps := make(map[string]map[string]models.CaseFinding, len(caseIDs))
+	linkMap := func(caseID string) map[string]models.CaseFinding {
+		if cached, ok := linkMaps[caseID]; ok {
+			return cached
+		}
+		m := make(map[string]models.CaseFinding, len(linksByCase[caseID]))
+		for _, l := range linksByCase[caseID] {
+			m[l.FindingID] = l
+		}
+		linkMaps[caseID] = m
+		return m
+	}
+
+	missingFindingIDs := make([]string, 0)
+	seenMissing := make(map[string]struct{})
+	for _, pp := range pending {
+		ch := lookupProofChange(changesByID, pp.pr.ChangeID)
+		if ch == nil || strings.TrimSpace(ch.PredicatesJSON) == "" {
+			continue
+		}
+		var set models.FrozenPredicateSet
+		if err := json.Unmarshal([]byte(ch.PredicatesJSON), &set); err != nil {
+			continue
+		}
+		predByID := make(map[string]models.FrozenPredicate, len(set.Predicates))
+		for _, pred := range set.Predicates {
+			predByID[pred.ID] = pred
+		}
+		links := linkMap(pp.pr.CaseID)
+		for _, pred := range pp.payload.Predicates {
+			frozen, ok := predByID[pred.ID]
+			if !ok {
+				break
+			}
+			fid := strings.TrimSpace(frozen.FindingID)
+			if fid == "" {
+				continue
+			}
+			if _, ok := links[fid]; ok {
+				continue
+			}
+			if _, ok := seenMissing[fid]; ok {
+				continue
+			}
+			seenMissing[fid] = struct{}{}
+			missingFindingIDs = append(missingFindingIDs, fid)
+		}
+	}
+	findingsByID := map[string]models.Finding{}
+	if len(missingFindingIDs) > 0 {
+		findingsByID, err = st.GetFindingsByIDs(ctx, p.WorkspaceID, missingFindingIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for _, pp := range pending {
+		ch := lookupProofChange(changesByID, pp.pr.ChangeID)
+		authorized := pp.checkedAny
+		denied := false
+		if ch != nil && strings.TrimSpace(ch.PredicatesJSON) != "" {
+			var set models.FrozenPredicateSet
+			if err := json.Unmarshal([]byte(ch.PredicatesJSON), &set); err != nil {
+				continue
+			}
+			predByID := make(map[string]models.FrozenPredicate, len(set.Predicates))
+			for _, pred := range set.Predicates {
+				predByID[pred.ID] = pred
+			}
+			links := linkMap(pp.pr.CaseID)
+			for _, pred := range pp.payload.Predicates {
+				frozen, ok := predByID[pred.ID]
+				if !ok {
+					denied = true
+					break
+				}
+				fid := strings.TrimSpace(frozen.FindingID)
+				if fid == "" {
+					continue
+				}
+				authorized = true
+				probe := models.Finding{ID: fid, RuleID: frozen.RuleID}
+				if link, ok := links[fid]; ok {
+					probe.Category = link.Category
+					if probe.RuleID == "" {
+						probe.RuleID = link.RuleID
+					}
+				} else if f, ok := findingsByID[fid]; ok {
+					probe = f
+				} else {
+					denied = true
+					break
+				}
+				if len(auth.FilterFindings([]models.Finding{probe}, proj)) == 0 {
+					denied = true
+					break
+				}
+			}
+		}
+		if denied || !authorized {
+			continue
+		}
+		out = append(out, pp.pr)
+	}
+	return out, nil
+}
+
+func lookupProofChange(changesByID map[string]models.CaseChange, changeID string) *models.CaseChange {
+	if changeID == "" {
+		return nil
+	}
+	loaded, ok := changesByID[changeID]
+	if !ok {
+		return nil
+	}
+	cp := loaded
+	return &cp
 }
 
 func BuildProofEnvelope(ctx context.Context, st store.Store, workspaceID string, p models.CaseProof) (proof.OfflineEnvelope, error) {

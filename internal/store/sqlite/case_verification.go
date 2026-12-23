@@ -255,300 +255,366 @@ func (s *SQLiteStore) CommitCaseVerification(ctx context.Context, params store.C
 	nowMs := caseNowMs(params.NowMs)
 	var result store.CommitCaseVerificationResult
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		c, err := loadCaseByIDTx(ctx, conn, params.WorkspaceID, params.CaseID)
+		c, frozenSet, err := loadCommitCasePreconditionsTx(ctx, conn, params, decoded)
 		if err != nil {
 			return err
 		}
-		if decoded.HostID != c.HostID {
-			return fmt.Errorf("commit case verification: signed payload host_id mismatch")
+		if err := validateCommitClosureFindingsTx(ctx, conn, params, c, frozenSet, closureFindings); err != nil {
+			return err
 		}
-		if c.ClosedMs != nil || c.DetachedMs != nil {
-			return store.ErrCaseDetached
-		}
-		if c.Version != params.ExpectedCaseVersion {
-			return store.ErrStaleCaseVersion
-		}
-		if c.State != models.CaseStateDeployed && c.State != models.CaseStateVerificationBlocked {
-			return store.ErrInvalidTransition
-		}
-		if c.ActiveChangeID != params.ExpectedChangeID {
-			return store.ErrInvalidTransition
-		}
-		if !bytes.Equal(c.MemberHash, params.ExpectedMemberHash) {
-			return store.ErrStaleCaseVersion
-		}
-		if !bytes.Equal(params.Proof.MemberHash, c.MemberHash) {
-			return store.ErrConflict
-		}
-
-		var hostRev, verificationCaseGen, caseGen int64
-		var latestSnapshot, verificationSnapshot, evidenceEpoch string
-		err = conn.QueryRowContext(ctx,
-			`SELECT revision, latest_snapshot_id, verification_snapshot_id, verification_case_gen, case_generation, evidence_epoch
-			 FROM hosts WHERE workspace_id = ? AND id = ?`,
-			params.WorkspaceID, c.HostID).Scan(&hostRev, &latestSnapshot, &verificationSnapshot, &verificationCaseGen, &caseGen, &evidenceEpoch)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		persisted, err := persistCommitCaseVerificationTx(ctx, conn, params, c, nowMs)
 		if err != nil {
 			return err
 		}
-		if hostRev != params.ExpectedHostRev ||
-			latestSnapshot != params.ExpectedSnapshotID ||
-			verificationSnapshot != params.ExpectedSnapshotID ||
-			verificationCaseGen != params.ExpectedCaseGeneration ||
-			caseGen != params.ExpectedCaseGeneration ||
-			evidenceEpoch != params.ExpectedEvidenceEpoch {
-			return store.ErrStaleRevision
-		}
-
-		var changePhase string
-		var deploymentRev, predicateVersion sql.NullInt64
-		var baselineHash []byte
-		var predicatesJSON sql.NullString
-		err = conn.QueryRowContext(ctx,
-			`SELECT phase, deployment_revision, baseline_member_hash, predicate_version, predicates_json FROM case_changes
-			 WHERE workspace_id = ? AND id = ? AND case_id = ?`,
-			params.WorkspaceID, params.ExpectedChangeID, params.CaseID).Scan(&changePhase, &deploymentRev, &baselineHash, &predicateVersion, &predicatesJSON)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if changePhase != string(models.CaseChangePhaseDeployed) ||
-			!deploymentRev.Valid || deploymentRev.Int64 >= params.ExpectedHostRev ||
-			len(baselineHash) != 32 || !bytes.Equal(baselineHash, params.ExpectedMemberHash) {
-			return fmt.Errorf("%w: case change is not verifiable", store.ErrInvalidTransition)
-		}
-		if !predicateVersion.Valid || predicateVersion.Int64 <= 0 || int(predicateVersion.Int64) != params.Proof.PredicateVersion {
-			return fmt.Errorf("%w: case change predicate version mismatch", store.ErrInvalidTransition)
-		}
-		if !predicatesJSON.Valid || strings.TrimSpace(predicatesJSON.String) == "" {
-			return fmt.Errorf("%w: case change predicates are missing", store.ErrInvalidTransition)
-		}
-		var frozenSet models.FrozenPredicateSet
-		if err := json.Unmarshal([]byte(predicatesJSON.String), &frozenSet); err != nil {
-			return fmt.Errorf("%w: case change predicates are invalid", store.ErrInvalidTransition)
-		}
-		if frozenSet.Version != params.Proof.PredicateVersion || frozenSet.CaseKind != c.Kind || len(frozenSet.Predicates) == 0 {
-			return fmt.Errorf("%w: frozen predicate set does not match case", store.ErrInvalidTransition)
-		}
-		if len(frozenSet.Predicates) != len(decoded.Predicates) {
-			return fmt.Errorf("%w: signed predicates do not match frozen predicate set", store.ErrInvalidTransition)
-		}
-		deployedByID := make(map[string]models.FrozenPredicate, len(frozenSet.Predicates))
-		for _, pred := range frozenSet.Predicates {
-			if strings.TrimSpace(pred.ID) == "" {
-				return fmt.Errorf("%w: frozen predicate id is required", store.ErrInvalidTransition)
-			}
-			if _, dup := deployedByID[pred.ID]; dup {
-				return fmt.Errorf("%w: duplicate frozen predicate id", store.ErrInvalidTransition)
-			}
-			deployedByID[pred.ID] = pred
-		}
-		for _, got := range decoded.Predicates {
-			pred, ok := deployedByID[got.ID]
-			if !ok {
-				return fmt.Errorf("%w: signed payload contains extraneous predicate %q", store.ErrInvalidTransition, got.ID)
-			}
-			if got.Family != pred.Family || got.Status != "passed" || len(got.EvidenceRefs) == 0 {
-				return fmt.Errorf("%w: signed predicate %q does not match frozen predicate", store.ErrInvalidTransition, got.ID)
-			}
-		}
-		if len(deployedByID) != len(decoded.Predicates) {
-			return fmt.Errorf("%w: signed predicates do not cover frozen predicate set", store.ErrInvalidTransition)
-		}
-		if len(closureFindings) == 0 {
-			return fmt.Errorf("%w: closure findings are required", store.ErrInvalidTransition)
-		}
-		closureByID := make(map[string]models.CaseProofClosureFinding, len(closureFindings))
-		for _, cf := range closureFindings {
-			if strings.TrimSpace(cf.FindingID) == "" {
-				return fmt.Errorf("%w: closure finding_id is required", store.ErrInvalidTransition)
-			}
-			if _, dup := closureByID[cf.FindingID]; dup {
-				return fmt.Errorf("%w: duplicate closure finding %q", store.ErrInvalidTransition, cf.FindingID)
-			}
-			if strings.TrimSpace(cf.Title) == "" || strings.TrimSpace(cf.Fingerprint) == "" || strings.TrimSpace(cf.RuleID) == "" ||
-				strings.TrimSpace(string(cf.Category)) == "" || strings.TrimSpace(string(cf.Severity)) == "" {
-				return fmt.Errorf("%w: closure finding %q is incomplete", store.ErrInvalidTransition, cf.FindingID)
-			}
-			if cf.HostID != c.HostID || cf.Hostname != c.Hostname || strings.TrimSpace(cf.Hostname) == "" || cf.FirstSeenAt.IsZero() {
-				return fmt.Errorf("%w: closure finding %q host or first_seen_at mismatch", store.ErrInvalidTransition, cf.FindingID)
-			}
-			closureByID[cf.FindingID] = cf
-		}
-		frozenFindingIDs := make(map[string]struct{}, len(frozenSet.Predicates))
-		for _, pred := range frozenSet.Predicates {
-			if strings.TrimSpace(pred.FindingID) != "" {
-				frozenFindingIDs[pred.FindingID] = struct{}{}
-			}
-		}
-		for fid := range frozenFindingIDs {
-			if _, ok := closureByID[fid]; !ok {
-				return fmt.Errorf("%w: closure findings missing predicate finding %q", store.ErrInvalidTransition, fid)
-			}
-		}
-		for fid := range closureByID {
-			if _, ok := frozenFindingIDs[fid]; !ok {
-				return fmt.Errorf("%w: closure finding %q does not belong to case", store.ErrInvalidTransition, fid)
-			}
-		}
-		if len(closureByID) != len(frozenFindingIDs) {
-			return fmt.Errorf("%w: closure findings do not match frozen predicate set", store.ErrInvalidTransition)
-		}
-		rows, err := conn.QueryContext(ctx,
-			`SELECT finding_id, fingerprint, rule_id, category FROM case_findings WHERE workspace_id = ? AND case_id = ?`,
-			params.WorkspaceID, params.CaseID)
-		if err != nil {
-			return err
-		}
-		type persistedCaseFinding struct {
-			fingerprint string
-			ruleID      string
-			category    models.FindingCategory
-		}
-		caseFindings := map[string]persistedCaseFinding{}
-		for rows.Next() {
-			var fid, fingerprint, ruleID, category string
-			if err := rows.Scan(&fid, &fingerprint, &ruleID, &category); err != nil {
-				rows.Close()
-				return err
-			}
-			caseFindings[fid] = persistedCaseFinding{fingerprint: fingerprint, ruleID: ruleID, category: models.FindingCategory(category)}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, cf := range closureFindings {
-			persisted, ok := caseFindings[cf.FindingID]
-			if !ok {
-				return fmt.Errorf("%w: closure finding %q does not belong to case", store.ErrInvalidTransition, cf.FindingID)
-			}
-			if persisted.fingerprint != cf.Fingerprint || persisted.ruleID != cf.RuleID || persisted.category != cf.Category {
-				return fmt.Errorf("%w: closure finding %q does not match case finding", store.ErrInvalidTransition, cf.FindingID)
-			}
-			var severity, title, firstSeen, idsJSON, evidenceJSON string
-			err := conn.QueryRowContext(ctx, `SELECT severity, title, first_seen_at, cve_ids_json, evidence_json FROM findings WHERE workspace_id = ? AND id = ?`,
-				params.WorkspaceID, cf.FindingID).Scan(&severity, &title, &firstSeen, &idsJSON, &evidenceJSON)
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: missing finding %q", store.ErrInvalidTransition, cf.FindingID)
-			}
-			if err != nil {
-				return err
-			}
-			var ids []string
-			var evidence map[string]any
-			if json.Unmarshal([]byte(idsJSON), &ids) != nil || json.Unmarshal([]byte(evidenceJSON), &evidence) != nil ||
-				cf.Severity != models.Severity(severity) || cf.Title != title || cf.FirstSeenAt.UnixMilli() != parseTime(firstSeen).UnixMilli() ||
-				!slices.Equal(closureCVEs(cf.CVEs, nil), closureCVEs(ids, evidence)) {
-				return fmt.Errorf("%w: closure finding %q does not match persisted finding", store.ErrInvalidTransition, cf.FindingID)
-			}
-		}
-
-		proofModel := params.Proof
-		if proofModel.ID == "" {
-			proofModel.ID = id.New("prf")
-		}
-
-		auditParams := params.GovernanceAudit
-		if auditParams.EventTimeMs == 0 {
-			auditParams.EventTimeMs = nowMs
-		}
-		if auditParams.PayloadHash == ([32]byte{}) && auditParams.PayloadJSON != "" {
-			auditParams.PayloadHash = sha256.Sum256([]byte(auditParams.PayloadJSON))
-		}
-		if auditParams.PayloadJSON == "" {
-			auditParams.PayloadJSON = proofModel.PayloadJSON
-		}
-		if auditParams.Now.IsZero() {
-			auditParams.Now = time.UnixMilli(nowMs).UTC()
-		}
-		auditRes, err := appendGovernanceAuditConn(ctx, conn, auditParams)
-		if err != nil {
-			return err
-		}
-		entry := auditRes.Entry
-		if proofModel.GovernanceEventID != entry.EventID {
-			return store.ErrConflict
-		}
-		if proofModel.GovernanceSeq > 0 && proofModel.GovernanceSeq != entry.Seq {
-			return store.ErrConflict
-		}
-		if len(proofModel.GovernanceEntryHash) > 0 && !bytes.Equal(proofModel.GovernanceEntryHash, entry.EntryHash) {
-			return store.ErrConflict
-		}
-		proofModel.GovernanceSeq = entry.Seq
-		proofModel.GovernanceEntryHash = append([]byte(nil), entry.EntryHash...)
-
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO case_proofs(workspace_id, id, case_id, change_id, snapshot_id, host_revision, predicate_version,
-			 verifier_version, observed_ms, verified_ms, member_hash, evidence_hash, payload_json, payload_hash,
-			 signature_der, signing_key_id, governance_event_id, governance_seq, governance_entry_hash, closure_findings_json)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			proofModel.WorkspaceID, proofModel.ID, proofModel.CaseID, proofModel.ChangeID, proofModel.SnapshotID, proofModel.HostRevision, proofModel.PredicateVersion,
-			proofModel.VerifierVersion, proofModel.ObservedMs, proofModel.VerifiedMs, proofModel.MemberHash, proofModel.EvidenceHash, proofModel.PayloadJSON,
-			proofModel.PayloadHash, proofModel.SignatureDER, proofModel.SigningKeyID, proofModel.GovernanceEventID, proofModel.GovernanceSeq,
-			proofModel.GovernanceEntryHash, proofModel.ClosureFindingsJSON); err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "case_proofs is immutable") {
-				return fmt.Errorf("%w: %v", store.ErrProofImmutable, err)
-			}
-			return mapConflict(err)
-		}
-
-		state := string(models.CaseStateVerified)
-		var closedMs any
-		if params.AutoClose {
-			state = string(models.CaseStateClosed)
-			closedMs = nowMs
-		}
-		deliveryJSON, channelIDs, err := caseDeliveryStateWithDesiredAction(c, "resolve", nowMs)
-		if err != nil {
-			return err
-		}
-		res, err := conn.ExecContext(ctx,
-			`UPDATE cases SET state = ?, resolution_kind = ?, blocked_reason = NULL, closed_ms = COALESCE(?, closed_ms),
-			 updated_ms = ?, delivery_state_json = ?, version = version + 1
-			 WHERE workspace_id = ? AND id = ? AND version = ? AND closed_ms IS NULL AND detached_ms IS NULL
-			   AND state IN ('deployed', 'verification_blocked') AND active_change_id = ?`,
-			state, models.CaseResolutionVerified, closedMs, nowMs, deliveryJSON, params.WorkspaceID, params.CaseID, params.ExpectedCaseVersion, params.ExpectedChangeID)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return store.ErrStaleCaseVersion
-		}
-		outboxItems := appendChannelOutboxItems(params.OutboxItems, c, channelIDs, params.BuildChannelOutboxItem)
-		for _, item := range outboxItems {
-			if item.WorkspaceID != params.WorkspaceID {
-				return fmt.Errorf("delivery outbox item workspace %q does not match %q", item.WorkspaceID, params.WorkspaceID)
-			}
-		}
-		if err := insertOutboxItemsTx(ctx, conn, outboxItems, params.WorkspaceID, nowMs); err != nil {
-			return err
-		}
-		loaded, err := loadCaseByIDTx(ctx, conn, params.WorkspaceID, params.CaseID)
-		if err != nil {
-			return err
-		}
-		result = store.CommitCaseVerificationResult{
-			Case:            loaded,
-			Proof:           proofModel,
-			GovernanceEntry: entry,
-			AuditResult:     auditRes,
-		}
+		result = persisted
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &result, nil
+}
+
+func loadCommitCasePreconditionsTx(ctx context.Context, conn *sql.Conn, params store.CommitCaseVerificationParams, decoded *proof.Payload) (models.Case, models.FrozenPredicateSet, error) {
+	var frozenSet models.FrozenPredicateSet
+	c, err := loadCaseByIDTx(ctx, conn, params.WorkspaceID, params.CaseID)
+	if err != nil {
+		return c, frozenSet, err
+	}
+	if decoded.HostID != c.HostID {
+		return c, frozenSet, fmt.Errorf("commit case verification: signed payload host_id mismatch")
+	}
+	if c.ClosedMs != nil || c.DetachedMs != nil {
+		return c, frozenSet, store.ErrCaseDetached
+	}
+	if c.Version != params.ExpectedCaseVersion {
+		return c, frozenSet, store.ErrStaleCaseVersion
+	}
+	if c.State != models.CaseStateDeployed && c.State != models.CaseStateVerificationBlocked {
+		return c, frozenSet, store.ErrInvalidTransition
+	}
+	if c.ActiveChangeID != params.ExpectedChangeID {
+		return c, frozenSet, store.ErrInvalidTransition
+	}
+	if !bytes.Equal(c.MemberHash, params.ExpectedMemberHash) {
+		return c, frozenSet, store.ErrStaleCaseVersion
+	}
+	if !bytes.Equal(params.Proof.MemberHash, c.MemberHash) {
+		return c, frozenSet, store.ErrConflict
+	}
+
+	var hostRev, verificationCaseGen, caseGen int64
+	var latestSnapshot, verificationSnapshot, evidenceEpoch string
+	err = conn.QueryRowContext(ctx,
+		`SELECT revision, latest_snapshot_id, verification_snapshot_id, verification_case_gen, case_generation, evidence_epoch
+		 FROM hosts WHERE workspace_id = ? AND id = ?`,
+		params.WorkspaceID, c.HostID).Scan(&hostRev, &latestSnapshot, &verificationSnapshot, &verificationCaseGen, &caseGen, &evidenceEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, frozenSet, store.ErrNotFound
+	}
+	if err != nil {
+		return c, frozenSet, err
+	}
+	if hostRev != params.ExpectedHostRev ||
+		latestSnapshot != params.ExpectedSnapshotID ||
+		verificationSnapshot != params.ExpectedSnapshotID ||
+		verificationCaseGen != params.ExpectedCaseGeneration ||
+		caseGen != params.ExpectedCaseGeneration ||
+		evidenceEpoch != params.ExpectedEvidenceEpoch {
+		return c, frozenSet, store.ErrStaleRevision
+	}
+
+	var changePhase string
+	var deploymentRev, predicateVersion sql.NullInt64
+	var baselineHash []byte
+	var predicatesJSON sql.NullString
+	err = conn.QueryRowContext(ctx,
+		`SELECT phase, deployment_revision, baseline_member_hash, predicate_version, predicates_json FROM case_changes
+		 WHERE workspace_id = ? AND id = ? AND case_id = ?`,
+		params.WorkspaceID, params.ExpectedChangeID, params.CaseID).Scan(&changePhase, &deploymentRev, &baselineHash, &predicateVersion, &predicatesJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, frozenSet, store.ErrNotFound
+	}
+	if err != nil {
+		return c, frozenSet, err
+	}
+	if changePhase != string(models.CaseChangePhaseDeployed) ||
+		!deploymentRev.Valid || deploymentRev.Int64 >= params.ExpectedHostRev ||
+		len(baselineHash) != 32 || !bytes.Equal(baselineHash, params.ExpectedMemberHash) {
+		return c, frozenSet, fmt.Errorf("%w: case change is not verifiable", store.ErrInvalidTransition)
+	}
+	if !predicateVersion.Valid || predicateVersion.Int64 <= 0 || int(predicateVersion.Int64) != params.Proof.PredicateVersion {
+		return c, frozenSet, fmt.Errorf("%w: case change predicate version mismatch", store.ErrInvalidTransition)
+	}
+	if !predicatesJSON.Valid || strings.TrimSpace(predicatesJSON.String) == "" {
+		return c, frozenSet, fmt.Errorf("%w: case change predicates are missing", store.ErrInvalidTransition)
+	}
+	if err := json.Unmarshal([]byte(predicatesJSON.String), &frozenSet); err != nil {
+		return c, frozenSet, fmt.Errorf("%w: case change predicates are invalid", store.ErrInvalidTransition)
+	}
+	if err := validateCommitFrozenPredicates(frozenSet, params, c, decoded); err != nil {
+		return c, frozenSet, err
+	}
+	return c, frozenSet, nil
+}
+
+func validateCommitFrozenPredicates(frozenSet models.FrozenPredicateSet, params store.CommitCaseVerificationParams, c models.Case, decoded *proof.Payload) error {
+	if frozenSet.Version != params.Proof.PredicateVersion || frozenSet.CaseKind != c.Kind || len(frozenSet.Predicates) == 0 {
+		return fmt.Errorf("%w: frozen predicate set does not match case", store.ErrInvalidTransition)
+	}
+	if len(frozenSet.Predicates) != len(decoded.Predicates) {
+		return fmt.Errorf("%w: signed predicates do not match frozen predicate set", store.ErrInvalidTransition)
+	}
+	deployedByID := make(map[string]models.FrozenPredicate, len(frozenSet.Predicates))
+	for _, pred := range frozenSet.Predicates {
+		if strings.TrimSpace(pred.ID) == "" {
+			return fmt.Errorf("%w: frozen predicate id is required", store.ErrInvalidTransition)
+		}
+		if _, dup := deployedByID[pred.ID]; dup {
+			return fmt.Errorf("%w: duplicate frozen predicate id", store.ErrInvalidTransition)
+		}
+		deployedByID[pred.ID] = pred
+	}
+	for _, got := range decoded.Predicates {
+		pred, ok := deployedByID[got.ID]
+		if !ok {
+			return fmt.Errorf("%w: signed payload contains extraneous predicate %q", store.ErrInvalidTransition, got.ID)
+		}
+		if got.Family != pred.Family || got.Status != "passed" || len(got.EvidenceRefs) == 0 {
+			return fmt.Errorf("%w: signed predicate %q does not match frozen predicate", store.ErrInvalidTransition, got.ID)
+		}
+	}
+	if len(deployedByID) != len(decoded.Predicates) {
+		return fmt.Errorf("%w: signed predicates do not cover frozen predicate set", store.ErrInvalidTransition)
+	}
+	return nil
+}
+
+type closureFindingValidationRow struct {
+	cfFound      bool
+	fingerprint  string
+	ruleID       string
+	category     models.FindingCategory
+	fFound       bool
+	severity     string
+	title        string
+	firstSeen    string
+	cveIDsJSON   string
+	evidenceJSON string
+}
+
+func loadClosureFindingValidationRowsTx(ctx context.Context, conn *sql.Conn, workspaceID, caseID string, findingIDs []string) (map[string]closureFindingValidationRow, error) {
+	out := make(map[string]closureFindingValidationRow, len(findingIDs))
+	for _, chunk := range chunkStrings(findingIDs, batchLoadChunkSize) {
+		rows, err := conn.QueryContext(ctx,
+			`SELECT req.value,
+			        cf.finding_id, cf.fingerprint, cf.rule_id, cf.category,
+			        f.id, f.severity, f.title, f.first_seen_at, f.cve_ids_json, f.evidence_json
+			 FROM json_each(?) req
+			 LEFT JOIN case_findings cf ON cf.workspace_id = ? AND cf.case_id = ? AND cf.finding_id = req.value
+			 LEFT JOIN findings f ON f.workspace_id = ? AND f.id = req.value`,
+			encodeJSON(chunk), workspaceID, caseID, workspaceID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var findingID string
+			var cfFindingID, fingerprint, ruleID, category sql.NullString
+			var findingRowID, severity, title, firstSeen, cveIDsJSON, evidenceJSON sql.NullString
+			if err := rows.Scan(&findingID, &cfFindingID, &fingerprint, &ruleID, &category,
+				&findingRowID, &severity, &title, &firstSeen, &cveIDsJSON, &evidenceJSON); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[findingID] = closureFindingValidationRow{
+				cfFound:      cfFindingID.Valid,
+				fingerprint:  fingerprint.String,
+				ruleID:       ruleID.String,
+				category:     models.FindingCategory(category.String),
+				fFound:       findingRowID.Valid,
+				severity:     severity.String,
+				title:        title.String,
+				firstSeen:    firstSeen.String,
+				cveIDsJSON:   cveIDsJSON.String,
+				evidenceJSON: evidenceJSON.String,
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func validateCommitClosureFindingsTx(ctx context.Context, conn *sql.Conn, params store.CommitCaseVerificationParams, c models.Case, frozenSet models.FrozenPredicateSet, closureFindings []models.CaseProofClosureFinding) error {
+	if len(closureFindings) == 0 {
+		return fmt.Errorf("%w: closure findings are required", store.ErrInvalidTransition)
+	}
+	closureByID := make(map[string]models.CaseProofClosureFinding, len(closureFindings))
+	for _, cf := range closureFindings {
+		if strings.TrimSpace(cf.FindingID) == "" {
+			return fmt.Errorf("%w: closure finding_id is required", store.ErrInvalidTransition)
+		}
+		if _, dup := closureByID[cf.FindingID]; dup {
+			return fmt.Errorf("%w: duplicate closure finding %q", store.ErrInvalidTransition, cf.FindingID)
+		}
+		if strings.TrimSpace(cf.Title) == "" || strings.TrimSpace(cf.Fingerprint) == "" || strings.TrimSpace(cf.RuleID) == "" ||
+			strings.TrimSpace(string(cf.Category)) == "" || strings.TrimSpace(string(cf.Severity)) == "" {
+			return fmt.Errorf("%w: closure finding %q is incomplete", store.ErrInvalidTransition, cf.FindingID)
+		}
+		if cf.HostID != c.HostID || cf.Hostname != c.Hostname || strings.TrimSpace(cf.Hostname) == "" || cf.FirstSeenAt.IsZero() {
+			return fmt.Errorf("%w: closure finding %q host or first_seen_at mismatch", store.ErrInvalidTransition, cf.FindingID)
+		}
+		closureByID[cf.FindingID] = cf
+	}
+	frozenFindingIDs := make(map[string]struct{}, len(frozenSet.Predicates))
+	for _, pred := range frozenSet.Predicates {
+		if strings.TrimSpace(pred.FindingID) != "" {
+			frozenFindingIDs[pred.FindingID] = struct{}{}
+		}
+	}
+	for fid := range frozenFindingIDs {
+		if _, ok := closureByID[fid]; !ok {
+			return fmt.Errorf("%w: closure findings missing predicate finding %q", store.ErrInvalidTransition, fid)
+		}
+	}
+	for fid := range closureByID {
+		if _, ok := frozenFindingIDs[fid]; !ok {
+			return fmt.Errorf("%w: closure finding %q does not belong to case", store.ErrInvalidTransition, fid)
+		}
+	}
+	if len(closureByID) != len(frozenFindingIDs) {
+		return fmt.Errorf("%w: closure findings do not match frozen predicate set", store.ErrInvalidTransition)
+	}
+	findingIDs := make([]string, 0, len(closureFindings))
+	for _, cf := range closureFindings {
+		findingIDs = append(findingIDs, cf.FindingID)
+	}
+	rowsByID, err := loadClosureFindingValidationRowsTx(ctx, conn, params.WorkspaceID, params.CaseID, findingIDs)
+	if err != nil {
+		return err
+	}
+	for _, cf := range closureFindings {
+		persisted, ok := rowsByID[cf.FindingID]
+		if !ok || !persisted.cfFound {
+			return fmt.Errorf("%w: closure finding %q does not belong to case", store.ErrInvalidTransition, cf.FindingID)
+		}
+		if persisted.fingerprint != cf.Fingerprint || persisted.ruleID != cf.RuleID || persisted.category != cf.Category {
+			return fmt.Errorf("%w: closure finding %q does not match case finding", store.ErrInvalidTransition, cf.FindingID)
+		}
+		if !persisted.fFound {
+			return fmt.Errorf("%w: missing finding %q", store.ErrInvalidTransition, cf.FindingID)
+		}
+		var ids []string
+		var evidence map[string]any
+		if json.Unmarshal([]byte(persisted.cveIDsJSON), &ids) != nil || json.Unmarshal([]byte(persisted.evidenceJSON), &evidence) != nil ||
+			cf.Severity != models.Severity(persisted.severity) || cf.Title != persisted.title || cf.FirstSeenAt.UnixMilli() != parseTime(persisted.firstSeen).UnixMilli() ||
+			!slices.Equal(closureCVEs(cf.CVEs, nil), closureCVEs(ids, evidence)) {
+			return fmt.Errorf("%w: closure finding %q does not match persisted finding", store.ErrInvalidTransition, cf.FindingID)
+		}
+	}
+	return nil
+}
+
+func persistCommitCaseVerificationTx(ctx context.Context, conn *sql.Conn, params store.CommitCaseVerificationParams, c models.Case, nowMs int64) (store.CommitCaseVerificationResult, error) {
+	var result store.CommitCaseVerificationResult
+	proofModel := params.Proof
+	if proofModel.ID == "" {
+		proofModel.ID = id.New("prf")
+	}
+
+	auditParams := params.GovernanceAudit
+	if auditParams.EventTimeMs == 0 {
+		auditParams.EventTimeMs = nowMs
+	}
+	if auditParams.PayloadHash == ([32]byte{}) && auditParams.PayloadJSON != "" {
+		auditParams.PayloadHash = sha256.Sum256([]byte(auditParams.PayloadJSON))
+	}
+	if auditParams.PayloadJSON == "" {
+		auditParams.PayloadJSON = proofModel.PayloadJSON
+	}
+	if auditParams.Now.IsZero() {
+		auditParams.Now = time.UnixMilli(nowMs).UTC()
+	}
+	auditRes, err := appendGovernanceAuditConn(ctx, conn, auditParams)
+	if err != nil {
+		return result, err
+	}
+	entry := auditRes.Entry
+	if proofModel.GovernanceEventID != entry.EventID {
+		return result, store.ErrConflict
+	}
+	if proofModel.GovernanceSeq > 0 && proofModel.GovernanceSeq != entry.Seq {
+		return result, store.ErrConflict
+	}
+	if len(proofModel.GovernanceEntryHash) > 0 && !bytes.Equal(proofModel.GovernanceEntryHash, entry.EntryHash) {
+		return result, store.ErrConflict
+	}
+	proofModel.GovernanceSeq = entry.Seq
+	proofModel.GovernanceEntryHash = append([]byte(nil), entry.EntryHash...)
+
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO case_proofs(workspace_id, id, case_id, change_id, snapshot_id, host_revision, predicate_version,
+		 verifier_version, observed_ms, verified_ms, member_hash, evidence_hash, payload_json, payload_hash,
+		 signature_der, signing_key_id, governance_event_id, governance_seq, governance_entry_hash, closure_findings_json)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		proofModel.WorkspaceID, proofModel.ID, proofModel.CaseID, proofModel.ChangeID, proofModel.SnapshotID, proofModel.HostRevision, proofModel.PredicateVersion,
+		proofModel.VerifierVersion, proofModel.ObservedMs, proofModel.VerifiedMs, proofModel.MemberHash, proofModel.EvidenceHash, proofModel.PayloadJSON,
+		proofModel.PayloadHash, proofModel.SignatureDER, proofModel.SigningKeyID, proofModel.GovernanceEventID, proofModel.GovernanceSeq,
+		proofModel.GovernanceEntryHash, proofModel.ClosureFindingsJSON); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "case_proofs is immutable") {
+			return result, fmt.Errorf("%w: %v", store.ErrProofImmutable, err)
+		}
+		return result, mapConflict(err)
+	}
+
+	state := string(models.CaseStateVerified)
+	var closedMs any
+	if params.AutoClose {
+		state = string(models.CaseStateClosed)
+		closedMs = nowMs
+	}
+	deliveryJSON, channelIDs, err := caseDeliveryStateWithDesiredAction(c, "resolve", nowMs)
+	if err != nil {
+		return result, err
+	}
+	res, err := conn.ExecContext(ctx,
+		`UPDATE cases SET state = ?, resolution_kind = ?, blocked_reason = NULL, closed_ms = COALESCE(?, closed_ms),
+		 updated_ms = ?, delivery_state_json = ?, version = version + 1
+		 WHERE workspace_id = ? AND id = ? AND version = ? AND closed_ms IS NULL AND detached_ms IS NULL
+		   AND state IN ('deployed', 'verification_blocked') AND active_change_id = ?`,
+		state, models.CaseResolutionVerified, closedMs, nowMs, deliveryJSON, params.WorkspaceID, params.CaseID, params.ExpectedCaseVersion, params.ExpectedChangeID)
+	if err != nil {
+		return result, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return result, err
+	}
+	if n != 1 {
+		return result, store.ErrStaleCaseVersion
+	}
+	outboxItems := appendChannelOutboxItems(params.OutboxItems, c, channelIDs, params.BuildChannelOutboxItem)
+	for _, item := range outboxItems {
+		if item.WorkspaceID != params.WorkspaceID {
+			return result, fmt.Errorf("delivery outbox item workspace %q does not match %q", item.WorkspaceID, params.WorkspaceID)
+		}
+	}
+	if err := insertOutboxItemsTx(ctx, conn, outboxItems, params.WorkspaceID, nowMs); err != nil {
+		return result, err
+	}
+	loaded, err := loadCaseByIDTx(ctx, conn, params.WorkspaceID, params.CaseID)
+	if err != nil {
+		return result, err
+	}
+	result = store.CommitCaseVerificationResult{
+		Case:            loaded,
+		Proof:           proofModel,
+		GovernanceEntry: entry,
+		AuditResult:     auditRes,
+	}
+	return result, nil
 }
 
 func (s *SQLiteStore) ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error) {
@@ -598,7 +664,7 @@ func (s *SQLiteStore) ListWorkspaceVerifiedProofs(ctx context.Context, workspace
 func workspaceVerifiedProofsPageQuery(hasCursor bool) string {
 	query := `SELECT ` + caseProofColumns + ` FROM case_proofs WHERE workspace_id = ?`
 	if hasCursor {
-		query += ` AND (verified_ms < ? OR (verified_ms = ? AND id < ?))`
+		query += ` AND (verified_ms, id) < (?, ?)`
 	}
 	return query + ` ORDER BY verified_ms DESC, id DESC LIMIT ?`
 }
@@ -611,7 +677,7 @@ func (s *SQLiteStore) ListWorkspaceVerifiedProofsPage(ctx context.Context, works
 	query := workspaceVerifiedProofsPageQuery(hasCursor)
 	args := []any{workspaceID}
 	if hasCursor {
-		args = append(args, afterVerifiedMs, afterVerifiedMs, afterID)
+		args = append(args, afterVerifiedMs, afterID)
 	}
 	args = append(args, limit)
 	rows, err := s.reader().QueryContext(ctx, query, args...)

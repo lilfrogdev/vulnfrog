@@ -17,6 +17,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 const (
@@ -2226,16 +2227,16 @@ type parsedPackageVersion struct {
 func comparePackageVersion(installed, target string) int {
 	left := parsePackageVersion(installed)
 	right := parsePackageVersion(target)
-	if result := compareNumericString(left.epoch, right.epoch); result != 0 {
+	if result := pkgversion.CompareNumeric(left.epoch, right.epoch); result != 0 {
 		return result
 	}
-	if result := compareDebianPart(left.upstream, right.upstream); result != 0 {
+	if result := pkgversion.CompareDebianPart(left.upstream, right.upstream); result != 0 {
 		return result
 	}
 	if result := comparePrerelease(left.prerelease, right.prerelease); result != 0 {
 		return result
 	}
-	return compareDebianPart(left.revision, right.revision)
+	return pkgversion.CompareDebianPart(left.revision, right.revision)
 }
 
 func parsePackageVersion(version string) parsedPackageVersion {
@@ -2251,7 +2252,7 @@ func parsePackageVersion(version string) parsedPackageVersion {
 		}
 	}
 	revisionSet := false
-	if upstream, revision, ok := splitAlpineRevision(version); ok {
+	if upstream, revision, ok := pkgversion.SplitAlpineRevision(version); ok {
 		version = upstream
 		parsed.revision = revision
 		revisionSet = true
@@ -2271,20 +2272,6 @@ func parsePackageVersion(version string) parsedPackageVersion {
 	}
 	parsed.upstream = version
 	return parsed
-}
-
-func splitAlpineRevision(version string) (string, string, bool) {
-	index := strings.LastIndex(version, "-r")
-	if index <= 0 || index+2 >= len(version) {
-		return version, "", false
-	}
-	revision := version[index+2:]
-	for i := 0; i < len(revision); i++ {
-		if !isASCIIDigit(revision[i]) {
-			return version, "", false
-		}
-	}
-	return version[:index], revision, true
 }
 
 func findPrerelease(version string, separator byte) (int, string) {
@@ -2327,92 +2314,7 @@ func comparePrerelease(left, right string) int {
 	case right == "":
 		return -1
 	}
-	return compareDebianPart(left, right)
-}
-
-func compareNumericString(left, right string) int {
-	left = strings.TrimLeft(left, "0")
-	right = strings.TrimLeft(right, "0")
-	if left == "" {
-		left = "0"
-	}
-	if right == "" {
-		right = "0"
-	}
-	if len(left) != len(right) {
-		if len(left) > len(right) {
-			return 1
-		}
-		return -1
-	}
-	return strings.Compare(left, right)
-}
-
-func compareDebianPart(left, right string) int {
-	i, j := 0, 0
-	for i < len(left) || j < len(right) {
-		for (i < len(left) && !isASCIIDigit(left[i])) || (j < len(right) && !isASCIIDigit(right[j])) {
-			leftOrder := debianCharOrder(byteAt(left, i))
-			rightOrder := debianCharOrder(byteAt(right, j))
-			if leftOrder != rightOrder {
-				if leftOrder < rightOrder {
-					return -1
-				}
-				return 1
-			}
-			if i < len(left) {
-				i++
-			}
-			if j < len(right) {
-				j++
-			}
-		}
-		for i < len(left) && left[i] == '0' {
-			i++
-		}
-		for j < len(right) && right[j] == '0' {
-			j++
-		}
-		leftStart, rightStart := i, j
-		for i < len(left) && isASCIIDigit(left[i]) {
-			i++
-		}
-		for j < len(right) && isASCIIDigit(right[j]) {
-			j++
-		}
-		if leftLen, rightLen := i-leftStart, j-rightStart; leftLen != rightLen {
-			if leftLen > rightLen {
-				return 1
-			}
-			return -1
-		}
-		if result := strings.Compare(left[leftStart:i], right[rightStart:j]); result != 0 {
-			return result
-		}
-	}
-	return 0
-}
-
-func debianCharOrder(char byte) int {
-	switch {
-	case char == 0:
-		return 0
-	case isASCIIDigit(char):
-		return 0
-	case (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z'):
-		return int(char)
-	case char == '~':
-		return -1
-	default:
-		return int(char) + 256
-	}
-}
-
-func byteAt(value string, index int) byte {
-	if index < 0 || index >= len(value) {
-		return 0
-	}
-	return value[index]
+	return pkgversion.CompareDebianPart(left, right)
 }
 
 func isASCIIDigit(char byte) bool {

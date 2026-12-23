@@ -2373,3 +2373,251 @@ func TestHiddenComplianceDoesNotAffectMCPScores(t *testing.T) {
 		})
 	}
 }
+
+type caseVisibilityCountingStore struct {
+	store.Store
+	nonEmptyCaseBatches   int
+	findingCategoryCalls  int
+	listCaseFindings      int
+	listCaseFindingsByIDs int
+	getFindingCalls       int
+	getFindingsByIDsCalls int
+}
+
+func (c *caseVisibilityCountingStore) ListCases(ctx context.Context, workspaceID string, filter store.CaseFilter) ([]models.Case, error) {
+	batch, err := c.Store.ListCases(ctx, workspaceID, filter)
+	if err == nil && len(batch) > 0 {
+		c.nonEmptyCaseBatches++
+	}
+	return batch, err
+}
+
+func (c *caseVisibilityCountingStore) ListCaseFindingCategories(ctx context.Context, workspaceID string, caseIDs []string) (map[string][]store.CaseFindingCategory, error) {
+	c.findingCategoryCalls++
+	return c.Store.ListCaseFindingCategories(ctx, workspaceID, caseIDs)
+}
+
+func (c *caseVisibilityCountingStore) ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error) {
+	c.listCaseFindings++
+	return c.Store.ListCaseFindings(ctx, workspaceID, caseID, activeOnly)
+}
+
+func (c *caseVisibilityCountingStore) ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error) {
+	c.listCaseFindingsByIDs++
+	return c.Store.ListCaseFindingsByCaseIDs(ctx, workspaceID, caseIDs, activeOnly)
+}
+
+func (c *caseVisibilityCountingStore) GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error) {
+	c.getFindingCalls++
+	return c.Store.GetFinding(ctx, workspaceID, findingID)
+}
+
+func (c *caseVisibilityCountingStore) GetFindingsByIDs(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Finding, error) {
+	c.getFindingsByIDsCalls++
+	return c.Store.GetFindingsByIDs(ctx, workspaceID, findingIDs)
+}
+
+func TestResourceListCaseVisibilityBatchesPerRawPage(t *testing.T) {
+	s, st, a := newTestServer(t)
+	const caseCount = 30
+	const findingsPerCase = 4
+	caseIDs := make([]string, 0, caseCount)
+	findings := make(map[string][]models.Finding, caseCount)
+	for i := 0; i < caseCount; i++ {
+		id := fmt.Sprintf("case_vis_%02d", i)
+		caseIDs = append(caseIDs, id)
+		findingList := make([]models.Finding, 0, findingsPerCase)
+		for j := 0; j < findingsPerCase; j++ {
+			findingList = append(findingList, models.Finding{
+				ID:       fmt.Sprintf("fnd_vis_%02d_%d", i, j),
+				Category: models.CategoryExposure,
+				Severity: models.SeverityHigh,
+			})
+		}
+		findings[id] = findingList
+	}
+	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_vis", caseIDs, findings)
+	counting := &caseVisibilityCountingStore{Store: st}
+	s.store = counting
+	token := createKey(t, a, "case-visibility-reader", models.PermFindingsRead)
+
+	seen := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		params := map[string]any{"limit": 25}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		page := evResultMap(t, evRequest(t, s, token, "resources/list", params, nil))
+		for _, raw := range asSlice(t, page["resources"]) {
+			uri := asMap(t, raw)["uri"].(string)
+			if seen[uri] {
+				t.Fatalf("duplicate resource %q across pages", uri)
+			}
+			seen[uri] = true
+		}
+		pages++
+		cursor, _ = page["nextCursor"].(string)
+		if cursor == "" {
+			break
+		}
+		if pages > 20 {
+			t.Fatalf("pagination did not terminate after %d pages (seen=%d)", pages, len(seen))
+		}
+	}
+	if len(seen) != caseCount*2 {
+		t.Fatalf("resources listed = %d, want %d", len(seen), caseCount*2)
+	}
+	if counting.nonEmptyCaseBatches < 2 {
+		t.Fatalf("non-empty ListCases batches = %d, want at least 2 raw pages", counting.nonEmptyCaseBatches)
+	}
+	if counting.findingCategoryCalls != counting.nonEmptyCaseBatches {
+		t.Fatalf("ListCaseFindingCategories calls = %d, want once per raw ListCases page (%d)", counting.findingCategoryCalls, counting.nonEmptyCaseBatches)
+	}
+	if counting.listCaseFindings != 0 || counting.listCaseFindingsByIDs != 0 || counting.getFindingCalls != 0 || counting.getFindingsByIDsCalls != 0 {
+		t.Fatalf("per-case projection calls: ListCaseFindings=%d ListCaseFindingsByCaseIDs=%d GetFinding=%d GetFindingsByIDs=%d, want 0",
+			counting.listCaseFindings, counting.listCaseFindingsByIDs, counting.getFindingCalls, counting.getFindingsByIDsCalls)
+	}
+}
+
+type countingLogStore struct {
+	logstore.LogStore
+	queries   int
+	lastQuery models.LogQuery
+}
+
+func (c *countingLogStore) Query(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error) {
+	c.queries++
+	c.lastQuery = q
+	return c.LogStore.Query(ctx, workspaceID, q)
+}
+
+func TestHostRiskResourceAndToolSkipRuntimeQueriesWithoutPermission(t *testing.T) {
+	rawLogStore, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet log store: %v", err)
+	}
+	t.Cleanup(func() { _ = rawLogStore.Close() })
+	ls := &countingLogStore{LogStore: rawLogStore}
+	s, st, a := newTestServerWithLogStore(t, ls)
+	host := seedRuntimeProjectionFixture(t, st, rawLogStore)
+	ls.queries = 0
+	ls.lastQuery = models.LogQuery{}
+
+	noRuntime := createKey(t, a, "risk-no-runtime", models.PermHostsRead, models.PermFindingsRead)
+	withRuntime := createKey(t, a, "risk-with-runtime", models.PermHostsRead, models.PermFindingsRead, models.PermRuntimeRead)
+
+	result := readResourceContent(t, evResultMap(t, evRequest(t, s, noRuntime, "resources/read",
+		map[string]any{"uri": "vulnfrog://hosts/" + host.ID + "/risk"}, nil)))
+	assertNoRuntimeReachabilityUnknown(t, result, "host risk resource without runtime")
+	if ls.queries != 0 {
+		t.Fatalf("host risk resource without runtime:read performed %d logStore.Query calls, want 0", ls.queries)
+	}
+	_, text, isErr := callTool(t, s, noRuntime, "explain_host_risk", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("explain_host_risk without runtime:read error: %s", text)
+	}
+	if ls.queries != 0 {
+		t.Fatalf("explain_host_risk without runtime:read performed %d logStore.Query calls, want 0", ls.queries)
+	}
+
+	result = readResourceContent(t, evResultMap(t, evRequest(t, s, withRuntime, "resources/read",
+		map[string]any{"uri": "vulnfrog://hosts/" + host.ID + "/risk"}, nil)))
+	if ls.queries == 0 || ls.lastQuery.Source != "ebpf" {
+		t.Fatalf("host risk resource with runtime:read queries=%d lastSource=%q, want ebpf query", ls.queries, ls.lastQuery.Source)
+	}
+	assertRuntimeReachabilityPreserved(t, result, "host risk resource with runtime")
+	ls.queries = 0
+	_, text, isErr = callTool(t, s, withRuntime, "explain_host_risk", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("explain_host_risk with runtime:read error: %s", text)
+	}
+	if ls.queries == 0 || ls.lastQuery.Source != "ebpf" {
+		t.Fatalf("explain_host_risk with runtime:read queries=%d lastSource=%q, want ebpf query", ls.queries, ls.lastQuery.Source)
+	}
+}
+
+type complianceReadCountingStore struct {
+	store.Store
+	listFindingsCalls int
+	lastFindingFilter store.FindingFilter
+	snapshotCalls     int
+}
+
+func (c *complianceReadCountingStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
+	c.listFindingsCalls++
+	c.lastFindingFilter = filter
+	return c.Store.ListFindings(ctx, workspaceID, filter)
+}
+
+func (c *complianceReadCountingStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
+	c.snapshotCalls++
+	return c.Store.GetLatestSnapshot(ctx, workspaceID, hostID)
+}
+
+func (c *complianceReadCountingStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	c.snapshotCalls++
+	return c.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+}
+
+func (c *complianceReadCountingStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error) {
+	c.snapshotCalls++
+	return c.Store.ListHostSnapshots(ctx, workspaceID, hostID, limit)
+}
+
+func TestComplianceSummaryTagFilterPushdown(t *testing.T) {
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+	prod := seedComplianceProjectionHost(t, st, "hst_compliance_tag_prod", "comp-tag-prod", nil)
+	dev := seedComplianceProjectionHost(t, st, "hst_compliance_tag_dev", "comp-tag-dev", nil)
+	now := time.Now().UTC()
+	if _, err := st.SetHostTags(ctx, ws, prod.ID, map[string]string{"env": "prod"}, now); err != nil {
+		t.Fatalf("SetHostTags(prod): %v", err)
+	}
+	if _, err := st.SetHostTags(ctx, ws, dev.ID, map[string]string{"env": "dev"}, now); err != nil {
+		t.Fatalf("SetHostTags(dev): %v", err)
+	}
+	counting := &complianceReadCountingStore{Store: st}
+	s.store = counting
+	token := createKey(t, a, "compliance-tagger", models.PermComplianceRead)
+
+	noMatch, text, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{
+		"tags": map[string]string{"env": "staging"},
+	})
+	if isErr {
+		t.Fatalf("get_compliance_summary zero-match tags error: %s", text)
+	}
+	if counting.listFindingsCalls != 0 {
+		t.Fatalf("get_compliance_summary zero-match tags performed %d ListFindings calls, want 0", counting.listFindingsCalls)
+	}
+	if counting.snapshotCalls != 0 {
+		t.Fatalf("get_compliance_summary zero-match tags performed %d snapshot calls, want 0", counting.snapshotCalls)
+	}
+	if noMatch["total_hosts"] != float64(0) {
+		t.Fatalf("get_compliance_summary zero-match tags total_hosts = %v, want 0", noMatch["total_hosts"])
+	}
+
+	counting.listFindingsCalls = 0
+	counting.snapshotCalls = 0
+	counting.lastFindingFilter = store.FindingFilter{}
+	matched, text, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{
+		"tags": map[string]string{"env": "prod"},
+	})
+	if isErr {
+		t.Fatalf("get_compliance_summary matching tags error: %s", text)
+	}
+	if counting.listFindingsCalls != 1 {
+		t.Fatalf("get_compliance_summary matching tags ListFindings calls = %d, want 1", counting.listFindingsCalls)
+	}
+	if len(counting.lastFindingFilter.HostIDs) != 1 || counting.lastFindingFilter.HostIDs[0] != prod.ID {
+		t.Fatalf("ListFindings HostIDs = %v, want [%s]", counting.lastFindingFilter.HostIDs, prod.ID)
+	}
+	if counting.snapshotCalls != 1 {
+		t.Fatalf("get_compliance_summary matching tags snapshot calls = %d, want 1", counting.snapshotCalls)
+	}
+	if matched["total_hosts"] != float64(1) {
+		t.Fatalf("get_compliance_summary matching tags total_hosts = %v, want 1", matched["total_hosts"])
+	}
+}

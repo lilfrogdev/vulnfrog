@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/govhash"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -198,6 +199,15 @@ func ComputeWakeupBindingHash(workspaceID, wakeupID, wakeupUpdatedAt, destinatio
 
 type PendingCaseHost = models.HostCaseState
 
+type CaseFindingCategory struct {
+	CaseID          string
+	FindingID       string
+	Active          bool
+	LinkCategory    models.FindingCategory
+	FindingExists   bool
+	FindingCategory models.FindingCategory
+}
+
 type CaseFilter struct {
 	HostID   string
 	State    models.CaseState
@@ -370,30 +380,13 @@ type FleetFindingOverview struct {
 	TopToxicFindings []models.Finding
 }
 
-const GovernanceAuditDomainSeparator = "vulnfrog/audit/v1\x00"
+const GovernanceAuditDomainSeparator = govhash.DomainSeparator
 
-var GovernanceGenesisPrevHash [32]byte
+var GovernanceGenesisPrevHash = govhash.GenesisPrevHash
 
 // ComputeGovernanceEntryHash computes the canonical SHA-256 chain link digest.
 func ComputeGovernanceEntryHash(workspaceID string, seq int64, prevHash [32]byte, eventID string, eventTimeMs int64, payloadHash [32]byte) [32]byte {
-	total := len(GovernanceAuditDomainSeparator) + 4 + len(workspaceID) + 8 + 32 + 4 + len(eventID) + 8 + 32
-	var stack [256]byte
-	var buf []byte
-	if total <= len(stack) {
-		buf = stack[:0]
-	} else {
-		buf = make([]byte, 0, total)
-	}
-	buf = append(buf, GovernanceAuditDomainSeparator...)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(workspaceID)))
-	buf = append(buf, workspaceID...)
-	buf = binary.BigEndian.AppendUint64(buf, uint64(seq))
-	buf = append(buf, prevHash[:]...)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(eventID)))
-	buf = append(buf, eventID...)
-	buf = binary.BigEndian.AppendUint64(buf, uint64(eventTimeMs))
-	buf = append(buf, payloadHash[:]...)
-	return sha256.Sum256(buf)
+	return govhash.EntryHash(workspaceID, seq, prevHash, eventID, eventTimeMs, payloadHash)
 }
 
 // GovernancePruneLeaseTTL bounds an abandoned prune_active marker across crashes.
@@ -523,6 +516,7 @@ type Store interface {
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
 	UpsertFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
 	ListFindings(ctx context.Context, workspaceID string, filter FindingFilter) ([]models.Finding, error)
+	GetFindingsByIDs(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Finding, error)
 	GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error)
 	GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error)
 	ResolveFinding(ctx context.Context, workspaceID, findingID string, now time.Time) (*models.Finding, *models.Host, error)
@@ -661,13 +655,17 @@ type Store interface {
 	GetCase(ctx context.Context, workspaceID, caseID string) (*models.Case, error)
 	ListHostCases(ctx context.Context, workspaceID, hostID string, includeClosed bool) ([]models.Case, error)
 	ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error)
+	ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error)
+	ListCaseFindingCategories(ctx context.Context, workspaceID string, caseIDs []string) (map[string][]CaseFindingCategory, error)
 	GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error)
+	ListHostCaseMaxEpisodes(ctx context.Context, workspaceID, hostID string) (map[string]int, error)
 	ApplyHostCaseReconciliation(ctx context.Context, update CaseReconcileHostUpdate) error
 	AcknowledgeCase(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
 	ResolveCaseManual(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
 	AcceptCaseRisk(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
 	RecordCaseChange(ctx context.Context, params RecordCaseChangeParams) (*RecordCaseChangeResult, error)
 	ListCaseChanges(ctx context.Context, workspaceID, caseID string) ([]models.CaseChange, error)
+	GetCaseChangesByIDs(ctx context.Context, workspaceID string, changeIDs []string) (map[string]models.CaseChange, error)
 	GetCaseChange(ctx context.Context, workspaceID, changeID string) (*models.CaseChange, error)
 	GetCaseChangeByIdempotencyKey(ctx context.Context, workspaceID, caseID, idempotencyKey string) (*models.CaseChange, error)
 	UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error

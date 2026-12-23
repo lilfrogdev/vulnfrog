@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/govhash"
 	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 )
 
@@ -383,21 +383,9 @@ func Verify(payloadJSON []byte, sigDER []byte, pub *ecdsa.PublicKey) (*Payload, 
 	return payload, hash, nil
 }
 
-const governanceAuditDomainSeparator = "vulnfrog/audit/v1\x00"
-
 // computeGovernanceEntryHash recomputes the canonical audit chain entry hash.
 func computeGovernanceEntryHash(workspaceID string, seq int64, prevHash [32]byte, eventID string, eventTimeMs int64, payloadHash [32]byte) [32]byte {
-	buf := make([]byte, 0, len(governanceAuditDomainSeparator)+4+len(workspaceID)+8+32+4+len(eventID)+8+32)
-	buf = append(buf, governanceAuditDomainSeparator...)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(workspaceID)))
-	buf = append(buf, workspaceID...)
-	buf = binary.BigEndian.AppendUint64(buf, uint64(seq))
-	buf = append(buf, prevHash[:]...)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(eventID)))
-	buf = append(buf, eventID...)
-	buf = binary.BigEndian.AppendUint64(buf, uint64(eventTimeMs))
-	buf = append(buf, payloadHash[:]...)
-	return sha256.Sum256(buf)
+	return govhash.EntryHash(workspaceID, seq, prevHash, eventID, eventTimeMs, payloadHash)
 }
 
 func decodeLowerHex32(s string) ([32]byte, bool) {
