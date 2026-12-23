@@ -301,10 +301,15 @@ func testOfflineBundleAdvisory(id, summary string) map[string]any {
 
 func writeSignedOfflineBundle(t *testing.T, priv *ecdsa.PrivateKey, bundlePath string, data []byte) []byte {
 	t.Helper()
+	return writeSignedOfflineBundleAt(t, priv, bundlePath, data, time.Now().UTC())
+}
+
+func writeSignedOfflineBundleAt(t *testing.T, priv *ecdsa.PrivateKey, bundlePath string, data []byte, signedAt time.Time) []byte {
+	t.Helper()
 	if err := os.WriteFile(bundlePath, data, 0o600); err != nil {
 		t.Fatalf("write bundle: %v", err)
 	}
-	sig, _, err := analyzer.SignOfflineBundleBytes(data, priv, time.Now().UTC())
+	sig, _, err := analyzer.SignOfflineBundleBytes(data, priv, signedAt)
 	if err != nil {
 		t.Fatalf("sign bundle: %v", err)
 	}
@@ -312,6 +317,21 @@ func writeSignedOfflineBundle(t *testing.T, priv *ecdsa.PrivateKey, bundlePath s
 		t.Fatalf("write bundle signature: %v", err)
 	}
 	return sig
+}
+
+func offlineBundleHealth(t *testing.T, env *testEnv) map[string]any {
+	t.Helper()
+	var health map[string]any
+	resp := env.request(http.MethodGet, "/api/v1/health", nil, "", &health)
+	requireStatus(t, resp, http.StatusOK)
+	return health
+}
+
+func assertHealthField(t *testing.T, health map[string]any, key string, want any) {
+	t.Helper()
+	if got := health[key]; got != want {
+		t.Fatalf("health[%q] = %v (%T), want %v (%T)", key, got, got, want, want)
+	}
 }
 
 func TestOfflineBundleSignedHotReloadRotationAirgap(t *testing.T) {
@@ -760,5 +780,378 @@ func TestOfflineBundleUnchangedSkipsReparseAndCatchesDeletedSig(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusAirgap {
 		t.Fatalf("AdvisoryHealth after signature restore = %+v, want airgap", adv)
+	}
+}
+
+func TestOfflineBundleKeyringRotationLiveReload(t *testing.T) {
+	keyA := newBundleSigningKey(t)
+	keyB := newBundleSigningKey(t)
+	keyring, err := analyzer.NewBundleKeyring(&keyA.PublicKey, &keyB.PublicKey)
+	if err != nil {
+		t.Fatalf("new keyring: %v", err)
+	}
+	keyIDA, err := analyzer.BundleKeyID(&keyA.PublicKey)
+	if err != nil {
+		t.Fatalf("key A id: %v", err)
+	}
+	keyIDB, err := analyzer.BundleKeyID(&keyB.PublicKey)
+	if err != nil {
+		t.Fatalf("key B id: %v", err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	signedAtA := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	signedAtB := signedAtA.Add(2 * time.Hour)
+	const maxAge = 24 * time.Hour
+	now := signedAtA.Add(30 * time.Minute)
+	v1 := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
+	writeSignedOfflineBundleAt(t, keyA, bundlePath, v1, signedAtA)
+
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:           true,
+		OfflineBundlePath:    bundlePath,
+		OfflineBundleKeyring: keyring,
+		OfflineBundleMaxAge:  maxAge,
+		Now:                  func() time.Time { return now },
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_key_id", keyIDA)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAtA.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", signedAtA.Add(maxAge).Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expired", false)
+
+	v2 := testOfflineBundleBytes(t,
+		testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"),
+		testOfflineBundleAdvisory("CVE-2026-0002", "second vulnerability summary"),
+	)
+	writeSignedOfflineBundleAt(t, keyB, bundlePath, v2, signedAtB)
+	now = signedAtB.Add(15 * time.Minute)
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("rotation refresh: %v", err)
+	}
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_key_id", keyIDB)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAtB.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", signedAtB.Add(maxAge).Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expired", false)
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusAirgap || adv.LastError != "" {
+		t.Fatalf("AdvisoryHealth after rotation = %+v, want airgap", adv)
+	}
+	assertRetainedAdvisory(t, srv, "CVE-2026-0002", "second vulnerability summary")
+}
+
+func TestOfflineBundleSameDigestResignRefreshesMetadata(t *testing.T) {
+	keyA := newBundleSigningKey(t)
+	keyB := newBundleSigningKey(t)
+	keyring, err := analyzer.NewBundleKeyring(&keyA.PublicKey, &keyB.PublicKey)
+	if err != nil {
+		t.Fatalf("new keyring: %v", err)
+	}
+	keyIDB, err := analyzer.BundleKeyID(&keyB.PublicKey)
+	if err != nil {
+		t.Fatalf("key B id: %v", err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	signedAtA := time.Date(2026, 4, 1, 8, 0, 0, 0, time.UTC)
+	signedAtB := signedAtA.Add(2 * time.Hour)
+	const maxAge = 6 * time.Hour
+	now := signedAtA.Add(time.Hour)
+	bundleData := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
+	writeSignedOfflineBundleAt(t, keyA, bundlePath, bundleData, signedAtA)
+
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:           true,
+		OfflineBundlePath:    bundlePath,
+		OfflineBundleKeyring: keyring,
+		OfflineBundleMaxAge:  maxAge,
+		Now:                  func() time.Time { return now },
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+
+	now = signedAtB.Add(5 * time.Minute)
+	writeSignedOfflineBundleAt(t, keyB, bundlePath, bundleData, signedAtB)
+	res, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("same-digest refresh: %v", err)
+	}
+	if !res.OfflineBundleUsed {
+		t.Fatalf("same-digest refresh result = %+v, want offline bundle used", res)
+	}
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_key_id", keyIDB)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAtB.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", signedAtB.Add(maxAge).Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expired", false)
+
+	now = signedAtA.Add(maxAge + time.Hour)
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "offline_bundle_expired", false)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAtB.Format(time.RFC3339))
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusAirgap || adv.LastError != "" {
+		t.Fatalf("AdvisoryHealth after original expiry = %+v, want airgap", adv)
+	}
+}
+
+func TestOfflineBundleExpiredReloadWithUnchangedDigestPreservesRetained(t *testing.T) {
+	key := newBundleSigningKey(t)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	signedAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	const maxAge = 2 * time.Hour
+	now := signedAt.Add(30 * time.Minute)
+	bundleData := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
+	writeSignedOfflineBundleAt(t, key, bundlePath, bundleData, signedAt)
+
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:          true,
+		OfflineBundlePath:   bundlePath,
+		OfflineBundlePubKey: &key.PublicKey,
+		OfflineBundleMaxAge: maxAge,
+		Now:                 func() time.Time { return now },
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+
+	writeSignedOfflineBundleAt(t, key, bundlePath, bundleData, signedAt.Add(-3*time.Hour))
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err == nil {
+		t.Fatal("reload with expired signature succeeded, want error")
+	} else if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("reload error = %v, want expiry failure", err)
+	}
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAt.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", signedAt.Add(maxAge).Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expired", false)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDegraded)
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusDegraded || adv.LastError == "" {
+		t.Fatalf("AdvisoryHealth after failed reload = %+v, want degraded with error", adv)
+	}
+	assertRetainedAdvisory(t, srv, "CVE-2026-0001", "first vulnerability summary")
+
+	writeSignedOfflineBundleAt(t, key, bundlePath, bundleData, signedAt)
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("restore refresh: %v", err)
+	}
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusAirgap || adv.LastError != "" {
+		t.Fatalf("AdvisoryHealth after restore = %+v, want airgap", adv)
+	}
+}
+
+func TestOfflineBundleExpiryDegradesHealthAndReloadRecovers(t *testing.T) {
+	key := newBundleSigningKey(t)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	signedAt := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+	const maxAge = time.Hour
+	now := signedAt.Add(10 * time.Minute)
+	v1 := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
+	writeSignedOfflineBundleAt(t, key, bundlePath, v1, signedAt)
+
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:          true,
+		OfflineBundlePath:   bundlePath,
+		OfflineBundlePubKey: &key.PublicKey,
+		OfflineBundleMaxAge: maxAge,
+		Now:                 func() time.Time { return now },
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusAirgap)
+	assertHealthField(t, health, "offline_bundle_expired", false)
+
+	now = signedAt.Add(maxAge + time.Minute)
+	adv := srv.srv.AdvisoryHealth()
+	if adv.Status != models.AdvisoryStatusDegraded || !strings.Contains(adv.LastError, "expired") {
+		t.Fatalf("AdvisoryHealth with expired bundle = %+v, want degraded expiry", adv)
+	}
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDegraded)
+	assertHealthField(t, health, "offline_bundle_expired", true)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_signed_at", signedAt.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", signedAt.Add(maxAge).Format(time.RFC3339))
+
+	freshAt := now
+	v2 := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0002", "second vulnerability summary"))
+	writeSignedOfflineBundleAt(t, key, bundlePath, v2, freshAt)
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("fresh refresh: %v", err)
+	}
+	adv = srv.srv.AdvisoryHealth()
+	if adv.Status != models.AdvisoryStatusAirgap || adv.LastError != "" {
+		t.Fatalf("AdvisoryHealth after recovery = %+v, want airgap", adv)
+	}
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusAirgap)
+	assertHealthField(t, health, "offline_bundle_expired", false)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+	assertHealthField(t, health, "offline_bundle_signed_at", freshAt.Format(time.RFC3339))
+	assertHealthField(t, health, "offline_bundle_expires_at", freshAt.Add(maxAge).Format(time.RFC3339))
+	assertRetainedAdvisory(t, srv, "CVE-2026-0002", "second vulnerability summary")
+}
+
+func TestOfflineBundleExpiryDegradesHealthInDemoMode(t *testing.T) {
+	key := newBundleSigningKey(t)
+	signedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	const maxAge = time.Hour
+	now := signedAt.Add(15 * time.Minute)
+
+	srv := newOfflineBundleServer(t, api.Options{
+		DemoMode:              true,
+		OfflineBundlePath:     filepath.Join(t.TempDir(), "bundle.json"),
+		OfflineBundlePubKey:   &key.PublicKey,
+		OfflineBundleMaxAge:   maxAge,
+		OfflineBundleSHA256:   "sha256:demo",
+		OfflineBundleVerified: true,
+		OfflineBundleSignedAt: signedAt,
+		Now:                   func() time.Time { return now },
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusDisabled {
+		t.Fatalf("demo AdvisoryHealth before expiry = %+v, want disabled", adv)
+	}
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDisabled)
+	assertHealthField(t, health, "offline_bundle_expired", false)
+
+	now = signedAt.Add(maxAge + time.Minute)
+	adv := srv.srv.AdvisoryHealth()
+	if adv.Status != models.AdvisoryStatusDegraded || !strings.Contains(adv.LastError, "expired") {
+		t.Fatalf("demo AdvisoryHealth with expired bundle = %+v, want degraded expiry", adv)
+	}
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDegraded)
+	assertHealthField(t, health, "offline_bundle_expired", true)
+	assertHealthField(t, health, "offline_bundle_verified", true)
+}
+
+func TestEvaluateHealthUsesConsistentBundleSnapshot(t *testing.T) {
+	key := newBundleSigningKey(t)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	signedAt := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	const maxAge = time.Hour
+	bundleData := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
+	writeSignedOfflineBundleAt(t, key, bundlePath, bundleData, signedAt)
+
+	var (
+		mu    sync.Mutex
+		nowFn = func() time.Time { return signedAt.Add(10 * time.Minute) }
+	)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return nowFn()
+	}
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:          true,
+		OfflineBundlePath:   bundlePath,
+		OfflineBundlePubKey: &key.PublicKey,
+		OfflineBundleMaxAge: maxAge,
+		Now:                 getNow,
+	}, true)
+	env := srv.env
+	env.setupAdmin()
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+
+	var calls atomic.Int64
+	arm := func(firstPreExpiry bool) {
+		calls.Store(0)
+		mu.Lock()
+		defer mu.Unlock()
+		if firstPreExpiry {
+			nowFn = func() time.Time {
+				if calls.Add(1) == 1 {
+					return signedAt.Add(10 * time.Minute)
+				}
+				return signedAt.Add(maxAge + time.Minute)
+			}
+			return
+		}
+		nowFn = func() time.Time {
+			calls.Add(1)
+			return signedAt.Add(maxAge + time.Minute)
+		}
+	}
+
+	arm(true)
+	health := offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusAirgap)
+	assertHealthField(t, health, "offline_bundle_expired", false)
+
+	arm(false)
+	health = offlineBundleHealth(t, env)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDegraded)
+	assertHealthField(t, health, "offline_bundle_expired", true)
+}
+
+func TestOfflineBundlePathOnlyKeyringPinnedAtServerInit(t *testing.T) {
+	privAPEM, pubAPEM, _, err := analyzer.GenerateBundleKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateBundleKeyPair A: %v", err)
+	}
+	privA, err := analyzer.ParseBundlePrivateKeyPEM(privAPEM)
+	if err != nil {
+		t.Fatalf("ParseBundlePrivateKeyPEM A: %v", err)
+	}
+	privBPEM, pubBPEM, _, err := analyzer.GenerateBundleKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateBundleKeyPair B: %v", err)
+	}
+	privB, err := analyzer.ParseBundlePrivateKeyPEM(privBPEM)
+	if err != nil {
+		t.Fatalf("ParseBundlePrivateKeyPEM B: %v", err)
+	}
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "bundle.pub.pem")
+	bundlePath := filepath.Join(dir, "bundle.json")
+	if err := os.WriteFile(keyPath, pubAPEM, 0o600); err != nil {
+		t.Fatalf("write key A: %v", err)
+	}
+	writeSignedOfflineBundle(t, privA, bundlePath, []byte(`{"advisories":[],"kev_cves":["CVE-2026-8001"]}`))
+
+	srv := newOfflineBundleServer(t, api.Options{
+		AirgapMode:              true,
+		DisableOSVNetwork:       true,
+		OfflineBundlePath:       bundlePath,
+		OfflineBundlePubKeyPath: keyPath,
+	}, true)
+	srv.env.setupAdmin()
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+
+	// Mutating the key file on disk must not replace the startup-pinned keyring.
+	if err := os.WriteFile(keyPath, pubBPEM, 0o600); err != nil {
+		t.Fatalf("overwrite key file with B: %v", err)
+	}
+	writeSignedOfflineBundle(t, privB, bundlePath, []byte(`{"advisories":[],"kev_cves":["CVE-2026-8002"]}`))
+	if _, err := srv.srv.ReevaluateWorkspace(context.Background(), models.DefaultWorkspaceID); err == nil {
+		t.Fatalf("expected refresh signed by unpinned key B to fail")
+	}
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusDegraded {
+		t.Fatalf("AdvisoryHealth after unpinned key reload = %+v, want degraded", adv)
 	}
 }

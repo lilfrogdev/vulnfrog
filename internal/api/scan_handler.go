@@ -255,42 +255,73 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 
-	s.bundleMu.Lock()
-	bundleLoaded := s.bundleLoaded
-	bundleSHA := strings.TrimSpace(s.bundleSHA256)
-	requireSig := s.requireOfflineBundleSignature()
-	offlineBundle := offlineBundleLookup(s)
-	s.bundleMu.Unlock()
+	var (
+		bundleLoaded   bool
+		bundleVerified bool
+		bundleSHA      string
+		bundleExpired  bool
+		offlineBundle  *analyzer.OfflineBundle
+	)
+	for {
+		s.bundleMu.Lock()
+		bundleLoaded = s.bundleLoaded
+		bundleVerified = s.bundleVerified
+		bundleSHA = strings.TrimSpace(s.bundleSHA256)
+		bundleExpired, _ = s.bundleExpiredLocked(s.currentTime())
+		gen := s.bundleReloadGen
+		s.bundleMu.Unlock()
+		offlineBundle = offlineBundleLookup(s)
+		s.bundleMu.Lock()
+		stable := s.bundleReloadGen == gen
+		if stable && !bundleExpired && bundleLoaded && offlineBundle == nil {
+			bundleExpired, _ = s.bundleExpiredLocked(s.currentTime())
+		}
+		s.bundleMu.Unlock()
+		if stable {
+			break
+		}
+	}
 
+	opts := externalscan.EvaluateOptions{Live: liveInputs}
 	var isKEV func(string) bool
-	if offlineBundle != nil {
-		if bundleLoaded && requireSig {
+	switch {
+	case bundleExpired:
+		opts.OfflineBundle = nil
+		opts.BundleDigest = ""
+		opts.BundleVerified = false
+		opts.AdvisorySource = nil
+		opts.KEVUnavailableReason = "offline advisory bundle is expired; KEV coverage cannot be verified"
+		isKEV = nil
+	case offlineBundle != nil:
+		if bundleLoaded && bundleVerified && bundleSHA != "" {
 			bundle := offlineBundle
 			isKEV = func(cveID string) bool {
 				_, ok := bundle.LookupKEV(cveID)
 				return ok
 			}
+			opts.OfflineBundle = offlineBundle
+			opts.BundleDigest = bundleSHA
+			opts.BundleVerified = true
+			opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: "signed_bundle", Digest: bundleSHA}
 		} else {
-			bundleSHA = ""
+			opts.OfflineBundle = offlineBundle
+			opts.BundleDigest = ""
+			opts.BundleVerified = false
+			opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: "offline_bundle"}
+			opts.KEVUnavailableReason = "offline advisory bundle is not signature-verified; KEV coverage cannot be verified"
+			isKEV = nil
 		}
-	} else {
-		bundleSHA = ""
+	case s.airgapMode:
+		opts.OfflineBundle = nil
+		opts.BundleDigest = ""
+		opts.BundleVerified = false
+		opts.AdvisorySource = nil
+		opts.KEVUnavailableReason = "airgap mode has no verified offline advisory bundle; KEV coverage cannot be verified"
+		isKEV = nil
+	default:
 		isKEV = s.isKEV
 	}
-	opts := externalscan.EvaluateOptions{
-		Live:          liveInputs,
-		OfflineBundle: offlineBundle,
-		BundleDigest:  bundleSHA,
-		IsKEV:         isKEV,
-	}
-	if offlineBundle != nil {
-		kind := "offline_bundle"
-		if requireSig && bundleSHA != "" {
-			kind = "signed_bundle"
-		}
-		opts.BundleVerified = kind == "signed_bundle"
-		opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: kind, Digest: bundleSHA}
-	}
+	opts.IsKEV = isKEV
 
 	resp, err := externalscan.Evaluate(ctx, req, opts)
 	if err != nil {

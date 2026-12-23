@@ -106,13 +106,14 @@ type LiveHostInput struct {
 }
 
 type EvaluateOptions struct {
-	Live           []LiveHostInput
-	OfflineBundle  *analyzer.OfflineBundle
-	BundleVerified bool
-	AdvisorySource *AdvisorySourceInfo
-	BundleDigest   string
-	IsKEV          func(cveID string) bool
-	Timeout        time.Duration
+	Live                 []LiveHostInput
+	OfflineBundle        *analyzer.OfflineBundle
+	BundleVerified       bool
+	AdvisorySource       *AdvisorySourceInfo
+	BundleDigest         string
+	IsKEV                func(cveID string) bool
+	KEVUnavailableReason string
+	Timeout              time.Duration
 }
 
 type finding struct {

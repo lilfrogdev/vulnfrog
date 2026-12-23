@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2001,4 +2002,64 @@ func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
 		}
 		assertNoRequest(t, requests)
 	})
+}
+
+func TestDispatcherWithTLSMinVersion(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(plain.Close)
+
+	st := &fakeStore{}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, plain.URL)
+	st.wakeups = []models.AgentWakeup{w}
+	d := NewDispatcherWithTLS(st, nil, nil, tls.VersionTLS13)
+	d.now = func() time.Time { return fixedNow }
+
+	transport, ok := d.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", d.httpClient.Transport)
+	}
+	if transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", transport.TLSClientConfig)
+	}
+	if transport.Proxy != nil || transport.DialContext == nil {
+		t.Fatal("egress policy not preserved: expected nil proxy and pinned dialer")
+	}
+	if d.httpClient.CheckRedirect == nil {
+		t.Fatal("egress policy redirect check is missing")
+	}
+
+	events := d.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryRuntime, models.SeverityCritical)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != statusSent {
+		t.Fatalf("loopback plain HTTP events = %+v, want sent", events)
+	}
+
+	tls12 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+	}))
+	tls12.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	tls12.StartTLS()
+	t.Cleanup(tls12.Close)
+
+	st12 := &fakeStore{}
+	w12 := baseWakeup(models.WakeupTargetAgentWebhook, tls12.URL)
+	st12.wakeups = []models.AgentWakeup{w12}
+	d12 := NewDispatcherWithTLS(st12, nil, nil, tls.VersionTLS13)
+	d12.now = func() time.Time { return fixedNow }
+	events = d12.DispatchFindings(context.Background(), "ws_1", testHost(), []models.Finding{testFinding(models.CategoryRuntime, models.SeverityCritical)}, "")
+	if len(events) != 1 || events[0].Status != statusFailed {
+		t.Fatalf("TLS 1.2-only server events = %+v, want failed", events)
+	}
+	if !strings.Contains(events[0].Error, "protocol version") {
+		t.Fatalf("TLS 1.2-only error = %q, want protocol version mismatch", events[0].Error)
+	}
+
+	defaultDispatcher := NewDispatcher(&fakeStore{}, nil, nil)
+	transport, ok = defaultDispatcher.httpClient.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("default dispatcher transport = %+v, want TLS 1.2", transport)
+	}
 }

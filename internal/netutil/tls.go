@@ -4,7 +4,49 @@ package netutil
 import (
 	"crypto/fips140"
 	"crypto/tls"
+	"fmt"
+	"strings"
 )
+
+// DefaultTLSMinVersion is the default minimum TLS version for client and server configs.
+const DefaultTLSMinVersion = "1.2"
+
+// ParseTLSMinVersion maps an empty or supported version string to a TLS version constant.
+func ParseTLSMinVersion(raw string) (uint16, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "1.2":
+		return tls.VersionTLS12, nil
+	case "1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("invalid TLS min version %q: must be \"1.2\" or \"1.3\"", raw)
+	}
+}
+
+// NormalizeTLSMinVersion canonicalizes an empty or supported version string.
+func NormalizeTLSMinVersion(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch trimmed {
+	case "", "1.2":
+		return "1.2", nil
+	case "1.3":
+		return "1.3", nil
+	default:
+		return "", fmt.Errorf("invalid TLS min version %q: must be \"1.2\" or \"1.3\"", raw)
+	}
+}
+
+// ParseExplicitTLSMinVersion validates a version string that must be explicitly "1.2" or "1.3".
+func ParseExplicitTLSMinVersion(raw string) (string, uint16, error) {
+	switch strings.TrimSpace(raw) {
+	case "1.2":
+		return "1.2", tls.VersionTLS12, nil
+	case "1.3":
+		return "1.3", tls.VersionTLS13, nil
+	default:
+		return "", 0, fmt.Errorf("invalid TLS min version %q: must be \"1.2\" or \"1.3\"", raw)
+	}
+}
 
 // PreferredCurves returns the key-exchange groups in negotiation preference order.
 func PreferredCurves() []tls.CurveID {
@@ -32,16 +74,32 @@ func preferredCurves(fipsEnforced bool) []tls.CurveID {
 
 // ClientTLSConfig returns a fresh client TLS configuration with post-quantum hybrids preferred.
 func ClientTLSConfig() *tls.Config {
+	return ClientTLSConfigWithMinVersion(tls.VersionTLS12)
+}
+
+// ClientTLSConfigWithMinVersion returns a fresh client TLS config clamped to at least TLS 1.2.
+func ClientTLSConfigWithMinVersion(minVersion uint16) *tls.Config {
+	if minVersion < tls.VersionTLS12 {
+		minVersion = tls.VersionTLS12
+	}
 	return &tls.Config{
-		MinVersion:       tls.VersionTLS12,
+		MinVersion:       minVersion,
 		CurvePreferences: PreferredCurves(),
 	}
 }
 
 // ServerTLSConfig returns a fresh server TLS configuration with post-quantum hybrids preferred.
 func ServerTLSConfig() *tls.Config {
+	return ServerTLSConfigWithMinVersion(tls.VersionTLS12)
+}
+
+// ServerTLSConfigWithMinVersion returns a fresh server TLS config clamped to at least TLS 1.2.
+func ServerTLSConfigWithMinVersion(minVersion uint16) *tls.Config {
+	if minVersion < tls.VersionTLS12 {
+		minVersion = tls.VersionTLS12
+	}
 	return &tls.Config{
-		MinVersion:       tls.VersionTLS12,
+		MinVersion:       minVersion,
 		CurvePreferences: PreferredCurves(),
 	}
 }

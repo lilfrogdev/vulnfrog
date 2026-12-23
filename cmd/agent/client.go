@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,12 +43,16 @@ type Client struct {
 	HTTP      *http.Client
 }
 
-func NewClient(serverURL, token string, insecureSkipTLS bool) *Client {
+func NewClient(serverURL, token string, insecureSkipTLS bool, tlsMinVersion ...uint16) *Client {
 	transport := &http.Transport{}
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 	}
-	tlsCfg := netutil.ClientTLSConfig()
+	minVer := uint16(tls.VersionTLS12)
+	if len(tlsMinVersion) > 0 && tlsMinVersion[0] != 0 {
+		minVer = tlsMinVersion[0]
+	}
+	tlsCfg := netutil.ClientTLSConfigWithMinVersion(minVer)
 	if insecureSkipTLS {
 		tlsCfg.InsecureSkipVerify = true
 	}

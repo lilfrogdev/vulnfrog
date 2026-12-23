@@ -1,18 +1,30 @@
+//go:debug x509usefallbackroots=1
+
 package alerts
 
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +33,82 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
+
+var alertsTestServerCertificate tls.Certificate
+
+func TestMain(m *testing.M) {
+	cert, ca, err := newAlertsTestCertificate()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "generate alerts test certificate: %v\n", err)
+		os.Exit(1)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	x509.SetFallbackRoots(roots)
+	alertsTestServerCertificate = cert
+	os.Exit(m.Run())
+}
+
+func newAlertsTestCertificate() (tls.Certificate, *x509.Certificate, error) {
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "vulnfrog-alerts-test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, ca, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	return tls.Certificate{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}, ca, nil
+}
+
+func newAlertsTLSServer(t *testing.T, minVersion, maxVersion uint16) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   minVersion,
+		MaxVersion:   maxVersion,
+		Certificates: []tls.Certificate{alertsTestServerCertificate},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
 
 func (s *fakeStore) GetAlertChannel(_ context.Context, workspaceID, id string) (*models.AlertChannel, error) {
 	for _, v := range s.channels {
@@ -996,7 +1084,7 @@ func TestEmailNotifierHonorsCanceledContext(t *testing.T) {
 		"smtp_port": "1",
 		"from":      "from@example.com",
 		"to":        "to@example.com",
-	}, nil)
+	}, nil, tls.VersionTLS12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1102,7 @@ func TestEmailNotifierRejectsMetadataHost(t *testing.T) {
 		"smtp_host": "169.254.169.254",
 		"from":      "a@b.c",
 		"to":        "d@e.f",
-	}, nil)
+	}, nil, tls.VersionTLS12)
 	if err == nil || !strings.Contains(err.Error(), "not allowed") {
 		t.Fatalf("newEmailNotifier error = %v, want blocked SMTP metadata host error", err)
 	}
@@ -1026,7 +1114,7 @@ func TestNewEmailNotifierRejectsRawControlSMTPConfig(t *testing.T) {
 		{"smtp_host": "smtp.example.com", "smtp_port": "587\n", "from": "a@example.com", "to": "b@example.com"},
 		{"smtp_host": "smtp.example.com", "require_starttls": "true\r\n", "from": "a@example.com", "to": "b@example.com"},
 	} {
-		if _, err := newEmailNotifier(cfg, nil); err == nil {
+		if _, err := newEmailNotifier(cfg, nil, tls.VersionTLS12); err == nil {
 			t.Fatalf("newEmailNotifier(%v) = nil, want error", cfg)
 		}
 	}
@@ -1181,7 +1269,7 @@ func TestEmailNotifierRequireStartTLS(t *testing.T) {
 			"from":             "alerts@example.com",
 			"to":               "ops@example.com",
 			"require_starttls": "true",
-		}, nil)
+		}, nil, tls.VersionTLS12)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1218,7 +1306,7 @@ func TestEmailNotifierRequireStartTLS(t *testing.T) {
 			if tc.tls != "" {
 				cfg["require_starttls"] = tc.tls
 			}
-			n, err := newEmailNotifier(cfg, nil)
+			n, err := newEmailNotifier(cfg, nil, tls.VersionTLS12)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1388,4 +1476,206 @@ func TestDispatchFindingsScrubsOutboundSecrets(t *testing.T) {
 	if finding.Description != "process ran --password supersecret then Authorization: Bearer vf_tokenabc1234" {
 		t.Fatalf("source finding mutated: %q", finding.Description)
 	}
+}
+
+func TestRouterWithTLSMinVersionWebhook(t *testing.T) {
+	srv12, hits12 := newAlertsTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
+	r12 := NewRouterWithTLS(newFakeStore(webhookChannel("ch_tls12", srv12, "")), nil, tls.VersionTLS13)
+	if r12.tlsMinVersion != tls.VersionTLS13 {
+		t.Fatalf("tlsMinVersion = %#x, want %#x", r12.tlsMinVersion, tls.VersionTLS13)
+	}
+	events := r12.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "failed")
+	requireContains(t, events[0].Error, "protocol version")
+	requireEqual(t, hits12.Load(), 0)
+
+	srv13, hits13 := newAlertsTLSServer(t, tls.VersionTLS13, tls.VersionTLS13)
+	r13 := NewRouterWithTLS(newFakeStore(webhookChannel("ch_tls13", srv13, "")), nil, tls.VersionTLS13)
+	events = r13.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "sent")
+	requireEqual(t, hits13.Load(), 1)
+
+	metaCh := models.AlertChannel{
+		ID: "ch_meta", Name: "Metadata", Type: models.AlertChannelWebhook, Enabled: true,
+		Config: map[string]string{"url": "http://169.254.169.254/latest/meta-data/"},
+	}
+	rMeta := NewRouterWithTLS(newFakeStore(metaCh), nil, tls.VersionTLS13)
+	events = rMeta.DispatchFindings(context.Background(), models.DefaultWorkspaceID, testHost(), []models.Finding{testFinding(models.SeverityHigh)}, testPolicy(), "")
+	requireEqual(t, len(events), 1)
+	requireEqual(t, events[0].Status, "failed")
+	requireContains(t, events[0].Error, "not allowed")
+}
+
+type mockSMTPResult struct {
+	version uint16
+	err     error
+}
+
+func startMockSMTPServer(t *testing.T, serverTLS *tls.Config) (string, string, <-chan mockSMTPResult) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock smtp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	results := make(chan mockSMTPResult, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			results <- mockSMTPResult{err: err}
+			return
+		}
+		version, err := serveMockSMTP(conn, serverTLS)
+		results <- mockSMTPResult{version: version, err: err}
+	}()
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split mock smtp address: %v", err)
+	}
+	return host, port, results
+}
+
+func serveMockSMTP(conn net.Conn, serverTLS *tls.Config) (uint16, error) {
+	defer conn.Close()
+	reader := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	writeLine := func(line string) error {
+		if _, err := reader.WriteString(line + "\r\n"); err != nil {
+			return err
+		}
+		return reader.Flush()
+	}
+	if err := writeLine("220 localhost ESMTP"); err != nil {
+		return 0, err
+	}
+	var version uint16
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return version, err
+		}
+		upper := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+		switch {
+		case strings.HasPrefix(upper, "EHLO"):
+			if version == 0 {
+				if err := writeLine("250-localhost"); err != nil {
+					return version, err
+				}
+				if err := writeLine("250 STARTTLS"); err != nil {
+					return version, err
+				}
+			} else if err := writeLine("250 localhost"); err != nil {
+				return version, err
+			}
+		case strings.HasPrefix(upper, "HELO"):
+			if err := writeLine("250 localhost"); err != nil {
+				return version, err
+			}
+		case upper == "STARTTLS":
+			if err := writeLine("220 2.0.0 Ready to start TLS"); err != nil {
+				return version, err
+			}
+			tlsConn := tls.Server(conn, serverTLS.Clone())
+			if err := tlsConn.Handshake(); err != nil {
+				return version, err
+			}
+			version = tlsConn.ConnectionState().Version
+			conn = tlsConn
+			reader = bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+		case strings.HasPrefix(upper, "MAIL FROM:"):
+			if err := writeLine("250 2.1.0 OK"); err != nil {
+				return version, err
+			}
+		case strings.HasPrefix(upper, "RCPT TO:"):
+			if err := writeLine("250 2.1.5 OK"); err != nil {
+				return version, err
+			}
+		case upper == "DATA":
+			if err := writeLine("354 End data with <CR><LF>.<CR><LF>"); err != nil {
+				return version, err
+			}
+			for {
+				dataLine, err := reader.ReadString('\n')
+				if err != nil {
+					return version, err
+				}
+				if strings.TrimRight(dataLine, "\r\n") == "." {
+					break
+				}
+			}
+			if err := writeLine("250 2.0.0 OK"); err != nil {
+				return version, err
+			}
+		case upper == "QUIT":
+			_ = writeLine("221 2.0.0 Bye")
+			return version, nil
+		case upper == "RSET", upper == "NOOP":
+			if err := writeLine("250 OK"); err != nil {
+				return version, err
+			}
+		default:
+			if err := writeLine("500 Unknown command"); err != nil {
+				return version, err
+			}
+		}
+	}
+}
+
+func TestEmailNotifierTLSMinVersion(t *testing.T) {
+	payload := AlertPayload{
+		Title:    "TLS 1.3 SMTP check",
+		Severity: models.SeverityHigh,
+		SentAt:   time.Now().UTC(),
+	}
+	t.Run("rejects TLS 1.2 only", func(t *testing.T) {
+		host, port, _ := startMockSMTPServer(t, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{alertsTestServerCertificate},
+		})
+		n, err := newEmailNotifier(map[string]string{
+			"smtp_host":        host,
+			"smtp_port":        port,
+			"from":             "from@example.com",
+			"to":               "to@example.com",
+			"require_starttls": "true",
+		}, nil, tls.VersionTLS13)
+		if err != nil {
+			t.Fatalf("newEmailNotifier: %v", err)
+		}
+		err = n.Notify(context.Background(), payload)
+		if err == nil {
+			t.Fatal("expected TLS 1.2-only SMTP server to be rejected")
+		}
+		requireContains(t, err.Error(), "protocol version")
+	})
+
+	t.Run("accepts TLS 1.3", func(t *testing.T) {
+		host, port, results := startMockSMTPServer(t, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{alertsTestServerCertificate},
+		})
+		n, err := newEmailNotifier(map[string]string{
+			"smtp_host":        host,
+			"smtp_port":        port,
+			"from":             "from@example.com",
+			"to":               "to@example.com",
+			"require_starttls": "true",
+		}, nil, tls.VersionTLS13)
+		if err != nil {
+			t.Fatalf("newEmailNotifier: %v", err)
+		}
+		if err := n.Notify(context.Background(), payload); err != nil {
+			t.Fatalf("email Notify: %v", err)
+		}
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("mock SMTP server: %v", result.err)
+		}
+		if result.version != tls.VersionTLS13 {
+			t.Fatalf("negotiated TLS version %#x, want %#x", result.version, tls.VersionTLS13)
+		}
+	})
 }

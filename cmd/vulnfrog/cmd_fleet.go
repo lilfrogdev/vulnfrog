@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -179,18 +180,41 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 		workspace = saved.Workspace
 	}
 
+	resolved, err := resolveConfigWithTLS(url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	if _, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion); err != nil {
+		return a.errf("%v", err)
+	}
 	if key != "" {
 		if *readOnly || scopeExplicit {
 			fmt.Fprintln(a.stderr, "vulnfrog: warning: --scope/--read-only only applies to OAuth device login and is ignored when using --key")
 		}
-		return a.loginWithAPIKey(url, key, workspace, path, g)
+		return a.loginWithAPIKey(resolved.ServerURL, resolved.APIKey, resolved.Workspace, path, g)
 	}
-	return a.loginWithDeviceFlowScope(url, workspace, effectiveScope, path, g)
+	return a.loginWithDeviceFlowScope(resolved.ServerURL, resolved.Workspace, effectiveScope, path, g)
 }
 
 func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags) int {
+	existing, err := loadConfigFile(path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	savedTLSMinVersion := existing.TLSMinVersion
+	resolved, err := resolveConfigWithTLS(url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	url = resolved.ServerURL
+	key = resolved.APIKey
+	workspace = resolved.Workspace
 	ctx := context.Background()
-	c := newHubClient(url, key, a.httpClient)
+	c := newHubClient(url, key, a.httpClient, tlsMinVer)
 	health, err := c.Health(ctx)
 	if err != nil {
 		return a.errf("cannot reach server at %s: %v", url, err)
@@ -200,7 +224,11 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 		return a.errf("server reachable but API key was rejected: %v", err)
 	}
 
-	if err := saveConfigFile(path, CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace}); err != nil {
+	cfg := CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace, TLSMinVersion: savedTLSMinVersion}
+	if latest, loadErr := loadConfigFile(path); loadErr == nil {
+		cfg.TLSMinVersion = latest.TLSMinVersion
+	}
+	if err := saveConfigFile(path, cfg); err != nil {
 		return a.errf("cannot save config: %v", err)
 	}
 
@@ -240,8 +268,23 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 }
 
 func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g globalFlags) int {
+	existing, err := loadConfigFile(path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	savedTLSMinVersion := existing.TLSMinVersion
+	resolved, err := resolveConfigWithTLS(url, "", workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	url = resolved.ServerURL
+	workspace = resolved.Workspace
 	ctx := context.Background()
-	c := newHubClient(url, "", a.httpClient)
+	c := newHubClient(url, "", a.httpClient, tlsMinVer)
 	if _, err := c.Health(ctx); err != nil {
 		return a.errf("cannot reach server at %s: %v", url, err)
 	}
@@ -283,7 +326,7 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 			if strings.TrimSpace(tok.AccessToken) == "" {
 				return a.errf("authorization failed: server returned an empty access token")
 			}
-			return a.saveDeviceLogin(url, workspace, path, tok, g)
+			return a.saveDeviceLogin(ctx, c, url, workspace, path, savedTLSMinVersion, tok, g)
 		case "authorization_pending":
 			// keep polling
 		case "slow_down":
@@ -301,18 +344,19 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 	}
 }
 
-func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResponse, g globalFlags) int {
+func (a *cliApp) saveDeviceLogin(ctx context.Context, c *hubClient, url, workspace, path, tlsMinVersion string, tok OAuthTokenResponse, g globalFlags) int {
 	cfg := CLIConfig{
-		ServerURL:    url,
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		Workspace:    workspace,
+		ServerURL:     url,
+		AccessToken:   tok.AccessToken,
+		RefreshToken:  tok.RefreshToken,
+		Workspace:     workspace,
+		TLSMinVersion: tlsMinVersion,
 	}
 	if tok.ExpiresIn > 0 {
 		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)
 	}
 	if err := saveConfigFile(path, cfg); err != nil {
-		return a.errf("cannot save config: %v", err)
+		return a.errf("cannot save config: %v (%s)", err, revokeIssuedTokens(ctx, c, tok))
 	}
 
 	if g.JSON {
@@ -341,6 +385,36 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResp
 	}
 	a.printLoginNextSteps()
 	return 0
+}
+
+func revokeIssuedTokens(ctx context.Context, c *hubClient, tok OAuthTokenResponse) string {
+	if c == nil {
+		return "issued OAuth tokens were not revoked: no client"
+	}
+	revokeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	attempted := 0
+	var failures []string
+	revoke := func(label, token string) {
+		if strings.TrimSpace(token) == "" {
+			return
+		}
+		attempted++
+		if err := c.RevokeOAuthToken(revokeCtx, token); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", label, err))
+		}
+	}
+	revoke("refresh token", tok.RefreshToken)
+	if tok.AccessToken != tok.RefreshToken {
+		revoke("access token", tok.AccessToken)
+	}
+	if attempted == 0 {
+		return "issued OAuth tokens were not revoked: no tokens"
+	}
+	if len(failures) > 0 {
+		return "also failed to revoke issued OAuth tokens: " + strings.Join(failures, "; ")
+	}
+	return "revoked issued OAuth tokens"
 }
 
 type versionDriftHost struct {
@@ -476,7 +550,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	if e := overview.EvidenceConfidence; e != nil {
 		line := fmt.Sprintf("Evidence Confidence %s (%d/%d hosts observed, advisories %s)", e.Level, e.ObservedHosts, e.TotalHosts, e.AdvisoryStatus)
 		if len(e.Reasons) > 0 {
-			line += " — " + strings.Join(e.Reasons, "; ")
+			line += " - " + strings.Join(e.Reasons, "; ")
 		}
 		fmt.Fprintln(a.stdout, line)
 	}
@@ -487,7 +561,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
 	}
 	if len(drifted) > 0 {
-		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) — run 'vulnfrog-agent upgrade'\n",
+		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) - run 'vulnfrog-agent upgrade'\n",
 			len(drifted), len(overview.Hosts), normalizeVersion(health.Version), formatVersionDriftHosts(drifted, 3))
 	}
 	fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
@@ -541,7 +615,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 			if host == "" {
 				host = f.HostID
 			}
-			fmt.Fprintf(a.stdout, "  %d. %s  %s — %s\n", i+1, colorSev(f.Severity, color), host, f.Title)
+			fmt.Fprintf(a.stdout, "  %d. %s  %s - %s\n", i+1, colorSev(f.Severity, color), host, f.Title)
 		}
 	}
 	return 0

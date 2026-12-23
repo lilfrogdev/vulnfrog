@@ -40,7 +40,12 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_SESSION_SECRET",
 		"VULNFROG_OFFLINE_BUNDLE",
 		"VULNFROG_BUNDLE_PUBKEY",
+		"VULNFROG_OFFLINE_BUNDLE_MAX_AGE",
 		"VULNFROG_AIRGAP_MODE",
+		"VULNFROG_TLS_MIN_VERSION",
+		"VULNFROG_TLS_OUTBOUND_MIN_VERSION",
+		"VULNFROG_CLIENT_TLS_MIN_VERSION",
+		"VULNFROG_AGENT_TLS_MIN_VERSION",
 	} {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
@@ -1349,6 +1354,261 @@ func writeHubBundleFixture(t *testing.T, dir string, signed bool) (bundlePath, p
 	return bundlePath, pubPath, privPath
 }
 
+func writeHubSignedBundleAt(t *testing.T, dir, name, privPath string, signedAt time.Time) string {
+	t.Helper()
+	bundlePath := filepath.Join(dir, name)
+	if err := os.WriteFile(bundlePath, []byte(hubBundleTestJSON), 0o644); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	priv, err := analyzer.LoadBundlePrivateKey(privPath)
+	if err != nil {
+		t.Fatalf("LoadBundlePrivateKey: %v", err)
+	}
+	sigBytes, _, err := analyzer.SignOfflineBundleFile(bundlePath, priv, signedAt)
+	if err != nil {
+		t.Fatalf("SignOfflineBundleFile: %v", err)
+	}
+	if err := os.WriteFile(analyzer.DefaultBundleSignaturePath(bundlePath), append(sigBytes, '\n'), 0o644); err != nil {
+		t.Fatalf("write signature: %v", err)
+	}
+	return bundlePath
+}
+
+func TestServeTLSAndBundleFlags(t *testing.T) {
+	clearHubEnv(t)
+
+	t.Run("flag validation rejects malformed values", func(t *testing.T) {
+		cases := [][]string{
+			{"--tls-min-version", "1.1"},
+			{"--tls-min-version="},
+			{"--tls-outbound-min-version", "1.0"},
+			{"--tls-outbound-min-version="},
+			{"--bundle-max-age", "-1h"},
+			{"--bundle-max-age", "soon"},
+			{"--bundle-max-age="},
+		}
+		for _, args := range cases {
+			var out, errOut bytes.Buffer
+			code := runServerServe(args, &out, &errOut)
+			if code != 2 {
+				t.Fatalf("%v exit code = %d, want 2 (stderr: %s)", args, code, errOut.String())
+			}
+			if strings.TrimSpace(errOut.String()) == "" {
+				t.Fatalf("%v produced no error message", args)
+			}
+		}
+	})
+
+	t.Run("valid flags pass validation", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--tls-min-version", "1.3", "--tls-outbound-min-version", "1.3", "--bundle-max-age", "0"}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("valid flags with missing session secret exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "VULNFROG_SESSION_SECRET") {
+			t.Fatalf("stderr missing session secret failure: %s", errOut.String())
+		}
+	})
+
+	t.Run("precedence flag over env over YAML over default", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "server.yaml")
+		yamlBody := "server:\n  offline_bundle_max_age: \"1h\"\n  tls:\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n"
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		defaultCfg, err := config.LoadHubConfig("")
+		if err != nil {
+			t.Fatalf("LoadHubConfig default: %v", err)
+		}
+		if defaultCfg.TLS.MinVersion != "1.2" || defaultCfg.TLS.OutboundMinVersion != "1.2" || defaultCfg.OfflineBundleMaxAge != 0 {
+			t.Fatalf("defaults = %+v max_age %s", defaultCfg.TLS, defaultCfg.OfflineBundleMaxAge)
+		}
+
+		yamlCfg, err := config.LoadHubConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadHubConfig YAML: %v", err)
+		}
+		if yamlCfg.TLS.MinVersion != "1.3" || yamlCfg.TLS.OutboundMinVersion != "1.3" || yamlCfg.OfflineBundleMaxAge != time.Hour {
+			t.Fatalf("YAML config = %+v max_age %s", yamlCfg.TLS, yamlCfg.OfflineBundleMaxAge)
+		}
+
+		t.Setenv("VULNFROG_TLS_MIN_VERSION", "1.2")
+		t.Setenv("VULNFROG_TLS_OUTBOUND_MIN_VERSION", "1.2")
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "2h")
+		envCfg, err := config.LoadHubConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadHubConfig env: %v", err)
+		}
+		if envCfg.TLS.MinVersion != "1.2" || envCfg.TLS.OutboundMinVersion != "1.2" || envCfg.OfflineBundleMaxAge != 2*time.Hour {
+			t.Fatalf("env config = %+v max_age %s", envCfg.TLS, envCfg.OfflineBundleMaxAge)
+		}
+
+		set := map[string]bool{"tls-min-version": true, "tls-outbound-min-version": true, "bundle-max-age": true}
+		if err := applyServeTLSFlags(&envCfg, set, "1.3", "1.3", "30m"); err != nil {
+			t.Fatalf("applyServeTLSFlags: %v", err)
+		}
+		if envCfg.TLS.MinVersion != "1.3" || envCfg.TLS.OutboundMinVersion != "1.3" || envCfg.OfflineBundleMaxAge != 30*time.Minute {
+			t.Fatalf("flag config = %+v max_age %s", envCfg.TLS, envCfg.OfflineBundleMaxAge)
+		}
+
+		for _, args := range []struct {
+			name   string
+			set    map[string]bool
+			min    string
+			out    string
+			maxAge string
+		}{
+			{name: "empty inbound", set: map[string]bool{"tls-min-version": true}},
+			{name: "invalid inbound", set: map[string]bool{"tls-min-version": true}, min: "1.1"},
+			{name: "empty outbound", set: map[string]bool{"tls-outbound-min-version": true}},
+			{name: "invalid outbound", set: map[string]bool{"tls-outbound-min-version": true}, out: "1.0"},
+			{name: "negative max age", set: map[string]bool{"bundle-max-age": true}, maxAge: "-5m"},
+			{name: "invalid max age", set: map[string]bool{"bundle-max-age": true}, maxAge: "nope"},
+			{name: "empty max age", set: map[string]bool{"bundle-max-age": true}},
+		} {
+			cfg := config.DefaultHubConfig()
+			if err := applyServeTLSFlags(&cfg, args.set, args.min, args.out, args.maxAge); err == nil {
+				t.Fatalf("%s: applyServeTLSFlags accepted invalid flag", args.name)
+			}
+		}
+
+		zeroCfg := config.DefaultHubConfig()
+		if err := applyServeTLSFlags(&zeroCfg, map[string]bool{"bundle-max-age": true}, "", "", "0"); err != nil || zeroCfg.OfflineBundleMaxAge != 0 {
+			t.Fatalf("bundle-max-age 0 = %s, err %v", zeroCfg.OfflineBundleMaxAge, err)
+		}
+	})
+}
+
+func TestLoadStartupOfflineBundleMaxAgeAndKeyring(t *testing.T) {
+	clearHubEnv(t)
+
+	t.Run("expired bundle rejected at startup", func(t *testing.T) {
+		dir := t.TempDir()
+		_, pubPath, privPath := writeHubBundleFixture(t, dir, false)
+		bundlePath := writeHubSignedBundleAt(t, dir, "expired.json", privPath, time.Now().UTC().Add(-2*time.Hour))
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: pubPath, OfflineBundleMaxAge: time.Hour}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil || !strings.Contains(err.Error(), "expired") {
+			t.Fatalf("loadStartupOfflineBundle expired err = %v, want expired error", err)
+		}
+	})
+
+	t.Run("positive max age without pubkey rejected at startup", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath, _, _ := writeHubBundleFixture(t, dir, true)
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath, OfflineBundleMaxAge: time.Hour}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil || !strings.Contains(err.Error(), "requires a pinned P-256 public key") {
+			t.Fatalf("loadStartupOfflineBundle err = %v, want pinned key requirement", err)
+		}
+	})
+
+	t.Run("positive max age without keyring rejected at startup", func(t *testing.T) {
+		dir := t.TempDir()
+		_, pubPath, _ := writeHubBundleFixture(t, dir, false)
+		cfg := config.HubConfig{OfflineBundleMaxAge: time.Hour, OfflineBundlePubKeyPath: pubPath}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil || !strings.Contains(err.Error(), "requires an offline bundle") {
+			t.Fatalf("loadStartupOfflineBundle err = %v, want offline bundle requirement", err)
+		}
+		cfg = config.HubConfig{OfflineBundleMaxAge: time.Hour}
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil || !strings.Contains(err.Error(), "requires a pinned P-256 public key") {
+			t.Fatalf("loadStartupOfflineBundle err = %v, want pinned key requirement", err)
+		}
+	})
+
+	t.Run("positive max age startup fails before database creation", func(t *testing.T) {
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "hub-nobundle.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--db", dbPath, "--bundle-max-age", "1h"}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "offline_bundle_max_age requires") {
+			t.Fatalf("stderr missing offline_bundle_max_age requirement:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+
+	t.Run("multi-key keyring verifies bundle signed by second key", func(t *testing.T) {
+		dir := t.TempDir()
+		_, pubAPEM, _, err := analyzer.GenerateBundleKeyPair()
+		if err != nil {
+			t.Fatalf("generate key A: %v", err)
+		}
+		privBPEM, pubBPEM, keyIDB, err := analyzer.GenerateBundleKeyPair()
+		if err != nil {
+			t.Fatalf("generate key B: %v", err)
+		}
+		privBPath := filepath.Join(dir, "key-b.pem")
+		if err := os.WriteFile(privBPath, privBPEM, 0o600); err != nil {
+			t.Fatalf("write key B: %v", err)
+		}
+		keyringPath := filepath.Join(dir, "keyring.pem")
+		keyringPEM := append(append([]byte{}, pubAPEM...), pubBPEM...)
+		if err := os.WriteFile(keyringPath, keyringPEM, 0o644); err != nil {
+			t.Fatalf("write keyring: %v", err)
+		}
+		bundlePath := writeHubSignedBundleAt(t, dir, "bundle.json", privBPath, time.Now().UTC())
+		cfg := config.HubConfig{OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: keyringPath, OfflineBundleMaxAge: time.Hour}
+		var stderr bytes.Buffer
+		verified, keyring, err := loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil {
+			t.Fatalf("loadStartupOfflineBundle: %v", err)
+		}
+		if verified == nil || !verified.Verified || verified.Bundle == nil {
+			t.Fatalf("unexpected verified bundle: %+v", verified)
+		}
+		if keyring == nil || keyring.Len() != 2 {
+			t.Fatalf("keyring = %+v, want 2 keys", keyring)
+		}
+		if verified.KeyID != keyIDB {
+			t.Fatalf("verified key_id = %q, want %q", verified.KeyID, keyIDB)
+		}
+		if verified.ExpiresAt.IsZero() {
+			t.Fatal("expected non-zero expires_at with max age")
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+	})
+
+	t.Run("negative max age rejected", func(t *testing.T) {
+		cfg := config.HubConfig{OfflineBundleMaxAge: -time.Hour}
+		var stderr bytes.Buffer
+		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil {
+			t.Fatal("loadStartupOfflineBundle accepted negative max age")
+		}
+		var startupErr bytes.Buffer
+		if err := validateServeStartup(&cfg, &startupErr); err == nil {
+			t.Fatal("validateServeStartup accepted negative offline_bundle_max_age")
+		}
+	})
+
+	t.Run("startup fails closed before database creation", func(t *testing.T) {
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+		dir := t.TempDir()
+		bundlePath, _, _ := writeHubBundleFixture(t, dir, true)
+		dbPath := filepath.Join(dir, "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--db", dbPath, "--offline-bundle", bundlePath, "--bundle-max-age", "1h"}, &out, &errOut)
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "requires a pinned P-256 public key") {
+			t.Fatalf("stderr missing pinned key error:\n%s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("failed startup created database (stat err %v)", err)
+		}
+	})
+}
+
 func TestLoadStartupOfflineBundle(t *testing.T) {
 	t.Run("air-gap signed bundle with pinned key succeeds", func(t *testing.T) {
 		clearHubEnv(t)
@@ -1356,15 +1616,15 @@ func TestLoadStartupOfflineBundle(t *testing.T) {
 		bundlePath, pubPath, _ := writeHubBundleFixture(t, dir, true)
 		cfg := config.HubConfig{AirgapMode: true, OfflineBundlePath: bundlePath, OfflineBundlePubKeyPath: pubPath}
 		var stderr bytes.Buffer
-		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		verified, keyring, err := loadStartupOfflineBundle(&cfg, &stderr)
 		if err != nil {
 			t.Fatalf("loadStartupOfflineBundle: %v", err)
 		}
 		if verified == nil || !verified.Verified || verified.Bundle == nil || verified.Manifest == nil {
 			t.Fatalf("unexpected verified bundle: %+v", verified)
 		}
-		if pub == nil {
-			t.Fatal("expected loaded public key")
+		if keyring == nil || keyring.Len() != 1 {
+			t.Fatalf("expected loaded public keyring, got %+v", keyring)
 		}
 		if stderr.Len() != 0 {
 			t.Fatalf("unexpected stderr: %s", stderr.String())
@@ -1377,18 +1637,18 @@ func TestLoadStartupOfflineBundle(t *testing.T) {
 		_, pubPath, _ := writeHubBundleFixture(t, dir, false)
 		cfg := config.HubConfig{AirgapMode: true, OfflineBundlePubKeyPath: pubPath}
 		var stderr bytes.Buffer
-		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		verified, keyring, err := loadStartupOfflineBundle(&cfg, &stderr)
 		if err != nil {
 			t.Fatalf("loadStartupOfflineBundle: %v", err)
 		}
-		if verified != nil || pub == nil {
-			t.Fatalf("got verified=%v pub=%v, want nil verified and non-nil pub", verified, pub)
+		if verified != nil || keyring == nil {
+			t.Fatalf("got verified=%v keyring=%v, want nil verified and non-nil keyring", verified, keyring)
 		}
 		// Without a pinned key, bundle-free air-gap is still valid.
 		cfg = config.HubConfig{AirgapMode: true}
-		verified, pub, err = loadStartupOfflineBundle(&cfg, &stderr)
-		if err != nil || verified != nil || pub != nil {
-			t.Fatalf("bundle-free air-gap without key = (%v, %v, %v), want (nil, nil, nil)", verified, pub, err)
+		verified, keyring, err = loadStartupOfflineBundle(&cfg, &stderr)
+		if err != nil || verified != nil || keyring != nil {
+			t.Fatalf("bundle-free air-gap without key = (%v, %v, %v), want (nil, nil, nil)", verified, keyring, err)
 		}
 	})
 
@@ -1398,15 +1658,15 @@ func TestLoadStartupOfflineBundle(t *testing.T) {
 		bundlePath, _, _ := writeHubBundleFixture(t, dir, false)
 		cfg := config.HubConfig{OfflineBundlePath: bundlePath}
 		var stderr bytes.Buffer
-		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		verified, keyring, err := loadStartupOfflineBundle(&cfg, &stderr)
 		if err != nil {
 			t.Fatalf("loadStartupOfflineBundle: %v", err)
 		}
 		if verified == nil || verified.Verified || verified.Bundle == nil {
 			t.Fatalf("unexpected verified bundle: %+v", verified)
 		}
-		if pub != nil {
-			t.Fatal("expected nil public key without flag")
+		if keyring != nil {
+			t.Fatal("expected nil keyring without flag")
 		}
 		if !strings.Contains(stderr.String(), "without signature verification") || !strings.Contains(stderr.String(), fmt.Sprintf("%q", bundlePath)) {
 			t.Fatalf("stderr missing unsigned warning:\n%s", stderr.String())
@@ -1585,12 +1845,12 @@ func TestServeFailClosedBeforeDatabaseCreation(t *testing.T) {
 		cfg.OfflineBundlePubKeyPath = pubPath
 		cfg.AirgapMode = true
 		var stderr bytes.Buffer
-		verified, pub, err := loadStartupOfflineBundle(&cfg, &stderr)
+		verified, keyring, err := loadStartupOfflineBundle(&cfg, &stderr)
 		if err != nil {
 			t.Fatalf("loadStartupOfflineBundle failed with valid CLI override: %v", err)
 		}
-		if verified == nil || pub == nil {
-			t.Fatalf("expected verified bundle and pubkey, got verified=%v pub=%v", verified != nil, pub != nil)
+		if verified == nil || keyring == nil {
+			t.Fatalf("expected verified bundle and keyring, got verified=%v keyring=%v", verified != nil, keyring != nil)
 		}
 	})
 }

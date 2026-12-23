@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -101,6 +102,14 @@ func (a *cliApp) cmdUpgrade(args []string, g globalFlags) int {
 	if *verify && strings.TrimSpace(*explicitSHA) != "" {
 		return a.usagef("upgrade: --verify-signature cannot be combined with --sha256")
 	}
+	cfg, err := a.resolve(g)
+	if err != nil {
+		return a.errf("upgrade: %v", err)
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return a.errf("upgrade: %v", err)
+	}
 	signatureVerified := false
 	if !supportedUpgradePlatform(cliUpgradeGOOS, cliUpgradeGOARCH) {
 		fmt.Fprintf(a.stderr, "upgrade: unsupported platform %s/%s\n", cliUpgradeGOOS, cliUpgradeGOARCH)
@@ -144,7 +153,7 @@ func (a *cliApp) cmdUpgrade(args []string, g globalFlags) int {
 	}
 	ctx := context.Background()
 	allowPlainHTTP := expected != ""
-	client := upgradeHTTPClient(*insecure, allowPlainHTTP)
+	client := upgradeHTTPClient(*insecure, allowPlainHTTP, tlsMinVer)
 
 	if err := validateUpgradeURL(assetURL, allowPlainHTTP); err != nil {
 		fmt.Fprintf(a.stderr, "upgrade: %v\n", err)
@@ -318,8 +327,12 @@ func supportedUpgradePlatform(goos, goarch string) bool {
 	return goarch == "amd64" || goarch == "arm64"
 }
 
-func upgradeHTTPClient(insecure, allowPlainHTTP bool) *http.Client {
-	tlsConfig := netutil.ClientTLSConfig()
+func upgradeHTTPClient(insecure, allowPlainHTTP bool, tlsMinVersion ...uint16) *http.Client {
+	minVer := uint16(tls.VersionTLS12)
+	if len(tlsMinVersion) > 0 {
+		minVer = tlsMinVersion[0]
+	}
+	tlsConfig := netutil.ClientTLSConfigWithMinVersion(minVer)
 	if insecure {
 		tlsConfig.InsecureSkipVerify = true
 	}

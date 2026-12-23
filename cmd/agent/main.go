@@ -27,6 +27,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -102,6 +103,7 @@ func cmdPair(args []string) int {
 	nonBlocking := fs.Bool("non-blocking", false, "start pairing and exit; `vulnfrog-agent run` completes approval in the background")
 	background := fs.Bool("background", false, "alias for --non-blocking")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
+	tlsMinVersion := fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	workspace := fs.String("workspace", "", "target workspace ID (default: VULNFROG_WORKSPACE)")
 	var tags tagFlags
 	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
@@ -120,6 +122,15 @@ func cmdPair(args []string) int {
 		return 2
 	}
 	set := setFlags(fs)
+	tlsMinOverride := ""
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*tlsMinVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pair: %v\n", err)
+			return 2
+		}
+		tlsMinOverride = normalized
+	}
 	var workspaceID string
 	if set["workspace"] {
 		workspaceID = strings.TrimSpace(*workspace)
@@ -150,8 +161,16 @@ func cmdPair(args []string) int {
 	if set["insecure-skip-tls"] {
 		cfg.InsecureSkipTLS = *insecureSkipTLS
 	}
+	if tlsMinOverride != "" {
+		cfg.TLSMinVersion = tlsMinOverride
+	}
 	mergeTagFlags(&cfg, &tags)
 	cfg.Tags, err = validatedTags(cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pair: %v\n", err)
+		return 2
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pair: %v\n", err)
 		return 2
@@ -167,7 +186,7 @@ func cmdPair(args []string) int {
 		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
 		return 1
 	}
-	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS, tlsMinVer)
 	start, err := client.PairStart(ctx, pairStartRequest(host, cfg.Tags, workspaceID))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pair start: %v\n", err)
@@ -326,6 +345,7 @@ func cmdEnroll(args []string) int {
 	enrollStdin := fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
 	stateFile := fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	insecureSkipTLS := fs.Bool("insecure-skip-tls", false, "skip TLS certificate verification")
+	tlsMinVersion := fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	var tags tagFlags
 	fs.Var(&tags, "tag", "host tag k=v or k (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -334,17 +354,29 @@ func cmdEnroll(args []string) int {
 		}
 		return 2
 	}
+	set := setFlags(fs)
+	tlsMinOverride := ""
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*tlsMinVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+			return 2
+		}
+		tlsMinOverride = normalized
+	}
 
 	cfg, err := config.LoadAgentConfig(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
+	if tlsMinOverride != "" {
+		cfg.TLSMinVersion = tlsMinOverride
+	}
 	if cfg.NodePosture {
 		fmt.Fprintln(os.Stderr, "enroll: node-posture requires a provisioned agent token; enrollment is disabled in node-posture mode")
 		return 2
 	}
-	set := setFlags(fs)
 	if set["server"] {
 		cfg.ServerURL = *server
 	}
@@ -373,6 +405,11 @@ func cmdEnroll(args []string) int {
 		fmt.Fprintln(os.Stderr, "enroll requires an enrollment token (--enroll, --enroll-stdin, or VULNFROG_ENROLL_TOKEN)")
 		return 1
 	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+		return 2
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -382,7 +419,7 @@ func cmdEnroll(args []string) int {
 		fmt.Fprintf(os.Stderr, "collect host metadata: %v\n", err)
 		return 1
 	}
-	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS, tlsMinVer)
 	resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
@@ -403,24 +440,25 @@ func cmdEnroll(args []string) int {
 }
 
 type scanFlagValues struct {
-	configPath   *string
-	jsonOut      *bool
-	submit       *bool
-	server       *string
-	token        *string
-	enroll       *string
-	enrollStdin  *bool
-	dockerSocket *string
-	podmanSocket *string
-	nodePosture  *bool
-	nodeName     *string
-	hostRoot     *string
-	stateFile    *string
-	enableEBPF   *bool
-	retainArgs   *bool
-	fimPaths     stringList
-	canaryPaths  stringList
-	tags         tagFlags
+	configPath    *string
+	jsonOut       *bool
+	submit        *bool
+	server        *string
+	token         *string
+	enroll        *string
+	enrollStdin   *bool
+	dockerSocket  *string
+	podmanSocket  *string
+	nodePosture   *bool
+	nodeName      *string
+	hostRoot      *string
+	stateFile     *string
+	tlsMinVersion *string
+	enableEBPF    *bool
+	retainArgs    *bool
+	fimPaths      stringList
+	canaryPaths   stringList
+	tags          tagFlags
 }
 
 func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
@@ -440,6 +478,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.nodeName = fs.String("node-name", "", "node name for node-posture evidence")
 	sv.hostRoot = fs.String("host-root", "", "host root filesystem for node-posture evidence")
 	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	sv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
@@ -458,11 +497,23 @@ func cmdScan(args []string) int {
 		return 2
 	}
 	set := setFlags(fs)
+	tlsMinOverride := ""
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*sv.tlsMinVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "scan: %v\n", err)
+			return 2
+		}
+		tlsMinOverride = normalized
+	}
 
 	cfg, err := config.LoadAgentConfig(*sv.configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
+	}
+	if tlsMinOverride != "" {
+		cfg.TLSMinVersion = tlsMinOverride
 	}
 	overlayFlags(set, &cfg, *sv.server, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
 	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
@@ -544,7 +595,12 @@ func cmdScan(args []string) int {
 		return 0
 	}
 
-	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "scan: %v\n", err)
+		return 2
+	}
+	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS, tlsMinVer)
 	if client.Token == "" {
 		if cfg.NodePosture {
 			fmt.Fprintln(os.Stderr, "submit requires a provisioned agent token in node-posture mode")
@@ -595,13 +651,25 @@ func cmdRun(args []string) int {
 		}
 		return 2
 	}
+	set := setFlags(fs)
+	tlsMinOverride := ""
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*rv.tlsMinVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "run: %v\n", err)
+			return 2
+		}
+		tlsMinOverride = normalized
+	}
 
 	cfg, err := config.LoadAgentConfig(*rv.configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	set := setFlags(fs)
+	if tlsMinOverride != "" {
+		cfg.TLSMinVersion = tlsMinOverride
+	}
 	rv.apply(fs, &cfg)
 	if cfg.NodePosture {
 		if err := finalizeNodePostureConfig(&cfg, set["host-root"]); err != nil {
@@ -650,6 +718,7 @@ type runFlagValues struct {
 	enroll            *string
 	enrollStdin       *bool
 	stateFile         *string
+	tlsMinVersion     *string
 	interval          *time.Duration
 	inventoryInterval *time.Duration
 	heartbeat         *time.Duration
@@ -681,6 +750,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.enroll = fs.String("enroll", "", "enrollment token")
 	rv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
 	rv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
+	rv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	rv.interval = fs.Duration("interval", 5*time.Minute, "scan interval")
 	rv.inventoryInterval = fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
 	rv.heartbeat = fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
@@ -714,6 +784,11 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 	if set["enroll"] {
 		cfg.EnrollmentToken = *rv.enroll
+	}
+	if set["tls-min-version"] {
+		if normalized, _, err := netutil.ParseExplicitTLSMinVersion(*rv.tlsMinVersion); err == nil {
+			cfg.TLSMinVersion = normalized
+		}
 	}
 	if set["interval"] {
 		cfg.Interval = *rv.interval
@@ -846,7 +921,12 @@ func validateNodePostureHostRoot(root string) error {
 }
 
 func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-chan os.Signal) int {
-	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		log.Printf("tls min version: %v", err)
+		return 1
+	}
+	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS, tlsMinVer)
 	sensor := ebpf.NewSensor(ebpfSensorOptions(cfg.EBPFEnabled, cfg))
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
@@ -1181,7 +1261,11 @@ func resolveAgentTokenInternal(ctx context.Context, cfg *config.AgentConfig, sta
 	if err != nil {
 		return fmt.Errorf("collect host metadata: %w", err)
 	}
-	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return fmt.Errorf("tls min version: %w", err)
+	}
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS, tlsMinVer)
 	var enrolled EnrollResponse
 	if err := withRetry(ctx, func() error {
 		resp, err := client.Enroll(ctx, enrollRequest(host, cfg.EnrollmentToken, cfg.Tags))
@@ -1220,7 +1304,11 @@ func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateF
 	if len(cfg.Tags) == 0 && len(pending.Tags) > 0 {
 		cfg.Tags = pending.Tags
 	}
-	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS)
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return fmt.Errorf("tls min version: %w", err)
+	}
+	client := NewClient(cfg.ServerURL, "", cfg.InsecureSkipTLS, tlsMinVer)
 	interval := pairInterval(pending.IntervalSeconds)
 	log.Printf("pairing pending: polling in the background for approval of code %s (expires %s)", pending.PairingCode, pending.ExpiresAt.Format(time.RFC3339))
 

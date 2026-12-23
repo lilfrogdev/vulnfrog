@@ -3186,3 +3186,206 @@ func TestResolveAgentTokenForRunNodePostureFailsClosed(t *testing.T) {
 		t.Fatalf("node-posture state token resolve = (%q, %v)", cfg2.AgentToken, err)
 	}
 }
+
+func newTLSVersionTestServer(t *testing.T, version uint16, handler http.Handler) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		handler.ServeHTTP(w, r)
+	}))
+	srv.TLS = &tls.Config{MinVersion: version, MaxVersion: version}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
+	defaultClient := NewClient("https://example.test", "token", false)
+	defaultTLS := defaultClient.HTTP.Transport.(*http.Transport).TLSClientConfig
+	if defaultTLS.InsecureSkipVerify {
+		t.Fatal("NewClient default InsecureSkipVerify = true, want false")
+	}
+	if defaultTLS.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("NewClient default MinVersion = %#x, want TLS 1.2", defaultTLS.MinVersion)
+	}
+	client13 := NewClient("https://example.test", "token", false, tls.VersionTLS13)
+	if got := client13.HTTP.Transport.(*http.Transport).TLSClientConfig.MinVersion; got != tls.VersionTLS13 {
+		t.Fatalf("NewClient TLS 1.3 MinVersion = %#x, want TLS 1.3", got)
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv12, hits12 := newTLSVersionTestServer(t, tls.VersionTLS12, handler)
+	defaultInsecure := NewClient(srv12.URL, "token", true)
+	if _, err := defaultInsecure.Heartbeat(context.Background(), HeartbeatRequest{}); err != nil {
+		t.Fatalf("default client failed against TLS 1.2 server: %v", err)
+	}
+	if got := atomic.LoadInt32(hits12); got != 1 {
+		t.Fatalf("default client hits = %d, want 1", got)
+	}
+	client13Insecure := NewClient(srv12.URL, "token", true, tls.VersionTLS13)
+	if _, err := client13Insecure.Heartbeat(context.Background(), HeartbeatRequest{}); err == nil {
+		t.Fatal("TLS 1.3 client connected to a TLS 1.2-only server")
+	}
+	if got := atomic.LoadInt32(hits12); got != 1 {
+		t.Fatalf("TLS 1.3 client reached TLS 1.2 server, hits = %d", got)
+	}
+
+	srv13, hits13 := newTLSVersionTestServer(t, tls.VersionTLS13, handler)
+	client13OK := NewClient(srv13.URL, "token", true, tls.VersionTLS13)
+	if _, err := client13OK.Heartbeat(context.Background(), HeartbeatRequest{}); err != nil {
+		t.Fatalf("TLS 1.3 client failed against TLS 1.3 server: %v", err)
+	}
+	if got := atomic.LoadInt32(hits13); got != 1 {
+		t.Fatalf("TLS 1.3 client hits = %d, want 1", got)
+	}
+}
+
+func TestAgentCLITLSMinVersionPrecedence(t *testing.T) {
+	type scenario struct {
+		name    string
+		flag    string
+		env     string
+		yaml    string
+		allowed bool
+	}
+	scenarios := []scenario{
+		{name: "default 1.2", allowed: true},
+		{name: "yaml 1.3", yaml: "1.3", allowed: false},
+		{name: "env 1.3 over yaml 1.2", env: "1.3", yaml: "1.2", allowed: false},
+		{name: "flag 1.2 over env 1.3 and yaml 1.3", flag: "1.2", env: "1.3", yaml: "1.3", allowed: true},
+		{name: "flag 1.3 over env 1.2 and yaml 1.2", flag: "1.3", env: "1.2", yaml: "1.2", allowed: false},
+	}
+	commands := []string{"pair", "enroll", "scan", "run"}
+
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+			if tc.env != "" {
+				t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", tc.env)
+			}
+			t.Setenv("VULNFROG_INSECURE_SKIP_TLS", "true")
+			t.Setenv("VULNFROG_SERVER_URL", "")
+			t.Setenv("VULNFROG_AGENT_TOKEN", "")
+			t.Setenv("VULNFROG_ENROLL_TOKEN", "")
+			t.Setenv("VULNFROG_ENROLLMENT_TOKEN", "")
+			t.Setenv("VULNFROG_NODE_POSTURE", "")
+			cfgPath := ""
+			if tc.yaml != "" {
+				cfgPath = filepath.Join(t.TempDir(), "agent.yaml")
+				if err := os.WriteFile(cfgPath, []byte("tls_min_version: \""+tc.yaml+"\"\n"), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			for _, cmd := range commands {
+				t.Run(cmd, func(t *testing.T) {
+					srv, hits := newTLSVersionTestServer(t, tls.VersionTLS12, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						switch cmd {
+						case "pair":
+							_ = json.NewEncoder(w).Encode(PairStartResponse{
+								PairingID:   "pair-1",
+								PairingCode: "PAIR-1234",
+								PollSecret:  "poll-secret",
+								ExpiresAt:   time.Now().Add(time.Minute),
+							})
+						case "enroll":
+							_ = json.NewEncoder(w).Encode(EnrollResponse{HostID: "host-1", AgentToken: "agent-token-1", WorkspaceID: "ws-1"})
+						case "scan":
+							_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap-1", HostID: "host-1"})
+						case "run":
+							w.WriteHeader(http.StatusBadRequest)
+							_, _ = w.Write([]byte("enroll rejected"))
+						}
+					}))
+					stateFile := filepath.Join(t.TempDir(), "agent.token")
+					args := []string{cmd}
+					switch cmd {
+					case "pair":
+						args = append(args, "--non-blocking", "--insecure-skip-tls", "--state-file", stateFile)
+					case "enroll":
+						args = append(args, "--insecure-skip-tls", "--enroll", "enroll-token", "--state-file", stateFile)
+					case "scan":
+						args = append(args, "--submit", "--token", "agent-token", "--state-file", stateFile, "--node-posture", "--node-name", "node-1", "--host-root", t.TempDir())
+					case "run":
+						args = append(args, "--enroll", "enroll-token", "--state-file", stateFile)
+					}
+					args = append(args, "--server", srv.URL)
+					if cfgPath != "" {
+						args = append(args, "--config", cfgPath)
+					}
+					if tc.flag != "" {
+						args = append(args, "--tls-min-version", tc.flag)
+					}
+					code, _, stderr := captureCLIOutput(t, func() int {
+						return runCLI(args)
+					})
+					gotHits := atomic.LoadInt32(hits)
+					if tc.allowed {
+						if gotHits != 1 {
+							t.Fatalf("%s did not reach server with min TLS 1.2: hits=%d code=%d stderr=%s", cmd, gotHits, code, stderr)
+						}
+						if cmd == "run" {
+							if code == 0 || !strings.Contains(stderr, "enroll rejected") {
+								t.Fatalf("run expected enroll rejection, code=%d stderr=%s", code, stderr)
+							}
+						} else if code != 0 {
+							t.Fatalf("%s exit = %d, stderr = %s", cmd, code, stderr)
+						}
+					} else {
+						if gotHits != 0 {
+							t.Fatalf("%s reached TLS 1.2 server despite TLS 1.3 minimum: hits=%d stderr=%s", cmd, gotHits, stderr)
+						}
+						if code == 0 {
+							t.Fatalf("%s unexpectedly succeeded against TLS 1.2 server with TLS 1.3 minimum", cmd)
+						}
+						if !strings.Contains(stderr, "tls:") && !strings.Contains(stderr, "protocol version") && !strings.Contains(stderr, "remote error") {
+							t.Fatalf("%s expected TLS negotiation failure, got code=%d stderr=%q", cmd, code, stderr)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestAgentCLIRejectsEmptyTLSMinVersionEnv(t *testing.T) {
+	for _, cmd := range []string{"pair", "enroll", "scan", "run"} {
+		t.Run(cmd, func(t *testing.T) {
+			t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "")
+			code, _, stderr := captureCLIOutput(t, func() int {
+				return runCLI([]string{cmd})
+			})
+			if code != 1 {
+				t.Fatalf("%s with empty VULNFROG_AGENT_TLS_MIN_VERSION exit = %d, want 1 (stderr: %s)", cmd, code, stderr)
+			}
+			if !strings.Contains(stderr, "VULNFROG_AGENT_TLS_MIN_VERSION") {
+				t.Fatalf("stderr = %q, want VULNFROG_AGENT_TLS_MIN_VERSION error", stderr)
+			}
+		})
+	}
+}
+
+func TestAgentCLIRejectsInvalidTLSMinVersionFlag(t *testing.T) {
+	for _, cmd := range []string{"pair", "enroll", "scan", "run"} {
+		for _, value := range []string{"", "1.1", "bogus"} {
+			t.Run(cmd+"/"+value, func(t *testing.T) {
+				unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+				t.Setenv("VULNFROG_ENROLL_TOKEN", "enroll-token")
+				t.Setenv("VULNFROG_INSECURE_SKIP_TLS", "")
+				code, _, stderr := captureCLIOutput(t, func() int {
+					return runCLI([]string{cmd, "--tls-min-version", value})
+				})
+				if code != 2 {
+					t.Fatalf("%s --tls-min-version %q exit = %d, want 2 (stderr: %s)", cmd, value, code, stderr)
+				}
+				if !strings.Contains(stderr, "invalid TLS min version") {
+					t.Fatalf("stderr = %q, want invalid TLS min version", stderr)
+				}
+			})
+		}
+	}
+}

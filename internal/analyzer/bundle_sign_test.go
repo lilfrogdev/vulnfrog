@@ -18,7 +18,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1103,5 +1105,527 @@ func TestBundleSignaturePathAndKeyIDDeterministic(t *testing.T) {
 	}
 	if bytes.Equal(privPEM1, privPEM2) || keyID1 == keyID2 {
 		t.Fatalf("expected distinct generated keys")
+	}
+}
+
+func TestBundleKeyringDefensivePublicKeyCopies(t *testing.T) {
+	_, _, priv, pub, id := testKeyPair(t)
+	origX := new(big.Int).Set(pub.X)
+	origY := new(big.Int).Set(pub.Y)
+
+	kr, err := NewBundleKeyring(pub)
+	if err != nil {
+		t.Fatalf("NewBundleKeyring: %v", err)
+	}
+
+	// Mutating the caller-held public key after construction must not affect the keyring.
+	pub.X.SetInt64(1)
+	pub.Y.SetInt64(1)
+
+	raw := []byte(testBundleJSON)
+	envJSON, _, err := SignOfflineBundleBytes(raw, priv, time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envJSON, kr); err != nil {
+		t.Fatalf("verify after mutating input key: %v", err)
+	}
+
+	got, ok := kr.Lookup(id)
+	if !ok {
+		t.Fatalf("Lookup(%s) failed", id)
+	}
+	if got.X.Cmp(origX) != 0 || got.Y.Cmp(origY) != 0 {
+		t.Fatalf("Lookup returned mutated coordinates: X=%s Y=%s", got.X, got.Y)
+	}
+
+	// Mutating the key returned by Lookup must not affect the keyring.
+	got.X.SetInt64(2)
+	got.Y.SetInt64(2)
+	again, ok := kr.Lookup(id)
+	if !ok || again.X.Cmp(origX) != 0 || again.Y.Cmp(origY) != 0 {
+		t.Fatalf("Lookup returned shared mutable key: ok=%v key=%+v", ok, again)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			key, ok := kr.Lookup(id)
+			if !ok {
+				return
+			}
+			key.X.SetInt64(3)
+			key.Y.SetInt64(3)
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envJSON, kr); err != nil {
+				t.Errorf("concurrent verify: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envJSON, kr); err != nil {
+		t.Fatalf("verify after concurrent mutation: %v", err)
+	}
+}
+
+func TestBundleKeyringRotation(t *testing.T) {
+	_, _, privA, pubA, idA := testKeyPair(t)
+	_, _, privB, pubB, idB := testKeyPair(t)
+	_, _, privC, _, idC := testKeyPair(t)
+
+	kr, err := NewBundleKeyring(pubA, pubB)
+	if err != nil {
+		t.Fatalf("NewBundleKeyring: %v", err)
+	}
+	if kr.Len() != 2 {
+		t.Fatalf("Keyring Len = %d, want 2", kr.Len())
+	}
+	ids := kr.KeyIDs()
+	wantIDs := []string{idA, idB}
+	sort.Strings(wantIDs)
+	if len(ids) != 2 || ids[0] != wantIDs[0] || ids[1] != wantIDs[1] {
+		t.Fatalf("KeyIDs = %v, want %v", ids, wantIDs)
+	}
+	ids[0] = strings.Repeat("0", 64)
+	if got := kr.KeyIDs(); got[0] != wantIDs[0] {
+		t.Fatalf("KeyIDs did not return a defensive copy")
+	}
+	for _, tc := range []struct {
+		id  string
+		pub *ecdsa.PublicKey
+	}{
+		{idA, pubA},
+		{idB, pubB},
+	} {
+		got, ok := kr.Lookup(tc.id)
+		if !ok || !got.Equal(tc.pub) {
+			t.Fatalf("Lookup(%s) = %v, %v", tc.id, got, ok)
+		}
+	}
+	if _, ok := kr.Lookup(idC); ok {
+		t.Fatalf("unexpected lookup match for unknown key")
+	}
+	if _, ok := kr.Lookup(""); ok {
+		t.Fatalf("unexpected lookup match for empty key id")
+	}
+
+	var nilKR *BundleKeyring
+	if nilKR.Len() != 0 {
+		t.Fatalf("nil keyring Len = %d, want 0", nilKR.Len())
+	}
+	if len(nilKR.KeyIDs()) != 0 {
+		t.Fatalf("nil keyring KeyIDs = %v, want empty", nilKR.KeyIDs())
+	}
+	if _, ok := nilKR.Lookup(idA); ok {
+		t.Fatalf("nil keyring lookup succeeded")
+	}
+
+	if _, err := NewBundleKeyring(); err == nil {
+		t.Fatalf("expected empty keyring rejection")
+	}
+	if _, err := NewBundleKeyring(nil); err == nil {
+		t.Fatalf("expected nil key rejection")
+	}
+	if _, err := NewBundleKeyring(pubA, pubA); err == nil {
+		t.Fatalf("expected duplicate key rejection")
+	}
+	extraKeys := []*ecdsa.PublicKey{pubA, pubB}
+	for len(extraKeys) <= OfflineBundleMaxKeys {
+		_, _, _, pub, _ := testKeyPair(t)
+		extraKeys = append(extraKeys, pub)
+	}
+	if _, err := NewBundleKeyring(extraKeys...); err == nil {
+		t.Fatalf("expected oversized keyring rejection")
+	}
+	if krMax, err := NewBundleKeyring(extraKeys[:OfflineBundleMaxKeys]...); err != nil || krMax.Len() != OfflineBundleMaxKeys {
+		t.Fatalf("max-size keyring: len=%d err=%v", krMax.Len(), err)
+	}
+
+	raw := []byte(testBundleJSON)
+	signedAt := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	envA, _, err := SignOfflineBundleBytes(raw, privA, signedAt)
+	if err != nil {
+		t.Fatalf("sign A: %v", err)
+	}
+	envB, _, err := SignOfflineBundleBytes(raw, privB, signedAt)
+	if err != nil {
+		t.Fatalf("sign B: %v", err)
+	}
+	envC, _, err := SignOfflineBundleBytes(raw, privC, signedAt)
+	if err != nil {
+		t.Fatalf("sign C: %v", err)
+	}
+
+	mA, err := VerifyOfflineBundleBytesWithKeyring(raw, envA, kr)
+	if err != nil || mA == nil || mA.KeyID != idA {
+		t.Fatalf("verify A with keyring: manifest=%+v err=%v", mA, err)
+	}
+	mB, err := VerifyOfflineBundleBytesWithKeyring(raw, envB, kr)
+	if err != nil || mB == nil || mB.KeyID != idB {
+		t.Fatalf("verify B with keyring: manifest=%+v err=%v", mB, err)
+	}
+	if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envC, kr); err == nil {
+		t.Fatalf("expected unknown key C rejection")
+	} else if !strings.Contains(err.Error(), "bundle signature key_id does not match any configured public key") {
+		t.Fatalf("unexpected unknown key error: %v", err)
+	}
+	if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envA, nil); err == nil {
+		t.Fatalf("expected nil keyring rejection")
+	}
+	if _, err := VerifyOfflineBundleBytesWithKeyring(raw, envA, &BundleKeyring{}); err == nil {
+		t.Fatalf("expected empty keyring rejection")
+	}
+}
+
+func TestParseBundlePublicKeyringPEM(t *testing.T) {
+	pems := make([][]byte, 0, OfflineBundleMaxKeys+1)
+	pubs := make([]*ecdsa.PublicKey, 0, OfflineBundleMaxKeys+1)
+	ids := make([]string, 0, OfflineBundleMaxKeys+1)
+	for i := 0; i < OfflineBundleMaxKeys+1; i++ {
+		_, pubPEM, _, pub, id := testKeyPair(t)
+		pems = append(pems, pubPEM)
+		pubs = append(pubs, pub)
+		ids = append(ids, id)
+	}
+	join := func(parts ...[]byte) []byte {
+		return bytes.Join(parts, nil)
+	}
+
+	kr16, err := ParseBundlePublicKeyringPEM(join(pems[:OfflineBundleMaxKeys]...))
+	if err != nil {
+		t.Fatalf("parse 16-key keyring: %v", err)
+	}
+	if kr16.Len() != OfflineBundleMaxKeys {
+		t.Fatalf("16-key keyring Len = %d", kr16.Len())
+	}
+	for i := 0; i < OfflineBundleMaxKeys; i++ {
+		got, ok := kr16.Lookup(ids[i])
+		if !ok || !got.Equal(pubs[i]) {
+			t.Fatalf("16-key keyring lookup %d failed", i)
+		}
+	}
+
+	krSingle, err := ParseBundlePublicKeyringPEM(pems[0])
+	if err != nil || krSingle.Len() != 1 {
+		t.Fatalf("single-key keyring: len=%d err=%v", krSingle.Len(), err)
+	}
+
+	spki0, err := x509.MarshalPKIXPublicKey(pubs[0])
+	if err != nil {
+		t.Fatalf("marshal pub0: %v", err)
+	}
+	withHeader := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki0, Headers: map[string]string{"X-Test": "1"}})
+	nonCanonicalDER := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: append(append([]byte(nil), spki0...), 0x05, 0x00)})
+	invalidDER := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("not der")})
+	wrongType := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: spki0})
+	malformedPreceding := join([]byte("-----BEGIN PUBLIC KEY-----\nnotvalidbase64!!!\n-----END PUBLIC KEY-----\n"), pems[0])
+	strayBegin := join([]byte("-----BEGIN PUBLIC KEY-----\n"), pems[0])
+	badSecond := join(pems[0], wrongType)
+
+	cases := map[string][]byte{
+		"empty":                 nil,
+		"whitespace":            []byte(" \n\t"),
+		"oversized":             bytes.Repeat([]byte("A"), OfflineBundleKeyMaxBytes+1),
+		"too_many_keys":         join(pems...),
+		"duplicate_key":         join(pems[0], pems[0]),
+		"duplicate_after_other": join(pems[0], pems[1], pems[0]),
+		"pem_headers":           withHeader,
+		"leading_garbage":       join([]byte("garbage\n"), pems[0]),
+		"trailing_garbage":      join(pems[0], []byte("trailing\n")),
+		"interleaved_garbage":   join(pems[0], []byte("garbage\n"), pems[1]),
+		"malformed_preceding":   malformedPreceding,
+		"stray_begin":           strayBegin,
+		"non_canonical_der":     nonCanonicalDER,
+		"invalid_der":           invalidDER,
+		"non_public_key_block":  wrongType,
+		"second_bad_block":      badSecond,
+		"p384_key":              []byte(testP384PublicPEM),
+		"p224_key":              []byte(testP224PublicPEM),
+		"rsa_key":               []byte(testRSAPublicPEM),
+	}
+	for name, data := range cases {
+		if _, err := ParseBundlePublicKeyringPEM(data); err == nil {
+			t.Errorf("%s: expected keyring rejection", name)
+		}
+	}
+
+	if _, err := ParseBundlePublicKeyPEM(join(pems[0], pems[1])); err == nil {
+		t.Fatalf("expected single-key parser to reject 2-key PEM")
+	}
+	if _, err := ParseBundlePublicKeyPEM(pems[0]); err != nil {
+		t.Fatalf("single-key parser rejected valid PEM: %v", err)
+	}
+
+	dir := t.TempDir()
+	keyringPath := filepath.Join(dir, "keyring.pem")
+	writeFile(t, keyringPath, join(pems[0], pems[1]))
+	loaded, err := LoadBundlePublicKeyring(keyringPath)
+	if err != nil || loaded.Len() != 2 {
+		t.Fatalf("LoadBundlePublicKeyring: len=%d err=%v", loaded.Len(), err)
+	}
+	if _, ok := loaded.Lookup(ids[1]); !ok {
+		t.Fatalf("loaded keyring missing second key")
+	}
+	if _, err := LoadBundlePublicKeyring(filepath.Join(dir, "missing.pem")); err == nil {
+		t.Fatalf("expected missing keyring rejection")
+	}
+	badKeyringPath := filepath.Join(dir, "bad.pem")
+	writeFile(t, badKeyringPath, join(pems[0], []byte("junk")))
+	if _, err := LoadBundlePublicKeyring(badKeyringPath); err == nil {
+		t.Fatalf("expected invalid keyring file rejection")
+	}
+	oversizedPath := filepath.Join(dir, "big.pem")
+	writeFile(t, oversizedPath, bytes.Repeat([]byte("A"), OfflineBundleKeyMaxBytes+1))
+	if _, err := LoadBundlePublicKeyring(oversizedPath); err == nil {
+		t.Fatalf("expected oversized keyring file rejection")
+	}
+}
+
+func TestValidateBundleFreshnessClockBoundaries(t *testing.T) {
+	if OfflineBundleMaxKeys != 16 {
+		t.Fatalf("OfflineBundleMaxKeys = %d, want 16", OfflineBundleMaxKeys)
+	}
+	if BundleMaxFutureSkew != 5*time.Minute {
+		t.Fatalf("BundleMaxFutureSkew = %s, want 5m", BundleMaxFutureSkew)
+	}
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	maxAge := 10 * time.Minute
+	manifestAt := func(signedAt time.Time) *BundleManifest {
+		return &BundleManifest{
+			Version:      BundleSignatureVersion,
+			Alg:          BundleSignatureAlg,
+			KeyID:        strings.Repeat("a", 64),
+			SignedAt:     signedAt.UTC().Format(time.RFC3339),
+			BundleSHA256: strings.Repeat("b", 64),
+		}
+	}
+
+	atLower := now.Add(-maxAge)
+	signedAt, expiresAt, err := ValidateBundleFreshness(manifestAt(atLower), maxAge, now)
+	if err != nil {
+		t.Fatalf("exact lower boundary rejected: %v", err)
+	}
+	if !signedAt.Equal(atLower) || !expiresAt.Equal(now) {
+		t.Fatalf("lower boundary times: signed=%s expires=%s", signedAt, expiresAt)
+	}
+	expiredAt := now.Add(-maxAge - time.Second)
+	if _, _, err := ValidateBundleFreshness(manifestAt(expiredAt), maxAge, now); err == nil {
+		t.Fatalf("expected expired manifest rejection")
+	} else if !strings.Contains(err.Error(), "signed_at") || !strings.Contains(err.Error(), "max_age") || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("unexpected expired error: %v", err)
+	}
+
+	atUpper := now.Add(BundleMaxFutureSkew)
+	signedAt, expiresAt, err = ValidateBundleFreshness(manifestAt(atUpper), maxAge, now)
+	if err != nil {
+		t.Fatalf("exact upper boundary rejected: %v", err)
+	}
+	if !signedAt.Equal(atUpper) || !expiresAt.Equal(atUpper.Add(maxAge)) {
+		t.Fatalf("upper boundary times: signed=%s expires=%s", signedAt, expiresAt)
+	}
+	tooFuture := now.Add(BundleMaxFutureSkew + time.Second)
+	if _, _, err := ValidateBundleFreshness(manifestAt(tooFuture), maxAge, now); err == nil {
+		t.Fatalf("expected future-skewed manifest rejection")
+	} else if !strings.Contains(err.Error(), "signed_at") || !strings.Contains(err.Error(), "future") {
+		t.Fatalf("unexpected future-skew error: %v", err)
+	}
+
+	old := now.Add(-72 * time.Hour)
+	signedAt, expiresAt, err = ValidateBundleFreshness(manifestAt(old), 0, now)
+	if err != nil {
+		t.Fatalf("max_age=0 rejected old manifest: %v", err)
+	}
+	if !signedAt.Equal(old) || !expiresAt.IsZero() {
+		t.Fatalf("max_age=0 times: signed=%s expires=%s", signedAt, expiresAt)
+	}
+
+	if _, _, err := ValidateBundleFreshness(manifestAt(now), -time.Second, now); err == nil {
+		t.Fatalf("expected negative max_age rejection")
+	} else if !strings.Contains(err.Error(), "offline bundle max_age must not be negative") {
+		t.Fatalf("unexpected negative max_age error: %v", err)
+	}
+	if _, _, err := ValidateBundleFreshness(nil, maxAge, now); err == nil {
+		t.Fatalf("expected nil manifest rejection")
+	}
+	badManifest := manifestAt(now)
+	badManifest.SignedAt = "2026-12-22T12:00:00.000Z"
+	if _, _, err := ValidateBundleFreshness(badManifest, maxAge, now); err == nil {
+		t.Fatalf("expected noncanonical signed_at rejection")
+	}
+
+	recent := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	signedAt, expiresAt, err = ValidateBundleFreshness(manifestAt(recent), time.Hour, time.Time{})
+	if err != nil {
+		t.Fatalf("zero now rejected recent manifest: %v", err)
+	}
+	if !signedAt.Equal(recent) || !expiresAt.Equal(recent.Add(time.Hour)) {
+		t.Fatalf("zero now times: signed=%s expires=%s", signedAt, expiresAt)
+	}
+	zoneNow := now.In(time.FixedZone("X", 3600))
+	signedAt, expiresAt, err = ValidateBundleFreshness(manifestAt(now), maxAge, zoneNow)
+	if err != nil || signedAt.Location() != time.UTC || expiresAt.Location() != time.UTC {
+		t.Fatalf("zone now freshness: signed=%s expires=%s err=%v", signedAt, expiresAt, err)
+	}
+}
+
+func TestLoadOfflineBundleIfChangedFreshnessAndRotation(t *testing.T) {
+	_, pubPEMA, privA, pubA, idA := testKeyPair(t)
+	_, pubPEMB, privB, pubB, idB := testKeyPair(t)
+	_, _, privC, pubC, _ := testKeyPair(t)
+
+	krAB, err := NewBundleKeyring(pubA, pubB)
+	if err != nil {
+		t.Fatalf("NewBundleKeyring: %v", err)
+	}
+	dir := t.TempDir()
+	bundlePath := filepath.Join(dir, "bundle.json")
+	sigPath := DefaultBundleSignaturePath(bundlePath)
+	raw := []byte(testBundleJSON)
+	gotSHA := sha256Hex(raw)
+	writeFile(t, bundlePath, raw)
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	maxAge := 5 * time.Minute
+	clockNow := now
+	clock := func() time.Time { return clockNow }
+	opts := BundleLoadOptions{Keyring: krAB, MaxAge: maxAge, Now: clock}
+
+	missingPath := filepath.Join(dir, "missing.json")
+	if _, _, err := LoadOfflineBundleIfChanged(missingPath, "", BundleLoadOptions{MaxAge: -time.Second}); err == nil {
+		t.Fatalf("expected negative max_age rejection")
+	} else if !strings.Contains(err.Error(), "offline bundle max_age must not be negative") {
+		t.Fatalf("unexpected negative max_age error: %v", err)
+	}
+	if _, err := LoadOfflineBundleWithOptions(missingPath, BundleLoadOptions{MaxAge: time.Minute}); err == nil {
+		t.Fatalf("expected positive max_age without trust key rejection")
+	} else if !strings.Contains(err.Error(), "requires a configured P-256 public key") {
+		t.Fatalf("unexpected missing key error: %v", err)
+	}
+	if _, err := LoadOfflineBundleWithOptions(bundlePath, BundleLoadOptions{Keyring: &BundleKeyring{}}); err == nil {
+		t.Fatalf("expected empty keyring rejection")
+	} else if !strings.Contains(err.Error(), "keyring is empty") {
+		t.Fatalf("unexpected empty keyring error: %v", err)
+	}
+
+	expiredEnv, _, err := SignOfflineBundleBytes(raw, privA, now.Add(-10*time.Minute))
+	if err != nil {
+		t.Fatalf("sign expired: %v", err)
+	}
+	writeFile(t, sigPath, expiredEnv)
+	if _, err := LoadOfflineBundleWithOptions(bundlePath, opts); err == nil {
+		t.Fatalf("expected expired bundle rejection")
+	} else if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("unexpected expired bundle error: %v", err)
+	}
+	if _, _, err := LoadOfflineBundleIfChanged(bundlePath, gotSHA, opts); err == nil {
+		t.Fatalf("expected expired bundle rejection on unchanged sha")
+	} else if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("unexpected unchanged expired error: %v", err)
+	}
+
+	signedA := now.Add(-time.Minute)
+	envA, _, err := SignOfflineBundleBytes(raw, privA, signedA)
+	if err != nil {
+		t.Fatalf("sign A: %v", err)
+	}
+	writeFile(t, sigPath, envA)
+	verified, changed, err := LoadOfflineBundleIfChanged(bundlePath, "", opts)
+	if err != nil {
+		t.Fatalf("load signed by A: %v", err)
+	}
+	if !changed || verified.Bundle == nil || !verified.Verified || verified.Manifest == nil {
+		t.Fatalf("unexpected A result: changed=%v %+v", changed, verified)
+	}
+	if verified.KeyID != idA || !verified.SignedAt.Equal(signedA) || !verified.ExpiresAt.Equal(signedA.Add(maxAge)) {
+		t.Fatalf("unexpected A metadata: key=%s signed=%s expires=%s", verified.KeyID, verified.SignedAt, verified.ExpiresAt)
+	}
+	if verified.BundleSHA256 != gotSHA {
+		t.Fatalf("A bundle sha = %q", verified.BundleSHA256)
+	}
+
+	unchanged, changed, err := LoadOfflineBundleIfChanged(bundlePath, gotSHA, opts)
+	if err != nil {
+		t.Fatalf("unchanged A load: %v", err)
+	}
+	if changed || unchanged.Bundle != nil || !unchanged.Verified || unchanged.Manifest == nil {
+		t.Fatalf("unexpected unchanged A result: changed=%v %+v", changed, unchanged)
+	}
+	if unchanged.KeyID != idA || !unchanged.SignedAt.Equal(signedA) || !unchanged.ExpiresAt.Equal(signedA.Add(maxAge)) {
+		t.Fatalf("unexpected unchanged A metadata: %+v", unchanged)
+	}
+
+	signedB := now.Add(-30 * time.Second)
+	envB, _, err := SignOfflineBundleBytes(raw, privB, signedB)
+	if err != nil {
+		t.Fatalf("sign B: %v", err)
+	}
+	writeFile(t, sigPath, envB)
+	resigned, changed, err := LoadOfflineBundleIfChanged(bundlePath, gotSHA, opts)
+	if err != nil {
+		t.Fatalf("re-signed B load: %v", err)
+	}
+	if changed || resigned.Bundle != nil || !resigned.Verified || resigned.Manifest == nil {
+		t.Fatalf("unexpected re-signed result: changed=%v %+v", changed, resigned)
+	}
+	if resigned.KeyID != idB || resigned.Manifest.KeyID != idB {
+		t.Fatalf("re-signed key id = %q, manifest = %q, want %q", resigned.KeyID, resigned.Manifest.KeyID, idB)
+	}
+	if !resigned.SignedAt.Equal(signedB) || !resigned.ExpiresAt.Equal(signedB.Add(maxAge)) {
+		t.Fatalf("re-signed times: signed=%s expires=%s", resigned.SignedAt, resigned.ExpiresAt)
+	}
+	if resigned.BundleSHA256 != gotSHA {
+		t.Fatalf("re-signed bundle sha = %q", resigned.BundleSHA256)
+	}
+
+	keyringPath := filepath.Join(dir, "keyring.pem")
+	writeFile(t, keyringPath, bytes.Join([][]byte{pubPEMA, pubPEMB}, nil))
+	viaPath, err := LoadOfflineBundleWithOptions(bundlePath, BundleLoadOptions{PublicKeyPath: keyringPath, MaxAge: maxAge, Now: clock})
+	if err != nil {
+		t.Fatalf("load via keyring path: %v", err)
+	}
+	if !viaPath.Verified || viaPath.KeyID != idB || !viaPath.SignedAt.Equal(signedB) {
+		t.Fatalf("unexpected keyring path result: %+v", viaPath)
+	}
+
+	envC, _, err := SignOfflineBundleBytes(raw, privC, now)
+	if err != nil {
+		t.Fatalf("sign C: %v", err)
+	}
+	writeFile(t, sigPath, envC)
+	if _, _, err := LoadOfflineBundleIfChanged(bundlePath, gotSHA, opts); err == nil {
+		t.Fatalf("expected unknown key C rejection on unchanged sha")
+	} else if !strings.Contains(err.Error(), "bundle signature key_id does not match any configured public key") {
+		t.Fatalf("unexpected key C error: %v", err)
+	}
+
+	writeFile(t, sigPath, envB)
+	precedence, err := LoadOfflineBundleWithOptions(bundlePath, BundleLoadOptions{Keyring: krAB, PublicKey: pubC, MaxAge: maxAge, Now: clock})
+	if err != nil || !precedence.Verified || precedence.KeyID != idB {
+		t.Fatalf("keyring precedence failed: %+v err=%v", precedence, err)
+	}
+
+	envFuture, _, err := SignOfflineBundleBytes(raw, privA, now.Add(BundleMaxFutureSkew+time.Second))
+	if err != nil {
+		t.Fatalf("sign future: %v", err)
+	}
+	writeFile(t, sigPath, envFuture)
+	if _, err := LoadOfflineBundleWithOptions(bundlePath, opts); err == nil {
+		t.Fatalf("expected future-skewed bundle rejection")
+	} else if !strings.Contains(err.Error(), "too far in the future") {
+		t.Fatalf("unexpected future-skewed error: %v", err)
+	}
+
+	envAtSkew, _, err := SignOfflineBundleBytes(raw, privA, now.Add(BundleMaxFutureSkew))
+	if err != nil {
+		t.Fatalf("sign at skew boundary: %v", err)
+	}
+	writeFile(t, sigPath, envAtSkew)
+	if _, err := LoadOfflineBundleWithOptions(bundlePath, opts); err != nil {
+		t.Fatalf("exact future skew boundary rejected: %v", err)
 	}
 }

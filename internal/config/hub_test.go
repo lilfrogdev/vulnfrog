@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1047,12 +1048,23 @@ var tlsEnvVars = []string{
 	"VULNFROG_TLS_DIRECTORY_URL",
 	"VULNFROG_TLS_CERT_FILE",
 	"VULNFROG_TLS_KEY_FILE",
+	"VULNFROG_TLS_MIN_VERSION",
+	"VULNFROG_TLS_OUTBOUND_MIN_VERSION",
+	"VULNFROG_OFFLINE_BUNDLE_MAX_AGE",
 }
 
 func clearTLSEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range tlsEnvVars {
-		t.Setenv(key, "")
+		unsetEnv(t, key)
+	}
+}
+
+func unsetEnv(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1063,7 +1075,7 @@ func TestLoadHubConfigTLSDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := TLSConfig{Mode: "off", HTTPListenAddr: ":80"}
+	want := TLSConfig{Mode: "off", HTTPListenAddr: ":80", MinVersion: "1.2", OutboundMinVersion: "1.2"}
 	if !reflect.DeepEqual(cfg.TLS, want) {
 		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
 	}
@@ -1094,12 +1106,14 @@ server:
 		t.Errorf("AgentBinaryDir = %q", cfg.AgentBinaryDir)
 	}
 	want := TLSConfig{
-		Mode:           "acme",
-		Domains:        []string{"example.com", "api.example.com"},
-		Email:          "ops@example.com",
-		CacheDir:       "/var/lib/vulnfrog/acme",
-		HTTPListenAddr: ":8081",
-		DirectoryURL:   "https://acme.example.com/directory",
+		Mode:               "acme",
+		Domains:            []string{"example.com", "api.example.com"},
+		Email:              "ops@example.com",
+		CacheDir:           "/var/lib/vulnfrog/acme",
+		HTTPListenAddr:     ":8081",
+		DirectoryURL:       "https://acme.example.com/directory",
+		MinVersion:         "1.2",
+		OutboundMinVersion: "1.2",
 	}
 	if !reflect.DeepEqual(cfg.TLS, want) {
 		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
@@ -1143,12 +1157,14 @@ func TestLoadHubConfigTLSEnvOverrides(t *testing.T) {
 		t.Errorf("AgentBinaryDir = %q", cfg.AgentBinaryDir)
 	}
 	want := TLSConfig{
-		Mode:           "acme",
-		Domains:        []string{"one.com", "api.one.com"},
-		Email:          "env@example.com",
-		CacheDir:       "/env/acme",
-		HTTPListenAddr: ":8081",
-		DirectoryURL:   "http://localhost:14000/dir",
+		Mode:               "acme",
+		Domains:            []string{"one.com", "api.one.com"},
+		Email:              "env@example.com",
+		CacheDir:           "/env/acme",
+		HTTPListenAddr:     ":8081",
+		DirectoryURL:       "http://localhost:14000/dir",
+		MinVersion:         "1.2",
+		OutboundMinVersion: "1.2",
 	}
 	if !reflect.DeepEqual(cfg.TLS, want) {
 		t.Errorf("TLS = %+v, want %+v", cfg.TLS, want)
@@ -1225,6 +1241,286 @@ func TestValidateTLSConfigErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseOfflineBundleMaxAge(t *testing.T) {
+	cases := map[string]struct {
+		want    time.Duration
+		wantErr bool
+	}{
+		"zero":         {want: 0},
+		"zero_dur":     {want: 0},
+		"valid":        {want: 24 * time.Hour},
+		"trimmed":      {want: 48 * time.Hour},
+		"empty":        {wantErr: true},
+		"whitespace":   {wantErr: true},
+		"negative":     {wantErr: true},
+		"invalid":      {wantErr: true},
+		"missing_unit": {wantErr: true},
+		"days_unit":    {wantErr: true},
+	}
+	inputs := map[string]string{
+		"zero":         "0",
+		"zero_dur":     "0s",
+		"valid":        "24h",
+		"trimmed":      " 48h ",
+		"empty":        "",
+		"whitespace":   "   ",
+		"negative":     "-1h",
+		"invalid":      "soon",
+		"missing_unit": "10",
+		"days_unit":    "1d",
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := ParseOfflineBundleMaxAge(inputs[name])
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseOfflineBundleMaxAge(%q) = %s, want error", inputs[name], got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseOfflineBundleMaxAge(%q): %v", inputs[name], err)
+			}
+			if got != tc.want {
+				t.Fatalf("ParseOfflineBundleMaxAge(%q) = %s, want %s", inputs[name], got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigTLSMinVersionDefaults(t *testing.T) {
+	clearTLSEnv(t)
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.MinVersion != "1.2" || cfg.TLS.OutboundMinVersion != "1.2" {
+		t.Fatalf("TLS min versions = %q / %q, want 1.2 / 1.2", cfg.TLS.MinVersion, cfg.TLS.OutboundMinVersion)
+	}
+	if got, err := cfg.TLS.MinVersionUint16(); err != nil || got != tls.VersionTLS12 {
+		t.Errorf("MinVersionUint16() = %#x, %v; want %#x", got, err, tls.VersionTLS12)
+	}
+	if got, err := cfg.TLS.OutboundMinVersionUint16(); err != nil || got != tls.VersionTLS12 {
+		t.Errorf("OutboundMinVersionUint16() = %#x, %v; want %#x", got, err, tls.VersionTLS12)
+	}
+}
+
+func TestLoadHubConfigTLSMinVersionYAML(t *testing.T) {
+	clearTLSEnv(t)
+
+	cases := map[string]struct {
+		body     string
+		inbound  string
+		outbound string
+	}{
+		"wrapped": {
+			body:     "server:\n  tls:\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n",
+			inbound:  "1.3",
+			outbound: "1.3",
+		},
+		"direct": {
+			body:     "tls:\n  min_version: \"1.2\"\n  outbound_min_version: \"1.3\"\n",
+			inbound:  "1.2",
+			outbound: "1.3",
+		},
+		"unquoted": {
+			body:     "server:\n  tls:\n    min_version: 1.3\n    outbound_min_version: 1.3\n",
+			inbound:  "1.3",
+			outbound: "1.3",
+		},
+		"upper_mode_still_validates": {
+			body:     "server:\n  tls:\n    mode: off\n    min_version: \"1.3\"\n",
+			inbound:  "1.3",
+			outbound: "1.2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.TLS.MinVersion != tc.inbound {
+				t.Errorf("MinVersion = %q, want %q", cfg.TLS.MinVersion, tc.inbound)
+			}
+			if cfg.TLS.OutboundMinVersion != tc.outbound {
+				t.Errorf("OutboundMinVersion = %q, want %q", cfg.TLS.OutboundMinVersion, tc.outbound)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigTLSMinVersionEnvExpansion(t *testing.T) {
+	clearTLSEnv(t)
+	t.Setenv("VULNFROG_TEST_TLS_VERSION", "1.3")
+
+	body := `
+server:
+  tls:
+    min_version: "${VULNFROG_TEST_TLS_VERSION}"
+    outbound_min_version: "${VULNFROG_TEST_TLS_VERSION}"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.MinVersion != "1.3" || cfg.TLS.OutboundMinVersion != "1.3" {
+		t.Fatalf("TLS min versions = %q / %q, want 1.3 / 1.3", cfg.TLS.MinVersion, cfg.TLS.OutboundMinVersion)
+	}
+}
+
+func TestLoadHubConfigTLSMinVersionEnvOverridesYAML(t *testing.T) {
+	clearTLSEnv(t)
+	t.Setenv("VULNFROG_TLS_MIN_VERSION", "1.3")
+	t.Setenv("VULNFROG_TLS_OUTBOUND_MIN_VERSION", "1.3")
+
+	body := "server:\n  tls:\n    min_version: \"1.2\"\n    outbound_min_version: \"1.2\"\n"
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.MinVersion != "1.3" || cfg.TLS.OutboundMinVersion != "1.3" {
+		t.Fatalf("TLS min versions = %q / %q, want env override 1.3 / 1.3", cfg.TLS.MinVersion, cfg.TLS.OutboundMinVersion)
+	}
+}
+
+func TestLoadHubConfigTLSMinVersionRejectsInvalid(t *testing.T) {
+	clearTLSEnv(t)
+
+	yamlCases := map[string]string{
+		"empty_min":            "server:\n  tls:\n    min_version: \"\"\n",
+		"null_min":             "server:\n  tls:\n    min_version: null\n",
+		"bogus_min":            "server:\n  tls:\n    min_version: \"1.1\"\n",
+		"prefix_min":           "server:\n  tls:\n    min_version: \"TLS1.3\"\n",
+		"empty_outbound":       "server:\n  tls:\n    outbound_min_version: \"\"\n",
+		"bogus_outbound":       "server:\n  tls:\n    outbound_min_version: \"1.0\"\n",
+		"mode_off_rejects_min": "server:\n  tls:\n    mode: off\n    min_version: \"1.9\"\n",
+		"mode_off_rejects_out": "server:\n  tls:\n    mode: off\n    outbound_min_version: \"1.9\"\n",
+	}
+	for name, body := range yamlCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatal("expected invalid TLS min version in YAML to be rejected")
+			}
+		})
+	}
+
+	for _, key := range []string{"VULNFROG_TLS_MIN_VERSION", "VULNFROG_TLS_OUTBOUND_MIN_VERSION"} {
+		for _, bad := range []string{"", "1.1", "TLS1.3", " "} {
+			t.Run(key+"_"+bad, func(t *testing.T) {
+				t.Setenv(key, bad)
+				if _, err := LoadHubConfig(""); err == nil {
+					t.Fatalf("expected invalid %s=%q to be rejected", key, bad)
+				}
+			})
+		}
+	}
+}
+
+func TestValidateTLSConfigRejectsInvalidMinVersionsWhenOff(t *testing.T) {
+	cases := map[string]TLSConfig{
+		"invalid_min":      {Mode: "off", MinVersion: "1.1"},
+		"invalid_outbound": {Mode: "off", OutboundMinVersion: "nope"},
+		"invalid_min_acme": {Mode: "acme", Domains: []string{"example.com"}, MinVersion: "1.1"},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateTLSConfig(&cfg); err == nil {
+				t.Fatalf("expected error for %+v", cfg)
+			}
+		})
+	}
+
+	cfg := TLSConfig{Mode: "off"}
+	if err := ValidateTLSConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MinVersion != "1.2" || cfg.OutboundMinVersion != "1.2" {
+		t.Fatalf("normalized min versions = %q / %q, want 1.2 / 1.2", cfg.MinVersion, cfg.OutboundMinVersion)
+	}
+}
+
+func TestLoadHubConfigOfflineBundleMaxAge(t *testing.T) {
+	clearTLSEnv(t)
+
+	cases := map[string]struct {
+		body string
+		want time.Duration
+	}{
+		"wrapped": {
+			body: "server:\n  offline_bundle_max_age: \"24h\"\n",
+			want: 24 * time.Hour,
+		},
+		"direct": {
+			body: "offline_bundle_max_age: \"48h\"\n",
+			want: 48 * time.Hour,
+		},
+		"zero": {
+			body: "server:\n  offline_bundle_max_age: \"0\"\n",
+			want: 0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.OfflineBundleMaxAge != tc.want {
+				t.Errorf("OfflineBundleMaxAge = %s, want %s", cfg.OfflineBundleMaxAge, tc.want)
+			}
+		})
+	}
+
+	t.Run("env_expansion", func(t *testing.T) {
+		t.Setenv("VULNFROG_TEST_BUNDLE_AGE", "72h")
+		cfg, err := LoadHubConfig(writeHubYAML(t, "server:\n  offline_bundle_max_age: \"${VULNFROG_TEST_BUNDLE_AGE}\"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.OfflineBundleMaxAge != 72*time.Hour {
+			t.Errorf("OfflineBundleMaxAge = %s, want 72h", cfg.OfflineBundleMaxAge)
+		}
+	})
+
+	t.Run("env_override", func(t *testing.T) {
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "12h")
+		cfg, err := LoadHubConfig(writeHubYAML(t, "server:\n  offline_bundle_max_age: \"24h\"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.OfflineBundleMaxAge != 12*time.Hour {
+			t.Errorf("OfflineBundleMaxAge = %s, want env override 12h", cfg.OfflineBundleMaxAge)
+		}
+	})
+
+	t.Run("rejects_invalid_yaml", func(t *testing.T) {
+		for _, body := range []string{
+			"server:\n  offline_bundle_max_age: \"-1h\"\n",
+			"server:\n  offline_bundle_max_age: \"soon\"\n",
+			"server:\n  offline_bundle_max_age: \"\"\n",
+			"server:\n  offline_bundle_max_age: null\n",
+			"offline_bundle_max_age: null\n",
+			"server:\n  offline_bundle_max_age: ~\n",
+			"base: &age null\nserver:\n  offline_bundle_max_age: *age\n",
+		} {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatalf("expected invalid offline_bundle_max_age to be rejected: %s", body)
+			}
+		}
+	})
+
+	t.Run("rejects_invalid_env", func(t *testing.T) {
+		for _, bad := range []string{"", "-1h", "soon", " "} {
+			t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", bad)
+			if _, err := LoadHubConfig(""); err == nil {
+				t.Fatalf("expected invalid env offline_bundle_max_age %q to be rejected", bad)
+			}
+		}
+	})
 }
 
 func TestValidateTLSConfigValid(t *testing.T) {

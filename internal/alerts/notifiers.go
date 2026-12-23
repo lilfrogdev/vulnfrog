@@ -39,7 +39,7 @@ func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
 	case models.AlertChannelTelegram:
 		return newTelegramNotifier(ch.Config, r.httpClient)
 	case models.AlertChannelEmail:
-		return newEmailNotifier(ch.Config, r.smtpSend)
+		return newEmailNotifier(ch.Config, r.smtpSend, r.tlsMinVersion)
 	case models.AlertChannelPagerDuty:
 		return newPagerDutyNotifier(ch.Config, r.httpClient)
 	case models.AlertChannelWebhook:
@@ -373,9 +373,10 @@ type emailNotifier struct {
 	from            string
 	to              []string
 	requireStartTLS bool
+	tlsMinVersion   uint16
 }
 
-func newEmailNotifier(cfg map[string]string, send smtpSendFunc) (notifier, error) {
+func newEmailNotifier(cfg map[string]string, send smtpSendFunc, tlsMinVersion uint16) (notifier, error) {
 	if cfg["smtp_host"] == "" {
 		return nil, errors.New("email: smtp_host is required")
 	}
@@ -409,6 +410,7 @@ func newEmailNotifier(cfg map[string]string, send smtpSendFunc) (notifier, error
 		from:            from,
 		to:              to,
 		requireStartTLS: requireStartTLS,
+		tlsMinVersion:   tlsMinVersion,
 	}, nil
 }
 
@@ -432,6 +434,7 @@ func (n *emailNotifier) Notify(ctx context.Context, p AlertPayload) error {
 		To:              n.to,
 		Body:            msg,
 		RequireStartTLS: n.requireStartTLS,
+		TLSConfig:       netutil.ClientTLSConfigWithMinVersion(n.tlsMinVersion),
 	})
 	if err != nil {
 		return fmt.Errorf("email: %w", err)

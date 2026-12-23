@@ -50,6 +50,7 @@ type TriageOptions struct {
 	DemoFixtures  map[string]models.TriageAdvisory
 	OfflineOnly   bool
 	OfflineBundle *OfflineBundle
+	TLSMinVersion uint16
 }
 
 type TriageEngine struct {
@@ -60,6 +61,7 @@ type TriageEngine struct {
 	demo        map[string]models.TriageAdvisory
 	offline     bool
 	bundle      *OfflineBundle
+	bundleValid func() bool
 
 	mu                  sync.RWMutex
 	kev                 map[string]string
@@ -148,7 +150,7 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 		var transport http.RoundTripper = http.DefaultTransport
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := base.Clone()
-			cloned.TLSClientConfig = netutil.ClientTLSConfig()
+			cloned.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(opts.TLSMinVersion)
 			transport = cloned
 		}
 		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout, Transport: transport}
@@ -185,6 +187,15 @@ func (e *TriageEngine) SetOfflineBundle(bundle *OfflineBundle) {
 	e.mu.Unlock()
 }
 
+func (e *TriageEngine) SetOfflineBundleValidator(fn func() bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bundleValid = fn
+	e.mu.Unlock()
+}
+
 func (e *TriageEngine) OfflineBundle() *OfflineBundle { return e.bundleSnapshot() }
 
 func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
@@ -192,8 +203,11 @@ func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
 		return nil
 	}
 	e.mu.RLock()
-	bundle := e.bundle
+	bundle, valid := e.bundle, e.bundleValid
 	e.mu.RUnlock()
+	if bundle != nil && valid != nil && !valid() {
+		return nil
+	}
 	return bundle
 }
 
@@ -1641,11 +1655,12 @@ func (e *TriageEngine) IsKEV(cveID string) bool {
 	if cveID == "" {
 		return false
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if _, ok := e.bundle.LookupKEV(cveID); ok {
+	bundle := e.bundleSnapshot()
+	if _, ok := bundle.LookupKEV(cveID); ok {
 		return true
 	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if advisory, ok := e.demo[cveID]; ok && advisory.KEV {
 		return true
 	}
@@ -1975,11 +1990,12 @@ func (e *TriageEngine) EPSSScore(cveID string) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if score, _, ok := e.bundle.LookupEPSS(id); ok {
+	bundle := e.bundleSnapshot()
+	if score, _, ok := bundle.LookupEPSS(id); ok {
 		return score, true
 	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
 		return advisory.EPSSScore, true
 	}

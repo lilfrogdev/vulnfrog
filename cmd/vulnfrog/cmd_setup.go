@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
@@ -64,6 +66,9 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	sshPort := p.fs.Int("ssh-port", 22, "SSH port for --deploy")
 	sshIdentity := p.fs.String("ssh-identity", "", "SSH private key identity file for --deploy")
 	tlsMode := p.fs.String("tls", "", "TLS mode for --deploy: acme, tailscale, caddy, or none")
+	tlsMinVersion := p.fs.String("tls-min-version", "", "minimum inbound TLS version for --deploy server config (1.2 or 1.3)")
+	tlsOutboundMinVersion := p.fs.String("tls-outbound-min-version", "", "minimum outbound TLS version for --deploy server config (1.2 or 1.3)")
+	agentTLSMinVersion := p.fs.String("agent-tls-min-version", "", "minimum TLS version for --deploy agent config (1.2 or 1.3)")
 	skipAgentMirror := p.fs.Bool("skip-agent-mirror", false, "with --deploy, skip populating /var/lib/vulnfrog/agent-bin on the remote host")
 	profile := p.fs.String("profile", "", "production deployment profile for --deploy: vps-web")
 	installAgent := p.fs.Bool("install-agent", false, "with --deploy, install and enroll the local agent on the remote host")
@@ -76,6 +81,8 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	if len(pos) > 0 {
 		return a.usagef("setup takes no arguments")
 	}
+	set := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	opts := setupOptions{
 		Mode:             strings.ToLower(strings.TrimSpace(*mode)),
@@ -120,29 +127,44 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		return a.usagef("--deploy is required with --profile")
 	}
 	if deployTarget == "" {
-		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall {
-			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --skip-agent-mirror, --install-agent, or --skip-agent-install")
+		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall || set["tls-min-version"] || set["tls-outbound-min-version"] || set["agent-tls-min-version"] {
+			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --tls-min-version, --tls-outbound-min-version, --agent-tls-min-version, --skip-agent-mirror, --install-agent, or --skip-agent-install")
 		}
 	} else {
 		if opts.Mode != "" {
 			return a.usagef("--deploy cannot be combined with --mode")
 		}
+		deployTLSMinVersion, err := resolveSetupTLSMinVersion("tls-min-version", *tlsMinVersion, set["tls-min-version"], "VULNFROG_TLS_MIN_VERSION")
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		deployTLSOutboundMinVersion, err := resolveSetupTLSMinVersion("tls-outbound-min-version", *tlsOutboundMinVersion, set["tls-outbound-min-version"], "VULNFROG_TLS_OUTBOUND_MIN_VERSION")
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		deployAgentTLSMinVersion, err := resolveSetupTLSMinVersion("agent-tls-min-version", *agentTLSMinVersion, set["agent-tls-min-version"], "VULNFROG_AGENT_TLS_MIN_VERSION")
+		if err != nil {
+			return a.usagef("%v", err)
+		}
 		installAgentEnabled := *installAgent || (normalizedProfile == "vps-web" && !*skipAgentInstall)
 		deployOpts := deployOptions{
-			Target:           deployTarget,
-			SkipAgentMirror:  *skipAgentMirror,
-			Profile:          normalizedProfile,
-			AlertSeverity:    opts.AlertSeverity,
-			InstallAgent:     installAgentEnabled,
-			SkipAgentInstall: *skipAgentInstall,
-			SSHPort:          *sshPort,
-			SSHIdentity:      strings.TrimSpace(*sshIdentity),
-			TLS:              normalizedTLS,
-			Email:            opts.Email,
-			BaseURL:          opts.BaseURL,
-			Listen:           opts.Listen,
-			DryRun:           *dryRun,
-			LogRetentionDays: opts.LogRetentionDays,
+			Target:                deployTarget,
+			SkipAgentMirror:       *skipAgentMirror,
+			Profile:               normalizedProfile,
+			AlertSeverity:         opts.AlertSeverity,
+			InstallAgent:          installAgentEnabled,
+			SkipAgentInstall:      *skipAgentInstall,
+			SSHPort:               *sshPort,
+			SSHIdentity:           strings.TrimSpace(*sshIdentity),
+			TLS:                   normalizedTLS,
+			TLSMinVersion:         deployTLSMinVersion,
+			TLSOutboundMinVersion: deployTLSOutboundMinVersion,
+			AgentTLSMinVersion:    deployAgentTLSMinVersion,
+			Email:                 opts.Email,
+			BaseURL:               opts.BaseURL,
+			Listen:                opts.Listen,
+			DryRun:                *dryRun,
+			LogRetentionDays:      opts.LogRetentionDays,
 		}
 		return a.cmdSetupDeploy(deployOpts, g)
 	}
@@ -207,6 +229,25 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	default:
 		return a.usagef("invalid --mode %q (use local, remote, or docker)", opts.Mode)
 	}
+}
+
+func resolveSetupTLSMinVersion(flagName, flagValue string, flagSet bool, envName string) (string, error) {
+	envNormalized := ""
+	if envValue, envSet := os.LookupEnv(envName); envSet {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(envValue)
+		if err != nil {
+			return "", fmt.Errorf("invalid %s: %w", envName, err)
+		}
+		envNormalized = normalized
+	}
+	if flagSet {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(flagValue)
+		if err != nil {
+			return "", fmt.Errorf("invalid --%s: %w", flagName, err)
+		}
+		return normalized, nil
+	}
+	return envNormalized, nil
 }
 
 func validSetupMode(mode string) bool {

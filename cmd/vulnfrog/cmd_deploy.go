@@ -54,21 +54,25 @@ var (
 )
 
 type deployOptions struct {
-	SkipAgentMirror  bool
-	Target           string
-	SSHPort          int
-	SSHIdentity      string
-	TLS              string
-	Profile          string
-	AlertSeverity    string
-	InstallAgent     bool
-	SkipAgentInstall bool
-	Email            string
-	BaseURL          string
-	Listen           string
-	DryRun           bool
-	JSON             bool
-	LogRetentionDays int
+	SkipAgentMirror       bool
+	Target                string
+	SSHPort               int
+	SSHIdentity           string
+	TLS                   string
+	TLSMinVersion         string
+	TLSOutboundMinVersion string
+	AgentTLSMinVersion    string
+	ClientTLSMinVersion   uint16
+	Profile               string
+	AlertSeverity         string
+	InstallAgent          bool
+	SkipAgentInstall      bool
+	Email                 string
+	BaseURL               string
+	Listen                string
+	DryRun                bool
+	JSON                  bool
+	LogRetentionDays      int
 }
 
 type deployRunner interface {
@@ -112,23 +116,39 @@ func (execDeployRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name 
 }
 
 type deployProfile struct {
-	Arch               string
-	Profile            string
-	TLSMode            string
-	BaseURL            string
-	ListenAddr         string
-	Email              string
-	ACMEDomain         string
-	AlertSeverity      string
-	CookieSecure       bool
-	AllowHTTPBootstrap bool
-	BinaryExists       bool
-	DBExists           bool
-	ConfigExists       bool
-	AgentBinaryExists  bool
-	AgentTokenExists   bool
-	InstallAgent       bool
-	Retention          int
+	Arch                      string
+	Profile                   string
+	TLSMode                   string
+	TLSMinVersion             string
+	TLSOutboundMinVersion     string
+	AgentTLSMinVersion        string
+	BaseURL                   string
+	ListenAddr                string
+	Email                     string
+	ACMEDomain                string
+	AlertSeverity             string
+	CookieSecure              bool
+	AllowHTTPBootstrap        bool
+	BinaryExists              bool
+	DBExists                  bool
+	ConfigExists              bool
+	AgentBinaryExists         bool
+	AgentTokenExists          bool
+	BinarySupportsTLSMin      bool
+	AgentBinarySupportsTLSMin bool
+	InstallAgent              bool
+	Retention                 int
+}
+
+type deployProbeState struct {
+	ConfigExists              bool
+	AgentBinaryExists         bool
+	AgentTokenExists          bool
+	ServerTLSMin              string
+	ServerTLSOutboundMin      string
+	AgentTLSMin               string
+	BinarySupportsTLSMin      bool
+	AgentBinarySupportsTLSMin bool
 }
 
 type deployResult struct {
@@ -169,11 +189,13 @@ type deployServerSection struct {
 }
 
 type deployTLSSection struct {
-	Mode           string   `yaml:"mode"`
-	Domains        []string `yaml:"domains"`
-	Email          string   `yaml:"email"`
-	CacheDir       string   `yaml:"cache_dir"`
-	HTTPListenAddr string   `yaml:"http_listen_addr"`
+	Mode               string   `yaml:"mode"`
+	MinVersion         string   `yaml:"min_version,omitempty"`
+	OutboundMinVersion string   `yaml:"outbound_min_version,omitempty"`
+	Domains            []string `yaml:"domains,omitempty"`
+	Email              string   `yaml:"email,omitempty"`
+	CacheDir           string   `yaml:"cache_dir,omitempty"`
+	HTTPListenAddr     string   `yaml:"http_listen_addr,omitempty"`
 }
 
 func (a *cliApp) cmdSetupDeploy(opts deployOptions, g globalFlags) int {
@@ -182,9 +204,18 @@ func (a *cliApp) cmdSetupDeploy(opts deployOptions, g globalFlags) int {
 	if err != nil {
 		return a.errf("%v", err)
 	}
+	cfg, err := a.resolve(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	clientTLSMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	opts.ClientTLSMinVersion = clientTLSMinVer
 	deps := deployDeps{
 		Runner:             execDeployRunner{},
-		Health:             a.doctorHTTPClient(),
+		Health:             a.doctorHTTPClient(clientTLSMinVer),
 		Sleep:              a.snooze,
 		ConfigPath:         configPath,
 		SaveConfig:         saveConfigFile,
@@ -412,6 +443,21 @@ func validateDeployOptions(opts deployOptions) error {
 			return fmt.Errorf("invalid --alert-severity %q (use critical, high, medium, or low)", opts.AlertSeverity)
 		}
 	}
+	for _, field := range []struct {
+		flag  string
+		value string
+	}{
+		{"--tls-min-version", opts.TLSMinVersion},
+		{"--tls-outbound-min-version", opts.TLSOutboundMinVersion},
+		{"--agent-tls-min-version", opts.AgentTLSMinVersion},
+	} {
+		if field.value == "" {
+			continue
+		}
+		if _, _, err := netutil.ParseExplicitTLSMinVersion(field.value); err != nil {
+			return fmt.Errorf("%s: %w", field.flag, err)
+		}
+	}
 	if rawBase := strings.TrimSpace(opts.BaseURL); rawBase != "" {
 		if strings.Contains(rawBase, "?") {
 			return errors.New("--base-url must not include a query string")
@@ -599,6 +645,27 @@ func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, t
 }
 
 func buildDeployProfileFromProbe(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists, configExists, agentBinaryExists, agentTokenExists bool) deployProfile {
+	return buildDeployProfileFromProbeState(opts, arch, tailscaleActive, tailscaleDNS, binaryExists, dbExists, deployProbeState{
+		ConfigExists:      configExists,
+		AgentBinaryExists: agentBinaryExists,
+		AgentTokenExists:  agentTokenExists,
+	})
+}
+
+func resolveDeployTLSMinVersion(explicit, observed string) string {
+	if strings.TrimSpace(explicit) != "" {
+		if normalized, err := netutil.NormalizeTLSMinVersion(explicit); err == nil {
+			return normalized
+		}
+		return netutil.DefaultTLSMinVersion
+	}
+	if normalized, _, err := netutil.ParseExplicitTLSMinVersion(observed); err == nil {
+		return normalized
+	}
+	return netutil.DefaultTLSMinVersion
+}
+
+func buildDeployProfileFromProbeState(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists bool, state deployProbeState) deployProfile {
 	email := strings.TrimSpace(opts.Email)
 	if email == "" {
 		email = "admin@vulnfrog.local"
@@ -635,20 +702,28 @@ func buildDeployProfileFromProbe(opts deployOptions, arch string, tailscaleActiv
 			mode = "none"
 		}
 	}
+	tlsMinVersion := resolveDeployTLSMinVersion(opts.TLSMinVersion, state.ServerTLSMin)
+	tlsOutboundMinVersion := resolveDeployTLSMinVersion(opts.TLSOutboundMinVersion, state.ServerTLSOutboundMin)
+	agentTLSMinVersion := resolveDeployTLSMinVersion(opts.AgentTLSMinVersion, state.AgentTLSMin)
 	profile := deployProfile{
-		Arch:              arch,
-		Profile:           prof,
-		TLSMode:           mode,
-		Email:             email,
-		BaseURL:           baseURL,
-		AlertSeverity:     alertSeverity,
-		BinaryExists:      binaryExists,
-		DBExists:          dbExists,
-		ConfigExists:      configExists,
-		AgentBinaryExists: agentBinaryExists,
-		AgentTokenExists:  agentTokenExists,
-		InstallAgent:      installAgent,
-		Retention:         retention,
+		Arch:                      arch,
+		Profile:                   prof,
+		TLSMode:                   mode,
+		TLSMinVersion:             tlsMinVersion,
+		TLSOutboundMinVersion:     tlsOutboundMinVersion,
+		AgentTLSMinVersion:        agentTLSMinVersion,
+		Email:                     email,
+		BaseURL:                   baseURL,
+		AlertSeverity:             alertSeverity,
+		BinaryExists:              binaryExists,
+		DBExists:                  dbExists,
+		ConfigExists:              state.ConfigExists,
+		AgentBinaryExists:         state.AgentBinaryExists,
+		AgentTokenExists:          state.AgentTokenExists,
+		BinarySupportsTLSMin:      state.BinarySupportsTLSMin,
+		AgentBinarySupportsTLSMin: state.AgentBinarySupportsTLSMin,
+		InstallAgent:              installAgent,
+		Retention:                 retention,
 	}
 	switch mode {
 	case "acme":
@@ -712,11 +787,19 @@ func renderDeployServerYAML(profile deployProfile, secret string) (string, error
 	}
 	if profile.TLSMode == "acme" {
 		doc.Server.TLS = &deployTLSSection{
-			Mode:           "acme",
-			Domains:        []string{profile.ACMEDomain},
-			Email:          profile.Email,
-			CacheDir:       deployRemoteACMEDir,
-			HTTPListenAddr: ":80",
+			Mode:               "acme",
+			MinVersion:         profile.TLSMinVersion,
+			OutboundMinVersion: profile.TLSOutboundMinVersion,
+			Domains:            []string{profile.ACMEDomain},
+			Email:              profile.Email,
+			CacheDir:           deployRemoteACMEDir,
+			HTTPListenAddr:     ":80",
+		}
+	} else if (profile.TLSMinVersion != "" && profile.TLSMinVersion != "1.2") || (profile.TLSOutboundMinVersion != "" && profile.TLSOutboundMinVersion != "1.2") {
+		doc.Server.TLS = &deployTLSSection{
+			Mode:               "off",
+			MinVersion:         profile.TLSMinVersion,
+			OutboundMinVersion: profile.TLSOutboundMinVersion,
 		}
 	}
 	severity := profile.AlertSeverity
@@ -1060,6 +1143,7 @@ func preserveDeploySessionSecretScript(stagedPath, remotePath string) string {
 
 type deployAgentYAML struct {
 	ServerURL         string `yaml:"server_url"`
+	TLSMinVersion     string `yaml:"tls_min_version,omitempty"`
 	Interval          string `yaml:"interval"`
 	InventoryInterval string `yaml:"inventory_interval"`
 	LogsEnabled       bool   `yaml:"logs_enabled"`
@@ -1070,6 +1154,7 @@ type deployAgentYAML struct {
 func renderDeployAgentYAML(profile deployProfile) (string, error) {
 	doc := deployAgentYAML{
 		ServerURL:         profile.BaseURL,
+		TLSMinVersion:     profile.AgentTLSMinVersion,
 		Interval:          "5m",
 		InventoryInterval: "60m",
 		LogsEnabled:       false,
@@ -1176,14 +1261,14 @@ func isLoopbackBaseURL(raw string) bool {
 	return netutil.IsLoopbackHost(u.Hostname())
 }
 
-func mintDeployEnrollmentToken(ctx context.Context, deps deployDeps, baseURL, apiKey string) (string, error) {
+func mintDeployEnrollmentToken(ctx context.Context, deps deployDeps, baseURL, apiKey string, tlsMinVersion ...uint16) (string, error) {
 	if err := validateDeployCredentialBaseURL(baseURL); err != nil {
 		return "", err
 	}
 	if isLoopbackBaseURL(baseURL) {
 		return "", errors.New("refusing to mint enrollment token for a remote loopback base URL")
 	}
-	client := newHubClient(baseURL, apiKey, deps.Health)
+	client := newHubClient(baseURL, apiKey, deps.Health, tlsMinVersion...)
 	resp, err := client.CreateEnrollmentToken(ctx, "vps-web-local-agent", 15)
 	if err != nil {
 		return "", sanitizeDeployError(fmt.Errorf("mint enrollment token: %w", err), apiKey)
@@ -1261,19 +1346,19 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		enrolled = true
 	case isLoopbackBaseURL(profile.BaseURL):
 		nextSteps = append(nextSteps,
-			"remote loopback base URL "+base+" is only reachable on the VPS; pair the local agent from the VPS: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"remote loopback base URL "+base+" is only reachable on the VPS; pair the local agent from the VPS: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
 		return installed, false, "", nextSteps, nil
 	case profile.TLSMode == "caddy":
 		// Caddy is not serving yet on a fresh deploy; defer enrollment until after it starts.
 		nextSteps = append(nextSteps,
-			"Caddy is not yet serving "+base+"; start Caddy first, then pair the local agent: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"Caddy is not yet serving "+base+"; start Caddy first, then pair the local agent: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
 		return installed, false, "", nextSteps, nil
 	case apiKey != "":
-		rawToken, err := mintDeployEnrollmentToken(ctx, deps, profile.BaseURL, apiKey)
+		rawToken, err := mintDeployEnrollmentToken(ctx, deps, profile.BaseURL, apiKey, remote.opts.ClientTLSMinVersion)
 		if err != nil {
 			return installed, false, "", nil, sanitizeDeployError(err, apiKey)
 		}
@@ -1292,7 +1377,7 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		enrolledHostID = parseDeployEnrolledHostID(out)
 	default:
 		nextSteps = append(nextSteps,
-			"pair the local agent: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"pair the local agent: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
 	}
@@ -1306,7 +1391,7 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 	return installed, enrolled, enrolledHostID, nextSteps, nil
 }
 
-func observeDeployFirstSnapshot(ctx context.Context, deps deployDeps, baseURL, apiKey, enrolledHostID string) (bool, string) {
+func observeDeployFirstSnapshot(ctx context.Context, deps deployDeps, baseURL, apiKey, enrolledHostID string, tlsMinVersion ...uint16) (bool, string) {
 	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(enrolledHostID) == "" {
 		return false, "unverified"
 	}
@@ -1316,7 +1401,7 @@ func observeDeployFirstSnapshot(ctx context.Context, deps deployDeps, baseURL, a
 	if isLoopbackBaseURL(baseURL) {
 		return false, "unverified"
 	}
-	client := newHubClient(baseURL, apiKey, deps.Health)
+	client := newHubClient(baseURL, apiKey, deps.Health, tlsMinVersion...)
 	detail, err := client.HostDetail(ctx, strings.TrimSpace(enrolledHostID))
 	if err != nil {
 		return false, "unverified"
@@ -1366,6 +1451,307 @@ func formatDeployCommand(name string, args []string) string {
 	return strings.TrimSpace(name + " " + strings.Join(args, " "))
 }
 
+const deployProbeYAMLAwkHelpers = `function trim(s) {
+  sub(/^[[:blank:]]+/, "", s)
+  sub(/[[:blank:]]+$/, "", s)
+  return s
+}
+function fail(msg) {
+  print msg > "/dev/stderr"
+  bad = 1
+  exit 1
+}
+function reject_unsupported(label, hint) {
+  fail("probe remote " label ": flow-style or unsupported YAML requires python3 with PyYAML (install PyYAML or pass explicit " hint ")")
+}
+function value_is_block(rest,   s) {
+  s = trim(rest)
+  return (s == "" || substr(s, 1, 1) == "#")
+}
+function value_is_null(rest,   s) {
+  s = trim(rest)
+  if (s == "" || substr(s, 1, 1) == "#") return 0
+  sub(/[[:blank:]]+#.*$/, "", s)
+  s = tolower(trim(s))
+  return (s == "~" || s == "null")
+}
+function decode_scalar(raw,   s, q, i, n, c, out, rest) {
+  s = trim(raw)
+  dec_err = 0
+  if (s == "") return ""
+  q = substr(s, 1, 1)
+  if (q == "\"" || q == "'") {
+    out = ""
+    n = length(s)
+    for (i = 2; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (q == "\"" && c == "\\" && i < n) {
+        i++
+        c = substr(s, i, 1)
+        if (c != "\"" && c != "\\" && c != "/") { dec_err = 1; return "" }
+        out = out c
+        continue
+      }
+      if (c == q) {
+        if (q == "'" && i < n && substr(s, i + 1, 1) == "'") {
+          out = out "'"
+          i++
+          continue
+        }
+        rest = substr(s, i + 1)
+        sub(/^[[:blank:]]+/, "", rest)
+        if (rest != "" && rest !~ /^#/) { dec_err = 1; return "" }
+        return out
+      }
+      out = out c
+    }
+    dec_err = 1
+    return ""
+  }
+  sub(/[[:blank:]]+#.*$/, "", s)
+  s = trim(s)
+  if (s ~ /^[!&*|>]/) { dec_err = 1; return "" }
+  return s
+}
+function split_key(line,   n, i, c, q, idx, raw_key) {
+  n = length(line)
+  q = ""
+  idx = 0
+  for (i = 1; i <= n; i++) {
+    c = substr(line, i, 1)
+    if (q != "") {
+      if (q == "\"" && c == "\\" && i < n) { i++; continue }
+      if (c == q) q = ""
+      continue
+    }
+    if (c == "\"" || c == "'") { q = c; continue }
+    if (c == ":" && (i == n || substr(line, i + 1, 1) ~ /[[:blank:]]/)) {
+      idx = i
+      break
+    }
+  }
+  if (idx <= 0) {
+    entry_key = ""
+    entry_rest = ""
+    entry_has_key = 0
+    entry_dec_err = 0
+    return ""
+  }
+  raw_key = trim(substr(line, 1, idx - 1))
+  entry_key = decode_scalar(raw_key)
+  entry_dec_err = dec_err
+  entry_rest = trim(substr(line, idx + 1))
+  entry_has_key = (raw_key != "")
+  return entry_key
+}
+function is_merge_key(k) {
+  return (k == "<<")
+}
+function decode_tls_min(raw, label, hint,   s, v) {
+  s = trim(raw)
+  if (s == "" || substr(s, 1, 1) == "#") return ""
+  if (s ~ /^[][{}&*!|>?]/) reject_unsupported(label, hint)
+  v = decode_scalar(raw)
+  if (dec_err) reject_unsupported(label, hint)
+  v = trim(v)
+  if (v == "" || tolower(v) == "null" || v == "~") return ""
+  if (v == "1.2" || v == "1.3") return v
+  return ""
+}
+`
+
+const deployProbeServerTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_server = 0; server_child = -1; has_server = 0; in_server_tls = 0; stls_indent = -1; stls_child = -1; srv_min = ""; srv_out = ""; in_top_tls = 0; ttls_indent = -1; ttls_child = -1; top_min = ""; top_out = "" }
+{
+  line = $0
+  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
+  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
+  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+  match(line, /^[[:blank:]]*/)
+  indent = RLENGTH
+  trimmed = substr(line, indent + 1)
+  if (indent == 0) {
+    in_server = 0; server_child = -1
+    in_server_tls = 0; stls_indent = -1; stls_child = -1
+    in_top_tls = 0; ttls_indent = -1; ttls_child = -1
+    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (is_merge_key(k)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    if (k == "server") {
+      if (value_is_block(rest)) { in_server = 1; server_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    } else if (k == "tls") {
+      if (value_is_block(rest)) { in_top_tls = 1; ttls_indent = 0; ttls_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    }
+    next
+  }
+  if (in_top_tls) {
+    if (ttls_child < 0) ttls_child = indent
+    if (indent == ttls_child) {
+      split_key(trimmed)
+      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      k = entry_key
+      if (k == "min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") top_min = v
+      } else if (k == "outbound_min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") top_out = v
+      } else if (is_merge_key(k)) {
+        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      }
+    } else if (indent < ttls_child) {
+      in_top_tls = 0
+    }
+    next
+  }
+  if (!in_server) next
+  if (server_child < 0) { server_child = indent; has_server = 1 }
+  if (indent < server_child) { in_server = 0; in_server_tls = 0; next }
+  if (in_server_tls && indent > stls_indent) {
+    if (stls_child < 0) stls_child = indent
+    if (indent == stls_child) {
+      split_key(trimmed)
+      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      k = entry_key
+      if (k == "min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") srv_min = v
+      } else if (k == "outbound_min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") srv_out = v
+      } else if (is_merge_key(k)) {
+        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      }
+    }
+    next
+  }
+  if (in_server_tls) in_server_tls = 0
+  if (indent == server_child) {
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (k == "tls") {
+      if (value_is_block(rest)) { in_server_tls = 1; stls_indent = indent; stls_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    } else if (is_merge_key(k)) {
+      reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    }
+  }
+}
+END {
+  if (bad) exit 1
+  if (has_server) {
+    if (srv_min != "") printf "VF_SERVER_TLS_MIN=%s\n", srv_min
+    if (srv_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", srv_out
+  } else {
+    if (top_min != "") printf "VF_SERVER_TLS_MIN=%s\n", top_min
+    if (top_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", top_out
+  }
+}
+`
+
+const deployProbeAgentTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_agent = 0; agent_child = -1; has_agent = 0; nested_v = ""; direct_v = "" }
+{
+  line = $0
+  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
+  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
+  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+  match(line, /^[[:blank:]]*/)
+  indent = RLENGTH
+  trimmed = substr(line, indent + 1)
+  if (indent == 0) {
+    in_agent = 0; agent_child = -1
+    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (is_merge_key(k)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    if (k == "agent") {
+      if (value_is_block(rest)) { in_agent = 1; agent_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    } else if (k == "tls_min_version") {
+      v = decode_tls_min(rest, "agent.yaml", "--agent-tls-min-version")
+      if (v == "1.2" || v == "1.3") direct_v = v
+    }
+    next
+  }
+  if (!in_agent) next
+  if (agent_child < 0) { agent_child = indent; has_agent = 1 }
+  if (indent < agent_child) { in_agent = 0; next }
+  if (indent == agent_child) {
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    k = entry_key
+    if (k == "tls_min_version") {
+      v = decode_tls_min(entry_rest, "agent.yaml", "--agent-tls-min-version")
+      if (v == "1.2" || v == "1.3") nested_v = v
+    } else if (is_merge_key(k)) {
+      reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    }
+  }
+}
+END {
+  if (bad) exit 1
+  if (has_agent) {
+    if (nested_v != "") printf "VF_AGENT_TLS_MIN=%s\n", nested_v
+  } else {
+    if (direct_v != "") printf "VF_AGENT_TLS_MIN=%s\n", direct_v
+  }
+}
+`
+
+const deployProbeYAMLPyHelpers = `import sys, yaml
+label = sys.argv[1] if len(sys.argv) > 1 else "config"
+try:
+    doc = yaml.safe_load(sys.stdin.read())
+except Exception as e:
+    print("probe remote " + label + ": invalid YAML (" + type(e).__name__ + ")", file=sys.stderr)
+    raise SystemExit(1)
+def normalize(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        raw = str(raw)
+    elif isinstance(raw, str):
+        raw = raw.strip()
+    else:
+        return None
+    return raw if raw in ("1.2", "1.3") else None
+def emit(key, value):
+    if value is not None:
+        print(key + "=" + value)
+`
+
+const deployProbeServerTLSMinPy = `
+if isinstance(doc, dict):
+    server_cfg = None
+    if "server" in doc and doc["server"] is not None:
+        if isinstance(doc["server"], dict):
+            server_cfg = doc["server"]
+    else:
+        server_cfg = doc
+    if isinstance(server_cfg, dict):
+        tls = server_cfg.get("tls")
+        if isinstance(tls, dict):
+            emit("VF_SERVER_TLS_MIN", normalize(tls.get("min_version")))
+            emit("VF_SERVER_TLS_OUTBOUND_MIN", normalize(tls.get("outbound_min_version")))
+`
+
+const deployProbeAgentTLSMinPy = `
+if isinstance(doc, dict):
+    if "agent" in doc and doc["agent"] is not None:
+        if isinstance(doc["agent"], dict):
+            emit("VF_AGENT_TLS_MIN", normalize(doc["agent"].get("tls_min_version")))
+    else:
+        emit("VF_AGENT_TLS_MIN", normalize(doc.get("tls_min_version")))
+`
+
 func deployProbeScript() string {
 	return strings.Join([]string{
 		`printf 'VF_OS=%s\n' "$(uname -s)"`,
@@ -1376,9 +1762,45 @@ func deployProbeScript() string {
 		`else`,
 		`  printf 'VF_TAILSCALE=0\n'`,
 		`fi`,
-		`if [ -x ` + deployRemoteBinary + ` ]; then printf 'VF_BINARY=1\n'; else printf 'VF_BINARY=0\n'; fi`,
+		`if [ -x ` + deployRemoteBinary + ` ]; then`,
+		`  printf 'VF_BINARY=1\n'`,
+		`  if ` + deployRemoteBinary + ` serve --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)' && ` + deployRemoteBinary + ` serve --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-outbound-min-version([[:space:]=]|$)'; then`,
+		`    printf 'VF_BINARY_TLS_MIN=1\n'`,
+		`  else`,
+		`    printf 'VF_BINARY_TLS_MIN=0\n'`,
+		`  fi`,
+		`else`,
+		`  printf 'VF_BINARY=0\n'`,
+		`  printf 'VF_BINARY_TLS_MIN=0\n'`,
+		`fi`,
 		`if sudo -n test -e ` + deployRemoteDB + ` 2>/dev/null || [ -e ` + deployRemoteDB + ` ]; then printf 'VF_DB=1\n'; else printf 'VF_DB=0\n'; fi`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
+		`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
+		`vf_has_pyyaml=0`,
+		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
+		`vf_tmp=""`,
+		`trap 'rm -f "${vf_tmp:-}"' 0`,
+		`vf_probe_yaml() {`,
+		`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
+		`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
+		`  if ! vf_read_config "$vf_cfg" > "$vf_tmp"; then`,
+		`    printf 'probe remote %s: unreadable (need read permission or passwordless sudo)\n' "$vf_label" >&2`,
+		`    exit 1`,
+		`  fi`,
+		`  if [ "$vf_has_pyyaml" = "1" ]; then`,
+		`    python3 -c "$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
+		`  else`,
+		`    awk "$vf_awk" < "$vf_tmp" || exit 1`,
+		`  fi`,
+		`  rm -f "$vf_tmp"`,
+		`  vf_tmp=""`,
+		`}`,
+		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then`,
+		`  vf_probe_yaml ` + deployRemoteConfig + ` server.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeServerTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeServerTLSMinAwk),
+		`fi`,
+		`if sudo -n test -e ` + deployRemoteAgentConfig + ` 2>/dev/null || [ -e ` + deployRemoteAgentConfig + ` ]; then`,
+		`  vf_probe_yaml ` + deployRemoteAgentConfig + ` agent.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeAgentTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeAgentTLSMinAwk),
+		`fi`,
 		`agent_ok=0`,
 		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,
 		`  agent_stat=$(stat -c '%u %a' ` + deployRemoteAgentBinary + ` 2>/dev/null || stat -f '%u %Lp' ` + deployRemoteAgentBinary + ` 2>/dev/null || true)`,
@@ -1388,7 +1810,17 @@ func deployProbeScript() string {
 		`    if [ $((0$agent_mode & 0022)) -eq 0 ]; then agent_ok=1; fi`,
 		`  fi`,
 		`fi`,
-		`if [ "$agent_ok" = "1" ]; then printf 'VF_AGENT_BINARY=1\n'; else printf 'VF_AGENT_BINARY=0\n'; fi`,
+		`if [ "$agent_ok" = "1" ]; then`,
+		`  printf 'VF_AGENT_BINARY=1\n'`,
+		`  if ` + deployRemoteAgentBinary + ` run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then`,
+		`    printf 'VF_AGENT_BINARY_TLS_MIN=1\n'`,
+		`  else`,
+		`    printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
+		`  fi`,
+		`else`,
+		`  printf 'VF_AGENT_BINARY=0\n'`,
+		`  printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
+		`fi`,
 		`agent_token_ok=0`,
 		`if sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null; then`,
 		`  agent_token_ok=1`,
@@ -1484,7 +1916,10 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		deps.LocalBinary = localVulnfrogBinary
 	}
 	if deps.Health == nil {
-		deps.Health = &http.Client{Timeout: 10 * time.Second}
+		deps.Health = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: netutil.ClientTLSConfigWithMinVersion(opts.ClientTLSMinVersion)},
+		}
 	}
 	if deps.Random == nil {
 		deps.Random = rand.Reader
@@ -1509,6 +1944,14 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	profile, err := probeDeploy(ctx, opts, deps)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		return 1
+	}
+	if profile.BinaryExists && !profile.BinarySupportsTLSMin && (profile.TLSMinVersion == "1.3" || profile.TLSOutboundMinVersion == "1.3") {
+		fmt.Fprintf(stderr, "vulnfrog: existing remote %s binary predates TLS minimum-version enforcement (--tls-min-version / --tls-outbound-min-version) and cannot serve TLS 1.3; upgrade it before deploying TLS 1.3 (run `sudo vulnfrog upgrade` on the host or remove/replace %s)\n", deployRemoteBinary, deployRemoteBinary)
+		return 1
+	}
+	if profile.InstallAgent && profile.AgentTLSMinVersion == "1.3" && profile.AgentBinaryExists && !profile.AgentBinarySupportsTLSMin {
+		fmt.Fprintf(stderr, "vulnfrog: existing remote %s binary predates TLS minimum-version enforcement (--tls-min-version) and cannot use agent TLS 1.3; upgrade it before deploying agent TLS 1.3 (run `sudo vulnfrog-agent upgrade` on the host or remove/replace %s)\n", deployRemoteAgentBinary, deployRemoteAgentBinary)
 		return 1
 	}
 	if profile.InstallAgent {
@@ -1721,7 +2164,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 					fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, adminPassword)
 				}
 				if apiKey != "" {
-					if err := deps.SaveConfig(deps.ConfigPath, CLIConfig{ServerURL: profile.BaseURL, APIKey: apiKey}); err != nil {
+					if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, apiKey)); err != nil {
 						fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
 						printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
 					} else {
@@ -1746,7 +2189,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 
 	saved := false
 	if apiKey != "" && !(protectedBootstrap && isLoopbackBaseURL(profile.BaseURL)) {
-		if err := deps.SaveConfig(deps.ConfigPath, CLIConfig{ServerURL: profile.BaseURL, APIKey: apiKey}); err != nil {
+		if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, apiKey)); err != nil {
 			if protectedBootstrap {
 				fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
 				if bootstrapPath == "" {
@@ -1815,6 +2258,9 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	serverReady := true
 
 	nextSteps := deployNextSteps(profile.BaseURL)
+	if note := deployExternalTLSNote(profile.TLSMode, profile.ListenAddr); note != "" {
+		nextSteps = append(nextSteps, note)
+	}
 	if profile.TLSMode == "caddy" {
 		nextSteps = append(nextSteps, deployCaddyNextSteps(profile.BaseURL, profile.ListenAddr)...)
 	}
@@ -1834,7 +2280,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	firstSnapshotObserved := false
 	firstSnapshotStatus := "unverified"
 	if apiKey != "" && agentEnrolled && enrolledHostID != "" && !isLoopbackBaseURL(profile.BaseURL) {
-		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, apiKey, enrolledHostID)
+		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, apiKey, enrolledHostID, opts.ClientTLSMinVersion)
 	}
 	result := deployResult{
 		Target:                   opts.Target,
@@ -1878,16 +2324,23 @@ func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (depl
 		return deployProfile{}, fmt.Errorf("unsupported remote architecture %q (use amd64 or arm64)", values["VF_ARCH"])
 	}
 	tailscaleActive := values["VF_TAILSCALE"] == "1"
-	return buildDeployProfileFromProbe(
+	return buildDeployProfileFromProbeState(
 		opts,
 		arch,
 		tailscaleActive,
 		values["VF_TAILSCALE_DNS"],
 		values["VF_BINARY"] == "1",
 		values["VF_DB"] == "1",
-		values["VF_CONFIG"] == "1",
-		values["VF_AGENT_BINARY"] == "1",
-		values["VF_AGENT_TOKEN"] == "1",
+		deployProbeState{
+			ConfigExists:              values["VF_CONFIG"] == "1",
+			AgentBinaryExists:         values["VF_AGENT_BINARY"] == "1",
+			AgentTokenExists:          values["VF_AGENT_TOKEN"] == "1",
+			ServerTLSMin:              values["VF_SERVER_TLS_MIN"],
+			ServerTLSOutboundMin:      values["VF_SERVER_TLS_OUTBOUND_MIN"],
+			AgentTLSMin:               values["VF_AGENT_TLS_MIN"],
+			BinarySupportsTLSMin:      values["VF_BINARY_TLS_MIN"] == "1",
+			AgentBinarySupportsTLSMin: values["VF_AGENT_BINARY_TLS_MIN"] == "1",
+		},
 	), nil
 }
 
@@ -2027,12 +2480,37 @@ func waitForDeployRemoteCheck(ctx context.Context, remote *deployExec, listenAdd
 	return fmt.Errorf("server did not become ready at %s: %v", primaryURL, lastErr)
 }
 
+func deployCLIConfigForSave(deps deployDeps, baseURL, apiKey string) CLIConfig {
+	cfg := CLIConfig{ServerURL: baseURL, APIKey: apiKey}
+	if deps.ConfigPath != "" {
+		if saved, err := loadConfigFile(deps.ConfigPath); err == nil {
+			cfg.TLSMinVersion = saved.TLSMinVersion
+		}
+	}
+	return cfg
+}
+
 func printDeployKeyRecovery(w io.Writer, configPath, baseURL, apiKey string) {
 	fmt.Fprintln(w, "Bootstrap API key minted by this deploy (re-running deploy skips init):")
 	fmt.Fprintf(w, "  server_url: %s\n", baseURL)
 	fmt.Fprintf(w, "  api_key:    %s\n", apiKey)
 	fmt.Fprintf(w, "  config:     %s\n", configPath)
 	fmt.Fprintf(w, "  vulnfrog login --url %s --key %s\n", baseURL, apiKey)
+}
+
+func deployExternalTLSNote(mode string, listenAddr ...string) string {
+	addr := "127.0.0.1:8080"
+	if len(listenAddr) > 0 && strings.TrimSpace(listenAddr[0]) != "" {
+		addr = strings.TrimSpace(listenAddr[0])
+	}
+	switch mode {
+	case "caddy":
+		return "Caddy manages external HTTPS TLS termination independently while the VulnFrog server listens on plaintext HTTP on loopback (" + addr + "); server.tls.min_version is inactive behind Caddy"
+	case "tailscale":
+		return "Tailscale manages external HTTPS TLS termination independently while the VulnFrog server listens on plaintext HTTP on loopback (" + addr + "); server.tls.min_version is inactive behind Tailscale"
+	default:
+		return ""
+	}
 }
 
 func deployCaddyNextSteps(baseURL, listenAddr string) []string {
@@ -2058,6 +2536,9 @@ func printDeploySummary(w io.Writer, result deployResult, saved, dbExisted bool,
 		fmt.Fprintf(w, "Vulnfrog deploy complete: %s (tls=%s, profile=%s)\n", result.BaseURL, result.TLSMode, result.Profile)
 	} else {
 		fmt.Fprintf(w, "Vulnfrog deploy complete: %s (tls=%s)\n", result.BaseURL, result.TLSMode)
+	}
+	if note := deployExternalTLSNote(result.TLSMode, result.ListenAddr); note != "" {
+		fmt.Fprintf(w, "  TLS: %s\n", note)
 	}
 	if result.Profile == "vps-web" {
 		fmt.Fprintf(w, "  alert severity: %s\n", result.AlertSeverity)
@@ -2159,10 +2640,11 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	} else {
 		steps = append(steps, "install vulnfrog: "+formatDeployCommand("ssh", deploySSHArgs(opts, "curl -fsSL "+deployInstallURL+" | sudo sh -s -- --dir /usr/local/bin"))+" (or scp a local bin/vulnfrog-linux-<arch> when present)")
 	}
-	renderStep := fmt.Sprintf("render server config locally (tls=%s, listen_addr=%s, base_url=%s)", profile.TLSMode, profile.ListenAddr, profile.BaseURL)
+	renderStep := fmt.Sprintf("render server config locally (tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, listen_addr=%s, base_url=%s)",
+		profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.ListenAddr, profile.BaseURL)
 	if profile.Profile == "vps-web" {
-		renderStep = fmt.Sprintf("render hardened server config locally (profile=vps-web, tls=%s, allow_http_bootstrap=false, cookie_secure=true, log_store=parquet retention_days=%d, alert_severity=%s, listen_addr=%s, base_url=%s, session_secret=<redacted>)",
-			profile.TLSMode, profile.Retention, profile.AlertSeverity, profile.ListenAddr, profile.BaseURL)
+		renderStep = fmt.Sprintf("render hardened server config locally (profile=vps-web, tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, allow_http_bootstrap=false, cookie_secure=true, log_store=parquet retention_days=%d, alert_severity=%s, listen_addr=%s, base_url=%s, session_secret=<redacted>)",
+			profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.Retention, profile.AlertSeverity, profile.ListenAddr, profile.BaseURL)
 	}
 	steps = append(steps,
 		renderStep,
@@ -2229,19 +2711,24 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 		steps = append(steps, "no firewall modifications (ufw, iptables, nftables, and firewalld are never touched)")
 	}
 	if profile.InstallAgent {
+		agentStep := "render and upload agent config " + deployRemoteAgentConfig + " (mode 0600 root:root"
+		if profile.AgentTLSMinVersion != "" {
+			agentStep += ", tls_min_version=" + profile.AgentTLSMinVersion
+		}
+		agentStep += ") and systemd unit " + deployRemoteAgentUnit + " (mode 0644 root:root)"
 		steps = append(steps,
 			fmt.Sprintf("install local agent binary to %s (mode 0755): stage, fetch vulnfrog-agent-linux-<arch> and SHA256SUMS over HTTPS (with cosign bundle verification when cosign is present), verify one exact SHA-256, then install atomically inside a single sudo -n sh invocation (never trusts %s)", deployRemoteAgentBinary, deployRemoteAgentBinDir),
-			"render and upload agent config "+deployRemoteAgentConfig+" (mode 0600 root:root) and systemd unit "+deployRemoteAgentUnit+" (mode 0644 root:root)",
+			agentStep,
 			"create "+deployRemoteAgentStateDir+" (mode 0750 root:root)",
 		)
 		if isLoopbackBaseURL(profile.BaseURL) {
 			steps = append(steps,
-				"defer local agent enrollment for remote loopback base URL "+strings.TrimRight(profile.BaseURL, "/")+": pair from the VPS with sudo "+deployRemoteAgentBinary+" pair --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
+				"defer local agent enrollment for remote loopback base URL "+strings.TrimRight(profile.BaseURL, "/")+": pair from the VPS with sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
 				"approve the pairing code, then run: sudo systemctl enable --now vulnfrog-agent (service is not started while unenrolled)",
 			)
 		} else if profile.TLSMode == "caddy" {
 			steps = append(steps,
-				"defer local agent enrollment until Caddy is serving "+strings.TrimRight(profile.BaseURL, "/")+": start Caddy, then pair with sudo "+deployRemoteAgentBinary+" pair --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
+				"defer local agent enrollment until Caddy is serving "+strings.TrimRight(profile.BaseURL, "/")+": start Caddy, then pair with sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
 				"approve the pairing code, then run: sudo systemctl enable --now vulnfrog-agent (service is not started while unenrolled)",
 			)
 		} else {
@@ -2256,7 +2743,13 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	if profile.Profile == "vps-web" {
 		steps = append(steps, "first authoritative snapshot check (non-fatal): GET "+strings.TrimRight(profile.BaseURL, "/")+"/api/v1/hosts/<enrolled-host-id>; status observed|received_unverified|pending|unverified (observed requires latest_snapshot with an authoritative complete collector report)")
 	}
+	if note := deployExternalTLSNote(profile.TLSMode, profile.ListenAddr); note != "" {
+		steps = append(steps, "tls note: "+note)
+	}
 	nextSteps := deployNextSteps(profile.BaseURL)
+	if note := deployExternalTLSNote(profile.TLSMode, profile.ListenAddr); note != "" {
+		nextSteps = append(nextSteps, note)
+	}
 	if profile.TLSMode == "caddy" {
 		nextSteps = append(nextSteps, deployCaddyNextSteps(profile.BaseURL, profile.ListenAddr)...)
 	}

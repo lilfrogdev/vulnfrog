@@ -165,7 +165,8 @@ func (s *Server) evaluateHealth(ctx context.Context, fresh bool) (bool, map[stri
 		uploadPending, uploadFailed = reporter.UploadBacklog()
 	}
 	ready := len(reasons) == 0
-	adv := s.AdvisoryHealth()
+	bs := s.snapshotBundleHealth(s.currentTime())
+	adv := s.advisoryHealthWithBundle(bs)
 	response := map[string]any{
 		"version":             version.Version,
 		"mode":                "headless",
@@ -194,6 +195,28 @@ func (s *Server) evaluateHealth(ctx context.Context, fresh bool) (bool, map[stri
 	}
 	if jobs.OldestPendingSeconds > 0 {
 		response["oldest_pending_seconds"] = jobs.OldestPendingSeconds
+	}
+	bundleLoaded := bs.loaded
+	bundleVerified := bs.verified
+	bundleKeyID := bs.keyID
+	bundleSignedAt := bs.signedAt
+	bundleExpiresAt := bs.expiresAt
+	bundleExpired := bs.expired
+	bundleConfigured := bs.configured
+	if bundleConfigured || bundleLoaded {
+		response["offline_bundle_verified"] = bundleVerified
+		if bundleKeyID != "" {
+			response["offline_bundle_key_id"] = bundleKeyID
+		}
+		if !bundleSignedAt.IsZero() {
+			response["offline_bundle_signed_at"] = bundleSignedAt.UTC().Format(time.RFC3339)
+		}
+		if !bundleExpiresAt.IsZero() {
+			response["offline_bundle_expires_at"] = bundleExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if bs.hasMaxAge {
+			response["offline_bundle_expired"] = bundleExpired
+		}
 	}
 	if s.oidc != nil {
 		response["oidc_display_name"] = s.oidc.DisplayName()

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-telemetry egress proof: traces connect/sendto/sendmsg for airgap server and bound agent workflows.
+# Zero-telemetry egress proof: traces socket/close/connect/sendto/sendmsg/clone/execve for airgap server and bound agent workflows.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -55,7 +55,7 @@ doc = {
         "method": "strace-network-syscalls+netns" if netns_bool else "strace-network-syscalls",
         "loopback_only": True,
         "netns_isolated": netns_bool,
-        "trace_syscalls": ["connect", "sendto", "sendmsg"],
+        "trace_syscalls": ["socket", "close", "connect", "sendto", "sendmsg", "clone", "clone3", "vfork", "fork", "execve"],
         "allowlist": "designated loopback server endpoint only",
     },
     "tls": tls == "true",
@@ -81,7 +81,7 @@ PY
 
 write_detector() {
     cat >"${TMP}/detect_egress.py" <<'PY'
-import ipaddress, re, sys
+import ipaddress, os, re, sys
 
 if len(sys.argv) < 2:
     sys.exit(2)
@@ -119,14 +119,122 @@ except OSError as exc:
     print(f"cannot read trace log: {exc}", file=sys.stderr)
     sys.exit(2)
 
+pid_re = re.compile(r'^(?:\[pid\s+(\d+)\]\s*|(\d+)\s+)?(.*)$')
+unfinished_re = re.compile(r'^(.*)<unfinished \.\.\.>\s*$')
+resumed_re = re.compile(r'^<\.\.\.\s+([A-Za-z_][A-Za-z0-9_]*)\s+resumed>(.*)$')
+syscall_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\(')
+socket_re = re.compile(r'^socket\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*[^)]*\)\s*=\s*(-?\d+)')
+close_ok_re = re.compile(r'^close\(\s*(\d+)\s*\)\s*=\s*0(?:\s|$)')
+connect_re = re.compile(r'^connect\(\s*(\d+)\s*,')
+send_fd_re = re.compile(r'^(?:sendto|sendmsg)\(\s*(\d+)\s*,')
 struct_re = re.compile(r'\{[^{}]*sa_family=(AF_INET6|AF_INET)\b[^{}]*\}')
+family_re = re.compile(r'\bsa_family=(AF_INET6|AF_INET)\b')
 port_re = re.compile(r'(?:sin|sin6)_port=htons\((\d+)\)')
 v4_re = re.compile(r'inet_addr\("([^"]+)"\)')
 v6_re = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"')
+clone_files_re = re.compile(r'\bCLONE_FILES\b')
+success_re = re.compile(r'^=\s*0(?:\s|$)')
 
 violations = []
-for line in lines:
-    for match in struct_re.finditer(line):
+fd_tables = {}
+proc_info = {}
+pending = {}
+execed_tids = set()
+closed_fds = {}
+
+def get_fd_table(tid):
+    table = fd_tables.get(tid)
+    if table is None:
+        table = {}
+        fd_tables[tid] = table
+    return table
+
+def get_proc_info(tid):
+    info = proc_info.get(tid)
+    if info is None:
+        info = {"exe": "", "argv": [], "exe_truncated": False}
+        proc_info[tid] = info
+    return info
+
+def is_sshd_probe(tid):
+    proc = get_proc_info(tid)
+    return not proc.get("exe_truncated") and os.path.basename(proc["exe"]) == "sshd" and "-T" in proc["argv"]
+
+def parse_c_string(text, i):
+    if i >= len(text) or text[i] != '"':
+        return None, i
+    i += 1
+    out = []
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return "".join(out), i + 1
+        if ch == '\\' and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt in ('"', '\\'):
+                out.append(nxt)
+                i += 2
+            elif nxt == 'n':
+                out.append('\n')
+                i += 2
+            elif nxt == 't':
+                out.append('\t')
+                i += 2
+            elif nxt == 'r':
+                out.append('\r')
+                i += 2
+            elif nxt == 'x' and i + 3 < len(text):
+                try:
+                    out.append(chr(int(text[i + 2:i + 4], 16)))
+                    i += 4
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            elif nxt in '01234567':
+                j = i + 1
+                k = j
+                while k < len(text) and k < j + 3 and text[k] in '01234567':
+                    k += 1
+                out.append(chr(int(text[j:k], 8)))
+                i = k
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return None, i
+
+def find_close_paren(text, start):
+    depth = 1
+    i = start
+    in_quote = False
+    while i < len(text):
+        ch = text[i]
+        if in_quote:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+        else:
+            if ch == '"':
+                in_quote = True
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+def scan_destinations(tid, syscall, fd, text):
+    matches = list(struct_re.finditer(text))
+    if not matches and family_re.search(text):
+        violations.append("unparseable AF_INET destination in trace line")
+        return
+    for match in matches:
         frag = match.group(0)
         family = match.group(1)
         port_m = port_re.search(frag)
@@ -144,8 +252,206 @@ for line in lines:
         port = int(port_m.group(1))
         endpoint = (str(ip), port)
         label = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
-        if endpoint not in allowed:
-            violations.append(label)
+        if endpoint in allowed:
+            continue
+        if syscall == "connect" and ip.is_unspecified:
+            entry = get_fd_table(tid).get(fd) if fd is not None else None
+            if is_sshd_probe(tid) and entry is not None and entry["dgram"]:
+                entry["unspec_probe"] = label
+                continue
+        violations.append(label)
+
+def handle_execve(tid, body):
+    open_idx = body.find('(')
+    if open_idx < 0:
+        return
+    close_idx = find_close_paren(body, open_idx + 1)
+    if close_idx < 0:
+        return
+    if not success_re.match(body[close_idx + 1:].strip()):
+        return
+    i = open_idx + 1
+    while i < close_idx and body[i].isspace():
+        i += 1
+    exe, i = parse_c_string(body, i)
+    if exe is None:
+        return
+    exe_truncated = False
+    while i < close_idx and body[i] == ".":
+        exe_truncated = True
+        i += 1
+    while i < close_idx and body[i].isspace():
+        i += 1
+    if i < close_idx and body[i] == ',':
+        i += 1
+    while i < close_idx and body[i].isspace():
+        i += 1
+    argv = []
+    if i < close_idx and body[i] == '[':
+        i += 1
+        while i < close_idx:
+            while i < close_idx and body[i] in ' \t,':
+                i += 1
+            if i >= close_idx or body[i] == ']':
+                break
+            if body[i] == '"':
+                arg, i = parse_c_string(body, i)
+                if arg is None:
+                    break
+                arg_truncated = False
+                while i < close_idx and body[i] == ".":
+                    arg_truncated = True
+                    i += 1
+                if not arg_truncated:
+                    argv.append(arg)
+            else:
+                j = i
+                while j < close_idx and body[j] not in ',]':
+                    j += 1
+                i = j
+    proc_info[tid] = {"exe": exe, "argv": argv, "exe_truncated": exe_truncated}
+    execed_tids.add(tid)
+    closed_fds.setdefault(tid, set())
+    table = get_fd_table(tid)
+    fd_tables[tid] = {fd: dict(info) for fd, info in table.items() if not info["cloexec"]}
+
+def handle_clone(tid, syscall, body):
+    open_idx = body.find('(')
+    if open_idx < 0:
+        return
+    close_idx = find_close_paren(body, open_idx + 1)
+    if close_idx < 0:
+        return
+    tail = body[close_idx + 1:].strip()
+    ret_m = re.match(r'^=\s*(\d+)(?:\s|$)', tail)
+    if not ret_m:
+        return
+    child_tid = int(ret_m.group(1))
+    if child_tid <= 0:
+        return
+    args = body[open_idx + 1:close_idx]
+    share_files = syscall in ("clone", "clone3") and clone_files_re.search(args) is not None
+    child_key = str(child_tid)
+    parent_table = get_fd_table(tid)
+    existing = fd_tables.get(child_key)
+    if child_key in execed_tids:
+        child_table = fd_tables.setdefault(child_key, {})
+        child_closed = closed_fds.get(child_key, ())
+        for fd, info in parent_table.items():
+            if not info["cloexec"] and fd not in child_closed:
+                child_table.setdefault(fd, dict(info))
+        return
+    if share_files:
+        if existing is not parent_table:
+            for fd in closed_fds.get(child_key, ()):
+                if existing is None or fd not in existing:
+                    parent_table.pop(fd, None)
+            if existing is not None:
+                for fd, info in existing.items():
+                    parent_table[fd] = info
+        fd_tables[child_key] = parent_table
+    else:
+        if existing is not None:
+            child_table = existing
+            child_closed = closed_fds.get(child_key, ())
+            for fd, info in parent_table.items():
+                if fd not in child_closed:
+                    child_table.setdefault(fd, dict(info))
+        else:
+            child_table = {fd: dict(info) for fd, info in parent_table.items()}
+        fd_tables[child_key] = child_table
+    child_proc = proc_info.get(child_key)
+    if child_proc is None or not child_proc.get("exe"):
+        parent_proc = get_proc_info(tid)
+        proc_info[child_key] = {
+            "exe": parent_proc["exe"],
+            "argv": list(parent_proc["argv"]),
+            "exe_truncated": parent_proc.get("exe_truncated", False),
+        }
+
+def scan_unfinished(tid, prefix):
+    prefix = prefix.lstrip()
+    match = syscall_re.match(prefix)
+    syscall = match.group(1) if match else None
+    fd = None
+    if syscall == "connect":
+        cm = connect_re.match(prefix)
+        if cm:
+            fd = int(cm.group(1))
+    elif syscall in ("sendto", "sendmsg"):
+        fm = send_fd_re.match(prefix)
+        if fm:
+            fd = int(fm.group(1))
+            entry = get_fd_table(tid).get(fd)
+            if entry is not None and entry.get("unspec_probe") is not None:
+                violations.append(f"{entry['unspec_probe']} (sent on unspecified-connected fd)")
+    scan_destinations(tid, syscall, fd, prefix)
+
+def process(tid, body):
+    body = body.lstrip()
+    match = syscall_re.match(body)
+    syscall = match.group(1) if match else None
+    if syscall == "socket":
+        sm = socket_re.match(body)
+        if sm:
+            domain = sm.group(1).strip()
+            socktype = sm.group(2).strip()
+            fd = int(sm.group(3))
+            if fd >= 0:
+                tokens = [t.strip() for t in socktype.split("|")]
+                get_fd_table(tid)[fd] = {
+                    "dgram": domain in ("AF_INET", "AF_INET6") and "SOCK_DGRAM" in tokens,
+                    "cloexec": "SOCK_CLOEXEC" in tokens,
+                    "unspec_probe": None,
+                }
+    elif syscall == "close":
+        cm = close_ok_re.match(body)
+        if cm:
+            fd = int(cm.group(1))
+            get_fd_table(tid).pop(fd, None)
+            closed_fds.setdefault(tid, set()).add(fd)
+    elif syscall in ("clone", "clone3", "fork", "vfork"):
+        handle_clone(tid, syscall, body)
+    elif syscall == "execve":
+        handle_execve(tid, body)
+    elif syscall == "connect":
+        cm = connect_re.match(body)
+        fd = int(cm.group(1)) if cm else None
+        scan_destinations(tid, syscall, fd, body)
+    elif syscall in ("sendto", "sendmsg"):
+        fm = send_fd_re.match(body)
+        fd = int(fm.group(1)) if fm else None
+        if fd is not None:
+            entry = get_fd_table(tid).get(fd)
+            if entry is not None and entry.get("unspec_probe") is not None:
+                violations.append(f"{entry['unspec_probe']} (sent on unspecified-connected fd)")
+        scan_destinations(tid, syscall, fd, body)
+    else:
+        scan_destinations(tid, syscall, None, body)
+
+for raw in lines:
+    match = pid_re.match(raw)
+    tid = (match.group(1) or match.group(2) or "0") if match else "0"
+    body = match.group(3) if match else raw
+    um = unfinished_re.match(body)
+    if um:
+        if tid in pending:
+            scan_unfinished(tid, pending[tid])
+        pending[tid] = um.group(1)
+        continue
+    rm = resumed_re.match(body)
+    if rm:
+        suffix = rm.group(2)
+        prefix = pending.pop(tid, None)
+        if prefix is not None:
+            process(tid, prefix + suffix)
+        else:
+            scan_destinations(tid, rm.group(1), None, suffix)
+        continue
+    process(tid, body)
+
+for tid, prefix in pending.items():
+    scan_unfinished(tid, prefix)
 
 if violations:
     for item in sorted(set(violations)):
@@ -326,7 +632,7 @@ if [ "${INTERNAL_SCENARIO}" -eq 1 ]; then
     STATE_FILE="${SCENARIO_TMP}/agent-${MODE}.state"
 
     "${ENV_ARGS[@]}" ${TLS_VARS[@]+"${TLS_VARS[@]}"} VULNFROG_SESSION_SECRET="${SECRET}" \
-        strace -f -e trace=connect,sendto,sendmsg -o "${SRV_LOG}" \
+        strace -f -e trace=socket,close,connect,sendto,sendmsg,clone,clone3,vfork,fork,execve -o "${SRV_LOG}" \
         "${CLI}" serve --airgap-mode --listen "127.0.0.1:${PORT}" --base-url "${BASE}" \
         --db "${SRV_DB}" --log-dir "${SRV_LOGS}" \
         --offline-bundle "${BUNDLE}" --bundle-pubkey "${PUBKEY}" \
@@ -361,7 +667,7 @@ if [ "${INTERNAL_SCENARIO}" -eq 1 ]; then
         AGENT_TLS_ENV=("SSL_CERT_FILE=${CERT}")
     fi
     if ! "${ENV_ARGS[@]}" ${AGENT_TLS_ENV[@]+"${AGENT_TLS_ENV[@]}"} \
-        strace -f -e trace=connect,sendto,sendmsg -o "${AGENT_LOG}" \
+        strace -f -e trace=socket,close,connect,sendto,sendmsg,clone,clone3,vfork,fork,execve -o "${AGENT_LOG}" \
         "${AGENT}" scan --submit --server "${BASE}" --docker-socket /nonexistent/vulnfrog-disabled-docker.sock --enroll-stdin --state-file "${STATE_FILE}" \
         <"${TOKEN_FILE}" >"${AGENT_OUT}" 2>"${AGENT_ERR}"; then
         cat "${AGENT_ERR}" >&2 || true
@@ -460,7 +766,7 @@ fi
 if ! command -v strace >/dev/null 2>&1; then
     skip_or_fail "strace not installed"
 fi
-if ! strace -f -e trace=connect,sendto,sendmsg -o "${TMP}/probe.log" true >/dev/null 2>&1; then
+if ! strace -f -e trace=socket,close,connect,sendto,sendmsg,clone,clone3,vfork,fork,execve -o "${TMP}/probe.log" true >/dev/null 2>&1; then
     skip_or_fail "strace cannot attach to processes in this environment"
 fi
 if command -v unshare >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
@@ -508,7 +814,7 @@ fi
 
 CHECKS="[]"
 
-# Detector self-checks: allowlist semantics and positive control with exact sentinel exit 42.
+# Detector self-checks: allowlist, sshd -T probe exemption, shared CLONE_FILES fds, execve CLOEXEC, and positive control with exact sentinel exit 42.
 cat >"${TMP}/synthetic-ok.log" <<'LOG'
 1 connect(3, {sa_family=AF_UNIX, sun_path="/tmp/sock"}, 110) = 0
 2 sendto(4, "x", 1, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=0}, 12) = 1
@@ -530,9 +836,180 @@ if [ "${SYN_OK_RC}" -ne 0 ] || [ "${SYN_BAD_RC}" -ne 42 ]; then
 fi
 add_check "detector_allowlist_semantics" "passed" "AF_UNIX/AF_NETLINK ignored; designated loopback endpoint allowed; other loopback/DNS ports flagged with rc=42"
 
+cat >"${TMP}/synthetic-sshd-probe-ok.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x7ffd0000 /* 10 vars */) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+10 close(3) = 0
+10 socket(AF_INET6, SOCK_DGRAM|SOCK_CLOEXEC, <unfinished ...>
+11 close(99) = -1 EBADF (Bad file descriptor)
+10 <... socket resumed>IPPROTO_UDP) = 4
+10 connect(4, {sa_family=AF_INET6, sin6_port=htons(22), sin6_flowinfo=htonl(0), <unfinished ...>
+11 socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) = 1023
+10 <... connect resumed>sin6_addr=inet_pton(AF_INET6, "::"), sin6_scope_id=0}, 28) = 0
+10 close(4) = 0
+LOG
+cat >"${TMP}/synthetic-sshd-probe-sendto.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+10 sendto(3, "x", 1, 0, NULL, 0) = 1
+LOG
+cat >"${TMP}/synthetic-sshd-probe-sendmsg.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+10 sendmsg(3, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x", iov_len=1}], msg_iovlen=1, msg_control=NULL, msg_controllen=0, msg_flags=0}, 0) = 1
+LOG
+cat >"${TMP}/synthetic-agent-dgram-unspec.log" <<'LOG'
+10 execve("/usr/local/bin/vulnfrog-agent", ["vulnfrog-agent", "scan"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-sshd-no-probe.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-D"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-clone-files-ok.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 clone(child_stack=NULL, flags=CLONE_VM|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, parent_tid=[11], tls=0x0, child_tidptr=0x0) = 11
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+11 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+10 close(3) = 0
+10 clone3({flags=CLONE_VM|CLONE_FILES|CLONE_THREAD, exit_signal=SIGCHLD, stack=0x0, stack_size=0, tls=0x0}, 88) = 12
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 4
+12 connect(4, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+12 close(4) = 0
+LOG
+cat >"${TMP}/synthetic-clone-files-close.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 clone(child_stack=NULL, flags=CLONE_VM|CLONE_FILES|CLONE_THREAD) = 11
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+11 close(3) = 0
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-clone-files-late-close.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 clone(child_stack=NULL, flags=CLONE_VM|CLONE_FILES|CLONE_THREAD <unfinished ...>
+11 close(3) = 0
+10 <... clone resumed>) = 11
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-clone-files-sendto.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 clone(child_stack=NULL, flags=CLONE_VM|CLONE_FILES|CLONE_THREAD) = 11
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+11 sendto(3, "x", 1, 0, NULL, 0) = 1
+LOG
+cat >"${TMP}/synthetic-vfork-cloexec.log" <<'LOG'
+10 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP) = 3
+10 clone(child_stack=NULL, flags=CLONE_VFORK|CLONE_VM <unfinished ...>
+11 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 <... clone resumed>) = 11
+11 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-vfork-clone-files-cloexec.log" <<'LOG'
+10 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP) = 3
+10 clone(child_stack=NULL, flags=CLONE_VFORK|CLONE_VM|CLONE_FILES <unfinished ...>
+11 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 <... clone resumed>) = 11
+11 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-vfork-inherit-dgram.log" <<'LOG'
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 4
+10 clone(child_stack=NULL, flags=CLONE_VFORK|CLONE_VM <unfinished ...>
+11 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 <... clone resumed>) = 11
+11 connect(4, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+11 close(4) = 0
+LOG
+cat >"${TMP}/synthetic-truncated-execve.log" <<'LOG'
+10 execve("/very/long/path/to/some/binary"..., ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-truncated-execve-argv.log" <<'LOG'
+10 execve("/aaaaaaaaaaaaaaaaaaaaaaaaaa/sshd"..., ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-cloexec-execve.log" <<'LOG'
+10 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP) = 3
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-failed-execve-keeps-fd.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP) = 3
+10 execve("/usr/local/bin/vulnfrog-agent", ["vulnfrog-agent", "scan"], 0x0) = -1 ENOENT (No such file or directory)
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-stream-unspec.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = -1 ENETUNREACH (Network is unreachable)
+LOG
+cat >"${TMP}/synthetic-dgram-loopback.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-closed-dgram.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 close(3) = 0
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-dgram-sendto.log" <<'LOG'
+10 execve("/usr/sbin/sshd", ["sshd", "-T"], 0x0) = 0
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 sendto(3, "x", 1, 0, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 1
+LOG
+cat >"${TMP}/synthetic-unfinished-payload.log" <<'LOG'
+1 sendto(3, "<unfinished ...>", 16, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("8.8.8.8")}, 16) = 16
+LOG
+DETECTOR_SELF_CHECK_FAILED=0
+run_detector_case() {
+    local name="$1" expected="$2" log="$3" rc=0
+    python3 "${TMP}/detect_egress.py" "${log}" "127.0.0.1:8443" >/dev/null 2>&1 || rc=$?
+    if [ "${rc}" -ne "${expected}" ]; then
+        echo "FAIL: detector self-check ${name} returned rc=${rc}, expected ${expected}" >&2
+        DETECTOR_SELF_CHECK_FAILED=1
+    fi
+}
+run_detector_case "sshd_probe_dgram_ok" 0 "${TMP}/synthetic-sshd-probe-ok.log"
+run_detector_case "sshd_probe_sendto" 42 "${TMP}/synthetic-sshd-probe-sendto.log"
+run_detector_case "sshd_probe_sendmsg" 42 "${TMP}/synthetic-sshd-probe-sendmsg.log"
+run_detector_case "agent_dgram_unspec" 42 "${TMP}/synthetic-agent-dgram-unspec.log"
+run_detector_case "sshd_without_T_dgram_unspec" 42 "${TMP}/synthetic-sshd-no-probe.log"
+run_detector_case "clone_files_ok" 0 "${TMP}/synthetic-clone-files-ok.log"
+run_detector_case "clone_files_cross_close" 42 "${TMP}/synthetic-clone-files-close.log"
+run_detector_case "clone_files_late_close" 42 "${TMP}/synthetic-clone-files-late-close.log"
+run_detector_case "clone_files_cross_sendto" 42 "${TMP}/synthetic-clone-files-sendto.log"
+run_detector_case "vfork_cloexec_no_backfill" 42 "${TMP}/synthetic-vfork-cloexec.log"
+run_detector_case "vfork_clone_files_cloexec_no_share" 42 "${TMP}/synthetic-vfork-clone-files-cloexec.log"
+run_detector_case "vfork_non_cloexec_inherit" 0 "${TMP}/synthetic-vfork-inherit-dgram.log"
+run_detector_case "truncated_execve_not_sshd" 42 "${TMP}/synthetic-truncated-execve.log"
+run_detector_case "truncated_execve_fail_closed" 42 "${TMP}/synthetic-truncated-execve-argv.log"
+run_detector_case "cloexec_execve" 42 "${TMP}/synthetic-cloexec-execve.log"
+run_detector_case "failed_execve_keeps_fd" 0 "${TMP}/synthetic-failed-execve-keeps-fd.log"
+run_detector_case "stream_unspec" 42 "${TMP}/synthetic-stream-unspec.log"
+run_detector_case "dgram_loopback" 42 "${TMP}/synthetic-dgram-loopback.log"
+run_detector_case "closed_dgram" 42 "${TMP}/synthetic-closed-dgram.log"
+run_detector_case "dgram_sendto" 42 "${TMP}/synthetic-dgram-sendto.log"
+run_detector_case "unfinished_payload" 42 "${TMP}/synthetic-unfinished-payload.log"
+if [ "${DETECTOR_SELF_CHECK_FAILED}" -ne 0 ]; then
+    write_summary "failed" "detector socket-type self-check failed" "${CHECKS}"
+    exit 1
+fi
+add_check "detector_socket_type_semantics" "passed" "SOCK_DGRAM unspecified connect allowed only for sshd -T probe fds (incl. SOCK_DGRAM|SOCK_CLOEXEC and split lines); sendto/sendmsg on unspecified-connected fd, non-sshd and sshd -D, SOCK_STREAM unspecified connect, non-unspecified SOCK_DGRAM connect, shared CLONE_FILES cross-thread close/sendto, SOCK_CLOEXEC after execve, closed fd connect, CLONE_VFORK late backfill of CLOEXEC/shared fds, truncated execve paths, and unfinished payload sendto rejected with rc=42; failed execve preserves fd"
+
 POS_LOG="${TMP}/positive.log"
 set +e
-strace -f -e trace=connect,sendto,sendmsg -o "${POS_LOG}" python3 - <<'PY' >/dev/null 2>&1
+strace -f -e trace=socket,close,connect,sendto,sendmsg,clone,clone3,vfork,fork,execve -o "${POS_LOG}" python3 - <<'PY' >/dev/null 2>&1
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.settimeout(0.25)

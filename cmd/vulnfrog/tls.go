@@ -139,28 +139,34 @@ func newACMEAutocertManager(cfg config.TLSConfig, dbPath string) (*autocert.Mana
 	if err := os.Chmod(cacheDir, 0o700); err != nil {
 		return nil, "", fmt.Errorf("secure ACME cache dir: %w", err)
 	}
+	outboundMinVer, err := cfg.OutboundMinVersionUint16()
+	if err != nil {
+		return nil, "", fmt.Errorf("acme outbound TLS min version: %w", err)
+	}
+	transport := &http.Transport{}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+	transport.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(outboundMinVer)
 	manager := &autocert.Manager{
 		Prompt:     autocert.AcceptTOS,
 		HostPolicy: autocert.HostWhitelist(cfg.Domains...),
 		Cache:      autocert.DirCache(cacheDir),
 		Email:      cfg.Email,
-	}
-	if cfg.DirectoryURL != "" {
-		transport := &http.Transport{}
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			transport = base.Clone()
-		}
-		transport.TLSClientConfig = netutil.ClientTLSConfig()
-		manager.Client = &acme.Client{
+		Client: &acme.Client{
 			DirectoryURL: cfg.DirectoryURL,
 			HTTPClient:   &http.Client{Timeout: 30 * time.Second, Transport: transport},
-		}
+		},
 	}
 	return manager, cacheDir, nil
 }
 
-func newServerTLSConfig(mode string, manager *autocert.Manager) *tls.Config {
-	cfg := netutil.ServerTLSConfig()
+func newServerTLSConfig(mode string, manager *autocert.Manager, minVersion ...uint16) *tls.Config {
+	minVer := uint16(tls.VersionTLS12)
+	if len(minVersion) > 0 {
+		minVer = minVersion[0]
+	}
+	cfg := netutil.ServerTLSConfigWithMinVersion(minVer)
 	cfg.NextProtos = []string{"h2", "http/1.1"}
 	if mode == "acme" && manager != nil {
 		cfg.NextProtos = append(cfg.NextProtos, acme.ALPNProto)
@@ -190,10 +196,14 @@ func serveWithTLS(ctx context.Context, cfg config.HubConfig, handler http.Handle
 		}
 		return serveUntilShutdown(ctx, srv, srv.ListenAndServe, waitBg)
 	case "manual":
+		inboundMinVer, err := cfg.TLS.MinVersionUint16()
+		if err != nil {
+			return fmt.Errorf("server: tls.min_version: %w", err)
+		}
 		srv := &http.Server{
 			Addr:              cfg.ListenAddr,
 			Handler:           withHSTS(handler),
-			TLSConfig:         newServerTLSConfig("manual", nil),
+			TLSConfig:         newServerTLSConfig("manual", nil, inboundMinVer),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      200 * time.Second,
@@ -232,6 +242,10 @@ func serveUntilShutdown(ctx context.Context, srv *http.Server, serve func() erro
 }
 
 func serveACME(ctx context.Context, cfg config.HubConfig, handler http.Handler, waitBg func()) error {
+	inboundMinVer, err := cfg.TLS.MinVersionUint16()
+	if err != nil {
+		return fmt.Errorf("server: tls.min_version: %w", err)
+	}
 	manager, _, err := newACMEAutocertManager(cfg.TLS, cfg.DBPath)
 	if err != nil {
 		return err
@@ -239,7 +253,7 @@ func serveACME(ctx context.Context, cfg config.HubConfig, handler http.Handler, 
 	httpsSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           withHSTS(handler),
-		TLSConfig:         newServerTLSConfig("acme", manager),
+		TLSConfig:         newServerTLSConfig("acme", manager, inboundMinVer),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      200 * time.Second,

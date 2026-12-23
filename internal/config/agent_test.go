@@ -574,6 +574,176 @@ func TestLoadAgentConfigRetainProcessArgsEnv(t *testing.T) {
 	})
 }
 
+func TestAgentTLSMinVersionDefaults(t *testing.T) {
+	if got := DefaultAgentConfig().TLSMinVersion; got != "1.2" {
+		t.Errorf("DefaultAgentConfig().TLSMinVersion = %q, want 1.2", got)
+	}
+	cfg, err := LoadAgentConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSMinVersion != "1.2" {
+		t.Errorf("LoadAgentConfig(\"\").TLSMinVersion = %q, want 1.2", cfg.TLSMinVersion)
+	}
+}
+
+func TestLoadAgentConfigTLSMinVersionYAML(t *testing.T) {
+	t.Setenv("VULNFROG_TEST_AGENT_TLS_VERSION", "1.3")
+
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"wrapped_quoted": {
+			body: "agent:\n  tls_min_version: \"1.3\"\n",
+			want: "1.3",
+		},
+		"direct_quoted": {
+			body: "tls_min_version: \"1.3\"\n",
+			want: "1.3",
+		},
+		"wrapped_unquoted": {
+			body: "agent:\n  tls_min_version: 1.3\n",
+			want: "1.3",
+		},
+		"direct_unquoted": {
+			body: "tls_min_version: 1.3\n",
+			want: "1.3",
+		},
+		"wrapped_env_expansion": {
+			body: "agent:\n  tls_min_version: \"${VULNFROG_TEST_AGENT_TLS_VERSION}\"\n",
+			want: "1.3",
+		},
+		"direct_env_expansion": {
+			body: "tls_min_version: \"${VULNFROG_TEST_AGENT_TLS_VERSION}\"\n",
+			want: "1.3",
+		},
+		"explicit_1_2": {
+			body: "agent:\n  tls_min_version: \"1.2\"\n",
+			want: "1.2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.TLSMinVersion != tc.want {
+				t.Errorf("TLSMinVersion = %q, want %q", cfg.TLSMinVersion, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigTLSMinVersionEnvOverridesYAML(t *testing.T) {
+	t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "1.3")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "agent:\n  tls_min_version: \"1.2\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSMinVersion != "1.3" {
+		t.Errorf("TLSMinVersion = %q, want env override 1.3", cfg.TLSMinVersion)
+	}
+}
+
+func TestLoadAgentConfigTLSMinVersionRejectsInvalid(t *testing.T) {
+	yamlCases := map[string]string{
+		"wrapped_empty":        "agent:\n  tls_min_version: \"\"\n",
+		"direct_empty":         "tls_min_version: \"\"\n",
+		"wrapped_null":         "agent:\n  tls_min_version: null\n",
+		"direct_null":          "tls_min_version: null\n",
+		"wrapped_tilde":        "agent:\n  tls_min_version: ~\n",
+		"wrapped_bogus":        "agent:\n  tls_min_version: \"1.1\"\n",
+		"direct_bogus":         "tls_min_version: \"TLS1.3\"\n",
+		"wrapped_unquoted_bad": "agent:\n  tls_min_version: 1.1\n",
+		"wrapped_missing_env":  "agent:\n  tls_min_version: \"${VULNFROG_TEST_UNSET_TLS_VERSION}\"\n",
+	}
+	for name, body := range yamlCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadAgentConfig(writeAgentYAML(t, body)); err == nil {
+				t.Fatalf("expected invalid tls_min_version to be rejected:\n%s", body)
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "1.1", "TLS1.3", " "} {
+		t.Run("env_"+bad, func(t *testing.T) {
+			t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", bad)
+			if _, err := LoadAgentConfig(""); err == nil {
+				t.Fatalf("expected invalid env VULNFROG_AGENT_TLS_MIN_VERSION=%q to be rejected", bad)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigTLSMinVersionYAMLMergeAndAlias(t *testing.T) {
+	cases := map[string]struct {
+		body    string
+		want    string
+		wantErr bool
+	}{
+		"alias_valid": {
+			body: "version: &v \"1.3\"\nagent:\n  tls_min_version: *v\n",
+			want: "1.3",
+		},
+		"direct_alias_valid": {
+			body: "version: &v \"1.3\"\ntls_min_version: *v\n",
+			want: "1.3",
+		},
+		"alias_null": {
+			body:    "version: &v null\nagent:\n  tls_min_version: *v\n",
+			wantErr: true,
+		},
+		"direct_alias_null": {
+			body:    "version: &v null\ntls_min_version: *v\n",
+			wantErr: true,
+		},
+		"alias_empty": {
+			body:    "version: &v \"\"\nagent:\n  tls_min_version: *v\n",
+			wantErr: true,
+		},
+		"merge_valid": {
+			body: "defaults: &defs\n  tls_min_version: \"1.3\"\nagent:\n  <<: *defs\n",
+			want: "1.3",
+		},
+		"merge_null": {
+			body:    "defaults: &defs\n  tls_min_version: null\nagent:\n  <<: *defs\n",
+			wantErr: true,
+		},
+		"quoted_merge_key_not_merge": {
+			body: "agent:\n  \"<<\":\n    tls_min_version: \"1.3\"\n",
+			want: "1.2",
+		},
+		"quoted_merge_key_with_space_not_merge": {
+			body: "agent:\n  \"<< \":\n    tls_min_version: \"1.3\"\n",
+			want: "1.2",
+		},
+		"direct_quoted_merge_key_not_merge": {
+			body: "\"<<\":\n  tls_min_version: \"1.3\"\n",
+			want: "1.2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, tc.body))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for YAML:\n%s", tc.body)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadAgentConfig: %v", err)
+			}
+			if cfg.TLSMinVersion != tc.want {
+				t.Errorf("TLSMinVersion = %q, want %q", cfg.TLSMinVersion, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadAgentConfigNodePostureYAMLAndEnv(t *testing.T) {
 	t.Setenv("VULNFROG_NODE_ROOT", "/srv/node")
 	cases := map[string]string{

@@ -68,34 +68,45 @@ type OIDCConfig struct {
 }
 
 type TLSConfig struct {
-	Mode           string   `yaml:"mode"`
-	Domains        []string `yaml:"domains"`
-	Email          string   `yaml:"email"`
-	CacheDir       string   `yaml:"cache_dir"`
-	HTTPListenAddr string   `yaml:"http_listen_addr"`
-	DirectoryURL   string   `yaml:"directory_url"`
-	CertFile       string   `yaml:"cert_file"`
-	KeyFile        string   `yaml:"key_file"`
+	Mode               string   `yaml:"mode"`
+	Domains            []string `yaml:"domains"`
+	Email              string   `yaml:"email"`
+	CacheDir           string   `yaml:"cache_dir"`
+	HTTPListenAddr     string   `yaml:"http_listen_addr"`
+	DirectoryURL       string   `yaml:"directory_url"`
+	CertFile           string   `yaml:"cert_file"`
+	KeyFile            string   `yaml:"key_file"`
+	MinVersion         string   `yaml:"min_version"`
+	OutboundMinVersion string   `yaml:"outbound_min_version"`
+}
+
+func (c *TLSConfig) MinVersionUint16() (uint16, error) {
+	return netutil.ParseTLSMinVersion(c.MinVersion)
+}
+
+func (c *TLSConfig) OutboundMinVersionUint16() (uint16, error) {
+	return netutil.ParseTLSMinVersion(c.OutboundMinVersion)
 }
 
 type HubConfig struct {
-	ListenAddr                    string `yaml:"listen_addr"`
-	BaseURL                       string `yaml:"base_url"`
-	PublicURL                     string `yaml:"public_url"`
-	DBPath                        string `yaml:"db_path"`
-	SessionSecret                 string `yaml:"session_secret"`
-	AdminEmail                    string `yaml:"admin_email"`
-	AdminPassword                 string `yaml:"admin_password"`
-	Demo                          bool   `yaml:"demo"`
-	CookieSecure                  bool   `yaml:"cookie_secure"`
-	EnableOSV                     bool   `yaml:"enable_osv"`
-	AgentDownloadURL              string `yaml:"agent_download_url"`
-	AgentBinaryDir                string `yaml:"agent_binary_dir"`
-	OfflineBundlePath             string `yaml:"offline_bundle_path"`
-	OfflineBundlePubKeyPath       string `yaml:"offline_bundle_pubkey"`
-	OfflineBundlePubKeyConfigured bool   `yaml:"-"`
-	AirgapMode                    bool   `yaml:"airgap_mode"`
-	AllowHTTPBootstrap            bool   `yaml:"allow_http_bootstrap"`
+	ListenAddr                    string        `yaml:"listen_addr"`
+	BaseURL                       string        `yaml:"base_url"`
+	PublicURL                     string        `yaml:"public_url"`
+	DBPath                        string        `yaml:"db_path"`
+	SessionSecret                 string        `yaml:"session_secret"`
+	AdminEmail                    string        `yaml:"admin_email"`
+	AdminPassword                 string        `yaml:"admin_password"`
+	Demo                          bool          `yaml:"demo"`
+	CookieSecure                  bool          `yaml:"cookie_secure"`
+	EnableOSV                     bool          `yaml:"enable_osv"`
+	AgentDownloadURL              string        `yaml:"agent_download_url"`
+	AgentBinaryDir                string        `yaml:"agent_binary_dir"`
+	OfflineBundlePath             string        `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath       string        `yaml:"offline_bundle_pubkey"`
+	OfflineBundlePubKeyConfigured bool          `yaml:"-"`
+	AirgapMode                    bool          `yaml:"airgap_mode"`
+	AllowHTTPBootstrap            bool          `yaml:"allow_http_bootstrap"`
+	OfflineBundleMaxAge           time.Duration `yaml:"offline_bundle_max_age"`
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
 	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
@@ -124,6 +135,7 @@ type hubYAML struct {
 	BundlePubKeyPath        yaml.Node         `yaml:"bundle_pubkey"`
 	AirgapMode              *bool             `yaml:"airgap_mode"`
 	AllowHTTPBootstrap      *bool             `yaml:"allow_http_bootstrap"`
+	OfflineBundleMaxAge     yaml.Node         `yaml:"offline_bundle_max_age"`
 	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      *float64          `yaml:"epss_spike_threshold"`
 	LogStore                *logStoreYAML     `yaml:"log_store"`
@@ -151,14 +163,16 @@ func decodeYAMLNodeString(node yaml.Node) (string, bool, error) {
 }
 
 type tlsYAML struct {
-	Mode           string    `yaml:"mode"`
-	Domains        *[]string `yaml:"domains"`
-	Email          string    `yaml:"email"`
-	CacheDir       string    `yaml:"cache_dir"`
-	HTTPListenAddr string    `yaml:"http_listen_addr"`
-	DirectoryURL   string    `yaml:"directory_url"`
-	CertFile       string    `yaml:"cert_file"`
-	KeyFile        string    `yaml:"key_file"`
+	Mode               string    `yaml:"mode"`
+	Domains            *[]string `yaml:"domains"`
+	Email              string    `yaml:"email"`
+	CacheDir           string    `yaml:"cache_dir"`
+	HTTPListenAddr     string    `yaml:"http_listen_addr"`
+	DirectoryURL       string    `yaml:"directory_url"`
+	CertFile           string    `yaml:"cert_file"`
+	KeyFile            string    `yaml:"key_file"`
+	MinVersion         yaml.Node `yaml:"min_version"`
+	OutboundMinVersion yaml.Node `yaml:"outbound_min_version"`
 }
 
 type rateLimitYAML struct {
@@ -223,8 +237,10 @@ func DefaultHubConfig() HubConfig {
 			RetentionDays: 30,
 		},
 		TLS: TLSConfig{
-			Mode:           "off",
-			HTTPListenAddr: ":80",
+			Mode:               "off",
+			HTTPListenAddr:     ":80",
+			MinVersion:         netutil.DefaultTLSMinVersion,
+			OutboundMinVersion: netutil.DefaultTLSMinVersion,
 		},
 		RateLimit: RateLimitConfig{
 			Enabled:    true,
@@ -312,6 +328,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	if cfg.AdvisoryRefreshInterval < 0 {
 		return cfg, fmt.Errorf("server: advisory_refresh_interval must be >= 0, got %s", cfg.AdvisoryRefreshInterval)
 	}
+	if cfg.OfflineBundleMaxAge < 0 {
+		return cfg, fmt.Errorf("server: offline_bundle_max_age must be >= 0, got %s", cfg.OfflineBundleMaxAge)
+	}
 	if math.IsNaN(cfg.EPSSSpikeThreshold) || math.IsInf(cfg.EPSSSpikeThreshold, 0) || cfg.EPSSSpikeThreshold <= 0 || cfg.EPSSSpikeThreshold > 1 {
 		return cfg, fmt.Errorf("server: epss_spike_threshold must be > 0 and <= 1, got %v", cfg.EPSSSpikeThreshold)
 	}
@@ -363,6 +382,24 @@ func parseAdvisoryRefreshInterval(raw string) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "0" {
 		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must be >= 0, got %q", raw)
+	}
+	return d, nil
+}
+
+func ParseOfflineBundleMaxAge(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "0" {
+		return 0, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("invalid duration %q", raw)
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil {
@@ -441,6 +478,17 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.AllowHTTPBootstrap != nil {
 		dst.AllowHTTPBootstrap = *src.AllowHTTPBootstrap
 	}
+	maxAge, maxAgePresent, err := decodeYAMLNodeString(src.OfflineBundleMaxAge)
+	if err != nil {
+		return fmt.Errorf("server: offline_bundle_max_age: %w", err)
+	}
+	if maxAgePresent {
+		age, err := ParseOfflineBundleMaxAge(ExpandEnvVars(maxAge))
+		if err != nil {
+			return fmt.Errorf("server: offline_bundle_max_age: %w", err)
+		}
+		dst.OfflineBundleMaxAge = age
+	}
 	if src.AdvisoryRefreshInterval != nil {
 		interval, err := parseAdvisoryRefreshInterval(ExpandEnvVars(*src.AdvisoryRefreshInterval))
 		if err != nil {
@@ -461,7 +509,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 		mergeOIDC(&dst.OIDC, *src.OIDC)
 	}
 	if src.TLS != nil {
-		mergeTLS(&dst.TLS, *src.TLS)
+		if err := mergeTLS(&dst.TLS, *src.TLS); err != nil {
+			return err
+		}
 	}
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
@@ -469,7 +519,7 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	return nil
 }
 
-func mergeTLS(dst *TLSConfig, src tlsYAML) {
+func mergeTLS(dst *TLSConfig, src tlsYAML) error {
 	if src.Mode != "" {
 		dst.Mode = src.Mode
 	}
@@ -494,6 +544,29 @@ func mergeTLS(dst *TLSConfig, src tlsYAML) {
 	if src.KeyFile != "" {
 		dst.KeyFile = src.KeyFile
 	}
+	minVersion, minPresent, err := decodeYAMLNodeString(src.MinVersion)
+	if err != nil {
+		return fmt.Errorf("server: tls.min_version: %w", err)
+	}
+	if minPresent {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(ExpandEnvVars(minVersion))
+		if err != nil {
+			return fmt.Errorf("server: tls.min_version: %w", err)
+		}
+		dst.MinVersion = normalized
+	}
+	outboundMinVersion, outboundPresent, err := decodeYAMLNodeString(src.OutboundMinVersion)
+	if err != nil {
+		return fmt.Errorf("server: tls.outbound_min_version: %w", err)
+	}
+	if outboundPresent {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(ExpandEnvVars(outboundMinVersion))
+		if err != nil {
+			return fmt.Errorf("server: tls.outbound_min_version: %w", err)
+		}
+		dst.OutboundMinVersion = normalized
+	}
+	return nil
 }
 
 func mergeOIDC(dst *OIDCConfig, src oidcYAML) {
@@ -642,6 +715,8 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.TLS.DirectoryURL = ExpandEnvVars(cfg.TLS.DirectoryURL)
 	cfg.TLS.CertFile = ExpandEnvVars(cfg.TLS.CertFile)
 	cfg.TLS.KeyFile = ExpandEnvVars(cfg.TLS.KeyFile)
+	cfg.TLS.MinVersion = ExpandEnvVars(cfg.TLS.MinVersion)
+	cfg.TLS.OutboundMinVersion = ExpandEnvVars(cfg.TLS.OutboundMinVersion)
 	for i := range cfg.TLS.Domains {
 		cfg.TLS.Domains[i] = ExpandEnvVars(cfg.TLS.Domains[i])
 	}
@@ -841,6 +916,27 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_TLS_KEY_FILE"); v != "" {
 		cfg.TLS.KeyFile = v
+	}
+	if v, ok := os.LookupEnv("VULNFROG_TLS_MIN_VERSION"); ok {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_TLS_MIN_VERSION: %w", err)
+		}
+		cfg.TLS.MinVersion = normalized
+	}
+	if v, ok := os.LookupEnv("VULNFROG_TLS_OUTBOUND_MIN_VERSION"); ok {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_TLS_OUTBOUND_MIN_VERSION: %w", err)
+		}
+		cfg.TLS.OutboundMinVersion = normalized
+	}
+	if v, ok := os.LookupEnv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE"); ok {
+		age, err := ParseOfflineBundleMaxAge(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_OFFLINE_BUNDLE_MAX_AGE: %w", err)
+		}
+		cfg.OfflineBundleMaxAge = age
 	}
 	applyOIDCEnv(&cfg.OIDC)
 	return nil
@@ -1084,6 +1180,17 @@ func containsFold(values []string, want string) bool {
 }
 
 func ValidateTLSConfig(cfg *TLSConfig) error {
+	minVersion, err := netutil.NormalizeTLSMinVersion(cfg.MinVersion)
+	if err != nil {
+		return fmt.Errorf("server: tls.min_version: %w", err)
+	}
+	cfg.MinVersion = minVersion
+	outboundMinVersion, err := netutil.NormalizeTLSMinVersion(cfg.OutboundMinVersion)
+	if err != nil {
+		return fmt.Errorf("server: tls.outbound_min_version: %w", err)
+	}
+	cfg.OutboundMinVersion = outboundMinVersion
+
 	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
 	if cfg.Mode == "" {
 		cfg.Mode = "off"

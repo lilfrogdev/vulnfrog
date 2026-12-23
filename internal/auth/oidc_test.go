@@ -1264,3 +1264,52 @@ func TestOIDCTokenEndpointErrors(t *testing.T) {
 		t.Fatalf("missing id_token error = %v; want ErrOIDCInvalidToken", err)
 	}
 }
+
+func TestOIDCTLSMinVersion(t *testing.T) {
+	defaultClient, err := NewOIDCClient(OIDCConfig{IssuerURL: "https://idp.example.com", ClientID: "client"})
+	if err != nil {
+		t.Fatalf("new default client: %v", err)
+	}
+	defaultTransport, ok := defaultClient.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("default transport = %T, want *http.Transport", defaultClient.httpClient.Transport)
+	}
+	if defaultTransport.TLSClientConfig == nil || defaultTransport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("default TLSClientConfig = %+v, want MinVersion TLS 1.2", defaultTransport.TLSClientConfig)
+	}
+	if defaultTransport.Proxy != nil || defaultTransport.DialContext == nil {
+		t.Fatal("egress policy not preserved: expected nil proxy and pinned dialer")
+	}
+
+	client, err := NewOIDCClient(OIDCConfig{IssuerURL: "https://idp.example.com", ClientID: "client", TLSMinVersion: tls.VersionTLS13})
+	if err != nil {
+		t.Fatalf("new TLS 1.3 client: %v", err)
+	}
+	transport, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", client.httpClient.Transport)
+	}
+	if transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", transport.TLSClientConfig)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oidcWriteJSON(w, map[string]any{})
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	rejecting, err := NewOIDCClient(OIDCConfig{IssuerURL: srv.URL, ClientID: "client", TLSMinVersion: tls.VersionTLS13})
+	if err != nil {
+		t.Fatalf("new rejecting client: %v", err)
+	}
+	if _, err := rejecting.Discover(context.Background()); !errors.Is(err, ErrOIDCInvalidConfig) {
+		t.Fatalf("Discover error = %v, want ErrOIDCInvalidConfig", err)
+	}
+	if _, err := rejecting.httpClient.Get(srv.URL + "/.well-known/openid-configuration"); err == nil {
+		t.Fatal("expected TLS 1.2-only discovery endpoint to be rejected")
+	} else if !strings.Contains(err.Error(), "protocol version") {
+		t.Fatalf("discovery request error = %v, want protocol version rejection", err)
+	}
+}

@@ -1,4 +1,5 @@
 {{- if .Values.agent.enabled }}
+{{- $agentTLS := .Values.agent.tls | default dict }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,6 +12,7 @@ data:
       server_url: {{ include "vulnfrog.agentServerURL" . | quote }}
       interval: {{ .Values.agent.interval | quote }}
       inventory_interval: {{ .Values.agent.inventoryInterval | quote }}
+      tls_min_version: {{ $agentTLS.minVersion | default "1.2" | quote }}
       logs_enabled: false
       ebpf_enabled: {{ .Values.agent.ebpf.enabled }}
       retain_process_args: false

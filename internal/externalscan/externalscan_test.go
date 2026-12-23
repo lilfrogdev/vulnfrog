@@ -138,6 +138,82 @@ func TestEvaluateTrivySARIFPolicyAndParsing(t *testing.T) {
 	}
 }
 
+func TestEvaluateFailOnKEVUnavailableReason(t *testing.T) {
+	rules := []map[string]any{{"id": "CVE-2024-0002", "properties": map[string]any{"security-severity": "2.0"}}}
+	report := sarifReportJSON([]map[string]any{{
+		"ruleId": "CVE-2024-0002", "ruleIndex": 0, "level": "warning", "message": map[string]any{"text": "low"},
+	}}, rules)
+	reason := "offline advisory bundle is expired; KEV coverage cannot be verified"
+
+	withoutKEVGate, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatTrivySARIF,
+		Policy: Policy{FailOn: models.SeverityCritical},
+		Report: report,
+	}, EvaluateOptions{KEVUnavailableReason: reason})
+	if err != nil {
+		t.Fatalf("Evaluate without fail_on_kev: %v", err)
+	}
+	if !withoutKEVGate.Complete || withoutKEVGate.Decision != DecisionPass || len(withoutKEVGate.Warnings) != 0 {
+		t.Fatalf("without fail_on_kev resp=%+v", withoutKEVGate)
+	}
+
+	noFail := false
+	cases := []struct {
+		name   string
+		policy Policy
+		want   string
+	}{
+		{name: "fail_on_unknown default", policy: Policy{FailOn: models.SeverityCritical, FailOnKEV: true}, want: DecisionFail},
+		{name: "fail_on_unknown false", policy: Policy{FailOn: models.SeverityCritical, FailOnKEV: true, FailOnUnknown: &noFail}, want: DecisionUnknown},
+	}
+	for _, tc := range cases {
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatTrivySARIF,
+			Policy: tc.policy,
+			Report: report,
+		}, EvaluateOptions{KEVUnavailableReason: reason})
+		if err != nil {
+			t.Fatalf("%s: Evaluate: %v", tc.name, err)
+		}
+		if resp.Complete || resp.Decision != tc.want {
+			t.Fatalf("%s resp=%+v, want decision %s with complete=false", tc.name, resp, tc.want)
+		}
+		found := false
+		for _, w := range resp.Warnings {
+			if strings.Contains(w, "KEV coverage cannot be verified") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s warnings=%+v, want KEV unavailable warning", tc.name, resp.Warnings)
+		}
+	}
+
+	criticalReport := sarifReportJSON([]map[string]any{{
+		"ruleId": "CVE-2024-0001", "ruleIndex": 0, "level": "error", "message": map[string]any{"text": "critical"},
+	}}, []map[string]any{{"id": "CVE-2024-0001", "properties": map[string]any{"security-severity": "9.8"}}})
+	violating, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatTrivySARIF,
+		Policy: Policy{FailOn: models.SeverityCritical, FailOnKEV: true},
+		Report: criticalReport,
+	}, EvaluateOptions{KEVUnavailableReason: reason})
+	if err != nil {
+		t.Fatalf("Evaluate violating: %v", err)
+	}
+	if violating.Complete || violating.Decision != DecisionFail || len(violating.Violations) != 1 {
+		t.Fatalf("violating resp=%+v", violating)
+	}
+	found := false
+	for _, w := range violating.Warnings {
+		if strings.Contains(w, "KEV coverage cannot be verified") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("violating warnings=%+v, want KEV unavailable warning", violating.Warnings)
+	}
+}
+
 func TestSARIFValidationErrors(t *testing.T) {
 	cases := []struct {
 		name string

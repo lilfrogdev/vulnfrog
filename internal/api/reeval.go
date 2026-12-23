@@ -153,32 +153,49 @@ func (s *Server) requireOfflineBundleSignature() bool {
 	if s.offlineBundlePath == "" {
 		return false
 	}
-	return s.airgapMode || s.offlineBundlePubKey != nil || s.offlineBundlePubKeyPath != ""
+	return s.airgapMode || s.offlineBundleMaxAge > 0 || s.offlineBundleKeyring != nil || s.offlineBundlePubKey != nil || s.offlineBundlePubKeyPath != ""
 }
 
 func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 	if s.offlineBundlePath == "" {
 		return false, nil
 	}
-	s.bundleMu.Lock()
-	defer s.bundleMu.Unlock()
+	s.bundleReloadMu.Lock()
+	defer s.bundleReloadMu.Unlock()
 	requireSig := s.requireOfflineBundleSignature()
+	if requireSig && s.offlineBundlePinErr != nil {
+		s.recordBundleOutcome("Offline bundle reload failed: " + singleLine(s.offlineBundlePinErr.Error()))
+		return false, s.offlineBundlePinErr
+	}
+	s.bundleMu.Lock()
 	prevSHA := ""
 	if s.bundleLoaded {
 		prevSHA = s.bundleSHA256
 	}
-	verified, changed, err := analyzer.LoadOfflineBundleIfChanged(s.offlineBundlePath, prevSHA, analyzer.BundleLoadOptions{
-		PublicKey:        s.offlineBundlePubKey,
-		PublicKeyPath:    s.offlineBundlePubKeyPath,
+	s.bundleMu.Unlock()
+	loadOpts := analyzer.BundleLoadOptions{
+		Keyring:          s.offlineBundleKeyring,
 		RequireSignature: requireSig,
-	})
+		MaxAge:           s.offlineBundleMaxAge,
+		Now:              s.currentTime,
+	}
+	verified, changed, err := analyzer.LoadOfflineBundleIfChanged(s.offlineBundlePath, prevSHA, loadOpts)
 	if err != nil {
 		s.recordBundleOutcome("Offline bundle reload failed: " + singleLine(err.Error()))
 		return false, err
 	}
 	if !changed {
-		s.recordBundleOutcome("")
+		s.bundleMu.Lock()
 		s.bundleLoaded = true
+		if verified != nil {
+			s.bundleVerified = verified.Verified
+			s.bundleKeyID = verified.KeyID
+			s.bundleSignedAt = verified.SignedAt
+			s.bundleExpiresAt = verified.ExpiresAt
+		}
+		s.bundleReloadGen++
+		s.bundleMu.Unlock()
+		s.recordBundleOutcome("")
 		return true, nil
 	}
 	if verified == nil || verified.Bundle == nil {
@@ -188,6 +205,7 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 	if !requireSig {
 		log.Printf("api: warning: loaded unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles", s.offlineBundlePath)
 	}
+	s.bundleMu.Lock()
 	if s.osvClient != nil {
 		s.osvClient.SetOfflineBundle(verified.Bundle, s.airgapMode || s.disableOSVNetwork)
 	}
@@ -195,7 +213,13 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 		s.triage.SetOfflineBundle(verified.Bundle)
 	}
 	s.bundleLoaded = true
+	s.bundleVerified = verified.Verified
 	s.bundleSHA256 = verified.BundleSHA256
+	s.bundleKeyID = verified.KeyID
+	s.bundleSignedAt = verified.SignedAt
+	s.bundleExpiresAt = verified.ExpiresAt
+	s.bundleReloadGen++
+	s.bundleMu.Unlock()
 	s.recordBundleOutcome("")
 	return true, nil
 }

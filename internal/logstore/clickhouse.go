@@ -18,6 +18,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -30,11 +31,12 @@ const (
 var clickHouseDBPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 type ClickHouseConfig struct {
-	URL        string
-	Database   string
-	User       string
-	Password   string
-	HTTPClient *http.Client
+	URL           string
+	Database      string
+	User          string
+	Password      string
+	HTTPClient    *http.Client
+	TLSMinVersion uint16
 }
 
 type ClickHouseStore struct {
@@ -60,25 +62,52 @@ func noRedirects(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func withRedirectPolicy(client *http.Client) *http.Client {
+func newLogHTTPTransport(tlsMinVersion uint16) *http.Transport {
+	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = base.Clone()
+	}
+	t.MaxIdleConns = 32
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	t.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(tlsMinVersion)
+	return t
+}
+
+func withLogClientPolicy(client *http.Client, tlsMinVersion uint16) *http.Client {
 	if client == nil {
 		return nil
 	}
 	clone := *client
 	clone.CheckRedirect = noRedirects
+	if tlsMinVersion != 0 {
+		floor := netutil.ClientTLSConfigWithMinVersion(tlsMinVersion)
+		switch tr := clone.Transport.(type) {
+		case nil:
+			clone.Transport = newLogHTTPTransport(tlsMinVersion)
+		case *http.Transport:
+			trClone := tr.Clone()
+			if trClone.TLSClientConfig == nil {
+				trClone.TLSClientConfig = floor
+			} else {
+				tlsCfg := trClone.TLSClientConfig.Clone()
+				if tlsCfg.MinVersion < floor.MinVersion {
+					tlsCfg.MinVersion = floor.MinVersion
+				}
+				trClone.TLSClientConfig = tlsCfg
+			}
+			clone.Transport = trClone
+		}
+	}
 	return &clone
 }
 
-func newLogHTTPClient(timeout time.Duration) *http.Client {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return &http.Client{Timeout: timeout, Transport: http.DefaultTransport, CheckRedirect: noRedirects}
+func newLogHTTPClient(timeout time.Duration, tlsMinVersion uint16) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     newLogHTTPTransport(tlsMinVersion),
+		CheckRedirect: noRedirects,
 	}
-	t := base.Clone()
-	t.MaxIdleConns = 32
-	t.MaxIdleConnsPerHost = 16
-	t.IdleConnTimeout = 90 * time.Second
-	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: noRedirects}
 }
 
 func (c *ClickHouseStore) invalidateStats(ws string) {
@@ -113,9 +142,9 @@ func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
 		return nil, fmt.Errorf("logstore: invalid clickhouse database %q", db)
 	}
 
-	client := withRedirectPolicy(cfg.HTTPClient)
+	client := withLogClientPolicy(cfg.HTTPClient, cfg.TLSMinVersion)
 	if client == nil {
-		client = newLogHTTPClient(clickHouseDefaultTimeout)
+		client = newLogHTTPClient(clickHouseDefaultTimeout, cfg.TLSMinVersion)
 	}
 
 	return &ClickHouseStore{

@@ -43,6 +43,7 @@ type S3Config struct {
 	AccessKey         string
 	SecretKey         string
 	HTTPClient        *http.Client
+	TLSMinVersion     uint16
 }
 
 type S3ParquetStore struct {
@@ -98,9 +99,9 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 		return nil, err
 	}
 
-	client := withRedirectPolicy(cfg.HTTPClient)
+	client := withLogClientPolicy(cfg.HTTPClient, cfg.TLSMinVersion)
 	if client == nil {
-		client = newLogHTTPClient(s3DefaultTimeout)
+		client = newLogHTTPClient(s3DefaultTimeout, cfg.TLSMinVersion)
 	}
 
 	local.disableAutoCompact = true

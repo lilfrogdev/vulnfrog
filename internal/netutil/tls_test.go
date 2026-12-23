@@ -174,6 +174,138 @@ func TestHandshakeNegotiatesPQC(t *testing.T) {
 	}
 }
 
+func TestTLSMinVersionParsing(t *testing.T) {
+	for _, raw := range []string{"", " ", "1.2", " 1.2 ", "1.3", "\t1.3\n"} {
+		if _, err := ParseTLSMinVersion(raw); err != nil {
+			t.Errorf("ParseTLSMinVersion(%q) returned error: %v", raw, err)
+		}
+		if _, err := NormalizeTLSMinVersion(raw); err != nil {
+			t.Errorf("NormalizeTLSMinVersion(%q) returned error: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"1.1", "1.0", "1.20", "TLS1.3", "13", "1.4"} {
+		if _, err := ParseTLSMinVersion(raw); err == nil {
+			t.Errorf("ParseTLSMinVersion(%q) expected error", raw)
+		}
+		if _, err := NormalizeTLSMinVersion(raw); err == nil {
+			t.Errorf("NormalizeTLSMinVersion(%q) expected error", raw)
+		}
+	}
+	if got, err := ParseTLSMinVersion("1.3"); err != nil || got != tls.VersionTLS13 {
+		t.Errorf("ParseTLSMinVersion(1.3) = %#x, %v; want %#x", got, err, tls.VersionTLS13)
+	}
+	if got, err := NormalizeTLSMinVersion(""); err != nil || got != "1.2" {
+		t.Errorf("NormalizeTLSMinVersion(empty) = %q, %v; want 1.2", got, err)
+	}
+	if got, err := NormalizeTLSMinVersion(" 1.3 "); err != nil || got != "1.3" {
+		t.Errorf("NormalizeTLSMinVersion(1.3) = %q, %v; want 1.3", got, err)
+	}
+
+	for _, raw := range []string{"1.2", "1.3", " 1.2 ", "\t1.3\n"} {
+		norm, version, err := ParseExplicitTLSMinVersion(raw)
+		if err != nil {
+			t.Errorf("ParseExplicitTLSMinVersion(%q) returned error: %v", raw, err)
+			continue
+		}
+		wantVersion := uint16(tls.VersionTLS12)
+		if norm == "1.3" {
+			wantVersion = tls.VersionTLS13
+		}
+		if version != wantVersion {
+			t.Errorf("ParseExplicitTLSMinVersion(%q) version = %#x, want %#x", raw, version, wantVersion)
+		}
+		if norm != "1.2" && norm != "1.3" {
+			t.Errorf("ParseExplicitTLSMinVersion(%q) normalized = %q", raw, norm)
+		}
+	}
+	for _, raw := range []string{"", " ", "1.1", "1.0", "1.20", "TLS1.3", "1.4"} {
+		if _, _, err := ParseExplicitTLSMinVersion(raw); err == nil {
+			t.Errorf("ParseExplicitTLSMinVersion(%q) expected error", raw)
+		}
+	}
+}
+
+func TestTLSConfigWithMinVersion(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   uint16
+		wantMin uint16
+	}{
+		{name: "zero_clamps", input: 0, wantMin: tls.VersionTLS12},
+		{name: "tls10_clamps", input: tls.VersionTLS10, wantMin: tls.VersionTLS12},
+		{name: "tls11_clamps", input: tls.VersionTLS11, wantMin: tls.VersionTLS12},
+		{name: "tls12", input: tls.VersionTLS12, wantMin: tls.VersionTLS12},
+		{name: "tls13", input: tls.VersionTLS13, wantMin: tls.VersionTLS13},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := ClientTLSConfigWithMinVersion(tc.input)
+			if client.MinVersion != tc.wantMin {
+				t.Errorf("client MinVersion = %#x, want %#x", client.MinVersion, tc.wantMin)
+			}
+			if !slices.Equal(client.CurvePreferences, PreferredCurves()) {
+				t.Errorf("client CurvePreferences = %v, want %v", client.CurvePreferences, PreferredCurves())
+			}
+			server := ServerTLSConfigWithMinVersion(tc.input)
+			if server.MinVersion != tc.wantMin {
+				t.Errorf("server MinVersion = %#x, want %#x", server.MinVersion, tc.wantMin)
+			}
+			if !slices.Equal(server.CurvePreferences, PreferredCurves()) {
+				t.Errorf("server CurvePreferences = %v, want %v", server.CurvePreferences, PreferredCurves())
+			}
+		})
+	}
+}
+
+func attemptTLSHandshake(srv *httptest.Server, cfg *tls.Config) error {
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	cfg.RootCAs = roots
+	cfg.ServerName = "example.com"
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), cfg)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func TestTLSMinVersionHandshakeEnforcement(t *testing.T) {
+	t.Run("server_tls13_rejects_tls12_client", func(t *testing.T) {
+		srv := startTLSServer(t, ServerTLSConfigWithMinVersion(tls.VersionTLS13))
+		client := ClientTLSConfigWithMinVersion(tls.VersionTLS12)
+		client.MaxVersion = tls.VersionTLS12
+		if err := attemptTLSHandshake(srv, client); err == nil {
+			t.Fatal("expected TLS 1.2 client to be rejected by TLS 1.3 server")
+		}
+	})
+
+	t.Run("server_tls13_accepts_tls13_client", func(t *testing.T) {
+		srv := startTLSServer(t, ServerTLSConfigWithMinVersion(tls.VersionTLS13))
+		state := dialTLS(t, srv, ClientTLSConfigWithMinVersion(tls.VersionTLS13))
+		if state.Version != tls.VersionTLS13 {
+			t.Fatalf("negotiated %s, want TLS 1.3", TLSVersionName(state.Version))
+		}
+	})
+
+	t.Run("client_tls13_rejects_tls12_server", func(t *testing.T) {
+		serverCfg := ServerTLSConfigWithMinVersion(tls.VersionTLS12)
+		serverCfg.MaxVersion = tls.VersionTLS12
+		srv := startTLSServer(t, serverCfg)
+		client := ClientTLSConfigWithMinVersion(tls.VersionTLS13)
+		if err := attemptTLSHandshake(srv, client); err == nil {
+			t.Fatal("expected TLS 1.3 client to reject TLS 1.2-only server")
+		}
+	})
+
+	t.Run("client_tls13_accepts_tls13_server", func(t *testing.T) {
+		srv := startTLSServer(t, ServerTLSConfigWithMinVersion(tls.VersionTLS13))
+		state := dialTLS(t, srv, ClientTLSConfigWithMinVersion(tls.VersionTLS13))
+		if state.Version != tls.VersionTLS13 {
+			t.Fatalf("negotiated %s, want TLS 1.3", TLSVersionName(state.Version))
+		}
+	})
+}
+
 func TestHandshakeClassicalFallback(t *testing.T) {
 	serverCfg := ServerTLSConfig()
 	serverCfg.CurvePreferences = []tls.CurveID{tls.CurveP256}

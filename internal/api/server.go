@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
@@ -67,6 +68,12 @@ type Options struct {
 	OfflineBundlePubKey     *ecdsa.PublicKey
 	OfflineBundlePubKeyPath string
 	OfflineBundleSHA256     string
+	OfflineBundleKeyring    *analyzer.BundleKeyring
+	OfflineBundleKeyID      string
+	OfflineBundleSignedAt   time.Time
+	OfflineBundleVerified   bool
+	OfflineBundleMaxAge     time.Duration
+	Now                     func() time.Time
 	EPSSSpikeThreshold      float64
 	AdvisoryRefreshInterval time.Duration
 	AdvisoryReevalPageSize  int
@@ -123,9 +130,19 @@ type Server struct {
 	offlineBundlePath       string
 	offlineBundlePubKey     *ecdsa.PublicKey
 	offlineBundlePubKeyPath string
+	offlineBundleKeyring    *analyzer.BundleKeyring
+	offlineBundlePinErr     error
+	offlineBundleMaxAge     time.Duration
+	now                     func() time.Time
 	bundleSHA256            string
 	bundleMu                sync.Mutex
+	bundleReloadMu          sync.Mutex
 	bundleLoaded            bool
+	bundleVerified          bool
+	bundleKeyID             string
+	bundleSignedAt          time.Time
+	bundleExpiresAt         time.Time
+	bundleReloadGen         uint64
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
 	services                *service.Services
@@ -227,6 +244,10 @@ func NewServer(opts Options) *Server {
 	if configuredURL == "" {
 		configuredURL = normalizeConfiguredBaseURL(opts.BaseURL)
 	}
+	var bundleSignedAt time.Time
+	if !opts.OfflineBundleSignedAt.IsZero() {
+		bundleSignedAt = opts.OfflineBundleSignedAt.UTC()
+	}
 	s := &Server{
 		outboxWakeCh:         make(chan struct{}, 1),
 		disableOutboxWorkers: opts.DisableOutboxWorkers,
@@ -255,8 +276,13 @@ func NewServer(opts Options) *Server {
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
 		offlineBundlePubKey:     opts.OfflineBundlePubKey,
 		offlineBundlePubKeyPath: strings.TrimSpace(opts.OfflineBundlePubKeyPath),
+		offlineBundleMaxAge:     max(opts.OfflineBundleMaxAge, 0),
+		now:                     opts.Now,
 		bundleSHA256:            strings.TrimSpace(opts.OfflineBundleSHA256),
 		bundleLoaded:            strings.TrimSpace(opts.OfflineBundleSHA256) != "",
+		bundleVerified:          opts.OfflineBundleVerified,
+		bundleKeyID:             strings.TrimSpace(opts.OfflineBundleKeyID),
+		bundleSignedAt:          bundleSignedAt,
 		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
 		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
 		advisoryReevalPageSize:  opts.AdvisoryReevalPageSize,
@@ -272,6 +298,33 @@ func NewServer(opts Options) *Server {
 		maxDynamicOAuthClients:  opts.MaxDynamicOAuthClients,
 		crossOrigin:             http.NewCrossOriginProtection(),
 		postureLastAt:           make(map[string]time.Time),
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.osvClient != nil {
+		s.osvClient.SetOfflineBundleValidator(s.offlineBundleUsable)
+	}
+	if s.triage != nil {
+		s.triage.SetOfflineBundleValidator(s.offlineBundleUsable)
+	}
+	if opts.OfflineBundleKeyring != nil {
+		s.offlineBundleKeyring = opts.OfflineBundleKeyring
+	} else if opts.OfflineBundlePubKey != nil {
+		if kr, err := analyzer.NewBundleKeyring(opts.OfflineBundlePubKey); err == nil {
+			s.offlineBundleKeyring = kr
+		} else {
+			s.offlineBundlePinErr = fmt.Errorf("pin bundle public key: %w", err)
+		}
+	} else if s.offlineBundlePubKeyPath != "" {
+		if kr, err := analyzer.LoadBundlePublicKeyring(s.offlineBundlePubKeyPath); err == nil {
+			s.offlineBundleKeyring = kr
+		} else {
+			s.offlineBundlePinErr = fmt.Errorf("load pinned bundle public keyring: %w", err)
+		}
+	}
+	if s.offlineBundleMaxAge > 0 && !s.bundleSignedAt.IsZero() {
+		s.bundleExpiresAt = s.bundleSignedAt.Add(s.offlineBundleMaxAge)
 	}
 	if s.maxDynamicOAuthClients <= 0 {
 		s.maxDynamicOAuthClients = defaultMaxDynamicOAuthClients
@@ -324,11 +377,75 @@ func NewServer(opts Options) *Server {
 	return s
 }
 
+func (s *Server) currentTime() time.Time {
+	if s.now == nil {
+		return time.Now().UTC()
+	}
+	return s.now().UTC()
+}
+
+func (s *Server) bundleExpiredLocked(now time.Time) (bool, string) {
+	if s.offlineBundleMaxAge <= 0 || !s.bundleLoaded {
+		return false, ""
+	}
+	if !s.bundleVerified || s.bundleSignedAt.IsZero() {
+		return true, "Offline bundle freshness requires a verified signed bundle"
+	}
+	expiresAt := s.bundleSignedAt.Add(s.offlineBundleMaxAge)
+	if now.After(expiresAt) {
+		return true, fmt.Sprintf("Offline bundle expired at %s (max_age %s)", expiresAt.UTC().Format(time.RFC3339), s.offlineBundleMaxAge)
+	}
+	if s.bundleSignedAt.After(now.Add(analyzer.BundleMaxFutureSkew)) {
+		return true, fmt.Sprintf("Offline bundle signed_at %s exceeds allowed future skew", s.bundleSignedAt.UTC().Format(time.RFC3339))
+	}
+	return false, ""
+}
+
+func (s *Server) offlineBundleUsable() bool {
+	s.bundleMu.Lock()
+	defer s.bundleMu.Unlock()
+	expired, _ := s.bundleExpiredLocked(s.currentTime())
+	return !expired
+}
+
+type bundleHealthState struct {
+	configured    bool
+	loaded        bool
+	verified      bool
+	keyID         string
+	signedAt      time.Time
+	expiresAt     time.Time
+	hasMaxAge     bool
+	expired       bool
+	expiredReason string
+}
+
+func (s *Server) snapshotBundleHealth(now time.Time) bundleHealthState {
+	s.bundleMu.Lock()
+	defer s.bundleMu.Unlock()
+	expired, reason := s.bundleExpiredLocked(now)
+	return bundleHealthState{
+		configured:    s.offlineBundlePath != "",
+		loaded:        s.bundleLoaded,
+		verified:      s.bundleVerified,
+		keyID:         s.bundleKeyID,
+		signedAt:      s.bundleSignedAt,
+		expiresAt:     s.bundleExpiresAt,
+		hasMaxAge:     s.offlineBundleMaxAge > 0,
+		expired:       expired,
+		expiredReason: reason,
+	}
+}
+
 func (s *Server) Services() *service.Services { return s.services }
 
 func (s *Server) MarkShuttingDown() { s.shuttingDown.Store(true) }
 
 func (s *Server) AdvisoryHealth() service.AdvisoryHealth {
+	return s.advisoryHealthWithBundle(s.snapshotBundleHealth(s.currentTime()))
+}
+
+func (s *Server) advisoryHealthWithBundle(bs bundleHealthState) service.AdvisoryHealth {
 	s.advisoryMu.RLock()
 	at, msg, degraded := s.advisoryLastRefreshAt, s.advisoryLastError, s.advisoryDegraded
 	bundleDegraded, bundleErr := s.bundleDegraded, s.bundleLastError
@@ -337,12 +454,19 @@ func (s *Server) AdvisoryHealth() service.AdvisoryHealth {
 		degraded = true
 		msg = bundleErr
 	}
+	if bs.expired {
+		degraded = true
+		msg = bs.expiredReason
+	}
 	a := service.AdvisoryHealth{Status: models.AdvisoryStatusFresh}
 	if !at.IsZero() {
 		a.LastRefreshAt = &at
 	}
 	switch {
-	case s.airgapMode && (s.offlineBundlePath == "" || !degraded):
+	case bs.expired:
+		a.Status = models.AdvisoryStatusDegraded
+		a.LastError = msg
+	case s.airgapMode && ((s.offlineBundlePath == "" && !bs.loaded) || !degraded):
 		a.Status = models.AdvisoryStatusAirgap
 	case !s.airgapMode && (s.demoMode || (s.disableOSVNetwork && s.offlineBundlePath == "")):
 		a.Status = models.AdvisoryStatusDisabled

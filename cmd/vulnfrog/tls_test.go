@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -330,6 +331,111 @@ func TestDoctorSurfacesTLSMode(t *testing.T) {
 	code, out, _ = h.run(append([]string{"doctor", "--bundle"}, base...)...)
 	requireCode(t, code, 0)
 	requireContains(t, out, "- tls_mode: acme")
+}
+
+func TestNewServerTLSConfigTLS13Enforcement(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = newServerTLSConfig("manual", nil, tls.VersionTLS13)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	client12 := netutil.ClientTLSConfigWithMinVersion(tls.VersionTLS12)
+	client12.MaxVersion = tls.VersionTLS12
+	client12.RootCAs = roots
+	client12.ServerName = "example.com"
+	if conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), client12); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS 1.2-only client connected to TLS 1.3 server")
+	}
+
+	client13 := netutil.ClientTLSConfigWithMinVersion(tls.VersionTLS13)
+	client13.RootCAs = roots
+	client13.ServerName = "example.com"
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), client13)
+	if err != nil {
+		t.Fatalf("TLS 1.3 client failed to connect to TLS 1.3 server: %v", err)
+	}
+	state := conn.ConnectionState()
+	_ = conn.Close()
+	if state.Version != tls.VersionTLS13 {
+		t.Fatalf("negotiated %s, want TLS 1.3", netutil.TLSVersionName(state.Version))
+	}
+}
+
+func TestNewACMEAutocertManagerOutboundMinVersion(t *testing.T) {
+	cases := []struct {
+		name         string
+		directoryURL string
+		outbound     string
+		wantMin      uint16
+	}{
+		{name: "default directory default min", wantMin: tls.VersionTLS12},
+		{name: "default directory tls13", outbound: "1.3", wantMin: tls.VersionTLS13},
+		{name: "custom directory default min", directoryURL: "https://acme.example.com/directory", wantMin: tls.VersionTLS12},
+		{name: "custom directory tls13", directoryURL: "https://acme.example.com/directory", outbound: "1.3", wantMin: tls.VersionTLS13},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, _, err := newACMEAutocertManager(config.TLSConfig{
+				Mode:               "acme",
+				Domains:            []string{"example.com"},
+				DirectoryURL:       tc.directoryURL,
+				OutboundMinVersion: tc.outbound,
+			}, filepath.Join(t.TempDir(), "hub.db"))
+			if err != nil {
+				t.Fatalf("newACMEAutocertManager: %v", err)
+			}
+			if manager.Client == nil || manager.Client.HTTPClient == nil {
+				t.Fatal("ACME client HTTPClient is not configured")
+			}
+			if manager.Client.DirectoryURL != tc.directoryURL {
+				t.Fatalf("directory URL = %q, want %q", manager.Client.DirectoryURL, tc.directoryURL)
+			}
+			transport, ok := manager.Client.HTTPClient.Transport.(*http.Transport)
+			if !ok || transport.TLSClientConfig == nil {
+				t.Fatalf("ACME transport = %T, want *http.Transport with TLS config", manager.Client.HTTPClient.Transport)
+			}
+			if transport.TLSClientConfig.MinVersion != tc.wantMin {
+				t.Fatalf("ACME outbound min TLS version = %#x, want %#x", transport.TLSClientConfig.MinVersion, tc.wantMin)
+			}
+		})
+	}
+
+	if _, _, err := newACMEAutocertManager(config.TLSConfig{
+		Mode:               "acme",
+		Domains:            []string{"example.com"},
+		OutboundMinVersion: "1.1",
+	}, filepath.Join(t.TempDir(), "hub.db")); err == nil {
+		t.Fatal("newACMEAutocertManager accepted invalid outbound_min_version")
+	}
+}
+
+func startVersionLockedTLSServer(t *testing.T, minVersion, maxVersion uint16) *httptest.Server {
+	t.Helper()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/health":
+			_, _ = w.Write([]byte(`{"status":"ok","version":"test","mode":"test"}`))
+		case "/api/v1/auth/me":
+			_, _ = w.Write([]byte(`{"principal":{"kind":"api_key","id":"key_1","workspace_id":"ws_default","role":"owner","permissions":["read"]}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	tlsCfg := netutil.ServerTLSConfigWithMinVersion(minVersion)
+	tlsCfg.MaxVersion = maxVersion
+	srv.TLS = tlsCfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func freeTestAddr(t *testing.T) string {
