@@ -2289,6 +2289,142 @@ func TestStaleLibraryFindings(t *testing.T) {
 	})
 }
 
+func TestOfflineBundleQueryBatchDuplicateEmptyIDOrdering(t *testing.T) {
+	advisories := make([]models.TriageAdvisory, 0, 240)
+	for i := range 240 {
+		id := fmt.Sprintf("CVE-2026-%04d", i)
+		switch {
+		case i == 13 || i == 127:
+			id = ""
+		case i == 41:
+			id = "   "
+		case i > 0 && i%4 == 0:
+			id = fmt.Sprintf("CVE-2026-DUP-%02d", i%9)
+		}
+		fixed := "2.0"
+		severity := models.SeverityMedium
+		if i%13 == 0 {
+			fixed = "0.5"
+			severity = models.SeverityHigh
+		} else if i%5 == 0 {
+			severity = models.SeverityCritical
+		}
+		advisories = append(advisories, models.TriageAdvisory{
+			ID:       id,
+			Summary:  fmt.Sprintf("advisory-%03d", i),
+			Severity: severity,
+			Aliases:  []string{fmt.Sprintf("ALIAS-%03d", i)},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       []string{"openssl", "libssl3", "libssl3t64"}[i%3],
+				Introduced: "0",
+				Fixed:      fixed,
+			}},
+		})
+	}
+	bundle := &OfflineBundle{Advisories: advisories}
+	bundle.index()
+	pkgs := []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Manager: "dpkg"},
+		{Name: "libssl3t64", Version: "1.0", Manager: "dpkg"},
+		{Name: "openssl", Version: "1.0", Manager: "dpkg"},
+		{Name: "   ", Version: "1.0", Manager: "dpkg"},
+		{Name: "curl", Version: "1.0", Manager: "dpkg"},
+	}
+	got, err := bundle.QueryBatch(context.Background(), pkgs)
+	if err != nil {
+		t.Fatalf("QueryBatch: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("package keys = %d, want 2: %v", len(got), got)
+	}
+	if _, ok := got[pkgKey(pkgs[4])]; ok {
+		t.Fatalf("unrelated package got results: %v", got[pkgKey(pkgs[4])])
+	}
+	for _, pkg := range []models.PackageInfo{pkgs[0], pkgs[1]} {
+		var want []Vulnerability
+		for _, adv := range advisories {
+			if v, ok := matchBundleAdvisory(adv, pkg); ok {
+				want = mergeVulnerabilities(want, []Vulnerability{v})
+			}
+		}
+		gotVulns := got[pkgKey(pkg)]
+		if len(gotVulns) != len(want) {
+			t.Fatalf("pkg %s: got %d vulns, want %d", pkg.Name, len(gotVulns), len(want))
+		}
+		if len(want) < 100 {
+			t.Fatalf("pkg %s: only %d matched advisories, want many", pkg.Name, len(want))
+		}
+		for i := range want {
+			g, w := gotVulns[i], want[i]
+			if g.ID == "" {
+				t.Fatalf("pkg %s[%d]: empty vulnerability ID", pkg.Name, i)
+			}
+			if g.ID != w.ID || g.Summary != w.Summary || g.Severity != w.Severity || g.Fixed != w.Fixed || strings.Join(g.Aliases, "\x00") != strings.Join(w.Aliases, "\x00") {
+				t.Fatalf("pkg %s[%d]: got %+v, want %+v", pkg.Name, i, g, w)
+			}
+		}
+	}
+}
+
+func TestAnalyzeLazyReachabilityIndexParity(t *testing.T) {
+	now := time.Now().UTC()
+	snap := models.Snapshot{
+		ID: "snap_lazy",
+		Facts: models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0", Arch: "amd64"}},
+			LoadedLibraries: []models.LoadedLibrary{{
+				PID: 100, ProcessStart: 1, PackageName: "openssl", Version: "1.0", Architecture: "amd64", Provenance: "dpkg_owner",
+			}},
+			Ports: []models.ListeningSocket{{
+				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true,
+			}},
+			Firewall: models.FirewallPosture{
+				Active: true, Backend: "ufw", DefaultInbound: "deny",
+				Rules: []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"}},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			},
+		},
+	}
+	bundle := &OfflineBundle{Advisories: []models.TriageAdvisory{{
+		ID: "CVE-2026-9000", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Introduced: "0", Fixed: "2.0"}},
+	}}}
+	bundle.index()
+	policy := models.DefaultPolicy("ws_lazy")
+	policy.EnableOSV = true
+	result := New(bundle).Analyze(context.Background(), "ws_lazy", baseHost(), snap, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if cve.Reachability == nil || cve.Reachability.State != models.Reachable || cve.Reachability.HighestStage != models.ReachabilityStageExposed {
+		t.Fatalf("analyze reachability = %+v, want reachable/exposed", cve.Reachability)
+	}
+	direct := EvaluateReachability(ReachabilityRequest{
+		Snapshot: &snap, PackageName: "openssl", PackageVersion: "1.0", Architecture: "amd64",
+		Service: "openssl", Ports: []int{443}, Now: time.Now().UTC(),
+	})
+	if direct.State != cve.Reachability.State || direct.HighestStage != cve.Reachability.HighestStage ||
+		direct.Coverage != cve.Reachability.Coverage ||
+		strings.Join(direct.Reasons, ",") != strings.Join(cve.Reachability.Reasons, ",") ||
+		len(direct.EvidenceHashes) != len(cve.Reachability.EvidenceHashes) {
+		t.Fatalf("direct reachability = %+v, analyze = %+v", direct, cve.Reachability)
+	}
+	for i := range direct.EvidenceHashes {
+		if direct.EvidenceHashes[i] != cve.Reachability.EvidenceHashes[i] {
+			t.Fatalf("evidence hashes direct=%v analyze=%v", direct.EvidenceHashes, cve.Reachability.EvidenceHashes)
+		}
+	}
+
+	policy.EnableOSV = false
+	noOSV := New(bundle).Analyze(context.Background(), "ws_lazy", baseHost(), snap, nil, policy, nil)
+	if findings := ruleFindings(noOSV.Findings, RuleCVEPackage); len(findings) != 0 {
+		t.Fatalf("OSV-disabled analysis emitted CVE findings: %+v", findings)
+	}
+}
+
 func TestOfflineBundleIndexMatchesLinearScan(t *testing.T) {
 	raw := []byte(`{
 		"advisories": [

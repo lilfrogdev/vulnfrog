@@ -136,7 +136,7 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 	}
 
 	if req.CorrelateLive && len(resp.Violations) > 0 && len(opts.Live) > 0 {
-		matches, overlay, matchedFindings, err := correlateLive(ctx, req.Subject, findings, policy, failOnUnknown, opts.Live)
+		matches, overlay, matchedFindings, err := correlateLive(ctx, req.Subject, findings, violationFindingIdx, opts.Live)
 		if err != nil {
 			return nil, err
 		}

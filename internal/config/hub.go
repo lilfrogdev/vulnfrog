@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
@@ -384,7 +383,7 @@ func (c *HubConfig) ValidateMetricsListenAddr() error {
 	if addr == "" {
 		return nil
 	}
-	return metrics.ValidateLoopbackAddr(addr)
+	return netutil.ValidateLoopbackAddr(addr)
 }
 
 // ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.

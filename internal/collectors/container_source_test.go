@@ -587,6 +587,8 @@ func TestCollectContainerPackagesBoundsRetainedRows(t *testing.T) {
 	for i := 0; i < maxContainerPackagesRetained+5; i++ {
 		fmt.Fprintf(&raw, "Package: pkg%d\nStatus: install ok installed\nVersion: 1.0\n\n", i)
 	}
+	// Stanzas after the package that exceeds retention are not validated.
+	raw.WriteString("Package: broken\nStatus: install ok installed\n\n")
 	posture := models.DockerPosture{
 		Available:  true,
 		Containers: []models.DockerContainer{{ID: "aa1122334455", Name: "api", State: "running", Image: "debian:12"}},

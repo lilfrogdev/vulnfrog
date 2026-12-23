@@ -1,6 +1,6 @@
 //go:build unix
 
-package proof
+package keymaterial
 
 import (
 	"os"

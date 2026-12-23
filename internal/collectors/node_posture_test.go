@@ -385,10 +385,82 @@ func TestCollectNodePosturePackageBounds(t *testing.T) {
 	for i := range wide {
 		wide[i] = models.PackageInfo{Name: strings.Repeat("a", 6000), Version: "1.0", Ecosystem: "Debian", Manager: "dpkg"}
 	}
-	bounded, capped := boundNodePosturePackages(wide)
-	if !capped || len(bounded) == 0 || len(bounded) >= len(wide) {
-		t.Fatalf("byte bound capped=%v len=%d, want partial subset", capped, len(bounded))
+	budget := nodePackageBudget{total: 2}
+	for _, pkg := range wide {
+		budget.add(pkg)
 	}
+	if !budget.capped || len(budget.packages) == 0 || len(budget.packages) >= len(wide) {
+		t.Fatalf("byte bound capped=%v len=%d, want partial subset", budget.capped, len(budget.packages))
+	}
+
+	oversized := nodePackageBudget{total: 2}
+	oversized.add(models.PackageInfo{Name: strings.Repeat("a", maxNodePosturePackageBytes)})
+	if !oversized.capped || len(oversized.packages) != 0 {
+		t.Fatalf("first package exceeding limit capped=%v len=%d, want capped empty", oversized.capped, len(oversized.packages))
+	}
+}
+
+func TestCollectNodePostureStreamsBoundedPackagesAndValidatesLateStanzas(t *testing.T) {
+	t.Run("dpkg late malformed after count cap", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
+		var raw strings.Builder
+		for i := 0; i < maxNodePosturePackages+5; i++ {
+			fmt.Fprintf(&raw, "Package: pkg%d\nStatus: install ok installed\nVersion: 1.0\n\n", i)
+		}
+		raw.WriteString("Package: broken\nStatus: install ok installed\n\n")
+		writeHostTestFile(t, root, "var/lib/dpkg/status", raw.String())
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root, Mode: models.SnapshotModeFull})
+		report := facts.CollectorReports["packages"]
+		if report.Status != models.CollectorStatusPartial || report.Error != "malformed package database" || report.Authoritative {
+			t.Fatalf("late malformed report = %+v, want partial malformed", report)
+		}
+		if len(facts.Packages) != maxNodePosturePackages {
+			t.Fatalf("packages len = %d, want %d", len(facts.Packages), maxNodePosturePackages)
+		}
+		if facts.Packages[0].Name != "pkg0" || facts.Packages[len(facts.Packages)-1].Name != fmt.Sprintf("pkg%d", maxNodePosturePackages-1) {
+			t.Fatalf("bounded packages first=%q last=%q", facts.Packages[0].Name, facts.Packages[len(facts.Packages)-1].Name)
+		}
+	})
+
+	t.Run("dpkg late malformed after byte cap", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
+		var raw strings.Builder
+		longName := strings.Repeat("a", 6000)
+		for i := 0; i < 500; i++ {
+			fmt.Fprintf(&raw, "Package: p%d%s\nStatus: install ok installed\nVersion: 1.0\n\n", i, longName)
+		}
+		raw.WriteString("Package: broken\nStatus: install ok installed\n\n")
+		writeHostTestFile(t, root, "var/lib/dpkg/status", raw.String())
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root, Mode: models.SnapshotModeFull})
+		report := facts.CollectorReports["packages"]
+		if report.Status != models.CollectorStatusPartial || report.Error != "malformed package database" || report.Authoritative {
+			t.Fatalf("byte capped late malformed report = %+v, want partial malformed", report)
+		}
+		if len(facts.Packages) == 0 || len(facts.Packages) >= 500 {
+			t.Fatalf("byte capped packages len = %d, want bounded subset", len(facts.Packages))
+		}
+	})
+
+	t.Run("apk late malformed after count cap", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=alpine\nVERSION_ID=\"3.20\"\n")
+		var raw strings.Builder
+		for i := 0; i < maxNodePosturePackages+5; i++ {
+			fmt.Fprintf(&raw, "P:pkg%d\nV:1.0\nA:x86_64\n\n", i)
+		}
+		raw.WriteString("not-a-field\n\n")
+		writeHostTestFile(t, root, "lib/apk/db/installed", raw.String())
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root, Mode: models.SnapshotModeFull})
+		report := facts.CollectorReports["packages"]
+		if report.Status != models.CollectorStatusPartial || report.Error != "malformed package database" || report.Authoritative {
+			t.Fatalf("apk late malformed report = %+v, want partial malformed", report)
+		}
+		if len(facts.Packages) != maxNodePosturePackages {
+			t.Fatalf("apk packages len = %d, want %d", len(facts.Packages), maxNodePosturePackages)
+		}
+	})
 }
 
 func TestCollectNodePostureRuntimeSensorAndUnsupportedCollectors(t *testing.T) {

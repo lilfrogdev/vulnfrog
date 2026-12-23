@@ -37,14 +37,7 @@ var goLibraryNames = map[string]bool{
 	"go": true, "golang": true, "golang-go": true, "golang-bin": true,
 }
 
-// BuildCryptoPosture aggregates the canonical fleet CBOM and PQC readiness view.
-func BuildCryptoPosture(hosts []models.Host, snapshots map[string]*models.Snapshot, hostFilter string) models.CryptoPostureResponse {
-	resp := models.CryptoPostureResponse{
-		TLSVersionCounts: map[string]int{},
-		Hosts:            []models.HostCryptoSummary{},
-		Endpoints:        []models.CryptoEndpointSummary{},
-	}
-
+func selectSortedCryptoHosts(hosts []models.Host, hostFilter string) []models.Host {
 	filter := strings.TrimSpace(hostFilter)
 	included := make([]models.Host, 0, len(hosts))
 	for _, host := range hosts {
@@ -60,6 +53,22 @@ func BuildCryptoPosture(hosts []models.Host, snapshots map[string]*models.Snapsh
 		}
 		return included[i].ID < included[j].ID
 	})
+	return included
+}
+
+// BuildCryptoPosture aggregates the canonical fleet CBOM and PQC readiness view.
+func BuildCryptoPosture(hosts []models.Host, snapshots map[string]*models.Snapshot, hostFilter string) models.CryptoPostureResponse {
+	return buildCryptoPosture(selectSortedCryptoHosts(hosts, hostFilter), snapshots, true)
+}
+
+func buildCryptoPosture(included []models.Host, snapshots map[string]*models.Snapshot, includeEndpoints bool) models.CryptoPostureResponse {
+	resp := models.CryptoPostureResponse{
+		TLSVersionCounts: map[string]int{},
+		Hosts:            []models.HostCryptoSummary{},
+	}
+	if includeEndpoints {
+		resp.Endpoints = []models.CryptoEndpointSummary{}
+	}
 
 	for _, host := range included {
 		summary := models.HostCryptoSummary{
@@ -111,24 +120,26 @@ func BuildCryptoPosture(hosts []models.Host, snapshots map[string]*models.Snapsh
 					}
 				}
 
-				resp.Endpoints = append(resp.Endpoints, models.CryptoEndpointSummary{
-					HostID:         host.ID,
-					Hostname:       host.Hostname,
-					Source:         cert.Source,
-					Target:         cert.Target,
-					Subject:        cert.Subject,
-					TLSVersion:     cert.TLSVersion,
-					CipherSuite:    cert.CipherSuite,
-					KeyExchange:    cert.KeyExchange,
-					PQCKeyExchange: cert.PQCKeyExchange,
-					PublicKeyAlgo:  cert.PublicKeyAlgo,
-					PublicKeyBits:  cert.PublicKeyBits,
-					SignatureAlgo:  cert.SignatureAlgo,
-					LegacyTLS:      legacy,
-					WeakKey:        weak,
-					DaysRemaining:  cert.DaysRemaining,
-					Expired:        cert.Expired,
-				})
+				if includeEndpoints {
+					resp.Endpoints = append(resp.Endpoints, models.CryptoEndpointSummary{
+						HostID:         host.ID,
+						Hostname:       host.Hostname,
+						Source:         cert.Source,
+						Target:         cert.Target,
+						Subject:        cert.Subject,
+						TLSVersion:     cert.TLSVersion,
+						CipherSuite:    cert.CipherSuite,
+						KeyExchange:    cert.KeyExchange,
+						PQCKeyExchange: cert.PQCKeyExchange,
+						PublicKeyAlgo:  cert.PublicKeyAlgo,
+						PublicKeyBits:  cert.PublicKeyBits,
+						SignatureAlgo:  cert.SignatureAlgo,
+						LegacyTLS:      legacy,
+						WeakKey:        weak,
+						DaysRemaining:  cert.DaysRemaining,
+						Expired:        cert.Expired,
+					})
+				}
 			}
 		}
 
@@ -150,17 +161,19 @@ func BuildCryptoPosture(hosts []models.Host, snapshots map[string]*models.Snapsh
 		resp.PQCReadinessPct = math.Round((float64(numerator)/float64(denominator))*100*10) / 10
 	}
 
-	sort.Slice(resp.Endpoints, func(i, j int) bool {
-		left, right := resp.Endpoints[i], resp.Endpoints[j]
-		leftHost, rightHost := strings.ToLower(left.Hostname), strings.ToLower(right.Hostname)
-		if leftHost != rightHost {
-			return leftHost < rightHost
-		}
-		if left.Target != right.Target {
-			return left.Target < right.Target
-		}
-		return left.Source < right.Source
-	})
+	if includeEndpoints {
+		sort.Slice(resp.Endpoints, func(i, j int) bool {
+			left, right := resp.Endpoints[i], resp.Endpoints[j]
+			leftHost, rightHost := strings.ToLower(left.Hostname), strings.ToLower(right.Hostname)
+			if leftHost != rightHost {
+				return leftHost < rightHost
+			}
+			if left.Target != right.Target {
+				return left.Target < right.Target
+			}
+			return left.Source < right.Source
+		})
+	}
 
 	return resp
 }

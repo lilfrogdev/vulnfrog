@@ -25,36 +25,11 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 	return packages
 }
 
-func validDpkgStatus(status string) (installed, valid bool) {
-	fields := strings.Fields(status)
-	if len(fields) != 3 {
-		return false, false
-	}
-	switch fields[0] {
-	case "install", "hold", "deinstall", "purge":
-	default:
-		return false, false
-	}
-	if fields[1] != "ok" && fields[1] != "reinstreq" {
-		return false, false
-	}
-	switch fields[2] {
-	case "installed", "not-installed", "config-files", "half-installed", "unpacked", "half-configured", "triggers-awaited", "triggers-pending":
-	default:
-		return false, false
-	}
-	installed = fields[2] == "installed" && (fields[0] == "install" || fields[0] == "hold") && fields[1] == "ok"
-	return installed, true
-}
-
 func parseDpkgStatusCapped(raw string, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
 	packages := []models.ContainerPackageInfo{}
-	var name, status, version, arch, origin, maintainer string
-	var seenName, seenStatus, seenVersion, seenArch bool
 	containerUbuntu := strings.Contains(strings.ToLower(ctr.Image), "ubuntu")
 	inferredFallback := make([]bool, 0)
 	total, truncated := 2, false
-	malformed, stanzaMalformed, stanzaSeen, anyValidStanza := false, false, false, false
 
 	appendPkg := func(pkg models.ContainerPackageInfo) bool {
 		if len(packages) >= maxRows {
@@ -79,117 +54,44 @@ func parseDpkgStatusCapped(raw string, ctr models.DockerContainer, maxRows, maxB
 		return true
 	}
 
-	flush := func() bool {
-		if stanzaSeen {
-			installed, valid := validDpkgStatus(status)
-			if stanzaMalformed || name == "" || !valid || (installed && version == "") {
-				malformed = true
-			} else {
-				anyValidStanza = true
-				if installed {
-					ecosystem := "Debian"
-					originLower := strings.ToLower(strings.TrimSpace(origin))
-					maintLower := strings.ToLower(strings.TrimSpace(maintainer))
-					verLower := strings.ToLower(version)
-					inferred := false
-					if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
-						ecosystem = "Ubuntu"
-						containerUbuntu = true
-					} else if !strings.HasPrefix(originLower, "debian") && !strings.Contains(verLower, "deb") && !strings.Contains(maintLower, "debian") {
-						inferred = true
-					}
-					preservedOrigin := ""
-					if models.ThirdPartyDebVendor(version, origin, maintainer) != "" {
-						ecosystem = models.EcosystemThirdParty
-						inferred = false
-					} else if origin != "" && models.ThirdPartyDebVendor(version, "", "") != "" {
-						preservedOrigin = origin
-					}
-					pkg := models.ContainerPackageInfo{
-						ContainerID:   ctr.ID,
-						ContainerName: ctr.Name,
-						Image:         ctr.Image,
-						ImageDigest:   ctr.ImageDigest,
-						Name:          name,
-						Version:       version,
-						Arch:          arch,
-						Ecosystem:     ecosystem,
-						Manager:       "dpkg",
-						Origin:        preservedOrigin,
-					}
-					if !appendPkg(pkg) {
-						return false
-					}
-					inferredFallback = append(inferredFallback, inferred)
-				}
-			}
+	malformed, stopped := walkDpkgStatus(raw, func(stanza dpkgStanza) bool {
+		ecosystem := "Debian"
+		originLower := strings.ToLower(strings.TrimSpace(stanza.origin))
+		maintLower := strings.ToLower(strings.TrimSpace(stanza.maintainer))
+		verLower := strings.ToLower(stanza.version)
+		inferred := false
+		if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
+			ecosystem = "Ubuntu"
+			containerUbuntu = true
+		} else if !strings.HasPrefix(originLower, "debian") && !strings.Contains(verLower, "deb") && !strings.Contains(maintLower, "debian") {
+			inferred = true
 		}
-		name, status, version, arch, origin, maintainer = "", "", "", "", "", ""
-		seenName, seenStatus, seenVersion, seenArch = false, false, false, false
-		stanzaMalformed, stanzaSeen = false, false
+		preservedOrigin := ""
+		if models.ThirdPartyDebVendor(stanza.version, stanza.origin, stanza.maintainer) != "" {
+			ecosystem = models.EcosystemThirdParty
+			inferred = false
+		} else if stanza.origin != "" && models.ThirdPartyDebVendor(stanza.version, "", "") != "" {
+			preservedOrigin = stanza.origin
+		}
+		pkg := models.ContainerPackageInfo{
+			ContainerID:   ctr.ID,
+			ContainerName: ctr.Name,
+			Image:         ctr.Image,
+			ImageDigest:   ctr.ImageDigest,
+			Name:          stanza.name,
+			Version:       stanza.version,
+			Arch:          stanza.arch,
+			Ecosystem:     ecosystem,
+			Manager:       "dpkg",
+			Origin:        preservedOrigin,
+		}
+		if !appendPkg(pkg) {
+			return false
+		}
+		inferredFallback = append(inferredFallback, inferred)
 		return true
-	}
-
-	for rawLine := range strings.SplitSeq(raw, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			if !flush() {
-				break
-			}
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			if !stanzaSeen {
-				stanzaMalformed = true
-			}
-			continue
-		}
-		stanzaSeen = true
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(key) == "" {
-			stanzaMalformed = true
-			continue
-		}
-		switch strings.TrimSpace(key) {
-		case "Package":
-			if seenName {
-				stanzaMalformed = true
-			}
-			seenName = true
-			name = strings.TrimSpace(value)
-		case "Status":
-			if seenStatus {
-				stanzaMalformed = true
-			}
-			seenStatus = true
-			status = strings.TrimSpace(value)
-		case "Version":
-			if seenVersion {
-				stanzaMalformed = true
-			}
-			seenVersion = true
-			version = strings.TrimSpace(value)
-		case "Architecture":
-			if seenArch {
-				stanzaMalformed = true
-			}
-			seenArch = true
-			arch = strings.TrimSpace(value)
-		case "Origin":
-			origin = strings.TrimSpace(value)
-		case "Maintainer":
-			maintainer = strings.TrimSpace(value)
-		}
-	}
-	if !truncated {
-		flush()
-	}
-	if strings.TrimSpace(raw) != "" && !anyValidStanza && !malformed {
-		malformed = true
-	}
+	})
+	truncated = truncated || stopped
 	if containerUbuntu {
 		for i, inferred := range inferredFallback {
 			if inferred && packages[i].Ecosystem == "Debian" {
@@ -208,98 +110,41 @@ func ParseApkInstalled(raw string, ctr models.DockerContainer) []models.Containe
 
 func parseApkInstalledCapped(raw string, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
 	packages := []models.ContainerPackageInfo{}
-	name, version, arch := "", "", ""
-	var seenName, seenVersion, seenArch bool
 	total, truncated := 2, false
-	malformed, stanzaMalformed, stanzaSeen, anyValidStanza := false, false, false, false
-
-	flush := func() bool {
-		if stanzaSeen {
-			if stanzaMalformed || name == "" || version == "" {
-				malformed = true
-			} else {
-				anyValidStanza = true
-				pkg := models.ContainerPackageInfo{
-					ContainerID:   ctr.ID,
-					ContainerName: ctr.Name,
-					Image:         ctr.Image,
-					ImageDigest:   ctr.ImageDigest,
-					Name:          name,
-					Version:       version,
-					Arch:          arch,
-					Ecosystem:     "Alpine",
-					Manager:       "apk",
-				}
-				if len(packages) >= maxRows {
-					truncated = true
-					return false
-				}
-				encoded, err := json.Marshal(pkg)
-				if err != nil {
-					truncated = true
-					return false
-				}
-				added := len(encoded)
-				if len(packages) > 0 {
-					added++
-				}
-				if total+added > maxBytes {
-					truncated = true
-					return false
-				}
-				total += added
-				packages = append(packages, pkg)
-			}
+	malformed, stopped := walkApkInstalled(raw, func(stanza apkStanza) bool {
+		pkg := models.ContainerPackageInfo{
+			ContainerID:   ctr.ID,
+			ContainerName: ctr.Name,
+			Image:         ctr.Image,
+			ImageDigest:   ctr.ImageDigest,
+			Name:          stanza.name,
+			Version:       stanza.version,
+			Arch:          stanza.arch,
+			Ecosystem:     "Alpine",
+			Manager:       "apk",
 		}
-		name, version, arch = "", "", ""
-		seenName, seenVersion, seenArch = false, false, false
-		stanzaMalformed, stanzaSeen = false, false
+		if len(packages) >= maxRows {
+			truncated = true
+			return false
+		}
+		encoded, err := json.Marshal(pkg)
+		if err != nil {
+			truncated = true
+			return false
+		}
+		added := len(encoded)
+		if len(packages) > 0 {
+			added++
+		}
+		if total+added > maxBytes {
+			truncated = true
+			return false
+		}
+		total += added
+		packages = append(packages, pkg)
 		return true
-	}
-
-	for rawLine := range strings.SplitSeq(raw, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			if !flush() {
-				break
-			}
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		stanzaSeen = true
-		if len(line) < 2 || line[1] != ':' {
-			stanzaMalformed = true
-			continue
-		}
-		switch line[0] {
-		case 'P':
-			if seenName {
-				stanzaMalformed = true
-			}
-			seenName = true
-			name = strings.TrimSpace(line[2:])
-		case 'V':
-			if seenVersion {
-				stanzaMalformed = true
-			}
-			seenVersion = true
-			version = strings.TrimSpace(line[2:])
-		case 'A':
-			if seenArch {
-				stanzaMalformed = true
-			}
-			seenArch = true
-			arch = strings.TrimSpace(line[2:])
-		}
-	}
-	if !truncated {
-		flush()
-	}
-	if strings.TrimSpace(raw) != "" && !anyValidStanza && !malformed {
-		malformed = true
-	}
+	})
+	truncated = truncated || stopped
 	return packages, truncated, malformed
 }
 

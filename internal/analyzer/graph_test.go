@@ -718,6 +718,70 @@ func TestGraphInternetCVEPathReachability(t *testing.T) {
 	}
 }
 
+func TestGraphBuilderSharesFirewallIndex(t *testing.T) {
+	postures := []models.FirewallPosture{
+		{Active: false},
+		{
+			Active: true, Backend: "ufw", DefaultInbound: "deny",
+			Rules: []models.FirewallRule{
+				{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"},
+				{Action: "allow", Direction: "in", Protocol: "tcp", Port: "5432", From: "10.0.0.0/8"},
+				{Action: "deny", Direction: "in", Protocol: "tcp", Port: "8443", From: "anywhere"},
+			},
+		},
+		{
+			Active: true, Backend: "ufw", DefaultInbound: "allow",
+			Rules: []models.FirewallRule{
+				{Action: "deny", Direction: "in", Protocol: "tcp", Port: "8443", From: "anywhere"},
+			},
+		},
+	}
+	sockets := []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, BindAddress: "0.0.0.0", Public: true, Process: "nginx"},
+		{Protocol: "tcp", Port: 8443, BindAddress: "::", Public: true, Process: "app"},
+		{Protocol: "tcp", Port: 5432, BindAddress: "10.0.0.5", Public: true, Process: "postgres"},
+		{Protocol: "tcp", Port: 8080, BindAddress: "127.0.0.1", Public: true, Process: "dev"},
+	}
+	host := graphTestHost("host_fw", "fw1", nil)
+	for i, posture := range postures {
+		snap := graphTestSnapshot(fmt.Sprintf("snap_fw_%d", i), sockets, posture)
+		b := newGraphBuilder(GraphHostInput{Host: host, Snapshot: snap}, GraphOptions{Now: graphTestNow()})
+		if b.reachIdx == nil {
+			t.Fatal("reachability index was not initialized")
+		}
+		snapIdx := b.snapshotIdx()
+		if len(b.fwIdx.rules) > 0 {
+			if len(snapIdx.fwIdx.rules) != len(b.fwIdx.rules) || len(b.reachIdx.fwIdx.rules) != len(b.fwIdx.rules) {
+				t.Fatalf("posture %d: compiled rule counts differ: builder=%d snapshot=%d reachability=%d", i, len(b.fwIdx.rules), len(snapIdx.fwIdx.rules), len(b.reachIdx.fwIdx.rules))
+			}
+			if &snapIdx.fwIdx.rules[0] != &b.fwIdx.rules[0] || &b.reachIdx.fwIdx.rules[0] != &b.fwIdx.rules[0] {
+				t.Fatalf("posture %d: firewall indexes do not share compiled rule backing slice", i)
+			}
+		} else if len(posture.Rules) > 0 {
+			t.Fatalf("posture %d: expected compiled firewall rules", i)
+		}
+		wantExposed := 0
+		for _, socket := range sockets {
+			want := firewallStatusFor(socket, posture)
+			if got := b.fwIdx.status(socket); got != want {
+				t.Fatalf("posture %d socket %d: builder status %s, want %s", i, socket.Port, got, want)
+			}
+			if got := b.reachIdx.fwIdx.status(socket); got != want {
+				t.Fatalf("posture %d socket %d: reachability status %s, want %s", i, socket.Port, got, want)
+			}
+			if got := snapIdx.fwIdx.status(socket); got != want {
+				t.Fatalf("posture %d socket %d: snapshot status %s, want %s", i, socket.Port, got, want)
+			}
+			if socket.Public && want == FirewallStatusExposed {
+				wantExposed++
+			}
+		}
+		if len(b.exposed) != wantExposed {
+			t.Fatalf("posture %d exposed = %d, want %d", i, len(b.exposed), wantExposed)
+		}
+	}
+}
+
 func TestGraphMultiarchCandidatesAggregateReachability(t *testing.T) {
 	now := graphTestNow()
 	host := graphTestHost("host_multiarch", "multiarch1", nil)

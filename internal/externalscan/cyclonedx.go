@@ -83,7 +83,6 @@ type cdxAnalysis struct {
 }
 
 type cdxComponentPkg struct {
-	BOMRef       string
 	Namespace    string
 	Name         string
 	Version      string
@@ -127,13 +126,34 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 	if len(bom.Vulnerabilities) > MaxVulnerabilities {
 		return nil, fmt.Errorf("%w: vulnerabilities exceed %d", ErrLimitExceeded, MaxVulnerabilities)
 	}
+	evalComponents, refOnlyComponents, err := collectCDXComponents(&bom)
+	if err != nil {
+		return nil, err
+	}
+	out := &cdxParseResult{ComponentsAssessed: len(evalComponents)}
+	compByRef, allPkgs, err := indexCDXComponents(refOnlyComponents, evalComponents)
+	if err != nil {
+		return nil, err
+	}
 
+	if len(bom.Vulnerabilities) > 0 {
+		return evaluateCDXSupplied(ctx, bom.Vulnerabilities, compByRef, opts, out)
+	}
+
+	if err := evaluateCDXOffline(ctx, allPkgs, opts, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func collectCDXComponents(bom *cdxBOM) ([]*cdxComponent, []*cdxComponent, error) {
+	var evalComponents []*cdxComponent
+	var refOnlyComponents []*cdxComponent
 	totalComponents := 0
-	var evalComponents []cdxComponent
-	var refOnlyComponents []cdxComponent
 	var flatten func(list []cdxComponent) error
 	flatten = func(list []cdxComponent) error {
-		for _, c := range list {
+		for i := range list {
+			c := &list[i]
 			if totalComponents >= MaxComponents {
 				return fmt.Errorf("%w: components exceed %d", ErrLimitExceeded, MaxComponents)
 			}
@@ -148,9 +168,9 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		return nil
 	}
 	if bom.Metadata != nil && bom.Metadata.Component != nil {
-		root := *bom.Metadata.Component
+		root := bom.Metadata.Component
 		if totalComponents >= MaxComponents {
-			return nil, fmt.Errorf("%w: components exceed %d", ErrLimitExceeded, MaxComponents)
+			return nil, nil, fmt.Errorf("%w: components exceed %d", ErrLimitExceeded, MaxComponents)
 		}
 		totalComponents++
 		if isMetadataSubjectDescriptor(root, componentPkg(root)) {
@@ -160,17 +180,19 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		}
 		if len(root.Components) > 0 {
 			if err := flatten(root.Components); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 	if err := flatten(bom.Components); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	return evalComponents, refOnlyComponents, nil
+}
 
-	out := &cdxParseResult{ComponentsAssessed: len(evalComponents)}
-	compByRef := make(map[string]cdxComponentPkg, totalComponents)
-	indexRef := func(c cdxComponent, pkg cdxComponentPkg) error {
+func indexCDXComponents(refOnlyComponents, evalComponents []*cdxComponent) (map[string]*cdxComponentPkg, []cdxComponentPkg, error) {
+	compByRef := make(map[string]*cdxComponentPkg, len(refOnlyComponents)+len(evalComponents))
+	indexRef := func(c *cdxComponent, pkg *cdxComponentPkg) error {
 		ref := strings.TrimSpace(c.BOMRef)
 		if ref == "" {
 			return nil
@@ -182,105 +204,107 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		return nil
 	}
 	for _, c := range refOnlyComponents {
-		if err := indexRef(c, componentPkg(c)); err != nil {
-			return nil, err
-		}
-	}
-	allPkgs := make([]cdxComponentPkg, 0, len(evalComponents))
-	for _, c := range evalComponents {
 		pkg := componentPkg(c)
-		if err := indexRef(c, pkg); err != nil {
+		if err := indexRef(c, &pkg); err != nil {
+			return nil, nil, err
+		}
+	}
+	allPkgs := make([]cdxComponentPkg, len(evalComponents))
+	for i, c := range evalComponents {
+		allPkgs[i] = componentPkg(c)
+		if err := indexRef(c, &allPkgs[i]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return compByRef, allPkgs, nil
+}
+
+func evaluateCDXSupplied(ctx context.Context, vulnerabilities []cdxVulnerability, compByRef map[string]*cdxComponentPkg, opts EvaluateOptions, out *cdxParseResult) (*cdxParseResult, error) {
+	out.Complete = true
+	unknownSeverityWarned := false
+	for _, v := range vulnerabilities {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		allPkgs = append(allPkgs, pkg)
-	}
-
-	if len(bom.Vulnerabilities) > 0 {
-		out.Complete = true
-		unknownSeverityWarned := false
-		for _, v := range bom.Vulnerabilities {
-			if err := ctx.Err(); err != nil {
+		id := sanitizeField(v.ID, 128)
+		if id == "" {
+			return nil, fmt.Errorf("%w: vulnerability missing id", ErrInvalidInput)
+		}
+		if len(v.Affects) > MaxVulnerabilities {
+			return nil, fmt.Errorf("%w: vulnerability affects references exceed %d", ErrLimitExceeded, MaxVulnerabilities)
+		}
+		sev := cdxSeverity(v.Ratings)
+		if sev == "" {
+			out.Complete = false
+			if !unknownSeverityWarned {
+				unknownSeverityWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX vulnerability has unknown severity")
+			}
+		}
+		kev := isKEVID(opts, id)
+		appendFinding := func(f finding) error {
+			if len(out.Findings) >= MaxVulnerabilities {
+				return fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
+			}
+			out.Findings = append(out.Findings, f)
+			return nil
+		}
+		if len(v.Affects) == 0 {
+			if err := appendFinding(finding{
+				ID: id, RuleID: id, Severity: sev, KEV: kev,
+				Reason: policyReason(sev, kev),
+			}); err != nil {
 				return nil, err
 			}
-			id := sanitizeField(v.ID, 128)
-			if id == "" {
-				return nil, fmt.Errorf("%w: vulnerability missing id", ErrInvalidInput)
-			}
-			if len(v.Affects) > MaxVulnerabilities {
-				return nil, fmt.Errorf("%w: vulnerability affects references exceed %d", ErrLimitExceeded, MaxVulnerabilities)
-			}
-			sev := cdxSeverity(v.Ratings)
-			if sev == "" {
-				out.Complete = false
-				if !unknownSeverityWarned {
-					unknownSeverityWarned = true
-					out.Warnings = append(out.Warnings, "CycloneDX vulnerability has unknown severity")
-				}
-			}
-			kev := isKEVID(opts, id)
-			appendFinding := func(f finding) error {
-				if len(out.Findings) >= MaxVulnerabilities {
-					return fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
-				}
-				out.Findings = append(out.Findings, f)
-				return nil
-			}
-			if len(v.Affects) == 0 {
-				if err := appendFinding(finding{
-					ID: id, RuleID: id, Severity: sev, KEV: kev,
-					Reason: policyReason(sev, kev),
-				}); err != nil {
-					return nil, err
-				}
+			continue
+		}
+		seenRefs := map[string]struct{}{}
+		resolved := 0
+		for _, affect := range v.Affects {
+			ref := strings.TrimSpace(affect.Ref)
+			if ref == "" {
 				continue
 			}
-			seenRefs := map[string]struct{}{}
-			resolved := 0
-			for _, affect := range v.Affects {
-				ref := strings.TrimSpace(affect.Ref)
-				if ref == "" {
-					continue
-				}
-				if _, dup := seenRefs[ref]; dup {
-					continue
-				}
-				seenRefs[ref] = struct{}{}
-				pkg, ok := compByRef[ref]
-				if !ok {
-					continue
-				}
-				resolved++
-				if err := appendFinding(findingFromCDX(id, sev, kev, pkg)); err != nil {
-					return nil, err
-				}
+			if _, dup := seenRefs[ref]; dup {
+				continue
 			}
-			if resolved == 0 {
-				if err := appendFinding(finding{
-					ID: id, RuleID: id, Severity: sev, KEV: kev,
-					Reason: "affected component reference missing or unresolved",
-				}); err != nil {
-					return nil, err
-				}
+			seenRefs[ref] = struct{}{}
+			pkg, ok := compByRef[ref]
+			if !ok {
+				continue
+			}
+			resolved++
+			if err := appendFinding(findingFromCDX(id, sev, kev, *pkg)); err != nil {
+				return nil, err
 			}
 		}
-		return out, nil
+		if resolved == 0 {
+			if err := appendFinding(finding{
+				ID: id, RuleID: id, Severity: sev, KEV: kev,
+				Reason: "affected component reference missing or unresolved",
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
+	return out, nil
+}
 
+func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts EvaluateOptions, out *cdxParseResult) error {
 	if len(allPkgs) == 0 {
 		out.Complete = false
 		out.Warnings = append(out.Warnings, "SBOM contains no components or supplied vulnerabilities")
-		return out, nil
+		return nil
 	}
-
 	if opts.OfflineBundle == nil {
 		out.Complete = false
 		out.Warnings = append(out.Warnings, "inventory-only SBOM has no supplied vulnerabilities and no verified advisory bundle is available")
-		return out, nil
+		return nil
 	}
 	if !opts.BundleVerified {
 		out.Complete = false
 		out.Warnings = append(out.Warnings, "offline advisory bundle is not signature-verified; inventory evaluation requires a verified bundle")
-		return out, nil
+		return nil
 	}
 
 	scannedEcos := map[string]struct{}{}
@@ -296,7 +320,7 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		out.Warnings = append(out.Warnings, "advisory bundle lacks coverage for scanned ecosystem(s): "+strings.Join(uncovered, ", "))
 	}
 
-	entriesByKey := make(map[string]cdxQueryEntry, len(allPkgs))
+	entriesByKey := make(map[string]struct{}, len(allPkgs))
 	entries := make([]cdxQueryEntry, 0, len(allPkgs))
 	skipped := 0
 	for _, pkg := range allPkgs {
@@ -308,9 +332,8 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		if _, dup := entriesByKey[key]; dup {
 			continue
 		}
-		entry := cdxQueryEntry{key: key, nvKey: pkg.Name + "@" + pkg.Version, pkg: pkg}
-		entriesByKey[key] = entry
-		entries = append(entries, entry)
+		entriesByKey[key] = struct{}{}
+		entries = append(entries, cdxQueryEntry{key: key, nvKey: pkg.Name + "@" + pkg.Version, pkg: pkg})
 	}
 	if skipped > 0 {
 		out.Complete = false
@@ -319,61 +342,46 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 	if len(entries) == 0 {
 		out.Complete = false
 		out.Warnings = append(out.Warnings, "SBOM components lack usable package identity for advisory lookup")
-		return out, nil
+		return nil
 	}
 
-	const maxQueryBatch = 256
-	nextBatch := make(map[string]int)
-	var batches [][]cdxQueryEntry
-	for _, entry := range entries {
-		bi := nextBatch[entry.nvKey]
-		for {
-			if bi == len(batches) {
-				batches = append(batches, nil)
-			}
-			if len(batches[bi]) < maxQueryBatch {
-				break
-			}
-			bi++
-		}
-		batches[bi] = append(batches[bi], entry)
-		nextBatch[entry.nvKey] = bi + 1
-	}
-
+	batches := batchCDXQueryEntries(entries)
 	findingsByKey := make(map[string][]finding, len(entries))
 	totalFindings := 0
 	for _, batch := range batches {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		queryPkgs := make([]models.PackageInfo, 0, len(batch))
-		byNV := make(map[string]cdxQueryEntry, len(batch))
-		for _, entry := range batch {
+		byNV := make(map[string]int, len(batch))
+		for _, idx := range batch {
+			entry := entries[idx]
 			eco := componentFullEcosystem(entry.pkg)
 			queryPkgs = append(queryPkgs, models.PackageInfo{
 				Name: entry.pkg.Name, Version: entry.pkg.Version, Arch: entry.pkg.Arch, Ecosystem: eco, Manager: entry.pkg.Type,
 			})
-			byNV[entry.nvKey] = entry
+			byNV[entry.nvKey] = idx
 		}
 		vulnsByKey, err := opts.OfflineBundle.QueryBatch(ctx, queryPkgs)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return ctxErr
 			}
 			out.Complete = false
 			out.Warnings = append(out.Warnings, "advisory bundle query failed")
-			return out, nil
+			return nil
 		}
 		out.UsedOfflineBundle = true
 		for nv, vulns := range vulnsByKey {
-			entry, ok := byNV[nv]
+			idx, ok := byNV[nv]
 			if !ok {
 				continue
 			}
+			entry := entries[idx]
 			pkg := entry.pkg
 			for _, vuln := range vulns {
 				if totalFindings >= MaxVulnerabilities {
-					return nil, fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
+					return fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
 				}
 				totalFindings++
 				sev := vuln.Severity
@@ -414,13 +422,34 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 	for _, key := range keys {
 		for _, f := range findingsByKey[key] {
 			if len(out.Findings) >= MaxVulnerabilities {
-				return nil, fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
+				return fmt.Errorf("%w: expanded findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
 			}
 			out.Findings = append(out.Findings, f)
 		}
 	}
 	out.Complete = skipped == 0 && !uncoveredWarned
-	return out, nil
+	return nil
+}
+
+func batchCDXQueryEntries(entries []cdxQueryEntry) [][]int {
+	const maxQueryBatch = 256
+	nextBatch := make(map[string]int)
+	var batches [][]int
+	for i, entry := range entries {
+		bi := nextBatch[entry.nvKey]
+		for {
+			if bi == len(batches) {
+				batches = append(batches, nil)
+			}
+			if len(batches[bi]) < maxQueryBatch {
+				break
+			}
+			bi++
+		}
+		batches[bi] = append(batches[bi], i)
+		nextBatch[entry.nvKey] = bi + 1
+	}
+	return batches
 }
 
 func uncoveredEcosystems(bundle *analyzer.OfflineBundle, ecos map[string]struct{}) []string {
@@ -448,7 +477,7 @@ func uncoveredEcosystems(bundle *analyzer.OfflineBundle, ecos map[string]struct{
 	return uncovered
 }
 
-func isMetadataSubjectDescriptor(c cdxComponent, pkg cdxComponentPkg) bool {
+func isMetadataSubjectDescriptor(c *cdxComponent, pkg cdxComponentPkg) bool {
 	switch strings.ToLower(strings.TrimSpace(c.Type)) {
 	case "container", "operating-system", "file", "platform", "device":
 	default:
@@ -509,8 +538,8 @@ func findingFromCDX(id string, sev models.Severity, kev bool, pkg cdxComponentPk
 	}
 }
 
-func componentPkg(c cdxComponent) cdxComponentPkg {
-	pkg := cdxComponentPkg{BOMRef: c.BOMRef, Type: sanitizeField(c.Type, 64)}
+func componentPkg(c *cdxComponent) cdxComponentPkg {
+	pkg := cdxComponentPkg{Type: sanitizeField(c.Type, 64)}
 	if strings.TrimSpace(c.PURL) != "" {
 		if purl, err := ParsePURL(c.PURL); err == nil {
 			pkg.Namespace = sanitizeField(purl.Namespace, 256)
