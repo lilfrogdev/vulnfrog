@@ -32,7 +32,8 @@ STIG, `fapolicyd`, and CNSA 2.0 transition visibility.
 | SSH | Port, root login, password/public-key auth, empty passwords, max auth tries, allowed users |
 | Docker | Containers, root/privileged flags, Docker socket mounts, host network/PID/IPC, published ports |
 | Packages | Installed packages and OSV CVE matches when `enable_osv` is on |
-| File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only — file contents are never captured in the snapshot or sent to the server. |
+| Loaded libraries | On Linux in full scans, per-process memory-mapped shared libraries (PID, process start, device/inode, build ID, SONAME, package/version ownership, namespace, and deleted flag), bounded to `MaxLoadedLibraries` (128) entries and 256 KiB serialized JSON; skipped in fast scans |
+| File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only: file contents are never captured in the snapshot or sent to the server. |
 | Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
 | Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation), plus behavioral ARTEX recon burst, exploitation loop, offensive tooling, five-minute kill-chain correlation, and canary trap file access. Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
 | Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, fapolicyd mode and integrity, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
@@ -46,9 +47,9 @@ against the previous one to produce drift events.
 ## Evidence completeness and collector reports
 
 v0.13.0+ snapshots carry `collector_reports`, a per-collector completeness contract
-for the 13 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
+for the 14 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
 `processes`, `services`, `fim`, `compliance`, `packages`, `tls`,
-`container_packages`, and `stale_libraries`.
+`container_packages`, `stale_libraries`, and `loaded_libraries`.
 
 | `status` | Meaning | `authoritative` |
 | --- | --- | --- |
@@ -68,8 +69,46 @@ Snapshots from agents that predate v0.13.0 do not send `collector_reports`. They
 treated as complete unless a collector is explicitly marked failed in the legacy
 `collectors` list, which keeps server upgrades from mass-resolving findings from older
 agents. Fast scans mark slow collectors (`packages`, `tls`, `container_packages`,
-`stale_libraries`) as `skipped` and carry forward the previous inventory instead of
-resolving it.
+`stale_libraries`) as `skipped` and carry forward the previous inventory instead
+of resolving it; `loaded_libraries` is also skipped during fast scans without
+carrying prior loaded-library observations forward.
+
+### Precision evidence and reachability
+
+The precision-evidence pages state what is observed, what is only configured,
+and where the evidence stops; start with
+[evidence/README.md](evidence/README.md). Evidence is derived from delivered
+host snapshots and operator-supplied scan artifacts. No telemetry is emitted by
+the server or agent, and metrics are local loopback-only Prometheus text at
+`GET /metrics` on a dedicated listener. Absence of evidence is recorded as
+`unknown` or `not_observed`, never silently upgraded to safe or passing;
+benchmark numbers in `bench/` are reproducible harness output, and the
+checked-in `bench/baselines/linux-amd64.json` is a target template, not a
+measured claim.
+
+Reachability is a three-valued decision (verdict version `v1`): `reachable`,
+`not_observed`, or `unknown`, as detailed in
+[evidence/reachability.md](evidence/reachability.md):
+
+| State | Meaning |
+| --- | --- |
+| `reachable` | A verified `loaded_libraries` match shows the vulnerable library is loaded in a running process (`loaded` stage); listening ports, internet exposure, or runtime signals elevate that stage further rather than marking a package `reachable` without a verified loaded-library match. A verified positive match can produce `reachable` even when `loaded_libraries` coverage is `partial` or truncated. |
+| `not_observed` | `loaded_libraries` coverage is `complete`, authoritative, fresh, unambiguous, and not truncated, the packages collector is authoritative, and no matching loaded-library evidence was observed. Complete coverage is required: partial, unavailable, truncated, stale, ambiguous, or missing coverage never yields `not_observed`. This describes the observation, not proof that exploitation is impossible. |
+| `unknown` | Coverage is partial, unavailable, truncated, missing, stale, or ambiguous and no verified positive match was observed, so neither `reachable` nor `not_observed` can be asserted. |
+
+Each decision carries the highest observed stage, coverage, reasons, evidence
+hashes, and observation time; hashes bind loaded-library records to process
+identity, file identity, and provenance. `loaded_libraries` is bounded evidence,
+not a complete process memory inventory: at most `MaxLoadedLibraries` (128)
+entries and 256 KiB serialized JSON are accepted per snapshot, and larger or
+truncated evidence is rejected or marked non-authoritative depending on the
+path. Records can still be incomplete when collection is skipped, races a
+process exit, or hits permission limits. A verified positive match still yields
+`reachable` even when coverage is `partial` or truncated, while missing entries
+without a positive match stay `unknown` unless coverage is complete and
+authoritative. `not_observed` is never silently upgraded to safe: it cannot rule
+out `dlopen` after the snapshot, short-lived processes, namespaces outside
+collection scope, memory-only mappings, or collector gaps.
 
 ## Security Context Graph and attack paths
 
@@ -161,9 +200,9 @@ activity windows:
 - `runtime-offensive-tooling` (`critical`, `T1588.002`): execution of known
   offensive or post-exploitation binaries.
 - `runtime-agentic-attack-chain` (`critical`, `T1059`): two or more kill-chain
-  stages — auth burst, recon, exploit loop, offensive tooling, credential access,
+  stages (auth burst, recon, exploit loop, offensive tooling, credential access,
   canary access, outbound C2, reverse shell, container escape, or privilege
-  escalation — observed on the same host within a rolling five-minute window.
+  escalation) observed on the same host within a rolling five-minute window.
 
 ### Enable and tune the sensor
 
@@ -234,7 +273,7 @@ vulnfrog policy set \
 ```
 
 Place canaries where an intruder would look for credentials, not where a backup
-or indexer will read them — canary trap alerts are evaluated before
+or indexer will read them: canary trap alerts are evaluated before
 `policy.runtime_allowlist` and cannot be suppressed by allowlist entries.
 
 ## File integrity monitoring
@@ -330,6 +369,67 @@ finding. Reopen it with `vulnfrog unsuppress <fingerprint>`. The same operations
 available through the `suppress_finding` and `unsuppress_finding` MCP tools and are
 written to the governance audit log.
 
+### External scan evaluation and `scan-gate`
+
+`vulnfrog scan-gate` evaluates an operator-supplied Trivy SARIF 2.1.0 or
+CycloneDX JSON artifact against caller-supplied policy flags, and
+`POST /api/v1/scans/evaluate` exposes the same evaluation over REST (requires
+`scans:evaluate`). Evaluation is **stateless**: the server persists no raw
+assessments, artifacts, or derived findings, returns results to the caller, and
+records only a governance audit event (decision, effective policy, and report
+digest, with no raw report data). It never turns the server into a scanner or
+outbound network client and works in `--airgap-mode`; no scanner binary, OSV
+lookup, or webhook is invoked. See
+[evidence/external-scan.md](evidence/external-scan.md) for full input rules and
+the evaluation boundary.
+
+- **Trivy SARIF.** The driver name must be `trivy` (case-insensitive) and the
+  report must contain at least one run; every run must include a `results` array
+  (`null` or missing is rejected). Results match by vulnerability/rule
+  identifier, package metadata, and severity, not file location. SARIF is
+  treated as untrusted input with bounded streaming validation before decoding,
+  no remote `$ref` resolution, and no execution of embedded content. Failed
+  invocations, missing `executionSuccessful`, and explicitly unknown severity
+  surface as an incomplete evaluation rather than a pass.
+- **CycloneDX SBOM/VEX.** Components, purls, versions, and supplied vulnerability
+  records are declarative inventory evidence; no URL is fetched. Supplied
+  vulnerability records are evaluated directly. Inventory-only SBOMs query only
+  the signature-verified offline advisory bundle (unsigned bundles are rejected
+  before querying), release-qualified ecosystems stay distinct for deduplication
+  and coverage, and coverage is verified for every assessed ecosystem; an
+  ecosystem without matching advisories marks the result incomplete while still
+  reporting findings from covered ecosystems.
+- **Evaluation boundary.** External artifacts are supplementary evidence and
+  never mutate host snapshot facts or stored findings. Optional live correlation
+  (`correlate_live: true`, CLI `--correlate-live`) returns separate match records
+  and a graph overlay only; in addition to `scans:evaluate`, it requires
+  `hosts:read` and `findings:read`.
+  An unparsable, oversized, unsupported, or truncated artifact produces an
+  explicit error or `unknown` outcome and is never treated as a clean scan.
+  Incomplete coverage never passes silently.
+
+`scan-gate` exit codes are deterministic for CI:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Pass: no policy-blocking finding and evaluation completed. |
+| `1` | Policy violation: at least one finding matches policy, or a complete `fail` decision. |
+| `2` | Invalid input or CLI usage (malformed JSON, bad flags, unreadable input). |
+| `3` | Authentication, transport, or server error. |
+| `4` | Incomplete or unsupported evaluation (unknown decision, unsupported format or report version, or fail-closed incomplete result). |
+
+Exit-code precedence is fixed: policy violations are checked before completion,
+so any entry in `violations` returns `1` even when evaluation is incomplete, and
+a complete `fail` decision also returns `1`. Exit code `4` applies only when
+evaluation is incomplete with no policy violation and not a complete `fail`; a
+complete `pass` returns `0`.
+
+`--fail-on` defaults to `high`, `--fail-on-unknown` defaults to true, and
+`--fail-on-kev` fails on known exploited vulnerabilities. Non-zero status is
+never converted into a pass by a CI wrapper; inspect stderr and stdout to
+distinguish policy failure (`1`) from input (`2`), transport (`3`), or
+incomplete/unsupported evaluation (`4`).
+
 ## Compliance baselines
 
 Workspace `policy.compliance_baseline` selects the mapping and severity posture:
@@ -392,12 +492,73 @@ vulnfrog compliance oscal --out oscal.json
 Set the baseline with `vulnfrog policy set --compliance-baseline fedramp_moderate`,
 the `update_policy` MCP tool, or declarative workspace policy.
 
+### Cases, verified remediation, and signed proofs
+
+v0.20.0 adds host-scoped remediation **cases** with deterministic lifecycle,
+CI/CD change linking, fresh-evidence verification, signed closure proofs, and
+episode-aware alerting. A case key is a deterministic SHA-256 digest of
+workspace, host, case kind, and canonicalized target JSON, so rescanning the
+same target maps to the same case regardless of display names. Each case carries
+an episode number; at most one active case exists per
+`(workspace_id, case_key)`, and a target that reappears after closure opens a
+new episode while preserving earlier history and proofs. States are `open`,
+`investigating`, `change_proposed`, `deployed`, `verification_blocked`,
+`verified`, `closed`, and `accepted_risk` (which reopens on expiry). Manual
+resolution (`manual`, `false_positive`, `mitigated`, or `wont_fix`) closes a
+case without creating a proof; only the reconciler writes verified closure. See
+[remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md).
+
+- **CI/CD change linking.** `POST /api/v1/cases/{id}/changes` (CLI
+  `vulnfrog cases link-change`) requires the dedicated `cases:link_change`
+  permission, separate from `findings:suppress`; owners and admins have it by
+  default, members do not, and API keys can be scoped explicitly to it while a
+  legacy `write` scope does not include it. Requests need an `Idempotency-Key`
+  and strict `expected_case_version`; links record `commit`, `pull_request`, or
+  `deployment` changes with `proposed` or `deployed` phase. Deploying a change
+  advances the host's evidence epoch and freezes the verification baseline.
+- **Fresh post-change verification.** A deployed change verifies only when the
+  snapshot is for the same workspace and host, latest and analyzed, from a newer
+  `host_revision` with the matching evidence epoch; case membership still
+  matches the frozen member hash; every required collector is present,
+  `complete`, authoritative, coverage-version supported, not truncated, not
+  carried forward, started at or after deployment, validly timestamped, and
+  within the freshness budget; and every frozen predicate
+  (`package`/`container_package`, `port`, `ssh`, or `tls`) passes. Missing,
+  stale, ambiguous, or legacy evidence leaves the case `verification_blocked`
+  with a reason code such as `predeployment_collection`,
+  `collector_not_authoritative`, `membership_changed`, or `signing_unavailable`.
+  Fallback cases and unsupported rules cannot produce a verified proof.
+- **Signed closure proofs.** Configure a dedicated ECDSA P-256 key with
+  `server.proof_signing_key_file` (or `VULNFROG_PROOF_SIGNING_KEY_FILE` /
+  `--proof-signing-key`); never reuse TLS, session, or offline-bundle keys.
+  Missing signing keys block verification and never produce unsigned closures.
+  A passing verification commits a canonical `vulnfrog.proof.v1` payload, an
+  `ECDSA-P256-SHA256-DER` signature, the `case.verified` governance audit event,
+  and its hash-chain entry atomically. Verify offline with
+  `vulnfrog cases verify-proof`, which reports `signature_verified`,
+  `checkpoint_matched`, and `governance_receipt_verified` independently. Proof
+  envelopes are available from `GET /api/v1/cases/{id}/proofs` and MCP resource
+  `vulnfrog://cases/{case_id}/proofs`; verified closure rows in POA&M and OSCAL
+  exports are opt-in with `include_verified=true` and require both
+  `compliance:export` and `findings:read`.
+- **Maintenance windows and alert lifecycle.** Workspace-scoped maintenance
+  windows (scope `workspace`, `host`, or `tags`, maximum 30 days) suppress new
+  alert triggers and wakeup dispatches while never suppressing resolve
+  notifications or governance/proof delivery. PagerDuty channels receive
+  episode-scoped `trigger`, `acknowledge`, and `resolve` events with a
+  deterministic dedup key per workspace, channel, case, and episode. Durable
+  per-channel and per-wakeup storm counters pause further triggers for 15 minutes
+  when a burst reaches the default threshold of 20 case opens in 60 seconds (the
+  20th opening and subsequent triggers are suppressed); pause state survives
+  restarts, and storm pausing never blocks resolve events or governance/proof
+  delivery.
+
 ## Application allowlisting with fapolicyd
 
 fapolicyd application allowlisting supports NIST SP 800-53 `CM-7(5)`. The agent
-collects two read-only fields on `CompliancePosture` — `fapolicyd_mode` (`absent`,
+collects two read-only fields on `CompliancePosture`: `fapolicyd_mode` (`absent`,
 `disabled`, `permissive`, `enforcing`) and `fapolicyd_integrity` (`none`, `size`,
-`sha256`) — and the workspace `fapolicyd_policy` decides whether they produce
+`sha256`), and the workspace `fapolicyd_policy` decides whether they produce
 findings:
 
 | `fapolicyd_policy` | Behavior |
@@ -467,8 +628,8 @@ TLS endpoints plus SSH hosts and ignores the `unknown` semantics above.
 Findings call out `tls-legacy-protocol` (`high`, `SC-8`/`SC-13`), `tls-weak-key`
 (`high`, `SC-12`/`SC-13`), and `crypto-no-pqc-kex` (`info`, raised to `low` under
 `fedramp_high`, `SC-13`/`SC-8`). The server and agent prefer hybrid ML-KEM key
-exchange — `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`, with the
-NIST P-curves retained in FIPS 140-3 mode — and report OpenSSH
+exchange: `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`, with the
+NIST P-curves retained in FIPS 140-3 mode, and report OpenSSH
 `mlkem768x25519-sha256` / `sntrup761x25519-sha512` support as PQC-ready.
 
 ```bash
@@ -476,6 +637,57 @@ vulnfrog crypto
 vulnfrog crypto --host web-01
 vulnfrog crypto --tag env=prod
 ```
+
+### CycloneDX 1.6 CBOM export
+
+`vulnfrog crypto cbom` exports the computed cryptographic inventory as a
+CycloneDX 1.6 JSON CBOM (`GET /api/v1/crypto/cbom` requires `compliance:export`
+and `hosts:read`; MCP resource `vulnfrog://crypto/cbom` requires the same;
+CLI filters with `--host` and `--tag` and writes with `--output`).
+Its purpose is cryptographic inventory and CNSA 2.0 transition visibility, not
+proof that every algorithm in use was observed. The mapping is documented in
+[evidence/cbom.md](evidence/cbom.md):
+
+- `bomFormat` is `CycloneDX`, `specVersion` is `1.6`, and `version` is `1`.
+  `serialNumber` is either a caller-supplied valid lowercase `urn:uuid:...`
+  (invalid values are rejected) or, when omitted, a deterministic UUID derived
+  from the export timestamp, host filter, tool version, and sorted canonical
+  JSON of components and dependencies. `metadata.timestamp` is the export
+  timestamp, not a per-asset observation time.
+- Each cryptographic asset is a `cryptographic-asset` component with a stable
+  `bom-ref` from host identity plus asset identity, never embedding secrets,
+  private keys, or credentials. `cryptoProperties` records asset type, primitive
+  or parameter set where known (unrecognized names use the valid fallback
+  `unknown` rather than a guess), and protocol properties (version, cipher
+  suites, key-exchange group, leaf key and signature algorithms, expiry).
+  Installed packages and loaded libraries are `library` components without
+  `cryptoProperties`.
+- Provenance is expressed through component properties, not per-asset
+  observation timestamps. `vulnfrog:observation_basis` is `negotiated` for TLS
+  key exchange, `observed` for parsed public certificate/signature/key evidence
+  and TLS protocol assets, and `configured` for SSH key-exchange lists.
+  `vulnfrog:evidence_basis` is `installed` for package inventory, `loaded` only
+  when loaded-library ownership is verified against a unique matching installed
+  package, and `loaded_unverified` otherwise (including deleted, incomplete,
+  ambiguous, or non-allowlisted ownership). `unknown` values are omitted or
+  marked accordingly, not guessed.
+- Failed TLS probes are counted in coverage properties and excluded from
+  certificate and protocol assets. No private key material, keystore secret, or
+  full certificate chain dump is included beyond public inventory metadata; text
+  fields are scrubbed and length-bounded.
+
+PQC posture in the CBOM keeps observed negotiation distinct from configured
+capability. TLS ML-KEM hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`) from live probes and parsed certificate/key algorithm
+evidence are endpoint-level observations, not proof that every host process or
+connection uses the algorithm. OpenSSH PQC key exchange advertised in `sshd`
+configuration is `configured` host configuration evidence until a negotiated
+handshake is observed. Package inventory showing a PQC-capable library version
+(for example OpenSSL `>= 3.5` or Go `>= 1.24`) is capability only, not proof of
+negotiation or use. Skipped, partial, unavailable, or non-authoritative
+collection stays `unknown` and is excluded from readiness denominators rather
+than counted as ready or unready, and a classical leaf key signed by an ML-DSA
+issuer is not leaf ML-DSA readiness.
 
 ## OSCAL, POA&M and reports
 
@@ -512,3 +724,50 @@ Corresponding MCP tools include `assess_cve`, `list_findings`, `get_host_detail`
 `get_host_drift`, `get_compliance_summary`, `export_poam`, `get_crypto_posture`,
 `query_security_logs`, `query_audit_log`, `get_fim_status`, `get_runtime_summary`,
 and `query_runtime_events`. See [SKILL.md](../SKILL.md) for the full agent workflow.
+
+### MCP resources and case-scoped wakeups
+
+The MCP server exposes resources over both legacy streamable HTTP
+(`2025-03-26`) and modern (`2026-07-28`) protocol versions through
+`resources/list`, `resources/templates/list`, and `resources/read`, while
+preserving the 38-tool MCP surface:
+
+| Resource | Use |
+| --- | --- |
+| `vulnfrog://cases/{case_id}` | Case summary projection; supports `detail`. |
+| `vulnfrog://cases/{case_id}/evidence` | Case evidence projection; supports `detail`. |
+| `vulnfrog://cases/{case_id}/proofs` | Signed verification proofs and offline envelopes; requires `compliance:export` and `findings:read`, supports `detail`. |
+| `vulnfrog://hosts/{host_id}/risk` | Host risk explanation graph; requires `hosts:read` and `findings:read`, supports `detail`. |
+| `vulnfrog://crypto/cbom` | CycloneDX 1.6 CBOM; requires `compliance:export` and `hosts:read`; does not accept `detail` or `compact`. |
+
+Ordinary tokens need `findings:read` to read case summary and evidence resources.
+`detail` accepts `summary` or `full` (and `compact: true` remains an alias for
+`summary`); contradictory combinations are rejected. Supported tools
+(`get_host_detail`, `get_fleet_overview`, `get_compliance_summary`, and
+`get_attack_paths`) default to `full` when `detail` is omitted, while
+`resources/read` defaults to `summary` when neither `detail` nor `compact` is
+supplied. `detail=full` returns complete records. See
+[remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md)
+for full resource, projection, and export rules.
+
+Case-scoped wakeup MCP credentials (`vfo_` prefix) are short-lived and read-only.
+Default and maximum TTL is 15 minutes, they are non-refreshable (no refresh token
+or refresh expiry), and they carry no scopes or independent permissions; access
+is only through the bound case. Minting requires an active case, a live wakeup
+with token delegation enabled, a target resource, and a valid delegator, checked
+atomically. Access is restricted to `vulnfrog://cases/{case_id}` and
+`vulnfrog://cases/{case_id}/evidence`; every `tools/call` request is denied, as
+are `vulnfrog://cases/{case_id}/proofs` and any resource outside the bound case.
+The token cannot switch workspaces through `X-Workspace-ID` or `?workspace=`.
+Closing or detaching a case, moving its host, modifying the wakeup, or losing
+delegation permissions invalidates the token immediately.
+
+The token is delivered only out-of-band in the `X-Vulnfrog-MCP-Token` request
+header and is never placed in the webhook body, prompt, stored wakeup event, or
+delivery outbox payload; outbox retries remint a fresh token. OpenClaw cannot
+accept out-of-band token headers, so `include_mcp_token=true` with an OpenClaw
+wakeup is rejected at validation and delivery; use Hermes or `agent_webhook` for
+token-bearing wakeups. Prompt rendering accepts only the trusted
+server-controlled placeholders `{{case_id}}`, `{{resource_uri}}`, `{{severity}}`,
+`{{event}}`, `{{workspace_id}}`, and `{{mcp_resource}}`; host/finding-controlled
+values and legacy unsafe prompts fall back to a safe static default.

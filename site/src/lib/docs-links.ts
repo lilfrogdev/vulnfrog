@@ -27,19 +27,49 @@ export function rewriteDocsHref(href: string, repoUrl = REPO_URL): string {
   const pathPart = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
   const query = queryIndex >= 0 ? beforeHash.slice(queryIndex) : "";
 
-  if (!pathPart) return href;
+  if (!pathPart || pathPart.includes("\\")) return href;
 
   const docsSibling = /^(?:\.\.\/docs\/|\.\/)?([^/]+\.md)$/i.exec(pathPart);
   if (docsSibling) {
-    return `/docs/${docFilenameToSlug(docsSibling[1])}${query}${hash}`;
+    const slug = docFilenameToSlug(docsSibling[1]);
+    if (!isSafeDocsSubpath(docsSibling[1]) || !isSafeDocsSubpath(slug)) return href;
+    return `/docs/${slug}${query}${hash}`;
   }
 
   if (pathPart.startsWith("../")) {
     const repoPath = pathPart.replace(/^(?:\.\.\/)+/, "");
+    if (!isSafeDocsSubpath(repoPath)) return href;
     return `${repoUrl}/blob/main/${repoPath}${query}${hash}`;
   }
 
+  const docsSubpath = /^(?:\.\/)?([^/]+(?:\/[^/]+)+\.md)$/i.exec(pathPart);
+  if (docsSubpath && isSafeDocsSubpath(docsSubpath[1])) {
+    return `${repoUrl}/blob/main/docs/${docsSubpath[1]}${query}${hash}`;
+  }
+
   return href;
+}
+
+function isSafeDocsSubpath(subpath: string): boolean {
+  for (const segment of subpath.split("/")) {
+    if (!segment) return false;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return false;
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function createDocsLinkRewriterPlugin(): SatteriResolvedOptions["hastPlugins"][number] {

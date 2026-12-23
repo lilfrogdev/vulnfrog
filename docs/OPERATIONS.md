@@ -36,7 +36,7 @@ Vulnfrog separates **posture metadata** from **raw events**:
 ### Driver 1: `parquet` (default)
 
 Local compressed Parquet files on disk under `<db_dir>/logs`. Partitions are by
-workspace and day. Pure-Go reader/writer, no CGO, no service to install — **zero
+workspace and day. Pure-Go reader/writer, no CGO, no service to install, **zero
 external database required**. Best for single-node deployments and small-to-medium
 fleets.
 
@@ -51,7 +51,7 @@ server:
 ### Driver 2: `s3_parquet`
 
 Stores the same partitioned Parquet layout in **AWS S3 or any S3-compatible object
-storage** — Cloudflare R2, MinIO, Backblaze B2, Wasabi, and similar — using a
+storage** (Cloudflare R2, MinIO, Backblaze B2, Wasabi, and similar) using a
 pure-Go SigV4 uploader. **Queries, statistics and `retention_days` pruning use
 only the local Parquet cache on this server.** The bucket is an archive, not a
 shared query index. Replicas do not discover one another's uploads.
@@ -163,8 +163,8 @@ It can also be set with `VULNFROG_LOG_RETENTION_DAYS` or at setup time with
 1. **Expired log partitions** older than `retention_days` from the active log store
    (local Parquet cache for either Parquet driver, or ClickHouse). Pending S3
    uploads protect their day partitions.
-2. **Historical SQLite posture history** — old snapshots, drift events, and posture
-   history rows beyond the same window — while **always preserving each host's
+2. **Historical SQLite posture history** (old snapshots, drift events, and posture
+   history rows beyond the same window) while **always preserving each host's
    active latest snapshot**. Pruning history never makes a host disappear or blank
    its current posture.
 
@@ -294,11 +294,13 @@ Parquet uses a bounded in-memory footer metadata cache keyed by `(path, size, mo
 
 ## Performance on small VPSes (v0.16.0)
 
-v0.16.0 targets VPSes with 512 MiB–1 GiB of RAM. File-backed SQLite in WAL mode uses one writer and up to four query-only readers, a 16 MiB cache and a 32 MiB `mmap_size`.
+v0.16.0 targets VPSes with 512 MiB to 1 GiB of RAM. File-backed SQLite in WAL mode uses one writer and up to four query-only readers, a 16 MiB cache and a 32 MiB `mmap_size`.
 
 Migration 15 stores compact host snapshot summaries (`surface_json`, `exposed_port_count`, `has_collector_gap`, `latest_collected_at` and runtime drop counters). It adds `findings.severity_rank` and composite indexes. SQLite applies RBAC category filters before limiting results. `PruneExpiredHistory` deletes expired history in chunks to shorten write transactions.
 
 Parquet shards locks by workspace, matches case-insensitive searches without allocations on the ASCII fast path, and stops materializing rows past `limit` while keeping exact `Total` counts. Background and maintenance compaction process partitions in batches capped at 16 MiB. S3 uploads run with bounded concurrency.
+
+Scale measurements and their comparison rules are documented in [evidence/egress-and-benchmarks.md](evidence/egress-and-benchmarks.md).
 
 The eBPF programs exclude the agent’s own TGID and filter `connect` and `setuid` before reserving ring buffer space. The kernel’s `openat` prefix allowlist includes configured canary paths and forwards non-canonical paths (`//`, `/./`, `/../`) to userspace. The agent reuses ring buffer records with zero-allocation `ReadInto`. The hub uses per-host locking and bounded circular rings in `BehavioralEngine`.
 
@@ -315,6 +317,7 @@ Parquet uses Zstd compression. LogStore caches workspace statistics and updates 
 On the agent, `ScrubSecrets` has a zero-allocation fast path. `ParseDpkgStatus` scans once and `stale_libs` filters bytes directly. Idle `readLogFile` calls return early and the agent skips `SaveLogCursor` when cursors are unchanged, avoiding cursor `fsync` calls. The agent marshals each telemetry batch once and streams it through a pooled `gzip.Writer`. Kernel release detection checks `/proc/sys/kernel/osrelease` first.
 
 Run `go test -run '^$' -bench . -benchmem ./...` to establish a local performance baseline.
+See [evidence/egress-and-benchmarks.md](evidence/egress-and-benchmarks.md) for the zero-telemetry egress proof, the reproducible agent and server benchmark harness, and the CBOM validation checks.
 
 ## Configuration reference
 
@@ -350,11 +353,14 @@ agent:
 
 ### Server keys
 
-`listen_addr`, `base_url`, `db_path`, `session_secret`, `admin_email`,
-`admin_password`, `demo`, `allow_http_bootstrap`, `cookie_secure`, `enable_osv`,
-`offline_bundle_path`, `offline_bundle_pubkey` (alias `bundle_pubkey`), `agent_download_url`, `agent_binary_dir`, `airgap_mode`,
-`advisory_refresh_interval`, `epss_spike_threshold`, `log_store`, `rate_limit`,
-`tls`, `oidc`, and the top-level `declarative` block.
+`listen_addr`, `metrics_listen`, `base_url`, `public_url`, `db_path`,
+`session_secret`, `admin_email`, `admin_password`, `demo`,
+`allow_http_bootstrap`, `cookie_secure`, `enable_osv`,
+`offline_bundle_path`, `offline_bundle_pubkey` (alias `bundle_pubkey`),
+`offline_bundle_max_age`, `proof_signing_key_file`, `agent_download_url`,
+`agent_binary_dir`, `airgap_mode`, `advisory_refresh_interval`,
+`epss_spike_threshold`, `log_store`, `rate_limit`, `tls`, `oidc`, and the
+top-level `declarative` block.
 
 ### TLS termination
 
@@ -398,6 +404,53 @@ supplied `cert_file`/`key_file`.
 `GET /api/v1/health` reports `tls_mode`, and `vulnfrog doctor` prints it with the
 health/TLS/PQC checks.
 
+### Minimum TLS versions
+
+Inbound and outbound TLS floors are configured independently. Both default to
+`1.2`; `1.3` is optional. Invalid values fail startup validation.
+
+| Scope | Config / flags / environment | Default |
+| --- | --- | --- |
+| Server inbound (`server.tls.min_version`) | `--tls-min-version`, `VULNFROG_TLS_MIN_VERSION` | `1.2` |
+| Server outbound (`server.tls.outbound_min_version`) | `--tls-outbound-min-version`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION` | `1.2` |
+| Agent (`agent.tls_min_version`) | `vulnfrog-agent run --tls-min-version` (also `pair`, `upgrade`), `VULNFROG_AGENT_TLS_MIN_VERSION` | `1.2` |
+| CLI (`tls_min_version` in CLI config) | `--client-tls-min-version`, `VULNFROG_CLIENT_TLS_MIN_VERSION` | `1.2` |
+
+The server inbound floor applies to the built-in HTTPS listener (`server.tls`).
+The outbound floor applies to every server client, including OSV, KEV, and EPSS
+advisory fetches, alert and wakeup webhooks, OIDC discovery and token requests,
+S3 and ClickHouse clients, SMTP STARTTLS, and agent wakeup delivery. The agent
+floor applies to its server connections, including `scan --submit`, `run`,
+`pair`, `enroll`, and `upgrade`. Pass the subcommand before the flag, for
+example `vulnfrog-agent run --tls-min-version 1.3`; Go's `flag` parser parses
+subcommand flags after the subcommand name. The CLI floor applies to its API
+client, `vulnfrog mcp`, `vulnfrog doctor`, `login`, and `upgrade`.
+
+```yaml
+server:
+  tls:
+    min_version: "1.2"
+    outbound_min_version: "1.3"
+```
+
+```yaml
+agent:
+  tls_min_version: "1.3"
+```
+
+### Origin-only `base_url` and `public_url`
+
+`server.base_url` and `server.public_url` accept origin-only URLs: `http` or
+`https` scheme, a host (DNS name or IP literal), and an optional port. A path,
+query string, fragment, userinfo, control character, or whitespace is rejected
+at startup. A trailing slash is stripped. `public_url` takes precedence over
+`base_url` when both are set.
+
+`server.rate_limit.trusted_proxies` entries are parsed and validated at server
+startup. Invalid IP addresses or CIDR ranges fail startup instead of being
+silently ignored, so a typo cannot quietly change which peer is trusted for
+forwarded headers.
+
 ### Self-hosted agent binaries
 
 Set `server.agent_binary_dir` (or `VULNFROG_AGENT_BINARY_DIR`) to a directory
@@ -430,11 +483,30 @@ completes and the host's findings and posture score reflect the new snapshot.
 Omitted `?async=1` keeps the synchronous `200` response. OSV lookups are split
 into four concurrent batches to bound latency on large package sets.
 
+### Prometheus metrics endpoint
+
+Enable a dedicated Prometheus `/metrics` listener with
+`server.metrics_listen` (or `--metrics-listen`, `VULNFROG_METRICS_LISTEN`). It is
+disabled by default. The listener is loopback-only: the host must be the literal
+`127.0.0.1` or `::1` with a port in `1..65535`; non-loopback addresses are
+rejected at startup. It serves Prometheus text exposition (`text/plain;
+version=0.0.4`) with `vulnfrog_*` counters, gauges, and histograms such as
+`vulnfrog_build_info`, `vulnfrog_snapshots_total`,
+`vulnfrog_snapshot_analysis_seconds`, `vulnfrog_analysis_queue_depth`,
+`vulnfrog_delivery_queue_depth`, `vulnfrog_collector_reports_total`,
+`vulnfrog_case_transitions_total`, `vulnfrog_verification_total`, and
+`vulnfrog_process_resident_memory_bytes`.
+
+```yaml
+server:
+  metrics_listen: "127.0.0.1:9091"
+```
+
 ### Agent keys
 
 `server_url`, `agent_token`, `enrollment_token`, `interval`, `inventory_interval`,
-`heartbeat`, `tls_paths`, `tls_endpoints`, `docker_socket`, `tags`,
-`retain_process_args`, `insecure_skip_tls`, `fim_paths`, `canary_paths`,
+`heartbeat`, `tls_min_version`, `tls_paths`, `tls_endpoints`, `docker_socket`,
+`tags`, `retain_process_args`, `insecure_skip_tls`, `fim_paths`, `canary_paths`,
 `logs_enabled`, `logs_interval`, `log_cursor_file`, `ebpf_enabled`,
 `runtime_interval`.
 
@@ -442,12 +514,12 @@ into four concurrent batches to bound latency on large package sets.
 
 | Component | Variables |
 | --- | --- |
-| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
+| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
-| CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `XDG_CONFIG_HOME`, `NO_COLOR` |
-| Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
+| CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `VULNFROG_CLIENT_TLS_MIN_VERSION`, `XDG_CONFIG_HOME`, `NO_COLOR` |
+| Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_AGENT_TLS_MIN_VERSION`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### FIM, log shipping, and runtime detection
 
@@ -582,6 +654,8 @@ sudo vulnfrog-agent upgrade --version latest --download-url http://mirror.intern
 sudo vulnfrog-agent upgrade --version latest --insecure --sha256 <64-hex-digest>
 ```
 
+See [evidence/egress-and-benchmarks.md](evidence/egress-and-benchmarks.md) for the traced zero-telemetry proof and benchmark fixtures that run against the hardened defaults.
+
 ## Strict FIPS runtime mode
 
 Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
@@ -600,8 +674,8 @@ reports `false` even when `fips_build` is `true`.
 ### Strict assessment mode (`GODEBUG=fips140=only`)
 
 Per Go's [FIPS 140-3 documentation](https://go.dev/doc/security/fips140),
-`GODEBUG=fips140=only` is a best-effort testing and assessment mode — **not**
-recommended for production — that can return errors or panic on non-approved
+`GODEBUG=fips140=only` is a best-effort testing and assessment mode (**not**
+recommended for production) that can return errors or panic on non-approved
 algorithms or weak keys (including HMAC keys shorter than 112 bits / 14 bytes)
 and may produce false positives, false negatives, or crashes. Production
 deployments should stay on the default `GODEBUG=fips140=on` runtime mode.
@@ -625,14 +699,14 @@ enforces a 16-byte (128-bit) minimum (32+ bytes recommended) for
 
 `GET /`, `GET /api/v1/health`, and `GET /api/v1/ready` report:
 
-- `fips_build` — legacy compatibility boolean (`version.IsFIPS()`), `true` when
+- `fips_build`: legacy compatibility boolean (`version.IsFIPS()`), `true` when
   compiled with `-X .../internal/version.FIPSBuild=true` **or** when runtime
   FIPS mode is enabled (`crypto/fips140.Enabled()`); do not rely on `fips_build`
   alone as proof of a frozen-module build (for example, `GOFIPS140=off GODEBUG=fips140=only`
   reports `fips_build: true` with `fips_module_version: "latest"`).
-- `fips_enabled` — `crypto/fips140.Enabled()` (`true` in `on` and `only`, `false` in `off`).
-- `fips_enforced` — `crypto/fips140.Enforced()` (`true` only in `only`).
-- `fips_module_version` — `crypto/fips140.Version()` (e.g. `"v1.0.0"` on official
+- `fips_enabled`: `crypto/fips140.Enabled()` (`true` in `on` and `only`, `false` in `off`).
+- `fips_enforced`: `crypto/fips140.Enforced()` (`true` only in `only`).
+- `fips_module_version`: `crypto/fips140.Version()` (e.g. `"v1.0.0"` on official
   `GOFIPS140=v1.0.0` builds, another resolved version for other frozen modules,
   or `"latest"` when built without a frozen module).
 
@@ -663,7 +737,7 @@ declarative:
         compliance_baseline: "fedramp_moderate"
         fapolicyd_policy: "auto"          # off | auto | required
         runtime_allowlist: ["/usr/bin/curl"]
-        default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{host}} before remediation."
+        default_triage_prompt: "Investigate case {{case_id}} ({{severity}}, {{event}}) in {{workspace_id}} via {{mcp_resource}} before remediation."
         canary_paths: ["/etc/vulnfrog/canary-creds.txt", "/opt/vulnfrog/honeypot"]
   roles:
     - workspace: "production"
@@ -680,12 +754,13 @@ declarative:
     - workspace: "production"
       name: "openclaw-soc"
       target_type: "openclaw"
-      include_mcp_token: true
+      include_mcp_token: false     # OpenClaw rejects out-of-band tokens; use a preconfigured connector
       min_severity: "high"
       repeat_mode: "once"          # send once per open finding, then once_skipped
       config:
         url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
         token: "${OPENCLAW_HOOK_TOKEN}"
+        prompt_template: "Investigate case {{case_id}} ({{severity}}): {{resource_uri}}"
 ```
 
 Secrets stay in the environment; the server masks them on every REST and MCP read.
@@ -697,7 +772,7 @@ certificate thresholds, and `kev_promoted` / `epss_spike` wakeup events.
 ## Alerts and agent wakeups
 
 Vulnfrog alerts humans through Discord, Slack, Telegram, email, PagerDuty, and
-generic webhooks — and wakes external AI agents through OpenClaw, Hermes, or a
+generic webhooks, and wakes external AI agents through OpenClaw, Hermes, or a
 generic agent webhook. The server **never stores an LLM key**: it sends a structured
 brief to a gateway you already control.
 
@@ -718,9 +793,11 @@ set the same value. Explicit per-channel or per-wakeup `min_severity` always win
 
 PagerDuty is a native channel type. The server POSTs Events API v2 payloads to
 `https://events.pagerduty.com/v2/enqueue` by default, with `event_action:
-"trigger"`, the finding fingerprint as `dedup_key`, and host, rule, controls,
-remediation, and toxic-factor context in `payload.custom_details`. Point
-`--endpoint` at a relay/proxy when required.
+"trigger"`, using the finding fingerprint as `dedup_key` for finding alerts and
+an episode-scoped `dedup_key` for case alerts (so each case episode triggers,
+acknowledges, and resolves cleanly), plus host, rule, controls, remediation, and
+toxic-factor context in `payload.custom_details`. Point `--endpoint` at a
+relay/proxy when required.
 
 ```bash
 vulnfrog alert create --name pagerduty-primary --type pagerduty \
@@ -738,6 +815,44 @@ and preserved when you re-submit the masked value. A webhook channel `secret` us
 for HMAC signing must be at least 16 bytes when set, and delivery refuses a
 legacy short secret.
 
+### Email alert channels
+
+Email channels send through DNS-pinned SMTP. `smtp_port` must be numeric in
+`1..65535` (default `587`). `require_starttls` is parsed as a boolean (`true`,
+`1`, `yes` or `false`, `0`, `no`; empty defaults to `false`). Configured values
+with control characters, raw control bytes, or any other spelling are rejected
+at validation and delivery.
+
+```yaml
+declarative:
+  alert_channels:
+    - workspace: "production"
+      type: "email"
+      name: "soc-email"
+      config:
+        smtp_host: "smtp.example.com"
+        smtp_port: "587"
+        require_starttls: "true"
+        from: "vulnfrog@example.com"
+        to: "soc@example.com"
+```
+
+The SMTP client resolves the configured hostname once through the shared
+`DefaultWebhookEgressPolicy`, checks every candidate IP against the blocked
+address rules, and dials the vetted IP directly instead of re-resolving at
+connect time. That policy permits loopback and private/LAN destinations so
+operators can use internal or local SMTP relays, while blocking metadata and
+other blocked addresses and pinning the dial to the resolved IP so DNS
+rebinding cannot redirect delivery.
+
+When `require_starttls` is `true`, the server requires the `STARTTLS` extension
+and fails closed before authentication if the server does not offer it.
+STARTTLS uses the server outbound TLS floor (`server.tls.outbound_min_version`).
+Without `require_starttls`, STARTTLS is negotiated when offered, but Go's
+`net/smtp.PlainAuth` permits plaintext authentication on `localhost`; set
+`require_starttls: true` to prevent cleartext credential transmission over
+unencrypted connections.
+
 ### External agent wakeups
 
 A wakeup delivers a finding to an external agent gateway with a ready-to-use
@@ -754,27 +869,52 @@ incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
 - **Prompt inheritance.** If a wakeup omits `config.prompt_template`, it inherits
   the workspace `policy.default_triage_prompt`, so one policy change steers every
   external agent. The hierarchy is wakeup `prompt_template` → workspace
-  `default_triage_prompt` → built-in incident brief.
-- **15-minute read-only MCP token** (`--include-mcp-token`) mints a `vfo_` OAuth
-  token pinned to the finding's workspace with read-only permissions. The woken
-  agent can immediately call `list_hosts`, `get_host_detail`, `list_findings`, and
-  the other read tools, but cannot suppress findings, change policy, or cross into
-  another workspace. Tokens expire in 15 minutes.
+  `default_triage_prompt` → built-in incident brief. Prompt templates accept
+  only the six trusted server-controlled placeholders `{{case_id}}`,
+  `{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
+  `{{mcp_resource}}`; REST and MCP validation reject other placeholders on
+  wakeup and policy updates, while declarative reconciliation accepts them on
+  sync and delivery falls back to the built-in safe brief instead of rendering
+  any unsupported or legacy stored template.
+- **15-minute case-scoped read-only wakeup token** (`--include-mcp-token`) mints
+  a `vfo_` OAuth token bound to the active remediation case, wakeup, and
+  workspace (validating the active case version and trigger finding at mint
+  time; neither is retained in the token binding or revalidated on access).
+  Supported targets (Hermes and `agent_webhook`) receive the token only in the
+  `X-Vulnfrog-MCP-Token` HTTP request header; it is never placed in the JSON
+  body, prompt, stored wakeup event, or delivery outbox payload, and outbox
+  retries remint a fresh token. REST and MCP validation reject
+  `include_mcp_token: true` on OpenClaw wakeups, and delivery also rejects it if
+  configured via declarative sync because OpenClaw cannot accept out-of-band
+  token headers; leave `include_mcp_token` disabled on OpenClaw wakeups and use
+  a preconfigured connector. The woken agent can read only that case's MCP
+  resources (`vulnfrog://cases/{case_id}` and
+  `vulnfrog://cases/{case_id}/evidence`), not call `tools/call`, and not cross
+  into another workspace. Tokens expire within 15 minutes, carry no refresh
+  token, and are revoked immediately when the case closes, is detached, or the
+  wakeup changes. Legacy generic wakeup tokens fail closed. Test deliveries
+  (`vulnfrog wakeup test`, `POST /api/v1/wakeups/{id}/test`, and `test_wakeup`)
+  never mint MCP tokens, even when `include_mcp_token` is set. See
+  [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md#case-scoped-wakeup-credentials-and-prompt-boundary).
 - **HMAC signing secrets** (`secret` or `webhook_secret`) must be at least 16 bytes
   when set. The dispatcher re-validates before signing, so a short legacy secret
   causes a clear configuration/delivery error rather than a FIPS panic.
-- **No LLM keys in the server.** OpenClaw receives `message`, `agentId`,
-  `wakeMode`, and `deliver`; Hermes and generic webhooks receive the structured
-  incident payload with `mcp.url`, `mcp.token`, and `mcp.token_expires_at`.
+- **No LLM keys in the server.** OpenClaw receives `message`, `name`, `agentId`,
+  `wakeMode`, and `deliver` (or `text` and `mode` in `endpoint_mode: wake`);
+  Hermes and `agent_webhook` receive the structured incident payload with
+  `event_id`, `event`, `severity`, `workspace_id`, `case_id`, `resource_uri`,
+  `prompt`, `evidence`, `mcp.resource`, `mcp.token_expires_at`, and `sent_at`.
+  The case-scoped token itself is sent only in the `X-Vulnfrog-MCP-Token`
+  header.
 
 ```bash
-# OpenClaw: /hooks/agent, bearer token, agent "soc", read-only MCP token
+# OpenClaw: /hooks/agent, bearer token, agent "soc" (no out-of-band MCP token)
 vulnfrog wakeup create --name soc-openclaw --type openclaw \
   --target-url https://openclaw.example.com --token "$OPENCLAW_HOOK_TOKEN" \
-  --agent-id soc --include-mcp-token --cooldown 30 --max-per-hour 10 \
+  --agent-id soc --cooldown 30 --max-per-hour 10 \
   --min-severity high --events runtime_detection,attack_path,kev_cve
 
-# Hermes: HMAC-SHA256 X-Hub-Signature-256 + X-Vulnfrog-Signature
+# Hermes: HMAC-SHA256 X-Hub-Signature-256 + X-Vulnfrog-Signature, header-only MCP token
 vulnfrog wakeup create --name hermes-responder --type hermes \
   --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
   --include-mcp-token --cooldown 15 --max-per-hour 6 --min-severity critical
@@ -787,18 +927,20 @@ vulnfrog wakeup delete <wakeup-id>
 
 Trigger events: `runtime_detection`, `attack_path`, `fim_change`, `kev_cve`,
 `kev_promoted`, `epss_spike`, and `finding_opened` (the default set). A custom
-`--prompt-template` can use `{{title}}`, `{{severity}}`, `{{host}}`, `{{host_id}}`,
-`{{fingerprint}}`, `{{rule_id}}`, `{{remediation}}`, `{{mcp_url}}`, and
-`{{mcp_token}}`. Delivery history is also available over REST at
-`/api/v1/wakeups/events` and through the `list_wakeups`, `upsert_wakeup`,
-`delete_wakeup`, and `test_wakeup` MCP tools.
+`--prompt-template` can use only the six trusted placeholders `{{case_id}}`,
+`{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
+`{{mcp_resource}}`. Templates with any other placeholder are rejected by REST and MCP validation,
+and any legacy or declaratively stored template with unsupported placeholders
+falls back to the built-in safe brief at delivery time. Delivery history is available over REST at `/api/v1/wakeups/events` and via
+`vulnfrog wakeup history`; wakeup rules and test dispatches can be managed through
+the `list_wakeups`, `upsert_wakeup`, `delete_wakeup`, and `test_wakeup` MCP tools.
 
 Set one workspace prompt and inherit it everywhere; use `once` for page-once
 behavior:
 
 ```bash
 vulnfrog policy set \
-  --default-triage-prompt "Investigate {{rule_id}} ({{severity}}) on {{host}}. Confirm with get_host_detail and get_crypto_posture." \
+  --default-triage-prompt "Investigate case {{case_id}} ({{severity}}, {{event}}) in {{workspace_id}} via {{resource_uri}} and {{mcp_resource}}." \
   --canary-path /etc/vulnfrog/canary-creds.txt
 
 vulnfrog wakeup create --name page-once --type agent_webhook \
@@ -815,7 +957,7 @@ Alert, wakeup, and pairing endpoints over the authenticated REST API:
 | `/api/v1/alert-events` | `GET` | Alert delivery history |
 | `/api/v1/wakeups` | `GET`, `POST` | List or upsert OpenClaw, Hermes, and agent-webhook wakeups |
 | `/api/v1/wakeups/{id}` | `PUT`, `PATCH`, `DELETE` | Update or delete a wakeup |
-| `/api/v1/wakeups/{id}/test` | `POST` | Send a test wakeup (mints a read-only MCP token when configured) |
+| `/api/v1/wakeups/{id}/test` | `POST` | Send a test wakeup (never mints an MCP token) |
 | `/api/v1/wakeups/events` | `GET` | Wakeup delivery history (`sent`, `cooldown_skipped`, `once_skipped`, `rate_limited`, `failed`) |
 | `/api/v1/pairings` | `GET` | List pending/approved/rejected/consumed pairing requests |
 | `/api/v1/pairings/{code}/approve` | `POST` | Approve a zero-secret pairing request |
@@ -840,9 +982,11 @@ Buckets are keyed by verified principal (agent host ID or authenticated user/key
 for `agent`/`api` with a 4× per-IP NAT ceiling in front of principal buckets, and by
 client IP (1×) for unauthenticated or invalid requests. Forwarding headers are trusted only when the
 direct peer is listed in `server.rate_limit.trusted_proxies` (IPs, CIDRs, or
-`loopback`/`private`); `X-Forwarded-For` is walked right-to-left. The bucket map is
-capped by `max_buckets` and sweeps idle entries. Configure `server.rate_limit` or
-the `VULNFROG_RATE_LIMIT_*` environment variables; see
+`loopback`/`private`); `X-Forwarded-For` is walked right-to-left. Every
+`trusted_proxies` entry is validated at startup; an invalid IP or CIDR fails
+startup rather than being ignored. The bucket map is capped by `max_buckets` and
+sweeps idle entries. Configure `server.rate_limit` or the
+`VULNFROG_RATE_LIMIT_*` environment variables; see
 [`vulnfrog.example.yaml`](../vulnfrog.example.yaml). Limits are per server process,
 so independent replicas do not share buckets.
 
@@ -864,18 +1008,40 @@ cross-site simple requests are rejected before routing (`Sec-Fetch-Site:
 cross-site`). The zero-JS consent, device, and invite forms carry a per-session CSRF
 token; non-browser JSON clients with `Authorization` headers are unaffected.
 
+### Pairing quotas
+
+Pending pairing capacity is enforced atomically inside the SQLite `BEGIN
+IMMEDIATE` transaction that creates a pairing, alongside expired-row pruning, so
+concurrent requests cannot overshoot the limits:
+
+| Scope | Total pending cap | Reserved for authenticated `hosts:enroll` | Unauthenticated cap |
+| --- | ---: | ---: | ---: |
+| Per workspace | 256 | 64 | 192 |
+| Global | 4096 | 1024 | 3072 |
+
+An unauthenticated pairing start (`POST /api/v1/agents/pair/start`) can use only
+the unauthenticated cap (192 per workspace / 3072 global), leaving headroom for
+authenticated REST pairing starts by callers with `hosts:enroll`. Those
+authenticated starts qualify for the reserved capacity (64 per workspace / 1024
+global) and share the total cap (256 per workspace / 4096 global). Reaching a cap
+returns a capacity error (`429 Too Many Requests` with `Retry-After`) rather than
+creating an unbounded queue.
+
 ## Air-gap and offline bundles
 
 For air-gapped deployments, load a signed offline advisory bundle with
 `offline_bundle_path` (or `--offline-bundle <path>`) and set `airgap_mode: true`
 (or `--airgap-mode`) so the server never makes outbound OSV, KEV, or EPSS requests.
-The same bundle can be refreshed and shipped across the air gap.
+The same bundle can be refreshed and shipped across the air gap. Pin one P-256
+public key or a 1 to 16 key PEM keyring for staged signing key rotation,
+and set `offline_bundle_max_age` to fail closed on expired signed bundles.
 
 ```yaml
 server:
   airgap_mode: true
   offline_bundle_path: "/var/lib/vulnfrog/advisories.bundle"
-  offline_bundle_pubkey: "/etc/vulnfrog/bundle.pub.pem"
+  offline_bundle_pubkey: "/etc/vulnfrog/bundle.pub.pem"   # alias: bundle_pubkey; may hold a 1 to 16 key P-256 PEM keyring
+  offline_bundle_max_age: "168h"                          # 0 disables; requires a bundle and pinned key/keyring
 ```
 
 ```bash
@@ -892,7 +1058,7 @@ local bundle rather than OSV.
 ### Signed offline bundles
 
 Bundles are signed with detached ECDSA P-256 signatures
-(`ECDSA-P256-SHA256-DER`) using pure-Go stdlib crypto — FIPS 140-3 compliant
+(`ECDSA-P256-SHA256-DER`) using pure-Go stdlib crypto, FIPS 140-3 compliant
 (`GODEBUG=fips140=only`) with no external dependencies. The sidecar
 `<bundle-file>.sig` is a strict JSON envelope:
 
@@ -905,6 +1071,29 @@ The signed message is domain-separated:
 strict: it rejects duplicate/non-canonical fields, unknown fields or algorithms,
 non-P-256 keys, `key_id` mismatches, trailing data, malformed timestamps/hex/base64,
 and `.sig` files over 64 KiB.
+
+**Keyring and rotation.** `server.offline_bundle_pubkey` (alias `bundle_pubkey`,
+also `--bundle-pubkey` and `VULNFROG_BUNDLE_PUBKEY`) accepts a PEM keyring with
+1 to 16 distinct ECDSA P-256 `PUBLIC KEY` blocks. The verifier selects the key
+whose `key_id` (SHA-256 SPKI hex) matches the signature manifest. The server
+reads and pins the offline bundle keyring PEM at startup: hot reload re-verifies
+the bundle JSON and `.sig` against the startup-pinned keyring, but reloading or
+swapping the bundle JSON file does not reload the PEM file. Zero-downtime signing
+key rotation requires three steps: (1) add the new public key alongside the old
+key in the PEM file and restart the server so both keys are pinned; (2) sign and
+deploy bundles with the new key; (3) after old bundles expire, remove the old
+key from the PEM file and restart the server again. The keyring rejects empty
+input, non-P-256 keys, duplicate keys, malformed or ambiguous PEM, headers, and
+data outside PEM blocks.
+
+**Freshness enforcement.** Set `server.offline_bundle_max_age` (also
+`--bundle-max-age`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`) to a Go duration such as
+`168h`. `0` disables the age check. Startup fails closed if the signed bundle's
+`signed_at` is older than the maximum age, is more than 5 minutes in the future
+(`BundleMaxFutureSkew`), if `offline_bundle_max_age` is configured without an
+offline bundle, or if it is configured without a pinned public key or keyring.
+Hot reload enforces the same freshness check. `vulnfrog bundle verify
+--bundle-max-age <duration>` applies the same check offline.
 
 Generate a key pair (or use OpenSSL), sign the bundle, and verify it:
 
@@ -937,7 +1126,8 @@ server:
 VULNFROG_BUNDLE_PUBKEY=/etc/vulnfrog/bundle.pub.pem vulnfrog serve ...
 vulnfrog serve --config /etc/vulnfrog/server.yaml \
   --airgap-mode --offline-bundle /var/lib/vulnfrog/advisories.bundle \
-  --bundle-pubkey /etc/vulnfrog/bundle.pub.pem
+  --bundle-pubkey /etc/vulnfrog/bundle.pub.pem \
+  --bundle-max-age 168h
 ```
 
 **Fail-closed verification.**
@@ -958,11 +1148,14 @@ vulnfrog serve --config /etc/vulnfrog/server.yaml \
   size/mtime-only trust). A failed reload retains the last verified bundle, marks
   advisory health degraded, logs the error, aborts that refresh pass, and makes
   zero fallback network requests.
+- `offline_bundle_max_age` rejects an expired `signed_at` (or one more than 5
+  minutes in the future, `BundleMaxFutureSkew`) at startup and on hot reload,
+  which bounds the usable lifetime of a validly signed bundle.
 
-**Rollback caveat:** signed `signed_at` timestamps authenticate when a bundle was
-signed but do not by themselves prevent rollback to an older validly signed
-bundle. Track bundle freshness (version/monotonic counter or expiry policy) if
-rollback resistance is required.
+**Rollback caveat:** without `offline_bundle_max_age`, signed `signed_at`
+timestamps authenticate when a bundle was signed but do not by themselves prevent
+rollback to an older validly signed bundle. Set `offline_bundle_max_age` (and
+refresh bundles before it lapses) when age-based rollback resistance is required.
 
 ## Backups and routine operations
 
@@ -1034,11 +1227,14 @@ CycloneDX 1.6 SBOMs (`*.cdx.json` via checksum-pinned `cyclonedx-gomod`). It emi
 optional OpenVEX v0.2.0 document `vulnfrog_<version>.openvex.json` only when reviewed
 statements in `security/vex.json` apply to the release PURLs, generates `SHA256SUMS`
 before Cosign signing (`SHA256SUMS.sigstore.json`), and attests **SLSA v1.0 Build L2**
-provenance for the release assets and the multi-arch GHCR image (SLSA L3 requires an
-isolated reusable builder workflow and is not claimed). `make verify-reproducible`
-verifies the Go binaries reproduce byte-for-byte; `.deb`/`.rpm` packaging metadata
-and container image layers are scoped separately. Release publishes the GitHub release
-and pushes `ghcr.io/lilfrogdev/vulnfrog` on `v*` tags.
+provenance for the release assets and the multi-arch GHCR server and agent
+images (SLSA L3 requires an isolated reusable builder workflow and is not
+claimed). `make verify-reproducible` verifies the Go binaries reproduce
+byte-for-byte; `.deb`/`.rpm` packaging metadata and container image layers are
+scoped separately. Release publishes the GitHub release, pushes
+`ghcr.io/lilfrogdev/vulnfrog` and `ghcr.io/lilfrogdev/vulnfrog-agent` on `v*`
+tags, and publishes and keyless-Cosign-signs the OCI Helm chart
+`oci://ghcr.io/lilfrogdev/charts/vulnfrog` for stable tags.
 
 Layout:
 

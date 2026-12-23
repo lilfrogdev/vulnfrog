@@ -1,273 +1,101 @@
+<div align="center">
+
+<img src="site/public/vulnfrog-mark.png" alt="Vulnfrog" width="88" />
+
 # Vulnfrog
 
 **Built to catch threats. Designed for your agents.**
 
-Vulnfrog is headless, agent-native security for the Linux servers you actually run:
-exposure and attack-path analysis, opt-in eBPF runtime detection, CVE/KEV triage,
-compliance evidence, and cryptographic posture — with no web dashboard. It ships as
-one pure-Go server/CLI binary plus a lightweight read-only Linux agent, with zero
-telemetry. Official builds use the CMVP-validated Go Cryptographic Module v1.0.0
-(Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation
-applies to the Go Cryptographic Module under its Security Policy, not an
-independent certification of the Vulnfrog application itself.
+<p>
+  <a href="https://github.com/lilfrogdev/vulnfrog/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/lilfrogdev/vulnfrog?style=flat-square" /></a>
+  <a href="https://github.com/lilfrogdev/vulnfrog/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/lilfrogdev/vulnfrog/ci.yml?style=flat-square&branch=main" /></a>
+  <a href="https://github.com/lilfrogdev/vulnfrog/actions/workflows/vulncheck.yml"><img alt="Vulncheck" src="https://img.shields.io/github/actions/workflow/status/lilfrogdev/vulnfrog/vulncheck.yml?style=flat-square&label=govulncheck" /></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" /></a>
+</p>
 
-`v0.19.2` · Apache-2.0 · FIPS 140-3 · OAuth 2.1 + RBAC · OIDC SSO · ML-KEM TLS + PQC CBOM · CLI + MCP-native
+[Website](https://vulnfrog.com) · [Docs](https://vulnfrog.com/docs) · [Agent Setup](https://vulnfrog.com/setup.md) · [Security Audit](docs/SECURITY_AUDIT.md) · [Changelog](CHANGELOG.md)
 
-## 2-Minute Quickstart
+</div>
 
-### 1. Deploy the server
+Vulnfrog turns your Linux servers, configurations, and runtime activity into live context your AI agents can query and act on. It ships as two static pure-Go binaries (`vulnfrog` and `vulnfrog-agent`) with no web dashboard, no SaaS control plane, and zero telemetry.
 
-Install the binary, prepare a deployment, and run the server:
+## Quickstart
 
-```bash
+```sh
+# Install CLI and server (Linux and macOS)
 curl -fsSL https://vulnfrog.com/install.sh | sh
-vulnfrog setup --mode local        # ./vulnfrog-local/server.yaml + bootstrapped SQLite
-vulnfrog serve --config ./vulnfrog-local/server.yaml
+
+# Try it locally in 10 seconds with a seeded demo fleet
+vulnfrog serve --demo
+
+# Or deploy to a VPS over SSH with built-in Let's Encrypt TLS
+# (v0.20.0+ adds --profile vps-web for hardened defaults and local agent install)
+vulnfrog setup --deploy ops@vps --tls acme \
+  --base-url https://vulnfrog.example.com --email ops@example.com
+vulnfrog login https://vulnfrog.example.com
+vulnfrog mcp-config --write --client claude
 ```
 
-For coding agents, start with [setup.md](https://vulnfrog.com/setup.md).
-Windows PowerShell (CLI only): `irm https://vulnfrog.com/install.ps1 | iex`.
-GitHub raw fallbacks: [shell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh) and [PowerShell](https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.ps1).
-[GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases) includes 10 pure-Go
-FIPS 140-3 binaries (Linux/macOS `amd64`/`arm64` CLI and agent plus Windows CLI
-`amd64`/`arm64`), 8 Linux `.deb`/`.rpm` packages, 10 per-binary CycloneDX 1.6 SBOMs
-(`<binary>.cdx.json`), `SHA256SUMS` with a keyless Cosign Sigstore bundle
-(`SHA256SUMS.sigstore.json`), optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`)
-when reviewed statements apply, and SLSA v1.0 Build L2 provenance attestations (see
-[docs/SETUP.md](docs/SETUP.md) and [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md)).
-
-For a fresh VPS, one command provisions it over SSH:
-
-```bash
-vulnfrog setup --deploy ops@vps --dry-run   # preview the ordered deploy plan
-vulnfrog setup --deploy ops@vps --tls acme --base-url https://vulnfrog.example.com
-# installs the binary + systemd unit and enables built-in Let's Encrypt
-```
-
-`--mode remote` renders a self-contained VPS bundle (`server.yaml`, compose,
-systemd unit, `Caddyfile`, `.env`) and `--mode docker` renders `server.yaml`,
-compose, and `.env`; every prompt has a flag, so `--non-interactive` works in CI.
-Non-demo servers require `VULNFROG_SESSION_SECRET` (generate with
-`openssl rand -hex 32`) and `vulnfrog serve` fails fast without it; demo does not.
-
-For a public VPS, let the server terminate TLS itself with built-in pure-Go ACME
-(`server.tls.mode: acme`; promotes the default `:8080` listen address to `:443`
-while an explicit `listen_addr` is respected, plus HTTP-01 `:80` redirect and
-HSTS), or keep it on `127.0.0.1:8080` and terminate TLS in front — one minute with
-Tailscale Serve:
-
-```bash
-tailscale serve --bg 8080   # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8080
-```
-
-Or Caddy (`deploy/Caddyfile.example`), which gets automatic HTTPS certificates;
-`vulnfrog setup --deploy ops@vps --tls caddy` installs `/etc/vulnfrog/Caddyfile`,
-keeps the server on `127.0.0.1:8080`, verifies loopback health over SSH, and
-prints the Caddy start command:
-
-```caddyfile
-vulnfrog.example.com {
-  reverse_proxy 127.0.0.1:8080
-}
-```
-
-Docker Compose, with a generated `.env`:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/deploy/docker-compose.yml
-printf 'VULNFROG_SESSION_SECRET=%s\nVULNFROG_BASE_URL=https://vulnfrog.example.com\nVULNFROG_COOKIE_SECURE=true\n' \
-  "$(openssl rand -hex 32)" > .env && chmod 600 .env
-docker compose up -d
-docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
-```
-
-Install, deploy, and enroll details live in [docs/SETUP.md](docs/SETUP.md).
-
-### 2. Connect the CLI and MCP clients
-
-```bash
-vulnfrog login https://vulnfrog.example.com               # OAuth 2.1 device flow
-vulnfrog login https://vulnfrog.example.com --read-only   # downscope to *:read
-vulnfrog mcp-config --write --client claude               # claude, codex, opencode, antigravity, pi, t3-code
-vulnfrog doctor                                           # 5 checks, including the /mcp endpoint
-```
-
-The **Fleet Operator** consent preset covers daily operations but excludes
-API-key management (`keys:manage`), member/role/workspace administration, and
-host deletion/moves; choose **Authorize selected** with the needed admin
-permissions checked (subject to your workspace role), or run
-`vulnfrog server key create` on the server host.
-
-`vulnfrog mcp` is a built-in stdio bridge: it relays a local stdio MCP client to
-`<server-url>/mcp` over HTTPS, refreshes OAuth 2.1 tokens under a cross-process
-lock (no refresh-token reuse revocation), and needs no `npx`. The `t3-code`
-config defaults to it (resolved absolute `vulnfrog` binary path, `args: ["mcp"]`). Run
-`vulnfrog mcp-config --client t3-code --write` to print a ready
-`t3_mcp_server_update` payload; pass `--transport http` for direct Streamable
-HTTP OAuth or API keys.
-
-The server exposes **38 MCP tools** (including `query_audit_log` and
-`verify_audit_log`); see [docs/SETUP.md](docs/SETUP.md#mcp-server) for the full list.
-
-`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and `triage_fleet`
-are **MCP prompts** served via `prompts/list` and `prompts/get` (invoke them from
-your client's slash-command or `/mcp` prompt picker) — they are **not** MCP tools
-in `tools/list`, so asking an agent to call them as a tool fails in clients that
-don't expose MCP prompts automatically. `onboard_workspace` reports fleet state
-first, batches the setup questions, and stays read-only-safe (a read-only token
-skips writes and prints the CLI equivalent); `add_server` enrolls a host. If your
-client is tool-only, ask your agent to inspect your fleet with
-`get_fleet_overview`, `list_hosts`, and `get_policy` and walk you through
-workspace setup.
-
-### 3. Try it instantly in demo mode
-
-```bash
-vulnfrog serve --demo              # or: vulnfrog server serve --demo
-# seeds a demo fleet, FIM baselines, and log events; prints the API key
-export VULNFROG_URL=http://localhost:8080
-export VULNFROG_API_KEY=vfk_...
-vulnfrog status
-vulnfrog triage CVE-2024-6387
-vulnfrog report --out report.html
-```
-
-Demo mode is for local evaluation only; never expose it publicly.
-
-## What It Does
-
-- **Exposure & Attack Paths.** A cross-layer Security Context Graph correlates
-  internet exposure, CVEs, misconfigurations, runtime signals, stale libraries,
-  and drift into scored attack paths — a public Docker API plus a privileged
-  container is one toxic combo, not two unrelated facts.
-- **Live eBPF & Canary Traps.** A pure-Go Linux CO-RE sensor matches reverse
-  shells, container escapes, fileless execution, credential access, miners, and
-  privilege escalation, maps them to MITRE ATT&CK, and adds ARTEX behavioral
-  detection. Canary files and hash-only FIM trip on access.
-- **Proactive CVE/KEV/EPSS + Agent Wakeups.** OSV, CISA KEV, and EPSS triage with
-  periodic server-side re-evaluation, ETag-cached advisory refresh, EPSS-spike and
-  KEV-promotion events, and cooldown or once-mode wakeups to OpenClaw, Hermes, or
-  any agent webhook.
-- **Compliance, CBOM & PQC.** Supports FedRAMP readiness and agency ATO evidence
-  across 19 NIST SP 800-53 Rev 5 controls, FedRAMP Moderate/High and STIG
-  baselines, `fapolicyd` allowlisting posture, a fleet CBOM with CNSA 2.0
-  transition visibility across KEX, signatures, and libraries, and OSCAL or POA&M
-  exports.
-- **OIDC SSO, RBAC & Governance Audit.** OAuth 2.1 with PKCE and RFC 8628 device
-  flow, zero-JS consent with one-click **Read-only Triage (Recommended)** and
-  **Fleet Operator** presets plus a collapsible granular permission picker, OIDC
-  SSO for Okta, Entra ID, Google, Keycloak, and Authentik, multi-workspace RBAC
-  with custom roles, and a SHA-256 hash-chained, tamper-evident audit log for every
-  REST, MCP, and declarative write (`vulnfrog audit verify`).
-- **One-Command VPS, Built-in TLS.** `vulnfrog setup --deploy user@vps` provisions
-  over SSH from a dry-runnable, ordered plan, and `server.tls` adds pure-Go ACME
-  (Let's Encrypt) or manual certificate termination with no reverse proxy.
-- **Fast Ingest at Fleet Scale.** Async snapshot acceptance (`?async=1` returns
-  `202 Accepted`) plus four-way parallel OSV batching keeps large fleets
-  responsive; `analysis_pending` reports queued work.
-- **Self-Hosted Agent Downloads.** Serve `vulnfrog-agent-linux-{amd64,arm64}` and
-  `SHA256SUMS` from `/agent/`, so hosts can install without GitHub access;
-  `/install.sh` verifies `SHA256SUMS` fail-closed whenever the self-hosted binary
-  downloads, falling back to GitHub only on a `404`/download failure.
-- **Zero-Telemetry Binaries.** Two static pure-Go binaries, no CGo, no Node.js
-  toolchain, no external database — local Parquet is the default log store, with
-  S3-compatible object storage or ClickHouse optional. Official builds use the
-  CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS
-  140-3 mode enabled by default; validation covers the Go Cryptographic Module
-  under its Security Policy, not an independent certification of Vulnfrog itself.
-
-## Design Principles
-
-- **Read-only agent.** The collector reports state; it never accepts commands, opens
-  an inbound port, or mutates the host. One hardened systemd unit, one writable
-  state directory.
-- **Raw events never live in SQLite.** Posture metadata, FIM baselines, and RBAC
-  records stay in SQLite; security logs, runtime telemetry, and audit events go to
-  the external log store.
-- **No SaaS control plane, no telemetry.** You own the server, the database, and
-  the event archive. Nothing is sent anywhere you did not configure.
-- **Workspace isolation everywhere.** Tokens, API keys, hosts, findings, logs, and
-  audit events are workspace-scoped; cross-workspace access is rejected.
-- **Every write is attributable.** REST, MCP, SSO, and declarative changes append an
-  audit event with actor, transport, resource, and outcome. Audit events are
-  SHA-256 hash-chained, and `vulnfrog audit verify` checks chain integrity.
-
-## Command Cheatsheet
-
-| Task | Command |
-| --- | --- |
-| Fleet posture | `vulnfrog status` · `vulnfrog hosts --filter at_risk` |
-| Attack paths | `vulnfrog paths` · `vulnfrog paths explain <host>` |
-| CVE verdict | `vulnfrog triage CVE-2024-6387` · `vulnfrog advisories refresh` |
-| Findings | `vulnfrog findings --severity high` · `vulnfrog suppress <fp> --reason "accepted" --ttl 1h` |
-| Compliance | `vulnfrog compliance summary` · `vulnfrog compliance poam --out poam.csv` |
-| Crypto/PQC | `vulnfrog crypto --tag env=prod` |
-| Telemetry | `vulnfrog logs` · `vulnfrog fim` · `vulnfrog runtime` · `vulnfrog audit` · `vulnfrog audit verify` |
-| Enrollment | `vulnfrog enroll command --tag env=prod` · `vulnfrog enroll approve PAIR-XXXX` · `vulnfrog-agent pair --non-blocking` |
-| Alerts & wakeups | `vulnfrog alert test <id>` · `vulnfrog wakeup test <id>` |
-| MCP bridge | `vulnfrog mcp` (native stdio bridge) · `vulnfrog mcp-config --write --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code>` |
-| Lifecycle | `vulnfrog upgrade` · `sudo vulnfrog-agent upgrade --restart` · `sh install.sh --uninstall` · `.\install.ps1 -Uninstall` |
-
-Every read command accepts `--json`, and every fleet view accepts repeatable
-`--tag k=v` filters with AND semantics.
-
-## How It Works
+**Using a coding agent?** Paste one prompt:
 
 ```text
-  Linux host                          Vulnfrog server
-┌────────────────────────┐  HTTPS   ┌──────────────────────────────────┐
-│ vulnfrog-agent         │ ───────► │ vulnfrog (server + CLI)          │
-│ read-only collectors   │ snapshot │ REST · MCP · OAuth 2.1 · OIDC    │
-│ FIM · opt-in logs/eBPF │ + events │ SQLite: posture + FIM + RBAC     │
-│                        │          │ log store: Parquet/S3/ClickHouse │
-└────────────────────────┘          └──────────────────────────────────┘
-
-alerts ──► Discord · Slack · Telegram · email · PagerDuty · webhook
-wakeups ─► OpenClaw · Hermes · agent_webhook (optional 15m read-only MCP token)
+Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 ```
 
-| Binary | Role |
+- **Windows CLI:** `irm https://vulnfrog.com/install.ps1 | iex`
+- **Kubernetes:** `helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.5.0 -f values.yaml` (see the [Helm guide](docs/distribution/helm.md) for required secrets and node token setup)
+- **MCP clients (12 supported in v0.20.0+):** `claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`, plus `hermes`, `openclaw`, `cursor`, `windsurf`, `cline`, and `zed` (`v0.20.0+`)
+
+## What It Catches
+
+| Area | What Vulnfrog Ships |
 | --- | --- |
-| `vulnfrog` | Single operator binary: terminal CLI and headless server (`serve`, `server init\|key\|workspace\|auth`). Serves REST, Streamable HTTP `/mcp`, OAuth 2.1, `/install.sh`, and zero-JS consent/device/invite pages. |
-| `vulnfrog-agent` | Lean static collector on each host. Reports ports, firewall, SSH, Docker, packages, TLS, FIM hashes, and optional logs/runtime events outbound over HTTPS. Never accepts commands from the server. |
+| **Doors left open** | Connects open ports, `ufw`/`nftables`/`iptables`, SSH, Docker/Podman containers, loaded libraries, and drift into ranked attack paths |
+| **Known bugs** | Flags actively exploited CVEs via OSV, CISA KEV, and EPSS with reachability verdicts, exact fix versions, CI `scan-gate` checks, and signed offline bundles with multi-key ECDSA P-256 keyrings (1 to 16 keys) and optional `offline_bundle_max_age` freshness enforcement |
+| **Attacks in progress & tripwires** | Pure-Go Linux CO-RE eBPF sensor (no C or clang toolchain) catches reverse shells, container escapes, crypto miners, fileless execution, and privilege escalations live, alongside hash-only FIM and decoy canary files |
+| **Verified fixes & cases** | Groups related findings into host-scoped remediation cases, verifies fixes against fresh post-change evidence, and writes ECDSA P-256 signed closure proofs |
+| **Broken locks & audit paperwork** | Catches expiring certs, weak TLS ciphers, and post-quantum gaps (split KEX, signatures, and libraries) with independent inbound/outbound TLS minimum versions (`1.2` default, `1.3` optional) alongside hybrid ML-KEM key exchange, exports CycloneDX 1.6 CBOMs, and maps servers to 19 NIST 800-53 Rev 5 controls, FedRAMP, STIG, OSCAL 1.1.2, and POA&M CSV |
+| **Built for your agents** | Native Streamable HTTP `/mcp`, zero-`npx` stdio bridge (`vulnfrog mcp`), MCP tools, prompts, Resources, live **MCP Events (`SEP-3415`)**, and 15-minute case-scoped read-only agent wakeups |
 
-Typical topology is three tiers: an operator workstation running the CLI, a server
-host running `vulnfrog serve`, and remote Linux hosts running `vulnfrog-agent`.
-Agents push outbound HTTPS only; the server never dials a monitored host.
+## Security Invariants
 
-## Example Workflows
+> [!NOTE]
+> - **The agent cannot modify your servers.** `vulnfrog-agent` is strictly read-only and outbound-only (HTTPS in production). It takes no remote commands, opens no listening ports, and never modifies host configs or workloads (its systemd unit enforces `ProtectSystem=strict` with writes limited to its own state directory, `/var/lib/vulnfrog-agent`).
+> - **Your data stays on your infrastructure.** Posture metadata, cases, FIM baselines, RBAC, and SHA-256 audit chain headers live in SQLite (with a transient delivery outbox scrubbed as soon as audit records flush). Raw security logs and runtime events never enter SQLite; they go straight to local Parquet, S3, or ClickHouse. There is zero vendor telemetry or SaaS phone-home; by default, the server sends installed package names, versions, and ecosystems to `api.osv.dev` for CVE matching and fetches CISA KEV and FIRST EPSS catalogs, and `airgap_mode: true` disables all outbound advisory lookups in favor of signed offline bundles.
+> - **Governance changes are audited and attributable.** OAuth 2.1 (PKCE and Device Flow), OIDC SSO (Okta, Entra ID, Google, Keycloak, Authentik), multi-workspace RBAC, and a SHA-256 hash-chained governance audit trail across REST, MCP, SSO, and declarative writes (`vulnfrog audit verify`). High-impact lifecycle operations such as workspace deletion and host token rotation commit their governance chain entries atomically in the same database transaction, while standard writes append audit records after commit and log delivery errors rather than rolling back the mutation. Host agent credentials rotate through bounded overlapping dual-token generations (`vulnfrog hosts token-status`, `rotate-token`, `revoke-token`), and `hosts:rotate-token` is excluded from Fleet Operator.
+> - **Verifiable supply chain and FIPS 140-3 crypto.** Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247) with FIPS 140-3 mode enabled by default; CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of Vulnfrog itself. Releases ship reproducible `CGO_ENABLED=0` binaries, multi-arch GHCR images, OCI Helm charts, CycloneDX 1.6 SBOMs, optional OpenVEX when reviewed statements apply, Cosign signatures, and SLSA v1.0 Build L2 provenance.
 
-**Ask your agent: "Are we vulnerable to CVE-2024-6387?"**
+## Common Commands
 
-Through MCP, the agent calls `assess_cve` and `get_attack_paths`, then answers with
-the affected hosts, the reachable service and port, KEV/EPSS context, whether the
-host is internet-exposed, any matching runtime signal, and the smallest reversible
-remediation. It can follow up with `get_host_detail` or `explain_host_risk` — and
-suppress a finding only with an explicit reason and expiry.
-
-**Investigate from the terminal:**
-
-```bash
-vulnfrog paths                       # scored attack paths across the fleet
-vulnfrog paths explain web-01        # one host's risk graph + ranked fixes
-vulnfrog doctor                      # config, health, auth, fleet, and /mcp checks
+```sh
+vulnfrog status                         # fleet posture and at-risk hosts
+vulnfrog paths explain web-01           # host attack graph and ranked fixes
+vulnfrog cases list --state open        # open remediation cases and verification status
+vulnfrog cases proofs <case-id>         # list signed ECDSA P-256 remediation proofs
+vulnfrog triage CVE-2024-6387 --json    # reachability, KEV, and EPSS verdict
+vulnfrog scan-gate --input trivy.sarif  # CI policy gate with optional live correlation
+vulnfrog crypto cbom --tag env=prod     # CycloneDX 1.6 CBOM and PQC posture
+vulnfrog compliance poam --out poam.csv # formula-safe POA&M export
+vulnfrog audit verify                   # verify SHA-256 governance audit chain
+vulnfrog hosts rotate-token <host-id> --token-out ./new.token  # overlapping dual-token rotation
+vulnfrog doctor                         # end-to-end health, auth, and /mcp checks
 ```
 
-## Documentation Index
+## Documentation
 
-Deep reference material is split into focused guides; start here and go deeper as
-needed.
-
-| Guide | Contents |
+| Guide | Covers |
 | --- | --- |
-| [docs/QUICKSTART.md](docs/QUICKSTART.md) | Five-minute setup for operators and coding agents (also at `https://vulnfrog.com/setup.md`) |
-| [docs/SETUP.md](docs/SETUP.md) | Install, local/VPS/Docker deployment, agent enrollment, tagging & upgrades |
-| [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO (Okta, Entra ID, Google, Keycloak), RBAC & workspaces |
-| [docs/DETECTION_AND_COMPLIANCE.md](docs/DETECTION_AND_COMPLIANCE.md) | Attack Paths, eBPF/ARTEX, canary traps, stale libraries, proactive CVE/KEV/EPSS, NIST 800-53, `fapolicyd`, CBOM/PQC & OSCAL/POA&M |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Log storage & retention (Parquet local files, S3-compatible object storage, ClickHouse), built-in TLS & agent binary mirroring, async ingest, declarative YAML IaC, alerts & agent wakeups, rate limits, signed air-gap/offline bundles & `doctor` |
-| [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Formal security invariants, FIPS 140-3 builds, reproducible Go binaries, CycloneDX 1.6 SBOMs, OpenVEX & SLSA v1.0 Build L2 supply-chain provenance |
-| [SKILL.md](SKILL.md) | Agent integration & MCP tool reference |
+| [Quickstart](docs/QUICKSTART.md) | 5-minute setup (`https://vulnfrog.com/setup.md`) |
+| [Setup & Deployment](docs/SETUP.md) | Local, VPS SSH, ACME/Tailscale/Caddy, Docker, Helm, Ansible, enrollment, and upgrades |
+| [Authentication](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO, RBAC, and workspaces |
+| [Detection & Compliance](docs/DETECTION_AND_COMPLIANCE.md) | Attack paths, eBPF, FIM, CVE/KEV/EPSS, NIST 800-53, and CBOM/PQC |
+| [Remediation & Cases](docs/remediation/cases-and-verified-remediation.md) | Case lifecycle, verified remediation predicates, signed proofs, maintenance windows, and case-scoped wakeups |
+| [Operations](docs/OPERATIONS.md) | Parquet/S3/ClickHouse, declarative YAML, alerts, Prometheus `/metrics`, and signed offline bundles |
+| [Security & Supply Chain](docs/SECURITY_AUDIT.md) | Security invariants, FIPS 140-3, reproducible builds, and supply-chain verification |
+| [Distribution Guides](docs/distribution/README.md) | Helm chart, `vulnfrog-agent` image, `vps-web` profile, 12 MCP clients, Ansible role, and Homebrew formula |
+| [Evidence & Benchmarks](docs/evidence/README.md) | Reachability bounds, external scan ingestion, CBOM evidence, egress proof, and benchmark harness |
+| [Agent Skill](SKILL.md) | Agent integration and MCP tool reference |
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE). Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
