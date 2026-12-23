@@ -39,7 +39,7 @@ var completionCommands = []completionItem{
 	{"triage", "Triage a CVE, package, image, service, or port"},
 	{"inventory", "Query packages, containers, or services"},
 	{"compliance", "Show compliance summary or export POA&M/OSCAL"},
-	{"crypto", "Show post-quantum and TLS/SSH crypto posture"},
+	{"crypto", "Show post-quantum and TLS/SSH crypto posture or export CBOM"},
 	{"audit", "Query or verify the audit log"},
 	{"policy", "Show or update workspace policy"},
 	{"logs", "Query security logs"},
@@ -52,6 +52,9 @@ var completionCommands = []completionItem{
 	{"mcp-config", "Print MCP client configuration"},
 	{"report", "Generate a fleet report"},
 	{"bundle", "Generate keys, sign, and verify offline advisory bundles"},
+	{"cases", "List, inspect, acknowledge, and resolve remediation cases"},
+	{"maintenance", "Manage maintenance windows"},
+	{"scan-gate", "Evaluate Trivy SARIF or CycloneDX SBOM against policy"},
 }
 
 var completionSubcommands = map[string][]completionItem{
@@ -86,6 +89,9 @@ var completionSubcommands = map[string][]completionItem{
 		{"summary", "Show the compliance summary"},
 		{"poam", "Export a POA&M"},
 		{"oscal", "Export OSCAL"},
+	},
+	"crypto": {
+		{"cbom", "Export a CycloneDX 1.6 Cryptographic Bill of Materials"},
 	},
 	"inventory": {
 		{"packages", "Query packages"},
@@ -140,6 +146,23 @@ var completionSubcommands = map[string][]completionItem{
 		{"keygen", "Generate a P-256 signing key pair"},
 		{"sign", "Sign an offline advisory bundle"},
 		{"verify", "Verify a signed offline advisory bundle"},
+	},
+	"cases": {
+		{"list", "List remediation cases"},
+		{"show", "Show case detail"},
+		{"ack", "Acknowledge a case"},
+		{"acknowledge", "Acknowledge a case"},
+		{"resolve", "Manually resolve a case"},
+		{"accept-risk", "Accept case risk"},
+		{"link-change", "Link a change to a case"},
+		{"proofs", "List case proofs"},
+		{"verify-proof", "Verify a proof envelope offline"},
+	},
+	"maintenance": {
+		{"list", "List maintenance windows"},
+		{"create", "Create a maintenance window"},
+		{"cancel", "Cancel a maintenance window"},
+		{"delete", "Cancel a maintenance window"},
 	},
 	"completion": {
 		{"bash", "Print bash completion"},

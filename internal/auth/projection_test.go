@@ -635,6 +635,185 @@ func TestProjectionDropsMixedRuntimePathsAndRecomputesHostRisk(t *testing.T) {
 	}
 }
 
+func TestScrubRuntimeSnapshotStripsLoadedLibrariesCoverageWithoutMutatingSource(t *testing.T) {
+	source := &models.Snapshot{
+		ID: "snap_scrub",
+		Facts: models.SnapshotFacts{
+			RuntimeSensor:   &models.RuntimeSensorStatus{Enabled: true},
+			LoadedLibraries: []models.LoadedLibrary{{PID: 10, PackageName: "openssl", Provenance: "dpkg_owner"}},
+			Collectors: []models.CollectorStatus{
+				{Name: "packages", OK: true},
+				{Name: "loaded_libraries", OK: true},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			},
+		},
+	}
+	if got := ScrubRuntimeSnapshot(nil, false); got != nil {
+		t.Fatalf("nil snapshot = %+v, want nil", got)
+	}
+	if got := ScrubRuntimeSnapshot(source, true); got != source {
+		t.Fatal("runtime-authorized scrub cloned snapshot")
+	}
+
+	scrubbed := ScrubRuntimeSnapshot(source, false)
+	if scrubbed == nil || scrubbed == source {
+		t.Fatal("ScrubRuntimeSnapshot did not return a copy")
+	}
+	if scrubbed.Facts.RuntimeSensor != nil || scrubbed.Facts.LoadedLibraries != nil {
+		t.Fatalf("runtime facts not scrubbed: %+v", scrubbed.Facts)
+	}
+	if _, ok := scrubbed.Facts.CollectorReports["loaded_libraries"]; ok {
+		t.Fatal("loaded_libraries collector report leaked")
+	}
+	if _, ok := scrubbed.Facts.CollectorReports["packages"]; !ok {
+		t.Fatal("packages collector report removed")
+	}
+	if len(scrubbed.Facts.Collectors) != 1 || scrubbed.Facts.Collectors[0].Name != "packages" {
+		t.Fatalf("collectors = %+v, want only packages", scrubbed.Facts.Collectors)
+	}
+	if source.Facts.RuntimeSensor == nil || len(source.Facts.LoadedLibraries) != 1 ||
+		len(source.Facts.CollectorReports) != 2 || len(source.Facts.Collectors) != 2 {
+		t.Fatalf("source snapshot mutated: %+v", source.Facts)
+	}
+	scrubbed.Facts.CollectorReports["packages"] = models.CollectorReport{Status: models.CollectorStatusPartial}
+	scrubbed.Facts.Collectors[0].OK = false
+	if !source.Facts.CollectorReports["packages"].Authoritative || !source.Facts.Collectors[0].OK {
+		t.Fatal("scrubbed snapshot aliases source map or slice")
+	}
+}
+
+func TestProjectSnapshotForAnalysisDropsHiddenComplianceFIMAndRuntime(t *testing.T) {
+	source := &models.Snapshot{
+		ID: "snap_analysis",
+		Facts: models.SnapshotFacts{
+			Compliance:      &models.CompliancePosture{FIPSEnabled: true, ExtraUID0Accounts: []string{"root", "backdoor"}},
+			FIM:             []models.FIMEntry{{Path: "/etc/passwd"}},
+			RuntimeSensor:   &models.RuntimeSensorStatus{Enabled: true},
+			LoadedLibraries: []models.LoadedLibrary{{PID: 10, PackageName: "openssl", Provenance: "dpkg_owner"}},
+			Collectors: []models.CollectorStatus{
+				{Name: "packages", OK: true},
+				{Name: "loaded_libraries", OK: true},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+				"compliance":       {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			},
+		},
+	}
+	if got := ProjectSnapshotForAnalysis(nil, HostDetailProjection{}); got != nil {
+		t.Fatalf("nil snapshot = %+v, want nil", got)
+	}
+	all := HostDetailProjection{CanReadRuntime: true, CanReadCompliance: true, CanReadFIM: true}
+	if got := ProjectSnapshotForAnalysis(source, all); got != source {
+		t.Fatal("fully authorized analysis snapshot cloned")
+	}
+
+	hidden := ProjectSnapshotForAnalysis(source, HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead)))
+	if hidden == nil || hidden == source {
+		t.Fatal("hidden analysis snapshot did not return a copy")
+	}
+	if hidden.Facts.Compliance != nil || hidden.Facts.FIM != nil || hidden.Facts.RuntimeSensor != nil || hidden.Facts.LoadedLibraries != nil {
+		t.Fatalf("hidden analysis facts not scrubbed: %+v", hidden.Facts)
+	}
+	if _, ok := hidden.Facts.CollectorReports["loaded_libraries"]; ok {
+		t.Fatal("loaded_libraries collector report leaked")
+	}
+	if _, ok := hidden.Facts.CollectorReports["compliance"]; !ok {
+		t.Fatal("compliance collector report dropped; posture score would be wrong")
+	}
+	if len(hidden.Facts.Collectors) != 1 || hidden.Facts.Collectors[0].Name != "packages" {
+		t.Fatalf("collectors = %+v, want only packages", hidden.Facts.Collectors)
+	}
+	if source.Facts.Compliance == nil || len(source.Facts.FIM) != 1 || source.Facts.RuntimeSensor == nil || len(source.Facts.LoadedLibraries) != 1 ||
+		len(source.Facts.CollectorReports) != 3 || len(source.Facts.Collectors) != 2 {
+		t.Fatalf("source snapshot mutated: %+v", source.Facts)
+	}
+
+	runtimeOnly := ProjectSnapshotForAnalysis(source, HostDetailProjection{CanReadRuntime: true})
+	if runtimeOnly == nil || runtimeOnly.Facts.Compliance != nil || runtimeOnly.Facts.FIM != nil ||
+		runtimeOnly.Facts.RuntimeSensor == nil || len(runtimeOnly.Facts.LoadedLibraries) != 1 {
+		t.Fatalf("runtime-only projection = %+v", runtimeOnly)
+	}
+	if _, ok := runtimeOnly.Facts.CollectorReports["loaded_libraries"]; !ok {
+		t.Fatal("runtime-authorized projection removed loaded_libraries report")
+	}
+
+	complianceOnly := ProjectSnapshotForAnalysis(source, HostDetailProjection{CanReadCompliance: true})
+	if complianceOnly == nil || complianceOnly.Facts.Compliance == nil || complianceOnly.Facts.FIM != nil || complianceOnly.Facts.RuntimeSensor != nil {
+		t.Fatalf("compliance-only projection = %+v", complianceOnly)
+	}
+
+	fimOnly := ProjectSnapshotForAnalysis(source, HostDetailProjection{CanReadFIM: true})
+	if fimOnly == nil || fimOnly.Facts.FIM == nil || fimOnly.Facts.Compliance != nil || fimOnly.Facts.RuntimeSensor != nil {
+		t.Fatalf("FIM-only projection = %+v", fimOnly)
+	}
+}
+
+func TestProjectSnapshotForCBOMRequiresMinimumPermissions(t *testing.T) {
+	source := &models.Snapshot{
+		ID: "snap_cbom",
+		Facts: models.SnapshotFacts{
+			TLSCerts:        []models.TLSCertInfo{{Source: "tcp/0.0.0.0:443", Target: "web1:443", Subject: "CN=web1", TLSVersion: "TLS1.3"}},
+			Packages:        []models.PackageInfo{{Name: "openssl", Version: "3.0.13", Arch: "amd64"}},
+			Compliance:      &models.CompliancePosture{FIPSEnabled: true, SSHKexAlgorithms: []string{"curve25519-sha256"}},
+			FIM:             []models.FIMEntry{{Path: "/etc/passwd"}},
+			RuntimeSensor:   &models.RuntimeSensorStatus{Enabled: true},
+			LoadedLibraries: []models.LoadedLibrary{{PID: 10, PackageName: "openssl", Provenance: "dpkg_owner"}},
+			Collectors: []models.CollectorStatus{
+				{Name: "packages", OK: true},
+				{Name: "loaded_libraries", OK: true},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			},
+		},
+	}
+	minimum := principalWithPermissions(models.PermComplianceExport, models.PermHostsRead)
+	if got := ProjectSnapshotForCBOM(nil, minimum); got != nil {
+		t.Fatalf("nil snapshot projected to %+v, want nil", got)
+	}
+	if got := ProjectSnapshotForCBOM(source, nil); got != nil {
+		t.Fatalf("nil principal projected to %+v, want nil", got)
+	}
+	for _, perms := range [][]string{
+		{models.PermComplianceExport},
+		{models.PermHostsRead},
+		{models.PermComplianceRead, models.PermComplianceExport},
+	} {
+		if got := ProjectSnapshotForCBOM(source, principalWithPermissions(perms...)); got != nil {
+			t.Fatalf("principal %v projected snapshot %+v, want nil", perms, got)
+		}
+	}
+
+	snap := ProjectSnapshotForCBOM(source, minimum)
+	if snap == nil {
+		t.Fatal("minimum-permission principal got nil snapshot")
+	}
+	if len(snap.Facts.TLSCerts) != 1 || len(snap.Facts.Packages) != 1 {
+		t.Fatalf("TLS certs or packages stripped: %+v", snap.Facts)
+	}
+	if snap.Facts.Compliance != nil || snap.Facts.FIM != nil || snap.Facts.RuntimeSensor != nil || snap.Facts.LoadedLibraries != nil {
+		t.Fatalf("restricted facts leaked: %+v", snap.Facts)
+	}
+	if _, ok := snap.Facts.CollectorReports["loaded_libraries"]; ok {
+		t.Fatal("loaded_libraries collector report leaked to CBOM")
+	}
+	if _, ok := snap.Facts.CollectorReports["packages"]; !ok {
+		t.Fatal("packages collector report missing from CBOM projection")
+	}
+	if len(snap.Facts.Collectors) != 1 || snap.Facts.Collectors[0].Name != "packages" {
+		t.Fatalf("collectors = %+v, want only packages", snap.Facts.Collectors)
+	}
+	if source.Facts.Compliance == nil || len(source.Facts.TLSCerts) != 1 || len(source.Facts.LoadedLibraries) != 1 {
+		t.Fatal("ProjectSnapshotForCBOM mutated source")
+	}
+}
+
 func TestHostDetailProjectionViewerKeepsEverything(t *testing.T) {
 	perms, ok := models.SystemRolePermissions(models.SystemRoleViewer)
 	if !ok {

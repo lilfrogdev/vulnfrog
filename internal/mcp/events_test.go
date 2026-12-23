@@ -992,7 +992,7 @@ func TestModernRemovedMethodsAndUnknownNamedMethods(t *testing.T) {
 		t.Fatalf("legacy ping failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	for _, method := range []string{"resources/read", "events/unsubscribe"} {
+	for _, method := range []string{"custom/unknown", "events/unsubscribe"} {
 		headers := map[string]string{
 			"MCP-Protocol-Version": modernProtocolVersion,
 			"Mcp-Method":           method,
@@ -1512,12 +1512,15 @@ func TestRound3ProtocolEnvelopeAndNamedMethodFixes(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		method string
-		params map[string]any
-		name   string
+		method       string
+		params       map[string]any
+		name         string
+		validStatus  int
+		validCode    int
+		validMessage string
 	}{
-		{"resources/read", map[string]any{"uri": "vulnfrog://host/h1"}, "vulnfrog://host/h1"},
-		{"events/unsubscribe", map[string]any{"name": "runtime.detected"}, "runtime.detected"},
+		{"resources/read", map[string]any{"uri": "vulnfrog://host/h1"}, "vulnfrog://host/h1", http.StatusOK, -32602, "Invalid params: invalid resource URI"},
+		{"events/unsubscribe", map[string]any{"name": "runtime.detected"}, "runtime.detected", http.StatusNotFound, -32601, "Method not found"},
 	} {
 		missing := evRequest(t, s, token, tc.method, tc.params, map[string]string{
 			"MCP-Protocol-Version": modernProtocolVersion,
@@ -1526,7 +1529,7 @@ func TestRound3ProtocolEnvelopeAndNamedMethodFixes(t *testing.T) {
 		evExpectErrorStatus(t, missing, http.StatusBadRequest, errCodeHeaderMismatch, "Header mismatch")
 
 		valid := evRequest(t, s, token, tc.method, tc.params, evModernHeaders(tc.method, tc.name))
-		evExpectErrorStatus(t, valid, http.StatusNotFound, -32601, "Method not found")
+		evExpectErrorStatus(t, valid, tc.validStatus, tc.validCode, tc.validMessage)
 	}
 }
 
@@ -1643,12 +1646,15 @@ func TestEventCursorSecurity(t *testing.T) {
 		"arguments": map[string]any{"workspace": "ws_cursor_other"},
 	}, evModernHeaders("events/poll", store.SignalKindRuntimeDetected)), -32602, "Invalid cursor")
 
+	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_ev_case", "case_ev_test", "fnd_ev_case", models.CategoryRuntime)
 	declarativeWakeup := models.AgentWakeup{
 		ID:              "wkp_ev_test",
 		WorkspaceID:     models.DefaultWorkspaceID,
 		Name:            "declarative wakeup",
 		TargetType:      models.WakeupTargetAgentWebhook,
 		Enabled:         true,
+		MinSeverity:     models.SeverityHigh,
+		Events:          []string{models.WakeupEventFindingOpened},
 		Config:          map[string]string{"url": "https://agent.example/hook"},
 		IncludeMCPToken: true,
 		DelegatedByType: models.WakeupDelegatorDeclarative,
@@ -1658,25 +1664,39 @@ func TestEventCursorSecurity(t *testing.T) {
 	if err := st.UpsertAgentWakeup(ctx, declarativeWakeup); err != nil {
 		t.Fatalf("UpsertAgentWakeup: %v", err)
 	}
-	wakeupToken1, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, declarativeWakeup, time.Minute)
+	storedWakeup, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeWakeup.ID)
 	if err != nil {
-		t.Fatalf("MintWakeupMCPToken 1: %v", err)
+		t.Fatalf("GetAgentWakeup: %v", err)
 	}
-	wakeupToken2, _, err := a.MintWakeupMCPToken(ctx, models.DefaultWorkspaceID, declarativeWakeup, time.Minute)
+	caseRec, err := st.GetCase(ctx, models.DefaultWorkspaceID, "case_ev_test")
 	if err != nil {
-		t.Fatalf("MintWakeupMCPToken 2: %v", err)
+		t.Fatalf("GetCase: %v", err)
 	}
-	wakeupResult, errBody := evPoll(t, s, wakeupToken1, store.SignalKindRuntimeDetected, nil, "", &limitOne, nil)
-	if errBody != nil {
-		t.Fatalf("wakeup token1 poll error = %+v", errBody)
+	wakeupToken1, _, err := a.MintCaseWakeupMCPToken(ctx, models.DefaultWorkspaceID, *storedWakeup, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WakeupEventFindingOpened, "https://vulnfrog.test/mcp", time.Minute)
+	if err != nil {
+		t.Fatalf("MintCaseWakeupMCPToken 1: %v", err)
 	}
-	wakeupCursor := wakeupResult["cursor"].(string)
-	if _, errBody := evPoll(t, s, wakeupToken1, store.SignalKindRuntimeDetected, nil, wakeupCursor, &limitOne, nil); errBody != nil {
-		t.Fatalf("wakeup token1 reuse error = %+v", errBody)
+	wakeupToken2, _, err := a.MintCaseWakeupMCPToken(ctx, models.DefaultWorkspaceID, *storedWakeup, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WakeupEventFindingOpened, "https://vulnfrog.test/mcp", time.Minute)
+	if err != nil {
+		t.Fatalf("MintCaseWakeupMCPToken 2: %v", err)
 	}
-	evExpectError(t, evRequest(t, s, wakeupToken2, "events/poll", map[string]any{
-		"name": store.SignalKindRuntimeDetected, "cursor": wakeupCursor,
-	}, evModernHeaders("events/poll", store.SignalKindRuntimeDetected)), -32602, "Invalid cursor")
+	for _, tc := range []struct {
+		name    string
+		method  string
+		params  any
+		headers map[string]string
+	}{
+		{"events/poll", "events/poll", map[string]any{"name": store.SignalKindRuntimeDetected}, evModernHeaders("events/poll", store.SignalKindRuntimeDetected)},
+		{"events/stream", "events/stream", map[string]any{"name": store.SignalKindRuntimeDetected}, evModernHeaders("events/stream", store.SignalKindRuntimeDetected)},
+		{"events/list", "events/list", nil, evModernHeaders("events/list", "")},
+		{"tools/list", "tools/list", nil, nil},
+		{"tools/call", "tools/call", map[string]any{"name": "list_hosts", "arguments": map[string]any{}}, nil},
+		{"prompts/list", "prompts/list", nil, nil},
+	} {
+		for _, token := range []string{wakeupToken1, wakeupToken2} {
+			evExpectError(t, evRequest(t, s, token, tc.method, tc.params, tc.headers), errCodeForbidden, "forbidden: case-scoped token is restricted to assigned case resources")
+		}
+	}
 }
 
 func differentBase64Char(c byte) byte {

@@ -347,7 +347,7 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `get_fleet_overview` | `hosts:read` | Single ranked fleet summary for the first call in a triage session: posture, severity counts, drift, offline hosts, `awaiting_first_snapshot` hosts, `analysis_pending` async jobs, tag groups, and `other_workspaces` visibility hints | `tags?`, `compact?`, `drift_limit?` (0-50; defaults to 5 when `compact: true`, 15 otherwise), `workspace?` |
 | `get_attack_surface` | `hosts:read` | Public binds, exposure risk, firewall status, attack-path listeners | `host_id?`, `severity?`, `query?` |
 | `get_attack_paths` | `findings:read` | Scored Security Context Graph attack paths across the fleet, filtered by host, tags, severity, and limit | `host_id?`, `tags?`, `severity?`, `limit?` |
-| `explain_host_risk` | `hosts:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
+| `explain_host_risk` | `hosts:read` and `findings:read` | One host's risk graph: posture, attack paths, nodes/edges, and ranked top remediation | `host_id` |
 | `search_inventory` | `hosts:read` | Search indexed packages, container images, active services, or running processes across the fleet | `type?`, `query?`, `host_id?`, `public_only?` (containers/services), `limit?` |
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |

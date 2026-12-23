@@ -23,9 +23,11 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
+	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
@@ -38,6 +40,12 @@ const (
 	defaultBodyLimit  = 1 << 20
 	snapshotBodyLimit = 4 << 20
 )
+
+var errDeliveryDeferred = errors.New("delivery deferred")
+
+type deliveryQueueDepthReader interface {
+	CountPendingDeliveriesByKind(context.Context) (map[string]int, error)
+}
 
 type Options struct {
 	DisableOutboxWorkers    bool
@@ -64,6 +72,7 @@ type Options struct {
 	DisableRateLimit        bool
 	OIDC                    *auth.OIDCClient
 	OSVClient               *analyzer.OSVClient
+	OSVQuerier              analyzer.OSVQuerier
 	OfflineBundlePath       string
 	OfflineBundlePubKey     *ecdsa.PublicKey
 	OfflineBundlePubKeyPath string
@@ -89,6 +98,9 @@ type Options struct {
 	AnalysisLeaseDuration   time.Duration
 	AnalysisRetryBackoff    time.Duration
 	MaxDynamicOAuthClients  int
+	ProofSigningKey         *ecdsa.PrivateKey
+	AutoCloseVerifiedCases  bool
+	Metrics                 *metrics.Registry
 }
 
 const (
@@ -127,6 +139,7 @@ type Server struct {
 	allowHTTPBootstrap   bool
 
 	osvClient               *analyzer.OSVClient
+	osvTracked              bool
 	offlineBundlePath       string
 	offlineBundlePubKey     *ecdsa.PublicKey
 	offlineBundlePubKeyPath string
@@ -178,11 +191,22 @@ type Server struct {
 	healthCache   healthSnapshot
 	postureMu     sync.Mutex
 	postureLastAt map[string]time.Time
+
+	cases   *cases.Reconciler
+	metrics *metrics.Registry
 }
 
 func NewServer(opts Options) *Server {
 	an := opts.Analyzer
-	if an == nil {
+	osvQuerier := opts.OSVQuerier
+	if osvQuerier == nil && opts.OSVClient != nil {
+		osvQuerier = opts.OSVClient
+	}
+	osvTracked := false
+	if osvQuerier != nil {
+		an = analyzer.New(&trackedOSVQuerier{inner: osvQuerier})
+		osvTracked = true
+	} else if an == nil {
 		an = analyzer.New(nil)
 	}
 	tlsMode := strings.ToLower(strings.TrimSpace(opts.TLSMode))
@@ -273,6 +297,7 @@ func NewServer(opts Options) *Server {
 		allowHTTPBootstrap:   opts.AllowHTTPBootstrap,
 
 		osvClient:               opts.OSVClient,
+		osvTracked:              osvTracked,
 		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
 		offlineBundlePubKey:     opts.OfflineBundlePubKey,
 		offlineBundlePubKeyPath: strings.TrimSpace(opts.OfflineBundlePubKeyPath),
@@ -298,6 +323,7 @@ func NewServer(opts Options) *Server {
 		maxDynamicOAuthClients:  opts.MaxDynamicOAuthClients,
 		crossOrigin:             http.NewCrossOriginProtection(),
 		postureLastAt:           make(map[string]time.Time),
+		metrics:                 opts.Metrics,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -366,6 +392,33 @@ func NewServer(opts Options) *Server {
 			s.rateLimiter.trustedProxies = s.trustedProxies
 			s.rateLimiter.resolvePrincipal = s.rateLimitResolvePrincipal
 		}
+	}
+	if s.wakeups != nil {
+		if configured := s.configuredBaseURL(); configured != "" {
+			if _, err := auth.CanonicalMCPEndpoint(configured); err != nil {
+				log.Printf("api: canonical base_url invalid for token wakeups: %v", err)
+			}
+		}
+	}
+	if s.store != nil {
+		s.cases = cases.NewReconciler(cases.ReconcilerOptions{
+			Store:             s.store,
+			Audit:             s.services.Audit,
+			ProofSigningKey:   opts.ProofSigningKey,
+			AutoCloseVerified: opts.AutoCloseVerifiedCases,
+			OnOutboxWake:      s.wakeDeliveryOutboxWorkers,
+			FreshObservation:  s.lookupSnapshotFreshObservation,
+			BuildResolveOutbox: func(workspaceID string, host models.Host, c models.Case, now time.Time) []models.DeliveryOutboxItem {
+				return alerts.BuildCaseResolveOutboxItems(workspaceID, host, c, s.configuredBaseURL(), now)
+			},
+			Metrics: s.metrics,
+			BuildResolveChannelOutbox: func(workspaceID string, host models.Host, c models.Case, channelID string, now time.Time) *models.DeliveryOutboxItem {
+				return alerts.BuildCaseChannelOutboxItem(workspaceID, host, c, channelID, alerts.CaseAlertActionResolve, s.configuredBaseURL(), now)
+			},
+			OnCaseOpened: func(ctx context.Context, workspaceID string, host models.Host, c models.Case, findings []models.Finding) {
+				s.wakeDeliveryOutboxWorkers()
+			},
+		})
 	}
 	if s.store != nil && !s.disableAnalysisWorkers {
 		// Recover orphaned running jobs from any prior process before spawning workers.
@@ -437,7 +490,93 @@ func (s *Server) snapshotBundleHealth(now time.Time) bundleHealthState {
 	}
 }
 
+func caseOpenTriggerCandidates(f *models.Finding) []string {
+	if f == nil {
+		return []string{models.WakeupEventFindingOpened}
+	}
+	out := make([]string, 0, 4)
+	switch f.Category {
+	case models.CategoryRuntime:
+		out = append(out, models.WakeupEventRuntimeDetection)
+	case models.CategoryToxicCombo:
+		out = append(out, models.WakeupEventAttackPath)
+	case models.CategoryFIM:
+		out = append(out, models.WakeupEventFIMChange)
+	}
+	if evidenceBool(f.Evidence, "kev_promoted") {
+		out = append(out, models.WakeupEventKEVPromoted)
+	}
+	if evidenceBool(f.Evidence, "epss_spike") {
+		out = append(out, models.WakeupEventEPSSSpike)
+	}
+	if f.KEV {
+		out = append(out, models.WakeupEventKEVCVE)
+	}
+	out = append(out, models.WakeupEventFindingOpened)
+	return out
+}
+
+func wakeupMatchesTrigger(w models.AgentWakeup, trigger string) bool {
+	if len(w.Events) == 0 {
+		return true
+	}
+	for _, ev := range w.Events {
+		if strings.EqualFold(strings.TrimSpace(ev), trigger) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) selectCaseOpenTrigger(ctx context.Context, workspaceID string, finding *models.Finding) string {
+	candidates := caseOpenTriggerCandidates(finding)
+	wakeups, err := s.store.ListAgentWakeups(ctx, workspaceID)
+	if err != nil {
+		return candidates[0]
+	}
+	for _, candidate := range candidates {
+		for _, w := range wakeups {
+			if w.Enabled && wakeupMatchesTrigger(w, candidate) {
+				return candidate
+			}
+		}
+	}
+	return models.WakeupEventFindingOpened
+}
+
 func (s *Server) Services() *service.Services { return s.services }
+
+func (s *Server) CasesReconciler() *cases.Reconciler { return s.cases }
+
+func (s *Server) RunCaseReconcilerLoop(ctx context.Context) {
+	if s.cases == nil {
+		return
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		for ctx.Err() == nil {
+			n, err := s.cases.ReconcilePendingBatch(ctx, 32)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("api: case reconciler batch: %v", err)
+				}
+				break
+			}
+			if n < 32 {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
 func (s *Server) MarkShuttingDown() { s.shuttingDown.Store(true) }
 
@@ -559,6 +698,60 @@ func (s *Server) loadWorkspacePolicy(ctx context.Context, workspaceID string) (*
 	return nil, err
 }
 
+func (s *Server) hasVerifiedOfflineBundle() bool {
+	s.bundleMu.Lock()
+	defer s.bundleMu.Unlock()
+	if !s.bundleLoaded {
+		return false
+	}
+	expired, _ := s.bundleExpiredLocked(s.currentTime())
+	return !expired
+}
+
+type osvAttemptKey struct{}
+
+type osvAttemptState struct {
+	executed atomic.Bool
+	failed   atomic.Bool
+}
+
+type trackedOSVQuerier struct {
+	inner analyzer.OSVQuerier
+}
+
+func (t *trackedOSVQuerier) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	st, _ := ctx.Value(osvAttemptKey{}).(*osvAttemptState)
+	if st != nil {
+		st.executed.Store(true)
+	}
+	res, err := t.inner.QueryBatch(ctx, pkgs)
+	if err != nil && st != nil {
+		st.failed.Store(true)
+	}
+	return res, err
+}
+
+func withOSVAttemptTracker(ctx context.Context) (context.Context, *osvAttemptState) {
+	st := &osvAttemptState{}
+	return context.WithValue(ctx, osvAttemptKey{}, st), st
+}
+
+func (s *Server) osvOutcomeRecorded(policy *models.Policy, attempt *osvAttemptState, hasPackages bool) bool {
+	if !s.osvTracked || policy == nil || !policy.EnableOSV || s.demoMode {
+		return false
+	}
+	if s.airgapMode && !s.hasVerifiedOfflineBundle() {
+		return false
+	}
+	if s.disableOSVNetwork && !s.hasVerifiedOfflineBundle() {
+		return false
+	}
+	if hasPackages && (attempt == nil || !attempt.executed.Load()) {
+		return false
+	}
+	return true
+}
+
 // AnalysisPendingCount counts queued or running analysis jobs; a non-nil hostIDs slice narrows the scope.
 func (s *Server) AnalysisPendingCount(workspaceID string, hostIDs []string) int {
 	if s.store == nil {
@@ -630,6 +823,9 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	if s.store == nil || ctx.Err() != nil {
 		return 0
 	}
+	if s.metrics != nil {
+		defer s.updateDeliveryQueueMetrics(ctx)
+	}
 	var (
 		items []models.DeliveryOutboxItem
 		err   error
@@ -638,7 +834,13 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	if s.logStore != nil {
 		items, err = s.store.ClaimPendingDeliveries(ctx, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
 	} else {
-		items, err = s.store.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindAlert, models.DeliveryKindWakeup}, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
+		items, err = s.store.ClaimPendingDeliveriesByKinds(ctx, []string{
+			models.DeliveryKindAlert,
+			models.DeliveryKindWakeup,
+			models.DeliveryKindCaseAlert,
+			models.DeliveryKindCaseWakeup,
+			models.DeliveryKindCaseOpened,
+		}, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -660,6 +862,40 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	return len(items)
 }
 
+func deliveryMetricKind(kind string) string {
+	switch kind {
+	case models.DeliveryKindAudit:
+		return "audit"
+	case models.DeliveryKindAlert, models.DeliveryKindCaseAlert:
+		return "alert"
+	case models.DeliveryKindWakeup, models.DeliveryKindCaseWakeup:
+		return "wakeup"
+	default:
+		return "other"
+	}
+}
+
+func (s *Server) updateDeliveryQueueMetrics(ctx context.Context) {
+	if s.metrics == nil || s.store == nil {
+		return
+	}
+	reader, ok := s.store.(deliveryQueueDepthReader)
+	if !ok {
+		return
+	}
+	counts, err := reader.CountPendingDeliveriesByKind(ctx)
+	if err != nil {
+		return
+	}
+	totals := map[string]int{"alert": 0, "wakeup": 0, "audit": 0, "other": 0}
+	for kind, count := range counts {
+		totals[deliveryMetricKind(kind)] += count
+	}
+	for kind, count := range totals {
+		s.metrics.SetDeliveryQueueDepth(kind, count)
+	}
+}
+
 func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutboxItem) {
 	attempt, cancel := context.WithTimeout(ctx, s.outboxLeaseDuration)
 	defer cancel()
@@ -667,14 +903,23 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	switch item.Kind {
 	case models.DeliveryKindAudit:
 		err = s.deliverAuditOutboxItem(attempt, item)
-	case models.DeliveryKindAlert:
+	case models.DeliveryKindAlert, models.DeliveryKindCaseAlert:
 		if s.alerts != nil {
 			err = s.alerts.DeliverOutboxItem(attempt, item)
 		}
-	case models.DeliveryKindWakeup:
+	case models.DeliveryKindWakeup, models.DeliveryKindCaseWakeup:
 		if s.wakeups != nil {
 			err = s.wakeups.DeliverOutboxItem(attempt, item)
 		}
+	case models.DeliveryKindCaseOpened:
+		err = s.deliverCaseOpenedOutboxItem(attempt, item)
+	}
+	metricKind := deliveryMetricKind(item.Kind)
+	if errors.Is(err, errDeliveryDeferred) {
+		if s.metrics != nil {
+			s.metrics.IncDeliveryAttempt(metricKind, "suppressed")
+		}
+		return
 	}
 	now := time.Now().UTC()
 	if err != nil && ctx.Err() != nil {
@@ -682,17 +927,139 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	}
 	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
+	outcome := "failed"
 	if err == nil {
 		err = s.store.MarkDeliverySucceededFenced(save, item.ID, item.Attempts, now)
+		if err == nil {
+			outcome = "delivered"
+		}
 	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) {
 		err = s.store.MarkDeliveryDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now)
+		if err == nil {
+			outcome = "dead_letter"
+		}
 	} else {
 		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
-		_, err = s.store.MarkDeliveryRetryOrDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
+		var deadLetter bool
+		deadLetter, err = s.store.MarkDeliveryRetryOrDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
+		if err == nil {
+			if deadLetter {
+				outcome = "dead_letter"
+			} else {
+				outcome = "retried"
+			}
+		}
+	}
+	if s.metrics != nil {
+		s.metrics.IncDeliveryAttempt(metricKind, outcome)
 	}
 	if err != nil {
 		log.Printf("outbox: update failed for %s: %v", item.ID, err)
 	}
+}
+
+func (s *Server) deliverCaseOpenedOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
+	var payload cases.CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+		return err
+	}
+	if strings.TrimSpace(payload.CaseID) == "" {
+		return nil
+	}
+	c, err := s.store.GetCase(ctx, item.WorkspaceID, payload.CaseID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if c == nil || c.State == models.CaseStateClosed || c.State == models.CaseStateVerified || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil {
+		return nil
+	}
+	host, err := s.store.GetHost(ctx, item.WorkspaceID, c.HostID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if host == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	inMaint, endsAt, err := alerts.ActiveMaintenanceEndsAt(ctx, s.store, item.WorkspaceID, *host, now)
+	if err != nil {
+		return err
+	}
+	if inMaint {
+		if err := s.store.DeferDeliveryFenced(ctx, item.ID, item.Attempts, endsAt, now); err != nil {
+			return err
+		}
+		return errDeliveryDeferred
+	}
+	policy, err := s.loadWorkspacePolicy(ctx, item.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if policy == nil {
+		fallback := models.DefaultPolicy(item.WorkspaceID)
+		policy = &fallback
+	}
+	links, err := s.store.ListCaseFindings(ctx, item.WorkspaceID, c.ID, true)
+	if err != nil {
+		return err
+	}
+	openFindings := make([]models.Finding, 0, len(links))
+	for _, link := range links {
+		finding, ferr := s.store.GetFinding(ctx, item.WorkspaceID, link.FindingID)
+		if errors.Is(ferr, store.ErrNotFound) {
+			continue
+		}
+		if ferr != nil {
+			return ferr
+		}
+		if finding == nil || finding.Status != models.FindingStatusOpen {
+			continue
+		}
+		openFindings = append(openFindings, *finding)
+	}
+	if len(openFindings) == 0 {
+		return nil
+	}
+	openSeverity := models.SeverityInfo
+	maxRank := 0
+	for _, f := range openFindings {
+		if rank := models.SeverityRank(f.Severity); rank > maxRank {
+			maxRank = rank
+			openSeverity = f.Severity
+		}
+	}
+	caseForNotify := *c
+	caseForNotify.Severity = openSeverity
+	configured := s.configuredBaseURL()
+	if s.alerts != nil {
+		if err := s.alerts.DispatchCaseEvent(ctx, item.WorkspaceID, *host, caseForNotify, alerts.CaseAlertActionTrigger, *policy, configured); err != nil {
+			return err
+		}
+	}
+	if s.wakeups != nil {
+		if err := s.wakeups.EnqueueCaseFindings(ctx, item.WorkspaceID, *host, caseForNotify, openFindings, configured); err != nil {
+			return err
+		}
+	}
+	s.wakeDeliveryOutboxWorkers()
+	return nil
+}
+
+func (s *Server) updateAnalysisQueueMetric(ctx context.Context) {
+	if s.metrics == nil || s.store == nil {
+		return
+	}
+	stats, err := s.store.AnalysisJobStats(ctx, "", nil, time.Now().UTC())
+	if err != nil {
+		return
+	}
+	s.metrics.SetAnalysisQueueDepth(stats.Pending + stats.Running)
 }
 
 // RunAnalysisRecoveryLoop periodically wakes idle workers to pick up retried or lease-expired jobs.
@@ -700,6 +1067,7 @@ func (s *Server) RunAnalysisRecoveryLoop(ctx context.Context) {
 	if s.store == nil || s.disableAnalysisWorkers || ctx.Err() != nil {
 		return
 	}
+	s.updateAnalysisQueueMetric(ctx)
 	s.wakeAnalysisWorkers()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -708,16 +1076,18 @@ func (s *Server) RunAnalysisRecoveryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			s.updateAnalysisQueueMetric(ctx)
 			s.wakeAnalysisWorkers()
 		}
 	}
 }
 
-func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, baseURL string) {
+func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, _ string) {
 	if s.wakeups == nil || len(findings) == 0 {
 		return
 	}
 	copied := append([]models.Finding(nil), findings...)
+	baseURL := s.configuredBaseURL()
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
@@ -769,6 +1139,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))
 	mux.HandleFunc("GET /api/v1/audit/verify", s.withPerm(models.PermLogsRead, s.handleVerifyAudit))
 	mux.HandleFunc("GET /api/v1/crypto", s.withAnyPerm([]string{models.PermComplianceRead, models.PermHostsRead}, s.handleCryptoPosture))
+	mux.HandleFunc("GET /api/v1/crypto/cbom", s.withPerm(models.PermComplianceExport, s.handleCryptoCBOM))
+	mux.HandleFunc("POST /api/v1/scans/evaluate", s.withPerm(models.PermScansEvaluate, s.handleEvaluateScan))
 	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))
 	mux.HandleFunc("GET /api/v1/runtime/events", s.withPerm(models.PermRuntimeRead, s.handleRuntimeEvents))
@@ -822,6 +1194,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/invites/accept", s.handleAcceptInvite)
 
 	s.registerOAuthRoutes(mux)
+	s.registerCaseRoutes(mux)
 
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)
@@ -1012,6 +1385,10 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+		if p.IsCaseToken() {
+			writeError(w, http.StatusForbidden, "forbidden: case-scoped token cannot access REST API")
+			return
+		}
 		if crossOriginBlocked(r, p) {
 			if err := s.checkCrossOrigin(r); err != nil {
 				writeError(w, http.StatusForbidden, "forbidden")
@@ -1035,6 +1412,10 @@ func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc 
 				return
 			}
 			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if p.IsCaseToken() {
+			writeError(w, http.StatusForbidden, "forbidden: case-scoped token cannot access REST API")
 			return
 		}
 		if crossOriginBlocked(r, p) {
@@ -1238,6 +1619,26 @@ func nonNil[T any](values []T) []T {
 		return []T{}
 	}
 	return values
+}
+
+func (s *Server) lookupSnapshotFreshObservation(ctx context.Context, workspaceID, hostID, snapshotID string) (map[string]cases.CollectorObservation, string, bool) {
+	if s == nil || s.store == nil || snapshotID == "" {
+		return nil, "", false
+	}
+	meta, err := s.store.GetSnapshotEvidenceMeta(ctx, workspaceID, snapshotID)
+	if err != nil || meta == nil {
+		return nil, "", false
+	}
+	if hostID != "" && meta.HostID != "" && meta.HostID != hostID {
+		return nil, "", false
+	}
+	var collectors map[string]cases.CollectorObservation
+	if raw := strings.TrimSpace(meta.CollectorsJSON); raw != "" && raw != "null" {
+		if err := json.Unmarshal([]byte(raw), &collectors); err != nil {
+			collectors = nil
+		}
+	}
+	return collectors, meta.EvidenceEpoch, meta.OSVFailed
 }
 
 // parseLimitParam reads ?limit with a default and upper bound; invalid values report ok=false.

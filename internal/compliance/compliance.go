@@ -484,6 +484,257 @@ func sc39NotApplicable(snapshots []*models.Snapshot) bool {
 	return true
 }
 
+// OSCALVulnfrogNamespace is the XML namespace for Vulnfrog OSCAL extensions.
+const OSCALVulnfrogNamespace = "https://vulnfrog.dev/ns/oscal"
+
+type VerifiedClosure struct {
+	CaseID              string
+	HostID              string
+	Hostname            string
+	FindingID           string
+	Fingerprint         string
+	RuleID              string
+	Category            models.FindingCategory
+	Title               string
+	Description         string
+	Severity            models.Severity
+	CVEIDs              []string
+	Controls            []string
+	KEV                 bool
+	FirstSeenAt         time.Time
+	SLADueAt            *time.Time
+	Remediation         string
+	ChangeID            string
+	RepositoryRef       string
+	ChangeRef           string
+	CommitDigest        string
+	ArtifactDigest      string
+	VerifiedAt          time.Time
+	ProofID             string
+	ProofPayloadHash    string
+	SigningKeyID        string
+	GovernanceEventID   string
+	GovernanceSeq       int64
+	GovernanceEntryHash string
+}
+
+type POAMClosureRow struct {
+	Item                models.ComplianceSLAItem
+	CaseID              string
+	ChangeRef           string
+	VerifiedAt          *time.Time
+	ProofPayloadHash    string
+	SigningKeyID        string
+	GovernanceSeq       int64
+	GovernanceEntryHash string
+}
+
+// BuildPOAMRowsWithClosures returns open/suppressed rows plus verified closure rows.
+func BuildPOAMRowsWithClosures(hosts []models.Host, findings []models.Finding, closures []VerifiedClosure, now time.Time, isKEV func(string) bool) []POAMClosureRow {
+	openRows := BuildPOAMRows(hosts, findings, now, isKEV)
+	rows := make([]POAMClosureRow, 0, len(openRows)+len(closures))
+	for _, item := range openRows {
+		rows = append(rows, POAMClosureRow{Item: item})
+	}
+
+	hostNames := make(map[string]string, len(hosts))
+	for _, host := range hosts {
+		hostNames[host.ID] = host.Hostname
+	}
+
+	valid := make([]VerifiedClosure, 0, len(closures))
+	for _, closure := range closures {
+		if validVerifiedClosure(closure) {
+			valid = append(valid, enrichVerifiedClosure(closure, now, isKEV))
+		}
+	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		if !valid[i].VerifiedAt.Equal(valid[j].VerifiedAt) {
+			return valid[i].VerifiedAt.After(valid[j].VerifiedAt)
+		}
+		if valid[i].CaseID != valid[j].CaseID {
+			return valid[i].CaseID < valid[j].CaseID
+		}
+		return valid[i].FindingID < valid[j].FindingID
+	})
+
+	for _, closure := range valid {
+		hostname := closure.Hostname
+		if hostname == "" {
+			hostname = hostNames[closure.HostID]
+		}
+		controls := make([]string, 0, len(closure.Controls))
+		controls = append(controls, closure.Controls...)
+		verifiedAt := closure.VerifiedAt.UTC()
+		item := models.ComplianceSLAItem{
+			POAMID:      closurePOAMID(closure),
+			FindingID:   closure.FindingID,
+			HostID:      closure.HostID,
+			Hostname:    hostname,
+			RuleID:      closure.RuleID,
+			Category:    closure.Category,
+			Severity:    closure.Severity,
+			Status:      models.FindingStatus("verified"),
+			Title:       closure.Title,
+			Controls:    controls,
+			KEV:         closure.KEV,
+			FirstSeenAt: closure.FirstSeenAt.UTC(),
+			SLAStatus:   "verified",
+			Remediation: closure.Remediation,
+		}
+		if closure.SLADueAt != nil {
+			item.SLADueAt = closure.SLADueAt.UTC()
+		}
+		rows = append(rows, POAMClosureRow{
+			Item:                item,
+			CaseID:              closure.CaseID,
+			ChangeRef:           closure.ChangeRef,
+			VerifiedAt:          &verifiedAt,
+			ProofPayloadHash:    closure.ProofPayloadHash,
+			SigningKeyID:        closure.SigningKeyID,
+			GovernanceSeq:       closure.GovernanceSeq,
+			GovernanceEntryHash: closure.GovernanceEntryHash,
+		})
+	}
+	return rows
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidProofPayloadHash(s string) bool {
+	if rest, ok := strings.CutPrefix(s, "sha256:"); ok {
+		return isLowerHex64(rest)
+	}
+	return isLowerHex64(s)
+}
+
+func validVerifiedClosure(closure VerifiedClosure) bool {
+	return strings.TrimSpace(closure.CaseID) != "" &&
+		strings.TrimSpace(closure.ProofID) != "" &&
+		strings.TrimSpace(closure.GovernanceEventID) != "" &&
+		closure.GovernanceSeq > 0 &&
+		!closure.VerifiedAt.IsZero() &&
+		isLowerHex64(closure.SigningKeyID) &&
+		isLowerHex64(closure.GovernanceEntryHash) &&
+		isValidProofPayloadHash(closure.ProofPayloadHash)
+}
+
+func enrichVerifiedClosure(closure VerifiedClosure, now time.Time, isKEV func(string) bool) VerifiedClosure {
+	synthetic := models.Finding{
+		ID:          closure.FindingID,
+		HostID:      closure.HostID,
+		Hostname:    closure.Hostname,
+		Fingerprint: closure.Fingerprint,
+		RuleID:      closure.RuleID,
+		Category:    closure.Category,
+		Severity:    closure.Severity,
+		Title:       closure.Title,
+		Description: closure.Description,
+		Remediation: closure.Remediation,
+		CVEIDs:      append([]string(nil), closure.CVEIDs...),
+		Controls:    append([]string(nil), closure.Controls...),
+		KEV:         closure.KEV,
+		FirstSeenAt: closure.FirstSeenAt,
+		LastSeenAt:  closure.FirstSeenAt,
+	}
+	findings := []models.Finding{synthetic}
+	analyzer.EnrichFindingsCompliance(findings, now, isKEV)
+	enriched := findings[0]
+	if len(closure.Controls) == 0 && len(enriched.Controls) > 0 {
+		closure.Controls = enriched.Controls
+	}
+	if !closure.KEV && enriched.KEV {
+		closure.KEV = true
+	}
+	if closure.SLADueAt == nil && enriched.SLADueAt != nil {
+		due := enriched.SLADueAt.UTC()
+		closure.SLADueAt = &due
+	}
+	return closure
+}
+
+func closurePOAMID(closure VerifiedClosure) string {
+	base := closure.Fingerprint
+	if len(base) < 8 {
+		base = closure.FindingID
+	}
+	if len(base) < 8 {
+		base = closure.CaseID
+	}
+	if len(base) > 8 {
+		base = base[:8]
+	}
+	return "POAM-" + strings.ToUpper(base)
+}
+
+// RenderPOAMCSVWithClosures writes POA&M rows with closure-proof columns.
+func RenderPOAMCSVWithClosures(w io.Writer, rows []POAMClosureRow) error {
+	cw := csv.NewWriter(w)
+	header := []string{
+		"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity",
+		"KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status",
+		"Status", "Remediation Plan", "Deviation Rationale",
+		"Case ID", "Change Reference", "Verification Timestamp",
+		"Proof Payload Hash", "Signing Key ID", "Governance Sequence",
+		"Governance Entry Hash",
+	}
+	if err := cw.Write(header); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		item := row.Item
+		kev := "No"
+		if item.KEV {
+			kev = "Yes"
+		}
+		verifiedAt := ""
+		if row.VerifiedAt != nil {
+			verifiedAt = row.VerifiedAt.UTC().Format("2006-01-02T15:04:05Z")
+		}
+		governanceSeq := ""
+		if row.GovernanceSeq > 0 {
+			governanceSeq = strconv.FormatInt(row.GovernanceSeq, 10)
+		}
+		record := []string{
+			sanitizeCSVCell(item.POAMID),
+			sanitizeCSVCell(strings.Join(item.Controls, "; ")),
+			sanitizeCSVCell(item.Title),
+			sanitizeCSVCell(item.Hostname),
+			string(item.Severity),
+			kev,
+			formatCSVDate(item.FirstSeenAt),
+			formatCSVDate(item.SLADueAt),
+			item.SLAStatus,
+			string(item.Status),
+			sanitizeCSVCell(item.Remediation),
+			sanitizeCSVCell(item.DeviationNote),
+			sanitizeCSVCell(row.CaseID),
+			sanitizeCSVCell(row.ChangeRef),
+			verifiedAt,
+			sanitizeCSVCell(row.ProofPayloadHash),
+			sanitizeCSVCell(row.SigningKeyID),
+			governanceSeq,
+			sanitizeCSVCell(row.GovernanceEntryHash),
+		}
+		if err := cw.Write(record); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
 // BuildPOAMRows returns actionable POA&M rows for open and suppressed findings.
 func BuildPOAMRows(hosts []models.Host, findings []models.Finding, now time.Time, isKEV func(string) bool) []models.ComplianceSLAItem {
 	if now.IsZero() {
@@ -541,8 +792,8 @@ func RenderPOAMCSV(w io.Writer, rows []models.ComplianceSLAItem) error {
 			sanitizeCSVCell(row.Hostname),
 			string(row.Severity),
 			kev,
-			row.FirstSeenAt.UTC().Format("2006-01-02"),
-			row.SLADueAt.UTC().Format("2006-01-02"),
+			formatCSVDate(row.FirstSeenAt),
+			formatCSVDate(row.SLADueAt),
 			row.SLAStatus,
 			string(row.Status),
 			sanitizeCSVCell(row.Remediation),
@@ -566,7 +817,7 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsCompliance(enriched, now, nil)
-	return renderOSCAL(summary, hosts, enriched, now)
+	return renderOSCAL(summary, hosts, enriched, nil, now)
 }
 
 func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
@@ -577,10 +828,28 @@ func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
 	summary := buildSummary(hosts, latest, enriched, policy, now)
-	return renderOSCAL(summary, hosts, enriched, now)
+	return renderOSCAL(summary, hosts, enriched, nil, now)
 }
 
-func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, now time.Time) ([]byte, error) {
+// BuildOSCALAssessmentResultsWithClosures renders OSCAL including verified closures.
+func BuildOSCALAssessmentResultsWithClosures(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, closures []VerifiedClosure, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	enriched := cloneFindings(findings)
+	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	summary := buildSummary(hosts, latest, enriched, policy, now)
+	enrichedClosures := make([]VerifiedClosure, 0, len(closures))
+	for _, closure := range closures {
+		if validVerifiedClosure(closure) {
+			enrichedClosures = append(enrichedClosures, enrichVerifiedClosure(closure, now, isKEV))
+		}
+	}
+	return renderOSCAL(summary, hosts, enriched, enrichedClosures, now)
+}
+
+func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, closures []VerifiedClosure, now time.Time) ([]byte, error) {
 
 	hostNames := make(map[string]string, len(hosts))
 	for _, host := range hosts {
@@ -645,6 +914,82 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 				Type:     "statement-id",
 				TargetID: primary + "_smt",
 				Status:   oscalFindingStatus{State: "not-satisfied"},
+			},
+			RelatedObservations: []oscalRelatedObservation{{ObservationUUID: observationUUID}},
+			Props:               findingProps,
+		})
+	}
+
+	validClosures := make([]VerifiedClosure, 0, len(closures))
+	for _, closure := range closures {
+		if validVerifiedClosure(closure) {
+			validClosures = append(validClosures, closure)
+		}
+	}
+	sort.SliceStable(validClosures, func(i, j int) bool {
+		if !validClosures[i].VerifiedAt.Equal(validClosures[j].VerifiedAt) {
+			return validClosures[i].VerifiedAt.After(validClosures[j].VerifiedAt)
+		}
+		if validClosures[i].CaseID != validClosures[j].CaseID {
+			return validClosures[i].CaseID < validClosures[j].CaseID
+		}
+		return validClosures[i].FindingID < validClosures[j].FindingID
+	})
+	for _, closure := range validClosures {
+		findingKey := fmt.Sprintf("%q:%q:%q:%q", closure.ProofID, closure.CaseID, closure.FindingID, closure.Fingerprint)
+		observationUUID := deterministicUUID("verified-observation:" + findingKey)
+		verifiedAt := closure.VerifiedAt.UTC().Format(time.RFC3339)
+		governanceSeq := strconv.FormatInt(closure.GovernanceSeq, 10)
+		ns := OSCALVulnfrogNamespace
+		obsProps := appendNonEmptyProps(
+			oscalProp{Name: "case-id", Value: closure.CaseID, NS: ns},
+			oscalProp{Name: "change-id", Value: closure.ChangeID, NS: ns},
+			oscalProp{Name: "change-ref", Value: closure.ChangeRef, NS: ns},
+			oscalProp{Name: "commit-digest", Value: closure.CommitDigest, NS: ns},
+			oscalProp{Name: "artifact-digest", Value: closure.ArtifactDigest, NS: ns},
+			oscalProp{Name: "verified-at", Value: verifiedAt, NS: ns},
+			oscalProp{Name: "proof-id", Value: closure.ProofID, NS: ns},
+			oscalProp{Name: "proof-payload-hash", Value: closure.ProofPayloadHash, NS: ns},
+			oscalProp{Name: "signing-key-id", Value: closure.SigningKeyID, NS: ns},
+			oscalProp{Name: "governance-event-id", Value: closure.GovernanceEventID, NS: ns},
+			oscalProp{Name: "governance-seq", Value: governanceSeq, NS: ns},
+			oscalProp{Name: "governance-entry-hash", Value: closure.GovernanceEntryHash, NS: ns},
+		)
+		observations = append(observations, oscalObservation{
+			UUID:        observationUUID,
+			Title:       closure.Title,
+			Description: closure.Description,
+			Methods:     []string{"EXAMINE", "TEST"},
+			Collected:   verifiedAt,
+			Props:       obsProps,
+			Links: []oscalLink{{
+				Href: "vulnfrog://cases/" + closure.CaseID + "/proofs",
+				Rel:  "evidence",
+				Text: "Signed remediation verification proof",
+			}},
+		})
+
+		primary := "cm-6"
+		if len(closure.Controls) > 0 {
+			primary = oscalControlID(closure.Controls[0])
+		}
+		findingProps := appendNonEmptyProps(
+			oscalProp{Name: "case-id", Value: closure.CaseID, NS: ns},
+			oscalProp{Name: "change-ref", Value: closure.ChangeRef, NS: ns},
+			oscalProp{Name: "verified-at", Value: verifiedAt, NS: ns},
+			oscalProp{Name: "proof-payload-hash", Value: closure.ProofPayloadHash, NS: ns},
+			oscalProp{Name: "signing-key-id", Value: closure.SigningKeyID, NS: ns},
+			oscalProp{Name: "governance-seq", Value: governanceSeq, NS: ns},
+			oscalProp{Name: "governance-entry-hash", Value: closure.GovernanceEntryHash, NS: ns},
+		)
+		findingResults = append(findingResults, oscalFinding{
+			UUID:        deterministicUUID("verified-finding:" + findingKey),
+			Title:       closure.Title,
+			Description: closure.Description,
+			Target: oscalFindingTarget{
+				Type:     "statement-id",
+				TargetID: primary + "_smt",
+				Status:   oscalFindingStatus{State: "satisfied"},
 			},
 			RelatedObservations: []oscalRelatedObservation{{ObservationUUID: observationUUID}},
 			Props:               findingProps,
@@ -776,6 +1121,13 @@ func slaRank(item models.ComplianceSLAItem) int {
 	}
 }
 
+func formatCSVDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02")
+}
+
 func deterministicUUID(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
 	b := sum[:16]
@@ -893,6 +1245,7 @@ type oscalObservation struct {
 	Methods     []string    `json:"methods"`
 	Collected   string      `json:"collected"`
 	Props       []oscalProp `json:"props"`
+	Links       []oscalLink `json:"links,omitempty"`
 }
 
 type oscalFinding struct {
@@ -902,6 +1255,13 @@ type oscalFinding struct {
 	Target              oscalFindingTarget        `json:"target"`
 	RelatedObservations []oscalRelatedObservation `json:"related-observations"`
 	Props               []oscalProp               `json:"props"`
+	Links               []oscalLink               `json:"links,omitempty"`
+}
+
+type oscalLink struct {
+	Href string `json:"href"`
+	Rel  string `json:"rel,omitempty"`
+	Text string `json:"text,omitempty"`
 }
 
 type oscalFindingTarget struct {
@@ -921,4 +1281,5 @@ type oscalRelatedObservation struct {
 type oscalProp struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
+	NS    string `json:"ns,omitempty"`
 }

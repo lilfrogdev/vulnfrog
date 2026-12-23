@@ -27,6 +27,12 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
+"$CLI_BIN" help 2>&1 | grep -q 'cases' || fail "vulnfrog help does not advertise the cases command"
+"$CLI_BIN" help 2>&1 | grep -q 'maintenance' || fail "vulnfrog help does not advertise the maintenance command"
+"$CLI_BIN" help 2>&1 | grep -q 'scan-gate' || fail "vulnfrog help does not advertise the scan-gate command"
+"$CLI_BIN" cases verify-proof --help >/dev/null || fail "vulnfrog cases verify-proof --help failed"
+"$CLI_BIN" scan-gate --help >/dev/null || fail "vulnfrog scan-gate --help failed"
+"$CLI_BIN" crypto cbom --help >/dev/null || fail "vulnfrog crypto cbom --help failed"
 if "$CLI_BIN" hub >/dev/null 2>&1; then
     fail "the removed hub subcommand still succeeds"
 fi
@@ -731,7 +737,7 @@ assert policy.get("canary_paths"), policy
 PY
 
 "$CLI_BIN" policy set \
-    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}" \
+    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT case={{case_id}} uri={{resource_uri}}" \
     --canary-paths "/etc/vulnfrog/canary-creds.txt,/tmp/smoke-canary.txt" \
     --json >"${WORK_DIR}/policy-set.json" || fail "vulnfrog policy set failed"
 "$CLI_BIN" policy get --json >"${WORK_DIR}/policy-after.json" || fail "vulnfrog policy get --json failed after update"
@@ -739,7 +745,7 @@ python3 - "${WORK_DIR}/policy-after.json" <<'PY' || fail "policy update did not 
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 policy = d.get("policy") or {}
-assert policy.get("default_triage_prompt") == "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}", policy
+assert policy.get("default_triage_prompt") == "SMOKE_TRIAGE_DEFAULT case={{case_id}} uri={{resource_uri}}", policy
 assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/smoke-canary.txt"], policy.get("canary_paths")
 PY
 
@@ -2470,21 +2476,40 @@ details = (body.get("payload") or {}).get("custom_details") or {}
 assert details, "missing PagerDuty custom_details"
 PY
 
-# --- v0.8.0 OpenClaw + Hermes wakeups with 15-minute read-only MCP tokens -------------------
-"$CLI_BIN" wakeup create --name "openclaw-smoke" --type openclaw \
+# --- v0.8.0 OpenClaw + Hermes + agent_webhook case-scoped wakeups with 15-minute read-only MCP tokens ---
+# OpenClaw cannot receive out-of-band MCP token headers, so include_mcp_token is rejected fail-closed.
+if "$CLI_BIN" wakeup create --name "openclaw-smoke-rejected" --type openclaw \
     --target-url "${MOCK_BASE}" --token "smoke-oc-token-9999" --agent-id soc \
     --include-mcp-token --cooldown 30 --max-per-hour 1 --min-severity high \
+    >/dev/null 2>"${WORK_DIR}/openclaw-token-reject.txt"; then
+    fail "vulnfrog wakeup create accepted include_mcp_token for openclaw"
+fi
+grep -Eqi 'openclaw.*token|include_mcp_token|out-of-band' "${WORK_DIR}/openclaw-token-reject.txt" \
+    || fail "openclaw include_mcp_token rejection did not explain the token boundary"
+
+# OpenClaw without include_mcp_token remains valid for prompt-only delivery.
+"$CLI_BIN" wakeup create --name "openclaw-smoke" --type openclaw \
+    --target-url "${MOCK_BASE}" --token "smoke-oc-token-9999" --agent-id soc \
+    --cooldown 30 --max-per-hour 1 --min-severity high \
     >/dev/null || fail "vulnfrog wakeup create (openclaw) failed"
+# Hermes and agent_webhook support out-of-band MCP token delivery.
 "$CLI_BIN" wakeup create --name "hermes-smoke" --type hermes \
     --target-url "${MOCK_BASE}/hermes" --secret "smoke-hermes-secret-8888" \
     --include-mcp-token --cooldown 30 --max-per-hour 1 --min-severity high \
     >/dev/null || fail "vulnfrog wakeup create (hermes) failed"
+"$CLI_BIN" wakeup create --name "agent-hook-smoke" --type agent_webhook \
+    --target-url "${MOCK_BASE}/agent-hook" --token "smoke-agent-token-7777" \
+    --include-mcp-token --cooldown 30 --max-per-hour 1 --min-severity high \
+    >/dev/null || fail "vulnfrog wakeup create (agent_webhook) failed"
 "$CLI_BIN" wakeup list --json >"${WORK_DIR}/wakeup-list.json" || fail "vulnfrog wakeup list --json failed"
 if grep -q 'smoke-oc-token-9999' "${WORK_DIR}/wakeup-list.json"; then
     fail "wakeup list --json leaked the OpenClaw token"
 fi
 if grep -q 'smoke-hermes-secret-8888' "${WORK_DIR}/wakeup-list.json"; then
     fail "wakeup list --json leaked the Hermes secret"
+fi
+if grep -q 'smoke-agent-token-7777' "${WORK_DIR}/wakeup-list.json"; then
+    fail "wakeup list --json leaked the agent_webhook token"
 fi
 extract_wakeup_id() {
     python3 - "${WORK_DIR}/wakeup-list.json" "$1" <<'PY'
@@ -2510,157 +2535,10 @@ PY
 }
 OC_ID="$(extract_wakeup_id openclaw-smoke)"
 HERMES_ID="$(extract_wakeup_id hermes-smoke)"
+AGENT_HOOK_ID="$(extract_wakeup_id agent-hook-smoke)"
 [ -n "${OC_ID}" ] || fail "could not find openclaw-smoke wakeup ID"
 [ -n "${HERMES_ID}" ] || fail "could not find hermes-smoke wakeup ID"
-
-# Live snapshots with a high finding must dispatch once, then respect cooldown/budget.
-SNAP_PAYLOAD='{"facts":{"host":{"hostname":"paired-smoke"},"firewall":{"backend":"ufw","active":false,"default_inbound":"allow"},"ports":[],"ssh":{"port":22},"docker":{}}}'
-for attempt in 1 2; do
-    SNAP_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/snap-${attempt}.json" -w '%{http_code}' \
-        -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
-        -d "${SNAP_PAYLOAD}" "${BOOT_URL}/api/v1/ingest/snapshot")" || fail "POST /api/v1/ingest/snapshot failed"
-    [ "${SNAP_CODE}" = "200" ] || { cat "${WORK_DIR}/snap-${attempt}.json" >&2 || true; fail "snapshot ${attempt} returned HTTP ${SNAP_CODE}"; }
-    if [ "${attempt}" -eq 1 ]; then
-        # Wait for the first dispatch to be recorded so the second snapshot hits cooldown.
-        j=0
-        while [ "$j" -lt 75 ]; do
-            "$CLI_BIN" wakeup history >"${WORK_DIR}/wakeup-history.txt" 2>/dev/null || true
-            grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" && break
-            sleep 0.2
-            j=$((j + 1))
-        done
-        grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" \
-            || fail "first snapshot did not produce a sent wakeup"
-    fi
-done
-
-wakeup_history_ok=0
-i=0
-while [ "$i" -lt 75 ]; do
-    "$CLI_BIN" wakeup history >"${WORK_DIR}/wakeup-history.txt" 2>/dev/null || true
-    if grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" \
-        && grep -Eqi 'cooldown_skipped|rate_limited' "${WORK_DIR}/wakeup-history.txt"; then
-        wakeup_history_ok=1
-        break
-    fi
-    sleep 0.2
-    i=$((i + 1))
-done
-if [ "${wakeup_history_ok}" -ne 1 ]; then
-    cat "${WORK_DIR}/wakeup-history.txt" >&2 || true
-    fail "wakeup history did not show sent followed by cooldown_skipped/rate_limited"
-fi
-
-"$CLI_BIN" wakeup test "${OC_ID}" >/dev/null || fail "vulnfrog wakeup test (openclaw) failed"
-"$CLI_BIN" wakeup test "${HERMES_ID}" >/dev/null || fail "vulnfrog wakeup test (hermes) failed"
-
-MCP_TOKEN="$(python3 - "${MOCK_LOG}" <<'PY'
-import hashlib, hmac, json, re, sys
-from datetime import datetime, timezone
-records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-
-oc = [r for r in records if r["path"].split("?")[0] == "/hooks/agent"]
-assert oc, "no OpenClaw /hooks/agent request recorded"
-req = oc[-1]
-assert req["headers"].get("authorization") == "Bearer smoke-oc-token-9999", req["headers"]
-assert req["headers"].get("idempotency-key"), "missing Idempotency-Key"
-body = json.loads(req["body"])
-assert body.get("agentId") == "soc", body
-tokens = re.findall(r"vfo_[A-Za-z0-9_-]+", body.get("message") or "")
-assert tokens, f"OpenClaw message has no MCP token: {body.get('message')!r}"
-
-hermes = [r for r in records if r["path"].split("?")[0] == "/hermes"]
-assert hermes, "no Hermes /hermes request recorded"
-req = hermes[-1]
-expected = "sha256=" + hmac.new(
-    b"smoke-hermes-secret-8888", req["body"].encode("utf-8"), hashlib.sha256
-).hexdigest()
-assert req["headers"].get("x-vulnfrog-signature") == expected, req["headers"]
-assert req["headers"].get("x-hub-signature-256") == expected, req["headers"]
-body = json.loads(req["body"])
-token = (body.get("mcp") or {}).get("token") or ""
-assert token.startswith("vfo_"), body.get("mcp")
-assert (body.get("mcp") or {}).get("url", "").endswith("/mcp"), body.get("mcp")
-expires_at = (body.get("mcp") or {}).get("token_expires_at") or ""
-assert expires_at, body.get("mcp")
-expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-if expires.tzinfo is None:
-    expires = expires.replace(tzinfo=timezone.utc)
-remaining = (expires - datetime.now(timezone.utc)).total_seconds()
-assert 600 <= remaining <= 960, remaining
-print(token)
-PY
-)" || fail "OpenClaw/Hermes wakeup payloads invalid"
-printf '%s' "${MCP_TOKEN}" | grep -q '^vfo_' || fail "could not extract minted MCP token"
-
-mcp_call_token() {
-    local token="$1" payload="$2" out="$3" label="$4" code
-    code="$(curl -sS --connect-timeout 2 --max-time 10 -o "${out}" -w '%{http_code}' \
-        -H "Authorization: Bearer ${token}" \
-        -H "Content-Type: application/json" \
-        -H "Accept: application/json, text/event-stream" \
-        -d "${payload}" \
-        "${BOOT_URL}/mcp")" || fail "POST /mcp ${label} request failed"
-    printf '%s' "${code}"
-}
-
-TOKEN_HOSTS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
-    '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \
-    "${WORK_DIR}/token-hosts.json" "wakeup token list_hosts")"
-[ "${TOKEN_HOSTS_CODE}" = "200" ] || fail "wakeup MCP token list_hosts returned HTTP ${TOKEN_HOSTS_CODE}"
-python3 - "${WORK_DIR}/token-hosts.json" <<'PY' || fail "wakeup MCP token list_hosts invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-payload = json.loads((result.get("content") or [{}])[0].get("text") or "{}")
-assert "hosts" in payload, payload
-PY
-
-TOKEN_SUPPRESS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
-    '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"suppress_finding","arguments":{"fingerprint":"x","reason":"smoke"}}}' \
-    "${WORK_DIR}/token-suppress.json" "wakeup token suppress_finding")"
-[ "${TOKEN_SUPPRESS_CODE}" = "200" ] || fail "wakeup MCP token suppress_finding returned HTTP ${TOKEN_SUPPRESS_CODE}"
-python3 - "${WORK_DIR}/token-suppress.json" <<'PY' || fail "wakeup MCP token was allowed to suppress findings"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-result = d.get("result") or {}
-denied = bool(d.get("error")) or result.get("isError") is True
-assert denied, f"suppress_finding was not denied: {d}"
-PY
-
-TOKEN_CROSS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
-    '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"list_hosts","arguments":{"workspace":"ws_staging"}}}' \
-    "${WORK_DIR}/token-cross.json" "wakeup token list_hosts ws_staging")"
-[ "${TOKEN_CROSS_CODE}" = "200" ] || fail "wakeup MCP token cross-workspace call returned HTTP ${TOKEN_CROSS_CODE}"
-python3 - "${WORK_DIR}/token-cross.json" <<'PY' || fail "wakeup MCP token escaped its single workspace"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-result = d.get("result") or {}
-denied = bool(d.get("error")) or result.get("isError") is True
-assert denied, f"cross-workspace list_hosts was not denied: {d}"
-PY
-
-# --- v0.9.0 behavioral agentic-attack detection, eBPF canary traps, wakeup once --------
-# The enrolled server policy provides the inherited triage prompt and the canary trap path.
-"$CLI_BIN" policy set \
-    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT host={{hostname}} rule={{rule_id}}" \
-    --canary-paths "/tmp/smoke-canary.txt" \
-    --json >"${WORK_DIR}/boot-policy.json" || fail "vulnfrog policy set (enrolled server) failed"
-
-"$CLI_BIN" wakeup create --name smoke-once-wakeup --type agent_webhook \
-    --target-url "${MOCK_BASE}/hook" --min-severity high --events runtime_detection \
-    --repeat-mode once --json >"${WORK_DIR}/wakeup-once.json" \
-    || fail "vulnfrog wakeup create (repeat_mode once) failed"
-python3 - "${WORK_DIR}/wakeup-once.json" <<'PY' || fail "wakeup create (repeat_mode once) JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-w = d.get("wakeup") or {}
-assert w.get("name") == "smoke-once-wakeup", w
-assert w.get("id"), w
-assert w.get("repeat_mode") == "once", w
-PY
+[ -n "${AGENT_HOOK_ID}" ] || fail "could not find agent-hook-smoke wakeup ID"
 
 hook_count() {
     python3 - "${MOCK_LOG}" <<'PY'
@@ -2679,6 +2557,306 @@ for line in open(sys.argv[1], encoding="utf-8"):
 print(count)
 PY
 }
+
+mock_post_count() {
+    python3 - "${MOCK_LOG}" <<'PY'
+import json, sys
+count = 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        rec = json.loads(line)
+    except Exception:
+        continue
+    if rec.get("method") == "POST":
+        count += 1
+print(count)
+PY
+}
+
+# Live snapshots with a new high/critical finding must dispatch once; deterministic case
+# reconciliation keeps the same case open, so replaying the snapshot must not notify again.
+SNAP_PAYLOAD='{"facts":{"host":{"hostname":"paired-smoke"},"firewall":{"backend":"ufw","active":false,"default_inbound":"allow"},"ports":[{"protocol":"tcp","bind_address":"0.0.0.0","port":5432,"process":"postgres","public":true}],"ssh":{"port":22},"docker":{}}}'
+post_snapshot() {
+    local attempt="$1"
+    SNAP_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/snap-${attempt}.json" -w '%{http_code}' \
+        -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
+        -d "${SNAP_PAYLOAD}" "${BOOT_URL}/api/v1/ingest/snapshot")" || fail "POST /api/v1/ingest/snapshot failed"
+    [ "${SNAP_CODE}" = "200" ] || { cat "${WORK_DIR}/snap-${attempt}.json" >&2 || true; fail "snapshot ${attempt} returned HTTP ${SNAP_CODE}"; }
+}
+post_snapshot 1
+j=0
+while [ "$j" -lt 75 ]; do
+    "$CLI_BIN" wakeup history >"${WORK_DIR}/wakeup-history.txt" 2>/dev/null || true
+    grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" && break
+    sleep 0.2
+    j=$((j + 1))
+done
+grep -Eqi 'sent' "${WORK_DIR}/wakeup-history.txt" \
+    || fail "first snapshot did not produce a sent wakeup"
+prev_snap_count=""
+stable_snap=0
+j=0
+while [ "$j" -lt 75 ]; do
+    n="$(mock_post_count)"
+    if [ "${n}" -gt 0 ]; then
+        if [ "${n}" = "${prev_snap_count}" ]; then
+            stable_snap=$((stable_snap + 1))
+        else
+            stable_snap=0
+            prev_snap_count="${n}"
+        fi
+        [ "${stable_snap}" -ge 5 ] && break
+    fi
+    sleep 0.2
+    j=$((j + 1))
+done
+[ "${prev_snap_count:-0}" -gt 0 ] || fail "first snapshot delivered no wakeup webhooks"
+SNAP_HOOK_N1="$(mock_post_count)"
+post_snapshot 2
+sleep 6
+SNAP_HOOK_N2="$(mock_post_count)"
+[ "${SNAP_HOOK_N2}" = "${SNAP_HOOK_N1}" ] \
+    || fail "repeat snapshot re-dispatched wakeup webhooks (${SNAP_HOOK_N1} -> ${SNAP_HOOK_N2})"
+
+"$CLI_BIN" wakeup test "${OC_ID}" >/dev/null || fail "vulnfrog wakeup test (openclaw) failed"
+"$CLI_BIN" wakeup test "${HERMES_ID}" >/dev/null || fail "vulnfrog wakeup test (hermes) failed"
+"$CLI_BIN" wakeup test "${AGENT_HOOK_ID}" >/dev/null || fail "vulnfrog wakeup test (agent_webhook) failed"
+
+# Wait for the real case-scoped wakeup outbox delivery to mint and send a header-only MCP token.
+minted_token_ready=0
+i=0
+while [ "$i" -lt 75 ]; do
+    if python3 - "${MOCK_LOG}" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+if any((r.get("headers") or {}).get("x-vulnfrog-mcp-token", "").startswith("vfo_") for r in records):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+    then
+        minted_token_ready=1
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+[ "${minted_token_ready}" -eq 1 ] || fail "real case wakeup dispatch did not deliver an X-Vulnfrog-MCP-Token header"
+
+MCP_TOKEN="$(python3 - "${MOCK_LOG}" "${WORK_DIR}/wakeup-minted.json" <<'PY'
+import hashlib, hmac, json, sys
+from datetime import datetime, timezone
+
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+
+def recs(path):
+    return [r for r in records if r["path"].split("?")[0] == path]
+
+def assert_no_token_leak(raw):
+    assert "vfo_" not in raw, f"MCP token leaked into wakeup body: {raw}"
+    assert "smoke-oc-token-9999" not in raw, raw
+    assert "smoke-hermes-secret-8888" not in raw, raw
+    assert "smoke-agent-token-7777" not in raw, raw
+
+oc = recs("/hooks/agent")
+assert oc, "no OpenClaw /hooks/agent request recorded"
+for r in oc:
+    assert_no_token_leak(r["body"])
+    body = json.loads(r["body"])
+    assert body.get("agentId") == "soc", body
+last_oc = oc[-1]
+assert last_oc["headers"].get("authorization") == "Bearer smoke-oc-token-9999", last_oc["headers"]
+assert last_oc["headers"].get("idempotency-key"), "missing Idempotency-Key"
+assert "x-vulnfrog-mcp-token" not in last_oc["headers"], "OpenClaw received an MCP token header"
+
+hermes = recs("/hermes")
+assert hermes, "no Hermes /hermes request recorded"
+for r in hermes:
+    assert_no_token_leak(r["body"])
+    expected = "sha256=" + hmac.new(
+        b"smoke-hermes-secret-8888", r["body"].encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    assert r["headers"].get("x-vulnfrog-signature") == expected, r["headers"]
+    assert r["headers"].get("x-hub-signature-256") == expected, r["headers"]
+last_hermes = hermes[-1]
+assert "x-vulnfrog-mcp-token" not in last_hermes["headers"], "wakeup test sent an MCP token header"
+last_hermes_body = json.loads(last_hermes["body"])
+last_mcp = last_hermes_body.get("mcp") or {}
+assert last_mcp.get("resource", "").endswith("/mcp"), last_mcp
+assert not last_mcp.get("token"), last_mcp
+assert not last_mcp.get("token_expires_at"), last_mcp
+assert "smoke-hermes-secret-8888" not in (last_hermes_body.get("prompt") or "")
+
+agent = recs("/agent-hook")
+assert agent, "no agent_webhook /agent-hook request recorded"
+for r in agent:
+    assert_no_token_leak(r["body"])
+last_agent = agent[-1]
+assert last_agent["headers"].get("authorization") == "Bearer smoke-agent-token-7777", last_agent["headers"]
+assert "x-vulnfrog-mcp-token" not in last_agent["headers"], "wakeup test sent an MCP token header"
+last_agent_body = json.loads(last_agent["body"])
+last_agent_mcp = last_agent_body.get("mcp") or {}
+assert not last_agent_mcp.get("token"), last_agent_mcp
+assert not last_agent_mcp.get("token_expires_at"), last_agent_mcp
+
+# Real case dispatch mints a case-scoped token delivered only via X-Vulnfrog-MCP-Token.
+minted = [r for r in records if (r.get("headers") or {}).get("x-vulnfrog-mcp-token", "").startswith("vfo_")]
+assert minted, "real case wakeup dispatch did not deliver X-Vulnfrog-MCP-Token"
+for r in reversed(minted):
+    body = json.loads(r["body"])
+    mcp = body.get("mcp") or {}
+    if not (mcp.get("token_expires_at") and mcp.get("resource", "").endswith("/mcp")):
+        continue
+    case_id = body.get("case_id") or ""
+    resource_uri = body.get("resource_uri") or ""
+    assert case_id, body
+    assert resource_uri == "vulnfrog://cases/" + case_id, body
+    token = r["headers"]["x-vulnfrog-mcp-token"]
+    assert token not in r["body"], "MCP token embedded in wakeup body"
+    assert not mcp.get("token"), f"MCP token field present in body mcp: {mcp}"
+    expires_at = mcp.get("token_expires_at") or ""
+    expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    remaining = (expires - datetime.now(timezone.utc)).total_seconds()
+    assert 600 <= remaining <= 960, remaining
+    json.dump(
+        {"token": token, "case_id": case_id, "resource_uri": resource_uri, "path": r["path"]},
+        open(sys.argv[2], "w", encoding="utf-8"),
+    )
+    print(token)
+    break
+else:
+    raise AssertionError("no minted case wakeup token with expiry/resource metadata")
+PY
+)" || fail "OpenClaw/Hermes/agent_webhook wakeup payloads or case token delivery invalid"
+printf '%s' "${MCP_TOKEN}" | grep -q '^vfo_' || fail "could not extract minted case-scoped MCP token"
+MCP_CASE_ID="$(python3 - "${WORK_DIR}/wakeup-minted.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["case_id"])
+PY
+)"
+MCP_RESOURCE_URI="$(python3 - "${WORK_DIR}/wakeup-minted.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["resource_uri"])
+PY
+)"
+[ -n "${MCP_CASE_ID}" ] && [ -n "${MCP_RESOURCE_URI}" ] || fail "minted case token metadata missing case_id/resource_uri"
+
+mcp_call_token() {
+    local token="$1" payload="$2" out="$3" label="$4" code
+    code="$(curl -sS --connect-timeout 2 --max-time 10 -o "${out}" -w '%{http_code}' \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json, text/event-stream" \
+        -d "${payload}" \
+        "${BOOT_URL}/mcp")" || fail "POST /mcp ${label} request failed"
+    printf '%s' "${code}"
+}
+
+TOKEN_HOSTS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \
+    "${WORK_DIR}/token-hosts.json" "wakeup token list_hosts")"
+[ "${TOKEN_HOSTS_CODE}" = "200" ] || fail "wakeup MCP token list_hosts returned HTTP ${TOKEN_HOSTS_CODE}"
+python3 - "${WORK_DIR}/token-hosts.json" <<'PY' || fail "wakeup MCP case token was allowed to call list_hosts"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("error"), f"case token tools/call list_hosts was not denied: {d}"
+assert "hosts" not in d, d
+PY
+
+TOKEN_SUPPRESS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"suppress_finding","arguments":{"fingerprint":"x","reason":"smoke"}}}' \
+    "${WORK_DIR}/token-suppress.json" "wakeup token suppress_finding")"
+[ "${TOKEN_SUPPRESS_CODE}" = "200" ] || fail "wakeup MCP token suppress_finding returned HTTP ${TOKEN_SUPPRESS_CODE}"
+python3 - "${WORK_DIR}/token-suppress.json" <<'PY' || fail "wakeup MCP token was allowed to suppress findings"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+result = d.get("result") or {}
+denied = bool(d.get("error")) or result.get("isError") is True
+assert denied, f"suppress_finding was not denied: {d}"
+PY
+
+CASE_READ_PAYLOAD="$(python3 - "${MCP_RESOURCE_URI}" <<'PY'
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "id": 23, "method": "resources/read", "params": {"uri": sys.argv[1]}}))
+PY
+)"
+TOKEN_CASE_READ_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    "${CASE_READ_PAYLOAD}" "${WORK_DIR}/token-case-read.json" "wakeup token resources/read assigned case")"
+[ "${TOKEN_CASE_READ_CODE}" = "200" ] || fail "wakeup MCP token resources/read assigned case returned HTTP ${TOKEN_CASE_READ_CODE}"
+python3 - "${WORK_DIR}/token-case-read.json" "${MCP_CASE_ID}" <<'PY' || fail "wakeup MCP token could not read its assigned case resource"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert not d.get("error"), d.get("error")
+result = d.get("result") or {}
+contents = result.get("contents") or []
+assert contents, result
+payload = json.loads(contents[0].get("text") or "{}")
+assert payload.get("case_id") == sys.argv[2], (payload.get("case_id"), sys.argv[2])
+PY
+
+EVIDENCE_READ_PAYLOAD="$(python3 - "${MCP_RESOURCE_URI}" <<'PY'
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "id": 24, "method": "resources/read", "params": {"uri": sys.argv[1] + "/evidence"}}))
+PY
+)"
+TOKEN_EVIDENCE_READ_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    "${EVIDENCE_READ_PAYLOAD}" "${WORK_DIR}/token-evidence-read.json" "wakeup token resources/read assigned case evidence")"
+[ "${TOKEN_EVIDENCE_READ_CODE}" = "200" ] || fail "wakeup MCP token resources/read case evidence returned HTTP ${TOKEN_EVIDENCE_READ_CODE}"
+python3 - "${WORK_DIR}/token-evidence-read.json" "${MCP_CASE_ID}" <<'PY' || fail "wakeup MCP token could not read its assigned case evidence resource"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert not d.get("error"), d.get("error")
+result = d.get("result") or {}
+assert result.get("contents"), result
+assert sys.argv[2] in (result.get("contents") or [{}])[0].get("text", ""), result
+PY
+
+CROSS_CASE_PAYLOAD="$(python3 - <<'PY'
+import json
+print(json.dumps({"jsonrpc": "2.0", "id": 25, "method": "resources/read", "params": {"uri": "vulnfrog://cases/case_not_assigned"}}))
+PY
+)"
+TOKEN_CROSS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
+    "${CROSS_CASE_PAYLOAD}" "${WORK_DIR}/token-cross.json" "wakeup token resources/read cross-case")"
+[ "${TOKEN_CROSS_CODE}" = "200" ] || fail "wakeup MCP token cross-case resource read returned HTTP ${TOKEN_CROSS_CODE}"
+python3 - "${WORK_DIR}/token-cross.json" <<'PY' || fail "wakeup MCP token escaped its assigned case resource"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+error = d.get("error") or {}
+assert error.get("code") == -32024, f"cross-case read was not denied with -32024: {d}"
+PY
+
+TOKEN_CROSS_WS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/token-cross-ws.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${MCP_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d "${CASE_READ_PAYLOAD}" \
+    "${BOOT_URL}/mcp?workspace=ws_staging")" || fail "wakeup MCP token cross-workspace request failed"
+[ "${TOKEN_CROSS_WS_CODE}" = "403" ] || fail "wakeup MCP token workspace override returned HTTP ${TOKEN_CROSS_WS_CODE}, want 403"
+
+# --- v0.9.0 behavioral agentic-attack detection, eBPF canary traps, wakeup once --------
+# The enrolled server policy provides the inherited triage prompt and the canary trap path.
+"$CLI_BIN" policy set \
+    --default-triage-prompt "SMOKE_TRIAGE_DEFAULT case={{case_id}} uri={{resource_uri}}" \
+    --canary-paths "/tmp/smoke-canary.txt" \
+    --json >"${WORK_DIR}/boot-policy.json" || fail "vulnfrog policy set (enrolled server) failed"
+
+"$CLI_BIN" wakeup create --name smoke-once-wakeup --type agent_webhook \
+    --target-url "${MOCK_BASE}/hook" --min-severity high --events runtime_detection \
+    --repeat-mode once --json >"${WORK_DIR}/wakeup-once.json" \
+    || fail "vulnfrog wakeup create (repeat_mode once) failed"
+python3 - "${WORK_DIR}/wakeup-once.json" <<'PY' || fail "wakeup create (repeat_mode once) JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+w = d.get("wakeup") or {}
+assert w.get("name") == "smoke-once-wakeup", w
+assert w.get("id"), w
+assert w.get("repeat_mode") == "once", w
+PY
 
 hook_marker_count() {
     python3 - "${MOCK_LOG}" <<'PY'
@@ -2701,19 +2879,6 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if "SMOKE_TRIAGE_DEFAULT" in (body.get("prompt") or ""):
         count += 1
 print(count)
-PY
-}
-
-history_has_once_skipped() {
-    python3 - "$1" <<'PY'
-import json, sys
-try:
-    d = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    raise SystemExit(1)
-events = d.get("events") or []
-ok = any(e.get("wakeup_name") == "smoke-once-wakeup" and e.get("status") == "once_skipped" for e in events)
-raise SystemExit(0 if ok else 1)
 PY
 }
 
@@ -2787,7 +2952,7 @@ hook_ready=0
 prev_count=""
 stable=0
 i=0
-while [ "$i" -lt 60 ]; do
+while [ "$i" -lt 150 ]; do
     n="$(hook_count)"
     if [ "${n}" -gt 0 ] && [ "$(hook_marker_count)" -gt 0 ]; then
         if [ "${n}" = "${prev_count}" ]; then
@@ -2827,38 +2992,149 @@ for line in open(sys.argv[1], encoding="utf-8"):
     except Exception:
         continue
 assert hooks, "no /hook deliveries recorded"
+assert all(h.get("case_id") for h in hooks), hooks
+assert all((h.get("evidence") or {}).get("resource_uri", "").startswith("vulnfrog://cases/") for h in hooks), hooks
+assert all(h.get("event") == "runtime_detection" for h in hooks), [h.get("event") for h in hooks]
 prompts = [h.get("prompt") or "" for h in hooks]
-assert any("SMOKE_TRIAGE_DEFAULT" in p for p in prompts), prompts
-rules = [(h.get("finding") or {}).get("rule_id") for h in hooks]
-assert "runtime-canary-access" in rules, rules
+assert all("SMOKE_TRIAGE_DEFAULT" in p for p in prompts), prompts
+for p in prompts:
+    assert "case=" in p and "uri=vulnfrog://cases/" in p, p
+    assert "/tmp/smoke-canary.txt" not in p and "smoke-canary" not in p, p
+    assert "host=" not in p and "rule=" not in p, p
 PY
 
-# Replaying the exact same canary finding must be skipped by repeat_mode: once.
+# Replaying the exact same canary finding must not deliver another webhook.
 post_runtime_file "${WORK_DIR}/canary-payload.json" "${WORK_DIR}/canary-dup.json" "canary duplicate"
-once_ok=0
-i=0
-while [ "$i" -lt 50 ]; do
-    "$CLI_BIN" wakeup history --json >"${WORK_DIR}/wakeup-history-once.json" 2>/dev/null || true
-    if history_has_once_skipped "${WORK_DIR}/wakeup-history-once.json"; then
-        once_ok=1
-        break
-    fi
-    sleep 0.1
-    i=$((i + 1))
-done
-if [ "${once_ok}" -ne 1 ]; then
-    cat "${WORK_DIR}/wakeup-history-once.json" >&2 || true
-    fail "wakeup history did not record once_skipped for smoke-once-wakeup"
-fi
-sleep 1
+sleep 6
 N2="$(hook_count)"
 [ "${N2}" = "${N1}" ] || fail "repeat_mode once re-sent a duplicate canary wakeup (${N1} -> ${N2})"
 
+# --- v0.20.0 CBOM export, scan-gate CLI, and completion -------------------------------------
+"$CLI_BIN" crypto cbom >"${WORK_DIR}/smoke-cbom.json" || fail "vulnfrog crypto cbom failed"
+python3 - "${WORK_DIR}/smoke-cbom.json" <<'PY' || fail "crypto cbom JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("bomFormat") == "CycloneDX", d
+assert d.get("specVersion") == "1.6", d
+PY
+
+cat >"${WORK_DIR}/smoke-scan-gate-input.json" <<'JSON'
+{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"c1","type":"library","name":"openssl","version":"3.0.13","purl":"pkg:deb/debian/openssl@3.0.13"}],"vulnerabilities":[{"id":"CVE-2024-0001","ratings":[{"severity":"low"}],"affects":[{"ref":"c1"}]}]}
+JSON
+"$CLI_BIN" scan-gate --input "${WORK_DIR}/smoke-scan-gate-input.json" --format cyclonedx-json \
+    --fail-on-unknown=false --output json >"${WORK_DIR}/smoke-scan-gate-output.json" \
+    || fail "vulnfrog scan-gate failed"
+python3 - "${WORK_DIR}/smoke-scan-gate-output.json" <<'PY' || fail "scan-gate evaluation JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("decision") in ("pass", "fail", "unknown"), d
+assert d.get("complete") is True, d
+assert isinstance(d.get("violations"), list), d
+PY
+
+COMPLETION_BASH="$("$CLI_BIN" completion bash 2>&1)" || fail "vulnfrog completion bash failed"
+for cmd in scan-gate cases maintenance cbom; do
+    printf '%s\n' "${COMPLETION_BASH}" | grep -q -- "${cmd}" \
+        || fail "vulnfrog completion bash does not mention ${cmd}"
+done
+
+# --- v0.20.0 cases + maintenance windows CLI workflow --------------------------------------
+"$CLI_BIN" cases list --json >"${WORK_DIR}/smoke-cases.json" || fail "vulnfrog cases list --json failed"
+SMOKE_CASE_ID="$(python3 - "${WORK_DIR}/smoke-cases.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+cases = d.get("cases") or []
+assert cases, "server has no cases for cases CLI smoke"
+open_cases = [c for c in cases if c.get("state") == "open"]
+assert open_cases, f"no open cases for cases CLI smoke: {[c.get('state') for c in cases]}"
+print(open_cases[0]["id"])
+PY
+)" || fail "cases list --json did not include an open case"
+"$CLI_BIN" cases show "${SMOKE_CASE_ID}" --json >"${WORK_DIR}/smoke-case-show.json" \
+    || fail "vulnfrog cases show failed"
+python3 - "${WORK_DIR}/smoke-case-show.json" "${SMOKE_CASE_ID}" <<'PY' || fail "cases show JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+c = d.get("case") or {}
+assert c.get("id") == sys.argv[2], c
+assert isinstance(d.get("findings"), list), d
+assert isinstance(d.get("changes"), list), d
+PY
+"$CLI_BIN" cases ack "${SMOKE_CASE_ID}" --json >"${WORK_DIR}/smoke-case-ack.json" \
+    || fail "vulnfrog cases ack failed"
+CASE_VERSION="$(python3 - "${WORK_DIR}/smoke-case-ack.json" "${SMOKE_CASE_ID}" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+c = d.get("case") or {}
+assert c.get("id") == sys.argv[2], c
+assert c.get("version", 0) >= 2, c
+print(c["version"])
+PY
+)" || fail "cases ack JSON invalid"
+"$CLI_BIN" cases link-change "${SMOKE_CASE_ID}" \
+    --phase proposed --kind commit \
+    --repo "github.com/smoke/vulnfrog" --change-ref "smoke1234" \
+    --commit "sha1:$(python3 -c 'print("a" * 40)')" \
+    --expected-version "${CASE_VERSION}" --idempotency-key "smoke-${SMOKE_CASE_ID}-1" --json \
+    >"${WORK_DIR}/smoke-case-link.json" || fail "vulnfrog cases link-change failed"
+"$CLI_BIN" cases link-change "${SMOKE_CASE_ID}" \
+    --phase proposed --kind commit \
+    --repo "github.com/smoke/vulnfrog" --change-ref "smoke1234" \
+    --commit "sha1:$(python3 -c 'print("a" * 40)')" \
+    --expected-version "${CASE_VERSION}" --idempotency-key "smoke-${SMOKE_CASE_ID}-1" --json \
+    >"${WORK_DIR}/smoke-case-link-replay.json" || fail "vulnfrog cases link-change replay failed"
+python3 - "${WORK_DIR}/smoke-case-link.json" "${WORK_DIR}/smoke-case-link-replay.json" "${SMOKE_CASE_ID}" <<'PY' || fail "cases link-change JSON invalid"
+import json, sys
+first = json.load(open(sys.argv[1], encoding="utf-8"))
+replay = json.load(open(sys.argv[2], encoding="utf-8"))
+assert first.get("case_id") == sys.argv[3] and first.get("change_id"), first
+assert first.get("phase") == "proposed" and first.get("idempotent") is False, first
+assert replay.get("change_id") == first["change_id"] and replay.get("idempotent") is True, replay
+assert replay.get("case_version", 0) >= 1, replay
+PY
+
+"$CLI_BIN" maintenance create --scope workspace --starts now --duration 2h \
+    --reason "smoke patch window" --json >"${WORK_DIR}/smoke-maint-create.json" \
+    || fail "vulnfrog maintenance create failed"
+MAINT_ID="$(python3 - "${WORK_DIR}/smoke-maint-create.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+w = d.get("maintenance_window") or {}
+assert w.get("id"), d
+assert w.get("scope") == "workspace" and w.get("reason") == "smoke patch window", w
+print(w["id"])
+PY
+)" || fail "maintenance create JSON invalid"
+"$CLI_BIN" maintenance list --json >"${WORK_DIR}/smoke-maint-list.json" \
+    || fail "vulnfrog maintenance list failed"
+python3 - "${WORK_DIR}/smoke-maint-list.json" "${MAINT_ID}" <<'PY' || fail "maintenance list missing created window"
+import json, sys
+windows = json.load(open(sys.argv[1], encoding="utf-8")).get("maintenance_windows") or []
+assert any(w.get("id") == sys.argv[2] for w in windows), windows
+PY
+"$CLI_BIN" maintenance cancel "${MAINT_ID}" --json >"${WORK_DIR}/smoke-maint-cancel.json" \
+    || fail "vulnfrog maintenance cancel failed"
+"$CLI_BIN" maintenance list --json >"${WORK_DIR}/smoke-maint-list-after.json" \
+    || fail "vulnfrog maintenance list after cancel failed"
+python3 - "${WORK_DIR}/smoke-maint-list-after.json" "${MAINT_ID}" <<'PY' || fail "cancelled maintenance window still active"
+import json, sys
+windows = json.load(open(sys.argv[1], encoding="utf-8")).get("maintenance_windows") or []
+assert not any(w.get("id") == sys.argv[2] for w in windows), windows
+PY
+"$CLI_BIN" maintenance list --all --json >"${WORK_DIR}/smoke-maint-list-all.json" \
+    || fail "vulnfrog maintenance list --all failed"
+python3 - "${WORK_DIR}/smoke-maint-list-all.json" "${MAINT_ID}" <<'PY' || fail "cancelled maintenance window missing from --all list"
+import json, sys
+windows = json.load(open(sys.argv[1], encoding="utf-8")).get("maintenance_windows") or []
+matches = [w for w in windows if w.get("id") == sys.argv[2]]
+assert matches and matches[0].get("cancelled_ms"), windows
+PY
+
 # The installer advertises the new canary trap flag plus server URLs and the `--server` flag.
-INSTALL_SCRIPT="$(curl -fsS --connect-timeout 2 --max-time 10 "${BOOT_URL}/install.sh")" || fail "GET /install.sh failed"
-printf '%s\n' "${INSTALL_SCRIPT}" | grep -q -- '--canary-path' || fail "GET /install.sh does not mention --canary-path"
-printf '%s\n' "${INSTALL_SCRIPT}" | grep -q -- '--server' || fail "GET /install.sh does not mention --server"
-printf '%s\n' "${INSTALL_SCRIPT}" | grep -q 'server_url:' || fail "GET /install.sh does not write server_url:"
+curl -fsS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/install.sh" "${BOOT_URL}/install.sh" || fail "GET /install.sh failed"
+grep -q -- '--canary-path' "${WORK_DIR}/install.sh" || fail "GET /install.sh does not mention --canary-path"
+grep -q -- '--server' "${WORK_DIR}/install.sh" || fail "GET /install.sh does not mention --server"
+grep -q 'server_url:' "${WORK_DIR}/install.sh" || fail "GET /install.sh does not write server_url:"
 
 # --- v0.8.0 declarative server.yaml startup reconciliation ----------------------------------
 export DECL_PD_KEY="decl-pd-secret-7777"
@@ -2877,7 +3153,7 @@ declarative:
         min_alert_severity: "high"
         fedramp_mode: true
         compliance_baseline: "fedramp_moderate"
-        default_triage_prompt: "DECL_TRIAGE_DEFAULT investigate {{rule_id}} on host"
+        default_triage_prompt: "DECL_TRIAGE_DEFAULT investigate {{case_id}} via {{resource_uri}}"
         canary_paths:
           - "/etc/vulnfrog/canary-creds.txt"
           - "/tmp/decl-canary.txt"
@@ -2901,7 +3177,7 @@ declarative:
       name: "decl-openclaw"
       target_type: "openclaw"
       min_severity: "high"
-      include_mcp_token: true
+      include_mcp_token: false
       repeat_mode: "once"
       config:
         url: "https://openclaw.example.test/hooks/agent"
@@ -2994,7 +3270,7 @@ policy_doc = load("api_v1_policy")
 policy = policy_doc.get("policy", policy_doc) if isinstance(policy_doc, dict) else {}
 assert policy.get("fedramp_mode") is True, policy
 assert policy.get("compliance_baseline") == "fedramp_moderate", policy
-assert policy.get("default_triage_prompt") == "DECL_TRIAGE_DEFAULT investigate {{rule_id}} on host", policy
+assert policy.get("default_triage_prompt") == "DECL_TRIAGE_DEFAULT investigate {{case_id}} via {{resource_uri}}", policy
 assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/decl-canary.txt"], policy.get("canary_paths")
 
 roles = items(load("api_v1_roles"), "roles")
@@ -3011,6 +3287,7 @@ wakeups = items(load("api_v1_wakeups"), "wakeups")
 matches = [w for w in wakeups if w.get("name") == "decl-openclaw"]
 assert len(matches) == 1, wakeups
 assert matches[0].get("repeat_mode") == "once", matches[0]
+assert matches[0].get("include_mcp_token") is False, matches[0]
 token = (matches[0].get("config") or {}).get("token", "")
 assert token != "decl-oc-token-6666", "wakeup token was not masked"
 assert token == "****6666", token

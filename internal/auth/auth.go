@@ -42,23 +42,31 @@ const (
 
 type Principal struct {
 	permSet          map[string]struct{}
-	Kind             PrincipalKind `json:"kind"`
-	ID               string        `json:"id"`
-	UserID           string        `json:"user_id,omitempty"`
-	ClientID         string        `json:"client_id,omitempty"`
-	WorkspaceID      string        `json:"workspace_id"`
-	AllWorkspaces    bool          `json:"all_workspaces,omitempty"`
-	Email            string        `json:"email,omitempty"`
-	Name             string        `json:"name,omitempty"`
-	Role             string        `json:"role,omitempty"`
-	HostID           string        `json:"host_id,omitempty"`
-	Scopes           []string      `json:"scopes"`
-	Permissions      []string      `json:"permissions"`
-	TokenPermissions []string      `json:"-"`
-	ExpiresAt        *time.Time    `json:"-"`
+	Kind             PrincipalKind       `json:"kind"`
+	ID               string              `json:"id"`
+	UserID           string              `json:"user_id,omitempty"`
+	ClientID         string              `json:"client_id,omitempty"`
+	WorkspaceID      string              `json:"workspace_id"`
+	AllWorkspaces    bool                `json:"all_workspaces,omitempty"`
+	Email            string              `json:"email,omitempty"`
+	Name             string              `json:"name,omitempty"`
+	Role             string              `json:"role,omitempty"`
+	HostID           string              `json:"host_id,omitempty"`
+	CaseBinding      *models.CaseBinding `json:"case_binding,omitempty"`
+	Scopes           []string            `json:"scopes"`
+	Permissions      []string            `json:"permissions"`
+	TokenPermissions []string            `json:"-"`
+	ExpiresAt        *time.Time          `json:"-"`
+}
+
+func (p *Principal) IsCaseToken() bool {
+	return p != nil && p.CaseBinding != nil && strings.TrimSpace(p.CaseBinding.CaseID) != ""
 }
 
 func (p Principal) HasScope(scope string) bool {
+	if p.IsCaseToken() {
+		return false
+	}
 	for _, s := range p.Scopes {
 		if s == ScopeAdmin || s == scope {
 			return true
@@ -68,6 +76,10 @@ func (p Principal) HasScope(scope string) bool {
 }
 
 func (p *Principal) IndexPermissions() {
+	if p.IsCaseToken() {
+		p.permSet = map[string]struct{}{}
+		return
+	}
 	perms := p.Permissions
 	if len(perms) == 0 && len(p.Scopes) > 0 {
 		perms = models.PermissionsForScopes(p.Scopes)
@@ -79,6 +91,9 @@ func (p *Principal) IndexPermissions() {
 }
 
 func (p Principal) EffectivePermissions() []string {
+	if p.IsCaseToken() {
+		return nil
+	}
 	if len(p.Permissions) > 0 {
 		return append([]string(nil), p.Permissions...)
 	}
@@ -89,6 +104,9 @@ func (p Principal) EffectivePermissions() []string {
 }
 
 func (p Principal) HasPermission(perm string) bool {
+	if p.IsCaseToken() {
+		return false
+	}
 	if p.permSet != nil {
 		_, ok := p.permSet[perm]
 		return ok
@@ -109,7 +127,7 @@ func (p Principal) HasPermission(perm string) bool {
 }
 
 func CanDelegateWakeupMCPToken(p *Principal) bool {
-	if p == nil || !p.HasPermission(models.PermAlertsWrite) {
+	if p == nil || p.IsCaseToken() || !p.HasPermission(models.PermAlertsWrite) {
 		return false
 	}
 	for _, perm := range models.ReadOnlyPermissions() {

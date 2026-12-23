@@ -237,6 +237,53 @@ func (s *Server) handleDeleteWakeup(w http.ResponseWriter, r *http.Request, p *a
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func permissionsCover(have, need []string) bool {
+	set := make(map[string]struct{}, len(have))
+	for _, perm := range have {
+		set[perm] = struct{}{}
+	}
+	for _, perm := range need {
+		if _, ok := set[perm]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) wakeupDelegatorActive(ctx context.Context, workspaceID string, w models.AgentWakeup) bool {
+	required := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
+	if len(w.DelegatedPerms) > 0 && !permissionsCover(w.DelegatedPerms, models.ReadOnlyPermissions()) {
+		return false
+	}
+	switch w.DelegatedByType {
+	case models.WakeupDelegatorSession, models.WakeupDelegatorOAuth:
+		member, err := s.store.GetWorkspaceMember(ctx, workspaceID, w.DelegatedByUserID)
+		if err != nil || member == nil {
+			return false
+		}
+		return permissionsCover(member.Permissions, required) && permissionsCover(member.Permissions, w.DelegatedPerms)
+	case models.WakeupDelegatorAPIKey:
+		keys, err := s.store.ListAPIKeys(ctx, workspaceID)
+		if err != nil {
+			return false
+		}
+		now := time.Now().UTC()
+		for _, k := range keys {
+			if k.ID != w.DelegatedByKeyID {
+				continue
+			}
+			if k.ExpiresAt != nil && !k.ExpiresAt.After(now) {
+				return false
+			}
+			perms := models.PermissionsForScopes(k.Scopes)
+			return permissionsCover(perms, required) && permissionsCover(perms, w.DelegatedPerms)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleTestWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	wakeup, err := s.store.GetAgentWakeup(r.Context(), p.WorkspaceID, r.PathValue("id"))
 	if err != nil {
@@ -249,6 +296,11 @@ func (s *Server) handleTestWakeup(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	if wakeup.IncludeMCPToken && !auth.CanDelegateWakeupMCPToken(p) {
 		writeError(w, http.StatusForbidden, "forbidden: testing an include_mcp_token wakeup requires alerts:write and all workspace read permissions")
+		return
+	}
+	if wakeup.IncludeMCPToken && !s.wakeupDelegatorActive(r.Context(), p.WorkspaceID, *wakeup) {
+		s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.test", "wakeup", wakeup.ID, "failure", "wakeup delegation denied")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "wakeup delegation denied"})
 		return
 	}
 	if s.wakeups == nil {

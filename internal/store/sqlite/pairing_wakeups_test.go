@@ -1064,6 +1064,7 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
 	now := time.Now().UTC().Truncate(time.Second)
+	seedWakeupCaseForTest(t, s, ws, "case_mint")
 
 	mustUser(t, s, ws, "usr_delegator", "delegator@example.com")
 	mustUser(t, s, ws, "usr_viewer", "viewer@example.com")
@@ -1081,7 +1082,7 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 
 	wakeup := models.AgentWakeup{
 		ID: "wkp_mint", WorkspaceID: ws, Name: "Mint", TargetType: models.WakeupTargetOpenClaw,
-		IncludeMCPToken: true, Config: map[string]string{"url": "https://hooks.example.com/a"},
+		Enabled: true, IncludeMCPToken: true, Config: map[string]string{"url": "https://hooks.example.com/a"},
 		DelegatedByType: models.WakeupDelegatorSession, DelegatedByUserID: "usr_delegator",
 		DelegatedPerms: models.ReadOnlyPermissions(),
 	}
@@ -1097,7 +1098,9 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 	}
 	params := store.WakeupTokenMintParams{
 		WorkspaceID: ws, WakeupID: "wkp_mint", ExpectedUpdatedAt: stored.UpdatedAt,
-		ExpectedURL: "https://hooks.example.com/a", Token: token(), Now: now,
+		ExpectedURL: "https://hooks.example.com/a", CaseID: "case_mint", ExpectedCaseVersion: 1,
+		TriggerFindingID: "fnd_mint", TriggerEvent: models.WakeupEventFindingOpened,
+		Resource: "mcp://cases/case_mint", Token: token(), Now: now,
 	}
 	if err := s.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
 		t.Fatalf("mint token: %v", err)
@@ -1147,7 +1150,9 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 	}
 	apiKeyParams := store.WakeupTokenMintParams{
 		WorkspaceID: ws, WakeupID: "wkp_apikey", ExpectedUpdatedAt: apiKeyStored.UpdatedAt,
-		ExpectedURL: "https://hooks.example.com/a", Token: token(), Now: now,
+		ExpectedURL: "https://hooks.example.com/a", CaseID: "case_mint", ExpectedCaseVersion: 1,
+		TriggerFindingID: "fnd_mint", TriggerEvent: models.WakeupEventFindingOpened,
+		Resource: "mcp://cases/case_mint", Token: token(), Now: now,
 	}
 	apiKeyParams.Token.ID, apiKeyParams.Token.TokenHash = "otok_key", "key-token-hash"
 	if err := s.MintWakeupOAuthTokenAtomic(ctx, apiKeyParams); err != nil {
@@ -1169,5 +1174,47 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 	deleted.Token.ID, deleted.Token.TokenHash = "otok_deleted", "deleted-hash"
 	if err := s.MintWakeupOAuthTokenAtomic(ctx, deleted); !errors.Is(err, store.ErrWakeupDelegationDenied) {
 		t.Fatalf("deleted wakeup err = %v, want ErrWakeupDelegationDenied", err)
+	}
+}
+func TestWakeupCaseLiveSeverity(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	const ws = models.DefaultWorkspaceID
+	w, hostID, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
+	now := time.Now().UTC()
+	mint := func(id string) error {
+		return s.MintWakeupOAuthTokenAtomic(ctx, store.WakeupTokenMintParams{
+			WorkspaceID: ws, WakeupID: w.ID, ExpectedUpdatedAt: w.UpdatedAt, ExpectedURL: w.Config["url"],
+			CaseID: caseID, ExpectedCaseVersion: 1, TriggerFindingID: "fnd_wakeup", TriggerEvent: models.WakeupEventFindingOpened,
+			Resource: "mcp://cases/" + caseID, Now: now,
+			Token: models.OAuthToken{ID: id, TokenHash: id + "-hash", ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)},
+		})
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE findings SET severity='info' WHERE id='fnd_wakeup'`)
+	exec(`UPDATE agent_wakeups SET min_severity='info' WHERE id=?`, w.ID)
+	if err := mint("info"); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE agent_wakeups SET min_severity='high' WHERE id=?`, w.ID)
+	if err := mint("below"); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("below: %v", err)
+	}
+	if err := insertFinding(ctx, s.db, models.Finding{ID: "second", WorkspaceID: ws, HostID: hostID, Fingerprint: "fp-second", RuleID: "second", Category: models.CategoryCVE, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "second", FirstSeenAt: now, LastSeenAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO case_findings(workspace_id,case_id,finding_id,fingerprint,rule_id,category,target_hash,first_seen_ms,last_seen_ms,active) VALUES(?,?,'second','fp-second','second','cve',?,?,?,1)`, ws, caseID, caseTestHash("second"), now.UnixMilli(), now.UnixMilli())
+	if err := mint("multi"); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE findings SET status='resolved' WHERE id='second'`)
+	if err := mint("resolved"); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		t.Fatalf("resolved: %v", err)
 	}
 }

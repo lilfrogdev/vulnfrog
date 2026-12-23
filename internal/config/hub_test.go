@@ -207,6 +207,118 @@ func TestLoadHubConfigOfflineBundlePubKeySameAliasValueAllowed(t *testing.T) {
 	}
 }
 
+func unsetHubProofSigningKeyFile(t *testing.T) {
+	t.Helper()
+	t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "")
+	if err := os.Unsetenv("VULNFROG_PROOF_SIGNING_KEY_FILE"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadHubConfigProofSigningKeyFile(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"wrapped": {
+			body: "server:\n  proof_signing_key_file: \"/etc/vulnfrog/proof.key\"\n",
+			want: "/etc/vulnfrog/proof.key",
+		},
+		"direct": {
+			body: "proof_signing_key_file: \"/etc/vulnfrog/direct.key\"\n",
+			want: "/etc/vulnfrog/direct.key",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			unsetHubProofSigningKeyFile(t)
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.ProofSigningKeyFileConfigured || cfg.ProofSigningKeyFile != tc.want {
+				t.Errorf("proof signing key = configured:%v %q, want configured:true %q", cfg.ProofSigningKeyFileConfigured, cfg.ProofSigningKeyFile, tc.want)
+			}
+			if err := cfg.ValidateProofSigningKeyFile(); err != nil {
+				t.Errorf("ValidateProofSigningKeyFile: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigProofSigningKeyFileEnvOverride(t *testing.T) {
+	t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "/env/proof.key")
+	cfg, err := LoadHubConfig(writeHubYAML(t, "server:\n  proof_signing_key_file: /yaml.key\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ProofSigningKeyFileConfigured || cfg.ProofSigningKeyFile != "/env/proof.key" {
+		t.Errorf("proof signing key = configured:%v %q, want env override", cfg.ProofSigningKeyFileConfigured, cfg.ProofSigningKeyFile)
+	}
+}
+
+func TestLoadHubConfigProofSigningKeyFileEnvExpansion(t *testing.T) {
+	unsetHubProofSigningKeyFile(t)
+	t.Setenv("VULNFROG_TEST_PROOF_KEY", "/expanded/proof.key")
+	cfg, err := LoadHubConfig(writeHubYAML(t, "server:\n  proof_signing_key_file: \"${VULNFROG_TEST_PROOF_KEY}\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProofSigningKeyFile != "/expanded/proof.key" {
+		t.Errorf("ProofSigningKeyFile = %q, want expanded value", cfg.ProofSigningKeyFile)
+	}
+}
+
+func TestLoadHubConfigProofSigningKeyFileFailsClosed(t *testing.T) {
+	cases := map[string]struct {
+		body   string
+		env    string
+		envSet bool
+	}{
+		"explicit_empty":     {body: "server:\n  proof_signing_key_file: \"\"\n"},
+		"yaml_null":          {body: "server:\n  proof_signing_key_file:\n"},
+		"unset_expansion":    {body: "server:\n  proof_signing_key_file: \"${UNSET_PROOF_KEY}\"\n"},
+		"env_empty_override": {body: "server:\n  proof_signing_key_file: /yaml.key\n", env: "", envSet: true},
+		"env_whitespace":     {body: "server:\n  proof_signing_key_file: /yaml.key\n", env: "   ", envSet: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			unsetHubProofSigningKeyFile(t)
+			t.Setenv("UNSET_PROOF_KEY", "")
+			if err := os.Unsetenv("UNSET_PROOF_KEY"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.envSet {
+				t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", tc.env)
+			}
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatalf("LoadHubConfig returned unexpected error: %v", err)
+			}
+			if !cfg.ProofSigningKeyFileConfigured || strings.TrimSpace(cfg.ProofSigningKeyFile) != "" {
+				t.Fatalf("expected configured empty state, got configured=%v path=%q", cfg.ProofSigningKeyFileConfigured, cfg.ProofSigningKeyFile)
+			}
+			if err := cfg.ValidateProofSigningKeyFile(); err == nil {
+				t.Fatal("expected configured-but-empty proof_signing_key_file to fail")
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigProofSigningKeyFileUnsetAllowed(t *testing.T) {
+	unsetHubProofSigningKeyFile(t)
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatalf("LoadHubConfig with no signing key: %v", err)
+	}
+	if cfg.ProofSigningKeyFileConfigured || cfg.ProofSigningKeyFile != "" {
+		t.Fatalf("unexpected signing key config: configured=%v path=%q", cfg.ProofSigningKeyFileConfigured, cfg.ProofSigningKeyFile)
+	}
+	if err := cfg.ValidateProofSigningKeyFile(); err != nil {
+		t.Fatalf("unset proof_signing_key_file should not fail validation: %v", err)
+	}
+}
+
 func TestLoadHubConfigAirgapFalse(t *testing.T) {
 	path := writeHubYAML(t, "airgap_mode: true\n")
 	t.Setenv("VULNFROG_AIRGAP_MODE", "false")
@@ -1597,6 +1709,45 @@ func TestHubConfigEffectiveBaseURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.cfg.EffectiveBaseURL(); got != tc.want {
 				t.Errorf("EffectiveBaseURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigMetricsListen(t *testing.T) {
+	t.Setenv("VULNFROG_METRICS_LISTEN", "")
+
+	cfg, err := LoadHubConfig(writeHubYAML(t, "server:\n  metrics_listen: \"127.0.0.1:9091\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetricsListenAddr != "127.0.0.1:9091" {
+		t.Errorf("MetricsListenAddr = %q, want 127.0.0.1:9091", cfg.MetricsListenAddr)
+	}
+
+	t.Setenv("VULNFROG_METRICS_LISTEN", "[::1]:9092")
+	cfg, err = LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetricsListenAddr != "[::1]:9092" {
+		t.Errorf("MetricsListenAddr = %q, want env override [::1]:9092", cfg.MetricsListenAddr)
+	}
+}
+
+func TestLoadHubConfigMetricsListenRejectsNonLoopback(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:9091", "localhost:9091", "192.168.1.10:9091"} {
+		t.Run("yaml_"+addr, func(t *testing.T) {
+			t.Setenv("VULNFROG_METRICS_LISTEN", "")
+			body := "server:\n  metrics_listen: \"" + addr + "\"\n"
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatalf("metrics_listen %q was accepted", addr)
+			}
+		})
+		t.Run("env_"+addr, func(t *testing.T) {
+			t.Setenv("VULNFROG_METRICS_LISTEN", addr)
+			if _, err := LoadHubConfig(""); err == nil {
+				t.Fatalf("VULNFROG_METRICS_LISTEN=%q was accepted", addr)
 			}
 		})
 	}

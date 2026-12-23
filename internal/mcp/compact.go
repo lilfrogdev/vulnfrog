@@ -1,12 +1,41 @@
 package mcp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
+
+func resolveDetailMode(detail string, compact *bool, defaultSummary bool) (bool, error) {
+	detail = strings.ToLower(strings.TrimSpace(detail))
+	if detail != "" && detail != "summary" && detail != "full" {
+		return false, errors.New("invalid detail: must be 'summary' or 'full'")
+	}
+	if compact != nil && detail != "" {
+		if *compact && detail == "full" {
+			return false, errors.New("conflicting parameters: compact=true cannot be combined with detail=full")
+		}
+		if !*compact && detail == "summary" {
+			return false, errors.New("conflicting parameters: compact=false cannot be combined with detail=summary")
+		}
+	}
+	if detail == "summary" {
+		return true, nil
+	}
+	if detail == "full" {
+		return false, nil
+	}
+	if compact != nil {
+		return *compact, nil
+	}
+	return defaultSummary, nil
+}
 
 const (
 	compactFleetFindingCap       = 5
@@ -284,6 +313,88 @@ func summarizeSnapshot(snap *models.Snapshot, proj auth.HostDetailProjection) *s
 		summary.NonAuthoritativeCollectors = append(summary.NonAuthoritativeCollectors, name)
 	}
 	return summary
+}
+
+const compactAttackPathRemediationCap = 3
+
+type compactAttackPath struct {
+	ID          string            `json:"id"`
+	HostID      string            `json:"host_id"`
+	Hostname    string            `json:"hostname"`
+	HostTags    map[string]string `json:"host_tags,omitempty"`
+	Severity    models.Severity   `json:"severity"`
+	Score       int               `json:"score"`
+	Kind        string            `json:"kind"`
+	Title       string            `json:"title"`
+	Summary     string            `json:"summary"`
+	BlastRadius string            `json:"blast_radius"`
+	FindingIDs  []string          `json:"finding_ids"`
+	Remediation []string          `json:"remediation"`
+}
+
+type compactAttackPathsResponse struct {
+	WorkspaceID   string              `json:"workspace_id"`
+	GeneratedAt   time.Time           `json:"generated_at"`
+	GraphEpoch    string              `json:"graph_epoch"`
+	Detail        string              `json:"detail"`
+	TotalHosts    int                 `json:"total_hosts"`
+	AffectedHosts int                 `json:"affected_hosts"`
+	TotalPaths    int                 `json:"total_paths"`
+	CriticalPaths int                 `json:"critical_paths"`
+	HighPaths     int                 `json:"high_paths"`
+	Paths         []compactAttackPath `json:"paths"`
+}
+
+func attackPathsGraphEpoch(workspaceID string, paths []models.AttackPath) string {
+	h := sha256.New()
+	writeLenPrefixed(h, workspaceID)
+	for _, path := range paths {
+		writeLenPrefixed(h, path.ID)
+		writeLenPrefixed(h, string(path.Severity))
+		writeLenPrefixed(h, path.HostID)
+		writeLenPrefixed(h, path.Kind)
+		writeLenPrefixed(h, path.Title)
+		for _, id := range path.FindingIDs {
+			writeLenPrefixed(h, id)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func summarizeAttackPaths(resp models.AttackPathsResponse) compactAttackPathsResponse {
+	paths := make([]compactAttackPath, 0, len(resp.Paths))
+	for _, path := range resp.Paths {
+		remediation := path.Remediation
+		if len(remediation) > compactAttackPathRemediationCap {
+			remediation = remediation[:compactAttackPathRemediationCap]
+		}
+		paths = append(paths, compactAttackPath{
+			ID:          path.ID,
+			HostID:      path.HostID,
+			Hostname:    path.Hostname,
+			HostTags:    path.HostTags,
+			Severity:    path.Severity,
+			Score:       path.Score,
+			Kind:        path.Kind,
+			Title:       path.Title,
+			Summary:     path.Summary,
+			BlastRadius: path.BlastRadius,
+			FindingIDs:  append([]string(nil), path.FindingIDs...),
+			Remediation: append([]string(nil), remediation...),
+		})
+	}
+	return compactAttackPathsResponse{
+		WorkspaceID:   resp.WorkspaceID,
+		GeneratedAt:   resp.GeneratedAt,
+		GraphEpoch:    attackPathsGraphEpoch(resp.WorkspaceID, resp.Paths),
+		Detail:        "summary",
+		TotalHosts:    resp.TotalHosts,
+		AffectedHosts: resp.AffectedHosts,
+		TotalPaths:    resp.TotalPaths,
+		CriticalPaths: resp.CriticalPaths,
+		HighPaths:     resp.HighPaths,
+		Paths:         paths,
+	}
 }
 
 type compactControlFamily struct {

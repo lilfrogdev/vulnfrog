@@ -59,7 +59,7 @@ doc = {
         "allowlist": "designated loopback server endpoint only",
     },
     "tls": tls == "true",
-    "deferred_to_pr2_routes": ["/api/v1/crypto/cbom", "/api/v1/scans/evaluate"],
+    "deferred_to_pr2_routes": [],
     "checks": json.loads(checks_json),
 }
 with open(out, "w", encoding="utf-8") as f:
@@ -565,6 +565,35 @@ if phase == "verify":
     if status != 200:
         sys.exit(f"/api/v1/advisories/refresh returned HTTP {status}")
     json.loads(body)
+    status, body = request(opener, base, "GET", "/api/v1/crypto/cbom")
+    if status != 200:
+        sys.exit(f"/api/v1/crypto/cbom returned HTTP {status}")
+    cbom = json.loads(body)
+    if cbom.get("bomFormat") != "CycloneDX" or cbom.get("specVersion") != "1.6":
+        sys.exit(f"/api/v1/crypto/cbom returned unexpected metadata: bomFormat={cbom.get('bomFormat')!r} specVersion={cbom.get('specVersion')!r}")
+    evaluate_req = {
+        "format": "cyclonedx-json",
+        "policy": {"fail_on": "high", "fail_on_unknown": False},
+        "correlate_live": False,
+        "report": {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "components": [
+                {
+                    "type": "library",
+                    "name": "openssl",
+                    "version": "3.0.13",
+                    "purl": "pkg:deb/debian/openssl@3.0.13",
+                }
+            ],
+        },
+    }
+    status, body = request(opener, base, "POST", "/api/v1/scans/evaluate", evaluate_req)
+    if status != 200:
+        sys.exit(f"/api/v1/scans/evaluate returned HTTP {status}")
+    evaluated = json.loads(body)
+    if evaluated.get("decision") not in ("pass", "fail", "unknown"):
+        sys.exit(f"/api/v1/scans/evaluate returned unexpected decision: {evaluated.get('decision')!r}")
     status, body = request(opener, base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     if status != 200:
         sys.exit(f"/mcp initialize returned HTTP {status}")

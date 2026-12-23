@@ -9,7 +9,10 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +25,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
+	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
@@ -46,6 +50,8 @@ func clearHubEnv(t *testing.T) {
 		"VULNFROG_TLS_OUTBOUND_MIN_VERSION",
 		"VULNFROG_CLIENT_TLS_MIN_VERSION",
 		"VULNFROG_AGENT_TLS_MIN_VERSION",
+		"VULNFROG_METRICS_LISTEN",
+		"VULNFROG_PROOF_SIGNING_KEY_FILE",
 	} {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
@@ -904,6 +910,11 @@ func TestValidateServeStartup(t *testing.T) {
 			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: ":8080", AllowHTTPBootstrap: true},
 			want: []string{"allow_http_bootstrap"},
 		},
+		{
+			name: "non-loopback plaintext base url warns token-bearing wakeups unusable",
+			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: "127.0.0.1:8080"},
+			want: []string{"token-bearing wakeups", "canonical https:// or loopback http://"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -957,6 +968,59 @@ func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
+	clearHubEnv(t)
+	cfg := config.HubConfig{
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+		BaseURL:       "https://user:supersecretpass@hub.example.com",
+		ListenAddr:    "127.0.0.1:8080",
+	}
+	var stderr bytes.Buffer
+	err := validateServeStartup(&cfg, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "userinfo") {
+		t.Fatalf("validateServeStartup error = %v, want userinfo rejection", err)
+	}
+	if strings.Contains(err.Error(), "supersecretpass") || strings.Contains(err.Error(), "user:") ||
+		strings.Contains(stderr.String(), "supersecretpass") || strings.Contains(stderr.String(), "user:") {
+		t.Fatalf("error/stderr leaked URL credentials: err=%v stderr=%s", err, stderr.String())
+	}
+
+	warnCfg := config.HubConfig{
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+		BaseURL:       "http://hub.example.com",
+		ListenAddr:    "127.0.0.1:8080",
+	}
+	var warnStderr bytes.Buffer
+	if err := validateServeStartup(&warnCfg, &warnStderr); err != nil {
+		t.Fatalf("validateServeStartup(http): %v", err)
+	}
+	if !strings.Contains(warnStderr.String(), "token-bearing wakeups") {
+		t.Fatalf("stderr missing wakeup warning:\n%s", warnStderr.String())
+	}
+
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	logWakeupBaseURLWarning(cfg.BaseURL, fmt.Errorf("wakeup: invalid canonical base URL: invalid mcp endpoint"))
+	if strings.Contains(logged.String(), "supersecretpass") || strings.Contains(logged.String(), "user:") {
+		t.Fatalf("log warning leaked URL credentials:\n%s", logged.String())
+	}
+}
+
+func TestWakeupCanonicalBaseURLValidation(t *testing.T) {
+	for _, valid := range []string{"", "https://hub.example", "https://hub.example/", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+		if err := validateWakeupCanonicalBaseURL(valid); err != nil {
+			t.Errorf("validateWakeupCanonicalBaseURL(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"http://hub.example", "ftp://hub.example", "https://user:pass@hub.example"} {
+		if err := validateWakeupCanonicalBaseURL(invalid); err == nil {
+			t.Errorf("validateWakeupCanonicalBaseURL(%q) = nil, want error", invalid)
+		}
 	}
 }
 
@@ -1888,5 +1952,98 @@ func TestOfflineAdminCommandsIgnoreShortSessionSecret(t *testing.T) {
 	}
 	if _, err := a.VerifyAPIKey(context.Background(), scopedKey); err != nil {
 		t.Fatalf("verify scoped key: %v", err)
+	}
+}
+
+func TestServeProofSigningKeyFlagValidation(t *testing.T) {
+	t.Run("configured but empty path fails startup", func(t *testing.T) {
+		clearHubEnv(t)
+		t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "")
+		_ = os.Unsetenv("VULNFROG_PROOF_SIGNING_KEY_FILE")
+		dbPath := filepath.Join(t.TempDir(), "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--demo", "--db", dbPath, "--proof-signing-key="}, &out, &errOut)
+		if code == 0 {
+			t.Fatalf("serve accepted empty --proof-signing-key")
+		}
+		if !strings.Contains(errOut.String(), "proof_signing_key_file") {
+			t.Fatalf("stderr missing proof_signing_key_file error: %s", errOut.String())
+		}
+		if _, err := os.Stat(dbPath); err == nil {
+			t.Fatalf("failed startup created database")
+		}
+	})
+
+	t.Run("invalid key file fails startup", func(t *testing.T) {
+		clearHubEnv(t)
+		t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "")
+		_ = os.Unsetenv("VULNFROG_PROOF_SIGNING_KEY_FILE")
+		keyPath := filepath.Join(t.TempDir(), "bad-key.pem")
+		if err := os.WriteFile(keyPath, []byte("not a private key"), 0o600); err != nil {
+			t.Fatalf("write key: %v", err)
+		}
+		dbPath := filepath.Join(t.TempDir(), "hub.db")
+		var out, errOut bytes.Buffer
+		code := runServerServe([]string{"--demo", "--db", dbPath, "--proof-signing-key", keyPath}, &out, &errOut)
+		if code == 0 {
+			t.Fatalf("serve accepted invalid proof signing key")
+		}
+		if !strings.Contains(errOut.String(), "proof signing key") {
+			t.Fatalf("stderr missing proof signing key error: %s", errOut.String())
+		}
+	})
+}
+
+func TestServeRejectsNonLoopbackMetricsListenBeforeDatabase(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	var out, errOut bytes.Buffer
+	code := runServerServe([]string{"--demo", "--db", dbPath, "--metrics-listen", "0.0.0.0:9091"}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "127.0.0.1") {
+		t.Fatalf("stderr missing metrics loopback error:\n%s", errOut.String())
+	}
+	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("failed metrics startup created database (stat err %v)", err)
+	}
+}
+
+func TestMetricsListenerServesBuildInfoAndShutsDown(t *testing.T) {
+	if _, _, err := startMetricsServer("0.0.0.0:9091", metrics.NewRegistry()); err == nil {
+		t.Fatal("startMetricsServer accepted a non-loopback address")
+	}
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	_ = probe.Close()
+
+	srv, ln, err := startMetricsServer(addr, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("startMetricsServer: %v", err)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/metrics")
+	if err != nil {
+		shutdownMetricsServer(srv, ln)
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		shutdownMetricsServer(srv, ln)
+		t.Fatalf("GET /metrics status = %d", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "vulnfrog_build_info") {
+		shutdownMetricsServer(srv, ln)
+		t.Fatalf("GET /metrics missing vulnfrog_build_info:\n%s", body)
+	}
+	shutdownMetricsServer(srv, ln)
+	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatal("metrics listener still accepting after shutdown")
 	}
 }

@@ -250,6 +250,25 @@ func (s *SQLiteStore) MarkDeliveryDeadLetterFenced(ctx context.Context, itemID s
 	return tx.Commit()
 }
 
+func (s *SQLiteStore) CountPendingDeliveriesByKind(ctx context.Context) (map[string]int, error) {
+	rows, err := s.reader().QueryContext(ctx,
+		`SELECT kind, COUNT(*) FROM delivery_outbox WHERE status IN ('pending','leased') GROUP BY kind`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var kind string
+		var count int
+		if err := rows.Scan(&kind, &count); err != nil {
+			return nil, err
+		}
+		out[kind] = count
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error) {
 	if limit <= 0 {
 		limit = 100

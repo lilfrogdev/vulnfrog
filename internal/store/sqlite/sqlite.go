@@ -765,23 +765,10 @@ func (s *SQLiteStore) unchangedAgentTags(ctx context.Context, workspaceID, hostI
 	return current, nil
 }
 
-func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
+func syncAgentHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
 	if err := models.ValidateHostTags(tags); err != nil {
 		return nil, err
 	}
-	if current, err := s.unchangedAgentTags(ctx, workspaceID, hostID, tags); err != nil || current != nil {
-		return current, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
-		return nil, err
-	}
-
 	deleteSQL := `DELETE FROM host_tags WHERE workspace_id = ? AND host_id = ? AND source = ?`
 	deleteArgs := []any{workspaceID, hostID, models.TagSourceAgent}
 	keys := sortedTagKeys(tags)
@@ -831,7 +818,43 @@ func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID
 			total++
 		}
 	}
-	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
+	merged, err := loadHostTags(ctx, tx, workspaceID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) > models.MaxHostTags {
+		return nil, fmt.Errorf("host has %d tags, maximum is %d", len(merged), models.MaxHostTags)
+	}
+	if err := updateHostTagsJSONTx(ctx, tx, workspaceID, hostID, merged); err != nil {
+		return nil, err
+	}
+	return merged, nil
+}
+
+func (s *SQLiteStore) SyncAgentHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
+	if err := models.ValidateHostTags(tags); err != nil {
+		return nil, err
+	}
+	if current, err := s.unchangedAgentTags(ctx, workspaceID, hostID, tags); err != nil || current != nil {
+		return current, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
+		return nil, err
+	}
+	merged, err := syncAgentHostTagsTx(ctx, tx, workspaceID, hostID, tags, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return merged, nil
 }
 
 func (s *SQLiteStore) SetHostTags(ctx context.Context, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
@@ -1055,8 +1078,15 @@ func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string
 	}
 	defer tx.Rollback()
 
+	now := time.Now().UTC()
+	if err := detachHostCasesConn(ctx, tx, workspaceID, hostID, now); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
 	if err := notFoundIfEmpty(res, err); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM snapshot_evidence_meta WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_signals WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
@@ -1339,6 +1369,10 @@ func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 }
 
 func syncHostFindingsWithSignalsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, []store.SignalNotification, error) {
+	return syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing, true)
+}
+
+func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool, bumpCase bool) ([]models.Finding, []store.SignalNotification, error) {
 	now = now.UTC()
 	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
 		return nil, nil, err
@@ -1487,6 +1521,13 @@ func syncHostFindingsWithSignalsTx(ctx context.Context, tx *sql.Tx, workspaceID,
 				string(models.FindingStatusResolved), formatTime(now), workspaceID, hostID, fingerprint); err != nil {
 				return nil, nil, err
 			}
+		}
+	}
+	if bumpCase {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE hosts SET case_generation = case_generation + 1, case_pending = 1, verification_snapshot_id = '', verification_case_gen = 0 WHERE workspace_id = ? AND id = ?`,
+			workspaceID, hostID); err != nil {
+			return nil, nil, err
 		}
 	}
 	var notifications []store.SignalNotification
@@ -1656,7 +1697,15 @@ func (s *SQLiteStore) RefreshHostPosture(ctx context.Context, workspaceID, hostI
 		return err
 	}
 	counts := analyzer.CountOpenFindings(all)
-	score := analyzer.ComputePostureScore(all)
+	var latestSnapshotID string
+	if err := tx.QueryRowContext(ctx, `SELECT latest_snapshot_id FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&latestSnapshotID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, latestSnapshotID)
+	if err != nil {
+		return err
+	}
+	score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
 	res, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ?`,
 		score, encodeJSON(counts), workspaceID, hostID)
@@ -1702,9 +1751,17 @@ func (s *SQLiteStore) ResolveFinding(ctx context.Context, workspaceID, findingID
 			return nil, nil, err
 		}
 		counts := analyzer.CountOpenFindings(all)
-		score := analyzer.ComputePostureScore(all)
+		var latestSnapshotID string
+		if err := tx.QueryRowContext(ctx, `SELECT latest_snapshot_id FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, f.HostID).Scan(&latestSnapshotID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
+		}
+		postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, latestSnapshotID)
+		if err != nil {
+			return nil, nil, err
+		}
+		score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ?`,
+			`UPDATE hosts SET posture_score = ?, finding_counts_json = ?, case_generation = case_generation + 1, case_pending = 1, verification_snapshot_id = '', verification_case_gen = 0 WHERE workspace_id = ? AND id = ?`,
 			score, encodeJSON(counts), workspaceID, f.HostID); err != nil {
 			return nil, nil, err
 		}
@@ -1788,9 +1845,13 @@ func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID,
 			return 0, nil, err
 		}
 		counts := analyzer.CountOpenFindings(all)
-		score := analyzer.ComputePostureScore(all)
+		postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, current.LatestSnapshotID)
+		if err != nil {
+			return 0, nil, err
+		}
+		score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ? AND revision = ?`,
+			`UPDATE hosts SET posture_score = ?, finding_counts_json = ?, case_generation = case_generation + 1, case_pending = 1, verification_snapshot_id = '', verification_case_gen = 0 WHERE workspace_id = ? AND id = ? AND revision = ?`,
 			score, encodeJSON(counts), workspaceID, hostID, expectedRevision); err != nil {
 			return 0, nil, err
 		}
@@ -1832,7 +1893,22 @@ AND (sup.expires_at IS NULL OR sup.expires_at > ?))`
 		return err
 	}
 	if expired {
-		if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'open' WHERE `+stale, workspaceID, at); err != nil {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		hostIDs := map[string]struct{}{}
+		if err := queryFindingHostIDsTx(ctx, tx, hostIDs, `SELECT DISTINCT host_id FROM findings WHERE `+stale, workspaceID, at); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET status = 'open' WHERE `+stale, workspaceID, at); err != nil {
+			return err
+		}
+		if err := invalidateHostCaseVerificationTx(ctx, tx, workspaceID, hostIDs); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -1841,6 +1917,35 @@ AND (sup.expires_at IS NULL OR sup.expires_at > ?))`
 		s.suppressionNextExp[workspaceID] = parseTime(nextStr.String)
 	}
 	s.suppressionMu.Unlock()
+	return nil
+}
+
+func queryFindingHostIDsTx(ctx context.Context, tx *sql.Tx, dest map[string]struct{}, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hostID string
+		if err := rows.Scan(&hostID); err != nil {
+			return err
+		}
+		if hostID != "" {
+			dest[hostID] = struct{}{}
+		}
+	}
+	return rows.Err()
+}
+
+func invalidateHostCaseVerificationTx(ctx context.Context, tx *sql.Tx, workspaceID string, hostIDs map[string]struct{}) error {
+	for hostID := range hostIDs {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE hosts SET case_generation = case_generation + 1, case_pending = 1, verification_snapshot_id = '', verification_case_gen = 0
+			 WHERE workspace_id = ? AND id = ?`, workspaceID, hostID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1883,6 +1988,32 @@ func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppress
 	}
 	defer tx.Rollback()
 
+	hostIDs := map[string]struct{}{}
+	var existingHostID string
+	err = tx.QueryRowContext(ctx, `SELECT host_id FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, sup.WorkspaceID, sup.Fingerprint).Scan(&existingHostID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if existingHostID != "" {
+		hostIDs[existingHostID] = struct{}{}
+	}
+	if err := queryFindingHostIDsTx(ctx, tx, hostIDs,
+		`SELECT DISTINCT host_id FROM findings WHERE workspace_id = ? AND fingerprint = ? AND status = 'suppressed'`,
+		sup.WorkspaceID, sup.Fingerprint); err != nil {
+		return err
+	}
+	if sup.ExpiresAt == nil || sup.ExpiresAt.After(now) {
+		query := `SELECT DISTINCT host_id FROM findings WHERE workspace_id = ? AND fingerprint = ? AND status <> 'resolved'`
+		args := []any{sup.WorkspaceID, sup.Fingerprint}
+		if sup.HostID != "" {
+			query += ` AND host_id = ?`
+			args = append(args, sup.HostID)
+		}
+		if err := queryFindingHostIDsTx(ctx, tx, hostIDs, query, args...); err != nil {
+			return err
+		}
+	}
+
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id, fingerprint) DO UPDATE SET
@@ -1911,6 +2042,9 @@ func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppress
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return err
 		}
+	}
+	if err := invalidateHostCaseVerificationTx(ctx, tx, sup.WorkspaceID, hostIDs); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1943,12 +2077,21 @@ func (s *SQLiteStore) DeleteSuppressionByFingerprint(ctx context.Context, worksp
 	}
 	defer tx.Rollback()
 
+	hostIDs := map[string]struct{}{}
+	if err := queryFindingHostIDsTx(ctx, tx, hostIDs,
+		`SELECT DISTINCT host_id FROM findings WHERE workspace_id = ? AND fingerprint = ? AND status = 'suppressed'`,
+		workspaceID, fingerprint); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, workspaceID, fingerprint); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE findings SET status = ?, resolved_at = NULL WHERE workspace_id = ? AND fingerprint = ? AND status = ?`,
 		string(models.FindingStatusOpen), workspaceID, fingerprint, string(models.FindingStatusSuppressed)); err != nil {
+		return err
+	}
+	if err := invalidateHostCaseVerificationTx(ctx, tx, workspaceID, hostIDs); err != nil {
 		return err
 	}
 	return tx.Commit()

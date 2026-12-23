@@ -428,9 +428,9 @@ type countingWakeupMinter struct {
 	minted atomic.Int32
 }
 
-func (m *countingWakeupMinter) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
+func (m *countingWakeupMinter) MintCaseWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, caseID string, expectedCaseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
 	m.calls.Add(1)
-	token, expiresAt, err := m.inner.MintWakeupMCPToken(ctx, workspaceID, wakeup, ttl)
+	token, expiresAt, err := m.inner.MintCaseWakeupMCPToken(ctx, workspaceID, wakeup, caseID, expectedCaseVersion, triggerFindingID, triggerEvent, resource, ttl)
 	if err == nil && token != "" {
 		m.minted.Add(1)
 	}
@@ -503,12 +503,47 @@ func apiWakeupTestFinding(ws string) models.Finding {
 	}
 }
 
+type capturedWakeupHTTP struct {
+	headers http.Header
+	body    []byte
+}
+
+func seedWakeupHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteStore, server *Server, ws string) (models.Host, models.Finding) {
+	t.Helper()
+	host := apiWakeupTestHost(ws)
+	host.Status = models.HostStatusOnline
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	savedHost, err := st.GetHost(ctx, ws, host.ID)
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	finding := apiWakeupTestFinding(ws)
+	now := time.Now().UTC()
+	finding.FirstSeenAt = now
+	finding.LastSeenAt = now
+	persisted, _, err := st.CommitHostAnalysisWithOrigin(ctx, ws, host.ID, savedHost.Revision, models.OriginPolicy, "", []models.Finding{finding}, nil, now)
+	if err != nil {
+		t.Fatalf("CommitHostAnalysisWithOrigin: %v", err)
+	}
+	if len(persisted) != 1 {
+		t.Fatalf("persisted findings = %d, want 1", len(persisted))
+	}
+	if server.CasesReconciler() != nil {
+		if _, err := server.CasesReconciler().ReconcileHost(ctx, ws, host.ID, nil); err != nil {
+			t.Fatalf("ReconcileHost: %v", err)
+		}
+	}
+	return host, persisted[0]
+}
+
 func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
 	ctx := context.Background()
-	requests := make(chan []byte, 2)
+	requests := make(chan capturedWakeupHTTP, 2)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		requests <- body
+		requests <- capturedWakeupHTTP{headers: r.Header.Clone(), body: body}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -530,32 +565,32 @@ func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
 		DisableAnalysisWorkers: true,
 		DisableOutboxWorkers:   true,
 	})
-	server.dispatchWakeupsAsync(ws, apiWakeupTestHost(ws), []models.Finding{apiWakeupTestFinding(ws)}, "http://request-host.invalid")
+	host, finding := seedWakeupHostAndCase(t, ctx, st, server, ws)
+	server.dispatchWakeupsAsync(ws, host, []models.Finding{finding}, "http://request-host.invalid")
 	server.WaitBackground()
 
-	var body []byte
+	var req capturedWakeupHTTP
 	select {
-	case body = <-requests:
+	case req = <-requests:
 	default:
 		t.Fatal("expected a delivered wakeup request")
 	}
 	var payload struct {
 		MCP struct {
-			URL   string `json:"url"`
-			Token string `json:"token"`
+			Resource string `json:"resource"`
 		} `json:"mcp"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(req.body, &payload); err != nil {
 		t.Fatalf("decode wakeup payload: %v", err)
 	}
-	if payload.MCP.URL != "https://public.example.com/mcp" {
-		t.Fatalf("mcp.url = %q, want public url", payload.MCP.URL)
+	if payload.MCP.Resource != "https://public.example.com/mcp" {
+		t.Fatalf("mcp.resource = %q, want public url", payload.MCP.Resource)
 	}
-	if payload.MCP.Token == "" || minter.minted.Load() != 1 {
-		t.Fatalf("token = %q minted = %d, want one minted token", payload.MCP.Token, minter.minted.Load())
+	if tok := req.headers.Get("X-Vulnfrog-MCP-Token"); tok == "" || minter.minted.Load() != 1 {
+		t.Fatalf("token = %q minted = %d, want one minted token", tok, minter.minted.Load())
 	}
-	if strings.Contains(string(body), "base.example.com") || strings.Contains(string(body), "request-host.invalid") {
-		t.Fatalf("payload used non-public base url: %s", body)
+	if strings.Contains(string(req.body), "base.example.com") || strings.Contains(string(req.body), "request-host.invalid") {
+		t.Fatalf("payload used non-public base url: %s", req.body)
 	}
 }
 
@@ -586,7 +621,10 @@ func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 	if server.configuredBaseURL() != "" {
 		t.Fatalf("configuredBaseURL = %q, want empty", server.configuredBaseURL())
 	}
-	server.dispatchWakeupsAsync(ws, apiWakeupTestHost(ws), []models.Finding{apiWakeupTestFinding(ws)}, "http://request-host.invalid")
+	host, finding := seedWakeupHostAndCase(t, ctx, st, server, ws)
+	// Drain the case_opened outbox item created during case reconciliation before asserting dispatch outbox is empty.
+	_, _ = st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Hour), time.Minute, 10)
+	server.dispatchWakeupsAsync(ws, host, []models.Finding{finding}, "http://request-host.invalid")
 	server.WaitBackground()
 
 	select {
@@ -601,8 +639,8 @@ func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListWakeupEvents: %v", err)
 	}
-	if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "trusted server base URL is required") {
-		t.Fatalf("wakeup events = %+v, want one failed event with trusted base URL error", events)
+	if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "canonical base URL") {
+		t.Fatalf("wakeup events = %+v, want one failed event with canonical base URL error", events)
 	}
 	outbox, err := st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Hour), time.Minute, 10)
 	if err != nil {
@@ -694,10 +732,10 @@ func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
 
 func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	ctx := context.Background()
-	requests := make(chan []byte, 4)
+	requests := make(chan capturedWakeupHTTP, 4)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		requests <- body
+		requests <- capturedWakeupHTTP{headers: r.Header.Clone(), body: body}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -731,26 +769,54 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	ingestReq.Host = "request-host.invalid"
 	ingestReq.RemoteAddr = "203.0.113.9:5000"
 	host := apiWakeupTestHost(ws)
-	server.afterFindingsPersisted(ctx, ws, &host, []models.Finding{apiWakeupTestFinding(ws)}, nil, ingestReq, false)
+	host.Status = models.HostStatusOnline
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	savedHost, err := st.GetHost(ctx, ws, host.ID)
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	finding := apiWakeupTestFinding(ws)
+	now := time.Now().UTC()
+	finding.FirstSeenAt = now
+	finding.LastSeenAt = now
+	persisted, _, err := st.CommitHostAnalysisWithOrigin(ctx, ws, host.ID, savedHost.Revision, models.OriginPolicy, "", []models.Finding{finding}, nil, now)
+	if err != nil {
+		t.Fatalf("CommitHostAnalysisWithOrigin: %v", err)
+	}
+	server.afterFindingsPersisted(ctx, ws, &host, persisted, nil, ingestReq, false)
 	server.WaitBackground()
-	decodeMCP := func(body []byte) (string, string) {
+	for range 3 {
+		if server.ProcessDeliveryOutboxOnce(ctx) == 0 {
+			break
+		}
+	}
+	// Enqueued case_wakeup has NextAttemptAt = now + 5s; deliver it directly to exercise outbox delivery.
+	pending, err := st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Minute), time.Minute, 10)
+	if err != nil {
+		t.Fatalf("ClaimPendingDeliveries: %v", err)
+	}
+	for _, item := range pending {
+		server.processDelivery(ctx, item)
+	}
+	decodeMCP := func(req capturedWakeupHTTP) (string, string) {
 		t.Helper()
 		var payload struct {
 			MCP struct {
-				URL   string `json:"url"`
-				Token string `json:"token"`
+				Resource string `json:"resource"`
 			} `json:"mcp"`
 		}
-		if err := json.Unmarshal(body, &payload); err != nil {
-			t.Fatalf("decode wakeup payload: %v: %s", err, body)
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode wakeup payload: %v: %s", err, req.body)
 		}
-		return payload.MCP.URL, payload.MCP.Token
+		return payload.MCP.Resource, req.headers.Get("X-Vulnfrog-MCP-Token")
 	}
 	select {
-	case body := <-requests:
-		url, token := decodeMCP(body)
-		if url != "" || token != "" || strings.Contains(string(body), "request-host.invalid") {
-			t.Fatalf("async mcp = url %q token %q (body=%s), want empty url and no request-derived host", url, token, body)
+	case req := <-requests:
+		resource, token := decodeMCP(req)
+		if resource != "" || token != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("async mcp = resource %q token %q (body=%s), want empty resource and no request-derived host", resource, token, req.body)
 		}
 	default:
 		t.Fatal("expected an async tokenless wakeup request")
@@ -770,10 +836,10 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 		t.Fatalf("wakeup test status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 	select {
-	case body := <-requests:
-		url, token := decodeMCP(body)
-		if url != "" || token != "" || strings.Contains(string(body), "request-host.invalid") {
-			t.Fatalf("test wakeup mcp = url %q token %q (body=%s), want empty url and no request-derived host", url, token, body)
+	case gotReq := <-requests:
+		resource, token := decodeMCP(gotReq)
+		if resource != "" || token != "" || strings.Contains(string(gotReq.body), "request-host.invalid") {
+			t.Fatalf("test wakeup mcp = resource %q token %q (body=%s), want empty resource and no request-derived host", resource, token, gotReq.body)
 		}
 	default:
 		t.Fatal("expected a test tokenless wakeup request")

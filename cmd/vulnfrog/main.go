@@ -334,6 +334,12 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdUnsuppress(cmdArgs, g)
 	case "resolve":
 		return a.cmdResolve(cmdArgs, g)
+	case "cases":
+		return a.cmdCases(cmdArgs, g)
+	case "maintenance":
+		return a.cmdMaintenance(cmdArgs, g)
+	case "scan-gate":
+		return a.cmdScanGate(cmdArgs, g)
 	case "triage":
 		return a.cmdTriage(cmdArgs, g)
 	case "inventory":
@@ -448,12 +454,15 @@ Commands:
     suppress      Suppress a finding
     unsuppress    Remove a suppression
     resolve       Resolve an event-driven finding (logs or runtime)
+    cases         List, inspect, acknowledge, and resolve remediation cases
+    maintenance   Manage maintenance windows
+    scan-gate     Evaluate Trivy SARIF or CycloneDX SBOM against policy
     triage        Triage a CVE, package, image, service, or port
 
   Inventory and compliance
     inventory     Query packages, containers, or services
     compliance    Show compliance summary or export POA&M/OSCAL
-    crypto        Show post-quantum and TLS/SSH crypto posture
+    crypto        Show post-quantum and TLS/SSH crypto posture or export CBOM
     policy        Show or update workspace policy
     advisories    Refresh advisory intel (KEV/EPSS)
 

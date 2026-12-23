@@ -151,6 +151,8 @@ var oauthPermissionGroupSpecs = []oauthPermissionGroupSpec{
 			{Value: models.PermAlertsWrite, Label: "Manage alert channels & wakeups"},
 			{Value: models.PermComplianceExport, Label: "Export compliance reports (POA&M / OSCAL)"},
 			{Value: models.PermCompliancePolicy, Label: "Update workspace policy & allowlists"},
+			{Value: models.PermCasesLinkChange, Label: "Link remediation changes to cases"},
+			{Value: models.PermScansEvaluate, Label: "Trigger on-demand scans & evaluations"},
 		},
 	},
 	{

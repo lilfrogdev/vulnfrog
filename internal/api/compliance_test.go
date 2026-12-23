@@ -315,6 +315,247 @@ func TestComplianceOSCALEndpoint(t *testing.T) {
 	}
 }
 
+func oscalObservationCount(t *testing.T, body []byte) int {
+	t.Helper()
+	var doc struct {
+		AssessmentResults struct {
+			Results []struct {
+				Observations []json.RawMessage `json:"observations"`
+			} `json:"results"`
+		} `json:"assessment-results"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("decode oscal: %v", err)
+	}
+	count := 0
+	for _, result := range doc.AssessmentResults.Results {
+		count += len(result.Observations)
+	}
+	return count
+}
+
+func TestComplianceExportPermissionBoundaries(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	_, agentToken := env.enrollHost()
+	ingestComplianceSnapshot(t, env, agentToken, testCompliancePosture())
+
+	var listing struct {
+		Findings []models.Finding `json:"findings"`
+	}
+	resp := env.request(http.MethodGet, "/api/v1/findings", nil, "", &listing)
+	requireStatus(t, resp, http.StatusOK)
+	var complianceFinding, visibleFinding models.Finding
+	for _, finding := range listing.Findings {
+		if finding.Status != models.FindingStatusOpen || finding.SLADays <= 0 {
+			continue
+		}
+		if finding.Category == models.CategoryCompliance && complianceFinding.ID == "" {
+			complianceFinding = finding
+			continue
+		}
+		switch finding.Category {
+		case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH,
+			models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS:
+			if visibleFinding.ID == "" {
+				visibleFinding = finding
+			}
+		}
+	}
+	if complianceFinding.ID == "" || visibleFinding.ID == "" {
+		t.Fatalf("missing fixture findings: compliance=%+v visible=%+v", complianceFinding, visibleFinding)
+	}
+
+	_, exportOnly := createTestAPIKey(t, env, "compliance-export-only", []string{models.PermComplianceExport})
+
+	csvHasCell := func(rows [][]string, want string) bool {
+		for _, row := range rows {
+			for _, cell := range row {
+				if strings.Contains(cell, want) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var jsonHasString func(v any, want string) bool
+	jsonHasString = func(v any, want string) bool {
+		switch x := v.(type) {
+		case string:
+			return strings.Contains(x, want)
+		case []any:
+			for _, item := range x {
+				if jsonHasString(item, want) {
+					return true
+				}
+			}
+		case map[string]any:
+			for _, item := range x {
+				if jsonHasString(item, want) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	oscalHasString := func(body []byte, want string) bool {
+		var parsed any
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("decode oscal: %v", err)
+		}
+		return jsonHasString(parsed, want)
+	}
+
+	resp, csvBody := env.rawRequest(http.MethodGet, "/api/v1/compliance/poam.csv", nil, exportOnly)
+	requireStatus(t, resp, http.StatusOK)
+	records, err := csv.NewReader(bytes.NewReader(csvBody)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse default POA&M: %v", err)
+	}
+	if len(records) <= 1 || !csvHasCell(records, visibleFinding.Title) {
+		t.Fatalf("default POA&M for compliance:export-only missing findings rows: %s", csvBody)
+	}
+
+	resp, oscalBody := env.rawRequest(http.MethodGet, "/api/v1/compliance/oscal.json", nil, exportOnly)
+	requireStatus(t, resp, http.StatusOK)
+	if count := oscalObservationCount(t, oscalBody); count == 0 {
+		t.Fatalf("default OSCAL for compliance:export-only missing findings: %s", oscalBody)
+	}
+	if !oscalHasString(oscalBody, visibleFinding.Title) {
+		t.Fatalf("default OSCAL for compliance:export-only missing visible finding %q", visibleFinding.Title)
+	}
+
+	for _, path := range []string{
+		"/api/v1/compliance/poam.csv?include_verified=true",
+		"/api/v1/compliance/oscal.json?include_verified=true",
+	} {
+		resp, body := env.rawRequest(http.MethodGet, path, nil, exportOnly)
+		requireStatus(t, resp, http.StatusForbidden)
+		if !bytes.Contains(body, []byte(models.PermFindingsRead)) {
+			t.Fatalf("%s forbidden response missing %s: %s", path, models.PermFindingsRead, body)
+		}
+	}
+
+	_, exportFindings := createTestAPIKey(t, env, "compliance-export-findings", []string{
+		models.PermComplianceExport, models.PermFindingsRead,
+	})
+	resp, csvBody = env.rawRequest(http.MethodGet, "/api/v1/compliance/poam.csv?include_verified=true", nil, exportFindings)
+	requireStatus(t, resp, http.StatusOK)
+	projectedRecords, err := csv.NewReader(bytes.NewReader(csvBody)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse projected POA&M: %v", err)
+	}
+	if !csvHasCell(projectedRecords, visibleFinding.Title) {
+		t.Fatalf("projected POA&M missing visible finding %q: %s", visibleFinding.Title, csvBody)
+	}
+	for _, forbidden := range []string{complianceFinding.ID, complianceFinding.Fingerprint, complianceFinding.Title} {
+		if csvHasCell(projectedRecords, forbidden) {
+			t.Fatalf("projected POA&M leaked hidden compliance finding %q: %s", forbidden, csvBody)
+		}
+	}
+
+	resp, oscalBody = env.rawRequest(http.MethodGet, "/api/v1/compliance/oscal.json?include_verified=true", nil, exportFindings)
+	requireStatus(t, resp, http.StatusOK)
+	if !oscalHasString(oscalBody, visibleFinding.Title) {
+		t.Fatalf("projected OSCAL missing visible finding %q: %s", visibleFinding.Title, oscalBody)
+	}
+	for _, forbidden := range []string{complianceFinding.ID, complianceFinding.Fingerprint, complianceFinding.Title} {
+		if oscalHasString(oscalBody, forbidden) {
+			t.Fatalf("projected OSCAL leaked hidden compliance finding %q: %s", forbidden, oscalBody)
+		}
+	}
+
+	_, exportCompliance := createTestAPIKey(t, env, "compliance-export-full", []string{
+		models.PermComplianceExport, models.PermFindingsRead, models.PermComplianceRead,
+	})
+	resp, csvBody = env.rawRequest(http.MethodGet, "/api/v1/compliance/poam.csv?include_verified=true", nil, exportCompliance)
+	requireStatus(t, resp, http.StatusOK)
+	fullRecords, err := csv.NewReader(bytes.NewReader(csvBody)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse compliance-authorized POA&M: %v", err)
+	}
+	if !csvHasCell(fullRecords, complianceFinding.Title) {
+		t.Fatalf("compliance-authorized POA&M missing compliance finding %q: %s", complianceFinding.Title, csvBody)
+	}
+	resp, oscalBody = env.rawRequest(http.MethodGet, "/api/v1/compliance/oscal.json?include_verified=true", nil, exportCompliance)
+	requireStatus(t, resp, http.StatusOK)
+	if !oscalHasString(oscalBody, complianceFinding.Title) {
+		t.Fatalf("compliance-authorized OSCAL missing compliance finding %q: %s", complianceFinding.Title, oscalBody)
+	}
+}
+
+func TestComplianceIncludeVerifiedClosureProjection(t *testing.T) {
+	env := newCasesTestEnv(t)
+	hostID, agentToken := env.enrollNamedHost("compliance-closure-host")
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	c := env.findPackageCase("", "openssl")
+	resp, _ = env.doJSON(http.MethodPost, "/api/v1/cases/"+c.ID+"/changes", caseDeployChangeBody(c.Version), "", map[string]string{"Idempotency-Key": "compliance-closure-deploy"})
+	requireStatus(t, resp, http.StatusOK)
+	var hb struct {
+		EvidenceEpoch string `json:"evidence_epoch"`
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
+	requireStatus(t, resp, http.StatusOK)
+	startedAt := time.Now().UTC()
+	time.Sleep(5 * time.Millisecond)
+	collectedAt := time.Now().UTC()
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	env.srv.WaitBackground()
+
+	proofs, err := env.store.ListCaseProofs(context.Background(), models.DefaultWorkspaceID, c.ID)
+	if err != nil || len(proofs) != 1 {
+		t.Fatalf("proofs = %+v, err=%v, want 1 closure proof", proofs, err)
+	}
+	payloadHash := "sha256:" + proofs[0].PayloadHashHex
+
+	now := time.Now().UTC()
+	hidden := models.Finding{
+		ID:          "fnd_closure_hidden_compliance",
+		WorkspaceID: models.DefaultWorkspaceID,
+		HostID:      hostID,
+		Hostname:    "compliance-closure-host",
+		Fingerprint: "fp-closure-hidden-compliance-0001",
+		RuleID:      analyzer.RuleComplianceFIPSDisabled,
+		Category:    models.CategoryCompliance,
+		Severity:    models.SeverityCritical,
+		Status:      models.FindingStatusOpen,
+		Title:       "Hidden closure compliance finding",
+		Description: "Restricted compliance export member",
+		Evidence:    map[string]any{"package": "openssl", "ecosystem": "Ubuntu", "manager": "apt"},
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}
+	if _, err := env.store.UpsertFindings(context.Background(), models.DefaultWorkspaceID, hostID, []models.Finding{hidden}, now); err != nil {
+		t.Fatalf("insert hidden compliance finding: %v", err)
+	}
+
+	_, projected := createTestAPIKey(t, env.testEnv, "closure-projected", []string{
+		models.PermComplianceExport, models.PermFindingsRead,
+	})
+	resp, raw := env.doJSON(http.MethodGet, "/api/v1/compliance/poam.csv?include_verified=true", nil, projected, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !bytes.Contains(raw, []byte(c.ID)) || !bytes.Contains(raw, []byte(payloadHash)) {
+		t.Fatalf("projected POA&M missing verified closure: %s", raw)
+	}
+	for _, forbidden := range []string{hidden.ID, hidden.Fingerprint, hidden.Title} {
+		if bytes.Contains(raw, []byte(forbidden)) {
+			t.Fatalf("projected POA&M leaked hidden compliance closure %q: %s", forbidden, raw)
+		}
+	}
+	resp, raw = env.doJSON(http.MethodGet, "/api/v1/compliance/oscal.json?include_verified=true", nil, projected, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !bytes.Contains(raw, []byte(c.ID)) || !bytes.Contains(raw, []byte(payloadHash)) {
+		t.Fatalf("projected OSCAL missing verified closure: %s", raw)
+	}
+	for _, forbidden := range []string{hidden.ID, hidden.Fingerprint, hidden.Title} {
+		if bytes.Contains(raw, []byte(forbidden)) {
+			t.Fatalf("projected OSCAL leaked hidden compliance closure %q: %s", forbidden, raw)
+		}
+	}
+}
+
 func TestPolicyComplianceBaselineValidationAndReconcile(t *testing.T) {
 	env := newTestEnv(t)
 	env.setupAdmin()

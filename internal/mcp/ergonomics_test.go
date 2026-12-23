@@ -1008,9 +1008,10 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 		byName[tool["name"].(string)] = tool
 	}
 	wantProps := map[string][]string{
-		"get_fleet_overview":     {"compact", "drift_limit"},
-		"get_host_detail":        {"compact", "include_snapshots"},
-		"get_compliance_summary": {"compact"},
+		"get_fleet_overview":     {"compact", "drift_limit", "detail"},
+		"get_host_detail":        {"compact", "include_snapshots", "detail"},
+		"get_compliance_summary": {"compact", "detail"},
+		"get_attack_paths":       {"compact", "detail"},
 	}
 	for name, props := range wantProps {
 		tool, ok := byName[name]
@@ -1023,6 +1024,204 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 			if _, ok := properties[prop]; !ok {
 				t.Errorf("%s inputSchema missing %q", name, prop)
 			}
+		}
+	}
+}
+
+func TestDetailModeAliasesAndConflictsAcrossTools(t *testing.T) {
+	s, st, a := newTestServer(t)
+	host, _ := seedHost(t, st)
+	graphHost := seedGraphHost(t, st, "hst_detail_graph", "detail-graph", map[string]string{"env": "prod"}, true)
+	seedGraphCVEFinding(t, st, graphHost.ID, "fnd_detail_graph", models.SeverityCritical, "CVE-2024-3094")
+	token := createKey(t, a, "detail-reader", auth.ScopeRead)
+
+	// get_host_detail
+	fullKeys := map[string]bool{"host": true, "latest_snapshot": true, "previous_snapshot": true, "findings": true, "attack_surface": true, "drift": true}
+	omitted, omittedText, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID})
+	if isErr {
+		t.Fatalf("get_host_detail omitted error: %s", omittedText)
+	}
+	for key := range fullKeys {
+		if _, ok := omitted[key]; !ok {
+			t.Fatalf("get_host_detail omitted missing %q: %+v", key, omitted)
+		}
+	}
+	if _, ok := omitted["compact"]; ok {
+		t.Fatalf("get_host_detail omitted unexpectedly compact: %+v", omitted)
+	}
+	summary, summaryText, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID, "detail": "summary"})
+	if isErr {
+		t.Fatalf("get_host_detail detail=summary error: %s", summaryText)
+	}
+	if summary["compact"] != true {
+		t.Fatalf("get_host_detail detail=summary compact = %v", summary["compact"])
+	}
+	if _, ok := summary["latest_snapshot"]; ok {
+		t.Fatalf("get_host_detail detail=summary kept latest_snapshot")
+	}
+	if _, ok := summary["latest_snapshot_summary"]; !ok {
+		t.Fatalf("get_host_detail detail=summary missing latest_snapshot_summary")
+	}
+	compactAlias, compactAliasText, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID, "compact": true})
+	if isErr || compactAlias["compact"] != true {
+		t.Fatalf("get_host_detail compact alias mismatch isErr=%v result=%+v text=%s", isErr, compactAlias, compactAliasText)
+	}
+	if _, ok := compactAlias["latest_snapshot"]; ok {
+		t.Fatalf("get_host_detail compact alias kept latest_snapshot")
+	}
+	detailFull, _, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID, "detail": "full"})
+	if isErr {
+		t.Fatalf("get_host_detail detail=full error")
+	}
+	for key := range fullKeys {
+		if _, ok := detailFull[key]; !ok {
+			t.Fatalf("get_host_detail detail=full missing %q", key)
+		}
+	}
+	if _, ok := detailFull["compact"]; ok {
+		t.Fatalf("get_host_detail detail=full unexpectedly compact: %+v", detailFull)
+	}
+	compactFalse, _, isErr := callTool(t, s, token, "get_host_detail", map[string]any{"host_id": host.ID, "compact": false})
+	if isErr {
+		t.Fatalf("get_host_detail compact=false error")
+	}
+	if _, ok := compactFalse["latest_snapshot"]; !ok {
+		t.Fatal("get_host_detail compact=false missing latest_snapshot")
+	}
+	if _, ok := compactFalse["compact"]; ok {
+		t.Fatalf("get_host_detail compact=false unexpectedly compact")
+	}
+
+	// get_fleet_overview
+	overviewFull, overviewFullText, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{})
+	if isErr {
+		t.Fatalf("get_fleet_overview omitted error: %s", overviewFullText)
+	}
+	if _, ok := overviewFull["compact"]; ok {
+		t.Fatalf("get_fleet_overview omitted unexpectedly compact")
+	}
+	overviewSummary, overviewSummaryText, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{"detail": "summary"})
+	if isErr || overviewSummary["compact"] != true {
+		t.Fatalf("get_fleet_overview detail=summary error=%v result=%+v text=%s", isErr, overviewSummary, overviewSummaryText)
+	}
+	if _, ok := overviewSummary["top_toxic_findings_total"]; ok {
+		t.Fatalf("get_fleet_overview detail=summary emitted misleading total")
+	}
+	overviewAlias, _, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{"compact": true})
+	if isErr || overviewAlias["compact"] != true {
+		t.Fatalf("get_fleet_overview compact alias mismatch isErr=%v result=%+v", isErr, overviewAlias)
+	}
+	overviewDetailFull, _, isErr := callTool(t, s, token, "get_fleet_overview", map[string]any{"detail": "full"})
+	if isErr {
+		t.Fatalf("get_fleet_overview detail=full error")
+	}
+	if _, ok := overviewDetailFull["compact"]; ok {
+		t.Fatalf("get_fleet_overview detail=full unexpectedly compact")
+	}
+	if _, ok := overviewDetailFull["hosts"]; !ok {
+		t.Fatalf("get_fleet_overview detail=full missing hosts")
+	}
+
+	// get_compliance_summary
+	compFull, compFullText, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{})
+	if isErr {
+		t.Fatalf("get_compliance_summary omitted error: %s", compFullText)
+	}
+	if _, ok := compFull["compact"]; ok {
+		t.Fatalf("get_compliance_summary omitted unexpectedly compact")
+	}
+	compSummary, compSummaryText, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{"detail": "summary"})
+	if isErr || compSummary["compact"] != true {
+		t.Fatalf("get_compliance_summary detail=summary error=%v result=%+v text=%s", isErr, compSummary, compSummaryText)
+	}
+	compAlias, _, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{"compact": true})
+	if isErr || compAlias["compact"] != true {
+		t.Fatalf("get_compliance_summary compact alias mismatch isErr=%v result=%+v", isErr, compAlias)
+	}
+	compDetailFull, _, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{"detail": "full"})
+	if isErr {
+		t.Fatalf("get_compliance_summary detail=full error")
+	}
+	if _, ok := compDetailFull["compact"]; ok {
+		t.Fatalf("get_compliance_summary detail=full unexpectedly compact")
+	}
+	if _, ok := compDetailFull["control_families"]; !ok {
+		t.Fatalf("get_compliance_summary detail=full missing control_families")
+	}
+
+	// get_attack_paths
+	pathsFull, pathsFullText, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{})
+	if isErr {
+		t.Fatalf("get_attack_paths omitted error: %s", pathsFullText)
+	}
+	if paths := asSlice(t, pathsFull["paths"]); len(paths) == 0 {
+		t.Fatal("get_attack_paths omitted returned no paths")
+	} else if _, ok := asMap(t, paths[0])["nodes"]; !ok {
+		t.Fatalf("get_attack_paths omitted path missing nodes: %+v", paths[0])
+	}
+	pathsSummary, pathsSummaryText, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{"detail": "summary"})
+	if isErr {
+		t.Fatalf("get_attack_paths detail=summary error: %s", pathsSummaryText)
+	}
+	if pathsSummary["detail"] != "summary" || pathsSummary["graph_epoch"] == "" {
+		t.Fatalf("get_attack_paths summary metadata = %+v", pathsSummary)
+	}
+	if len(pathsSummaryText)*2 >= len(pathsFullText) {
+		t.Fatalf("summary attack paths %d bytes not smaller than full %d bytes", len(pathsSummaryText), len(pathsFullText))
+	}
+	for _, raw := range asSlice(t, pathsSummary["paths"]) {
+		path := asMap(t, raw)
+		for _, hidden := range []string{"nodes", "edges"} {
+			if _, ok := path[hidden]; ok {
+				t.Errorf("summary attack path leaked %q", hidden)
+			}
+		}
+		if len(asSlice(t, path["remediation"])) > 3 {
+			t.Errorf("summary attack path remediation = %d, want <= 3", len(asSlice(t, path["remediation"])))
+		}
+	}
+	pathsAlias, pathsAliasText, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{"compact": true})
+	if isErr || pathsAlias["detail"] != "summary" || pathsAlias["graph_epoch"] != pathsSummary["graph_epoch"] {
+		t.Fatalf("get_attack_paths compact alias mismatch isErr=%v result=%+v text=%s", isErr, pathsAlias, pathsAliasText)
+	}
+	pathsSummaryAgain, _, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{"detail": "summary"})
+	if isErr || pathsSummaryAgain["graph_epoch"] != pathsSummary["graph_epoch"] {
+		t.Fatalf("get_attack_paths graph_epoch not deterministic: %v vs %v", pathsSummary["graph_epoch"], pathsSummaryAgain["graph_epoch"])
+	}
+	pathsDetailFull, _, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{"detail": "full"})
+	if isErr {
+		t.Fatalf("get_attack_paths detail=full error")
+	}
+	if paths := asSlice(t, pathsDetailFull["paths"]); len(paths) == 0 {
+		t.Fatal("get_attack_paths detail=full returned no paths")
+	} else if _, ok := asMap(t, paths[0])["nodes"]; !ok {
+		t.Fatalf("get_attack_paths detail=full path missing nodes")
+	}
+	if _, ok := pathsDetailFull["detail"]; ok {
+		t.Fatalf("get_attack_paths detail=full unexpectedly set detail: %+v", pathsDetailFull)
+	}
+
+	conflicts := []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"get_host_detail", map[string]any{"host_id": host.ID, "detail": "full", "compact": true}, "conflicting parameters: compact=true cannot be combined with detail=full"},
+		{"get_host_detail", map[string]any{"host_id": host.ID, "detail": "summary", "compact": false}, "conflicting parameters: compact=false cannot be combined with detail=summary"},
+		{"get_host_detail", map[string]any{"host_id": host.ID, "detail": "brief"}, "invalid detail: must be 'summary' or 'full'"},
+		{"get_fleet_overview", map[string]any{"detail": "full", "compact": true}, "conflicting parameters: compact=true cannot be combined with detail=full"},
+		{"get_fleet_overview", map[string]any{"detail": "summary", "compact": false}, "conflicting parameters: compact=false cannot be combined with detail=summary"},
+		{"get_fleet_overview", map[string]any{"detail": "brief"}, "invalid detail: must be 'summary' or 'full'"},
+		{"get_compliance_summary", map[string]any{"detail": "full", "compact": true}, "conflicting parameters: compact=true cannot be combined with detail=full"},
+		{"get_compliance_summary", map[string]any{"detail": "summary", "compact": false}, "conflicting parameters: compact=false cannot be combined with detail=summary"},
+		{"get_compliance_summary", map[string]any{"detail": "brief"}, "invalid detail: must be 'summary' or 'full'"},
+		{"get_attack_paths", map[string]any{"detail": "full", "compact": true}, "conflicting parameters: compact=true cannot be combined with detail=full"},
+		{"get_attack_paths", map[string]any{"detail": "summary", "compact": false}, "conflicting parameters: compact=false cannot be combined with detail=summary"},
+		{"get_attack_paths", map[string]any{"detail": "brief"}, "invalid detail: must be 'summary' or 'full'"},
+	}
+	for _, tc := range conflicts {
+		if _, text, isErr := callTool(t, s, token, tc.tool, tc.args); !isErr || !strings.Contains(text, tc.want) {
+			t.Errorf("%s %v error = %q isError = %v, want %q", tc.tool, tc.args, text, isErr, tc.want)
 		}
 	}
 }
