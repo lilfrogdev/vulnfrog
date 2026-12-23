@@ -6,13 +6,13 @@ evidence stops.
 
 ## Index
 
-- [Reachability](reachability.md) — three-valued reachability model, bounds of
+- [Reachability](reachability.md): three-valued reachability model, bounds of
   `loaded_libraries`, and why `not_observed` is not "safe".
-- [External scan ingestion](external-scan.md) — Trivy SARIF and CycloneDX
+- [External scan ingestion](external-scan.md): Trivy SARIF and CycloneDX
   evaluation, `scan-gate` exit codes, and the stateless boundary.
-- [CBOM](cbom.md) — CycloneDX 1.6 CBOM mapping and PQC readiness, separating
+- [CBOM](cbom.md): CycloneDX 1.6 CBOM mapping and PQC readiness, separating
   observed negotiation from configured capability.
-- [Egress proof and benchmarks](egress-and-benchmarks.md) — zero-telemetry
+- [Egress proof and benchmarks](egress-and-benchmarks.md): zero-telemetry
   enforcement scope, benchmark harness, and target budgets (not measured claims).
 
 ## Boundaries

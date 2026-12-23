@@ -11,9 +11,14 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+type cdxMetadata struct {
+	Component *cdxComponent `json:"component"`
+}
+
 type cdxBOM struct {
 	BOMFormat       string             `json:"bomFormat"`
 	SpecVersion     string             `json:"specVersion"`
+	Metadata        *cdxMetadata       `json:"metadata"`
 	Components      []cdxComponent     `json:"components"`
 	Vulnerabilities []cdxVulnerability `json:"vulnerabilities"`
 }
@@ -123,14 +128,17 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		return nil, fmt.Errorf("%w: vulnerabilities exceed %d", ErrLimitExceeded, MaxVulnerabilities)
 	}
 
-	var allComponents []cdxComponent
+	totalComponents := 0
+	var evalComponents []cdxComponent
+	var refOnlyComponents []cdxComponent
 	var flatten func(list []cdxComponent) error
 	flatten = func(list []cdxComponent) error {
 		for _, c := range list {
-			if len(allComponents) >= MaxComponents {
+			if totalComponents >= MaxComponents {
 				return fmt.Errorf("%w: components exceed %d", ErrLimitExceeded, MaxComponents)
 			}
-			allComponents = append(allComponents, c)
+			totalComponents++
+			evalComponents = append(evalComponents, c)
 			if len(c.Components) > 0 {
 				if err := flatten(c.Components); err != nil {
 					return err
@@ -139,19 +147,52 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		}
 		return nil
 	}
+	if bom.Metadata != nil && bom.Metadata.Component != nil {
+		root := *bom.Metadata.Component
+		if totalComponents >= MaxComponents {
+			return nil, fmt.Errorf("%w: components exceed %d", ErrLimitExceeded, MaxComponents)
+		}
+		totalComponents++
+		if isMetadataSubjectDescriptor(root, componentPkg(root)) {
+			refOnlyComponents = append(refOnlyComponents, root)
+		} else {
+			evalComponents = append(evalComponents, root)
+		}
+		if len(root.Components) > 0 {
+			if err := flatten(root.Components); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := flatten(bom.Components); err != nil {
 		return nil, err
 	}
 
-	out := &cdxParseResult{ComponentsAssessed: len(allComponents)}
-	compByRef := make(map[string]cdxComponentPkg, len(allComponents))
-	allPkgs := make([]cdxComponentPkg, 0, len(allComponents))
-	for _, c := range allComponents {
-		pkg := componentPkg(c)
-		allPkgs = append(allPkgs, pkg)
-		if c.BOMRef != "" {
-			compByRef[c.BOMRef] = pkg
+	out := &cdxParseResult{ComponentsAssessed: len(evalComponents)}
+	compByRef := make(map[string]cdxComponentPkg, totalComponents)
+	indexRef := func(c cdxComponent, pkg cdxComponentPkg) error {
+		ref := strings.TrimSpace(c.BOMRef)
+		if ref == "" {
+			return nil
 		}
+		if _, dup := compByRef[ref]; dup {
+			return fmt.Errorf("%w: duplicate CycloneDX bom-ref %q", ErrInvalidInput, sanitizeField(ref, 128))
+		}
+		compByRef[ref] = pkg
+		return nil
+	}
+	for _, c := range refOnlyComponents {
+		if err := indexRef(c, componentPkg(c)); err != nil {
+			return nil, err
+		}
+	}
+	allPkgs := make([]cdxComponentPkg, 0, len(evalComponents))
+	for _, c := range evalComponents {
+		pkg := componentPkg(c)
+		if err := indexRef(c, pkg); err != nil {
+			return nil, err
+		}
+		allPkgs = append(allPkgs, pkg)
 	}
 
 	if len(bom.Vulnerabilities) > 0 {
@@ -225,7 +266,7 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 		return out, nil
 	}
 
-	if len(allComponents) == 0 {
+	if len(allPkgs) == 0 {
 		out.Complete = false
 		out.Warnings = append(out.Warnings, "SBOM contains no components or supplied vulnerabilities")
 		return out, nil
@@ -405,6 +446,27 @@ func uncoveredEcosystems(bundle *analyzer.OfflineBundle, ecos map[string]struct{
 	}
 	sort.Strings(uncovered)
 	return uncovered
+}
+
+func isMetadataSubjectDescriptor(c cdxComponent, pkg cdxComponentPkg) bool {
+	switch strings.ToLower(strings.TrimSpace(c.Type)) {
+	case "container", "operating-system", "file", "platform", "device":
+	default:
+		return false
+	}
+	if supportedCDXEcosystem(pkg) {
+		return false
+	}
+	if pkg.Ecosystem != "" && pkg.Ecosystem != "oci" {
+		return false
+	}
+	if rawPURL := strings.TrimSpace(c.PURL); rawPURL != "" {
+		purl, err := ParsePURL(rawPURL)
+		if err != nil || purl.Ecosystem() != "oci" {
+			return false
+		}
+	}
+	return true
 }
 
 func supportedCDXEcosystem(pkg cdxComponentPkg) bool {

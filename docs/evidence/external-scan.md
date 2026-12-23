@@ -23,7 +23,7 @@ the server into a scanner or an outbound network client.
   are queried only against the signature-verified offline advisory bundle;
   unsigned bundles are rejected before querying. Release-qualified ecosystems
   (for example `Debian:11` vs `Debian:12`) are kept distinct for deduplication
-  and coverage, and coverage is verified for every assessed ecosystem — an
+  and coverage, and coverage is verified for every assessed ecosystem; an
   ecosystem without a matching advisory marks the result incomplete while still
   reporting findings from covered ecosystems.
 - Evaluation is **stateless**: the server never persists raw assessments,

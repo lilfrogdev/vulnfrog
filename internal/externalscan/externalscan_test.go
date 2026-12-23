@@ -1055,3 +1055,399 @@ func TestLiveCorrelationSaturationLiveMatched(t *testing.T) {
 		}
 	}
 }
+
+func TestCycloneDXMetadataComponentEvaluation(t *testing.T) {
+	bundle, err := analyzer.ParseOfflineBundle(mustJSON(t, map[string]any{
+		"generated_at": "2026-01-01T00:00:00Z",
+		"advisories": []models.TriageAdvisory{
+			{
+				ID:       "CVE-2026-9001",
+				Summary:  "primary app vuln",
+				Severity: models.SeverityCritical,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:      "example.com/myapp",
+					Ecosystem: "Go",
+					Versions:  []string{"v1.0.0"},
+					Fixed:     "v1.0.1",
+				}},
+			},
+			{
+				ID:       "CVE-2026-9002",
+				Summary:  "nested component vuln",
+				Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:      "example.com/submod",
+					Ecosystem: "Go",
+					Versions:  []string{"v0.4.0"},
+					Fixed:     "v0.4.1",
+				}},
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle: %v", err)
+	}
+
+	t.Run("inventory-only metadata component and nested component evaluated", func(t *testing.T) {
+		bom := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "app-root",
+					"type":    "application",
+					"name":    "myapp",
+					"version": "v1.0.0",
+					"purl":    "pkg:golang/example.com/myapp@v1.0.0",
+					"components": []map[string]any{{
+						"bom-ref": "app-nested",
+						"type":    "library",
+						"name":    "submod",
+						"version": "v0.4.0",
+						"purl":    "pkg:golang/example.com/submod@v0.4.0",
+					}},
+				},
+			},
+			"components": []map[string]any{{
+				"bom-ref": "dep-clean",
+				"type":    "library",
+				"name":    "cleanlib",
+				"version": "v2.0.0",
+				"purl":    "pkg:golang/example.com/cleanlib@v2.0.0",
+			}},
+		}
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Policy: Policy{FailOn: models.SeverityHigh},
+			Report: mustJSON(t, bom),
+		}, EvaluateOptions{
+			OfflineBundle:  bundle,
+			BundleVerified: true,
+			BundleDigest:   "sha256:deadbeef",
+			AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:deadbeef"},
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if !resp.Complete || resp.Decision != DecisionFail || resp.ComponentsAssessed != 3 {
+			t.Fatalf("resp=%+v", resp)
+		}
+		if len(resp.Violations) != 2 {
+			t.Fatalf("violations=%+v, want 2", resp.Violations)
+		}
+		got := map[string]string{}
+		for _, v := range resp.Violations {
+			got[v.ID] = v.PackageName
+		}
+		if got["CVE-2026-9001"] != "example.com/myapp" || got["CVE-2026-9002"] != "example.com/submod" {
+			t.Fatalf("got violations=%+v", got)
+		}
+	})
+
+	t.Run("uncovered ecosystem on metadata component marks incomplete", func(t *testing.T) {
+		bom := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "app-npm",
+					"type":    "application",
+					"name":    "web-ui",
+					"version": "1.0.0",
+					"purl":    "pkg:npm/web-ui@1.0.0",
+				},
+			},
+			"components": []map[string]any{{
+				"bom-ref": "dep-clean",
+				"type":    "library",
+				"name":    "cleanlib",
+				"version": "v2.0.0",
+				"purl":    "pkg:golang/example.com/cleanlib@v2.0.0",
+			}},
+		}
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Policy: Policy{FailOn: models.SeverityHigh},
+			Report: mustJSON(t, bom),
+		}, EvaluateOptions{
+			OfflineBundle:  bundle,
+			BundleVerified: true,
+			BundleDigest:   "sha256:deadbeef",
+			AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:deadbeef"},
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if resp.Complete || resp.Decision != DecisionFail || resp.ComponentsAssessed != 2 {
+			t.Fatalf("expected incomplete fail-closed with 2 assessed components, got resp=%+v", resp)
+		}
+		joinedWarnings := strings.Join(resp.Warnings, "\n")
+		if !strings.Contains(joinedWarnings, "advisory bundle lacks coverage for scanned ecosystem(s): npm") {
+			t.Fatalf("warnings=%v, want npm coverage warning", resp.Warnings)
+		}
+		if strings.Contains(joinedWarnings, "could not be evaluated") {
+			t.Fatalf("warnings=%v, unexpected skipped-component warning", resp.Warnings)
+		}
+	})
+
+	t.Run("container and OS metadata subject descriptors pass clean packages and preserve refs", func(t *testing.T) {
+		for _, meta := range []map[string]any{
+			{
+				"bom-ref": "subject-container-oci",
+				"type":    "container",
+				"name":    "ghcr.io/example/app:1.0",
+				"purl":    "pkg:oci/app@sha256:abcdef123456?repository_url=ghcr.io/example/app&tag=1.0",
+			},
+			{
+				"bom-ref": "subject-container-docker",
+				"type":    "container",
+				"name":    "docker.io/example/app:1.0",
+				"purl":    "pkg:docker/example/app@sha256:abcdef123456",
+			},
+			{
+				"bom-ref": "subject-os",
+				"type":    "operating-system",
+				"name":    "ubuntu",
+				"version": "24.04",
+			},
+		} {
+			bom := map[string]any{
+				"bomFormat":   "CycloneDX",
+				"specVersion": "1.6",
+				"metadata":    map[string]any{"component": meta},
+				"components": []map[string]any{{
+					"bom-ref": "dep-clean",
+					"type":    "library",
+					"name":    "cleanlib",
+					"version": "v2.0.0",
+					"purl":    "pkg:golang/example.com/cleanlib@v2.0.0",
+				}},
+			}
+			resp, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatCycloneDXJSON,
+				Policy: Policy{FailOn: models.SeverityHigh},
+				Report: mustJSON(t, bom),
+			}, EvaluateOptions{
+				OfflineBundle:  bundle,
+				BundleVerified: true,
+				BundleDigest:   "sha256:deadbeef",
+				AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:deadbeef"},
+			})
+			if err != nil {
+				t.Fatalf("Evaluate(%v): %v", meta["type"], err)
+			}
+			if !resp.Complete || resp.Decision != DecisionPass || resp.ComponentsAssessed != 1 || len(resp.Warnings) != 0 {
+				t.Fatalf("subject %v: resp=%+v", meta["type"], resp)
+			}
+		}
+
+		// Descriptor still traverses nested components and resolves affects refs.
+		nestedBOM := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "subject-container",
+					"type":    "container",
+					"name":    "ghcr.io/example/app:1.0",
+					"components": []map[string]any{{
+						"bom-ref": "nested-app",
+						"type":    "application",
+						"name":    "myapp",
+						"version": "v1.0.0",
+						"purl":    "pkg:golang/example.com/myapp@v1.0.0",
+					}},
+				},
+			},
+		}
+		nestedResp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Policy: Policy{FailOn: models.SeverityHigh},
+			Report: mustJSON(t, nestedBOM),
+		}, EvaluateOptions{
+			OfflineBundle:  bundle,
+			BundleVerified: true,
+			BundleDigest:   "sha256:deadbeef",
+			AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:deadbeef"},
+		})
+		if err != nil {
+			t.Fatalf("Evaluate nested under container descriptor: %v", err)
+		}
+		if !nestedResp.Complete || nestedResp.Decision != DecisionFail || nestedResp.ComponentsAssessed != 1 || len(nestedResp.Violations) != 1 || nestedResp.Violations[0].ID != "CVE-2026-9001" {
+			t.Fatalf("nested under descriptor resp=%+v", nestedResp)
+		}
+
+		refBOM := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "subject-os",
+					"type":    "operating-system",
+					"name":    "ubuntu",
+					"version": "24.04",
+				},
+			},
+			"vulnerabilities": []map[string]any{{
+				"id":      "CVE-2026-9999",
+				"ratings": []map[string]any{{"severity": "high"}},
+				"affects": []map[string]any{{"ref": "subject-os"}},
+			}},
+		}
+		refResp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Policy: Policy{FailOn: models.SeverityHigh},
+			Report: mustJSON(t, refBOM),
+		}, EvaluateOptions{})
+		if err != nil {
+			t.Fatalf("Evaluate descriptor ref: %v", err)
+		}
+		if !refResp.Complete || refResp.Decision != DecisionFail || len(refResp.Violations) != 1 || refResp.Violations[0].PackageName != "ubuntu" {
+			t.Fatalf("descriptor ref resp=%+v", refResp)
+		}
+	})
+
+	t.Run("duplicate bom-ref is rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			meta map[string]any
+			comp map[string]any
+		}{
+			{
+				name: "different packages",
+				meta: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "application",
+					"name":    "myapp",
+					"version": "v1.0.0",
+					"purl":    "pkg:golang/example.com/myapp@v1.0.0",
+				},
+				comp: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "library",
+					"name":    "otherlib",
+					"version": "v2.0.0",
+					"purl":    "pkg:golang/example.com/otherlib@v2.0.0",
+				},
+			},
+			{
+				name: "distinct CycloneDX groups without purl",
+				meta: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "library",
+					"group":   "org.example.alpha",
+					"name":    "core",
+					"version": "1.0.0",
+				},
+				comp: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "library",
+					"group":   "org.example.beta",
+					"name":    "core",
+					"version": "1.0.0",
+				},
+			},
+			{
+				name: "distinct Maven classifiers",
+				meta: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "library",
+					"name":    "guava",
+					"version": "33.0.0",
+					"purl":    "pkg:maven/com.google.guava/guava@33.0.0?classifier=jre",
+				},
+				comp: map[string]any{
+					"bom-ref": "shared-ref",
+					"type":    "library",
+					"name":    "guava",
+					"version": "33.0.0",
+					"purl":    "pkg:maven/com.google.guava/guava@33.0.0?classifier=android",
+				},
+			},
+		}
+		for _, tc := range cases {
+			bom := map[string]any{
+				"bomFormat":   "CycloneDX",
+				"specVersion": "1.6",
+				"metadata":    map[string]any{"component": tc.meta},
+				"components":  []map[string]any{tc.comp},
+				"vulnerabilities": []map[string]any{{
+					"id":      "CVE-2026-9001",
+					"ratings": []map[string]any{{"severity": "critical"}},
+					"affects": []map[string]any{{"ref": "shared-ref"}},
+				}},
+			}
+			_, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatCycloneDXJSON,
+				Policy: Policy{FailOn: models.SeverityHigh},
+				Report: mustJSON(t, bom),
+			}, EvaluateOptions{})
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("%s: error = %v, want ErrInvalidInput", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("vulnerability affects ref resolves metadata component", func(t *testing.T) {
+		bom := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "app-root",
+					"type":    "application",
+					"name":    "myapp",
+					"version": "v1.0.0",
+					"purl":    "pkg:golang/example.com/myapp@v1.0.0",
+				},
+			},
+			"vulnerabilities": []map[string]any{{
+				"id":      "CVE-2026-9001",
+				"ratings": []map[string]any{{"severity": "critical"}},
+				"affects": []map[string]any{{"ref": "app-root"}},
+			}},
+		}
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Policy: Policy{FailOn: models.SeverityHigh},
+			Report: mustJSON(t, bom),
+		}, EvaluateOptions{})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if !resp.Complete || resp.Decision != DecisionFail || len(resp.Violations) != 1 {
+			t.Fatalf("resp=%+v", resp)
+		}
+		v := resp.Violations[0]
+		if v.PackageName != "example.com/myapp" || v.Version != "v1.0.0" || v.Ecosystem != "golang" {
+			t.Fatalf("unresolved metadata ref: %+v", v)
+		}
+	})
+
+	t.Run("metadata component counts toward MaxComponents cap", func(t *testing.T) {
+		comps := make([]map[string]any, MaxComponents)
+		for i := range comps {
+			comps[i] = map[string]any{"type": "library", "name": fmt.Sprintf("p%d", i), "version": "1.0.0"}
+		}
+		bom := map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.6",
+			"metadata": map[string]any{
+				"component": map[string]any{
+					"bom-ref": "app-root",
+					"type":    "application",
+					"name":    "myapp",
+					"version": "v1.0.0",
+				},
+			},
+			"components": comps,
+		}
+		_, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON,
+			Report: mustJSON(t, bom),
+		}, EvaluateOptions{})
+		if !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("error = %v, want ErrLimitExceeded", err)
+		}
+	})
+}

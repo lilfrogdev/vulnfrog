@@ -8,8 +8,8 @@ Linux by tracing `connect`, `sendto`, and `sendmsg` with
 `AF_UNIX` and `AF_NETLINK` (passive netlink enumeration is not egress) and
 inspects every `AF_INET`/`AF_INET6` destination IP and port. Only the
 explicitly designated loopback server endpoint (`127.0.0.1:<port>` or
-`[::1]:<port>`) is allowed; any other inet destination — external IP, DNS port
-53, or an arbitrary loopback port — is flagged even when the kernel returns
+`[::1]:<port>`) is allowed; any other inet destination (external IP, DNS port
+53, or an arbitrary loopback port) is flagged even when the kernel returns
 `ENETUNREACH` or `ECONNREFUSED`.
 
 When `unshare -rn` and `ip` are available, scenarios run inside a route-less

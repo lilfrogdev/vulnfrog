@@ -13,38 +13,38 @@ measurement from a compatible runner.
 
 ## Layout
 
-- `fixtures/profiles.json` — deterministic profiles for 10/100/1000 hosts and
+- `fixtures/profiles.json`: deterministic profiles for 10/100/1000 hosts and
   100/1000/10000 scan components with fixed seeds.
-- `fixtures/generate.go` — standalone `//go:build ignore` stdlib generator for
+- `fixtures/generate.go`: standalone `//go:build ignore` stdlib generator for
   synthetic hosts, snapshots, packages, certificates, and SBOM components. No
   real credentials or keys are generated.
-- `agent.sh` — builds `vulnfrog-agent`, measures repeated `scan --json` samples
+- `agent.sh`: builds `vulnfrog-agent`, measures repeated `scan --json` samples
   and collector microbenchmarks (`ParseDpkgStatus`, `ParseDeletedSharedLibs`,
   `CollectLoadedLibraries`, which skips explicitly where unsupported) with per-sample p50/p95/p99, peak RSS, and
   one-core CPU utilization recorded against the actual measured dimensions
   (`hosts: 1`, `samples: N`).
-- `server.sh` — builds `vulnfrog`, verifies airgap `/api/v1/ready` HTTP 200,
+- `server.sh`: builds `vulnfrog`, verifies airgap `/api/v1/ready` HTTP 200,
   measures idle RSS before load, separate peak RSS (`VmHWM` / `rusage`),
   one-core CPU utilization, repeated `/api/v1/ready` latency, and analyzer
   microbenchmarks (`BenchmarkAnalyze` with 500 packages,
   `BenchmarkBuildAttackPaths10` with 10 hosts,
   `BenchmarkBuildAttackPaths100` with 100 hosts).
-- `run.sh` — orchestrates both scripts and optional baseline comparison; in
+- `run.sh`: orchestrates both scripts and optional baseline comparison; in
   default `all` mode both agent and server results are compared (pass
   `--baseline` twice or a directory containing both result files).
-- `compare.py` — stdlib-only comparer; validates environment, seed, fixture
+- `compare.py`: stdlib-only comparer; validates environment, seed, fixture
   profile, and dimensions, requires every baseline benchmark in the candidate,
   and fails on >10% latency, allocation, bytes, or process RSS regressions,
   including a candidate that omits a baseline RSS measurement
   (`missing required RSS measurement`; override threshold with `--threshold`).
-- `schema/result.schema.json` — JSON Schema (draft 2020-12) for result records.
-- `egress-proof.sh` — Linux `strace`-based zero-telemetry egress proof with
+- `schema/result.schema.json`: JSON Schema (draft 2020-12) for result records.
+- `egress-proof.sh`: Linux `strace`-based zero-telemetry egress proof with
   optional route-less network namespace isolation.
-- `cbomfixture/` and `validate-cbom-1.6.py` — deterministic CycloneDX 1.6 CBOM
+- `cbomfixture/` and `validate-cbom-1.6.py`: deterministic CycloneDX 1.6 CBOM
   fixture generator and validator with reference-integrity/zero-private-key
   checks plus optional `--schema-dir` validation against the official
   checksum-pinned CycloneDX 1.6 JSON Schema via Python `jsonschema`.
-- `baselines/linux-amd64.json` — schema-valid target template (unmeasured).
+- `baselines/linux-amd64.json`: schema-valid target template (unmeasured).
 
 ## Reproduce benchmarks
 
