@@ -1,0 +1,328 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/externalscan"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+type offlineBundleGetter interface {
+	OfflineBundle() *analyzer.OfflineBundle
+}
+
+var offlineBundleLookup = func(s *Server) *analyzer.OfflineBundle {
+	if s == nil || s.triage == nil {
+		return nil
+	}
+	if getter, ok := any(s.triage).(offlineBundleGetter); ok {
+		return getter.OfflineBundle()
+	}
+	return nil
+}
+
+var errScanResponseTooLarge = errors.New("evaluation response exceeds size limit")
+
+type boundedResponseBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedResponseBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		return 0, errScanResponseTooLarge
+	}
+	return b.buf.Write(p)
+}
+
+// encodeEvaluateResponse streams JSON into a bounded buffer without materializing an unbounded encoder state.
+func encodeEvaluateResponse(resp *externalscan.EvaluateResponse, limit int) (*boundedResponseBuffer, error) {
+	buf := &boundedResponseBuffer{limit: limit}
+	write := func(p []byte) error {
+		_, err := buf.Write(p)
+		return err
+	}
+	if err := write([]byte("{")); err != nil {
+		return nil, err
+	}
+	first := true
+	field := func(name string) error {
+		if !first {
+			if err := write([]byte(",")); err != nil {
+				return err
+			}
+		}
+		first = false
+		return write([]byte(`"` + name + `":`))
+	}
+	writeRaw := func(name string, raw []byte) error {
+		if err := field(name); err != nil {
+			return err
+		}
+		return write(raw)
+	}
+	writeStringField := func(name, value string) error {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		return writeRaw(name, raw)
+	}
+	if err := writeRaw("schema_version", strconv.AppendInt(nil, int64(resp.SchemaVersion), 10)); err != nil {
+		return nil, err
+	}
+	if err := writeStringField("decision", resp.Decision); err != nil {
+		return nil, err
+	}
+	if err := writeRaw("complete", strconv.AppendBool(nil, resp.Complete)); err != nil {
+		return nil, err
+	}
+	summary, err := json.Marshal(resp.Summary)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeRaw("summary", summary); err != nil {
+		return nil, err
+	}
+	if err := writeRaw("components_assessed", strconv.AppendInt(nil, int64(resp.ComponentsAssessed), 10)); err != nil {
+		return nil, err
+	}
+	writeElems := func(name string, count int, marshal func(int) ([]byte, error)) error {
+		if err := field(name); err != nil {
+			return err
+		}
+		if err := write([]byte("[")); err != nil {
+			return err
+		}
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				if err := write([]byte(",")); err != nil {
+					return err
+				}
+			}
+			raw, err := marshal(i)
+			if err != nil {
+				return err
+			}
+			if err := write(raw); err != nil {
+				return err
+			}
+		}
+		return write([]byte("]"))
+	}
+	if err := writeElems("matches", len(resp.Matches), func(i int) ([]byte, error) { return json.Marshal(resp.Matches[i]) }); err != nil {
+		return nil, err
+	}
+	if err := writeElems("violations", len(resp.Violations), func(i int) ([]byte, error) { return json.Marshal(resp.Violations[i]) }); err != nil {
+		return nil, err
+	}
+	if resp.AdvisorySource != nil {
+		raw, err := json.Marshal(resp.AdvisorySource)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeRaw("advisory_source", raw); err != nil {
+			return nil, err
+		}
+	}
+	if resp.Overlay != nil {
+		raw, err := json.Marshal(resp.Overlay)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeRaw("overlay", raw); err != nil {
+			return nil, err
+		}
+	}
+	if len(resp.Warnings) > 0 {
+		if err := writeElems("warnings", len(resp.Warnings), func(i int) ([]byte, error) { return json.Marshal(resp.Warnings[i]) }); err != nil {
+			return nil, err
+		}
+	}
+	if resp.ReportDigest != "" {
+		if err := writeStringField("report_digest", resp.ReportDigest); err != nil {
+			return nil, err
+		}
+	}
+	if err := write([]byte("}")); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), externalscan.DefaultEvalTimeout)
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = http.NewResponseController(w).SetReadDeadline(deadline)
+	}
+	r = r.WithContext(ctx)
+
+	if p == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	workspaceID := strings.TrimSpace(p.WorkspaceID)
+	if workspaceID == "" {
+		writeError(w, http.StatusForbidden, "workspace scope required")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	writeReadCtxError := func() bool {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeError(w, http.StatusGatewayTimeout, "evaluation deadline exceeded")
+			} else {
+				writeError(w, http.StatusRequestTimeout, "request canceled")
+			}
+			return true
+		}
+		return false
+	}
+	if writeReadCtxError() {
+		return
+	}
+	var raw json.RawMessage
+	if err := readMaybeGzipJSON(w, r, &raw, externalscan.MaxPayloadBytes, externalscan.MaxPayloadBytes); err != nil {
+		if writeReadCtxError() {
+			return
+		}
+		if errors.Is(err, ErrBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "scan report too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if writeReadCtxError() {
+		return
+	}
+	if err := externalscan.ValidateJSONBounds(raw, externalscan.MaxJSONDepth, externalscan.MaxStringBytes); err != nil {
+		writeError(w, externalscan.MapErrorStatus(err), err.Error())
+		return
+	}
+	var req externalscan.EvaluateRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	var liveInputs []externalscan.LiveHostInput
+	if req.CorrelateLive {
+		if !p.HasPermission(models.PermHostsRead) || !p.HasPermission(models.PermFindingsRead) {
+			writeError(w, http.StatusForbidden, "forbidden: correlate_live requires hosts:read and findings:read")
+			return
+		}
+		hosts, err := s.store.ListHosts(ctx, workspaceID)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				writeError(w, http.StatusGatewayTimeout, "evaluation deadline exceeded")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to list hosts")
+			return
+		}
+		snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				writeError(w, http.StatusGatewayTimeout, "evaluation deadline exceeded")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		projection := auth.HostDetailProjectionFor(p)
+		liveInputs = make([]externalscan.LiveHostInput, 0, len(hosts))
+		for _, host := range hosts {
+			var snap *models.Snapshot
+			if raw := snapshots[host.ID]; raw != nil {
+				snap = auth.ProjectSnapshot(raw, projection)
+			}
+			liveInputs = append(liveInputs, externalscan.LiveHostInput{Host: host, Snapshot: snap})
+		}
+	}
+
+	s.bundleMu.Lock()
+	bundleLoaded := s.bundleLoaded
+	bundleSHA := strings.TrimSpace(s.bundleSHA256)
+	requireSig := s.requireOfflineBundleSignature()
+	offlineBundle := offlineBundleLookup(s)
+	s.bundleMu.Unlock()
+
+	var isKEV func(string) bool
+	if offlineBundle != nil {
+		if bundleLoaded && requireSig {
+			bundle := offlineBundle
+			isKEV = func(cveID string) bool {
+				_, ok := bundle.LookupKEV(cveID)
+				return ok
+			}
+		} else {
+			bundleSHA = ""
+		}
+	} else {
+		bundleSHA = ""
+		isKEV = s.isKEV
+	}
+	opts := externalscan.EvaluateOptions{
+		Live:          liveInputs,
+		OfflineBundle: offlineBundle,
+		BundleDigest:  bundleSHA,
+		IsKEV:         isKEV,
+	}
+	if offlineBundle != nil {
+		kind := "offline_bundle"
+		if requireSig && bundleSHA != "" {
+			kind = "signed_bundle"
+		}
+		opts.BundleVerified = kind == "signed_bundle"
+		opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: kind, Digest: bundleSHA}
+	}
+
+	resp, err := externalscan.Evaluate(ctx, req, opts)
+	if err != nil {
+		status := externalscan.MapErrorStatus(err)
+		writeError(w, status, err.Error())
+		return
+	}
+	out, err := encodeEvaluateResponse(resp, externalscan.MaxResponseBytes)
+	if err != nil {
+		if errors.Is(err, errScanResponseTooLarge) {
+			writeError(w, http.StatusInternalServerError, "evaluation response exceeds size limit")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to encode evaluation response")
+		return
+	}
+
+	failOn := req.Policy.FailOn
+	if failOn == "" {
+		failOn = models.SeverityHigh
+	}
+	failOnUnknown := true
+	if req.Policy.FailOnUnknown != nil {
+		failOnUnknown = *req.Policy.FailOnUnknown
+	}
+	summaryMsg := fmt.Sprintf("decision=%s complete=%t critical=%d high=%d medium=%d low=%d unknown=%d violations=%d matches=%d fail_on=%s fail_on_kev=%t fail_on_unknown=%t correlate_live=%t report_digest=%s",
+		resp.Decision, resp.Complete, resp.Summary.Critical, resp.Summary.High, resp.Summary.Medium,
+		resp.Summary.Low, resp.Summary.Unknown, len(resp.Violations), len(resp.Matches),
+		failOn, req.Policy.FailOnKEV, failOnUnknown, req.CorrelateLive, resp.ReportDigest)
+	s.recordAudit(ctx, workspaceID, p, "scans.evaluate", "external_scan", resp.ReportDigest, resp.Decision, summaryMsg)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out.buf.Bytes())
+}

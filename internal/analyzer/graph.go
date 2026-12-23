@@ -58,7 +58,9 @@ type graphSignal struct {
 type graphBuilder struct {
 	rootPrivileged, defenseMissing bool
 	host                           models.Host
+	snapshot                       *models.Snapshot
 	facts                          models.SnapshotFacts
+	runtimeEvents                  []models.RuntimeEvent
 	open                           []models.Finding
 	signals                        []graphSignal
 	opts                           GraphOptions
@@ -67,6 +69,7 @@ type graphBuilder struct {
 	hostname                       string
 	exposed                        []models.ListeningSocket
 	idx                            *snapshotIndex
+	reachIdx                       *reachabilityIndex
 	findingIDs                     map[string]models.Finding
 }
 
@@ -78,14 +81,17 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		now = now.UTC()
 	}
 	b := &graphBuilder{
-		host:       input.Host,
-		opts:       opts,
-		now:        now,
-		hostID:     input.Host.ID,
-		findingIDs: make(map[string]models.Finding),
+		host:          input.Host,
+		snapshot:      input.Snapshot,
+		runtimeEvents: input.RuntimeEvents,
+		opts:          opts,
+		now:           now,
+		hostID:        input.Host.ID,
+		findingIDs:    make(map[string]models.Finding),
 	}
 	if input.Snapshot != nil {
 		b.facts = input.Snapshot.Facts
+		b.reachIdx = newReachabilityIndex(b.facts)
 		if b.hostID == "" {
 			b.hostID = input.Snapshot.HostID
 		}
@@ -219,11 +225,7 @@ func (b *graphBuilder) collectSignals(events []models.RuntimeEvent) []graphSigna
 }
 
 func graphEventRecent(timestamp, now time.Time) bool {
-	if timestamp.IsZero() {
-		return true
-	}
-	delta := now.Sub(timestamp)
-	return delta <= 24*time.Hour && -delta <= 24*time.Hour
+	return reachabilityEventRecent(timestamp, now)
 }
 
 func graphEvidenceString(evidence map[string]any, key string) string {
@@ -1020,6 +1022,59 @@ func (b *graphBuilder) cveNodeAdvisory(cve string, candidates []graphCVECandidat
 	return sev, kev, epss
 }
 
+type graphReachTarget struct {
+	pkg     string
+	version string
+	arch    string
+}
+
+func (b *graphBuilder) reachabilityTargets(candidates []graphCVECandidate, service string) []graphReachTarget {
+	seen := make(map[string]struct{})
+	out := make([]graphReachTarget, 0, len(candidates))
+	add := func(pkg, version, arch string) {
+		key := strings.ToLower(strings.TrimSpace(pkg)) + "|" + version + "|" + strings.ToLower(strings.TrimSpace(arch))
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, graphReachTarget{pkg: pkg, version: version, arch: arch})
+	}
+	for _, candidate := range candidates {
+		pkg := graphEvidenceString(candidate.finding.Evidence, "package")
+		if pkg == "" {
+			pkg = service
+		}
+		version := graphEvidenceString(candidate.finding.Evidence, "version")
+		arch := graphEvidenceString(candidate.finding.Evidence, "arch")
+		if arch == "" {
+			arch = graphEvidenceString(candidate.finding.Evidence, "architecture")
+		}
+		if version == "" {
+			continue
+		}
+		var installed []models.PackageInfo
+		if b.reachIdx != nil {
+			installed = b.reachIdx.packages[strings.ToLower(strings.TrimSpace(pkg))]
+		}
+		matched := false
+		for _, p := range installed {
+			if !strings.EqualFold(strings.TrimSpace(p.Version), strings.TrimSpace(version)) {
+				continue
+			}
+			matched = true
+			a := arch
+			if a == "" {
+				a = p.Arch
+			}
+			add(pkg, version, a)
+		}
+		if !matched {
+			add(pkg, version, arch)
+		}
+	}
+	return out
+}
+
 func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 	groups := make(map[string][]graphCVECandidate)
 	for _, finding := range b.open {
@@ -1103,6 +1158,37 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		sort.Strings(cves)
 
 		service := candidates[0].service
+		internetExposure := directSocket || b.hasGenericInternetExposure()
+		var reachabilityPorts []int
+		if directSocket {
+			reachabilityPorts = []int{entry.Port}
+		}
+		targets := b.reachabilityTargets(candidates, service)
+		decisions := make([]models.ReachabilityDecision, 0, len(targets))
+		for _, target := range targets {
+			decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+				Snapshot:       b.snapshot,
+				PackageName:    target.pkg,
+				PackageVersion: target.version,
+				Architecture:   target.arch,
+				Service:        service,
+				Ports:          reachabilityPorts,
+				RuntimeSignals: b.runtimeEvents,
+				Now:            b.now,
+				Index:          b.reachIdx,
+			}))
+		}
+		var reachability models.ReachabilityDecision
+		if len(decisions) > 0 {
+			reachability = aggregateReachabilityDecisions(decisions)
+		} else {
+			reachability = EvaluateReachability(ReachabilityRequest{
+				Snapshot: b.snapshot,
+				Service:  service,
+				Now:      b.now,
+				Index:    b.reachIdx,
+			})
+		}
 		parts := newGraphPathParts()
 		internetID := parts.addNode(graphInternetNode())
 		portID := parts.addNode(graphPortNode(entry))
@@ -1136,7 +1222,11 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		} else {
 			parts.addEdge(portID, hostID, models.GraphEdgeExposes)
 		}
-		packageID := parts.addNode(graphPackageNode(service))
+		packageNode := graphPackageNode(service)
+		if reachability.State != "" {
+			packageNode.Metadata["reachability"] = string(reachability.State)
+		}
+		packageID := parts.addNode(packageNode)
 		parts.addEdge(hostID, packageID, models.GraphEdgeDependsOn)
 		for _, cve := range cves {
 			cveSeverity, cveKEV, cveEPSS := b.cveNodeAdvisory(cve, candidates, severity)
@@ -1154,7 +1244,6 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			b.appendRuntimeSignals(parts, packageID, signals)
 		}
 
-		internetExposure := directSocket || b.hasGenericInternetExposure()
 		score := graphScore(graphScoreInput{
 			Severity:        severity,
 			InternetExposed: internetExposure,
@@ -1179,7 +1268,7 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		if epss >= 0.10 {
 			summary += fmt.Sprintf(" (EPSS %.2f)", epss)
 		}
-		paths = append(paths, b.finalizePath(
+		path := b.finalizePath(
 			models.AttackPathInternetCVE,
 			key,
 			title,
@@ -1188,7 +1277,9 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			pathSeverity,
 			score,
 			parts,
-		))
+		)
+		path.Reachability = &reachability
+		paths = append(paths, path)
 	}
 	return paths
 }
@@ -1758,7 +1849,7 @@ func BuildHostRiskExplanation(input GraphHostInput, opts GraphOptions) models.Ho
 	explanation := models.HostRiskExplanation{
 		HostID:         b.hostID,
 		Hostname:       b.hostname,
-		PostureScore:   ComputePostureScore(b.open),
+		PostureScore:   ComputePostureScoreForSnapshot(b.open, b.snapshot),
 		RiskLevel:      models.SeverityInfo,
 		AttackPaths:    paths,
 		Nodes:          []models.GraphNode{},

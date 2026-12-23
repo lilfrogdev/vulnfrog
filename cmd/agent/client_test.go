@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,6 +152,109 @@ func TestSubmitSnapshotAsyncAccepted(t *testing.T) {
 	}
 }
 
+func TestSubmitSnapshotBoundsOversizedEnvelopeHonestly(t *testing.T) {
+	big := strings.Repeat("payload-", 512)
+	cases := []struct {
+		name      string
+		reportKey string
+		build     func(*models.SnapshotFacts) int
+	}{
+		{
+			name:      "packages",
+			reportKey: "packages",
+			build: func(f *models.SnapshotFacts) int {
+				for range 1500 {
+					f.Packages = append(f.Packages, models.PackageInfo{Name: big, Version: big, Ecosystem: "deb", Manager: "dpkg"})
+				}
+				return len(f.Packages)
+			},
+		},
+		{
+			name:      "container packages",
+			reportKey: "container_packages",
+			build: func(f *models.SnapshotFacts) int {
+				for range 1500 {
+					f.ContainerPackages = append(f.ContainerPackages, models.ContainerPackageInfo{ContainerID: "c", Name: big, Version: big, Ecosystem: "deb", Manager: "dpkg"})
+				}
+				return len(f.ContainerPackages)
+			},
+		},
+		{
+			name:      "loaded libraries",
+			reportKey: "loaded_libraries",
+			build: func(f *models.SnapshotFacts) int {
+				for i := range 1500 {
+					f.LoadedLibraries = append(f.LoadedLibraries, models.LoadedLibrary{PID: i + 1, Device: "08:01", Inode: uint64(i + 1), Version: big, Provenance: "elf_build_id+dpkg_owner"})
+				}
+				return len(f.LoadedLibraries)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			type captured struct {
+				body []byte
+			}
+			ch := make(chan captured, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				}
+				ch <- captured{body: raw}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap-1", HostID: "host-1"})
+			}))
+			defer srv.Close()
+
+			facts := &models.SnapshotFacts{
+				Host: models.HostMetadata{Hostname: "web-01", OS: "linux"},
+				CollectorReports: map[string]models.CollectorReport{
+					tc.reportKey: {Status: models.CollectorStatusComplete, Authoritative: true},
+				},
+			}
+			originalLen := tc.build(facts)
+			client := NewClient(srv.URL, "secret-token", false)
+			if _, err := client.SubmitSnapshot(context.Background(), SnapshotRequest{CollectedAt: time.Now().UTC(), Facts: *facts}); err != nil {
+				t.Fatalf("SubmitSnapshot() error = %v", err)
+			}
+			sent := <-ch
+			zr, err := gzip.NewReader(bytes.NewReader(sent.body))
+			if err != nil {
+				t.Fatalf("gzip.NewReader: %v", err)
+			}
+			raw, err := io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				t.Fatalf("read gzip body: %v", err)
+			}
+			if len(raw) > maxSnapshotUncompressedBytes {
+				t.Fatalf("uncompressed envelope = %d bytes, want <= %d", len(raw), maxSnapshotUncompressedBytes)
+			}
+			var decoded SnapshotRequest
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			rep, ok := decoded.Facts.CollectorReports[tc.reportKey]
+			if !ok || !rep.Truncated || rep.Authoritative || rep.Status != models.CollectorStatusPartial {
+				t.Fatalf("collector report = %+v, want truncated non-authoritative partial", rep)
+			}
+			var gotLen int
+			switch tc.reportKey {
+			case "packages":
+				gotLen = len(decoded.Facts.Packages)
+			case "container_packages":
+				gotLen = len(decoded.Facts.ContainerPackages)
+			case "loaded_libraries":
+				gotLen = len(decoded.Facts.LoadedLibraries)
+			}
+			if gotLen >= originalLen {
+				t.Fatalf("trimmed slice len = %d, want < %d", gotLen, originalLen)
+			}
+		})
+	}
+}
+
 func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 	orig := defaultRequestTimeout
 	defaultRequestTimeout = 20 * time.Millisecond
@@ -172,4 +276,18 @@ func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 	if !os.IsTimeout(err) {
 		t.Fatalf("Heartbeat() error = %v, want timeout", err)
 	}
+}
+
+func TestClientHeartbeatEvidenceEpoch(t *testing.T) {
+	want := HeartbeatResponse{OK: true, HostID: "node-1", Status: "online", EvidenceEpoch: "epoch-2026-12-22"}
+	srv, requests := captureServer(t, http.StatusOK, want)
+	client := NewClient(srv.URL, "secret-token", false)
+	got, err := client.Heartbeat(context.Background(), HeartbeatRequest{AgentVersion: "0.20.0"})
+	if err != nil {
+		t.Fatalf("Heartbeat() error = %v", err)
+	}
+	if got.EvidenceEpoch != want.EvidenceEpoch {
+		t.Fatalf("EvidenceEpoch = %q, want %q", got.EvidenceEpoch, want.EvidenceEpoch)
+	}
+	<-requests
 }

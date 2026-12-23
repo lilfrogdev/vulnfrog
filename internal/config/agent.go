@@ -30,6 +30,10 @@ type AgentConfig struct {
 	EBPFEnabled       bool              `yaml:"ebpf_enabled"`
 	RuntimeInterval   time.Duration     `yaml:"runtime_interval"`
 	RetainProcessArgs bool              `yaml:"retain_process_args"`
+	PodmanSocket      string            `yaml:"podman_socket"`
+	NodePosture       bool              `yaml:"node_posture"`
+	NodeName          string            `yaml:"node_name"`
+	HostRoot          string            `yaml:"host_root"`
 }
 
 type agentYAML struct {
@@ -166,6 +170,9 @@ func expandAgentConfig(cfg *AgentConfig) {
 	cfg.AgentToken = ExpandEnvVars(cfg.AgentToken)
 	cfg.EnrollmentToken = ExpandEnvVars(cfg.EnrollmentToken)
 	cfg.DockerSocket = ExpandEnvVars(cfg.DockerSocket)
+	cfg.PodmanSocket = ExpandEnvVars(cfg.PodmanSocket)
+	cfg.NodeName = ExpandEnvVars(cfg.NodeName)
+	cfg.HostRoot = ExpandEnvVars(cfg.HostRoot)
 	cfg.LogCursorFile = ExpandEnvVars(cfg.LogCursorFile)
 	for i := range cfg.TLSPaths {
 		cfg.TLSPaths[i] = ExpandEnvVars(cfg.TLSPaths[i])
@@ -272,6 +279,18 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	if src.RetainProcessArgs {
 		dst.RetainProcessArgs = true
 	}
+	if src.PodmanSocket != "" {
+		dst.PodmanSocket = src.PodmanSocket
+	}
+	if src.NodePosture {
+		dst.NodePosture = true
+	}
+	if src.NodeName != "" {
+		dst.NodeName = src.NodeName
+	}
+	if src.HostRoot != "" {
+		dst.HostRoot = src.HostRoot
+	}
 }
 
 func applyAgentEnv(cfg *AgentConfig) {
@@ -358,6 +377,20 @@ func applyAgentEnv(cfg *AgentConfig) {
 		case "0", "false", "no":
 			cfg.RetainProcessArgs = false
 		}
+	}
+	if v := os.Getenv("VULNFROG_PODMAN_SOCKET"); v != "" {
+		cfg.PodmanSocket = v
+	}
+	if v := os.Getenv("VULNFROG_NODE_POSTURE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.NodePosture = b
+		}
+	}
+	if v := os.Getenv("VULNFROG_NODE_NAME"); v != "" {
+		cfg.NodeName = v
+	}
+	if v := os.Getenv("VULNFROG_HOST_ROOT"); v != "" {
+		cfg.HostRoot = v
 	}
 }
 

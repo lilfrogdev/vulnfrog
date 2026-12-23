@@ -1485,8 +1485,14 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 	if facts.SnapshotMode != models.SnapshotModeFull {
 		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFull)
 	}
-	if len(facts.Collectors) != 13 {
-		t.Errorf("got %d collector statuses, want 13", len(facts.Collectors))
+	if len(facts.Collectors) != 14 {
+		t.Errorf("got %d collector statuses, want 14", len(facts.Collectors))
+	}
+	if facts.LoadedLibraries == nil {
+		t.Error("LoadedLibraries is nil")
+	}
+	if facts.CollectionMode != models.CollectionModeStandard {
+		t.Errorf("CollectionMode = %q, want %q", facts.CollectionMode, models.CollectionModeStandard)
 	}
 }
 
@@ -1524,7 +1530,7 @@ func TestCollectAllRecordsCollectorReports(t *testing.T) {
 
 	names := []string{
 		"host", "ports", "firewall", "ssh", "docker", "processes", "services",
-		"fim", "compliance", "packages", "tls", "container_packages", "stale_libraries",
+		"fim", "compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries",
 	}
 	if len(facts.CollectorReports) != len(names) {
 		t.Fatalf("got %d collector reports, want %d", len(facts.CollectorReports), len(names))
@@ -1579,11 +1585,11 @@ func TestCollectFastMarksSlowCollectorsSkipped(t *testing.T) {
 	if len(facts.Collectors) != 9 {
 		t.Fatalf("got %d legacy collector statuses, want 9", len(facts.Collectors))
 	}
-	if len(facts.CollectorReports) != 13 {
-		t.Fatalf("got %d collector reports, want 13", len(facts.CollectorReports))
+	if len(facts.CollectorReports) != 14 {
+		t.Fatalf("got %d collector reports, want 14", len(facts.CollectorReports))
 	}
 
-	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries"} {
+	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries"} {
 		report, ok := facts.CollectorReports[name]
 		if !ok {
 			t.Fatalf("missing skipped report for %q", name)
@@ -1810,6 +1816,51 @@ Version: 1.0
 	}
 }
 
+func TestParseDpkgStatusHeldAndMalformedStanzas(t *testing.T) {
+	raw := `Package: heldpkg
+Status: hold ok installed
+Version: 1.2.3
+Architecture: amd64
+
+Package: goodpkg
+Status: install ok installed
+Version: 4.5.6
+Architecture: amd64
+
+Package: brokenpkg
+Status: install ok installed
+Architecture: amd64
+
+garbage line without colon
+
+Package: removed
+Status: deinstall ok config-files
+Version: 1.0
+`
+	ctr := models.DockerContainer{ID: "abc123", Name: "web", Image: "debian:12"}
+	packages := ParseDpkgStatus(raw, ctr)
+	if len(packages) != 2 || packages[0].Name != "heldpkg" || packages[1].Name != "goodpkg" {
+		t.Fatalf("packages = %+v, want heldpkg and goodpkg preserved", packages)
+	}
+}
+
+func TestCollectContainerPackagesMalformedDatabaseFails(t *testing.T) {
+	posture := models.DockerPosture{
+		Available:  true,
+		Containers: []models.DockerContainer{{ID: "aa1122334455", Name: "api", State: "running", Image: "debian:12"}},
+	}
+	source := &fakeContainerSource{readFn: func(_ context.Context, _ string, kind PackageDBKind) ([]byte, error) {
+		if kind == PackageDBKindDpkg {
+			return []byte("Package: openssl\nStatus: install ok installed\nVersion: 3.0\n\ngarbage\n\n"), nil
+		}
+		return nil, errContainerFileNotFound
+	}}
+	_, err := collectContainerPackagesWithSource(context.Background(), posture, source)
+	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
+		t.Fatalf("malformed database status = %q, want unavailable (err=%v)", got, err)
+	}
+}
+
 func TestParseApkInstalled(t *testing.T) {
 	raw := `P:musl
 V:1.2.4-r2
@@ -1857,26 +1908,6 @@ func TestCollectContainerPackagesReportsUnavailable(t *testing.T) {
 	}
 }
 
-func TestIsMissingPackageDBRejectsDaemonErrors(t *testing.T) {
-	const dbPath = "/var/lib/dpkg/status"
-	daemonErr := errors.New("docker exec cat /var/lib/dpkg/status: failed to connect to the docker API at unix:///tmp/missing.sock; dial unix /tmp/missing.sock: connect: no such file or directory: exit status 1")
-	if isMissingPackageDB(daemonErr, dbPath) {
-		t.Fatal("daemon socket connect error was misclassified as missing package DB")
-	}
-	permErr := errors.New("docker exec cat /var/lib/dpkg/status: permission denied while trying to connect to the Docker daemon socket: exit status 1")
-	if isMissingPackageDB(permErr, dbPath) {
-		t.Fatal("daemon permission error was misclassified as missing package DB")
-	}
-	catErr := errors.New("docker exec cat /var/lib/dpkg/status: cat: /var/lib/dpkg/status: No such file or directory: exit status 1")
-	if !isMissingPackageDB(catErr, dbPath) {
-		t.Fatal("missing dpkg status file was not recognized")
-	}
-	busyboxErr := errors.New("docker exec cat /lib/apk/db/installed: cat: can't open '/lib/apk/db/installed': No such file or directory: exit status 1")
-	if !isMissingPackageDB(busyboxErr, "/lib/apk/db/installed") {
-		t.Fatal("busybox missing apk db was not recognized")
-	}
-}
-
 func TestCollectDockerPreservesPartialContainers(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "vf-dk-*")
 	if err != nil {
@@ -1890,6 +1921,7 @@ func TestCollectDockerPreservesPartialContainers(t *testing.T) {
 		t.Fatalf("listen unix: %v", err)
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/containers/json":
 			_, _ = w.Write([]byte(`[{"Id":"111111111111","Names":["/web"],"Image":"nginx:1.25","State":"running"},{"Id":"222222222222","Names":["/gone"],"Image":"alpine:3.20","State":"running"}]`))
@@ -2325,5 +2357,425 @@ func TestCollectAllTwoStageDeterministicOrder(t *testing.T) {
 		if _, ok := facts.CollectorReports[name]; !ok {
 			t.Fatalf("missing CollectorReport for %q", name)
 		}
+	}
+}
+
+func TestCollectorTruncationStatusHelpers(t *testing.T) {
+	err := truncatedStatusError(models.CollectorStatusPartial, errors.New("cut short"))
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want partial", got)
+	}
+	if !isTruncatedError(err) {
+		t.Fatal("truncatedStatusError must satisfy IsTruncated")
+	}
+	var ce collectorStatusError
+	if !errors.As(err, &ce) || !ce.IsTruncated() {
+		t.Fatalf("collectorStatusError.IsTruncated = false for %v", err)
+	}
+	if isTruncatedError(statusError(models.CollectorStatusPartial, errors.New("ordinary partial"))) {
+		t.Fatal("statusError must not report truncation")
+	}
+	if isTruncatedError(nil) {
+		t.Fatal("nil error must not report truncation")
+	}
+}
+
+func TestCollectAllReportFreshnessContract(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond, EvidenceEpoch: "epoch-contract-1"})
+	if facts.EvidenceEpoch != "epoch-contract-1" {
+		t.Fatalf("EvidenceEpoch = %q", facts.EvidenceEpoch)
+	}
+	if facts.CollectionMode != models.CollectionModeStandard {
+		t.Fatalf("CollectionMode = %q, want standard", facts.CollectionMode)
+	}
+	if len(facts.CollectorReports) != 14 {
+		t.Fatalf("reports = %d, want 14", len(facts.CollectorReports))
+	}
+	for name, report := range facts.CollectorReports {
+		if report.CoverageVersion != models.CurrentCoverageVersion {
+			t.Errorf("%s coverage_version = %d, want %d", name, report.CoverageVersion, models.CurrentCoverageVersion)
+		}
+		if report.StartedAt.IsZero() {
+			t.Errorf("%s missing started_at", name)
+		}
+		if report.CollectedAt.IsZero() {
+			t.Errorf("%s missing collected_at", name)
+		}
+		if report.CollectedAt.Before(report.StartedAt) {
+			t.Errorf("%s inverted timestamps: %+v", name, report)
+		}
+		if report.Truncated && (report.Authoritative || report.Status == models.CollectorStatusComplete) {
+			t.Errorf("%s truncated but status=%q authoritative=%v", name, report.Status, report.Authoritative)
+		}
+		if report.Authoritative && report.Status != models.CollectorStatusComplete {
+			t.Errorf("%s authoritative with status %q", name, report.Status)
+		}
+	}
+
+	fast := CollectFast(ctx, Options{CommandTimeout: time.Millisecond})
+	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries"} {
+		report := fast.CollectorReports[name]
+		if report.Status != models.CollectorStatusSkipped || report.Authoritative {
+			t.Errorf("fast %s report = %+v, want skipped non-authoritative", name, report)
+		}
+		if report.StartedAt.IsZero() || report.CollectedAt.IsZero() {
+			t.Errorf("fast %s missing timestamps: %+v", name, report)
+		}
+		if report.CoverageVersion != models.CurrentCoverageVersion {
+			t.Errorf("fast %s coverage_version = %d, want %d", name, report.CoverageVersion, models.CurrentCoverageVersion)
+		}
+	}
+}
+
+func TestCollectAllMarksTruncatedTLSReport(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i <= maxTLSCertFiles; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("cert-%03d.pem", i))
+		if err := os.WriteFile(path, []byte{}, 0o600); err != nil {
+			t.Fatalf("write cert file: %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	facts := CollectAll(ctx, Options{
+		Mode:           models.SnapshotModeFull,
+		CommandTimeout: 2 * time.Second,
+		DockerSocket:   filepath.Join(t.TempDir(), "missing.sock"),
+		TLSPaths:       []string{filepath.Join(dir, "*.pem")},
+		FIMPaths:       []string{filepath.Join(t.TempDir(), "missing-fim")},
+	})
+	report := facts.CollectorReports["tls"]
+	if !report.Truncated {
+		t.Fatalf("tls report = %+v, want truncated", report)
+	}
+	if report.Status != models.CollectorStatusPartial || report.Authoritative {
+		t.Fatalf("tls report = %+v, want partial non-authoritative", report)
+	}
+}
+
+func TestParseSSHConfigMetadataFields(t *testing.T) {
+	main := `/etc/ssh/sshd_config`
+	dropIn := `/etc/ssh/sshd_config.d/50-test.conf`
+	files := map[string]string{
+		main: `Port 2222
+PasswordAuthentication no
+Include /etc/ssh/sshd_config.d/*.conf
+
+Match User backup
+    PermitRootLogin yes
+`,
+		dropIn: "MaxAuthTries 4\n",
+	}
+	config := ParseSSHConfig(files, []string{main})
+	if !config.HasMatchBlocks {
+		t.Fatal("HasMatchBlocks = false, want true")
+	}
+	if config.Port != 2222 || config.PasswordAuthentication != "no" || config.MaxAuthTries != 4 {
+		t.Fatalf("unexpected parsed values: %+v", config)
+	}
+	if config.PermitRootLogin != "prohibit-password" {
+		t.Fatalf("PermitRootLogin = %q, want default (Match block ignored)", config.PermitRootLogin)
+	}
+	want := []string{"include", "match", "maxauthtries", "passwordauthentication", "port"}
+	if strings.Join(config.ExplicitDirectives, ",") != strings.Join(want, ",") {
+		t.Fatalf("ExplicitDirectives = %v, want %v", config.ExplicitDirectives, want)
+	}
+
+	noMatch := ParseSSHConfig(map[string]string{main: "Port 22\n"}, []string{main})
+	if noMatch.HasMatchBlocks {
+		t.Fatal("HasMatchBlocks = true without Match directive")
+	}
+	if strings.Join(noMatch.ExplicitDirectives, ",") != "port" {
+		t.Fatalf("ExplicitDirectives = %v, want [port]", noMatch.ExplicitDirectives)
+	}
+}
+
+func TestCollectSSHFromRootTracksIncludesAndUnreadable(t *testing.T) {
+	root := t.TempDir()
+	mainPath := filepath.Join(root, "etc", "ssh", "sshd_config")
+	if err := os.MkdirAll(filepath.Join(root, "etc", "ssh", "sshd_config.d"), 0o755); err != nil {
+		t.Fatalf("mkdir ssh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc", "ssh", "sshd_config.d", "50-test.conf"), []byte("Port 2222\n"), 0o600); err != nil {
+		t.Fatalf("write dropin: %v", err)
+	}
+	content := "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\nMatch User backup\n    PermitRootLogin yes\n"
+	if err := os.WriteFile(mainPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write main: %v", err)
+	}
+	config, err := collectSSHFromRoot(context.Background(), root)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("match block status = %q, want partial (err=%v)", got, err)
+	}
+	if config.Port != 2222 || config.PasswordAuthentication != "no" || !config.HasMatchBlocks {
+		t.Fatalf("unexpected SSH config: %+v", config)
+	}
+	if config.EffectiveObserved {
+		t.Fatal("EffectiveObserved must be false when Match blocks are present")
+	}
+	if len(config.ConfigFiles) != 2 {
+		t.Fatalf("ConfigFiles = %v, want main and dropin", config.ConfigFiles)
+	}
+
+	unreadableRoot := t.TempDir()
+	badMain := filepath.Join(unreadableRoot, "etc", "ssh", "sshd_config")
+	if err := os.MkdirAll(filepath.Dir(badMain), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(badMain, []byte("Include /etc/ssh/bad[\nPort 22\n"), 0o600); err != nil {
+		t.Fatalf("write main: %v", err)
+	}
+	badConfig, err := collectSSHFromRoot(context.Background(), unreadableRoot)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("unreadable include status = %q, want partial (err=%v)", got, err)
+	}
+	if len(badConfig.UnreadableIncludes) != 1 || badConfig.UnreadableIncludes[0] != "/etc/ssh/bad[" {
+		t.Fatalf("UnreadableIncludes = %v, want [/etc/ssh/bad[]", badConfig.UnreadableIncludes)
+	}
+	if badConfig.EffectiveObserved {
+		t.Fatal("EffectiveObserved must be false when includes are unreadable")
+	}
+}
+
+func TestApplySSHDEffectiveParsesOutput(t *testing.T) {
+	config := ParseSSHConfig(map[string]string{defaultSSHConfigPath: "Port 22\n"}, []string{defaultSSHConfigPath})
+	applySSHDEffective(`port 2222
+permitrootlogin no
+passwordauthentication no
+pubkeyauthentication yes
+permitemptypasswords no
+maxauthtries 4
+x11forwarding yes
+allowusers alice bob
+acceptenv LANG
+`, &config)
+	if config.Port != 2222 || config.PermitRootLogin != "no" || config.PasswordAuthentication != "no" ||
+		config.PubkeyAuthentication != "yes" || config.PermitEmptyPasswords != "no" ||
+		config.MaxAuthTries != 4 || config.X11Forwarding != "yes" {
+		t.Fatalf("unexpected effective config: %+v", config)
+	}
+	if strings.Join(config.AllowUsers, ",") != "alice,bob" {
+		t.Fatalf("AllowUsers = %v, want alice,bob", config.AllowUsers)
+	}
+	for _, want := range []string{"allowusers", "maxauthtries", "passwordauthentication", "permitemptypasswords", "permitrootlogin", "port", "pubkeyauthentication", "x11forwarding"} {
+		found := false
+		for _, directive := range config.ExplicitDirectives {
+			if directive == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("ExplicitDirectives = %v, missing %q", config.ExplicitDirectives, want)
+		}
+	}
+}
+
+func TestSelectContainerRuntime(t *testing.T) {
+	cases := []struct {
+		opts        Options
+		wantRuntime string
+		wantSocket  string
+	}{
+		{Options{}, "docker", "/var/run/docker.sock"},
+		{Options{DockerSocket: "/tmp/docker.sock"}, "docker", "/tmp/docker.sock"},
+		{Options{PodmanSocket: "/run/custom.sock"}, "podman", "/run/custom.sock"},
+		{Options{DockerSocket: "/tmp/docker.sock", PodmanSocket: "/run/custom.sock"}, "podman", "/run/custom.sock"},
+	}
+	for _, tc := range cases {
+		runtimeName, socket := selectContainerRuntime(tc.opts)
+		if runtimeName != tc.wantRuntime || socket != tc.wantSocket {
+			t.Errorf("selectContainerRuntime(%+v) = (%q, %q), want (%q, %q)", tc.opts, runtimeName, socket, tc.wantRuntime, tc.wantSocket)
+		}
+	}
+}
+
+func TestCollectDockerPodmanCustomSocketNoDockerCLIFallback(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	marker := filepath.Join(dir, "docker-called")
+	script := "#!/bin/sh\necho called > " + marker + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	originalBins := safeBinDirs
+	safeBinDirs = []string{binDir}
+	defer func() { safeBinDirs = originalBins }()
+
+	sockPath := filepath.Join(dir, "custom.sock")
+	if err := os.WriteFile(sockPath, []byte("not a socket"), 0o600); err != nil {
+		t.Fatalf("write socket placeholder: %v", err)
+	}
+	posture, err := collectDockerWithRuntime(context.Background(), "podman", sockPath)
+	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
+		t.Fatalf("status = %q, want unavailable (err=%v)", got, err)
+	}
+	if posture.Available {
+		t.Fatal("posture.Available = true, want false")
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("docker CLI was invoked for explicit podman runtime")
+	}
+}
+
+func TestSelectContainerSocket(t *testing.T) {
+	cases := []struct {
+		docker, podman, want string
+	}{
+		{"", "", "/var/run/docker.sock"},
+		{"/tmp/docker.sock", "", "/tmp/docker.sock"},
+		{"", "/run/podman/podman.sock", "/run/podman/podman.sock"},
+		{"/var/run/docker.sock", "/run/podman/podman.sock", "/run/podman/podman.sock"},
+		{"/tmp/docker.sock", "/tmp/podman.sock", "/tmp/podman.sock"},
+	}
+	for _, tc := range cases {
+		if got := selectContainerSocket(tc.docker, tc.podman); got != tc.want {
+			t.Errorf("selectContainerSocket(%q, %q) = %q, want %q", tc.docker, tc.podman, got, tc.want)
+		}
+	}
+}
+
+func TestDockerImageDigestProvenance(t *testing.T) {
+	configDigest := "sha256:" + strings.Repeat("a", 64)
+	manifestDigest := "sha256:" + strings.Repeat("b", 64)
+	raw := []byte(fmt.Sprintf(`[
+  {"Id":"111111111111","Name":"/cfg","Image":"nginx:latest","ImageID":%q,"State":"running"},
+  {"Id":"222222222222","Name":"/repo","Image":"nginx:latest","ImageID":%q,"RepoDigests":["nginx@%s"],"State":"running"},
+  {"Id":"333333333333","Name":"/tag","Image":"nginx:1.25@%s","State":"running"},
+  {"Id":"444444444444","Name":"/bad","Image":"nginx:latest","RepoDigests":["nginx@sha256:short"],"State":"running"}
+]`, configDigest, configDigest, manifestDigest, manifestDigest))
+	containers, err := ParseDockerInspectJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseDockerInspectJSON: %v", err)
+	}
+	if containers[0].ImageDigest != "" || containers[0].ImageID != configDigest {
+		t.Errorf("config ID leaked into digest: %+v", containers[0])
+	}
+	if containers[1].ImageDigest != manifestDigest {
+		t.Errorf("repo digest = %q, want %q", containers[1].ImageDigest, manifestDigest)
+	}
+	if containers[2].ImageDigest != manifestDigest {
+		t.Errorf("tag digest = %q, want %q", containers[2].ImageDigest, manifestDigest)
+	}
+	if containers[3].ImageDigest != "" {
+		t.Errorf("invalid digest accepted: %q", containers[3].ImageDigest)
+	}
+}
+
+func TestCollectDockerTruncatesContainerList(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "vf-dkcap-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	var list strings.Builder
+	list.WriteByte('[')
+	for i := 0; i < maxDockerContainers+1; i++ {
+		if i > 0 {
+			list.WriteByte(',')
+		}
+		fmt.Fprintf(&list, `{"Id":"%012x","Image":"img","State":"running"}`, i+1)
+	}
+	list.WriteByte(']')
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/containers/json" {
+			_, _ = w.Write([]byte(list.String()))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			_, _ = w.Write([]byte(`{"Id":"111111111111","Name":"/c","Config":{"Image":"img"},"State":{"Status":"running"}}`))
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	posture, err := CollectDocker(context.Background(), sockPath)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want partial (err=%v)", got, err)
+	}
+	if !isTruncatedError(err) {
+		t.Fatalf("error %v must report truncation", err)
+	}
+	if !posture.Available || len(posture.Containers) != maxDockerContainers {
+		t.Fatalf("posture available=%v containers=%d, want true/%d", posture.Available, len(posture.Containers), maxDockerContainers)
+	}
+}
+
+func TestCollectPortsFromProcPartialSources(t *testing.T) {
+	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	dir := t.TempDir()
+	for _, name := range []string{"tcp", "udp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(header), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	_, err := collectPortsFromProc(context.Background(), nil, nil, dir, t.TempDir(), true, errors.New("ss failed"))
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("missing ipv6 sources status = %q, want partial (%v)", got, err)
+	}
+	for _, name := range []string{"tcp6", "udp6"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(header), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if _, err := collectPortsFromProc(context.Background(), nil, nil, dir, t.TempDir(), true, errors.New("ss failed")); err != nil {
+		t.Fatalf("complete proc sources error = %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "tcp6")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "tcp6"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collectPortsFromProc(context.Background(), nil, nil, dir, t.TempDir(), true, errors.New("ss failed")); statusOf(t, err) != models.CollectorStatusPartial {
+		t.Fatalf("unreadable source status = %q, want partial", statusOf(t, err))
+	}
+}
+
+func TestCollectAllAssignsPartialTLSCerts(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	now := time.Now().UTC()
+	if err := os.WriteFile(certPath, newSelfSignedCert(t, now.Add(-time.Hour), now.Add(24*time.Hour), "example.test"), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	facts := CollectAll(ctx, Options{
+		Mode:           models.SnapshotModeFull,
+		CommandTimeout: 2 * time.Second,
+		DockerSocket:   filepath.Join(t.TempDir(), "missing.sock"),
+		FIMPaths:       []string{filepath.Join(t.TempDir(), "missing-fim")},
+		TLSPaths:       []string{certPath},
+		TLSEndpoints:   []string{"127.0.0.1:1"},
+	})
+	if len(facts.TLSCerts) < 2 {
+		t.Fatalf("TLSCerts = %+v, want preserved file cert and failed probe", facts.TLSCerts)
+	}
+	valid := false
+	for _, cert := range facts.TLSCerts {
+		if cert.Source == "file" && cert.Target == certPath && cert.Error == "" {
+			valid = true
+		}
+	}
+	if !valid {
+		t.Fatalf("valid cert missing from partial TLS facts: %+v", facts.TLSCerts)
+	}
+	report := facts.CollectorReports["tls"]
+	if report.Status != models.CollectorStatusPartial || report.Authoritative {
+		t.Fatalf("tls report = %+v, want partial non-authoritative", report)
 	}
 }

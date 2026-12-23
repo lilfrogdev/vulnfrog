@@ -307,10 +307,13 @@ type SnapshotFacts struct {
 	Services          []ServiceInfo              `json:"services,omitempty"`
 	ContainerPackages []ContainerPackageInfo     `json:"container_packages,omitempty"`
 	StaleLibraries    []StaleLibraryProcess      `json:"stale_libraries,omitempty"`
+	LoadedLibraries   []LoadedLibrary            `json:"loaded_libraries,omitempty"`
 	Compliance        *CompliancePosture         `json:"compliance,omitempty"`
 	FIM               []FIMEntry                 `json:"fim,omitempty"`
 	RuntimeSensor     *RuntimeSensorStatus       `json:"runtime_sensor,omitempty"`
 	SnapshotMode      string                     `json:"snapshot_mode,omitempty"`
+	CollectionMode    string                     `json:"collection_mode,omitempty"`
+	EvidenceEpoch     string                     `json:"evidence_epoch,omitempty"`
 	InventoryHash     string                     `json:"inventory_hash,omitempty"`
 	Collectors        []CollectorStatus          `json:"collectors,omitempty"`
 	CollectorReports  map[string]CollectorReport `json:"collector_reports,omitempty"`
@@ -325,15 +328,18 @@ const (
 )
 
 type CollectorReport struct {
-	Status        string    `json:"status"`
-	Error         string    `json:"error,omitempty"`
-	CollectedAt   time.Time `json:"collected_at,omitempty"`
-	Authoritative bool      `json:"authoritative"`
+	Status          string    `json:"status"`
+	Error           string    `json:"error,omitempty"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
+	CollectedAt     time.Time `json:"collected_at,omitempty"`
+	Authoritative   bool      `json:"authoritative"`
+	CoverageVersion int       `json:"coverage_version,omitempty"`
+	Truncated       bool      `json:"truncated,omitempty"`
 }
 
 func isSlowCollector(name string) bool {
 	switch name {
-	case "packages", "tls", "container_packages", "stale_libraries":
+	case "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries":
 		return true
 	default:
 		return false
@@ -452,6 +458,7 @@ type ContainerPackageInfo struct {
 	ContainerID   string `json:"container_id"`
 	ContainerName string `json:"container_name"`
 	Image         string `json:"image"`
+	ImageDigest   string `json:"image_digest,omitempty"`
 	Name          string `json:"name"`
 	Version       string `json:"version"`
 	Arch          string `json:"arch,omitempty"`
@@ -520,6 +527,10 @@ type SSHConfig struct {
 	X11Forwarding          string   `json:"x11_forwarding"`
 	AllowUsers             []string `json:"allow_users,omitempty"`
 	ConfigFiles            []string `json:"config_files,omitempty"`
+	EffectiveObserved      bool     `json:"effective_observed,omitempty"`
+	HasMatchBlocks         bool     `json:"has_match_blocks,omitempty"`
+	UnreadableIncludes     []string `json:"unreadable_includes,omitempty"`
+	ExplicitDirectives     []string `json:"explicit_directives,omitempty"`
 }
 
 type DockerPosture struct {
@@ -532,6 +543,7 @@ type DockerContainer struct {
 	Name           string              `json:"name"`
 	Image          string              `json:"image"`
 	ImageID        string              `json:"image_id,omitempty"`
+	ImageDigest    string              `json:"image_digest,omitempty"`
 	ReadOnlyRootfs bool                `json:"read_only_rootfs,omitempty"`
 	State          string              `json:"state"`
 	User           string              `json:"user"`
@@ -563,55 +575,59 @@ type PackageInfo struct {
 }
 
 type TLSCertInfo struct {
-	Source         string    `json:"source"`
-	Target         string    `json:"target"`
-	Subject        string    `json:"subject"`
-	Issuer         string    `json:"issuer"`
-	SANs           []string  `json:"sans,omitempty"`
-	NotBefore      time.Time `json:"not_before"`
-	NotAfter       time.Time `json:"not_after"`
-	DaysRemaining  int       `json:"days_remaining"`
-	SelfSigned     bool      `json:"self_signed"`
-	Expired        bool      `json:"expired"`
-	Error          string    `json:"error,omitempty"`
-	TLSVersion     string    `json:"tls_version,omitempty"`
-	CipherSuite    string    `json:"cipher_suite,omitempty"`
-	KeyExchange    string    `json:"key_exchange,omitempty"`
-	PQCKeyExchange bool      `json:"pqc_key_exchange,omitempty"`
-	PublicKeyAlgo  string    `json:"public_key_algo,omitempty"`
-	PublicKeyBits  int       `json:"public_key_bits,omitempty"`
-	SignatureAlgo  string    `json:"signature_algo,omitempty"`
+	Source             string    `json:"source"`
+	Target             string    `json:"target"`
+	Subject            string    `json:"subject"`
+	Issuer             string    `json:"issuer"`
+	SANs               []string  `json:"sans,omitempty"`
+	NotBefore          time.Time `json:"not_before"`
+	NotAfter           time.Time `json:"not_after"`
+	DaysRemaining      int       `json:"days_remaining"`
+	SelfSigned         bool      `json:"self_signed"`
+	Expired            bool      `json:"expired"`
+	Error              string    `json:"error,omitempty"`
+	TLSVersion         string    `json:"tls_version,omitempty"`
+	CipherSuite        string    `json:"cipher_suite,omitempty"`
+	KeyExchange        string    `json:"key_exchange,omitempty"`
+	PQCKeyExchange     bool      `json:"pqc_key_exchange,omitempty"`
+	PublicKeyAlgo      string    `json:"public_key_algo,omitempty"`
+	PublicKeyBits      int       `json:"public_key_bits,omitempty"`
+	SignatureAlgo      string    `json:"signature_algo,omitempty"`
+	TrustVerified      *bool     `json:"trust_verified,omitempty"`
+	TrustError         string    `json:"trust_error,omitempty"`
+	VerifiedServerName string    `json:"verified_server_name,omitempty"`
 }
 
 type Finding struct {
-	ID             string          `json:"id"`
-	WorkspaceID    string          `json:"workspace_id"`
-	HostID         string          `json:"host_id"`
-	Hostname       string          `json:"hostname,omitempty"`
-	SnapshotID     string          `json:"snapshot_id"`
-	Fingerprint    string          `json:"fingerprint"`
-	RuleID         string          `json:"rule_id"`
-	Category       FindingCategory `json:"category"`
-	Severity       Severity        `json:"severity"`
-	Status         FindingStatus   `json:"status"`
-	Title          string          `json:"title"`
-	Description    string          `json:"description"`
-	Evidence       map[string]any  `json:"evidence,omitempty"`
-	Remediation    string          `json:"remediation"`
-	RemediationCmd string          `json:"remediation_cmd,omitempty"`
-	ToxicFactors   []string        `json:"toxic_factors,omitempty"`
-	CVEIDs         []string        `json:"cve_ids,omitempty"`
-	Controls       []string        `json:"controls,omitempty"`
-	SLADays        int             `json:"sla_days,omitempty"`
-	SLADueAt       *time.Time      `json:"sla_due_at,omitempty"`
-	SLAStatus      string          `json:"sla_status,omitempty"`
-	KEV            bool            `json:"kev,omitempty"`
-	Port           int             `json:"port,omitempty"`
-	Service        string          `json:"service,omitempty"`
-	FirstSeenAt    time.Time       `json:"first_seen_at"`
-	LastSeenAt     time.Time       `json:"last_seen_at"`
-	ResolvedAt     *time.Time      `json:"resolved_at,omitempty"`
-	Suppression    *Suppression    `json:"suppression,omitempty"`
+	ID             string                `json:"id"`
+	WorkspaceID    string                `json:"workspace_id"`
+	HostID         string                `json:"host_id"`
+	Hostname       string                `json:"hostname,omitempty"`
+	SnapshotID     string                `json:"snapshot_id"`
+	Fingerprint    string                `json:"fingerprint"`
+	RuleID         string                `json:"rule_id"`
+	Category       FindingCategory       `json:"category"`
+	Severity       Severity              `json:"severity"`
+	Status         FindingStatus         `json:"status"`
+	Title          string                `json:"title"`
+	Description    string                `json:"description"`
+	Evidence       map[string]any        `json:"evidence,omitempty"`
+	Remediation    string                `json:"remediation"`
+	RemediationCmd string                `json:"remediation_cmd,omitempty"`
+	ToxicFactors   []string              `json:"toxic_factors,omitempty"`
+	CVEIDs         []string              `json:"cve_ids,omitempty"`
+	Controls       []string              `json:"controls,omitempty"`
+	SLADays        int                   `json:"sla_days,omitempty"`
+	SLADueAt       *time.Time            `json:"sla_due_at,omitempty"`
+	SLAStatus      string                `json:"sla_status,omitempty"`
+	KEV            bool                  `json:"kev,omitempty"`
+	Port           int                   `json:"port,omitempty"`
+	Service        string                `json:"service,omitempty"`
+	FirstSeenAt    time.Time             `json:"first_seen_at"`
+	LastSeenAt     time.Time             `json:"last_seen_at"`
+	ResolvedAt     *time.Time            `json:"resolved_at,omitempty"`
+	Suppression    *Suppression          `json:"suppression,omitempty"`
+	Reachability   *ReachabilityDecision `json:"reachability,omitempty"`
 }
 
 type Suppression struct {
@@ -894,15 +910,16 @@ type TriageMatchedAsset struct {
 }
 
 type TriageHostResult struct {
-	HostID        string               `json:"host_id"`
-	Hostname      string               `json:"hostname"`
-	HostStatus    HostStatus           `json:"host_status"`
-	Distro        string               `json:"distro,omitempty"`
-	Verdict       TriageVerdict        `json:"verdict"`
-	Reasons       []string             `json:"reasons"`
-	MatchedAssets []TriageMatchedAsset `json:"matched_assets"`
-	Amplifiers    []string             `json:"amplifiers,omitempty"`
-	Remediation   string               `json:"remediation,omitempty"`
+	HostID        string                `json:"host_id"`
+	Hostname      string                `json:"hostname"`
+	HostStatus    HostStatus            `json:"host_status"`
+	Distro        string                `json:"distro,omitempty"`
+	Verdict       TriageVerdict         `json:"verdict"`
+	Reasons       []string              `json:"reasons"`
+	MatchedAssets []TriageMatchedAsset  `json:"matched_assets"`
+	Amplifiers    []string              `json:"amplifiers,omitempty"`
+	Remediation   string                `json:"remediation,omitempty"`
+	Reachability  *ReachabilityDecision `json:"reachability,omitempty"`
 }
 
 type TriageSummary struct {
@@ -1459,20 +1476,21 @@ type GraphEdge struct {
 }
 
 type AttackPath struct {
-	ID          string            `json:"id"`
-	HostID      string            `json:"host_id"`
-	Hostname    string            `json:"hostname"`
-	HostTags    map[string]string `json:"host_tags,omitempty"`
-	Severity    Severity          `json:"severity"`
-	Score       int               `json:"score"`
-	Kind        string            `json:"kind"`
-	Title       string            `json:"title"`
-	Summary     string            `json:"summary"`
-	BlastRadius string            `json:"blast_radius"`
-	Nodes       []GraphNode       `json:"nodes"`
-	Edges       []GraphEdge       `json:"edges"`
-	FindingIDs  []string          `json:"finding_ids"`
-	Remediation []string          `json:"remediation"`
+	ID           string                `json:"id"`
+	HostID       string                `json:"host_id"`
+	Hostname     string                `json:"hostname"`
+	HostTags     map[string]string     `json:"host_tags,omitempty"`
+	Severity     Severity              `json:"severity"`
+	Score        int                   `json:"score"`
+	Kind         string                `json:"kind"`
+	Title        string                `json:"title"`
+	Summary      string                `json:"summary"`
+	BlastRadius  string                `json:"blast_radius"`
+	Nodes        []GraphNode           `json:"nodes"`
+	Edges        []GraphEdge           `json:"edges"`
+	FindingIDs   []string              `json:"finding_ids"`
+	Remediation  []string              `json:"remediation"`
+	Reachability *ReachabilityDecision `json:"reachability,omitempty"`
 }
 
 type HostRiskExplanation struct {

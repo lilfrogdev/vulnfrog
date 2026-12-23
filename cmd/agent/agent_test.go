@@ -2636,3 +2636,553 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 		}
 	})
 }
+
+func TestFastSnapshotFingerprintIgnoresTimestampsKeepsEvidenceEpoch(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	a := models.SnapshotFacts{
+		SnapshotMode:  models.SnapshotModeFast,
+		Host:          models.HostMetadata{Hostname: "node-1"},
+		EvidenceEpoch: "epoch-1",
+		CollectorReports: map[string]models.CollectorReport{
+			"ports": {
+				Status:        models.CollectorStatusComplete,
+				StartedAt:     now,
+				CollectedAt:   now.Add(time.Second),
+				Authoritative: true,
+			},
+		},
+	}
+	b := models.SnapshotFacts{
+		SnapshotMode:  models.SnapshotModeFast,
+		Host:          models.HostMetadata{Hostname: "node-1"},
+		EvidenceEpoch: "epoch-1",
+		CollectorReports: map[string]models.CollectorReport{
+			"ports": {
+				Status:        models.CollectorStatusComplete,
+				StartedAt:     now.Add(2 * time.Hour),
+				CollectedAt:   now.Add(2*time.Hour + time.Minute),
+				Authoritative: true,
+			},
+		},
+	}
+	ha := fastSnapshotFingerprint(a, nil)
+	hb := fastSnapshotFingerprint(b, nil)
+	if ha == "" || ha != hb {
+		t.Fatalf("StartedAt/CollectedAt changed fingerprint: %q vs %q", ha, hb)
+	}
+	if a.CollectorReports["ports"].StartedAt != now || a.CollectorReports["ports"].CollectedAt != now.Add(time.Second) {
+		t.Fatalf("fastSnapshotFingerprint mutated timestamps: %+v", a.CollectorReports["ports"])
+	}
+
+	b.EvidenceEpoch = "epoch-2"
+	if hc := fastSnapshotFingerprint(b, nil); hc == ha {
+		t.Fatal("new EvidenceEpoch must change fastSnapshotFingerprint")
+	}
+	b.EvidenceEpoch = ""
+	if hd := fastSnapshotFingerprint(b, nil); hd == ha {
+		t.Fatal("empty EvidenceEpoch must not match non-empty epoch fingerprint")
+	}
+}
+
+func TestRunDaemonHeartbeatEvidenceEpochForcesFullUpload(t *testing.T) {
+	origCollect := collectFactsFn
+	t.Cleanup(func() { collectFactsFn = origCollect })
+
+	var servedEpoch atomic.Value
+	servedEpoch.Store("epoch-1")
+	var sawContextEpoch atomic.Bool
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		if evidenceEpochFromContext(ctx) != "" {
+			sawContextEpoch.Store(true)
+		}
+		// Return a stale/poison epoch to prove the scan fences facts.EvidenceEpoch from the pre-collection capture.
+		return models.SnapshotFacts{
+			SnapshotMode:  mode,
+			Host:          models.HostMetadata{Hostname: "node-1"},
+			EvidenceEpoch: "stale-returned",
+		}
+	}
+
+	snaps := make(chan SnapshotRequest, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case snapshotPath:
+			zr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("gzip.NewReader: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			raw, err := io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				t.Errorf("read snapshot: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var req SnapshotRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("decode snapshot: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			snaps <- req
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_epoch", PostureScore: 100})
+		case "/api/v1/ingest/heartbeat":
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true, EvidenceEpoch: servedEpoch.Load().(string)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.Heartbeat = 20 * time.Millisecond
+	cfg.Interval = 25 * time.Millisecond
+	cfg.InventoryInterval = 24 * time.Hour
+	cfg.LogsEnabled = false
+	cfg.EBPFEnabled = false
+
+	trigger := make(chan os.Signal, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), trigger)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitEpochSnap := func(epoch string) SnapshotRequest {
+		t.Helper()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case req := <-snaps:
+				if req.Facts.EvidenceEpoch == epoch {
+					return req
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for snapshot epoch %q", epoch)
+			}
+		}
+	}
+
+	first := waitEpochSnap("epoch-1")
+	if first.SnapshotMode != models.SnapshotModeFull {
+		t.Fatalf("new epoch snapshot mode = %q, want full", first.SnapshotMode)
+	}
+	if first.Facts.CollectorReports != nil && first.Facts.CollectionMode == models.CollectionModeNodePosture {
+		t.Fatalf("unexpected node posture mode for standard run: %+v", first.Facts)
+	}
+	if !sawContextEpoch.Load() {
+		t.Fatal("collector did not receive pre-collection evidence epoch in context")
+	}
+
+	// Same epoch must not force another full upload.
+	deadline := time.Now().Add(120 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case req := <-snaps:
+			if req.Facts.EvidenceEpoch == "epoch-1" && req.SnapshotMode == models.SnapshotModeFull {
+				t.Fatalf("duplicate full upload for unchanged epoch-1: %+v", req)
+			}
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	servedEpoch.Store("epoch-2")
+	second := waitEpochSnap("epoch-2")
+	if second.SnapshotMode != models.SnapshotModeFull {
+		t.Fatalf("second epoch snapshot mode = %q, want full", second.SnapshotMode)
+	}
+}
+
+func TestRunFlagsNodePostureDisablesProbes(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	err := fs.Parse([]string{
+		"--node-posture",
+		"--node-name", "edge-01",
+		"--host-root", "/host",
+		"--podman-socket", "/run/podman/podman.sock",
+		"--enable-logs",
+		"--retain-process-args",
+		"--fim-paths", "/etc/passwd",
+		"--tls-paths", "/etc/ssl/cert.pem",
+		"--tls-endpoints", "example.com:443",
+	})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.FIMPaths = []string{"/etc/from-config"}
+	cfg.TLSPaths = []string{"/etc/from-config.pem"}
+	cfg.TLSEndpoints = []string{"from-config:443"}
+	rv.apply(fs, &cfg)
+	if !cfg.NodePosture || cfg.NodeName != "edge-01" || cfg.HostRoot != "/host" || cfg.PodmanSocket != "/run/podman/podman.sock" {
+		t.Fatalf("node posture flags not applied: %+v", cfg)
+	}
+	if cfg.LogsEnabled || cfg.RetainProcessArgs {
+		t.Fatalf("node posture must disable logs and process args: %+v", cfg)
+	}
+	if cfg.FIMPaths != nil || cfg.TLSPaths != nil || cfg.TLSEndpoints != nil {
+		t.Fatalf("node posture must clear FIM/TLS probes: fim=%v tls=%v endpoints=%v", cfg.FIMPaths, cfg.TLSPaths, cfg.TLSEndpoints)
+	}
+
+	scanFs, sv := newScanFlagSet()
+	if err := scanFs.Parse([]string{
+		"--node-posture",
+		"--node-name", "edge-02",
+		"--host-root", "/host2",
+		"--podman-socket", "/run/podman2.sock",
+	}); err != nil {
+		t.Fatalf("parse scan: %v", err)
+	}
+	if !*sv.nodePosture || *sv.nodeName != "edge-02" || *sv.hostRoot != "/host2" || *sv.podmanSocket != "/run/podman2.sock" {
+		t.Fatalf("scan node posture flag values wrong: posture=%v name=%q root=%q sock=%q", *sv.nodePosture, *sv.nodeName, *sv.hostRoot, *sv.podmanSocket)
+	}
+}
+
+func TestNodePostureValidationRequiresNodeNameAndValidHostRoot(t *testing.T) {
+	t.Setenv("VULNFROG_NODE_NAME", "")
+	t.Setenv("VULNFROG_HOST_ROOT", "")
+	t.Setenv("VULNFROG_NODE_POSTURE", "")
+	t.Setenv("VULNFROG_AGENT_TOKEN", "")
+
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"scan", "--node-posture", "--host-root", "/host"})
+	})
+	if code != 2 || !strings.Contains(stderr, "--node-name") {
+		t.Fatalf("missing node-name exit=%d stderr=%q, want exit 2 and --node-name", code, stderr)
+	}
+
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"scan", "--node-posture", "--node-name", "edge-01", "--host-root", "/"})
+	})
+	if code != 2 || !strings.Contains(stderr, "--host-root") {
+		t.Fatalf("root host-root exit=%d stderr=%q, want exit 2 and --host-root", code, stderr)
+	}
+
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"scan", "--node-posture", "--node-name", "edge-01", "--host-root", ""})
+	})
+	if code != 2 || !strings.Contains(stderr, "must not be empty") {
+		t.Fatalf("empty host-root exit=%d stderr=%q, want exit 2 and empty error", code, stderr)
+	}
+
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"scan", "--node-posture", "--node-name", "edge-01", "--host-root", "/host/"})
+	})
+	if code != 2 || !strings.Contains(stderr, "clean path") {
+		t.Fatalf("unclean host-root exit=%d stderr=%q, want exit 2 and clean path error", code, stderr)
+	}
+
+	code, _, stderr = captureCLIOutput(t, func() int {
+		return runCLI([]string{"scan", "--node-posture", "--node-name", "edge-01", "--host-root", "/host"})
+	})
+	if code != 2 || !strings.Contains(stderr, "provisioned agent token") {
+		t.Fatalf("missing credential exit=%d stderr=%q, want exit 2 and provisioned token error", code, stderr)
+	}
+
+	cfg := config.DefaultAgentConfig()
+	cfg.NodePosture = true
+	cfg.NodeName = "edge-01"
+	if err := finalizeNodePostureConfig(&cfg, false); err != nil {
+		t.Fatalf("unset host root should default: %v", err)
+	}
+	if cfg.HostRoot != "/host" {
+		t.Fatalf("default host root = %q, want /host", cfg.HostRoot)
+	}
+}
+
+func TestNodePostureEnrollmentDisabledWithoutServerOrCollectHost(t *testing.T) {
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	t.Setenv("VULNFROG_NODE_POSTURE", "true")
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{"enroll", "--server", srv.URL, "--enroll", "enroll-secret", "--state-file", filepath.Join(t.TempDir(), "agent.token")})
+	})
+	if code != 2 || !strings.Contains(stderr, "node-posture") {
+		t.Fatalf("enroll in node-posture exit=%d stderr=%q, want exit 2", code, stderr)
+	}
+	if got := atomic.LoadInt32(&requests); got != 0 {
+		t.Fatalf("enroll in node-posture made %d server requests, want 0", got)
+	}
+
+	cfg := config.DefaultAgentConfig()
+	cfg.NodePosture = true
+	cfg.NodeName = "edge-01"
+	cfg.ServerURL = srv.URL
+	cfg.EnrollmentToken = "enroll-secret"
+	err := resolveAgentTokenForRun(context.Background(), &cfg, filepath.Join(t.TempDir(), "agent.token"), false)
+	if err == nil || !strings.Contains(err.Error(), "node-posture") {
+		t.Fatalf("node-posture enrollment resolve err=%v, want fail closed", err)
+	}
+	if cfg.AgentToken != "" {
+		t.Fatalf("node-posture enrollment populated token %q, want empty", cfg.AgentToken)
+	}
+	if got := atomic.LoadInt32(&requests); got != 0 {
+		t.Fatalf("node-posture resolve made %d server requests, want 0", got)
+	}
+}
+
+func TestRunDaemonNodePostureAvoidsPodUptimeAndLocalPackageDB(t *testing.T) {
+	origUptime, origCollect, origPkg := hostUptimeFn, collectFactsFn, packageDBFingerprintFn
+	t.Cleanup(func() {
+		hostUptimeFn, collectFactsFn, packageDBFingerprintFn = origUptime, origCollect, origPkg
+	})
+
+	var uptimeCalls int32
+	hostUptimeFn = func() int64 {
+		atomic.AddInt32(&uptimeCalls, 1)
+		return 12345
+	}
+	var pkgMu sync.Mutex
+	var pkgPaths []string
+	var localPkgCalls int32
+	packageDBFingerprintFn = func(paths []string) string {
+		atomic.AddInt32(&localPkgCalls, 1)
+		pkgMu.Lock()
+		pkgPaths = append([]string(nil), paths...)
+		pkgMu.Unlock()
+		return "host-pkg-hash"
+	}
+	collectCfgCh := make(chan config.AgentConfig, 1)
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		select {
+		case collectCfgCh <- cfg:
+		default:
+		}
+		return models.SnapshotFacts{SnapshotMode: mode, CollectionMode: models.CollectionModeNodePosture}
+	}
+
+	heartbeats := make(chan HeartbeatRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case snapshotPath:
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
+		case "/api/v1/ingest/heartbeat":
+			var req HeartbeatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			select {
+			case heartbeats <- req:
+			default:
+			}
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	hostRoot := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.NodePosture = true
+	cfg.NodeName = "edge-01"
+	cfg.HostRoot = hostRoot
+	cfg.Heartbeat = 20 * time.Millisecond
+	cfg.Interval = time.Hour
+	cfg.InventoryInterval = time.Hour
+	cfg.LogsEnabled = true
+	cfg.RetainProcessArgs = true
+	cfg.EBPFEnabled = false
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithClient(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}))
+	}()
+	var stopOnce sync.Once
+	var exitCode int
+	stop := func() int {
+		stopOnce.Do(func() {
+			cancel()
+			exitCode = <-done
+		})
+		return exitCode
+	}
+	defer func() { _ = stop() }()
+
+	var hb HeartbeatRequest
+	select {
+	case hb = <-heartbeats:
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("heartbeat was not sent")
+	}
+	var seenCfg config.AgentConfig
+	select {
+	case seenCfg = <-collectCfgCh:
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("snapshot collection did not run")
+	}
+	if code := stop(); code != 0 {
+		t.Fatalf("node-posture daemon exit = %d, want 0", code)
+	}
+	if atomic.LoadInt32(&uptimeCalls) != 0 || hb.UptimeSeconds != 0 {
+		t.Fatalf("node-posture read pod uptime: calls=%d heartbeat=%d", atomic.LoadInt32(&uptimeCalls), hb.UptimeSeconds)
+	}
+	if atomic.LoadInt32(&localPkgCalls) != 0 {
+		t.Fatal("node-posture daemon called local package DB fingerprint")
+	}
+	pkgMu.Lock()
+	gotPaths := append([]string(nil), pkgPaths...)
+	pkgMu.Unlock()
+	if len(gotPaths) != 0 {
+		t.Fatalf("node-posture package fingerprint paths = %v, want none", gotPaths)
+	}
+	if seenCfg.RetainProcessArgs || seenCfg.LogsEnabled || seenCfg.FIMPaths != nil || seenCfg.TLSPaths != nil || seenCfg.TLSEndpoints != nil {
+		t.Fatalf("node-posture probe config not disabled: %+v", seenCfg)
+	}
+}
+
+func TestNodePosturePackageDBFingerprintConfinedToHostRoot(t *testing.T) {
+	orig := packageDBFingerprintFn
+	t.Cleanup(func() { packageDBFingerprintFn = orig })
+	localCalled := false
+	packageDBFingerprintFn = func([]string) string {
+		localCalled = true
+		return "local-hash"
+	}
+	hostRoot := t.TempDir()
+	statusPath := filepath.Join(hostRoot, "var", "lib", "dpkg", "status")
+	if err := os.MkdirAll(filepath.Dir(statusPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusPath, []byte("Package: openssl\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.NodePosture = true
+	cfg.HostRoot = hostRoot
+	got := snapshotPackageDBFingerprint(cfg)
+	want := collectors.PackageDBFingerprintInRoot(hostRoot)
+	if got == "" || got != want {
+		t.Fatalf("node-posture fingerprint = %q, want %q", got, want)
+	}
+	if localCalled {
+		t.Fatal("node-posture fingerprint called local package fingerprint")
+	}
+}
+
+func TestEBPFSensorOptionsNodePostureDisablesProcAndCanaries(t *testing.T) {
+	cfg := config.DefaultAgentConfig()
+	cfg.NodePosture = true
+	cfg.CanaryPaths = []string{"/etc/vulnfrog/canary"}
+	opts := ebpfSensorOptions(true, cfg)
+	if !opts.Enabled || opts.ProcRoot != "/dev/null" || len(opts.CanaryPaths) != 0 {
+		t.Fatalf("node-posture sensor opts = %+v", opts)
+	}
+	cfg.NodePosture = false
+	opts = ebpfSensorOptions(true, cfg)
+	if opts.ProcRoot != "" || len(opts.CanaryPaths) != 1 {
+		t.Fatalf("standard sensor opts = %+v", opts)
+	}
+}
+
+func TestShipRuntimeEventsNodePostureStripsProcessArgs(t *testing.T) {
+	events := testRuntimeEvents()
+	if events[0].Args == "" {
+		t.Fatal("fixture missing args")
+	}
+	var sent RuntimeRequest
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Errorf("gzip.NewReader: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer zr.Close()
+		raw, err := io.ReadAll(zr)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req RuntimeRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		sent = req
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "secret-token", false)
+	sensor := ebpf.NewSensor(ebpf.SensorOptions{})
+	for _, evt := range events {
+		sensor.Enqueue(evt)
+	}
+	if err := shipRuntimeEvents(context.Background(), sensor, client, true); err != nil {
+		t.Fatalf("shipRuntimeEvents() error = %v", err)
+	}
+	mu.Lock()
+	got := sent
+	mu.Unlock()
+	if len(got.Events) != len(events) {
+		t.Fatalf("events = %d, want %d", len(got.Events), len(events))
+	}
+	for i, evt := range got.Events {
+		if evt.Args != "" {
+			t.Fatalf("event %d args = %q, want stripped", i, evt.Args)
+		}
+	}
+}
+
+func TestResolveAgentTokenForRunNodePostureFailsClosed(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "agent.token")
+	if err := savePendingPairing(pendingPairingPath(stateFile), PendingPairing{
+		PairingID:  "pair-1",
+		PollSecret: "secret",
+		ServerURL:  "http://127.0.0.1:1",
+		ExpiresAt:  time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("savePendingPairing: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	cfg.NodePosture = true
+	cfg.ServerURL = "http://127.0.0.1:1"
+	err := resolveAgentTokenForRun(context.Background(), &cfg, stateFile, false)
+	if err == nil {
+		t.Fatal("node-posture without token or enrollment should fail closed")
+	}
+	if !strings.Contains(err.Error(), "node-posture") {
+		t.Fatalf("error = %v, want node-posture failure", err)
+	}
+
+	cfg.AgentToken = "agent-tok"
+	if err := resolveAgentTokenForRun(context.Background(), &cfg, stateFile, false); err != nil {
+		t.Fatalf("node-posture with explicit token failed: %v", err)
+	}
+
+	stateFile2 := filepath.Join(t.TempDir(), "agent2.token")
+	if err := saveAgentToken(stateFile2, "stored-token"); err != nil {
+		t.Fatalf("saveAgentToken: %v", err)
+	}
+	cfg2 := config.DefaultAgentConfig()
+	cfg2.NodePosture = true
+	if err := resolveAgentTokenForRun(context.Background(), &cfg2, stateFile2, false); err != nil || cfg2.AgentToken != "stored-token" {
+		t.Fatalf("node-posture state token resolve = (%q, %v)", cfg2.AgentToken, err)
+	}
+}

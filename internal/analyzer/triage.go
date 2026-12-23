@@ -109,9 +109,14 @@ type triageQuery struct {
 	authGated    bool
 }
 
+type evalAsset struct {
+	asset models.TriageMatchedAsset
+	arch  string
+}
+
 type hostEvaluation struct {
 	assetKeys      map[string]struct{}
-	affectedAssets []models.TriageMatchedAsset
+	affectedAssets []evalAsset
 	query          triageQuery
 	facts          models.SnapshotFacts
 	result         models.TriageHostResult
@@ -179,6 +184,8 @@ func (e *TriageEngine) SetOfflineBundle(bundle *OfflineBundle) {
 	e.bundle = bundle
 	e.mu.Unlock()
 }
+
+func (e *TriageEngine) OfflineBundle() *OfflineBundle { return e.bundleSnapshot() }
 
 func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
 	if e == nil {
@@ -508,6 +515,14 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		Amplifiers:    []string{},
 	}
 	if input.Snapshot == nil {
+		if len(query.targets) > 0 {
+			reachability := EvaluateReachability(ReachabilityRequest{
+				PackageName: query.targets[0].name,
+				Service:     query.service,
+				Now:         time.Now().UTC(),
+			})
+			result.Reachability = &reachability
+		}
 		result.Verdict = models.VerdictNotAffected
 		result.Reasons = append(result.Reasons, "No snapshot is available for this host, so exposure cannot be verified.")
 		return result
@@ -542,7 +557,7 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		if idx == nil {
 			idx = newSnapshotIndex(facts, true)
 		}
-		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
 	}
 
 	ubuntuContainers := make(map[string]bool)
@@ -581,7 +596,7 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		if container, found := containerByNameOrID(pkg.ContainerName, facts.Docker.Containers); found {
 			running = containerRunningState(container.State)
 		}
-		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Manager, pkg.Ecosystem, pkg.ContainerID, pkg.ContainerName, pkg.Image, running)
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, pkg.ContainerID, pkg.ContainerName, pkg.Image, running)
 	}
 
 	for _, container := range facts.Docker.Containers {
@@ -661,9 +676,26 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 
 	ev.evaluateExposure()
 
-	if query.authGated && query.isSSH() && sshAuthHardened(facts.SSH) {
+	sshRep, sshOK := facts.RawCollectorReport("ssh")
+	if query.authGated && query.isSSH() && sshOK &&
+		sshRep.Status == models.CollectorStatusComplete && sshRep.Authoritative && !sshRep.Truncated &&
+		sshHardeningExplicitlyObserved(facts.SSH) &&
+		!facts.SSH.HasMatchBlocks && len(facts.SSH.UnreadableIncludes) == 0 &&
+		sshConfigVerifiablyHardened(facts.SSH) {
 		ev.mitigated = true
 		ev.addReason("SSH is hardened (PermitRootLogin no, PasswordAuthentication no), neutralizing this advisory.")
+	}
+
+	var reachability *models.ReachabilityDecision
+	if len(query.targets) > 0 {
+		dec := triageReachability(query, input.Snapshot, ev)
+		reachability = &dec
+		if dec.State == models.Reachable {
+			ev.running = true
+			if dec.HighestStage == models.ReachabilityStageExposed || dec.HighestStage == models.ReachabilityStageRuntimeSignal {
+				ev.exposed = true
+			}
+		}
 	}
 
 	verdict := models.VerdictNotAffected
@@ -675,7 +707,7 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		}
 	case ev.mitigated:
 		verdict = models.VerdictPresentMitigated
-	case !ev.running:
+	case !ev.running && triageCollectorAuthoritative(facts, "processes") && triageCollectorAuthoritative(facts, "services"):
 		verdict = models.VerdictPresentMitigated
 		ev.addReason("The vulnerable asset is present but no owning process, service, or container is running.")
 	case query.attackVector == "local":
@@ -711,10 +743,226 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 	if verdict != models.VerdictNotAffected {
 		ev.result.Remediation = ev.remediation()
 	}
+	if reachability != nil {
+		ev.result.Reachability = reachability
+	}
 	return ev.result
 }
 
-func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, manager, ecosystem, containerID, containerName, image string, running bool) {
+func sshHardeningExplicitlyObserved(cfg models.SSHConfig) bool {
+	if cfg.EffectiveObserved {
+		return true
+	}
+	hasRoot, hasPass := false, false
+	for _, dir := range cfg.ExplicitDirectives {
+		switch strings.ToLower(strings.TrimSpace(dir)) {
+		case "permitrootlogin":
+			hasRoot = true
+		case "passwordauthentication":
+			hasPass = true
+		}
+	}
+	return hasRoot && hasPass
+}
+
+type triageReachTarget struct {
+	name      string
+	version   string
+	arch      string
+	container bool
+}
+
+func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvaluation) models.ReachabilityDecision {
+	var idx *reachabilityIndex
+	if snap != nil {
+		idx = newReachabilityIndex(snap.Facts)
+	}
+	targets := make([]triageReachTarget, 0, len(ev.affectedAssets))
+	for _, ea := range ev.affectedAssets {
+		asset := ea.asset
+		if asset.Name == "" || (asset.Kind != "package" && asset.Kind != "container_package") {
+			continue
+		}
+		target := triageReachTarget{
+			name:      asset.Name,
+			version:   asset.Version,
+			arch:      ea.arch,
+			container: asset.Kind == "container_package" || asset.ContainerName != "",
+		}
+		if idx != nil && (target.version == "" || target.arch == "") {
+			if snapVersion, snapArch := idx.packageLookup(asset.Name); snapVersion != "" || snapArch != "" {
+				if target.version == "" {
+					target.version = snapVersion
+				}
+				if target.arch == "" {
+					target.arch = snapArch
+				}
+			}
+		}
+		targets = append(targets, target)
+	}
+	if len(targets) == 0 {
+		for _, target := range query.targets {
+			if strings.TrimSpace(target.name) == "" {
+				continue
+			}
+			rt := triageReachTarget{name: target.name}
+			if idx != nil {
+				rt.version, rt.arch = idx.packageLookup(target.name)
+			}
+			targets = append(targets, rt)
+		}
+	}
+	if len(targets) == 0 {
+		return EvaluateReachability(ReachabilityRequest{Snapshot: snap, Now: time.Now().UTC()})
+	}
+
+	service := query.service
+	if service == "" {
+		service = ev.primaryPackage
+	}
+	decisions := make([]models.ReachabilityDecision, 0, len(targets))
+	for _, target := range targets {
+		if target.container {
+			decision := models.ReachabilityDecision{
+				VerdictVersion: models.ReachabilityVerdictVersion,
+				Coverage:       models.ReachabilityCoverageUnavailable,
+				State:          models.Unknown,
+				HighestStage:   models.ReachabilityStagePresent,
+				Reasons:        []string{"container_workload_scope_unsupported"},
+			}
+			if snap != nil {
+				raw, hasRaw := snap.Facts.RawCollectorReport("loaded_libraries")
+				decision.ObservedAt = reachabilityObservedAt(snap, raw, hasRaw)
+				decision.Coverage = loadedLibrariesCoverage(snap.Facts)
+			}
+			decisions = append(decisions, decision)
+			continue
+		}
+		targetService := service
+		if targetService == "" {
+			targetService = target.name
+		}
+		decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+			Snapshot:       snap,
+			PackageName:    target.name,
+			PackageVersion: target.version,
+			Architecture:   target.arch,
+			Service:        targetService,
+			Now:            time.Now().UTC(),
+			Index:          idx,
+		}))
+	}
+	return aggregateReachabilityDecisions(decisions)
+}
+
+func aggregateReachabilityDecisions(decisions []models.ReachabilityDecision) models.ReachabilityDecision {
+	if len(decisions) == 0 {
+		return EvaluateReachability(ReachabilityRequest{})
+	}
+	var bestReach *models.ReachabilityDecision
+	var unknowns []models.ReachabilityDecision
+	var notObserved []models.ReachabilityDecision
+	for _, decision := range decisions {
+		switch decision.State {
+		case models.Reachable:
+			if bestReach == nil || reachabilityStageRank(decision.HighestStage) > reachabilityStageRank(bestReach.HighestStage) {
+				cp := decision
+				bestReach = &cp
+			}
+		case models.Unknown:
+			unknowns = append(unknowns, decision)
+		default:
+			notObserved = append(notObserved, decision)
+		}
+	}
+	if bestReach != nil {
+		out := *bestReach
+		out.EvidenceHashes = nil
+		hashes := make(map[string]struct{})
+		for _, decision := range decisions {
+			if decision.State != models.Reachable {
+				continue
+			}
+			out.Reasons = appendUnique(out.Reasons, decision.Reasons...)
+			if reachabilityStageRank(decision.HighestStage) > reachabilityStageRank(out.HighestStage) {
+				out.HighestStage = decision.HighestStage
+			}
+			for _, hash := range decision.EvidenceHashes {
+				if _, ok := hashes[hash]; ok {
+					continue
+				}
+				hashes[hash] = struct{}{}
+				out.EvidenceHashes = append(out.EvidenceHashes, hash)
+			}
+		}
+		sort.Strings(out.EvidenceHashes)
+		return out
+	}
+	if len(unknowns) > 0 {
+		out := unknowns[0]
+		out.Reasons = nil
+		out.EvidenceHashes = nil
+		out.State = models.Unknown
+		out.HighestStage = models.ReachabilityStageDeclared
+		coverageSeen := false
+		for _, decision := range unknowns {
+			out.Reasons = appendUnique(out.Reasons, decision.Reasons...)
+			if reachabilityStageRank(decision.HighestStage) > reachabilityStageRank(out.HighestStage) {
+				out.HighestStage = decision.HighestStage
+			}
+			if !coverageSeen {
+				out.Coverage = decision.Coverage
+				coverageSeen = true
+			} else if reachabilityCoverageRank(decision.Coverage) < reachabilityCoverageRank(out.Coverage) {
+				out.Coverage = decision.Coverage
+			}
+		}
+		return out
+	}
+	out := notObserved[0]
+	out.Reasons = nil
+	for _, decision := range notObserved {
+		out.Reasons = appendUnique(out.Reasons, decision.Reasons...)
+		if reachabilityStageRank(decision.HighestStage) > reachabilityStageRank(out.HighestStage) {
+			out.HighestStage = decision.HighestStage
+		}
+	}
+	out.State = models.NotObserved
+	return out
+}
+
+func reachabilityStageRank(stage string) int {
+	switch stage {
+	case models.ReachabilityStageDeclared:
+		return 0
+	case models.ReachabilityStagePresent:
+		return 1
+	case models.ReachabilityStageLoaded:
+		return 2
+	case models.ReachabilityStageListening:
+		return 3
+	case models.ReachabilityStageExposed:
+		return 4
+	case models.ReachabilityStageRuntimeSignal:
+		return 5
+	default:
+		return 0
+	}
+}
+
+func reachabilityCoverageRank(coverage string) int {
+	switch coverage {
+	case models.ReachabilityCoverageComplete:
+		return 2
+	case models.ReachabilityCoveragePartial:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, arch, manager, ecosystem, containerID, containerName, image string, running bool) {
 	kind := "package"
 	if containerName != "" || containerID != "" {
 		kind = "container_package"
@@ -757,7 +1005,7 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, m
 		Image:         image,
 	}
 	ev.addAsset(asset)
-	ev.affectedAssets = append(ev.affectedAssets, asset)
+	ev.affectedAssets = append(ev.affectedAssets, evalAsset{asset: asset, arch: arch})
 	if fixed != "" {
 		ev.addReason("Installed %s %s is vulnerable (< %s).", name, version, fixed)
 	} else {
@@ -968,7 +1216,7 @@ func (ev *hostEvaluation) remediation() string {
 	}
 	var firstPackage *models.TriageMatchedAsset
 	for i := range ev.affectedAssets {
-		asset := ev.affectedAssets[i]
+		asset := ev.affectedAssets[i].asset
 		if asset.Kind != "package" || asset.ContainerName != "" || asset.Name == "" {
 			continue
 		}
@@ -976,7 +1224,7 @@ func (ev *hostEvaluation) remediation() string {
 			return packageUpgradeCommand(models.PackageInfo{Name: asset.Name, Manager: ev.packageManager, Ecosystem: ev.packageManager})
 		}
 		if firstPackage == nil {
-			firstPackage = &ev.affectedAssets[i]
+			firstPackage = &ev.affectedAssets[i].asset
 		}
 	}
 	if firstPackage != nil {
@@ -991,13 +1239,13 @@ func (ev *hostEvaluation) remediation() string {
 	}
 	var firstContainerPkg *models.TriageMatchedAsset
 	for i := range ev.affectedAssets {
-		asset := ev.affectedAssets[i]
+		asset := ev.affectedAssets[i].asset
 		if asset.Kind != "container_package" {
 			continue
 		}
 		if asset.FixedVersion == "" && source != "zero_day" {
 			if firstContainerPkg == nil {
-				firstContainerPkg = &ev.affectedAssets[i]
+				firstContainerPkg = &ev.affectedAssets[i].asset
 			}
 			continue
 		}
@@ -1084,6 +1332,28 @@ func summarizeTriage(results []models.TriageHostResult) models.TriageSummary {
 		}
 	}
 	return summary
+}
+
+func rawCollectorAuthoritative(facts models.SnapshotFacts, name string) bool {
+	raw, ok := facts.RawCollectorReport(name)
+	if !ok {
+		return false
+	}
+	return raw.Status == models.CollectorStatusComplete && raw.Authoritative && !raw.Truncated
+}
+
+func triageCollectorAuthoritative(facts models.SnapshotFacts, name string) bool {
+	if len(facts.CollectorReports) > 0 {
+		return rawCollectorAuthoritative(facts, name)
+	}
+	return facts.CollectorAuthoritative(name)
+}
+
+func sshConfigVerifiablyHardened(ssh models.SSHConfig) bool {
+	if ssh.HasMatchBlocks || len(ssh.UnreadableIncludes) > 0 {
+		return false
+	}
+	return sshAuthHardened(ssh)
 }
 
 func sshAuthHardened(ssh models.SSHConfig) bool {

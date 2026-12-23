@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	maxResponseBody = 64 << 10
-	snapshotPath    = "/api/v1/ingest/snapshot"
-	logsPath        = "/api/v1/agent/logs"
-	runtimePath     = "/api/v1/agent/runtime"
-	pairStartPath   = "/api/v1/agents/pair/start"
-	pairPollPath    = "/api/v1/agents/pair/poll"
+	maxResponseBody              = 64 << 10
+	maxSnapshotUncompressedBytes = 4 << 20
+	snapshotPath                 = "/api/v1/ingest/snapshot"
+	logsPath                     = "/api/v1/agent/logs"
+	runtimePath                  = "/api/v1/agent/runtime"
+	pairStartPath                = "/api/v1/agents/pair/start"
+	pairPollPath                 = "/api/v1/agents/pair/poll"
 )
 
 // Package-level so tests can shrink them instead of waiting out real timeouts.
@@ -170,9 +171,10 @@ type HeartbeatRequest struct {
 }
 
 type HeartbeatResponse struct {
-	OK     bool   `json:"ok"`
-	HostID string `json:"host_id"`
-	Status string `json:"status"`
+	OK            bool   `json:"ok"`
+	HostID        string `json:"host_id"`
+	Status        string `json:"status"`
+	EvidenceEpoch string `json:"evidence_epoch,omitempty"`
 }
 
 type SnapshotRequest struct {
@@ -284,9 +286,15 @@ func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (Heartbeat
 
 func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (SnapshotResponse, error) {
 	var resp SnapshotResponse
-	body, err := gzipJSON(snapshotPath, req)
+	if err := boundSnapshotRequest(&req); err != nil {
+		return resp, err
+	}
+	body, uncompressed, err := gzipJSON(snapshotPath, req)
 	if err != nil {
 		return resp, err
+	}
+	if uncompressed > maxSnapshotUncompressedBytes {
+		return resp, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
 	}
 	err = c.sendWithTimeout(ctx, http.MethodPost, snapshotPath+"?async=1", true, body, "gzip", snapshotSubmitTimeout, &resp)
 	return resp, err
@@ -294,7 +302,7 @@ func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (Snaps
 
 func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse, error) {
 	var resp LogsResponse
-	body, err := gzipJSON(logsPath, req)
+	body, _, err := gzipJSON(logsPath, req)
 	if err != nil {
 		return resp, err
 	}
@@ -304,7 +312,7 @@ func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse,
 
 func (c *Client) SubmitRuntimeEvents(ctx context.Context, req RuntimeRequest) (RuntimeResponse, error) {
 	var resp RuntimeResponse
-	body, err := gzipJSON(runtimePath, req)
+	body, _, err := gzipJSON(runtimePath, req)
 	if err != nil {
 		return resp, err
 	}
@@ -319,25 +327,109 @@ func drainAndClose(body io.ReadCloser) {
 
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 
-func gzipJSON(path string, payload any) (*bytes.Buffer, error) {
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func gzipJSON(path string, payload any) (*bytes.Buffer, int64, error) {
 	var compressed bytes.Buffer
 	zw := gzipWriters.Get().(*gzip.Writer)
 	zw.Reset(&compressed)
 	defer func() { zw.Reset(io.Discard); gzipWriters.Put(zw) }()
-	if err := json.NewEncoder(zw).Encode(payload); err != nil {
-		return nil, fmt.Errorf("encode %s: %w", path, err)
+	cw := &countingWriter{w: zw}
+	if err := json.NewEncoder(cw).Encode(payload); err != nil {
+		return nil, 0, fmt.Errorf("encode %s: %w", path, err)
 	}
 	if err := zw.Close(); err != nil {
-		return nil, fmt.Errorf("compress %s: %w", path, err)
+		return nil, 0, fmt.Errorf("compress %s: %w", path, err)
 	}
-	return &compressed, nil
+	return &compressed, cw.n, nil
+}
+
+func markReportTruncated(facts *models.SnapshotFacts, name string) {
+	if facts.CollectorReports == nil {
+		facts.CollectorReports = make(map[string]models.CollectorReport)
+	}
+	rep, ok := facts.CollectorReports[name]
+	if !ok {
+		rep = models.CollectorReport{
+			Status:          models.CollectorStatusPartial,
+			CoverageVersion: models.CurrentCoverageVersion,
+		}
+	}
+	if rep.Status == "" || rep.Status == models.CollectorStatusComplete {
+		rep.Status = models.CollectorStatusPartial
+	}
+	if rep.Error == "" {
+		rep.Error = "snapshot envelope truncated"
+	}
+	rep.Authoritative = false
+	rep.Truncated = true
+	facts.CollectorReports[name] = rep
+}
+
+func trimSnapshotToEnvelope(req *SnapshotRequest) bool {
+	facts := &req.Facts
+	switch {
+	case len(facts.LoadedLibraries) > 0:
+		facts.LoadedLibraries = nil
+		markReportTruncated(facts, "loaded_libraries")
+	case len(facts.FIM) > 0:
+		facts.FIM = facts.FIM[:len(facts.FIM)/2]
+		markReportTruncated(facts, "fim")
+	case len(facts.StaleLibraries) > 0:
+		facts.StaleLibraries = nil
+		markReportTruncated(facts, "stale_libraries")
+	case len(facts.ContainerPackages) > 0:
+		facts.ContainerPackages = facts.ContainerPackages[:len(facts.ContainerPackages)/2]
+		markReportTruncated(facts, "container_packages")
+	case len(facts.Packages) > 0:
+		facts.Packages = facts.Packages[:len(facts.Packages)/2]
+		markReportTruncated(facts, "packages")
+	case len(facts.TLSCerts) > 0:
+		facts.TLSCerts = facts.TLSCerts[:len(facts.TLSCerts)/2]
+		markReportTruncated(facts, "tls")
+	case len(facts.Processes) > 0:
+		facts.Processes = facts.Processes[:len(facts.Processes)/2]
+		markReportTruncated(facts, "processes")
+	default:
+		return false
+	}
+	return true
+}
+
+func boundSnapshotRequest(req *SnapshotRequest) error {
+	for range 64 {
+		var counter countingWriter
+		counter.w = io.Discard
+		if err := json.NewEncoder(&counter).Encode(*req); err != nil {
+			return fmt.Errorf("encode %s: %w", snapshotPath, err)
+		}
+		if counter.n <= maxSnapshotUncompressedBytes {
+			return nil
+		}
+		if !trimSnapshotToEnvelope(req) {
+			return fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", counter.n, maxSnapshotUncompressedBytes)
+		}
+	}
+	return fmt.Errorf("snapshot envelope exceeds %d byte limit after bounding", maxSnapshotUncompressedBytes)
 }
 
 func submitWithRetry[T any](ctx context.Context, client *Client, path string, payload any, timeout time.Duration) (T, error) {
 	var result T
-	body, err := gzipJSON(path, payload)
+	body, uncompressed, err := gzipJSON(path, payload)
 	if err != nil {
 		return result, err
+	}
+	if path == snapshotPath+"?async=1" && uncompressed > maxSnapshotUncompressedBytes {
+		return result, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
 	}
 	err = withRetry(ctx, func() error {
 		var resp T

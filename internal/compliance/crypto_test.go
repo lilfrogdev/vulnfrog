@@ -980,8 +980,11 @@ func TestBuildCryptoPostureMalformedCertFileBlocksReadiness(t *testing.T) {
 			t.Fatalf("write bad: %v", err)
 		}
 		certs, err := collectors.CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
-		if err != nil {
-			t.Fatalf("CollectTLS: %v", err)
+		if err == nil {
+			t.Fatalf("CollectTLS: want partial error for malformed cert file")
+		}
+		if len(certs) == 0 {
+			t.Fatalf("CollectTLS: want preserved certs alongside partial error")
 		}
 		hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
 		snaps := map[string]*models.Snapshot{
@@ -1006,8 +1009,11 @@ func TestBuildCryptoPostureMalformedCertFileBlocksReadiness(t *testing.T) {
 				t.Fatalf("write bad: %v", err)
 			}
 			certs, err := collectors.CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
-			if err != nil {
-				t.Fatalf("CollectTLS: %v", err)
+			if err == nil {
+				t.Fatalf("CollectTLS: want partial error for malformed cert PEM")
+			}
+			if len(certs) == 0 {
+				t.Fatalf("CollectTLS: want preserved certs alongside partial error")
 			}
 			hosts := []models.Host{{ID: "h1", Hostname: "host1"}}
 			snaps := map[string]*models.Snapshot{

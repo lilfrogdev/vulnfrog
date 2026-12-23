@@ -82,6 +82,22 @@ func Fingerprint(parts ...string) string {
 	return hex.EncodeToString(sum[:])[:24]
 }
 
+func uniquePackageArch(installed []models.PackageInfo) string {
+	arch := ""
+	for _, p := range installed {
+		a := strings.TrimSpace(p.Arch)
+		if a == "" {
+			return ""
+		}
+		if arch == "" {
+			arch = a
+		} else if !strings.EqualFold(arch, a) {
+			return ""
+		}
+	}
+	return arch
+}
+
 func CountOpenFindings(findings []models.Finding) models.SeverityCounts {
 	var counts models.SeverityCounts
 	for _, finding := range findings {
@@ -250,6 +266,26 @@ func ComputePostureScore(findings []models.Finding) int {
 	return score
 }
 
+func ComputePostureScoreForSnapshot(findings []models.Finding, snap *models.Snapshot) int {
+	score := ComputePostureScore(findings)
+	if snap == nil {
+		return score
+	}
+	return nodePostureScore(snap.Facts, findings, score)
+}
+
+func nodePostureScore(facts models.SnapshotFacts, findings []models.Finding, score int) int {
+	if facts.CollectionMode != models.CollectionModeNodePosture {
+		return score
+	}
+	for _, required := range []string{"packages", "ports", "firewall", "ssh", "compliance"} {
+		if !rawCollectorComplete(facts, required) {
+			return 0
+		}
+	}
+	return score
+}
+
 func diminishingPenalty(count int, weights []int, tail, cap int) int {
 	total := 0
 	for i := 0; i < count; i++ {
@@ -410,7 +446,7 @@ func CarryForwardUnverifiedFindings(res *AnalysisResult, facts models.SnapshotFa
 	}
 	if appended > 0 {
 		res.FindingCounts = CountOpenFindings(res.Findings)
-		res.PostureScore = ComputePostureScore(res.Findings)
+		res.PostureScore = nodePostureScore(facts, res.Findings, ComputePostureScore(res.Findings))
 	}
 }
 
@@ -430,6 +466,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	facts := snap.Facts
 	hostname := host.Hostname
 	idx := newSnapshotIndex(facts, true)
+	reachIdx := newReachabilityIndex(facts)
 	if hostname == "" {
 		hostname = facts.Host.Hostname
 	}
@@ -933,12 +970,10 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			osvFailed = true
 		}
 		if len(vulnsByPackage) > 0 {
-			packages := make(map[string]models.PackageInfo, len(facts.Packages))
+			packages := make(map[string][]models.PackageInfo, len(facts.Packages))
 			for _, pkg := range facts.Packages {
 				key := pkgKey(pkg)
-				if _, ok := packages[key]; !ok {
-					packages[key] = pkg
-				}
+				packages[key] = append(packages[key], pkg)
 			}
 			keys := make([]string, 0, len(vulnsByPackage))
 			for key := range vulnsByPackage {
@@ -950,10 +985,14 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				if len(vulns) == 0 {
 					continue
 				}
-				pkg, ok := packages[key]
-				if !ok {
+				installed := packages[key]
+				var pkg models.PackageInfo
+				if len(installed) > 0 {
+					pkg = installed[0]
+				} else {
 					name, version, _ := strings.Cut(key, "@")
 					pkg = models.PackageInfo{Name: name, Version: version}
+					installed = []models.PackageInfo{pkg}
 				}
 				severity := highestVulnerabilitySeverity(vulns)
 				cveIDs := vulnerabilityCVEIDs(vulns)
@@ -964,6 +1003,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					"version":         pkg.Version,
 					"ecosystem":       pkg.Ecosystem,
 					"vulnerabilities": vulnIDs(vulns),
+				}
+				if arch := uniquePackageArch(installed); arch != "" {
+					evidence["arch"] = arch
 				}
 				socket, exposed := idx.serviceExposureSocket(pkg.Name)
 				running := idx.packageRunning(pkg.Name)
@@ -999,6 +1041,27 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					Service:          pkg.Name,
 					FingerprintParts: []string{"package", strings.ToLower(pkg.Name), strings.ToLower(pkg.Ecosystem)},
 				})
+				var reachPorts []int
+				if socket.Port > 0 {
+					reachPorts = []int{socket.Port}
+				}
+				decisions := make([]models.ReachabilityDecision, 0, len(installed))
+				for _, candidate := range installed {
+					decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+						Snapshot:       &snap,
+						PackageName:    pkg.Name,
+						PackageVersion: pkg.Version,
+						Architecture:   candidate.Arch,
+						Service:        pkg.Name,
+						Ports:          reachPorts,
+						Exposed:        exposed,
+						Now:            now,
+						Index:          reachIdx,
+					}))
+				}
+				reachability := aggregateReachabilityDecisions(decisions)
+				finding.Reachability = &reachability
+				findings[len(findings)-1].Reachability = &reachability
 				cveFindings = append(cveFindings, cveExposure{finding, socket, exposed})
 			}
 		}
@@ -1061,19 +1124,26 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			continue
 		}
 		factors := []string{"public_exposure", "high_or_critical_cve", "vulnerable_service"}
+		toxicEvidence := map[string]any{
+			"package":  cve.Service,
+			"port":     socket.Port,
+			"cve_ids":  cve.CVEIDs,
+			"process":  socket.Process,
+			"category": string(models.CategoryCVE),
+		}
+		if ver := graphEvidenceString(cve.Evidence, "version"); ver != "" {
+			toxicEvidence["version"] = ver
+		}
+		if arch := graphEvidenceString(cve.Evidence, "arch"); arch != "" {
+			toxicEvidence["arch"] = arch
+		}
 		add(findingSpec{
-			RuleID:      RuleToxicPublicService,
-			Category:    models.CategoryToxicCombo,
-			Severity:    models.SeverityCritical,
-			Title:       fmt.Sprintf("Public service %s has a high or critical vulnerability", cve.Service),
-			Description: fmt.Sprintf("%s is reachable through public port %d and has a known high or critical vulnerability (%s).", cve.Service, socket.Port, strings.Join(cve.CVEIDs, ", ")),
-			Evidence: map[string]any{
-				"package":  cve.Service,
-				"port":     socket.Port,
-				"cve_ids":  cve.CVEIDs,
-				"process":  socket.Process,
-				"category": string(models.CategoryCVE),
-			},
+			RuleID:           RuleToxicPublicService,
+			Category:         models.CategoryToxicCombo,
+			Severity:         models.SeverityCritical,
+			Title:            fmt.Sprintf("Public service %s has a high or critical vulnerability", cve.Service),
+			Description:      fmt.Sprintf("%s is reachable through public port %d and has a known high or critical vulnerability (%s).", cve.Service, socket.Port, strings.Join(cve.CVEIDs, ", ")),
+			Evidence:         toxicEvidence,
 			Remediation:      "Patch the vulnerable service or restrict public access immediately.",
 			ToxicFactors:     factors,
 			CVEIDs:           append([]string(nil), cve.CVEIDs...),
@@ -1146,7 +1216,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		AttackSurface: surface,
 		Drift:         drift,
 		FIMLogEvents:  fimLogs,
-		PostureScore:  ComputePostureScore(findings),
+		PostureScore:  ComputePostureScoreForSnapshot(findings, &snap),
 		FindingCounts: counts,
 		OSVFailed:     osvFailed,
 	}

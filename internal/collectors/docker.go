@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +41,8 @@ type dockerInspectContainer struct {
 	Mounts          []dockerInspectMount   `json:"Mounts"`
 	Ports           []dockerSummaryPort    `json:"Ports"`
 	NetworkSettings *dockerNetworkSettings `json:"NetworkSettings"`
+	ImageDigest     string                 `json:"ImageDigest"`
+	RepoDigests     []string               `json:"RepoDigests"`
 }
 
 type dockerInspectConfig struct {
@@ -103,13 +107,31 @@ func ParseDockerInspectJSON(raw []byte) ([]models.DockerContainer, error) {
 }
 
 func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture, error) {
+	return collectDockerWithRuntime(ctx, "docker", socketPath)
+}
+
+func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath string) (models.DockerPosture, error) {
+	if runtimeName != "podman" {
+		runtimeName = "docker"
+	}
 	if socketPath == "" {
-		socketPath = "/var/run/docker.sock"
+		if runtimeName == "podman" {
+			socketPath = "/run/podman/podman.sock"
+		} else {
+			socketPath = "/var/run/docker.sock"
+		}
 	}
 
 	posture := models.DockerPosture{
 		Available:  false,
 		Containers: []models.DockerContainer{},
+	}
+
+	if runtimeName == "docker" {
+		if detected := containerdOrCrioRuntime(socketPath); detected != "" {
+			return posture, statusError(models.CollectorStatusUnsupported,
+				fmt.Errorf("%s socket %s is not supported; docker or podman compatibility API required", detected, socketPath))
+		}
 	}
 
 	containers, sockErr := dockerContainersViaSocket(ctx, socketPath)
@@ -125,10 +147,25 @@ func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture
 		return posture, sockErr
 	}
 
-	if containers, err := dockerContainersViaCLI(ctx); err == nil {
+	if runtimeName == "podman" {
+		if _, statErr := os.Stat(socketPath); errors.Is(statErr, fs.ErrNotExist) {
+			return posture, statusError(models.CollectorStatusUnsupported, fmt.Errorf("podman socket not found: %s", socketPath))
+		}
+		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman daemon unreachable: %w", sockErr))
+	}
+
+	var cliContainers []models.DockerContainer
+	cliContainers, cliErr := dockerContainersViaCLI(ctx)
+	if cliErr == nil {
 		posture.Available = true
-		posture.Containers = containers
+		posture.Containers = cliContainers
 		return posture, nil
+	}
+	var cliStatus collectorStatusError
+	if errors.As(cliErr, &cliStatus) && cliStatus.status == models.CollectorStatusPartial {
+		posture.Available = true
+		posture.Containers = cliContainers
+		return posture, cliErr
 	}
 
 	// Socket presence or CLI binary indicates Docker is installed even when unreachable.
@@ -138,8 +175,40 @@ func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture
 	if socketPresent || cliFound {
 		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("docker daemon unreachable: %w", sockErr))
 	}
+	if detected := detectContainerdOrCrioSocket(); detected != "" {
+		return posture, statusError(models.CollectorStatusUnsupported,
+			fmt.Errorf("%s detected without docker or podman compatibility socket", detected))
+	}
 
 	return posture, statusError(models.CollectorStatusUnsupported, errors.New("docker not installed"))
+}
+
+func containerdOrCrioRuntime(socketPath string) string {
+	lower := strings.ToLower(filepath.Clean(socketPath))
+	if strings.Contains(lower, "containerd") {
+		return "containerd"
+	}
+	if strings.Contains(lower, "crio") {
+		return "cri-o"
+	}
+	return ""
+}
+
+func detectContainerdOrCrioSocket() string {
+	for _, candidate := range []string{
+		"/run/containerd/containerd.sock",
+		"/var/run/containerd/containerd.sock",
+		"/run/crio/crio.sock",
+		"/var/run/crio/crio.sock",
+	} {
+		if info, err := os.Stat(candidate); err == nil && info.Mode()&os.ModeSocket != 0 {
+			if strings.Contains(candidate, "crio") {
+				return "cri-o"
+			}
+			return "containerd"
+		}
+	}
+	return ""
 }
 
 func (container dockerInspectContainer) toModel() models.DockerContainer {
@@ -169,6 +238,7 @@ func (container dockerInspectContainer) toModel() models.DockerContainer {
 		Name:          strings.TrimPrefix(name, "/"),
 		Image:         image,
 		ImageID:       imageID,
+		ImageDigest:   extractImageDigest(image, container.ImageDigest, container.RepoDigests),
 		State:         dockerState(container.State),
 		User:          user,
 		RunningAsRoot: isRootUser(user),
@@ -259,6 +329,28 @@ var dockerClients = struct {
 	clients map[string]*http.Client
 }{clients: make(map[string]*http.Client)}
 
+var ociManifestDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// extractImageDigest returns only validated manifest digests from @sha256 references, never config IDs.
+func extractImageDigest(imageRef, explicit string, repoDigests []string) string {
+	candidates := make([]string, 0, len(repoDigests)+2)
+	candidates = append(candidates, explicit)
+	candidates = append(candidates, imageRef)
+	candidates = append(candidates, repoDigests...)
+	for _, candidate := range candidates {
+		candidate = strings.TrimSpace(candidate)
+		idx := strings.Index(candidate, "@sha256:")
+		if idx < 0 {
+			continue
+		}
+		digest := candidate[idx+1:]
+		if ociManifestDigestPattern.MatchString(digest) {
+			return digest
+		}
+	}
+	return ""
+}
+
 func dockerSocketClient(socketPath string) *http.Client {
 	if socketPath == "" {
 		socketPath = "/var/run/docker.sock"
@@ -281,7 +373,12 @@ func dockerSocketClient(socketPath string) *http.Client {
 			return dialer.DialContext(ctx, "unix", socketPath)
 		},
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	dockerClients.clients[socketPath] = client
 	return client
@@ -309,8 +406,10 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 	if err != nil {
 		return nil, err
 	}
+	truncated := false
 	if len(containers) > maxDockerContainers {
 		containers = containers[:maxDockerContainers]
+		truncated = true
 	}
 
 	var failedInspects atomic.Int32
@@ -332,8 +431,16 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 		containers[i] = parsed
 	})
 
-	if failedInspects := failedInspects.Load(); failedInspects > 0 {
-		return containers, statusError(models.CollectorStatusPartial, fmt.Errorf("failed to inspect %d container(s)", failedInspects))
+	failedCount := failedInspects.Load()
+	if truncated {
+		err := fmt.Errorf("container list truncated at %d", maxDockerContainers)
+		if failedCount > 0 {
+			err = fmt.Errorf("container list truncated at %d; failed to inspect %d container(s)", maxDockerContainers, failedCount)
+		}
+		return containers, truncatedStatusError(models.CollectorStatusPartial, err)
+	}
+	if failedCount > 0 {
+		return containers, statusError(models.CollectorStatusPartial, fmt.Errorf("failed to inspect %d container(s)", failedCount))
 	}
 
 	return containers, nil
@@ -349,8 +456,10 @@ func dockerContainersViaCLI(ctx context.Context) ([]models.DockerContainer, erro
 	if len(ids) == 0 {
 		return []models.DockerContainer{}, nil
 	}
+	truncated := false
 	if len(ids) > maxDockerContainers {
 		ids = ids[:maxDockerContainers]
+		truncated = true
 	}
 
 	containers := make([]models.DockerContainer, 0, len(ids))
@@ -370,12 +479,21 @@ func dockerContainersViaCLI(ctx context.Context) ([]models.DockerContainer, erro
 		}
 		containers = append(containers, parsed...)
 	}
+	if truncated {
+		return containers, truncatedStatusError(models.CollectorStatusPartial, fmt.Errorf("container list truncated at %d", maxDockerContainers))
+	}
 	return containers, nil
 }
 
 func dockerGet(ctx context.Context, client *http.Client, target string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
+		return nil, err
+	}
+	if req.URL.Host != "docker" {
+		return nil, fmt.Errorf("docker api host %q rejected", req.URL.Host)
+	}
+	if err := validateDockerCompatRequest(req.Method, req.URL.Path, req.URL.Query()); err != nil {
 		return nil, err
 	}
 
@@ -392,8 +510,21 @@ func dockerGet(ctx context.Context, client *http.Client, target string) ([]byte,
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("docker api %s: %s", resp.Status, truncateRunes(strings.TrimSpace(string(body)), 256))
 	}
+	contentType := resp.Header.Get("Content-Type")
+	if err := validateJSONContentType(contentType); err != nil {
+		return nil, fmt.Errorf("docker api returned unexpected content type %q", contentType)
+	}
 
 	return body, nil
+}
+
+func validateJSONContentType(contentType string) error {
+	mediaType, _, _ := strings.Cut(strings.ToLower(contentType), ";")
+	mediaType = strings.TrimSpace(mediaType)
+	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+		return fmt.Errorf("unexpected content type %q", contentType)
+	}
+	return nil
 }
 
 func dockerState(raw json.RawMessage) string {

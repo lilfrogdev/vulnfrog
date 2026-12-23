@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -23,6 +24,34 @@ func BenchmarkBuildAttackPaths(b *testing.B) {
 	for b.Loop() {
 		BuildAttackPaths("ws", inputs, AttackPathFilter{}, opts)
 	}
+}
+
+func benchmarkBuildAttackPathsScale(b *testing.B, count int) {
+	inputs := make([]GraphHostInput, count)
+	for i := range inputs {
+		id := fmt.Sprintf("web-%d", i)
+		finding := graphTestFinding("cve", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+		finding.CVEIDs = []string{"CVE-2024-1111"}
+		finding.Evidence["exposed"] = true
+		inputs[i] = GraphHostInput{Host: graphTestHost(id, id, nil), Snapshot: graphTestSnapshot(id, []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}}, models.FirewallPosture{}), Findings: []models.Finding{finding}}
+	}
+	opts := GraphOptions{Now: graphTestNow()}
+	b.ReportAllocs()
+	for b.Loop() {
+		BuildAttackPaths("ws", inputs, AttackPathFilter{}, opts)
+	}
+}
+
+func BenchmarkBuildAttackPaths10(b *testing.B) {
+	benchmarkBuildAttackPathsScale(b, 10)
+}
+
+func BenchmarkBuildAttackPaths100(b *testing.B) {
+	benchmarkBuildAttackPathsScale(b, 100)
+}
+
+func BenchmarkBuildAttackPaths1000(b *testing.B) {
+	benchmarkBuildAttackPathsScale(b, 1000)
 }
 
 func graphTestNow() time.Time {
@@ -304,7 +333,12 @@ func TestGraphScoringKEVEPSSRuntimeAndDeterminism(t *testing.T) {
 
 	first := BuildAttackPaths("ws_1", []GraphHostInput{input}, AttackPathFilter{}, opts)
 	second := BuildAttackPaths("ws_1", []GraphHostInput{input}, AttackPathFilter{}, opts)
-	if fmt.Sprint(first.Paths) != fmt.Sprint(second.Paths) {
+	firstJSON, firstErr := json.Marshal(first.Paths)
+	secondJSON, secondErr := json.Marshal(second.Paths)
+	if firstErr != nil || secondErr != nil {
+		t.Fatalf("marshal attack paths: %v / %v", firstErr, secondErr)
+	}
+	if string(firstJSON) != string(secondJSON) {
 		t.Fatal("attack paths are not deterministic")
 	}
 	if first.GeneratedAt != now {
@@ -583,6 +617,154 @@ func TestGraphInfersContainerOwnershipForMeshSocket(t *testing.T) {
 	}
 	if isMeshVPNSocket(socket) {
 		t.Fatalf("isMeshVPNSocket(%+v) = true, want false for container-owned socket", socket)
+	}
+}
+
+func TestHostRiskExplanationUsesSnapshotAwarePostureScore(t *testing.T) {
+	now := graphTestNow()
+	snap := &models.Snapshot{
+		ID: "snap_node_posture",
+		Facts: models.SnapshotFacts{
+			CollectionMode: models.CollectionModeNodePosture,
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion},
+				"ports":    {Status: models.CollectorStatusUnsupported},
+				"firewall": {Status: models.CollectorStatusUnsupported},
+				"ssh":      {Status: models.CollectorStatusUnsupported},
+			},
+		},
+	}
+	explanation := BuildHostRiskExplanation(GraphHostInput{Host: graphTestHost("host_np", "np1", nil), Snapshot: snap}, GraphOptions{Now: now})
+	if explanation.PostureScore != 0 {
+		t.Fatalf("node-posture explanation score = %d, want 0", explanation.PostureScore)
+	}
+	if got := ComputePostureScoreForSnapshot(nil, snap); got != 0 {
+		t.Fatalf("ComputePostureScoreForSnapshot = %d, want 0", got)
+	}
+	noPackages := models.Snapshot{Facts: snap.Facts}
+	report := snap.Facts.CollectorReports["packages"]
+	report.Authoritative = false
+	report.Status = models.CollectorStatusUnavailable
+	noPackages.Facts.CollectorReports = map[string]models.CollectorReport{"packages": report}
+	explanation = BuildHostRiskExplanation(GraphHostInput{Host: graphTestHost("host_np", "np1", nil), Snapshot: &noPackages}, GraphOptions{Now: now})
+	if explanation.PostureScore != 0 {
+		t.Fatalf("non-authoritative packages explanation score = %d, want 0", explanation.PostureScore)
+	}
+	if got := ComputePostureScoreForSnapshot(nil, nil); got != 100 {
+		t.Fatalf("nil snapshot base score = %d, want 100", got)
+	}
+}
+
+func TestGraphInternetCVEPathReachability(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_web", "web1", nil)
+	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, PID: 100, Process: "nginx", Public: true},
+	}, models.FirewallPosture{})
+	snap.Facts.Packages = []models.PackageInfo{{Name: "nginx", Version: "1.24.0", Arch: "amd64"}}
+	snap.Facts.Processes = []models.ProcessInfo{{PID: 100, Comm: "nginx"}}
+	snap.Facts.LoadedLibraries = []models.LoadedLibrary{{PID: 100, ProcessStart: 1, PackageName: "nginx", Version: "1.24.0", Architecture: "amd64", Provenance: "dpkg_owner"}}
+	snap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+	}
+	finding := graphTestFinding("cve", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "nginx", 443)
+	finding.CVEIDs = []string{"CVE-2024-1111"}
+	finding.Evidence["exposed"] = true
+	finding.Evidence["package"] = "nginx"
+	finding.Evidence["version"] = "1.24.0"
+
+	paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	path, ok := graphPathByKind(paths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet CVE path: %+v", paths)
+	}
+	if path.Reachability == nil {
+		t.Fatal("attack path reachability missing")
+	}
+	if path.Reachability.State != models.Reachable || path.Reachability.HighestStage != models.ReachabilityStageExposed {
+		t.Fatalf("reachability = %+v, want reachable/exposed", path.Reachability)
+	}
+	if path.Reachability.VerdictVersion != models.ReachabilityVerdictVersion || len(path.Reachability.EvidenceHashes) != 1 {
+		t.Fatalf("reachability metadata = %+v", path.Reachability)
+	}
+	pkg, ok := graphNodeByKind(path, models.GraphNodePackage)
+	if !ok || pkg.Metadata["reachability"] != string(models.Reachable) {
+		t.Fatalf("package node = %+v, want reachability metadata", pkg)
+	}
+
+	runtimePaths := BuildAttackPaths("ws", []GraphHostInput{{
+		Host:          host,
+		Snapshot:      snap,
+		Findings:      []models.Finding{finding},
+		RuntimeEvents: []models.RuntimeEvent{{PID: 100, Comm: "nginx", RuleID: RuleRuntimeReverseShell, Timestamp: now}},
+	}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	runtimePath, ok := graphPathByKind(runtimePaths, models.AttackPathInternetCVE)
+	if !ok || runtimePath.Reachability == nil || runtimePath.Reachability.HighestStage != models.ReachabilityStageRuntimeSignal {
+		t.Fatalf("runtime reachability = %+v", runtimePath.Reachability)
+	}
+
+	delete(snap.Facts.CollectorReports, "loaded_libraries")
+	snap.Facts.LoadedLibraries = nil
+	unknownPaths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	unknownPath, ok := graphPathByKind(unknownPaths, models.AttackPathInternetCVE)
+	if !ok || unknownPath.Reachability == nil || unknownPath.Reachability.State != models.Unknown {
+		t.Fatalf("unknown reachability path = %+v", unknownPath.Reachability)
+	}
+	if unknownPath.Severity != path.Severity || unknownPath.Score != path.Score {
+		t.Fatalf("unknown reachability changed severity/score: %s/%d vs %s/%d", unknownPath.Severity, unknownPath.Score, path.Severity, path.Score)
+	}
+}
+
+func TestGraphMultiarchCandidatesAggregateReachability(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_multiarch", "multiarch1", nil)
+	snap := graphTestSnapshot("snap_multiarch", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, PID: 200, Process: "openssl", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	snap.Facts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "3.0.12", Arch: "amd64"},
+		{Name: "openssl", Version: "3.0.13", Arch: "arm64"},
+	}
+	snap.Facts.LoadedLibraries = []models.LoadedLibrary{{
+		PID: 200, ProcessStart: 1, PackageName: "openssl", Version: "3.0.13", Architecture: "arm64", Provenance: "dpkg_owner",
+	}}
+	snap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+	}
+	amd64 := graphTestFinding("f_amd64", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "openssl", 443)
+	amd64.CVEIDs = []string{"CVE-2024-1111"}
+	amd64.Evidence = map[string]any{"exposed": true, "package": "openssl", "version": "3.0.12", "arch": "amd64"}
+	arm64 := graphTestFinding("f_arm64", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "openssl", 443)
+	arm64.CVEIDs = []string{"CVE-2024-1111"}
+	arm64.Evidence = map[string]any{"exposed": true, "package": "openssl", "version": "3.0.13", "arch": "arm64"}
+
+	paths := BuildAttackPaths("ws", []GraphHostInput{{
+		Host: host, Snapshot: snap, Findings: []models.Finding{amd64, arm64},
+	}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	path, ok := graphPathByKind(paths, models.AttackPathInternetCVE)
+	if !ok {
+		t.Fatalf("missing internet CVE path: %+v", paths)
+	}
+	if path.Reachability == nil || path.Reachability.State != models.Reachable {
+		t.Fatalf("multiarch reachability = %+v, want reachable from arm64 candidate", path.Reachability)
+	}
+	if len(path.Reachability.EvidenceHashes) != 1 {
+		t.Fatalf("multiarch hashes = %v, want 1", path.Reachability.EvidenceHashes)
+	}
+
+	snap.Facts.LoadedLibraries = nil
+	absentPaths := BuildAttackPaths("ws", []GraphHostInput{{
+		Host: host, Snapshot: snap, Findings: []models.Finding{amd64, arm64},
+	}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	absentPath, ok := graphPathByKind(absentPaths, models.AttackPathInternetCVE)
+	if !ok || absentPath.Reachability == nil || absentPath.Reachability.State != models.NotObserved {
+		t.Fatalf("absent multiarch reachability = %+v, want not_observed", absentPath.Reachability)
 	}
 }
 

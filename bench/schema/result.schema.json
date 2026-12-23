@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulnfrog.com/schemas/bench-result.schema.json",
+  "title": "Vulnfrog benchmark result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "recorded_at", "status", "environment", "workload", "benchmarks", "process", "budgets"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "benchmark-result" },
+    "recorded_at": { "type": "string", "format": "date-time" },
+    "status": { "enum": ["measured", "target"] },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["git_commit", "git_dirty", "go_version", "gofips140", "godebug", "goos", "goarch", "cpu_model", "cpu_count", "memory_bytes", "kernel"],
+      "properties": {
+        "git_commit": { "type": "string", "minLength": 1 },
+        "git_dirty": { "type": "boolean" },
+        "go_version": { "type": "string", "minLength": 1 },
+        "gofips140": { "type": "string" },
+        "godebug": { "type": "string" },
+        "goos": { "type": "string", "minLength": 1 },
+        "goarch": { "type": "string", "minLength": 1 },
+        "cpu_model": { "type": "string", "minLength": 1 },
+        "cpu_count": { "type": "integer", "minimum": 1 },
+        "memory_bytes": { "type": "integer", "minimum": 0 },
+        "kernel": { "type": "string", "minLength": 1 }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "seed", "fixture_profile", "dimensions"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "seed": { "type": "integer" },
+        "fixture_profile": { "type": "string", "minLength": 1 },
+        "dimensions": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "benchmarks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "ns_per_op", "p50_ns", "p95_ns", "p99_ns", "allocs_per_op", "bytes_per_op"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "ns_per_op": { "type": "number", "minimum": 0 },
+          "p50_ns": { "type": "number", "minimum": 0 },
+          "p95_ns": { "type": "number", "minimum": 0 },
+          "p99_ns": { "type": "number", "minimum": 0 },
+          "p95_ms": { "type": "number", "minimum": 0 },
+          "allocs_per_op": { "type": "number", "minimum": 0 },
+          "bytes_per_op": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "process": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["available"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "max_rss_kb": { "type": "number", "minimum": 0 },
+        "idle_rss_kb": { "type": "number", "minimum": 0 },
+        "peak_rss_kb": { "type": "number", "minimum": 0 },
+        "cpu_pct_one_core": { "type": "number", "minimum": 0 },
+        "cpu_percent": { "type": "number", "minimum": 0 }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "notes"],
+      "properties": {
+        "status": { "enum": ["measured", "target"] },
+        "notes": { "type": "string" },
+        "targets": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  }
+}
