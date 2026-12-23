@@ -1,0 +1,19 @@
+{{- if .Values.server.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vulnfrog.headlessServiceName" . | quote }}
+  labels:
+    {{- include "vulnfrog.serverLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: false
+  ports:
+    - name: https
+      port: {{ .Values.server.service.port }}
+      targetPort: 8080
+      protocol: TCP
+  selector:
+    {{- include "vulnfrog.serverSelectorLabels" . | nindent 4 }}
+{{- end }}

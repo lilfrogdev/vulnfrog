@@ -1,0 +1,283 @@
+name: Distribution
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - Dockerfile
+      - Dockerfile.agent
+      - deploy/**
+      - packaging/**
+      - .github/workflows/release.yml
+      - .github/workflows/distribution.yml
+      - cmd/vulnfrog/cmd_ops.go
+      - cmd/vulnfrog/mcp_config_clients*.go
+      - cmd/vulnfrog/cmd_setup.go
+      - cmd/vulnfrog/cmd_deploy.go
+      - cmd/vulnfrog/deploy_test.go
+      - docs/distribution/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helm-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/helm.tar.gz" https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz
+          echo 'ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  helm.tar.gz' | (cd "$tmp" && sha256sum -c -)
+          tar -xzf "$tmp/helm.tar.gz" -C "$tmp" linux-amd64/helm
+          install -m 0755 "$tmp/linux-amd64/helm" /usr/local/bin/helm
+          helm version
+
+      - name: Check chart directory
+        run: python3 deploy/helm/vulnfrog/ci/verify_manifests.py --check-chart-dir deploy/helm/vulnfrog
+
+      - name: Run manifest verifier self-tests
+        run: python3 deploy/helm/vulnfrog/ci/verify_manifests.py --self-test
+
+      - name: Lint chart values
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml
+          helm lint deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml -f deploy/helm/vulnfrog/ci/ebpf-values.yaml
+
+      - name: Verify rendered manifests
+        run: |
+          set -euo pipefail
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml --set server.service.port=443 | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml -f deploy/helm/vulnfrog/ci/ebpf-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode ebpf
+
+      - name: Verify schema rejects unsafe values
+        run: |
+          set -euo pipefail
+          expect_fail() {
+            name="$1"
+            pattern="$2"
+            shift 2
+            set +e
+            out="$(helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml "$@" 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ]; then
+              echo "expected helm template failure for: $name" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$out" | grep -Eqi "$pattern"; then
+              printf 'expected schema error for %s matching %s, got:\n%s\n' "$name" "$pattern" "$out" >&2
+              exit 1
+            fi
+          }
+          expect_fail "server.replicas=2" 'server\.replicas.*(maximum|const|must be 1|<= 1|got 2|does not match)' --set server.replicas=2
+          expect_fail "server.existingSecret empty" 'server\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.existingSecret=
+          expect_fail "server tls manual without existingSecret" 'server\.tls\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.tls.mode=manual --set server.tls.existingSecret=
+          expect_fail "server tls off with agent enabled" '(server\.tls\.mode|agent\.serverURL).*(https|does not match|pattern|anyOf|must validate|length|required|explicit|must be set|non-empty)' --set server.tls.mode=off --set agent.enabled=true --set agent.serverURL=
+          expect_fail "server disabled with agent enabled" '(server\.enabled|agent\.serverURL).*(required|explicit|must be set|does not match|pattern|anyOf|must validate|length|non-empty)' --set server.enabled=false --set agent.enabled=true --set agent.serverURL=
+          expect_fail "agent credentials nodeTokenPath empty" 'agent\.credentials\.nodeTokenPath.*(minLength|length must be|does not match|pattern|>= 1)' --set agent.credentials.nodeTokenPath=
+          expect_fail "agent credentials nodeTokenPath invalid" 'agent\.credentials\.nodeTokenPath.*(pattern|does not match|invalid|must match|/var/lib/vulnfrog|length must be)' --set agent.credentials.nodeTokenPath=/etc/shadow
+          expect_fail "agent.mode invalid" 'agent\.mode.*(enum|value must be|must be one of)' --set agent.mode=invalid
+          expect_fail "agent nodeSelector windows" 'agent\.nodeSelector.*(const|linux|does not match|value must be)' --set 'agent.nodeSelector.kubernetes\.io/os=windows'
+          expect_fail "agent serverURL plain http" 'agent\.serverURL.*(pattern|does not match|https|anyOf|must validate)' --set agent.serverURL=http://plain.example.com
+          expect_fail "agent logs enabled" 'agent\.logs\.enabled.*(const|does not match|must be false|value must be)' --set agent.logs.enabled=true
+          expect_fail "agent ebpf Unconfined" 'agent\.ebpf\.seccompProfile\.type.*(enum|must be one of|Localhost|RuntimeDefault|value must be)' --set agent.ebpf.enabled=true --set agent.ebpf.seccompProfile.type=Unconfined
+          expect_fail "agent ebpf Localhost missing profile" 'agent\.ebpf\.seccompProfile\.localhostProfile.*(minLength|length must be|required|non-empty|>= 1)' --set agent.ebpf.enabled=true --set agent.ebpf.seccompProfile.type=Localhost --set agent.ebpf.seccompProfile.localhostProfile=
+          expect_fail "agent credentials extra field" 'agent\.credentials.*(enrollmentToken|Additional property|not allowed|unknown)' --set agent.credentials.enrollmentToken=shared
+
+  agent-image-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Build static FIPS agent binary
+        env:
+          CGO_ENABLED: '0'
+          GOFIPS140: v1.0.0
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          mkdir -p agent-stage
+          go build -trimpath -buildvcs=false \
+            -ldflags "-s -w \
+              -X github.com/lilfrogdev/vulnfrog/internal/version.Version=0.0.0-dev \
+              -X github.com/lilfrogdev/vulnfrog/internal/version.Commit=test \
+              -X github.com/lilfrogdev/vulnfrog/internal/version.BuildDate=1970-01-01T00:00:00Z \
+              -X github.com/lilfrogdev/vulnfrog/internal/version.FIPSBuild=true" \
+            -o agent-stage/vulnfrog-agent-linux-amd64 ./cmd/agent
+          (cd agent-stage && sha256sum vulnfrog-agent-linux-amd64 > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build agent image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: agent-stage
+          file: Dockerfile.agent
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: vulnfrog-agent:verify
+
+      - name: Verify agent image
+        run: |
+          set -euo pipefail
+          image="vulnfrog-agent:verify"
+          user="$(docker inspect --format '{{.Config.User}}' "$image")"
+          test "$user" = "65532:65532"
+          ports="$(docker inspect --format '{{if .Config.ExposedPorts}}{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}{{end}}' "$image")"
+          test -z "$ports"
+          version_out="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges "$image" version)"
+          printf '%s\n' "$version_out"
+          printf '%s\n' "$version_out" | grep -F "0.0.0-dev"
+          printf '%s\n' "$version_out" | grep -F "fips_enabled=true"
+          tmp="$(mktemp -d)"
+          cid="$(docker create "$image")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+          docker cp "$cid:/vulnfrog-agent" "$tmp/vulnfrog-agent"
+          actual="$(sha256sum "$tmp/vulnfrog-agent" | awk '{print $1}')"
+          expected="$(awk '$2 == "vulnfrog-agent-linux-amd64" {print $1}' agent-stage/SHA256SUMS)"
+          test -n "$expected"
+          test "$actual" = "$expected"
+          printf 'verified agent binary sha256: %s\n' "$actual"
+
+  server-image-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/helm.tar.gz" https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz
+          echo 'ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  helm.tar.gz' | (cd "$tmp" && sha256sum -c -)
+          tar -xzf "$tmp/helm.tar.gz" -C "$tmp" linux-amd64/helm
+          install -m 0755 "$tmp/linux-amd64/helm" /usr/local/bin/helm
+          helm version
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build server image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: vulnfrog-server:smoke
+          build-args: GOFIPS140=v1.0.0
+
+      - name: Boot server with rendered Helm config and args
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cid=""
+          cleanup() {
+            if [ -n "${cid:-}" ]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          helm template vulnfrog deploy/helm/vulnfrog \
+            -f deploy/helm/vulnfrog/ci/posture-values.yaml \
+            --set server.tls.mode=off \
+            --set agent.enabled=false > "$work/rendered.yaml"
+          ruby -ryaml - "$work/rendered.yaml" "$work/server.yaml" "$work/args.txt" <<'RB'
+          docs = YAML.load_stream(File.read(ARGV[0])).compact
+          cm = docs.find { |d| d["kind"] == "ConfigMap" && d.dig("data", "server.yaml") }
+          abort "rendered chart missing server ConfigMap" unless cm
+          File.write(ARGV[1], cm["data"]["server.yaml"])
+          sts = docs.find { |d| d["kind"] == "StatefulSet" }
+          abort "rendered chart missing server StatefulSet" unless sts
+          args = sts.dig("spec", "template", "spec", "containers", 0, "args")
+          abort "rendered StatefulSet missing server args" unless args.is_a?(Array) && !args.empty?
+          File.write(ARGV[2], args.map(&:to_s).join("\n"))
+          RB
+          mapfile -t server_args < "$work/args.txt"
+          test "${#server_args[@]}" -gt 0
+          mkdir -p "$work/data"
+          chmod 0777 "$work/data"
+          chmod 0755 "$work"
+          chmod 0644 "$work/server.yaml"
+          cid="$(docker run -d \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -v "$work/server.yaml:/etc/vulnfrog/server.yaml:ro" \
+            -v "$work/data:/data" \
+            -e VULNFROG_SESSION_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            -p 127.0.0.1:18080:8080 \
+            vulnfrog-server:smoke "${server_args[@]}")"
+          health="000"
+          ready="000"
+          for _ in $(seq 1 60); do
+            health="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/health || true)"
+            ready="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/ready || true)"
+            if [ "$health" = "200" ] && [ "$ready" = "200" ]; then
+              break
+            fi
+            if ! docker inspect --format '{{.State.Running}}' "$cid" | grep -q true; then
+              echo "server container exited before becoming ready" >&2
+              docker logs "$cid" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$health" != "200" ] || [ "$ready" != "200" ]; then
+            printf 'server health=%s ready=%s\n' "$health" "$ready" >&2
+            docker logs "$cid" >&2 || true
+            exit 1
+          fi
+          printf 'server smoke OK: health=%s ready=%s\n' "$health" "$ready"
+
+  packaging-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validate Homebrew formula
+        run: bash packaging/homebrew/test-formula.sh
+
+      - name: Install Ansible for deployment checks
+        run: |
+          set -euo pipefail
+          venv="${RUNNER_TEMP}/ansible-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install --quiet ansible-core==2.18.1
+          echo "$venv/bin" >> "$GITHUB_PATH"
+          "$venv/bin/ansible-playbook" --version
+
+      - name: Validate Ansible deployment
+        run: |
+          set -euo pipefail
+          bash deploy/ansible/tests/validate.sh
+          if [ -f deploy/ansible/tests/run-ci.sh ]; then
+            bash deploy/ansible/tests/run-ci.sh
+          fi

@@ -1,0 +1,12 @@
+server:
+  existingSecret: vulnfrog-server-secret
+  tls:
+    existingSecret: vulnfrog-server-tls
+agent:
+  credentials:
+    nodeTokenPath: /var/lib/vulnfrog/agent.token
+  ebpf:
+    enabled: true
+    seccompProfile:
+      type: Localhost
+      localhostProfile: profiles/vulnfrog-ebpf.json

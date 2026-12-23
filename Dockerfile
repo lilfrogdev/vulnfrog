@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26.12-alpine AS build
+FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 ARG VERSION=0.19.2
 ARG COMMIT=dev
 ARG SOURCE_DATE_EPOCH=0
@@ -34,10 +34,10 @@ RUN set -eu; \
 	CGO_ENABLED=0 GOFIPS140="${GOFIPS140}" go build -trimpath -buildvcs=false -ldflags "${LDFLAGS}" -o /out/vulnfrog ./cmd/vulnfrog; \
 	mkdir -p /out/data && touch /out/data/.keep
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/vulnfrog /vulnfrog
-COPY --from=build --chown=nonroot:nonroot /out/data/ /data/
-USER nonroot:nonroot
+COPY --from=build --chown=65532:65532 /out/data/ /data/
+USER 65532:65532
 WORKDIR /data
 EXPOSE 8080
 ENV VULNFROG_DB_PATH=/data/vulnfrog.db \

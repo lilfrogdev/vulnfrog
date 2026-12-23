@@ -1,0 +1,20 @@
+{{- if .Values.agent.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-config" (include "vulnfrog.agentName" .) | quote }}
+  labels:
+    {{- include "vulnfrog.agentLabels" . | nindent 4 }}
+data:
+  agent.yaml: |
+    agent:
+      server_url: {{ include "vulnfrog.agentServerURL" . | quote }}
+      interval: {{ .Values.agent.interval | quote }}
+      inventory_interval: {{ .Values.agent.inventoryInterval | quote }}
+      logs_enabled: false
+      ebpf_enabled: {{ .Values.agent.ebpf.enabled }}
+      retain_process_args: false
+      docker_socket: ""
+      tls_paths: []
+      tls_endpoints: []
+{{- end }}

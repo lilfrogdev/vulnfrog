@@ -1,0 +1,136 @@
+---
+- name: Inspect installed Debian package version
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - -f=${Status} ${Version}
+      - vulnfrog-agent
+  register: vulnfrog_agent_deb_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ansible_os_family == 'Debian'
+
+- name: Inspect installed RPM package version
+  ansible.builtin.command:
+    argv:
+      - rpm
+      - -q
+      - --qf
+      - "%{VERSION}"
+      - vulnfrog-agent
+  register: vulnfrog_agent_rpm_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ansible_os_family == 'RedHat'
+
+- name: Decide whether package install is needed
+  ansible.builtin.set_fact:
+    vulnfrog_agent_package_needs_install: >-
+      {{ not (
+           (ansible_os_family == 'Debian' and
+            (vulnfrog_agent_deb_version.stdout | default('')).startswith('install ok installed ') and
+            ((vulnfrog_agent_deb_version.stdout | default('')).split() | last | default('') | regex_replace('^v', '') == vulnfrog_agent_normalized_version))
+           or
+           (ansible_os_family == 'RedHat' and
+            ((vulnfrog_agent_rpm_version.stdout | default('') | trim | regex_replace('^v', '')) == vulnfrog_agent_normalized_version))
+         ) }}
+
+- name: Download and install verified agent package
+  when:
+    - vulnfrog_agent_package_needs_install | bool
+    - not ansible_check_mode
+  block:
+    - name: Create temporary staging directory for package
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: vulnfrog-agent-pkg
+      register: vulnfrog_agent_package_tmpdir
+      changed_when: false
+
+    - name: Restrict temporary package staging directory permissions
+      ansible.builtin.file:
+        path: "{{ vulnfrog_agent_package_tmpdir.path }}"
+        state: directory
+        mode: "0700"
+      changed_when: false
+
+    - name: Download agent package over strict HTTPS
+      ansible.builtin.command:
+        argv: >-
+          {{ vulnfrog_agent_curl_argv + ['--output',
+             vulnfrog_agent_package_tmpdir.path ~ '/' ~ vulnfrog_agent_asset_name,
+             vulnfrog_agent_release_url ~ '/' ~ vulnfrog_agent_asset_name] }}
+      changed_when: true
+
+    - name: Verify downloaded agent package SHA-256
+      ansible.builtin.command:
+        argv: >-
+          {{ vulnfrog_agent_sha256_argv + [vulnfrog_agent_package_tmpdir.path ~ '/' ~ vulnfrog_agent_asset_name] }}
+      register: vulnfrog_agent_downloaded_package_hash
+      changed_when: false
+      failed_when: false
+
+    - name: Require matching SHA-256 for downloaded agent package
+      ansible.builtin.assert:
+        that:
+          - vulnfrog_agent_downloaded_package_hash.rc | default(1) == 0
+          - >-
+            ((vulnfrog_agent_downloaded_package_hash.stdout | default('')).split()
+             | first | default('') | lower) == vulnfrog_agent_resolved_sha256
+        fail_msg: "Downloaded agent package failed SHA-256 verification"
+
+    - name: Install Debian package
+      ansible.builtin.apt:
+        deb: "{{ vulnfrog_agent_package_tmpdir.path }}/{{ vulnfrog_agent_asset_name }}"
+      when: ansible_os_family == 'Debian'
+      notify: Restart vulnfrog-agent
+
+    - name: Install RPM package
+      ansible.builtin.dnf:
+        name: "{{ vulnfrog_agent_package_tmpdir.path }}/{{ vulnfrog_agent_asset_name }}"
+        # Release packages are unsigned; integrity is enforced via verified SHA256SUMS.
+        disable_gpg_check: true
+      when: ansible_os_family == 'RedHat'
+      notify: Restart vulnfrog-agent
+
+  always:
+    - name: Remove temporary package staging directory
+      ansible.builtin.file:
+        path: "{{ vulnfrog_agent_package_tmpdir.path }}"
+        state: absent
+      when: (vulnfrog_agent_package_tmpdir.path | default('')) | length > 0
+      changed_when: false
+
+- name: Inspect existing systemd unit before cleanup
+  ansible.builtin.stat:
+    path: "{{ vulnfrog_agent_unit_path }}"
+    follow: false
+  register: vulnfrog_agent_existing_unit
+
+- name: Read existing systemd unit ownership marker
+  ansible.builtin.slurp:
+    src: "{{ vulnfrog_agent_unit_path }}"
+  register: vulnfrog_agent_existing_unit_content
+  check_mode: false
+  when:
+    - vulnfrog_agent_existing_unit.stat.exists | default(false)
+    - vulnfrog_agent_existing_unit.stat.isreg | default(false)
+    - not (vulnfrog_agent_existing_unit.stat.islnk | default(false))
+
+- name: Remove stale role-managed systemd unit after package install
+  ansible.builtin.file:
+    path: "{{ vulnfrog_agent_unit_path }}"
+    state: absent
+  when:
+    - vulnfrog_agent_existing_unit.stat.exists | default(false)
+    - vulnfrog_agent_existing_unit.stat.isreg | default(false)
+    - not (vulnfrog_agent_existing_unit.stat.islnk | default(false))
+    - >-
+      '# Managed by vulnfrog_agent Ansible role' in
+      ((vulnfrog_agent_existing_unit_content.content | default('')) | b64decode)
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent

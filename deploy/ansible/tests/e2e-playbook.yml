@@ -1,0 +1,16 @@
+---
+- name: Exercise vulnfrog_agent role in isolation
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  roles:
+    - role: vulnfrog_agent
+  post_tasks:
+    - name: Assert expected agent credential state
+      ansible.builtin.assert:
+        that:
+          - >-
+            (vulnfrog_agent_has_credentials | default(false) | bool) ==
+            (vulnfrog_test_expect_credentials | default(false) | bool)
+        fail_msg: "Unexpected vulnfrog_agent_has_credentials state"
+      when: vulnfrog_test_expect_credentials is defined

@@ -1,0 +1,13 @@
+---
+vulnfrog_agent_arch_map:
+  x86_64: amd64
+  amd64: amd64
+  aarch64: arm64
+  arm64: arm64
+
+vulnfrog_agent_arch: "{{ vulnfrog_agent_arch_map[ansible_architecture] | default('') }}"
+vulnfrog_agent_normalized_version: "{{ vulnfrog_agent_version | regex_replace('^v', '') }}"
+vulnfrog_agent_release_url: "{{ vulnfrog_agent_release_base_url | regex_replace('/+$', '') }}/v{{ vulnfrog_agent_normalized_version }}"
+vulnfrog_agent_asset_binary: "vulnfrog-agent-linux-{{ vulnfrog_agent_arch }}"
+vulnfrog_agent_asset_deb: "vulnfrog-agent_{{ vulnfrog_agent_normalized_version }}_linux_{{ vulnfrog_agent_arch }}.deb"
+vulnfrog_agent_asset_rpm: "vulnfrog-agent_{{ vulnfrog_agent_normalized_version }}_linux_{{ vulnfrog_agent_arch }}.rpm"

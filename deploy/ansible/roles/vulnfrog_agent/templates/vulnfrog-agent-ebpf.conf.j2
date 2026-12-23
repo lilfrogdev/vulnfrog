@@ -1,0 +1,5 @@
+# Optional eBPF systemd drop-in; requires Linux kernel 5.11+ with kernel BTF.
+[Service]
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON
+Environment=VULNFROG_ENABLE_EBPF=true

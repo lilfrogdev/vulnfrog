@@ -1,0 +1,51 @@
+class Vulnfrog < Formula
+  desc "Security posture and runtime monitoring platform CLI"
+  homepage "https://vulnfrog.com"
+  version "{{VERSION}}"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/lilfrogdev/vulnfrog/releases/download/v{{VERSION}}/vulnfrog-darwin-arm64"
+      sha256 "{{SHA256_DARWIN_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/lilfrogdev/vulnfrog/releases/download/v{{VERSION}}/vulnfrog-darwin-amd64"
+      sha256 "{{SHA256_DARWIN_AMD64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/lilfrogdev/vulnfrog/releases/download/v{{VERSION}}/vulnfrog-linux-arm64"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/lilfrogdev/vulnfrog/releases/download/v{{VERSION}}/vulnfrog-linux-amd64"
+      sha256 "{{SHA256_LINUX_AMD64}}"
+    end
+  end
+
+  def install
+    on_macos do
+      on_arm do
+        bin.install "vulnfrog-darwin-arm64" => "vulnfrog"
+      end
+      on_intel do
+        bin.install "vulnfrog-darwin-amd64" => "vulnfrog"
+      end
+    end
+    on_linux do
+      on_arm do
+        bin.install "vulnfrog-linux-arm64" => "vulnfrog"
+      end
+      on_intel do
+        bin.install "vulnfrog-linux-amd64" => "vulnfrog"
+      end
+    end
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/vulnfrog version")
+  end
+end

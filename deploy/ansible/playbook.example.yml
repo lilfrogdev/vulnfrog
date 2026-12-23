@@ -1,0 +1,12 @@
+---
+- name: Deploy vulnfrog-agent
+  hosts: all
+  become: true
+  roles:
+    - role: vulnfrog_agent
+  vars:
+    vulnfrog_agent_version: "0.20.0"
+    vulnfrog_agent_server_url: "https://vulnfrog.example.com"
+    vulnfrog_agent_enrollment_token: "{{ vault_vulnfrog_enrollment_token }}"
+    vulnfrog_agent_tags:
+      env: production

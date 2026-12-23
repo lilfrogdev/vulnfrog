@@ -22,6 +22,9 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -34,13 +37,20 @@ const (
 	deployRemoteUnit          = "/etc/systemd/system/vulnfrog-server.service"
 	deployRemoteCaddy         = "/etc/vulnfrog/Caddyfile"
 	deployRemoteACMEDir       = "/var/lib/vulnfrog/acme-certs"
+	deployRemoteAgentBinary   = "/usr/local/bin/vulnfrog-agent"
+	deployRemoteAgentConfig   = "/etc/vulnfrog/agent.yaml"
+	deployRemoteAgentStateDir = "/var/lib/vulnfrog-agent"
+	deployRemoteAgentToken    = "/var/lib/vulnfrog-agent/agent.token"
+	deployRemoteAgentUnit     = "/etc/systemd/system/vulnfrog-agent.service"
 	deployInstallURL          = "https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh"
 	deployHealthTries         = 20
 )
 
 var (
 	deployAPIKeyPattern        = regexp.MustCompile(`vfk_[A-Za-z0-9_-]+`)
+	deploySecretTokenPattern   = regexp.MustCompile(`vf[kfea]_[A-Za-z0-9_-]+`)
 	deployAdminPasswordPattern = regexp.MustCompile(`(?m)^\s*password:\s*(\S+)\s*$`)
+	deployEnrolledHostPattern  = regexp.MustCompile(`(?m)^Enrolled host\s+(\S+)\s+in workspace\b`)
 )
 
 type deployOptions struct {
@@ -49,6 +59,10 @@ type deployOptions struct {
 	SSHPort          int
 	SSHIdentity      string
 	TLS              string
+	Profile          string
+	AlertSeverity    string
+	InstallAgent     bool
+	SkipAgentInstall bool
 	Email            string
 	BaseURL          string
 	Listen           string
@@ -59,6 +73,10 @@ type deployOptions struct {
 
 type deployRunner interface {
 	Run(ctx context.Context, name string, args ...string) (stdout string, stderr string, err error)
+}
+
+type deployStdinRunner interface {
+	RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) (stdout string, stderr string, err error)
 }
 
 type deployDeps struct {
@@ -83,43 +101,71 @@ func (execDeployRunner) Run(ctx context.Context, name string, args ...string) (s
 	return stdout.String(), stderr.String(), err
 }
 
+func (execDeployRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
 type deployProfile struct {
-	Arch         string
-	TLSMode      string
-	BaseURL      string
-	ListenAddr   string
-	Email        string
-	ACMEDomain   string
-	CookieSecure bool
-	BinaryExists bool
-	DBExists     bool
-	Retention    int
+	Arch               string
+	Profile            string
+	TLSMode            string
+	BaseURL            string
+	ListenAddr         string
+	Email              string
+	ACMEDomain         string
+	AlertSeverity      string
+	CookieSecure       bool
+	AllowHTTPBootstrap bool
+	BinaryExists       bool
+	DBExists           bool
+	ConfigExists       bool
+	AgentBinaryExists  bool
+	AgentTokenExists   bool
+	InstallAgent       bool
+	Retention          int
 }
 
 type deployResult struct {
-	Target      string   `json:"target"`
-	TLSMode     string   `json:"tls_mode"`
-	BaseURL     string   `json:"base_url"`
-	ListenAddr  string   `json:"listen_addr"`
-	DryRun      bool     `json:"dry_run"`
-	APIKeySaved bool     `json:"api_key_saved"`
-	Steps       []string `json:"steps,omitempty"`
-	NextSteps   []string `json:"next_steps"`
+	Target                   string   `json:"target"`
+	Profile                  string   `json:"profile,omitempty"`
+	TLSMode                  string   `json:"tls_mode"`
+	BaseURL                  string   `json:"base_url"`
+	ListenAddr               string   `json:"listen_addr"`
+	AlertSeverity            string   `json:"alert_severity,omitempty"`
+	DryRun                   bool     `json:"dry_run"`
+	APIKeySaved              bool     `json:"api_key_saved"`
+	ServerReady              bool     `json:"server_ready,omitempty"`
+	AgentInstalled           bool     `json:"agent_installed,omitempty"`
+	AgentEnrolled            bool     `json:"agent_enrolled,omitempty"`
+	EnrolledHostID           string   `json:"enrolled_host_id,omitempty"`
+	FirstSnapshotObserved    bool     `json:"first_snapshot_observed,omitempty"`
+	FirstSnapshotStatus      string   `json:"first_snapshot_status,omitempty"`
+	BootstrapCredentialsFile string   `json:"bootstrap_credentials_file,omitempty"`
+	Steps                    []string `json:"steps,omitempty"`
+	NextSteps                []string `json:"next_steps"`
 }
 
 type deployServerYAML struct {
-	Server deployServerSection `yaml:"server"`
+	Server      deployServerSection      `yaml:"server"`
+	Declarative *setupDeclarativeSection `yaml:"declarative,omitempty"`
 }
 
 type deployServerSection struct {
-	AgentBinaryDir string               `yaml:"agent_binary_dir,omitempty"`
-	ListenAddr     string               `yaml:"listen_addr"`
-	BaseURL        string               `yaml:"base_url"`
-	DBPath         string               `yaml:"db_path"`
-	SessionSecret  string               `yaml:"session_secret"`
-	CookieSecure   bool                 `yaml:"cookie_secure"`
-	LogStore       setupLogStoreSection `yaml:"log_store"`
-	TLS            *deployTLSSection    `yaml:"tls,omitempty"`
+	AgentBinaryDir     string               `yaml:"agent_binary_dir,omitempty"`
+	ListenAddr         string               `yaml:"listen_addr"`
+	BaseURL            string               `yaml:"base_url"`
+	DBPath             string               `yaml:"db_path"`
+	SessionSecret      string               `yaml:"session_secret"`
+	CookieSecure       bool                 `yaml:"cookie_secure"`
+	AllowHTTPBootstrap *bool                `yaml:"allow_http_bootstrap,omitempty"`
+	LogStore           setupLogStoreSection `yaml:"log_store"`
+	TLS                *deployTLSSection    `yaml:"tls,omitempty"`
 }
 
 type deployTLSSection struct {
@@ -317,6 +363,24 @@ func validateDeployOptions(opts deployOptions) error {
 			return errors.New("invalid --ssh-identity: must not contain control characters")
 		}
 	}
+	mode := strings.ToLower(strings.TrimSpace(opts.TLS))
+	switch mode {
+	case "", "acme", "tailscale", "caddy", "none":
+	default:
+		return fmt.Errorf("invalid --tls %q (use acme, tailscale, caddy, or none)", opts.TLS)
+	}
+	profile := strings.ToLower(strings.TrimSpace(opts.Profile))
+	switch profile {
+	case "", "vps-web":
+	default:
+		return fmt.Errorf("invalid --profile %q (valid: vps-web)", opts.Profile)
+	}
+	effectiveMode := mode
+	if effectiveMode == "" {
+		if profile == "vps-web" || (strings.TrimSpace(opts.BaseURL) != "" && isPublicHTTPSURL(opts.BaseURL)) {
+			effectiveMode = "acme"
+		}
+	}
 	if listen := strings.TrimSpace(opts.Listen); listen != "" {
 		_, port, err := net.SplitHostPort(listen)
 		if err != nil {
@@ -326,6 +390,9 @@ func validateDeployOptions(opts deployOptions) error {
 		if err != nil || n < 1 || n > 65535 {
 			return fmt.Errorf("invalid --listen %q: port must be 1..65535", opts.Listen)
 		}
+		if (mode == "caddy" || mode == "tailscale") && !isLoopbackListenAddr(listen) {
+			return fmt.Errorf("--tls %s requires a loopback --listen address, got %q", mode, opts.Listen)
+		}
 	}
 	email := opts.Email
 	if email == "" {
@@ -334,18 +401,70 @@ func validateDeployOptions(opts deployOptions) error {
 	if !strings.Contains(email, "@") || deployHasUnsafeChars(email) {
 		return fmt.Errorf("invalid --email %q", email)
 	}
-	mode := strings.ToLower(strings.TrimSpace(opts.TLS))
-	switch mode {
-	case "", "acme", "tailscale", "caddy", "none":
-	default:
-		return fmt.Errorf("invalid --tls %q (use acme, tailscale, caddy, or none)", opts.TLS)
+	if opts.InstallAgent && opts.SkipAgentInstall {
+		return errors.New("--install-agent and --skip-agent-install cannot be combined")
 	}
-	if opts.BaseURL != "" {
-		if err := validateServerURL(opts.BaseURL); err != nil {
-			return err
+	if opts.LogRetentionDays < 0 {
+		return fmt.Errorf("invalid --log-retention-days %d (must be >= 0)", opts.LogRetentionDays)
+	}
+	if sev := strings.ToLower(strings.TrimSpace(opts.AlertSeverity)); sev != "" {
+		if !models.ValidAlertSeverity(models.Severity(sev)) {
+			return fmt.Errorf("invalid --alert-severity %q (use critical, high, medium, or low)", opts.AlertSeverity)
 		}
 	}
-	if mode == "acme" {
+	if rawBase := strings.TrimSpace(opts.BaseURL); rawBase != "" {
+		if strings.Contains(rawBase, "?") {
+			return errors.New("--base-url must not include a query string")
+		}
+		if strings.Contains(rawBase, "#") {
+			return errors.New("--base-url must not include a fragment")
+		}
+		if err := validateServerURL(rawBase); err != nil {
+			return err
+		}
+		u, err := url.Parse(rawBase)
+		if err != nil {
+			return fmt.Errorf("invalid --base-url %q", opts.BaseURL)
+		}
+		if u.User != nil {
+			return errors.New("--base-url must not include credentials")
+		}
+		if u.RawQuery != "" {
+			return errors.New("--base-url must not include a query string")
+		}
+		if u.Fragment != "" {
+			return errors.New("--base-url must not include a fragment")
+		}
+		if u.Path != "" && u.Path != "/" {
+			return errors.New("--base-url must not include a path prefix")
+		}
+		if opts.InstallAgent {
+			if err := validateDeployCredentialBaseURL(rawBase); err != nil {
+				return err
+			}
+		}
+	}
+	if profile == "vps-web" {
+		switch mode {
+		case "none":
+			return errors.New("--profile vps-web refuses --tls none; use acme, caddy, or tailscale")
+		case "", "acme", "caddy":
+			if !isPublicHTTPSURL(opts.BaseURL) {
+				if strings.TrimSpace(opts.BaseURL) == "" {
+					return errors.New("--profile vps-web requires --base-url https://<public-domain>")
+				}
+				return fmt.Errorf("--profile vps-web requires a public https:// --base-url, got %q", opts.BaseURL)
+			}
+		case "tailscale":
+			if strings.TrimSpace(opts.BaseURL) != "" {
+				u, err := url.Parse(strings.TrimSpace(opts.BaseURL))
+				if err != nil || !strings.EqualFold(u.Scheme, "https") {
+					return errors.New("--profile vps-web with --tls tailscale requires an https:// --base-url")
+				}
+			}
+		}
+	}
+	if effectiveMode == "acme" {
 		if opts.BaseURL == "" {
 			return errors.New("--tls acme requires --base-url https://<public-domain>")
 		}
@@ -357,8 +476,57 @@ func validateDeployOptions(opts deployOptions) error {
 		if !isValidACMEDomain(host) {
 			return fmt.Errorf("--tls acme requires a public domain in --base-url, got %q", host)
 		}
+		if port := u.Port(); port != "" && port != "443" {
+			return fmt.Errorf("--tls acme requires port 443 in --base-url (ACME binds :443), got %q", u.Host)
+		}
 	}
 	return nil
+}
+
+func validateDeployCredentialBaseURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, "?#") {
+		return errors.New("server URL must not include a query string or fragment")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http")) {
+		return fmt.Errorf("invalid server URL %q", redactedDeployURL(raw))
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("server URL %q must not include credentials, query, or fragment", u.Redacted())
+	}
+	if !strings.EqualFold(u.Scheme, "https") && !netutil.IsLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("refusing to send API credentials over plaintext HTTP to %s", u.Host)
+	}
+	return nil
+}
+
+func redactedDeployURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+func sanitizeDeployError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, secret := range secrets {
+		if secret != "" {
+			msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		}
+	}
+	msg = deploySecretTokenPattern.ReplaceAllString(msg, "[redacted]")
+	const maxLen = 400
+	runes := []rune(msg)
+	if len(runes) > maxLen {
+		msg = string(runes[:maxLen]) + "...(truncated)"
+	}
+	return errors.New(msg)
 }
 
 func deployHasUnsafeChars(s string) bool {
@@ -379,14 +547,33 @@ func deployHasControlChars(s string) bool {
 
 func isValidACMEDomain(host string) bool {
 	host = strings.TrimSpace(host)
-	if host == "" || strings.Contains(host, "*") || !strings.Contains(host, ".") {
+	if host == "" || strings.ContainsAny(host, "*[]:/") || !strings.Contains(host, ".") {
 		return false
 	}
 	if strings.EqualFold(host, "localhost") {
 		return false
 	}
-	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+	if ip := net.ParseIP(host); ip != nil {
 		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+				continue
+			}
+			return false
+		}
 	}
 	return true
 }
@@ -408,12 +595,36 @@ func deployTargetHost(target string) string {
 }
 
 func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists bool) deployProfile {
+	return buildDeployProfileFromProbe(opts, arch, tailscaleActive, tailscaleDNS, binaryExists, dbExists, false, false, false)
+}
+
+func buildDeployProfileFromProbe(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists, configExists, agentBinaryExists, agentTokenExists bool) deployProfile {
 	email := strings.TrimSpace(opts.Email)
 	if email == "" {
 		email = "admin@vulnfrog.local"
 	}
 	baseURL := strings.TrimSpace(opts.BaseURL)
 	mode := strings.ToLower(strings.TrimSpace(opts.TLS))
+	prof := strings.ToLower(strings.TrimSpace(opts.Profile))
+	alertSeverity := strings.ToLower(strings.TrimSpace(opts.AlertSeverity))
+	installAgent := opts.InstallAgent
+	retention := opts.LogRetentionDays
+	if prof == "vps-web" {
+		if mode == "" {
+			mode = "acme"
+		}
+		if alertSeverity == "" {
+			alertSeverity = string(models.SeverityHigh)
+		}
+		if retention <= 0 {
+			retention = 30
+		}
+		if opts.SkipAgentInstall {
+			installAgent = false
+		} else {
+			installAgent = true
+		}
+	}
 	if mode == "" {
 		switch {
 		case isPublicHTTPSURL(baseURL):
@@ -425,13 +636,19 @@ func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, t
 		}
 	}
 	profile := deployProfile{
-		Arch:         arch,
-		TLSMode:      mode,
-		Email:        email,
-		BaseURL:      baseURL,
-		BinaryExists: binaryExists,
-		DBExists:     dbExists,
-		Retention:    opts.LogRetentionDays,
+		Arch:              arch,
+		Profile:           prof,
+		TLSMode:           mode,
+		Email:             email,
+		BaseURL:           baseURL,
+		AlertSeverity:     alertSeverity,
+		BinaryExists:      binaryExists,
+		DBExists:          dbExists,
+		ConfigExists:      configExists,
+		AgentBinaryExists: agentBinaryExists,
+		AgentTokenExists:  agentTokenExists,
+		InstallAgent:      installAgent,
+		Retention:         retention,
 	}
 	switch mode {
 	case "acme":
@@ -462,9 +679,17 @@ func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, t
 		}
 		profile.CookieSecure = strings.HasPrefix(strings.ToLower(profile.BaseURL), "https://")
 	}
+	if prof == "vps-web" {
+		profile.CookieSecure = true
+		profile.AllowHTTPBootstrap = false
+	}
 	if profile.BaseURL == "" {
 		host := deployTargetHost(opts.Target)
-		profile.BaseURL = "http://" + host + ":8080"
+		if prof == "vps-web" && profile.TLSMode == "tailscale" {
+			profile.BaseURL = "https://" + host
+		} else {
+			profile.BaseURL = "http://" + host + ":8080"
+		}
 	}
 	return profile
 }
@@ -479,6 +704,12 @@ func renderDeployServerYAML(profile deployProfile, secret string) (string, error
 		CookieSecure:   profile.CookieSecure,
 		LogStore:       setupLogStoreSection{RetentionDays: profile.Retention},
 	}}
+	if profile.Profile == "vps-web" {
+		allow := false
+		doc.Server.AllowHTTPBootstrap = &allow
+		doc.Server.CookieSecure = true
+		doc.Server.LogStore = setupLogStoreSection{Driver: "parquet", RetentionDays: profile.Retention}
+	}
 	if profile.TLSMode == "acme" {
 		doc.Server.TLS = &deployTLSSection{
 			Mode:           "acme",
@@ -488,11 +719,29 @@ func renderDeployServerYAML(profile deployProfile, secret string) (string, error
 			HTTPListenAddr: ":80",
 		}
 	}
-	data, err := yaml.Marshal(doc)
-	if err != nil {
+	severity := profile.AlertSeverity
+	if profile.Profile == "vps-web" && severity == "" {
+		severity = string(models.SeverityHigh)
+	}
+	if severity != "" {
+		doc.Declarative = &setupDeclarativeSection{
+			Workspaces: []setupDeclarativeWorkspace{{
+				ID:     models.DefaultWorkspaceID,
+				Name:   "Default",
+				Policy: &setupDeclarativePolicy{DefaultAlertSeverity: severity},
+			}},
+		}
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
 		return "", err
 	}
-	return string(data), nil
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 func renderDeployServiceUnit(profile deployProfile) string {
@@ -548,6 +797,542 @@ WantedBy=multi-user.target
 `, deployRemoteDataDir, deployRemoteBinary, deployRemoteConfig, capabilities, capabilities, readWritePaths)
 }
 
+func renderPreserveSessionSecretScript(existingPath, stagedPath string) string {
+	awkHelpers := `function fail(msg) { print "preserve session_secret: " msg > "/dev/stderr"; bad = 1; exit 1 }
+function trim(s) { sub(/^[[:blank:]]+/, "", s); sub(/[[:blank:]]+$/, "", s); return s }
+function decode_scalar(raw,   s, q, body, out, i, n, c, e) {
+  s = trim(raw)
+  if (s == "") fail("empty session_secret")
+  if (s ~ /^[|>]/) fail("block scalar session_secret is not supported")
+  if (s ~ /^!/) fail("tagged session_secret is not supported")
+  if (s ~ /^[&*]/) fail("anchored session_secret is not supported")
+  q = substr(s, 1, 1)
+  if (q == "'") {
+    if (length(s) < 2 || substr(s, length(s), 1) != "'") fail("malformed single-quoted session_secret")
+    body = substr(s, 2, length(s) - 2)
+    out = ""
+    i = 1; n = length(body)
+    while (i <= n) {
+      c = substr(body, i, 1)
+      if (c == "'") {
+        if (i < n && substr(body, i + 1, 1) == "'") { out = out "'"; i += 2; continue }
+        fail("malformed single-quoted session_secret")
+      }
+      out = out c
+      i++
+    }
+    return out
+  }
+  if (q == "\"") {
+    if (length(s) < 2 || substr(s, length(s), 1) != "\"") fail("malformed double-quoted session_secret")
+    body = substr(s, 2, length(s) - 2)
+    out = ""
+    i = 1; n = length(body)
+    while (i <= n) {
+      c = substr(body, i, 1)
+      if (c == "\"") fail("malformed double-quoted session_secret")
+      if (c == "\\") {
+        i++
+        if (i > n) fail("malformed escape in session_secret")
+        e = substr(body, i, 1)
+        if (e == "n" || e == "r" || e == "t" || e == "0") fail("control characters in session_secret")
+        if (e == "\\" || e == "\"" || e == "/") out = out e
+        else fail("unsupported escape in session_secret")
+      } else {
+        out = out c
+      }
+      i++
+    }
+    return out
+  }
+  if (index(s, "#") > 0) fail("commented session_secret is not supported")
+  if (s ~ /^[-?:,\[\]{}&!|>%@\\]/) fail("unsupported plain session_secret syntax")
+  return s
+}
+function single_quote(s,   out, i, n, c) {
+  out = "'"
+  n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c == "'") out = out "''"
+    else out = out c
+  }
+  return out "'"
+}
+function check_secret(s) {
+  if (s == "") fail("empty session_secret")
+  if (index(s, "\n") > 0 || index(s, "\r") > 0 || index(s, "\t") > 0) fail("control characters in session_secret")
+}
+`
+	extract := awkHelpers + `BEGIN { count = 0; seen = 0; secret = ""; bad = 0; in_existing_server = 0; existing_child_indent = -1; pending = 0; secret_indent = 0; in_staged_server = 0; staged_child_indent = -1 }
+FNR == NR {
+  line = $0
+  if (index(line, "\t") > 0) fail("tab in existing server config")
+  if (line ~ /^[^[:blank:]#]/) {
+    if (pending) pending = 0
+    if (line ~ /^server:[[:blank:]]*$/) { in_existing_server = 1; existing_child_indent = -1 } else { in_existing_server = 0 }
+    next
+  }
+  if (!in_existing_server) next
+  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
+  match(line, /^[[:blank:]]+/)
+  indent = RLENGTH
+  if (pending) {
+    if (indent > secret_indent) fail("multiline plain session_secret continuation is not supported")
+    pending = 0
+  }
+  if (existing_child_indent < 0) existing_child_indent = indent
+  if (indent == existing_child_indent && line ~ /^[[:blank:]]+session_secret:/) {
+    raw = line
+    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
+    count++
+    secret = decode_scalar(raw)
+    pending = 1
+    secret_indent = indent
+  }
+  next
+}
+{
+  line = $0
+  if (index(line, "\t") > 0) fail("tab in staged server config")
+  if (line ~ /^[^[:blank:]#]/) {
+    if (line ~ /^server:[[:blank:]]*$/) { in_staged_server = 1; staged_child_indent = -1 } else { in_staged_server = 0 }
+    print line
+    next
+  }
+  if (!in_staged_server) { print line; next }
+  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) { print line; next }
+  match(line, /^[[:blank:]]+/)
+  indent = RLENGTH
+  if (staged_child_indent < 0) staged_child_indent = indent
+  if (indent == staged_child_indent && line ~ /^[[:blank:]]+session_secret:/) {
+    if (seen == 0) {
+      prefix = substr(line, 1, indent)
+      print prefix "session_secret: " single_quote(secret)
+    }
+    seen++
+    next
+  }
+  print line
+}
+END {
+  if (bad) exit 1
+  if (count != 1) fail("existing config must contain exactly one session_secret under server:")
+  check_secret(secret)
+  if (seen != 1) fail("staged config must contain exactly one session_secret under server:")
+}`
+	validate := awkHelpers + `BEGIN { bad = 0; count = 0; count_tmp = 0; orig = ""; tmps = ""; in_orig = 0; in_tmp = 0; orig_child = -1; tmp_child = -1; pending = 0; pending_tmp = 0; orig_indent = 0; tmp_indent = 0 }
+FNR == NR {
+  line = $0
+  if (index(line, "\t") > 0) fail("tab in existing server config")
+  if (line ~ /^[^[:blank:]#]/) {
+    if (pending) pending = 0
+    if (line ~ /^server:[[:blank:]]*$/) { in_orig = 1; orig_child = -1 } else { in_orig = 0 }
+    next
+  }
+  if (!in_orig) next
+  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
+  match(line, /^[[:blank:]]+/)
+  indent = RLENGTH
+  if (pending) {
+    if (indent > orig_indent) fail("multiline plain session_secret continuation is not supported")
+    pending = 0
+  }
+  if (orig_child < 0) orig_child = indent
+  if (indent == orig_child && line ~ /^[[:blank:]]+session_secret:/) {
+    raw = line
+    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
+    count++
+    orig = decode_scalar(raw)
+    pending = 1
+    orig_indent = indent
+  }
+  next
+}
+{
+  line = $0
+  if (index(line, "\t") > 0) fail("tab in staged server config")
+  if (line ~ /^[^[:blank:]#]/) {
+    if (pending_tmp) pending_tmp = 0
+    if (line ~ /^server:[[:blank:]]*$/) { in_tmp = 1; tmp_child = -1 } else { in_tmp = 0 }
+    next
+  }
+  if (!in_tmp) next
+  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
+  match(line, /^[[:blank:]]+/)
+  indent = RLENGTH
+  if (pending_tmp) {
+    if (indent > tmp_indent) fail("multiline plain session_secret continuation is not supported")
+    pending_tmp = 0
+  }
+  if (tmp_child < 0) tmp_child = indent
+  if (indent == tmp_child && line ~ /^[[:blank:]]+session_secret:/) {
+    raw = line
+    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
+    count_tmp++
+    tmps = decode_scalar(raw)
+    pending_tmp = 1
+    tmp_indent = indent
+  }
+  next
+}
+END {
+  if (bad) exit 1
+  if (count != 1) fail("existing config must contain exactly one session_secret under server:")
+  if (count_tmp != 1) fail("staged config must contain exactly one session_secret under server:")
+  check_secret(orig)
+  check_secret(tmps)
+  if (orig != tmps) fail("rewritten session_secret does not match existing secret")
+}`
+	primary := `import sys, yaml
+def fail(msg):
+    print("preserve session_secret: " + msg, file=sys.stderr)
+    raise SystemExit(1)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        orig = yaml.safe_load(f)
+    with open(sys.argv[2], encoding="utf-8") as f:
+        staged = yaml.safe_load(f)
+except Exception as e:
+    fail("invalid YAML input (" + type(e).__name__ + ")")
+if not isinstance(orig, dict) or not isinstance(orig.get("server"), dict):
+    fail("existing config missing server mapping")
+secret = orig["server"].get("session_secret")
+if not isinstance(secret, str) or secret == "":
+    fail("existing config missing non-empty string session_secret")
+if not isinstance(staged, dict) or not isinstance(staged.get("server"), dict):
+    fail("staged config missing server mapping")
+staged["server"]["session_secret"] = secret
+try:
+    out = yaml.safe_dump(staged, sort_keys=False, default_flow_style=False)
+    reloaded = yaml.safe_load(out)
+except Exception as e:
+    fail("failed to serialize staged config (" + type(e).__name__ + ")")
+if not isinstance(reloaded, dict) or not isinstance(reloaded.get("server"), dict) or reloaded["server"].get("session_secret") != secret:
+    fail("rewritten staged config failed session_secret round-trip")
+sys.stdout.write(out)
+`
+	verifyPython := `import sys, yaml
+def fail(msg):
+    print("preserve session_secret: " + msg, file=sys.stderr)
+    raise SystemExit(1)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        orig = yaml.safe_load(f)
+    with open(sys.argv[2], encoding="utf-8") as f:
+        updated = yaml.safe_load(f)
+except Exception as e:
+    fail("invalid YAML output (" + type(e).__name__ + ")")
+if not isinstance(orig, dict) or not isinstance(orig.get("server"), dict):
+    fail("existing config missing server mapping")
+secret = orig["server"].get("session_secret")
+if not isinstance(secret, str) or secret == "":
+    fail("existing config missing non-empty string session_secret")
+if not isinstance(updated, dict) or not isinstance(updated.get("server"), dict) or updated["server"].get("session_secret") != secret:
+    fail("rewritten session_secret does not match existing secret")
+`
+	tmp := stagedPath + ".preserved"
+	return strings.Join([]string{
+		`set -eu`,
+		`existing=` + posixQuote(existingPath),
+		`staged=` + posixQuote(stagedPath),
+		`tmp=` + posixQuote(tmp),
+		`cleanup() { rm -f "$tmp"; }`,
+		`trap cleanup 0`,
+		`SUDO=""`,
+		`if [ ! -r "$existing" ]; then SUDO="sudo"; fi`,
+		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then`,
+		`  $SUDO python3 - "$existing" "$staged" <<'VULNFROG_PRESERVE_YAML' > "$tmp"`,
+		primary + `VULNFROG_PRESERVE_YAML`,
+		`  $SUDO python3 - "$existing" "$tmp" <<'VULNFROG_VERIFY_YAML'`,
+		verifyPython + `VULNFROG_VERIFY_YAML`,
+		`else`,
+		`  $SUDO awk ` + posixQuote(extract) + ` "$existing" "$staged" > "$tmp"`,
+		`  $SUDO awk ` + posixQuote(validate) + ` "$existing" "$tmp"`,
+		`fi`,
+		`install -m 0600 "$tmp" "$staged"`,
+	}, "\n")
+}
+
+func preserveDeploySessionSecretScript(stagedPath, remotePath string) string {
+	return renderPreserveSessionSecretScript(remotePath, stagedPath)
+}
+
+type deployAgentYAML struct {
+	ServerURL         string `yaml:"server_url"`
+	Interval          string `yaml:"interval"`
+	InventoryInterval string `yaml:"inventory_interval"`
+	LogsEnabled       bool   `yaml:"logs_enabled"`
+	EBPFEnabled       bool   `yaml:"ebpf_enabled"`
+	RetainProcessArgs bool   `yaml:"retain_process_args"`
+}
+
+func renderDeployAgentYAML(profile deployProfile) (string, error) {
+	doc := deployAgentYAML{
+		ServerURL:         profile.BaseURL,
+		Interval:          "5m",
+		InventoryInterval: "60m",
+		LogsEnabled:       false,
+		EBPFEnabled:       false,
+		RetainProcessArgs: false,
+	}
+	data, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func renderDeployAgentServiceUnit() string {
+	return `[Unit]
+Description=Vulnfrog agent
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=` + deployRemoteAgentBinary + ` run --config ` + deployRemoteAgentConfig + ` --state-file ` + deployRemoteAgentToken + `
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+StateDirectory=vulnfrog-agent
+StateDirectoryMode=0750
+ReadWritePaths=` + deployRemoteAgentStateDir + `
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+`
+}
+
+func renderDeployAgentBinaryInstallScript(arch string) string {
+	asset := "vulnfrog-agent-linux-" + arch
+	privileged := `set -eu
+asset=$1
+base=$2
+target=$3
+tmp_target="${target}.tmp.$$"
+dir=$(mktemp -d)
+cleanup() { rm -rf "$dir"; rm -f "$tmp_target" || true; }
+trap cleanup 0
+chown root:root "$dir"
+chmod 0700 "$dir"
+cd "$dir"
+curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS
+curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 "$base/$asset" -o "$asset"
+if command -v cosign >/dev/null 2>&1; then
+  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 "$base/SHA256SUMS.sigstore.json" -o SHA256SUMS.sigstore.json
+  cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+    --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    SHA256SUMS >/dev/null
+fi
+line=$(awk -v name="$asset" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print tolower($1) "  " name; n++} END {exit (n != 1)}' SHA256SUMS)
+printf '%s\n' "$line" > "$asset.sha256"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c "$asset.sha256"
+else
+  shasum -a 256 -c "$asset.sha256"
+fi
+install -o root -g root -m 0755 "$dir/$asset" "$tmp_target"
+mv -f "$tmp_target" "$target"
+`
+	return strings.Join([]string{
+		`set -eu`,
+		`asset=` + posixQuote(asset),
+		`base=` + posixQuote(deployReleaseDownloadBase),
+		`target="${VULNFROG_AGENT_INSTALL_PATH:-` + deployRemoteAgentBinary + `}"`,
+		`sudo -n sh -s -- "$asset" "$base" "$target" <<'VULNFROG_AGENT_INSTALL'`,
+		strings.TrimSuffix(privileged, "\n"),
+		`VULNFROG_AGENT_INSTALL`,
+	}, "\n")
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return netutil.IsLoopbackHost(u.Hostname())
+}
+
+func mintDeployEnrollmentToken(ctx context.Context, deps deployDeps, baseURL, apiKey string) (string, error) {
+	if err := validateDeployCredentialBaseURL(baseURL); err != nil {
+		return "", err
+	}
+	if isLoopbackBaseURL(baseURL) {
+		return "", errors.New("refusing to mint enrollment token for a remote loopback base URL")
+	}
+	client := newHubClient(baseURL, apiKey, deps.Health)
+	resp, err := client.CreateEnrollmentToken(ctx, "vps-web-local-agent", 15)
+	if err != nil {
+		return "", sanitizeDeployError(fmt.Errorf("mint enrollment token: %w", err), apiKey)
+	}
+	if strings.TrimSpace(resp.RawToken) == "" {
+		return "", errors.New("enrollment token response missing raw_token")
+	}
+	return resp.RawToken, nil
+}
+
+func parseDeployEnrolledHostID(out string) string {
+	m := deployEnrolledHostPattern.FindStringSubmatch(out)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps, profile deployProfile, apiKey string) (installed, enrolled bool, enrolledHostID string, nextSteps []string, err error) {
+	if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
+		return false, false, "", nil, err
+	}
+	stageID, err := randomDeployHex(deps.Random, 8)
+	if err != nil {
+		return false, false, "", nil, fmt.Errorf("generate agent staging id: %w", err)
+	}
+	stage := "/tmp/vulnfrog-agent-deploy-" + stageID
+	if _, err := remote.mustSSH("create agent staging directory", "install -d -m 0700 "+posixQuote(stage)); err != nil {
+		return false, false, "", nil, err
+	}
+	localDir, err := os.MkdirTemp("", "vulnfrog-agent-deploy-")
+	if err != nil {
+		return false, false, "", nil, fmt.Errorf("create local agent staging directory: %w", err)
+	}
+	defer os.RemoveAll(localDir)
+
+	agentYAML, err := renderDeployAgentYAML(profile)
+	if err != nil {
+		return false, false, "", nil, fmt.Errorf("render agent config: %w", err)
+	}
+	agentLocal := filepath.Join(localDir, "agent.yaml")
+	agentUnitLocal := filepath.Join(localDir, "vulnfrog-agent.service")
+	if err := writeSetupFile(agentLocal, agentYAML, 0o600); err != nil {
+		return false, false, "", nil, fmt.Errorf("write %s: %w", agentLocal, err)
+	}
+	if err := writeSetupFile(agentUnitLocal, renderDeployAgentServiceUnit(), 0o644); err != nil {
+		return false, false, "", nil, fmt.Errorf("write %s: %w", agentLocal, err)
+	}
+	if _, err := remote.mustSCP("upload agent config", agentLocal, stage+"/agent.yaml"); err != nil {
+		return false, false, "", nil, err
+	}
+	if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage+"/vulnfrog-agent.service"); err != nil {
+		return false, false, "", nil, err
+	}
+
+	if !profile.AgentBinaryExists {
+		if _, err := remote.mustSSH("install local agent binary (verified from HTTPS release manifest)", renderDeployAgentBinaryInstallScript(profile.Arch)); err != nil {
+			return false, false, "", nil, err
+		}
+	}
+	installLines := []string{
+		"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
+		"sudo install -o root -g root -m 0600 " + posixQuote(stage+"/agent.yaml") + " " + deployRemoteAgentConfig,
+		"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
+	}
+	script := `trap "rm -rf ` + stage + `" EXIT && ` + strings.Join(installLines, " && ")
+	if _, err := remote.mustSSH("install local agent", script); err != nil {
+		return false, false, "", nil, err
+	}
+	installed = true
+
+	base := strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
+	switch {
+	case profile.AgentTokenExists:
+		enrolled = true
+	case isLoopbackBaseURL(profile.BaseURL):
+		nextSteps = append(nextSteps,
+			"remote loopback base URL "+base+" is only reachable on the VPS; pair the local agent from the VPS: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
+		)
+		return installed, false, "", nextSteps, nil
+	case profile.TLSMode == "caddy":
+		// Caddy is not serving yet on a fresh deploy; defer enrollment until after it starts.
+		nextSteps = append(nextSteps,
+			"Caddy is not yet serving "+base+"; start Caddy first, then pair the local agent: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
+		)
+		return installed, false, "", nextSteps, nil
+	case apiKey != "":
+		rawToken, err := mintDeployEnrollmentToken(ctx, deps, profile.BaseURL, apiKey)
+		if err != nil {
+			return installed, false, "", nil, sanitizeDeployError(err, apiKey)
+		}
+		enrollScript := "sudo " + deployRemoteAgentBinary + " enroll --config " + deployRemoteAgentConfig +
+			" --state-file " + deployRemoteAgentToken + " --enroll-stdin"
+		out, err := remote.mustSSHStdin("enroll local agent", strings.NewReader(rawToken+"\n"), enrollScript)
+		if err != nil {
+			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
+		}
+		verifyScript := `sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null` +
+			` || { test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d '[:space:]' < ` + deployRemoteAgentToken + ` 2>/dev/null)"; }`
+		if _, err := remote.mustSSH("verify enrolled agent token", verifyScript); err != nil {
+			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
+		}
+		enrolled = true
+		enrolledHostID = parseDeployEnrolledHostID(out)
+	default:
+		nextSteps = append(nextSteps,
+			"pair the local agent: sudo "+deployRemoteAgentBinary+" pair --server "+base+" --state-file "+deployRemoteAgentToken,
+			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
+		)
+	}
+
+	if enrolled {
+		serviceCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent && sudo systemctl restart vulnfrog-agent"
+		if _, err := remote.mustSSH("enable and start vulnfrog-agent service", serviceCmd); err != nil {
+			return installed, enrolled, enrolledHostID, nextSteps, err
+		}
+	}
+	return installed, enrolled, enrolledHostID, nextSteps, nil
+}
+
+func observeDeployFirstSnapshot(ctx context.Context, deps deployDeps, baseURL, apiKey, enrolledHostID string) (bool, string) {
+	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(enrolledHostID) == "" {
+		return false, "unverified"
+	}
+	if err := validateDeployCredentialBaseURL(baseURL); err != nil {
+		return false, "unverified"
+	}
+	if isLoopbackBaseURL(baseURL) {
+		return false, "unverified"
+	}
+	client := newHubClient(baseURL, apiKey, deps.Health)
+	detail, err := client.HostDetail(ctx, strings.TrimSpace(enrolledHostID))
+	if err != nil {
+		return false, "unverified"
+	}
+	snap := detail.LatestSnapshot
+	if snap == nil || strings.TrimSpace(snap.ID) == "" {
+		return false, "pending"
+	}
+	for _, rep := range snap.Facts.CollectorReports {
+		if rep.Authoritative && strings.EqualFold(strings.TrimSpace(rep.Status), models.CollectorStatusComplete) {
+			return true, "observed"
+		}
+	}
+	return false, "received_unverified"
+}
+
 func posixQuote(value string) string {
 	if value == "" {
 		return "''"
@@ -593,6 +1378,24 @@ func deployProbeScript() string {
 		`fi`,
 		`if [ -x ` + deployRemoteBinary + ` ]; then printf 'VF_BINARY=1\n'; else printf 'VF_BINARY=0\n'; fi`,
 		`if sudo -n test -e ` + deployRemoteDB + ` 2>/dev/null || [ -e ` + deployRemoteDB + ` ]; then printf 'VF_DB=1\n'; else printf 'VF_DB=0\n'; fi`,
+		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
+		`agent_ok=0`,
+		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,
+		`  agent_stat=$(stat -c '%u %a' ` + deployRemoteAgentBinary + ` 2>/dev/null || stat -f '%u %Lp' ` + deployRemoteAgentBinary + ` 2>/dev/null || true)`,
+		`  agent_uid=${agent_stat%% *}`,
+		`  agent_mode=${agent_stat##* }`,
+		`  if [ "$agent_uid" = "0" ] && [ -n "$agent_mode" ] && [ "$agent_stat" != "$agent_mode" ]; then`,
+		`    if [ $((0$agent_mode & 0022)) -eq 0 ]; then agent_ok=1; fi`,
+		`  fi`,
+		`fi`,
+		`if [ "$agent_ok" = "1" ]; then printf 'VF_AGENT_BINARY=1\n'; else printf 'VF_AGENT_BINARY=0\n'; fi`,
+		`agent_token_ok=0`,
+		`if sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null; then`,
+		`  agent_token_ok=1`,
+		`elif [ -f ` + deployRemoteAgentToken + ` ] && [ ! -L ` + deployRemoteAgentToken + ` ] && [ -n "$(tr -d '[:space:]' < ` + deployRemoteAgentToken + ` 2>/dev/null)" ]; then`,
+		`  agent_token_ok=1`,
+		`fi`,
+		`if [ "$agent_token_ok" = "1" ]; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi`,
 	}, "\n")
 }
 
@@ -640,6 +1443,8 @@ func randomDeployHex(r io.Reader, n int) (string, error) {
 func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout, stderr io.Writer) int {
 	opts.Target = strings.TrimSpace(opts.Target)
 	opts.TLS = strings.ToLower(strings.TrimSpace(opts.TLS))
+	opts.Profile = strings.ToLower(strings.TrimSpace(opts.Profile))
+	opts.AlertSeverity = strings.ToLower(strings.TrimSpace(opts.AlertSeverity))
 	if opts.Email == "" {
 		opts.Email = "admin@vulnfrog.local"
 	}
@@ -649,6 +1454,22 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	if err := validateDeployOptions(opts); err != nil {
 		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
 		return 2
+	}
+	if opts.Profile == "vps-web" {
+		if opts.TLS == "" {
+			opts.TLS = "acme"
+		}
+		if opts.AlertSeverity == "" {
+			opts.AlertSeverity = string(models.SeverityHigh)
+		}
+		if opts.LogRetentionDays <= 0 {
+			opts.LogRetentionDays = 30
+		}
+		if opts.SkipAgentInstall {
+			opts.InstallAgent = false
+		} else {
+			opts.InstallAgent = true
+		}
 	}
 	if deps.Sleep == nil {
 		deps.Sleep = time.Sleep
@@ -676,6 +1497,12 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 
 	if opts.DryRun {
 		profile := buildDeployProfile(opts, "", opts.TLS == "tailscale", "", false, false)
+		if profile.InstallAgent {
+			if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
+				fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+				return 2
+			}
+		}
 		return printDeployPlan(opts, profile, stdout, stderr)
 	}
 
@@ -683,6 +1510,12 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
 		return 1
+	}
+	if profile.InstallAgent {
+		if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+			return 2
+		}
 	}
 
 	remote := &deployExec{ctx: ctx, opts: opts, deps: deps, out: progress}
@@ -770,19 +1603,30 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		}
 	}
 
-	installLines := []string{
+	prepareLines := []string{
 		"(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true)",
 		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir,
 		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
 		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog",
 	}
 	if profile.TLSMode == "acme" {
-		installLines = append(installLines, "sudo install -d -o vulnfrog -g vulnfrog -m 0700 "+deployRemoteACMEDir)
+		prepareLines = append(prepareLines, "sudo install -d -o vulnfrog -g vulnfrog -m 0700 "+deployRemoteACMEDir)
 	}
-	installLines = append(installLines,
-		"sudo install -o root -g vulnfrog -m 0640 "+posixQuote(stage+"/server.yaml")+" "+deployRemoteConfig,
-		"sudo install -o root -g root -m 0644 "+posixQuote(stage+"/vulnfrog-server.service")+" "+deployRemoteUnit,
-	)
+	if _, err := remote.mustSSH("prepare system user and directories", strings.Join(prepareLines, " && ")); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		return 1
+	}
+	if profile.ConfigExists {
+		if _, err := remote.mustSSH("preserve existing session_secret", renderPreserveSessionSecretScript(deployRemoteConfig, stage+"/server.yaml")); err != nil {
+			remote.mustSSH("clean up staging directory", "rm -rf "+posixQuote(stage))
+			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+			return 1
+		}
+	}
+	installLines := []string{
+		"sudo install -o root -g vulnfrog -m 0640 " + posixQuote(stage+"/server.yaml") + " " + deployRemoteConfig,
+		"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-server.service") + " " + deployRemoteUnit,
+	}
 	if profile.TLSMode == "caddy" {
 		installLines = append(installLines, "sudo install -o root -g root -m 0644 "+posixQuote(stage+"/Caddyfile")+" "+deployRemoteCaddy)
 	}
@@ -793,28 +1637,128 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		return 1
 	}
 
+	vpsWeb := opts.Profile == "vps-web"
+	protectedBootstrap := vpsWeb || profile.InstallAgent
 	apiKey := ""
 	adminPassword := ""
+	bootstrapPath := ""
+	writeBootstrap := func() (string, error) {
+		if !protectedBootstrap || (adminPassword == "" && apiKey == "") {
+			return "", nil
+		}
+		dir := filepath.Dir(deps.ConfigPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return "", err
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "server_url: %s\n", profile.BaseURL)
+		fmt.Fprintf(&b, "admin_email: %s\n", opts.Email)
+		if adminPassword != "" {
+			fmt.Fprintf(&b, "admin_password: %s\n", adminPassword)
+		}
+		if apiKey != "" {
+			fmt.Fprintf(&b, "api_key: %s\n", apiKey)
+		}
+		if deps.ConfigPath != "" {
+			fmt.Fprintf(&b, "cli_config: %s\n", deps.ConfigPath)
+		}
+		path := ""
+		for attempt := 0; attempt < 8; attempt++ {
+			id, err := randomDeployHex(deps.Random, 8)
+			if err != nil {
+				return "", err
+			}
+			candidate := filepath.Join(dir, "vps-web-bootstrap-"+id+".txt")
+			f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				return "", err
+			}
+			_, werr := f.WriteString(b.String())
+			cerr := f.Chmod(0o600)
+			serr := f.Sync()
+			clerr := f.Close()
+			if werr != nil || cerr != nil || serr != nil || clerr != nil {
+				os.Remove(candidate)
+				return "", errors.Join(werr, cerr, serr, clerr)
+			}
+			path = candidate
+			break
+		}
+		if path == "" {
+			return "", errors.New("could not create unique bootstrap credentials file")
+		}
+		return path, nil
+	}
 	if !profile.DBExists {
 		initCmd := "sudo -u vulnfrog " + deployRemoteBinary + " server init --config " + deployRemoteConfig +
 			" --email " + posixQuote(opts.Email)
-		initOut, err := remote.mustSSH("initialize vulnfrog database", initCmd)
-		if err != nil {
-			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-			return 1
-		}
+		initOut, initErr := remote.mustSSH("initialize vulnfrog database", initCmd)
 		apiKey = deployAPIKeyPattern.FindString(initOut)
 		if match := deployAdminPasswordPattern.FindStringSubmatch(initOut); match != nil {
 			adminPassword = match[1]
 		}
-		if adminPassword != "" {
+		if protectedBootstrap {
+			if adminPassword != "" || apiKey != "" {
+				path, err := writeBootstrap()
+				if err != nil {
+					if initErr != nil {
+						fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, apiKey, adminPassword))
+					}
+					fmt.Fprintf(stderr, "vulnfrog: save bootstrap credentials: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
+					return 1
+				}
+				bootstrapPath = path
+			}
+		}
+		if initErr != nil {
+			if !protectedBootstrap {
+				if adminPassword != "" {
+					fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, adminPassword)
+				}
+				if apiKey != "" {
+					if err := deps.SaveConfig(deps.ConfigPath, CLIConfig{ServerURL: profile.BaseURL, APIKey: apiKey}); err != nil {
+						fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
+						printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
+					} else {
+						fmt.Fprintf(progress, "Saved CLI credentials to %s (0600)\n", deps.ConfigPath)
+					}
+				}
+			}
+			fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, apiKey, adminPassword))
+			if protectedBootstrap && bootstrapPath != "" {
+				fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
+			}
+			return 1
+		}
+		if protectedBootstrap {
+			if bootstrapPath != "" {
+				fmt.Fprintf(progress, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
+			}
+		} else if adminPassword != "" {
 			fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, adminPassword)
 		}
 	}
 
 	saved := false
-	if apiKey != "" {
+	if apiKey != "" && !(protectedBootstrap && isLoopbackBaseURL(profile.BaseURL)) {
 		if err := deps.SaveConfig(deps.ConfigPath, CLIConfig{ServerURL: profile.BaseURL, APIKey: apiKey}); err != nil {
+			if protectedBootstrap {
+				fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
+				if bootstrapPath == "" {
+					if path, werr := writeBootstrap(); werr == nil {
+						bootstrapPath = path
+					}
+				}
+				if bootstrapPath != "" {
+					fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
+				}
+				return 1
+			}
 			fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
 			printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
 			return 1
@@ -822,7 +1766,16 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		saved = true
 	}
 	failAfterInit := func(err error) int {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
+		if protectedBootstrap {
+			if saved {
+				fmt.Fprintf(stderr, "API key already saved to %s (0600).\n", deps.ConfigPath)
+			}
+			if bootstrapPath != "" {
+				fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
+			}
+			return 1
+		}
 		if apiKey != "" {
 			printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
 		}
@@ -845,24 +1798,60 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	}
 
 	if deployNeedsRemoteHealthCheck(profile) {
-		if err := waitForDeployHealthRemote(ctx, remote, profile.ListenAddr); err != nil {
+		if profile.Profile == "vps-web" {
+			if err := waitForDeployReadyRemote(ctx, remote, profile.ListenAddr); err != nil {
+				return failAfterInit(err)
+			}
+		} else if err := waitForDeployHealthRemote(ctx, remote, profile.ListenAddr); err != nil {
+			return failAfterInit(err)
+		}
+	} else if profile.Profile == "vps-web" {
+		if err := waitForDeployReady(ctx, deps, profile.BaseURL); err != nil {
 			return failAfterInit(err)
 		}
 	} else if err := waitForDeployHealth(ctx, deps, profile.BaseURL); err != nil {
 		return failAfterInit(err)
 	}
+	serverReady := true
 
 	nextSteps := deployNextSteps(profile.BaseURL)
 	if profile.TLSMode == "caddy" {
 		nextSteps = append(nextSteps, deployCaddyNextSteps(profile.BaseURL, profile.ListenAddr)...)
 	}
+	agentInstalled := false
+	agentEnrolled := false
+	enrolledHostID := ""
+	if profile.InstallAgent {
+		installed, enrolled, hostID, agentNextSteps, err := installDeployAgent(ctx, remote, deps, profile, apiKey)
+		if err != nil {
+			return failAfterInit(err)
+		}
+		agentInstalled = installed
+		agentEnrolled = enrolled
+		enrolledHostID = hostID
+		nextSteps = append(nextSteps, agentNextSteps...)
+	}
+	firstSnapshotObserved := false
+	firstSnapshotStatus := "unverified"
+	if apiKey != "" && agentEnrolled && enrolledHostID != "" && !isLoopbackBaseURL(profile.BaseURL) {
+		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, apiKey, enrolledHostID)
+	}
 	result := deployResult{
-		Target:      opts.Target,
-		TLSMode:     profile.TLSMode,
-		BaseURL:     profile.BaseURL,
-		ListenAddr:  profile.ListenAddr,
-		APIKeySaved: saved,
-		NextSteps:   nextSteps,
+		Target:                   opts.Target,
+		Profile:                  profile.Profile,
+		TLSMode:                  profile.TLSMode,
+		BaseURL:                  profile.BaseURL,
+		ListenAddr:               profile.ListenAddr,
+		AlertSeverity:            profile.AlertSeverity,
+		APIKeySaved:              saved,
+		ServerReady:              serverReady,
+		AgentInstalled:           agentInstalled,
+		AgentEnrolled:            agentEnrolled,
+		EnrolledHostID:           enrolledHostID,
+		FirstSnapshotObserved:    firstSnapshotObserved,
+		FirstSnapshotStatus:      firstSnapshotStatus,
+		BootstrapCredentialsFile: bootstrapPath,
+		NextSteps:                nextSteps,
 	}
 	if opts.JSON {
 		if err := writeJSONOut(stdout, result); err != nil {
@@ -889,36 +1878,71 @@ func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (depl
 		return deployProfile{}, fmt.Errorf("unsupported remote architecture %q (use amd64 or arm64)", values["VF_ARCH"])
 	}
 	tailscaleActive := values["VF_TAILSCALE"] == "1"
-	return buildDeployProfile(
+	return buildDeployProfileFromProbe(
 		opts,
 		arch,
 		tailscaleActive,
 		values["VF_TAILSCALE_DNS"],
 		values["VF_BINARY"] == "1",
 		values["VF_DB"] == "1",
+		values["VF_CONFIG"] == "1",
+		values["VF_AGENT_BINARY"] == "1",
+		values["VF_AGENT_TOKEN"] == "1",
 	), nil
 }
 
 func waitForDeployHealth(ctx context.Context, deps deployDeps, baseURL string) error {
-	healthURL := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/api/v1/health"
+	return waitForDeployHTTP(ctx, deps, baseURL, "/api/v1/health", "")
+}
+
+func waitForDeployReady(ctx context.Context, deps deployDeps, baseURL string) error {
+	return waitForDeployHTTP(ctx, deps, baseURL, "/api/v1/ready", "/api/v1/health")
+}
+
+func waitForDeployHTTP(ctx context.Context, deps deployDeps, baseURL, primaryPath, fallbackPath string) error {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	primaryURL := base + primaryPath
+	fallbackURL := ""
+	if fallbackPath != "" {
+		fallbackURL = base + fallbackPath
+	}
+	client := *deps.Health
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	probe := func(targetURL string) (int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return 0, fmt.Errorf("build health request: %w", err)
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		return resp.StatusCode, nil
+	}
 	delay := 500 * time.Millisecond
 	var lastErr error
 	for attempt := 1; attempt <= deployHealthTries; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
-		if err != nil {
-			return fmt.Errorf("build health request: %w", err)
+		status, err := probe(primaryURL)
+		if err == nil && status == http.StatusOK {
+			return nil
 		}
-		req.Header.Set("Accept", "application/json")
-		resp, err := deps.Health.Do(req)
-		if err == nil {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+		if err == nil && status == http.StatusNotFound && fallbackURL != "" {
+			fallbackStatus, fallbackErr := probe(fallbackURL)
+			if fallbackErr == nil && fallbackStatus == http.StatusOK {
 				return nil
 			}
-			lastErr = fmt.Errorf("%s returned HTTP %d", healthURL, resp.StatusCode)
-		} else {
+			if fallbackErr != nil {
+				lastErr = fallbackErr
+			} else {
+				lastErr = fmt.Errorf("%s returned HTTP %d", fallbackURL, fallbackStatus)
+			}
+		} else if err != nil {
 			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("%s returned HTTP %d", primaryURL, status)
 		}
 		if attempt < deployHealthTries {
 			deps.Sleep(delay)
@@ -930,7 +1954,7 @@ func waitForDeployHealth(ctx context.Context, deps deployDeps, baseURL string) e
 	if lastErr == nil {
 		lastErr = errors.New("no response")
 	}
-	return fmt.Errorf("server did not become healthy at %s: %v", healthURL, lastErr)
+	return fmt.Errorf("server did not become healthy at %s: %v", primaryURL, lastErr)
 }
 
 func deployNeedsRemoteHealthCheck(profile deployProfile) bool {
@@ -941,13 +1965,47 @@ func deployNeedsRemoteHealthCheck(profile deployProfile) bool {
 }
 
 func deployRemoteHealthURL(listenAddr string) string {
-	return "http://" + net.JoinHostPort("127.0.0.1", deployListenPort(listenAddr)) + "/api/v1/health"
+	return deployRemoteProbeURL(listenAddr, "/api/v1/health")
+}
+
+func deployRemoteProbeURL(listenAddr, path string) string {
+	hostPort, _ := setupUpstreamAndPort(listenAddr)
+	return "http://" + hostPort + path
 }
 
 func waitForDeployHealthRemote(ctx context.Context, remote *deployExec, listenAddr string) error {
-	healthURL := deployRemoteHealthURL(listenAddr)
-	script := "curl -fsS " + posixQuote(healthURL) + " >/dev/null"
-	fmt.Fprintf(remote.out, "  ssh: verify health at %s\n", healthURL)
+	return waitForDeployRemoteCheck(ctx, remote, listenAddr, "/api/v1/health", "")
+}
+
+func waitForDeployReadyRemote(ctx context.Context, remote *deployExec, listenAddr string) error {
+	return waitForDeployRemoteCheck(ctx, remote, listenAddr, "/api/v1/ready", "/api/v1/health")
+}
+
+func renderDeployRemoteProbeScript(primaryURL, fallbackURL string) string {
+	lines := []string{
+		`primary_code=$(curl -g -sS --max-time 10 -o /dev/null -w '%{http_code}' ` + posixQuote(primaryURL) + ` 2>/dev/null || true)`,
+		`if [ "$primary_code" = "200" ]; then exit 0; fi`,
+	}
+	if fallbackURL != "" {
+		lines = append(lines,
+			`if [ "$primary_code" = "404" ]; then`,
+			`  fallback_code=$(curl -g -sS --max-time 10 -o /dev/null -w '%{http_code}' `+posixQuote(fallbackURL)+` 2>/dev/null || true)`,
+			`  if [ "$fallback_code" = "200" ]; then exit 0; fi`,
+			`fi`,
+		)
+	}
+	lines = append(lines, `exit 1`)
+	return strings.Join(lines, "\n")
+}
+
+func waitForDeployRemoteCheck(ctx context.Context, remote *deployExec, listenAddr, primaryPath, fallbackPath string) error {
+	primaryURL := deployRemoteProbeURL(listenAddr, primaryPath)
+	fallbackURL := ""
+	if fallbackPath != "" {
+		fallbackURL = deployRemoteProbeURL(listenAddr, fallbackPath)
+	}
+	script := renderDeployRemoteProbeScript(primaryURL, fallbackURL)
+	fmt.Fprintf(remote.out, "  ssh: verify readiness at %s\n", primaryURL)
 	delay := 500 * time.Millisecond
 	var lastErr error
 	for attempt := 1; attempt <= deployHealthTries; attempt++ {
@@ -966,7 +2024,7 @@ func waitForDeployHealthRemote(ctx context.Context, remote *deployExec, listenAd
 	if lastErr == nil {
 		lastErr = errors.New("no response")
 	}
-	return fmt.Errorf("server did not become healthy at %s: %v", healthURL, lastErr)
+	return fmt.Errorf("server did not become ready at %s: %v", primaryURL, lastErr)
 }
 
 func printDeployKeyRecovery(w io.Writer, configPath, baseURL, apiKey string) {
@@ -996,7 +2054,41 @@ func deployNextSteps(baseURL string) []string {
 }
 
 func printDeploySummary(w io.Writer, result deployResult, saved, dbExisted bool, configPath string) {
-	fmt.Fprintf(w, "Vulnfrog deploy complete: %s (tls=%s)\n", result.BaseURL, result.TLSMode)
+	if result.Profile != "" {
+		fmt.Fprintf(w, "Vulnfrog deploy complete: %s (tls=%s, profile=%s)\n", result.BaseURL, result.TLSMode, result.Profile)
+	} else {
+		fmt.Fprintf(w, "Vulnfrog deploy complete: %s (tls=%s)\n", result.BaseURL, result.TLSMode)
+	}
+	if result.Profile == "vps-web" {
+		fmt.Fprintf(w, "  alert severity: %s\n", result.AlertSeverity)
+		fmt.Fprintln(w, "  server config: allow_http_bootstrap=false, cookie_secure=true, log_store=parquet")
+		fmt.Fprintf(w, "  server readiness: %s (%s/api/v1/ready)\n", boolToReadyLabel(result.ServerReady), strings.TrimRight(result.BaseURL, "/"))
+		status := result.FirstSnapshotStatus
+		if status == "" {
+			if result.FirstSnapshotObserved {
+				status = "observed"
+			} else {
+				status = "pending"
+			}
+		}
+		switch status {
+		case "observed":
+			fmt.Fprintln(w, "  first authoritative snapshot: observed")
+		case "received_unverified":
+			fmt.Fprintln(w, "  first authoritative snapshot: received_unverified (snapshot received without an explicit authoritative complete collector report)")
+		case "pending":
+			fmt.Fprintln(w, "  first authoritative snapshot: pending (agent enrolled; awaiting first snapshot)")
+		default:
+			if result.AgentEnrolled {
+				fmt.Fprintln(w, "  first authoritative snapshot: unverified (enrolled host could not be queried)")
+			} else {
+				fmt.Fprintln(w, "  first authoritative snapshot: unverified (local agent not yet enrolled)")
+			}
+		}
+		if result.AgentInstalled {
+			fmt.Fprintln(w, "  local agent: installed")
+		}
+	}
 	if saved {
 		fmt.Fprintf(w, "Saved CLI credentials to %s (0600)\n", configPath)
 	} else if dbExisted {
@@ -1011,6 +2103,13 @@ func printDeploySummary(w io.Writer, result deployResult, saved, dbExisted bool,
 	}
 }
 
+func boolToReadyLabel(ready bool) string {
+	if ready {
+		return "ready"
+	}
+	return "not verified"
+}
+
 type deployExec struct {
 	ctx  context.Context
 	opts deployOptions
@@ -1021,6 +2120,19 @@ type deployExec struct {
 func (e *deployExec) mustSSH(desc, script string) (string, error) {
 	fmt.Fprintf(e.out, "  ssh: %s\n", desc)
 	stdout, stderr, err := e.deps.Runner.Run(e.ctx, "ssh", deploySSHArgs(e.opts, script)...)
+	if err != nil {
+		return stdout, fmt.Errorf("%s: %w: %s", desc, err, strings.TrimSpace(stderr))
+	}
+	return stdout, nil
+}
+
+func (e *deployExec) mustSSHStdin(desc string, stdin io.Reader, script string) (string, error) {
+	fmt.Fprintf(e.out, "  ssh: %s\n", desc)
+	sr, ok := e.deps.Runner.(deployStdinRunner)
+	if !ok {
+		return "", fmt.Errorf("%s: runner does not support stdin", desc)
+	}
+	stdout, stderr, err := sr.RunWithStdin(e.ctx, stdin, "ssh", deploySSHArgs(e.opts, script)...)
 	if err != nil {
 		return stdout, fmt.Errorf("%s: %w: %s", desc, err, strings.TrimSpace(stderr))
 	}
@@ -1047,8 +2159,13 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	} else {
 		steps = append(steps, "install vulnfrog: "+formatDeployCommand("ssh", deploySSHArgs(opts, "curl -fsSL "+deployInstallURL+" | sudo sh -s -- --dir /usr/local/bin"))+" (or scp a local bin/vulnfrog-linux-<arch> when present)")
 	}
+	renderStep := fmt.Sprintf("render server config locally (tls=%s, listen_addr=%s, base_url=%s)", profile.TLSMode, profile.ListenAddr, profile.BaseURL)
+	if profile.Profile == "vps-web" {
+		renderStep = fmt.Sprintf("render hardened server config locally (profile=vps-web, tls=%s, allow_http_bootstrap=false, cookie_secure=true, log_store=parquet retention_days=%d, alert_severity=%s, listen_addr=%s, base_url=%s, session_secret=<redacted>)",
+			profile.TLSMode, profile.Retention, profile.AlertSeverity, profile.ListenAddr, profile.BaseURL)
+	}
 	steps = append(steps,
-		fmt.Sprintf("render server config locally (tls=%s, listen_addr=%s, base_url=%s)", profile.TLSMode, profile.ListenAddr, profile.BaseURL),
+		renderStep,
 		"upload server config: "+formatDeployCommand("scp", deploySCPArgs(opts, "<local>/server.yaml", stage+"/server.yaml")),
 		"upload systemd unit: "+formatDeployCommand("scp", deploySCPArgs(opts, "<local>/vulnfrog-server.service", stage+"/vulnfrog-server.service")),
 	)
@@ -1074,6 +2191,9 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	}
 	install += " && rm -rf " + posixQuote(stage)
 	steps = append(steps, "install config and unit: "+formatDeployCommand("ssh", deploySSHArgs(opts, install)))
+	if profile.Profile == "vps-web" {
+		steps = append(steps, "preserve existing session_secret from "+deployRemoteConfig+" on rerun (strict YAML extraction and single-quoted rewrite validated before replacing the config; never printed or passed as an argument)")
+	}
 	if profile.TLSMode == "acme" {
 		steps = append(steps, "systemd capabilities: AmbientCapabilities=CAP_NET_BIND_SERVICE CapabilityBoundingSet=CAP_NET_BIND_SERVICE ReadWritePaths="+deployRemoteDataDir+" "+deployRemoteACMEDir)
 	} else {
@@ -1093,10 +2213,48 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	if profile.TLSMode == "tailscale" {
 		steps = append(steps, "tailscale serve: "+formatDeployCommand("ssh", deploySSHArgs(opts, "sudo tailscale serve --bg "+deployListenPort(profile.ListenAddr))))
 	}
-	if deployNeedsRemoteHealthCheck(profile) {
-		steps = append(steps, "health check (over SSH): "+formatDeployCommand("ssh", deploySSHArgs(opts, "curl -fsS "+posixQuote(deployRemoteHealthURL(profile.ListenAddr))+" >/dev/null")))
+	if deployNeedsRemoteHealthCheck(profile) && profile.Profile == "vps-web" {
+		readyURL := deployRemoteProbeURL(profile.ListenAddr, "/api/v1/ready")
+		healthURL := deployRemoteProbeURL(profile.ListenAddr, "/api/v1/health")
+		steps = append(steps, "readiness check (over SSH): GET "+readyURL+" requires HTTP 200 (fallback "+healthURL+" only on HTTP 404)")
+	} else if deployNeedsRemoteHealthCheck(profile) {
+		steps = append(steps, "health check (over SSH): GET "+deployRemoteHealthURL(profile.ListenAddr)+" requires HTTP 200")
+	} else if profile.Profile == "vps-web" {
+		base := strings.TrimRight(profile.BaseURL, "/")
+		steps = append(steps, "readiness check: GET "+base+"/api/v1/ready requires HTTP 200 (fallback "+base+"/api/v1/health only on HTTP 404)")
 	} else {
-		steps = append(steps, "health check: GET "+strings.TrimRight(profile.BaseURL, "/")+"/api/v1/health")
+		steps = append(steps, "health check: GET "+strings.TrimRight(profile.BaseURL, "/")+"/api/v1/health requires HTTP 200")
+	}
+	if profile.Profile == "vps-web" {
+		steps = append(steps, "no firewall modifications (ufw, iptables, nftables, and firewalld are never touched)")
+	}
+	if profile.InstallAgent {
+		steps = append(steps,
+			fmt.Sprintf("install local agent binary to %s (mode 0755): stage, fetch vulnfrog-agent-linux-<arch> and SHA256SUMS over HTTPS (with cosign bundle verification when cosign is present), verify one exact SHA-256, then install atomically inside a single sudo -n sh invocation (never trusts %s)", deployRemoteAgentBinary, deployRemoteAgentBinDir),
+			"render and upload agent config "+deployRemoteAgentConfig+" (mode 0600 root:root) and systemd unit "+deployRemoteAgentUnit+" (mode 0644 root:root)",
+			"create "+deployRemoteAgentStateDir+" (mode 0750 root:root)",
+		)
+		if isLoopbackBaseURL(profile.BaseURL) {
+			steps = append(steps,
+				"defer local agent enrollment for remote loopback base URL "+strings.TrimRight(profile.BaseURL, "/")+": pair from the VPS with sudo "+deployRemoteAgentBinary+" pair --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
+				"approve the pairing code, then run: sudo systemctl enable --now vulnfrog-agent (service is not started while unenrolled)",
+			)
+		} else if profile.TLSMode == "caddy" {
+			steps = append(steps,
+				"defer local agent enrollment until Caddy is serving "+strings.TrimRight(profile.BaseURL, "/")+": start Caddy, then pair with sudo "+deployRemoteAgentBinary+" pair --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,
+				"approve the pairing code, then run: sudo systemctl enable --now vulnfrog-agent (service is not started while unenrolled)",
+			)
+		} else {
+			steps = append(steps,
+				"enroll local agent via SSH stdin: sudo "+deployRemoteAgentBinary+" enroll --config "+deployRemoteAgentConfig+" --state-file "+deployRemoteAgentToken+" --enroll-stdin (enrollment token <redacted>; short-lived 15m single-use, never in SSH/SCP arguments)",
+				"enable and restart vulnfrog-agent service only when enrolled (existing non-empty agent.token or successful enrollment); otherwise print pair and systemctl enable --now vulnfrog-agent steps",
+			)
+		}
+	} else if profile.Profile == "vps-web" {
+		steps = append(steps, "local agent installation: skipped (--skip-agent-install)")
+	}
+	if profile.Profile == "vps-web" {
+		steps = append(steps, "first authoritative snapshot check (non-fatal): GET "+strings.TrimRight(profile.BaseURL, "/")+"/api/v1/hosts/<enrolled-host-id>; status observed|received_unverified|pending|unverified (observed requires latest_snapshot with an authoritative complete collector report)")
 	}
 	nextSteps := deployNextSteps(profile.BaseURL)
 	if profile.TLSMode == "caddy" {
@@ -1106,13 +2264,15 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 
 	if opts.JSON {
 		result := deployResult{
-			Target:     opts.Target,
-			TLSMode:    profile.TLSMode,
-			BaseURL:    profile.BaseURL,
-			ListenAddr: profile.ListenAddr,
-			DryRun:     true,
-			Steps:      steps,
-			NextSteps:  nextSteps,
+			Target:        opts.Target,
+			Profile:       profile.Profile,
+			TLSMode:       profile.TLSMode,
+			BaseURL:       profile.BaseURL,
+			ListenAddr:    profile.ListenAddr,
+			AlertSeverity: profile.AlertSeverity,
+			DryRun:        true,
+			Steps:         steps,
+			NextSteps:     nextSteps,
 		}
 		if err := writeJSONOut(stdout, result); err != nil {
 			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
@@ -1122,6 +2282,9 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	}
 	fmt.Fprintf(stdout, "Vulnfrog deploy plan for %s (dry run; nothing will run or be written)\n", opts.Target)
 	fmt.Fprintf(stdout, "  tls: %s\n  base URL: %s\n  listen: %s\n", profile.TLSMode, profile.BaseURL, profile.ListenAddr)
+	if profile.Profile != "" {
+		fmt.Fprintf(stdout, "  profile: %s\n  alert severity: %s\n  log retention: %d days (parquet)\n", profile.Profile, profile.AlertSeverity, profile.Retention)
+	}
 	for i, step := range steps {
 		fmt.Fprintf(stdout, "  %d. %s\n", i+1, step)
 	}

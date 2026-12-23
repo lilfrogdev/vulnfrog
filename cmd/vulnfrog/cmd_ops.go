@@ -910,7 +910,7 @@ func parseTTLMinutes(raw string) (int, error) {
 
 func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	p := a.newParser("mcp-config", &g)
-	client := p.fs.String("client", "claude", "MCP client (claude, codex, opencode, antigravity, pi, t3-code)")
+	client := p.fs.String("client", "claude", "MCP client ("+opsMCPClientList+")")
 	auth := p.fs.String("auth", "oauth", "authentication mode (oauth, api-key)")
 	transport := p.fs.String("transport", "auto", "MCP transport (auto, http, stdio)")
 	write := p.fs.Bool("write", false, "write the configuration to the client's config file")
@@ -920,17 +920,14 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.errf("usage: vulnfrog mcp-config [--client claude|codex|opencode|antigravity|pi|t3-code] [--auth oauth|api-key] [--transport auto|http|stdio] [--write] [--path file]")
+		return a.errf("usage: vulnfrog mcp-config [--client <client>] [--auth oauth|api-key] [--transport auto|http|stdio] [--write] [--path file]\nvalid clients: " + opsMCPClientList)
 	}
-	name := strings.ToLower(strings.TrimSpace(*client))
+	name := opsNormalizeMCPClient(*client)
 	switch name {
-	case "t3", "t3code":
-		name = "t3-code"
-	}
-	switch name {
-	case "claude", "codex", "opencode", "antigravity", "pi", "t3-code":
+	case "claude", "codex", "opencode", "antigravity", "pi", "t3-code",
+		"hermes", "openclaw", "cursor", "windsurf", "cline", "zed":
 	default:
-		fmt.Fprintf(a.stderr, "unknown client %q (valid: claude, codex, opencode, antigravity, pi, t3-code)\n", *client)
+		fmt.Fprintf(a.stderr, "unknown client %q (valid: %s)\n", *client, opsMCPClientList)
 		return 2
 	}
 	authMode := strings.ToLower(strings.TrimSpace(*auth))
@@ -950,7 +947,7 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	effectiveTransport := transportMode
 	if transportMode == "auto" {
 		effectiveTransport = "http"
-		if name == "t3-code" && authMode == "oauth" {
+		if opsIsNewMCPClient(name) || (name == "t3-code" && authMode == "oauth") {
 			effectiveTransport = "stdio"
 		}
 	}
@@ -973,6 +970,10 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 		}
 	}
 	serverURL = strings.TrimRight(serverURL, "/")
+	if msg := opsValidateMCPServerURL(serverURL, name, authMode); msg != "" {
+		fmt.Fprintln(a.stderr, msg)
+		return 2
+	}
 	mcpURL := serverURL + "/mcp"
 	snippet, err := opsMCPConfigSnippet(name, serverURL, mcpURL, apiKey, authMode, effectiveTransport)
 	if err != nil {
@@ -1009,6 +1010,30 @@ func (a *cliApp) cmdMCPConfig(args []string, g globalFlags) int {
 	return 0
 }
 
+func opsValidateMCPServerURL(serverURL, name, authMode string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return "invalid server URL"
+	}
+	if u.User != nil {
+		return "invalid server URL: embedded credentials are not allowed"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "invalid server URL: scheme must be http or https"
+	}
+	if u.Hostname() == "" {
+		return "invalid server URL: hostname is required"
+	}
+	if opsIsNewMCPClient(name) && (u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(serverURL, "?#")) {
+		return "invalid server URL: query strings and fragments are not allowed"
+	}
+	if authMode == "api-key" && scheme == "http" && !netutil.IsLoopbackHost(u.Hostname()) {
+		return "refusing to generate api-key MCP config for remote plaintext HTTP URL; use https://"
+	}
+	return ""
+}
+
 func opsMCPClientTitle(name string) string {
 	switch name {
 	case "claude":
@@ -1023,6 +1048,18 @@ func opsMCPClientTitle(name string) string {
 		return "Pi"
 	case "t3-code":
 		return "T3 Code"
+	case "hermes":
+		return "Hermes"
+	case "openclaw":
+		return "OpenClaw"
+	case "cursor":
+		return "Cursor"
+	case "windsurf":
+		return "Windsurf"
+	case "cline":
+		return "Cline"
+	case "zed":
+		return "Zed"
 	default:
 		return name
 	}
@@ -1060,6 +1097,49 @@ func opsMCPConfigHint(name, authMode, transport string) string {
 			return "T3 Code Settings -> MCP Servers, or call t3_mcp_server_update with ${VULNFROG_API_KEY} / secretRef (do not edit settings.json directly)"
 		}
 		return "T3 Code Settings -> MCP Servers, or ask your T3 Code agent to call t3_mcp_server_update (then sign in with OAuth 2.1 in Settings -> MCP Servers)"
+	case "hermes":
+		if transport == "stdio" {
+			if authMode == "api-key" {
+				return "~/.hermes/config.yaml (export VULNFROG_API_KEY in your environment)"
+			}
+			return "~/.hermes/config.yaml (run 'vulnfrog login <server-url>' once)"
+		}
+		if authMode == "api-key" {
+			return "~/.hermes/config.yaml (export VULNFROG_API_KEY in your environment)"
+		}
+		return "~/.hermes/config.yaml"
+	case "openclaw":
+		if transport == "http" && authMode == "oauth" {
+			return "run this command in your shell, then run 'openclaw mcp login vulnfrog' to complete OAuth (native OpenClaw MCP settings are CLI-managed)"
+		}
+		return "run this command in your shell (native OpenClaw MCP settings are CLI-managed)"
+	case "cursor":
+		if authMode == "api-key" {
+			return "~/.cursor/mcp.json (export VULNFROG_API_KEY in your environment)"
+		}
+		return "~/.cursor/mcp.json"
+	case "windsurf":
+		if authMode == "api-key" {
+			return "~/.codeium/windsurf/mcp_config.json (export VULNFROG_API_KEY in your environment)"
+		}
+		return "~/.codeium/windsurf/mcp_config.json"
+	case "cline":
+		const paths = "~/.cline/data/settings/cline_mcp_settings.json (shared by Cline CLI and Cline v4.1.30+ VS Code extension; legacy pre-v4 VS Code path: <VS Code user-data>/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json via --path)"
+		if transport == "http" && authMode == "api-key" {
+			return paths + " (Cline passes HTTP headers literally and cannot expand ${VULNFROG_API_KEY}; prefer --auth oauth or --transport stdio; --write refuses HTTP api-key configs)"
+		}
+		if authMode == "api-key" {
+			return paths + " (export VULNFROG_API_KEY in the environment that launches Cline so 'vulnfrog mcp' inherits it)"
+		}
+		return paths
+	case "zed":
+		if transport == "http" && authMode == "api-key" {
+			return "~/.config/zed/settings.json (Zed passes HTTP headers literally and cannot expand ${VULNFROG_API_KEY}; prefer --transport stdio or --auth oauth; --write refuses HTTP api-key configs)"
+		}
+		if authMode == "api-key" {
+			return "~/.config/zed/settings.json (Zed reads env literally; export VULNFROG_API_KEY in the environment that launches Zed so 'vulnfrog mcp' inherits it)"
+		}
+		return "~/.config/zed/settings.json"
 	default:
 		return ""
 	}
@@ -1094,6 +1174,9 @@ func opsShellQuoteIfNeeded(s string) string {
 }
 
 func opsMCPConfigSnippet(name, serverURL, mcpURL, apiKey, authMode, transport string) (string, error) {
+	if opsIsNewMCPClient(name) {
+		return opsNewMCPClientSnippet(name, serverURL, mcpURL, authMode, transport)
+	}
 	bearer := "Bearer " + apiKey
 	apiKeyMode := authMode == "api-key"
 	if transport == "stdio" {
@@ -1289,6 +1372,16 @@ func opsDefaultMCPConfigPath(client string) (string, error) {
 		return filepath.Join(home, ".gemini", "config", "mcp_config.json"), nil
 	case "pi":
 		return filepath.Join(home, ".pi", "agent", "mcp.json"), nil
+	case "hermes":
+		return filepath.Join(home, ".hermes", "config.yaml"), nil
+	case "cursor":
+		return filepath.Join(home, ".cursor", "mcp.json"), nil
+	case "windsurf":
+		return filepath.Join(home, ".codeium", "windsurf", "mcp_config.json"), nil
+	case "cline":
+		return filepath.Join(home, ".cline", "data", "settings", "cline_mcp_settings.json"), nil
+	case "zed":
+		return filepath.Join(home, ".config", "zed", "settings.json"), nil
 	default:
 		return "", fmt.Errorf("unknown client %q", client)
 	}
@@ -1457,6 +1550,9 @@ func opsWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, g globalFlags) int {
+	if opsIsNewMCPClient(name) {
+		return a.opsWriteNewMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, snippet, transport, g)
+	}
 	if name == "t3-code" {
 		instruction := "T3 Code manages MCP servers internally: add vulnfrog in Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (do not edit settings.json directly)"
 		if g.JSON {
@@ -1514,9 +1610,11 @@ func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, serverURL, mcpU
 	} else {
 		config := map[string]any{}
 		if len(bytes.TrimSpace(existing)) > 0 {
-			if err := json.Unmarshal(existing, &config); err != nil {
-				return a.errf("refusing to overwrite %s: invalid JSON: %v", target, err)
+			obj, err := opsParseMCPJSONObject(existing, target)
+			if err != nil {
+				return a.errf("%v", err)
 			}
+			config = obj
 		}
 		key := "mcpServers"
 		if name == "opencode" {

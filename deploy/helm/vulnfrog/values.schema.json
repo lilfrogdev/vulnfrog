@@ -1,0 +1,499 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Vulnfrog Helm chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["server", "agent", "networkPolicy"],
+  "definitions": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "digest", "pullPolicy"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "digest": { "type": "string" },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
+    },
+    "duration": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+    }
+  },
+  "properties": {
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "replicas",
+        "image",
+        "existingSecret",
+        "secretKeys",
+        "baseURL",
+        "tls",
+        "persistence",
+        "service",
+        "airgapMode",
+        "logRetentionDays",
+        "resources",
+        "nodeSelector",
+        "tolerations",
+        "affinity"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "const": 1 },
+        "image": { "$ref": "#/definitions/image" },
+        "existingSecret": { "type": "string" },
+        "secretKeys": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sessionSecret", "adminEmail", "adminPassword"],
+          "properties": {
+            "sessionSecret": { "type": "string", "minLength": 1 },
+            "adminEmail": { "type": "string", "minLength": 1 },
+            "adminPassword": { "type": "string", "minLength": 1 }
+          }
+        },
+        "baseURL": {
+          "type": "string",
+          "anyOf": [
+            { "const": "" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$"
+            }
+          ]
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "existingSecret"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["manual", "off"],
+              "default": "manual"
+            },
+            "existingSecret": { "type": "string" }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "size", "accessMode", "storageClassName"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "size": { "type": "string", "minLength": 1 },
+            "accessMode": {
+              "type": "string",
+              "enum": ["ReadWriteOnce"]
+            },
+            "storageClassName": { "type": "string" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "port"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["ClusterIP"]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "airgapMode": { "type": "boolean" },
+        "logRetentionDays": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resources": { "type": "object" },
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "tolerations": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "affinity": { "type": "object" }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "image",
+        "mode",
+        "serverURL",
+        "tls",
+        "credentials",
+        "interval",
+        "inventoryInterval",
+        "logs",
+        "ebpf",
+        "hostMounts",
+        "resources",
+        "nodeSelector",
+        "tolerations"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/image" },
+        "mode": {
+          "type": "string",
+          "enum": ["node-posture"]
+        },
+        "serverURL": {
+          "type": "string",
+          "anyOf": [
+            { "const": "" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[^\\s?#]*)?$"
+            }
+          ]
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["caConfigMap", "caKey"],
+          "properties": {
+            "caConfigMap": { "type": "string" },
+            "caKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["nodeTokenPath"],
+          "properties": {
+            "nodeTokenPath": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^/(var/lib/vulnfrog|var/lib/vulnfrog-agent|etc/vulnfrog|run/vulnfrog)/[A-Za-z0-9._-]+$",
+              "not": { "pattern": "\\.\\.|/\\.$" }
+            }
+          }
+        },
+        "interval": { "$ref": "#/definitions/duration" },
+        "inventoryInterval": { "$ref": "#/definitions/duration" },
+        "logs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "const": false }
+          }
+        },
+        "ebpf": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "seccompProfile"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "seccompProfile": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "localhostProfile"],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": ["Localhost", "RuntimeDefault"]
+                },
+                "localhostProfile": { "type": "string" }
+              }
+            }
+          }
+        },
+        "hostMounts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["osReleasePath", "dpkgStatusPath", "apkInstalledPath"],
+          "properties": {
+            "osReleasePath": {
+              "type": "string",
+              "enum": ["", "/etc/os-release", "/usr/lib/os-release"]
+            },
+            "dpkgStatusPath": {
+              "type": "string",
+              "enum": ["", "/var/lib/dpkg/status"]
+            },
+            "apkInstalledPath": {
+              "type": "string",
+              "enum": ["", "/lib/apk/db/installed"]
+            }
+          }
+        },
+        "resources": { "type": "object" },
+        "nodeSelector": {
+          "type": "object",
+          "required": ["kubernetes.io/os"],
+          "properties": {
+            "kubernetes.io/os": { "type": "string", "const": "linux" }
+          },
+          "additionalProperties": { "type": "string" }
+        },
+        "tolerations": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "dnsNamespace",
+        "dnsPort",
+        "extraServerEgress",
+        "extraServerIngress"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "dnsNamespace": { "type": "string", "minLength": 1 },
+        "dnsPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "extraServerEgress": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "extraServerIngress": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "const": true }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "required": ["existingSecret"],
+            "properties": {
+              "existingSecret": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled", "tls"],
+            "properties": {
+              "enabled": { "const": true },
+              "tls": {
+                "required": ["mode"],
+                "properties": {
+                  "mode": { "const": "manual" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "properties": {
+              "tls": {
+                "required": ["existingSecret"],
+                "properties": {
+                  "existingSecret": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled", "tls", "baseURL"],
+            "properties": {
+              "enabled": { "const": true },
+              "tls": {
+                "required": ["mode"],
+                "properties": {
+                  "mode": { "const": "manual" }
+                }
+              },
+              "baseURL": { "not": { "const": "" } }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "properties": {
+              "baseURL": {
+                "type": "string",
+                "pattern": "^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["agent"],
+        "properties": {
+          "agent": {
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "const": true }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "agent": {
+            "properties": {
+              "credentials": {
+                "required": ["nodeTokenPath"],
+                "properties": {
+                  "nodeTokenPath": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^/(var/lib/vulnfrog|var/lib/vulnfrog-agent|etc/vulnfrog|run/vulnfrog)/[A-Za-z0-9._-]+$",
+                    "not": { "pattern": "\\.\\.|/\\.$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["agent"],
+        "properties": {
+          "agent": {
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "anyOf": [
+              { "not": { "required": ["serverURL"] } },
+              { "properties": { "serverURL": { "const": "" } } }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled", "tls"],
+            "properties": {
+              "enabled": { "const": true },
+              "tls": {
+                "required": ["mode"],
+                "properties": { "mode": { "const": "manual" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["agent"],
+        "properties": {
+          "agent": {
+            "required": ["ebpf"],
+            "properties": {
+              "ebpf": {
+                "required": ["enabled"],
+                "properties": {
+                  "enabled": { "const": true }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "agent": {
+            "properties": {
+              "ebpf": {
+                "properties": {
+                  "seccompProfile": {
+                    "required": ["type"],
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "enum": ["Localhost", "RuntimeDefault"]
+                      }
+                    },
+                    "allOf": [
+                      {
+                        "if": {
+                          "required": ["type"],
+                          "properties": {
+                            "type": { "const": "Localhost" }
+                          }
+                        },
+                        "then": {
+                          "required": ["localhostProfile"],
+                          "properties": {
+                            "localhostProfile": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

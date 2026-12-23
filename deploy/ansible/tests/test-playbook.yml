@@ -1,0 +1,9 @@
+---
+- name: Syntax-check vulnfrog_agent role
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - role: vulnfrog_agent
+  vars:
+    vulnfrog_agent_server_url: "http://127.0.0.1:8080"

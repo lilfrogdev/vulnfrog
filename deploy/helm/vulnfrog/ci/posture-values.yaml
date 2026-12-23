@@ -1,0 +1,7 @@
+server:
+  existingSecret: vulnfrog-server-secret
+  tls:
+    existingSecret: vulnfrog-server-tls
+agent:
+  credentials:
+    nodeTokenPath: /var/lib/vulnfrog/agent.token

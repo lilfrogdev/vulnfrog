@@ -1,0 +1,179 @@
+{{- if .Values.agent.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "vulnfrog.agentName" . | quote }}
+  labels:
+    {{- include "vulnfrog.agentLabels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "vulnfrog.agentSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/agent-configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "vulnfrog.agentLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      hostPID: false
+      hostNetwork: false
+      hostIPC: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: {{ include "vulnfrog.agentImage" . }}
+          imagePullPolicy: {{ .Values.agent.image.pullPolicy }}
+          args:
+            - run
+            - --config=/etc/vulnfrog/agent.yaml
+            - --state-file=/var/lib/vulnfrog-agent/agent.token
+            - --node-posture
+            - --node-name=$(VULNFROG_NODE_NAME)
+{{- if .Values.agent.ebpf.enabled }}
+            - --enable-ebpf
+{{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+{{- if .Values.agent.ebpf.enabled }}
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - BPF
+                - PERFMON
+            seccompProfile:
+              type: {{ .Values.agent.ebpf.seccompProfile.type }}
+{{- if eq .Values.agent.ebpf.seccompProfile.type "Localhost" }}
+              localhostProfile: {{ .Values.agent.ebpf.seccompProfile.localhostProfile | quote }}
+{{- end }}
+{{- else }}
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+{{- end }}
+          env:
+            - name: VULNFROG_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+{{- if .Values.agent.tls.caConfigMap }}
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/vulnfrog-ca.crt
+{{- end }}
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+          volumeMounts:
+            - name: agent-config
+              mountPath: /etc/vulnfrog/agent.yaml
+              subPath: {{ "agent.yaml" | quote }}
+              readOnly: true
+            - name: node-token
+              mountPath: /var/lib/vulnfrog-agent/agent.token
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+{{- if .Values.agent.hostMounts.osReleasePath }}
+            - name: host-os-release
+              mountPath: /host/etc/os-release
+              readOnly: true
+{{- end }}
+{{- if .Values.agent.hostMounts.dpkgStatusPath }}
+            - name: host-dpkg-status
+              mountPath: /host/var/lib/dpkg/status
+              readOnly: true
+{{- end }}
+{{- if .Values.agent.hostMounts.apkInstalledPath }}
+            - name: host-apk-installed
+              mountPath: /host/lib/apk/db/installed
+              readOnly: true
+{{- end }}
+{{- if .Values.agent.ebpf.enabled }}
+            - name: ebpf-btf
+              mountPath: /sys/kernel/btf/vmlinux
+              readOnly: true
+            - name: ebpf-tracing
+              mountPath: /sys/kernel/tracing
+              readOnly: true
+{{- end }}
+{{- if .Values.agent.tls.caConfigMap }}
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/vulnfrog-ca.crt
+              subPath: {{ .Values.agent.tls.caKey | quote }}
+              readOnly: true
+{{- end }}
+      volumes:
+        - name: agent-config
+          configMap:
+            name: {{ printf "%s-config" (include "vulnfrog.agentName" .) | quote }}
+            items:
+              - key: agent.yaml
+                path: agent.yaml
+        - name: node-token
+          hostPath:
+            path: {{ include "vulnfrog.agentNodeTokenPath" . | quote }}
+            type: File
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- if .Values.agent.hostMounts.osReleasePath }}
+        - name: host-os-release
+          hostPath:
+            path: {{ .Values.agent.hostMounts.osReleasePath | quote }}
+            type: File
+{{- end }}
+{{- if .Values.agent.hostMounts.dpkgStatusPath }}
+        - name: host-dpkg-status
+          hostPath:
+            path: {{ .Values.agent.hostMounts.dpkgStatusPath | quote }}
+            type: File
+{{- end }}
+{{- if .Values.agent.hostMounts.apkInstalledPath }}
+        - name: host-apk-installed
+          hostPath:
+            path: {{ .Values.agent.hostMounts.apkInstalledPath | quote }}
+            type: File
+{{- end }}
+{{- if .Values.agent.ebpf.enabled }}
+        - name: ebpf-btf
+          hostPath:
+            path: /sys/kernel/btf/vmlinux
+            type: File
+        - name: ebpf-tracing
+          hostPath:
+            path: /sys/kernel/tracing
+            type: Directory
+{{- end }}
+{{- if .Values.agent.tls.caConfigMap }}
+        - name: ca-bundle
+          configMap:
+            name: {{ .Values.agent.tls.caConfigMap | quote }}
+            items:
+              - key: {{ .Values.agent.tls.caKey | quote }}
+                path: {{ .Values.agent.tls.caKey | quote }}
+{{- end }}
+      {{- with .Values.agent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

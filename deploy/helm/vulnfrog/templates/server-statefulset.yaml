@@ -1,0 +1,162 @@
+{{- if .Values.server.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "vulnfrog.serverName" . | quote }}
+  labels:
+    {{- include "vulnfrog.serverLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "vulnfrog.headlessServiceName" . | quote }}
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "vulnfrog.serverSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/server-configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "vulnfrog.serverLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      hostPID: false
+      hostNetwork: false
+      hostIPC: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: {{ include "vulnfrog.serverImage" . }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/vulnfrog/server.yaml
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: server
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: VULNFROG_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.existingSecret | quote }}
+                  key: {{ .Values.server.secretKeys.sessionSecret | quote }}
+                  optional: false
+            - name: VULNFROG_ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.existingSecret | quote }}
+                  key: {{ .Values.server.secretKeys.adminEmail | quote }}
+                  optional: true
+            - name: VULNFROG_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.existingSecret | quote }}
+                  key: {{ .Values.server.secretKeys.adminPassword | quote }}
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/ready
+              port: 8080
+              scheme: {{ if eq .Values.server.tls.mode "manual" }}HTTPS{{ else }}HTTP{{ end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+              scheme: {{ if eq .Values.server.tls.mode "manual" }}HTTPS{{ else }}HTTP{{ end }}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vulnfrog/server.yaml
+              subPath: {{ "server.yaml" | quote }}
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+{{- if eq .Values.server.tls.mode "manual" }}
+            - name: tls
+              mountPath: /etc/vulnfrog/tls
+              readOnly: true
+{{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ printf "%s-config" (include "vulnfrog.serverName" .) | quote }}
+            items:
+              - key: server.yaml
+                path: server.yaml
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- if eq .Values.server.tls.mode "manual" }}
+        - name: tls
+          secret:
+            secretName: {{ include "vulnfrog.tlsSecretName" . | quote }}
+            items:
+              - key: {{ "tls.crt" | quote }}
+                path: {{ "tls.crt" | quote }}
+              - key: {{ "tls.key" | quote }}
+                path: {{ "tls.key" | quote }}
+{{- end }}
+{{- if not .Values.server.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+{{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.server.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "vulnfrog.serverLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          - {{ .Values.server.persistence.accessMode }}
+        {{- if .Values.server.persistence.storageClassName }}
+        storageClassName: {{ .Values.server.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.server.persistence.size }}
+{{- end }}
+{{- end }}
