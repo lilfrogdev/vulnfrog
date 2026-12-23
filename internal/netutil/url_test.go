@@ -16,6 +16,8 @@ func TestValidateBaseURL(t *testing.T) {
 		{"https://[::1]:8443/", "https://[::1]:8443"},
 		{"https://hub.example.com:65535", "https://hub.example.com:65535"},
 		{"https://123.example.com", "https://123.example.com"},
+		{"https://[2001:db8::1]", "https://[2001:db8::1]"},
+		{"https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443"},
 	}
 	for _, tc := range valid {
 		got, err := ValidateBaseURL(tc.in)
@@ -46,6 +48,14 @@ func TestValidateBaseURL(t *testing.T) {
 		"https://hub .example.com",
 		"https://hub.example.com';id;#",
 		"https://[fe80::1%25eth0]:8443",
+		"https://[hub.example.com]",
+		"https://[hub.example.com]:8443",
+		"https://[127.0.0.1]",
+		"https://[127.0.0.1]:8443",
+		"https://2001:db8::1:8443",
+		"https://2001:db8::1",
+		"https://[::1]extra",
+		"https://hub.example.com]",
 	}
 	for _, raw := range invalid {
 		if got, err := ValidateBaseURL(raw); err == nil {

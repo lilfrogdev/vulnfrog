@@ -153,6 +153,99 @@ func TestS3ParquetStoreRejectsRedirects(t *testing.T) {
 	}
 }
 
+func TestLogStoresOverridePermissiveCustomRedirectPolicy(t *testing.T) {
+	var mu sync.Mutex
+	targetHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirectorHits := 0
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		redirectorHits++
+		mu.Unlock()
+		http.Redirect(w, r, target.URL+"/redirected", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	customCalls := 0
+	permissive := func(*http.Request, []*http.Request) error {
+		mu.Lock()
+		customCalls++
+		mu.Unlock()
+		return nil
+	}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: permissive}
+
+	chStore, err := NewClickHouseStore(ClickHouseConfig{URL: redirector.URL, HTTPClient: client})
+	if err != nil {
+		t.Fatalf("NewClickHouseStore: %v", err)
+	}
+	if err := chStore.EnsureSchema(context.Background()); err == nil {
+		t.Fatal("EnsureSchema followed redirect with custom client, want error")
+	}
+
+	s3Store, err := NewS3ParquetStore(t.TempDir(), S3Config{
+		ReconcileInterval: -1,
+		Endpoint:          redirector.URL,
+		Region:            "us-east-1",
+		Bucket:            "vuln-logs",
+		AccessKey:         "AKIDTEST",
+		SecretKey:         "SECRETTEST",
+		HTTPClient:        client,
+	})
+	if err != nil {
+		t.Fatalf("NewS3ParquetStore: %v", err)
+	}
+	defer s3Store.Close()
+	_ = s3Store.Append(context.Background(), "ws_redirect", []models.SecurityLogEvent{{
+		ID:        "redirect-custom-1",
+		HostID:    "h1",
+		Timestamp: time.Date(2025, 2, 1, 10, 0, 0, 0, time.UTC),
+		Source:    "sshd",
+		Message:   "redirect test",
+	}})
+	if pending, failed := s3Store.UploadBacklog(); pending != 1 || failed != 1 {
+		t.Errorf("UploadBacklog = (%d, %d), want (1, 1) after rejected redirect", pending, failed)
+	}
+
+	if client.CheckRedirect == nil {
+		t.Fatal("caller CheckRedirect was cleared")
+	}
+	mu.Lock()
+	gotTargetHits := targetHits
+	gotRedirectorHits := redirectorHits
+	gotCustomCalls := customCalls
+	mu.Unlock()
+	if gotTargetHits != 0 {
+		t.Errorf("redirect target was contacted %d times, want 0", gotTargetHits)
+	}
+	if gotRedirectorHits != 2 {
+		t.Errorf("redirector hits = %d, want 2", gotRedirectorHits)
+	}
+	if gotCustomCalls != 0 {
+		t.Errorf("caller CheckRedirect called %d times during store requests, want 0", gotCustomCalls)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://example.com", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if err := client.CheckRedirect(req, nil); err != nil {
+		t.Fatalf("caller CheckRedirect error: %v", err)
+	}
+	mu.Lock()
+	gotCustomCalls = customCalls
+	mu.Unlock()
+	if gotCustomCalls != 1 {
+		t.Errorf("caller CheckRedirect calls = %d, want 1", gotCustomCalls)
+	}
+}
+
 func TestLogStoreHTTPClientsAllowLoopbackResponses(t *testing.T) {
 	for _, customClient := range []bool{false, true} {
 		t.Run(fmt.Sprintf("custom=%v", customClient), func(t *testing.T) {

@@ -250,7 +250,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 			writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
 			return
 		}
-		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.configuredBaseURL(), s.asyncMaxPending)
+		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.effectiveBaseURL(r), s.asyncMaxPending)
 		if err != nil {
 			if errors.Is(err, store.ErrQueueFull) {
 				w.Header().Set("Retry-After", "5")
@@ -608,7 +608,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
 	complete()
-	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, s.configuredBaseURL(), false)
+	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, job.BaseURL, false)
 }
 
 func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID string, host *models.Host, snap models.Snapshot, now time.Time) *models.Host {

@@ -129,6 +129,109 @@ func TestInitRejectsInvalidBaseURLBeforeOpeningDB(t *testing.T) {
 	}
 }
 
+func TestBaseURLFlagOverridesInvalidConfiguredBaseURL(t *testing.T) {
+	clearHubEnv(t)
+	t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+
+	sources := map[string]struct {
+		env  string
+		yaml string
+	}{
+		"stale env":    {env: "http://[bad]"},
+		"invalid yaml": {yaml: "server:\n  base_url: \"https://example.com#frag\"\n"},
+	}
+	for name, src := range sources {
+		t.Run(name, func(t *testing.T) {
+			configPath := ""
+			if src.yaml != "" {
+				configPath = filepath.Join(t.TempDir(), "server.yaml")
+				if err := os.WriteFile(configPath, []byte(src.yaml), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			if src.env != "" {
+				t.Setenv("VULNFROG_BASE_URL", src.env)
+			}
+
+			t.Run("serve accepts valid base-url override", func(t *testing.T) {
+				cfg, err := config.LoadHubConfig(configPath)
+				if err != nil {
+					t.Fatalf("LoadHubConfig: %v", err)
+				}
+				cfg.BaseURL = "https://hub.example.com/"
+				var stderr bytes.Buffer
+				if err := validateServeStartup(&cfg, &stderr); err != nil {
+					t.Fatalf("validateServeStartup: %v", err)
+				}
+				if cfg.BaseURL != "https://hub.example.com" {
+					t.Fatalf("BaseURL = %q, want normalized https://hub.example.com", cfg.BaseURL)
+				}
+			})
+
+			t.Run("serve rejects invalid configured base_url without flag", func(t *testing.T) {
+				cfg, err := config.LoadHubConfig(configPath)
+				if err != nil {
+					t.Fatalf("LoadHubConfig: %v", err)
+				}
+				var stderr bytes.Buffer
+				err = validateServeStartup(&cfg, &stderr)
+				if err == nil || !strings.Contains(err.Error(), "base_url") {
+					t.Fatalf("validateServeStartup error = %v, want error mentioning base_url", err)
+				}
+
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runServerServe([]string{"--config", configPath, "--db", dbPath}, &out, &errOut)
+				if code != 1 {
+					t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+				}
+				if !strings.Contains(errOut.String(), "base_url") {
+					t.Fatalf("serve stderr missing base_url error:\n%s", errOut.String())
+				}
+				if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+					t.Fatalf("failed serve created database (stat err %v)", err)
+				}
+			})
+
+			t.Run("serve rejects empty explicit base-url flag", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runServerServe([]string{"--config", configPath, "--db", dbPath, "--base-url="}, &out, &errOut)
+				if code != 2 {
+					t.Fatalf("serve exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+				}
+			})
+
+			t.Run("init accepts valid base-url override", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runInitWithOptions([]string{"--config", configPath, "--db", dbPath, "--email", "admin@example.com", "--base-url", "https://hub.example.com/"}, strings.NewReader(""), &out, &errOut, false)
+				if code != 0 {
+					t.Fatalf("init exit code = %d, stderr: %s", code, errOut.String())
+				}
+				if !strings.Contains(out.String(), "vulnfrog login --url 'https://hub.example.com' --key '") {
+					t.Fatalf("init output missing normalized login url:\n%s", out.String())
+				}
+			})
+
+			t.Run("init rejects invalid configured base_url without flag", func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				var out, errOut bytes.Buffer
+				code := runInitWithOptions([]string{"--config", configPath, "--db", dbPath, "--email", "admin@example.com"}, strings.NewReader(""), &out, &errOut, false)
+				if code != 2 {
+					t.Fatalf("init exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+				}
+				if !strings.Contains(errOut.String(), "base_url") {
+					t.Fatalf("init stderr missing base_url error:\n%s", errOut.String())
+				}
+				if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+					t.Fatalf("failed init created database (stat err %v)", err)
+				}
+			})
+		})
+	}
+}
+
 func TestLogDemoBannerShellQuotesArguments(t *testing.T) {
 	var buf bytes.Buffer
 	origOut := log.Writer()

@@ -379,7 +379,7 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request, p *aut
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	created, err := s.store.CreateWorkspaceRoleAuthorized(ctx, mutationActorFromPrincipal(p), role)
+	created, err := s.store.CreateWorkspaceRoleAuthorized(ctx, s.mutationActorFromRequest(r, p), role)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -435,7 +435,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 		patch.Permissions = &perms
 	}
 	ctx := r.Context()
-	updated, err := s.store.UpdateWorkspaceRoleAuthorized(ctx, mutationActorFromPrincipal(p), p.WorkspaceID, r.PathValue("id"), patch)
+	updated, err := s.store.UpdateWorkspaceRoleAuthorized(ctx, s.mutationActorFromRequest(r, p), p.WorkspaceID, r.PathValue("id"), patch)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -461,7 +461,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request, p *aut
 
 func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	roleID := r.PathValue("id")
-	err := s.store.DeleteWorkspaceRoleAuthorized(r.Context(), mutationActorFromPrincipal(p), p.WorkspaceID, roleID)
+	err := s.store.DeleteWorkspaceRoleAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -514,7 +514,7 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
 		return
 	}
-	member, err := s.store.UpdateWorkspaceMemberAuthorized(ctx, mutationActorFromPrincipal(p), p.WorkspaceID, userID, role.ID)
+	member, err := s.store.UpdateWorkspaceMemberAuthorized(ctx, s.mutationActorFromRequest(r, p), p.WorkspaceID, userID, role.ID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -534,7 +534,7 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request, p *a
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	userID := r.PathValue("user_id")
-	err := s.store.DeleteWorkspaceMemberAuthorized(r.Context(), mutationActorFromPrincipal(p), p.WorkspaceID, userID)
+	err := s.store.DeleteWorkspaceMemberAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -625,7 +625,7 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 		ExpiresAt:   now.Add(time.Duration(ttl) * time.Hour),
 		CreatedAt:   now,
 	}
-	created, err := s.store.CreateWorkspaceInviteAuthorized(ctx, mutationActorFromPrincipal(p), invite)
+	created, err := s.store.CreateWorkspaceInviteAuthorized(ctx, s.mutationActorFromRequest(r, p), invite)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -650,7 +650,7 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *a
 
 func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	inviteID := r.PathValue("id")
-	err := s.store.DeleteWorkspaceInviteAuthorized(r.Context(), mutationActorFromPrincipal(p), p.WorkspaceID, inviteID)
+	err := s.store.DeleteWorkspaceInviteAuthorized(r.Context(), s.mutationActorFromRequest(r, p), p.WorkspaceID, inviteID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrForbidden):
@@ -813,6 +813,14 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 }
 
 var errMissingRole = errors.New("role reference is required")
+
+func (s *Server) mutationActorFromRequest(r *http.Request, p *auth.Principal) store.MutationActor {
+	actor := mutationActorFromPrincipal(p)
+	if p != nil && p.Kind == auth.PrincipalUser && s.auth != nil {
+		actor.SessionID = s.auth.SessionIDFromRequest(r, p.UserID)
+	}
+	return actor
+}
 
 func mutationActorFromPrincipal(p *auth.Principal) store.MutationActor {
 	if p == nil {

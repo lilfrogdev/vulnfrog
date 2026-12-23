@@ -1262,3 +1262,30 @@ func TestWorkspaceRoleExpansionBlockedByPendingInvite(t *testing.T) {
 		t.Fatalf("expanded role permissions = %v", expanded.Role.Permissions)
 	}
 }
+
+func TestWorkspaceMutationRejectsRevokedSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.setupAdmin()
+	wsA := env.createWorkspace(t, "Revoked Session", "revoked-session")
+	role := env.createRole(t, wsA, "ops", []string{models.PermHostsRead})
+
+	ctx := context.Background()
+	admin, err := env.store.GetUserByEmailGlobal(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatalf("load admin user: %v", err)
+	}
+	if err := env.store.RevokeUserAuthSessions(ctx, admin.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("revoke admin sessions: %v", err)
+	}
+
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/roles", map[string]any{
+		"name":        "revoked-create",
+		"permissions": []string{models.PermHostsRead},
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+
+	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/roles/"+role.ID, map[string]any{
+		"name": "revoked-update",
+	}, "", wsA, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+}

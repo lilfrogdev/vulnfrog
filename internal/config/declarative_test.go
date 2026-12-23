@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -1091,5 +1092,87 @@ func TestReconcileDeclarativeEmailChannel(t *testing.T) {
 	}
 	if ch.Type != models.AlertChannelEmail || ch.Config["smtp_host"] != "smtp.example.com" || ch.Config["require_starttls"] != "true" {
 		t.Fatalf("stored email channel = %+v", ch)
+	}
+}
+
+func TestReconcileDeclarativeRoleExpansionRevokesPendingInvites(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	initial := DeclarativeConfig{
+		Roles: []DeclarativeRole{
+			{
+				Name:        "responder",
+				Description: "Incident responders",
+				Permissions: []string{models.PermHostsRead},
+			},
+			{
+				Name:        "auditor",
+				Description: "Auditors",
+				Permissions: []string{models.PermLogsRead},
+			},
+		},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, initial); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	responder, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get responder role: %v", err)
+	}
+	auditor, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "auditor")
+	if err != nil {
+		t.Fatalf("get auditor role: %v", err)
+	}
+
+	if err := st.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+		WorkspaceID: models.DefaultWorkspaceID,
+		Email:       "pending-responder@example.com",
+		RoleID:      responder.ID,
+		TokenHash:   "decl_inv_pending_responder",
+		TokenPrefix: "vfi_decl",
+		InvitedBy:   "usr_admin",
+		ExpiresAt:   now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create pending responder invite: %v", err)
+	}
+	if err := st.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+		WorkspaceID: models.DefaultWorkspaceID,
+		Email:       "pending-auditor@example.com",
+		RoleID:      auditor.ID,
+		TokenHash:   "decl_inv_pending_auditor",
+		TokenPrefix: "vfi_decl",
+		InvitedBy:   "usr_admin",
+		ExpiresAt:   now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create pending auditor invite: %v", err)
+	}
+
+	expanded := DeclarativeConfig{
+		Roles: []DeclarativeRole{
+			{
+				Name:        "responder",
+				Description: "Incident responders",
+				Permissions: []string{models.PermHostsRead, models.PermFindingsRead},
+			},
+		},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, expanded); err != nil {
+		t.Fatalf("declarative role expansion failed with active invite: %v", err)
+	}
+
+	updated, err := st.GetWorkspaceRoleByName(ctx, models.DefaultWorkspaceID, "responder")
+	if err != nil {
+		t.Fatalf("get expanded responder role: %v", err)
+	}
+	if !slices.Equal(updated.Permissions, []string{models.PermFindingsRead, models.PermHostsRead}) {
+		t.Fatalf("expanded responder permissions = %v", updated.Permissions)
+	}
+	if _, err := st.GetWorkspaceInviteByHash(ctx, "decl_inv_pending_responder"); !errors.Is(err, models.ErrNotFound) {
+		t.Fatalf("pending responder invite after expansion = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetWorkspaceInviteByHash(ctx, "decl_inv_pending_auditor"); err != nil {
+		t.Fatalf("unrelated auditor invite should remain intact: %v", err)
 	}
 }

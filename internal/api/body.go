@@ -82,6 +82,16 @@ func (s *Server) requestScheme(r *http.Request) string {
 	return "http"
 }
 
+func (s *Server) isSecureCookieRequest(r *http.Request) bool {
+	if s.auth != nil && s.auth.CookieSecure() {
+		return true
+	}
+	if strings.HasPrefix(s.configuredBaseURL(), "https://") {
+		return true
+	}
+	return s.requestScheme(r) == "https"
+}
+
 func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
 	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.effectiveBaseURL(r), recalcHost)
 }
@@ -110,6 +120,6 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.configuredBaseURL())
 		cancel()
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, s.configuredBaseURL())
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
 	s.wakeDeliveryOutboxWorkers()
 }

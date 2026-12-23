@@ -118,7 +118,7 @@ func ValidateSMTPTarget(host, port string) (normHost, normPort string, err error
 	if !IsValidDNSName(host) {
 		return "", "", errors.New("netutil: invalid smtp host")
 	}
-	return strings.TrimSuffix(host, "."), normPort, nil
+	return host, normPort, nil
 }
 
 func normalizeSMTPPort(port string) (string, error) {
@@ -186,6 +186,7 @@ func SendSMTP(ctx context.Context, msg SMTPMessage) error {
 	opCtx, cancelOp := context.WithDeadline(ctx, opDeadline)
 	defer cancelOp()
 
+	serverName := strings.TrimSuffix(normHost, ".")
 	dialCtx, cancelDial := context.WithTimeout(opCtx, 5*time.Second)
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	conn, err := policy.DialContext(dialer)(dialCtx, "tcp", net.JoinHostPort(normHost, normPort))
@@ -199,7 +200,7 @@ func SendSMTP(ctx context.Context, msg SMTPMessage) error {
 	stop := context.AfterFunc(opCtx, func() { _ = conn.Close() })
 	defer stop()
 
-	client, err := smtp.NewClient(conn, normHost)
+	client, err := smtp.NewClient(conn, serverName)
 	if err != nil {
 		return err
 	}
@@ -217,14 +218,14 @@ func SendSMTP(ctx context.Context, msg SMTPMessage) error {
 			tlsCfg = msg.TLSConfig.Clone()
 		}
 		if tlsCfg.ServerName == "" {
-			tlsCfg.ServerName = normHost
+			tlsCfg.ServerName = serverName
 		}
 		if err := client.StartTLS(tlsCfg); err != nil {
 			return fmt.Errorf("netutil: smtp starttls: %w", err)
 		}
 	}
 	if msg.Username != "" {
-		if err := client.Auth(smtp.PlainAuth("", msg.Username, msg.Password, normHost)); err != nil {
+		if err := client.Auth(smtp.PlainAuth("", msg.Username, msg.Password, serverName)); err != nil {
 			return fmt.Errorf("netutil: smtp auth: %w", err)
 		}
 	}

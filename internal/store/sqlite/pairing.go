@@ -16,6 +16,10 @@ import (
 const hostPairingColumns = `id, pairing_code, secret_hash, hostname, os, distro, distro_version, kernel, arch, ips_json, agent_version, tags_json, status, workspace_id, approved_by, host_id, expires_at, created_at, updated_at`
 
 func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairing) error {
+	return s.CreateHostPairingForCaller(ctx, p, true)
+}
+
+func (s *SQLiteStore) CreateHostPairingForCaller(ctx context.Context, p models.HostPairing, authorized bool) error {
 	if p.ID == "" {
 		p.ID = id.New("pair")
 	}
@@ -33,10 +37,17 @@ func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairin
 		txNow := time.Now().UTC()
 		if p.Status == models.PairingStatusPending {
 			nowStr := formatTime(txNow)
+			pruneBeforeStr := formatTime(txNow.Add(-store.ExpiredPairingRetention))
 			if _, err := conn.ExecContext(ctx,
 				`DELETE FROM host_pairings WHERE status IN (?, ?) AND expires_at <= ?`,
-				string(models.PairingStatusPending), string(models.PairingStatusApproved), nowStr); err != nil {
+				string(models.PairingStatusPending), string(models.PairingStatusApproved), pruneBeforeStr); err != nil {
 				return err
+			}
+			wsCap := store.MaxPendingPairingsPerWorkspace
+			globalCap := store.MaxPendingPairingsGlobal
+			if !authorized {
+				wsCap = store.MaxUnauthPendingPairingsPerWorkspace
+				globalCap = store.MaxUnauthPendingPairingsGlobal
 			}
 			var wsCount int
 			if err := conn.QueryRowContext(ctx,
@@ -44,7 +55,7 @@ func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairin
 				string(models.PairingStatusPending), nowStr, p.WorkspaceID).Scan(&wsCount); err != nil {
 				return err
 			}
-			if wsCount >= store.MaxPendingPairingsPerWorkspace {
+			if wsCount >= wsCap {
 				return store.ErrPairingCapacity
 			}
 			var globalCount int
@@ -53,7 +64,7 @@ func (s *SQLiteStore) CreateHostPairing(ctx context.Context, p models.HostPairin
 				string(models.PairingStatusPending), nowStr).Scan(&globalCount); err != nil {
 				return err
 			}
-			if globalCount >= store.MaxPendingPairingsGlobal {
+			if globalCount >= globalCap {
 				return store.ErrPairingCapacity
 			}
 		}

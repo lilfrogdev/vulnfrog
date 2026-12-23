@@ -256,7 +256,7 @@ func (s *Server) handleTestWakeup(w http.ResponseWriter, r *http.Request, p *aut
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "wakeup dispatcher is not configured"})
 		return
 	}
-	ev, err := s.wakeups.TestWakeup(r.Context(), p.WorkspaceID, *wakeup, s.configuredBaseURL())
+	ev, err := s.wakeups.TestWakeup(r.Context(), p.WorkspaceID, *wakeup, s.effectiveBaseURL(r))
 	if err != nil {
 		s.recordAudit(r.Context(), p.WorkspaceID, p, "wakeup.test", "wakeup", wakeup.ID, "failure", "wakeup test dispatch failed")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "event": ev, "error": err.Error()})

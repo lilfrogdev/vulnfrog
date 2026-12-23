@@ -24,10 +24,11 @@ type authzFixture struct {
 	memberActor store.MutationActor
 }
 
-func userActor(userID, workspaceID string) store.MutationActor {
+func userActor(userID, workspaceID, sessionID string) store.MutationActor {
 	return store.MutationActor{
 		Kind:        store.MutationActorUser,
 		ID:          userID,
+		SessionID:   sessionID,
 		UserID:      userID,
 		WorkspaceID: workspaceID,
 	}
@@ -59,10 +60,19 @@ func newAuthzFixture(t *testing.T) *authzFixture {
 		if err := s.UpsertWorkspaceMember(ctx, ws, u.id, u.role); err != nil {
 			t.Fatalf("assign role to %s: %v", u.id, err)
 		}
+		if err := s.CreateAuthSession(ctx, models.AuthSession{
+			ID:          "ses_" + u.id,
+			UserID:      u.id,
+			WorkspaceID: ws,
+			CreatedAt:   f.now,
+			ExpiresAt:   f.now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create session for %s: %v", u.id, err)
+		}
 	}
-	f.ownerActor = userActor("usr_owner", ws)
-	f.adminActor = userActor("usr_admin", ws)
-	f.memberActor = userActor("usr_member", ws)
+	f.ownerActor = userActor("usr_owner", ws, "ses_usr_owner")
+	f.adminActor = userActor("usr_admin", ws, "ses_usr_admin")
+	f.memberActor = userActor("usr_member", ws, "ses_usr_member")
 	return f
 }
 
@@ -672,7 +682,7 @@ func TestAuthorizedActorPermissionResolution(t *testing.T) {
 		t.Fatalf("expired api key error = %v, want ErrForbidden", err)
 	}
 
-	userWrongWS := userActor("usr_admin", otherWS)
+	userWrongWS := userActor("usr_admin", otherWS, "ses_usr_admin")
 	if err := updateDesc(userWrongWS, "user wrong ws"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("user workspace mismatch error = %v, want ErrForbidden", err)
 	}
@@ -690,10 +700,15 @@ func TestAuthorizedActorPermissionResolution(t *testing.T) {
 	if err := updateDesc(store.MutationActor{Kind: store.MutationActorUser, ID: "usr_admin", WorkspaceID: f.ws}, "user empty id"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("user empty id error = %v, want ErrForbidden", err)
 	}
-	if err := updateDesc(userActor("usr_missing", f.ws), "user missing"); !errors.Is(err, store.ErrForbidden) {
+	if err := f.s.CreateAuthSession(ctx, models.AuthSession{
+		ID: "ses_usr_outsider", UserID: "usr_outsider", WorkspaceID: f.ws, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create outsider session: %v", err)
+	}
+	if err := updateDesc(userActor("usr_missing", f.ws, "ses_missing"), "user missing"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("missing user error = %v, want ErrForbidden", err)
 	}
-	if err := updateDesc(userActor("usr_outsider", f.ws), "user non-member"); !errors.Is(err, store.ErrForbidden) {
+	if err := updateDesc(userActor("usr_outsider", f.ws, "ses_usr_outsider"), "user non-member"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("non-member user error = %v, want ErrForbidden", err)
 	}
 	if err := updateDesc(store.MutationActor{Kind: store.MutationActorKind("unknown"), UserID: "usr_owner", WorkspaceID: f.ws}, "unknown kind"); !errors.Is(err, store.ErrForbidden) {
@@ -737,7 +752,7 @@ func TestAcceptWorkspaceInviteRejectsExpiredAfterExpansion(t *testing.T) {
 	}
 }
 
-func TestUpdateWorkspaceRoleRejectsExpansionWithPendingInvites(t *testing.T) {
+func TestUpdateWorkspaceRoleExpansionRevokesPendingInvites(t *testing.T) {
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	if err := f.s.CreateWorkspaceRole(ctx, models.WorkspaceRole{
@@ -750,48 +765,242 @@ func TestUpdateWorkspaceRoleRejectsExpansionWithPendingInvites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get declarative_guard role: %v", err)
 	}
-	if err := f.s.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
-		WorkspaceID: f.ws, Email: "declarative@example.com", RoleID: role.ID,
-		TokenHash: "inv_declarative_guard", TokenPrefix: "vf_inv", InvitedBy: "usr_admin",
-		ExpiresAt: f.now.Add(time.Hour),
+	if err := f.s.CreateWorkspaceRole(ctx, models.WorkspaceRole{
+		WorkspaceID: f.ws, Name: "other_guard", Permissions: []string{models.PermHostsRead},
 	}); err != nil {
-		t.Fatalf("create pending invite: %v", err)
+		t.Fatalf("create other_guard role: %v", err)
 	}
-	inv, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_declarative_guard")
+	otherRole, err := f.s.GetWorkspaceRoleByName(ctx, f.ws, "other_guard")
 	if err != nil {
-		t.Fatalf("get pending invite: %v", err)
+		t.Fatalf("get other_guard role: %v", err)
 	}
+
+	newInvite := func(email, roleID, tokenHash string) models.WorkspaceInvite {
+		if err := f.s.CreateWorkspaceInvite(ctx, models.WorkspaceInvite{
+			WorkspaceID: f.ws, Email: email, RoleID: roleID,
+			TokenHash: tokenHash, TokenPrefix: "vf_inv", InvitedBy: "usr_admin",
+			ExpiresAt: f.now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create invite %s: %v", tokenHash, err)
+		}
+		inv, err := f.s.GetWorkspaceInviteByHash(ctx, tokenHash)
+		if err != nil {
+			t.Fatalf("get invite %s: %v", tokenHash, err)
+		}
+		return *inv
+	}
+
+	newInvite("declarative@example.com", role.ID, "inv_decl_pending")
+	accepted := newInvite("accepted@example.com", role.ID, "inv_decl_accepted")
+	if err := f.s.MarkWorkspaceInviteAccepted(ctx, accepted.ID, "usr_viewer", f.now); err != nil {
+		t.Fatalf("accept invite: %v", err)
+	}
+	newInvite("other@example.com", otherRole.ID, "inv_other_pending")
 
 	expanded := *role
 	expanded.Permissions = []string{models.PermHostsRead, models.PermLogsRead, models.PermFindingsRead}
-	if err := f.s.UpdateWorkspaceRole(ctx, expanded); !errors.Is(err, store.ErrRoleHasPendingInvites) {
-		t.Fatalf("expand role with pending invite error = %v, want ErrRoleHasPendingInvites", err)
-	}
-	shrunk := *role
-	shrunk.Permissions = []string{models.PermHostsRead}
-	if err := f.s.UpdateWorkspaceRole(ctx, shrunk); err != nil {
-		t.Fatalf("shrink role with pending invite: %v", err)
-	}
-	unchanged := shrunk
-	unchanged.Description = "updated description"
-	if err := f.s.UpdateWorkspaceRole(ctx, unchanged); err != nil {
-		t.Fatalf("unchanged perms with pending invite: %v", err)
-	}
-	expiredAt := formatTime(f.now.Add(-time.Minute))
-	if _, err := f.s.db.ExecContext(ctx, `UPDATE workspace_invites SET expires_at = ? WHERE id = ?`, expiredAt, inv.ID); err != nil {
-		t.Fatalf("expire pending invite: %v", err)
-	}
-	afterExpiry := shrunk
-	afterExpiry.Permissions = []string{models.PermHostsRead, models.PermFindingsRead}
-	if err := f.s.UpdateWorkspaceRole(ctx, afterExpiry); err != nil {
-		t.Fatalf("expand role after invite expiry: %v", err)
+	if err := f.s.UpdateWorkspaceRole(ctx, expanded); err != nil {
+		t.Fatalf("expand role with pending invite: %v", err)
 	}
 	current, err := f.s.GetWorkspaceRole(ctx, f.ws, role.ID)
 	if err != nil {
-		t.Fatalf("get updated role: %v", err)
+		t.Fatalf("get expanded role: %v", err)
 	}
-	if len(current.Permissions) != 2 || !permCovers(current.Permissions, afterExpiry.Permissions) {
-		t.Fatalf("updated role perms = %v, want %v", current.Permissions, afterExpiry.Permissions)
+	if !permCovers(current.Permissions, expanded.Permissions) {
+		t.Fatalf("expanded role perms = %v, want %v", current.Permissions, expanded.Permissions)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_decl_pending"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pending invite after expansion error = %v, want ErrNotFound", err)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_decl_accepted"); err != nil {
+		t.Fatalf("accepted invite after expansion: %v", err)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_other_pending"); err != nil {
+		t.Fatalf("other role invite after expansion: %v", err)
+	}
+
+	newInvite("shrink@example.com", role.ID, "inv_decl_shrink")
+	shrunk := *current
+	shrunk.Permissions = []string{models.PermHostsRead, models.PermLogsRead}
+	if err := f.s.UpdateWorkspaceRole(ctx, shrunk); err != nil {
+		t.Fatalf("shrink role with pending invite: %v", err)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_decl_shrink"); err != nil {
+		t.Fatalf("pending invite after shrink: %v", err)
+	}
+	descOnly := shrunk
+	descOnly.Description = "updated description"
+	if err := f.s.UpdateWorkspaceRole(ctx, descOnly); err != nil {
+		t.Fatalf("description update with pending invite: %v", err)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_decl_shrink"); err != nil {
+		t.Fatalf("pending invite after description update: %v", err)
+	}
+
+	if _, err := f.s.UpdateWorkspaceRoleAuthorized(ctx, f.ownerActor, f.ws, role.ID, store.RolePatch{Permissions: &expanded.Permissions}); !errors.Is(err, store.ErrRoleHasPendingInvites) {
+		t.Fatalf("authorized expansion with pending invite error = %v, want ErrRoleHasPendingInvites", err)
+	}
+	if _, err := f.s.GetWorkspaceInviteByHash(ctx, "inv_decl_shrink"); err != nil {
+		t.Fatalf("pending invite after authorized expansion rejection: %v", err)
+	}
+}
+
+func TestAuthorizedUserSessionVerification(t *testing.T) {
+	ctx := context.Background()
+	f := newAuthzFixture(t)
+	role, err := f.s.CreateWorkspaceRoleAuthorized(ctx, f.adminActor, models.WorkspaceRole{
+		WorkspaceID: f.ws, Name: "session_guard", Permissions: []string{models.PermHostsRead},
+	})
+	if err != nil {
+		t.Fatalf("create session_guard role: %v", err)
+	}
+	f.addMember(t, "usr_session_target", f.viewerRole)
+
+	roleDesc := "session mutation"
+	createRole := func(actor store.MutationActor, name string) error {
+		_, err := f.s.CreateWorkspaceRoleAuthorized(ctx, actor, models.WorkspaceRole{
+			WorkspaceID: f.ws, Name: name, Permissions: []string{models.PermHostsRead},
+		})
+		return err
+	}
+	updateRole := func(actor store.MutationActor) error {
+		_, err := f.s.UpdateWorkspaceRoleAuthorized(ctx, actor, f.ws, role.ID, store.RolePatch{Description: &roleDesc})
+		return err
+	}
+	updateMember := func(actor store.MutationActor) error {
+		_, err := f.s.UpdateWorkspaceMemberAuthorized(ctx, actor, f.ws, "usr_session_target", f.memberRole)
+		return err
+	}
+	now := time.Now().UTC()
+	createSession := func(id, userID, workspaceID string, expiresAt time.Time) {
+		t.Helper()
+		if err := f.s.CreateAuthSession(ctx, models.AuthSession{
+			ID: id, UserID: userID, WorkspaceID: workspaceID, CreatedAt: now, ExpiresAt: expiresAt,
+		}); err != nil {
+			t.Fatalf("create session %s: %v", id, err)
+		}
+	}
+	requireForbidden := func(label string, err error) {
+		t.Helper()
+		if !errors.Is(err, store.ErrForbidden) {
+			t.Fatalf("%s error = %v, want ErrForbidden", label, err)
+		}
+	}
+
+	if err := updateRole(f.adminActor); err != nil {
+		t.Fatalf("baseline update role: %v", err)
+	}
+	if err := createRole(f.adminActor, "session_baseline"); err != nil {
+		t.Fatalf("baseline create role: %v", err)
+	}
+	if err := updateMember(f.adminActor); err != nil {
+		t.Fatalf("baseline update member: %v", err)
+	}
+
+	noSession := f.adminActor
+	noSession.SessionID = ""
+	requireForbidden("empty session", updateRole(noSession))
+	blankSession := f.adminActor
+	blankSession.SessionID = "   "
+	requireForbidden("blank session", updateRole(blankSession))
+	missingSession := f.adminActor
+	missingSession.SessionID = "ses_missing"
+	requireForbidden("missing session", updateRole(missingSession))
+
+	createSession("ses_expired", "usr_admin", f.ws, now.Add(-time.Minute))
+	expiredActor := f.adminActor
+	expiredActor.SessionID = "ses_expired"
+	requireForbidden("expired session", updateRole(expiredActor))
+	requireForbidden("expired session create role", createRole(expiredActor, "session_expired_denied"))
+	requireForbidden("expired session update member", updateMember(expiredActor))
+
+	createSession("ses_wrong_user", "usr_owner", f.ws, now.Add(time.Hour))
+	wrongUserActor := f.adminActor
+	wrongUserActor.SessionID = "ses_wrong_user"
+	requireForbidden("wrong user session", updateRole(wrongUserActor))
+
+	const otherWS = "ws_session_other"
+	if err := f.s.EnsureWorkspace(ctx, models.Workspace{ID: otherWS, Name: "Session Other"}); err != nil {
+		t.Fatalf("ensure other workspace: %v", err)
+	}
+	createSession("ses_other_ws", "usr_admin", otherWS, now.Add(time.Hour))
+	wrongWSActor := f.adminActor
+	wrongWSActor.SessionID = "ses_other_ws"
+	requireForbidden("other workspace session", updateRole(wrongWSActor))
+
+	createSession("ses_revoked", "usr_admin", f.ws, now.Add(time.Hour))
+	if err := f.s.RevokeAuthSession(ctx, "ses_revoked", now); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	revokedActor := f.adminActor
+	revokedActor.SessionID = "ses_revoked"
+	requireForbidden("revoked session update role", updateRole(revokedActor))
+	requireForbidden("revoked session create role", createRole(revokedActor, "session_revoked_denied"))
+	requireForbidden("revoked session update member", updateMember(revokedActor))
+
+	f.addMember(t, "usr_session_admin", f.adminRole)
+	createSession("ses_user_revoke", "usr_session_admin", f.ws, now.Add(time.Hour))
+	userRevokeActor := userActor("usr_session_admin", f.ws, "ses_user_revoke")
+	if err := updateRole(userRevokeActor); err != nil {
+		t.Fatalf("baseline user-revoke actor: %v", err)
+	}
+	if err := f.s.RevokeUserAuthSessions(ctx, "usr_session_admin", now); err != nil {
+		t.Fatalf("revoke user sessions: %v", err)
+	}
+	requireForbidden("user-revoked session update role", updateRole(userRevokeActor))
+	requireForbidden("user-revoked session create role", createRole(userRevokeActor, "session_user_revoked_denied"))
+	requireForbidden("user-revoked session update member", updateMember(userRevokeActor))
+
+	f.addMember(t, "usr_session_removed", f.adminRole)
+	createSession("ses_member_removed", "usr_session_removed", f.ws, now.Add(time.Hour))
+	removedActor := userActor("usr_session_removed", f.ws, "ses_member_removed")
+	if err := updateRole(removedActor); err != nil {
+		t.Fatalf("baseline removed-member actor: %v", err)
+	}
+	if err := f.s.DeleteWorkspaceMemberAuthorized(ctx, f.ownerActor, f.ws, "usr_session_removed"); err != nil {
+		t.Fatalf("delete member: %v", err)
+	}
+	requireForbidden("deleted member session update role", updateRole(removedActor))
+	requireForbidden("deleted member session create role", createRole(removedActor, "session_removed_denied"))
+	requireForbidden("deleted member session update member", updateMember(removedActor))
+
+	const crossWS = "ws_session_cross"
+	if err := f.s.EnsureWorkspace(ctx, models.Workspace{ID: crossWS, Name: "Session Cross"}); err != nil {
+		t.Fatalf("ensure cross workspace: %v", err)
+	}
+	f.addMember(t, "usr_cross", f.adminRole)
+	crossAdminRole, err := f.s.GetWorkspaceRoleByName(ctx, crossWS, models.SystemRoleAdmin)
+	if err != nil {
+		t.Fatalf("get cross admin role: %v", err)
+	}
+	if err := f.s.UpsertWorkspaceMember(ctx, crossWS, "usr_cross", crossAdminRole.ID); err != nil {
+		t.Fatalf("assign cross workspace admin: %v", err)
+	}
+	createSession("ses_cross", "usr_cross", f.ws, now.Add(time.Hour))
+	crossActor := store.MutationActor{
+		Kind: store.MutationActorUser, ID: "usr_cross", UserID: "usr_cross",
+		SessionID: "ses_cross", AllWorkspaces: true,
+	}
+	crossRole, err := f.s.CreateWorkspaceRoleAuthorized(ctx, crossActor, models.WorkspaceRole{
+		WorkspaceID: crossWS, Name: "cross_created", Permissions: []string{models.PermHostsRead},
+	})
+	if err != nil {
+		t.Fatalf("cross-workspace create with active session: %v", err)
+	}
+	crossDesc := "cross update"
+	if _, err := f.s.UpdateWorkspaceRoleAuthorized(ctx, crossActor, crossWS, crossRole.ID, store.RolePatch{Description: &crossDesc}); err != nil {
+		t.Fatalf("cross-workspace update with active session: %v", err)
+	}
+	if err := f.s.RevokeAuthSession(ctx, "ses_cross", now); err != nil {
+		t.Fatalf("revoke cross session: %v", err)
+	}
+	if _, err := f.s.CreateWorkspaceRoleAuthorized(ctx, crossActor, models.WorkspaceRole{
+		WorkspaceID: crossWS, Name: "cross_revoked_denied", Permissions: []string{models.PermHostsRead},
+	}); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("cross-workspace create after session revoke error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.s.UpdateWorkspaceRoleAuthorized(ctx, crossActor, crossWS, crossRole.ID, store.RolePatch{Description: &crossDesc}); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("cross-workspace update after session revoke error = %v, want ErrForbidden", err)
 	}
 }
 

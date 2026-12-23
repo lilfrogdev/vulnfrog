@@ -199,6 +199,25 @@ func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	return p, ok && p != nil
 }
 
+// SessionIDFromRequest extracts the verified session ID from the session cookie for userID.
+func (a *LocalAdminAuth) SessionIDFromRequest(r *http.Request, userID string) string {
+	if a == nil || r == nil {
+		return ""
+	}
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return ""
+	}
+	p, err := a.parseSessionToken(cookie.Value)
+	if err != nil || p.SID == "" || p.UID == "" {
+		return ""
+	}
+	if userID != "" && p.UID != userID {
+		return ""
+	}
+	return p.SID
+}
+
 // PrepareUserForInvite validates and hashes credentials outside DB write locks.
 func (a *LocalAdminAuth) PrepareUserForInvite(ctx context.Context, workspaceID, email, password, roleName string) (*models.User, error) {
 	email = normalizeEmail(email)

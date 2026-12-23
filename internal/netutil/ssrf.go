@@ -20,6 +20,15 @@ type EgressPolicy struct {
 	ProxyFromEnv    bool
 }
 
+var (
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+	dialRaw = func(ctx context.Context, dialer *net.Dialer, network, target string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, target)
+	}
+)
+
 // DefaultWebhookEgressPolicy allows loopback/LAN targets but blocks metadata egress.
 func DefaultWebhookEgressPolicy() EgressPolicy {
 	return EgressPolicy{
@@ -112,7 +121,7 @@ func (p EgressPolicy) DialContext(dialer *net.Dialer) func(ctx context.Context, 
 			return p.dialPinned(ctx, dialer, network, net.JoinHostPort(ip.String(), port))
 		}
 
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		resolved, err := lookupIPAddr(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -132,9 +141,55 @@ func (p EgressPolicy) DialContext(dialer *net.Dialer) func(ctx context.Context, 
 			candidates = append(candidates, ip)
 		}
 
+		var overallDeadline time.Time
+		if deadline, ok := ctx.Deadline(); ok {
+			overallDeadline = deadline
+		}
+		if dialer.Timeout > 0 {
+			timeoutDeadline := time.Now().Add(dialer.Timeout)
+			if overallDeadline.IsZero() || timeoutDeadline.Before(overallDeadline) {
+				overallDeadline = timeoutDeadline
+			}
+		}
+
 		var lastErr error
-		for _, ip := range candidates {
-			conn, err := p.dialPinned(ctx, dialer, network, net.JoinHostPort(ip.String(), port))
+		for i, ip := range candidates {
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, ctx.Err()
+			}
+			remaining := len(candidates) - i
+			attemptCtx := ctx
+			attemptDialer := dialer
+			cancel := func() {}
+			if !overallDeadline.IsZero() {
+				avail := time.Until(overallDeadline)
+				if avail <= 0 {
+					if lastErr != nil {
+						break
+					}
+					return nil, context.DeadlineExceeded
+				}
+				attemptDeadline := overallDeadline
+				if remaining > 1 {
+					perAddr := avail / time.Duration(remaining)
+					if perAddr < time.Millisecond {
+						perAddr = time.Millisecond
+					}
+					attemptDeadline = time.Now().Add(perAddr)
+					if attemptDeadline.After(overallDeadline) {
+						attemptDeadline = overallDeadline
+					}
+				}
+				attemptCtx, cancel = context.WithDeadline(ctx, attemptDeadline)
+				copied := *dialer
+				copied.Timeout = 0
+				attemptDialer = &copied
+			}
+			conn, err := p.dialPinned(attemptCtx, attemptDialer, network, net.JoinHostPort(ip.String(), port))
+			cancel()
 			if err == nil {
 				return conn, nil
 			}
@@ -145,7 +200,7 @@ func (p EgressPolicy) DialContext(dialer *net.Dialer) func(ctx context.Context, 
 }
 
 func (p EgressPolicy) dialPinned(ctx context.Context, dialer *net.Dialer, network, target string) (net.Conn, error) {
-	conn, err := dialer.DialContext(ctx, network, target)
+	conn, err := dialRaw(ctx, dialer, network, target)
 	if err != nil {
 		return nil, err
 	}

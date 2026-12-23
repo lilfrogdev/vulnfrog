@@ -3,7 +3,6 @@ package netutil
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -47,27 +46,52 @@ func ValidateBaseURL(raw string) (string, error) {
 	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("netutil: url host is required")
 	}
-	host := u.Hostname()
-	if host == "" {
-		return "", errors.New("netutil: url hostname is required")
-	}
-	if strings.Contains(host, "%") {
-		return "", errors.New("netutil: invalid url host")
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
+	authority := u.Host
+	if strings.HasPrefix(authority, "[") {
+		end := strings.IndexByte(authority, ']')
+		if end <= 1 {
 			return "", errors.New("netutil: invalid url host")
 		}
-	} else if !IsValidDNSName(host) {
-		return "", errors.New("netutil: invalid url host")
-	}
-	if port := u.Port(); port != "" {
-		if _, err := parseStrictPort(port); err != nil {
-			return "", errors.New("netutil: invalid url port")
+		host := authority[1:end]
+		rest := authority[end+1:]
+		if strings.Contains(host, "%") {
+			return "", errors.New("netutil: invalid url host")
 		}
-	} else if _, portPart, err := net.SplitHostPort(u.Host); err == nil {
-		if _, err := parseStrictPort(portPart); err != nil {
-			return "", errors.New("netutil: invalid url port")
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("netutil: invalid url host")
+		}
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", errors.New("netutil: invalid url host")
+			}
+			if _, err := parseStrictPort(rest[1:]); err != nil {
+				return "", errors.New("netutil: invalid url port")
+			}
+		}
+	} else {
+		if strings.ContainsAny(authority, "[]") {
+			return "", errors.New("netutil: invalid url host")
+		}
+		host := authority
+		if idx := strings.IndexByte(authority, ':'); idx >= 0 {
+			if strings.IndexByte(authority[idx+1:], ':') >= 0 {
+				return "", errors.New("netutil: invalid url host")
+			}
+			host = authority[:idx]
+			if _, err := parseStrictPort(authority[idx+1:]); err != nil {
+				return "", errors.New("netutil: invalid url port")
+			}
+		}
+		if host == "" || strings.Contains(host, "%") {
+			return "", errors.New("netutil: invalid url host")
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if !addr.Is4() || addr.Zone() != "" {
+				return "", errors.New("netutil: invalid url host")
+			}
+		} else if !IsValidDNSName(host) {
+			return "", errors.New("netutil: invalid url host")
 		}
 	}
 	u.Scheme = scheme

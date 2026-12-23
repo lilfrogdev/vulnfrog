@@ -1359,21 +1359,39 @@ server:
 		}
 	})
 
-	invalidCases := map[string]struct {
-		body string
-		want string
-	}{
-		"public ftp":        {body: "server:\n  public_url: \"ftp://example.com\"\n", want: "public_url"},
-		"public query":      {body: "server:\n  public_url: \"https://example.com?token=1\"\n", want: "public_url"},
-		"public userinfo":   {body: "server:\n  public_url: \"https://user:pass@example.com\"\n", want: "public_url"},
-		"base fragment":     {body: "server:\n  base_url: \"https://example.com#frag\"\n", want: "base_url"},
-		"base missing host": {body: "server:\n  base_url: \"https://\"\n", want: "base_url"},
+	publicInvalidCases := map[string]string{
+		"public ftp":      "server:\n  public_url: \"ftp://example.com\"\n",
+		"public query":    "server:\n  public_url: \"https://example.com?token=1\"\n",
+		"public userinfo": "server:\n  public_url: \"https://user:pass@example.com\"\n",
 	}
-	for name, tc := range invalidCases {
+	for name, body := range publicInvalidCases {
 		t.Run(name, func(t *testing.T) {
-			_, err := LoadHubConfig(writeHubYAML(t, tc.body))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("LoadHubConfig error = %v, want error mentioning %q", err, tc.want)
+			_, err := LoadHubConfig(writeHubYAML(t, body))
+			if err == nil || !strings.Contains(err.Error(), "public_url") {
+				t.Fatalf("LoadHubConfig error = %v, want error mentioning public_url", err)
+			}
+		})
+	}
+
+	baseInvalidCases := map[string]struct {
+		body string
+		env  string
+	}{
+		"base fragment":     {body: "server:\n  base_url: \"https://example.com#frag\"\n"},
+		"base missing host": {body: "server:\n  base_url: \"https://\"\n"},
+		"env invalid base":  {env: "http://[bad]"},
+	}
+	for name, tc := range baseInvalidCases {
+		t.Run(name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("VULNFROG_BASE_URL", tc.env)
+			}
+			cfg, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err != nil {
+				t.Fatalf("LoadHubConfig returned error before CLI override: %v", err)
+			}
+			if err := cfg.ValidateBaseURLs(); err == nil || !strings.Contains(err.Error(), "base_url") {
+				t.Fatalf("ValidateBaseURLs error = %v, want error mentioning base_url", err)
 			}
 		})
 	}

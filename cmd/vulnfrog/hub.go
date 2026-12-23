@@ -135,6 +135,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		cfg.ListenAddr = *listen
 	}
 	if set["base-url"] {
+		if strings.TrimSpace(*baseURL) == "" {
+			log.Printf("invalid --base-url: must not be empty")
+			return 2
+		}
 		cfg.BaseURL = *baseURL
 	}
 	if set["db"] {
@@ -457,15 +461,8 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	if _, err := netutil.ParseTrustedProxies(cfg.RateLimit.TrustedProxies); err != nil {
 		return fmt.Errorf("invalid rate_limit.trusted_proxies: %w", err)
 	}
-	if cfg.PublicURL != "" {
-		if _, err := config.ValidateBaseURL(cfg.PublicURL); err != nil {
-			return fmt.Errorf("invalid public_url: %w", err)
-		}
-	}
-	if cfg.BaseURL != "" {
-		if _, err := config.ValidateBaseURL(cfg.BaseURL); err != nil {
-			return fmt.Errorf("invalid base_url: %w", err)
-		}
+	if err := cfg.ValidateBaseURLs(); err != nil {
+		return err
 	}
 	effectiveURL := cfg.EffectiveBaseURL()
 	if mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode)); mode != "" && mode != "off" &&
@@ -645,19 +642,15 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 		cfg.DBPath = *dbPath
 	}
 	if set["base-url"] {
+		if strings.TrimSpace(*baseURL) == "" {
+			fmt.Fprintln(stderr, "vulnfrog server init: invalid base_url: must not be empty")
+			return 2
+		}
 		cfg.BaseURL = *baseURL
 	}
-	if set["base-url"] || cfg.BaseURL != "" {
-		if _, err := config.ValidateBaseURL(cfg.BaseURL); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog server init: invalid base_url: %v\n", err)
-			return 2
-		}
-	}
-	if cfg.PublicURL != "" {
-		if _, err := config.ValidateBaseURL(cfg.PublicURL); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog server init: invalid public_url: %v\n", err)
-			return 2
-		}
+	if err := cfg.ValidateBaseURLs(); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server init: %v\n", err)
+		return 2
 	}
 	email := strings.TrimSpace(*emailFlag)
 	if email == "" {
@@ -1439,7 +1432,7 @@ func runAuthArtifactPruner(ctx context.Context, st store.Store) {
 			if err := st.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
 				log.Printf("prune oauth artifacts: %v", err)
 			}
-			if err := st.PruneExpiredHostPairings(ctx, now); err != nil {
+			if err := st.PruneExpiredHostPairings(ctx, now.Add(-store.ExpiredPairingRetention)); err != nil {
 				log.Printf("prune host pairings: %v", err)
 			}
 			if err := st.PruneAuthSessions(ctx, now); err != nil {

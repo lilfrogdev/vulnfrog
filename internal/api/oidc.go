@@ -67,7 +67,7 @@ func (s *Server) oidcTxCookie(r *http.Request, value string, maxAge int) *http.C
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   s.auth.CookieSecure() || s.requestScheme(r) == "https",
+		Secure:   s.isSecureCookieRequest(r),
 	}
 }
 

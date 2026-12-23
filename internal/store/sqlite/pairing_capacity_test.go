@@ -139,14 +139,106 @@ func TestHostPairingExpiredPruneRecoversCapacity(t *testing.T) {
 
 	recovered := pairingAt(ws, "EXPR-NEW", "exp-secret-new", now, now.Add(time.Hour))
 	if err := s.CreateHostPairing(ctx, recovered); err != nil {
-		t.Fatalf("create after expiry prune: %v", err)
+		t.Fatalf("create after expiry: %v", err)
 	}
-	if _, err := s.GetHostPairing(ctx, "EXPR-0000"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expired pairing lookup error = %v, want ErrNotFound", err)
+	if _, err := s.GetHostPairing(ctx, "EXPR-0000"); err != nil {
+		t.Fatalf("recently expired pairing tombstone lookup: %v", err)
 	}
 	pending, err := s.ListHostPairings(ctx, ws, models.PairingStatusPending, now, 10)
 	if err != nil || len(pending) != 1 || pending[0].PairingCode != "EXPR-NEW" {
-		t.Fatalf("pending after prune = %+v, %v, want only EXPR-NEW", pending, err)
+		t.Fatalf("pending after expiry = %+v, %v, want only EXPR-NEW", pending, err)
+	}
+
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE host_pairings SET expires_at = ? WHERE workspace_id = ? AND pairing_code LIKE 'EXPR-0%'`,
+		formatTime(now.Add(-20*time.Minute)), ws); err != nil {
+		t.Fatalf("age expired pairings past retention: %v", err)
+	}
+	if err := s.CreateHostPairing(ctx, pairingAt(ws, "EXPR-AFTER", "exp-secret-after", now, now.Add(time.Hour))); err != nil {
+		t.Fatalf("create after retention prune: %v", err)
+	}
+	if _, err := s.GetHostPairing(ctx, "EXPR-0000"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("aged pairing lookup error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetHostPairing(ctx, "EXPR-NEW"); err != nil {
+		t.Fatalf("live pairing after retention prune: %v", err)
+	}
+}
+
+func TestHostPairingUnauthorizedReservedCapacityPerWorkspace(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	base := time.Now().UTC().Truncate(time.Second)
+	const ws = "ws_unauth_pair_cap"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: ws}); err != nil {
+		t.Fatalf("ensure ws: %v", err)
+	}
+	seedHostPairings(t, s, ws, "UN", store.MaxUnauthPendingPairingsPerWorkspace-1, base, base.Add(time.Hour))
+	reach := pairingAt(ws, "UN-REACH", "un-secret-reach", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, reach, false); err != nil {
+		t.Fatalf("unauthorized reach cap: %v", err)
+	}
+	unauthOver := pairingAt(ws, "UN-OVER", "un-secret-over", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, unauthOver, false); !errors.Is(err, store.ErrPairingCapacity) {
+		t.Fatalf("unauthorized over cap error = %v, want ErrPairingCapacity", err)
+	}
+	authExtra := pairingAt(ws, "AUTH-ONE", "auth-secret-one", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authExtra, true); err != nil {
+		t.Fatalf("authorized above unauthorized cap: %v", err)
+	}
+	seedHostPairings(t, s, ws, "AU", store.MaxPendingPairingsPerWorkspace-store.MaxUnauthPendingPairingsPerWorkspace-2, base, base.Add(time.Hour))
+	authFull := pairingAt(ws, "AUTH-FULL", "auth-secret-full", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authFull, true); err != nil {
+		t.Fatalf("authorized reach cap: %v", err)
+	}
+	authOver := pairingAt(ws, "AUTH-OVER", "auth-secret-over", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authOver, true); !errors.Is(err, store.ErrPairingCapacity) {
+		t.Fatalf("authorized over cap error = %v, want ErrPairingCapacity", err)
+	}
+}
+
+func TestHostPairingUnauthorizedReservedCapacityGlobal(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	base := time.Now().UTC().Truncate(time.Second)
+	const fullWorkspaces = 12
+	for i := 0; i < fullWorkspaces; i++ {
+		ws := fmt.Sprintf("ws_unauth_global_%02d", i)
+		if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: ws}); err != nil {
+			t.Fatalf("ensure %s: %v", ws, err)
+		}
+		seedHostPairings(t, s, ws, fmt.Sprintf("UG%02d", i), store.MaxPendingPairingsPerWorkspace, base, base.Add(time.Hour))
+	}
+	const freshWS = "ws_unauth_global_fresh"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: freshWS, Name: freshWS}); err != nil {
+		t.Fatalf("ensure fresh ws: %v", err)
+	}
+	unauth := pairingAt(freshWS, "UG-FRESH-UNAUTH", "ug-secret-unauth", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, unauth, false); !errors.Is(err, store.ErrPairingCapacity) {
+		t.Fatalf("unauthorized global over cap error = %v, want ErrPairingCapacity", err)
+	}
+	authFirst := pairingAt(freshWS, "UG-FRESH-AUTH", "ug-secret-auth", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authFirst, true); err != nil {
+		t.Fatalf("authorized above unauthorized global cap: %v", err)
+	}
+
+	const extraWorkspaces = 4
+	for i := 0; i < extraWorkspaces; i++ {
+		ws := fmt.Sprintf("ws_unauth_global_x%d", i)
+		if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: ws}); err != nil {
+			t.Fatalf("ensure %s: %v", ws, err)
+		}
+		seedHostPairings(t, s, ws, fmt.Sprintf("UX%d", i), store.MaxPendingPairingsPerWorkspace-1, base, base.Add(time.Hour))
+	}
+	// 3072 + 1 authorized + 4*255 = 4093, plus 2 here = 4095.
+	seedHostPairings(t, s, freshWS, "UFX", 2, base, base.Add(time.Hour))
+	authFull := pairingAt(freshWS, "UG-FRESH-FULL", "ug-secret-full", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authFull, true); err != nil {
+		t.Fatalf("authorized reach global cap: %v", err)
+	}
+	authOver := pairingAt(freshWS, "UG-FRESH-OVER", "ug-secret-over", base, base.Add(time.Hour))
+	if err := s.CreateHostPairingForCaller(ctx, authOver, true); !errors.Is(err, store.ErrPairingCapacity) {
+		t.Fatalf("authorized global over cap error = %v, want ErrPairingCapacity", err)
 	}
 }
 

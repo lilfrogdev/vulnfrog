@@ -302,11 +302,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 		cfg.PublicURL = normalized
 	}
 	if cfg.BaseURL != "" {
-		normalized, err := ValidateBaseURL(cfg.BaseURL)
-		if err != nil {
-			return cfg, fmt.Errorf("server: invalid base_url: %w", err)
+		if normalized, err := ValidateBaseURL(cfg.BaseURL); err == nil {
+			cfg.BaseURL = normalized
 		}
-		cfg.BaseURL = normalized
 	}
 	if _, err := netutil.ParseTrustedProxies(cfg.RateLimit.TrustedProxies); err != nil {
 		return cfg, fmt.Errorf("server: invalid rate_limit.trusted_proxies: %w", err)
@@ -332,6 +330,25 @@ func (c HubConfig) EffectiveBaseURL() string {
 
 func ValidateBaseURL(raw string) (string, error) {
 	return netutil.ValidateBaseURL(raw)
+}
+
+// ValidateBaseURLs validates and normalizes public_url and base_url after CLI overrides.
+func (c *HubConfig) ValidateBaseURLs() error {
+	if c.PublicURL != "" {
+		normalized, err := ValidateBaseURL(c.PublicURL)
+		if err != nil {
+			return fmt.Errorf("server: invalid public_url: %w", err)
+		}
+		c.PublicURL = normalized
+	}
+	if c.BaseURL != "" {
+		normalized, err := ValidateBaseURL(c.BaseURL)
+		if err != nil {
+			return fmt.Errorf("server: invalid base_url: %w", err)
+		}
+		c.BaseURL = normalized
+	}
+	return nil
 }
 
 // ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.

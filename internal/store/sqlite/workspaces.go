@@ -548,8 +548,12 @@ func (s *SQLiteStore) UpdateWorkspaceRole(ctx context.Context, role models.Works
 			return err
 		}
 		now := time.Now().UTC()
-		if err := checkRoleExpansionPendingInvitesConn(ctx, conn, role.WorkspaceID, role.ID, existing.Permissions, perms, now); err != nil {
-			return err
+		if !permCovers(existing.Permissions, perms) {
+			if _, err := conn.ExecContext(ctx,
+				`DELETE FROM workspace_invites WHERE workspace_id = ? AND role_id = ? AND accepted_at IS NULL`,
+				role.WorkspaceID, role.ID); err != nil {
+				return err
+			}
 		}
 		res, err := conn.ExecContext(ctx,
 			`UPDATE workspace_roles SET name = ?, description = ?, permissions_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`,
@@ -1134,10 +1138,25 @@ func resolveActorPermissionsConn(ctx context.Context, conn *sql.Conn, actor stor
 	switch actor.Kind {
 	case store.MutationActorUser:
 		uid := strings.TrimSpace(actor.UserID)
-		if uid == "" {
+		sid := strings.TrimSpace(actor.SessionID)
+		if uid == "" || sid == "" {
 			return nil, store.ErrForbidden
 		}
 		if !actor.AllWorkspaces && actor.WorkspaceID != workspaceID {
+			return nil, store.ErrForbidden
+		}
+		var sessUserID, sessWorkspace, sessExpiresAt string
+		var sessRevokedAt sql.NullString
+		err := conn.QueryRowContext(ctx,
+			`SELECT user_id, workspace_id, expires_at, revoked_at FROM auth_sessions WHERE id = ?`,
+			sid).Scan(&sessUserID, &sessWorkspace, &sessExpiresAt, &sessRevokedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrForbidden
+		}
+		if err != nil {
+			return nil, err
+		}
+		if sessRevokedAt.Valid || !parseTime(sessExpiresAt).After(now) || strings.TrimSpace(sessUserID) != uid || (!actor.AllWorkspaces && sessWorkspace != workspaceID) {
 			return nil, store.ErrForbidden
 		}
 		exists, err := userExistsConn(ctx, conn, uid)

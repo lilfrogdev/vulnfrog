@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -607,5 +609,366 @@ func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 	}
 	if len(outbox) != 0 {
 		t.Fatalf("outbox len = %d, want 0 for delegation denial", len(outbox))
+	}
+}
+
+func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := NewServer(Options{
+		Store:                  st,
+		Auth:                   a,
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		DisableOutboxWorkers:   true,
+	})
+	ctx := context.Background()
+	user, err := a.SetupAdmin(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	if err != nil {
+		t.Fatalf("setup admin: %v", err)
+	}
+	token, err := a.CreateSessionToken(*user)
+	if err != nil {
+		t.Fatalf("create session token: %v", err)
+	}
+	principal, err := a.VerifySessionToken(ctx, token)
+	if err != nil {
+		t.Fatalf("verify session token: %v", err)
+	}
+
+	newRoleRequest := func(body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/roles", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "203.0.113.9:5000"
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+		return req.WithContext(auth.WithPrincipal(req.Context(), principal))
+	}
+
+	createRec := httptest.NewRecorder()
+	server.handleCreateRole(createRec, newRoleRequest(`{"name":"ops","permissions":["hosts:read"]}`), principal)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("active create role status = %d, want 201: %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Role struct {
+			ID string `json:"id"`
+		} `json:"role"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created role: %v", err)
+	}
+
+	sessionReq := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/roles", nil)
+	sessionReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+	sessionID := a.SessionIDFromRequest(sessionReq, user.ID)
+	if sessionID == "" {
+		t.Fatal("session id was not extracted from session cookie")
+	}
+	if err := st.RevokeAuthSession(ctx, sessionID, time.Now().UTC()); err != nil {
+		t.Fatalf("revoke auth session: %v", err)
+	}
+
+	revokedCreateRec := httptest.NewRecorder()
+	server.handleCreateRole(revokedCreateRec, newRoleRequest(`{"name":"revoked","permissions":["hosts:read"]}`), principal)
+	if revokedCreateRec.Code != http.StatusForbidden {
+		t.Fatalf("revoked create role status = %d, want 403: %s", revokedCreateRec.Code, revokedCreateRec.Body.String())
+	}
+
+	updateReq := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/roles/"+created.Role.ID, strings.NewReader(`{"name":"renamed"}`))
+	updateReq.Header.Set("Content-Type", "application/json")
+	updateReq.RemoteAddr = "203.0.113.9:5000"
+	updateReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+	updateReq.SetPathValue("id", created.Role.ID)
+	updateReq = updateReq.WithContext(auth.WithPrincipal(updateReq.Context(), principal))
+	revokedUpdateRec := httptest.NewRecorder()
+	server.handleUpdateRole(revokedUpdateRec, updateReq, principal)
+	if revokedUpdateRec.Code != http.StatusForbidden {
+		t.Fatalf("revoked update role status = %d, want 403: %s", revokedUpdateRec.Code, revokedUpdateRec.Body.String())
+	}
+}
+
+func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
+	ctx := context.Background()
+	requests := make(chan []byte, 4)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(target.Close)
+
+	a, st, ws, user := setupWakeupAPITestEnv(t)
+	w := apiDelegatedWakeup(ws, user.ID, target.URL)
+	w.ID = "wk_plain"
+	w.Name = "Plain gateway"
+	w.IncludeMCPToken = false
+	w.DelegatedByType = ""
+	w.DelegatedByUserID = ""
+	w.DelegatedPerms = nil
+	if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+		t.Fatalf("UpsertAgentWakeup: %v", err)
+	}
+	d := wakeups.NewDispatcher(st, a, target.Client())
+	server := NewServer(Options{
+		Store:                  st,
+		Auth:                   a,
+		Wakeups:                d,
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		DisableOutboxWorkers:   true,
+	})
+	if server.configuredBaseURL() != "" {
+		t.Fatalf("configuredBaseURL = %q, want empty", server.configuredBaseURL())
+	}
+
+	ingestReq := httptest.NewRequest(http.MethodPost, "http://request-host.invalid/api/v1/ingest/snapshot", nil)
+	ingestReq.Host = "request-host.invalid"
+	ingestReq.RemoteAddr = "203.0.113.9:5000"
+	host := apiWakeupTestHost(ws)
+	server.afterFindingsPersisted(ctx, ws, &host, []models.Finding{apiWakeupTestFinding(ws)}, nil, ingestReq, false)
+	server.WaitBackground()
+	decodeMCP := func(body []byte) (string, string) {
+		t.Helper()
+		var payload struct {
+			MCP struct {
+				URL   string `json:"url"`
+				Token string `json:"token"`
+			} `json:"mcp"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode wakeup payload: %v: %s", err, body)
+		}
+		return payload.MCP.URL, payload.MCP.Token
+	}
+	select {
+	case body := <-requests:
+		url, token := decodeMCP(body)
+		if url != "http://request-host.invalid/mcp" || token != "" {
+			t.Fatalf("async mcp = url %q token %q, want request fallback url", url, token)
+		}
+	default:
+		t.Fatal("expected an async tokenless wakeup request")
+	}
+
+	_, rawKey, err := a.CreateAPIKey(ctx, ws, "wakeup-test", []string{auth.ScopeAdmin}, nil)
+	if err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://request-host.invalid/api/v1/wakeups/wk_plain/test", nil)
+	req.Host = "request-host.invalid"
+	req.RemoteAddr = "203.0.113.9:5000"
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wakeup test status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case body := <-requests:
+		url, token := decodeMCP(body)
+		if url != "http://request-host.invalid/mcp" || token != "" {
+			t.Fatalf("test wakeup mcp = url %q token %q, want request fallback url", url, token)
+		}
+	default:
+		t.Fatal("expected a test tokenless wakeup request")
+	}
+}
+
+func TestOIDCCookieSecureFlagBehindHTTPSProxy(t *testing.T) {
+	cases := []struct {
+		name       string
+		baseURL    string
+		wantSecure bool
+	}{
+		{name: "https configured base url", baseURL: "https://hub.example.com", wantSecure: true},
+		{name: "http configured base url", baseURL: "http://hub.example.com", wantSecure: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+			server := NewServer(Options{
+				Store:                  st,
+				Auth:                   a,
+				BaseURL:                tc.baseURL,
+				DisableRateLimit:       true,
+				DisableAnalysisWorkers: true,
+				DisableOutboxWorkers:   true,
+			})
+			req := httptest.NewRequest(http.MethodGet, "http://internal.local/auth/oidc/login", nil)
+			req.RemoteAddr = "203.0.113.9:5000"
+			req.Header.Set("X-Forwarded-Proto", "https")
+			if req.TLS != nil {
+				t.Fatal("test request unexpectedly has TLS")
+			}
+			if got := server.requestScheme(req); got != "http" {
+				t.Fatalf("requestScheme = %q, want http (untrusted X-Forwarded-Proto must be ignored)", got)
+			}
+			if got := server.oidcTxCookie(req, "val", 600).Secure; got != tc.wantSecure {
+				t.Fatalf("oidcTxCookie Secure = %v, want %v", got, tc.wantSecure)
+			}
+			rec := httptest.NewRecorder()
+			_ = server.issueCSRFToken(rec, req)
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 || cookies[0].Name != oauthCSRFCookieName || cookies[0].Secure != tc.wantSecure {
+				t.Fatalf("csrf cookie = %+v, want %s with Secure=%v", cookies, oauthCSRFCookieName, tc.wantSecure)
+			}
+		})
+	}
+}
+
+func TestPairingReservedQuotaForAuthorizedCallers(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := NewServer(Options{
+		Store:                  st,
+		Auth:                   a,
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		DisableOutboxWorkers:   true,
+	})
+	h := server.Handler()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	expires := now.Add(time.Hour)
+	for i := 0; i < store.MaxUnauthPendingPairingsPerWorkspace; i++ {
+		if err := st.CreateHostPairingForCaller(ctx, models.HostPairing{
+			ID:          fmt.Sprintf("pair_unauth_seed_%d", i),
+			PairingCode: fmt.Sprintf("UNA%05d", i),
+			SecretHash:  fmt.Sprintf("unauth-secret-hash-%d", i),
+			Hostname:    "seed-host",
+			Status:      models.PairingStatusPending,
+			WorkspaceID: models.DefaultWorkspaceID,
+			ExpiresAt:   expires,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}, true); err != nil {
+			t.Fatalf("seed pairing %d: %v", i, err)
+		}
+	}
+	startPair := func(authHeader string) *httptest.ResponseRecorder {
+		body := strings.NewReader(`{"hostname":"cap-host","workspace_id":"` + models.DefaultWorkspaceID + `"}`)
+		req := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/agents/pair/start", body)
+		req.Header.Set("Content-Type", "application/json")
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		req.RemoteAddr = "203.0.113.9:5000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	anon := startPair("")
+	if anon.Code != http.StatusTooManyRequests {
+		t.Fatalf("anonymous pair/start status = %d, want 429: %s", anon.Code, anon.Body.String())
+	}
+	if got := anon.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("anonymous Retry-After = %q, want 60", got)
+	}
+
+	_, readKey, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "read-only", []string{auth.ScopeRead}, nil)
+	if err != nil {
+		t.Fatalf("create read-only api key: %v", err)
+	}
+	readOnly := startPair("Bearer " + readKey)
+	if readOnly.Code != http.StatusTooManyRequests {
+		t.Fatalf("read-only pair/start status = %d, want 429: %s", readOnly.Code, readOnly.Body.String())
+	}
+
+	_, enrollKey, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "enroll", []string{auth.ScopeWrite}, nil)
+	if err != nil {
+		t.Fatalf("create enroll api key: %v", err)
+	}
+	authorized := startPair("Bearer " + enrollKey)
+	if authorized.Code != http.StatusCreated {
+		t.Fatalf("authorized pair/start status = %d, want 201: %s", authorized.Code, authorized.Body.String())
+	}
+}
+
+func TestPairingPollReturns410AfterNewPairingFreesExpiredSlot(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pairing.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
+	server := NewServer(Options{
+		Store:                  st,
+		Auth:                   a,
+		DisableRateLimit:       true,
+		DisableAnalysisWorkers: true,
+		DisableOutboxWorkers:   true,
+	})
+	h := server.Handler()
+	startPair := func() (string, string) {
+		t.Helper()
+		body := strings.NewReader(`{"hostname":"expiry-host","workspace_id":"` + models.DefaultWorkspaceID + `"}`)
+		req := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/agents/pair/start", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "203.0.113.9:5000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("pair/start status = %d, want 201: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			PairingID  string `json:"pairing_id"`
+			PollSecret string `json:"poll_secret"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode pair/start: %v: %s", err, rec.Body.String())
+		}
+		return out.PairingID, out.PollSecret
+	}
+
+	p1ID, p1Secret := startPair()
+	raw, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	expiredAt := time.Now().UTC().Add(-time.Minute).Format("2006-01-02T15:04:05.000000000Z07:00")
+	if _, err := raw.Exec(`UPDATE host_pairings SET expires_at = ? WHERE id = ?`, expiredAt, p1ID); err != nil {
+		_ = raw.Close()
+		t.Fatalf("expire pairing: %v", err)
+	}
+	_ = raw.Close()
+
+	p2ID, _ := startPair()
+	if p2ID == "" || p2ID == p1ID {
+		t.Fatalf("second pairing id = %q, want distinct non-empty id", p2ID)
+	}
+
+	pollBody := fmt.Sprintf(`{"pairing_id":%q,"poll_secret":%q}`, p1ID, p1Secret)
+	req := httptest.NewRequest(http.MethodPost, "http://example.invalid/api/v1/agents/pair/poll", strings.NewReader(pollBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "203.0.113.9:5000"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expired pair/poll status = %d, want 410: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode pair/poll: %v: %s", err, rec.Body.String())
+	}
+	if out.Status != "expired" {
+		t.Fatalf("expired pair/poll status = %q, want expired", out.Status)
 	}
 }

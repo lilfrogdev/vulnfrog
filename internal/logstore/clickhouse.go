@@ -64,9 +64,6 @@ func withRedirectPolicy(client *http.Client) *http.Client {
 	if client == nil {
 		return nil
 	}
-	if client.CheckRedirect != nil {
-		return client
-	}
 	clone := *client
 	clone.CheckRedirect = noRedirects
 	return &clone

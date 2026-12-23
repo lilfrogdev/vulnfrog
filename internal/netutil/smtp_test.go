@@ -24,7 +24,7 @@ func TestValidateSMTPTarget(t *testing.T) {
 	}{
 		{"smtp.example.com", "", "smtp.example.com", "587"},
 		{"  SMTP.Example.com  ", " 2525 ", "SMTP.Example.com", "2525"},
-		{"smtp.example.com.", "", "smtp.example.com", "587"},
+		{"smtp.example.com.", "", "smtp.example.com.", "587"},
 		{"a-b.example.com", "1", "a-b.example.com", "1"},
 		{"a.example.com", "65535", "a.example.com", "65535"},
 		{"127.0.0.1", "25", "127.0.0.1", "25"},
@@ -358,6 +358,10 @@ func (m *smtpMock) serveConn(base net.Conn) {
 }
 
 func newSMTPTestCert(t *testing.T) (*tls.Certificate, *x509.CertPool) {
+	return newSMTPTestCertFor(t, "localhost")
+}
+
+func newSMTPTestCertFor(t *testing.T, dnsNames ...string) (*tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -372,7 +376,7 @@ func newSMTPTestCert(t *testing.T) (*tls.Certificate, *x509.CertPool) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		DNSNames:              []string{"localhost"},
+		DNSNames:              dnsNames,
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -491,6 +495,98 @@ func TestSendSMTPStartTLSSuccessPreservesHostname(t *testing.T) {
 		}
 	}
 	if body := mock.messageBody(); !strings.Contains(body, "Subject: secure") {
+		t.Errorf("message body = %q", body)
+	}
+}
+
+func TestSendSMTPFailsOverAcrossCandidateIPsWithinBudget(t *testing.T) {
+	origLookup, origDial := lookupIPAddr, dialRaw
+	t.Cleanup(func() {
+		lookupIPAddr = origLookup
+		dialRaw = origDial
+	})
+
+	mock := startSMTPMock(t, false, nil)
+	stalled := 0
+	lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("127.0.0.2")},
+			{IP: net.ParseIP("127.0.0.1")},
+		}, nil
+	}
+	dialRaw = func(ctx context.Context, dialer *net.Dialer, network, target string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(target)
+		if err != nil {
+			return nil, err
+		}
+		if host == "127.0.0.2" {
+			stalled++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return origDial(ctx, dialer, network, target)
+	}
+
+	const budget = 800 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	start := time.Now()
+	err := SendSMTP(ctx, SMTPMessage{
+		Host: "dualstack.example.com",
+		Port: mock.port(t),
+		From: "from@example.com",
+		To:   []string{"to@example.com"},
+		Body: []byte("Subject: failover\r\n\r\nhello\r\n"),
+	})
+	if err != nil {
+		t.Fatalf("SendSMTP: %v", err)
+	}
+	if stalled != 1 {
+		t.Errorf("stalled first candidate %d times, want 1", stalled)
+	}
+	if elapsed := time.Since(start); elapsed >= budget {
+		t.Errorf("SendSMTP took %v, want failover before %v budget", elapsed, budget)
+	}
+	if body := mock.messageBody(); !strings.Contains(body, "Subject: failover") {
+		t.Errorf("message body = %q", body)
+	}
+}
+
+func TestSendSMTPPreservesTrailingDotForDNSLookup(t *testing.T) {
+	origLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = origLookup })
+
+	cert, roots := newSMTPTestCertFor(t, "smtp.example.com")
+	mock := startSMTPMock(t, true, cert)
+	var lookedUpHost string
+	lookupIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		lookedUpHost = host
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+
+	tlsCfg := ClientTLSConfig()
+	tlsCfg.RootCAs = roots
+	err := SendSMTP(context.Background(), SMTPMessage{
+		Host:            "smtp.example.com.",
+		Port:            mock.port(t),
+		Username:        "user",
+		Password:        "pass",
+		From:            "from@example.com",
+		To:              []string{"to@example.com"},
+		Body:            []byte("Subject: fqdn\r\n\r\nhello\r\n"),
+		RequireStartTLS: true,
+		TLSConfig:       tlsCfg,
+	})
+	if err != nil {
+		t.Fatalf("SendSMTP: %v", err)
+	}
+	if lookedUpHost != "smtp.example.com." {
+		t.Errorf("DNS lookup host = %q, want %q", lookedUpHost, "smtp.example.com.")
+	}
+	if got := mock.serverName(); got != "smtp.example.com" {
+		t.Errorf("TLS ServerName = %q, want %q", got, "smtp.example.com")
+	}
+	if body := mock.messageBody(); !strings.Contains(body, "Subject: fqdn") {
 		t.Errorf("message body = %q", body)
 	}
 }

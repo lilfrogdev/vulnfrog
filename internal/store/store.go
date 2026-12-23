@@ -37,8 +37,11 @@ var (
 )
 
 const (
-	MaxPendingPairingsPerWorkspace = 256
-	MaxPendingPairingsGlobal       = 4096
+	MaxPendingPairingsPerWorkspace       = 256
+	MaxPendingPairingsGlobal             = 4096
+	MaxUnauthPendingPairingsPerWorkspace = 192
+	MaxUnauthPendingPairingsGlobal       = 3072
+	ExpiredPairingRetention              = 15 * time.Minute
 )
 
 type MutationActorKind string
@@ -52,6 +55,7 @@ const (
 type MutationActor struct {
 	Kind          MutationActorKind
 	ID            string
+	SessionID     string
 	UserID        string
 	WorkspaceID   string
 	AllWorkspaces bool
@@ -400,6 +404,7 @@ type Store interface {
 
 	// Host Pairings
 	CreateHostPairing(ctx context.Context, pairing models.HostPairing) error
+	CreateHostPairingForCaller(ctx context.Context, pairing models.HostPairing, authorized bool) error
 	GetHostPairing(ctx context.Context, idOrCode string) (*models.HostPairing, error)
 	ListHostPairings(ctx context.Context, workspaceID string, status models.PairingStatus, now time.Time, limit int) ([]models.HostPairing, error)
 	ApproveHostPairing(ctx context.Context, idOrCode, workspaceID, approvedBy string, now time.Time) (*models.HostPairing, error)
