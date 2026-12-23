@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,14 +28,27 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
+
+var apiTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
+	return sqlite.Open(path)
+})
+
+var prehashedAdminPassword = sync.OnceValues(func() (string, error) {
+	return auth.HashPassword("supersecret")
+})
 
 type testEnv struct {
 	t      *testing.T
 	server *httptest.Server
 	client *http.Client
 	store  *sqlite.SQLiteStore
+
+	auth        *auth.LocalAdminAuth
+	serverStore store.Store
+	apiServer   *api.Server
 }
 
 type userJSON struct {
@@ -55,11 +70,7 @@ func newTestEnvWithAnalyzer(t *testing.T, an *analyzer.Analyzer, mcpHandlers ...
 
 func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage *analyzer.TriageEngine, mcpHandlers ...http.Handler) *testEnv {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	var mcpHandler http.Handler
 	if len(mcpHandlers) > 0 {
@@ -85,10 +96,13 @@ func newTestEnvWithAnalyzerAndTriage(t *testing.T, an *analyzer.Analyzer, triage
 		t.Fatalf("create cookie jar: %v", err)
 	}
 	return &testEnv{
-		t:      t,
-		server: ts,
-		client: &http.Client{Jar: jar},
-		store:  st,
+		t:           t,
+		server:      ts,
+		client:      &http.Client{Jar: jar},
+		store:       st,
+		auth:        a,
+		serverStore: st,
+		apiServer:   server,
 	}
 }
 
@@ -99,23 +113,35 @@ func (e *testEnv) rawRequest(method, path string, body any, token string) (*http
 
 func (e *testEnv) rawRequestWithClient(client *http.Client, method, path string, body any, token string) (*http.Response, []byte) {
 	e.t.Helper()
-	var reader io.Reader
+	var raw []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var err error
+		raw, err = json.Marshal(body)
 		if err != nil {
 			e.t.Fatalf("encode %s %s: %v", method, path, err)
 		}
-		reader = bytes.NewReader(raw)
+	}
+	return e.requestRawWithClient(client, method, path, raw, token, nil)
+}
+
+func (e *testEnv) requestRawWithClient(client *http.Client, method, path string, body []byte, token string, headers map[string]string) (*http.Response, []byte) {
+	e.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequest(method, e.server.URL+path, reader)
 	if err != nil {
 		e.t.Fatalf("build %s %s: %v", method, path, err)
 	}
-	if body != nil {
+	if body != nil && headers["Content-Type"] == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -130,20 +156,22 @@ func (e *testEnv) rawRequestWithClient(client *http.Client, method, path string,
 	return resp, raw
 }
 
+func (e *testEnv) doJSON(method, path string, body any, token string, headers map[string]string) (*http.Response, []byte) {
+	e.t.Helper()
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			e.t.Fatalf("encode %s %s: %v", method, path, err)
+		}
+	}
+	return e.requestRawWithClient(e.client, method, path, raw, token, headers)
+}
+
 func (e *testEnv) rawRequestHeaders(method, path string, body []byte, headers map[string]string) *http.Response {
 	e.t.Helper()
-	req, err := http.NewRequest(method, e.server.URL+path, bytes.NewReader(body))
-	if err != nil {
-		e.t.Fatalf("build %s %s: %v", method, path, err)
-	}
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-	resp, err := e.client.Do(req)
-	if err != nil {
-		e.t.Fatalf("request %s %s: %v", method, path, err)
-	}
-	resp.Body.Close()
+	resp, _ := e.requestRawWithClient(e.client, method, path, body, "", headers)
 	return resp
 }
 
@@ -165,7 +193,55 @@ func requireStatus(t *testing.T, resp *http.Response, want int) {
 	}
 }
 
+func seedAdminUser(t *testing.T) models.User {
+	t.Helper()
+	hash, err := prehashedAdminPassword()
+	if err != nil {
+		t.Fatalf("hash admin password: %v", err)
+	}
+	return models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  models.DefaultWorkspaceID,
+		Email:        "admin@example.com",
+		PasswordHash: hash,
+		Role:         models.SystemRoleAdmin,
+		AuthProvider: "local",
+		CreatedAt:    time.Now().UTC(),
+	}
+}
+
 func (e *testEnv) setupAdmin() {
+	e.t.Helper()
+	if e.auth == nil {
+		e.setupAdminViaHTTP()
+		return
+	}
+	user := seedAdminUser(e.t)
+	ctx := context.Background()
+	if err := e.store.BootstrapInitialAdmin(ctx, models.DefaultWorkspaceID, user); err != nil {
+		e.t.Fatalf("bootstrap initial admin: %v", err)
+	}
+	token, err := e.auth.CreateSessionTokenContext(ctx, user)
+	if err != nil {
+		e.t.Fatalf("create admin session: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	e.auth.SetSessionCookie(rec, token)
+	if e.client.Jar == nil {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			e.t.Fatalf("create cookie jar: %v", err)
+		}
+		e.client.Jar = jar
+	}
+	u, err := url.Parse(e.server.URL)
+	if err != nil {
+		e.t.Fatalf("parse server URL: %v", err)
+	}
+	e.client.Jar.SetCookies(u, rec.Result().Cookies())
+}
+
+func (e *testEnv) setupAdminViaHTTP() {
 	e.t.Helper()
 	var out struct {
 		User userJSON `json:"user"`
@@ -211,7 +287,7 @@ func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
 		t.Fatalf("unexpected pre-setup auth status: %+v", status)
 	}
 
-	env.setupAdmin()
+	env.setupAdminViaHTTP()
 
 	resp = env.request(http.MethodGet, "/api/v1/auth/status", nil, "", &status)
 	requireStatus(t, resp, http.StatusOK)
@@ -741,11 +817,7 @@ func (s conflictEnrollmentStore) MarkEnrollmentTokenUsed(context.Context, string
 }
 
 func TestEnrollRollsBackHostWhenTokenAlreadyUsed(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	rawToken, hash, prefix, err := a.GenerateToken("vfe")
@@ -809,11 +881,7 @@ func TestEnrollRollsBackHostWhenTokenAlreadyUsed(t *testing.T) {
 }
 
 func TestInstallScriptEndpoint(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 
 	server := api.NewServer(api.Options{
@@ -976,11 +1044,7 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 }
 
 func TestEnrollmentTokenInstallCommandHTTPS(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -997,7 +1061,7 @@ func TestEnrollmentTokenInstallCommandHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a, serverStore: st, apiServer: server}
 	env.setupAdmin()
 
 	var out struct {
@@ -1032,13 +1096,10 @@ func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st, err := sqlite.Open(":memory:")
-			if err != nil {
-				t.Fatalf("open sqlite: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+			st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-			if _, err := a.SetupAdmin(context.Background(), models.DefaultWorkspaceID, "admin@example.com", "supersecret"); err != nil {
+			user := seedAdminUser(t)
+			if err := st.BootstrapInitialAdmin(context.Background(), models.DefaultWorkspaceID, user); err != nil {
 				t.Fatalf("setup admin: %v", err)
 			}
 			_, rawKey, err := a.CreateAPIKey(context.Background(), models.DefaultWorkspaceID, "test", []string{auth.ScopeAdmin}, nil)
@@ -1055,7 +1116,7 @@ func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 			})
 			ts := httptest.NewServer(server.Handler())
 			t.Cleanup(ts.Close)
-			env := &testEnv{t: t, server: ts, client: &http.Client{}, store: st}
+			env := &testEnv{t: t, server: ts, client: &http.Client{}, store: st, auth: a, serverStore: st, apiServer: server}
 
 			resp := env.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "prod"}, rawKey, nil)
 			requireStatus(t, resp, tc.wantStatus)
@@ -1451,12 +1512,12 @@ func testSnapshotFacts() models.SnapshotFacts {
 	}
 }
 
-func (e *testEnv) enrollHost() (string, string) {
+func (e *testEnv) enrollNamedHost(hostname string) (string, string) {
 	e.t.Helper()
 	var tokenResp struct {
 		RawToken string `json:"raw_token"`
 	}
-	resp := e.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "test"}, "", &tokenResp)
+	resp := e.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": hostname}, "", &tokenResp)
 	requireStatus(e.t, resp, http.StatusCreated)
 
 	var enrollResp struct {
@@ -1465,7 +1526,7 @@ func (e *testEnv) enrollHost() (string, string) {
 	}
 	resp = e.request(http.MethodPost, "/api/v1/ingest/enroll", map[string]any{
 		"enrollment_token": tokenResp.RawToken,
-		"hostname":         "prod-1",
+		"hostname":         hostname,
 		"os":               "linux",
 		"distro":           "ubuntu",
 		"distro_version":   "24.04",
@@ -1475,7 +1536,15 @@ func (e *testEnv) enrollHost() (string, string) {
 		"ips":              []string{"10.0.0.5"},
 	}, "", &enrollResp)
 	requireStatus(e.t, resp, http.StatusOK)
+	if enrollResp.HostID == "" || enrollResp.AgentToken == "" {
+		e.t.Fatalf("unexpected enroll response: %+v", enrollResp)
+	}
 	return enrollResp.HostID, enrollResp.AgentToken
+}
+
+func (e *testEnv) enrollHost() (string, string) {
+	e.t.Helper()
+	return e.enrollNamedHost("prod-1")
 }
 
 func testRichFacts() models.SnapshotFacts {
@@ -1531,7 +1600,7 @@ func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
 	requireStatus(t, resp, http.StatusForbidden)
 
 	// The rejected requests must not have created the admin account.
-	env.setupAdmin()
+	env.setupAdminViaHTTP()
 
 	resp = env.rawRequestHeaders(http.MethodPost, "/api/v1/auth/login", credentials, map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded",
@@ -1608,11 +1677,7 @@ func TestLogRetentionDaysExposure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st, err := sqlite.Open(":memory:")
-			if err != nil {
-				t.Fatalf("open sqlite: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+			st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 			srv := api.NewServer(api.Options{
 				Store:            st,
@@ -2231,6 +2296,11 @@ func TestDeclarativeWakeupEditRequiresTokenAuthorizationAndOverwritesProvenance(
 	if stored.DelegatedByType != models.WakeupDelegatorSession || stored.DelegatedByUserID != admin.ID {
 		t.Fatalf("declarative provenance not overwritten: %+v", stored)
 	}
+}
+
+func (e *testEnv) processOutboxUntil(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	processOutboxUntil(t, e.apiServer, timeout, cond)
 }
 
 func processOutboxUntil(t *testing.T, server *api.Server, timeout time.Duration, cond func() bool) {

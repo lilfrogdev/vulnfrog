@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -97,50 +98,6 @@ func (a *cliApp) printMaintenanceUsage(w io.Writer) {
 	fmt.Fprintln(w, "  delete <id>    alias for cancel")
 }
 
-func (a *cliApp) newCommandFlags(name string, g *globalFlags) *flag.FlagSet {
-	fs := flag.NewFlagSet("vulnfrog "+name, flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	// Empty defaults prevent --help/errors from echoing secret-bearing global flag values.
-	fs.String("url", "", "server URL (default: config file or VULNFROG_URL)")
-	fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)")
-	fs.String("workspace", "", "workspace ID (default: config file or VULNFROG_WORKSPACE)")
-	fs.Bool("json", false, "emit JSON instead of a table")
-	return fs
-}
-
-func parseCommandFlags(fs *flag.FlagSet, args []string, g *globalFlags) ([]string, int, bool) {
-	valueFlags := map[string]bool{}
-	fs.VisitAll(func(f *flag.Flag) {
-		if boolFlag, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
-			return
-		}
-		valueFlags[f.Name] = true
-	})
-	flagArgs, positional := splitFlagsAndPositionals(args, valueFlags)
-	if err := fs.Parse(flagArgs); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil, 0, false
-		}
-		return nil, 2, false
-	}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "url":
-			g.URL = f.Value.String()
-		case "key":
-			g.Key = f.Value.String()
-		case "workspace":
-			g.Workspace = f.Value.String()
-		case "json":
-			parsed, err := strconv.ParseBool(f.Value.String())
-			if err == nil {
-				g.JSON = parsed
-			}
-		}
-	})
-	return positional, 0, true
-}
-
 type repeatableFlag []string
 
 func (r *repeatableFlag) String() string { return strings.Join(*r, ",") }
@@ -151,14 +108,14 @@ func (r *repeatableFlag) Set(value string) error {
 }
 
 func (a *cliApp) cmdCasesList(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases list", &g)
-	host := fs.String("host", "", "filter by host ID")
-	state := fs.String("state", "", "filter by case state")
-	kind := fs.String("kind", "", "filter by case kind")
-	severity := fs.String("severity", "", "filter by severity")
-	limit := fs.Int("limit", 50, "maximum cases")
-	cursor := fs.String("cursor", "", "continue from a previous page")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases list", &g)
+	host := p.fs.String("host", "", "filter by host ID")
+	state := p.fs.String("state", "", "filter by case state")
+	kind := p.fs.String("kind", "", "filter by case kind")
+	severity := p.fs.String("severity", "", "filter by severity")
+	limit := p.fs.Int("limit", 50, "maximum cases")
+	cursor := p.fs.String("cursor", "", "continue from a previous page")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -182,10 +139,7 @@ func (a *cliApp) cmdCasesList(args []string, g globalFlags) int {
 		return a.errf("list cases: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, res); err != nil {
-			return a.errf("encode cases: %v", err)
-		}
-		return 0
+		return a.emitJSON(res, "encode cases")
 	}
 	rows := make([][]string, 0, len(res.Cases))
 	for _, item := range res.Cases {
@@ -212,8 +166,8 @@ func (a *cliApp) cmdCasesList(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) cmdCasesShow(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases show", &g)
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases show", &g)
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -229,10 +183,7 @@ func (a *cliApp) cmdCasesShow(args []string, g globalFlags) int {
 		return a.errf("show case: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, detail); err != nil {
-			return a.errf("encode case: %v", err)
-		}
-		return 0
+		return a.emitJSON(detail, "encode case")
 	}
 	item := detail.Case
 	hostLabel := item.Hostname
@@ -324,123 +275,134 @@ func formatCaseTarget(t models.CaseTarget) string {
 	return strings.Join(parts, " ")
 }
 
+type caseMutation struct {
+	cmd             string
+	errCtx          string
+	fs              *flag.FlagSet
+	caseID          string
+	expectedVersion int64
+	prepare         func() (int, bool)
+	mutate          func(ctx context.Context, c *hubClient, caseID string, version int64) (*models.Case, error)
+	render          func(updated *models.Case)
+}
+
+func (a *cliApp) runCaseMutation(g globalFlags, m caseMutation) int {
+	if expectedVersionExplicit(m.fs) && m.expectedVersion <= 0 {
+		return a.usagef("%s: --expected-version must be >= 1", m.cmd)
+	}
+	if m.prepare != nil {
+		if code, ok := m.prepare(); !ok {
+			return code
+		}
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	version, err := resolveCaseExpectedVersion(ctx, c, m.caseID, m.expectedVersion)
+	if err != nil {
+		return a.errf("%s: %v", m.errCtx, err)
+	}
+	updated, err := m.mutate(ctx, c, m.caseID, version)
+	if err != nil {
+		return a.errf("%s: %v", m.errCtx, err)
+	}
+	if g.JSON {
+		return a.emitJSON(map[string]any{"case": updated}, "encode case")
+	}
+	m.render(updated)
+	return 0
+}
+
 func (a *cliApp) cmdCasesAck(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases ack", &g)
-	expectedVersion := fs.Int64("expected-version", 0, "expected current case version")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases ack", &g)
+	expectedVersion := p.fs.Int64("expected-version", 0, "expected current case version")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) != 1 {
 		return a.usagef("usage: vulnfrog cases ack <case-id> [--expected-version n]")
 	}
-	versionExplicit := expectedVersionExplicit(fs)
-	if versionExplicit && *expectedVersion <= 0 {
-		return a.usagef("cases ack: --expected-version must be >= 1")
-	}
-	c, _, err := a.client(g)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	ctx := context.Background()
-	version, err := resolveCaseExpectedVersion(ctx, c, pos[0], *expectedVersion)
-	if err != nil {
-		return a.errf("acknowledge case: %v", err)
-	}
-	updated, err := c.AcknowledgeCase(ctx, pos[0], version)
-	if err != nil {
-		return a.errf("acknowledge case: %v", err)
-	}
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"case": updated}); err != nil {
-			return a.errf("encode case: %v", err)
-		}
-		return 0
-	}
-	fmt.Fprintf(a.stdout, "Acknowledged case %s (state=%s version=%d)\n", updated.ID, updated.State, updated.Version)
-	return 0
+	return a.runCaseMutation(g, caseMutation{
+		cmd:             "cases ack",
+		errCtx:          "acknowledge case",
+		fs:              p.fs,
+		caseID:          pos[0],
+		expectedVersion: *expectedVersion,
+		mutate: func(ctx context.Context, c *hubClient, caseID string, version int64) (*models.Case, error) {
+			return c.AcknowledgeCase(ctx, caseID, version)
+		},
+		render: func(updated *models.Case) {
+			fmt.Fprintf(a.stdout, "Acknowledged case %s (state=%s version=%d)\n", updated.ID, updated.State, updated.Version)
+		},
+	})
 }
 
 func (a *cliApp) cmdCasesResolve(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases resolve", &g)
-	kind := fs.String("kind", "", "resolution kind (manual, false_positive, mitigated, wont_fix)")
-	reason := fs.String("reason", "", "resolution reason")
-	expectedVersion := fs.Int64("expected-version", 0, "expected current case version")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases resolve", &g)
+	kind := p.fs.String("kind", "", "resolution kind (manual, false_positive, mitigated, wont_fix)")
+	reason := p.fs.String("reason", "", "resolution reason")
+	expectedVersion := p.fs.Int64("expected-version", 0, "expected current case version")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) != 1 {
 		return a.usagef("usage: vulnfrog cases resolve <case-id> --kind manual|false_positive|mitigated|wont_fix --reason text [--expected-version n]")
 	}
-	if expectedVersionExplicit(fs) && *expectedVersion <= 0 {
-		return a.usagef("cases resolve: --expected-version must be >= 1")
-	}
-	c, _, err := a.client(g)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	ctx := context.Background()
-	version, err := resolveCaseExpectedVersion(ctx, c, pos[0], *expectedVersion)
-	if err != nil {
-		return a.errf("resolve case: %v", err)
-	}
-	updated, err := c.ResolveCase(ctx, pos[0], *kind, *reason, version)
-	if err != nil {
-		return a.errf("resolve case: %v", err)
-	}
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"case": updated}); err != nil {
-			return a.errf("encode case: %v", err)
-		}
-		return 0
-	}
-	fmt.Fprintf(a.stdout, "Resolved case %s (resolution=%s state=%s version=%d)\n",
-		updated.ID, updated.ResolutionKind, updated.State, updated.Version)
-	return 0
+	return a.runCaseMutation(g, caseMutation{
+		cmd:             "cases resolve",
+		errCtx:          "resolve case",
+		fs:              p.fs,
+		caseID:          pos[0],
+		expectedVersion: *expectedVersion,
+		mutate: func(ctx context.Context, c *hubClient, caseID string, version int64) (*models.Case, error) {
+			return c.ResolveCase(ctx, caseID, *kind, *reason, version)
+		},
+		render: func(updated *models.Case) {
+			fmt.Fprintf(a.stdout, "Resolved case %s (resolution=%s state=%s version=%d)\n",
+				updated.ID, updated.ResolutionKind, updated.State, updated.Version)
+		},
+	})
 }
 
 func (a *cliApp) cmdCasesAcceptRisk(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases accept-risk", &g)
-	reason := fs.String("reason", "", "risk acceptance reason")
-	until := fs.String("until", "", "accept until RFC3339 time or duration (e.g. 7d, 24h)")
-	expectedVersion := fs.Int64("expected-version", 0, "expected current case version")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases accept-risk", &g)
+	reason := p.fs.String("reason", "", "risk acceptance reason")
+	until := p.fs.String("until", "", "accept until RFC3339 time or duration (e.g. 7d, 24h)")
+	expectedVersion := p.fs.Int64("expected-version", 0, "expected current case version")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
 	if len(pos) != 1 {
 		return a.usagef("usage: vulnfrog cases accept-risk <case-id> --reason text --until 7d|<RFC3339> [--expected-version n]")
 	}
-	if expectedVersionExplicit(fs) && *expectedVersion <= 0 {
-		return a.usagef("cases accept-risk: --expected-version must be >= 1")
-	}
-	deadline, err := parseFlexibleTime(*until, time.Now().UTC())
-	if err != nil {
-		return a.usagef("cases accept-risk: %v", err)
-	}
-	c, _, err := a.client(g)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	ctx := context.Background()
-	version, err := resolveCaseExpectedVersion(ctx, c, pos[0], *expectedVersion)
-	if err != nil {
-		return a.errf("accept case risk: %v", err)
-	}
-	updated, err := c.AcceptCaseRisk(ctx, pos[0], *reason, deadline, version)
-	if err != nil {
-		return a.errf("accept case risk: %v", err)
-	}
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"case": updated}); err != nil {
-			return a.errf("encode case: %v", err)
-		}
-		return 0
-	}
-	fmt.Fprintf(a.stdout, "Accepted risk for case %s until %s (state=%s version=%d)\n",
-		updated.ID, deadline.Format(time.RFC3339), updated.State, updated.Version)
-	return 0
+	var deadline time.Time
+	return a.runCaseMutation(g, caseMutation{
+		cmd:             "cases accept-risk",
+		errCtx:          "accept case risk",
+		fs:              p.fs,
+		caseID:          pos[0],
+		expectedVersion: *expectedVersion,
+		prepare: func() (int, bool) {
+			var err error
+			deadline, err = parseFlexibleTime(*until, time.Now().UTC())
+			if err != nil {
+				return a.usagef("cases accept-risk: %v", err), false
+			}
+			return 0, true
+		},
+		mutate: func(ctx context.Context, c *hubClient, caseID string, version int64) (*models.Case, error) {
+			return c.AcceptCaseRisk(ctx, caseID, *reason, deadline, version)
+		},
+		render: func(updated *models.Case) {
+			fmt.Fprintf(a.stdout, "Accepted risk for case %s until %s (state=%s version=%d)\n",
+				updated.ID, deadline.Format(time.RFC3339), updated.State, updated.Version)
+		},
+	})
 }
 
 func expectedVersionExplicit(fs *flag.FlagSet) bool {
@@ -468,16 +430,16 @@ func resolveCaseExpectedVersion(ctx context.Context, c *hubClient, caseID string
 }
 
 func (a *cliApp) cmdCasesLinkChange(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases link-change", &g)
-	phase := fs.String("phase", "proposed", "change phase (proposed, deployed)")
-	kind := fs.String("kind", "", "change kind (commit, pull_request, deployment)")
-	repo := fs.String("repo", "", "repository reference")
-	changeRef := fs.String("change-ref", "", "change reference")
-	commit := fs.String("commit", "", "commit digest (sha1:... or sha256:...)")
-	artifact := fs.String("artifact", "", "artifact digest (sha256:..., sha384:..., sha512:...)")
-	expectedVersion := fs.Int64("expected-version", 0, "expected current case version")
-	idempotencyKey := fs.String("idempotency-key", "", "idempotency key (generated when omitted)")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases link-change", &g)
+	phase := p.fs.String("phase", "proposed", "change phase (proposed, deployed)")
+	kind := p.fs.String("kind", "", "change kind (commit, pull_request, deployment)")
+	repo := p.fs.String("repo", "", "repository reference")
+	changeRef := p.fs.String("change-ref", "", "change reference")
+	commit := p.fs.String("commit", "", "commit digest (sha1:... or sha256:...)")
+	artifact := p.fs.String("artifact", "", "artifact digest (sha256:..., sha384:..., sha512:...)")
+	expectedVersion := p.fs.Int64("expected-version", 0, "expected current case version")
+	idempotencyKey := p.fs.String("idempotency-key", "", "idempotency key (generated when omitted)")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -514,10 +476,7 @@ func (a *cliApp) cmdCasesLinkChange(args []string, g globalFlags) int {
 		return a.errf("link case change: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, res); err != nil {
-			return a.errf("encode link response: %v", err)
-		}
-		return 0
+		return a.emitJSON(res, "encode link response")
 	}
 	fmt.Fprintf(a.stdout, "Linked change %s to case %s (phase=%s case_version=%d idempotent=%t)\n",
 		res.ChangeID, res.CaseID, res.Phase, res.CaseVersion, res.Idempotent)
@@ -525,9 +484,9 @@ func (a *cliApp) cmdCasesLinkChange(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) cmdCasesProofs(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases proofs", &g)
-	output := fs.String("output", "", "write the first proof envelope JSON to a file")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("cases proofs", &g)
+	output := p.fs.String("output", "", "write the first proof envelope JSON to a file")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -561,10 +520,7 @@ func (a *cliApp) cmdCasesProofs(args []string, g globalFlags) int {
 		}
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, res); err != nil {
-			return a.errf("encode proofs: %v", err)
-		}
-		return 0
+		return a.emitJSON(res, "encode proofs")
 	}
 	if strings.TrimSpace(*output) != "" {
 		return 0
@@ -588,25 +544,7 @@ func (a *cliApp) cmdCasesProofs(args []string, g globalFlags) int {
 	return 0
 }
 
-func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("cases verify-proof", &g)
-	proofPath := fs.String("proof", "", "proof envelope JSON file, or - for stdin")
-	pubKeyPath := fs.String("pubkey", "", "P-256 public key PEM file")
-	cpWorkspace := fs.String("checkpoint-workspace", "", "expected governance workspace ID")
-	cpSeq := fs.Int64("checkpoint-seq", 0, "expected governance chain sequence")
-	cpHash := fs.String("checkpoint-hash", "", "expected governance entry hash")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
-	if !ok {
-		return code
-	}
-	if len(pos) > 0 {
-		return a.usagef("usage: vulnfrog cases verify-proof --proof file|- --pubkey pem [--checkpoint-workspace id] [--checkpoint-seq n] [--checkpoint-hash hash]")
-	}
-	proofFile := strings.TrimSpace(*proofPath)
-	pubFile := strings.TrimSpace(*pubKeyPath)
-	if proofFile == "" || pubFile == "" {
-		return a.usagef("cases verify-proof: --proof and --pubkey are required")
-	}
+func (a *cliApp) parseProofCheckpoint(fs *flag.FlagSet, workspace string, seq int64, hash string) (*proof.GovernanceCheckpoint, int, bool) {
 	checkpointFlagsSet := 0
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -614,38 +552,27 @@ func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
 			checkpointFlagsSet++
 		}
 	})
-	if checkpointFlagsSet > 0 {
-		if checkpointFlagsSet != 3 || strings.TrimSpace(*cpWorkspace) == "" || *cpSeq < 1 || strings.TrimSpace(*cpHash) == "" {
-			return a.usagef("cases verify-proof: --checkpoint-workspace, --checkpoint-seq, and --checkpoint-hash must be provided together (workspace non-empty, seq >= 1, 64-hex hash)")
-		}
+	if checkpointFlagsSet == 0 {
+		return nil, 0, true
 	}
-	data, err := readProofInput(a.stdin, proofFile)
-	if err != nil {
-		return a.errf("verify proof: %v", err)
+	if checkpointFlagsSet != 3 || strings.TrimSpace(workspace) == "" || seq < 1 || strings.TrimSpace(hash) == "" {
+		return nil, a.usagef("cases verify-proof: --checkpoint-workspace, --checkpoint-seq, and --checkpoint-hash must be provided together (workspace non-empty, seq >= 1, 64-hex hash)"), false
 	}
-	envelopes, err := decodeProofEnvelopes(data)
-	if err != nil {
-		return a.errf("verify proof: %v", err)
-	}
-	pub, err := proof.LoadPublicKey(pubFile)
-	if err != nil {
-		return a.errf("verify proof: load public key: %v", err)
-	}
-	var checkpoint *proof.GovernanceCheckpoint
-	if checkpointFlagsSet == 3 {
-		checkpoint = &proof.GovernanceCheckpoint{
-			WorkspaceID: strings.TrimSpace(*cpWorkspace),
-			Seq:         *cpSeq,
-			EntryHash:   canonicalGovernanceHash(*cpHash),
-		}
-	}
+	return &proof.GovernanceCheckpoint{
+		WorkspaceID: strings.TrimSpace(workspace),
+		Seq:         seq,
+		EntryHash:   canonicalGovernanceHash(hash),
+	}, 0, true
+}
+
+func verifyProofEnvelopes(envelopes []proof.OfflineEnvelope, pub *ecdsa.PublicKey, checkpoint *proof.GovernanceCheckpoint) ([]verifyProofEnvelopeResult, error) {
 	results := make([]verifyProofEnvelopeResult, 0, len(envelopes))
 	for i, env := range envelopes {
 		normalizedEnv := env
 		normalizedEnv.GovernanceEntryHash = canonicalGovernanceHash(env.GovernanceEntryHash)
-		verifyResult, verifyErr := proof.VerifyEnvelopeDetailed(normalizedEnv, pub, checkpoint)
-		if verifyErr != nil {
-			return a.errf("verify proof: envelope %d: %v", i+1, verifyErr)
+		verifyResult, err := proof.VerifyEnvelopeDetailed(normalizedEnv, pub, checkpoint)
+		if err != nil {
+			return nil, fmt.Errorf("envelope %d: %w", i+1, err)
 		}
 		results = append(results, verifyProofEnvelopeResult{
 			Index:                     i + 1,
@@ -661,6 +588,10 @@ func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
 			GovernanceReceiptVerified: verifyResult.GovernanceReceiptVerified,
 		})
 	}
+	return results, nil
+}
+
+func summarizeProofVerification(results []verifyProofEnvelopeResult, checkpoint *proof.GovernanceCheckpoint) (bool, bool, bool) {
 	signatureVerified := len(results) > 0
 	checkpointMatched := checkpoint != nil && len(results) > 0
 	governanceReceiptVerified := len(results) > 0
@@ -669,39 +600,43 @@ func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
 		checkpointMatched = checkpointMatched && r.CheckpointMatched
 		governanceReceiptVerified = governanceReceiptVerified && r.GovernanceReceiptVerified
 	}
-	if g.JSON {
-		out := struct {
-			Status                    string                      `json:"status"`
-			Count                     int                         `json:"count"`
-			CaseIDs                   []string                    `json:"case_ids"`
-			ChangeIDs                 []string                    `json:"change_ids"`
-			KeyID                     string                      `json:"signing_key_id"`
-			Workspaces                []string                    `json:"workspace_ids"`
-			SignatureVerified         bool                        `json:"signature_verified"`
-			CheckpointMatched         bool                        `json:"checkpoint_matched"`
-			GovernanceReceiptVerified bool                        `json:"governance_receipt_verified"`
-			Results                   []verifyProofEnvelopeResult `json:"results"`
-		}{
-			Status:                    "verified",
-			Count:                     len(envelopes),
-			KeyID:                     envelopes[0].SigningKeyID,
-			SignatureVerified:         signatureVerified,
-			CheckpointMatched:         checkpointMatched,
-			GovernanceReceiptVerified: governanceReceiptVerified,
-			Results:                   results,
-		}
-		for _, r := range results {
-			out.CaseIDs = append(out.CaseIDs, r.CaseID)
-			out.ChangeIDs = append(out.ChangeIDs, r.ChangeID)
-			out.Workspaces = append(out.Workspaces, r.WorkspaceID)
-		}
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("encode verify result: %v", err)
-		}
-		return 0
+	return signatureVerified, checkpointMatched, governanceReceiptVerified
+}
+
+type verifyProofOutput struct {
+	Status                    string                      `json:"status"`
+	Count                     int                         `json:"count"`
+	CaseIDs                   []string                    `json:"case_ids"`
+	ChangeIDs                 []string                    `json:"change_ids"`
+	KeyID                     string                      `json:"signing_key_id"`
+	Workspaces                []string                    `json:"workspace_ids"`
+	SignatureVerified         bool                        `json:"signature_verified"`
+	CheckpointMatched         bool                        `json:"checkpoint_matched"`
+	GovernanceReceiptVerified bool                        `json:"governance_receipt_verified"`
+	Results                   []verifyProofEnvelopeResult `json:"results"`
+}
+
+func buildVerifyProofOutput(envelopes []proof.OfflineEnvelope, results []verifyProofEnvelopeResult, signatureVerified, checkpointMatched, governanceReceiptVerified bool) verifyProofOutput {
+	out := verifyProofOutput{
+		Status:                    "verified",
+		Count:                     len(envelopes),
+		KeyID:                     envelopes[0].SigningKeyID,
+		SignatureVerified:         signatureVerified,
+		CheckpointMatched:         checkpointMatched,
+		GovernanceReceiptVerified: governanceReceiptVerified,
+		Results:                   results,
 	}
+	for _, r := range results {
+		out.CaseIDs = append(out.CaseIDs, r.CaseID)
+		out.ChangeIDs = append(out.ChangeIDs, r.ChangeID)
+		out.Workspaces = append(out.Workspaces, r.WorkspaceID)
+	}
+	return out
+}
+
+func (a *cliApp) printProofVerification(envelopeCount int, results []verifyProofEnvelopeResult, signatureVerified, checkpointMatched, governanceReceiptVerified bool) {
 	fmt.Fprintln(a.stdout, "Status: signature verified (offline)")
-	fmt.Fprintf(a.stdout, "Envelopes: %d\n", len(envelopes))
+	fmt.Fprintf(a.stdout, "Envelopes: %d\n", envelopeCount)
 	fmt.Fprintf(a.stdout, "Signature verified: %t\n", signatureVerified)
 	fmt.Fprintf(a.stdout, "Checkpoint matched: %t\n", checkpointMatched)
 	fmt.Fprintf(a.stdout, "Governance receipt verified: %t\n", governanceReceiptVerified)
@@ -714,6 +649,52 @@ func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "      signature_verified=%t checkpoint_matched=%t governance_receipt_verified=%t\n",
 			r.SignatureVerified, r.CheckpointMatched, r.GovernanceReceiptVerified)
 	}
+}
+
+func (a *cliApp) cmdCasesVerifyProof(args []string, g globalFlags) int {
+	p := a.newParser("cases verify-proof", &g)
+	proofPath := p.fs.String("proof", "", "proof envelope JSON file, or - for stdin")
+	pubKeyPath := p.fs.String("pubkey", "", "P-256 public key PEM file")
+	cpWorkspace := p.fs.String("checkpoint-workspace", "", "expected governance workspace ID")
+	cpSeq := p.fs.Int64("checkpoint-seq", 0, "expected governance chain sequence")
+	cpHash := p.fs.String("checkpoint-hash", "", "expected governance entry hash")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("usage: vulnfrog cases verify-proof --proof file|- --pubkey pem [--checkpoint-workspace id] [--checkpoint-seq n] [--checkpoint-hash hash]")
+	}
+	proofFile := strings.TrimSpace(*proofPath)
+	pubFile := strings.TrimSpace(*pubKeyPath)
+	if proofFile == "" || pubFile == "" {
+		return a.usagef("cases verify-proof: --proof and --pubkey are required")
+	}
+	checkpoint, code, ok := a.parseProofCheckpoint(p.fs, *cpWorkspace, *cpSeq, *cpHash)
+	if !ok {
+		return code
+	}
+	data, err := readProofInput(a.stdin, proofFile)
+	if err != nil {
+		return a.errf("verify proof: %v", err)
+	}
+	envelopes, err := decodeProofEnvelopes(data)
+	if err != nil {
+		return a.errf("verify proof: %v", err)
+	}
+	pub, err := proof.LoadPublicKey(pubFile)
+	if err != nil {
+		return a.errf("verify proof: load public key: %v", err)
+	}
+	results, err := verifyProofEnvelopes(envelopes, pub, checkpoint)
+	if err != nil {
+		return a.errf("verify proof: %v", err)
+	}
+	signatureVerified, checkpointMatched, governanceReceiptVerified := summarizeProofVerification(results, checkpoint)
+	if g.JSON {
+		return a.emitJSON(buildVerifyProofOutput(envelopes, results, signatureVerified, checkpointMatched, governanceReceiptVerified), "encode verify result")
+	}
+	a.printProofVerification(len(envelopes), results, signatureVerified, checkpointMatched, governanceReceiptVerified)
 	return 0
 }
 
@@ -850,10 +831,10 @@ func parseDayDuration(raw string) (time.Duration, error) {
 }
 
 func (a *cliApp) cmdMaintenanceList(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("maintenance list", &g)
-	all := fs.Bool("all", false, "include cancelled maintenance windows")
-	includeCancelled := fs.Bool("include-cancelled", false, "include cancelled maintenance windows")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("maintenance list", &g)
+	all := p.fs.Bool("all", false, "include cancelled maintenance windows")
+	includeCancelled := p.fs.Bool("include-cancelled", false, "include cancelled maintenance windows")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -869,10 +850,7 @@ func (a *cliApp) cmdMaintenanceList(args []string, g globalFlags) int {
 		return a.errf("list maintenance windows: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"maintenance_windows": windows}); err != nil {
-			return a.errf("encode maintenance windows: %v", err)
-		}
-		return 0
+		return a.emitJSON(map[string]any{"maintenance_windows": windows}, "encode maintenance windows")
 	}
 	nowMs := time.Now().UTC().UnixMilli()
 	rows := make([][]string, 0, len(windows))
@@ -907,16 +885,16 @@ func (a *cliApp) cmdMaintenanceList(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) cmdMaintenanceCreate(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("maintenance create", &g)
-	scope := fs.String("scope", "workspace", "window scope (workspace, host, tags)")
-	host := fs.String("host", "", "host ID for host scope")
-	starts := fs.String("starts", "now", "start time (RFC3339 or now)")
-	ends := fs.String("ends", "", "end time (RFC3339)")
-	duration := fs.String("duration", "", "duration from start (e.g. 2h, 1d)")
-	reason := fs.String("reason", "", "maintenance reason")
+	p := a.newParser("maintenance create", &g)
+	scope := p.fs.String("scope", "workspace", "window scope (workspace, host, tags)")
+	host := p.fs.String("host", "", "host ID for host scope")
+	starts := p.fs.String("starts", "now", "start time (RFC3339 or now)")
+	ends := p.fs.String("ends", "", "end time (RFC3339)")
+	duration := p.fs.String("duration", "", "duration from start (e.g. 2h, 1d)")
+	reason := p.fs.String("reason", "", "maintenance reason")
 	var tags repeatableFlag
-	fs.Var(&tags, "tag", "tag selector k=v for tags scope (repeatable)")
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p.fs.Var(&tags, "tag", "tag selector k=v for tags scope (repeatable)")
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -971,10 +949,7 @@ func (a *cliApp) cmdMaintenanceCreate(args []string, g globalFlags) int {
 		return a.errf("create maintenance window: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"maintenance_window": win}); err != nil {
-			return a.errf("encode maintenance window: %v", err)
-		}
-		return 0
+		return a.emitJSON(map[string]any{"maintenance_window": win}, "encode maintenance window")
 	}
 	fmt.Fprintf(a.stdout, "Created maintenance window %s (%s) from %s to %s\n",
 		win.ID, win.Scope, time.UnixMilli(win.StartsMs).UTC().Format(time.RFC3339), time.UnixMilli(win.EndsMs).UTC().Format(time.RFC3339))
@@ -982,8 +957,8 @@ func (a *cliApp) cmdMaintenanceCreate(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) cmdMaintenanceCancel(args []string, g globalFlags) int {
-	fs := a.newCommandFlags("maintenance cancel", &g)
-	pos, code, ok := parseCommandFlags(fs, args, &g)
+	p := a.newParser("maintenance cancel", &g)
+	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
@@ -998,10 +973,7 @@ func (a *cliApp) cmdMaintenanceCancel(args []string, g globalFlags) int {
 		return a.errf("cancel maintenance window: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"ok": true, "cancelled": pos[0]}); err != nil {
-			return a.errf("encode confirmation: %v", err)
-		}
-		return 0
+		return a.emitJSON(map[string]any{"ok": true, "cancelled": pos[0]}, "encode confirmation")
 	}
 	fmt.Fprintf(a.stdout, "Cancelled maintenance window %s\n", pos[0])
 	return 0

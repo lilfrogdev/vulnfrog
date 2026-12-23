@@ -7,11 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,16 +23,20 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
+
+var authTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
+	return sqlite.Open(path)
+})
+
+var prehashedTestPassword = sync.OnceValues(func() (string, error) {
+	return HashPassword("supersecret")
+})
 
 func newTestStore(t *testing.T) *sqlite.SQLiteStore {
 	t.Helper()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "auth.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
+	return testdb.OpenMemory(t, authTestTemplate, sqlite.Open)
 }
 
 func newTestAuth(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore) {
@@ -42,12 +47,7 @@ func newTestAuth(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore) {
 
 func newTestAuthAtPath(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "auth.db")
-	st, err := sqlite.Open(path)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, path := testdb.OpenFile(t, authTestTemplate, "auth.db", sqlite.Open)
 	return NewLocalAdminAuth(st, "test-session-secret-16b", false), st, path
 }
 
@@ -197,7 +197,7 @@ func TestEmptySecretStillSigns(t *testing.T) {
 }
 
 func TestSessionCookieHelpers(t *testing.T) {
-	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", true)
+	a := NewLocalAdminAuth(nil, "session-secret-key-16b", true)
 
 	rec := httptest.NewRecorder()
 	a.SetSessionCookie(rec, "token-value")
@@ -225,7 +225,7 @@ func TestSessionCookieHelpers(t *testing.T) {
 }
 
 func TestGenerateTokenAndHashToken(t *testing.T) {
-	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", false)
+	a := NewLocalAdminAuth(nil, "session-secret-key-16b", false)
 
 	raw, hash, shortPrefix, err := a.GenerateToken("vfk")
 	if err != nil {
@@ -557,7 +557,7 @@ func TestPrincipalHasPermission(t *testing.T) {
 }
 
 func TestSignedValues(t *testing.T) {
-	a := NewLocalAdminAuth(newTestStore(t), "session-secret-key-16b", true)
+	a := NewLocalAdminAuth(nil, "session-secret-key-16b", true)
 	if !a.CookieSecure() {
 		t.Error("CookieSecure() = false, want true")
 	}
@@ -581,7 +581,7 @@ func TestSignedValues(t *testing.T) {
 	if a.VerifyCSRFToken(nonce+".not base64!", func(string) string { return value }) {
 		t.Error("malformed signature accepted")
 	}
-	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
+	other := NewLocalAdminAuth(nil, "different-secret", false)
 	if other.VerifyCSRFToken(token, func(string) string { return value }) {
 		t.Error("signature accepted with a different secret")
 	}
@@ -736,9 +736,21 @@ func setupMultiWorkspaceOn(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteSto
 			t.Fatalf("EnsureSystemRoles %q: %v", ws.ID, err)
 		}
 	}
-	user, err := a.CreateUserWithPassword(ctx, "ws_a", "owner@example.com", "supersecret", models.SystemRoleOwner)
+	hash, err := prehashedTestPassword()
 	if err != nil {
-		t.Fatalf("CreateUserWithPassword: %v", err)
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  "ws_a",
+		Email:        "owner@example.com",
+		PasswordHash: hash,
+		Role:         models.SystemRoleOwner,
+		AuthProvider: "local",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.CreateUser(ctx, *user); err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
 	ownerRole, err := st.GetWorkspaceRoleByName(ctx, "ws_a", models.SystemRoleOwner)
 	if err != nil {
@@ -1980,7 +1992,7 @@ func TestSaturatedArgonSlotsReturnBusy(t *testing.T) {
 }
 
 func TestSealValueRoundTripAndTamper(t *testing.T) {
-	a, _ := newTestAuth(t)
+	a := NewLocalAdminAuth(nil, "test-session-secret-16b", false)
 	plaintext := []byte("oauth-state-and-pkce-verifier")
 
 	sealed, err := a.SealOIDCTx(plaintext)
@@ -2005,7 +2017,7 @@ func TestSealValueRoundTripAndTamper(t *testing.T) {
 		t.Fatalf("tampered value error = %v, want ErrInvalidToken", err)
 	}
 
-	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
+	other := NewLocalAdminAuth(nil, "different-secret", false)
 	if _, err := other.OpenOIDCTx(sealed); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("wrong secret error = %v, want ErrInvalidToken", err)
 	}

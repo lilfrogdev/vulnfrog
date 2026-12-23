@@ -26,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
@@ -44,13 +45,12 @@ func (v versionedCaseOSV) QueryBatch(_ context.Context, pkgs []models.PackageInf
 
 type casesTestEnv struct {
 	*testEnv
-	srv      *api.Server
-	privKey  *ecdsa.PrivateKey
-	pubKey   *ecdsa.PublicKey
-	keyID    string
-	wakeRec  *requestRecorder
-	alertRec *requestRecorder
-	logs     *lifecycleLogStore
+	srv     *api.Server
+	privKey *ecdsa.PrivateKey
+	pubKey  *ecdsa.PublicKey
+	keyID   string
+	wakeRec *requestRecorder
+	logs    *lifecycleLogStore
 }
 
 func newCasesTestEnv(t *testing.T) *casesTestEnv {
@@ -60,11 +60,7 @@ func newCasesTestEnv(t *testing.T) *casesTestEnv {
 
 func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore) store.Store, configure ...func(*api.Options)) *casesTestEnv {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("generate proof key: %v", err)
@@ -123,7 +119,7 @@ func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore
 		t.Fatalf("cookie jar: %v", err)
 	}
 	env := &casesTestEnv{
-		testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st},
+		testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a, serverStore: serverStore, apiServer: server},
 		srv:     server,
 		privKey: priv,
 		pubKey:  pub,
@@ -131,70 +127,7 @@ func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore
 		logs:    logs,
 	}
 	env.setupAdmin()
-	_, env.wakeRec = newRequestRecorder(t)
-	_, env.alertRec = newRequestRecorder(t)
 	return env
-}
-
-func (e *casesTestEnv) enrollNamedHost(hostname string) (string, string) {
-	e.t.Helper()
-	var tokenResp struct {
-		RawToken string `json:"raw_token"`
-	}
-	resp := e.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": "case-test"}, "", &tokenResp)
-	requireStatus(e.t, resp, http.StatusCreated)
-	var enrollResp struct {
-		HostID     string `json:"host_id"`
-		AgentToken string `json:"agent_token"`
-	}
-	resp = e.request(http.MethodPost, "/api/v1/ingest/enroll", map[string]any{
-		"enrollment_token": tokenResp.RawToken,
-		"hostname":         hostname,
-		"os":               "linux",
-		"distro":           "ubuntu",
-		"distro_version":   "24.04",
-		"kernel":           "6.8",
-		"arch":             "amd64",
-		"agent_version":    "0.1.0",
-		"ips":              []string{"10.0.0.5"},
-	}, "", &enrollResp)
-	requireStatus(e.t, resp, http.StatusOK)
-	return enrollResp.HostID, enrollResp.AgentToken
-}
-
-func (e *casesTestEnv) doJSON(method, path string, body any, token string, headers map[string]string) (*http.Response, []byte) {
-	e.t.Helper()
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			e.t.Fatalf("encode %s %s: %v", method, path, err)
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequest(method, e.server.URL+path, reader)
-	if err != nil {
-		e.t.Fatalf("build %s %s: %v", method, path, err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := e.client.Do(req)
-	if err != nil {
-		e.t.Fatalf("request %s %s: %v", method, path, err)
-	}
-	raw, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		e.t.Fatalf("read %s %s: %v", method, path, err)
-	}
-	return resp, raw
 }
 
 func caseTestFacts(opensslVersion string) models.SnapshotFacts {
@@ -250,23 +183,6 @@ func (e *casesTestEnv) findCaseByKind(t *testing.T, kind models.CaseKind) models
 	return models.Case{}
 }
 
-func (e *casesTestEnv) processOutboxUntil(t *testing.T, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		if e.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
-			continue
-		}
-		if cond() {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("outbox delivery condition not met before timeout")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 func freshSnapshotBody(version, epoch string, startedAt, collectedAt time.Time) map[string]any {
 	facts := caseTestFacts(version)
 	facts.SSH.EffectiveObserved = true
@@ -306,10 +222,7 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 	_ = hostID
 
 	wakeSrv, wakeRec := newRequestRecorder(t)
-	_ = wakeSrv
-	env.wakeRec = wakeRec
 	alertSrv, alertRec := newRequestRecorder(t)
-	env.alertRec = alertRec
 
 	// Wakeup target receives case tokens in the header and no hostname/title in the prompt.
 	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
@@ -909,7 +822,7 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 			t.Fatalf("cookie jar: %v", err)
 		}
 		env := &casesTestEnv{
-			testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st},
+			testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a, serverStore: st, apiServer: srv},
 			srv:     srv,
 			privKey: priv,
 			pubKey:  pub,
@@ -1248,7 +1161,6 @@ func TestCaseNotificationsNotDuplicatedAcrossSnapshotsAndAdvisoryRefresh(t *test
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("case-dedup-host")
 	alertSrv, alertRec := newRequestRecorder(t)
-	env.alertRec = alertRec
 
 	resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
 		"name":         "pager-dedup",
@@ -1963,43 +1875,62 @@ func TestAdvisoryCaseEscalationUsesCaseDedupAndOutboxWithoutFindingOpened(t *tes
 	}
 }
 
-func TestVerificationBlocksMissingCollectedAtWithZeroProofs(t *testing.T) {
-	env := newCasesTestEnv(t)
-	_, agentToken := env.enrollNamedHost("missing-collected-host")
-	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
-	requireStatus(t, resp, http.StatusOK)
-	c := env.findPackageCase("", "openssl")
-	resp, _ = env.doJSON(http.MethodPost, "/api/v1/cases/"+c.ID+"/changes", caseDeployChangeBody(c.Version), "", map[string]string{"Idempotency-Key": "missing-collected-deploy"})
+func deployCaseAndGetEvidenceEpoch(t *testing.T, env *casesTestEnv, agentToken, caseID string, expectedVersion int64, deployKey string) string {
+	t.Helper()
+	resp, _ := env.doJSON(http.MethodPost, "/api/v1/cases/"+caseID+"/changes", caseDeployChangeBody(expectedVersion), "", map[string]string{"Idempotency-Key": deployKey})
 	requireStatus(t, resp, http.StatusOK)
 	var hb struct {
 		EvidenceEpoch string `json:"evidence_epoch"`
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
+	return hb.EvidenceEpoch
+}
+
+func submitVerificationSnapshot(t *testing.T, env *casesTestEnv, agentToken, epoch string, mutate func(map[string]any)) {
+	t.Helper()
 	startedAt := time.Now().UTC()
 	time.Sleep(5 * time.Millisecond)
 	collectedAt := time.Now().UTC()
-	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
-	delete(body, "collected_at")
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
+	body := freshSnapshotBody("3.0.1", epoch, startedAt, collectedAt)
+	if mutate != nil {
+		mutate(body)
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
+}
 
+func requireVerificationBlockedWithoutProofs(t *testing.T, env *casesTestEnv, caseID, wantReason string) {
+	t.Helper()
 	var blocked struct {
 		Case models.Case `json:"case"`
 	}
-	resp = env.request(http.MethodGet, "/api/v1/cases/"+c.ID, nil, "", &blocked)
+	resp := env.request(http.MethodGet, "/api/v1/cases/"+caseID, nil, "", &blocked)
 	requireStatus(t, resp, http.StatusOK)
-	if blocked.Case.State != models.CaseStateVerificationBlocked || blocked.Case.BlockedReason != "missing_collected_at" {
-		t.Fatalf("case without collected_at = %+v, want verification_blocked/missing_collected_at", blocked.Case)
+	if blocked.Case.State != models.CaseStateVerificationBlocked || blocked.Case.BlockedReason != wantReason {
+		t.Fatalf("case %s = %+v, want verification_blocked/%s", caseID, blocked.Case, wantReason)
 	}
-	proofs, err := env.store.ListCaseProofs(context.Background(), models.DefaultWorkspaceID, c.ID)
+	proofs, err := env.store.ListCaseProofs(context.Background(), models.DefaultWorkspaceID, caseID)
 	if err != nil {
 		t.Fatalf("list proofs: %v", err)
 	}
 	if len(proofs) != 0 {
-		t.Fatalf("proofs committed without collected_at: %+v", proofs)
+		t.Fatalf("proofs committed for blocked case %s: %+v", caseID, proofs)
 	}
+}
+
+func TestVerificationBlocksMissingCollectedAtWithZeroProofs(t *testing.T) {
+	env := newCasesTestEnv(t)
+	_, agentToken := env.enrollNamedHost("missing-collected-host")
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	c := env.findPackageCase("", "openssl")
+	epoch := deployCaseAndGetEvidenceEpoch(t, env, agentToken, c.ID, c.Version, "missing-collected-deploy")
+	submitVerificationSnapshot(t, env, agentToken, epoch, func(body map[string]any) {
+		delete(body, "collected_at")
+	})
+	requireVerificationBlockedWithoutProofs(t, env, c.ID, "missing_collected_at")
 }
 
 func TestVerificationBlocksUnwiredAnalyzerOSVWithZeroProofs(t *testing.T) {
@@ -2093,35 +2024,9 @@ func TestVerificationBlocksUnwiredAnalyzerOSVWithZeroProofs(t *testing.T) {
 		t.Fatalf("seed package case: %v", err)
 	}
 
-	resp, _ = env.doJSON(http.MethodPost, "/api/v1/cases/case_unwired/changes", caseDeployChangeBody(1), "", map[string]string{"Idempotency-Key": "unwired-deploy"})
-	requireStatus(t, resp, http.StatusOK)
-	var hb struct {
-		EvidenceEpoch string `json:"evidence_epoch"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
-	requireStatus(t, resp, http.StatusOK)
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
-	requireStatus(t, resp, http.StatusOK)
-	env.srv.WaitBackground()
-
-	var blocked struct {
-		Case models.Case `json:"case"`
-	}
-	resp = env.request(http.MethodGet, "/api/v1/cases/case_unwired", nil, "", &blocked)
-	requireStatus(t, resp, http.StatusOK)
-	if blocked.Case.State != models.CaseStateVerificationBlocked || blocked.Case.BlockedReason != "osv_outcome_missing" {
-		t.Fatalf("case with unwired OSV = %+v, want verification_blocked/osv_outcome_missing", blocked.Case)
-	}
-	proofs, err := env.store.ListCaseProofs(ctx, models.DefaultWorkspaceID, "case_unwired")
-	if err != nil {
-		t.Fatalf("list proofs: %v", err)
-	}
-	if len(proofs) != 0 {
-		t.Fatalf("proofs committed with unwired OSV: %+v", proofs)
-	}
+	epoch := deployCaseAndGetEvidenceEpoch(t, env, agentToken, "case_unwired", 1, "unwired-deploy")
+	submitVerificationSnapshot(t, env, agentToken, epoch, nil)
+	requireVerificationBlockedWithoutProofs(t, env, "case_unwired", "osv_outcome_missing")
 }
 
 func TestVerificationBlocksSkippedOSVWithZeroProofs(t *testing.T) {
@@ -2130,37 +2035,11 @@ func TestVerificationBlocksSkippedOSVWithZeroProofs(t *testing.T) {
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	c := env.findPackageCase("", "openssl")
-	resp, _ = env.doJSON(http.MethodPost, "/api/v1/cases/"+c.ID+"/changes", caseDeployChangeBody(c.Version), "", map[string]string{"Idempotency-Key": "osv-skipped-deploy"})
-	requireStatus(t, resp, http.StatusOK)
-	var hb struct {
-		EvidenceEpoch string `json:"evidence_epoch"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
-	requireStatus(t, resp, http.StatusOK)
+	epoch := deployCaseAndGetEvidenceEpoch(t, env, agentToken, c.ID, c.Version, "osv-skipped-deploy")
 	resp = env.request(http.MethodPut, "/api/v1/policy", map[string]any{"enable_osv": false}, "", nil)
 	requireStatus(t, resp, http.StatusOK)
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
-	requireStatus(t, resp, http.StatusOK)
-	env.srv.WaitBackground()
-
-	var blocked struct {
-		Case models.Case `json:"case"`
-	}
-	resp = env.request(http.MethodGet, "/api/v1/cases/"+c.ID, nil, "", &blocked)
-	requireStatus(t, resp, http.StatusOK)
-	if blocked.Case.State != models.CaseStateVerificationBlocked || blocked.Case.BlockedReason != "osv_outcome_missing" {
-		t.Fatalf("case with skipped OSV = %+v, want verification_blocked/osv_outcome_missing", blocked.Case)
-	}
-	proofs, err := env.store.ListCaseProofs(context.Background(), models.DefaultWorkspaceID, c.ID)
-	if err != nil {
-		t.Fatalf("list proofs: %v", err)
-	}
-	if len(proofs) != 0 {
-		t.Fatalf("proofs committed with skipped OSV: %+v", proofs)
-	}
+	submitVerificationSnapshot(t, env, agentToken, epoch, nil)
+	requireVerificationBlockedWithoutProofs(t, env, c.ID, "osv_outcome_missing")
 }
 
 func setupCaseNotificationReceivers(t *testing.T, env *casesTestEnv) (*requestRecorder, *requestRecorder) {
@@ -2186,8 +2065,6 @@ func setupCaseNotificationReceivers(t *testing.T, env *casesTestEnv) (*requestRe
 		"config":            map[string]string{"url": wakeSrv.URL},
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
-	env.alertRec = alertRec
-	env.wakeRec = wakeRec
 	return alertRec, wakeRec
 }
 

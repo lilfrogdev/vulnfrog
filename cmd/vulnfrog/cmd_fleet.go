@@ -94,10 +94,7 @@ func (a *cliApp) cmdVersion(args []string, g globalFlags) int {
 		FIPSModuleVersion: version.FIPSModuleVersion(),
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(out, "")
 	}
 	fmt.Fprintln(a.stdout, formatVersionLine("vulnfrog"))
 	return 0
@@ -182,29 +179,7 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 		workspace = saved.Workspace
 	}
 
-	resolved, err := resolveConfigWithTLS(url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	if _, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion); err != nil {
-		return a.errf("%v", err)
-	}
-	if key != "" {
-		if *readOnly || scopeExplicit {
-			fmt.Fprintln(a.stderr, "vulnfrog: warning: --scope/--read-only only applies to OAuth device login and is ignored when using --key")
-		}
-		return a.loginWithAPIKey(resolved.ServerURL, resolved.APIKey, resolved.Workspace, path, g)
-	}
-	return a.loginWithDeviceFlowScope(resolved.ServerURL, resolved.Workspace, effectiveScope, path, g)
-}
-
-func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags) int {
-	existing, err := loadConfigFile(path)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	savedTLSMinVersion := existing.TLSMinVersion
-	resolved, err := resolveConfigWithTLS(url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	resolved, err := resolveConfigFromSaved(saved, url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet)
 	if err != nil {
 		return a.errf("%v", err)
 	}
@@ -212,9 +187,17 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	url = resolved.ServerURL
-	key = resolved.APIKey
-	workspace = resolved.Workspace
+	if key != "" {
+		if *readOnly || scopeExplicit {
+			fmt.Fprintln(a.stderr, "vulnfrog: warning: --scope/--read-only only applies to OAuth device login and is ignored when using --key")
+		}
+		return a.loginWithAPIKey(resolved, saved.TLSMinVersion, tlsMinVer, path, g)
+	}
+	return a.loginWithDeviceFlowScope(resolved, saved.TLSMinVersion, tlsMinVer, effectiveScope, path, g)
+}
+
+func (a *cliApp) loginWithAPIKey(resolved CLIConfig, savedTLSMinVersion string, tlsMinVer uint16, path string, g globalFlags) int {
+	url, key, workspace := resolved.ServerURL, resolved.APIKey, resolved.Workspace
 	ctx := context.Background()
 	c := newHubClient(url, key, a.httpClient, tlsMinVer)
 	health, err := c.Health(ctx)
@@ -227,7 +210,7 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 	}
 
 	cfg := CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace, TLSMinVersion: savedTLSMinVersion}
-	if latest, loadErr := loadConfigFile(path); loadErr == nil {
+	if latest, exists, loadErr := loadConfigFileIfExists(path); loadErr == nil && exists {
 		cfg.TLSMinVersion = latest.TLSMinVersion
 	}
 	if err := saveConfigFile(path, cfg); err != nil {
@@ -242,10 +225,7 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 			Health     HealthResponse `json:"health"`
 			Hosts      int            `json:"hosts"`
 		}{true, url, path, health, overview.HostCount}
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(out, "")
 	}
 
 	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
@@ -266,16 +246,11 @@ func (a *cliApp) printLoginNextSteps() {
 }
 
 func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags) int {
-	return a.loginWithDeviceFlowScope(url, workspace, loginScope, path, g)
-}
-
-func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g globalFlags) int {
-	existing, err := loadConfigFile(path)
+	saved, err := loadConfigFile(path)
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	savedTLSMinVersion := existing.TLSMinVersion
-	resolved, err := resolveConfigWithTLS(url, "", workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	resolved, err := resolveConfigFromSaved(saved, url, "", workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet)
 	if err != nil {
 		return a.errf("%v", err)
 	}
@@ -283,8 +258,12 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	url = resolved.ServerURL
-	workspace = resolved.Workspace
+	return a.loginWithDeviceFlowScope(resolved, saved.TLSMinVersion, tlsMinVer, loginScope, path, g)
+}
+
+func (a *cliApp) loginWithDeviceFlowScope(resolved CLIConfig, savedTLSMinVersion string, tlsMinVer uint16, scope, path string, g globalFlags) int {
+	url := resolved.ServerURL
+	workspace := resolved.Workspace
 	ctx := context.Background()
 	c := newHubClient(url, "", a.httpClient, tlsMinVer)
 	if _, err := c.Health(ctx); err != nil {
@@ -357,6 +336,9 @@ func (a *cliApp) saveDeviceLogin(ctx context.Context, c *hubClient, url, workspa
 	if tok.ExpiresIn > 0 {
 		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)
 	}
+	if latest, exists, loadErr := loadConfigFileIfExists(path); loadErr == nil && exists {
+		cfg.TLSMinVersion = latest.TLSMinVersion
+	}
 	if err := saveConfigFile(path, cfg); err != nil {
 		return a.errf("cannot save config: %v (%s)", err, revokeIssuedTokens(ctx, c, tok))
 	}
@@ -369,10 +351,7 @@ func (a *cliApp) saveDeviceLogin(ctx context.Context, c *hubClient, url, workspa
 			TokenExpiresAt string `json:"token_expires_at,omitempty"`
 			Workspace      string `json:"workspace,omitempty"`
 		}{true, url, path, cfg.TokenExpiresAt, cfg.Workspace}
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(out, "")
 	}
 
 	fmt.Fprintf(a.stdout, "Saved credentials to %s\n", path)
@@ -524,10 +503,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 			Runtime      *models.RuntimeSummaryResponse `json:"runtime"`
 			VersionDrift *versionDriftSummary           `json:"version_drift,omitempty"`
 		}{health, overview, compPtr, rtPtr, driftPtr}
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(out, "")
 	}
 
 	color := a.useColor()
@@ -678,7 +654,7 @@ func joinPorts(ports []int) string {
 }
 
 func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
-	if idx, sub := hostsSubcommandIndex(args); idx >= 0 {
+	if idx, sub := findSubcommandIndex(args, []string{"filter", "tag", "grace", "token-out", "if-generation"}, isHostsSubcommand); idx >= 0 {
 		rest := make([]string, 0, len(args)-1)
 		rest = append(rest, args[:idx]...)
 		rest = append(rest, args[idx+1:]...)
@@ -735,6 +711,16 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	}
 	serverVersion = normalizeVersion(serverVersion)
 
+	out := buildFleetHostRows(hosts, surface, ebpfModes, serverVersion, *filter)
+	if g.JSON {
+		report := fleetHostsReport{Filter: *filter, Count: len(out), ServerVersion: serverVersion, Hosts: out}
+		return a.emitJSON(report, "")
+	}
+	a.printFleetHosts(out, *filter)
+	return 0
+}
+
+func buildFleetHostRows(hosts []models.Host, surface []models.AttackSurfaceEntry, ebpfModes map[string]string, serverVersion, filter string) []fleetHostRow {
 	byHost := map[string][]models.AttackSurfaceEntry{}
 	for _, e := range surface {
 		byHost[e.HostID] = append(byHost[e.HostID], e)
@@ -808,7 +794,7 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 			row.Addresses = "-"
 		}
 
-		switch *filter {
+		switch filter {
 		case "public":
 			if !row.hasPublic {
 				continue
@@ -836,15 +822,10 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	sort.SliceStable(out, func(i, j int) bool {
 		return strings.ToLower(hostDisplayName(out[i].Host)) < strings.ToLower(hostDisplayName(out[j].Host))
 	})
+	return out
+}
 
-	if g.JSON {
-		report := fleetHostsReport{Filter: *filter, Count: len(out), ServerVersion: serverVersion, Hosts: out}
-		if err := writeJSONOut(a.stdout, report); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
-	}
-
+func (a *cliApp) printFleetHosts(out []fleetHostRow, filter string) {
 	color := a.useColor()
 	rows := make([][]string, 0, len(out))
 	for _, r := range out {
@@ -872,19 +853,20 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 		})
 	}
 	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "TAGS", "CRIT/HIGH"}, rows)
-	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), *filter)
-	return 0
+	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), filter)
 }
 
-func hostsSubcommandIndex(args []string) (int, string) {
+func findSubcommandIndex(args []string, extraValueFlags []string, isSubcommand func(string) bool) (int, string) {
 	valueFlags := map[string]bool{
 		"url": true, "key": true, "workspace": true, "client-tls-min-version": true,
-		"filter": true, "tag": true, "grace": true, "token-out": true, "if-generation": true,
+	}
+	for _, name := range extraValueFlags {
+		valueFlags[name] = true
 	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			if i+1 < len(args) && isHostsSubcommand(args[i+1]) {
+			if i+1 < len(args) && isSubcommand(args[i+1]) {
 				return i + 1, args[i+1]
 			}
 			return -1, ""
@@ -896,7 +878,7 @@ func hostsSubcommandIndex(args []string) (int, string) {
 			}
 			continue
 		}
-		if isHostsSubcommand(arg) {
+		if isSubcommand(arg) {
 			return i, arg
 		}
 		return -1, ""
@@ -937,10 +919,7 @@ func (a *cliApp) cmdHostsTokenStatus(args []string, g globalFlags) int {
 		return a.errf("cannot get host token status: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, status); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(status, "")
 	}
 	fmt.Fprintf(a.stdout, "Host ID:              %s\n", status.HostID)
 	fmt.Fprintf(a.stdout, "Workspace:            %s\n", status.WorkspaceID)
@@ -951,6 +930,111 @@ func (a *cliApp) cmdHostsTokenStatus(args []string, g globalFlags) int {
 		fmt.Fprintf(a.stdout, "Previous valid until: %s\n", status.PreviousValidUntil)
 	}
 	return 0
+}
+
+type rotateTokenOptions struct {
+	mode            string
+	graceSeconds    *int64
+	ifGenerationSet bool
+	ifGeneration    int64
+	tokenOutPath    string
+	toStdout        bool
+}
+
+func (a *cliApp) parseRotateTokenOptions(p *flagParser, tokenOutRaw, grace string, toStdout, immediate, replacePending bool, ifGeneration int64) (rotateTokenOptions, int, bool) {
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	tokenOutRaw = strings.TrimSpace(tokenOutRaw)
+	if tokenOutRaw != "" && toStdout {
+		return rotateTokenOptions{}, a.usagef("--token-out and --stdout cannot be combined"), false
+	}
+	if tokenOutRaw == "" && !toStdout {
+		return rotateTokenOptions{}, a.usagef("refusing to print agent token implicitly; pass --token-out FILE or --stdout"), false
+	}
+	if tokenOutRaw == "-" {
+		return rotateTokenOptions{}, a.usagef("use --stdout instead of --token-out -"), false
+	}
+	if immediate && replacePending {
+		return rotateTokenOptions{}, a.usagef("--immediate and --replace-pending cannot be combined"), false
+	}
+	mode := "overlap"
+	if immediate {
+		mode = "immediate"
+	}
+	if replacePending {
+		mode = "replace_pending"
+	}
+	var graceSeconds *int64
+	if mode != "overlap" {
+		if visited["grace"] {
+			return rotateTokenOptions{}, a.usagef("--grace cannot be used with --immediate or --replace-pending"), false
+		}
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(grace))
+		if err != nil {
+			return rotateTokenOptions{}, a.usagef("invalid --grace %q: %v", grace, err), false
+		}
+		if d%time.Second != 0 || d < 60*time.Second || d > 3600*time.Second {
+			return rotateTokenOptions{}, a.usagef("--grace must be a whole number of seconds between 60s and 3600s"), false
+		}
+		seconds := int64(d / time.Second)
+		graceSeconds = &seconds
+	}
+	ifGenerationSet := visited["if-generation"]
+	if ifGenerationSet && ifGeneration < 0 {
+		return rotateTokenOptions{}, a.usagef("--if-generation must be >= 0"), false
+	}
+	tokenOutPath := ""
+	if tokenOutRaw != "" {
+		tokenOutPath = filepath.Clean(tokenOutRaw)
+	}
+	return rotateTokenOptions{
+		mode:            mode,
+		graceSeconds:    graceSeconds,
+		ifGenerationSet: ifGenerationSet,
+		ifGeneration:    ifGeneration,
+		tokenOutPath:    tokenOutPath,
+		toStdout:        toStdout,
+	}, 0, true
+}
+
+func (a *cliApp) validateTokenOutPath(tokenOutPath string) (int, bool) {
+	if tokenOutPath == "" {
+		return 0, true
+	}
+	parent := filepath.Dir(tokenOutPath)
+	info, err := os.Stat(parent)
+	if err != nil {
+		return a.errf("--token-out parent directory %s is not accessible: %v", parent, err), false
+	}
+	if !info.IsDir() {
+		return a.errf("--token-out parent %s is not a directory", parent), false
+	}
+	if _, err := os.Lstat(tokenOutPath); err == nil {
+		return a.errf("refusing to overwrite existing --token-out path %s", tokenOutPath), false
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.errf("cannot check --token-out path %s: %v", tokenOutPath, err), false
+	}
+	return 0, true
+}
+
+func reserveTokenOutFile(tokenOutPath string) (*os.File, error) {
+	if tokenOutPath == "" {
+		return nil, nil
+	}
+	return os.OpenFile(tokenOutPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+}
+
+func resolveExpectedHostGeneration(ctx context.Context, c *hubClient, hostID string, explicit bool, value int64) (int64, error) {
+	if explicit {
+		return value, nil
+	}
+	status, err := c.GetHostTokenStatus(ctx, hostID)
+	if err != nil {
+		return 0, err
+	}
+	return status.Generation, nil
 }
 
 func (a *cliApp) cmdHostsRotateToken(args []string, g globalFlags) int {
@@ -973,83 +1057,24 @@ func (a *cliApp) cmdHostsRotateToken(args []string, g globalFlags) int {
 	if hostID == "" {
 		return a.usagef("host-id must not be empty")
 	}
-	visited := map[string]bool{}
-	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-
-	tokenOutRaw := strings.TrimSpace(*tokenOut)
-	if tokenOutRaw != "" && *toStdout {
-		return a.usagef("--token-out and --stdout cannot be combined")
+	opts, code, ok := a.parseRotateTokenOptions(p, *tokenOut, *grace, *toStdout, *immediate, *replacePending, *ifGeneration)
+	if !ok {
+		return code
 	}
-	if tokenOutRaw == "" && !*toStdout {
-		return a.usagef("refusing to print agent token implicitly; pass --token-out FILE or --stdout")
-	}
-	if tokenOutRaw == "-" {
-		return a.usagef("use --stdout instead of --token-out -")
-	}
-	if *immediate && *replacePending {
-		return a.usagef("--immediate and --replace-pending cannot be combined")
-	}
-	mode := "overlap"
-	if *immediate {
-		mode = "immediate"
-	}
-	if *replacePending {
-		mode = "replace_pending"
-	}
-	var req RotateHostTokenRequest
-	req.Mode = mode
-	if mode != "overlap" {
-		if visited["grace"] {
-			return a.usagef("--grace cannot be used with --immediate or --replace-pending")
-		}
-	} else {
-		d, err := time.ParseDuration(strings.TrimSpace(*grace))
-		if err != nil {
-			return a.usagef("invalid --grace %q: %v", *grace, err)
-		}
-		if d%time.Second != 0 || d < 60*time.Second || d > 3600*time.Second {
-			return a.usagef("--grace must be a whole number of seconds between 60s and 3600s")
-		}
-		graceSeconds := int64(d / time.Second)
-		req.GraceSeconds = &graceSeconds
-	}
-	ifGenerationSet := visited["if-generation"]
-	if ifGenerationSet && *ifGeneration < 0 {
-		return a.usagef("--if-generation must be >= 0")
+	if code, ok := a.validateTokenOutPath(opts.tokenOutPath); !ok {
+		return code
 	}
 
-	tokenOutPath := ""
-	if tokenOutRaw != "" {
-		tokenOutPath = filepath.Clean(tokenOutRaw)
-		parent := filepath.Dir(tokenOutPath)
-		info, err := os.Stat(parent)
-		if err != nil {
-			return a.errf("--token-out parent directory %s is not accessible: %v", parent, err)
-		}
-		if !info.IsDir() {
-			return a.errf("--token-out parent %s is not a directory", parent)
-		}
-		if _, err := os.Lstat(tokenOutPath); err == nil {
-			return a.errf("refusing to overwrite existing --token-out path %s", tokenOutPath)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return a.errf("cannot check --token-out path %s: %v", tokenOutPath, err)
-		}
-	}
-
-	var tokenOutFile *os.File
-	if tokenOutPath != "" {
-		f, err := os.OpenFile(tokenOutPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return a.errf("cannot reserve --token-out %s: %v", tokenOutPath, err)
-		}
-		tokenOutFile = f
+	tokenOutFile, err := reserveTokenOutFile(opts.tokenOutPath)
+	if err != nil {
+		return a.errf("cannot reserve --token-out %s: %v", opts.tokenOutPath, err)
 	}
 	discardTokenOut := func() {
 		if tokenOutFile == nil {
 			return
 		}
 		_ = tokenOutFile.Close()
-		_ = os.Remove(tokenOutPath)
+		_ = os.Remove(opts.tokenOutPath)
 		tokenOutFile = nil
 	}
 
@@ -1059,34 +1084,36 @@ func (a *cliApp) cmdHostsRotateToken(args []string, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 	ctx := context.Background()
-	if ifGenerationSet {
-		req.ExpectedGeneration = *ifGeneration
-	} else {
-		status, err := c.GetHostTokenStatus(ctx, hostID)
-		if err != nil {
-			discardTokenOut()
-			return a.errf("cannot fetch host token status: %v", err)
-		}
-		req.ExpectedGeneration = status.Generation
+	expected, err := resolveExpectedHostGeneration(ctx, c, hostID, opts.ifGenerationSet, opts.ifGeneration)
+	if err != nil {
+		discardTokenOut()
+		return a.errf("cannot fetch host token status: %v", err)
+	}
+	req := RotateHostTokenRequest{
+		Mode:               opts.mode,
+		GraceSeconds:       opts.graceSeconds,
+		ExpectedGeneration: expected,
 	}
 	resp, err := c.RotateHostToken(ctx, hostID, req)
 	if err != nil {
 		discardTokenOut()
 		return a.errf("rotate host token: %v", err)
 	}
-	if *toStdout {
+	return a.deliverRotatedToken(resp, hostID, opts, tokenOutFile, g)
+}
+
+func (a *cliApp) deliverRotatedToken(resp RotateHostTokenResponse, hostID string, opts rotateTokenOptions, tokenOutFile *os.File, g globalFlags) int {
+	if opts.toStdout {
 		restoreSIGPIPE := ignoreSIGPIPE()
 		defer restoreSIGPIPE()
 	}
-	if tokenOutPath != "" {
+	if opts.tokenOutPath != "" {
 		if err := writeReservedTokenFile(tokenOutFile, resp.AgentToken+"\n"); err != nil {
 			closeTokenFile(tokenOutFile)
-			_ = os.Remove(tokenOutPath)
-			tokenOutFile = nil
+			_ = os.Remove(opts.tokenOutPath)
 			return a.errf("server already rotated the agent credential to generation %d but writing --token-out %s failed: %s; recover with: %s",
-				resp.Generation, tokenOutPath, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, tokenOutPath))
+				resp.Generation, opts.tokenOutPath, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, opts.mode, resp.Generation, opts.tokenOutPath))
 		}
-		tokenOutFile = nil
 		respHostID := strings.TrimSpace(resp.HostID)
 		if respHostID == "" {
 			respHostID = hostID
@@ -1103,30 +1130,27 @@ func (a *cliApp) cmdHostsRotateToken(args []string, g globalFlags) int {
 				WorkspaceID:        resp.WorkspaceID,
 				Generation:         resp.Generation,
 				PreviousValidUntil: resp.PreviousValidUntil,
-				TokenOut:           tokenOutPath,
+				TokenOut:           opts.tokenOutPath,
 			}
-			if err := writeJSONOut(a.stdout, out); err != nil {
-				return a.errf("%v", err)
-			}
-			return 0
+			return a.emitJSON(out, "")
 		}
 		fmt.Fprintf(a.stdout, "Rotated agent token for host %s (workspace %s) to generation %d\n", respHostID, resp.WorkspaceID, resp.Generation)
 		if resp.PreviousValidUntil != "" {
 			fmt.Fprintf(a.stdout, "Previous token valid until: %s\n", resp.PreviousValidUntil)
 		}
-		fmt.Fprintf(a.stdout, "New agent token written to %s (not shown)\n", tokenOutPath)
+		fmt.Fprintf(a.stdout, "New agent token written to %s (not shown)\n", opts.tokenOutPath)
 		return 0
 	}
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, resp); err != nil {
 			return a.errf("server already rotated the agent credential to generation %d but writing the token response to stdout failed: %s; recover with: %s",
-				resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, ""))
+				resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, opts.mode, resp.Generation, ""))
 		}
 		return 0
 	}
 	if _, err := fmt.Fprintln(a.stdout, resp.AgentToken); err != nil {
 		return a.errf("server already rotated the agent credential to generation %d but writing the agent token to stdout failed: %s; recover with: %s",
-			resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, ""))
+			resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, opts.mode, resp.Generation, ""))
 	}
 	return 0
 }
@@ -1206,15 +1230,9 @@ func (a *cliApp) cmdHostsRevokeToken(args []string, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 	ctx := context.Background()
-	expected := int64(0)
-	if ifGenerationSet {
-		expected = *ifGeneration
-	} else {
-		status, err := c.GetHostTokenStatus(ctx, hostID)
-		if err != nil {
-			return a.errf("cannot fetch host token status: %v", err)
-		}
-		expected = status.Generation
+	expected, err := resolveExpectedHostGeneration(ctx, c, hostID, ifGenerationSet, *ifGeneration)
+	if err != nil {
+		return a.errf("cannot fetch host token status: %v", err)
 	}
 	resp, err := c.RevokeHostToken(ctx, hostID, RevokeHostTokenRequest{ExpectedGeneration: expected, Target: target})
 	if err != nil {
@@ -1227,17 +1245,14 @@ func (a *cliApp) cmdHostsRevokeToken(args []string, g globalFlags) int {
 			HostID     string `json:"host_id"`
 			Target     string `json:"target"`
 		}{OK: resp.OK, Generation: resp.Generation, HostID: hostID, Target: target}
-		if err := writeJSONOut(a.stdout, out); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(out, "")
 	}
 	fmt.Fprintf(a.stdout, "Revoked %s agent token for host %s; current generation %d\n", target, hostID, resp.Generation)
 	return 0
 }
 
 func (a *cliApp) cmdHost(args []string, g globalFlags) int {
-	if idx, sub := hostSubcommandIndex(args); idx >= 0 {
+	if idx, sub := findSubcommandIndex(args, nil, isHostSubcommand); idx >= 0 {
 		rest := make([]string, 0, len(args)-1)
 		rest = append(rest, args[:idx]...)
 		rest = append(rest, args[idx+1:]...)
@@ -1278,16 +1293,20 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 		return a.errf("cannot load host %s: %v", pos[0], err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, detail); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(detail, "")
 	}
 
 	color := a.useColor()
 	now := time.Now()
-	h := detail.Host
+	a.printHostIdentity(detail.Host, now, color)
+	a.printHostAttackSurface(detail.AttackSurface, color)
+	a.printHostPosture(detail.LatestSnapshot)
+	a.printHostFindings(detail.Findings, now, color)
+	a.printHostDrift(detail.Drift, now, color)
+	return 0
+}
 
+func (a *cliApp) printHostIdentity(h models.Host, now time.Time, color bool) {
 	fmt.Fprintf(a.stdout, "%s\n", hostDisplayName(h))
 	fmt.Fprintf(a.stdout, "  ID:             %s\n", h.ID)
 	fmt.Fprintf(a.stdout, "  Status:         %s\n", colorStatus(string(h.Status), color))
@@ -1327,70 +1346,78 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 	fmt.Fprintf(a.stdout, "  Mesh:   %s\n", joinOrDash(meshIPs))
 	fmt.Fprintf(a.stdout, "  LAN:    %s\n", joinOrDash(lanIPs))
 	fmt.Fprintln(a.stdout)
+}
 
-	if len(detail.AttackSurface) > 0 {
-		fmt.Fprintln(a.stdout, "Open Listeners / Attack Surface")
-		rows := make([][]string, 0, len(detail.AttackSurface))
-		for _, e := range detail.AttackSurface {
-			notes := e.Summary
-			if e.Toxic {
-				notes = strings.TrimSpace(notes + " [ATTACK PATH]")
-			}
-			rows = append(rows, []string{
-				e.Protocol,
-				e.BindAddress,
-				fmt.Sprintf("%d", e.Port),
-				joinOrDash([]string{e.Process}),
-				joinOrDash([]string{e.FirewallStatus}),
-				colorSev(e.ExposureRisk, color),
-				joinOrDash([]string{notes}),
-			})
-		}
-		writeTable(a.stdout, []string{"PROTO", "BIND", "PORT", "PROCESS", "FIREWALL", "RISK", "NOTES"}, rows)
-		fmt.Fprintln(a.stdout)
+func (a *cliApp) printHostAttackSurface(entries []models.AttackSurfaceEntry, color bool) {
+	if len(entries) == 0 {
+		return
 	}
-
-	if snap := detail.LatestSnapshot; snap != nil {
-		facts := snap.Facts
-		fmt.Fprintln(a.stdout, "Posture Summary")
-		fmt.Fprintf(a.stdout, "  SSH:        port %d, root_login=%s, password_auth=%s, pubkey_auth=%s\n",
-			facts.SSH.Port,
-			joinOrDash([]string{facts.SSH.PermitRootLogin}),
-			joinOrDash([]string{facts.SSH.PasswordAuthentication}),
-			joinOrDash([]string{facts.SSH.PubkeyAuthentication}))
-
-		privileged, asRoot, dockerSock := 0, 0, 0
-		for _, c := range facts.Docker.Containers {
-			if c.Privileged {
-				privileged++
-			}
-			if c.RunningAsRoot {
-				asRoot++
-			}
-			if c.DockerSock {
-				dockerSock++
-			}
+	fmt.Fprintln(a.stdout, "Open Listeners / Attack Surface")
+	rows := make([][]string, 0, len(entries))
+	for _, e := range entries {
+		notes := e.Summary
+		if e.Toxic {
+			notes = strings.TrimSpace(notes + " [ATTACK PATH]")
 		}
-		fmt.Fprintf(a.stdout, "  Firewall:   backend=%s, active=%t, default_inbound=%s, rules=%d\n",
-			joinOrDash([]string{facts.Firewall.Backend}), facts.Firewall.Active,
-			joinOrDash([]string{facts.Firewall.DefaultInbound}), len(facts.Firewall.Rules))
-		fmt.Fprintf(a.stdout, "  Docker:     available=%t, containers=%d, privileged=%d, root=%d, docker.sock=%d\n",
-			facts.Docker.Available, len(facts.Docker.Containers), privileged, asRoot, dockerSock)
-		if comp := facts.Compliance; comp != nil {
-			fmt.Fprintf(a.stdout, "  Compliance: fips=%t, auditd=%t, mac=%s/%s, time_sync=%t, auto_updates=%t\n",
-				comp.FIPSEnabled, comp.AuditdActive,
-				joinOrDash([]string{comp.MACFramework}), joinOrDash([]string{comp.MACMode}),
-				comp.TimeSyncActive, comp.AutoUpdatesEnabled)
-		}
-		if rt := facts.RuntimeSensor; rt != nil {
-			fmt.Fprintf(a.stdout, "  eBPF:       mode=%s, active=%t, btf_available=%t\n",
-				joinOrDash([]string{rt.Mode}), rt.Active, rt.BTFAvailable)
-		}
-		fmt.Fprintln(a.stdout)
+		rows = append(rows, []string{
+			e.Protocol,
+			e.BindAddress,
+			fmt.Sprintf("%d", e.Port),
+			joinOrDash([]string{e.Process}),
+			joinOrDash([]string{e.FirewallStatus}),
+			colorSev(e.ExposureRisk, color),
+			joinOrDash([]string{notes}),
+		})
 	}
+	writeTable(a.stdout, []string{"PROTO", "BIND", "PORT", "PROCESS", "FIREWALL", "RISK", "NOTES"}, rows)
+	fmt.Fprintln(a.stdout)
+}
 
-	open := make([]models.Finding, 0, len(detail.Findings))
-	for _, f := range detail.Findings {
+func (a *cliApp) printHostPosture(snap *models.Snapshot) {
+	if snap == nil {
+		return
+	}
+	facts := snap.Facts
+	fmt.Fprintln(a.stdout, "Posture Summary")
+	fmt.Fprintf(a.stdout, "  SSH:        port %d, root_login=%s, password_auth=%s, pubkey_auth=%s\n",
+		facts.SSH.Port,
+		joinOrDash([]string{facts.SSH.PermitRootLogin}),
+		joinOrDash([]string{facts.SSH.PasswordAuthentication}),
+		joinOrDash([]string{facts.SSH.PubkeyAuthentication}))
+
+	privileged, asRoot, dockerSock := 0, 0, 0
+	for _, c := range facts.Docker.Containers {
+		if c.Privileged {
+			privileged++
+		}
+		if c.RunningAsRoot {
+			asRoot++
+		}
+		if c.DockerSock {
+			dockerSock++
+		}
+	}
+	fmt.Fprintf(a.stdout, "  Firewall:   backend=%s, active=%t, default_inbound=%s, rules=%d\n",
+		joinOrDash([]string{facts.Firewall.Backend}), facts.Firewall.Active,
+		joinOrDash([]string{facts.Firewall.DefaultInbound}), len(facts.Firewall.Rules))
+	fmt.Fprintf(a.stdout, "  Docker:     available=%t, containers=%d, privileged=%d, root=%d, docker.sock=%d\n",
+		facts.Docker.Available, len(facts.Docker.Containers), privileged, asRoot, dockerSock)
+	if comp := facts.Compliance; comp != nil {
+		fmt.Fprintf(a.stdout, "  Compliance: fips=%t, auditd=%t, mac=%s/%s, time_sync=%t, auto_updates=%t\n",
+			comp.FIPSEnabled, comp.AuditdActive,
+			joinOrDash([]string{comp.MACFramework}), joinOrDash([]string{comp.MACMode}),
+			comp.TimeSyncActive, comp.AutoUpdatesEnabled)
+	}
+	if rt := facts.RuntimeSensor; rt != nil {
+		fmt.Fprintf(a.stdout, "  eBPF:       mode=%s, active=%t, btf_available=%t\n",
+			joinOrDash([]string{rt.Mode}), rt.Active, rt.BTFAvailable)
+	}
+	fmt.Fprintln(a.stdout)
+}
+
+func (a *cliApp) printHostFindings(findings []models.Finding, now time.Time, color bool) {
+	open := make([]models.Finding, 0, len(findings))
+	for _, f := range findings {
 		if f.Status == models.FindingStatusOpen {
 			open = append(open, f)
 		}
@@ -1398,60 +1425,38 @@ func (a *cliApp) cmdHost(args []string, g globalFlags) int {
 	sort.SliceStable(open, func(i, j int) bool {
 		return models.SeverityRank(open[i].Severity) > models.SeverityRank(open[j].Severity)
 	})
-	if len(open) > 0 {
-		fmt.Fprintln(a.stdout, "Open Findings")
-		rows := make([][]string, 0, len(open))
-		for _, f := range open {
-			rows = append(rows, []string{
-				colorSev(f.Severity, color),
-				string(f.Category),
-				formatSLA(f, now),
-				truncateText(f.Title, 70),
-				f.Fingerprint,
-			})
-		}
-		writeTable(a.stdout, []string{"SEV", "CATEGORY", "SLA", "TITLE", "FINGERPRINT"}, rows)
-		fmt.Fprintln(a.stdout)
+	if len(open) == 0 {
+		return
 	}
-
-	if len(detail.Drift) > 0 {
-		fmt.Fprintln(a.stdout, "Recent Drift")
-		n := len(detail.Drift)
-		if n > 5 {
-			n = 5
-		}
-		for i := 0; i < n; i++ {
-			d := detail.Drift[i]
-			fmt.Fprintf(a.stdout, "  %s  %s  %s (%s)\n",
-				colorSev(d.Severity, color), d.Kind, d.Title, formatAgo(d.CreatedAt, now))
-		}
+	fmt.Fprintln(a.stdout, "Open Findings")
+	rows := make([][]string, 0, len(open))
+	for _, f := range open {
+		rows = append(rows, []string{
+			colorSev(f.Severity, color),
+			string(f.Category),
+			formatSLA(f, now),
+			truncateText(f.Title, 70),
+			f.Fingerprint,
+		})
 	}
-	return 0
+	writeTable(a.stdout, []string{"SEV", "CATEGORY", "SLA", "TITLE", "FINGERPRINT"}, rows)
+	fmt.Fprintln(a.stdout)
 }
 
-func hostSubcommandIndex(args []string) (int, string) {
-	valueFlags := map[string]bool{"url": true, "key": true, "workspace": true}
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			if i+1 < len(args) && isHostSubcommand(args[i+1]) {
-				return i + 1, args[i+1]
-			}
-			return -1, ""
-		}
-		if len(arg) > 1 && arg[0] == '-' {
-			name, inline := flagTokenName(arg)
-			if !inline && valueFlags[name] {
-				i++
-			}
-			continue
-		}
-		if isHostSubcommand(arg) {
-			return i, arg
-		}
-		return -1, ""
+func (a *cliApp) printHostDrift(drift []models.DriftEvent, now time.Time, color bool) {
+	if len(drift) == 0 {
+		return
 	}
-	return -1, ""
+	fmt.Fprintln(a.stdout, "Recent Drift")
+	n := len(drift)
+	if n > 5 {
+		n = 5
+	}
+	for i := 0; i < n; i++ {
+		d := drift[i]
+		fmt.Fprintf(a.stdout, "  %s  %s  %s (%s)\n",
+			colorSev(d.Severity, color), d.Kind, d.Title, formatAgo(d.CreatedAt, now))
+	}
 }
 
 func isHostSubcommand(arg string) bool {
@@ -1495,10 +1500,7 @@ func (a *cliApp) cmdHostTag(args []string, g globalFlags) int {
 		return a.errf("update host tags: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"host_id": hostID, "tags": updated}); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(map[string]any{"host_id": hostID, "tags": updated}, "")
 	}
 	fmt.Fprintf(a.stdout, "Tags updated for %s: %s\n", pos[0], formatHostTags(updated))
 	return 0
@@ -1538,10 +1540,7 @@ func (a *cliApp) cmdHostUntag(args []string, g globalFlags) int {
 		return a.errf("update host tags: %v", err)
 	}
 	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"host_id": hostID, "unset": keys, "tags": updated}); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
+		return a.emitJSON(map[string]any{"host_id": hostID, "unset": keys, "tags": updated}, "")
 	}
 	fmt.Fprintf(a.stdout, "Removed tags from %s: %s\n", pos[0], strings.Join(keys, ", "))
 	fmt.Fprintf(a.stdout, "  Remaining: %s\n", formatHostTags(updated))
@@ -1609,29 +1608,7 @@ type topologyReport struct {
 	Boundaries           []topoBoundaryView `json:"boundaries"`
 }
 
-func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
-	p := a.newParser("topology", &g)
-	pos, code, ok := p.parse(args)
-	if !ok {
-		return code
-	}
-	if len(pos) > 0 {
-		return a.usagef("topology takes no arguments")
-	}
-	c, _, err := a.client(g)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	ctx := context.Background()
-	hosts, err := c.ListHosts(ctx)
-	if err != nil {
-		return a.errf("cannot list hosts: %v", err)
-	}
-	surface, err := c.AttackSurface(ctx, "", "", "")
-	if err != nil {
-		return a.errf("cannot load attack surface: %v", err)
-	}
-
+func buildTopologyReport(hosts []models.Host, surface []models.AttackSurfaceEntry) topologyReport {
 	byHost := map[string][]models.AttackSurfaceEntry{}
 	for _, e := range surface {
 		if e.Public {
@@ -1731,21 +1708,17 @@ func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
 		boundaries = append(boundaries, topoBoundaryToView(lan[cidr]))
 	}
 	report.Boundaries = boundaries
+	return report
+}
 
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, report); err != nil {
-			return a.errf("%v", err)
-		}
-		return 0
-	}
-
+func (a *cliApp) printTopology(hostCount int, report topologyReport) {
 	color := a.useColor()
 	fmt.Fprintln(a.stdout, "Trust Boundary Topology")
-	fmt.Fprintf(a.stdout, "  Hosts:             %d\n", len(hosts))
+	fmt.Fprintf(a.stdout, "  Hosts:             %d\n", hostCount)
 	fmt.Fprintf(a.stdout, "  Public-facing:     %d\n", len(report.InternetExposedHosts))
 	fmt.Fprintf(a.stdout, "  Exposed ports:     %d\n", report.TotalExposedPorts)
 	fmt.Fprintf(a.stdout, "  Attack paths:      %d\n", report.AttackPathHosts)
-	fmt.Fprintf(a.stdout, "  Shared boundaries: %d\n", len(boundaries))
+	fmt.Fprintf(a.stdout, "  Shared boundaries: %d\n", len(report.Boundaries))
 
 	publicIDs := map[string]bool{}
 	for _, hv := range report.InternetExposedHosts {
@@ -1808,10 +1781,10 @@ func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
 		}
 	}
 
-	if len(boundaries) > 0 {
+	if len(report.Boundaries) > 0 {
 		fmt.Fprintln(a.stdout)
 		fmt.Fprintln(a.stdout, "[ SHARED TRUST BOUNDARIES ]")
-		for _, b := range boundaries {
+		for _, b := range report.Boundaries {
 			fmt.Fprintf(a.stdout, "  %s (%s)\n", b.Name, b.CIDR)
 			for _, hn := range b.Hosts {
 				label := b.labels[hn]
@@ -1825,6 +1798,35 @@ func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
 			}
 		}
 	}
+}
+
+func (a *cliApp) cmdTopology(args []string, g globalFlags) int {
+	p := a.newParser("topology", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("topology takes no arguments")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	hosts, err := c.ListHosts(ctx)
+	if err != nil {
+		return a.errf("cannot list hosts: %v", err)
+	}
+	surface, err := c.AttackSurface(ctx, "", "", "")
+	if err != nil {
+		return a.errf("cannot load attack surface: %v", err)
+	}
+	report := buildTopologyReport(hosts, surface)
+	if g.JSON {
+		return a.emitJSON(report, "")
+	}
+	a.printTopology(len(hosts), report)
 	return 0
 }
 

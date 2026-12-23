@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,8 +21,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
+
+var mcpTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
+	return sqlite.Open(path)
+})
 
 func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
@@ -30,13 +36,7 @@ func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
 
 func newTestServerWithLogStore(t *testing.T, ls logstore.LogStore) (*Server, store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = st.Close()
-	})
+	st := testdb.OpenMemory(t, mcpTestTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	s := NewServer(Options{
 		Store: st,
@@ -4177,11 +4177,7 @@ func TestInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.baseURL, func(t *testing.T) {
-			st, err := sqlite.Open(":memory:")
-			if err != nil {
-				t.Fatalf("open sqlite: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+			st := testdb.OpenMemory(t, mcpTestTemplate, sqlite.Open)
 			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 			s := NewServer(Options{Store: st, Auth: a, BaseURL: tc.baseURL})
 			token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
@@ -4935,13 +4931,7 @@ func (c *countingStore) ListDriftEventsByHosts(ctx context.Context, workspaceID 
 
 func newProjectionTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth, *countingStore) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = st.Close()
-	})
+	st := testdb.OpenMemory(t, mcpTestTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	counting := &countingStore{Store: st}
 	s := NewServer(Options{

@@ -227,6 +227,42 @@ func runTokenCLI(t *testing.T, s *tokenTestServer, args ...string) (int, string,
 	return h.run(full...)
 }
 
+type malformedTokenResponseCase struct {
+	name  string
+	raw   string
+	args  []string
+	check func(t *testing.T, out, errOut string)
+}
+
+type malformedTokenResponseSpec struct {
+	actionPath string
+	baseArgs   []string
+	setRaw     func(s *tokenTestServer, raw string)
+	check      func(t *testing.T, out, errOut string)
+}
+
+func runMalformedTokenResponseCases(t *testing.T, spec malformedTokenResponseSpec, cases []malformedTokenResponseCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTokenTestServer(t)
+			spec.setRaw(s, tc.raw)
+			args := append(append([]string{}, spec.baseArgs...), tc.args...)
+			code, out, errOut := runTokenCLI(t, s, args...)
+			requireCode(t, code, 1)
+			if spec.check != nil {
+				spec.check(t, out, errOut)
+			}
+			if tc.check != nil {
+				tc.check(t, out, errOut)
+			}
+			if got := len(s.requestsFor(spec.actionPath)); got != 1 {
+				t.Fatalf("%s attempts = %d, want 1", tc.name, got)
+			}
+		})
+	}
+}
+
 func decodeBodyMap(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var out map[string]any
@@ -783,69 +819,55 @@ func TestHostsTokenMutationsDoNotFollowRedirects(t *testing.T) {
 }
 
 func TestHostsTokenStatusRejectsMalformed200(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-	}{
-		{"empty object", "{}"},
-		{"null", "null"},
-		{"mismatched host_id", `{"host_id":"hst_other","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false}`},
-		{"negative generation", `{"host_id":"hst_x","workspace_id":"ws_default","generation":-1,"active":true,"overlap_active":false}`},
-		{"missing generation", `{"host_id":"hst_x","workspace_id":"ws_default","active":true,"overlap_active":false}`},
-		{"empty workspace_id", `{"host_id":"hst_x","workspace_id":"  ","generation":3,"active":true,"overlap_active":false}`},
-		{"missing active", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"overlap_active":false}`},
-		{"missing overlap_active", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true}`},
-		{"overlap missing previous_valid_until", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true}`},
+	cases := []malformedTokenResponseCase{
+		{name: "empty object", raw: "{}"},
+		{name: "null", raw: "null"},
+		{name: "mismatched host_id", raw: `{"host_id":"hst_other","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false}`},
+		{name: "negative generation", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":-1,"active":true,"overlap_active":false}`},
+		{name: "missing generation", raw: `{"host_id":"hst_x","workspace_id":"ws_default","active":true,"overlap_active":false}`},
+		{name: "empty workspace_id", raw: `{"host_id":"hst_x","workspace_id":"  ","generation":3,"active":true,"overlap_active":false}`},
+		{name: "missing active", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"overlap_active":false}`},
+		{name: "missing overlap_active", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true}`},
+		{name: "overlap missing previous_valid_until", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true}`},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawStatus = tc.raw
-			code, out, errOut := runTokenCLI(t, s, "hosts", "token-status", "hst_x")
-			requireCode(t, code, 1)
-			if errOut == "" {
-				t.Fatalf("token-status malformed 200 %s produced no error", tc.raw)
-			}
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/token-status",
+		baseArgs:   []string{"hosts", "token-status", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawStatus = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			if out != "" {
 				t.Fatalf("token-status malformed 200 wrote stdout %q, want empty", out)
 			}
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/token-status")); got != 1 {
-				t.Fatalf("token-status attempts = %d, want 1", got)
+			if errOut == "" {
+				t.Fatal("token-status malformed 200 produced no error")
 			}
-		})
-	}
+		},
+	}, cases)
 }
 
 func TestHostsRotateTokenRejectsMalformed200(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-		args []string
-	}{
-		{"empty object", "{}", []string{"--stdout", "--if-generation", "3"}},
-		{"null", "null", []string{"--stdout", "--if-generation", "3"}},
-		{"mismatched host_id", `{"host_id":"hst_other","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, []string{"--stdout", "--if-generation", "3"}},
-		{"mismatched generation", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, []string{"--stdout", "--if-generation", "3"}},
-		{"empty agent_token", `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"   ","previous_valid_until":"2026-12-22T12:15:00Z"}`, []string{"--stdout", "--if-generation", "3"}},
-		{"missing previous_valid_until overlap", `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `"}`, []string{"--stdout", "--if-generation", "3"}},
-		{"missing previous_valid_until replace_pending", `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `"}`, []string{"--replace-pending", "--stdout", "--if-generation", "3"}},
-		{"empty workspace_id", `{"host_id":"hst_x","workspace_id":"","generation":4,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, []string{"--stdout", "--if-generation", "3"}},
+	cases := []malformedTokenResponseCase{
+		{name: "empty object", raw: "{}", args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "null", raw: "null", args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "mismatched host_id", raw: `{"host_id":"hst_other","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "mismatched generation", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "empty agent_token", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"   ","previous_valid_until":"2026-12-22T12:15:00Z"}`, args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "missing previous_valid_until overlap", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `"}`, args: []string{"--stdout", "--if-generation", "3"}},
+		{name: "missing previous_valid_until replace_pending", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"` + testRotatedAgentToken + `"}`, args: []string{"--replace-pending", "--stdout", "--if-generation", "3"}},
+		{name: "empty workspace_id", raw: `{"host_id":"hst_x","workspace_id":"","generation":4,"agent_token":"` + testRotatedAgentToken + `","previous_valid_until":"2026-12-22T12:15:00Z"}`, args: []string{"--stdout", "--if-generation", "3"}},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawRotate = tc.raw
-			args := append([]string{"hosts", "rotate-token", "hst_x"}, tc.args...)
-			code, out, errOut := runTokenCLI(t, s, args...)
-			requireCode(t, code, 1)
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/rotate-token",
+		baseArgs:   []string{"hosts", "rotate-token", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawRotate = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			requireContains(t, errOut, "ambiguous")
 			requireNotContains(t, errOut, testRotatedAgentToken)
 			requireNotContains(t, out, testRotatedAgentToken)
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/rotate-token")); got != 1 {
-				t.Fatalf("rotate attempts = %d, want 1", got)
-			}
-		})
-	}
+		},
+	}, cases)
 
 	immediate := newTokenTestServer(t)
 	immediate.rawRotate = `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"` + testImmediateAgentToken + `"}`
@@ -862,35 +884,27 @@ func TestHostsRotateTokenRejectsMalformed200(t *testing.T) {
 func TestHostsRevokeTokenRejectsMalformed200(t *testing.T) {
 	previousArgs := []string{"--previous", "--if-generation", "4"}
 	allArgs := []string{"--all", "--yes", "--if-generation", "4"}
-	cases := []struct {
-		name string
-		raw  string
-		args []string
-	}{
-		{"empty object", "{}", previousArgs},
-		{"null", "null", previousArgs},
-		{"ok false", `{"ok":false,"generation":4}`, previousArgs},
-		{"missing ok", `{"generation":4}`, previousArgs},
-		{"missing generation", `{"ok":true}`, previousArgs},
-		{"previous mismatched generation", `{"ok":true,"generation":5}`, previousArgs},
-		{"all mismatched generation", `{"ok":true,"generation":4}`, allArgs},
+	cases := []malformedTokenResponseCase{
+		{name: "empty object", raw: "{}", args: previousArgs},
+		{name: "null", raw: "null", args: previousArgs},
+		{name: "ok false", raw: `{"ok":false,"generation":4}`, args: previousArgs},
+		{name: "missing ok", raw: `{"generation":4}`, args: previousArgs},
+		{name: "missing generation", raw: `{"ok":true}`, args: previousArgs},
+		{name: "previous mismatched generation", raw: `{"ok":true,"generation":5}`, args: previousArgs},
+		{name: "all mismatched generation", raw: `{"ok":true,"generation":4}`, args: allArgs},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawRevoke = tc.raw
-			args := append([]string{"hosts", "revoke-token", "hst_x"}, tc.args...)
-			code, out, errOut := runTokenCLI(t, s, args...)
-			requireCode(t, code, 1)
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/revoke-token",
+		baseArgs:   []string{"hosts", "revoke-token", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawRevoke = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			requireContains(t, errOut, "ambiguous")
 			if out != "" {
 				t.Fatalf("revoke-token malformed 200 wrote stdout %q, want empty", out)
 			}
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/revoke-token")); got != 1 {
-				t.Fatalf("revoke attempts = %d, want 1", got)
-			}
-		})
-	}
+		},
+	}, cases)
 }
 
 func TestHostsRotateTokenTokenOutUnwritableBeforeRequests(t *testing.T) {
@@ -1130,56 +1144,47 @@ func TestHostsTokenStatusErrorBodySecretsSuppressed(t *testing.T) {
 
 func TestHostsTokenStatusValidationRules(t *testing.T) {
 	tooLong := "ws_" + strings.Repeat("a", 1022)
-	cases := []struct {
-		name string
-		raw  string
-	}{
-		{"workspace vfa prefix", `{"host_id":"hst_x","workspace_id":"vfa_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
-		{"workspace vfo prefix", `{"host_id":"hst_x","workspace_id":"vfo_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
-		{"workspace vf prefix", `{"host_id":"hst_x","workspace_id":"vf_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
-		{"workspace invalid chars", `{"host_id":"hst_x","workspace_id":"ws default","generation":3,"active":true,"overlap_active":false}`},
-		{"workspace uppercase", `{"host_id":"hst_x","workspace_id":"ws_Default","generation":3,"active":true,"overlap_active":false}`},
-		{"workspace too long", fmt.Sprintf(`{"host_id":"hst_x","workspace_id":"%s","generation":3,"active":true,"overlap_active":false}`, tooLong)},
-		{"workspace whitespace", `{"host_id":"hst_x","workspace_id":"   ","generation":3,"active":true,"overlap_active":false}`},
-		{"overlap invalid timestamp", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22 12:15:00"}`},
-		{"overlap timestamp leading space", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":" 2026-12-22T12:15:00Z"}`},
-		{"overlap timestamp trailing space", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22T12:15:00Z "}`},
-		{"overlap timestamp missing zone", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22T12:15:00"}`},
-		{"non-overlap unexpected previous_valid_until", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false,"previous_valid_until":"2026-12-22T12:15:00Z"}`},
-		{"non-overlap explicitly empty previous_valid_until", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false,"previous_valid_until":""}`},
+	cases := []malformedTokenResponseCase{
+		{name: "workspace vfa prefix", raw: `{"host_id":"hst_x","workspace_id":"vfa_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
+		{name: "workspace vfo prefix", raw: `{"host_id":"hst_x","workspace_id":"vfo_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
+		{name: "workspace vf prefix", raw: `{"host_id":"hst_x","workspace_id":"vf_workspace_token_1234567890","generation":3,"active":true,"overlap_active":false}`},
+		{name: "workspace invalid chars", raw: `{"host_id":"hst_x","workspace_id":"ws default","generation":3,"active":true,"overlap_active":false}`},
+		{name: "workspace uppercase", raw: `{"host_id":"hst_x","workspace_id":"ws_Default","generation":3,"active":true,"overlap_active":false}`},
+		{name: "workspace too long", raw: fmt.Sprintf(`{"host_id":"hst_x","workspace_id":"%s","generation":3,"active":true,"overlap_active":false}`, tooLong)},
+		{name: "workspace whitespace", raw: `{"host_id":"hst_x","workspace_id":"   ","generation":3,"active":true,"overlap_active":false}`},
+		{name: "overlap invalid timestamp", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22 12:15:00"}`},
+		{name: "overlap timestamp leading space", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":" 2026-12-22T12:15:00Z"}`},
+		{name: "overlap timestamp trailing space", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22T12:15:00Z "}`},
+		{name: "overlap timestamp missing zone", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"2026-12-22T12:15:00"}`},
+		{name: "non-overlap unexpected previous_valid_until", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false,"previous_valid_until":"2026-12-22T12:15:00Z"}`},
+		{name: "non-overlap explicitly empty previous_valid_until", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":false,"previous_valid_until":""}`},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawStatus = tc.raw
-			code, out, errOut := runTokenCLI(t, s, "hosts", "token-status", "hst_x")
-			requireCode(t, code, 1)
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/token-status",
+		baseArgs:   []string{"hosts", "token-status", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawStatus = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			if out != "" {
 				t.Fatalf("token-status malformed 200 wrote stdout %q, want empty", out)
 			}
 			requireContains(t, errOut, "unexpected host token status response from server")
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/token-status")); got != 1 {
-				t.Fatalf("token-status attempts = %d, want 1", got)
-			}
-		})
-	}
+		},
+	}, cases)
 }
 
 func TestHostsTokenStatusRejectsSyntheticTokens(t *testing.T) {
 	synthetic := "vfa_synthetic_token_1234567890abcdefghij"
-	cases := []struct {
-		name string
-		raw  string
-	}{
-		{"workspace_id synthetic token", `{"host_id":"hst_x","workspace_id":"` + synthetic + `","generation":3,"active":true,"overlap_active":false}`},
-		{"previous_valid_until synthetic token", `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"` + synthetic + `"}`},
+	cases := []malformedTokenResponseCase{
+		{name: "workspace_id synthetic token", raw: `{"host_id":"hst_x","workspace_id":"` + synthetic + `","generation":3,"active":true,"overlap_active":false}`},
+		{name: "previous_valid_until synthetic token", raw: `{"host_id":"hst_x","workspace_id":"ws_default","generation":3,"active":true,"overlap_active":true,"previous_valid_until":"` + synthetic + `"}`},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawStatus = tc.raw
-			code, out, errOut := runTokenCLI(t, s, "hosts", "token-status", "hst_x")
-			requireCode(t, code, 1)
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/token-status",
+		baseArgs:   []string{"hosts", "token-status", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawStatus = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			if out != "" {
 				t.Fatalf("token-status synthetic token wrote stdout %q, want empty", out)
 			}
@@ -1189,16 +1194,13 @@ func TestHostsTokenStatusRejectsSyntheticTokens(t *testing.T) {
 			requireNotContains(t, out, synthetic)
 			requireNotContains(t, errOut, synthetic)
 			requireNotContains(t, errOut, "vfa_")
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/token-status")); got != 1 {
-				t.Fatalf("token-status attempts = %d, want 1", got)
-			}
-		})
-	}
+		},
+	}, cases)
 }
 
 func TestHostsTokenStatusJSONRejectsSecretLikeWorkspaceIDs(t *testing.T) {
 	digest := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-	cases := []struct {
+	secretCases := []struct {
 		name   string
 		secret string
 	}{
@@ -1206,24 +1208,31 @@ func TestHostsTokenStatusJSONRejectsSecretLikeWorkspaceIDs(t *testing.T) {
 		{"refresh token prefix", "vfr_" + strings.Repeat("B", 32)},
 		{"bare digest", digest},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawStatus = fmt.Sprintf(`{"host_id":"hst_x","workspace_id":%q,"generation":3,"active":true,"overlap_active":false}`, tc.secret)
-			code, out, errOut := runTokenCLI(t, s, "hosts", "token-status", "hst_x", "--json")
-			requireCode(t, code, 1)
+	cases := make([]malformedTokenResponseCase, 0, len(secretCases))
+	for _, tc := range secretCases {
+		secret := tc.secret
+		cases = append(cases, malformedTokenResponseCase{
+			name: tc.name,
+			raw:  fmt.Sprintf(`{"host_id":"hst_x","workspace_id":%q,"generation":3,"active":true,"overlap_active":false}`, secret),
+			check: func(t *testing.T, out, errOut string) {
+				requireNotContains(t, out, secret)
+				requireNotContains(t, errOut, secret)
+				requireNotContains(t, errOut, "vfa_")
+			},
+		})
+	}
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/token-status",
+		baseArgs:   []string{"hosts", "token-status", "hst_x", "--json"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawStatus = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			if out != "" {
 				t.Fatalf("token-status --json malformed 200 wrote stdout %q, want empty", out)
 			}
 			requireContains(t, errOut, "unexpected host token status response from server")
-			requireNotContains(t, out, tc.secret)
-			requireNotContains(t, errOut, tc.secret)
-			requireNotContains(t, errOut, "vfa_")
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/token-status")); got != 1 {
-				t.Fatalf("token-status attempts = %d, want 1", got)
-			}
-		})
-	}
+		},
+	}, cases)
 }
 
 func TestHostsTokenOperationsAcceptLongWorkspaceIDAndCanonicalToken(t *testing.T) {
@@ -1338,63 +1347,40 @@ func TestHostsRotateTokenValidationRules(t *testing.T) {
 		}
 		return fmt.Sprintf(`{"host_id":"hst_x","workspace_id":%q,"generation":4,"agent_token":%q,"previous_valid_until":%q}`, workspace, token, prev)
 	}
-	cases := []struct {
-		name string
-		raw  string
-		args []string
-	}{
-		{"workspace vfa prefix", mk("vfa_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"workspace vfo prefix", mk("vfo_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"workspace vf prefix", mk("vf_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"workspace invalid chars", mk("ws default", testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"workspace too long", mk(tooLong, testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"overlap redacted token", mk("ws_default", "[REDACTED]", "2026-12-22T12:15:00Z"), overlapArgs},
-		{"immediate redacted token", mk("ws_default", "[REDACTED]", ""), immediateArgs},
-		{"short token", mk("ws_default", "vfa_short", "2026-12-22T12:15:00Z"), overlapArgs},
-		{"wrong token prefix", mk("ws_default", "xfa_rotated_secret_1234567890abcdefghij", "2026-12-22T12:15:00Z"), overlapArgs},
-		{"token with 33 char suffix", mk("ws_default", "vfa_"+strings.Repeat("A", 33), "2026-12-22T12:15:00Z"), overlapArgs},
-		{"token with padding", mk("ws_default", testRotatedAgentToken+"=", "2026-12-22T12:15:00Z"), overlapArgs},
-		{"token with space", mk("ws_default", " "+testRotatedAgentToken, "2026-12-22T12:15:00Z"), overlapArgs},
-		{"token with newline", mk("ws_default", testRotatedAgentToken+"\n", "2026-12-22T12:15:00Z"), overlapArgs},
-		{"immediate unexpected previous_valid_until", mk("ws_default", testRotatedAgentToken, "2026-12-22T12:15:00Z"), immediateArgs},
-		{"immediate explicitly empty previous_valid_until", fmt.Sprintf(`{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":%q,"previous_valid_until":""}`, testRotatedAgentToken), immediateArgs},
-		{"overlap invalid timestamp", mk("ws_default", testRotatedAgentToken, "2026-12-22 12:15:00"), overlapArgs},
-		{"overlap timestamp leading space", mk("ws_default", testRotatedAgentToken, " 2026-12-22T12:15:00Z"), overlapArgs},
-		{"overlap timestamp missing zone", mk("ws_default", testRotatedAgentToken, "2026-12-22T12:15:00"), overlapArgs},
-		{"replace pending invalid timestamp", mk("ws_default", testRotatedAgentToken, "2026-12-22 12:15:00"), replaceArgs},
+	cases := []malformedTokenResponseCase{
+		{name: "workspace vfa prefix", raw: mk("vfa_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "workspace vfo prefix", raw: mk("vfo_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "workspace vf prefix", raw: mk("vf_workspace_token_1234567890", testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "workspace invalid chars", raw: mk("ws default", testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "workspace too long", raw: mk(tooLong, testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "overlap redacted token", raw: mk("ws_default", "[REDACTED]", "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "immediate redacted token rejected", raw: mk("ws_default", "[REDACTED]", ""), args: immediateArgs},
+		{name: "short token", raw: mk("ws_default", "vfa_short", "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "wrong token prefix", raw: mk("ws_default", "xfa_rotated_secret_1234567890abcdefghij", "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "token with 33 char suffix", raw: mk("ws_default", "vfa_"+strings.Repeat("A", 33), "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "token with padding", raw: mk("ws_default", testRotatedAgentToken+"=", "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "token with space", raw: mk("ws_default", " "+testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "token with newline", raw: mk("ws_default", testRotatedAgentToken+"\n", "2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "immediate unexpected previous_valid_until", raw: mk("ws_default", testRotatedAgentToken, "2026-12-22T12:15:00Z"), args: immediateArgs},
+		{name: "immediate explicitly empty previous_valid_until", raw: fmt.Sprintf(`{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":%q,"previous_valid_until":""}`, testRotatedAgentToken), args: immediateArgs},
+		{name: "overlap invalid timestamp", raw: mk("ws_default", testRotatedAgentToken, "2026-12-22 12:15:00"), args: overlapArgs},
+		{name: "overlap timestamp leading space", raw: mk("ws_default", testRotatedAgentToken, " 2026-12-22T12:15:00Z"), args: overlapArgs},
+		{name: "overlap timestamp missing zone", raw: mk("ws_default", testRotatedAgentToken, "2026-12-22T12:15:00"), args: overlapArgs},
+		{name: "replace pending invalid timestamp", raw: mk("ws_default", testRotatedAgentToken, "2026-12-22 12:15:00"), args: replaceArgs},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTokenTestServer(t)
-			s.rawRotate = tc.raw
-			args := append([]string{"hosts", "rotate-token", "hst_x"}, tc.args...)
-			code, out, errOut := runTokenCLI(t, s, args...)
-			requireCode(t, code, 1)
+	runMalformedTokenResponseCases(t, malformedTokenResponseSpec{
+		actionPath: "/api/v1/hosts/hst_x/rotate-token",
+		baseArgs:   []string{"hosts", "rotate-token", "hst_x"},
+		setRaw:     func(s *tokenTestServer, raw string) { s.rawRotate = raw },
+		check: func(t *testing.T, out, errOut string) {
+			t.Helper()
 			if out != "" {
 				t.Fatalf("rotate-token malformed 200 wrote stdout %q, want empty", out)
 			}
 			requireContains(t, errOut, "ambiguous")
 			requireNotContains(t, errOut, "[REDACTED]")
-			if got := len(s.requestsFor("/api/v1/hosts/hst_x/rotate-token")); got != 1 {
-				t.Fatalf("rotate attempts = %d, want 1", got)
-			}
-		})
-	}
-}
-
-func TestHostsRotateTokenImmediateRejectsRedactedAgentToken(t *testing.T) {
-	s := newTokenTestServer(t)
-	s.rawRotate = `{"host_id":"hst_x","workspace_id":"ws_default","generation":4,"agent_token":"[REDACTED]"}`
-	code, out, errOut := runTokenCLI(t, s, "hosts", "rotate-token", "hst_x", "--immediate", "--stdout", "--if-generation", "3")
-	requireCode(t, code, 1)
-	if out != "" {
-		t.Fatalf("rotate-token --immediate [REDACTED] wrote stdout %q, want empty", out)
-	}
-	requireContains(t, errOut, "ambiguous")
-	requireNotContains(t, errOut, "[REDACTED]")
-	if got := len(s.requestsFor("/api/v1/hosts/hst_x/rotate-token")); got != 1 {
-		t.Fatalf("rotate attempts = %d, want 1", got)
-	}
+		},
+	}, cases)
 }
 
 func TestHostsTokenMutationsTruncated200PreserveAmbiguousOutcome(t *testing.T) {
@@ -1657,5 +1643,72 @@ func TestHostsRotateTokenStdoutClosedPipeRecovery(t *testing.T) {
 				t.Fatalf("subprocess requests = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestClientTLSMinVersionWithHostSubcommandsAndCases(t *testing.T) {
+	unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+	t.Run("host subcommand after client tls value flag", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		code, out, errOut := h.run("host", "--client-tls-min-version", "1.3", "--url", hub.url(), "--key", "key", "tag", "prod-api-1", "env=staging")
+		requireCode(t, code, 0)
+		if errOut != "" {
+			t.Fatalf("host tag stderr = %q, want empty", errOut)
+		}
+		requireContains(t, out, "Tags updated for prod-api-1")
+		requireContains(t, out, "env=staging")
+	})
+	t.Run("cases commands accept client tls flag", func(t *testing.T) {
+		env := newCLICasesEnv(t)
+		code, out, errOut := env.run("cases", "list", "--client-tls-min-version", "1.3", "--json")
+		requireCode(t, code, 0)
+		if errOut != "" {
+			t.Fatalf("cases list stderr = %q, want empty", errOut)
+		}
+		requireValidJSON(t, out)
+		code, out, errOut = env.run("maintenance", "list", "--client-tls-min-version", "1.3", "--json")
+		requireCode(t, code, 0)
+		if errOut != "" {
+			t.Fatalf("maintenance list stderr = %q, want empty", errOut)
+		}
+		requireValidJSON(t, out)
+		code, _, errOut = env.run("cases", "list", "--client-tls-min-version", "1.1")
+		requireCode(t, code, 1)
+		requireContains(t, errOut, "invalid TLS min version")
+	})
+}
+
+func TestAPIErrorPreservesCodeWithNonStringDescription(t *testing.T) {
+	err := newAPIError(http.StatusBadRequest, []byte(`{"error":"authorization_pending","error_description":123}`))
+	if err.Code != "authorization_pending" {
+		t.Fatalf("Code = %q, want authorization_pending", err.Code)
+	}
+	if err.Message != "authorization_pending" {
+		t.Fatalf("Message = %q, want authorization_pending", err.Message)
+	}
+	sanitized := newSanitizedAPIError(http.StatusConflict, []byte(`{"error":"stale host token generation","error_description":{"nested":true}}`))
+	if sanitized.Code != "stale host token generation" || sanitized.Message != "stale host token generation" {
+		t.Fatalf("sanitized = %+v, want stale host token generation", sanitized)
+	}
+}
+
+func TestSaveDeviceLoginRereadsTLSMinVersion(t *testing.T) {
+	h := newCLI(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: "https://hub.example", TLSMinVersion: "1.3"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	code := h.app.saveDeviceLogin(context.Background(), nil, "https://hub.example", "ws_default", h.configPath, "1.2", OAuthTokenResponse{
+		AccessToken:  "vfo_access",
+		RefreshToken: "vfr_refresh",
+		ExpiresIn:    3600,
+	}, globalFlags{})
+	requireCode(t, code, 0)
+	saved, err := loadConfigFile(h.configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.TLSMinVersion != "1.3" {
+		t.Fatalf("saved tls_min_version = %q, want 1.3", saved.TLSMinVersion)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -1550,126 +1549,7 @@ func opsWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func (a *cliApp) opsWriteMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, g globalFlags) int {
-	if opsIsNewMCPClient(name) {
-		return a.opsWriteNewMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, snippet, transport, g)
-	}
-	if name == "t3-code" {
-		instruction := "T3 Code manages MCP servers internally: add vulnfrog in Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (do not edit settings.json directly)"
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{
-				"client":      "t3-code",
-				"auth":        authMode,
-				"transport":   transport,
-				"mcp_url":     mcpURL,
-				"written":     false,
-				"action":      "t3_mcp_server_update",
-				"instruction": instruction,
-				"snippet":     snippet,
-			}); err != nil {
-				return a.errf("encode mcp config: %v", err)
-			}
-			return 0
-		}
-		fmt.Fprintln(a.stdout, instruction)
-		fmt.Fprintln(a.stdout)
-		fmt.Fprintln(a.stdout, "Call t3_mcp_server_update with this JSON payload:")
-		fmt.Fprintln(a.stdout, snippet)
-		return 0
-	}
-	target := pathOverride
-	if target == "" {
-		resolved, err := opsDefaultMCPConfigPath(name)
-		if err != nil {
-			return a.errf("resolve MCP config path: %v", err)
-		}
-		if name == "opencode" && authMode == "api-key" && !filepath.IsAbs(resolved) {
-			return a.errf("refusing to write a raw API key to project-local %s: use --auth oauth or pass --path ~/.config/opencode/opencode.json", resolved)
-		}
-		target = resolved
-	}
-	target, err := opsExpandHome(target)
-	if err != nil {
-		return a.errf("resolve MCP config path: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return a.errf("create config directory: %v", err)
-	}
-
-	var existing []byte
-	exists := false
-	if data, err := os.ReadFile(target); err == nil {
-		existing = data
-		exists = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return a.errf("read %s: %v", target, err)
-	}
-
-	var out []byte
-	if name == "codex" {
-		out = []byte(mergeCodexTOML(string(existing), snippet))
-	} else {
-		config := map[string]any{}
-		if len(bytes.TrimSpace(existing)) > 0 {
-			obj, err := opsParseMCPJSONObject(existing, target)
-			if err != nil {
-				return a.errf("%v", err)
-			}
-			config = obj
-		}
-		key := "mcpServers"
-		if name == "opencode" {
-			key = "mcp"
-		}
-		var servers map[string]any
-		if rawVal, present := config[key]; present && rawVal != nil {
-			var ok bool
-			servers, ok = rawVal.(map[string]any)
-			if !ok {
-				return a.errf("refusing to overwrite %s: %q is not a JSON object", target, key)
-			}
-		} else {
-			servers = map[string]any{}
-		}
-		servers["vulnfrog"] = opsMCPJSONEntry(name, serverURL, mcpURL, apiKey, authMode, transport)
-		config[key] = servers
-		encoded, err := json.MarshalIndent(config, "", "  ")
-		if err != nil {
-			return a.errf("encode MCP config: %v", err)
-		}
-		out = append(encoded, '\n')
-	}
-
-	backup := ""
-	if exists {
-		backup = target + ".bak"
-		if err := opsWriteFileAtomic(backup, existing, 0o600); err != nil {
-			return a.errf("back up %s: %v", target, err)
-		}
-	}
-
-	if err := opsWriteFileAtomic(target, out, 0o600); err != nil {
-		return a.errf("write %s: %v", target, err)
-	}
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{
-			"client":      name,
-			"auth":        authMode,
-			"transport":   transport,
-			"mcp_url":     mcpURL,
-			"path":        target,
-			"backup_path": backup,
-			"written":     true,
-			"snippet":     snippet,
-		}); err != nil {
-			return a.errf("encode mcp config: %v", err)
-		}
-		return 0
-	}
-	fmt.Fprintf(a.stdout, "Wrote %s MCP configuration to %s\n", opsMCPClientTitle(name), target)
-	if backup != "" {
-		fmt.Fprintf(a.stdout, "Backup: %s\n", backup)
-	}
-	return 0
+	return a.writeMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport, g)
 }
 
 func (a *cliApp) opsEmitBytes(name string, data []byte, out string) int {

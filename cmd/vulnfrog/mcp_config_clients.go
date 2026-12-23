@@ -462,34 +462,98 @@ func opsMergeMCPJSONClient(existing []byte, target, key string, entry map[string
 	return append(encoded, '\n'), nil
 }
 
-func (a *cliApp) opsWriteNewMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, snippet, transport string, g globalFlags) int {
-	if name == "openclaw" {
-		instruction := "OpenClaw manages MCP servers through its native CLI; run the command below (do not edit config files directly)"
+type opsMCPConfigWriteSpec struct {
+	format            string
+	jsonKey           string
+	action            string
+	instruction       string
+	instructionHint   string
+	entry             func(name, serverURL, mcpURL, apiKey, authMode, transport string) map[string]any
+	refuseBeforePath  func(authMode, transport string) string
+	refuseDefaultPath func(authMode, path string) string
+}
+
+func opsLegacyMCPJSONEntry(name, serverURL, mcpURL, apiKey, authMode, transport string) map[string]any {
+	return opsMCPJSONEntry(name, serverURL, mcpURL, apiKey, authMode, transport)
+}
+
+func opsNewMCPJSONEntry(name, serverURL, mcpURL, _ string, authMode, transport string) map[string]any {
+	return opsNewMCPClientJSONEntry(name, serverURL, mcpURL, authMode == "api-key", transport)
+}
+
+func opsRefuseHTTPAPIKeyConfig(client string) func(authMode, transport string) string {
+	return func(authMode, transport string) string {
+		if transport == "http" && authMode == "api-key" {
+			return fmt.Sprintf("refusing to write %s HTTP API-key config: %s passes HTTP headers literally and cannot expand ${VULNFROG_API_KEY}; use --auth oauth or --transport stdio, or paste the snippet manually", client, client)
+		}
+		return ""
+	}
+}
+
+func opsRefuseOpenCodeProjectAPIKey(authMode, path string) string {
+	if authMode == "api-key" && !filepath.IsAbs(path) {
+		return fmt.Sprintf("refusing to write a raw API key to project-local %s: use --auth oauth or pass --path ~/.config/opencode/opencode.json", path)
+	}
+	return ""
+}
+
+var opsMCPConfigWriteSpecs = map[string]opsMCPConfigWriteSpec{
+	"claude":      {format: "json", jsonKey: "mcpServers", entry: opsLegacyMCPJSONEntry},
+	"codex":       {format: "toml"},
+	"opencode":    {format: "json", jsonKey: "mcp", entry: opsLegacyMCPJSONEntry, refuseDefaultPath: opsRefuseOpenCodeProjectAPIKey},
+	"antigravity": {format: "json", jsonKey: "mcpServers", entry: opsLegacyMCPJSONEntry},
+	"pi":          {format: "json", jsonKey: "mcpServers", entry: opsLegacyMCPJSONEntry},
+	"t3-code": {
+		format:          "instruction",
+		action:          "t3_mcp_server_update",
+		instruction:     "T3 Code manages MCP servers internally: add vulnfrog in Settings -> MCP Servers or ask your T3 Code agent to call t3_mcp_server_update (do not edit settings.json directly)",
+		instructionHint: "Call t3_mcp_server_update with this JSON payload:",
+	},
+	"hermes": {format: "yaml"},
+	"openclaw": {
+		format:      "instruction",
+		action:      "openclaw_mcp_add",
+		instruction: "OpenClaw manages MCP servers through its native CLI; run the command below (do not edit config files directly)",
+	},
+	"cursor":   {format: "json", jsonKey: "mcpServers", entry: opsNewMCPJSONEntry},
+	"windsurf": {format: "json", jsonKey: "mcpServers", entry: opsNewMCPJSONEntry},
+	"cline":    {format: "json", jsonKey: "mcpServers", entry: opsNewMCPJSONEntry, refuseBeforePath: opsRefuseHTTPAPIKeyConfig("Cline")},
+	"zed":      {format: "json", jsonKey: "context_servers", entry: opsNewMCPJSONEntry, refuseBeforePath: opsRefuseHTTPAPIKeyConfig("Zed")},
+}
+
+func (a *cliApp) writeMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, g globalFlags) int {
+	spec, ok := opsMCPConfigWriteSpecs[name]
+	if !ok {
+		return a.errf("unknown client %q", name)
+	}
+	if spec.format == "instruction" {
 		if g.JSON {
 			if err := writeJSONOut(a.stdout, map[string]any{
-				"client":      "openclaw",
+				"client":      name,
 				"auth":        authMode,
 				"transport":   transport,
 				"mcp_url":     mcpURL,
 				"written":     false,
-				"action":      "openclaw_mcp_add",
-				"instruction": instruction,
+				"action":      spec.action,
+				"instruction": spec.instruction,
 				"snippet":     snippet,
 			}); err != nil {
 				return a.errf("encode mcp config: %v", err)
 			}
 			return 0
 		}
-		fmt.Fprintln(a.stdout, instruction)
+		fmt.Fprintln(a.stdout, spec.instruction)
 		fmt.Fprintln(a.stdout)
+		if spec.instructionHint != "" {
+			fmt.Fprintln(a.stdout, spec.instructionHint)
+		}
 		fmt.Fprintln(a.stdout, snippet)
 		return 0
 	}
-	if name == "zed" && transport == "http" && authMode == "api-key" {
-		return a.errf("refusing to write Zed HTTP API-key config: Zed passes HTTP headers literally and cannot expand ${VULNFROG_API_KEY}; use --auth oauth or --transport stdio, or paste the snippet manually")
-	}
-	if name == "cline" && transport == "http" && authMode == "api-key" {
-		return a.errf("refusing to write Cline HTTP API-key config: Cline passes HTTP headers literally and cannot expand ${VULNFROG_API_KEY}; use --auth oauth or --transport stdio, or paste the snippet manually")
+	if spec.refuseBeforePath != nil {
+		if msg := spec.refuseBeforePath(authMode, transport); msg != "" {
+			return a.errf("%s", msg)
+		}
 	}
 
 	target := pathOverride
@@ -497,6 +561,11 @@ func (a *cliApp) opsWriteNewMCPConfig(name, authMode, pathOverride, serverURL, m
 		resolved, err := opsDefaultMCPConfigPath(name)
 		if err != nil {
 			return a.errf("resolve MCP config path: %v", err)
+		}
+		if spec.refuseDefaultPath != nil {
+			if msg := spec.refuseDefaultPath(authMode, resolved); msg != "" {
+				return a.errf("%s", msg)
+			}
 		}
 		target = resolved
 	}
@@ -518,19 +587,18 @@ func (a *cliApp) opsWriteNewMCPConfig(name, authMode, pathOverride, serverURL, m
 	}
 
 	var out []byte
-	if name == "hermes" {
+	switch spec.format {
+	case "toml":
+		out = []byte(mergeCodexTOML(string(existing), snippet))
+	case "yaml":
 		merged, err := opsMergeHermesYAML(existing, target, serverURL, mcpURL, authMode == "api-key", transport)
 		if err != nil {
 			return a.errf("%v", err)
 		}
 		out = merged
-	} else {
-		key := "mcpServers"
-		if name == "zed" {
-			key = "context_servers"
-		}
-		entry := opsNewMCPClientJSONEntry(name, serverURL, mcpURL, authMode == "api-key", transport)
-		merged, err := opsMergeMCPJSONClient(existing, target, key, entry)
+	case "json":
+		entry := spec.entry(name, serverURL, mcpURL, apiKey, authMode, transport)
+		merged, err := opsMergeMCPJSONClient(existing, target, spec.jsonKey, entry)
 		if err != nil {
 			return a.errf("%v", err)
 		}

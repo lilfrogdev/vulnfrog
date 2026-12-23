@@ -108,6 +108,16 @@ func (a *cliApp) usagef(format string, args ...any) int {
 	return 2
 }
 
+func (a *cliApp) emitJSON(v any, errCtx string) int {
+	if err := writeJSONOut(a.stdout, v); err != nil {
+		if errCtx == "" {
+			return a.errf("%v", err)
+		}
+		return a.errf("%s: %v", errCtx, err)
+	}
+	return 0
+}
+
 type flagParser struct {
 	fs                  *flag.FlagSet
 	g                   *globalFlags

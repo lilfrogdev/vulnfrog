@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +23,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type hostTokenClock struct {
@@ -72,11 +72,7 @@ func newHostTokenEnvWithWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore) sto
 
 func newHostTokenEnvAtClock(t *testing.T, clock *hostTokenClock, wrap func(*sqlite.SQLiteStore) store.Store, configure ...func(*api.Options)) *hostTokenEnv {
 	t.Helper()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, _ := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 	var serverStore store.Store = st
 	if wrap != nil {
 		serverStore = wrap(st)
@@ -107,7 +103,7 @@ func newHostTokenEnvAtClock(t *testing.T, clock *hostTokenClock, wrap func(*sqli
 		t.Fatalf("cookie jar: %v", err)
 	}
 	env := &hostTokenEnv{
-		testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st},
+		testEnv: &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a, serverStore: serverStore, apiServer: server},
 		srv:     server,
 		clock:   clock,
 		logs:    logs,
@@ -116,60 +112,9 @@ func newHostTokenEnvAtClock(t *testing.T, clock *hostTokenClock, wrap func(*sqli
 	return env
 }
 
-func (e *hostTokenEnv) enrollNamedHost(hostname string) (string, string) {
-	e.t.Helper()
-	var tokenResp struct {
-		RawToken string `json:"raw_token"`
-	}
-	resp := e.request(http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"label": hostname}, "", &tokenResp)
-	requireStatus(e.t, resp, http.StatusCreated)
-	var enrollResp struct {
-		HostID     string `json:"host_id"`
-		AgentToken string `json:"agent_token"`
-	}
-	resp = e.request(http.MethodPost, "/api/v1/ingest/enroll", map[string]any{
-		"enrollment_token": tokenResp.RawToken,
-		"hostname":         hostname,
-		"os":               "linux",
-		"distro":           "ubuntu",
-		"distro_version":   "24.04",
-		"kernel":           "6.8",
-		"arch":             "amd64",
-		"agent_version":    "0.1.0",
-		"ips":              []string{"10.0.0.5"},
-	}, "", &enrollResp)
-	requireStatus(e.t, resp, http.StatusOK)
-	if enrollResp.HostID == "" || enrollResp.AgentToken == "" {
-		e.t.Fatalf("unexpected enroll response: %+v", enrollResp)
-	}
-	return enrollResp.HostID, enrollResp.AgentToken
-}
-
 func (e *hostTokenEnv) rawRequest(method, path string, body []byte, token string, headers map[string]string) (*http.Response, []byte) {
 	e.t.Helper()
-	req, err := http.NewRequest(method, e.server.URL+path, bytes.NewReader(body))
-	if err != nil {
-		e.t.Fatalf("build %s %s: %v", method, path, err)
-	}
-	if body != nil && headers["Content-Type"] == "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := e.client.Do(req)
-	if err != nil {
-		e.t.Fatalf("request %s %s: %v", method, path, err)
-	}
-	raw, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		e.t.Fatalf("read %s %s: %v", method, path, err)
-	}
-	return resp, raw
+	return e.requestRawWithClient(e.client, method, path, body, token, headers)
 }
 
 func (e *hostTokenEnv) handlerRequest(method, path string, body []byte, token, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
@@ -215,6 +160,29 @@ func (e *hostTokenEnv) rotateToken(hostID string, body map[string]any) (*http.Re
 	var out rotateHostTokenResponse
 	resp := e.request(http.MethodPost, "/api/v1/hosts/"+hostID+"/rotate-token", body, "", &out)
 	return resp, out
+}
+
+func enrollAndRotateOverlap(t *testing.T, env *hostTokenEnv, hostname string, graceSeconds int) (string, string, hostTokenStatusResponse, rotateHostTokenResponse) {
+	t.Helper()
+	hostID, oldToken := env.enrollNamedHost(hostname)
+	initial := env.tokenStatus(hostID)
+	body := map[string]any{"expected_generation": initial.Generation}
+	if graceSeconds != 0 {
+		body["grace_seconds"] = graceSeconds
+	}
+	resp, rotated := env.rotateToken(hostID, body)
+	requireStatus(t, resp, http.StatusOK)
+	requireNoStoreHeaders(t, resp)
+	return hostID, oldToken, initial, rotated
+}
+
+func requireOverlapUnchanged(t *testing.T, env *hostTokenEnv, hostID string, generation int64, label string) {
+	t.Helper()
+	status := env.tokenStatus(hostID)
+	confirms := env.eventsWithCategory("host.token.confirm")
+	if !status.Active || !status.OverlapActive || status.Generation != generation || len(confirms) != 0 {
+		t.Fatalf("%s changed token state: %+v confirms=%d", label, status, len(confirms))
+	}
 }
 
 func (e *hostTokenEnv) revokeToken(hostID string, body map[string]any) (*http.Response, map[string]any) {
@@ -441,12 +409,8 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 
 	t.Run("overlap default grace conflict replace_pending and immediate", func(t *testing.T) {
 		env := newHostTokenEnv(t)
-		hostID, oldToken := env.enrollNamedHost("lifecycle-overlap")
 		start := env.clock.Now()
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation})
-		requireStatus(t, resp, http.StatusOK)
-		requireNoStoreHeaders(t, resp)
+		hostID, oldToken, initial, rotated := enrollAndRotateOverlap(t, env, "lifecycle-overlap", 0)
 		if rotated.AgentToken == "" || rotated.AgentToken == oldToken {
 			t.Fatalf("rotate did not issue a fresh token: %+v", rotated)
 		}
@@ -504,14 +468,8 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 
 	t.Run("custom grace and immediate rotation", func(t *testing.T) {
 		env := newHostTokenEnv(t)
-		hostID, oldToken := env.enrollNamedHost("lifecycle-grace")
 		start := env.clock.Now()
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{
-			"expected_generation": initial.Generation,
-			"grace_seconds":       120,
-		})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "lifecycle-grace", 120)
 		wantDeadline := start.Add(120 * time.Second).UTC().Format(time.RFC3339)
 		if rotated.PreviousValidUntil == nil || *rotated.PreviousValidUntil != wantDeadline {
 			t.Fatalf("custom grace deadline = %v, want %s", rotated.PreviousValidUntil, wantDeadline)
@@ -535,10 +493,7 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 
 	t.Run("revoke previous all and inactive host", func(t *testing.T) {
 		env := newHostTokenEnv(t)
-		hostID, oldToken := env.enrollNamedHost("lifecycle-revoke")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "lifecycle-revoke", 0)
 		resp, revokeResp := env.revokeToken(hostID, map[string]any{
 			"expected_generation": rotated.Generation,
 			"target":              store.HostTokenRevokeTargetPrevious,
@@ -599,10 +554,7 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 	t.Run("first committed heartbeat confirms once", func(t *testing.T) {
 		env := newHostTokenEnv(t)
-		hostID, oldToken := env.enrollNamedHost("confirm-heartbeat")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "confirm-heartbeat", 600)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 		status := env.tokenStatus(hostID)
 		if !status.OverlapActive || len(env.eventsWithCategory("host.token.confirm")) != 0 {
@@ -650,10 +602,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				env := newHostTokenEnv(t)
-				hostID, oldToken := env.enrollNamedHost("confirm-snapshot-" + name)
-				initial := env.tokenStatus(hostID)
-				resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-				requireStatus(t, resp, http.StatusOK)
+				hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "confirm-snapshot-"+name, 600)
 				requireStatus(t, env.request(http.MethodPost, path, map[string]any{"facts": testSnapshotFacts()}, oldToken, nil), wantStatus)
 				status := env.tokenStatus(hostID)
 				if !status.OverlapActive || len(env.eventsWithCategory("host.token.confirm")) != 0 {
@@ -679,10 +628,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 
 	t.Run("malformed new token request does not retire previous", func(t *testing.T) {
 		env := newHostTokenEnv(t)
-		hostID, oldToken := env.enrollNamedHost("rollback-malformed")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "rollback-malformed", 600)
 		resp, body := env.rawRequest(http.MethodPost, "/api/v1/ingest/heartbeat", []byte(`{"agent_version":`), rotated.AgentToken, nil)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("malformed heartbeat status=%d body=%s", resp.StatusCode, body)
@@ -695,10 +641,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("invalid snapshot tags status=%d body=%s", resp.StatusCode, body)
 		}
-		status := env.tokenStatus(hostID)
-		if !status.OverlapActive || len(env.eventsWithCategory("host.token.confirm")) != 0 {
-			t.Fatalf("malformed request retired previous token: %+v", status)
-		}
+		requireOverlapUnchanged(t, env, hostID, rotated.Generation, "malformed request")
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 	})
 
@@ -714,20 +657,14 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 				Agent:   api.RateLimitTier{PerMinute: 600, Burst: 2},
 			}
 		})
-		hostID, oldToken := env.enrollNamedHost("rollback-ratelimit")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "rollback-ratelimit", 600)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 		resp, body := env.rawRequest(http.MethodPost, "/api/v1/ingest/heartbeat", []byte(`{"agent_version":`), rotated.AgentToken, nil)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("malformed heartbeat status=%d body=%s", resp.StatusCode, body)
 		}
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, rotated.AgentToken, nil), http.StatusTooManyRequests)
-		status := env.tokenStatus(hostID)
-		if !status.OverlapActive || len(env.eventsWithCategory("host.token.confirm")) != 0 {
-			t.Fatalf("rate limited request retired previous token: %+v", status)
-		}
+		requireOverlapUnchanged(t, env, hostID, rotated.Generation, "rate limited request")
 		time.Sleep(150 * time.Millisecond)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 		if still := env.tokenStatus(hostID); !still.OverlapActive {
@@ -743,16 +680,10 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 		resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": testSnapshotFacts()}, fillerToken, nil)
 		requireStatus(t, resp, http.StatusAccepted)
 
-		hostID, oldToken := env.enrollNamedHost("rollback-queuefull")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-		requireStatus(t, resp, http.StatusOK)
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "rollback-queuefull", 600)
 		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": testSnapshotFacts()}, rotated.AgentToken, nil)
 		requireStatus(t, resp, http.StatusServiceUnavailable)
-		status := env.tokenStatus(hostID)
-		if !status.OverlapActive || len(env.eventsWithCategory("host.token.confirm")) != 0 {
-			t.Fatalf("queue-full snapshot retired previous token: %+v", status)
-		}
+		requireOverlapUnchanged(t, env, hostID, rotated.Generation, "queue-full snapshot")
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 	})
 }
@@ -775,10 +706,7 @@ func TestHostTokenRevalidationUnderLock(t *testing.T) {
 
 	t.Run("expired previous token rejected with cached principal", func(t *testing.T) {
 		env := newRateLimitedEnv(t, nil)
-		hostID, oldToken := env.enrollNamedHost("revalidate-expired")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 60})
-		requireStatus(t, resp, http.StatusOK)
+		_, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "revalidate-expired", 60)
 		env.clock.Advance(60 * time.Second)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/agent/logs", map[string]any{"events": []any{}}, oldToken, nil), http.StatusUnauthorized)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{"events": []any{}}, oldToken, nil), http.StatusUnauthorized)
@@ -822,11 +750,7 @@ func TestHostTokenPreviousValidUntilSubsecondPrecision(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second).Add(time.Hour + 750*time.Millisecond)
 	clock := &hostTokenClock{now: base}
 	env := newHostTokenEnvAtClock(t, clock, nil)
-	hostID, oldToken := env.enrollNamedHost("subsecond-deadline")
-	initial := env.tokenStatus(hostID)
-	resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation})
-	requireStatus(t, resp, http.StatusOK)
-	requireNoStoreHeaders(t, resp)
+	hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "subsecond-deadline", 0)
 
 	deadline := base.Add(store.DefaultHostTokenGrace)
 	want := deadline.Format(time.RFC3339Nano)
@@ -859,18 +783,14 @@ func TestHostTokenRuntimeRevalidatesAfterHostLockWait(t *testing.T) {
 	env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		gate = &gatedHostTokenStore{
 			Store:     st,
-			entered:   make(chan struct{}),
-			release:   make(chan struct{}),
+			syncGate:  newSyncGate(),
 			matched:   make(chan struct{}, 4),
 			validated: make(chan time.Time, 4),
 		}
 		return gate
 	})
-	hostID, oldToken := env.enrollNamedHost("runtime-lock-wait")
-	initial := env.tokenStatus(hostID)
 	start := env.clock.Now()
-	resp, _ := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 60})
-	requireStatus(t, resp, http.StatusOK)
+	_, oldToken, _, _ := enrollAndRotateOverlap(t, env, "runtime-lock-wait", 60)
 	deadline := start.Add(60 * time.Second)
 
 	defer gate.unblock()
@@ -883,11 +803,7 @@ func TestHostTokenRuntimeRevalidatesAfterHostLockWait(t *testing.T) {
 		}
 		snapshotDone <- err
 	}()
-	select {
-	case <-gate.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("snapshot did not reach store")
-	}
+	gate.waitEntered(t, "snapshot")
 	for {
 		select {
 		case <-gate.matched:
@@ -1037,28 +953,56 @@ func (s *staleAgentCredentialStore) MatchHostByAgentTokenHash(ctx context.Contex
 	return s.Store.MatchHostByAgentTokenHash(ctx, tokenHash, now)
 }
 
-type gatedHostTokenStore struct {
-	store.Store
+type syncGate struct {
 	entered     chan struct{}
 	release     chan struct{}
-	once        sync.Once
+	enteredOnce sync.Once
 	releaseOnce sync.Once
-	matched     chan struct{}
-	validated   chan time.Time
 }
 
-func (s *gatedHostTokenStore) unblock() {
-	if s == nil || s.release == nil {
+func newSyncGate() *syncGate {
+	return &syncGate{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (g *syncGate) block() {
+	if g == nil || g.release == nil {
 		return
 	}
-	s.releaseOnce.Do(func() { close(s.release) })
+	if g.entered != nil {
+		g.enteredOnce.Do(func() { close(g.entered) })
+	}
+	<-g.release
+}
+
+func (g *syncGate) unblock() {
+	if g == nil || g.release == nil {
+		return
+	}
+	g.releaseOnce.Do(func() { close(g.release) })
+}
+
+func (g *syncGate) waitEntered(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(5 * time.Second):
+		g.unblock()
+		t.Fatalf("%s did not reach store", what)
+	}
+}
+
+type gatedHostTokenStore struct {
+	store.Store
+	*syncGate
+	matched   chan struct{}
+	validated chan time.Time
 }
 
 func (s *gatedHostTokenStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
-	s.once.Do(func() { close(s.entered) })
-	if s.release != nil {
-		<-s.release
-	}
+	s.syncGate.block()
 	return s.Store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm)
 }
 
@@ -1119,11 +1063,8 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 	t.Run("move blocked during overlap then succeeds after confirm", func(t *testing.T) {
 		env := newHostTokenEnv(t)
 		wsB := env.createWorkspace(t, "Move Target", "move-target")
-		hostID, _ := env.enrollNamedHost("move-overlap")
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-		requireStatus(t, resp, http.StatusOK)
-		resp = env.wsRequest(env.client, http.MethodPost, "/api/v1/hosts/"+hostID+"/move", map[string]any{
+		hostID, _, _, rotated := enrollAndRotateOverlap(t, env, "move-overlap", 600)
+		resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/hosts/"+hostID+"/move", map[string]any{
 			"target_workspace_id": wsB,
 		}, "", models.DefaultWorkspaceID, nil)
 		requireStatus(t, resp, http.StatusConflict)
@@ -1144,11 +1085,7 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 	t.Run("delete waits for in-flight snapshot", func(t *testing.T) {
 		var gate *gatedHostTokenStore
 		env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
-			gate = &gatedHostTokenStore{
-				Store:   st,
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-			}
+			gate = &gatedHostTokenStore{Store: st, syncGate: newSyncGate()}
 			return gate
 		})
 		hostID, agentToken := env.enrollNamedHost("delete-serialize")
@@ -1165,11 +1102,7 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 			}
 			snapshotDone <- err
 		}()
-		select {
-		case <-gate.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("snapshot did not reach store")
-		}
+		gate.waitEntered(t, "snapshot")
 
 		deleteDone := make(chan struct {
 			status int
@@ -1202,11 +1135,7 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 
 func TestHostTokenSecretContainmentAndAuditChain(t *testing.T) {
 	env := newHostTokenEnv(t)
-	hostID, firstToken := env.enrollNamedHost("secret-containment")
-	initial := env.tokenStatus(hostID)
-	resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-	requireStatus(t, resp, http.StatusOK)
-	requireNoStoreHeaders(t, resp)
+	hostID, firstToken, _, rotated := enrollAndRotateOverlap(t, env, "secret-containment", 600)
 	secondToken := rotated.AgentToken
 
 	requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, secondToken, nil), http.StatusOK)
@@ -1644,10 +1573,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 
 func TestHostTokenHeartbeatRejectsTrailingData(t *testing.T) {
 	env := newHostTokenEnv(t)
-	hostID, oldToken := env.enrollNamedHost("heartbeat-trailing")
-	initial := env.tokenStatus(hostID)
-	resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 600})
-	requireStatus(t, resp, http.StatusOK)
+	hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "heartbeat-trailing", 600)
 	for _, raw := range []string{
 		`{"agent_version":"0.2.0"} trailing`,
 		`{"agent_version":"0.2.0"}{"agent_version":"0.9.0"}`,
@@ -1656,10 +1582,7 @@ func TestHostTokenHeartbeatRejectsTrailingData(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("heartbeat body %s status = %d, want 400: %s", raw, resp.StatusCode, body)
 		}
-		status := env.tokenStatus(hostID)
-		if !status.Active || !status.OverlapActive || status.Generation != rotated.Generation {
-			t.Fatalf("heartbeat body %s retired previous token: %+v", raw, status)
-		}
+		requireOverlapUnchanged(t, env, hostID, rotated.Generation, "heartbeat body "+raw)
 	}
 	requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
 	if still := env.tokenStatus(hostID); !still.OverlapActive {
@@ -1669,19 +1592,9 @@ func TestHostTokenHeartbeatRejectsTrailingData(t *testing.T) {
 
 type expiryGateStore struct {
 	store.Store
-	mu          sync.Mutex
-	target      string
-	entered     chan struct{}
-	release     chan struct{}
-	once        sync.Once
-	releaseOnce sync.Once
-}
-
-func (s *expiryGateStore) unblock() {
-	if s == nil || s.release == nil {
-		return
-	}
-	s.releaseOnce.Do(func() { close(s.release) })
+	*syncGate
+	mu     sync.Mutex
+	target string
 }
 
 func (s *expiryGateStore) arm(target string) {
@@ -1697,8 +1610,7 @@ func (s *expiryGateStore) block(step string) {
 	if target != step {
 		return
 	}
-	s.once.Do(func() { close(s.entered) })
-	<-s.release
+	s.syncGate.block()
 }
 
 func (s *expiryGateStore) ValidateHostAgentToken(ctx context.Context, workspaceID, hostID, tokenHash string, now time.Time) (*store.AgentCredentialMatch, error) {
@@ -1739,17 +1651,13 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 			var gate *expiryGateStore
 			env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 				gate = &expiryGateStore{
-					Store:   st,
-					entered: make(chan struct{}),
-					release: make(chan struct{}),
+					Store:    st,
+					syncGate: newSyncGate(),
 				}
 				return gate
 			})
-			hostID, oldToken := env.enrollNamedHost("expiry-recheck")
+			_, oldToken, _, _ := enrollAndRotateOverlap(t, env, "expiry-recheck", 60)
 			defer gate.unblock()
-			initial := env.tokenStatus(hostID)
-			resp, _ := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 60})
-			requireStatus(t, resp, http.StatusOK)
 			deadline := env.clock.Now().Add(60 * time.Second)
 			beforeLogs := env.nonAuditLogCount()
 			gate.arm(tc.gate)
@@ -1764,12 +1672,7 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 				status, raw, err := doHTTP(&http.Client{}, env.server.URL, http.MethodPost, tc.path, tc.body, oldToken)
 				done <- outcome{status: status, raw: raw, err: err}
 			}()
-			select {
-			case <-gate.entered:
-			case <-time.After(5 * time.Second):
-				gate.unblock()
-				t.Fatal("request did not reach expiry gate")
-			}
+			gate.waitEntered(t, "request")
 			env.clock.Advance(deadline.Sub(env.clock.Now()) + time.Second)
 			gate.unblock()
 			result := <-done
@@ -1796,17 +1699,13 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 		var gate *expiryGateStore
 		env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			gate = &expiryGateStore{
-				Store:   st,
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
+				Store:    st,
+				syncGate: newSyncGate(),
 			}
 			return gate
 		})
-		hostID, oldToken := env.enrollNamedHost("expiry-behavioral-clean")
+		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "expiry-behavioral-clean", 60)
 		defer gate.unblock()
-		initial := env.tokenStatus(hostID)
-		resp, rotated := env.rotateToken(hostID, map[string]any{"expected_generation": initial.Generation, "grace_seconds": 60})
-		requireStatus(t, resp, http.StatusOK)
 		deadline := env.clock.Now().Add(60 * time.Second)
 		// Start 1s before expiry so both batches stay well within the 30s recon window.
 		env.clock.Advance(59 * time.Second)
@@ -1840,12 +1739,7 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 			status, _, _ := doHTTP(&http.Client{}, env.server.URL, http.MethodPost, "/api/v1/agent/runtime", expiredBatch, oldToken)
 			done <- status
 		}()
-		select {
-		case <-gate.entered:
-		case <-time.After(5 * time.Second):
-			gate.unblock()
-			t.Fatal("runtime request did not reach get_policy gate")
-		}
+		gate.waitEntered(t, "runtime request")
 		env.clock.Advance(deadline.Sub(env.clock.Now()) + time.Second)
 		gate.arm("")
 		gate.unblock()
