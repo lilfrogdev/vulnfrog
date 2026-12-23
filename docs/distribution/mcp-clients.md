@@ -10,20 +10,20 @@ vulnfrog mcp-config --client <client> [--auth oauth|api-key] [--transport auto|h
 
 | Client | Aliases | Default transport (`auto`) | Config format / location | Notes |
 | --- | --- | --- | --- | --- |
-| `claude` | — | `http` | `claude mcp add` (CLI-managed) | OAuth by default; legacy client uses `--auth oauth` |
-| `codex` | — | `http` | TOML `[mcp_servers.vulnfrog]`, `~/.codex/config.toml` | |
-| `opencode` | — | `http` | JSON `mcp.vulnfrog`, `opencode.json` | |
-| `antigravity` | — | `http` | JSON `mcpServers.vulnfrog`, `~/.gemini/config/mcp_config.json` | |
-| `pi` | — | `http` | JSON `mcpServers.vulnfrog`, `~/.pi/agent/mcp.json` | |
+| `claude` | - | `http` | `claude mcp add` (CLI-managed) | OAuth by default; legacy client uses `--auth oauth` |
+| `codex` | - | `http` | TOML `[mcp_servers.vulnfrog]`, `~/.codex/config.toml` | |
+| `opencode` | - | `http` | JSON `mcp.vulnfrog`, `opencode.json` | |
+| `antigravity` | - | `http` | JSON `mcpServers.vulnfrog`, `~/.gemini/config/mcp_config.json` | |
+| `pi` | - | `http` | JSON `mcpServers.vulnfrog`, `~/.pi/agent/mcp.json` | |
 | `t3-code` | `t3`, `t3code` | `stdio` (oauth), `http` (api-key) | T3 Code native MCP settings | Print-only (`t3_mcp_server_update`) |
-| `hermes` | — | `stdio` | YAML `mcp_servers.vulnfrog`, `~/.hermes/config.yaml` | HTTP OAuth emits `auth: oauth`; refuses comments/anchors/merge keys/custom tags/duplicate keys/multi-doc |
+| `hermes` | - | `stdio` | YAML `mcp_servers.vulnfrog`, `~/.hermes/config.yaml` | HTTP OAuth emits `auth: oauth`; refuses comments/anchors/merge keys/custom tags/duplicate keys/multi-doc |
 | `openclaw` | `open-claw` | `stdio` | `openclaw mcp add` (CLI-managed) | Print-only (`openclaw_mcp_add`); HTTP uses `--transport streamable-http` |
-| `cursor` | — | `stdio` | JSON `mcpServers.vulnfrog`, `~/.cursor/mcp.json` | |
-| `windsurf` | — | `stdio` | JSON `mcpServers.vulnfrog`, `~/.codeium/windsurf/mcp_config.json` | HTTP uses `serverUrl` |
-| `cline` | — | `stdio` | JSON `mcpServers.vulnfrog`, `~/.cline/data/settings/cline_mcp_settings.json` | Shared by Cline CLI and Cline v4.1.30+ VS Code extension; HTTP uses `type: streamableHttp`; legacy pre-v4 VS Code path via `--path` (see below) |
-| `zed` | — | `stdio` | JSON `context_servers.vulnfrog`, `~/.config/zed/settings.json` | Refuses JSONC rewrites; no `${VAR}` interpolation in `env`/`headers` |
+| `cursor` | - | `stdio` | JSON `mcpServers.vulnfrog`, `~/.cursor/mcp.json` | |
+| `windsurf` | - | `stdio` | JSON `mcpServers.vulnfrog`, `~/.codeium/windsurf/mcp_config.json` | HTTP uses `serverUrl` |
+| `cline` | - | `stdio` | JSON `mcpServers.vulnfrog`, `~/.cline/data/settings/cline_mcp_settings.json` | Shared by Cline CLI and Cline v4.1.30+ VS Code extension; HTTP uses `type: streamableHttp`; legacy pre-v4 VS Code path via `--path` (see below) |
+| `zed` | - | `stdio` | JSON `context_servers.vulnfrog`, `~/.config/zed/settings.json` | Refuses JSONC rewrites; no `${VAR}` interpolation in `env`/`headers` |
 
-`t3-code` also accepts `--transport http` and `--transport stdio` explicitly. Prefer `--auth oauth` (the default) for the legacy clients (`claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`); API-key modes for those clients may embed the configured key in generated snippets — in particular, legacy `opencode` embeds the configured API key in `headers.Authorization` and `environment.VULNFROG_API_KEY`, so `--auth oauth` is strongly recommended for it.
+`t3-code` also accepts `--transport http` and `--transport stdio` explicitly. Prefer `--auth oauth` (the default) for the legacy clients (`claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`); API-key modes for those clients may embed the configured key in generated snippets. In particular, legacy `opencode` embeds the configured API key in `headers.Authorization` and `environment.VULNFROG_API_KEY`, so `--auth oauth` is strongly recommended for it.
 
 ## URL validation
 
@@ -48,8 +48,8 @@ Every `mcp-config` invocation validates the server URL before generating snippet
 
 - **OpenClaw:** commands are print-only. Stdio API-key commands single-quote `'VULNFROG_API_KEY=${VULNFROG_API_KEY}'` so the invoking shell does not expand it. HTTP OAuth adds `--auth oauth`; after adding, run `openclaw mcp login vulnfrog` to complete OAuth. HTTP API-key uses `--header 'Authorization=Bearer ${VULNFROG_API_KEY}'`.
 - **Hermes:** HTTP OAuth writes `url` plus `auth: oauth`; HTTP API-key writes `headers.Authorization: Bearer ${VULNFROG_API_KEY}`.
-- **Zed:** Zed passes configured `env` and `headers` values literally and does not expand `${VAR}`. For stdio with `--auth api-key`, only `VULNFROG_URL` is written; export `VULNFROG_API_KEY` in the environment that launches Zed so `vulnfrog mcp` inherits it. For HTTP with `--auth api-key`, the snippet uses a literal `Bearer YOUR_API_KEY` placeholder (never the raw key), and `--write` refuses HTTP API-key configs — use `--auth oauth`, `--transport stdio`, or paste the header manually.
-- **Cline:** Cline v4.1.30+ (CLI and VS Code extension) share `~/.cline/data/settings/cline_mcp_settings.json`; `globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` is only a legacy pre-v4 VS Code migration path and can be targeted with `--path`. Cline merges configured `env` values literally over inherited environment variables and passes HTTP `headers` through literally. For stdio with `--auth api-key`, only `VULNFROG_URL` is written; export `VULNFROG_API_KEY` in the environment that launches Cline so `vulnfrog mcp` inherits it. For HTTP with `--auth api-key`, the snippet uses a literal `Bearer YOUR_API_KEY` placeholder (never the raw key), and `--write` refuses HTTP API-key configs — use `--auth oauth`, `--transport stdio`, or paste the header manually.
+- **Zed:** Zed passes configured `env` and `headers` values literally and does not expand `${VAR}`. For stdio with `--auth api-key`, only `VULNFROG_URL` is written; export `VULNFROG_API_KEY` in the environment that launches Zed so `vulnfrog mcp` inherits it. For HTTP with `--auth api-key`, the snippet uses a literal `Bearer YOUR_API_KEY` placeholder (never the raw key), and `--write` refuses HTTP API-key configs; use `--auth oauth`, `--transport stdio`, or paste the header manually.
+- **Cline:** Cline v4.1.30+ (CLI and VS Code extension) share `~/.cline/data/settings/cline_mcp_settings.json`; `globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` is only a legacy pre-v4 VS Code migration path and can be targeted with `--path`. Cline merges configured `env` values literally over inherited environment variables and passes HTTP `headers` through literally. For stdio with `--auth api-key`, only `VULNFROG_URL` is written; export `VULNFROG_API_KEY` in the environment that launches Cline so `vulnfrog mcp` inherits it. For HTTP with `--auth api-key`, the snippet uses a literal `Bearer YOUR_API_KEY` placeholder (never the raw key), and `--write` refuses HTTP API-key configs; use `--auth oauth`, `--transport stdio`, or paste the header manually.
 - **JSON and YAML merges:** existing JSON files are validated strictly (comments, duplicate keys at any nesting level, and trailing tokens are rejected) while preserving large integer precision. Hermes YAML merges reject duplicate keys, comments, anchors/aliases, merge keys, custom tags, and multiple documents. Validation happens before any `.bak` file is created.
 
 ## Examples

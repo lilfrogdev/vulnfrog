@@ -11,6 +11,7 @@ on:
       - packaging/**
       - .github/workflows/release.yml
       - .github/workflows/distribution.yml
+      - cmd/agent/**
       - cmd/vulnfrog/cmd_ops.go
       - cmd/vulnfrog/mcp_config_clients*.go
       - cmd/vulnfrog/cmd_setup.go
@@ -158,6 +159,300 @@ jobs:
           test -n "$expected"
           test "$actual" = "$expected"
           printf 'verified agent binary sha256: %s\n' "$actual"
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/helm.tar.gz" https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz
+          echo 'ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  helm.tar.gz' | (cd "$tmp" && sha256sum -c -)
+          tar -xzf "$tmp/helm.tar.gz" -C "$tmp" linux-amd64/helm
+          install -m 0755 "$tmp/linux-amd64/helm" /usr/local/bin/helm
+          helm version
+
+      - name: Boot agent with rendered Helm config and DaemonSet args
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cid=""
+          stub_pid=""
+          cleanup() {
+            if [ -n "${cid:-}" ]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+            if [ -n "${stub_pid:-}" ]; then
+              kill "$stub_pid" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          helm template vulnfrog deploy/helm/vulnfrog \
+            -f deploy/helm/vulnfrog/ci/posture-values.yaml \
+            --set agent.serverURL=https://127.0.0.1:18443 \
+            --set agent.tls.caConfigMap=vulnfrog-ca \
+            --set agent.tls.caKey=ca.crt \
+            --set agent.hostMounts.dpkgStatusPath=/var/lib/dpkg/status > "$work/rendered.yaml"
+          ruby -ryaml -rpathname - "$work/rendered.yaml" "$work/agent.yaml" "$work/args.txt" "$work/mounts.txt" "smoke-node-01" <<'RB'
+          docs = YAML.load_stream(File.read(ARGV[0])).compact
+          cm = docs.find { |d| d["kind"] == "ConfigMap" && d.dig("data", "agent.yaml") }
+          abort "rendered chart missing agent ConfigMap" unless cm
+          cm_name = cm.dig("metadata", "name").to_s
+          abort "rendered agent ConfigMap missing metadata.name" if cm_name.empty?
+          File.write(ARGV[1], cm["data"]["agent.yaml"])
+          ds = docs.find { |d| d["kind"] == "DaemonSet" }
+          abort "rendered chart missing agent DaemonSet" unless ds
+          c = ds.dig("spec", "template", "spec", "containers", 0)
+          abort "rendered DaemonSet missing container" unless c.is_a?(Hash)
+          abort "unexpected DaemonSet container command override: #{c['command'].inspect}" unless c["command"].nil?
+          args = c["args"]
+          abort "rendered DaemonSet missing agent args" unless args.is_a?(Array) && !args.empty?
+          unless args.all? { |a| a.is_a?(String) }
+            abort "rendered DaemonSet args must all be strings: #{args.inspect}"
+          end
+          node_name = ARGV[4]
+          expanded = args.map { |a| a.gsub("$(VULNFROG_NODE_NAME)", node_name) }
+          if expanded.any? { |a| a.include?("$(") || a.include?("\n") || a.include?("\r") || a.include?("\0") }
+            abort "invalid placeholder or control character in rendered agent args: #{expanded.inspect}"
+          end
+          File.write(ARGV[2], expanded.join("\n") + "\n")
+          index_unique = lambda do |items, kind|
+            abort "#{kind} list must be an Array" unless items.nil? || items.is_a?(Array)
+            Array(items).each_with_object({}) do |item, h|
+              unless item.is_a?(Hash) && item["name"].is_a?(String) && !item["name"].empty?
+                abort "malformed #{kind} entry #{item.inspect}"
+              end
+              abort "duplicate #{kind} entry #{item['name'].inspect}" if h.key?(item["name"])
+              h[item["name"]] = item
+            end
+          end
+          envs = index_unique.call(c["env"], "env")
+          unless envs.dig("VULNFROG_NODE_NAME", "valueFrom", "fieldRef", "fieldPath") == "spec.nodeName"
+            abort "rendered DaemonSet missing VULNFROG_NODE_NAME spec.nodeName downward API env"
+          end
+          ssl_cert_file = envs.dig("SSL_CERT_FILE", "value").to_s
+          abort "rendered DaemonSet missing SSL_CERT_FILE env" if ssl_cert_file.empty?
+          mounts = index_unique.call(c["volumeMounts"], "volumeMount")
+          seen_mount_paths = {}
+          mounts.each_value do |m|
+            mp = m["mountPath"]
+            unless mp.is_a?(String) && mp.start_with?("/")
+              abort "volumeMount #{m['name'].inspect} invalid mountPath #{mp.inspect}"
+            end
+            norm = Pathname.new(mp.gsub(%r{/+}, "/")).cleanpath.to_s
+            abort "duplicate volumeMount mountPath #{mp.inspect}" if seen_mount_paths.key?(norm)
+            seen_mount_paths[norm] = m["name"]
+          end
+          vols = index_unique.call(ds.dig("spec", "template", "spec", "volumes"), "volume")
+          require_ro_mount = lambda do |name, want_path, want_subpath = nil|
+            m = mounts[name]
+            abort "rendered DaemonSet missing volumeMount #{name}" unless m
+            abort "volumeMount #{name} must be readOnly" unless m["readOnly"] == true
+            abort "volumeMount #{name} mountPath=#{m['mountPath'].inspect}, want #{want_path.inspect}" unless m["mountPath"] == want_path
+            abort "volumeMount #{name} must not set subPathExpr" unless m["subPathExpr"].to_s.empty?
+            if want_subpath
+              abort "volumeMount #{name} subPath=#{m['subPath'].inspect}, want #{want_subpath.inspect}" unless m["subPath"] == want_subpath
+            else
+              abort "volumeMount #{name} must not set subPath=#{m['subPath'].inspect}" unless m["subPath"].to_s.empty?
+            end
+            abort "rendered DaemonSet missing volume #{name}" unless vols[name]
+            m["mountPath"]
+          end
+          require_cm_item = lambda do |name, want_cm, want_key|
+            cmv = vols.dig(name, "configMap")
+            want_with_items = { "name" => want_cm, "items" => [{ "key" => want_key, "path" => want_key }] }
+            want_minimal = { "name" => want_cm }
+            unless cmv == want_with_items || cmv == want_minimal
+              abort "volume #{name} configMap mismatch: got #{cmv.inspect}, want #{want_with_items.inspect}"
+            end
+          end
+          require_host_file = lambda do |name, want_host_path|
+            hp = vols.dig(name, "hostPath")
+            abort "volume #{name} missing hostPath" unless hp.is_a?(Hash)
+            abort "volume #{name} hostPath.path=#{hp['path'].inspect}, want #{want_host_path.inspect}" unless hp["path"] == want_host_path
+            abort "volume #{name} hostPath.type=#{hp['type'].inspect}, want File" unless hp["type"] == "File"
+          end
+          cfg_mount = require_ro_mount.call("agent-config", "/etc/vulnfrog/agent.yaml", "agent.yaml")
+          require_cm_item.call("agent-config", cm_name, "agent.yaml")
+          tok_mount = require_ro_mount.call("node-token", "/var/lib/vulnfrog-agent/agent.token")
+          require_host_file.call("node-token", "/var/lib/vulnfrog/agent.token")
+          ca_mount = require_ro_mount.call("ca-bundle", ssl_cert_file, "ca.crt")
+          require_cm_item.call("ca-bundle", "vulnfrog-ca", "ca.crt")
+          os_mount = require_ro_mount.call("host-os-release", "/host/etc/os-release")
+          require_host_file.call("host-os-release", "/etc/os-release")
+          dpkg_mount = require_ro_mount.call("host-dpkg-status", "/host/var/lib/dpkg/status")
+          require_host_file.call("host-dpkg-status", "/var/lib/dpkg/status")
+          vals = [cfg_mount, tok_mount, ca_mount, ssl_cert_file, os_mount, dpkg_mount]
+          if vals.any? { |v| v.include?("\n") || v.include?("\r") || v.include?("\0") }
+            abort "rendered mount/env path contains control character: #{vals.inspect}"
+          end
+          File.write(ARGV[3], vals.join("\n") + "\n")
+          RB
+          mapfile -t mount_vals < "$work/mounts.txt"
+          test "${#mount_vals[@]}" -eq 6
+          CFG_MOUNT="${mount_vals[0]}"
+          TOK_MOUNT="${mount_vals[1]}"
+          CA_MOUNT="${mount_vals[2]}"
+          SSL_CERT_FILE_VAL="${mount_vals[3]}"
+          OS_MOUNT="${mount_vals[4]}"
+          DPKG_MOUNT="${mount_vals[5]}"
+          mapfile -t agent_args < "$work/args.txt"
+          test "${#agent_args[@]}" -gt 0
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -keyout "$work/server.key" -out "$work/ca.crt" \
+            -days 1 -subj "/CN=127.0.0.1" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" 2>/dev/null
+          printf 'vfa_smoke_node_token\n' > "$work/agent.token"
+          printf 'ID=ubuntu\nVERSION_ID="24.04"\n' > "$work/os-release"
+          printf 'Package: openssl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 3.0.13-0ubuntu3.4\n\n' > "$work/dpkg-status"
+          chmod 0755 "$work"
+          chmod 0644 "$work/agent.yaml" "$work/agent.token" "$work/ca.crt" "$work/os-release" "$work/dpkg-status"
+          cat > "$work/stub.py" <<'PY'
+          import gzip, http.server, json, os, pathlib, ssl, sys, urllib.parse
+
+          work = pathlib.Path(sys.argv[1])
+          hb_marker = work / "heartbeat-ok.json"
+          snap_marker = work / "snapshot-ok.json"
+          err_file = work / "stub-error.txt"
+
+          def write_atomic(target: pathlib.Path, content: str) -> None:
+              tmp = target.with_suffix(target.suffix + ".tmp")
+              tmp.write_text(content, encoding="utf-8")
+              os.replace(tmp, target)
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_POST(self):
+                  if self.headers.get("Authorization") != "Bearer vfa_smoke_node_token":
+                      self.send_response(401)
+                      self.end_headers()
+                      return
+                  length = int(self.headers.get("Content-Length", "0"))
+                  raw_req = self.rfile.read(length)
+                  if (self.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+                      raw_req = gzip.decompress(raw_req)
+                  body = json.loads(raw_req.decode("utf-8"))
+                  path = urllib.parse.urlsplit(self.path).path
+                  marker = None
+                  marker_payload = None
+                  if path == "/api/v1/ingest/heartbeat":
+                      resp = {"ok": True, "host_id": "host_smoke", "status": "online"}
+                      marker = hb_marker
+                      marker_payload = json.dumps({"agent_version": body.get("agent_version", "")})
+                  elif path == "/api/v1/ingest/snapshot":
+                      facts = body.get("facts", {})
+                      host = facts.get("host", {})
+                      pkgs = facts.get("packages", [])
+                      ok = (
+                          facts.get("collection_mode") == "node_posture"
+                          and host.get("hostname") == "smoke-node-01"
+                          and host.get("distro") == "ubuntu"
+                          and host.get("distro_version") == "24.04"
+                          and any(p.get("name") == "openssl" and p.get("version") == "3.0.13-0ubuntu3.4" for p in pkgs)
+                      )
+                      if ok:
+                          marker = snap_marker
+                          marker_payload = json.dumps({"hostname": host.get("hostname"), "packages": len(pkgs)})
+                      else:
+                          write_atomic(err_file, json.dumps({"facts_mode": facts.get("collection_mode"), "host": host, "packages": pkgs}))
+                      resp = {"snapshot_id": "snap_smoke_1", "host_id": "host_smoke", "posture_score": 100}
+                  else:
+                      write_atomic(err_file, json.dumps({"unexpected_path": self.path}))
+                      self.send_response(404)
+                      self.end_headers()
+                      return
+                  raw = json.dumps(resp).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+                  self.wfile.flush()
+                  if marker is not None and marker_payload is not None:
+                      write_atomic(marker, marker_payload)
+
+          srv = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), Handler)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain(certfile=str(work / "ca.crt"), keyfile=str(work / "server.key"))
+          srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+          srv.serve_forever()
+          PY
+          python3 "$work/stub.py" "$work" &
+          stub_pid="$!"
+          stub_ready=false
+          for _ in $(seq 1 25); do
+            if ! kill -0 "$stub_pid" 2>/dev/null; then
+              echo "TLS stub server exited unexpectedly" >&2
+              exit 1
+            fi
+            if python3 - "$work/ca.crt" <<'PY' 2>/dev/null
+          import socket, ssl, sys
+          ctx = ssl.create_default_context(cafile=sys.argv[1])
+          with socket.create_connection(("127.0.0.1", 18443), 0.5) as raw:
+              with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                  tls.version()
+          PY
+            then
+              stub_ready=true
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$stub_ready" != "true" ] || ! kill -0 "$stub_pid" 2>/dev/null; then
+            echo "TLS stub server did not become ready on 127.0.0.1:18443" >&2
+            exit 1
+          fi
+          cid="$(docker run -d \
+            --network host \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -e VULNFROG_NODE_NAME=smoke-node-01 \
+            -e "SSL_CERT_FILE=${SSL_CERT_FILE_VAL}" \
+            -v "$work/agent.yaml:${CFG_MOUNT}:ro" \
+            -v "$work/agent.token:${TOK_MOUNT}:ro" \
+            -v "$work/ca.crt:${CA_MOUNT}:ro" \
+            -v "$work/os-release:${OS_MOUNT}:ro" \
+            -v "$work/dpkg-status:${DPKG_MOUNT}:ro" \
+            vulnfrog-agent:verify "${agent_args[@]}")"
+          for _ in $(seq 1 30); do
+            if [ -f "$work/stub-error.txt" ]; then
+              echo "agent stub recorded error:" >&2
+              cat "$work/stub-error.txt" >&2
+              docker logs "$cid" >&2 || true
+              exit 1
+            fi
+            if [ -f "$work/heartbeat-ok.json" ] && [ -f "$work/snapshot-ok.json" ]; then
+              break
+            fi
+            if ! docker inspect --format '{{.State.Running}}' "$cid" | grep -q true; then
+              echo "agent container exited before completing heartbeat and node-posture snapshot" >&2
+              docker logs "$cid" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ -f "$work/stub-error.txt" ]; then
+            echo "agent stub recorded error:" >&2
+            cat "$work/stub-error.txt" >&2
+            docker logs "$cid" >&2 || true
+            exit 1
+          fi
+          if [ ! -f "$work/heartbeat-ok.json" ] || [ ! -f "$work/snapshot-ok.json" ]; then
+            printf 'agent smoke incomplete: heartbeat=%s snapshot=%s\n' \
+              "$(test -f "$work/heartbeat-ok.json" && echo ok || echo missing)" \
+              "$(test -f "$work/snapshot-ok.json" && echo ok || echo missing)" >&2
+            docker logs "$cid" >&2 || true
+            exit 1
+          fi
+          docker inspect --format '{{.State.Running}}' "$cid" | grep -q true
+          printf 'agent DaemonSet smoke OK: heartbeat=%s snapshot=%s\n' \
+            "$(cat "$work/heartbeat-ok.json")" "$(cat "$work/snapshot-ok.json")"
 
   server-image-smoke:
     runs-on: ubuntu-latest

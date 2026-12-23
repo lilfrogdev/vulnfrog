@@ -117,9 +117,9 @@ kubectl -n vulnfrog create secret tls vulnfrog-tls \
 
 The server consumes:
 
-- `VULNFROG_SESSION_SECRET` from the session-secret key — required (`optional:
+- `VULNFROG_SESSION_SECRET` from the session-secret key: required (`optional:
   false`); the server refuses to start in production without it.
-- `VULNFROG_ADMIN_EMAIL` and `VULNFROG_ADMIN_PASSWORD` from the optional keys — used
+- `VULNFROG_ADMIN_EMAIL` and `VULNFROG_ADMIN_PASSWORD` from the optional keys: used
   only for initial bootstrap; they are optional in the Secret and remain unset if the
   keys are absent.
 
@@ -398,8 +398,8 @@ The eBPF profile preserves every restricted invariant:
 - `hostPID: false`, `hostNetwork: false`, `hostIPC: false`;
 - `automountServiceAccountToken: false`;
 - non-root UID/GID `65532`, `runAsNonRoot: true`;
-- capabilities `drop: ["ALL"]` and `add: ["BPF", "PERFMON"]` only — never `SYS_ADMIN`,
-  `NET_ADMIN`, or other broad capabilities;
+- capabilities `drop: ["ALL"]` and `add: ["BPF", "PERFMON"]` only (never `SYS_ADMIN`,
+  `NET_ADMIN`, or other broad capabilities);
 - read-only `hostPath` mounts for `/sys/kernel/btf/vmlinux` (`type: File`) and
   `/sys/kernel/tracing` (`type: Directory`);
 - seccomp `Localhost` with a non-empty profile, or `RuntimeDefault`; `Unconfined` is

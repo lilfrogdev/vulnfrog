@@ -72,7 +72,7 @@ vulnfrog setup --deploy root@vps.example.com \
   (`~/.config/vulnfrog/` by default); consecutive deployments never overwrite a
   previous bootstrap file. Partial `server init` output is still parsed and
   persisted before returning the error. Nothing secret is printed to stdout,
-  stderr, or JSON output — only the file path is shown. Record the credentials
+  stderr, or JSON output; only the file path is shown. Record the credentials
   and delete the file.
 - **Local agent by default**: installs `/usr/local/bin/vulnfrog-agent` from the
   authenticated HTTPS release channel. The entire download, Cosign/SHA-256
@@ -133,12 +133,12 @@ snapshot**:
   host ID from `vulnfrog-agent enroll` stdout and checks
   `GET /api/v1/hosts/<enrolled-host-id>` for that specific host, inspecting
   `latest_snapshot`. `first_snapshot_status` is:
-  - `observed` — a snapshot is present and at least one explicit collector
+  - `observed`: a snapshot is present and at least one explicit collector
     report is both `authoritative: true` and `status: "complete"`
-  - `received_unverified` — a snapshot ID was received, but its collector
+  - `received_unverified`: a snapshot ID was received, but its collector
     reports are empty, non-authoritative, or not complete
-  - `pending` — the enrolled host exists but has no snapshot yet
-  - `unverified` — enrollment was deferred, no API key/host ID was available, or
+  - `pending`: the enrolled host exists but has no snapshot yet
+  - `unverified`: enrollment was deferred, no API key/host ID was available, or
     the host query could not be verified
   The check is non-fatal and never trusts a different host's snapshot.
 - API credential-bearing requests (enrollment-token creation and host snapshot

@@ -288,8 +288,8 @@ helm upgrade --install vulnfrog deploy/helm/vulnfrog \
 
 (or `-f ci/ebpf-values.yaml` in CI). The eBPF profile keeps non-root, read-only root
 filesystem, no privilege escalation, no host namespaces, no service account token
-automount, and drops `ALL` capabilities, then adds only `BPF` and `PERFMON` — never
-`SYS_ADMIN`. It mounts `/sys/kernel/btf/vmlinux` (`type: File`) and
+automount, and drops `ALL` capabilities, then adds only `BPF` and `PERFMON` (never
+`SYS_ADMIN`). It mounts `/sys/kernel/btf/vmlinux` (`type: File`) and
 `/sys/kernel/tracing` (`type: Directory`) read-only and passes `--enable-ebpf`.
 Logs remain disabled.
 
