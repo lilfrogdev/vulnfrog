@@ -4240,3 +4240,92 @@ func TestWakeupLocksSerializePerWakeupAndEvict(t *testing.T) {
 		t.Fatalf("wakeupLocks.Len() = %d, want 0", got)
 	}
 }
+
+type mutatingOpenCaseStore struct {
+	*fakeStore
+	onSecondLoad func()
+	loads        atomic.Int64
+}
+
+func (s *mutatingOpenCaseStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
+	if s.loads.Add(1) == 2 && s.onSecondLoad != nil {
+		s.onSecondLoad()
+	}
+	return s.fakeStore.LoadOpenCaseFindings(ctx, workspaceID, caseID)
+}
+
+func TestTokenlessCaseWakeupRechecksSuppressionAndSeverityBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(trigger, sibling *models.Finding)
+	}{
+		{
+			name: "trigger finding suppressed before send",
+			mutate: func(trigger, _ *models.Finding) {
+				trigger.Status = models.FindingStatusSuppressed
+			},
+		},
+		{
+			name: "higher severity sibling suppressed below threshold",
+			mutate: func(_, sibling *models.Finding) {
+				sibling.Status = models.FindingStatusSuppressed
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+			w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+			w.IncludeMCPToken = false
+			w.MinSeverity = models.SeverityHigh
+			c := &models.Case{
+				WorkspaceID: "ws_1", ID: "case_recheck", HostID: "host_1", State: models.CaseStateOpen,
+				Severity: models.SeverityHigh, Version: 1,
+				CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+			}
+			trigger := testFinding(models.CategoryExposure, models.SeverityMedium)
+			trigger.ID, trigger.Fingerprint = "fnd_trigger", "fp-trigger"
+			sibling := testFinding(models.CategoryExposure, models.SeverityHigh)
+			sibling.ID, sibling.Fingerprint = "fnd_sibling", "fp-sibling"
+			base := &fakeStore{
+				wakeups:   []models.AgentWakeup{w},
+				casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+				hosts:     map[string]models.Host{"host_1": testHost()},
+				caseFindings: map[string][]models.CaseFinding{
+					"ws_1\x00" + c.ID: {
+						{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: trigger.ID, Active: true},
+						{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: sibling.ID, Active: true},
+					},
+				},
+				findings: map[string]*models.Finding{
+					"ws_1\x00" + trigger.ID: &trigger,
+					"ws_1\x00" + sibling.ID: &sibling,
+				},
+			}
+			st := &mutatingOpenCaseStore{
+				fakeStore: base,
+				onSecondLoad: func() {
+					tc.mutate(&trigger, &sibling)
+				},
+			}
+			d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+			item := queuedCaseItem(t, w, CaseWakeupOutboxPayload{
+				WakeupID: w.ID, EventID: "evt_recheck", CaseID: c.ID, CaseVersion: c.Version,
+				FindingID: trigger.ID, Fingerprint: trigger.Fingerprint, Severity: string(models.SeverityHigh),
+				Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+				BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+			})
+			if err := d.DeliverOutboxItem(context.Background(), item); err != nil {
+				t.Fatalf("DeliverOutboxItem: %v", err)
+			}
+			if got := st.loads.Load(); got != 2 {
+				t.Fatalf("LoadOpenCaseFindings calls = %d, want 2", got)
+			}
+			if len(requests) != 0 {
+				t.Fatalf("captured %d HTTP requests, want 0 after suppression recheck", len(requests))
+			}
+			if len(base.events) != 0 {
+				t.Fatalf("wakeup events = %+v, want none", base.events)
+			}
+		})
+	}
+}

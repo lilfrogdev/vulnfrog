@@ -5204,6 +5204,27 @@ func TestLoadOpenCaseFindings(t *testing.T) {
 	if err != nil || missing.ActiveLinkCount != 0 || len(missing.Findings) != 0 || missing.MaxSeverity != "" || missing.Findings == nil {
 		t.Fatalf("missing case LoadOpenCaseFindings = %+v, %v", missing, err)
 	}
+
+	// Preserve exact finding IDs containing leading/trailing whitespace.
+	const paddedCaseID = "case_open_padded"
+	const paddedFindingID = " fnd_open_padded "
+	insertFindingFor(models.Finding{
+		ID:          paddedFindingID,
+		Severity:    models.SeverityHigh,
+		RuleID:      "rule-padded",
+		Title:       "Padded Finding",
+		Fingerprint: "fp-padded",
+		Status:      models.FindingStatusOpen,
+	})
+	insertCaseTestRow(t, s, ws, hostID, paddedCaseID, "key-open-padded", "open", 1, 150, nil, nil)
+	insertCaseLink(ws, paddedCaseID, paddedFindingID, "fp-padded", 100, 1)
+	paddedGot, err := s.LoadOpenCaseFindings(ctx, ws, paddedCaseID)
+	if err != nil {
+		t.Fatalf("LoadOpenCaseFindings(padded): %v", err)
+	}
+	if paddedGot.ActiveLinkCount != 1 || len(paddedGot.Findings) != 1 || paddedGot.Findings[0].ID != paddedFindingID || paddedGot.MaxSeverity != models.SeverityHigh {
+		t.Fatalf("padded LoadOpenCaseFindings = %+v", paddedGot)
+	}
 }
 
 func TestGetActiveCasesForFindings(t *testing.T) {
@@ -5235,6 +5256,7 @@ func TestGetActiveCasesForFindings(t *testing.T) {
 	}
 	insertCaseLink(ws, "case_shared", "fnd_shared_a", 1)
 	insertCaseLink(ws, "case_shared", "fnd_shared_b", 1)
+	insertCaseLink(ws, "case_shared", " fnd_shared_padded ", 1)
 	insertCaseLink(ws, "case_shared", "fnd_shared_inactive", 0)
 
 	closedMs := nowMs - 1000
@@ -5251,22 +5273,28 @@ func TestGetActiveCasesForFindings(t *testing.T) {
 	insertCaseLink(ws, "case_inactive", "fnd_inactive", 0)
 
 	got, err := s.GetActiveCasesForFindings(ctx, ws, []string{
-		" fnd_shared_a ", "fnd_shared_b", "fnd_shared_a", "fnd_closed", "fnd_closed_state",
-		"fnd_detached", "fnd_inactive", "fnd_missing", "", "   ",
+		" fnd_shared_a ", "fnd_shared_a", "fnd_shared_b", "fnd_shared_a", " fnd_shared_padded ", "fnd_shared_padded",
+		"fnd_closed", "fnd_closed_state", "fnd_detached", "fnd_inactive", "fnd_missing", "", "   ",
 	})
 	if err != nil {
 		t.Fatalf("GetActiveCasesForFindings: %v", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("active cases = %+v, want 2 shared findings", got)
+	if len(got) != 3 {
+		t.Fatalf("active cases = %+v, want 3 exact active findings", got)
 	}
-	for _, findingID := range []string{"fnd_shared_a", "fnd_shared_b"} {
+	if _, ok := got[" fnd_shared_a "]; ok {
+		t.Fatalf("whitespace-padded lookup erroneously aliased untrimmed finding")
+	}
+	if _, ok := got["fnd_shared_padded"]; ok {
+		t.Fatalf("trimmed lookup erroneously aliased whitespace-padded finding")
+	}
+	for _, findingID := range []string{"fnd_shared_a", "fnd_shared_b", " fnd_shared_padded "} {
 		c, ok := got[findingID]
 		if !ok {
-			t.Fatalf("missing active case for %s", findingID)
+			t.Fatalf("missing active case for %q", findingID)
 		}
 		if c.ID != "case_shared" || c.WorkspaceID != ws || c.HostID != hostID || c.Hostname != "active-cases-host" ||
-			c.ActiveFindingCount != 2 || c.State != models.CaseStateOpen || c.UpdatedMs != 200 ||
+			c.ActiveFindingCount != 3 || c.State != models.CaseStateOpen || c.UpdatedMs != 200 ||
 			c.DeliveryState["chan_a"].DedupKey != "dedup-a" || !c.DeliveryState["chan_a"].Triggered {
 			t.Fatalf("%s hydrated case = %+v", findingID, c)
 		}

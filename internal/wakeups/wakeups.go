@@ -1626,30 +1626,16 @@ func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.Deli
 	if !ValidTriggerEvent(trigger) || !wakeupSubscribes(*w, trigger) {
 		return nil
 	}
-	openRes, err := d.st.LoadOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
+	finding, openSeverity, ok, err := d.loadLiveCaseTrigger(ctx, item.WorkspaceID, c.ID, p.FindingID)
 	if err != nil {
 		return err
 	}
-	openFindings := openRes.Findings
-	openSeverity := openRes.MaxSeverity
-	if p.FindingID == "" || openSeverity == "" {
-		return nil
-	}
-	var finding *models.Finding
-	for i := range openFindings {
-		if openFindings[i].ID == p.FindingID {
-			finding = &openFindings[i]
-			break
-		}
-	}
-	if finding == nil {
+	if !ok {
 		return nil
 	}
 	policy := d.workspacePolicy(ctx, item.WorkspaceID)
-	if models.SeverityRank(openSeverity) < models.SeverityRank(effectiveMinSeverity(*w, policy)) {
+	minSeverity := effectiveMinSeverity(*w, policy)
+	if models.SeverityRank(openSeverity) < models.SeverityRank(minSeverity) {
 		return nil
 	}
 	ev := newCaseWakeupEvent(item.WorkspaceID, *w, host, finding, trigger, now, p.Fingerprint)
@@ -1672,6 +1658,18 @@ func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.Deli
 		_ = d.st.CreateWakeupEvent(ctx, ev)
 		return nil
 	}
+	// Recheck live trigger and severity with a fresh read before sending.
+	freshFinding, freshSeverity, ok, err := d.loadLiveCaseTrigger(ctx, item.WorkspaceID, c.ID, p.FindingID)
+	if err != nil {
+		return err
+	}
+	if !ok || models.SeverityRank(freshSeverity) < models.SeverityRank(minSeverity) {
+		return nil
+	}
+	finding = freshFinding
+	openSeverity = freshSeverity
+	ev = newCaseWakeupEvent(item.WorkspaceID, *w, host, finding, trigger, now, p.Fingerprint)
+	ev.Severity = openSeverity
 	req := deliveryRequest{
 		workspaceID:      item.WorkspaceID,
 		wakeup:           *w,
@@ -1689,6 +1687,29 @@ func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.Deli
 		mintToken:        true,
 	}
 	return d.deliverRetry(ctx, req, ev)
+}
+
+func (d *Dispatcher) loadLiveCaseTrigger(ctx context.Context, workspaceID, caseID, triggerFindingID string) (*models.Finding, models.Severity, bool, error) {
+	if triggerFindingID == "" {
+		return nil, "", false, nil
+	}
+	openRes, err := d.st.LoadOpenCaseFindings(ctx, workspaceID, caseID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	if openRes.MaxSeverity == "" {
+		return nil, "", false, nil
+	}
+	for i := range openRes.Findings {
+		if openRes.Findings[i].ID == triggerFindingID {
+			f := openRes.Findings[i]
+			return &f, openRes.MaxSeverity, true, nil
+		}
+	}
+	return nil, "", false, nil
 }
 
 func (d *Dispatcher) deliverRetry(ctx context.Context, req deliveryRequest, ev models.WakeupEvent) error {

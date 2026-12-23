@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1293,17 +1294,17 @@ func TestWorkspaceMutationRejectsRevokedSession(t *testing.T) {
 
 type workspaceHostStore struct {
 	*sqlite.SQLiteStore
-	countHosts int
-	listHosts  int
+	countHosts atomic.Int64
+	listHosts  atomic.Int64
 }
 
 func (s *workspaceHostStore) CountHosts(ctx context.Context, workspaceID string) (int, error) {
-	s.countHosts++
+	s.countHosts.Add(1)
 	return s.SQLiteStore.CountHosts(ctx, workspaceID)
 }
 
 func (s *workspaceHostStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
-	s.listHosts++
+	s.listHosts.Add(1)
 	return s.SQLiteStore.ListHosts(ctx, workspaceID)
 }
 
@@ -1321,15 +1322,15 @@ func TestListWorkspacesUsesCountHosts(t *testing.T) {
 		"scopes": []string{"admin"},
 	}, "", models.DefaultWorkspaceID, &keyResp)
 	requireStatus(t, resp, http.StatusCreated)
-	tracking.countHosts = 0
-	tracking.listHosts = 0
+	tracking.countHosts.Store(0)
+	tracking.listHosts.Store(0)
 	var list struct {
 		Workspaces []workspaceSummaryJSON `json:"workspaces"`
 	}
 	resp = env.wsRequest(&http.Client{}, http.MethodGet, "/api/v1/workspaces", nil, keyResp.RawKey, "", &list)
 	requireStatus(t, resp, http.StatusOK)
-	if tracking.countHosts != 1 || tracking.listHosts != 0 {
-		t.Fatalf("ListWorkspaces queries: CountHosts=%d ListHosts=%d, want 1 and 0", tracking.countHosts, tracking.listHosts)
+	if gotCount, gotList := tracking.countHosts.Load(), tracking.listHosts.Load(); gotCount != 1 || gotList != 0 {
+		t.Fatalf("ListWorkspaces queries: CountHosts=%d ListHosts=%d, want 1 and 0", gotCount, gotList)
 	}
 	if len(list.Workspaces) != 1 || list.Workspaces[0].HostCount != 0 {
 		t.Fatalf("ListWorkspaces response = %+v", list.Workspaces)

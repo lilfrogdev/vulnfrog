@@ -377,6 +377,25 @@ const activeSuppressionsByFingerprintsQuery = `SELECT sup.id, sup.workspace_id, 
  CROSS JOIN suppressions sup ON sup.workspace_id = ? AND sup.fingerprint = req.value
  WHERE sup.expires_at IS NULL OR sup.expires_at > ?`
 
+func dedupeExactNonEmpty(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
 		return store.OpenCaseFindings{}, err
@@ -425,12 +444,12 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 
 	findingIDs := make([]string, 0, len(links))
 	for _, link := range links {
-		if strings.TrimSpace(link.findingID) != "" {
+		if link.findingID != "" {
 			findingIDs = append(findingIDs, link.findingID)
 		}
 	}
 	byID := make(map[string]models.Finding, len(findingIDs))
-	for _, chunk := range chunkStrings(normalizeBatchIDs(findingIDs), batchLoadChunkSize) {
+	for _, chunk := range chunkStrings(dedupeExactNonEmpty(findingIDs), batchLoadChunkSize) {
 		fRows, err := tx.QueryContext(ctx, openCaseFindingsByIDsQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return store.OpenCaseFindings{}, err
@@ -520,7 +539,7 @@ func (s *SQLiteStore) GetActiveCaseForFinding(ctx context.Context, workspaceID, 
 
 func (s *SQLiteStore) GetActiveCasesForFindings(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error) {
 	out := map[string]models.Case{}
-	ids := normalizeBatchIDs(findingIDs)
+	ids := dedupeExactNonEmpty(findingIDs)
 	if len(ids) == 0 {
 		return out, nil
 	}
