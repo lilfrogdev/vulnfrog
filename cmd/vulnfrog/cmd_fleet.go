@@ -210,7 +210,7 @@ func (a *cliApp) loginWithAPIKey(resolved CLIConfig, savedTLSMinVersion string, 
 	}
 
 	cfg := CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace, TLSMinVersion: savedTLSMinVersion}
-	if latest, loadErr := loadConfigFile(path); loadErr == nil {
+	if latest, exists, loadErr := loadConfigFileIfExists(path); loadErr == nil && exists {
 		cfg.TLSMinVersion = latest.TLSMinVersion
 	}
 	if err := saveConfigFile(path, cfg); err != nil {
@@ -336,7 +336,7 @@ func (a *cliApp) saveDeviceLogin(ctx context.Context, c *hubClient, url, workspa
 	if tok.ExpiresIn > 0 {
 		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)
 	}
-	if latest, loadErr := loadConfigFile(path); loadErr == nil {
+	if latest, exists, loadErr := loadConfigFileIfExists(path); loadErr == nil && exists {
 		cfg.TLSMinVersion = latest.TLSMinVersion
 	}
 	if err := saveConfigFile(path, cfg); err != nil {

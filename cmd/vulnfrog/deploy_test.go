@@ -1641,7 +1641,7 @@ func TestDeployVpsWebIdempotentRerun(t *testing.T) {
 	if len(runner.stdinSnapshot()) != 0 {
 		t.Fatalf("re-enrollment ran despite existing agent token")
 	}
-	preserveIdx := deployFindText(calls, "run_awk -v mode=extract")
+	preserveIdx := deployFindText(calls, "LANG=C LC_ALL=C $SUDO awk -v mode=extract")
 	if preserveIdx < 0 {
 		t.Fatalf("missing session_secret preservation script\ncalls: %+v", calls)
 	}
@@ -3355,6 +3355,7 @@ func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
 type deployProbeRunOptions struct {
 	extraBins     map[string]string
 	includeSystem bool
+	deployOpts    *deployOptions
 }
 
 func runDeployProbeWithConfigPaths(t *testing.T, serverConfig, agentConfig, binary, agentBinary string, opts deployProbeRunOptions) (map[string]string, string, string, error) {
@@ -3366,6 +3367,9 @@ func runDeployProbeWithConfigPaths(t *testing.T, serverConfig, agentConfig, bina
 		deployWriteExecutable(t, filepath.Join(mockBin, name), content)
 	}
 	script := deployProbeScript()
+	if opts.deployOpts != nil {
+		script = deployProbeScriptForOptions(*opts.deployOpts)
+	}
 	script = strings.ReplaceAll(script, deployRemoteAgentBinary, agentBinary)
 	script = strings.ReplaceAll(script, deployRemoteBinary, binary)
 	script = strings.ReplaceAll(script, deployRemoteAgentToken, filepath.Join(t.TempDir(), "agent.token"))
@@ -4713,8 +4717,8 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		remote := &deployExec{ctx: ctx, opts: baseOpts, deps: deps, out: &out}
 		var stageGot string
-		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("a", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage string) error {
-			stageGot = stage
+		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("a", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage *remoteStage) error {
+			stageGot = stage.Dir
 			cancel()
 			return nil
 		})
@@ -4731,35 +4735,63 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 			t.Fatalf("cleanup command = %q, want rm -rf stage", cleanupCmd)
 		}
 	})
-	t.Run("cleanup failure surfaced on success", func(t *testing.T) {
+	t.Run("cleanup failure warns without aborting successful install", func(t *testing.T) {
 		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
 			if strings.Contains(text, "rm -rf ") {
 				return errors.New("exit status 1")
 			}
 			return nil
 		}}
-		remote := &deployExec{ctx: context.Background(), opts: baseOpts, deps: deployDeps{Runner: runner}, out: &bytes.Buffer{}}
-		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("b", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage string) error {
+		var warnOut bytes.Buffer
+		remote := &deployExec{ctx: context.Background(), opts: baseOpts, deps: deployDeps{Runner: runner}, out: &bytes.Buffer{}, errOut: &warnOut}
+		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("b", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage *remoteStage) error {
 			return nil
 		})
-		if err == nil || !strings.Contains(err.Error(), "clean up staging directory") {
-			t.Fatalf("withRemoteStage error = %v, want cleanup failure", err)
+		if err != nil {
+			t.Fatalf("withRemoteStage error = %v, want nil on cleanup-only failure", err)
+		}
+		if !strings.Contains(warnOut.String(), "warning: failed to clean up remote staging directory") {
+			t.Fatalf("stderr = %q, want cleanup warning", warnOut.String())
 		}
 	})
-	t.Run("cleanup failure joined with run failure", func(t *testing.T) {
+	t.Run("cleanup failure warns while preserving primary error", func(t *testing.T) {
 		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
 			if strings.Contains(text, "rm -rf ") {
 				return errors.New("exit status 1")
 			}
 			return nil
 		}}
-		remote := &deployExec{ctx: context.Background(), opts: baseOpts, deps: deployDeps{Runner: runner}, out: &bytes.Buffer{}}
+		var warnOut bytes.Buffer
+		remote := &deployExec{ctx: context.Background(), opts: baseOpts, deps: deployDeps{Runner: runner}, out: &bytes.Buffer{}, errOut: &warnOut}
 		primary := errors.New("primary failure")
-		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("c", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage string) error {
+		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("c", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage *remoteStage) error {
 			return primary
 		})
-		if err == nil || !errors.Is(err, primary) || !strings.Contains(err.Error(), "clean up staging directory") {
-			t.Fatalf("withRemoteStage error = %v, want joined primary and cleanup failure", err)
+		if !errors.Is(err, primary) {
+			t.Fatalf("withRemoteStage error = %v, want primary failure", err)
+		}
+		if !strings.Contains(warnOut.String(), "warning: failed to clean up remote staging directory") {
+			t.Fatalf("stderr = %q, want cleanup warning", warnOut.String())
+		}
+	})
+	t.Run("mark cleaned skips fallback cleanup on success", func(t *testing.T) {
+		cleanupCalls := 0
+		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
+			if strings.Contains(text, "rm -rf ") {
+				cleanupCalls++
+			}
+			return nil
+		}}
+		remote := &deployExec{ctx: context.Background(), opts: baseOpts, deps: deployDeps{Runner: runner}, out: &bytes.Buffer{}}
+		err := withRemoteStage(remote, strings.NewReader(strings.Repeat("d", 8)), "/tmp/vulnfrog-deploy-", "create staging directory", func(stage *remoteStage) error {
+			stage.MarkCleaned()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("withRemoteStage error = %v", err)
+		}
+		if cleanupCalls != 0 {
+			t.Fatalf("cleanup calls = %d, want 0 after remote trap marked cleaned", cleanupCalls)
 		}
 	})
 }
@@ -4797,22 +4829,25 @@ func TestDeployStagingDirectoryCleanedExactlyOnce(t *testing.T) {
 	calls := runner.snapshot()
 	for _, prefix := range []string{"/tmp/vulnfrog-deploy-", "/tmp/vulnfrog-agent-deploy-"} {
 		stage := deployStageFromCalls(t, calls, prefix)
-		want := "rm -rf " + posixQuote(stage)
-		count := 0
+		wantTrap := "stage=" + posixQuote(stage) + `; trap 'rm -rf "$stage"' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM;`
+		wantFallback := "rm -rf " + posixQuote(stage)
+		trapCount := 0
+		fallbackCount := 0
 		for _, call := range calls {
 			text := deployCallText(call)
-			count += strings.Count(text, want)
-			if strings.Contains(text, `trap "rm -rf`) {
-				t.Fatalf("remote script still contains cleanup trap: %s", text)
-			}
+			trapCount += strings.Count(text, wantTrap)
+			fallbackCount += strings.Count(text, wantFallback)
 		}
-		if count != 1 {
-			t.Fatalf("rm -rf cleanup for %s appeared %d times, want 1\ncalls: %+v", stage, count, calls)
+		if trapCount != 1 {
+			t.Fatalf("remote exit trap for %s appeared %d times, want 1\ncalls: %+v", stage, trapCount, calls)
+		}
+		if fallbackCount != 0 {
+			t.Fatalf("fallback rm -rf for %s ran %d times on happy path, want 0\ncalls: %+v", stage, fallbackCount, calls)
 		}
 	}
 }
 
-func TestRetryDeployProbeBackoffCapsAtThreeSeconds(t *testing.T) {
+func TestRetryDeployProbeBackoffCapsAtFourSeconds(t *testing.T) {
 	var sleeps []time.Duration
 	err := retryDeployProbe(context.Background(), func(d time.Duration) {
 		sleeps = append(sleeps, d)
@@ -4822,13 +4857,170 @@ func TestRetryDeployProbeBackoffCapsAtThreeSeconds(t *testing.T) {
 	if err == nil {
 		t.Fatal("retryDeployProbe unexpectedly succeeded")
 	}
-	want := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second}
+	want := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
 	if len(sleeps) != len(want) {
 		t.Fatalf("sleeps = %v, want %v", sleeps, want)
 	}
 	for i := range want {
 		if sleeps[i] != want[i] {
 			t.Fatalf("sleep[%d] = %v, want %v (all: %v)", i, sleeps[i], want[i], sleeps)
+		}
+	}
+
+	var total time.Duration
+	_ = retryDeployProbe(context.Background(), func(d time.Duration) {
+		total += d
+	}, deployHealthTries, func() (bool, error) {
+		return false, errors.New("503")
+	})
+	if wantTotal := 67500 * time.Millisecond; total != wantTotal {
+		t.Fatalf("total wait budget across %d attempts = %v, want %v", deployHealthTries, total, wantTotal)
+	}
+}
+
+func TestDeployProbeAwkFallbackYAMLVersionDirective(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		serverYAML string
+		agentYAML  string
+		wantServer string
+		wantAgent  string
+	}{
+		{
+			name:       "YAML 1.1 before doc marker",
+			serverYAML: "%YAML 1.1\n---\nserver:\n  tls:\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n",
+			agentYAML:  "%YAML 1.1\n---\ntls_min_version: \"1.3\"\n",
+			wantServer: "1.3",
+			wantAgent:  "1.3",
+		},
+		{
+			name:       "YAML 1.2 with comment before doc marker",
+			serverYAML: "%YAML 1.2 # config\n---\ntls:\n  min_version: \"1.3\"\n",
+			agentYAML:  "%YAML 1.2 # agent\n---\nagent:\n  tls_min_version: \"1.3\"\n",
+			wantServer: "1.3",
+			wantAgent:  "1.3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values, stdout, stderr, err := runDeployProbeFallback(t, tc.serverYAML, tc.agentYAML)
+			if err != nil {
+				t.Fatalf("valid %%YAML directive rejected: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+			}
+			if values["VF_SERVER_TLS_MIN"] != tc.wantServer || values["VF_AGENT_TLS_MIN"] != tc.wantAgent {
+				t.Fatalf("values = %+v, want server=%q agent=%q", values, tc.wantServer, tc.wantAgent)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		serverYAML string
+		agentYAML  string
+	}{
+		{"unsupported TAG directive", "%TAG !e! tag:example.com,2000:app/\n---\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"unsupported YAML 1.3", "%YAML 1.3\n---\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"duplicate YAML directive", "%YAML 1.1\n%YAML 1.1\n---\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"YAML directive without doc marker", "%YAML 1.1\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"YAML directive after doc marker", "---\n%YAML 1.1\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"YAML directive comment without whitespace", "%YAML 1.2#notacomment\n---\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"leading doc start marker without whitespace (server)", "---#foo\nserver:\n  tls:\n    min_version: \"1.3\"\n", ""},
+		{"leading doc start marker without whitespace (agent)", "", "---#foo\ntls_min_version: \"1.3\"\n"},
+		{"leading doc end marker without whitespace (server)", "...#foo\n", ""},
+		{"leading doc end marker without whitespace (agent)", "", "...#foo\n"},
+		{"trailing doc start marker without whitespace (server)", "server:\n  tls:\n    min_version: \"1.3\"\n---#foo\n", ""},
+		{"trailing doc start marker without whitespace (agent)", "", "tls_min_version: \"1.3\"\n---#foo\n"},
+		{"trailing doc end marker without whitespace (server)", "server:\n  tls:\n    min_version: \"1.3\"\n...#foo\n", ""},
+		{"trailing doc end marker without whitespace (agent)", "", "tls_min_version: \"1.3\"\n...#foo\n"},
+		{"dangling YAML directive at EOF", "", "%YAML 1.1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, stdout, stderr, err := runDeployProbeFallback(t, tc.serverYAML, tc.agentYAML); err == nil {
+				t.Fatalf("invalid directive unexpectedly succeeded\nstdout=%s\nstderr=%s", stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestDeployProbeSkipsUnusedYAMLProbes(t *testing.T) {
+	noPyYAML := map[string]string{"python3": "#!/bin/sh\nexit 1\n"}
+	multilineServer := "server:\n  tls:\n    min_version:\n      \"1.3\"\n"
+	multilineAgent := "agent:\n  tls_min_version:\n    \"1.3\"\n"
+
+	t.Run("server-only deploy ignores multiline agent.yaml", func(t *testing.T) {
+		opts := deployOptions{Profile: "vps-web", SkipAgentInstall: true}
+		values, stdout, stderr, err := runDeployProbeWithYAML(t, "server:\n  tls:\n    min_version: \"1.3\"\n", multilineAgent, deployProbeRunOptions{
+			extraBins:  noPyYAML,
+			deployOpts: &opts,
+		})
+		if err != nil {
+			t.Fatalf("server-only probe blocked by agent.yaml: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+		}
+		if values["VF_SERVER_TLS_MIN"] != "1.3" {
+			t.Fatalf("VF_SERVER_TLS_MIN = %q, want 1.3", values["VF_SERVER_TLS_MIN"])
+		}
+	})
+	t.Run("explicit agent TLS flag bypasses agent.yaml probe", func(t *testing.T) {
+		opts := deployOptions{InstallAgent: true, AgentTLSMinVersion: "1.3"}
+		if _, stdout, stderr, err := runDeployProbeWithYAML(t, "", multilineAgent, deployProbeRunOptions{
+			extraBins:  noPyYAML,
+			deployOpts: &opts,
+		}); err != nil {
+			t.Fatalf("explicit --agent-tls-min-version did not bypass agent.yaml probe: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+		}
+	})
+	t.Run("explicit server TLS flags bypass server.yaml probe", func(t *testing.T) {
+		opts := deployOptions{TLSMinVersion: "1.3", TLSOutboundMinVersion: "1.3"}
+		if _, stdout, stderr, err := runDeployProbeWithYAML(t, multilineServer, "", deployProbeRunOptions{
+			extraBins:  noPyYAML,
+			deployOpts: &opts,
+		}); err != nil {
+			t.Fatalf("explicit server TLS flags did not bypass server.yaml probe: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+		}
+	})
+}
+
+func TestPreserveSessionSecretAwkUsesDirectSudoWithoutShell(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "existing.yaml")
+	staged := filepath.Join(dir, "staged.yaml")
+	const oldSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const newSecret = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	if err := os.WriteFile(existing, []byte("server:\n  session_secret: '"+oldSecret+"'\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(existing, 0o600) })
+	if err := os.WriteFile(staged, []byte("server:\n  session_secret: '"+newSecret+"'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := renderPreserveSessionSecretScript(existing, staged)
+	if strings.Contains(script, "$SUDO sh") || strings.Contains(script, "sudo sh") {
+		t.Fatalf("preserve script must not require privileged shell:\n%s", script)
+	}
+	mockBin := t.TempDir()
+	deployWriteExecutable(t, filepath.Join(mockBin, "python3"), "#!/bin/sh\nexit 1\n")
+	// Simulate a sudoers rule allowing only direct awk (rejecting sh -c) while checking C locale.
+	sudoLog := filepath.Join(dir, "sudo.log")
+	mockSudo := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" != \"awk\" ]; then echo \"denied: $1\" >&2; exit 1; fi\nprintf '%%s %%s\\n' \"$1\" \"$LC_ALL\" >> %s\nchmod 0600 %s\nexec \"$@\"\n", posixQuote(sudoLog), posixQuote(existing))
+	deployWriteExecutable(t, filepath.Join(mockBin, "sudo"), mockSudo)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"PATH=" + mockBin + ":/usr/bin:/bin:/usr/sbin:/sbin"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("preserve script failed without sudo sh: %v\n%s", err, out)
+	}
+	gotStaged, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotStaged), oldSecret) || strings.Contains(string(gotStaged), newSecret) {
+		t.Fatalf("staged config did not preserve secret:\n%s", gotStaged)
+	}
+	if os.Geteuid() != 0 {
+		logData, err := os.ReadFile(sudoLog)
+		if err != nil {
+			t.Fatalf("read sudo log: %v", err)
+		}
+		if !strings.Contains(string(logData), "awk C") {
+			t.Fatalf("expected direct sudo awk with LC_ALL=C, got:\n%s", logData)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-BEGIN { CR = sprintf("%c", 13); BOM = sprintf("%c%c%c", 239, 187, 191); seen_root = 0; seen_doc_start = 0; doc_ended = 0; bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_agent = 0; agent_child = -1; agent_allow_seq = 0; has_agent = 0; nested_v = ""; direct_v = ""; pending_tls_indent = -1 }
+BEGIN { CR = sprintf("%c", 13); BOM = sprintf("%c%c%c", 239, 187, 191); seen_root = 0; seen_doc_start = 0; seen_yaml_dir = 0; doc_ended = 0; bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_agent = 0; agent_child = -1; agent_allow_seq = 0; has_agent = 0; nested_v = ""; direct_v = ""; pending_tls_indent = -1 }
 {
   line = $0
   if (NR == 1 && index(line, BOM) == 1) line = substr(line, length(BOM) + 1)
@@ -8,21 +8,7 @@ BEGIN { CR = sprintf("%c", 13); BOM = sprintf("%c%c%c", 239, 187, 191); seen_roo
   match(line, /^[[:blank:]]*/)
   indent = RLENGTH
   trimmed = substr(line, indent + 1)
-  if (indent == 0 && trimmed ~ /^%/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-  if (doc_ended) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-  if (!seen_root) {
-    if (indent == 0 && trimmed ~ /^---([[:blank:]]*(#.*)?)?$/) {
-      if (seen_doc_start) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-      seen_doc_start = 1
-      next
-    }
-    if (indent == 0 && trimmed ~ /^\.\.\.([[:blank:]]*(#.*)?)?$/) { doc_ended = 1; next }
-    if (indent > 0) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    seen_root = 1
-  } else {
-    if (indent == 0 && trimmed ~ /^---([[:blank:]]*(#.*)?)?$/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    if (indent == 0 && trimmed ~ /^\.\.\.([[:blank:]]*(#.*)?)?$/) { doc_ended = 1; next }
-  }
+  if (handle_yaml_prologue(indent, trimmed, "agent.yaml", "--agent-tls-min-version")) next
   if (pending_tls_indent >= 0) {
     if (indent > pending_tls_indent) reject_unsupported("agent.yaml", "--agent-tls-min-version")
     pending_tls_indent = -1
@@ -71,6 +57,7 @@ BEGIN { CR = sprintf("%c", 13); BOM = sprintf("%c%c%c", 239, 187, 191); seen_roo
 }
 END {
   if (bad) exit 1
+  if (seen_yaml_dir && !seen_doc_start) reject_unsupported("agent.yaml", "--agent-tls-min-version")
   if (has_agent) {
     if (nested_v != "") printf "VF_AGENT_TLS_MIN=%s\n", nested_v
   } else {

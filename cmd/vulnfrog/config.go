@@ -44,34 +44,39 @@ func defaultConfigPath() (string, error) {
 }
 
 func loadConfigFile(path string) (CLIConfig, error) {
+	cfg, _, err := loadConfigFileIfExists(path)
+	return cfg, err
+}
+
+func loadConfigFileIfExists(path string) (CLIConfig, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return CLIConfig{}, nil
+			return CLIConfig{}, false, nil
 		}
-		return CLIConfig{}, fmt.Errorf("read config %s: %w", path, err)
+		return CLIConfig{}, false, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var cfg CLIConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return CLIConfig{}, fmt.Errorf("parse config %s: %w", path, err)
+		return CLIConfig{}, true, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	var raw struct {
 		TLSMinVersion yaml.Node `yaml:"tls_min_version"`
 	}
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return CLIConfig{}, fmt.Errorf("parse config %s: %w", path, err)
+		return CLIConfig{}, true, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if raw.TLSMinVersion.Kind != 0 {
 		value, present, err := decodeCLIYAMLNodeString(raw.TLSMinVersion)
 		if err != nil {
-			return CLIConfig{}, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
+			return CLIConfig{}, true, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
 		}
 		if !present {
 			value = ""
 		}
 		normalized, _, err := netutil.ParseExplicitTLSMinVersion(value)
 		if err != nil {
-			return CLIConfig{}, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
+			return CLIConfig{}, true, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
 		}
 		cfg.TLSMinVersion = normalized
 	}
@@ -81,7 +86,7 @@ func loadConfigFile(path string) (CLIConfig, error) {
 	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
 	cfg.TokenExpiresAt = strings.TrimSpace(cfg.TokenExpiresAt)
 	cfg.Workspace = strings.TrimSpace(cfg.Workspace)
-	return cfg, nil
+	return cfg, true, nil
 }
 
 func decodeCLIYAMLNodeString(node yaml.Node) (string, bool, error) {

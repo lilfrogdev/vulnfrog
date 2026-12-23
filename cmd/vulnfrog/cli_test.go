@@ -5485,6 +5485,58 @@ func TestLoginLogoutJoinClientTLSMinVersion(t *testing.T) {
 			t.Fatalf("explicit empty env code=%d stderr=%s", code, errOut)
 		}
 	})
+
+	t.Run("device login preserves tls_min_version when config temporarily missing and honors intentional clear", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mutate  func(t *testing.T, cfgPath string)
+			wantTLS string
+		}{
+			{
+				name: "missing config keeps pre-poll tls_min_version",
+				mutate: func(t *testing.T, cfgPath string) {
+					if err := os.Remove(cfgPath); err != nil {
+						t.Fatalf("remove config: %v", err)
+					}
+				},
+				wantTLS: "1.3",
+			},
+			{
+				name: "existing config clearing tls_min_version is honored",
+				mutate: func(t *testing.T, cfgPath string) {
+					if err := saveConfigFile(cfgPath, CLIConfig{ServerURL: "https://hub.example.com"}); err != nil {
+						t.Fatalf("rewrite config: %v", err)
+					}
+				},
+				wantTLS: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+				if err := saveConfigFile(cfgPath, CLIConfig{ServerURL: "https://hub.example.com", TLSMinVersion: "1.3"}); err != nil {
+					t.Fatalf("seed config: %v", err)
+				}
+				tc.mutate(t, cfgPath)
+				app := &cliApp{stdout: &stdout, stderr: &stderr, configPath: cfgPath}
+				code := app.saveDeviceLogin(context.Background(), nil, "https://hub.example.com", "", cfgPath, "1.3", OAuthTokenResponse{
+					AccessToken:  "vfo_access",
+					RefreshToken: "vfr_refresh",
+					ExpiresIn:    3600,
+				}, globalFlags{})
+				if code != 0 {
+					t.Fatalf("saveDeviceLogin exit=%d stderr=%s", code, stderr.String())
+				}
+				saved, err := loadConfigFile(cfgPath)
+				if err != nil {
+					t.Fatalf("load saved config: %v", err)
+				}
+				if saved.TLSMinVersion != tc.wantTLS {
+					t.Fatalf("saved tls_min_version = %q, want %q", saved.TLSMinVersion, tc.wantTLS)
+				}
+			})
+		}
+	})
 }
 
 func TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory(t *testing.T) {

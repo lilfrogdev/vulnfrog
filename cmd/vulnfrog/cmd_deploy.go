@@ -893,9 +893,8 @@ func renderPreserveSessionSecretScript(existingPath, stagedPath string) string {
 		`  $SUDO python3 - verify "$existing" "$tmp" <<'VULNFROG_VERIFY_YAML'`,
 		preserveSecretPython + `VULNFROG_VERIFY_YAML`,
 		`else`,
-		`  run_awk() { if [ -n "$SUDO" ]; then $SUDO sh -c 'LC_ALL=C exec awk "$@"' _ "$@"; else LC_ALL=C awk "$@"; fi; }`,
-		`  run_awk -v mode=extract ` + posixQuote(awkProgram) + ` "$existing" "$staged" > "$tmp"`,
-		`  run_awk -v mode=verify ` + posixQuote(awkProgram) + ` "$existing" "$tmp"`,
+		`  LANG=C LC_ALL=C $SUDO awk -v mode=extract ` + posixQuote(awkProgram) + ` "$existing" "$staged" > "$tmp"`,
+		`  LANG=C LC_ALL=C $SUDO awk -v mode=verify ` + posixQuote(awkProgram) + ` "$existing" "$tmp"`,
 		`fi`,
 		`install -m 0600 "$tmp" "$staged"`,
 	}, "\n")
@@ -1017,7 +1016,7 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 	if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
 		return false, false, "", nil, err
 	}
-	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-agent-deploy-", "create agent staging directory", func(stage string) error {
+	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-agent-deploy-", "create agent staging directory", func(stage *remoteStage) error {
 		localDir, err := os.MkdirTemp("", "vulnfrog-agent-deploy-")
 		if err != nil {
 			return fmt.Errorf("create local agent staging directory: %w", err)
@@ -1036,10 +1035,10 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		if err := writeSetupFile(agentUnitLocal, renderDeployAgentServiceUnit(), 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", agentLocal, err)
 		}
-		if _, err := remote.mustSCP("upload agent config", agentLocal, stage+"/agent.yaml"); err != nil {
+		if _, err := remote.mustSCP("upload agent config", agentLocal, stage.Dir+"/agent.yaml"); err != nil {
 			return err
 		}
-		if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage+"/vulnfrog-agent.service"); err != nil {
+		if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage.Dir+"/vulnfrog-agent.service"); err != nil {
 			return err
 		}
 		if !profile.AgentBinaryExists {
@@ -1049,13 +1048,14 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		}
 		installLines := []string{
 			"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
-			"sudo install -o root -g root -m 0600 " + posixQuote(stage+"/agent.yaml") + " " + deployRemoteAgentConfig,
-			"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
+			"sudo install -o root -g root -m 0600 " + posixQuote(stage.Dir+"/agent.yaml") + " " + deployRemoteAgentConfig,
+			"sudo install -o root -g root -m 0644 " + posixQuote(stage.Dir+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
 		}
-		script := strings.Join(installLines, " && ")
+		script := remoteStageTrapCommand(stage.Dir, strings.Join(installLines, " && "))
 		if _, err := remote.mustSSH("install local agent", script); err != nil {
 			return err
 		}
+		stage.MarkCleaned()
 		installed = true
 		return nil
 	})
@@ -1178,7 +1178,18 @@ func deployAgentTokenCheckSnippet() string {
 }
 
 func deployProbeScript() string {
-	return strings.Join([]string{
+	return deployProbeScriptForOptions(deployOptions{InstallAgent: true})
+}
+
+func deployProbeScriptForOptions(opts deployOptions) string {
+	needServerTLS := strings.TrimSpace(opts.TLSMinVersion) == "" || strings.TrimSpace(opts.TLSOutboundMinVersion) == ""
+	installAgent := opts.InstallAgent
+	if strings.EqualFold(strings.TrimSpace(opts.Profile), "vps-web") {
+		installAgent = !opts.SkipAgentInstall
+	}
+	needAgentTLS := installAgent && strings.TrimSpace(opts.AgentTLSMinVersion) == ""
+
+	lines := []string{
 		`printf 'VF_OS=%s\n' "$(uname -s)"`,
 		`printf 'VF_ARCH=%s\n' "$(uname -m)"`,
 		`if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then`,
@@ -1200,37 +1211,51 @@ func deployProbeScript() string {
 		`fi`,
 		`if sudo -n test -e ` + deployRemoteDB + ` 2>/dev/null || [ -e ` + deployRemoteDB + ` ]; then printf 'VF_DB=1\n'; else printf 'VF_DB=0\n'; fi`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
-		`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
-		`vf_has_pyyaml=0`,
-		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
-		`vf_tmp=""`,
-		`trap 'rm -f "${vf_tmp:-}"' 0`,
-		`vf_py_helpers=` + posixQuote(probeTLSHelpersPython),
-		`vf_awk_helpers=` + posixQuote(probeTLSHelpersAwk),
-		`vf_probe_yaml() {`,
-		`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
-		`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
-		`  if ! vf_read_config "$vf_cfg" > "$vf_tmp"; then`,
-		`    printf 'probe remote %s: unreadable (need read permission or passwordless sudo)\n' "$vf_label" >&2`,
-		`    exit 1`,
-		`  fi`,
-		`  if [ "$vf_has_pyyaml" = "1" ]; then`,
-		`    python3 -c "$vf_py_helpers` + "\n" + `$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
-		`  else`,
-		`    LC_ALL=C awk "$vf_awk_helpers` + "\n" + `$vf_awk" < "$vf_tmp" || exit 1`,
-		`  fi`,
-		`  rm -f "$vf_tmp"`,
-		`  vf_tmp=""`,
-		`}`,
-		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then`,
-		`  vf_probe_yaml ` + deployRemoteConfig + ` server.yaml ` + posixQuote(probeTLSServerPython) + ` ` + posixQuote(probeTLSServerAwk),
-		`fi`,
-		`if sudo -n test -e ` + deployRemoteAgentConfig + ` 2>/dev/null || [ -e ` + deployRemoteAgentConfig + ` ]; then`,
-		`  vf_probe_yaml ` + deployRemoteAgentConfig + ` agent.yaml ` + posixQuote(probeTLSAgentPython) + ` ` + posixQuote(probeTLSAgentAwk),
-		`fi`,
+	}
+	if needServerTLS || needAgentTLS {
+		lines = append(lines,
+			`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
+			`vf_has_pyyaml=0`,
+			`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
+			`vf_tmp=""`,
+			`trap 'rm -f "${vf_tmp:-}"' 0`,
+			`vf_py_helpers=`+posixQuote(probeTLSHelpersPython),
+			`vf_awk_helpers=`+posixQuote(probeTLSHelpersAwk),
+			`vf_probe_yaml() {`,
+			`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
+			`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
+			`  if ! vf_read_config "$vf_cfg" > "$vf_tmp"; then`,
+			`    printf 'probe remote %s: unreadable (need read permission or passwordless sudo)\n' "$vf_label" >&2`,
+			`    exit 1`,
+			`  fi`,
+			`  if [ "$vf_has_pyyaml" = "1" ]; then`,
+			`    python3 -c "$vf_py_helpers`+"\n"+`$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
+			`  else`,
+			`    LC_ALL=C awk "$vf_awk_helpers`+"\n"+`$vf_awk" < "$vf_tmp" || exit 1`,
+			`  fi`,
+			`  rm -f "$vf_tmp"`,
+			`  vf_tmp=""`,
+			`}`,
+		)
+	}
+	if needServerTLS {
+		lines = append(lines,
+			`if sudo -n test -e `+deployRemoteConfig+` 2>/dev/null || [ -e `+deployRemoteConfig+` ]; then`,
+			`  vf_probe_yaml `+deployRemoteConfig+` server.yaml `+posixQuote(probeTLSServerPython)+` `+posixQuote(probeTLSServerAwk),
+			`fi`,
+		)
+	}
+	if needAgentTLS {
+		lines = append(lines,
+			`if sudo -n test -e `+deployRemoteAgentConfig+` 2>/dev/null || [ -e `+deployRemoteAgentConfig+` ]; then`,
+			`  vf_probe_yaml `+deployRemoteAgentConfig+` agent.yaml `+posixQuote(probeTLSAgentPython)+` `+posixQuote(probeTLSAgentAwk),
+			`fi`,
+		)
+	}
+	lines = append(lines,
 		`agent_ok=0`,
-		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,
-		`  agent_stat=$(stat -c '%u %a' ` + deployRemoteAgentBinary + ` 2>/dev/null || stat -f '%u %Lp' ` + deployRemoteAgentBinary + ` 2>/dev/null || true)`,
+		`if [ -f `+deployRemoteAgentBinary+` ] && [ ! -L `+deployRemoteAgentBinary+` ] && [ -x `+deployRemoteAgentBinary+` ]; then`,
+		`  agent_stat=$(stat -c '%u %a' `+deployRemoteAgentBinary+` 2>/dev/null || stat -f '%u %Lp' `+deployRemoteAgentBinary+` 2>/dev/null || true)`,
 		`  agent_uid=${agent_stat%% *}`,
 		`  agent_mode=${agent_stat##* }`,
 		`  if [ "$agent_uid" = "0" ] && [ -n "$agent_mode" ] && [ "$agent_stat" != "$agent_mode" ]; then`,
@@ -1239,7 +1264,7 @@ func deployProbeScript() string {
 		`fi`,
 		`if [ "$agent_ok" = "1" ]; then`,
 		`  printf 'VF_AGENT_BINARY=1\n'`,
-		`  if ` + deployRemoteAgentBinary + ` run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then`,
+		`  if `+deployRemoteAgentBinary+` run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then`,
 		`    printf 'VF_AGENT_BINARY_TLS_MIN=1\n'`,
 		`  else`,
 		`    printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
@@ -1249,11 +1274,12 @@ func deployProbeScript() string {
 		`  printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
 		`fi`,
 		`agent_token_ok=0`,
-		`if ` + deployAgentTokenCheckSnippet() + `; then`,
+		`if `+deployAgentTokenCheckSnippet()+`; then`,
 		`  agent_token_ok=1`,
 		`fi`,
 		`if [ "$agent_token_ok" = "1" ]; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi`,
-	}, "\n")
+	)
+	return strings.Join(lines, "\n")
 }
 
 func parseDeployProbe(out string) map[string]string {
@@ -1351,16 +1377,32 @@ func normalizeDeployOptions(opts deployOptions, deps deployDeps) (deployOptions,
 	return opts, deps, nil
 }
 
-func withRemoteStage(remote *deployExec, randReader io.Reader, prefix, desc string, fn func(stage string) error) error {
+func remoteStageTrapCommand(stage, cmd string) string {
+	return "stage=" + posixQuote(stage) + `; trap 'rm -rf "$stage"' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ` + cmd
+}
+
+type remoteStage struct {
+	Dir        string
+	remoteDone bool
+}
+
+func (s *remoteStage) MarkCleaned() {
+	s.remoteDone = true
+}
+
+func withRemoteStage(remote *deployExec, randReader io.Reader, prefix, desc string, fn func(stage *remoteStage) error) error {
 	stageID, err := randomDeployHex(randReader, 8)
 	if err != nil {
 		return fmt.Errorf("generate staging id: %w", err)
 	}
-	stage := prefix + stageID
-	if _, err := remote.mustSSH(desc, "install -d -m 0700 "+posixQuote(stage)); err != nil {
+	st := &remoteStage{Dir: prefix + stageID}
+	if _, err := remote.mustSSH(desc, "install -d -m 0700 "+posixQuote(st.Dir)); err != nil {
 		return err
 	}
-	runErr := fn(stage)
+	runErr := fn(st)
+	if runErr == nil && st.remoteDone {
+		return nil
+	}
 	baseCtx := remote.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -1369,12 +1411,14 @@ func withRemoteStage(remote *deployExec, randReader io.Reader, prefix, desc stri
 	defer cancel()
 	cleanupRemote := *remote
 	cleanupRemote.ctx = cleanupCtx
-	_, cleanErr := cleanupRemote.mustSSH("clean up staging directory", "rm -rf "+posixQuote(stage))
-	if cleanErr != nil {
-		if runErr != nil {
-			return errors.Join(runErr, cleanErr)
+	if _, cleanErr := cleanupRemote.mustSSH("clean up staging directory", "rm -rf "+posixQuote(st.Dir)); cleanErr != nil {
+		warn := remote.errOut
+		if warn == nil {
+			warn = remote.out
 		}
-		return cleanErr
+		if warn != nil {
+			fmt.Fprintf(warn, "warning: failed to clean up remote staging directory %s: %v\n", st.Dir, cleanErr)
+		}
 	}
 	return runErr
 }
@@ -1470,9 +1514,9 @@ func buildServerInstallSteps(opts deployOptions, profile deployProfile, stage st
 	}
 	installDisplay := strings.Join(installLines, " && ")
 	steps = append(steps, deployServerInstallStep{
-		Kind:        "ssh",
+		Kind:        "install",
 		Description: "install server config",
-		SSH:         installDisplay,
+		SSH:         remoteStageTrapCommand(stage, installDisplay),
 		Display:     "install config and unit: " + formatDeployCommand("ssh", deploySSHArgs(opts, installDisplay)),
 	})
 	return steps
@@ -1681,7 +1725,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		}
 	}
 
-	remote := &deployExec{ctx: ctx, opts: opts, deps: deps, out: progress}
+	remote := &deployExec{ctx: ctx, opts: opts, deps: deps, out: progress, errOut: stderr}
 	fmt.Fprintf(progress, "Deploying Vulnfrog to %s (tls=%s, arch=%s)\n", opts.Target, profile.TLSMode, profile.Arch)
 
 	localDir := ""
@@ -1690,19 +1734,19 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 			os.RemoveAll(localDir)
 		}
 	}()
-	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-deploy-", "create staging directory", func(stage string) error {
-		for _, step := range buildServerInstallSteps(opts, profile, stage) {
+	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-deploy-", "create staging directory", func(stage *remoteStage) error {
+		for _, step := range buildServerInstallSteps(opts, profile, stage.Dir) {
 			switch step.Kind {
 			case "binary":
 				if profile.BinaryExists {
 					continue
 				}
 				if local := deps.LocalBinary("linux", profile.Arch); local != "" {
-					if _, err := remote.mustSCP("upload vulnfrog binary", local, stage+"/vulnfrog"); err != nil {
+					if _, err := remote.mustSCP("upload vulnfrog binary", local, stage.Dir+"/vulnfrog"); err != nil {
 						return err
 					}
-					script := "sudo install -m 0755 " + posixQuote(stage+"/vulnfrog") + " " + deployRemoteBinary +
-						" && rm -f " + posixQuote(stage+"/vulnfrog")
+					script := "sudo install -m 0755 " + posixQuote(stage.Dir+"/vulnfrog") + " " + deployRemoteBinary +
+						" && rm -f " + posixQuote(stage.Dir+"/vulnfrog")
 					if _, err := remote.mustSSH("install vulnfrog binary", script); err != nil {
 						return err
 					}
@@ -1760,6 +1804,11 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 				if _, err := remote.mustSSH(step.Description, step.SSH); err != nil {
 					return err
 				}
+			case "install":
+				if _, err := remote.mustSSH(step.Description, step.SSH); err != nil {
+					return err
+				}
+				stage.MarkCleaned()
 			}
 		}
 		return nil
@@ -1863,7 +1912,7 @@ func finishDeploy(ctx context.Context, opts deployOptions, profile deployProfile
 }
 
 func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (deployProfile, error) {
-	out, errOut, err := deps.Runner.Run(ctx, "ssh", deploySSHArgs(opts, deployProbeScript())...)
+	out, errOut, err := deps.Runner.Run(ctx, "ssh", deploySSHArgs(opts, deployProbeScriptForOptions(opts))...)
 	if err != nil {
 		return deployProfile{}, fmt.Errorf("probe remote host: %v: %s", err, strings.TrimSpace(errOut))
 	}
@@ -1925,7 +1974,7 @@ func retryDeployProbe(ctx context.Context, sleep func(time.Duration), tries int,
 		}
 		if attempt < tries {
 			sleep(delay)
-			delay = min(delay*2, 3*time.Second)
+			delay = min(delay*2, 4*time.Second)
 		}
 	}
 	if lastErr == nil {
@@ -2157,10 +2206,11 @@ func boolToReadyLabel(ready bool) string {
 }
 
 type deployExec struct {
-	ctx  context.Context
-	opts deployOptions
-	deps deployDeps
-	out  io.Writer
+	ctx    context.Context
+	opts   deployOptions
+	deps   deployDeps
+	out    io.Writer
+	errOut io.Writer
 }
 
 func (e *deployExec) mustSSH(desc, script string) (string, error) {

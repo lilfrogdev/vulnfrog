@@ -116,3 +116,36 @@ function parse_tls_entry(k, rest, label, hint,   v) {
     reject_unsupported(label, hint)
   }
 }
+function handle_yaml_prologue(indent, trimmed, label, hint) {
+  if (doc_ended) reject_unsupported(label, hint)
+  if (!seen_root) {
+    if (indent == 0 && !seen_doc_start && !seen_yaml_dir && trimmed ~ /^%YAML[[:blank:]]+1\.[12]([[:blank:]]+(#.*)?)?$/) {
+      seen_yaml_dir = 1
+      return 1
+    }
+    if (indent == 0 && trimmed ~ /^%/) reject_unsupported(label, hint)
+    if (indent == 0 && trimmed ~ /^---([[:blank:]]+(#.*)?)?$/) {
+      if (seen_doc_start) reject_unsupported(label, hint)
+      seen_doc_start = 1
+      return 1
+    }
+    if (indent == 0 && trimmed ~ /^\.\.\.([[:blank:]]+(#.*)?)?$/) {
+      if (seen_yaml_dir && !seen_doc_start) reject_unsupported(label, hint)
+      doc_ended = 1
+      return 1
+    }
+    if (indent == 0 && (trimmed ~ /^---/ || trimmed ~ /^\.\.\./)) reject_unsupported(label, hint)
+    if (seen_yaml_dir && !seen_doc_start) reject_unsupported(label, hint)
+    if (indent > 0) reject_unsupported(label, hint)
+    seen_root = 1
+    return 0
+  }
+  if (indent == 0 && trimmed ~ /^%/) reject_unsupported(label, hint)
+  if (indent == 0 && trimmed ~ /^---/) reject_unsupported(label, hint)
+  if (indent == 0 && trimmed ~ /^\.\.\.([[:blank:]]+(#.*)?)?$/) {
+    doc_ended = 1
+    return 1
+  }
+  if (indent == 0 && trimmed ~ /^\.\.\./) reject_unsupported(label, hint)
+  return 0
+}
