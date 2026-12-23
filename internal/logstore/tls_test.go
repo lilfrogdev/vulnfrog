@@ -176,3 +176,92 @@ func TestOpenPassesTLSMinVersion(t *testing.T) {
 	}
 	requireLogStoreDefaultProxy(t, s3Transport)
 }
+
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+func TestLogHTTPClientFallbackAndCustomClientTLSFloor(t *testing.T) {
+	t.Run("non-Transport DefaultTransport still enforces TLSMinVersion and noRedirects", func(t *testing.T) {
+		orig := http.DefaultTransport
+		http.DefaultTransport = stubRoundTripper{}
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		client := newLogHTTPClient(5*time.Second, tls.VersionTLS13)
+		tr := logStoreHTTPTransport(t, client)
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
+		}
+		if tr.MaxIdleConns != 32 || tr.MaxIdleConnsPerHost != 16 || tr.IdleConnTimeout != 90*time.Second {
+			t.Fatalf("transport pooling = %d/%d/%v, want 32/16/90s", tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout)
+		}
+		if client.CheckRedirect == nil || client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+			t.Fatal("expected noRedirects policy on fallback client")
+		}
+	})
+
+	t.Run("custom client with nil transport gets TLS floor without mutating caller", func(t *testing.T) {
+		caller := &http.Client{Timeout: 3 * time.Second}
+		store, err := NewClickHouseStore(ClickHouseConfig{
+			URL:           "https://clickhouse.example.com:8443",
+			HTTPClient:    caller,
+			TLSMinVersion: tls.VersionTLS13,
+		})
+		if err != nil {
+			t.Fatalf("NewClickHouseStore: %v", err)
+		}
+		if caller.Transport != nil || caller.CheckRedirect != nil {
+			t.Fatal("caller http.Client was mutated")
+		}
+		tr := logStoreHTTPTransport(t, store.client)
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
+		}
+		if store.client.CheckRedirect == nil || store.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+			t.Fatal("expected noRedirects policy on cloned custom client")
+		}
+	})
+
+	t.Run("custom client transport floors MinVersion while preserving RootCAs", func(t *testing.T) {
+		srv := newLogStoreTLS12OnlyServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		baseClient := srv.Client()
+		origTLS := baseClient.Transport.(*http.Transport).TLSClientConfig
+		origMin := origTLS.MinVersion
+		origRoots := origTLS.RootCAs
+
+		store, err := NewS3ParquetStore(t.TempDir(), S3Config{
+			ReconcileInterval: -1,
+			Endpoint:          srv.URL,
+			Region:            "us-east-1",
+			Bucket:            "logs",
+			AccessKey:         "access",
+			SecretKey:         "secretkey1234567",
+			HTTPClient:        baseClient,
+			TLSMinVersion:     tls.VersionTLS13,
+		})
+		if err != nil {
+			t.Fatalf("NewS3ParquetStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		if origTLS.MinVersion != origMin {
+			t.Fatalf("caller TLSClientConfig.MinVersion mutated to %#x", origTLS.MinVersion)
+		}
+		tr := logStoreHTTPTransport(t, store.client)
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
+		}
+		if tr.TLSClientConfig.RootCAs != origRoots {
+			t.Fatal("custom RootCAs were dropped when flooring TLSMinVersion")
+		}
+		if err := store.upload(context.Background(), "logs/key", []byte("data"), "hash"); err == nil {
+			t.Fatal("expected TLS 1.2-only S3 server to be rejected with custom client + TLS 1.3 floor")
+		} else if !strings.Contains(err.Error(), "protocol version") {
+			t.Fatalf("upload error = %v, want TLS protocol version rejection", err)
+		}
+	})
+}
