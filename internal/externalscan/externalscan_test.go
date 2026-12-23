@@ -1527,3 +1527,218 @@ func TestCycloneDXMetadataComponentEvaluation(t *testing.T) {
 		}
 	})
 }
+
+func TestSARIFTagsScalarBoundaryAndPrecedence(t *testing.T) {
+	props := func(raw json.RawMessage) map[string]json.RawMessage {
+		return map[string]json.RawMessage{"tags": raw}
+	}
+
+	info := decodeSarifTags(props(json.RawMessage(`"  critical  "`)))
+	if info.Severity != models.SeverityCritical || info.UnknownSeverity {
+		t.Fatalf("scalar severity tags = %+v", info)
+	}
+	info = decodeSarifTags(props(json.RawMessage(`"CVE-2026-7788"`)))
+	if info.CVE != "CVE-2026-7788" {
+		t.Fatalf("scalar CVE tags = %+v", info)
+	}
+	info = decodeSarifTags(props(json.RawMessage(`["low", "critical", "CVE-2026-0002", "CVE-2026-0001"]`)))
+	if info.Severity != models.SeverityLow || info.CVE != "CVE-2026-0002" {
+		t.Fatalf("first-match precedence tags = %+v", info)
+	}
+	info = decodeSarifTags(props(json.RawMessage(`"low/critical"`)))
+	if info.Severity != models.SeverityLow {
+		t.Fatalf("per-token first-match precedence tags = %+v", info)
+	}
+	for _, raw := range []json.RawMessage{
+		json.RawMessage(`123`),
+		json.RawMessage(`{"x":"critical"}`),
+		json.RawMessage(`true`),
+		json.RawMessage(`null`),
+		json.RawMessage(`""`),
+	} {
+		if got := decodeSarifTags(props(raw)); got != (sarifTagInfo{}) {
+			t.Fatalf("invalid tags %s decoded to %+v", raw, got)
+		}
+	}
+
+	at64 := make([]string, 64)
+	for i := range at64 {
+		at64[i] = "security"
+	}
+	at64[62] = "CVE-2026-0064"
+	at64[63] = "critical"
+	info = decodeSarifTags(props(json.RawMessage(mustJSON(t, at64))))
+	if info.Severity != models.SeverityCritical || info.CVE != "CVE-2026-0064" {
+		t.Fatalf("64-tag boundary info = %+v", info)
+	}
+
+	at65 := make([]string, 65)
+	for i := range at65 {
+		at65[i] = "security"
+	}
+	at65[63] = "CVE-2026-0063"
+	at65[64] = "critical CVE-2026-0064"
+	info = decodeSarifTags(props(json.RawMessage(mustJSON(t, at65))))
+	if info.Severity != "" || info.CVE != "CVE-2026-0063" {
+		t.Fatalf("65-tag truncation info = %+v", info)
+	}
+
+	raw := sarifReportJSON([]map[string]any{{
+		"ruleId": "rule-no-cve", "ruleIndex": 0, "level": "warning",
+		"message":    map[string]any{"text": "scalar tag"},
+		"properties": map[string]any{"tags": "CVE-2026-7788:critical"},
+	}}, []map[string]any{{"id": "rule-no-cve"}})
+	resp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatTrivySARIF,
+		Policy: Policy{FailOn: models.SeverityHigh},
+		Report: raw,
+	}, EvaluateOptions{})
+	if err != nil {
+		t.Fatalf("Evaluate scalar tags: %v", err)
+	}
+	if !resp.Complete || len(resp.Violations) != 1 {
+		t.Fatalf("scalar tags resp=%+v", resp)
+	}
+	v := resp.Violations[0]
+	if v.ID != "CVE-2026-7788" || v.Severity != models.SeverityCritical {
+		t.Fatalf("scalar tags violation=%+v", v)
+	}
+}
+
+func TestLiveCorrelationPreservesOriginalFindingIndexes(t *testing.T) {
+	snap := &models.Snapshot{Facts: models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.7", Arch: "x86_64", Ecosystem: "Red Hat"},
+			{Name: "curl", Version: "7.0.0", Arch: "x86_64", Ecosystem: "Red Hat"},
+		},
+	}}
+	live := []LiveHostInput{{Host: models.Host{ID: "h1", Hostname: "prod-1"}, Snapshot: snap}}
+	raw := sarifReportJSON([]map[string]any{
+		{"ruleId": "CVE-2026-0100", "level": "note", "message": map[string]any{"text": "x"}, "properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"}},
+		{"ruleId": "CVE-2026-0101", "level": "error", "message": map[string]any{"text": "x"}},
+		{"ruleId": "CVE-2026-0102", "level": "error", "message": map[string]any{"text": "x"}, "properties": map[string]any{"purl": "pkg:rpm/redhat/curl@7.0.0?arch=x86_64"}},
+	}, []map[string]any{
+		{"id": "CVE-2026-0100", "properties": map[string]any{"security-severity": "2.0"}},
+		{"id": "CVE-2026-0101", "properties": map[string]any{"security-severity": "9.8"}},
+		{"id": "CVE-2026-0102", "properties": map[string]any{"security-severity": "9.8"}},
+	})
+	resp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format:        FormatTrivySARIF,
+		Policy:        Policy{FailOn: models.SeverityHigh},
+		CorrelateLive: true,
+		Report:        raw,
+	}, EvaluateOptions{Live: live})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(resp.Violations) != 2 {
+		t.Fatalf("violations=%+v", resp.Violations)
+	}
+	if resp.Violations[0].ID != "CVE-2026-0101" || resp.Violations[0].LiveMatched {
+		t.Fatalf("first violation=%+v", resp.Violations[0])
+	}
+	if resp.Violations[1].ID != "CVE-2026-0102" || !resp.Violations[1].LiveMatched {
+		t.Fatalf("second violation=%+v", resp.Violations[1])
+	}
+	for _, m := range resp.Matches {
+		if m.PackageName != "curl" {
+			t.Fatalf("filtered finding matched live host: %+v", m)
+		}
+	}
+	if resp.Overlay == nil {
+		t.Fatal("missing overlay")
+	}
+	hasVuln2 := false
+	for _, n := range resp.Overlay.Nodes {
+		if strings.HasPrefix(n.ID, "ext:vuln:2:") {
+			hasVuln2 = true
+		}
+		if strings.HasPrefix(n.ID, "ext:vuln:0:") || strings.HasPrefix(n.ID, "ext:vuln:1:") {
+			t.Fatalf("unexpected overlay node id after filtering: %s", n.ID)
+		}
+	}
+	if !hasVuln2 {
+		t.Fatalf("missing original-index overlay node: %+v", resp.Overlay.Nodes)
+	}
+}
+
+func TestLiveOverlaySaturation(t *testing.T) {
+	t.Run("nodes capped at 128", func(t *testing.T) {
+		const hostCount = maxOverlayNodes + 2
+		live := make([]LiveHostInput, 0, hostCount)
+		for i := 0; i < hostCount; i++ {
+			live = append(live, LiveHostInput{
+				Host: models.Host{ID: fmt.Sprintf("h%d", i), Hostname: fmt.Sprintf("host-%d", i)},
+				Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{
+					Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.7", Arch: "x86_64", Ecosystem: "Red Hat"}},
+				}},
+			})
+		}
+		raw := sarifReportJSON([]map[string]any{{
+			"ruleId": "CVE-2026-0200", "level": "error", "message": map[string]any{"text": "x"},
+			"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+		}}, []map[string]any{{"id": "CVE-2026-0200", "properties": map[string]any{"security-severity": "9.8"}}})
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatTrivySARIF, CorrelateLive: true, Report: raw,
+		}, EvaluateOptions{Live: live})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if len(resp.Matches) != hostCount {
+			t.Fatalf("matches=%d want %d", len(resp.Matches), hostCount)
+		}
+		if resp.Overlay == nil {
+			t.Fatalf("overlay = nil, want non-nil")
+		}
+		if len(resp.Overlay.Nodes) != maxOverlayNodes {
+			t.Fatalf("overlay nodes=%d want %d", len(resp.Overlay.Nodes), maxOverlayNodes)
+		}
+		if len(resp.Overlay.Edges) != maxOverlayNodes-1 {
+			t.Fatalf("overlay edges=%d want %d", len(resp.Overlay.Edges), maxOverlayNodes-1)
+		}
+	})
+
+	t.Run("edges capped at 256", func(t *testing.T) {
+		const hostCount = maxOverlayNodes - 3
+		pkgs := []models.PackageInfo{
+			{Name: "p0", Version: "1.0.0", Arch: "x86_64", Ecosystem: "Red Hat"},
+			{Name: "p1", Version: "1.0.0", Arch: "x86_64", Ecosystem: "Red Hat"},
+			{Name: "p2", Version: "1.0.0", Arch: "x86_64", Ecosystem: "Red Hat"},
+		}
+		live := make([]LiveHostInput, 0, hostCount)
+		for i := 0; i < hostCount; i++ {
+			live = append(live, LiveHostInput{
+				Host:     models.Host{ID: fmt.Sprintf("h%d", i), Hostname: fmt.Sprintf("host-%d", i)},
+				Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{Packages: pkgs}},
+			})
+		}
+		results := make([]map[string]any, 0, 3)
+		rules := make([]map[string]any, 0, 3)
+		for i := 0; i < 3; i++ {
+			id := fmt.Sprintf("CVE-2026-030%d", i)
+			results = append(results, map[string]any{
+				"ruleId": id, "level": "error", "message": map[string]any{"text": "x"},
+				"properties": map[string]any{"purl": fmt.Sprintf("pkg:rpm/redhat/p%d@1.0.0?arch=x86_64", i)},
+			})
+			rules = append(rules, map[string]any{"id": id, "properties": map[string]any{"security-severity": "9.8"}})
+		}
+		resp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatTrivySARIF, CorrelateLive: true, Report: sarifReportJSON(results, rules),
+		}, EvaluateOptions{Live: live})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if len(resp.Matches) != 3*hostCount {
+			t.Fatalf("matches=%d want %d", len(resp.Matches), 3*hostCount)
+		}
+		if resp.Overlay == nil {
+			t.Fatal("missing overlay")
+		}
+		if len(resp.Overlay.Nodes) != maxOverlayNodes {
+			t.Fatalf("overlay nodes=%d want %d", len(resp.Overlay.Nodes), maxOverlayNodes)
+		}
+		if len(resp.Overlay.Edges) != maxOverlayEdges {
+			t.Fatalf("overlay edges=%d want %d", len(resp.Overlay.Edges), maxOverlayEdges)
+		}
+	})
+}

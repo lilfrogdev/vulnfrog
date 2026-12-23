@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -178,14 +179,6 @@ func (b *cbomBuilder) addComponent(comp CBOMComponent) string {
 		return comp.BOMRef
 	}
 	cp := comp
-	if cp.Properties != nil {
-		sort.Slice(cp.Properties, func(i, j int) bool {
-			if cp.Properties[i].Name != cp.Properties[j].Name {
-				return cp.Properties[i].Name < cp.Properties[j].Name
-			}
-			return cp.Properties[i].Value < cp.Properties[j].Value
-		})
-	}
 	b.components[cp.BOMRef] = &cp
 	return cp.BOMRef
 }
@@ -715,39 +708,89 @@ func verifiedLoadedOwnership(lib models.LoadedLibrary) bool {
 	return ok
 }
 
-func resolveInstalledOwnership(installed []models.PackageInfo, pkgName, version, arch string) (string, string, bool) {
-	type ownership struct {
-		manager   string
-		ecosystem string
+type cbomOwnershipKey struct {
+	name    string
+	version string
+	arch    string
+}
+
+type cbomOwnershipEntry struct {
+	manager   string
+	ecosystem string
+	pairKey   string
+	ambiguous bool
+}
+
+func cbomFoldCaseKey(value string) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		minRune := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minRune {
+				minRune = f
+			}
+		}
+		b.WriteRune(minRune)
 	}
-	matches := make(map[string]ownership)
-	for _, pkg := range installed {
-		if !strings.EqualFold(strings.TrimSpace(pkg.Name), pkgName) ||
-			strings.TrimSpace(pkg.Version) != version ||
-			!strings.EqualFold(strings.TrimSpace(pkg.Arch), arch) {
+	return b.String()
+}
+
+func cbomOwnershipLookupKey(name, version, arch string) cbomOwnershipKey {
+	return cbomOwnershipKey{
+		name:    cbomFoldCaseKey(name),
+		version: version,
+		arch:    cbomFoldCaseKey(arch),
+	}
+}
+
+func cbomLoadedLibraryDisplay(pkgName, soname string) string {
+	if isCryptoLibraryName(pkgName) {
+		return pkgName
+	}
+	if isCryptoLibraryName(soname) {
+		return soname
+	}
+	return ""
+}
+
+func cbomNeedsOwnershipIndex(libs []models.LoadedLibrary) bool {
+	for _, lib := range libs {
+		if !verifiedLoadedOwnership(lib) {
 			continue
 		}
-		manager := strings.TrimSpace(pkg.Manager)
-		ecosystem := strings.TrimSpace(pkg.Ecosystem)
-		key := strings.ToLower(manager) + "\x00" + strings.ToLower(ecosystem)
-		if _, ok := matches[key]; !ok {
-			matches[key] = ownership{manager: manager, ecosystem: ecosystem}
+		pkgName := strings.TrimSpace(scrubCBOMText(lib.PackageName))
+		soname := strings.TrimSpace(scrubCBOMText(lib.SONAME))
+		if cbomLoadedLibraryDisplay(pkgName, soname) == "" {
+			continue
 		}
+		return true
 	}
-	if len(matches) != 1 {
-		return "", "", false
+	return false
+}
+
+func addOwnershipEntry(index map[cbomOwnershipKey]cbomOwnershipEntry, name, version, arch, manager, ecosystem string) {
+	key := cbomOwnershipLookupKey(name, version, arch)
+	pairKey := strings.ToLower(manager) + "\x00" + strings.ToLower(ecosystem)
+	entry, ok := index[key]
+	if !ok {
+		index[key] = cbomOwnershipEntry{manager: manager, ecosystem: ecosystem, pairKey: pairKey}
+		return
 	}
-	for _, match := range matches {
-		return match.manager, match.ecosystem, true
+	if !entry.ambiguous && entry.pairKey != pairKey {
+		entry.ambiguous = true
+		index[key] = entry
 	}
-	return "", "", false
 }
 
 func (b *cbomBuilder) addLibraries(host models.Host, hostProps cbomProps, snap *models.Snapshot) {
 	if snap == nil {
 		return
 	}
-	installed := make([]models.PackageInfo, 0, len(snap.Facts.Packages))
+	var ownershipIndex map[cbomOwnershipKey]cbomOwnershipEntry
+	if cbomNeedsOwnershipIndex(snap.Facts.LoadedLibraries) {
+		ownershipIndex = make(map[cbomOwnershipKey]cbomOwnershipEntry, len(snap.Facts.Packages))
+	}
 	for _, pkg := range snap.Facts.Packages {
 		name := strings.TrimSpace(scrubCBOMText(pkg.Name))
 		if name == "" {
@@ -757,9 +800,9 @@ func (b *cbomBuilder) addLibraries(host models.Host, hostProps cbomProps, snap *
 		arch := strings.TrimSpace(scrubCBOMText(pkg.Arch))
 		manager := strings.TrimSpace(scrubCBOMText(pkg.Manager))
 		ecosystem := strings.TrimSpace(scrubCBOMText(pkg.Ecosystem))
-		installed = append(installed, models.PackageInfo{
-			Name: name, Version: version, Arch: arch, Manager: manager, Ecosystem: ecosystem,
-		})
+		if ownershipIndex != nil {
+			addOwnershipEntry(ownershipIndex, name, version, arch, manager, ecosystem)
+		}
 		if !isCryptoLibraryName(name) {
 			continue
 		}
@@ -787,12 +830,7 @@ func (b *cbomBuilder) addLibraries(host models.Host, hostProps cbomProps, snap *
 		pkgName := strings.TrimSpace(scrubCBOMText(lib.PackageName))
 		soname := strings.TrimSpace(scrubCBOMText(lib.SONAME))
 		buildID := strings.TrimSpace(scrubCBOMText(lib.BuildID))
-		display := ""
-		if isCryptoLibraryName(pkgName) {
-			display = pkgName
-		} else if isCryptoLibraryName(soname) {
-			display = soname
-		}
+		display := cbomLoadedLibraryDisplay(pkgName, soname)
 		if display == "" {
 			continue
 		}
@@ -800,9 +838,9 @@ func (b *cbomBuilder) addLibraries(host models.Host, hostProps cbomProps, snap *
 		arch := strings.TrimSpace(scrubCBOMText(lib.Architecture))
 		evidence := "loaded_unverified"
 		manager, ecosystem := "", ""
-		if verifiedLoadedOwnership(lib) && version != "" && arch != "" {
-			if m, e, ok := resolveInstalledOwnership(installed, pkgName, version, arch); ok {
-				manager, ecosystem = m, e
+		if verifiedLoadedOwnership(lib) {
+			if entry, ok := ownershipIndex[cbomOwnershipLookupKey(pkgName, version, arch)]; ok && !entry.ambiguous {
+				manager, ecosystem = entry.manager, entry.ecosystem
 				evidence = "loaded"
 			}
 		}
@@ -919,22 +957,8 @@ func BuildCBOM(hosts []models.Host, snapshots map[string]*models.Snapshot, opts 
 		toolVersion = version.Version
 	}
 	filter := strings.TrimSpace(opts.HostFilter)
-	included := make([]models.Host, 0, len(hosts))
-	for _, host := range hosts {
-		if filter != "" && host.ID != filter && !strings.EqualFold(host.Hostname, filter) {
-			continue
-		}
-		included = append(included, host)
-	}
-	sort.Slice(included, func(i, j int) bool {
-		left, right := strings.ToLower(included[i].Hostname), strings.ToLower(included[j].Hostname)
-		if left != right {
-			return left < right
-		}
-		return included[i].ID < included[j].ID
-	})
-
-	posture := BuildCryptoPosture(included, snapshots, "")
+	included := selectSortedCryptoHosts(hosts, opts.HostFilter)
+	posture := buildCryptoPosture(included, snapshots, false)
 	hostSummaries := make(map[string]models.HostCryptoSummary, len(posture.Hosts))
 	for _, summary := range posture.Hosts {
 		hostSummaries[summary.HostID] = summary
@@ -1028,21 +1052,28 @@ func BuildCBOM(hosts []models.Host, snapshots map[string]*models.Snapshot, opts 
 		}
 	}
 	if serial == "" {
-		seedParts := []string{
+		h := sha256.New()
+		for _, part := range []string{
 			timestamp.Format(time.RFC3339Nano),
 			filter,
 			toolVersion,
+		} {
+			_, _ = h.Write([]byte(part))
+			_, _ = h.Write([]byte{0})
 		}
 		compJSON, err := json.Marshal(components)
 		if err != nil {
 			return nil, err
 		}
+		_, _ = h.Write(compJSON)
+		_, _ = h.Write([]byte{0})
 		depJSON, err := json.Marshal(dependencies)
 		if err != nil {
 			return nil, err
 		}
-		seedParts = append(seedParts, string(compJSON), string(depJSON))
-		serial = "urn:uuid:" + deterministicUUID(strings.Join(seedParts, "\x00"))
+		_, _ = h.Write(depJSON)
+		var digest [sha256.Size]byte
+		serial = "urn:uuid:" + deterministicUUIDFromDigest(h.Sum(digest[:0]))
 	}
 
 	doc := &CBOMDocument{

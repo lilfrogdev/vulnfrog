@@ -35,6 +35,7 @@ const (
 	loadedLibsMaxProgramHeaders      = 1024
 	loadedLibsMaxDpkgListFileBytes   = 2 << 20
 	loadedLibsMaxDpkgOwnerTotalBytes = 16 << 20
+	loadedLibsELFHeaderBatch         = 64
 )
 
 type loadedLibsTruncatedError struct {
@@ -103,8 +104,80 @@ func collectLoadedLibrariesWithOptions(ctx context.Context, procRoot string, sel
 	return res.Loaded, res.LoadedErr
 }
 
+type loadedLibEntry struct {
+	entry       models.LoadedLibrary
+	encodedSize int
+}
+
+type loadedReasonSet struct {
+	reasons []string
+}
+
+func (r *loadedReasonSet) add(reason string) {
+	for _, existing := range r.reasons {
+		if existing == reason {
+			return
+		}
+	}
+	r.reasons = append(r.reasons, reason)
+}
+
+func (r *loadedReasonSet) text() string {
+	return strings.Join(r.reasons, "; ")
+}
+
+type loadedLibProcessScan struct {
+	pid              int
+	comm             string
+	startBefore      uint64
+	namespaceID      string
+	hostAttributable bool
+	mappings         []loadedLibMapping
+	deletedPaths     []string
+}
+
+type loadedLibMapScan struct {
+	mappings      []loadedLibMapping
+	deletedPaths  []string
+	hasMappings   bool
+	hasLibMapping bool
+	truncated     bool
+	err           error
+}
+
+type loadedLibsCollector struct {
+	ctx                       context.Context
+	procRoot                  string
+	opts                      loadedLibsCollectOptions
+	wantStale                 bool
+	knownComm                 map[int]string
+	dpkgOwners                map[string]string
+	pkgIndex                  loadedPackageIndex
+	hostNamespaceID           string
+	selfRootDev               string
+	selfRootIno               uint64
+	selfRootOK                bool
+	cache                     map[loadedLibObjectKey]loadedLibIdentity
+	inspectedObjects          int
+	partialReasons            loadedReasonSet
+	stalePartialReasons       loadedReasonSet
+	ownershipIncomplete       bool
+	ownershipMismatchReported bool
+	readableMaps              int
+	permErrors                int
+	scanErrors                int
+	loadedCapped              bool
+	loadedCount               int
+	loadedSerializedBytes     int
+	out                       []models.LoadedLibrary
+	rawStale                  []models.StaleLibraryProcess
+	rawStaleLimit             int
+	rawStaleCapped            bool
+	staleMapsTruncated        bool
+	stalePerProcCapped        bool
+}
+
 func collectProcessLibrariesFromProc(ctx context.Context, procRoot string, selfPID int, procs []models.ProcessInfo, services []models.ServiceInfo, ports []models.ListeningSocket, packages []models.PackageInfo, opts loadedLibsCollectOptions, wantStale bool) ProcessLibrariesResult {
-	var result ProcessLibrariesResult
 	if opts.maxObjects <= 0 {
 		opts.maxObjects = loadedLibsMaxELFObjects
 	}
@@ -116,22 +189,13 @@ func collectProcessLibrariesFromProc(ctx context.Context, procRoot string, selfP
 	}
 	procRootAbs, err := filepath.Abs(procRoot)
 	if err != nil {
-		result.LoadedErr = err
-		if wantStale {
-			result.StaleErr = err
-		}
-		return result
+		return loadedLibsErrorResult(err, wantStale)
 	}
 	procRoot = procRootAbs
 
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		unavailable := statusError(models.CollectorStatusUnavailable, err)
-		result.LoadedErr = unavailable
-		if wantStale {
-			result.StaleErr = unavailable
-		}
-		return result
+		return loadedLibsErrorResult(statusError(models.CollectorStatusUnavailable, err), wantStale)
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -149,314 +213,355 @@ func collectProcessLibrariesFromProc(ctx context.Context, procRoot string, selfP
 	pkgIndex := newLoadedPackageIndex(packages)
 	hostNamespaceID := readProcMntNamespace(procRoot, selfPID)
 	selfRootDev, selfRootIno, selfRootOK := procRootIdentity(procRoot, selfPID)
-
 	scanPIDs, pidCapped := staleLibsScanPIDs(names, selfPID, procs, ports)
-	cache := map[loadedLibObjectKey]loadedLibIdentity{}
-	inspectedObjects := 0
-	var out []models.LoadedLibrary
-	var partialReasons []string
-	var stalePartialReasons []string
-	ownershipIncomplete := !dpkgLoaded || dpkgTruncated
-	ownershipMismatchReported := false
+
+	collector := loadedLibsCollector{
+		ctx:                   ctx,
+		procRoot:              procRoot,
+		opts:                  opts,
+		wantStale:             wantStale,
+		knownComm:             knownComm,
+		dpkgOwners:            dpkgOwners,
+		pkgIndex:              pkgIndex,
+		hostNamespaceID:       hostNamespaceID,
+		selfRootDev:           selfRootDev,
+		selfRootIno:           selfRootIno,
+		selfRootOK:            selfRootOK,
+		cache:                 map[loadedLibObjectKey]loadedLibIdentity{},
+		ownershipIncomplete:   !dpkgLoaded || dpkgTruncated,
+		loadedSerializedBytes: 2,
+		rawStaleLimit:         staleLibsMaxProcesses * 2,
+	}
 	if pidCapped {
-		partialReasons = append(partialReasons, "process scan capped")
+		collector.partialReasons.add("process scan capped")
 		if wantStale {
-			stalePartialReasons = append(stalePartialReasons, "process scan capped")
+			collector.stalePartialReasons.add("process scan capped")
 		}
 	}
 	if dpkgTruncated {
-		partialReasons = append(partialReasons, "dpkg ownership scan truncated")
+		collector.partialReasons.add("dpkg ownership scan truncated")
 	}
 	if !dpkgLoaded {
-		partialReasons = append(partialReasons, "dpkg ownership unavailable")
+		collector.partialReasons.add("dpkg ownership unavailable")
 	}
-
-	attemptedMaps := 0
-	readableMaps := 0
-	permErrors := 0
-	scanErrors := 0
-	loadedCapped := false
-	loadedCount := 0
-	loadedSerializedBytes := 2
-	rawStaleLimit := staleLibsMaxProcesses * 2
-	var rawStale []models.StaleLibraryProcess
-	rawStaleCapped := false
-	staleMapsTruncated := false
-	stalePerProcCapped := false
 
 	for _, pid := range scanPIDs {
 		if err := ctx.Err(); err != nil {
-			result.LoadedErr = err
-			if wantStale {
-				result.StaleErr = err
-			}
-			return result
+			return loadedLibsErrorResult(err, wantStale)
 		}
-		dir := strconv.Itoa(pid)
-		comm := knownComm[pid]
-		if comm == "" {
-			data, readErr := os.ReadFile(filepath.Join(procRoot, dir, "comm"))
-			if readErr != nil {
-				if !errors.Is(readErr, fs.ErrNotExist) {
-					scanErrors++
-				}
-				continue
-			}
-			comm = strings.TrimSpace(string(data))
-		}
-		if isStaleLibsAgent(comm) {
+		scan, ok := collector.scanProcess(pid)
+		if !ok {
 			continue
 		}
-
-		startBefore, statErr := readProcStartTime(procRoot, pid)
-		if statErr != nil {
-			if !errors.Is(statErr, fs.ErrNotExist) {
-				scanErrors++
-			}
-			continue
+		baseLoadedCount, baseLoadedBytes := collector.loadedCount, collector.loadedSerializedBytes
+		pidEntries, accErr := collector.accumulateProcess(&scan)
+		if accErr != nil {
+			return loadedLibsErrorResult(accErr, wantStale)
 		}
-
-		mapsFile, openErr := os.Open(filepath.Join(procRoot, dir, "maps"))
-		if openErr != nil {
-			if errors.Is(openErr, fs.ErrPermission) {
-				permErrors++
-			}
-			if !errors.Is(openErr, fs.ErrNotExist) {
-				attemptedMaps++
-				if !errors.Is(openErr, fs.ErrPermission) {
-					scanErrors++
-				}
-			}
-			continue
-		}
-		attemptedMaps++
-		mappings, hasMappings, mapsTruncated, scanErr := parseLoadedLibMappings(mapsFile)
-		_ = mapsFile.Close()
-		if scanErr != nil {
-			scanErrors++
-		} else if hasMappings {
-			readableMaps++
-		}
-		if mapsTruncated {
-			partialReasons = append(partialReasons, "/proc maps truncated")
-			if wantStale {
-				staleMapsTruncated = true
-			}
-		}
-
-		baseLoadedCount, baseLoadedBytes := loadedCount, loadedSerializedBytes
-		namespaceID := readProcMntNamespace(procRoot, pid)
-		sameNamespace := hostNamespaceID != "" && namespaceID != "" && namespaceID == hostNamespaceID
-		sameRoot := false
-		if selfRootOK {
-			pidDev, pidIno, ok := procRootIdentity(procRoot, pid)
-			sameRoot = ok && pidDev == selfRootDev && pidIno == selfRootIno
-		}
-		hostAttributable := sameNamespace && sameRoot
-		if len(mappings) > 0 && !hostAttributable {
-			ownershipIncomplete = true
-			if !ownershipMismatchReported {
-				ownershipMismatchReported = true
-				partialReasons = append(partialReasons, "loaded library ownership namespace/root mismatch")
-			}
-		}
-		pidEntries := map[loadedLibObjectKey]models.LoadedLibrary{}
-		pidSizes := map[loadedLibObjectKey]int{}
-		if !loadedCapped {
-			acceptEntry := func(key loadedLibObjectKey, entry models.LoadedLibrary) bool {
-				raw, marshalErr := json.Marshal(entry)
-				if marshalErr != nil {
-					partialReasons = append(partialReasons, "loaded library evidence truncated")
-					loadedCapped = true
-					return false
-				}
-				size := len(raw)
-				if existing, exists := pidEntries[key]; exists {
-					if existing.Deleted && entry.Deleted {
-						return true
-					}
-					oldSize := pidSizes[key]
-					delta := size - oldSize
-					if delta > 0 && loadedSerializedBytes+delta > opts.maxSerializedBytes {
-						partialReasons = append(partialReasons, "loaded library evidence truncated")
-						loadedCapped = true
-						return false
-					}
-					loadedSerializedBytes += delta
-					pidEntries[key] = entry
-					pidSizes[key] = size
-					return true
-				}
-				added := size
-				if loadedCount > 0 {
-					added++
-				}
-				if loadedCount+1 > opts.maxEntries || loadedSerializedBytes+added > opts.maxSerializedBytes {
-					partialReasons = append(partialReasons, "loaded library evidence truncated")
-					loadedCapped = true
-					return false
-				}
-				loadedCount++
-				loadedSerializedBytes += added
-				pidEntries[key] = entry
-				pidSizes[key] = size
-				return true
-			}
-			for _, mapping := range mappings {
-				if err := ctx.Err(); err != nil {
-					result.LoadedErr = err
-					if wantStale {
-						result.StaleErr = err
-					}
-					return result
-				}
-				key := loadedLibObjectKey{device: mapping.device, inode: mapping.inode}
-				if existing, ok := pidEntries[key]; ok && !existing.Deleted && mapping.deleted {
-					continue
-				}
-				if mapping.deleted {
-					ownershipIncomplete = true
-					if !acceptEntry(key, models.LoadedLibrary{
-						PID:          pid,
-						ProcessStart: startBefore,
-						Device:       mapping.device,
-						Inode:        mapping.inode,
-						NamespaceID:  namespaceID,
-						Deleted:      true,
-						Provenance:   "proc_maps_deleted",
-					}) {
-						break
-					}
-					continue
-				}
-
-				identity, cached := cache[key]
-				if !cached {
-					if inspectedObjects >= opts.maxObjects {
-						partialReasons = append(partialReasons, "ELF object inspection capped")
-						continue
-					}
-					inspectedObjects++
-					if opts.onInspectELFObject != nil {
-						opts.onInspectELFObject(mapping.device, mapping.inode)
-					}
-					identity = inspectLoadedLibrary(procRoot, pid, mapping, opts)
-					cache[key] = identity
-				} else if identity.err == nil {
-					if err := verifyLoadedLibraryFile(procRoot, pid, mapping, opts); err != nil {
-						partialReasons = append(partialReasons, "loaded library identity check failed")
-						continue
-					}
-				}
-				if identity.err != nil {
-					partialReasons = append(partialReasons, "loaded library identity check failed")
-					continue
-				}
-
-				entry := models.LoadedLibrary{
-					PID:          pid,
-					ProcessStart: startBefore,
-					Device:       mapping.device,
-					Inode:        mapping.inode,
-					BuildID:      identity.buildID,
-					SONAME:       identity.soname,
-					NamespaceID:  namespaceID,
-					Provenance:   "elf_soname_only",
-				}
-				if identity.buildID != "" {
-					entry.Provenance = "elf_build_id"
-					if hostAttributable && identity.arch != "" {
-						cleanPath := path.Clean(mapping.path)
-						if owner := dpkgOwners[cleanPath]; owner != "" {
-							if pkg, ok := pkgIndex.lookup(owner, identity.arch); ok {
-								entry.Provenance = "elf_build_id+dpkg_owner"
-								entry.PackageName = sanitizeLoadedText(pkg.Name, loadedLibsMaxTextRunes)
-								entry.Version = sanitizeLoadedText(pkg.Version, loadedLibsMaxTextRunes)
-								entry.Architecture = sanitizeLoadedText(pkg.Arch, loadedLibsMaxTextRunes)
-							}
-						}
-					}
-				}
-				if entry.Provenance != "elf_build_id+dpkg_owner" {
-					ownershipIncomplete = true
-				}
-				if !acceptEntry(key, entry) {
-					break
-				}
-			}
-		}
-
 		if opts.onAfterMaps != nil {
 			opts.onAfterMaps(pid)
 		}
 		startAfter, statErr := readProcStartTime(procRoot, pid)
-		if statErr != nil || startAfter != startBefore {
-			partialReasons = append(partialReasons, "process start changed during scan")
-			loadedCount, loadedSerializedBytes = baseLoadedCount, baseLoadedBytes
+		if statErr != nil || startAfter != scan.startBefore {
+			collector.partialReasons.add("process start changed during scan")
+			collector.loadedCount, collector.loadedSerializedBytes = baseLoadedCount, baseLoadedBytes
 			continue
 		}
-		for _, entry := range pidEntries {
-			out = append(out, entry)
+		for _, item := range pidEntries {
+			collector.out = append(collector.out, item.entry)
+		}
+		collector.appendStaleProcess(scan)
+	}
+	return collector.finalize(procs, services, ports)
+}
+
+func loadedLibsErrorResult(err error, wantStale bool) ProcessLibrariesResult {
+	result := ProcessLibrariesResult{LoadedErr: err}
+	if wantStale {
+		result.StaleErr = err
+	}
+	return result
+}
+
+func (c *loadedLibsCollector) scanProcess(pid int) (loadedLibProcessScan, bool) {
+	dir := strconv.Itoa(pid)
+	comm := c.knownComm[pid]
+	if comm == "" {
+		data, readErr := os.ReadFile(filepath.Join(c.procRoot, dir, "comm"))
+		if readErr != nil {
+			if !errors.Is(readErr, fs.ErrNotExist) {
+				c.scanErrors++
+			}
+			return loadedLibProcessScan{}, false
+		}
+		comm = strings.TrimSpace(string(data))
+	}
+	if isStaleLibsAgent(comm) {
+		return loadedLibProcessScan{}, false
+	}
+
+	startBefore, statErr := readProcStartTime(c.procRoot, pid)
+	if statErr != nil {
+		if !errors.Is(statErr, fs.ErrNotExist) {
+			c.scanErrors++
+		}
+		return loadedLibProcessScan{}, false
+	}
+
+	mapsFile, openErr := os.Open(filepath.Join(c.procRoot, dir, "maps"))
+	if openErr != nil {
+		if errors.Is(openErr, fs.ErrPermission) {
+			c.permErrors++
+		}
+		if !errors.Is(openErr, fs.ErrNotExist) {
+			if !errors.Is(openErr, fs.ErrPermission) {
+				c.scanErrors++
+			}
+		}
+		return loadedLibProcessScan{}, false
+	}
+	scan := scanLoadedLibMappings(mapsFile, !c.loadedCapped, c.wantStale)
+	_ = mapsFile.Close()
+	if scan.err != nil {
+		c.scanErrors++
+	} else if scan.hasMappings {
+		c.readableMaps++
+	}
+	if scan.truncated {
+		c.partialReasons.add("/proc maps truncated")
+		if c.wantStale {
+			c.staleMapsTruncated = true
+		}
+	}
+
+	namespaceID := readProcMntNamespace(c.procRoot, pid)
+	sameNamespace := c.hostNamespaceID != "" && namespaceID != "" && namespaceID == c.hostNamespaceID
+	sameRoot := false
+	if c.selfRootOK {
+		pidDev, pidIno, ok := procRootIdentity(c.procRoot, pid)
+		sameRoot = ok && pidDev == c.selfRootDev && pidIno == c.selfRootIno
+	}
+	hostAttributable := sameNamespace && sameRoot
+	if scan.hasLibMapping && !hostAttributable {
+		c.ownershipIncomplete = true
+		if !c.ownershipMismatchReported {
+			c.ownershipMismatchReported = true
+			c.partialReasons.add("loaded library ownership namespace/root mismatch")
+		}
+	}
+	return loadedLibProcessScan{
+		pid:              pid,
+		comm:             comm,
+		startBefore:      startBefore,
+		namespaceID:      namespaceID,
+		hostAttributable: hostAttributable,
+		mappings:         scan.mappings,
+		deletedPaths:     scan.deletedPaths,
+	}, true
+}
+
+func (c *loadedLibsCollector) accumulateProcess(scan *loadedLibProcessScan) (map[loadedLibObjectKey]loadedLibEntry, error) {
+	if c.loadedCapped {
+		scan.mappings = nil
+		return nil, nil
+	}
+	pidEntries := map[loadedLibObjectKey]loadedLibEntry{}
+	pid := scan.pid
+	startBefore := scan.startBefore
+	namespaceID := scan.namespaceID
+	for _, mapping := range scan.mappings {
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := loadedLibObjectKey{device: mapping.device, inode: mapping.inode}
+		if existing, ok := pidEntries[key]; ok && !existing.entry.Deleted && mapping.deleted {
+			continue
+		}
+		if mapping.deleted {
+			c.ownershipIncomplete = true
+			if !c.acceptEntry(pidEntries, key, models.LoadedLibrary{
+				PID:          pid,
+				ProcessStart: startBefore,
+				Device:       mapping.device,
+				Inode:        mapping.inode,
+				NamespaceID:  namespaceID,
+				Deleted:      true,
+				Provenance:   "proc_maps_deleted",
+			}) {
+				break
+			}
+			continue
 		}
 
-		if wantStale && len(mappings) > 0 {
-			libs := deletedLibPathsFromMappings(mappings)
-			if len(libs) > staleLibsMaxLibsPerProc {
-				libs = libs[:staleLibsMaxLibsPerProc]
-				stalePerProcCapped = true
+		identity, cached := c.cache[key]
+		if !cached {
+			if c.inspectedObjects >= c.opts.maxObjects {
+				c.partialReasons.add("ELF object inspection capped")
+				continue
 			}
-			if len(libs) > 0 {
-				if len(rawStale) >= rawStaleLimit {
-					rawStaleCapped = true
-				} else {
-					rawStale = append(rawStale, models.StaleLibraryProcess{
-						PID:         pid,
-						Comm:        comm,
-						DeletedLibs: libs,
-					})
+			c.inspectedObjects++
+			if c.opts.onInspectELFObject != nil {
+				c.opts.onInspectELFObject(mapping.device, mapping.inode)
+			}
+			identity = inspectLoadedLibrary(c.procRoot, pid, mapping, c.opts)
+			c.cache[key] = identity
+		} else if identity.err == nil {
+			if err := verifyLoadedLibraryFile(c.procRoot, pid, mapping, c.opts); err != nil {
+				c.partialReasons.add("loaded library identity check failed")
+				continue
+			}
+		}
+		if identity.err != nil {
+			c.partialReasons.add("loaded library identity check failed")
+			continue
+		}
+
+		entry := models.LoadedLibrary{
+			PID:          pid,
+			ProcessStart: startBefore,
+			Device:       mapping.device,
+			Inode:        mapping.inode,
+			BuildID:      identity.buildID,
+			SONAME:       identity.soname,
+			NamespaceID:  namespaceID,
+			Provenance:   "elf_soname_only",
+		}
+		if identity.buildID != "" {
+			entry.Provenance = "elf_build_id"
+			if scan.hostAttributable && identity.arch != "" {
+				cleanPath := path.Clean(mapping.path)
+				if owner := c.dpkgOwners[cleanPath]; owner != "" {
+					if pkg, ok := c.pkgIndex.lookup(owner, identity.arch); ok {
+						entry.Provenance = "elf_build_id+dpkg_owner"
+						entry.PackageName = sanitizeLoadedText(pkg.Name, loadedLibsMaxTextRunes)
+						entry.Version = sanitizeLoadedText(pkg.Version, loadedLibsMaxTextRunes)
+						entry.Architecture = sanitizeLoadedText(pkg.Arch, loadedLibsMaxTextRunes)
+					}
 				}
 			}
 		}
+		if entry.Provenance != "elf_build_id+dpkg_owner" {
+			c.ownershipIncomplete = true
+		}
+		if !c.acceptEntry(pidEntries, key, entry) {
+			break
+		}
 	}
+	if c.loadedCapped {
+		scan.mappings = nil
+	}
+	return pidEntries, nil
+}
 
-	cappedFinal := false
-	out, cappedFinal = finalizeLoadedLibraries(out, opts.maxEntries, opts.maxSerializedBytes)
-	if cappedFinal {
-		partialReasons = append(partialReasons, "loaded library evidence truncated")
+func (c *loadedLibsCollector) acceptEntry(pidEntries map[loadedLibObjectKey]loadedLibEntry, key loadedLibObjectKey, entry models.LoadedLibrary) bool {
+	if existing, exists := pidEntries[key]; exists {
+		if existing.entry.Deleted && entry.Deleted {
+			return true
+		}
+		if existing.entry == entry {
+			return true
+		}
 	}
-	if wantStale {
-		correlated, resultCapped := correlateStaleLibraries(rawStale, procs, services, ports)
+	raw, marshalErr := json.Marshal(entry)
+	if marshalErr != nil {
+		c.partialReasons.add("loaded library evidence truncated")
+		c.loadedCapped = true
+		return false
+	}
+	size := len(raw)
+	if existing, exists := pidEntries[key]; exists {
+		oldSize := existing.encodedSize
+		delta := size - oldSize
+		if delta > 0 && c.loadedSerializedBytes+delta > c.opts.maxSerializedBytes {
+			c.partialReasons.add("loaded library evidence truncated")
+			c.loadedCapped = true
+			return false
+		}
+		c.loadedSerializedBytes += delta
+		existing.entry = entry
+		existing.encodedSize = size
+		pidEntries[key] = existing
+		return true
+	}
+	added := size
+	if c.loadedCount > 0 {
+		added++
+	}
+	if c.loadedCount+1 > c.opts.maxEntries || c.loadedSerializedBytes+added > c.opts.maxSerializedBytes {
+		c.partialReasons.add("loaded library evidence truncated")
+		c.loadedCapped = true
+		return false
+	}
+	c.loadedCount++
+	c.loadedSerializedBytes += added
+	pidEntries[key] = loadedLibEntry{entry: entry, encodedSize: size}
+	return true
+}
+
+func (c *loadedLibsCollector) appendStaleProcess(scan loadedLibProcessScan) {
+	if !c.wantStale || len(scan.deletedPaths) == 0 {
+		return
+	}
+	libs := normalizeDeletedLibPaths(scan.deletedPaths)
+	if len(libs) > staleLibsMaxLibsPerProc {
+		libs = libs[:staleLibsMaxLibsPerProc]
+		c.stalePerProcCapped = true
+	}
+	if len(libs) == 0 {
+		return
+	}
+	if len(c.rawStale) >= c.rawStaleLimit {
+		c.rawStaleCapped = true
+		return
+	}
+	boundedLibs := make([]string, len(libs))
+	copy(boundedLibs, libs)
+	c.rawStale = append(c.rawStale, models.StaleLibraryProcess{
+		PID:         scan.pid,
+		Comm:        scan.comm,
+		DeletedLibs: boundedLibs,
+	})
+}
+
+func (c *loadedLibsCollector) finalize(procs []models.ProcessInfo, services []models.ServiceInfo, ports []models.ListeningSocket) ProcessLibrariesResult {
+	var result ProcessLibrariesResult
+	out, cappedFinal := finalizeLoadedLibraries(c.out, c.opts.maxEntries, c.opts.maxSerializedBytes)
+	if cappedFinal {
+		c.partialReasons.add("loaded library evidence truncated")
+	}
+	if c.wantStale {
+		correlated, resultCapped := correlateStaleLibraries(c.rawStale, procs, services, ports)
 		result.Stale = correlated
-		if permErrors > 0 && permErrors >= readableMaps {
-			stalePartialReasons = append(stalePartialReasons, fmt.Sprintf("/proc maps permission denied for %d process(es)", permErrors))
+		if c.permErrors > 0 && c.permErrors >= c.readableMaps {
+			c.stalePartialReasons.add(fmt.Sprintf("/proc maps permission denied for %d process(es)", c.permErrors))
 		}
-		if scanErrors > 0 {
-			stalePartialReasons = append(stalePartialReasons, fmt.Sprintf("/proc maps scan failed for %d process(es)", scanErrors))
+		if c.scanErrors > 0 {
+			c.stalePartialReasons.add(fmt.Sprintf("/proc maps scan failed for %d process(es)", c.scanErrors))
 		}
-		if staleMapsTruncated || rawStaleCapped || stalePerProcCapped || resultCapped {
-			stalePartialReasons = append(stalePartialReasons, "/proc maps scan truncated by safety cap")
+		if c.staleMapsTruncated || c.rawStaleCapped || c.stalePerProcCapped || resultCapped {
+			c.stalePartialReasons.add("/proc maps scan truncated by safety cap")
 		}
 		switch {
-		case readableMaps == 0:
+		case c.readableMaps == 0:
 			switch {
-			case permErrors > 0:
+			case c.permErrors > 0:
 				result.StaleErr = statusError(models.CollectorStatusUnavailable, errors.New("/proc maps unreadable: permission denied"))
-			case scanErrors > 0:
+			case c.scanErrors > 0:
 				result.StaleErr = statusError(models.CollectorStatusUnavailable, errors.New("/proc maps scan failed"))
 			default:
 				result.StaleErr = statusError(models.CollectorStatusUnavailable, errors.New("no readable /proc maps"))
 			}
-		case len(stalePartialReasons) > 0:
-			result.StaleErr = statusError(models.CollectorStatusPartial, errors.New(strings.Join(uniqueStrings(stalePartialReasons), "; ")))
+		case len(c.stalePartialReasons.reasons) > 0:
+			result.StaleErr = statusError(models.CollectorStatusPartial, errors.New(c.stalePartialReasons.text()))
 		}
 	}
 
-	if readableMaps == 0 {
+	if c.readableMaps == 0 {
 		var unavailable error
 		switch {
-		case permErrors > 0:
+		case c.permErrors > 0:
 			unavailable = statusError(models.CollectorStatusUnavailable, errors.New("/proc maps unreadable: permission denied"))
-		case scanErrors > 0:
+		case c.scanErrors > 0:
 			unavailable = statusError(models.CollectorStatusUnavailable, errors.New("/proc maps scan failed"))
 		default:
 			unavailable = statusError(models.CollectorStatusUnavailable, errors.New("no readable /proc maps"))
@@ -465,53 +570,33 @@ func collectProcessLibrariesFromProc(ctx context.Context, procRoot string, selfP
 		result.LoadedErr = unavailable
 		return result
 	}
-	if permErrors > 0 {
-		partialReasons = append(partialReasons, fmt.Sprintf("/proc maps permission denied for %d process(es)", permErrors))
+	if c.permErrors > 0 {
+		c.partialReasons.add(fmt.Sprintf("/proc maps permission denied for %d process(es)", c.permErrors))
 	}
-	if scanErrors > 0 {
-		partialReasons = append(partialReasons, fmt.Sprintf("/proc maps scan failed for %d process(es)", scanErrors))
+	if c.scanErrors > 0 {
+		c.partialReasons.add(fmt.Sprintf("/proc maps scan failed for %d process(es)", c.scanErrors))
 	}
-	if ownershipIncomplete {
-		partialReasons = append(partialReasons, "loaded library package ownership incomplete")
+	if c.ownershipIncomplete {
+		c.partialReasons.add("loaded library package ownership incomplete")
 	}
 	result.Loaded = out
-	if len(partialReasons) > 0 {
-		reason := partialReasons[0]
-		if len(partialReasons) > 1 {
-			reason = strings.Join(uniqueStrings(partialReasons), "; ")
-		}
-		result.LoadedErr = loadedLibsTruncatedError{err: statusError(models.CollectorStatusPartial, errors.New(reason))}
+	if len(c.partialReasons.reasons) > 0 {
+		result.LoadedErr = loadedLibsTruncatedError{err: statusError(models.CollectorStatusPartial, errors.New(c.partialReasons.text()))}
 	}
 	return result
 }
 
-func deletedLibPathsFromMappings(mappings []loadedLibMapping) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, mapping := range mappings {
-		if !mapping.deleted {
-			continue
-		}
-		p := path.Clean(mapping.path)
-		if _, ok := seen[p]; ok {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
+func normalizeDeletedLibPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
 	}
-	sort.Strings(out)
-	return out
-}
-
-func uniqueStrings(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if _, ok := seen[value]; ok {
+	sort.Strings(paths)
+	out := paths[:0]
+	for _, p := range paths {
+		if len(out) > 0 && out[len(out)-1] == p {
 			continue
 		}
-		seen[value] = struct{}{}
-		out = append(out, value)
+		out = append(out, p)
 	}
 	return out
 }
@@ -553,84 +638,111 @@ func readProcMntNamespace(procRoot string, pid int) string {
 	return target
 }
 
-func parseLoadedLibMappings(r io.Reader) ([]loadedLibMapping, bool, bool, error) {
+var loadedLibDeletedSuffix = []byte(" (deleted)")
+
+func scanLoadedLibMappings(r io.Reader, retainMappings, retainDeleted bool) loadedLibMapScan {
+	var scan loadedLibMapScan
 	scanner := bufio.NewScanner(io.LimitReader(r, staleLibsMaxMapsBytes))
-	scanner.Buffer(make([]byte, 4096), staleLibsMaxLineBytes)
-	var mappings []loadedLibMapping
-	hasMappings := false
+	scanBuf := make([]byte, 4096)
+	scanner.Buffer(scanBuf, staleLibsMaxLineBytes)
+	pathBuf := make([]byte, 0, 256)
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) != "" {
-			hasMappings = true
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) > 0 {
+			scan.hasMappings = true
 		}
-		mapping, ok := parseLoadedLibMappingLine(line)
+		mapping, deletedPath, ok := parseLoadedLibMappingBytes(line, &pathBuf, retainMappings, retainDeleted)
 		if !ok {
 			continue
 		}
-		mappings = append(mappings, mapping)
+		scan.hasLibMapping = true
+		if retainMappings {
+			scan.mappings = append(scan.mappings, mapping)
+		}
+		if deletedPath != "" {
+			scan.deletedPaths = append(scan.deletedPaths, deletedPath)
+		}
 	}
 	var extra [1]byte
-	truncated := false
 	if n, _ := r.Read(extra[:]); n > 0 {
-		truncated = true
+		scan.truncated = true
 	}
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			truncated = true
+			scan.truncated = true
 		}
-		return mappings, hasMappings, truncated, err
+		scan.err = err
 	}
-	return mappings, hasMappings, truncated, nil
+	return scan
 }
 
-func parseLoadedLibMappingLine(line string) (loadedLibMapping, bool) {
-	fields, pathname := splitLoadedLibMapLine(strings.TrimSpace(line))
-	if len(fields) < 5 {
-		return loadedLibMapping{}, false
+func parseLoadedLibMappingBytes(line []byte, pathBuf *[]byte, retainMapping, retainDeleted bool) (loadedLibMapping, string, bool) {
+	fields, count, pathname := splitLoadedLibMapLineBytes(bytes.TrimSpace(line))
+	if count < 5 {
+		return loadedLibMapping{}, "", false
 	}
-	if !strings.Contains(fields[3], ":") {
-		return loadedLibMapping{}, false
+	device := fields[3]
+	if bytes.IndexByte(device, ':') < 0 {
+		return loadedLibMapping{}, "", false
 	}
-	inode, err := strconv.ParseUint(fields[4], 10, 64)
-	if err != nil || inode == 0 {
-		return loadedLibMapping{}, false
+	inode, ok := parseLoadedLibInode(fields[4])
+	if !ok || inode == 0 {
+		return loadedLibMapping{}, "", false
 	}
-	if pathname == "" {
-		return loadedLibMapping{}, false
+	if len(pathname) == 0 {
+		return loadedLibMapping{}, "", false
 	}
 	deleted := false
-	if strings.HasSuffix(pathname, " (deleted)") {
+	if bytes.HasSuffix(pathname, loadedLibDeletedSuffix) {
 		deleted = true
-		pathname = strings.TrimSpace(strings.TrimSuffix(pathname, " (deleted)"))
+		pathname = bytes.TrimSpace(pathname[:len(pathname)-len(loadedLibDeletedSuffix)])
 	}
-	if idx := strings.IndexByte(pathname, ';'); idx >= 0 {
-		pathname = strings.TrimSpace(pathname[:idx])
+	if idx := bytes.IndexByte(pathname, ';'); idx >= 0 {
+		pathname = bytes.TrimSpace(pathname[:idx])
 	}
-	if !strings.HasPrefix(pathname, "/") {
-		return loadedLibMapping{}, false
+	if len(pathname) == 0 || pathname[0] != '/' {
+		return loadedLibMapping{}, "", false
 	}
-	pathname = path.Clean(pathname)
+	cleaned := cleanLoadedLibPath(*pathBuf, pathname)
+	*pathBuf = cleaned[:0]
 	for _, prefix := range staleLibsIgnoredPrefixes {
-		if strings.HasPrefix(pathname, prefix) {
-			return loadedLibMapping{}, false
+		if hasLoadedLibPrefix(cleaned, prefix) {
+			return loadedLibMapping{}, "", false
 		}
 	}
-	base := path.Base(pathname)
-	if !strings.HasSuffix(base, ".so") && !strings.Contains(base, ".so.") {
-		return loadedLibMapping{}, false
+	base := cleaned
+	if len(cleaned) > 1 {
+		if idx := bytes.LastIndexByte(cleaned, '/'); idx >= 0 {
+			base = cleaned[idx+1:]
+		}
 	}
-	return loadedLibMapping{
-		device:  fields[3],
-		inode:   inode,
-		path:    pathname,
-		deleted: deleted,
-	}, true
+	if !isSharedLibraryBasename(base) {
+		return loadedLibMapping{}, "", false
+	}
+	var mapping loadedLibMapping
+	deletedPath := ""
+	if retainMapping {
+		pathStr := string(cleaned)
+		mapping = loadedLibMapping{
+			device:  string(device),
+			inode:   inode,
+			path:    pathStr,
+			deleted: deleted,
+		}
+		if deleted && retainDeleted {
+			deletedPath = pathStr
+		}
+	} else if deleted && retainDeleted {
+		deletedPath = string(cleaned)
+	}
+	return mapping, deletedPath, true
 }
 
-func splitLoadedLibMapLine(line string) ([]string, string) {
-	var fields []string
+func splitLoadedLibMapLineBytes(line []byte) ([5][]byte, int, []byte) {
+	var fields [5][]byte
+	count := 0
 	i := 0
-	for len(fields) < 5 && i < len(line) {
+	for count < 5 && i < len(line) {
 		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 			i++
 		}
@@ -641,12 +753,90 @@ func splitLoadedLibMapLine(line string) ([]string, string) {
 		if start == i {
 			break
 		}
-		fields = append(fields, line[start:i])
+		fields[count] = line[start:i]
+		count++
 	}
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 		i++
 	}
-	return fields, strings.TrimSpace(line[i:])
+	return fields, count, bytes.TrimSpace(line[i:])
+}
+
+func parseLoadedLibInode(raw []byte) (uint64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var value uint64
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		digit := uint64(c - '0')
+		if value > (^uint64(0)-digit)/10 {
+			return 0, false
+		}
+		value = value*10 + digit
+	}
+	return value, true
+}
+
+func isSharedLibraryBasename(base []byte) bool {
+	for i := 0; i+3 <= len(base); i++ {
+		if base[i] != '.' || base[i+1] != 's' || base[i+2] != 'o' {
+			continue
+		}
+		if i+3 == len(base) || base[i+3] == '.' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLoadedLibPrefix(path []byte, prefix string) bool {
+	if len(path) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if path[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanLoadedLibPath(dst, rootedSrc []byte) []byte {
+	dst = append(dst[:0], '/')
+	const dotdot = 1
+	r := 1
+	n := len(rootedSrc)
+	for r < n {
+		switch {
+		case rootedSrc[r] == '/':
+			r++
+		case rootedSrc[r] == '.' && (r+1 == n || rootedSrc[r+1] == '/'):
+			r++
+		case rootedSrc[r] == '.' && r+1 < n && rootedSrc[r+1] == '.' && (r+2 == n || rootedSrc[r+2] == '/'):
+			r += 2
+			if len(dst) > dotdot {
+				dst = dst[:len(dst)-1]
+				for len(dst) > dotdot && dst[len(dst)-1] != '/' {
+					dst = dst[:len(dst)-1]
+				}
+				if len(dst) > dotdot {
+					dst = dst[:len(dst)-1]
+				}
+			}
+		default:
+			if len(dst) != 1 {
+				dst = append(dst, '/')
+			}
+			for r < n && rootedSrc[r] != '/' {
+				dst = append(dst, rootedSrc[r])
+				r++
+			}
+		}
+	}
+	return dst
 }
 
 func procRootIdentity(procRoot string, pid int) (string, uint64, bool) {
@@ -753,8 +943,9 @@ func parseMapsDevice(dev string) (uint32, uint32, bool) {
 }
 
 type loadedPackageIndex struct {
-	byNameArch map[string]models.PackageInfo
-	byName     map[string][]models.PackageInfo
+	packages   []models.PackageInfo
+	byNameArch map[string]int
+	byName     map[string]int
 }
 
 func loadedPackageKey(name, arch string) string {
@@ -776,10 +967,11 @@ func canonicalLoadedArch(arch string) string {
 
 func newLoadedPackageIndex(packages []models.PackageInfo) loadedPackageIndex {
 	idx := loadedPackageIndex{
-		byNameArch: make(map[string]models.PackageInfo, len(packages)),
-		byName:     make(map[string][]models.PackageInfo, len(packages)),
+		packages:   packages,
+		byNameArch: make(map[string]int, len(packages)),
+		byName:     make(map[string]int, len(packages)),
 	}
-	for _, pkg := range packages {
+	for i, pkg := range packages {
 		name := strings.TrimSpace(pkg.Name)
 		arch := strings.TrimSpace(pkg.Arch)
 		if base, a, ok := strings.Cut(name, ":"); ok && base != "" {
@@ -791,16 +983,27 @@ func newLoadedPackageIndex(packages []models.PackageInfo) loadedPackageIndex {
 		if name == "" || canonicalLoadedArch(arch) == "" {
 			continue
 		}
-		if strings.TrimSpace(pkg.Arch) == "" {
-			pkg.Arch = arch
-		}
 		key := loadedPackageKey(name, arch)
 		if _, exists := idx.byNameArch[key]; !exists {
-			idx.byNameArch[key] = pkg
+			idx.byNameArch[key] = i
 		}
-		idx.byName[name] = append(idx.byName[name], pkg)
+		if _, exists := idx.byName[name]; !exists {
+			idx.byName[name] = i
+		} else if idx.byName[name] >= 0 {
+			idx.byName[name] = -1
+		}
 	}
 	return idx
+}
+
+func loadedPackageView(pkg models.PackageInfo) models.PackageInfo {
+	if strings.TrimSpace(pkg.Arch) == "" {
+		name := strings.TrimSpace(pkg.Name)
+		if base, a, ok := strings.Cut(name, ":"); ok && base != "" {
+			pkg.Arch = a
+		}
+	}
+	return pkg
 }
 
 func (idx loadedPackageIndex) lookup(owner, targetArch string) (models.PackageInfo, bool) {
@@ -819,25 +1022,36 @@ func (idx loadedPackageIndex) lookup(owner, targetArch string) (models.PackageIn
 		if oa == "" || oa != target {
 			return models.PackageInfo{}, false
 		}
-		pkg, ok := idx.byNameArch[loadedPackageKey(ownerName, oa)]
-		if !ok || canonicalLoadedArch(pkg.Arch) != target {
+		recordIdx, ok := idx.byNameArch[loadedPackageKey(ownerName, oa)]
+		if !ok {
 			return models.PackageInfo{}, false
 		}
-		return pkg, true
+		return idx.packageInfo(recordIdx, target)
 	}
-	if pkg, ok := idx.byNameArch[loadedPackageKey(ownerName, target)]; ok {
-		if canonicalLoadedArch(pkg.Arch) == target {
+	if recordIdx, ok := idx.byNameArch[loadedPackageKey(ownerName, target)]; ok {
+		if pkg, ok := idx.packageInfo(recordIdx, target); ok {
 			return pkg, true
 		}
 	}
-	candidates := idx.byName[ownerName]
-	if len(candidates) == 1 {
-		candArch := canonicalLoadedArch(candidates[0].Arch)
+	if recordIdx, ok := idx.byName[ownerName]; ok && recordIdx >= 0 {
+		pkg := loadedPackageView(idx.packages[recordIdx])
+		candArch := canonicalLoadedArch(pkg.Arch)
 		if candArch != "" && candArch == target {
-			return candidates[0], true
+			return pkg, true
 		}
 	}
 	return models.PackageInfo{}, false
+}
+
+func (idx loadedPackageIndex) packageInfo(recordIdx int, target string) (models.PackageInfo, bool) {
+	if recordIdx < 0 || recordIdx >= len(idx.packages) {
+		return models.PackageInfo{}, false
+	}
+	pkg := loadedPackageView(idx.packages[recordIdx])
+	if canonicalLoadedArch(pkg.Arch) != target {
+		return models.PackageInfo{}, false
+	}
+	return pkg, true
 }
 
 type loadedCountingReader struct {
@@ -849,11 +1063,6 @@ func (c *loadedCountingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
 	return n, err
-}
-
-func loadDpkgOwners(dir string) map[string]string {
-	owners, _, _ := loadDpkgOwnersBounded(dir)
-	return owners
 }
 
 func loadDpkgOwnersBounded(dir string) (map[string]string, bool, bool) {
@@ -868,6 +1077,8 @@ func loadDpkgOwnersBounded(dir string) (map[string]string, bool, bool) {
 	total := int64(0)
 	truncated := false
 	loaded := true
+	scanBuf := make([]byte, 4096)
+	pathBuf := make([]byte, 0, 256)
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".list") {
@@ -893,16 +1104,27 @@ func loadDpkgOwnersBounded(dir string) (map[string]string, bool, bool) {
 		}
 		cr := &loadedCountingReader{r: io.LimitReader(f, limit+1)}
 		scanner := bufio.NewScanner(cr)
-		scanner.Buffer(make([]byte, 4096), 256<<10)
+		scanner.Buffer(scanBuf, 256<<10)
 		for scanner.Scan() {
-			p := strings.TrimSpace(scanner.Text())
-			if !strings.HasPrefix(p, "/") {
+			raw := bytes.TrimSpace(scanner.Bytes())
+			if len(raw) == 0 || raw[0] != '/' {
 				continue
 			}
-			p = path.Clean(p)
-			if _, exists := owners[p]; !exists {
-				owners[p] = pkg
+			cleaned := cleanLoadedLibPath(pathBuf, raw)
+			pathBuf = cleaned[:0]
+			base := cleaned
+			if len(cleaned) > 1 {
+				if idx := bytes.LastIndexByte(cleaned, '/'); idx >= 0 {
+					base = cleaned[idx+1:]
+				}
 			}
+			if !isSharedLibraryBasename(base) {
+				continue
+			}
+			if _, exists := owners[string(cleaned)]; exists {
+				continue
+			}
+			owners[string(cleaned)] = pkg
 		}
 		scanErr := scanner.Err()
 		_ = f.Close()
@@ -993,10 +1215,6 @@ func sanitizeLoadedText(s string, maxRunes int) string {
 
 var errNotELF = errors.New("not an ELF file")
 
-func validateELFPrelude(r io.ReaderAt, size int64) error {
-	return prevalidateELF(r, size)
-}
-
 func prevalidateELF(r io.ReaderAt, size int64) error {
 	if size < 16 {
 		return errors.New("ELF file too small")
@@ -1004,8 +1222,8 @@ func prevalidateELF(r io.ReaderAt, size int64) error {
 	if size > loadedLibsMaxFileSize {
 		return errors.New("ELF file exceeds size cap")
 	}
-	ident := make([]byte, 16)
-	if _, err := r.ReadAt(ident, 0); err != nil {
+	var ident [16]byte
+	if _, err := r.ReadAt(ident[:], 0); err != nil {
 		return err
 	}
 	if !bytes.Equal(ident[:4], []byte{0x7f, 'E', 'L', 'F'}) {
@@ -1036,8 +1254,8 @@ func prevalidateELF(r io.ReaderAt, size int64) error {
 	if size < hdrSize {
 		return errors.New("truncated ELF header")
 	}
-	hdr := make([]byte, hdrSize)
-	if _, err := r.ReadAt(hdr, 0); err != nil {
+	var hdr [64]byte
+	if _, err := r.ReadAt(hdr[:hdrSize], 0); err != nil {
 		return err
 	}
 	var phoff, shoff uint64
@@ -1091,42 +1309,66 @@ func prevalidateELF(r io.ReaderAt, size int64) error {
 	}
 	var shstrOffset, shstrSize uint64
 	var haveShstr bool
-	for i := 0; i < int(shnum); i++ {
-		off := shoff + uint64(i)*uint64(shentsize)
-		raw := make([]byte, shentsize)
-		if _, err := r.ReadAt(raw, int64(off)); err != nil {
-			return err
-		}
-		sectionNames[i] = bo.Uint32(raw[0:4])
-		var shType uint32
-		var shFlags, shOffset, shSize uint64
-		if class == 2 {
-			shType = bo.Uint32(raw[4:8])
-			shFlags = bo.Uint64(raw[8:16])
-			shOffset = bo.Uint64(raw[24:32])
-			shSize = bo.Uint64(raw[32:40])
-		} else {
-			shType = bo.Uint32(raw[4:8])
-			shFlags = uint64(bo.Uint32(raw[8:12]))
-			shOffset = uint64(bo.Uint32(raw[16:20]))
-			shSize = uint64(bo.Uint32(raw[20:24]))
-		}
-		if shFlags&uint64(elf.SHF_COMPRESSED) != 0 {
-			return fmt.Errorf("compressed ELF section %d rejected", i)
-		}
-		if shType != uint32(elf.SHT_NOBITS) {
-			if shOffset > uint64(size) || shSize > uint64(size)-shOffset {
-				return fmt.Errorf("ELF section %d out of bounds", i)
+	var headerBuf [loadedLibsELFHeaderBatch * 64]byte
+	if shnum > 0 {
+		entrySize := int(shentsize)
+		for base := 0; base < int(shnum); base += loadedLibsELFHeaderBatch {
+			count := int(shnum) - base
+			if count > loadedLibsELFHeaderBatch {
+				count = loadedLibsELFHeaderBatch
 			}
-		}
-		if shstrndx != 0 && i == int(shstrndx) {
-			if shType != uint32(elf.SHT_STRTAB) {
-				return errors.New("ELF shstrtab is not a string table")
+			batchBytes := count * entrySize
+			off := shoff + uint64(base)*uint64(shentsize)
+			n, readErr := r.ReadAt(headerBuf[:batchBytes], int64(off))
+			readCount := count
+			if readErr != nil {
+				readCount = n / entrySize
+				if readCount > count {
+					readCount = count
+				}
+				// Full final reads may return io.EOF before header validation.
+				if readCount > 0 && n == batchBytes {
+					readCount--
+				}
 			}
-			if shSize > loadedLibsMaxDynStrBytes {
-				return errors.New("ELF shstrtab exceeds size cap")
+			for j := 0; j < readCount; j++ {
+				raw := headerBuf[j*entrySize : (j+1)*entrySize]
+				i := base + j
+				sectionNames[i] = bo.Uint32(raw[0:4])
+				var shType uint32
+				var shFlags, shOffset, shSize uint64
+				if class == 2 {
+					shType = bo.Uint32(raw[4:8])
+					shFlags = bo.Uint64(raw[8:16])
+					shOffset = bo.Uint64(raw[24:32])
+					shSize = bo.Uint64(raw[32:40])
+				} else {
+					shType = bo.Uint32(raw[4:8])
+					shFlags = uint64(bo.Uint32(raw[8:12]))
+					shOffset = uint64(bo.Uint32(raw[16:20]))
+					shSize = uint64(bo.Uint32(raw[20:24]))
+				}
+				if shFlags&uint64(elf.SHF_COMPRESSED) != 0 {
+					return fmt.Errorf("compressed ELF section %d rejected", i)
+				}
+				if shType != uint32(elf.SHT_NOBITS) {
+					if shOffset > uint64(size) || shSize > uint64(size)-shOffset {
+						return fmt.Errorf("ELF section %d out of bounds", i)
+					}
+				}
+				if shstrndx != 0 && i == int(shstrndx) {
+					if shType != uint32(elf.SHT_STRTAB) {
+						return errors.New("ELF shstrtab is not a string table")
+					}
+					if shSize > loadedLibsMaxDynStrBytes {
+						return errors.New("ELF shstrtab exceeds size cap")
+					}
+					shstrOffset, shstrSize, haveShstr = shOffset, shSize, true
+				}
 			}
-			shstrOffset, shstrSize, haveShstr = shOffset, shSize, true
+			if readErr != nil {
+				return readErr
+			}
 		}
 	}
 	if len(sectionNames) > 0 {
@@ -1163,22 +1405,44 @@ func prevalidateELF(r io.ReaderAt, size int64) error {
 			}
 		}
 	}
-	for i := 0; i < int(phnum); i++ {
-		off := phoff + uint64(i)*uint64(phentsize)
-		raw := make([]byte, phentsize)
-		if _, err := r.ReadAt(raw, int64(off)); err != nil {
-			return err
-		}
-		var pOffset, pFilesz uint64
-		if class == 2 {
-			pOffset = bo.Uint64(raw[8:16])
-			pFilesz = bo.Uint64(raw[32:40])
-		} else {
-			pOffset = uint64(bo.Uint32(raw[4:8]))
-			pFilesz = uint64(bo.Uint32(raw[16:20]))
-		}
-		if pFilesz > 0 && (pOffset > uint64(size) || pFilesz > uint64(size)-pOffset) {
-			return errors.New("ELF program header out of bounds")
+	if phnum > 0 {
+		entrySize := int(phentsize)
+		for base := 0; base < int(phnum); base += loadedLibsELFHeaderBatch {
+			count := int(phnum) - base
+			if count > loadedLibsELFHeaderBatch {
+				count = loadedLibsELFHeaderBatch
+			}
+			batchBytes := count * entrySize
+			off := phoff + uint64(base)*uint64(phentsize)
+			n, readErr := r.ReadAt(headerBuf[:batchBytes], int64(off))
+			readCount := count
+			if readErr != nil {
+				readCount = n / entrySize
+				if readCount > count {
+					readCount = count
+				}
+				// Full final reads may return io.EOF before header validation.
+				if readCount > 0 && n == batchBytes {
+					readCount--
+				}
+			}
+			for j := 0; j < readCount; j++ {
+				raw := headerBuf[j*entrySize : (j+1)*entrySize]
+				var pOffset, pFilesz uint64
+				if class == 2 {
+					pOffset = bo.Uint64(raw[8:16])
+					pFilesz = bo.Uint64(raw[32:40])
+				} else {
+					pOffset = uint64(bo.Uint32(raw[4:8]))
+					pFilesz = uint64(bo.Uint32(raw[16:20]))
+				}
+				if pFilesz > 0 && (pOffset > uint64(size) || pFilesz > uint64(size)-pOffset) {
+					return errors.New("ELF program header out of bounds")
+				}
+			}
+			if readErr != nil {
+				return readErr
+			}
 		}
 	}
 	return nil

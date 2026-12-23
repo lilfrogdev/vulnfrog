@@ -1130,7 +1130,12 @@ func formatCSVDate(t time.Time) string {
 
 func deterministicUUID(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
-	b := sum[:16]
+	return deterministicUUIDFromDigest(sum[:])
+}
+
+func deterministicUUIDFromDigest(digest []byte) string {
+	var b [16]byte
+	copy(b[:], digest[:16])
 	// OSCAL 1.1.2 restricts UUID version nibble to [45].
 	b[6] = (b[6] & 0x0f) | 0x50
 	b[8] = (b[8] & 0x3f) | 0x80

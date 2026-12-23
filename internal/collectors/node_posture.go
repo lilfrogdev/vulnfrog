@@ -286,17 +286,7 @@ func collectNodePosturePackages(ctx context.Context, root *os.Root, distro, dist
 		if truncated {
 			raw = trimToStanzaBoundary(raw)
 		}
-		parsed, malformed := parseNodeDpkgStatus(raw)
-		packages := refinePackageEcosystems(parsed, distro, distroVersion)
-		if malformed {
-			bounded, _ := boundNodePosturePackages(packages)
-			return bounded, models.CollectorReport{
-				Status:        models.CollectorStatusPartial,
-				Error:         "malformed package database",
-				Authoritative: false,
-			}
-		}
-		return finalizeNodePosturePackages(packages, truncated, "host dpkg database truncated")
+		return collectNodeDpkgPackages(raw, distro, distroVersion, truncated, "host dpkg database truncated")
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return []models.PackageInfo{}, unavailable(fmt.Errorf("read host dpkg status: %w", err))
 	}
@@ -306,17 +296,7 @@ func collectNodePosturePackages(ctx context.Context, root *os.Root, distro, dist
 		if truncated {
 			raw = trimToStanzaBoundary(raw)
 		}
-		parsed, malformed := parseNodeApkInstalled(raw)
-		packages := refinePackageEcosystems(parsed, distro, distroVersion)
-		if malformed {
-			bounded, _ := boundNodePosturePackages(packages)
-			return bounded, models.CollectorReport{
-				Status:        models.CollectorStatusPartial,
-				Error:         "malformed package database",
-				Authoritative: false,
-			}
-		}
-		return finalizeNodePosturePackages(packages, truncated, "host apk database truncated")
+		return collectNodeApkPackages(raw, distro, distroVersion, truncated, "host apk database truncated")
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return []models.PackageInfo{}, unavailable(fmt.Errorf("read host apk database: %w", err))
 	}
@@ -334,38 +314,40 @@ func collectNodePosturePackages(ctx context.Context, root *os.Root, distro, dist
 	return []models.PackageInfo{}, unsupported(errors.New("no supported host package database found"))
 }
 
-func boundNodePosturePackages(packages []models.PackageInfo) ([]models.PackageInfo, bool) {
-	capped := false
-	if len(packages) > maxNodePosturePackages {
-		packages = packages[:maxNodePosturePackages]
-		capped = true
-	}
-	total := 2
-	kept := 0
-	for _, pkg := range packages {
-		raw, err := json.Marshal(pkg)
-		if err != nil {
-			capped = true
-			break
-		}
-		added := len(raw)
-		if kept > 0 {
-			added++
-		}
-		if total+added > maxNodePosturePackageBytes {
-			capped = true
-			break
-		}
-		total += added
-		kept++
-	}
-	return packages[:kept], capped
+type nodePackageBudget struct {
+	packages []models.PackageInfo
+	total    int
+	capped   bool
 }
 
-func finalizeNodePosturePackages(packages []models.PackageInfo, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
-	bounded, capped := boundNodePosturePackages(packages)
+func (b *nodePackageBudget) add(pkg models.PackageInfo) {
+	if b.capped {
+		return
+	}
+	if len(b.packages) >= maxNodePosturePackages {
+		b.capped = true
+		return
+	}
+	raw, err := json.Marshal(pkg)
+	if err != nil {
+		b.capped = true
+		return
+	}
+	added := len(raw)
+	if len(b.packages) > 0 {
+		added++
+	}
+	if b.total+added > maxNodePosturePackageBytes {
+		b.capped = true
+		return
+	}
+	b.total += added
+	b.packages = append(b.packages, pkg)
+}
+
+func finalizeNodePosturePackages(packages []models.PackageInfo, capped, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
 	if !dbTruncated && !capped {
-		return bounded, models.CollectorReport{}
+		return packages, models.CollectorReport{}
 	}
 	msg := "host package inventory truncated"
 	if dbTruncated && capped {
@@ -373,7 +355,7 @@ func finalizeNodePosturePackages(packages []models.PackageInfo, dbTruncated bool
 	} else if dbTruncated {
 		msg = dbMessage
 	}
-	return bounded, models.CollectorReport{
+	return packages, models.CollectorReport{
 		Status:        models.CollectorStatusPartial,
 		Error:         truncateRunes(msg, 256),
 		Authoritative: false,
@@ -381,179 +363,94 @@ func finalizeNodePosturePackages(packages []models.PackageInfo, dbTruncated bool
 	}
 }
 
-func parseNodeDpkgStatus(raw string) ([]models.PackageInfo, bool) {
-	packages := []models.PackageInfo{}
-	var name, status, version, arch, source, origin, maintainer string
-	var seenName, seenStatus, seenVersion, seenArch bool
-	malformed, stanzaMalformed, stanzaSeen, anyValidStanza := false, false, false, false
-
-	flush := func() {
-		if stanzaSeen {
-			installed, valid := validDpkgStatus(status)
-			if stanzaMalformed || name == "" || !valid || (installed && version == "") {
-				malformed = true
-			} else {
-				anyValidStanza = true
-				if installed {
-					source = strings.TrimSpace(source)
-					if idx := strings.Index(source, " ("); idx >= 0 {
-						source = strings.TrimSpace(source[:idx])
-					}
-					ecosystem := "Debian"
-					originLower := strings.ToLower(strings.TrimSpace(origin))
-					maintLower := strings.ToLower(strings.TrimSpace(maintainer))
-					verLower := strings.ToLower(version)
-					pkg := models.PackageInfo{
-						Name:      name,
-						Version:   version,
-						Arch:      arch,
-						Ecosystem: ecosystem,
-						Manager:   "dpkg",
-						Source:    source,
-					}
-					if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
-						pkg.Ecosystem = "Ubuntu"
-					}
-					if vendor := models.ThirdPartyDebVendor(version, origin, maintainer); vendor != "" {
-						pkg.Ecosystem = models.EcosystemThirdParty
-						pkg.Origin = vendor
-					} else if origin != "" && models.ThirdPartyDebVendor(version, "", "") != "" {
-						pkg.Origin = origin
-					}
-					packages = append(packages, pkg)
-				}
-			}
-		}
-		name, status, version, arch, source, origin, maintainer = "", "", "", "", "", "", ""
-		seenName, seenStatus, seenVersion, seenArch = false, false, false, false
-		stanzaMalformed, stanzaSeen = false, false
-	}
-
-	for _, rawLine := range strings.Split(raw, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			if !stanzaSeen {
-				stanzaMalformed = true
-			}
-			continue
-		}
-		stanzaSeen = true
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(key) == "" {
-			stanzaMalformed = true
-			continue
-		}
-		switch strings.TrimSpace(key) {
-		case "Package":
-			if seenName {
-				stanzaMalformed = true
-			}
-			seenName = true
-			name = strings.TrimSpace(value)
-		case "Status":
-			if seenStatus {
-				stanzaMalformed = true
-			}
-			seenStatus = true
-			status = strings.TrimSpace(value)
-		case "Version":
-			if seenVersion {
-				stanzaMalformed = true
-			}
-			seenVersion = true
-			version = strings.TrimSpace(value)
-		case "Architecture":
-			if seenArch {
-				stanzaMalformed = true
-			}
-			seenArch = true
-			arch = strings.TrimSpace(value)
-		case "Source":
-			source = strings.TrimSpace(value)
-		case "Origin":
-			origin = strings.TrimSpace(value)
-		case "Maintainer":
-			maintainer = strings.TrimSpace(value)
-		}
-	}
-	flush()
-	if strings.TrimSpace(raw) != "" && !anyValidStanza && !malformed {
-		malformed = true
-	}
-	return packages, malformed
+type nodePackageCollector struct {
+	ecosystem string
+	budget    nodePackageBudget
 }
 
-func parseNodeApkInstalled(raw string) ([]models.PackageInfo, bool) {
-	packages := []models.PackageInfo{}
-	name, version, arch := "", "", ""
-	var seenName, seenVersion, seenArch bool
-	malformed, stanzaMalformed, stanzaSeen, anyValidStanza := false, false, false, false
+func newNodePackageCollector(distro, distroVersion string) nodePackageCollector {
+	return nodePackageCollector{
+		ecosystem: packageEcosystem(distro, distroVersion),
+		budget:    nodePackageBudget{total: 2},
+	}
+}
 
-	flush := func() {
-		if stanzaSeen {
-			if stanzaMalformed || name == "" || version == "" {
-				malformed = true
-			} else {
-				anyValidStanza = true
-				packages = append(packages, models.PackageInfo{
-					Name:      name,
-					Version:   version,
-					Arch:      arch,
-					Ecosystem: "Alpine",
-					Manager:   "apk",
-				})
-			}
-		}
-		name, version, arch = "", "", ""
-		seenName, seenVersion, seenArch = false, false, false
-		stanzaMalformed, stanzaSeen = false, false
+func (c *nodePackageCollector) add(pkg models.PackageInfo) {
+	if c.ecosystem != "" && !models.IsThirdPartyDebPackage(pkg) {
+		pkg.Ecosystem = c.ecosystem
 	}
+	c.budget.add(pkg)
+}
 
-	for _, rawLine := range strings.Split(raw, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		stanzaSeen = true
-		if len(line) < 2 || line[1] != ':' {
-			stanzaMalformed = true
-			continue
-		}
-		switch line[0] {
-		case 'P':
-			if seenName {
-				stanzaMalformed = true
-			}
-			seenName = true
-			name = strings.TrimSpace(line[2:])
-		case 'V':
-			if seenVersion {
-				stanzaMalformed = true
-			}
-			seenVersion = true
-			version = strings.TrimSpace(line[2:])
-		case 'A':
-			if seenArch {
-				stanzaMalformed = true
-			}
-			seenArch = true
-			arch = strings.TrimSpace(line[2:])
+func (c *nodePackageCollector) finish(malformed, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
+	packages := c.budget.packages
+	if packages == nil {
+		packages = []models.PackageInfo{}
+	}
+	if malformed {
+		return packages, models.CollectorReport{
+			Status:        models.CollectorStatusPartial,
+			Error:         "malformed package database",
+			Authoritative: false,
 		}
 	}
-	flush()
-	if strings.TrimSpace(raw) != "" && !anyValidStanza && !malformed {
-		malformed = true
+	return finalizeNodePosturePackages(packages, c.budget.capped, dbTruncated, dbMessage)
+}
+
+func collectNodeDpkgPackages(raw, distro, distroVersion string, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
+	collector := newNodePackageCollector(distro, distroVersion)
+	malformed, _ := walkDpkgStatus(raw, func(stanza dpkgStanza) bool {
+		if collector.budget.capped {
+			return true
+		}
+		collector.add(nodeDpkgPackageInfo(stanza))
+		return true
+	})
+	return collector.finish(malformed, dbTruncated, dbMessage)
+}
+
+func collectNodeApkPackages(raw, distro, distroVersion string, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
+	collector := newNodePackageCollector(distro, distroVersion)
+	malformed, _ := walkApkInstalled(raw, func(stanza apkStanza) bool {
+		if collector.budget.capped {
+			return true
+		}
+		collector.add(models.PackageInfo{
+			Name:      stanza.name,
+			Version:   stanza.version,
+			Arch:      stanza.arch,
+			Ecosystem: "Alpine",
+			Manager:   "apk",
+		})
+		return true
+	})
+	return collector.finish(malformed, dbTruncated, dbMessage)
+}
+
+func nodeDpkgPackageInfo(stanza dpkgStanza) models.PackageInfo {
+	source := strings.TrimSpace(stanza.source)
+	if idx := strings.Index(source, " ("); idx >= 0 {
+		source = strings.TrimSpace(source[:idx])
 	}
-	return packages, malformed
+	pkg := models.PackageInfo{
+		Name:      stanza.name,
+		Version:   stanza.version,
+		Arch:      stanza.arch,
+		Ecosystem: "Debian",
+		Manager:   "dpkg",
+		Source:    source,
+	}
+	originLower := strings.ToLower(strings.TrimSpace(stanza.origin))
+	maintLower := strings.ToLower(strings.TrimSpace(stanza.maintainer))
+	verLower := strings.ToLower(stanza.version)
+	if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
+		pkg.Ecosystem = "Ubuntu"
+	}
+	if vendor := models.ThirdPartyDebVendor(stanza.version, stanza.origin, stanza.maintainer); vendor != "" {
+		pkg.Ecosystem = models.EcosystemThirdParty
+		pkg.Origin = vendor
+	} else if stanza.origin != "" && models.ThirdPartyDebVendor(stanza.version, "", "") != "" {
+		pkg.Origin = stanza.origin
+	}
+	return pkg
 }

@@ -68,6 +68,7 @@ type graphBuilder struct {
 	hostID                         string
 	hostname                       string
 	exposed                        []models.ListeningSocket
+	fwIdx                          firewallIndex
 	idx                            *snapshotIndex
 	reachIdx                       *reachabilityIndex
 	findingIDs                     map[string]models.Finding
@@ -91,10 +92,13 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 	}
 	if input.Snapshot != nil {
 		b.facts = input.Snapshot.Facts
-		b.reachIdx = newReachabilityIndex(b.facts)
 		if b.hostID == "" {
 			b.hostID = input.Snapshot.HostID
 		}
+	}
+	b.fwIdx = newFirewallIndex(b.facts.Firewall)
+	if input.Snapshot != nil {
+		b.reachIdx = newReachabilityIndexWithFirewall(b.facts, b.fwIdx)
 	}
 	b.hostname = strings.TrimSpace(input.Host.Hostname)
 	if b.hostname == "" {
@@ -136,7 +140,7 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 				socket.ContainerName = container.Name
 			}
 		}
-		if isPubliclyReachable(socket, b.facts.Firewall) {
+		if b.fwIdx.status(socket) == FirewallStatusExposed {
 			b.exposed = append(b.exposed, socket)
 		}
 	}
@@ -837,7 +841,7 @@ func (b *graphBuilder) entrySocketForPort(port int) (models.ListeningSocket, boo
 		if socket.Port != port {
 			continue
 		}
-		if isPubliclyReachable(socket, b.facts.Firewall) {
+		if b.fwIdx.status(socket) == FirewallStatusExposed {
 			return socket, true
 		}
 		if fallback.Port == 0 {
@@ -870,13 +874,13 @@ func (b *graphBuilder) exposedSocketForContainer(name string) (models.ListeningS
 
 func (b *graphBuilder) snapshotIdx() *snapshotIndex {
 	if b.idx == nil {
-		b.idx = newSnapshotIndex(b.facts, true)
+		b.idx = newSnapshotIndexWithFirewall(b.facts, true, b.fwIdx)
 	}
 	return b.idx
 }
 
 func (b *graphBuilder) publicSocketForFinding(finding models.Finding, service string) (models.ListeningSocket, bool) {
-	if socket, ok := b.entrySocketForPort(finding.Port); ok && isPubliclyReachable(socket, b.facts.Firewall) {
+	if socket, ok := b.entrySocketForPort(finding.Port); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 		return socket, true
 	}
 	if socket, ok := b.snapshotIdx().serviceExposureSocket(service); ok {
@@ -1052,19 +1056,19 @@ func (b *graphBuilder) reachabilityTargets(candidates []graphCVECandidate, servi
 		if version == "" {
 			continue
 		}
-		var installed []models.PackageInfo
+		var installed []reachabilityPackage
 		if b.reachIdx != nil {
 			installed = b.reachIdx.packages[strings.ToLower(strings.TrimSpace(pkg))]
 		}
 		matched := false
 		for _, p := range installed {
-			if !strings.EqualFold(strings.TrimSpace(p.Version), strings.TrimSpace(version)) {
+			if !strings.EqualFold(strings.TrimSpace(p.version), strings.TrimSpace(version)) {
 				continue
 			}
 			matched = true
 			a := arch
 			if a == "" {
-				a = p.Arch
+				a = p.arch
 			}
 			add(pkg, version, a)
 		}
@@ -1344,7 +1348,7 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 			socket = models.ListeningSocket{Protocol: "tcp", Port: port, Public: true, Process: service}
 			hasSocket = port > 0
 		}
-		publicSocket := public && hasSocket && isPubliclyReachable(socket, b.facts.Firewall)
+		publicSocket := public && hasSocket && b.fwIdx.status(socket) == FirewallStatusExposed
 		if publicSocket {
 			internetID := parts.addNode(graphInternetNode())
 			portID := parts.addNode(graphPortNode(socket))
@@ -1480,11 +1484,11 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 			if sshPort == 0 {
 				sshPort = 22
 			}
-			if socket, ok := findSSHSocket(b.facts.Ports, sshPort, newFirewallIndex(b.facts.Firewall)); ok && isPubliclyReachable(socket, b.facts.Firewall) {
+			if socket, ok := findSSHSocket(b.facts.Ports, sshPort, b.fwIdx); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 				vector.port = socket.Port
 				vector.socket = socket
 				vector.hasSocket = true
-			} else if socket, ok := b.entrySocketForPort(sshPort); ok && isPubliclyReachable(socket, b.facts.Firewall) {
+			} else if socket, ok := b.entrySocketForPort(sshPort); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 				vector.port = socket.Port
 				vector.socket = socket
 				vector.hasSocket = true
@@ -1502,7 +1506,7 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 				vector.hasSocket = true
 			}
 		case strings.HasPrefix(key, "sensitive:"), strings.HasPrefix(key, "tls:"):
-			if socket, ok := b.entrySocketForPort(vector.port); ok && isPubliclyReachable(socket, b.facts.Firewall) {
+			if socket, ok := b.entrySocketForPort(vector.port); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 				vector.socket = socket
 				vector.hasSocket = true
 			}

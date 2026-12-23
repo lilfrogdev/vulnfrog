@@ -3,17 +3,30 @@
 package collectors
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
 
 func openRegularFileInRoot(root *os.Root, relPath string) (*os.File, os.FileInfo, error) {
+	return openRegularFileInRootWithError(root, relPath, func() error {
+		return fmt.Errorf("%s is not a regular file", relPath)
+	})
+}
+
+func loadedLibsOpenRegularInRoot(root *os.Root, relPath string) (*os.File, os.FileInfo, error) {
+	return openRegularFileInRootWithError(root, relPath, func() error {
+		return errors.New("mapped library is not a regular file")
+	})
+}
+
+func openRegularFileInRootWithError(root *os.Root, relPath string, nonRegularErr func() error) (*os.File, os.FileInfo, error) {
 	info, err := root.Stat(relPath)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%s is not a regular file", relPath)
+		return nil, nil, nonRegularErr()
 	}
 	f, err := root.Open(relPath)
 	if err != nil {
@@ -26,7 +39,7 @@ func openRegularFileInRoot(root *os.Root, relPath string) (*os.File, os.FileInfo
 	}
 	if !openedInfo.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("%s is not a regular file", relPath)
+		return nil, nil, nonRegularErr()
 	}
 	return f, openedInfo, nil
 }

@@ -202,7 +202,8 @@ func parseTrivySARIF(ctx context.Context, raw []byte) (*sarifParseResult, error)
 			if level == "" && meta != nil {
 				level = meta.Level
 			}
-			severity := resultSarifSeverity(meta, result.Properties, level)
+			resultTags := decodeSarifTags(result.Properties)
+			severity := resultSarifSeverity(meta, result.Properties, resultTags, level)
 			if severity == "" {
 				out.Complete = false
 				if !unknownSeverityWarned {
@@ -210,7 +211,7 @@ func parseTrivySARIF(ctx context.Context, raw []byte) (*sarifParseResult, error)
 					out.Warnings = append(out.Warnings, "SARIF finding has unknown severity")
 				}
 			}
-			id := resultSarifFindingID(ruleID, meta, result.Properties)
+			id := resultSarifFindingID(ruleID, meta, result.Properties, resultTags)
 			if id == "" {
 				id = "sarif-unknown"
 			}
@@ -246,12 +247,13 @@ func newSarifRuleMeta(rule *sarifRule) sarifRuleMeta {
 		m.ScorePresent = true
 		m.ScoreSeverity = severityFromScore(score)
 	}
-	m.TagSeverity = tagSeverityFromProps(rule.Properties)
-	m.UnknownSeverity = hasUnknownSeverityTag(rule.Properties) ||
+	tags := decodeSarifTags(rule.Properties)
+	m.TagSeverity = tags.Severity
+	m.UnknownSeverity = tags.UnknownSeverity ||
 		strings.EqualFold(strings.TrimSpace(propString(rule.Properties, "severity")), "unknown") ||
 		strings.EqualFold(strings.TrimSpace(m.Level), "unknown")
 	m.CVEProp = propCVE(rule.Properties)
-	m.TagCVE = tagCVEFromProps(rule.Properties)
+	m.TagCVE = tags.CVE
 	m.Pkg = parseSarifProps(rule.Properties)
 	return m
 }
@@ -363,16 +365,36 @@ func propCVE(props map[string]json.RawMessage) string {
 	return sanitizeField(id, 128)
 }
 
-func tagCVEFromProps(props map[string]json.RawMessage) string {
-	for _, tag := range propStrings(props, "tags") {
-		if m := cvePattern.FindString(tag); m != "" {
-			return strings.ToUpper(m)
-		}
-	}
-	return ""
+type sarifTagInfo struct {
+	CVE             string
+	Severity        models.Severity
+	UnknownSeverity bool
 }
 
-func resultSarifFindingID(ruleID string, meta *sarifRuleMeta, resultProps map[string]json.RawMessage) string {
+func decodeSarifTags(props map[string]json.RawMessage) sarifTagInfo {
+	var info sarifTagInfo
+	for _, tag := range propStrings(props, "tags") {
+		if info.CVE == "" {
+			if m := cvePattern.FindString(tag); m != "" {
+				info.CVE = strings.ToUpper(m)
+			}
+		}
+		low := strings.ToLower(strings.TrimSpace(tag))
+		for _, part := range strings.FieldsFunc(low, func(r rune) bool { return r == ':' || r == '/' || r == ' ' }) {
+			if part == "unknown" {
+				info.UnknownSeverity = true
+			}
+			if info.Severity == "" {
+				if sev := parseSeverityToken(part); sev != "" {
+					info.Severity = sev
+				}
+			}
+		}
+	}
+	return info
+}
+
+func resultSarifFindingID(ruleID string, meta *sarifRuleMeta, resultProps map[string]json.RawMessage, resultTags sarifTagInfo) string {
 	if ruleID != "" && cvePattern.MatchString(ruleID) {
 		return strings.ToUpper(cvePattern.FindString(ruleID))
 	}
@@ -382,8 +404,8 @@ func resultSarifFindingID(ruleID string, meta *sarifRuleMeta, resultProps map[st
 	if meta != nil && meta.CVEProp != "" {
 		return meta.CVEProp
 	}
-	if id := tagCVEFromProps(resultProps); id != "" {
-		return id
+	if resultTags.CVE != "" {
+		return resultTags.CVE
 	}
 	if meta != nil && meta.TagCVE != "" {
 		return meta.TagCVE
@@ -408,32 +430,8 @@ func scoreFromProps(props map[string]json.RawMessage) (float64, bool) {
 	return parseJSONNumber(raw)
 }
 
-func hasUnknownSeverityTag(props map[string]json.RawMessage) bool {
-	for _, tag := range propStrings(props, "tags") {
-		low := strings.ToLower(strings.TrimSpace(tag))
-		for _, part := range strings.FieldsFunc(low, func(r rune) bool { return r == ':' || r == '/' || r == ' ' }) {
-			if part == "unknown" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func tagSeverityFromProps(props map[string]json.RawMessage) models.Severity {
-	for _, tag := range propStrings(props, "tags") {
-		low := strings.ToLower(strings.TrimSpace(tag))
-		for _, part := range strings.FieldsFunc(low, func(r rune) bool { return r == ':' || r == '/' || r == ' ' }) {
-			if sev := parseSeverityToken(part); sev != "" {
-				return sev
-			}
-		}
-	}
-	return ""
-}
-
-func resultSarifSeverity(meta *sarifRuleMeta, resultProps map[string]json.RawMessage, level string) models.Severity {
-	if hasUnknownSeverityTag(resultProps) ||
+func resultSarifSeverity(meta *sarifRuleMeta, resultProps map[string]json.RawMessage, resultTags sarifTagInfo, level string) models.Severity {
+	if resultTags.UnknownSeverity ||
 		strings.EqualFold(strings.TrimSpace(propString(resultProps, "severity")), "unknown") ||
 		strings.EqualFold(strings.TrimSpace(level), "unknown") {
 		return ""
@@ -449,8 +447,8 @@ func resultSarifSeverity(meta *sarifRuleMeta, resultProps map[string]json.RawMes
 			return sev
 		}
 	}
-	if sev := tagSeverityFromProps(resultProps); sev != "" {
-		return sev
+	if resultTags.Severity != "" {
+		return resultTags.Severity
 	}
 	if meta != nil {
 		if meta.ScorePresent {
@@ -561,18 +559,29 @@ func propStrings(props map[string]json.RawMessage, key string) []string {
 	if !ok {
 		return nil
 	}
-	var out []string
-	if err := json.Unmarshal(raw, &out); err == nil {
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	if len(trimmed) == 0 {
+		return nil
+	}
+	switch trimmed[0] {
+	case '[':
+		var out []string
+		if err := json.Unmarshal(trimmed, &out); err != nil {
+			return nil
+		}
 		if len(out) > 64 {
 			out = out[:64]
 		}
 		return out
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil && single != "" {
+	case '"':
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil || single == "" {
+			return nil
+		}
 		return []string{single}
+	default:
+		return nil
 	}
-	return nil
 }
 
 func policyReason(sev models.Severity, kev bool) string {

@@ -1274,3 +1274,66 @@ func TestCBOMValidateCycloneDX16Schema(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCBOMOwnershipIndexDeterminismAndAmbiguity(t *testing.T) {
+	ts := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	hosts := []models.Host{
+		{ID: "h-owner", Hostname: "owner-host"},
+		{ID: "h-ambig", Hostname: "ambig-host"},
+	}
+	snapshots := map[string]*models.Snapshot{
+		"h-owner": {ID: "s-owner", HostID: "h-owner", Facts: models.SnapshotFacts{
+			Packages: []models.PackageInfo{
+				{Name: "Acme-Runtime", Version: "1.2.3", Arch: "AMD64", Ecosystem: "deb", Manager: "dpkg"},
+			},
+			LoadedLibraries: []models.LoadedLibrary{
+				{PID: 21, SONAME: "libcrypto.so.3", PackageName: "acme-runtime", Version: "1.2.3", Architecture: "amd64", Provenance: "dpkg_owner"},
+			},
+		}},
+		"h-ambig": {ID: "s-ambig", HostID: "h-ambig", Facts: models.SnapshotFacts{
+			Packages: []models.PackageInfo{
+				{Name: "openssl", Version: "3.5.1", Arch: "amd64", Ecosystem: "deb", Manager: "dpkg"},
+				{Name: "openssl", Version: "3.5.1", Arch: "amd64", Ecosystem: "rpm", Manager: "rpm"},
+			},
+			LoadedLibraries: []models.LoadedLibrary{
+				{PID: 22, SONAME: "libcrypto.so.3", PackageName: "openssl", Version: "3.5.1", Architecture: "amd64", Provenance: "dpkg_owner"},
+			},
+		}},
+	}
+	opts := CBOMOptions{Timestamp: ts, ToolVersion: "9.9.9"}
+	first, err := BuildCBOM(hosts, snapshots, opts)
+	if err != nil {
+		t.Fatalf("first BuildCBOM: %v", err)
+	}
+	second, err := BuildCBOM(hosts, snapshots, opts)
+	if err != nil {
+		t.Fatalf("second BuildCBOM: %v", err)
+	}
+	firstRaw, _ := json.Marshal(first)
+	secondRaw, _ := json.Marshal(second)
+	if string(firstRaw) != string(secondRaw) {
+		t.Fatal("BuildCBOM output is not deterministic across repeated calls")
+	}
+	validateCBOMDocument(t, first)
+
+	compJSON, err := json.Marshal(first.Components)
+	if err != nil {
+		t.Fatalf("marshal components: %v", err)
+	}
+	depJSON, err := json.Marshal(first.Dependencies)
+	if err != nil {
+		t.Fatalf("marshal dependencies: %v", err)
+	}
+	seed := strings.Join([]string{ts.Format(time.RFC3339Nano), "", "9.9.9", string(compJSON), string(depJSON)}, "\x00")
+	if want := "urn:uuid:" + deterministicUUID(seed); first.SerialNumber != want {
+		t.Fatalf("serialNumber = %q, want %q", first.SerialNumber, want)
+	}
+
+	owner := findLibrary(t, first, "libcrypto.so.3", "1.2.3", "loaded")
+	mustProp(t, owner.Properties, "vulnfrog:package_manager", "dpkg")
+	mustProp(t, owner.Properties, "vulnfrog:ecosystem", "deb")
+
+	ambiguous := findLibrary(t, first, "openssl", "3.5.1", "loaded_unverified")
+	mustProp(t, ambiguous.Properties, "vulnfrog:package_manager", "unknown")
+	mustProp(t, ambiguous.Properties, "vulnfrog:ecosystem", "unknown")
+}

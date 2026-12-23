@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -759,4 +760,246 @@ func TestCollectLoadedLibrariesFIFODoesNotBlock(t *testing.T) {
 		t.Fatalf("FIFO mapping should not yield entries: %+v", got)
 	}
 	requirePartialStatus(t, collectErr)
+}
+
+type testCountingReaderAt struct {
+	r     *bytes.Reader
+	calls int
+}
+
+func (c *testCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls++
+	return c.r.ReadAt(p, off)
+}
+
+type testEOFReaderAt struct {
+	r *bytes.Reader
+}
+
+func (e *testEOFReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := e.r.ReadAt(p, off)
+	if err == nil && n == len(p) && off+int64(n) == e.r.Size() {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func buildTestELFWithProgramHeaders(t *testing.T, count int) []byte {
+	t.Helper()
+	le := binary.LittleEndian
+	buf := make([]byte, 64)
+	for range count {
+		ph := make([]byte, 56)
+		le.PutUint32(ph[0:4], 1)
+		buf = append(buf, ph...)
+	}
+	copy(buf[0:16], []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	le.PutUint16(buf[16:18], 3)
+	le.PutUint16(buf[18:20], 62)
+	le.PutUint32(buf[20:24], 1)
+	le.PutUint64(buf[32:40], 64)
+	le.PutUint16(buf[52:54], 64)
+	le.PutUint16(buf[54:56], 56)
+	le.PutUint16(buf[56:58], uint16(count))
+	le.PutUint16(buf[58:60], 64)
+	return buf
+}
+
+func TestPrevalidateELFBatchedHeaderReads(t *testing.T) {
+	validSections := buildTestELFWithSectionNames(t, 70, 1)
+	sectionReader := &testCountingReaderAt{r: bytes.NewReader(validSections)}
+	if err := prevalidateELF(sectionReader, int64(len(validSections))); err != nil {
+		t.Fatalf("valid 70-section ELF error = %v", err)
+	}
+	if sectionReader.calls != 5 {
+		t.Fatalf("section header ReadAt calls = %d, want 5", sectionReader.calls)
+	}
+
+	validPrograms := buildTestELFWithProgramHeaders(t, 70)
+	programReader := &testCountingReaderAt{r: bytes.NewReader(validPrograms)}
+	if err := prevalidateELF(programReader, int64(len(validPrograms))); err != nil {
+		t.Fatalf("valid 70-program ELF error = %v", err)
+	}
+	if programReader.calls != 4 {
+		t.Fatalf("program header ReadAt calls = %d, want 4", programReader.calls)
+	}
+
+	badSections := buildTestELFWithSectionNames(t, 70, 1)
+	shoff := int(binary.LittleEndian.Uint64(badSections[40:48]))
+	sh := shoff + 69*64
+	flags := binary.LittleEndian.Uint64(badSections[sh+8 : sh+16])
+	binary.LittleEndian.PutUint64(badSections[sh+8:sh+16], flags|uint64(0x800))
+	if err := prevalidateELF(bytes.NewReader(badSections), int64(len(badSections))); err == nil || !strings.Contains(err.Error(), "compressed ELF section 69 rejected") {
+		t.Fatalf("partial final section batch error = %v", err)
+	}
+
+	badPrograms := buildTestELFWithProgramHeaders(t, 70)
+	ph := 64 + 67*56
+	binary.LittleEndian.PutUint64(badPrograms[ph+8:ph+16], uint64(len(badPrograms)))
+	binary.LittleEndian.PutUint64(badPrograms[ph+32:ph+40], 1)
+	if err := prevalidateELF(bytes.NewReader(badPrograms), int64(len(badPrograms))); err == nil || !strings.Contains(err.Error(), "ELF program header out of bounds") {
+		t.Fatalf("partial final program batch error = %v", err)
+	}
+}
+
+func TestPrevalidateELFReadErrorPrecedesFinalHeaderValidation(t *testing.T) {
+	badSections := buildTestELFWithSectionNames(t, 70, 1)
+	shoff := int(binary.LittleEndian.Uint64(badSections[40:48]))
+	sh := shoff + 69*64
+	flags := binary.LittleEndian.Uint64(badSections[sh+8 : sh+16])
+	binary.LittleEndian.PutUint64(badSections[sh+8:sh+16], flags|uint64(0x800))
+	if err := prevalidateELF(&testEOFReaderAt{r: bytes.NewReader(badSections)}, int64(len(badSections))); !errors.Is(err, io.EOF) {
+		t.Fatalf("final section header error = %v, want io.EOF", err)
+	}
+
+	badPrograms := buildTestELFWithProgramHeaders(t, 70)
+	ph := 64 + 69*56
+	binary.LittleEndian.PutUint64(badPrograms[ph+8:ph+16], uint64(len(badPrograms)))
+	binary.LittleEndian.PutUint64(badPrograms[ph+32:ph+40], 1)
+	if err := prevalidateELF(&testEOFReaderAt{r: bytes.NewReader(badPrograms)}, int64(len(badPrograms))); !errors.Is(err, io.EOF) {
+		t.Fatalf("final program header error = %v, want io.EOF", err)
+	}
+
+	// Short batch reads still validate complete headers read before EOF.
+	shortSections := buildTestELFWithSectionNames(t, 2, 1)
+	shortShoff := int(binary.LittleEndian.Uint64(shortSections[40:48]))
+	shortShFlags := binary.LittleEndian.Uint64(shortSections[shortShoff+8 : shortShoff+16])
+	binary.LittleEndian.PutUint64(shortSections[shortShoff+8:shortShoff+16], shortShFlags|uint64(0x800))
+	if err := prevalidateELF(bytes.NewReader(shortSections[:shortShoff+64]), int64(len(shortSections))); err == nil || !strings.Contains(err.Error(), "compressed ELF section 0 rejected") {
+		t.Fatalf("short section batch error = %v, want compressed ELF section 0 rejected", err)
+	}
+
+	shortPrograms := buildTestELFWithProgramHeaders(t, 2)
+	binary.LittleEndian.PutUint64(shortPrograms[64+8:64+16], uint64(len(shortPrograms)))
+	binary.LittleEndian.PutUint64(shortPrograms[64+32:64+40], 1)
+	if err := prevalidateELF(bytes.NewReader(shortPrograms[:64+56]), int64(len(shortPrograms))); err == nil || !strings.Contains(err.Error(), "ELF program header out of bounds") {
+		t.Fatalf("short program batch error = %v, want ELF program header out of bounds", err)
+	}
+}
+
+func TestAppendStaleProcessBoundsDeletedLibsBackingArray(t *testing.T) {
+	collector := loadedLibsCollector{wantStale: true, rawStaleLimit: 2}
+	deleted := make([]string, 0, 4096)
+	for i := range 64 {
+		deleted = append(deleted, fmt.Sprintf("/usr/lib/lib%02d.so", i))
+	}
+	collector.appendStaleProcess(loadedLibProcessScan{pid: 123, comm: "demo", deletedPaths: deleted})
+	if len(collector.rawStale) != 1 {
+		t.Fatalf("rawStale len = %d, want 1", len(collector.rawStale))
+	}
+	libs := collector.rawStale[0].DeletedLibs
+	if len(libs) != staleLibsMaxLibsPerProc {
+		t.Fatalf("DeletedLibs len = %d, want %d", len(libs), staleLibsMaxLibsPerProc)
+	}
+	if cap(libs) > staleLibsMaxLibsPerProc {
+		t.Fatalf("DeletedLibs cap = %d, want <= %d", cap(libs), staleLibsMaxLibsPerProc)
+	}
+}
+
+func TestLoadDpkgOwnersBoundedFiltersAndPreservesBudgets(t *testing.T) {
+	dir := t.TempDir()
+	aList := "  /usr/lib/libfoo.so.1  \n" +
+		"/usr/share/doc/readme\n" +
+		"/usr/lib/../lib/libclean.so.2\n" +
+		"/usr/lib/libdup.so.1\n" +
+		"/usr/bin/tool\n"
+	bList := "/usr/lib/libdup.so.1\n" +
+		"/usr/lib/libbar.so\n" +
+		"/usr/lib/libfoo.so.1\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.list"), []byte(aList), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.list"), []byte(bList), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	owners, truncated, loaded := loadDpkgOwnersBounded(dir)
+	if truncated || !loaded {
+		t.Fatalf("truncated=%v loaded=%v, want false/true", truncated, loaded)
+	}
+	want := map[string]string{
+		"/usr/lib/libfoo.so.1":   "a",
+		"/usr/lib/libclean.so.2": "a",
+		"/usr/lib/libdup.so.1":   "a",
+		"/usr/lib/libbar.so":     "b",
+	}
+	if len(owners) != len(want) {
+		t.Fatalf("owners = %+v, want %+v", owners, want)
+	}
+	for path, pkg := range want {
+		if owners[path] != pkg {
+			t.Fatalf("owner[%q] = %q, want %q (all=%+v)", path, owners[path], pkg, owners)
+		}
+	}
+
+	loadedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(loadedDir, "t1.list"), []byte("/usr/lib/libfirst.so.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(loadedDir, "absent.list"), filepath.Join(loadedDir, "broken.list")); err != nil {
+		t.Fatal(err)
+	}
+	owners, truncated, loaded = loadDpkgOwnersBounded(loadedDir)
+	if truncated || loaded {
+		t.Fatalf("missing-file truncated=%v loaded=%v, want false/false", truncated, loaded)
+	}
+	if owners["/usr/lib/libfirst.so.1"] != "t1" {
+		t.Fatalf("owners after missing file = %+v", owners)
+	}
+
+	truncDir := t.TempDir()
+	fillerLine := "/usr/share/doc/filler\n"
+	filler := strings.Repeat(fillerLine, (loadedLibsMaxDpkgListFileBytes/len(fillerLine))+100)
+	content := "/usr/lib/libfirst.so.1\n" + filler + "/usr/lib/libbeyond.so.1\n"
+	if err := os.WriteFile(filepath.Join(truncDir, "t1.list"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	owners, truncated, loaded = loadDpkgOwnersBounded(truncDir)
+	if !truncated || !loaded {
+		t.Fatalf("oversized list truncated=%v loaded=%v, want true/true", truncated, loaded)
+	}
+	if owners["/usr/lib/libfirst.so.1"] != "t1" || owners["/usr/lib/libbeyond.so.1"] != "" {
+		t.Fatalf("truncated owners = %+v", owners)
+	}
+
+	missingOwners, missingTruncated, missingLoaded := loadDpkgOwnersBounded(filepath.Join(dir, "missing"))
+	if missingOwners != nil || missingTruncated || missingLoaded {
+		t.Fatalf("missing dir owners=%v truncated=%v loaded=%v", missingOwners, missingTruncated, missingLoaded)
+	}
+}
+
+func TestCollectLoadedLibrariesUniquePartialReasonOrder(t *testing.T) {
+	procRoot := t.TempDir()
+	root := t.TempDir()
+	dev := fixtureDeviceString(t, root)
+	linkSelfNamespace(t, procRoot, 999999, "mnt:[4026531840]")
+	linkSelfRoot(t, procRoot, 999999, root)
+
+	var maps strings.Builder
+	fmt.Fprintf(&maps, "7f0000000000-7f0000100000 r-xp 00000000 %s 12345 /usr/lib/libmissing.so.1\n", dev)
+	filler := "7f0000200000-7f0000300000 rw-p 00000000 00:00 0 [heap]\n"
+	for maps.Len() <= staleLibsMaxMapsBytes {
+		maps.WriteString(filler)
+	}
+	writeProcFixture(t, procRoot, 900, "reuse", 90001, maps.String())
+	writeProcFixture(t, procRoot, 901, "steady", 90002, maps.String())
+	linkProcRoot(t, procRoot, 900, root)
+	linkProcRoot(t, procRoot, 901, root)
+
+	opts := defaultLoadedLibsCollectOptions()
+	opts.dpkgInfoDir = t.TempDir()
+	opts.onAfterMaps = func(pid int) {
+		if pid != 900 {
+			return
+		}
+		stat := fmt.Sprintf("%d (reuse) S %s%d 0 0\n", 900, strings.Repeat("0 ", 18), uint64(90003))
+		if err := os.WriteFile(filepath.Join(procRoot, "900", "stat"), []byte(stat), 0o644); err != nil {
+			t.Errorf("rewrite stat: %v", err)
+		}
+	}
+	_, err := collectLoadedLibrariesWithOptions(context.Background(), procRoot, 999999, nil, nil, nil, nil, opts)
+	requirePartialStatus(t, err)
+	want := "/proc maps truncated; loaded library identity check failed; process start changed during scan"
+	if err.Error() != want {
+		t.Fatalf("partial reason = %q, want %q", err.Error(), want)
+	}
 }

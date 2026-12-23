@@ -3,12 +3,9 @@ package analyzer
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 )
 
 const (
@@ -71,50 +70,11 @@ func DefaultBundleSignaturePath(bundlePath string) string {
 }
 
 func GenerateBundleKeyPair() (privPEM, pubPEM []byte, keyID string, err error) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("generate bundle key: %w", err)
-	}
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("marshal bundle private key: %w", err)
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("marshal bundle public key: %w", err)
-	}
-	sum := sha256.Sum256(pubDER)
-	privPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
-	pubPEM = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
-	return privPEM, pubPEM, hex.EncodeToString(sum[:]), nil
+	return keymaterial.GenerateP256KeyPair("bundle")
 }
 
 func BundleKeyID(pub *ecdsa.PublicKey) (string, error) {
-	if err := validateBundlePublicKey(pub); err != nil {
-		return "", err
-	}
-	spki, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return "", fmt.Errorf("marshal bundle public key: %w", err)
-	}
-	sum := sha256.Sum256(spki)
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func validateBundlePublicKey(pub *ecdsa.PublicKey) error {
-	if pub == nil {
-		return errors.New("bundle public key is nil")
-	}
-	if pub.Curve != elliptic.P256() {
-		return errors.New("bundle public key must use curve P-256")
-	}
-	if pub.X == nil || pub.Y == nil {
-		return errors.New("bundle public key coordinates are nil")
-	}
-	if _, err := pub.ECDH(); err != nil {
-		return fmt.Errorf("invalid bundle public key: %w", err)
-	}
-	return nil
+	return keymaterial.KeyID(pub, "bundle")
 }
 
 type BundleKeyring struct {
@@ -210,193 +170,8 @@ func (kr *BundleKeyring) Lookup(keyID string) (*ecdsa.PublicKey, bool) {
 	return cloneBundlePublicKey(pub), true
 }
 
-func decodeSinglePEMBlock(pemBytes []byte, label string) (*pem.Block, error) {
-	trimmed := bytes.TrimSpace(pemBytes)
-	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) || !bytes.HasSuffix(trimmed, []byte("-----")) {
-		return nil, fmt.Errorf("%s is not valid PEM", label)
-	}
-	if bytes.Count(trimmed, []byte("-----BEGIN ")) != 1 || bytes.Count(trimmed, []byte("-----END ")) != 1 {
-		return nil, fmt.Errorf("%s must contain a single PEM block", label)
-	}
-	block, rest := pem.Decode(trimmed)
-	if block == nil {
-		return nil, fmt.Errorf("%s is not valid PEM", label)
-	}
-	if len(block.Headers) != 0 {
-		return nil, fmt.Errorf("%s PEM block must not contain headers", label)
-	}
-	if len(bytes.TrimSpace(rest)) != 0 {
-		return nil, fmt.Errorf("%s has trailing data after PEM block", label)
-	}
-	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN "+block.Type+"-----")) {
-		return nil, fmt.Errorf("%s is not valid PEM", label)
-	}
-	return block, nil
-}
-
-func splitDERSequence(der []byte) ([]asn1.RawValue, error) {
-	var seq asn1.RawValue
-	rest, err := asn1.Unmarshal(der, &seq)
-	if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
-		return nil, errors.New("invalid DER sequence")
-	}
-	var elems []asn1.RawValue
-	for data := seq.Bytes; len(data) > 0; {
-		var elem asn1.RawValue
-		data, err = asn1.Unmarshal(data, &elem)
-		if err != nil {
-			return nil, errors.New("invalid DER sequence")
-		}
-		elems = append(elems, elem)
-	}
-	return elems, nil
-}
-
-func validateBundleSPKIDER(der []byte) error {
-	elems, err := splitDERSequence(der)
-	if err != nil || len(elems) != 2 {
-		return errors.New("invalid DER SubjectPublicKeyInfo")
-	}
-	algElems, err := splitDERSequence(elems[0].FullBytes)
-	if err != nil || len(algElems) != 2 {
-		return errors.New("invalid DER AlgorithmIdentifier")
-	}
-	if elems[1].Class != asn1.ClassUniversal || elems[1].Tag != asn1.TagBitString || elems[1].IsCompound {
-		return errors.New("invalid DER subjectPublicKey")
-	}
-	return nil
-}
-
-var (
-	oidPublicKeyECDSA = asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}
-	oidNamedCurveP256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 3, 1, 7}
-)
-
-func validateECPrivateKeyDER(der []byte, priv *ecdsa.PrivateKey) error {
-	elems, err := splitDERSequence(der)
-	if err != nil || len(elems) < 2 || len(elems) > 4 {
-		return errors.New("invalid DER ECPrivateKey")
-	}
-	if elems[0].Class != asn1.ClassUniversal || elems[0].Tag != asn1.TagInteger || elems[0].IsCompound {
-		return errors.New("invalid DER ECPrivateKey version")
-	}
-	var version int
-	if rest, err := asn1.Unmarshal(elems[0].FullBytes, &version); err != nil || len(rest) != 0 || version != 1 {
-		return errors.New("invalid DER ECPrivateKey version")
-	}
-	if elems[1].Class != asn1.ClassUniversal || elems[1].Tag != asn1.TagOctetString || elems[1].IsCompound {
-		return errors.New("invalid DER ECPrivateKey privateKey")
-	}
-	stage := 0
-	for _, elem := range elems[2:] {
-		if elem.Class != asn1.ClassContextSpecific || !elem.IsCompound {
-			return errors.New("invalid DER ECPrivateKey optional element")
-		}
-		var inner asn1.RawValue
-		rest, err := asn1.Unmarshal(elem.Bytes, &inner)
-		if err != nil || len(rest) != 0 {
-			return errors.New("invalid DER ECPrivateKey optional element")
-		}
-		switch elem.Tag {
-		case 0:
-			if stage != 0 || inner.Class != asn1.ClassUniversal || inner.Tag != asn1.TagOID || inner.IsCompound {
-				return errors.New("invalid DER ECPrivateKey parameters")
-			}
-			var curveOID asn1.ObjectIdentifier
-			if oidRest, err := asn1.Unmarshal(inner.FullBytes, &curveOID); err != nil || len(oidRest) != 0 || !curveOID.Equal(oidNamedCurveP256) {
-				return errors.New("invalid DER ECPrivateKey parameters")
-			}
-			stage = 1
-		case 1:
-			if stage > 1 || inner.Class != asn1.ClassUniversal || inner.Tag != asn1.TagBitString || inner.IsCompound {
-				return errors.New("invalid DER ECPrivateKey publicKey")
-			}
-			var bs asn1.BitString
-			if bsRest, err := asn1.Unmarshal(inner.FullBytes, &bs); err != nil || len(bsRest) != 0 || bs.BitLength%8 != 0 {
-				return errors.New("invalid DER ECPrivateKey publicKey")
-			}
-			ecdhPub, err := priv.PublicKey.ECDH()
-			if err != nil || !bytes.Equal(bs.Bytes, ecdhPub.Bytes()) {
-				return errors.New("invalid DER ECPrivateKey publicKey")
-			}
-			stage = 2
-		default:
-			return errors.New("invalid DER ECPrivateKey optional element")
-		}
-	}
-	return nil
-}
-
-func validatePKCS8PrivateKeyDER(der []byte, priv *ecdsa.PrivateKey) error {
-	elems, err := splitDERSequence(der)
-	if err != nil || len(elems) != 3 {
-		return errors.New("invalid DER PKCS#8 PrivateKeyInfo")
-	}
-	if elems[0].Class != asn1.ClassUniversal || elems[0].Tag != asn1.TagInteger || elems[0].IsCompound {
-		return errors.New("invalid DER PKCS#8 version")
-	}
-	var version int
-	rest, err := asn1.Unmarshal(elems[0].FullBytes, &version)
-	if err != nil || len(rest) != 0 || version != 0 {
-		return errors.New("invalid DER PKCS#8 version")
-	}
-	algElems, err := splitDERSequence(elems[1].FullBytes)
-	if err != nil || len(algElems) != 2 {
-		return errors.New("invalid DER PKCS#8 AlgorithmIdentifier")
-	}
-	var algoOID, curveOID asn1.ObjectIdentifier
-	if r, err := asn1.Unmarshal(algElems[0].FullBytes, &algoOID); err != nil || len(r) != 0 || !algoOID.Equal(oidPublicKeyECDSA) {
-		return errors.New("invalid DER PKCS#8 AlgorithmIdentifier")
-	}
-	if r, err := asn1.Unmarshal(algElems[1].FullBytes, &curveOID); err != nil || len(r) != 0 || !curveOID.Equal(oidNamedCurveP256) {
-		return errors.New("invalid DER PKCS#8 AlgorithmIdentifier")
-	}
-	if elems[2].Class != asn1.ClassUniversal || elems[2].Tag != asn1.TagOctetString || elems[2].IsCompound {
-		return errors.New("invalid DER PKCS#8 privateKey")
-	}
-	return validateECPrivateKeyDER(elems[2].Bytes, priv)
-}
-
-func parseBundlePublicKeyDER(der []byte) (*ecdsa.PublicKey, error) {
-	if err := validateBundleSPKIDER(der); err != nil {
-		return nil, errors.New("parse bundle public key: invalid DER")
-	}
-	parsed, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, fmt.Errorf("parse bundle public key: %w", err)
-	}
-	pub, ok := parsed.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("bundle public key must be ECDSA, got %T", parsed)
-	}
-	if err := validateBundlePublicKey(pub); err != nil {
-		return nil, err
-	}
-	canonicalSPKI, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, fmt.Errorf("marshal bundle public key: %w", err)
-	}
-	if !bytes.Equal(der, canonicalSPKI) {
-		return nil, errors.New("parse bundle public key: non-canonical DER")
-	}
-	return pub, nil
-}
-
 func ParseBundlePublicKeyPEM(pemBytes []byte) (*ecdsa.PublicKey, error) {
-	if len(pemBytes) == 0 {
-		return nil, errors.New("bundle public key is empty")
-	}
-	if len(pemBytes) > OfflineBundleKeyMaxBytes {
-		return nil, fmt.Errorf("bundle public key exceeds %d bytes", OfflineBundleKeyMaxBytes)
-	}
-	block, err := decodeSinglePEMBlock(pemBytes, "bundle public key")
-	if err != nil {
-		return nil, err
-	}
-	if block.Type != "PUBLIC KEY" {
-		return nil, errors.New("bundle public key PEM block must be PUBLIC KEY")
-	}
-	return parseBundlePublicKeyDER(block.Bytes)
+	return keymaterial.ParsePublicKeyPEM(pemBytes, "bundle", OfflineBundleKeyMaxBytes)
 }
 
 func ParseBundlePublicKeyringPEM(pemBytes []byte) (*BundleKeyring, error) {
@@ -434,7 +209,7 @@ func ParseBundlePublicKeyringPEM(pemBytes []byte) (*BundleKeyring, error) {
 		if block.Type != "PUBLIC KEY" {
 			return nil, errors.New("bundle public keyring PEM block must be PUBLIC KEY")
 		}
-		pub, err := parseBundlePublicKeyDER(block.Bytes)
+		pub, err := keymaterial.ParsePublicKeyDER(block.Bytes, "bundle")
 		if err != nil {
 			return nil, err
 		}
@@ -475,52 +250,7 @@ func LoadBundlePublicKeyring(path string) (*BundleKeyring, error) {
 }
 
 func ParseBundlePrivateKeyPEM(pemBytes []byte) (*ecdsa.PrivateKey, error) {
-	if len(pemBytes) == 0 {
-		return nil, errors.New("bundle private key is empty")
-	}
-	if len(pemBytes) > OfflineBundleKeyMaxBytes {
-		return nil, fmt.Errorf("bundle private key exceeds %d bytes", OfflineBundleKeyMaxBytes)
-	}
-	block, err := decodeSinglePEMBlock(pemBytes, "bundle private key")
-	if err != nil {
-		return nil, err
-	}
-	var priv *ecdsa.PrivateKey
-	switch block.Type {
-	case "PRIVATE KEY":
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse bundle private key: %w", err)
-		}
-		key, ok := parsed.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("bundle private key must be ECDSA, got %T", parsed)
-		}
-		if err := validateBundlePrivateKey(key); err != nil {
-			return nil, err
-		}
-		if err := validatePKCS8PrivateKeyDER(block.Bytes, key); err != nil {
-			return nil, errors.New("parse bundle private key: invalid PKCS#8 structure")
-		}
-		priv = key
-	case "EC PRIVATE KEY":
-		key, err := x509.ParseECPrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse bundle private key: %w", err)
-		}
-		if err := validateBundlePrivateKey(key); err != nil {
-			return nil, err
-		}
-		if err := validateECPrivateKeyDER(block.Bytes, key); err != nil {
-			return nil, errors.New("parse bundle private key: invalid DER")
-		}
-		priv = key
-	case "EC PARAMETERS":
-		return nil, errors.New("bundle private key PEM contains EC PARAMETERS; use PKCS#8 or generate with openssl ecparam -genkey -noout")
-	default:
-		return nil, errors.New("unsupported bundle private key PEM block type")
-	}
-	return priv, nil
+	return keymaterial.ParsePrivateKeyPEM(pemBytes, "bundle", OfflineBundleKeyMaxBytes)
 }
 
 func LoadBundlePrivateKey(path string) (*ecdsa.PrivateKey, error) {
@@ -532,29 +262,7 @@ func LoadBundlePrivateKey(path string) (*ecdsa.PrivateKey, error) {
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	file, err := openRegularFileReadOnly(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("file %s must be a regular file", path)
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
-	}
-	return data, nil
+	return keymaterial.ReadRegularFileBounded(path, maxBytes)
 }
 
 func CanonicalBundleManifestBytes(m BundleManifest) ([]byte, error) {
@@ -605,22 +313,7 @@ func isCanonicalUTCRFC3339(s string) bool {
 }
 
 func validateBundlePrivateKey(priv *ecdsa.PrivateKey) error {
-	if priv == nil {
-		return errors.New("bundle private key is nil")
-	}
-	if priv.Curve != elliptic.P256() {
-		return errors.New("bundle private key must use curve P-256")
-	}
-	if priv.D == nil || priv.D.Sign() <= 0 {
-		return errors.New("invalid bundle private key scalar")
-	}
-	if err := validateBundlePublicKey(&priv.PublicKey); err != nil {
-		return err
-	}
-	if _, err := priv.ECDH(); err != nil {
-		return fmt.Errorf("invalid bundle private key: %w", err)
-	}
-	return nil
+	return keymaterial.ValidatePrivateKey(priv, "bundle")
 }
 
 func SignOfflineBundleBytes(bundleData []byte, priv *ecdsa.PrivateKey, signedAt time.Time) ([]byte, *BundleSignatureEnvelope, error) {

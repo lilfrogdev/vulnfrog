@@ -3,6 +3,7 @@ package analyzer
 import (
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -41,28 +42,42 @@ type ReachabilityRequest struct {
 	Index          *reachabilityIndex
 }
 
+type reachabilityPackage struct {
+	version string
+	arch    string
+}
+
 type reachabilityIndex struct {
-	fwIdx         firewallIndex
-	packages      map[string][]models.PackageInfo
-	portsByPID    map[int][]models.ListeningSocket
-	libsByPackage map[string][]models.LoadedLibrary
-	unnamedLibs   []models.LoadedLibrary
-	sonameLibs    []models.LoadedLibrary
+	fwIdx              firewallIndex
+	packages           map[string][]reachabilityPackage
+	portsByPID         map[int][]models.ListeningSocket
+	libsByPackage      map[string][]models.LoadedLibrary
+	sonameLibs         []models.LoadedLibrary
+	processes          []models.ProcessInfo
+	processCommOnce    sync.Once
+	processCommByPID   map[int]string
+	ambiguousOwnership bool
 }
 
 func newReachabilityIndex(facts models.SnapshotFacts) *reachabilityIndex {
+	return newReachabilityIndexWithFirewall(facts, newFirewallIndex(facts.Firewall))
+}
+
+func newReachabilityIndexWithFirewall(facts models.SnapshotFacts, fwIdx firewallIndex) *reachabilityIndex {
 	x := &reachabilityIndex{
-		fwIdx:         newFirewallIndex(facts.Firewall),
-		packages:      make(map[string][]models.PackageInfo),
-		portsByPID:    make(map[int][]models.ListeningSocket),
-		libsByPackage: make(map[string][]models.LoadedLibrary),
+		fwIdx:              fwIdx,
+		packages:           make(map[string][]reachabilityPackage),
+		portsByPID:         make(map[int][]models.ListeningSocket),
+		libsByPackage:      make(map[string][]models.LoadedLibrary),
+		processes:          facts.Processes,
+		ambiguousOwnership: ambiguousLoadedLibraryOwnership(facts.LoadedLibraries),
 	}
 	addPkg := func(name, version, arch string) {
 		key := strings.ToLower(strings.TrimSpace(name))
 		if key == "" {
 			return
 		}
-		x.packages[key] = append(x.packages[key], models.PackageInfo{Name: name, Version: version, Arch: arch})
+		x.packages[key] = append(x.packages[key], reachabilityPackage{version: version, arch: arch})
 	}
 	for _, pkg := range facts.Packages {
 		addPkg(pkg.Name, pkg.Version, pkg.Arch)
@@ -73,12 +88,11 @@ func newReachabilityIndex(facts models.SnapshotFacts) *reachabilityIndex {
 		}
 	}
 	for _, lib := range facts.LoadedLibraries {
-		key := strings.ToLower(strings.TrimSpace(lib.PackageName))
 		if strings.EqualFold(strings.TrimSpace(lib.Provenance), "elf_soname_only") {
 			x.sonameLibs = append(x.sonameLibs, lib)
 		}
+		key := strings.ToLower(strings.TrimSpace(lib.PackageName))
 		if key == "" {
-			x.unnamedLibs = append(x.unnamedLibs, lib)
 			continue
 		}
 		x.libsByPackage[key] = append(x.libsByPackage[key], lib)
@@ -86,12 +100,28 @@ func newReachabilityIndex(facts models.SnapshotFacts) *reachabilityIndex {
 	return x
 }
 
+func (x *reachabilityIndex) runtimeProcessComms() map[int]string {
+	x.processCommOnce.Do(func() {
+		if len(x.processes) == 0 {
+			return
+		}
+		comms := make(map[int]string, len(x.processes))
+		for _, process := range x.processes {
+			if _, ok := comms[process.PID]; !ok {
+				comms[process.PID] = process.Comm
+			}
+		}
+		x.processCommByPID = comms
+	})
+	return x.processCommByPID
+}
+
 func (x *reachabilityIndex) packageLookup(name string) (version, arch string) {
 	if x == nil {
 		return "", ""
 	}
 	for _, pkg := range x.packages[strings.ToLower(strings.TrimSpace(name))] {
-		return pkg.Version, pkg.Arch
+		return pkg.version, pkg.arch
 	}
 	return "", ""
 }
@@ -101,7 +131,7 @@ func (x *reachabilityIndex) packagePresent(name, arch string) bool {
 		return false
 	}
 	for _, pkg := range x.packages[strings.ToLower(strings.TrimSpace(name))] {
-		if archCompatible(pkg.Arch, arch) {
+		if archCompatible(pkg.arch, arch) {
 			return true
 		}
 	}
@@ -114,7 +144,7 @@ func (x *reachabilityIndex) packageHasMultipleVersions(name string) bool {
 	}
 	first := ""
 	for _, pkg := range x.packages[strings.ToLower(strings.TrimSpace(name))] {
-		version := strings.TrimSpace(pkg.Version)
+		version := strings.TrimSpace(pkg.version)
 		if version == "" {
 			continue
 		}
@@ -269,15 +299,6 @@ func EvaluateReachability(req ReachabilityRequest) models.ReachabilityDecision {
 	for _, lib := range idx.libsByPackage[strings.ToLower(target)] {
 		consider(lib)
 	}
-	for _, lib := range idx.unnamedLibs {
-		if !strings.EqualFold(strings.TrimSpace(lib.PackageName), target) {
-			if sonameOnlyMatch(lib, target, req.Architecture) {
-				sonameOnly = true
-			}
-			continue
-		}
-		consider(lib)
-	}
 	for _, lib := range idx.sonameLibs {
 		if strings.EqualFold(strings.TrimSpace(lib.PackageName), target) {
 			continue
@@ -342,7 +363,7 @@ func EvaluateReachability(req ReachabilityRequest) models.ReachabilityDecision {
 			decision.HighestStage = models.ReachabilityStageExposed
 			decision.Reasons = appendUnique(decision.Reasons, "public_exposure_observed")
 		}
-		if runtimeSignalMatches(req.RuntimeSignals, matched, rawLib.StartedAt, decision.ObservedAt, facts.Processes) {
+		if len(req.RuntimeSignals) > 0 && runtimeSignalMatches(req.RuntimeSignals, pids, rawLib.StartedAt, decision.ObservedAt, idx.runtimeProcessComms()) {
 			decision.HighestStage = models.ReachabilityStageRuntimeSignal
 			decision.Reasons = appendUnique(decision.Reasons, "runtime_signal_correlated")
 		}
@@ -390,7 +411,7 @@ func EvaluateReachability(req ReachabilityRequest) models.ReachabilityDecision {
 			decision.Reasons = appendUnique(decision.Reasons, reachabilityReasonMissingReferenceTime)
 			return decision
 		}
-		if ambiguousLoadedLibraryOwnership(facts.LoadedLibraries) {
+		if idx.ambiguousOwnership {
 			decision.State = models.Unknown
 			decision.Reasons = appendUnique(decision.Reasons, reachabilityReasonAmbiguousOwnership)
 			return decision
@@ -546,14 +567,6 @@ func archCompatible(libArch, reqArch string) bool {
 	return true
 }
 
-func libMatchesTarget(lib models.LoadedLibrary, target, arch string) bool {
-	if !strings.EqualFold(strings.TrimSpace(lib.PackageName), target) {
-		return false
-	}
-	return archCompatible(lib.Architecture, arch) && verifiedOwnershipProvenance(lib.Provenance) &&
-		!lib.Deleted && lib.PID > 0 && lib.ProcessStart > 0
-}
-
 func sonameOnlyMatch(lib models.LoadedLibrary, target, arch string) bool {
 	if !archCompatible(lib.Architecture, arch) {
 		return false
@@ -593,16 +606,8 @@ func sonameOnlyMatch(lib models.LoadedLibrary, target, arch string) bool {
 		(strings.Contains(trimmedTarget, trimmedBase) || strings.Contains(trimmedBase, trimmedTarget))
 }
 
-func packageLookupInSnapshot(facts models.SnapshotFacts, name string) (version, arch string) {
-	return newReachabilityIndex(facts).packageLookup(name)
-}
-
-func packagePresentInSnapshot(facts models.SnapshotFacts, name, arch string) bool {
-	return newReachabilityIndex(facts).packagePresent(name, arch)
-}
-
-func runtimeSignalMatches(events []models.RuntimeEvent, matched []models.LoadedLibrary, obsStart, obsAt time.Time, processes []models.ProcessInfo) bool {
-	if len(events) == 0 || len(matched) == 0 || obsAt.IsZero() {
+func runtimeSignalMatches(events []models.RuntimeEvent, pids map[int]struct{}, obsStart, obsAt time.Time, processCommByPID map[int]string) bool {
+	if len(events) == 0 || len(pids) == 0 || obsAt.IsZero() {
 		return false
 	}
 	skew := models.DefaultMaxClockSkew
@@ -617,10 +622,10 @@ func runtimeSignalMatches(events []models.RuntimeEvent, matched []models.LoadedL
 		if !obsStart.IsZero() && event.Timestamp.Before(obsStart.Add(-skew)) {
 			continue
 		}
-		if !runtimeEventPIDMatches(matched, int(event.PID)) {
+		if _, ok := pids[int(event.PID)]; !ok {
 			continue
 		}
-		if !runtimeEventCommMatches(processes, int(event.PID), event.Comm) {
+		if !runtimeEventCommMatches(processCommByPID, int(event.PID), event.Comm) {
 			continue
 		}
 		return true
@@ -628,27 +633,16 @@ func runtimeSignalMatches(events []models.RuntimeEvent, matched []models.LoadedL
 	return false
 }
 
-func runtimeEventPIDMatches(matched []models.LoadedLibrary, pid int) bool {
-	for _, lib := range matched {
-		if lib.PID == pid && lib.ProcessStart > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func runtimeEventCommMatches(processes []models.ProcessInfo, pid int, comm string) bool {
+func runtimeEventCommMatches(processCommByPID map[int]string, pid int, comm string) bool {
 	comm = strings.TrimSpace(comm)
 	if comm == "" {
 		return false
 	}
-	for _, process := range processes {
-		if process.PID != pid {
-			continue
-		}
-		return strings.EqualFold(strings.TrimSpace(process.Comm), comm)
+	first, ok := processCommByPID[pid]
+	if !ok {
+		return false
 	}
-	return false
+	return strings.EqualFold(strings.TrimSpace(first), comm)
 }
 
 func reachabilityEventRecent(timestamp, now time.Time) bool {

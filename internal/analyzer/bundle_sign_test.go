@@ -23,6 +23,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 )
 
 const testRSAPublicPEM = `-----BEGIN PUBLIC KEY-----
@@ -908,7 +910,7 @@ func testDERSequence(t *testing.T, parts ...[]byte) []byte {
 
 func testDERElements(t *testing.T, der []byte) []asn1.RawValue {
 	t.Helper()
-	elems, err := splitDERSequence(der)
+	elems, err := keymaterial.SplitDERSequence(der)
 	if err != nil {
 		t.Fatalf("split DER sequence: %v", err)
 	}

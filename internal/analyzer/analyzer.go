@@ -466,7 +466,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	facts := snap.Facts
 	hostname := host.Hostname
 	idx := newSnapshotIndex(facts, true)
-	reachIdx := newReachabilityIndex(facts)
+	var reachIdx *reachabilityIndex
 	if hostname == "" {
 		hostname = facts.Host.Hostname
 	}
@@ -802,7 +802,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		}
 	}
 
-	addStaleLibraryFindings(facts, add)
+	addStaleLibraryFindings(facts, idx.fwIdx, add)
 
 	certHighDays, certWarnDays := certWindows(policy)
 	for _, cert := range facts.TLSCerts {
@@ -1047,6 +1047,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				decisions := make([]models.ReachabilityDecision, 0, len(installed))
 				for _, candidate := range installed {
+					if reachIdx == nil {
+						reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
+					}
 					decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
 						Snapshot:       &snap,
 						PackageName:    pkg.Name,
@@ -1584,7 +1587,11 @@ type snapshotIndex struct {
 }
 
 func newSnapshotIndex(f models.SnapshotFacts, full bool) *snapshotIndex {
-	x := &snapshotIndex{fwIdx: newFirewallIndex(f.Firewall), containers: f.Docker.Containers, containersByName: map[string]int{}, containersByID: map[string]int{}, idPrefixes: map[string]int{}, containersByPort: map[socketKey][]indexedBinding{}}
+	return newSnapshotIndexWithFirewall(f, full, newFirewallIndex(f.Firewall))
+}
+
+func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firewallIndex) *snapshotIndex {
+	x := &snapshotIndex{fwIdx: fwIdx, containers: f.Docker.Containers, containersByName: map[string]int{}, containersByID: map[string]int{}, idPrefixes: map[string]int{}, containersByPort: map[socketKey][]indexedBinding{}}
 	lengths := map[int]bool{}
 	for _, s := range f.Ports {
 		if n := len(s.ContainerID); n > 0 && n <= 64 {
@@ -1713,9 +1720,6 @@ func (x *snapshotIndex) containerForSocket(s models.ListeningSocket) (models.Doc
 	}
 	return models.DockerContainer{}, false
 }
-func serviceExposureSocket(packageName string, facts models.SnapshotFacts) (models.ListeningSocket, bool) {
-	return newSnapshotIndex(facts, true).serviceExposureSocket(packageName)
-}
 func (x *snapshotIndex) serviceExposureSocket(packageName string) (models.ListeningSocket, bool) {
 	name := strings.ToLower(packageName)
 	openssl := strings.HasPrefix(name, "openssl")
@@ -1769,9 +1773,6 @@ func certServesPort(port int, certs []models.TLSCertInfo) bool {
 	return false
 }
 
-func packageRunning(name string, facts models.SnapshotFacts) bool {
-	return newSnapshotIndex(facts, true).packageRunning(name)
-}
 func (x *snapshotIndex) packageRunning(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
@@ -1821,7 +1822,7 @@ type staleServiceGroup struct {
 }
 
 // addStaleLibraryFindings emits one finding per daemon, not per worker PID.
-func addStaleLibraryFindings(facts models.SnapshotFacts, add func(findingSpec) models.Finding) {
+func addStaleLibraryFindings(facts models.SnapshotFacts, fwIdx firewallIndex, add func(findingSpec) models.Finding) {
 	if len(facts.StaleLibraries) == 0 {
 		return
 	}
@@ -1907,7 +1908,7 @@ func addStaleLibraryFindings(facts models.SnapshotFacts, add func(findingSpec) m
 			if socket.Port > 0 {
 				group.ports[socket.Port] = struct{}{}
 			}
-			if isPubliclyReachable(socket, facts.Firewall) {
+			if fwIdx.status(socket) == FirewallStatusExposed {
 				publicExposed = true
 				if socket.Port > 0 {
 					publicPorts[socket.Port] = struct{}{}

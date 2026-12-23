@@ -229,9 +229,9 @@ func (b *OfflineBundle) rarestPackageGram(name string) string {
 	return rarest
 }
 
-func (b *OfflineBundle) candidates(name string) []int {
+func (b *OfflineBundle) appendCandidates(ids []int, name string) []int {
 	name = normalizePackageName(name)
-	ids := append([]int(nil), b.byPackage[name]...)
+	ids = append(ids, b.byPackage[name]...)
 	if aliases := packageAliases(name); len(aliases) > 0 && aliases[0] != name {
 		ids = append(ids, b.byPackage[aliases[0]]...)
 	}
@@ -262,6 +262,7 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 		b = &copyBundle
 	}
 	seen := make(map[string]struct{}, len(pkgs))
+	var candidateBuf []int
 	for _, pkg := range pkgs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -276,13 +277,31 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 			continue
 		}
 		seen[key] = struct{}{}
-		for _, i := range b.candidates(pkg.Name) {
+		firstID := ""
+		var pkgSeen map[string]struct{}
+		candidates := b.appendCandidates(candidateBuf[:0], pkg.Name)
+		candidateBuf = candidates
+		for _, i := range candidates {
 			advisory := b.Advisories[i]
 			vuln, ok := matchBundleAdvisory(advisory, pkg)
 			if !ok {
 				continue
 			}
-			out[key] = mergeVulnerabilities(out[key], []Vulnerability{vuln})
+			if vuln.ID != "" {
+				if firstID == "" {
+					firstID = vuln.ID
+				} else if vuln.ID == firstID {
+					continue
+				} else if pkgSeen == nil {
+					pkgSeen = map[string]struct{}{firstID: {}, vuln.ID: {}}
+				} else {
+					if _, dup := pkgSeen[vuln.ID]; dup {
+						continue
+					}
+					pkgSeen[vuln.ID] = struct{}{}
+				}
+			}
+			out[key] = append(out[key], vuln)
 		}
 	}
 	return out, nil

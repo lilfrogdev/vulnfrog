@@ -382,10 +382,6 @@ func firewallStatusFor(socket models.ListeningSocket, firewall models.FirewallPo
 	return newFirewallIndex(firewall).status(socket)
 }
 
-func isPubliclyReachable(socket models.ListeningSocket, firewall models.FirewallPosture) bool {
-	return firewallStatusFor(socket, firewall) == FirewallStatusExposed
-}
-
 // IsSSHPubliclyExposed reports whether an authoritative snapshot shows an internet-exposed SSH listener.
 func IsSSHPubliclyExposed(facts models.SnapshotFacts) (exposed bool, authoritative bool) {
 	if !facts.CollectorAuthoritative("ports") || !facts.CollectorAuthoritative("firewall") || !facts.CollectorAuthoritative("ssh") {
@@ -447,19 +443,6 @@ func certTargetPort(target string) int {
 		return 0
 	}
 	return port
-}
-
-func certificateIsPublic(cert models.TLSCertInfo, ports []models.ListeningSocket) bool {
-	port := certTargetPort(cert.Target)
-	if port == 0 {
-		return false
-	}
-	for _, socket := range ports {
-		if socket.Port == port && socket.Public {
-			return true
-		}
-	}
-	return false
 }
 
 func containerForSocket(socket models.ListeningSocket, containers []models.DockerContainer) (models.DockerContainer, bool) {
