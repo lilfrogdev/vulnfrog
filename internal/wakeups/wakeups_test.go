@@ -1885,7 +1885,7 @@ func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
 		return payload
 	}
 
-	t.Run("dispatch retains fallback when provider is empty", func(t *testing.T) {
+	t.Run("dispatch ignores request fallback when provider is empty", func(t *testing.T) {
 		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
 		st := &fakeStore{}
 		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
@@ -1897,9 +1897,10 @@ func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
 		if len(events) != 1 || events[0].Status != statusSent {
 			t.Fatalf("events = %+v, want one sent delivery", events)
 		}
-		payload := decodeMCPURL(t, requireCaptured(t, requests))
-		if payload.MCP.URL != fallback+"/mcp" {
-			t.Fatalf("mcp.url = %q, want %q", payload.MCP.URL, fallback+"/mcp")
+		req := requireCaptured(t, requests)
+		payload := decodeMCPURL(t, req)
+		if payload.MCP.URL != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("mcp.url = %q (body=%s), want empty without configured provider", payload.MCP.URL, req.body)
 		}
 		if payload.MCP.Token != "" {
 			t.Fatalf("mcp.token = %q, want empty", payload.MCP.Token)
@@ -1924,7 +1925,7 @@ func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
 		}
 	})
 
-	t.Run("outbox retry retains fallback when provider is empty", func(t *testing.T) {
+	t.Run("outbox retry ignores stored fallback when provider is empty", func(t *testing.T) {
 		srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
 		st := &fakeStore{}
 		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
@@ -1944,9 +1945,10 @@ func TestTokenlessWakeupRetainsRequestFallbackBaseURL(t *testing.T) {
 		if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err == nil {
 			t.Fatal("DeliverOutboxItem error = nil, want failed delivery")
 		}
-		payload := decodeMCPURL(t, requireCaptured(t, requests))
-		if payload.MCP.URL != fallback+"/mcp" {
-			t.Fatalf("retry mcp.url = %q, want %q", payload.MCP.URL, fallback+"/mcp")
+		req := requireCaptured(t, requests)
+		payload := decodeMCPURL(t, req)
+		if payload.MCP.URL != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("retry mcp.url = %q (body=%s), want empty without configured provider", payload.MCP.URL, req.body)
 		}
 	})
 

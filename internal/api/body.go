@@ -93,10 +93,10 @@ func (s *Server) isSecureCookieRequest(r *http.Request) bool {
 }
 
 func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
-	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.effectiveBaseURL(r), recalcHost)
+	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.configuredBaseURL(), recalcHost)
 }
 
-func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, baseURL string, recalcHost bool) {
+func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, _ string, recalcHost bool) {
 	if host == nil {
 		return
 	}
@@ -115,11 +115,12 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 			policy = loaded
 		}
 	}
+	configured := s.configuredBaseURL()
 	if s.alerts != nil && policy != nil {
 		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.configuredBaseURL())
+		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, configured)
 		cancel()
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, configured)
 	s.wakeDeliveryOutboxWorkers()
 }

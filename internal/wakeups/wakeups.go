@@ -96,12 +96,7 @@ func (d *Dispatcher) getBaseURLProvider() func() string {
 
 func (d *Dispatcher) resolveBaseURL(w models.AgentWakeup, fallback string) string {
 	if provider := d.getBaseURLProvider(); provider != nil {
-		if w.IncludeMCPToken {
-			return normalizeWakeupBaseURL(provider())
-		}
-		if configured := normalizeWakeupBaseURL(provider()); configured != "" {
-			return configured
-		}
+		return normalizeWakeupBaseURL(provider())
 	}
 	return normalizeWakeupBaseURL(fallback)
 }
@@ -721,8 +716,7 @@ func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.Delivery
 	var effectiveBase string
 	if provider := d.getBaseURLProvider(); provider != nil {
 		effectiveBase = normalizeWakeupBaseURL(provider())
-	}
-	if !w.IncludeMCPToken && effectiveBase == "" {
+	} else if !w.IncludeMCPToken {
 		effectiveBase = normalizeWakeupBaseURL(p.BaseURL)
 	}
 	err = d.deliverWithResolvedBaseURL(ctx, item.WorkspaceID, *w, h, f, p.Trigger, effectiveBase, p.WorkspacePrompt, p.EventID, &ev)

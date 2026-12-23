@@ -748,8 +748,8 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	select {
 	case body := <-requests:
 		url, token := decodeMCP(body)
-		if url != "http://request-host.invalid/mcp" || token != "" {
-			t.Fatalf("async mcp = url %q token %q, want request fallback url", url, token)
+		if url != "" || token != "" || strings.Contains(string(body), "request-host.invalid") {
+			t.Fatalf("async mcp = url %q token %q (body=%s), want empty url and no request-derived host", url, token, body)
 		}
 	default:
 		t.Fatal("expected an async tokenless wakeup request")
@@ -771,8 +771,8 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	select {
 	case body := <-requests:
 		url, token := decodeMCP(body)
-		if url != "http://request-host.invalid/mcp" || token != "" {
-			t.Fatalf("test wakeup mcp = url %q token %q, want request fallback url", url, token)
+		if url != "" || token != "" || strings.Contains(string(body), "request-host.invalid") {
+			t.Fatalf("test wakeup mcp = url %q token %q (body=%s), want empty url and no request-derived host", url, token, body)
 		}
 	default:
 		t.Fatal("expected a test tokenless wakeup request")
