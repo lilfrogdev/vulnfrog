@@ -740,7 +740,10 @@ func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 		return ""
 	}
 	value := base64.RawURLEncoding.EncodeToString(nonce)
-	token := value + "." + s.auth.SignValue(csrfSignedValue(value, w, r))
+	token := s.auth.SignCSRFToken(value, csrfSignedValue(value, w, r))
+	if token == "" {
+		return ""
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthCSRFCookieName,
 		Value:    token,
@@ -764,11 +767,9 @@ func (s *Server) verifyCSRFToken(r *http.Request, formToken string) bool {
 	if !hmac.Equal([]byte(cookie.Value), []byte(formToken)) {
 		return false
 	}
-	nonce, sig, ok := strings.Cut(formToken, ".")
-	if !ok || nonce == "" || sig == "" {
-		return false
-	}
-	return s.auth.VerifySignedValue(csrfSignedValue(nonce, nil, r), sig)
+	return s.auth.VerifyCSRFToken(formToken, func(nonce string) string {
+		return csrfSignedValue(nonce, nil, r)
+	})
 }
 
 // csrfSignedValue binds the token to the current session so a pre-login token cannot be reused post-login.

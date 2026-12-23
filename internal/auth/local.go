@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,11 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -28,9 +29,10 @@ import (
 )
 
 const (
-	sessionTTL   = 7 * 24 * time.Hour
-	agentScope   = "ingest"
-	apiKeyPrefix = "vfk"
+	sessionTTL     = 7 * 24 * time.Hour
+	agentScope     = "ingest"
+	apiKeyPrefix   = "vfk"
+	encodedHMACLen = 43
 )
 
 const (
@@ -172,14 +174,66 @@ func verifyArgon2id(hash, password string) bool {
 	return subtle.ConstantTimeCompare(computed, key) == 1
 }
 
+const (
+	hkdfInfoSessionHMAC = "vulnfrog/v2/session-hmac-sha256"
+	hkdfInfoCSRFHMAC    = "vulnfrog/v2/oauth-csrf-hmac-sha256"
+	hkdfInfoOIDCAEAD    = "vulnfrog/v2/oidc-tx-aes256-gcm"
+	hkdfInfoCursorAEAD  = "vulnfrog/v2/mcp-event-cursor-aes256-gcm"
+)
+
+type tokenFormatVersion uint8
+
+const (
+	tokenFormatV1 tokenFormatVersion = 1
+	tokenFormatV2 tokenFormatVersion = 2
+
+	defaultTokenFormatVersion = tokenFormatV1
+)
+
+type purposeKeys struct {
+	sessionHMAC [32]byte
+	csrfHMAC    [32]byte
+	oidcAEAD    cipher.AEAD
+	cursorAEAD  cipher.AEAD
+}
+
+func deriveKey(secret []byte, info string) ([]byte, error) {
+	return hkdf.Key(sha256.New, secret, nil, info, 32)
+}
+
+func mustNewAEAD(key []byte) cipher.AEAD {
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		panic("auth: unable to initialize AES cipher: " + err.Error())
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		panic("auth: unable to initialize AES-GCM: " + err.Error())
+	}
+	return aead
+}
+
+func decodeCanonicalBase64URL(s string) ([]byte, bool) {
+	if s == "" {
+		return nil, false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != s {
+		return nil, false
+	}
+	return decoded, true
+}
+
 type LocalAdminAuth struct {
-	sealOnce     sync.Once
-	sealGCM      cipher.AEAD
-	sealErr      error
-	st           store.Store
-	secret       []byte
-	cookieSecure bool
-	now          func() time.Time
+	st            store.Store
+	secret        []byte
+	keys          purposeKeys
+	keysReady     bool
+	legacyAEAD    cipher.AEAD
+	formatVersion tokenFormatVersion
+	cookieSecure  bool
+	now           func() time.Time
 }
 
 var _ Authenticator = (*LocalAdminAuth)(nil)
@@ -192,12 +246,65 @@ func NewLocalAdminAuth(st store.Store, sessionSecret string, cookieSecure bool) 
 			panic("auth: unable to generate session secret: " + err.Error())
 		}
 	}
-	return &LocalAdminAuth{
-		st:           st,
-		secret:       secret,
-		cookieSecure: cookieSecure,
-		now:          time.Now,
+	a := &LocalAdminAuth{
+		st:            st,
+		secret:        secret,
+		cookieSecure:  cookieSecure,
+		now:           time.Now,
+		formatVersion: defaultTokenFormatVersion,
 	}
+	a.initKeys()
+	return a
+}
+
+func (a *LocalAdminAuth) initKeys() {
+	sessionKey, err := deriveKey(a.secret, hkdfInfoSessionHMAC)
+	if err != nil {
+		panic("auth: unable to derive session HMAC key: " + err.Error())
+	}
+	copy(a.keys.sessionHMAC[:], sessionKey)
+	clear(sessionKey)
+
+	csrfKey, err := deriveKey(a.secret, hkdfInfoCSRFHMAC)
+	if err != nil {
+		panic("auth: unable to derive CSRF HMAC key: " + err.Error())
+	}
+	copy(a.keys.csrfHMAC[:], csrfKey)
+	clear(csrfKey)
+
+	oidcKey, err := deriveKey(a.secret, hkdfInfoOIDCAEAD)
+	if err != nil {
+		panic("auth: unable to derive OIDC AEAD key: " + err.Error())
+	}
+	a.keys.oidcAEAD = mustNewAEAD(oidcKey)
+
+	cursorKey, err := deriveKey(a.secret, hkdfInfoCursorAEAD)
+	if err != nil {
+		panic("auth: unable to derive cursor AEAD key: " + err.Error())
+	}
+	a.keys.cursorAEAD = mustNewAEAD(cursorKey)
+
+	h := sha256.New()
+	h.Write([]byte("vf-seal-v1|"))
+	h.Write(a.secret)
+	a.legacyAEAD = mustNewAEAD(h.Sum(nil))
+	a.keysReady = true
+}
+
+func (a *LocalAdminAuth) initialized() bool {
+	return a != nil && a.keysReady && len(a.secret) > 0 && a.legacyAEAD != nil && a.keys.oidcAEAD != nil && a.keys.cursorAEAD != nil
+}
+
+func (a *LocalAdminAuth) WithTokenFormatV2ForTest() *LocalAdminAuth {
+	if flag.Lookup("test.v") == nil {
+		panic("auth: WithTokenFormatV2ForTest may only be called under go test")
+	}
+	if !a.initialized() {
+		panic("auth: WithTokenFormatV2ForTest requires an initialized LocalAdminAuth")
+	}
+	cp := *a
+	cp.formatVersion = tokenFormatV2
+	return &cp
 }
 
 func (a *LocalAdminAuth) NeedsSetup(ctx context.Context, workspaceID string) (bool, error) {
@@ -430,6 +537,9 @@ func (a *LocalAdminAuth) CreateSessionTokenWithPasswordHash(ctx context.Context,
 }
 
 func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user models.User, expectedPasswordHash string) (string, error) {
+	if !a.initialized() {
+		return "", ErrInvalidToken
+	}
 	if strings.TrimSpace(user.WorkspaceID) == "" {
 		return "", ErrInvalidWorkspace
 	}
@@ -468,25 +578,61 @@ func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user
 	if err != nil {
 		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + a.sign(payload), nil
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	if a.formatVersion == tokenFormatV2 {
+		mac := hmac.New(sha256.New, a.keys.sessionHMAC[:])
+		mac.Write([]byte("s2."))
+		mac.Write([]byte(encoded))
+		return "s2." + encoded + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+	}
+	return encoded + "." + a.sign(payload), nil
 }
 
 func (a *LocalAdminAuth) parseSessionToken(token string) (*sessionPayload, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 2 {
+	if !a.initialized() {
 		return nil, ErrInvalidToken
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return nil, ErrInvalidToken
-	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, ErrInvalidToken
-	}
-	mac := hmac.New(sha256.New, a.secret)
-	mac.Write(payload)
-	if !hmac.Equal(sig, mac.Sum(nil)) {
+	parts := strings.SplitN(token, ".", 4)
+	var payload, sig []byte
+	switch len(parts) {
+	case 2:
+		if len(parts[1]) != encodedHMACLen {
+			return nil, ErrInvalidToken
+		}
+		var ok bool
+		payload, ok = decodeCanonicalBase64URL(parts[0])
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		sig, ok = decodeCanonicalBase64URL(parts[1])
+		if !ok || len(sig) != sha256.Size {
+			return nil, ErrInvalidToken
+		}
+		mac := hmac.New(sha256.New, a.secret)
+		mac.Write(payload)
+		if !hmac.Equal(sig, mac.Sum(nil)) {
+			return nil, ErrInvalidToken
+		}
+	case 3:
+		if parts[0] != "s2" || len(parts[2]) != encodedHMACLen {
+			return nil, ErrInvalidToken
+		}
+		var ok bool
+		payload, ok = decodeCanonicalBase64URL(parts[1])
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		sig, ok = decodeCanonicalBase64URL(parts[2])
+		if !ok || len(sig) != sha256.Size {
+			return nil, ErrInvalidToken
+		}
+		mac := hmac.New(sha256.New, a.keys.sessionHMAC[:])
+		mac.Write([]byte("s2."))
+		mac.Write([]byte(parts[1]))
+		if !hmac.Equal(sig, mac.Sum(nil)) {
+			return nil, ErrInvalidToken
+		}
+	default:
 		return nil, ErrInvalidToken
 	}
 	var p sessionPayload
@@ -611,58 +757,127 @@ func (a *LocalAdminAuth) CookieSecure() bool {
 	return a.cookieSecure
 }
 
-// SignValue returns an HMAC-SHA256 signature usable for OAuth state and CSRF tokens.
-func (a *LocalAdminAuth) SignValue(value string) string {
+func (a *LocalAdminAuth) SignCSRFToken(nonce, signedValue string) string {
+	if !a.initialized() {
+		return ""
+	}
+	if _, ok := decodeCanonicalBase64URL(nonce); !ok {
+		return ""
+	}
+	if a.formatVersion == tokenFormatV2 {
+		mac := hmac.New(sha256.New, a.keys.csrfHMAC[:])
+		mac.Write([]byte("c2."))
+		mac.Write([]byte(signedValue))
+		return nonce + ".c2." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
 	mac := hmac.New(sha256.New, a.secret)
-	mac.Write([]byte(value))
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	mac.Write([]byte(signedValue))
+	return nonce + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (a *LocalAdminAuth) VerifySignedValue(value, sig string) bool {
-	expected, err := base64.RawURLEncoding.DecodeString(a.SignValue(value))
-	if err != nil {
+func (a *LocalAdminAuth) VerifyCSRFToken(token string, signedValueForNonce func(nonce string) string) bool {
+	if !a.initialized() || signedValueForNonce == nil {
 		return false
 	}
-	actual, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil {
-		return false
-	}
-	return hmac.Equal(actual, expected)
-}
-
-func (a *LocalAdminAuth) sealAEAD() (cipher.AEAD, error) {
-	a.sealOnce.Do(func() {
-		key := sha256.Sum256(append([]byte("vf-seal-v1|"), a.secret...))
-		block, err := aes.NewCipher(key[:])
-		if err != nil {
-			a.sealErr = err
-			return
+	parts := strings.SplitN(token, ".", 4)
+	switch len(parts) {
+	case 2:
+		if len(parts[1]) != encodedHMACLen {
+			return false
 		}
-		a.sealGCM, a.sealErr = cipher.NewGCMWithRandomNonce(block)
-	})
-	return a.sealGCM, a.sealErr
+		if _, ok := decodeCanonicalBase64URL(parts[0]); !ok {
+			return false
+		}
+		sig, ok := decodeCanonicalBase64URL(parts[1])
+		if !ok || len(sig) != sha256.Size {
+			return false
+		}
+		mac := hmac.New(sha256.New, a.secret)
+		mac.Write([]byte(signedValueForNonce(parts[0])))
+		return hmac.Equal(sig, mac.Sum(nil))
+	case 3:
+		if parts[1] != "c2" || len(parts[2]) != encodedHMACLen {
+			return false
+		}
+		if _, ok := decodeCanonicalBase64URL(parts[0]); !ok {
+			return false
+		}
+		sig, ok := decodeCanonicalBase64URL(parts[2])
+		if !ok || len(sig) != sha256.Size {
+			return false
+		}
+		mac := hmac.New(sha256.New, a.keys.csrfHMAC[:])
+		mac.Write([]byte("c2."))
+		mac.Write([]byte(signedValueForNonce(parts[0])))
+		return hmac.Equal(sig, mac.Sum(nil))
+	default:
+		return false
+	}
 }
 
-// SealValue encrypts a value with AES-256-GCM using a random nonce prepended to the ciphertext.
-func (a *LocalAdminAuth) SealValue(plaintext []byte) (string, error) {
-	gcm, err := a.sealAEAD()
-	if err != nil {
-		return "", err
+func (a *LocalAdminAuth) SealOIDCTx(plaintext []byte) (string, error) {
+	if !a.initialized() {
+		return "", ErrInvalidToken
 	}
-	ct := gcm.Seal(nil, nil, plaintext, nil)
-	return base64.RawURLEncoding.EncodeToString(ct), nil
+	return a.sealVersionedAEAD(plaintext, "o2.", a.legacyAEAD, a.keys.oidcAEAD), nil
 }
 
-func (a *LocalAdminAuth) OpenValue(sealed string) ([]byte, error) {
-	gcm, err := a.sealAEAD()
-	if err != nil {
-		return nil, err
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(sealed)
-	if err != nil || len(raw) <= gcm.Overhead() {
+func (a *LocalAdminAuth) OpenOIDCTx(sealed string) ([]byte, error) {
+	if !a.initialized() {
 		return nil, ErrInvalidToken
 	}
-	plaintext, err := gcm.Open(nil, nil, raw, nil)
+	return a.openVersionedAEAD(sealed, "o2.", a.legacyAEAD, a.keys.oidcAEAD)
+}
+
+func (a *LocalAdminAuth) SealEventCursor(plaintext []byte) (string, error) {
+	if !a.initialized() {
+		return "", ErrInvalidToken
+	}
+	return a.sealVersionedAEAD(plaintext, "m2.", a.legacyAEAD, a.keys.cursorAEAD), nil
+}
+
+func (a *LocalAdminAuth) OpenEventCursor(sealed string) ([]byte, error) {
+	if !a.initialized() {
+		return nil, ErrInvalidToken
+	}
+	return a.openVersionedAEAD(sealed, "m2.", a.legacyAEAD, a.keys.cursorAEAD)
+}
+
+func (a *LocalAdminAuth) sealVersionedAEAD(plaintext []byte, v2Tag string, v1, v2 cipher.AEAD) string {
+	if a.formatVersion == tokenFormatV2 {
+		ct := v2.Seal(nil, nil, plaintext, []byte(v2Tag))
+		return v2Tag + base64.RawURLEncoding.EncodeToString(ct)
+	}
+	ct := v1.Seal(nil, nil, plaintext, nil)
+	return base64.RawURLEncoding.EncodeToString(ct)
+}
+
+func (a *LocalAdminAuth) openVersionedAEAD(sealed, v2Tag string, v1, v2 cipher.AEAD) ([]byte, error) {
+	var (
+		raw []byte
+		gcm cipher.AEAD
+		aad []byte
+	)
+	if strings.HasPrefix(sealed, v2Tag) {
+		decoded, ok := decodeCanonicalBase64URL(sealed[len(v2Tag):])
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		raw, gcm, aad = decoded, v2, []byte(v2Tag)
+	} else {
+		if strings.Contains(sealed, ".") {
+			return nil, ErrInvalidToken
+		}
+		decoded, ok := decodeCanonicalBase64URL(sealed)
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		raw, gcm = decoded, v1
+	}
+	if len(raw) <= gcm.Overhead() {
+		return nil, ErrInvalidToken
+	}
+	plaintext, err := gcm.Open(nil, nil, raw, aad)
 	if err != nil {
 		return nil, ErrInvalidToken
 	}

@@ -547,19 +547,28 @@ func TestSignedValues(t *testing.T) {
 	if !a.CookieSecure() {
 		t.Error("CookieSecure() = false, want true")
 	}
+	nonce := base64.RawURLEncoding.EncodeToString([]byte("csrf-nonce"))
 	value := "oauth-state-123"
-	sig := a.SignValue(value)
-	if !a.VerifySignedValue(value, sig) {
+	token := a.SignCSRFToken(nonce, value)
+	if token == "" {
+		t.Fatal("SignCSRFToken returned an empty token")
+	}
+	if !a.VerifyCSRFToken(token, func(got string) string {
+		if got != nonce {
+			t.Errorf("signed value nonce = %q, want %q", got, nonce)
+		}
+		return value
+	}) {
 		t.Error("valid signature rejected")
 	}
-	if a.VerifySignedValue("other-value", sig) {
+	if a.VerifyCSRFToken(token, func(string) string { return "other-value" }) {
 		t.Error("signature accepted for a different value")
 	}
-	if a.VerifySignedValue(value, "not base64!") {
+	if a.VerifyCSRFToken(nonce+".not base64!", func(string) string { return value }) {
 		t.Error("malformed signature accepted")
 	}
 	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
-	if other.VerifySignedValue(value, sig) {
+	if other.VerifyCSRFToken(token, func(string) string { return value }) {
 		t.Error("signature accepted with a different secret")
 	}
 }
@@ -1618,13 +1627,13 @@ func TestSealValueRoundTripAndTamper(t *testing.T) {
 	a, _ := newTestAuth(t)
 	plaintext := []byte("oauth-state-and-pkce-verifier")
 
-	sealed, err := a.SealValue(plaintext)
+	sealed, err := a.SealOIDCTx(plaintext)
 	if err != nil {
-		t.Fatalf("SealValue: %v", err)
+		t.Fatalf("SealOIDCTx: %v", err)
 	}
-	opened, err := a.OpenValue(sealed)
+	opened, err := a.OpenOIDCTx(sealed)
 	if err != nil {
-		t.Fatalf("OpenValue: %v", err)
+		t.Fatalf("OpenOIDCTx: %v", err)
 	}
 	if string(opened) != string(plaintext) {
 		t.Fatalf("opened = %q, want %q", opened, plaintext)
@@ -1636,12 +1645,12 @@ func TestSealValueRoundTripAndTamper(t *testing.T) {
 	}
 	raw[len(raw)-1] ^= 0x01
 	tampered := base64.RawURLEncoding.EncodeToString(raw)
-	if _, err := a.OpenValue(tampered); !errors.Is(err, ErrInvalidToken) {
+	if _, err := a.OpenOIDCTx(tampered); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("tampered value error = %v, want ErrInvalidToken", err)
 	}
 
 	other := NewLocalAdminAuth(newTestStore(t), "different-secret", false)
-	if _, err := other.OpenValue(sealed); !errors.Is(err, ErrInvalidToken) {
+	if _, err := other.OpenOIDCTx(sealed); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("wrong secret error = %v, want ErrInvalidToken", err)
 	}
 
@@ -1650,7 +1659,7 @@ func TestSealValueRoundTripAndTamper(t *testing.T) {
 		"not-base64!",
 		base64.RawURLEncoding.EncodeToString(make([]byte, 8)),
 	} {
-		if _, err := a.OpenValue(bad); !errors.Is(err, ErrInvalidToken) {
+		if _, err := a.OpenOIDCTx(bad); !errors.Is(err, ErrInvalidToken) {
 			t.Fatalf("invalid sealed value %q error = %v, want ErrInvalidToken", bad, err)
 		}
 	}
@@ -2096,13 +2105,13 @@ func TestVerifyAPIKeyTouchDebounceAndCachedAEAD(t *testing.T) {
 		t.Fatalf("post-window LastUsedAt = %v, want %v", k3.LastUsedAt, now)
 	}
 
-	sealed, err := a.SealValue([]byte("secret-payload"))
+	sealed, err := a.SealEventCursor([]byte("secret-payload"))
 	if err != nil {
-		t.Fatalf("SealValue: %v", err)
+		t.Fatalf("SealEventCursor: %v", err)
 	}
-	opened, err := a.OpenValue(sealed)
+	opened, err := a.OpenEventCursor(sealed)
 	if err != nil || string(opened) != "secret-payload" {
-		t.Fatalf("OpenValue = %q, %v", opened, err)
+		t.Fatalf("OpenEventCursor = %q, %v", opened, err)
 	}
 }
 

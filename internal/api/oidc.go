@@ -99,7 +99,7 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "unable to start SSO login")
 		return
 	}
-	sealed, err := s.auth.SealValue(payload)
+	sealed, err := s.auth.SealOIDCTx(payload)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to start SSO login")
 		return
@@ -114,7 +114,7 @@ func (s *Server) openOIDCTx(r *http.Request) (*oidcTxPayload, bool) {
 	if err != nil || cookie.Value == "" {
 		return nil, false
 	}
-	raw, err := s.auth.OpenValue(cookie.Value)
+	raw, err := s.auth.OpenOIDCTx(cookie.Value)
 	if err != nil {
 		return nil, false
 	}
