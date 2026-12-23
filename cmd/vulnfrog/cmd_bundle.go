@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 )
 
 func (a *cliApp) cmdBundle(args []string, g globalFlags) int {
@@ -218,8 +219,9 @@ func (a *cliApp) cmdBundleSign(args []string, g globalFlags) int {
 func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 	fs := flag.NewFlagSet("vulnfrog bundle verify", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
-	bundlePubKeyPath := fs.String("bundle-pubkey", "", "path to the P-256 public key PEM (default VULNFROG_BUNDLE_PUBKEY)")
+	bundlePubKeyPath := fs.String("bundle-pubkey", "", "path to the P-256 public key or keyring PEM (default VULNFROG_BUNDLE_PUBKEY)")
 	sigPathFlag := fs.String("sig", "", "path to the signature envelope (default <bundle>.sig)")
+	bundleMaxAge := fs.String("bundle-max-age", "", "maximum age of signed bundle (Go duration, 0 disables; default VULNFROG_OFFLINE_BUNDLE_MAX_AGE)")
 	jsonOut := fs.Bool("json", false, "emit JSON output")
 	pos, code, ok := parseBundleSubcommand(fs, args)
 	if !ok {
@@ -246,11 +248,27 @@ func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 	if sigPath == "" {
 		sigPath = analyzer.DefaultBundleSignaturePath(bundleFile)
 	}
+	var maxAge time.Duration
+	if env, envSet := os.LookupEnv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE"); envSet {
+		parsed, err := config.ParseOfflineBundleMaxAge(env)
+		if err != nil {
+			return a.usagef("bundle verify: invalid VULNFROG_OFFLINE_BUNDLE_MAX_AGE: %v", err)
+		}
+		maxAge = parsed
+	}
+	if set["bundle-max-age"] {
+		parsed, err := config.ParseOfflineBundleMaxAge(*bundleMaxAge)
+		if err != nil {
+			return a.usagef("bundle verify: invalid --bundle-max-age: %v", err)
+		}
+		maxAge = parsed
+	}
 
 	verified, err := analyzer.LoadOfflineBundleWithOptions(bundleFile, analyzer.BundleLoadOptions{
 		PublicKeyPath:    pubKeyPath,
 		SignaturePath:    sigPath,
 		RequireSignature: true,
+		MaxAge:           maxAge,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr, "vulnfrog bundle verify: %v\n", err)
@@ -264,6 +282,10 @@ func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 	advisories := len(verified.Bundle.Advisories)
 	kevCVEs := len(verified.Bundle.KEVCVEs)
 	epssScores := len(verified.Bundle.EPSSScores)
+	expiresAt := ""
+	if !verified.ExpiresAt.IsZero() {
+		expiresAt = verified.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 
 	if g.JSON || *jsonOut {
 		if err := writeJSONOut(a.stdout, struct {
@@ -273,6 +295,7 @@ func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 			Alg          string `json:"alg"`
 			KeyID        string `json:"key_id"`
 			SignedAt     string `json:"signed_at"`
+			ExpiresAt    string `json:"expires_at,omitempty"`
 			BundleSHA256 string `json:"bundle_sha256"`
 			Advisories   int    `json:"advisories"`
 			KEVCVEs      int    `json:"kev_cves"`
@@ -284,6 +307,7 @@ func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 			Alg:          manifest.Alg,
 			KeyID:        manifest.KeyID,
 			SignedAt:     manifest.SignedAt,
+			ExpiresAt:    expiresAt,
 			BundleSHA256: verified.BundleSHA256,
 			Advisories:   advisories,
 			KEVCVEs:      kevCVEs,
@@ -300,6 +324,9 @@ func (a *cliApp) cmdBundleVerify(args []string, g globalFlags) int {
 	fmt.Fprintf(a.stdout, "  alg:           %s\n", manifest.Alg)
 	fmt.Fprintf(a.stdout, "  key_id:        %s\n", manifest.KeyID)
 	fmt.Fprintf(a.stdout, "  signed_at:     %s\n", manifest.SignedAt)
+	if expiresAt != "" {
+		fmt.Fprintf(a.stdout, "  expires_at:    %s\n", expiresAt)
+	}
 	fmt.Fprintf(a.stdout, "  bundle_sha256: %s\n", verified.BundleSHA256)
 	fmt.Fprintf(a.stdout, "  advisories:    %d\n", advisories)
 	fmt.Fprintf(a.stdout, "  kev_cves:      %d\n", kevCVEs)

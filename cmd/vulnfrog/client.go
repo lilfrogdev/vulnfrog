@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,14 +275,18 @@ func validateServerURL(raw string) error {
 	return nil
 }
 
-func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
+func newHubClient(baseURL, apiKey string, httpClient *http.Client, tlsMinVersion ...uint16) *hubClient {
 	normalized := normalizeServerURL(baseURL)
 	if httpClient == nil {
 		transport := &http.Transport{}
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			transport = base.Clone()
 		}
-		transport.TLSClientConfig = netutil.ClientTLSConfig()
+		minVer := uint16(tls.VersionTLS12)
+		if len(tlsMinVersion) > 0 {
+			minVer = tlsMinVersion[0]
+		}
+		transport.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(minVer)
 		httpClient = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	} else {
 		cloned := *httpClient
@@ -308,7 +313,11 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client) *hubClient {
 }
 
 func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.Client) *hubClient {
-	c := newHubClient(cfg.ServerURL, cfg.APIKey, httpClient)
+	minVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		minVer = tls.VersionTLS12
+	}
+	c := newHubClient(cfg.ServerURL, cfg.APIKey, httpClient, minVer)
 	c.configPath = configPath
 	c.bearerToken = strings.TrimSpace(cfg.AccessToken)
 	c.refreshToken = strings.TrimSpace(cfg.RefreshToken)

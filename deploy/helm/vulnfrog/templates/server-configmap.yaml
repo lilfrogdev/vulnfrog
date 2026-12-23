@@ -23,6 +23,10 @@ data:
         mode: manual
         cert_file: /etc/vulnfrog/tls/tls.crt
         key_file: /etc/vulnfrog/tls/tls.key
+        min_version: {{ .Values.server.tls.minVersion | quote }}
+        outbound_min_version: {{ .Values.server.tls.outboundMinVersion | quote }}
 {{ else }}      tls:
-        mode: off
+        mode: "off"
+        min_version: {{ .Values.server.tls.minVersion | quote }}
+        outbound_min_version: {{ .Values.server.tls.outboundMinVersion | quote }}
 {{ end }}{{- end }}

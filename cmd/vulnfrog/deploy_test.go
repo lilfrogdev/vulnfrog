@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -163,6 +164,377 @@ func deployFindSCP(calls []deployCall, suffix string) int {
 	return -1
 }
 
+func clearDeployTLSEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"VULNFROG_TLS_MIN_VERSION",
+		"VULNFROG_TLS_OUTBOUND_MIN_VERSION",
+		"VULNFROG_AGENT_TLS_MIN_VERSION",
+		"VULNFROG_CLIENT_TLS_MIN_VERSION",
+		"VULNFROG_OFFLINE_BUNDLE_MAX_AGE",
+	} {
+		unsetTestEnv(t, key)
+	}
+}
+
+func TestSetupDeployTLSVersionFlags(t *testing.T) {
+	h := newOnboardingHarness(t)
+	clearDeployTLSEnv(t)
+	baseArgs := []string{"setup", "--deploy", "root@vps.example.com", "--dry-run", "--tls", "none", "--base-url", "https://vps.example.com", "--install-agent"}
+
+	t.Run("flags override env and reach deploy plan", func(t *testing.T) {
+		t.Setenv("VULNFROG_TLS_MIN_VERSION", "1.2")
+		t.Setenv("VULNFROG_TLS_OUTBOUND_MIN_VERSION", "1.3")
+		t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "1.3")
+		args := append(append([]string{}, baseArgs...), "--tls-min-version", "1.3", "--tls-outbound-min-version", "1.2", "--agent-tls-min-version", "1.2")
+		code, out, errOut := h.run(args...)
+		if code != 0 {
+			t.Fatalf("setup --deploy exit = %d, stderr=%s", code, errOut)
+		}
+		for _, want := range []string{
+			"tls_min_version=1.3",
+			"tls_outbound_min_version=1.2",
+			"agent config /etc/vulnfrog/agent.yaml (mode 0600 root:root, tls_min_version=1.2)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("dry-run output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("env fallback reaches deploy plan", func(t *testing.T) {
+		t.Setenv("VULNFROG_TLS_MIN_VERSION", "1.3")
+		t.Setenv("VULNFROG_TLS_OUTBOUND_MIN_VERSION", "1.3")
+		t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "1.2")
+		code, out, errOut := h.run(baseArgs...)
+		if code != 0 {
+			t.Fatalf("setup --deploy exit = %d, stderr=%s", code, errOut)
+		}
+		for _, want := range []string{
+			"tls_min_version=1.3",
+			"tls_outbound_min_version=1.3",
+			"agent config /etc/vulnfrog/agent.yaml (mode 0600 root:root, tls_min_version=1.2)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("dry-run output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("invalid flag and env values rejected", func(t *testing.T) {
+		clearDeployTLSEnv(t)
+		badFlags := [][]string{
+			{"--tls-min-version", "1.1"},
+			{"--tls-min-version="},
+			{"--tls-outbound-min-version", "1.0"},
+			{"--tls-outbound-min-version="},
+			{"--agent-tls-min-version", "1.1"},
+			{"--agent-tls-min-version="},
+		}
+		for _, flagArgs := range badFlags {
+			args := append(append([]string{}, baseArgs...), flagArgs...)
+			code, _, _ := h.run(args...)
+			if code != 2 {
+				t.Fatalf("setup --deploy %v exit = %d, want 2", flagArgs, code)
+			}
+		}
+		for _, tc := range []struct {
+			env   string
+			value string
+		}{
+			{"VULNFROG_TLS_MIN_VERSION", "1.1"},
+			{"VULNFROG_TLS_OUTBOUND_MIN_VERSION", "1.0"},
+			{"VULNFROG_AGENT_TLS_MIN_VERSION", "1.1"},
+		} {
+			t.Setenv(tc.env, tc.value)
+			code, _, _ := h.run(baseArgs...)
+			if code != 2 {
+				t.Fatalf("setup --deploy with %s=%s exit = %d, want 2", tc.env, tc.value, code)
+			}
+			unsetTestEnv(t, tc.env)
+		}
+	})
+
+	t.Run("explicit empty TLS env values rejected", func(t *testing.T) {
+		clearDeployTLSEnv(t)
+		cases := []struct {
+			env  string
+			flag string
+		}{
+			{"VULNFROG_TLS_MIN_VERSION", "--tls-min-version"},
+			{"VULNFROG_TLS_OUTBOUND_MIN_VERSION", "--tls-outbound-min-version"},
+			{"VULNFROG_AGENT_TLS_MIN_VERSION", "--agent-tls-min-version"},
+		}
+		for _, tc := range cases {
+			t.Setenv(tc.env, "")
+			code, _, errOut := h.run(baseArgs...)
+			if code != 2 || !strings.Contains(errOut, tc.env) {
+				t.Fatalf("%s=%q code=%d stderr=%s", tc.env, "", code, errOut)
+			}
+			args := append(append([]string{}, baseArgs...), tc.flag, "1.3")
+			code, _, errOut = h.run(args...)
+			if code != 2 || !strings.Contains(errOut, tc.env) {
+				t.Fatalf("%s=%q with valid %s code=%d stderr=%s", tc.env, "", tc.flag, code, errOut)
+			}
+			unsetTestEnv(t, tc.env)
+		}
+	})
+
+	t.Run("tls version flags require deploy", func(t *testing.T) {
+		clearDeployTLSEnv(t)
+		for _, flagArgs := range [][]string{
+			{"--tls-min-version", "1.3"},
+			{"--tls-outbound-min-version", "1.3"},
+			{"--agent-tls-min-version", "1.3"},
+		} {
+			args := append([]string{"setup"}, flagArgs...)
+			code, _, _ := h.run(args...)
+			if code != 2 {
+				t.Fatalf("setup %v without --deploy exit = %d, want 2", flagArgs, code)
+			}
+		}
+	})
+
+	t.Run("invalid client tls min version rejected", func(t *testing.T) {
+		clearDeployTLSEnv(t)
+		args := append(append([]string{}, baseArgs...), "--client-tls-min-version", "1.1")
+		code, _, errOut := h.run(args...)
+		if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+			t.Fatalf("invalid client TLS flag code=%d stderr=%s", code, errOut)
+		}
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.1")
+		code, _, errOut = h.run(baseArgs...)
+		if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+			t.Fatalf("invalid client TLS env code=%d stderr=%s", code, errOut)
+		}
+	})
+}
+
+func TestDeployTLSMinVersionYAMLAndHealthClient(t *testing.T) {
+	clearDeployTLSEnv(t)
+
+	t.Run("profile and server YAML render inbound, outbound, and agent TLS", func(t *testing.T) {
+		opts := deployOptions{
+			Target:                "root@frog.example.com",
+			SSHPort:               22,
+			TLS:                   "acme",
+			BaseURL:               "https://frog.example.com",
+			Email:                 "ops@example.com",
+			TLSMinVersion:         "1.3",
+			TLSOutboundMinVersion: "1.2",
+		}
+		profile := buildDeployProfile(opts, "amd64", false, "", true, false)
+		if profile.TLSMinVersion != "1.3" || profile.TLSOutboundMinVersion != "1.2" || profile.AgentTLSMinVersion != "1.2" {
+			t.Fatalf("profile TLS versions = inbound %q outbound %q agent %q", profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.AgentTLSMinVersion)
+		}
+		yamlText, err := renderDeployServerYAML(profile, strings.Repeat("ab", 32))
+		if err != nil {
+			t.Fatalf("render server yaml: %v", err)
+		}
+		var doc deployServerYAML
+		if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+			t.Fatalf("parse server yaml: %v\n%s", err, yamlText)
+		}
+		if doc.Server.TLS == nil || doc.Server.TLS.Mode != "acme" || doc.Server.TLS.MinVersion != "1.3" || doc.Server.TLS.OutboundMinVersion != "1.2" {
+			t.Fatalf("server tls = %+v", doc.Server.TLS)
+		}
+		agentYAML, err := renderDeployAgentYAML(profile)
+		if err != nil {
+			t.Fatalf("render agent yaml: %v", err)
+		}
+		var agentDoc deployAgentYAML
+		if err := yaml.Unmarshal([]byte(agentYAML), &agentDoc); err != nil {
+			t.Fatalf("parse agent yaml: %v\n%s", err, agentYAML)
+		}
+		if agentDoc.TLSMinVersion != "1.2" {
+			t.Fatalf("agent tls_min_version = %q, want 1.2", agentDoc.TLSMinVersion)
+		}
+
+		opts.TLSMinVersion = "1.3"
+		opts.AgentTLSMinVersion = "1.2"
+		profile = buildDeployProfile(opts, "amd64", false, "", true, false)
+		if profile.AgentTLSMinVersion != "1.2" {
+			t.Fatalf("explicit agent tls_min_version = %q, want 1.2", profile.AgentTLSMinVersion)
+		}
+
+		opts.TLSMinVersion = ""
+		opts.AgentTLSMinVersion = ""
+		profile = buildDeployProfile(opts, "amd64", false, "", true, false)
+		if profile.TLSMinVersion != "1.2" || profile.TLSOutboundMinVersion != "1.2" || profile.AgentTLSMinVersion != "1.2" {
+			t.Fatalf("default TLS versions = inbound %q outbound %q agent %q", profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.AgentTLSMinVersion)
+		}
+	})
+
+	t.Run("mode off renders custom outbound min version cleanly", func(t *testing.T) {
+		opts := deployOptions{
+			Target:                "root@vps.example.com",
+			SSHPort:               22,
+			TLS:                   "none",
+			BaseURL:               "http://vps.example.com",
+			Email:                 "ops@example.com",
+			TLSOutboundMinVersion: "1.3",
+		}
+		profile := buildDeployProfile(opts, "amd64", false, "", true, false)
+		yamlText, err := renderDeployServerYAML(profile, strings.Repeat("ab", 32))
+		if err != nil {
+			t.Fatalf("render server yaml: %v", err)
+		}
+		for _, unwanted := range []string{"domains:", "email:", "cache_dir:", "http_listen_addr:"} {
+			if strings.Contains(yamlText, unwanted) {
+				t.Fatalf("mode off TLS section unexpectedly contains %q:\n%s", unwanted, yamlText)
+			}
+		}
+		var doc deployServerYAML
+		if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+			t.Fatalf("parse server yaml: %v\n%s", err, yamlText)
+		}
+		if doc.Server.TLS == nil || doc.Server.TLS.Mode != "off" || doc.Server.TLS.MinVersion != "1.2" || doc.Server.TLS.OutboundMinVersion != "1.3" {
+			t.Fatalf("server tls = %+v", doc.Server.TLS)
+		}
+
+		defaults := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com"}
+		defaultProfile := buildDeployProfile(defaults, "amd64", false, "", true, false)
+		defaultYAML, err := renderDeployServerYAML(defaultProfile, strings.Repeat("ab", 32))
+		if err != nil {
+			t.Fatalf("render default server yaml: %v", err)
+		}
+		var defaultDoc deployServerYAML
+		if err := yaml.Unmarshal([]byte(defaultYAML), &defaultDoc); err != nil {
+			t.Fatalf("parse default server yaml: %v", err)
+		}
+		if defaultDoc.Server.TLS != nil {
+			t.Fatalf("default mode off tls section = %+v, want nil", defaultDoc.Server.TLS)
+		}
+	})
+
+	t.Run("validation rejects malformed TLS versions", func(t *testing.T) {
+		base := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com"}
+		for _, tc := range []struct {
+			name string
+			set  func(*deployOptions)
+		}{
+			{"inbound", func(o *deployOptions) { o.TLSMinVersion = "1.1" }},
+			{"outbound", func(o *deployOptions) { o.TLSOutboundMinVersion = "1.0" }},
+			{"agent", func(o *deployOptions) { o.AgentTLSMinVersion = "TLS1.3" }},
+		} {
+			opts := base
+			tc.set(&opts)
+			if err := validateDeployOptions(opts); err == nil {
+				t.Fatalf("%s: validateDeployOptions accepted invalid TLS version", tc.name)
+			}
+		}
+	})
+
+	t.Run("runDeploy uploads propagated server and agent YAML", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		opts := deployOptions{
+			Target:                "root@vps.example.com",
+			SSHPort:               22,
+			TLS:                   "none",
+			BaseURL:               "https://vps.example.com",
+			Email:                 "ops@example.com",
+			InstallAgent:          true,
+			SkipAgentMirror:       true,
+			TLSMinVersion:         "1.3",
+			TLSOutboundMinVersion: "1.2",
+			AgentTLSMinVersion:    "1.2",
+		}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		serverYAML := string(runner.scpFiles["server.yaml"])
+		var serverDoc deployServerYAML
+		if err := yaml.Unmarshal([]byte(serverYAML), &serverDoc); err != nil {
+			t.Fatalf("parse uploaded server yaml: %v\n%s", err, serverYAML)
+		}
+		if serverDoc.Server.TLS == nil || serverDoc.Server.TLS.MinVersion != "1.3" || serverDoc.Server.TLS.OutboundMinVersion != "1.2" {
+			t.Fatalf("uploaded server tls = %+v", serverDoc.Server.TLS)
+		}
+		agentYAML := string(runner.scpFiles["agent.yaml"])
+		var agentDoc deployAgentYAML
+		if err := yaml.Unmarshal([]byte(agentYAML), &agentDoc); err != nil {
+			t.Fatalf("parse uploaded agent yaml: %v\n%s", err, agentYAML)
+		}
+		if agentDoc.TLSMinVersion != "1.2" {
+			t.Fatalf("uploaded agent tls_min_version = %q, want 1.2", agentDoc.TLSMinVersion)
+		}
+	})
+
+	t.Run("nil health dependency uses deploy client TLS min version", func(t *testing.T) {
+		srv := startVersionLockedTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
+		newRunner := func() *mockDeployRunner {
+			return &mockDeployRunner{
+				probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			}
+		}
+		baseOpts := deployOptions{
+			Target:          "root@vps.example.com",
+			SSHPort:         22,
+			TLS:             "none",
+			BaseURL:         srv.URL,
+			Listen:          "0.0.0.0:8080",
+			Email:           "ops@example.com",
+			SkipAgentMirror: true,
+		}
+
+		deps13, _ := baseDeployDeps(t, newRunner())
+		deps13.Health = nil
+		opts13 := baseOpts
+		opts13.ClientTLSMinVersion = tls.VersionTLS13
+		var out13, err13 bytes.Buffer
+		if code := runDeploy(context.Background(), opts13, deps13, &out13, &err13); code != 1 {
+			t.Fatalf("TLS 1.3 health client exit = %d, want 1 (stderr=%s)", code, err13.String())
+		}
+		if !strings.Contains(err13.String(), "protocol version") {
+			t.Fatalf("TLS 1.3 health client stderr missing protocol version error: %s", err13.String())
+		}
+
+		deps12, _ := baseDeployDeps(t, newRunner())
+		deps12.Health = nil
+		opts12 := baseOpts
+		opts12.ClientTLSMinVersion = tls.VersionTLS12
+		var out12, err12 bytes.Buffer
+		if code := runDeploy(context.Background(), opts12, deps12, &out12, &err12); code != 1 {
+			t.Fatalf("TLS 1.2 health client exit = %d, want 1 (stderr=%s)", code, err12.String())
+		}
+		if strings.Contains(err12.String(), "protocol version") || !strings.Contains(err12.String(), "certificate") {
+			t.Fatalf("TLS 1.2 health client stderr = %s, want certificate verification error", err12.String())
+		}
+	})
+}
+
+func TestDeployExternalTLSTerminationNote(t *testing.T) {
+	h := newOnboardingHarness(t)
+	clearDeployTLSEnv(t)
+	tc := []struct {
+		mode string
+		want string
+	}{
+		{"caddy", "Caddy manages external HTTPS TLS termination independently while the VulnFrog server listens on plaintext HTTP on loopback (127.0.0.1:8080); server.tls.min_version is inactive behind Caddy"},
+		{"tailscale", "Tailscale manages external HTTPS TLS termination independently while the VulnFrog server listens on plaintext HTTP on loopback (127.0.0.1:8080); server.tls.min_version is inactive behind Tailscale"},
+	}
+	for _, item := range tc {
+		t.Run(item.mode, func(t *testing.T) {
+			code, out, errOut := h.run("setup", "--deploy", "root@vps.example.com", "--tls", item.mode, "--dry-run")
+			if code != 0 {
+				t.Fatalf("setup --deploy --dry-run exit = %d, stderr=%s", code, errOut)
+			}
+			if !strings.Contains(out, item.want) {
+				t.Fatalf("dry-run output missing %q:\n%s", item.want, out)
+			}
+			var summary bytes.Buffer
+			printDeploySummary(&summary, deployResult{BaseURL: "https://vps.example.com", TLSMode: item.mode}, false, false, "/tmp/config.yaml")
+			if !strings.Contains(summary.String(), item.want) {
+				t.Fatalf("deploy summary missing %q:\n%s", item.want, summary.String())
+			}
+		})
+	}
+}
+
 func TestDeployValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -274,6 +646,79 @@ func TestDeployFreshOrderAndCredentials(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestDeployPreservesSavedTLSMinVersion(t *testing.T) {
+	runner := &mockDeployRunner{
+		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=0\nVF_DB=0\n",
+		initOut: "api key created\n  key:      vfk_deploy_tls13\n",
+	}
+	deps, configPath := baseDeployDeps(t, runner)
+	clearDeployTLSEnv(t)
+	if err := saveConfigFile(configPath, CLIConfig{
+		ServerURL:     "https://old.example.com",
+		APIKey:        "old-key",
+		TLSMinVersion: "1.3",
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	opts := deployOptions{
+		Target:  "root@vps.example.com",
+		SSHPort: 22,
+		TLS:     "none",
+		BaseURL: "http://vps.example.com",
+		Email:   "ops@example.com",
+	}
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+	}
+	saved, err := loadConfigFile(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if saved.TLSMinVersion != "1.3" {
+		t.Fatalf("saved tls_min_version = %q, want preserved 1.3", saved.TLSMinVersion)
+	}
+	if saved.APIKey != "vfk_deploy_tls13" || saved.ServerURL != "http://vps.example.com" {
+		t.Fatalf("saved deploy credentials = %+v", saved)
+	}
+}
+
+func TestDeployDryRunDeferredPairingIncludesConfig(t *testing.T) {
+	clearDeployTLSEnv(t)
+	cases := []struct {
+		name string
+		opts deployOptions
+		want string
+	}{
+		{
+			name: "caddy",
+			opts: deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "caddy", BaseURL: "https://frog.example.com", Email: "ops@example.com", InstallAgent: true, DryRun: true},
+			want: "vulnfrog-agent pair --config /etc/vulnfrog/agent.yaml --server https://frog.example.com",
+		},
+		{
+			name: "loopback",
+			opts: deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://127.0.0.1:8080", Email: "ops@example.com", InstallAgent: true, DryRun: true},
+			want: "vulnfrog-agent pair --config /etc/vulnfrog/agent.yaml --server http://127.0.0.1:8080",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockDeployRunner{}
+			deps, _ := baseDeployDeps(t, runner)
+			deps.SaveConfig = func(string, CLIConfig) error {
+				t.Fatal("dry-run wrote CLI credentials")
+				return nil
+			}
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), tc.opts, deps, &out, &errOut); code != 0 {
+				t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+			}
+			requireContains(t, out.String(), tc.want)
+			requireContains(t, out.String(), "tls_min_version=1.2")
+		})
 	}
 }
 
@@ -1774,7 +2219,7 @@ func TestDeployFreshCaddyDefersAgentEnrollment(t *testing.T) {
 		t.Fatalf("caddy deploy did not install agent binary/config\ncalls: %+v", calls)
 	}
 	joined := strings.Join(result.NextSteps, "\n")
-	for _, want := range []string{"sudo caddy run --config /etc/vulnfrog/Caddyfile", "vulnfrog-agent pair --server https://frog.example.com", "systemctl enable --now vulnfrog-agent"} {
+	for _, want := range []string{"sudo caddy run --config /etc/vulnfrog/Caddyfile", "vulnfrog-agent pair --config /etc/vulnfrog/agent.yaml --server https://frog.example.com", "systemctl enable --now vulnfrog-agent"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("caddy next steps missing %q:\n%s", want, joined)
 		}
@@ -2872,7 +3317,7 @@ func TestDeployRemoteLoopbackNeverContactsOperatorLocalHTTP(t *testing.T) {
 				t.Fatalf("remote loopback deploy wrote operator CLI config at %s (err=%v)", configPath, err)
 			}
 			joined := strings.Join(result.NextSteps, "\n")
-			for _, want := range []string{"pair --server " + baseURL, "systemctl enable --now vulnfrog-agent"} {
+			for _, want := range []string{"pair --config /etc/vulnfrog/agent.yaml --server " + baseURL, "systemctl enable --now vulnfrog-agent"} {
 				if !strings.Contains(joined, want) {
 					t.Fatalf("loopback next steps missing %q:\n%s", want, joined)
 				}

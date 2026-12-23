@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -99,6 +98,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
 	offlineBundle := fs.String("offline-bundle", "", "path to offline advisory/KEV/EPSS JSON bundle")
 	bundlePubKeyFlag := fs.String("bundle-pubkey", "", "path to P-256 PKIX PEM public key for verifying offline advisory bundles")
+	bundleMaxAgeFlag := fs.String("bundle-max-age", "", "maximum age of signed offline advisory bundles (Go duration, 0 disables)")
+	tlsMinVersionFlag := fs.String("tls-min-version", "", "minimum inbound TLS version (1.2 or 1.3)")
+	tlsOutboundMinVersionFlag := fs.String("tls-outbound-min-version", "", "minimum outbound TLS version (1.2 or 1.3)")
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
 	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
@@ -163,6 +165,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		cfg.OfflineBundlePubKeyConfigured = true
 		cfg.OfflineBundlePubKeyPath = *bundlePubKeyFlag
 	}
+	if err := applyServeTLSFlags(&cfg, set, *tlsMinVersionFlag, *tlsOutboundMinVersionFlag, *bundleMaxAgeFlag); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
+		return 2
+	}
 	if set["airgap-mode"] {
 		cfg.AirgapMode = *airgapMode
 	}
@@ -186,7 +192,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 1
 	}
-	verifiedBundle, bundlePubKey, err := loadStartupOfflineBundle(&cfg, stderr)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	verifiedBundle, bundleKeyring, err := loadStartupOfflineBundle(&cfg, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 1
@@ -208,6 +219,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			AutoProvision:         cfg.OIDC.AutoProvision,
 			DisablePasswordLogin:  cfg.OIDC.DisablePasswordLogin,
 			AllowInsecureHTTP:     cfg.OIDC.AllowInsecureHTTP,
+			TLSMinVersion:         outboundTLSMin,
 		})
 		if err != nil {
 			log.Printf("configure OIDC SSO: %v", err)
@@ -247,6 +259,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		S3Prefix:           cfg.LogStore.S3Prefix,
 		S3AccessKey:        cfg.LogStore.S3AccessKey,
 		S3SecretKey:        cfg.LogStore.S3SecretKey,
+		TLSMinVersion:      outboundTLSMin,
 	}
 	if lsCfg.Dir == "" && (lsCfg.Driver == "" || lsCfg.Driver == logstore.DriverParquet || lsCfg.Driver == logstore.DriverS3Parquet) {
 		lsCfg.Dir = defaultLogDir(cfg.DBPath)
@@ -290,32 +303,38 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	var advisoryFetcher analyzer.AdvisoryFetcher
 	var bundle *analyzer.OfflineBundle
 	var bundleSHA string
+	var bundleKeyID string
+	var bundleSignedAt time.Time
+	var bundleVerified bool
 	if verifiedBundle != nil {
 		bundle = verifiedBundle.Bundle
 		bundleSHA = verifiedBundle.BundleSHA256
+		bundleKeyID = verifiedBundle.KeyID
+		bundleSignedAt = verifiedBundle.SignedAt
+		bundleVerified = verifiedBundle.Verified
 	}
 	if bundle != nil {
 		if !cfg.Demo {
-			osvClient = analyzer.NewOSVClient("", nil)
+			osvClient = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
 			osvClient.SetOfflineBundle(bundle, cfg.AirgapMode || !cfg.EnableOSV)
 			osvQuerier = osvClient
 			advisoryFetcher = osvClient
 		}
 	} else if !cfg.Demo && cfg.EnableOSV && !cfg.AirgapMode {
-		osvClient = analyzer.NewOSVClient("", nil)
+		osvClient = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
 		osvQuerier = osvClient
 		advisoryFetcher = osvClient
 	}
 	anlz := analyzer.New(osvQuerier)
-	alertRouter := alerts.NewRouter(st, nil)
+	alertRouter := alerts.NewRouterWithTLS(st, nil, outboundTLSMin)
 
-	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher, OfflineBundle: bundle, OfflineOnly: cfg.AirgapMode}
+	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher, OfflineBundle: bundle, OfflineOnly: cfg.AirgapMode, TLSMinVersion: outboundTLSMin}
 	if cfg.Demo {
 		triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
 		triageOpts.OfflineOnly = true
 	}
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
-	wakeupDispatcher := wakeups.NewDispatcher(st, authenticator, nil)
+	wakeupDispatcher := wakeups.NewDispatcherWithTLS(st, authenticator, nil, outboundTLSMin)
 
 	var apiSrv *api.Server
 	svcs := service.New(service.Options{
@@ -366,9 +385,13 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AirgapMode:              cfg.AirgapMode,
 		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
-		OfflineBundlePubKey:     bundlePubKey,
 		OfflineBundlePubKeyPath: cfg.OfflineBundlePubKeyPath,
 		OfflineBundleSHA256:     bundleSHA,
+		OfflineBundleKeyring:    bundleKeyring,
+		OfflineBundleKeyID:      bundleKeyID,
+		OfflineBundleSignedAt:   bundleSignedAt,
+		OfflineBundleVerified:   bundleVerified,
+		OfflineBundleMaxAge:     cfg.OfflineBundleMaxAge,
 		AllowHTTPBootstrap:      cfg.AllowHTTPBootstrap,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
@@ -419,30 +442,65 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyzer.VerifiedBundle, *ecdsa.PublicKey, error) {
+func applyServeTLSFlags(cfg *config.HubConfig, set map[string]bool, tlsMinVersion, tlsOutboundMinVersion, bundleMaxAge string) error {
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(tlsMinVersion)
+		if err != nil {
+			return fmt.Errorf("--tls-min-version: %w", err)
+		}
+		cfg.TLS.MinVersion = normalized
+	}
+	if set["tls-outbound-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(tlsOutboundMinVersion)
+		if err != nil {
+			return fmt.Errorf("--tls-outbound-min-version: %w", err)
+		}
+		cfg.TLS.OutboundMinVersion = normalized
+	}
+	if set["bundle-max-age"] {
+		age, err := config.ParseOfflineBundleMaxAge(bundleMaxAge)
+		if err != nil {
+			return fmt.Errorf("--bundle-max-age: %w", err)
+		}
+		cfg.OfflineBundleMaxAge = age
+	}
+	return nil
+}
+
+func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyzer.VerifiedBundle, *analyzer.BundleKeyring, error) {
 	if err := cfg.ValidateOfflineBundlePubKey(); err != nil {
 		return nil, nil, err
 	}
+	if cfg.OfflineBundleMaxAge < 0 {
+		return nil, nil, fmt.Errorf("offline_bundle_max_age must be >= 0, got %s", cfg.OfflineBundleMaxAge)
+	}
 	pubKeyPath := strings.TrimSpace(cfg.OfflineBundlePubKeyPath)
 	bundlePath := strings.TrimSpace(cfg.OfflineBundlePath)
-	var pubKey *ecdsa.PublicKey
+	var keyring *analyzer.BundleKeyring
 	if pubKeyPath != "" {
-		key, err := analyzer.LoadBundlePublicKey(pubKeyPath)
+		loaded, err := analyzer.LoadBundlePublicKeyring(pubKeyPath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load bundle public key: %w", err)
 		}
-		pubKey = key
+		keyring = loaded
+	}
+	if cfg.OfflineBundleMaxAge > 0 && keyring == nil {
+		return nil, nil, errors.New("offline_bundle_max_age requires a pinned P-256 public key or keyring (--bundle-pubkey, VULNFROG_BUNDLE_PUBKEY, or server.offline_bundle_pubkey)")
+	}
+	if cfg.OfflineBundleMaxAge > 0 && bundlePath == "" {
+		return nil, nil, errors.New("offline_bundle_max_age requires an offline bundle (--offline-bundle, VULNFROG_OFFLINE_BUNDLE, or server.offline_bundle_path)")
 	}
 	if bundlePath == "" {
-		return nil, pubKey, nil
+		return nil, keyring, nil
 	}
-	requireSig := cfg.AirgapMode || pubKey != nil
-	if requireSig && pubKey == nil {
-		return nil, nil, errors.New("air-gap mode with offline bundle requires a pinned P-256 public key (--bundle-pubkey, VULNFROG_BUNDLE_PUBKEY, or server.offline_bundle_pubkey)")
+	requireSig := cfg.AirgapMode || cfg.OfflineBundleMaxAge > 0 || keyring != nil
+	if requireSig && keyring == nil {
+		return nil, nil, errors.New("air-gap mode or --bundle-max-age with offline bundle requires a pinned P-256 public key/keyring (--bundle-pubkey, VULNFROG_BUNDLE_PUBKEY, or server.offline_bundle_pubkey)")
 	}
 	verified, err := analyzer.LoadOfflineBundleWithOptions(bundlePath, analyzer.BundleLoadOptions{
-		PublicKey:        pubKey,
+		Keyring:          keyring,
 		RequireSignature: requireSig,
+		MaxAge:           cfg.OfflineBundleMaxAge,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("load offline bundle: %w", err)
@@ -451,7 +509,7 @@ func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyze
 		fmt.Fprintf(stderr, "warning: loading unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles\n", bundlePath)
 		log.Printf("warning: loading unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles", bundlePath)
 	}
-	return verified, pubKey, nil
+	return verified, keyring, nil
 }
 
 func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
@@ -463,6 +521,9 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	}
 	if err := cfg.ValidateBaseURLs(); err != nil {
 		return err
+	}
+	if cfg.OfflineBundleMaxAge < 0 {
+		return fmt.Errorf("offline_bundle_max_age must be >= 0, got %s", cfg.OfflineBundleMaxAge)
 	}
 	effectiveURL := cfg.EffectiveBaseURL()
 	if mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode)); mode != "" && mode != "off" &&

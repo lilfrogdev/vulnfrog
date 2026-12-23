@@ -257,40 +257,44 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 
 	s.bundleMu.Lock()
 	bundleLoaded := s.bundleLoaded
+	bundleVerified := s.bundleVerified
 	bundleSHA := strings.TrimSpace(s.bundleSHA256)
-	requireSig := s.requireOfflineBundleSignature()
+	bundleExpired, _ := s.bundleExpiredLocked(s.currentTime())
 	offlineBundle := offlineBundleLookup(s)
 	s.bundleMu.Unlock()
 
+	opts := externalscan.EvaluateOptions{Live: liveInputs}
 	var isKEV func(string) bool
 	if offlineBundle != nil {
-		if bundleLoaded && requireSig {
+		if bundleLoaded && bundleVerified && !bundleExpired && bundleSHA != "" {
 			bundle := offlineBundle
 			isKEV = func(cveID string) bool {
 				_, ok := bundle.LookupKEV(cveID)
 				return ok
 			}
+			opts.OfflineBundle = offlineBundle
+			opts.BundleDigest = bundleSHA
+			opts.BundleVerified = true
+			opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: "signed_bundle", Digest: bundleSHA}
+		} else if bundleExpired {
+			opts.OfflineBundle = nil
+			opts.BundleDigest = ""
+			opts.BundleVerified = false
+			opts.AdvisorySource = nil
+			opts.KEVUnavailableReason = "offline advisory bundle is expired; KEV coverage cannot be verified"
+			isKEV = nil
 		} else {
-			bundleSHA = ""
+			opts.OfflineBundle = offlineBundle
+			opts.BundleDigest = ""
+			opts.BundleVerified = false
+			opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: "offline_bundle"}
+			opts.KEVUnavailableReason = "offline advisory bundle is not signature-verified; KEV coverage cannot be verified"
+			isKEV = nil
 		}
 	} else {
-		bundleSHA = ""
 		isKEV = s.isKEV
 	}
-	opts := externalscan.EvaluateOptions{
-		Live:          liveInputs,
-		OfflineBundle: offlineBundle,
-		BundleDigest:  bundleSHA,
-		IsKEV:         isKEV,
-	}
-	if offlineBundle != nil {
-		kind := "offline_bundle"
-		if requireSig && bundleSHA != "" {
-			kind = "signed_bundle"
-		}
-		opts.BundleVerified = kind == "signed_bundle"
-		opts.AdvisorySource = &externalscan.AdvisorySourceInfo{Kind: kind, Digest: bundleSHA}
-	}
+	opts.IsKEV = isKEV
 
 	resp, err := externalscan.Evaluate(ctx, req, opts)
 	if err != nil {

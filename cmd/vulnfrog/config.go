@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const (
@@ -27,6 +29,7 @@ type CLIConfig struct {
 	RefreshToken   string `yaml:"refresh_token,omitempty"`
 	TokenExpiresAt string `yaml:"token_expires_at,omitempty"`
 	Workspace      string `yaml:"workspace,omitempty"`
+	TLSMinVersion  string `yaml:"tls_min_version,omitempty"`
 }
 
 func defaultConfigPath() (string, error) {
@@ -52,6 +55,26 @@ func loadConfigFile(path string) (CLIConfig, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return CLIConfig{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	var raw struct {
+		TLSMinVersion yaml.Node `yaml:"tls_min_version"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return CLIConfig{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if raw.TLSMinVersion.Kind != 0 {
+		value, present, err := decodeCLIYAMLNodeString(raw.TLSMinVersion)
+		if err != nil {
+			return CLIConfig{}, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
+		}
+		if !present {
+			value = ""
+		}
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(value)
+		if err != nil {
+			return CLIConfig{}, fmt.Errorf("parse config %s: tls_min_version: %w", path, err)
+		}
+		cfg.TLSMinVersion = normalized
+	}
 	cfg.ServerURL = normalizeServerURL(cfg.ServerURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
@@ -59,6 +82,23 @@ func loadConfigFile(path string) (CLIConfig, error) {
 	cfg.TokenExpiresAt = strings.TrimSpace(cfg.TokenExpiresAt)
 	cfg.Workspace = strings.TrimSpace(cfg.Workspace)
 	return cfg, nil
+}
+
+func decodeCLIYAMLNodeString(node yaml.Node) (string, bool, error) {
+	if node.Kind == 0 {
+		return "", false, nil
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = *node.Alias
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		return "", true, nil
+	}
+	var value string
+	if err := node.Decode(&value); err != nil {
+		return "", true, err
+	}
+	return value, true, nil
 }
 
 func saveConfigFile(path string, cfg CLIConfig) error {
@@ -186,6 +226,10 @@ func removeOwnedLock(lockPath, expected string) {
 }
 
 func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfig, error) {
+	return resolveConfigWithTLS(flagURL, flagKey, flagWorkspace, "", false, configPath)
+}
+
+func resolveConfigWithTLS(flagURL, flagKey, flagWorkspace, flagClientTLSMinVersion string, flagClientTLSMinVersionSet bool, configPath string) (CLIConfig, error) {
 	cfg := CLIConfig{}
 	if configPath != "" {
 		loaded, err := loadConfigFile(configPath)
@@ -195,6 +239,26 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 		cfg = loaded
 	}
 	loadedURL := normalizeServerURL(cfg.ServerURL)
+
+	if envTLSMin, envSet := os.LookupEnv("VULNFROG_CLIENT_TLS_MIN_VERSION"); envSet {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(envTLSMin)
+		if err != nil {
+			return CLIConfig{}, fmt.Errorf("VULNFROG_CLIENT_TLS_MIN_VERSION: %w", err)
+		}
+		cfg.TLSMinVersion = normalized
+	}
+	if flagClientTLSMinVersionSet || flagClientTLSMinVersion != "" {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(flagClientTLSMinVersion)
+		if err != nil {
+			return CLIConfig{}, fmt.Errorf("--client-tls-min-version: %w", err)
+		}
+		cfg.TLSMinVersion = normalized
+	}
+	normalizedTLS, err := netutil.NormalizeTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return CLIConfig{}, fmt.Errorf("tls_min_version: %w", err)
+	}
+	cfg.TLSMinVersion = normalizedTLS
 
 	explicitKey := false
 	explicitWorkspace := false

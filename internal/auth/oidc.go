@@ -51,6 +51,7 @@ type OIDCConfig struct {
 	DisablePasswordLogin  bool
 	AllowInsecureHTTP     bool
 	HTTPClient            *http.Client
+	TLSMinVersion         uint16
 }
 
 type OIDCDiscovery struct {
@@ -281,7 +282,7 @@ func NewOIDCClient(cfg OIDCConfig) (*OIDCClient, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfig())
+		client = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfigWithMinVersion(cfg.TLSMinVersion))
 	}
 
 	return &OIDCClient{cfg: cfg, httpClient: client}, nil

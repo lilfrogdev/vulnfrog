@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,8 +57,12 @@ type Dispatcher struct {
 }
 
 func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
+	return NewDispatcherWithTLS(st, minter, httpClient, tls.VersionTLS12)
+}
+
+func NewDispatcherWithTLS(st store.Store, minter TokenMinter, httpClient *http.Client, tlsMinVersion uint16) *Dispatcher {
 	if httpClient == nil {
-		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, nil)
+		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfigWithMinVersion(tlsMinVersion))
 	}
 	return &Dispatcher{
 		st:         st,

@@ -13,10 +13,12 @@ import (
 )
 
 type globalFlags struct {
-	URL       string
-	Key       string
-	Workspace string
-	JSON      bool
+	URL                    string
+	Key                    string
+	Workspace              string
+	JSON                   bool
+	ClientTLSMinVersion    string
+	ClientTLSMinVersionSet bool
 }
 
 type cliApp struct {
@@ -75,7 +77,7 @@ func (a *cliApp) resolve(g globalFlags) (CLIConfig, error) {
 	if err != nil {
 		return CLIConfig{}, err
 	}
-	return resolveConfig(g.URL, g.Key, g.Workspace, path)
+	return resolveConfigWithTLS(g.URL, g.Key, g.Workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
 }
 
 func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
@@ -83,7 +85,7 @@ func (a *cliApp) client(g globalFlags) (*hubClient, CLIConfig, error) {
 	if err != nil {
 		return nil, CLIConfig{}, err
 	}
-	cfg, err := resolveConfig(g.URL, g.Key, g.Workspace, path)
+	cfg, err := resolveConfigWithTLS(g.URL, g.Key, g.Workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
 	if err != nil {
 		return nil, CLIConfig{}, err
 	}
@@ -107,24 +109,26 @@ func (a *cliApp) usagef(format string, args ...any) int {
 }
 
 type flagParser struct {
-	fs        *flag.FlagSet
-	g         *globalFlags
-	url       *string
-	key       *string
-	workspace *string
-	json      *bool
+	fs                  *flag.FlagSet
+	g                   *globalFlags
+	url                 *string
+	key                 *string
+	workspace           *string
+	json                *bool
+	clientTLSMinVersion *string
 }
 
 func (a *cliApp) newParser(name string, g *globalFlags) *flagParser {
 	fs := flag.NewFlagSet("vulnfrog "+name, flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	return &flagParser{
-		fs:        fs,
-		g:         g,
-		url:       fs.String("url", "", "server URL (default: config file or VULNFROG_URL)"),
-		key:       fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
-		workspace: fs.String("workspace", "", "workspace ID (default: config file or VULNFROG_WORKSPACE)"),
-		json:      fs.Bool("json", false, "emit JSON instead of a table"),
+		fs:                  fs,
+		g:                   g,
+		url:                 fs.String("url", "", "server URL (default: config file or VULNFROG_URL)"),
+		key:                 fs.String("key", "", "API key (default: config file or VULNFROG_API_KEY)"),
+		workspace:           fs.String("workspace", "", "workspace ID (default: config file or VULNFROG_WORKSPACE)"),
+		json:                fs.Bool("json", false, "emit JSON instead of a table"),
+		clientTLSMinVersion: fs.String("client-tls-min-version", "", "minimum TLS version for client connections (1.2 or 1.3)"),
 	}
 }
 
@@ -173,6 +177,9 @@ func (p *flagParser) parse(args []string) (pos []string, code int, ok bool) {
 			p.g.Workspace = *p.workspace
 		case "json":
 			p.g.JSON = *p.json
+		case "client-tls-min-version":
+			p.g.ClientTLSMinVersion = *p.clientTLSMinVersion
+			p.g.ClientTLSMinVersionSet = true
 		}
 	})
 	return positional, 0, true
@@ -239,6 +246,16 @@ func (a *cliApp) run(args []string) int {
 				value = args[i]
 			}
 			g.Workspace = value
+		case "client-tls-min-version":
+			if !hasValue {
+				if i+1 >= len(args) {
+					return a.usagef("flag --client-tls-min-version requires a value")
+				}
+				i++
+				value = args[i]
+			}
+			g.ClientTLSMinVersion = value
+			g.ClientTLSMinVersionSet = true
 		case "json":
 			if hasValue {
 				parsed, err := strconv.ParseBool(value)
@@ -390,11 +407,12 @@ Usage:
   vulnfrog [global flags] <command> [flags] [args]
 
 Global flags:
-  --url string        Server base URL (overrides config and VULNFROG_URL)
-  --key string        API key (overrides config and VULNFROG_API_KEY)
-  --workspace string  Workspace ID (overrides config and VULNFROG_WORKSPACE)
-  --json              Emit JSON instead of tables
-  -h, --help          Show this help
+  --url string                    Server base URL (overrides config and VULNFROG_URL)
+  --key string                    API key (overrides config and VULNFROG_API_KEY)
+  --workspace string              Workspace ID (overrides config and VULNFROG_WORKSPACE)
+  --client-tls-min-version string Minimum TLS version for client connections (1.2 or 1.3)
+  --json                          Emit JSON instead of tables
+  -h, --help                      Show this help
 
 Commands:
   Setup
@@ -458,10 +476,11 @@ Commands:
     bundle        Generate keys, sign, and verify offline advisory bundles
 
 Environment:
-  VULNFROG_URL         Server base URL
-  VULNFROG_API_KEY     API key (overrides saved OAuth tokens)
-  VULNFROG_WORKSPACE   Workspace ID
-  NO_COLOR             Disable colored output
+  VULNFROG_URL                        Server base URL
+  VULNFROG_API_KEY                    API key (overrides saved OAuth tokens)
+  VULNFROG_WORKSPACE                  Workspace ID
+  VULNFROG_CLIENT_TLS_MIN_VERSION     Minimum client TLS version (1.2 or 1.3)
+  NO_COLOR                            Disable colored output
 
 Config:
   $XDG_CONFIG_HOME/vulnfrog/config.yaml (defaults to ~/.config/vulnfrog/config.yaml)

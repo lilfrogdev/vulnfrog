@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -5077,6 +5080,411 @@ func TestNewHubClientConfiguresPQCTLS(t *testing.T) {
 	if err := custom.CheckRedirect(crossReq, nil); err != nil || !prevCalled {
 		t.Fatalf("original client CheckRedirect mutated: err=%v prevCalled=%v", err, prevCalled)
 	}
+}
+
+func unsetTestEnv(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+}
+
+func writeCLIConfigFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func TestClientTLSMinVersionPrecedence(t *testing.T) {
+	t.Run("default is 1.2", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+		cfg, err := resolveConfigWithTLS("", "", "", "", false, filepath.Join(t.TempDir(), "missing.yaml"))
+		if err != nil {
+			t.Fatalf("resolveConfigWithTLS: %v", err)
+		}
+		if cfg.TLSMinVersion != "1.2" {
+			t.Fatalf("default tls_min_version = %q, want 1.2", cfg.TLSMinVersion)
+		}
+	})
+
+	t.Run("YAML is used when env and flag are unset", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+		path := writeCLIConfigFile(t, "tls_min_version: \"1.3\"\n")
+		cfg, err := resolveConfigWithTLS("", "", "", "", false, path)
+		if err != nil {
+			t.Fatalf("resolveConfigWithTLS: %v", err)
+		}
+		if cfg.TLSMinVersion != "1.3" {
+			t.Fatalf("YAML tls_min_version = %q, want 1.3", cfg.TLSMinVersion)
+		}
+	})
+
+	t.Run("env overrides YAML", func(t *testing.T) {
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.3")
+		path := writeCLIConfigFile(t, "tls_min_version: \"1.2\"\n")
+		cfg, err := resolveConfigWithTLS("", "", "", "", false, path)
+		if err != nil {
+			t.Fatalf("resolveConfigWithTLS: %v", err)
+		}
+		if cfg.TLSMinVersion != "1.3" {
+			t.Fatalf("env tls_min_version = %q, want 1.3", cfg.TLSMinVersion)
+		}
+	})
+
+	t.Run("flag overrides env and YAML", func(t *testing.T) {
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.2")
+		path := writeCLIConfigFile(t, "tls_min_version: \"1.2\"\n")
+		cfg, err := resolveConfigWithTLS("", "", "", "1.3", true, path)
+		if err != nil {
+			t.Fatalf("resolveConfigWithTLS: %v", err)
+		}
+		if cfg.TLSMinVersion != "1.3" {
+			t.Fatalf("flag tls_min_version = %q, want 1.3", cfg.TLSMinVersion)
+		}
+
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.3")
+		path13 := writeCLIConfigFile(t, "tls_min_version: \"1.3\"\n")
+		cfg, err = resolveConfigWithTLS("", "", "", "1.2", true, path13)
+		if err != nil {
+			t.Fatalf("resolveConfigWithTLS: %v", err)
+		}
+		if cfg.TLSMinVersion != "1.2" {
+			t.Fatalf("flag tls_min_version = %q, want 1.2", cfg.TLSMinVersion)
+		}
+	})
+
+	t.Run("explicit empty env rejected even with valid flag", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+		path := writeCLIConfigFile(t, "tls_min_version: \"1.2\"\n")
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "")
+		if _, err := resolveConfigWithTLS("", "", "", "1.3", true, path); err == nil || !strings.Contains(err.Error(), "VULNFROG_CLIENT_TLS_MIN_VERSION") {
+			t.Fatalf("explicit empty env with valid flag err = %v, want VULNFROG_CLIENT_TLS_MIN_VERSION error", err)
+		}
+	})
+
+	t.Run("malformed explicit values rejected", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+		validPath := writeCLIConfigFile(t, "tls_min_version: \"1.2\"\n")
+
+		if _, err := resolveConfigWithTLS("", "", "", "", true, validPath); err == nil {
+			t.Fatal("explicit empty flag accepted")
+		}
+		if _, err := resolveConfigWithTLS("", "", "", "1.1", true, validPath); err == nil {
+			t.Fatal("malformed flag accepted")
+		}
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.1")
+		if _, err := resolveConfigWithTLS("", "", "", "", false, validPath); err == nil {
+			t.Fatal("malformed env accepted")
+		}
+		unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+		for _, body := range []string{
+			"tls_min_version: \"\"\n",
+			"tls_min_version: null\n",
+			"tls_min_version: \"1.1\"\n",
+			"tls_min_version: 1.1\n",
+		} {
+			path := writeCLIConfigFile(t, body)
+			if _, err := resolveConfigWithTLS("", "", "", "", false, path); err == nil {
+				t.Fatalf("malformed YAML accepted: %q", body)
+			}
+		}
+	})
+}
+
+func TestClientTLSMinVersionCLIWiring(t *testing.T) {
+	unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+	hub := newTestHub(t)
+	base := []string{"status", "--url", hub.url(), "--key", "test-key"}
+
+	h := newCLI(t)
+	code, _, errOut := h.run(append([]string{"--client-tls-min-version", "1.3"}, base...)...)
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("valid global flag stderr: %s", errOut)
+	}
+
+	code, _, errOut = h.run(append([]string{"--client-tls-min-version", "1.1"}, base...)...)
+	if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+		t.Fatalf("invalid global flag code=%d stderr=%s", code, errOut)
+	}
+
+	code, _, errOut = h.run("status", "--url", hub.url(), "--key", "test-key", "--client-tls-min-version", "1.3")
+	requireCode(t, code, 0)
+	if strings.TrimSpace(errOut) != "" {
+		t.Fatalf("valid subcommand flag stderr: %s", errOut)
+	}
+	code, _, errOut = h.run("status", "--url", hub.url(), "--key", "test-key", "--client-tls-min-version=")
+	if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+		t.Fatalf("empty subcommand flag code=%d stderr=%s", code, errOut)
+	}
+
+	t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.0")
+	code, _, errOut = h.run(base...)
+	if code == 0 || !strings.Contains(errOut, "VULNFROG_CLIENT_TLS_MIN_VERSION") {
+		t.Fatalf("invalid env code=%d stderr=%s", code, errOut)
+	}
+}
+
+func TestClientTLS13RejectsTLS12OnlyServer(t *testing.T) {
+	unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+	srv := startVersionLockedTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
+
+	t.Run("hub client with trusted root", func(t *testing.T) {
+		roots := x509.NewCertPool()
+		roots.AddCert(srv.Certificate())
+
+		c13 := newHubClient(srv.URL, "key", nil, tls.VersionTLS13)
+		transport13, ok := c13.httpClient.Transport.(*http.Transport)
+		if !ok || transport13.TLSClientConfig == nil {
+			t.Fatal("hub client missing TLS config")
+		}
+		transport13.TLSClientConfig.RootCAs = roots
+		transport13.TLSClientConfig.ServerName = "example.com"
+		if _, err := c13.Health(context.Background()); err == nil || !strings.Contains(err.Error(), "protocol version") {
+			t.Fatalf("TLS 1.3 client error = %v, want protocol version rejection", err)
+		}
+
+		c12 := newHubClientFromConfig(CLIConfig{ServerURL: srv.URL, APIKey: "key", TLSMinVersion: "1.2"}, "", nil)
+		transport12, ok := c12.httpClient.Transport.(*http.Transport)
+		if !ok || transport12.TLSClientConfig == nil {
+			t.Fatal("hub client from config missing TLS config")
+		}
+		if transport12.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("TLS min version = %#x, want TLS 1.2", transport12.TLSClientConfig.MinVersion)
+		}
+		transport12.TLSClientConfig.RootCAs = roots
+		transport12.TLSClientConfig.ServerName = "example.com"
+		if _, err := c12.Health(context.Background()); err != nil {
+			t.Fatalf("TLS 1.2 client failed against TLS 1.2 server: %v", err)
+		}
+	})
+
+	t.Run("CLI status", func(t *testing.T) {
+		h := newCLI(t)
+		code, _, errOut := h.run("status", "--url", srv.URL, "--key", "key", "--client-tls-min-version", "1.3")
+		if code == 0 || !strings.Contains(errOut, "protocol version") {
+			t.Fatalf("status code=%d stderr=%s", code, errOut)
+		}
+	})
+
+	t.Run("MCP bridge", func(t *testing.T) {
+		h := newCLI(t)
+		h.app.stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n")
+		code, out, errOut := h.run("mcp", "--url", srv.URL, "--key", "key", "--client-tls-min-version", "1.3")
+		if code != 0 {
+			t.Fatalf("mcp code=%d stderr=%s", code, errOut)
+		}
+		if !strings.Contains(out, "protocol version") {
+			t.Fatalf("mcp output missing protocol version error:\nstdout=%s\nstderr=%s", out, errOut)
+		}
+	})
+
+	t.Run("doctor", func(t *testing.T) {
+		h := newCLI(t)
+		code, out, errOut := h.run("doctor", "--url", srv.URL, "--key", "key", "--client-tls-min-version", "1.3")
+		if code == 0 || (!strings.Contains(out, "protocol version") && !strings.Contains(errOut, "protocol version")) {
+			t.Fatalf("doctor code=%d stdout=%s stderr=%s", code, out, errOut)
+		}
+	})
+
+	t.Run("upgrade download", func(t *testing.T) {
+		h := newCLI(t)
+		target := filepath.Join(t.TempDir(), "vulnfrog")
+		code, _, errOut := h.run("upgrade", "--download-url", srv.URL, "--target", target, "--client-tls-min-version", "1.3")
+		if code == 0 || !strings.Contains(errOut, "protocol version") {
+			t.Fatalf("upgrade code=%d stderr=%s", code, errOut)
+		}
+	})
+}
+
+type tlsTestLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *tlsTestLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *tlsTestLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func startTLS12OnlyLoggedServer(t *testing.T) (*httptest.Server, *tlsTestLogBuffer) {
+	t.Helper()
+	logs := &tlsTestLogBuffer{}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	srv.Config.ErrorLog = log.New(logs, "", 0)
+	srv.TLS = netutil.ServerTLSConfigWithMinVersion(tls.VersionTLS12)
+	srv.TLS.MaxVersion = tls.VersionTLS12
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, logs
+}
+
+func TestLoginLogoutJoinClientTLSMinVersion(t *testing.T) {
+	unsetTestEnv(t, "VULNFROG_CLIENT_TLS_MIN_VERSION")
+	unsetTestEnv(t, "VULNFROG_URL")
+	unsetTestEnv(t, "VULNFROG_API_KEY")
+	unsetTestEnv(t, "VULNFROG_WORKSPACE")
+
+	t.Run("login rejects invalid flag before network", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		code, _, errOut := h.run("login", "--url", hub.url(), "--key", "test-key", "--client-tls-min-version", "1.1")
+		if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+			t.Fatalf("login invalid flag code=%d stderr=%s", code, errOut)
+		}
+		if reqs := hub.requestsFor("/api/v1/health"); len(reqs) != 0 {
+			t.Fatalf("login invalid flag hit network: %d health requests", len(reqs))
+		}
+	})
+
+	t.Run("logout rejects invalid flag before network", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		if err := saveConfigFile(h.configPath, CLIConfig{
+			ServerURL: hub.url(), AccessToken: "at_1", RefreshToken: "rt_1",
+		}); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		code, _, errOut := h.run("logout", "--client-tls-min-version", "1.1")
+		if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+			t.Fatalf("logout invalid flag code=%d stderr=%s", code, errOut)
+		}
+		if reqs := hub.requestsFor("/oauth/revoke"); len(reqs) != 0 {
+			t.Fatalf("logout invalid flag hit network: %d revoke requests", len(reqs))
+		}
+		saved, err := loadConfigFile(h.configPath)
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if saved.AccessToken != "at_1" || saved.RefreshToken != "rt_1" {
+			t.Fatalf("logout invalid flag modified credentials: %+v", saved)
+		}
+	})
+
+	t.Run("join rejects invalid flag before network", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		code, _, errOut := h.run("join", hub.url()+"/invite/vfi_abc", "--password", "pw", "--client-tls-min-version", "1.1")
+		if code == 0 || !strings.Contains(errOut, "invalid TLS min version") {
+			t.Fatalf("join invalid flag code=%d stderr=%s", code, errOut)
+		}
+		if reqs := hub.requestsFor("/api/v1/invites/accept"); len(reqs) != 0 {
+			t.Fatalf("join invalid flag hit network: %d accept requests", len(reqs))
+		}
+	})
+
+	t.Run("login enforces TLS 1.3", func(t *testing.T) {
+		srv := startVersionLockedTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
+		h := newCLI(t)
+		code, _, errOut := h.run("login", "--url", srv.URL, "--key", "key", "--client-tls-min-version", "1.3")
+		if code == 0 || !strings.Contains(errOut, "protocol version") {
+			t.Fatalf("login TLS 1.3 code=%d stderr=%s", code, errOut)
+		}
+	})
+
+	t.Run("join enforces TLS 1.3", func(t *testing.T) {
+		srv := startVersionLockedTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
+		h := newCLI(t)
+		code, _, errOut := h.run("join", srv.URL+"/invite/vfi_abc", "--password", "pw", "--client-tls-min-version", "1.3")
+		if code == 0 || !strings.Contains(errOut, "protocol version") {
+			t.Fatalf("join TLS 1.3 code=%d stderr=%s", code, errOut)
+		}
+	})
+
+	t.Run("logout enforces TLS 1.3", func(t *testing.T) {
+		srv, logs := startTLS12OnlyLoggedServer(t)
+		h := newCLI(t)
+		if err := saveConfigFile(h.configPath, CLIConfig{
+			ServerURL: srv.URL, AccessToken: "at_1", RefreshToken: "rt_1",
+		}); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		code, _, errOut := h.run("logout", "--client-tls-min-version", "1.3")
+		if code != 0 {
+			t.Fatalf("logout exit=%d stderr=%s", code, errOut)
+		}
+		var got string
+		for i := 0; i < 200; i++ {
+			got = logs.String()
+			if strings.Contains(got, "only unsupported versions: [304]") {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !strings.Contains(got, "only unsupported versions: [304]") {
+			t.Fatalf("logout did not enforce TLS 1.3 against TLS 1.2-only server; server log=%q", got)
+		}
+	})
+
+	t.Run("login preserves saved tls_min_version", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		if err := saveConfigFile(h.configPath, CLIConfig{
+			ServerURL: hub.url(), APIKey: "old-key", TLSMinVersion: "1.3",
+		}); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "1.2")
+		code, _, errOut := h.run("login", "--url", hub.url(), "--key", "new-key")
+		if code != 0 {
+			t.Fatalf("login exit=%d stderr=%s", code, errOut)
+		}
+		saved, err := loadConfigFile(h.configPath)
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if saved.TLSMinVersion != "1.3" {
+			t.Fatalf("saved tls_min_version = %q, want preserved 1.3", saved.TLSMinVersion)
+		}
+		if saved.APIKey != "new-key" {
+			t.Fatalf("saved api_key = %q, want new-key", saved.APIKey)
+		}
+	})
+
+	t.Run("logout preserves saved tls_min_version", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		if err := saveConfigFile(h.configPath, CLIConfig{
+			ServerURL: hub.url(), APIKey: "key", TLSMinVersion: "1.3",
+		}); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		code, _, errOut := h.run("logout")
+		if code != 0 {
+			t.Fatalf("logout exit=%d stderr=%s", code, errOut)
+		}
+		saved, err := loadConfigFile(h.configPath)
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if saved.TLSMinVersion != "1.3" {
+			t.Fatalf("saved tls_min_version = %q, want preserved 1.3", saved.TLSMinVersion)
+		}
+	})
+
+	t.Run("explicit empty client TLS env rejected", func(t *testing.T) {
+		hub := newTestHub(t)
+		h := newCLI(t)
+		t.Setenv("VULNFROG_CLIENT_TLS_MIN_VERSION", "")
+		code, _, errOut := h.run("status", "--url", hub.url(), "--key", "test-key")
+		if code == 0 || !strings.Contains(errOut, "VULNFROG_CLIENT_TLS_MIN_VERSION") {
+			t.Fatalf("explicit empty env code=%d stderr=%s", code, errOut)
+		}
+	})
 }
 
 func TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory(t *testing.T) {

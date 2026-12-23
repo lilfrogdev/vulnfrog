@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -323,7 +324,16 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := a.doctorHTTPClient().Do(req)
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		check.Status = "fail"
+		check.Summary = "invalid client TLS min version"
+		check.Detail = redactURLCredentials(err.Error())
+		r.Checks = append(r.Checks, check)
+		return false, HealthResponse{}
+	}
+
+	resp, err := a.doctorHTTPClient(tlsMinVer).Do(req)
 	if err != nil {
 		check.Status = "fail"
 		check.Summary = "server is not reachable"
@@ -748,13 +758,17 @@ func parseMCPInitialize(body []byte, contentType string) (*mcpInitializeResponse
 	return nil, lastErr
 }
 
-func (a *cliApp) doctorHTTPClient() *http.Client {
+func (a *cliApp) doctorHTTPClient(tlsMinVersion ...uint16) *http.Client {
 	if a.httpClient != nil {
 		return a.httpClient
 	}
+	minVer := uint16(tls.VersionTLS12)
+	if len(tlsMinVersion) > 0 {
+		minVer = tlsMinVersion[0]
+	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: netutil.ClientTLSConfig()},
+		Transport: &http.Transport{TLSClientConfig: netutil.ClientTLSConfigWithMinVersion(minVer)},
 	}
 }
 

@@ -75,14 +75,24 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["mode", "existingSecret"],
+          "required": ["mode", "existingSecret", "minVersion", "outboundMinVersion"],
           "properties": {
             "mode": {
               "type": "string",
               "enum": ["manual", "off"],
               "default": "manual"
             },
-            "existingSecret": { "type": "string" }
+            "existingSecret": { "type": "string" },
+            "minVersion": {
+              "type": "string",
+              "enum": ["1.2", "1.3"],
+              "default": "1.2"
+            },
+            "outboundMinVersion": {
+              "type": "string",
+              "enum": ["1.2", "1.3"],
+              "default": "1.2"
+            }
           }
         },
         "persistence": {
@@ -172,10 +182,15 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["caConfigMap", "caKey"],
+          "required": ["caConfigMap", "caKey", "minVersion"],
           "properties": {
             "caConfigMap": { "type": "string" },
-            "caKey": { "type": "string", "minLength": 1 }
+            "caKey": { "type": "string", "minLength": 1 },
+            "minVersion": {
+              "type": "string",
+              "enum": ["1.2", "1.3"],
+              "default": "1.2"
+            }
           }
         },
         "credentials": {

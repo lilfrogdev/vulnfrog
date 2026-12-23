@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -793,6 +794,284 @@ func TestUpgradeCosignAndRestart(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		if code := runUpgrade([]string{"--download-url", srv.URL, "--target", target, "--restart", "--dry-run"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("dry-run = %d, stderr: %s", code, stderr.String())
+		}
+	})
+}
+
+func newUpgradeTLSVersionServer(t *testing.T, version uint16, handler http.Handler) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		handler.ServeHTTP(w, r)
+	}))
+	srv.TLS = &tls.Config{MinVersion: version, MaxVersion: version}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestUpgradeHTTPClientTLSDefaultsAndMinVersion(t *testing.T) {
+	defaultClient := upgradeHTTPClient(false, false)
+	transport, ok := defaultClient.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil {
+		t.Fatalf("default transport TLS config missing")
+	}
+	if transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("upgradeHTTPClient default InsecureSkipVerify = true, want false")
+	}
+	if transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("upgradeHTTPClient default MinVersion = %#x, want TLS 1.2", transport.TLSClientConfig.MinVersion)
+	}
+	client13 := upgradeHTTPClient(true, false, tls.VersionTLS13)
+	transport13, ok := client13.Transport.(*http.Transport)
+	if !ok || transport13.TLSClientConfig == nil {
+		t.Fatalf("TLS 1.3 transport TLS config missing")
+	}
+	if transport13.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("upgradeHTTPClient TLS 1.3 MinVersion = %#x, want TLS 1.3", transport13.TLSClientConfig.MinVersion)
+	}
+}
+
+func TestUpgradeHTTPClientTLS13RejectsTLS12OnlyServer(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv12, hits12 := newUpgradeTLSVersionServer(t, tls.VersionTLS12, handler)
+	client13 := upgradeHTTPClient(true, false, tls.VersionTLS13)
+	if resp, err := client13.Get(srv12.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("TLS 1.3 upgrade client connected to a TLS 1.2-only server")
+	}
+	if got := atomic.LoadInt32(hits12); got != 0 {
+		t.Fatalf("TLS 1.3 upgrade client reached TLS 1.2 server, hits = %d", got)
+	}
+
+	srv13, hits13 := newUpgradeTLSVersionServer(t, tls.VersionTLS13, handler)
+	resp, err := client13.Get(srv13.URL)
+	if err != nil {
+		t.Fatalf("TLS 1.3 upgrade client failed against TLS 1.3 server: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := atomic.LoadInt32(hits13); got != 1 {
+		t.Fatalf("TLS 1.3 upgrade client hits = %d, want 1", got)
+	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	orig, ok := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if ok {
+			_ = os.Setenv(key, orig)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func TestUpgradeTLSMinVersionPrecedence(t *testing.T) {
+	type scenario struct {
+		name    string
+		flag    string
+		env     string
+		yaml    string
+		allowed bool
+	}
+	scenarios := []scenario{
+		{name: "default 1.2", allowed: true},
+		{name: "yaml 1.3", yaml: "1.3", allowed: false},
+		{name: "env 1.3 over yaml 1.2", env: "1.3", yaml: "1.2", allowed: false},
+		{name: "flag 1.2 over env 1.3 and yaml 1.3", flag: "1.2", env: "1.3", yaml: "1.3", allowed: true},
+		{name: "flag 1.3 over env 1.2 and yaml 1.2", flag: "1.3", env: "1.2", yaml: "1.2", allowed: false},
+	}
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	sum := sha256.Sum256(binary)
+	sha := fmt.Sprintf("%x", sum)
+
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+			if tc.env != "" {
+				t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", tc.env)
+			}
+			t.Setenv("VULNFROG_SERVER_URL", "")
+			cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+			body := "server_url: \"http://127.0.0.1:1\"\n"
+			if tc.yaml != "" {
+				body = "tls_min_version: \"" + tc.yaml + "\"\n"
+			}
+			if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			srv, hits := newUpgradeTLSVersionServer(t, tls.VersionTLS12, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/"+asset {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write(binary)
+			}))
+			args := []string{
+				"--config", cfgPath,
+				"--download-url", srv.URL,
+				"--target", filepath.Join(t.TempDir(), "vulnfrog-agent"),
+				"--dry-run",
+				"--insecure",
+				"--sha256", sha,
+			}
+			if tc.flag != "" {
+				args = append(args, "--tls-min-version", tc.flag)
+			}
+			var stdout, stderr bytes.Buffer
+			code := runUpgrade(args, &stdout, &stderr)
+			gotHits := atomic.LoadInt32(hits)
+			if tc.allowed {
+				if code != 0 {
+					t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+				}
+				if gotHits != 1 {
+					t.Fatalf("download hits = %d, want 1", gotHits)
+				}
+			} else {
+				if code == 0 {
+					t.Fatal("runUpgrade unexpectedly connected to TLS 1.2-only server with TLS 1.3 minimum")
+				}
+				if gotHits != 0 {
+					t.Fatalf("download reached TLS 1.2-only server %d times", gotHits)
+				}
+			}
+		})
+	}
+}
+
+func TestUpgradeRejectsInvalidTLSMinVersion(t *testing.T) {
+	for _, value := range []string{"", "1.1", "bogus"} {
+		t.Run("flag/"+value, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runUpgrade([]string{"--tls-min-version", value}, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("runUpgrade --tls-min-version %q exit = %d, want 2", value, code)
+			}
+			if !strings.Contains(stderr.String(), "invalid TLS min version") {
+				t.Fatalf("stderr = %q, want invalid TLS min version", stderr.String())
+			}
+		})
+	}
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "1.1")
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade(nil, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("runUpgrade accepted invalid VULNFROG_AGENT_TLS_MIN_VERSION")
+		}
+		if !strings.Contains(stderr.String(), "invalid TLS min version") {
+			t.Fatalf("stderr = %q, want invalid TLS min version", stderr.String())
+		}
+	})
+	t.Run("env empty", func(t *testing.T) {
+		t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "")
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade(nil, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("runUpgrade accepted empty VULNFROG_AGENT_TLS_MIN_VERSION")
+		}
+		if !strings.Contains(stderr.String(), "invalid TLS min version") {
+			t.Fatalf("stderr = %q, want invalid TLS min version", stderr.String())
+		}
+	})
+	t.Run("env empty with flag 1.3", func(t *testing.T) {
+		t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", "")
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade([]string{"--tls-min-version", "1.3"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("runUpgrade accepted empty VULNFROG_AGENT_TLS_MIN_VERSION with --tls-min-version")
+		}
+		if !strings.Contains(stderr.String(), "invalid TLS min version") {
+			t.Fatalf("stderr = %q, want invalid TLS min version", stderr.String())
+		}
+	})
+}
+
+func TestUpgradeImplicitDefaultConfigValidation(t *testing.T) {
+	stubConfigPath := func(t *testing.T, path string) {
+		t.Helper()
+		orig := defaultUpgradeConfigPath
+		defaultUpgradeConfigPath = path
+		t.Cleanup(func() { defaultUpgradeConfigPath = orig })
+	}
+
+	t.Run("malformed implicit default config fails", func(t *testing.T) {
+		unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: [unterminated\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		stubConfigPath(t, cfgPath)
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade(nil, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot load config") {
+			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+		}
+	})
+
+	t.Run("invalid tls_min_version in implicit default config fails", func(t *testing.T) {
+		unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("tls_min_version: \"1.1\"\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		stubConfigPath(t, cfgPath)
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade(nil, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot load config") {
+			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+		}
+	})
+
+	t.Run("explicit missing config fails", func(t *testing.T) {
+		unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+		cfgPath := filepath.Join(t.TempDir(), "missing.yaml")
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade([]string{"--config", cfgPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot load config") {
+			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+		}
+	})
+
+	t.Run("missing implicit default config is tolerated", func(t *testing.T) {
+		unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+		unsetEnvForTest(t, "VULNFROG_SERVER_URL")
+		cfgPath := filepath.Join(t.TempDir(), "missing.yaml")
+		stubConfigPath(t, cfgPath)
+		asset := upgradeAssetName()
+		binary := testAgentBinary(t)
+		srv := newUpgradeTestServer(t, asset, binary, nil)
+		sum := sha256.Sum256(binary)
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade([]string{
+			"--download-url", srv.URL,
+			"--target", target,
+			"--sha256", fmt.Sprintf("%x", sum),
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
 		}
 	})
 }

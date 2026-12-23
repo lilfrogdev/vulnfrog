@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -163,6 +164,10 @@ type osvEvent struct {
 }
 
 func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
+	return NewOSVClientWithTLS(endpoint, httpClient, tls.VersionTLS12)
+}
+
+func NewOSVClientWithTLS(endpoint string, httpClient *http.Client, tlsMinVersion uint16) *OSVClient {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if endpoint == "" {
 		endpoint = defaultOSVEndpoint
@@ -171,7 +176,7 @@ func NewOSVClient(endpoint string, httpClient *http.Client) *OSVClient {
 		var transport http.RoundTripper = http.DefaultTransport
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := base.Clone()
-			cloned.TLSClientConfig = netutil.ClientTLSConfig()
+			cloned.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(tlsMinVersion)
 			transport = cloned
 		}
 		httpClient = &http.Client{Timeout: 6 * time.Second, Transport: transport}

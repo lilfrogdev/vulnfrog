@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 func (a *cliApp) cmdLogout(args []string, g globalFlags) int {
@@ -41,9 +42,19 @@ func (a *cliApp) cmdLogout(args []string, g globalFlags) int {
 	}
 	serverURL = normalizeServerURL(serverURL)
 
+	resolved, err := resolveConfigWithTLS(serverURL, "", "", g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	serverURL = resolved.ServerURL
+	tlsMinVer, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+
 	if serverURL != "" {
 		ctx := context.Background()
-		c := newHubClient(serverURL, "", a.httpClient)
+		c := newHubClient(serverURL, "", a.httpClient, tlsMinVer)
 		if saved.RefreshToken != "" {
 			_ = c.RevokeOAuthToken(ctx, saved.RefreshToken)
 		}
@@ -97,14 +108,15 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	if serverURL == "" {
 		serverURL = strings.TrimSpace(os.Getenv("VULNFROG_URL"))
 	}
-	if serverURL == "" {
-		path, err := a.effectiveConfigPath()
-		if err == nil {
-			if saved, lerr := loadConfigFile(path); lerr == nil {
-				serverURL = saved.ServerURL
-			}
-		}
+	path, err := a.effectiveConfigPath()
+	if err != nil {
+		return a.errf("%v", err)
 	}
+	resolved, err := resolveConfigWithTLS(serverURL, "", "", g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	serverURL = resolved.ServerURL
 	if strings.TrimSpace(token) == "" {
 		return a.errf("invite token is missing")
 	}
@@ -113,6 +125,10 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	}
 	serverURL = normalizeServerURL(serverURL)
 	if err := validateServerURL(serverURL); err != nil {
+		return a.errf("%v", err)
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(resolved.TLSMinVersion)
+	if err != nil {
 		return a.errf("%v", err)
 	}
 
@@ -126,7 +142,7 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	}
 
 	ctx := context.Background()
-	c := newHubClient(serverURL, "", a.httpClient)
+	c := newHubClient(serverURL, "", a.httpClient, tlsMinVer)
 	resp, err := c.AcceptInvite(ctx, token, pw)
 	if err != nil {
 		return a.errf("accept invite: %v", err)
@@ -153,7 +169,7 @@ func (a *cliApp) cmdJoin(args []string, g globalFlags) int {
 	}
 
 	if *doLogin {
-		return a.loginWithDeviceFlow(serverURL, resp.Workspace.ID, mustConfigPath(a), g)
+		return a.loginWithDeviceFlow(serverURL, resp.Workspace.ID, path, g)
 	}
 	return 0
 }

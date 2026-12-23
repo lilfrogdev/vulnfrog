@@ -50,6 +50,7 @@ type TriageOptions struct {
 	DemoFixtures  map[string]models.TriageAdvisory
 	OfflineOnly   bool
 	OfflineBundle *OfflineBundle
+	TLSMinVersion uint16
 }
 
 type TriageEngine struct {
@@ -148,7 +149,7 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 		var transport http.RoundTripper = http.DefaultTransport
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := base.Clone()
-			cloned.TLSClientConfig = netutil.ClientTLSConfig()
+			cloned.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(opts.TLSMinVersion)
 			transport = cloned
 		}
 		engine.httpClient = &http.Client{Timeout: kevHTTPTimeout, Transport: transport}

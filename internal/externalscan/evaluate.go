@@ -152,6 +152,10 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 		return nil, err
 	}
 
+	if policy.FailOnKEV && strings.TrimSpace(opts.KEVUnavailableReason) != "" {
+		resp.Complete = false
+		resp.Warnings = append(resp.Warnings, strings.TrimSpace(opts.KEVUnavailableReason))
+	}
 	switch {
 	case len(resp.Violations) > 0:
 		resp.Decision = DecisionFail

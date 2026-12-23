@@ -56,7 +56,11 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 		}
 		configPath = path
 	}
-	cfg, err := resolveConfig(g.URL, g.Key, g.Workspace, configPath)
+	cfg, err := resolveConfigWithTLS(g.URL, g.Key, g.Workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, configPath)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
 	if err != nil {
 		return a.errf("%v", err)
 	}
@@ -67,7 +71,7 @@ func (a *cliApp) cmdMCP(args []string, g globalFlags) int {
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			transport = base.Clone()
 		}
-		transport.TLSClientConfig = netutil.ClientTLSConfig()
+		transport.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(tlsMinVer)
 		httpClient = &http.Client{Timeout: 60 * time.Second, Transport: transport}
 	}
 	client := newHubClientFromConfig(cfg, configPath, httpClient)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -41,9 +42,10 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	targetFlag := fs.String("target", "", "path to the agent binary to replace")
 	dryRun := fs.Bool("dry-run", false, "verify the download without replacing the target")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification")
+	tlsMinVersion := fs.String("tls-min-version", "", "minimum TLS version for upgrade HTTPS connections (1.2 or 1.3)")
 	verify := fs.Bool("verify-signature", false, "require Cosign verification of SHA256SUMS")
 	restart := fs.Bool("restart", false, "restart vulnfrog-agent after upgrading")
-	configPath := fs.String("config", "/etc/vulnfrog/agent.yaml", "agent configuration for server discovery")
+	configPath := fs.String("config", defaultUpgradeConfigPath, "agent configuration for server discovery")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -53,6 +55,25 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "upgrade: unexpected argument %q\n", fs.Arg(0))
 		return 2
+	}
+	set := setFlags(fs)
+	tlsMinOverride := ""
+	if set["tls-min-version"] {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*tlsMinVersion)
+		if err != nil {
+			fmt.Fprintf(stderr, "upgrade: %v\n", err)
+			return 2
+		}
+		tlsMinOverride = normalized
+	}
+	tlsEnvOverride := ""
+	if envTLS, envTLSMinSet := os.LookupEnv("VULNFROG_AGENT_TLS_MIN_VERSION"); envTLSMinSet {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(envTLS)
+		if err != nil {
+			fmt.Fprintf(stderr, "upgrade: VULNFROG_AGENT_TLS_MIN_VERSION: %v\n", err)
+			return 1
+		}
+		tlsEnvOverride = normalized
 	}
 
 	if !supportedUpgradePlatform(runtime.GOOS, runtime.GOARCH) {
@@ -97,27 +118,42 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx := context.Background()
 	allowPlainHTTP := expected != ""
-	client := upgradeHTTPClient(*insecure, allowPlainHTTP)
+	explicitConfig := set["config"]
+	cfg := config.DefaultAgentConfig()
+	configLoaded := false
+	if *configPath == "" {
+		if explicitConfig {
+			fmt.Fprintf(stderr, "upgrade: cannot load config %q: empty path\n", *configPath)
+			return 1
+		}
+	} else if loaded, err := config.LoadAgentConfig(*configPath); err != nil {
+		if explicitConfig || !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "upgrade: cannot load config %q: %v\n", *configPath, err)
+			return 1
+		}
+	} else {
+		cfg = loaded
+		configLoaded = true
+	}
+	tlsMinRaw := cfg.TLSMinVersion
+	if tlsEnvOverride != "" {
+		tlsMinRaw = tlsEnvOverride
+	}
+	if tlsMinOverride != "" {
+		tlsMinRaw = tlsMinOverride
+	}
+	tlsMinVer, err := netutil.ParseTLSMinVersion(tlsMinRaw)
+	if err != nil {
+		fmt.Fprintf(stderr, "upgrade: %v\n", err)
+		return 2
+	}
+	client := upgradeHTTPClient(*insecure, allowPlainHTTP, tlsMinVer)
 
 	serverBase := ""
 	if strings.TrimSpace(*downloadURL) == "" && targetVersion == "latest" && !*verify {
-		explicit := false
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "config" {
-				explicit = true
-			}
-		})
 		server := strings.TrimSpace(os.Getenv("VULNFROG_SERVER_URL"))
-		if _, err := os.Stat(*configPath); explicit || err == nil {
-			cfg, err := config.LoadAgentConfig(*configPath)
-			if err != nil || *configPath == "" {
-				if explicit {
-					fmt.Fprintf(stderr, "upgrade: cannot load config %q: %v\n", *configPath, err)
-					return 1
-				}
-			} else {
-				server = strings.TrimSpace(cfg.ServerURL)
-			}
+		if configLoaded {
+			server = strings.TrimSpace(cfg.ServerURL)
 		}
 		if server != "" && validateUpgradeURL(server, allowPlainHTTP) == nil {
 			serverBase = appendURLPath(server, "agent")
@@ -207,6 +243,7 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+var defaultUpgradeConfigPath = "/etc/vulnfrog/agent.yaml"
 var agentReleaseBaseURL = releaseBaseURL
 var errUpgradeNotFound = errors.New("404 Not Found")
 var (
@@ -330,8 +367,12 @@ func supportedUpgradePlatform(goos, goarch string) bool {
 	return goarch == "amd64" || goarch == "arm64"
 }
 
-func upgradeHTTPClient(insecure, allowPlainHTTP bool) *http.Client {
-	tlsConfig := netutil.ClientTLSConfig()
+func upgradeHTTPClient(insecure, allowPlainHTTP bool, tlsMinVersion ...uint16) *http.Client {
+	minVer := uint16(tls.VersionTLS12)
+	if len(tlsMinVersion) > 0 && tlsMinVersion[0] != 0 {
+		minVer = tlsMinVersion[0]
+	}
+	tlsConfig := netutil.ClientTLSConfigWithMinVersion(minVer)
 	if insecure {
 		tlsConfig.InsecureSkipVerify = true
 	}

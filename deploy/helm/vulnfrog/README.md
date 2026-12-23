@@ -113,6 +113,8 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `server.secretKeys.*` | see `values.yaml` | Override secret key names if your Secret uses different keys. |
 | `server.baseURL` | internal URL | Defaults to `https://<fullname>.<namespace>.svc.cluster.local:<port>` for manual TLS. |
 | `server.tls.mode` | `manual` | `manual` or `off`. `manual` requires `server.tls.existingSecret` with `tls.crt` and `tls.key`. |
+| `server.tls.minVersion` | `"1.2"` | Minimum TLS version for server inbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported; `"1.3"` does not forbid classical fallback for compatibility. |
+| `server.tls.outboundMinVersion` | `"1.2"` | Minimum TLS version for server outbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported. |
 | `server.persistence.enabled` | `true` | Creates a PVC `volumeClaimTemplates` entry mounted at `/data`. |
 | `server.persistence.size` | `10Gi` | PVC request size. |
 | `server.persistence.accessMode` | `ReadWriteOnce` | Only `ReadWriteOnce` is accepted. |
@@ -127,6 +129,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `agent.serverURL` | internal HTTPS URL | Optional override; when empty the chart derives an `https://` URL and requires `server.enabled: true` with `server.tls.mode: manual` (never derives `http://`). When set, it must be a canonical credential-free `https://` URL with no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`. |
 | `agent.tls.caConfigMap` | `""` | Optional ConfigMap mounted read-only at `/etc/ssl/certs/vulnfrog-ca.crt`; sets `SSL_CERT_FILE`. |
 | `agent.tls.caKey` | `ca.crt` | Key inside `agent.tls.caConfigMap`. |
+| `agent.tls.minVersion` | `"1.2"` | Minimum TLS version for agent to server connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported. |
 | `agent.credentials.nodeTokenPath` | `/var/lib/vulnfrog/agent.token` | Host path mounted read-only with `type: File` (fails closed if absent). Must be a single file directly under an approved credential directory: `/var/lib/vulnfrog/`, `/var/lib/vulnfrog-agent/`, `/etc/vulnfrog/`, or `/run/vulnfrog/`. `/`, root-level files, relative paths, trailing slashes, `..` traversal, and arbitrary host files such as `/etc/shadow` or `/root/.ssh/id_rsa` are rejected. |
 | `agent.interval` | `5m` | Agent scan interval. |
 | `agent.inventoryInterval` | `60m` | Full inventory interval. |

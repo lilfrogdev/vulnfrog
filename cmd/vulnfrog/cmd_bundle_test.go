@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 )
 
 const bundleTestJSON = `{"generated_at":"2026-01-01T00:00:00Z","advisories":[],"kev_cves":{}, "epss_scores":{}}`
@@ -459,6 +462,203 @@ func TestBundleKeygenForceRejectsCaseCollidingAbsentPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(privPath); !os.IsNotExist(err) {
 		t.Fatalf("failed keygen --force left private key behind (stat err %v)", err)
+	}
+}
+
+func TestBundleVerifyMultiKeyKeyring(t *testing.T) {
+	unsetTestEnv(t, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE")
+	dir := t.TempDir()
+	privA := filepath.Join(dir, "a.pem")
+	pubA := filepath.Join(dir, "a.pub.pem")
+	privB := filepath.Join(dir, "b.pem")
+	pubB := filepath.Join(dir, "b.pub.pem")
+	privC := filepath.Join(dir, "c.pem")
+	pubC := filepath.Join(dir, "c.pub.pem")
+	bundlePath := filepath.Join(dir, "bundle.json")
+	writeBundleTestFile(t, bundlePath, []byte(bundleTestJSON))
+
+	for _, pair := range [][2]string{{privA, pubA}, {privB, pubB}, {privC, pubC}} {
+		if code, _, errOut := runBundleCLI("bundle", "keygen", "--private-key", pair[0], "--bundle-pubkey", pair[1]); code != 0 {
+			t.Fatalf("keygen %s exit code = %d, stderr: %s", pair[1], code, errOut)
+		}
+	}
+	pubABytes, err := os.ReadFile(pubA)
+	if err != nil {
+		t.Fatalf("read pub A: %v", err)
+	}
+	pubBBytes, err := os.ReadFile(pubB)
+	if err != nil {
+		t.Fatalf("read pub B: %v", err)
+	}
+	keyringPath := filepath.Join(dir, "keyring.pem")
+	writeBundleTestFile(t, keyringPath, append(append([]byte{}, pubABytes...), pubBBytes...))
+
+	if code, _, errOut := runBundleCLI("bundle", "sign", bundlePath, "--private-key", privA); code != 0 {
+		t.Fatalf("sign with A exit code = %d, stderr: %s", code, errOut)
+	}
+	if code, out, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", keyringPath); code != 0 {
+		t.Fatalf("verify A-signed bundle with keyring exit code = %d, stderr: %s", code, errOut)
+	} else if !strings.Contains(out, "status: verified") {
+		t.Fatalf("verify output missing status: %s", out)
+	}
+
+	if code, _, errOut := runBundleCLI("bundle", "sign", bundlePath, "--private-key", privB); code != 0 {
+		t.Fatalf("sign with B exit code = %d, stderr: %s", code, errOut)
+	}
+	if code, _, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", keyringPath); code != 0 {
+		t.Fatalf("verify B-signed bundle with keyring exit code = %d, stderr: %s", code, errOut)
+	}
+
+	if code, _, errOut := runBundleCLI("bundle", "sign", bundlePath, "--private-key", privC); code != 0 {
+		t.Fatalf("sign with C exit code = %d, stderr: %s", code, errOut)
+	}
+	if code, _, _ := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", keyringPath); code != 1 {
+		t.Fatalf("verify C-signed bundle with A+B keyring exit code = %d, want 1", code)
+	}
+}
+
+func TestBundleVerifyMaxAge(t *testing.T) {
+	t.Run("fresh bundle accepted with flag and JSON expires_at", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE")
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "priv.pem")
+		pubPath := filepath.Join(dir, "pub.pem")
+		bundlePath := filepath.Join(dir, "bundle.json")
+		writeBundleTestFile(t, bundlePath, []byte(bundleTestJSON))
+		if code, _, errOut := runBundleCLI("bundle", "keygen", "--private-key", privPath, "--bundle-pubkey", pubPath); code != 0 {
+			t.Fatalf("keygen exit code = %d, stderr: %s", code, errOut)
+		}
+		if code, _, errOut := runBundleCLI("bundle", "sign", bundlePath, "--private-key", privPath); code != 0 {
+			t.Fatalf("sign exit code = %d, stderr: %s", code, errOut)
+		}
+		code, out, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", "1h")
+		if code != 0 {
+			t.Fatalf("verify --bundle-max-age exit code = %d, stderr: %s", code, errOut)
+		}
+		if !strings.Contains(out, "expires_at:") {
+			t.Fatalf("verify output missing expires_at:\n%s", out)
+		}
+		code, out, errOut = runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", "1h", "--json")
+		if code != 0 {
+			t.Fatalf("verify --bundle-max-age --json exit code = %d, stderr: %s", code, errOut)
+		}
+		var payload struct {
+			SignedAt  string `json:"signed_at"`
+			ExpiresAt string `json:"expires_at"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode verify json: %v\n%s", err, out)
+		}
+		if payload.ExpiresAt == "" {
+			t.Fatalf("expected expires_at in JSON: %s", out)
+		}
+		if _, err := time.Parse(time.RFC3339, payload.ExpiresAt); err != nil {
+			t.Fatalf("expires_at is not RFC3339: %v", err)
+		}
+
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "1h")
+		code, out, errOut = runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath)
+		if code != 0 {
+			t.Fatalf("verify with env max age exit code = %d, stderr: %s", code, errOut)
+		}
+		if !strings.Contains(out, "expires_at:") {
+			t.Fatalf("verify env max age output missing expires_at:\n%s", out)
+		}
+	})
+
+	t.Run("expired bundle rejected by flag and env", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE")
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "priv.pem")
+		pubPath := filepath.Join(dir, "pub.pem")
+		bundlePath := filepath.Join(dir, "bundle.json")
+		writeBundleTestFile(t, bundlePath, []byte(bundleTestJSON))
+		if code, _, errOut := runBundleCLI("bundle", "keygen", "--private-key", privPath, "--bundle-pubkey", pubPath); code != 0 {
+			t.Fatalf("keygen exit code = %d, stderr: %s", code, errOut)
+		}
+		signBundleAt(t, bundlePath, privPath, time.Now().UTC().Add(-2*time.Hour))
+
+		code, _, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", "1h")
+		if code != 1 || !strings.Contains(errOut, "expired") {
+			t.Fatalf("verify expired --bundle-max-age exit code = %d, stderr: %s", code, errOut)
+		}
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "1h")
+		code, _, errOut = runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath)
+		if code != 1 || !strings.Contains(errOut, "expired") {
+			t.Fatalf("verify expired env max age exit code = %d, stderr: %s", code, errOut)
+		}
+	})
+
+	t.Run("negative and malformed max age rejected", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE")
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "priv.pem")
+		pubPath := filepath.Join(dir, "pub.pem")
+		bundlePath := filepath.Join(dir, "bundle.json")
+		writeBundleTestFile(t, bundlePath, []byte(bundleTestJSON))
+		if code, _, errOut := runBundleCLI("bundle", "keygen", "--private-key", privPath, "--bundle-pubkey", pubPath); code != 0 {
+			t.Fatalf("keygen exit code = %d, stderr: %s", code, errOut)
+		}
+		if code, _, errOut := runBundleCLI("bundle", "sign", bundlePath, "--private-key", privPath); code != 0 {
+			t.Fatalf("sign exit code = %d, stderr: %s", code, errOut)
+		}
+		for _, bad := range []string{"-5m", "soon", "", " "} {
+			code, _, _ := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", bad)
+			if code != 2 {
+				t.Fatalf("verify --bundle-max-age %q exit code = %d, want 2", bad, code)
+			}
+		}
+		for _, bad := range []string{"-5m", "soon", " "} {
+			t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", bad)
+			code, _, _ := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath)
+			if code != 2 {
+				t.Fatalf("verify env max age %q exit code = %d, want 2", bad, code)
+			}
+		}
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "")
+		code, _, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", "1h")
+		if code != 2 || !strings.Contains(errOut, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE") {
+			t.Fatalf("verify explicit empty env with valid flag code=%d stderr=%s", code, errOut)
+		}
+	})
+
+	t.Run("zero disables max age", func(t *testing.T) {
+		unsetTestEnv(t, "VULNFROG_OFFLINE_BUNDLE_MAX_AGE")
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "priv.pem")
+		pubPath := filepath.Join(dir, "pub.pem")
+		bundlePath := filepath.Join(dir, "bundle.json")
+		writeBundleTestFile(t, bundlePath, []byte(bundleTestJSON))
+		if code, _, errOut := runBundleCLI("bundle", "keygen", "--private-key", privPath, "--bundle-pubkey", pubPath); code != 0 {
+			t.Fatalf("keygen exit code = %d, stderr: %s", code, errOut)
+		}
+		signBundleAt(t, bundlePath, privPath, time.Now().UTC().Add(-24*time.Hour))
+		code, out, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath, "--bundle-max-age", "0")
+		if code != 0 {
+			t.Fatalf("verify --bundle-max-age 0 exit code = %d, stderr: %s", code, errOut)
+		}
+		if strings.Contains(out, "expires_at:") {
+			t.Fatalf("verify with disabled max age rendered expires_at:\n%s", out)
+		}
+		t.Setenv("VULNFROG_OFFLINE_BUNDLE_MAX_AGE", "0")
+		if code, _, errOut := runBundleCLI("bundle", "verify", bundlePath, "--bundle-pubkey", pubPath); code != 0 {
+			t.Fatalf("verify env max age 0 exit code = %d, stderr: %s", code, errOut)
+		}
+	})
+}
+
+func signBundleAt(t *testing.T, bundlePath, privPath string, signedAt time.Time) {
+	t.Helper()
+	priv, err := analyzer.LoadBundlePrivateKey(privPath)
+	if err != nil {
+		t.Fatalf("load private key: %v", err)
+	}
+	sigBytes, _, err := analyzer.SignOfflineBundleFile(bundlePath, priv, signedAt)
+	if err != nil {
+		t.Fatalf("sign bundle: %v", err)
+	}
+	if err := os.WriteFile(analyzer.DefaultBundleSignaturePath(bundlePath), append(sigBytes, '\n'), 0o644); err != nil {
+		t.Fatalf("write signature: %v", err)
 	}
 }
 

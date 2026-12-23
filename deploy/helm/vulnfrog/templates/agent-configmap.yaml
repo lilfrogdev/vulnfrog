@@ -11,6 +11,7 @@ data:
       server_url: {{ include "vulnfrog.agentServerURL" . | quote }}
       interval: {{ .Values.agent.interval | quote }}
       inventory_interval: {{ .Values.agent.inventoryInterval | quote }}
+      tls_min_version: {{ .Values.agent.tls.minVersion | quote }}
       logs_enabled: false
       ebpf_enabled: {{ .Values.agent.ebpf.enabled }}
       retain_process_args: false

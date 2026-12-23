@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,6 +78,35 @@ func stubCLIUpgradeHooks(t *testing.T) {
 		cliUpgradeGOOS = origGOOS
 		cliUpgradeGOARCH = origGOARCH
 	})
+}
+
+func TestUpgradeHTTPClientTLSConfig(t *testing.T) {
+	cases := []struct {
+		name           string
+		insecure       bool
+		tlsMin         []uint16
+		wantMin        uint16
+		wantSkipVerify bool
+	}{
+		{name: "default", wantMin: tls.VersionTLS12},
+		{name: "tls13", tlsMin: []uint16{tls.VersionTLS13}, wantMin: tls.VersionTLS13},
+		{name: "insecure tls13", insecure: true, tlsMin: []uint16{tls.VersionTLS13}, wantMin: tls.VersionTLS13, wantSkipVerify: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := upgradeHTTPClient(tc.insecure, false, tc.tlsMin...)
+			transport, ok := client.Transport.(*http.Transport)
+			if !ok || transport.TLSClientConfig == nil {
+				t.Fatalf("transport = %T, want *http.Transport with TLS config", client.Transport)
+			}
+			if transport.TLSClientConfig.InsecureSkipVerify != tc.wantSkipVerify {
+				t.Fatalf("InsecureSkipVerify = %t, want %t", transport.TLSClientConfig.InsecureSkipVerify, tc.wantSkipVerify)
+			}
+			if transport.TLSClientConfig.MinVersion != tc.wantMin {
+				t.Fatalf("MinVersion = %#x, want %#x", transport.TLSClientConfig.MinVersion, tc.wantMin)
+			}
+		})
+	}
 }
 
 func TestCLIUpgradeAtomicReplaceAndJSON(t *testing.T) {

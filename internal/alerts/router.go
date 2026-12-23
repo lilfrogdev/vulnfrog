@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,20 +38,29 @@ type AlertPayload struct {
 }
 
 type Router struct {
-	st         store.Store
-	httpClient *http.Client
-	smtpSend   smtpSendFunc
-	now        func() time.Time
+	st            store.Store
+	httpClient    *http.Client
+	smtpSend      smtpSendFunc
+	tlsMinVersion uint16
+	now           func() time.Time
 }
 
 func NewRouter(st store.Store, httpClient *http.Client) *Router {
+	return NewRouterWithTLS(st, httpClient, tls.VersionTLS12)
+}
+
+func NewRouterWithTLS(st store.Store, httpClient *http.Client, tlsMinVersion uint16) *Router {
+	if tlsMinVersion < tls.VersionTLS12 {
+		tlsMinVersion = tls.VersionTLS12
+	}
 	if httpClient == nil {
-		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, nil)
+		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfigWithMinVersion(tlsMinVersion))
 	}
 	return &Router{
-		st:         st,
-		httpClient: httpClient,
-		now:        time.Now,
+		st:            st,
+		httpClient:    httpClient,
+		tlsMinVersion: tlsMinVersion,
+		now:           time.Now,
 	}
 }
 

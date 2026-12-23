@@ -2,11 +2,13 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,6 +21,7 @@ type AgentConfig struct {
 	Heartbeat         time.Duration     `yaml:"heartbeat"`
 	TLSPaths          []string          `yaml:"tls_paths"`
 	TLSEndpoints      []string          `yaml:"tls_endpoints"`
+	TLSMinVersion     string            `yaml:"tls_min_version"`
 	DockerSocket      string            `yaml:"docker_socket"`
 	Tags              map[string]string `yaml:"tags"`
 	InsecureSkipTLS   bool              `yaml:"insecure_skip_tls"`
@@ -62,6 +65,7 @@ func DefaultAgentConfig() AgentConfig {
 		InventoryInterval: 60 * time.Minute,
 		Heartbeat:         60 * time.Second,
 		TLSPaths:          []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"},
+		TLSMinVersion:     netutil.DefaultTLSMinVersion,
 		DockerSocket:      "/var/run/docker.sock",
 		Tags:              map[string]string{},
 		LogsEnabled:       false,
@@ -71,8 +75,14 @@ func DefaultAgentConfig() AgentConfig {
 	}
 }
 
+type agentTLSMinNodeYAML struct {
+	TLSMinVersion yaml.Node `yaml:"tls_min_version"`
+}
+
 func LoadAgentConfig(path string) (AgentConfig, error) {
 	cfg := DefaultAgentConfig()
+	var explicitTLSMinVersion string
+	var hasExplicitTLSMinVersion bool
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -84,11 +94,21 @@ func LoadAgentConfig(path string) (AgentConfig, error) {
 		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
 			return cfg, err
 		}
+		var minNode *yaml.Node
 		if wrapper.Agent != nil {
 			if strings.TrimSpace(wrapper.Agent.LegacyHubURL) != "" {
 				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
 			}
 			mergeAgentYAML(&cfg, *wrapper.Agent)
+			var minWrapper struct {
+				Agent *agentTLSMinNodeYAML `yaml:"agent"`
+			}
+			if err := yaml.Unmarshal(raw, &minWrapper); err != nil {
+				return cfg, err
+			}
+			if minWrapper.Agent != nil {
+				minNode = &minWrapper.Agent.TLSMinVersion
+			}
 		} else {
 			var direct agentYAML
 			if err := yaml.Unmarshal(raw, &direct); err != nil {
@@ -98,10 +118,39 @@ func LoadAgentConfig(path string) (AgentConfig, error) {
 				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
 			}
 			mergeAgentYAML(&cfg, direct)
+			var minDirect agentTLSMinNodeYAML
+			if err := yaml.Unmarshal(raw, &minDirect); err != nil {
+				return cfg, err
+			}
+			minNode = &minDirect.TLSMinVersion
+		}
+		if minNode != nil {
+			rawValue, present, err := decodeYAMLNodeString(*minNode)
+			if err != nil {
+				return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
+			}
+			if present {
+				normalized, _, err := netutil.ParseExplicitTLSMinVersion(ExpandEnvVars(rawValue))
+				if err != nil {
+					return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
+				}
+				explicitTLSMinVersion = normalized
+				hasExplicitTLSMinVersion = true
+			}
 		}
 	}
 	expandAgentConfig(&cfg)
-	applyAgentEnv(&cfg)
+	if hasExplicitTLSMinVersion {
+		cfg.TLSMinVersion = explicitTLSMinVersion
+	}
+	if err := applyAgentEnv(&cfg); err != nil {
+		return cfg, err
+	}
+	normalized, err := netutil.NormalizeTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
+	}
+	cfg.TLSMinVersion = normalized
 	return cfg, nil
 }
 
@@ -169,6 +218,7 @@ func expandAgentConfig(cfg *AgentConfig) {
 	cfg.ServerURL = ExpandEnvVars(cfg.ServerURL)
 	cfg.AgentToken = ExpandEnvVars(cfg.AgentToken)
 	cfg.EnrollmentToken = ExpandEnvVars(cfg.EnrollmentToken)
+	cfg.TLSMinVersion = ExpandEnvVars(cfg.TLSMinVersion)
 	cfg.DockerSocket = ExpandEnvVars(cfg.DockerSocket)
 	cfg.PodmanSocket = ExpandEnvVars(cfg.PodmanSocket)
 	cfg.NodeName = ExpandEnvVars(cfg.NodeName)
@@ -246,6 +296,9 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	if len(src.TLSEndpoints) > 0 {
 		dst.TLSEndpoints = src.TLSEndpoints
 	}
+	if src.TLSMinVersion != "" {
+		dst.TLSMinVersion = src.TLSMinVersion
+	}
 	if src.DockerSocket != "" {
 		dst.DockerSocket = src.DockerSocket
 	}
@@ -293,7 +346,7 @@ func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
 	}
 }
 
-func applyAgentEnv(cfg *AgentConfig) {
+func applyAgentEnv(cfg *AgentConfig) error {
 	if v := os.Getenv("VULNFROG_SERVER_URL"); v != "" {
 		cfg.ServerURL = v
 	}
@@ -392,6 +445,14 @@ func applyAgentEnv(cfg *AgentConfig) {
 	if v := os.Getenv("VULNFROG_HOST_ROOT"); v != "" {
 		cfg.HostRoot = v
 	}
+	if v, ok := os.LookupEnv("VULNFROG_AGENT_TLS_MIN_VERSION"); ok {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_AGENT_TLS_MIN_VERSION: %w", err)
+		}
+		cfg.TLSMinVersion = normalized
+	}
+	return nil
 }
 
 func parseAgentTags(s string) map[string]string {

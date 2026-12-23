@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"sort"
 	"strings"
 	"time"
 )
@@ -27,6 +29,8 @@ const (
 	OfflineBundleMaxBytes    = offlineBundleMaxBytes
 	OfflineBundleSigMaxBytes = 64 << 10
 	OfflineBundleKeyMaxBytes = 64 << 10
+	OfflineBundleMaxKeys     = 16
+	BundleMaxFutureSkew      = 5 * time.Minute
 )
 
 type BundleManifest struct {
@@ -44,15 +48,21 @@ type BundleSignatureEnvelope struct {
 
 type BundleLoadOptions struct {
 	PublicKey        *ecdsa.PublicKey
+	Keyring          *BundleKeyring
 	PublicKeyPath    string
 	SignaturePath    string
 	RequireSignature bool
+	MaxAge           time.Duration
+	Now              func() time.Time
 }
 
 type VerifiedBundle struct {
 	Bundle       *OfflineBundle
 	Manifest     *BundleManifest
 	BundleSHA256 string
+	KeyID        string
+	SignedAt     time.Time
+	ExpiresAt    time.Time
 	Verified     bool
 }
 
@@ -105,6 +115,99 @@ func validateBundlePublicKey(pub *ecdsa.PublicKey) error {
 		return fmt.Errorf("invalid bundle public key: %w", err)
 	}
 	return nil
+}
+
+type BundleKeyring struct {
+	keys []*ecdsa.PublicKey
+	ids  []string
+}
+
+func NewBundleKeyring(keys ...*ecdsa.PublicKey) (*BundleKeyring, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("bundle keyring must contain at least 1 public key")
+	}
+	if len(keys) > OfflineBundleMaxKeys {
+		return nil, fmt.Errorf("bundle keyring must contain at most %d public keys", OfflineBundleMaxKeys)
+	}
+	type keyEntry struct {
+		id  string
+		pub *ecdsa.PublicKey
+	}
+	entries := make([]keyEntry, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, pub := range keys {
+		keyID, err := BundleKeyID(pub)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[keyID]; dup {
+			return nil, errors.New("bundle keyring contains duplicate public key")
+		}
+		seen[keyID] = struct{}{}
+		entries = append(entries, keyEntry{id: keyID, pub: cloneBundlePublicKey(pub)})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
+	kr := &BundleKeyring{
+		keys: make([]*ecdsa.PublicKey, len(entries)),
+		ids:  make([]string, len(entries)),
+	}
+	for i, entry := range entries {
+		kr.keys[i] = entry.pub
+		kr.ids[i] = entry.id
+	}
+	return kr, nil
+}
+
+func (kr *BundleKeyring) Len() int {
+	if kr == nil {
+		return 0
+	}
+	return len(kr.keys)
+}
+
+func (kr *BundleKeyring) KeyIDs() []string {
+	if kr == nil || len(kr.ids) == 0 {
+		return nil
+	}
+	return append([]string(nil), kr.ids...)
+}
+
+func cloneBundlePublicKey(pub *ecdsa.PublicKey) *ecdsa.PublicKey {
+	if pub == nil {
+		return nil
+	}
+	cloned := &ecdsa.PublicKey{Curve: pub.Curve}
+	if pub.X != nil {
+		cloned.X = new(big.Int).Set(pub.X)
+	}
+	if pub.Y != nil {
+		cloned.Y = new(big.Int).Set(pub.Y)
+	}
+	return cloned
+}
+
+func (kr *BundleKeyring) lookupInternal(keyID string) (*ecdsa.PublicKey, bool) {
+	if kr == nil {
+		return nil, false
+	}
+	var found *ecdsa.PublicKey
+	for i, id := range kr.ids {
+		if subtle.ConstantTimeCompare([]byte(keyID), []byte(id)) == 1 {
+			found = kr.keys[i]
+		}
+	}
+	if found == nil {
+		return nil, false
+	}
+	return found, true
+}
+
+func (kr *BundleKeyring) Lookup(keyID string) (*ecdsa.PublicKey, bool) {
+	pub, ok := kr.lookupInternal(keyID)
+	if !ok {
+		return nil, false
+	}
+	return cloneBundlePublicKey(pub), true
 }
 
 func decodeSinglePEMBlock(pemBytes []byte, label string) (*pem.Block, error) {
@@ -254,24 +357,11 @@ func validatePKCS8PrivateKeyDER(der []byte, priv *ecdsa.PrivateKey) error {
 	return validateECPrivateKeyDER(elems[2].Bytes, priv)
 }
 
-func ParseBundlePublicKeyPEM(pemBytes []byte) (*ecdsa.PublicKey, error) {
-	if len(pemBytes) == 0 {
-		return nil, errors.New("bundle public key is empty")
-	}
-	if len(pemBytes) > OfflineBundleKeyMaxBytes {
-		return nil, fmt.Errorf("bundle public key exceeds %d bytes", OfflineBundleKeyMaxBytes)
-	}
-	block, err := decodeSinglePEMBlock(pemBytes, "bundle public key")
-	if err != nil {
-		return nil, err
-	}
-	if block.Type != "PUBLIC KEY" {
-		return nil, errors.New("bundle public key PEM block must be PUBLIC KEY")
-	}
-	if err := validateBundleSPKIDER(block.Bytes); err != nil {
+func parseBundlePublicKeyDER(der []byte) (*ecdsa.PublicKey, error) {
+	if err := validateBundleSPKIDER(der); err != nil {
 		return nil, errors.New("parse bundle public key: invalid DER")
 	}
-	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	parsed, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
 		return nil, fmt.Errorf("parse bundle public key: %w", err)
 	}
@@ -286,10 +376,86 @@ func ParseBundlePublicKeyPEM(pemBytes []byte) (*ecdsa.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal bundle public key: %w", err)
 	}
-	if !bytes.Equal(block.Bytes, canonicalSPKI) {
+	if !bytes.Equal(der, canonicalSPKI) {
 		return nil, errors.New("parse bundle public key: non-canonical DER")
 	}
 	return pub, nil
+}
+
+func ParseBundlePublicKeyPEM(pemBytes []byte) (*ecdsa.PublicKey, error) {
+	if len(pemBytes) == 0 {
+		return nil, errors.New("bundle public key is empty")
+	}
+	if len(pemBytes) > OfflineBundleKeyMaxBytes {
+		return nil, fmt.Errorf("bundle public key exceeds %d bytes", OfflineBundleKeyMaxBytes)
+	}
+	block, err := decodeSinglePEMBlock(pemBytes, "bundle public key")
+	if err != nil {
+		return nil, err
+	}
+	if block.Type != "PUBLIC KEY" {
+		return nil, errors.New("bundle public key PEM block must be PUBLIC KEY")
+	}
+	return parseBundlePublicKeyDER(block.Bytes)
+}
+
+func ParseBundlePublicKeyringPEM(pemBytes []byte) (*BundleKeyring, error) {
+	if len(pemBytes) == 0 {
+		return nil, errors.New("bundle public keyring is empty")
+	}
+	if len(pemBytes) > OfflineBundleKeyMaxBytes {
+		return nil, fmt.Errorf("bundle public keyring exceeds %d bytes", OfflineBundleKeyMaxBytes)
+	}
+	var keys []*ecdsa.PublicKey
+	seen := make(map[string]struct{})
+	rest := bytes.TrimSpace(pemBytes)
+	for len(rest) > 0 {
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return nil, errors.New("bundle public keyring contains data outside PEM blocks")
+		}
+		block, next := pem.Decode(rest)
+		if block == nil {
+			return nil, errors.New("bundle public keyring is not valid PEM")
+		}
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN "+block.Type+"-----")) {
+			return nil, errors.New("bundle public keyring is not valid PEM")
+		}
+		consumed := len(rest) - len(next)
+		if consumed <= 0 || consumed > len(rest) {
+			return nil, errors.New("bundle public keyring is not valid PEM")
+		}
+		blockData := rest[:consumed]
+		if bytes.Count(blockData, []byte("-----BEGIN ")) != 1 || bytes.Count(blockData, []byte("-----END ")) != 1 {
+			return nil, errors.New("bundle public keyring contains malformed PEM block")
+		}
+		if len(block.Headers) != 0 {
+			return nil, errors.New("bundle public keyring PEM block must not contain headers")
+		}
+		if block.Type != "PUBLIC KEY" {
+			return nil, errors.New("bundle public keyring PEM block must be PUBLIC KEY")
+		}
+		pub, err := parseBundlePublicKeyDER(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		keyID, err := BundleKeyID(pub)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[keyID]; dup {
+			return nil, errors.New("bundle public keyring contains duplicate public key")
+		}
+		seen[keyID] = struct{}{}
+		keys = append(keys, pub)
+		if len(keys) > OfflineBundleMaxKeys {
+			return nil, fmt.Errorf("bundle public keyring must contain at most %d public keys", OfflineBundleMaxKeys)
+		}
+		rest = bytes.TrimSpace(next)
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("bundle public keyring is empty")
+	}
+	return NewBundleKeyring(keys...)
 }
 
 func LoadBundlePublicKey(path string) (*ecdsa.PublicKey, error) {
@@ -298,6 +464,14 @@ func LoadBundlePublicKey(path string) (*ecdsa.PublicKey, error) {
 		return nil, err
 	}
 	return ParseBundlePublicKeyPEM(data)
+}
+
+func LoadBundlePublicKeyring(path string) (*BundleKeyring, error) {
+	data, err := readBoundedFile(path, OfflineBundleKeyMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return ParseBundlePublicKeyringPEM(data)
 }
 
 func ParseBundlePrivateKeyPEM(pemBytes []byte) (*ecdsa.PrivateKey, error) {
@@ -744,22 +918,95 @@ func verifyOfflineBundleWithSHA(gotSHA string, sigData []byte, pub *ecdsa.Public
 	return &env.Manifest, nil
 }
 
+func VerifyOfflineBundleBytesWithKeyring(bundleData, sigData []byte, keyring *BundleKeyring) (*BundleManifest, error) {
+	sum := sha256.Sum256(bundleData)
+	gotSHA := hex.EncodeToString(sum[:])
+	return verifyOfflineBundleWithSHAKeyring(gotSHA, sigData, keyring)
+}
+
+func verifyOfflineBundleWithSHAKeyring(gotSHA string, sigData []byte, keyring *BundleKeyring) (*BundleManifest, error) {
+	if keyring == nil || keyring.Len() == 0 {
+		return nil, errors.New("bundle keyring is empty")
+	}
+	env, sigBytes, err := ParseBundleSignatureEnvelope(sigData)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := keyring.lookupInternal(env.Manifest.KeyID)
+	if !ok {
+		return nil, errors.New("bundle signature key_id does not match any configured public key")
+	}
+	if subtle.ConstantTimeCompare([]byte(env.Manifest.BundleSHA256), []byte(gotSHA)) != 1 {
+		return nil, errors.New("bundle SHA-256 does not match signed manifest")
+	}
+	canonical, err := CanonicalBundleManifestBytes(env.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(append([]byte(BundleSignatureDomain), canonical...))
+	if !ecdsa.VerifyASN1(pub, digest[:], sigBytes) {
+		return nil, errors.New("bundle signature verification failed")
+	}
+	return &env.Manifest, nil
+}
+
+func ValidateBundleFreshness(manifest *BundleManifest, maxAge time.Duration, now time.Time) (signedAt, expiresAt time.Time, err error) {
+	if manifest == nil {
+		return time.Time{}, time.Time{}, errors.New("bundle manifest is nil")
+	}
+	if maxAge < 0 {
+		return time.Time{}, time.Time{}, errors.New("offline bundle max_age must not be negative")
+	}
+	if !isCanonicalUTCRFC3339(manifest.SignedAt) {
+		return time.Time{}, time.Time{}, errors.New("bundle manifest signed_at must be canonical UTC RFC3339 seconds")
+	}
+	signedAt, err = time.Parse(time.RFC3339, manifest.SignedAt)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse bundle manifest signed_at: %w", err)
+	}
+	signedAt = signedAt.UTC()
+	if maxAge == 0 {
+		return signedAt, time.Time{}, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	expiresAt = signedAt.Add(maxAge)
+	if signedAt.Before(now.Add(-maxAge)) {
+		return time.Time{}, time.Time{}, fmt.Errorf("offline bundle signature expired: signed_at %s exceeds max_age %s", manifest.SignedAt, maxAge)
+	}
+	if signedAt.After(now.Add(BundleMaxFutureSkew)) {
+		return time.Time{}, time.Time{}, fmt.Errorf("offline bundle signed_at %s is too far in the future", manifest.SignedAt)
+	}
+	return signedAt, expiresAt.UTC(), nil
+}
+
 func LoadOfflineBundleWithOptions(bundlePath string, opts BundleLoadOptions) (*VerifiedBundle, error) {
 	verified, _, err := LoadOfflineBundleIfChanged(bundlePath, "", opts)
 	return verified, err
 }
 
 func LoadOfflineBundleIfChanged(bundlePath, prevSHA256 string, opts BundleLoadOptions) (verified *VerifiedBundle, changed bool, err error) {
-	requireSig := opts.RequireSignature || opts.PublicKey != nil || strings.TrimSpace(opts.PublicKeyPath) != ""
-	var pubKey *ecdsa.PublicKey
+	if opts.MaxAge < 0 {
+		return nil, false, errors.New("offline bundle max_age must not be negative")
+	}
+	requireSig := opts.RequireSignature || opts.MaxAge > 0 || opts.Keyring != nil || opts.PublicKey != nil || strings.TrimSpace(opts.PublicKeyPath) != ""
+	var keyring *BundleKeyring
 	if requireSig {
-		if opts.PublicKey != nil {
-			if _, err := BundleKeyID(opts.PublicKey); err != nil {
+		if opts.Keyring != nil {
+			if opts.Keyring.Len() == 0 {
+				return nil, false, errors.New("bundle keyring is empty")
+			}
+			keyring = opts.Keyring
+		} else if opts.PublicKey != nil {
+			keyring, err = NewBundleKeyring(opts.PublicKey)
+			if err != nil {
 				return nil, false, err
 			}
-			pubKey = opts.PublicKey
 		} else if strings.TrimSpace(opts.PublicKeyPath) != "" {
-			pubKey, err = LoadBundlePublicKey(opts.PublicKeyPath)
+			keyring, err = LoadBundlePublicKeyring(opts.PublicKeyPath)
 			if err != nil {
 				return nil, false, err
 			}
@@ -774,6 +1021,8 @@ func LoadOfflineBundleIfChanged(bundlePath, prevSHA256 string, opts BundleLoadOp
 	sum := sha256.Sum256(bundleData)
 	gotSHA := hex.EncodeToString(sum[:])
 	var manifest *BundleManifest
+	var keyID string
+	var signedAt, expiresAt time.Time
 	if requireSig {
 		sigPath := strings.TrimSpace(opts.SignaturePath)
 		if sigPath == "" {
@@ -783,15 +1032,27 @@ func LoadOfflineBundleIfChanged(bundlePath, prevSHA256 string, opts BundleLoadOp
 		if err != nil {
 			return nil, false, err
 		}
-		manifest, err = verifyOfflineBundleWithSHA(gotSHA, sigData, pubKey)
+		manifest, err = verifyOfflineBundleWithSHAKeyring(gotSHA, sigData, keyring)
 		if err != nil {
 			return nil, false, err
 		}
+		now := time.Now().UTC()
+		if opts.Now != nil {
+			now = opts.Now().UTC()
+		}
+		signedAt, expiresAt, err = ValidateBundleFreshness(manifest, opts.MaxAge, now)
+		if err != nil {
+			return nil, false, err
+		}
+		keyID = manifest.KeyID
 	}
 	if prevSHA256 != "" && prevSHA256 == gotSHA {
 		return &VerifiedBundle{
 			Manifest:     manifest,
 			BundleSHA256: gotSHA,
+			KeyID:        keyID,
+			SignedAt:     signedAt,
+			ExpiresAt:    expiresAt,
 			Verified:     requireSig,
 		}, false, nil
 	}
@@ -803,6 +1064,9 @@ func LoadOfflineBundleIfChanged(bundlePath, prevSHA256 string, opts BundleLoadOp
 		Bundle:       bundle,
 		Manifest:     manifest,
 		BundleSHA256: gotSHA,
+		KeyID:        keyID,
+		SignedAt:     signedAt,
+		ExpiresAt:    expiresAt,
 		Verified:     requireSig,
 	}, true, nil
 }

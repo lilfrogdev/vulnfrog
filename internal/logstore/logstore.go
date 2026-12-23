@@ -62,6 +62,7 @@ type Config struct {
 	S3Prefix           string
 	S3AccessKey        string
 	S3SecretKey        string
+	TLSMinVersion      uint16
 }
 
 func Open(cfg Config) (LogStore, error) {
@@ -70,19 +71,21 @@ func Open(cfg Config) (LogStore, error) {
 		return NewParquetStore(cfg.Dir)
 	case DriverS3Parquet:
 		return NewS3ParquetStore(cfg.Dir, S3Config{
-			Endpoint:  cfg.S3Endpoint,
-			Region:    cfg.S3Region,
-			Bucket:    cfg.S3Bucket,
-			Prefix:    cfg.S3Prefix,
-			AccessKey: cfg.S3AccessKey,
-			SecretKey: cfg.S3SecretKey,
+			Endpoint:      cfg.S3Endpoint,
+			Region:        cfg.S3Region,
+			Bucket:        cfg.S3Bucket,
+			Prefix:        cfg.S3Prefix,
+			AccessKey:     cfg.S3AccessKey,
+			SecretKey:     cfg.S3SecretKey,
+			TLSMinVersion: cfg.TLSMinVersion,
 		})
 	case DriverClickHouse:
 		return NewClickHouseStore(ClickHouseConfig{
-			URL:      cfg.ClickHouseURL,
-			Database: cfg.ClickHouseDB,
-			User:     cfg.ClickHouseUser,
-			Password: cfg.ClickHousePassword,
+			URL:           cfg.ClickHouseURL,
+			Database:      cfg.ClickHouseDB,
+			User:          cfg.ClickHouseUser,
+			Password:      cfg.ClickHousePassword,
+			TLSMinVersion: cfg.TLSMinVersion,
 		})
 	default:
 		return nil, fmt.Errorf("logstore: unknown driver %q", cfg.Driver)

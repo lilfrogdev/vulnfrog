@@ -415,6 +415,18 @@ def check_chart_dir(chart_dir):
             lambda v: v["server"]["tls"].__setitem__("mode", "acme"),
         ),
         (
+            "missing server.tls.minVersion",
+            lambda v: v["server"]["tls"].pop("minVersion"),
+        ),
+        (
+            "missing server.tls.outboundMinVersion",
+            lambda v: v["server"]["tls"].pop("outboundMinVersion"),
+        ),
+        (
+            "missing agent.tls.minVersion",
+            lambda v: v["agent"]["tls"].pop("minVersion"),
+        ),
+        (
             "public service type",
             lambda v: v["server"]["service"].__setitem__("type", "LoadBalancer"),
         ),
@@ -547,10 +559,49 @@ def check_chart_dir(chart_dir):
             ),
         ),
     ]
+    for tls_section in ("server", "agent"):
+        tls_keys = (
+            ("minVersion", "outboundMinVersion")
+            if tls_section == "server"
+            else ("minVersion",)
+        )
+        for tls_key in tls_keys:
+            for bad_label, bad_value in (
+                ("1.1", "1.1"),
+                ("1.0", "1.0"),
+                ("empty string", ""),
+                ("numeric float 1.3", 1.3),
+            ):
+                negative_cases.append(
+                    (
+                        f"{tls_section}.tls.{tls_key} = {bad_label}",
+                        lambda v, s=tls_section, k=tls_key, val=bad_value: v[s][
+                            "tls"
+                        ].__setitem__(k, val),
+                    )
+                )
     for label, fn in negative_cases:
         errs = validate_schema(mutate_valid(fn), schema, schema)
         if not errs:
             errors.append(f"values.schema.json failed to reject: {label}")
+
+    for tls_section in ("server", "agent"):
+        tls_keys = (
+            ("minVersion", "outboundMinVersion")
+            if tls_section == "server"
+            else ("minVersion",)
+        )
+        for tls_key in tls_keys:
+            for good_value in ("1.2", "1.3"):
+                tls_candidate = mutate_valid(
+                    lambda v, s=tls_section, k=tls_key, val=good_value: v[s][
+                        "tls"
+                    ].__setitem__(k, val)
+                )
+                if validate_schema(tls_candidate, schema, schema):
+                    errors.append(
+                        f"values.schema.json rejected valid {tls_section}.tls.{tls_key} = {good_value}"
+                    )
 
     https_candidate = mutate_valid(
         lambda v: v["agent"].__setitem__(
@@ -1244,6 +1295,12 @@ def verify_manifests(docs, mode):
             server_tls_mode = tls.get("mode", "off")
             if server_tls_mode not in ("manual", "off"):
                 errors.append(f"server.yaml: tls.mode must be manual or off, got {server_tls_mode!r}")
+            for tls_key in ("min_version", "outbound_min_version"):
+                tls_value = tls.get(tls_key)
+                if not isinstance(tls_value, str) or tls_value not in ("1.2", "1.3"):
+                    errors.append(
+                        f"server.yaml: tls.{tls_key} must be a quoted string in ('1.2', '1.3'), got {tls_value!r}"
+                    )
             if server_tls_mode == "manual" and not base_url.startswith("https://"):
                 errors.append("server.yaml: base_url must use https:// when tls.mode=manual")
             if server_tls_mode == "manual" or base_url.startswith("https://"):
@@ -1603,6 +1660,11 @@ def verify_manifests(docs, mode):
             errors.append("agent.yaml: logs_enabled must be false")
         if agent_cfg.get("insecure_skip_tls") not in (None, False):
             errors.append("agent.yaml: insecure_skip_tls must not be true")
+        agent_tls_min = agent_cfg.get("tls_min_version")
+        if not isinstance(agent_tls_min, str) or agent_tls_min not in ("1.2", "1.3"):
+            errors.append(
+                f"agent.yaml: tls_min_version must be a quoted string in ('1.2', '1.3'), got {agent_tls_min!r}"
+            )
         nested_logs = agent_cfg.get("logs")
         if nested_logs is not None:
             if not isinstance(nested_logs, dict) or nested_logs.get("enabled") is not False:
@@ -1923,11 +1985,14 @@ def _synthetic_valid_manifests(mode):
     mode: manual
     cert_file: /etc/vulnfrog/tls/tls.crt
     key_file: /etc/vulnfrog/tls/tls.key
+    min_version: "1.2"
+    outbound_min_version: "1.2"
 """
     agent_yaml = f"""agent:
   server_url: "https://vulnfrog.vulnfrog.svc.cluster.local"
   interval: "5m"
   inventory_interval: "60m"
+  tls_min_version: "1.2"
   logs_enabled: false
   ebpf_enabled: {str(ebpf).lower()}
   retain_process_args: false
@@ -2383,6 +2448,42 @@ def run_self_test():
     if ebpf_errors:
         failures.append("synthetic ebpf baseline rejected: " + "; ".join(ebpf_errors))
 
+    tls_off = copy.deepcopy(baseline)
+    tls_off_cm = _find_doc(tls_off, "ConfigMap", "vulnfrog-server-config")
+    tls_off_yaml = tls_off_cm["data"]["server.yaml"]
+    tls_off_yaml = tls_off_yaml.replace(
+        'base_url: "https://vulnfrog.vulnfrog.svc.cluster.local:8080"',
+        'base_url: "http://vulnfrog.vulnfrog.svc.cluster.local:8080"',
+    )
+    tls_off_yaml = tls_off_yaml.replace(
+        "  cookie_secure: true\n", "  cookie_secure: false\n"
+    )
+    tls_off_yaml = tls_off_yaml.replace(
+        """  tls:
+    mode: manual
+    cert_file: /etc/vulnfrog/tls/tls.crt
+    key_file: /etc/vulnfrog/tls/tls.key
+    min_version: "1.2"
+    outbound_min_version: "1.2"
+""",
+        """  tls:
+    mode: "off"
+    min_version: "1.2"
+    outbound_min_version: "1.2"
+""",
+    )
+    tls_off_cm["data"]["server.yaml"] = tls_off_yaml
+    tls_off_sts = _find_doc(tls_off, "StatefulSet", "vulnfrog-server")
+    server_container = tls_off_sts["spec"]["template"]["spec"]["containers"][0]
+    for probe_name in ("readinessProbe", "livenessProbe"):
+        server_container[probe_name]["httpGet"]["scheme"] = "HTTP"
+    tls_off_errors = verify_manifests(tls_off, "default")
+    if tls_off_errors:
+        failures.append(
+            "valid TLS-off server manifest with quoted mode/min_version/outbound_min_version rejected: "
+            + "; ".join(tls_off_errors)
+        )
+
     service_port_443 = copy.deepcopy(baseline)
     svc = _find_doc(service_port_443, "Service", "vulnfrog")
     svc["spec"]["ports"][0]["port"] = 443
@@ -2655,6 +2756,42 @@ def run_self_test():
             'https://user:pass@vulnfrog.vulnfrog.svc.cluster.local:8080',
         )
 
+    def mutate_server_tls_min_version_unquoted(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-server-config")
+        cm["data"]["server.yaml"] = cm["data"]["server.yaml"].replace(
+            '    min_version: "1.2"', "    min_version: 1.2"
+        )
+
+    def mutate_server_tls_outbound_min_version_unquoted(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-server-config")
+        cm["data"]["server.yaml"] = cm["data"]["server.yaml"].replace(
+            '    outbound_min_version: "1.2"', "    outbound_min_version: 1.2"
+        )
+
+    def mutate_server_tls_min_version_invalid(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-server-config")
+        cm["data"]["server.yaml"] = cm["data"]["server.yaml"].replace(
+            '    min_version: "1.2"', '    min_version: "1.1"'
+        )
+
+    def mutate_server_tls_outbound_min_version_invalid(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-server-config")
+        cm["data"]["server.yaml"] = cm["data"]["server.yaml"].replace(
+            '    outbound_min_version: "1.2"', '    outbound_min_version: "1.1"'
+        )
+
+    def mutate_agent_tls_min_version_unquoted(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-agent-config")
+        cm["data"]["agent.yaml"] = cm["data"]["agent.yaml"].replace(
+            '  tls_min_version: "1.2"', "  tls_min_version: 1.2"
+        )
+
+    def mutate_agent_tls_min_version_invalid(docs):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-agent-config")
+        cm["data"]["agent.yaml"] = cm["data"]["agent.yaml"].replace(
+            '  tls_min_version: "1.2"', '  tls_min_version: "1.1"'
+        )
+
     mutations = [
         ("unrestricted server ingress rule", mutate_server_ingress_unrestricted),
         ("additional capability beyond exact set", mutate_extra_capability),
@@ -2700,6 +2837,18 @@ def run_self_test():
         ("missing Linux agent nodeSelector", mutate_agent_missing_linux_node_selector),
         ("plaintext server.yaml base_url with manual TLS", mutate_server_plaintext_base_url),
         ("credential-bearing server.yaml base_url", mutate_server_credential_base_url),
+        ("unquoted server.yaml tls.min_version float", mutate_server_tls_min_version_unquoted),
+        (
+            "unquoted server.yaml tls.outbound_min_version float",
+            mutate_server_tls_outbound_min_version_unquoted,
+        ),
+        ("invalid server.yaml tls.min_version", mutate_server_tls_min_version_invalid),
+        (
+            "invalid server.yaml tls.outbound_min_version",
+            mutate_server_tls_outbound_min_version_invalid,
+        ),
+        ("unquoted agent.yaml tls_min_version float", mutate_agent_tls_min_version_unquoted),
+        ("invalid agent.yaml tls_min_version", mutate_agent_tls_min_version_invalid),
     ]
     for label, mutate in mutations:
         candidate = copy.deepcopy(baseline)
