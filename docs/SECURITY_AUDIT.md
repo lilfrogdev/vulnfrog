@@ -1,7 +1,7 @@
-# Vulnfrog v0.16.0 Security Audit
+# Vulnfrog v0.20.0 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 & v0.16.0 deltas
-**Audited release:** `v0.16.0` (`internal/version.Version`)
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta
+**Audited release:** target `v0.20.0` (`internal/version/version.go` still reports `0.19.2` until the release version-bump PR)
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -19,12 +19,22 @@ specific: every file, symbol, and test named here was checked against the tree,
 the v0.10.2 additions are enumerated in I6 and §3.5, the v0.10.3 additions in I7
 and §3.6, the v0.12.1 additions in §8, the v0.13.0 additions in §9, and the
 v0.14.0 operational reliability changes in §10 and v0.15.0 architectural consolidation and evidence confidence changes in §11.
+The v0.20.0 delta adds verified remediation cases, ECDSA P-256 signed closure
+proofs, case-scoped 15-minute read-only wakeups, overlapping dual-token agent
+credential rotation (schema v20), HKDF-SHA256 Stage 1 purpose-separated dual
+readers, independent inbound and outbound TLS 1.2/1.3 floors with an
+`InsecureSkipVerify` AST guardrail, a 1 to 16 key offline bundle keyring with
+`offline_bundle_max_age` freshness enforcement, transactional RBAC mutations,
+DNS-pinned SMTP with `require_starttls`, origin-only `base_url`/`public_url`
+validation, startup validation of `trusted_proxies`, and atomic pairing quotas.
+These are summarized in §1, verified in I2/I3/I9 of §2, bounded in §5, and
+indexed in §6.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.13.0 tree preserves four non-negotiable architectural properties
+The v0.20.0 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -32,11 +42,11 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v12 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v20 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content, and migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 `governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
-`entry_hash` values plus chain metadata — zero raw audit payloads. Tamper-evident
+`entry_hash` values plus chain metadata: zero raw audit payloads. Tamper-evident
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
 
@@ -54,16 +64,105 @@ production unit is `deploy/systemd/vulnfrog-server.service` and runs
 agent reads `server_url` / `VULNFROG_SERVER_URL` from
 `/etc/vulnfrog/agent.yaml`.
 
-### Schema v12 surface
+### v0.20.0 architecture delta
 
-`migrations.go` contains migrations 1–12. The resulting tables are:
-`workspaces`, `policies`, `users`, `api_keys`, `enrollment_tokens`, `hosts`,
-`snapshots`, `findings`, `suppressions`, `drift_events`, `alert_channels`,
-`alert_events`, `inventory_packages`, `inventory_containers`,
-`inventory_services`, `posture_history`, `workspace_roles`,
+- **Overlapping dual-token agent credential rotation (schema v20).** A host
+  carries one primary agent token hash plus one optional previous token hash with
+  an explicit expiry, generation counter, strict CHECK constraints, a partial
+  unique index, and cross-slot conflict triggers. `hosts:rotate-token` guards
+  `GET /api/v1/hosts/{id}/token-status`, `POST /api/v1/hosts/{id}/rotate-token`,
+  and `POST /api/v1/hosts/{id}/revoke-token`. Rotation is optimistic on
+  `expected_generation`, overlap grace is 60 to 3600 seconds (default 15
+  minutes), and every mutation records `host.token.rotate`, `host.token.confirm`,
+  `host.token.revoke_previous`, or `host.token.revoke_all` governance audit
+  events. A committed heartbeat or snapshot authenticated with the new primary
+  token auto-retires the previous slot and writes `host.token.confirm` exactly
+  once. Workspace moves clear expired secondary state.
+- **HKDF-SHA256 Stage 1 purpose-separated dual readers.** `internal/auth/local.go`
+  derives separate 32-byte keys with distinct HKDF-SHA256 info strings for
+  session HMAC (`vulnfrog/v2/session-hmac-sha256`), OAuth CSRF HMAC
+  (`vulnfrog/v2/oauth-csrf-hmac-sha256`), OIDC transaction AEAD
+  (`vulnfrog/v2/oidc-tx-aes256-gcm`), and MCP event cursor AEAD
+  (`vulnfrog/v2/mcp-event-cursor-aes256-gcm`). Stage 1 uses dual readers: v1
+  tokens and cookies remain accepted while v1 writers stay unchanged and remain
+  the default in v0.20.0 for zero-downtime upgrade (v2 writers are targeted for
+  v0.21.0), and cross-purpose or cross-version inputs are rejected.
+- **Independent inbound and outbound TLS 1.2/1.3 floors.** Server inbound
+  (`server.tls.min_version`, `--tls-min-version`, `VULNFROG_TLS_MIN_VERSION`)
+  and outbound (`server.tls.outbound_min_version`,
+  `--tls-outbound-min-version`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`) floors,
+  agent `agent.tls_min_version` (`--tls-min-version`,
+  `VULNFROG_AGENT_TLS_MIN_VERSION`), and CLI `tls_min_version`
+  (`--client-tls-min-version`, `VULNFROG_CLIENT_TLS_MIN_VERSION`) default to
+  `1.2` and optionally `1.3`; invalid values fail validation. Outbound coverage
+  includes OSV/KEV/EPSS, webhooks, OIDC, S3/ClickHouse, SMTP STARTTLS, and
+  wakeups. `netutil.TestInsecureSkipVerifyAllowlist` parses every non-test Go
+  file and fails on any unallowlisted, duplicated, or stale `InsecureSkipVerify`
+  use.
+- **Multi-key ECDSA P-256 offline bundle keyring and freshness.**
+  `offline_bundle_pubkey` (`--bundle-pubkey`, `VULNFROG_BUNDLE_PUBKEY`, alias
+  `bundle_pubkey`) accepts a PEM keyring of 1 to 16 distinct P-256 `PUBLIC KEY`
+  blocks; verification selects the key matching the manifest `key_id` for
+  zero-downtime rotation. `offline_bundle_max_age` (`--bundle-max-age`,
+  `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`) rejects expired `signed_at` or timestamps
+  more than 5 minutes in the future (`BundleMaxFutureSkew`) at startup and hot
+  reload, and fails closed when configured without a bundle or without a pinned
+  key/keyring. `vulnfrog bundle verify --bundle-max-age` applies the same check
+  offline.
+- **Transactional RBAC privilege hierarchy.** Authorized member, role, and
+  invite mutations resolve caller permissions and target role state inside one
+  `BEGIN IMMEDIATE` transaction (`withImmediateTx`), closing downgrade and role
+  expansion races.
+- **DNS-pinned SMTP egress.** Email channels validate numeric `smtp_port`
+  (`1..65535`, default `587`) and boolean `require_starttls` (empty, `true`, `1`,
+  `yes`, `false`, `0`, `no`; control characters and other spellings rejected),
+  and dial the vetted resolved IP through the shared `DefaultWebhookEgressPolicy`.
+  That policy permits loopback and private/LAN SMTP relays while blocking
+  metadata and other blocked addresses and pinning the dial to the resolved IP so
+  DNS rebinding cannot redirect mail delivery. `require_starttls: true` fails
+  closed before authentication when STARTTLS is unavailable; because Go's
+  `net/smtp.PlainAuth` permits plaintext authentication to `localhost`, setting
+  `require_starttls: true` is what prevents cleartext credential transmission
+  over unencrypted connections.
+- **Origin-only URLs and startup proxy validation.** `base_url` and `public_url`
+  accept only an origin (scheme, host, optional port; no path, query, fragment,
+  or userinfo). `rate_limit.trusted_proxies` is parsed and validated at startup,
+  so invalid IPs or CIDRs fail closed instead of being ignored.
+- **Atomic pairing quotas.** Pairing creation prunes expired rows and checks both
+  per-workspace and global pending counts inside one `BEGIN IMMEDIATE`
+  transaction: 256 per workspace and 4096 global, with 64 per-workspace and 1024
+  global reserved for authenticated `hosts:enroll` callers (leaving 192 and 3072
+  for unauthenticated starts).
+- **Verified remediation cases and signed closure proofs.** Cases have a
+  deterministic target key, monotonic episode numbers, optimistic
+  `expected_case_version`, CI/CD change links gated by `cases:link_change`, fresh
+  authoritative-evidence verification, and immutable `case_proofs` signed with
+  `ECDSA-P256-SHA256-DER` over domain-separated canonical JSON
+  (`vulnfrog.proof.v1`). Proof, governance audit event, and governance chain
+  entry commit atomically. `vulnfrog cases verify-proof` verifies a proof offline
+  and distinguishes signature validity, governance checkpoint match, and
+  governance receipt verification. Wakeup MCP tokens are case-scoped, read-only,
+  non-refreshable, capped at 15 minutes, limited to the bound case resources, and
+  revalidated against live case, wakeup, and delegator state on every request.
+
+Operator workflow details for cases, change linking, proofs, closure exports,
+and case-scoped wakeups are in
+[remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md).
+
+### Schema v20 surface
+
+`migrations.go` contains migrations 1-20. The resulting tables are:
+`schema_migrations`, `workspaces`, `policies`, `users`, `api_keys`,
+`enrollment_tokens`, `hosts`, `snapshots`, `findings`, `suppressions`,
+`drift_events`, `alert_channels`, `alert_events`, `inventory_packages`,
+`inventory_containers`, `inventory_services`, `posture_history`, `workspace_roles`,
 `workspace_members`, `workspace_invites`, `oauth_clients`, `oauth_auth_codes`,
 `oauth_device_codes`, `oauth_tokens`, `host_pairings`, `agent_wakeups`,
-`wakeup_events`, `host_tags`, and `analysis_jobs`. Migration 7 adds
+`wakeup_events`, `host_tags`, `analysis_jobs`, `delivery_outbox`,
+`governance_chain`, `governance_chain_meta`, `governance_chain_dead_letters`,
+`mcp_signal_heads`, `mcp_signals`, `auth_sessions`, `cases`, `case_findings`,
+`case_changes`, `case_proofs`, `maintenance_windows`, and
+`snapshot_evidence_meta`. Migration 7 adds
 `oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
 migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
 current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
@@ -75,12 +174,30 @@ current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
 which enforces one IdP identity per account. Migration 12 adds
 `hosts.revision INTEGER NOT NULL DEFAULT 0` plus the `analysis_jobs` table (job
 state, attempts, lease, last error, and base URL) and its queue and
-`(workspace_id, host_id)` indexes. `host_tags` stores current label state only —
-not tag history; `analysis_jobs` stores queue state only — not raw logs, runtime
-events, or audit records. JSON columns in these tables hold structured posture
-payloads (snapshot facts, finding evidence, inventory metadata), not raw log,
-runtime-event, or audit streams. Tag mutations are written to the external
-governance audit stream, so the SQLite schema remains free of raw audit data.
+`(workspace_id, host_id)` indexes. Migration 13 adds `hosts.agent_uptime_seconds`
+and `delivery_outbox`; migrations 14 and 15 add `hosts.inventory_hash`, compact
+host summary columns, `findings.severity_rank`, and composite indexes; migration
+16 adds the hash-chain tables (`governance_chain`,
+`governance_chain_meta`, `governance_chain_dead_letters`); migration 17 adds
+`mcp_signal_heads` and `mcp_signals`; migration 18 adds `auth_sessions`, wakeup
+delegation columns, and dynamic OAuth client metadata; migration 19 adds cases,
+case findings, changes, proofs, maintenance windows, snapshot evidence metadata,
+case-scoped OAuth token bindings, alert/wakeup storm counters, and host evidence
+epochs; migration 20 adds the dual-token rotation slots, a partial unique index
+on `previous_agent_token_hash`, and cross-slot conflict triggers. `host_tags`
+stores current label state only, not tag history; `analysis_jobs` stores queue
+state only, not raw logs, runtime events, or audit records; `case_proofs` stores
+canonical proof payloads, signatures, proof governance linkage
+(`governance_event_id`, `governance_seq`, `governance_entry_hash`), and closure
+findings (`closure_findings_json`) only; `delivery_outbox` stores delivery queue
+metadata, and its audit retry rows transiently hold scrubbed compact payloads in
+`payload_json` that successful delivery clears (migration 16 clears previously
+delivered rows) and that retention prunes with terminal rows. JSON columns in
+these tables hold structured posture payloads (snapshot facts, finding evidence,
+inventory metadata, case targets, proof predicates, and closure findings), not
+raw log, runtime-event, or audit streams. Tag mutations are written to the
+external governance audit stream, and case proof/closure events are written to
+the same governance chain, so the SQLite schema remains free of raw audit data.
 
 ### Reproducing the baseline checks
 
@@ -99,6 +216,9 @@ grep -Ei 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs
 
 grep -n 'analysis_jobs' internal/store/sqlite/migrations.go
 # migration 12 queue state only; no raw event columns
+
+grep -n 'previous_agent_token_hash' internal/store/sqlite/migrations.go
+# migration 20 dual-token rotation slots only; no token values
 
 make build-linux
 wc -c bin/vulnfrog-linux-amd64 bin/vulnfrog-agent-linux-amd64
@@ -119,12 +239,12 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Multi-workspace OAuth tokens resolve membership per request | `ResolvePrincipalWorkspace` re-loads `GetWorkspaceMember` and intersects `member.Permissions` with `p.TokenPermissions`. | `internal/auth.TestOAuthTokenMultiWorkspace`; `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching`; `internal/api.TestWorkspaceCRUDAndIsolation` |
 | MCP `workspace` argument cannot escape the token | `mcp.(*Server).callTool` peeks the `workspace` argument and calls `auth.ResolvePrincipalWorkspace` before permission checks. Only `list_workspaces` omits the argument, enforced by the tools schema. | `internal/mcp.TestMultiWorkspaceOAuthTokenSwitching`, `TestOAuthTokenAccessAndWorkspaceTools`, `TestInitializeAndToolsList` |
 | `host move` requires target-workspace permission and moves data atomically | `api.(*Server).handleMoveHost` resolves the target with `ResolvePrincipalWorkspace` and requires `hosts:move`; `sqlite.(*SQLiteStore).MoveHost` moves the host plus snapshots, findings, drift, inventory, alert events, and suppressions in one transaction. | `internal/api.TestHostMoveAcrossWorkspaces`, `TestMoveHostUnknownTargetWorkspaceIsForbidden`; `internal/store/sqlite.TestMoveHostTransfersData` |
-| Pairings are visible only to their bound workspace | `api.pairingVisibleTo` exposes pending pairings only when unbound or bound to the caller; finished pairings require an exact workspace match. `handleListPairings` filters every row. `ApproveHostPairing` rejects rebinding a pairing already bound elsewhere. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization`; `internal/store/sqlite.TestApproveHostPairingRejectsWorkspaceRebind` |
+| Pairings are visible only to their bound workspace | `handleListPairings` calls `sqlite.(*SQLiteStore).ListHostPairings`, which filters pending pairings to the caller's workspace (plus legacy unbound rows only when exactly one workspace exists) and requires an exact workspace match for finished pairings. `handleApprovePairing` / `handleRejectPairing` return `404` for a foreign-bound pairing, and `ApproveHostPairing` rejects rebinding a pairing already bound elsewhere. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization`; `internal/store/sqlite.TestApproveHostPairingRejectsWorkspaceRebind` |
 | MCP `list_pending_pairings` is aligned with the REST permission | The tool is registered with `perm: models.PermHostsEnroll`; REST `GET /api/v1/pairings` uses `withPerm(models.PermHostsEnroll, ...)`. A `hosts:read` key is rejected. | `internal/mcp.TestPairingTools`, `TestEveryPermissionGatedToolRequiresItsPermission`; `internal/api.TestPairingAuthorization` |
 | Parquet paths cannot traverse out of the workspace root | `logstore.validateWorkspaceID` requires `^[a-zA-Z0-9_-]+$` and rejects `""`, `.`, and `..`; every `Append`, `Query`, and `Stats` call validates first. Partition names are parsed as dates and files must end in `.parquet`. | `internal/logstore.TestParquetStoreRejectsInvalidWorkspaceID`, `TestParquetStoreRoundTripIsolationAndFilters`, `TestParquetStoreSkipsCorruptPartitionFiles` |
 | S3 keys reuse the validated local path | `S3ParquetStore.Append` delegates to `s.local.appendAndListFiles`, then builds the key from the validated workspace ID and `filepath.Base(file.Path)`. | `internal/logstore.TestS3ParquetStoreUploadsSignedPartitions`, `TestS3ParquetStoreValidationAndDefaults` |
 | ClickHouse queries are parameterized | `ClickHouseStore.Query` binds `{ws:String}`, `{limit:UInt32}`, `{host_id:String}`, `{q:String}`, etc. through `param_*` URL values; no query value is string-concatenated. | `internal/logstore.TestClickHouseAppendQueryStatsAndInjectionSafety`, `TestClickHouseValidation` |
-| Agent tokens are host-bound and rejected by user/MCP auth | `VerifyAgentToken` looks up `GetHostByAgentTokenHash` and returns `Kind: PrincipalAgent`; `withAgent` requires that kind. `mcp.(*Server).authenticate` explicitly rejects agent principals. | `internal/auth.TestAgentTokenVerification`, `TestAuthenticateRequestSeparation`; `internal/api.TestAgentCannotForgeAuditSource`; `internal/mcp.TestRejectsUnauthenticatedAndAgentTokens` |
+| Agent tokens are host-bound and rejected by user/MCP auth | `VerifyAgentToken` looks up `MatchHostByAgentTokenHash` and returns `Kind: PrincipalAgent`; `withAgent` requires that kind. `mcp.(*Server).authenticate` explicitly rejects agent principals. | `internal/auth.TestAgentTokenVerification`, `TestAuthenticateRequestSeparation`; `internal/api.TestAgentCannotForgeAuditSource`; `internal/mcp.TestRejectsUnauthenticatedAndAgentTokens` |
 
 ### I2. RBAC privilege-escalation ceiling
 
@@ -140,6 +260,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Workspace creation has an owner-level permission ceiling | `POST /api/v1/workspaces` requires `workspace:manage` **and** `handleCreateWorkspace` calls `callerCanGrantPermissions(p, models.AllPermissions())`, so a custom role holding only `workspace:manage` cannot create a workspace and become Owner. | `internal/api.TestWorkspaceManageOnlyRoleCannotCreateWorkspace`, `TestWorkspaceCreateAndList` |
 | System roles are immutable | `handleUpdateRole` rejects `existing.IsSystem`; `UpdateWorkspaceRole` and `DeleteWorkspaceRole` return `store.ErrSystemRole`; system role names are reserved on create/update. | `internal/api.TestCustomRoleCRUD`; `internal/store/sqlite.TestWorkspaceRoleCRUD` |
 | Last-owner protection | `UpsertWorkspaceMember` and `DeleteWorkspaceMember` return `store.ErrLastOwner`; `acceptInvite` refuses to demote the last owner; `DeleteWorkspace` refuses `ErrLastWorkspace`. | `internal/store/sqlite.TestWorkspaceMembersAndGuards`, `TestDeleteWorkspaceMemberRevokesPinnedTokens`; `internal/api.TestCustomRoleCRUD`, `TestLastOwnerInviteAcceptDoesNotBurnInvite` |
+| Privilege checks and RBAC mutations commit atomically | `UpdateWorkspaceMemberAuthorized`, `DeleteWorkspaceMemberAuthorized`, `CreateWorkspaceRoleAuthorized`, `UpdateWorkspaceRoleAuthorized`, `DeleteWorkspaceRoleAuthorized`, `CreateWorkspaceInviteAuthorized`, and `DeleteWorkspaceInviteAuthorized` run in `withImmediateTx` (`BEGIN IMMEDIATE`), resolving actor permissions and current/proposed role state inside the same write transaction. Authorized role expansion fails closed with `ErrRoleHasPendingInvites` while active pending invites for the role exist, rejecting the mutation rather than revoking invites; the legacy declarative `UpdateWorkspaceRole` path revokes unaccepted invites on expansion. | `internal/store/sqlite.TestAuthorizedMemberMutations`, `TestAuthorizedRoleMutations`, `TestAuthorizedInviteMutations`, `TestAuthorizedActorPermissionResolution`, `TestAuthorizedCallerDowngradeRace`, `TestUpdateWorkspaceRoleExpansionRevokesPendingInvites`, `TestAcceptWorkspaceInviteRejectsExpiredAfterExpansion`; `internal/api.TestWorkspaceAdminCannotEscalatePrivileges`, `TestWorkspaceRoleExpansionBlockedByPendingInvite`; `internal/config.TestReconcileDeclarativeRoleExpansionRevokesPendingInvites` |
 
 ### I3. Auth, OAuth 2.1, and pairing concurrency / state machines
 
@@ -150,7 +271,9 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Refresh rotation is single-use and reuses revoke the whole family | `oauthTokenRefresh` rejects a revoked token and calls `RevokeOAuthTokenFamily`; a successful refresh revokes the old row and mints a new pair with the same `FamilyID`. Migration 7 adds `family_id` and backfills pre-upgrade refresh-bearing rows. | `internal/api.TestOAuthRefreshReuseRevokesTokenFamily`; `internal/store/sqlite.TestRevokeOAuthTokenFamilyIsolatesFamilies`, `TestOAuthFlowSingleUseAndTokens` |
 | Invite acceptance is one transaction, including role match, last-owner guard, and expiry | `sqlite.(*SQLiteStore).AcceptWorkspaceInvite` reads the invite, checks `accepted_at`, workspace, expiry, `inviteRole == roleID`, and `ErrLastOwner` protection, claims the invite with a conditional update, verifies role/user existence, and upserts membership in one transaction. | `internal/store/sqlite.TestAcceptWorkspaceInviteAtomicity`; `internal/api.TestLastOwnerInviteAcceptDoesNotBurnInvite`, `TestWorkspaceInviteFlowAndPermissions` |
 | Pairing poll delivers exactly one agent token | `handlePairPoll` issues a token, upserts the host, then `ConsumeHostPairing` performs a conditional `UPDATE ... WHERE status = approved AND secret_hash = ?`; a losing concurrent poll deletes its orphan host and returns `410`. | `internal/api.TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestHostPairingEndToEnd`, `TestHostPairingRejectionAndPollSecret`; `internal/store/sqlite.TestHostPairingLifecycle` |
-| Wakeup MCP tokens are read-only and hard-capped at 15 minutes | `auth.MaxWakeupTokenTTL = 15 * time.Minute`; `MintWakeupMCPToken` clamps, and `VerifyOAuthToken` rejects a token whose `ExpiresAt - CreatedAt` exceeds the cap and intersects permissions with `models.ReadOnlyPermissions()`. | `internal/auth.TestMintWakeupMCPToken`, `TestWakeupTokenAuthentication`, `TestWakeupTokenRejectsExcessiveLifetime`; `internal/mcp.TestWakeupMCPTokenIsReadOnly` |
+| Wakeup MCP tokens are case-scoped, read-only, and hard-capped at 15 minutes | `auth.MaxWakeupTokenTTL = 15 * time.Minute`; `MintWakeupMCPToken` fails closed without a case, and `MintCaseWakeupMCPToken` checks the active case version and trigger finding at mint time (neither is retained in the token binding or revalidated on access) while atomically binding the token to the active case, wakeup config/version, delegator, and canonical resource. Tokens carry no scopes or refresh token; `VerifyOAuthToken` rejects lifetimes over the cap, denies `tools/call`, allows only the bound case resource and evidence URI, rejects workspace switching, and revalidates live case, wakeup, and delegator state on every request. | `internal/auth.TestMintCaseWakeupMCPToken`, `TestMintWakeupMCPTokenAtomicFailures`, `TestWakeupTokenAuthentication`, `TestWakeupTokenRejectsExcessiveLifetime`, `TestWakeupTokenLiveRevalidation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestWakeupMCPTokenLiveDelegatorRecheck` |
+| Agent token rotation is an optimistic dual-slot state machine | Migration 20 adds `previous_agent_token_hash`, `previous_agent_token_expires_at`, and `agent_token_generation` with CHECK constraints, a partial unique index, and cross-slot conflict triggers. `RotateHostToken` requires `expected_generation`, supports `overlap`, `immediate`, and `replace_pending` modes with 60 to 3600 second grace, and requires governance audit data (either prebuilt parameters or an audit builder). `VerifyAgentToken` accepts the current or unexpired previous slot in constant time; a committed heartbeat or snapshot authenticated with the new primary clears the previous slot and emits `host.token.confirm` once. Token operations require `hosts:rotate-token` and a trusted transport: HTTPS, or direct unforwarded loopback plaintext HTTP (loopback peer, not a trusted proxy, and no `X-Forwarded-Proto`, `X-Forwarded-For`, or `Forwarded` headers). | `internal/store/sqlite.TestHostTokenMigrationV20FreshUpgradeAndRoleBackfill`, `TestHostTokenConstraintsTriggersAndUpsertPreservation`, `TestHostTokenConfirmOnHeartbeatAndSnapshot`, `TestHostTokenConfirmClearsExpiredUnprunedPreviousSlot`; `internal/auth.TestVerifyAgentTokenDualSlotLifecycleAndSideEffects`; `internal/api.TestHostTokenAuthzAndRBAC`, `TestHostTokenLifecycleAndValidation`, `TestHostTokenAutoConfirmAndFailureRollback`, `TestHostTokenConcurrencyRace`, `TestHostTokenRequiresTrustedTransport` |
+| Pairing creation enforces atomic per-workspace and global quotas | `CreateHostPairingForCaller` prunes expired pending/approved rows (15-minute retention) and checks pending counts inside one `withImmediateTx` (`BEGIN IMMEDIATE`) transaction. Caps are 256 pending per workspace and 4096 global, with unauthenticated callers capped at 192 per workspace and 3072 global so 64 and 1024 slots remain reserved for authenticated REST pair starts by `hosts:enroll` callers. | `internal/store/sqlite.TestHostPairingCapacityPerWorkspace`, `TestHostPairingCapacityGlobal`, `TestHostPairingUnauthorizedReservedCapacityPerWorkspace`, `TestHostPairingUnauthorizedReservedCapacityGlobal`, `TestHostPairingConcurrentCapacity`; `internal/api.TestPairingCapacityQuotaAndRecovery`, `TestPairingReservedQuotaForAuthorizedCallers` |
 | OAuth/invite CSRF is session-bound and fail-closed on device approval | `issueCSRFToken` signs the nonce bound to the pending or current session cookie hash; `verifyCSRFToken` requires the cookie and form token to match and verifies the signature. Device approval requires an explicit `approve`/`deny` decision and sets the session cookie only after validation passes. | `internal/api.TestOAuthCSRFIsRequired`, `TestOAuthDeviceApproveRequiresExplicitDecision`, `TestInviteAcceptancePage` |
 | JSON auth endpoints reject simple-request CSRF | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login, before body decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
 | Argon2id work is concurrency-capped across login, setup, and invite acceptance | `argonMaxConcurrent = 8`, `acquireArgonSlot` enforces a 2-second wait and returns `auth.ErrAuthBusy` in `Login`, `AuthenticateCredentials`, `SetupAdmin`, `CreateUserWithPassword`, and `VerifyPasswordContext`; handlers map `ErrAuthBusy` to `429` with `Retry-After: 2`. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`, `TestPasswordHashing` |
@@ -167,7 +290,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Redirects are not followed by default and are revalidated when enabled | `EgressPolicy.Client` sets `CheckRedirect` to `http.ErrUseLastResponse` when `FollowRedirects` is false; otherwise it re-runs `ValidateURL` and stops after 5 redirects. | `internal/netutil.TestClientRedirects`, `TestFollowRedirectsRevalidatesTarget`; `internal/alerts.TestAlertRedirectToMetadataNotFollowed`; `internal/wakeups.TestDefaultClientDoesNotFollowRedirects` |
 | Environment proxies cannot bypass the policy | `Transport` sets `Proxy = nil` unless `ProxyFromEnv` is explicitly true; `DefaultWebhookEgressPolicy` sets `ProxyFromEnv: false`. | `internal/netutil.TestTransportPreservesDefaults` |
 | Alerts, wakeups, and declarative config all use the policy | `alerts.ValidateChannelConfig` (wired into both REST and MCP save paths), `alerts.postRaw` / notifier constructors, `wakeups.validateTargetURL` / `Dispatcher`, and `config/declarative.go` all call `netutil.DefaultWebhookEgressPolicy().ValidateURL` or `.Client`. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestValidateChannelConfigRejectsMetadataEgress`; `internal/mcp.TestUpsertAlertChannelRejectsMetadataURL`; `internal/wakeups.TestValidateWakeup`, `TestValidateWakeupRejectsExtendedMetadataTargets`; `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress` |
-| SMTP has a context-aware deadline | `alerts.sendSMTPContext` dials with context, applies a 10-second (or caller) deadline, and closes the connection on context cancellation. | `internal/alerts.TestSMTPSendHonorsCanceledContext` |
+| SMTP has a context-aware deadline | `netutil.SendSMTP` dials with context, applies a 10-second (or caller) deadline, and closes the connection on context cancellation. | `internal/netutil.TestSendSMTPContextBoundsOperation` |
 | POA&M CSV neutralizes formula injection, including invisible prefixes | `compliance.sanitizeCSVCell` trims Unicode space, ZWSP, BOM, and controls before checking `= + - @`, tab, CR, LF, VT, FF, and prefixes the original value with `'`. | `internal/compliance.TestRenderPOAMCSVNeutralizesFormulas`, `TestSanitizeCSVCellInvisibleFormulaPrefixes`, `TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip` |
 | OAuth pages and reports are XSS-safe | `internal/api/oauth_templates.go` uses `html/template` and sets `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`. `cmd/vulnfrog/report.go` uses `html/template`, emits no external URLs, and escapes injected payloads. | `internal/api.TestOAuthAuthorizeRejectsInvalidClientOrRedirect`, `TestOAuthCSRFIsRequired`; `cmd/vulnfrog.TestReportHTML`, `TestReportTemplateCaseInsensitiveFamilyStatus` |
 | Compressed and decompressed bodies are capped | `api.readMaybeGzipJSON` applies `http.MaxBytesReader` to the compressed body and a separate `io.LimitReader` to the gzip stream; logs and runtime ingest share the helper. | `internal/api.TestRuntimeCompressedBodyOverLimit`, `TestAgentLogsRejectsOversizedAndUnauthenticated` |
@@ -192,15 +315,15 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Sub-property | Enforcement | Regression tests / gates |
 | --- | --- | --- |
 | Host tags are workspace-scoped posture data, never cross-tenant | Tag reads/writes resolve the host through the caller's workspace before mutation; the REST handler under `/api/v1/hosts/{id}/tags` reuses the same `ResolvePrincipalWorkspace` path as host detail. Findings tag filters run in SQL inside the workspace query; `hosts`, `overview`, `compliance`, `crypto`, and MCP read tools filter post-query within the workspace-scoped host list (never cross-tenant). | `internal/api.TestHostTagPermissions`, `TestTagFiltersAcrossEndpoints`; `internal/mcp.TestTagFiltering`; `internal/store/sqlite.TestListFindingsTagFilters`, `TestHostTagsAgentSyncAndServerOverrides` |
-| Tag keys and values are validated and bounded | `models.ValidateHostTagKey` requires a 1–64 byte key from `[A-Za-z0-9_.:/+-]`; `ValidateHostTagValue` allows up to 128 runes, valid UTF-8, and no control characters; `ValidateHostTags` caps a host at 32 tags. Agent-reported `tags:` / `VULNFROG_AGENT_TAGS` / `--tag` values pass through `ParseTagPairs` / `ValidateHostTags` on ingest, and migration 9's backfill skips invalid pairs and caps at 32 tags. | `internal/models.TestValidateHostTagKey`, `TestValidateHostTagValue`, `TestValidateHostTagsLimits`, `TestParseTagPairs`; `internal/api.TestHostTagEndpointsAndAudit`, `TestAgentSnapshotTagMergeSemantics` |
+| Tag keys and values are validated and bounded | `models.ValidateHostTagKey` requires a 1-64 byte key from `[A-Za-z0-9_.:/+-]`; `ValidateHostTagValue` allows up to 128 runes, valid UTF-8, and no control characters; `ValidateHostTags` caps a host at 32 tags. Agent-reported `tags:` / `VULNFROG_AGENT_TAGS` / `--tag` values pass through `ParseTagPairs` / `ValidateHostTags` on ingest, and migration 9's backfill skips invalid pairs and caps at 32 tags. | `internal/models.TestValidateHostTagKey`, `TestValidateHostTagValue`, `TestValidateHostTagsLimits`, `TestParseTagPairs`; `internal/api.TestHostTagEndpointsAndAudit`, `TestAgentSnapshotTagMergeSemantics` |
 | Server overrides are protected from agent sync | `host_tags.source` separates agent rows from server rows. Agent snapshot sync (`SyncAgentHostTags`) updates/prunes only `source = 'agent'` rows and caps excess agent keys so server overrides survive and never break snapshot ingestion. `DeleteHostTag` / `untag` removes the key from `host_tags` (if the agent still reports that key, its baseline reappears on the next snapshot). `GET /api/v1/hosts/{id}/tags` and host detail expose the merged effective tag map. | `internal/store/sqlite.TestHostTagsAgentSyncAndServerOverrides`, `TestHostTagsSyncCapsExcessAgentKeys`, `TestUpsertHostSyncsAgentTagsWithoutClobberingServer`, `TestSetHostTagsReplacesServerTags`, `TestUpdateHostTagsSetUnsetAndLimit`, `TestDeleteHostTag`; `internal/api.TestAgentSnapshotTagMergeSemantics` |
 | Tags survive moves and cascade with host deletion | `MoveHost` carries `host_tags` into the target workspace in the same transaction; `DeleteHost` removes tag rows through the foreign-key cascade, so no orphan labels survive a moved or deleted host. | `internal/store/sqlite.TestMoveHostMovesTags`, `TestDeleteHostCascadesTags` |
 | Legacy tags migrate without widening trust | Migration 9 backfills only tags that pass current key/value validation (clamped to 32 per host) and marks them `source = agent`; invalid legacy keys or values are dropped rather than normalized into an unexpected form. | `internal/store/sqlite.TestHostTagsMigrationV9Backfill` |
-| Every tag mutation is audited | `PUT`, `PATCH`, and `DELETE` on `/api/v1/hosts/{id}/tags`, `vulnfrog host tag\|untag`, and the `set_host_tags` MCP tool append a governance audit event (`source: "audit"`, `category: "host.tags.update"`) carrying actor, transport, resource type/id, and outcome. | `internal/api.TestHostTagEndpointsAndAudit`; `internal/mcp.TestSetHostTags` |
+| Every tag mutation is audited | `PUT` and `PATCH` on `/api/v1/hosts/{id}/tags`, `DELETE` on `/api/v1/hosts/{id}/tags/{key...}`, `vulnfrog host tag\|untag`, and the `set_host_tags` MCP tool append a governance audit event (`source: "audit"`, `category: "host.tags.update"`) carrying actor, transport, resource type/id, and outcome. | `internal/api.TestHostTagEndpointsAndAudit`; `internal/mcp.TestSetHostTags` |
 | Tag mutation requires the host-management permission | The REST mutation routes and `set_host_tags` require `hosts:enroll`; a `hosts:read` key is rejected with `403`. Read filters need only the read permission of the endpoint they refine (`hosts:read`, `findings:read`, `compliance:read`). | `internal/api.TestHostTagPermissions`; `internal/mcp.TestEveryPermissionGatedToolRequiresItsPermission` |
 | MCP prompts are advisory and unprivileged | `prompts/list` and `prompts/get` return static/templated plan text only; they never execute a tool or mint a credential on their own. Every subsequent tool call runs through the normal permission and workspace checks. Prompt arguments are plain strings and are not concatenated into SQL or shell. | `internal/mcp.TestMCPPrompts` |
-| Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read`, with `id-token: write` and `attestations: write` only on the release jobs `binaries` and `docker`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
-| Release artifacts carry SLSA v1.0 Build L2 provenance | The release jobs (`binaries` and `docker`) generate **SLSA v1.0 Build L2** provenance with `actions/attest-build-provenance` for all 10 `GOFIPS140=v1.0.0` binaries, 8 Linux `.deb`/`.rpm` packages, 10 per-binary CycloneDX 1.6 SBOMs, optional OpenVEX v0.2.0, `SHA256SUMS` + Cosign bundle, and the multi-arch GHCR image. **SLSA v1.0 Build L3** requires an isolated, trusted reusable builder workflow and is not claimed. `gh attestation verify` succeeds for both artifact classes. | `.github/workflows/release.yml` attest steps; `docs/SECURITY_AUDIT.md` §3.5, §13 |
+| Release and CI workflows are SHA-pinned | Every `uses:` reference in `.github/workflows/ci.yml`, `release.yml`, and `vulncheck.yml` is pinned to a full 40-char commit SHA with the human-readable version in a comment. Workflow permissions are least-privilege (`contents: read` by default; `binaries` has `contents: write`; `id-token: write` on `binaries`, `docker`, `docker-agent`, and `helm`; `attestations: write` on `binaries`, `docker`, and `docker-agent`; `packages: write` on `docker`, `docker-agent`, and `helm`). | Manual workflow review; `.github/workflows/*.yml` `uses:` refs |
+| Release artifacts carry SLSA v1.0 Build L2 provenance | The release jobs (`binaries`, `docker`, `docker-agent`, `helm`) publish the release inventory. `binaries` and `docker`/`docker-agent` generate **SLSA v1.0 Build L2** provenance with `actions/attest-build-provenance` for all 10 `GOFIPS140=v1.0.0` binaries, 8 Linux `.deb`/`.rpm` packages, 10 per-binary CycloneDX 1.6 SBOMs, optional OpenVEX v0.2.0, `SHA256SUMS` + Cosign bundle, the multi-arch server GHCR image (`ghcr.io/lilfrogdev/vulnfrog`), and the multi-arch `vulnfrog-agent` GHCR image (`ghcr.io/lilfrogdev/vulnfrog-agent`, with per-platform CycloneDX SBOM attestations). `helm` pushes and keyless-Cosign-signs the OCI Helm chart (`oci://ghcr.io/lilfrogdev/charts/vulnfrog`) for stable tags. **SLSA v1.0 Build L3** requires an isolated, trusted reusable builder workflow and is not claimed. `gh attestation verify` succeeds for the binary and image artifact classes. | `.github/workflows/release.yml` attest and sign steps; `docs/SECURITY_AUDIT.md` §3.5, §13 |
 
 ### I7. Pure-Go OIDC SSO (v0.10.3 delta)
 
@@ -227,6 +350,21 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Stream push is authenticated and bounded | Origin validation rejects untrusted origins with `403`; auth and quota checks run before SSE starts (8/principal, 64/workspace, 256/server -> `-32025`); `auth.AuthenticateRequest` re-authenticates live before batches and heartbeats (revocation/expiry/role loss emits `notifications/events/terminated` with `-32024`); writes use rolling 5s deadlines with gzip bypass; non-blocking coalesced wakeups ensure slow consumers cannot stall ingest. | `internal/mcp.TestOriginValidation`, `TestStreamActiveHeartbeatEventAndResume`, `TestStreamGapDuringDelivery`, `TestStreamTokenExpiryRevocationAndRoleLoss`, `TestStreamConcurrentLimitsAndSlotRelease`, `TestStreamSlowConsumerCannotBlockIngest`, `TestStreamNoGzipAndRollingWriteDeadline`, `TestStreamDisconnectAndGracefulShutdown`; `cmd/vulnfrog.TestMCPStdioConcurrentStreamsAndToolCalls`, `TestMCPStdioCancellationAndEOF`, `TestMCPStdioStreamingOAuthRefreshAndFrameBounds` |
 | Webhook subscriptions remain disabled | `events/subscribe` requests are rejected with `-32026` (`Unsupported feature: delivery mode not supported`). | `internal/mcp.TestProtocolAndHeaderValidation` |
 
+### I9. v0.20.0 transport, credential, and remediation invariants
+
+| Sub-property | Enforcement | Regression tests / gates |
+| --- | --- | --- |
+| Inbound, outbound, agent, and CLI TLS floors are independent and validated | `netutil.ParseTLSMinVersion` / `NormalizeTLSMinVersion` default to `1.2` and accept only `1.2` or `1.3`; `ClientTLSConfigWithMinVersion` and `ServerTLSConfigWithMinVersion` clamp at TLS 1.2. `server.tls.min_version`, `server.tls.outbound_min_version`, `agent.tls_min_version`, and CLI `tls_min_version` reject invalid values. Outbound clients for OSV/KEV/EPSS, webhooks/wakeups, OIDC, S3, ClickHouse, and SMTP STARTTLS all receive the configured floor; logstore HTTP clients cannot silently fall back below it. | `internal/config.TestLoadHubConfigTLSMinVersionDefaults`, `TestLoadHubConfigTLSMinVersionYAML`, `TestLoadHubConfigTLSMinVersionRejectsInvalid`, `TestLoadAgentConfigTLSMinVersionYAML`, `TestLoadAgentConfigTLSMinVersionRejectsInvalid`; `internal/analyzer.TestOSVClientTLSMinVersion`, `TestTriageEngineTLSMinVersion`; `internal/logstore.TestClickHouseStoreTLSMinVersion`, `TestS3ParquetStoreTLSMinVersion`, `TestLogHTTPClientFallbackAndCustomClientTLSFloor`; `internal/auth.TestOIDCTLSMinVersion`; `internal/alerts.TestRouterWithTLSMinVersionWebhook`, `TestEmailNotifierTLSMinVersion`; `internal/wakeups.TestDispatcherWithTLSMinVersion`; `cmd/agent.TestNewClientTLSMinVersionDefaultsAndEnforcement`, `TestAgentCLITLSMinVersionPrecedence`; `cmd/vulnfrog.TestNewServerTLSConfigTLS13Enforcement`, `TestNewACMEAutocertManagerOutboundMinVersion`, `TestLoginPreservesSavedTLSMinVersion` |
+| `InsecureSkipVerify` is allowlisted at AST level | `internal/netutil/insecure_tls_guard_test.go` parses every non-test `.go` file with `go/parser` and fails if `InsecureSkipVerify` appears outside the four allowlisted functions (`internal/collectors/tls.go:probeTLSConfig`, `cmd/agent/client.go:NewClient`, `cmd/agent/upgrade.go:upgradeHTTPClient`, `cmd/vulnfrog/cmd_upgrade.go:upgradeHTTPClient`), if an allowlisted function has zero or duplicate matches, or if a match hides in a method, closure, parenthesized selector, or package-scope literal. | `internal/netutil.TestInsecureSkipVerifyAllowlist`, `TestFindInsecureSkipVerifyParenthesizedAndRange`, `TestInsecureTLSAllowlistDoesNotExemptMethodOrClosure`, `TestValidateInsecureTLSAllowlistRejectsStaleEntry`, `TestValidateInsecureTLSAllowlistRejectsDuplicateInAllowlistedFunction` |
+| Offline bundle verification supports a 1 to 16 key P-256 keyring | `analyzer.ParseBundlePublicKeyringPEM` and `LoadBundlePublicKeyring` accept only strict `PUBLIC KEY` P-256 PKIX PEM blocks, bound input at 64 KiB, reject headers, trailing data, duplicate keys, non-P-256 keys, and more than `OfflineBundleMaxKeys` (16) keys. `BundleKeyring` stores defensive public-key copies keyed by SPKI SHA-256 `key_id`; verification selects the matching key. | `internal/analyzer.TestParseBundlePublicKeyringPEM`, `TestBundleKeyringRotation`, `TestBundleKeyringDefensivePublicKeyCopies`, `TestParseBundlePublicKeyPEMRejectsAmbiguousDER`; `cmd/vulnfrog.TestLoadStartupOfflineBundleMaxAgeAndKeyring` |
+| Signed bundle freshness fails closed | `ValidateBundleFreshness` checks canonical UTC `signed_at`, rejects timestamps older than `max_age`, rejects timestamps more than `BundleMaxFutureSkew` (5 minutes) in the future, and treats `0` as disabled. Startup and hot reload enforce `offline_bundle_max_age`; configuring it without an offline bundle or without a pinned key/keyring aborts startup. Expiry surfaces consistently across REST, MCP, and scan evaluation. | `internal/analyzer.TestValidateBundleFreshnessClockBoundaries`, `TestLoadOfflineBundleIfChangedFreshnessAndRotation`; `internal/api.TestOfflineBundleExpiryEnforcementAcrossSurfaces`; `cmd/vulnfrog.TestLoadStartupOfflineBundleMaxAgeAndKeyring`, `TestServeTLSAndBundleFlags` |
+| Email SMTP egress is DNS-pinned and requires STARTTLS when configured | `netutil.ValidateSMTPTarget` and `ValidateSMTPConfig` reject control characters, raw control bytes, non-numeric or out-of-range ports, malformed hosts, bracketed IPv6 zones, and metadata/blocked hosts. `ParseRequireStartTLS` accepts only boolean spellings. `SendSMTP` resolves once through `DefaultWebhookEgressPolicy().DialContext` (which permits loopback and private/LAN relays but blocks metadata and other blocked addresses), dials the pinned IP, requires STARTTLS before AUTH when `require_starttls` is true, and uses the configured outbound TLS floor. When `require_starttls` is false, STARTTLS is opportunistic and `net/smtp.PlainAuth` permits plaintext authentication only to `localhost`, `127.0.0.1`, or `::1`. | `internal/netutil.TestValidateSMTPTarget`, `TestParseRequireStartTLS`, `TestValidateSMTPConfigRejectsRawControlCharacters`, `TestSendSMTPRequiresStartTLSBeforeAuth`, `TestSendSMTPStartTLSSuccessPreservesHostname`, `TestSendSMTPFailsOverAcrossCandidateIPsWithinBudget`, `TestSendSMTPBlocksMetadataTargets`, `TestSMTPValidationErrorsDoNotDiscloseCredentials`; `internal/alerts.TestNewEmailNotifierRejectsRawControlSMTPConfig`, `TestEmailNotifierRequireStartTLS` |
+| `base_url` and `public_url` are origin-only; `trusted_proxies` fails startup validation | `netutil.ValidateBaseURL` accepts only `http`/`https` origins, rejects path, query, fragment, userinfo, control characters, whitespace, invalid ports, and malformed hosts, and strips a trailing slash. Config loading and serve startup validate both URLs; invalid `rate_limit.trusted_proxies` entries abort startup before opening the database. | `internal/netutil.TestValidateBaseURL`; `internal/config.TestLoadHubConfigPublicURL`, `TestValidateBaseURL`, `TestLoadHubConfigTrustedProxiesValidation`; `cmd/vulnfrog.TestValidateServeStartup`, `TestInitRejectsInvalidBaseURLBeforeOpeningDB`, `TestBaseURLFlagOverridesInvalidConfiguredBaseURL` |
+| Prometheus metrics listener is disabled by default and loopback-only | `metrics.ValidateLoopbackAddr` accepts only literal `127.0.0.1` or `::1` with a numeric port in `1..65535`; `server.metrics_listen` is validated before database open and the dedicated listener serves `/metrics` in Prometheus text format with bounded label cardinality coercion. Non-loopback addresses are rejected. | `internal/metrics.TestValidateLoopbackAddr`, `TestPrometheusExpositionFormat`, `TestLabelCardinalityCoercion`, `TestHandlerRoutesAndMethods`; `cmd/vulnfrog.TestServeRejectsNonLoopbackMetricsListenBeforeDatabase`, `TestMetricsListenerServesBuildInfoAndShutsDown` |
+| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1`) unchanged and default in v0.20.0 (v2 writers are targeted for v0.21.0); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
+| Verified closure requires fresh authoritative evidence and an ECDSA P-256 proof | `internal/cases` freezes case membership and predicates at deployment, blocks verification on membership drift, stale or pre-deployment evidence, non-authoritative or legacy collectors, failed/unknown predicates, or missing signing key. `internal/proof` verifies canonical `vulnfrog.proof.v1` payloads signed with `ECDSA-P256-SHA256-DER`. The proof row, `case.verified` audit event, and governance chain entry commit in one transaction; proof rows are update/replace protected by triggers. `vulnfrog cases verify-proof` verifies envelopes offline and requires complete checkpoint flags together. | `internal/cases.TestComputeCaseKeyDeterministicAndCanonical`, `TestGroupHostFindingsDeterministicGroupingAndExclusions`, `TestCompareEcosystemVersionComparators`, `TestReconcilerVerifiedRemediationLoop`, `TestReconcilerMissingSigningKeyBlocks`, `TestReconcilerBlocksPredeploymentAndEpochMismatch`, `TestReconcilerMembershipChangedBlocks`, `TestReconcilerEpisodeReopensAfterManualClose`; `internal/proof.TestSignVerifyRoundTrip`, `TestVerifyRejectsTamperAndNonCanonical`, `TestVerifyEnvelopeOffline`, `TestVerifyEnvelopeCheckpoint`, `TestVerifyEnvelopeGovernanceReceipt`, `TestSigningDigestDomainSeparation`; `internal/api.TestVerifiedCaseEndToEndAndComplianceClosures`, `TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth`, `TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE`, `TestVerificationBlocksMissingCollectedAtWithZeroProofs`, `TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers`; `cmd/vulnfrog.TestCasesVerifyProofOffline` |
+| Case-scoped wakeups cannot call tools or escape their case | `MintWakeupMCPToken` fails closed; `MintCaseWakeupMCPToken` validates the active case version and trigger finding at mint time (neither is retained in the token binding or revalidated on access) and binds the token, active case, wakeup config hash, delegator, and canonical resource in one transaction. Access-time revalidation denies tools, proofs, other resources, workspace switching, revoked delegators, closed or detached cases, and modified wakeups. Tokens are delivered only in `X-Vulnfrog-MCP-Token`, never in webhook bodies, prompts, stored events, or outbox payloads; REST/MCP validation and delivery reject OpenClaw token-bearing wakeups. Prompt placeholders are restricted to six trusted server values (enforced on REST/MCP save and via safe-brief fallback on delivery). | `internal/auth.TestMintCaseWakeupMCPToken`, `TestMintWakeupMCPTokenAtomicFailures`, `TestWakeupTokenLiveRevalidation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseBoundTokenHostProjectionRestricted`, `TestCaseBoundTokenRevokedOnDelegatorRevocation`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestResourceProofsEnvelopeVerifiesDirectly`, `TestCryptoCBOMResourceProjectionAndCaseTokenDenied`; `internal/api.TestWakeupMCPTokenDelegationFailsClosed`, `TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate` |
+
 ---
 
 ## 3. Counterexamples discovered and fixed in v0.10.0
@@ -235,22 +373,22 @@ All fixes below are present in the v0.10.0 tree and covered by the listed tests.
 
 | ID | Invariant | Severity | Counterexample / vulnerability | Fix location | Proof test |
 | --- | --- | --- | --- | --- | --- |
-| C-01 | I1 | High | A caller with `hosts:read` could list pending pairings bound to another workspace, harvesting host metadata and pairing codes. | `api.pairingVisibleTo`; `handleListPairings` filters by caller workspace; `handleApprovePairing` / `handleRejectPairing` return `404` for a foreign-bound pairing. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization` |
+| C-01 | I1 | High | A caller with `hosts:read` could list pending pairings bound to another workspace, harvesting host metadata and pairing codes. | `handleListPairings` filters via `ListHostPairings` by caller workspace (legacy unbound rows only in single-workspace deployments); `handleApprovePairing` / `handleRejectPairing` return `404` for a foreign-bound pairing. | `internal/api.TestPairingListIsolatesFinishedPairingsByWorkspace`, `TestWorkspaceBoundPairingIsolationAndSingleConsume`, `TestPairingAuthorization` |
 | C-02 | I1 | High | MCP `list_pending_pairings` was readable with `hosts:read`, while REST listing required `hosts:enroll`. | Tool registration in `internal/mcp/server.go` now uses `perm: models.PermHostsEnroll`; REST route already used `withPerm(models.PermHostsEnroll, ...)`. | `internal/mcp.TestPairingTools`, `TestEveryPermissionGatedToolRequiresItsPermission` |
 | C-03 | I1 | High | Approving an already workspace-bound pairing from a different workspace could rebind or disclose it. | `handleApprovePairing` rejects `existing.WorkspaceID != targetWSID` with `404`; `sqlite.(*SQLiteStore).ApproveHostPairing` returns `ErrConflict` on a workspace change; `ConsumeHostPairing` requires the approved secret and status. | `internal/store/sqlite.TestApproveHostPairingRejectsWorkspaceRebind`; `internal/api.TestWorkspaceBoundPairingIsolationAndSingleConsume` |
 | C-04 | I1 | Medium | Unknown target workspaces in `host move` produced different responses than known-but-forbidden ones, creating a workspace-existence oracle. | `handleMoveHost` returns `403` for both `store.ErrNotFound` and authorization failure; `handleApprovePairing` returns `403` for an unknown target workspace. | `internal/api.TestMoveHostUnknownTargetWorkspaceIsForbidden` |
 | C-05 | I2 | Critical | A custom role holding only `workspace:manage` could create a workspace; creation assigned the caller the Owner role, escalating to every permission. | `handleCreateWorkspace` requires `callerCanGrantPermissions(p, models.AllPermissions())` in addition to the route's `workspace:manage` check. | `internal/api.TestWorkspaceManageOnlyRoleCannotCreateWorkspace` |
 | C-06 | I2 | High | OAuth consent issued the client's requested scopes without clamping to the user's actual role, allowing a viewer to obtain admin-scoped tokens. | `handleOAuthAuthorizePost` and `handleOAuthDeviceApprove` intersect requested permissions with `oauthEffectivePermissions`; `VerifyOAuthToken` intersects again with current membership. | `internal/api.TestOAuthViewerCannotEscalateToAdminScope`, `TestOAuthAuthorizationCodePKCEFlow`, `TestOAuthDeviceFlow`; `internal/auth.TestOAuthTokenPinnedWorkspace`, `TestOAuthTokenMultiWorkspace` |
-| C-07 | I3 | High | Refresh-token reuse revoked only the reused row, leaving sibling tokens from the same authorization alive. | `oauthTokenRefresh` calls `RevokeOAuthTokenFamily` on reuse; migration 7 adds `family_id`; `mintOAuthToken` reuses the family ID on rotation. | `internal/api.TestOAuthRefreshReuseRevokesTokenFamily`; `internal/store/sqlite.TestRevokeOAuthTokenFamilyIsolatesFamilies` |
+| C-07 | I3 | High | Refresh-token reuse revoked only the reused row, leaving sibling tokens from the same authorization alive. | `oauthTokenRefresh` calls `RevokeOAuthTokenFamily` on reuse; migration 7 adds `family_id`; `generateOAuthTokenPair` reuses the family ID on rotation. | `internal/api.TestOAuthRefreshReuseRevokesTokenFamily`; `internal/store/sqlite.TestRevokeOAuthTokenFamilyIsolatesFamilies` |
 | C-08 | I3 | High | Authorization codes were consumed before full validation, so a malformed or wrong-PKCE request could burn a valid code (DoS). Replayed codes also left previously minted tokens valid. | `oauthTokenAuthorizationCode` validates `UsedAt`, expiry, client, redirect URI, and PKCE before atomic `ExchangeOAuthAuthCode` (single transaction consume + token insert); replays beyond `oauthReplayGrace` call `RevokeOAuthTokensByAuthCodeHash` and audit under `ac.WorkspaceID`; migration 7 adds `auth_code_hash`. | `internal/api.TestOAuthBadPKCEDoesNotBurnAuthCode`, `TestOAuthAuthCodeReplayRevokesMintedTokens`, `TestOAuthConcurrentAuthCodeExchangeSucceedsOnce`; `internal/store/sqlite.TestRevokeOAuthTokensByAuthCodeHash` |
 | C-09 | I3 | High | Invite accept/revoke had a TOCTOU window: an invite could be read, revoked, then accepted, and the accepted role could differ from the invited role. | `AcceptWorkspaceInvite` reads the invite, checks accepted/expiry/workspace/role, conditionally claims it, verifies role and user, and upserts membership in one transaction. | `internal/store/sqlite.TestAcceptWorkspaceInviteAtomicity`; `internal/api.TestRevokedInviteLeavesNoMembership`, `TestLastOwnerInviteAcceptDoesNotBurnInvite` |
 | C-10 | I3 | High | JSON auth endpoints accepted browser simple requests (`text/plain`, form encodings), enabling cross-site login/setup attempts. | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login before decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
 | C-11 | I3 | High | OAuth consent/device CSRF tokens were valid independent of the session, and an empty device decision could be treated as approval. | `csrfSignedValue` binds the nonce to the pending/current session cookie hash; `handleOAuthDeviceApprove` requires an explicit `approve` or `deny`. | `internal/api.TestOAuthCSRFIsRequired`, `TestOAuthDeviceApproveRequiresExplicitDecision` |
 | C-12 | I3 | High | Unauthenticated login attempts could trigger unlimited 64 MiB Argon2id hashes, exhausting memory. | `acquireArgonSlot` caps Argon2 work at 8 concurrent operations with a bounded wait; `rateLimitMiddleware` adds a universal auth tier (`20/min`, burst `10`) and returns `429` + `Retry-After` on saturation. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`; `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders` |
-| C-13 | I4 | Critical | Alert channels accepted metadata/link-local targets and followed redirects; SMTP dialing ignored context cancellation. | Notifier constructors and `ValidateChannelConfig` use `netutil.DefaultWebhookEgressPolicy().ValidateURL`; the client blocks redirects by default; `sendSMTPContext` applies a context deadline and closes on cancel. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestAlertRedirectToMetadataNotFollowed`, `TestSMTPSendHonorsCanceledContext` |
+| C-13 | I4 | Critical | Alert channels accepted metadata/link-local targets and followed redirects; SMTP dialing ignored context cancellation. | Notifier constructors and `ValidateChannelConfig` use `netutil.DefaultWebhookEgressPolicy().ValidateURL`; the client blocks redirects by default; `netutil.SendSMTP` applies a context deadline and closes on cancel. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestAlertRedirectToMetadataNotFollowed`; `internal/netutil.TestSendSMTPContextBoundsOperation` |
 | C-14 | I4 | High | Declarative config validated only literal host strings, missing IPv4-mapped IPv6 and link-local metadata targets; alert-channel URLs were not uniformly checked. | `validateDeclarativeTargetURL` and `validateDeclarativeAlertChannel` call the unified `EgressPolicy.ValidateURL`; `ParseAddr` unmaps and strips zones. | `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress`, `TestReconcileDeclarativeRejectsMaskedAlertSecrets` |
 | C-15 | I4 | High | Wakeup egress could inherit `HTTP_PROXY`/`HTTPS_PROXY` and bypass IP checks; multicast, broadcast, and the Azure metadata VIP (`168.63.129.16`) were not blocked. | `DefaultWebhookEgressPolicy` sets `ProxyFromEnv: false`; `Transport` leaves `Proxy` nil; `IsBlockedMetadataAddr` covers Azure VIP, multicast, broadcast, and link-local. | `internal/netutil.TestTransportPreservesDefaults`, `TestEgressPolicyIsBlockedAddr`; `internal/wakeups.TestValidateWakeupRejectsExtendedMetadataTargets`, `TestDefaultClientDoesNotFollowRedirects` |
-| C-16 | I4 | Medium | OSV and EPSS caches grew without bound, and arbitrary strings could be sent as EPSS CVE IDs, amplifying outbound requests. | `osvCacheLimit` / `evictCacheLocked`, `epssCacheLimit`, and `triage.cveIDPattern` before `fetchEPSS`. | `internal/analyzer.TestOSVCachesStayBoundedUnderHighCardinality`, `TestOSVCacheSweepsExpiredBeforeEvictingLive`, `TestTriageEPSSCacheStaysBounded`, `TestTriageEPSSRejectsInvalidCVEIDs` |
+| C-16 | I4 | Medium | OSV and EPSS caches grew without bound, and arbitrary strings could be sent as EPSS CVE IDs, amplifying outbound requests. | `osvMaxCacheEntries` / `evictCacheLocked`, `maxEPSSCacheEntries` / `TriageEngine.epssCacheLimit()`, and `triage.cveIDPattern` before `fetchEPSS`. | `internal/analyzer.TestOSVCachesStayBoundedUnderHighCardinality`, `TestOSVCacheSweepsExpiredBeforeEvictingLive`, `TestTriageEPSSCacheStaysBounded`, `TestTriageEPSSRejectsInvalidCVEIDs` |
 | C-17 | I4 | Medium | A snapshot could contain an unbounded package or container-package list, driving CPU and memory during analysis. | `handleIngestSnapshot` returns `413` above 10,000 packages and 10,000 container packages. | `internal/api.TestIngestSnapshotRejectsOversizedPackageLists` |
 | C-18 | I4 | Medium | POA&M CSV cells beginning with `=`, `+`, `-`, or `@` could execute spreadsheet formulas; leading spaces, NBSP, ZWSP, BOM, and control characters bypassed byte-0 checks. | `compliance.sanitizeCSVCell` trims invisible prefixes before checking formula starters and prefixes the original value with `'`. | `internal/compliance.TestRenderPOAMCSVNeutralizesFormulas`, `TestSanitizeCSVCellInvisibleFormulaPrefixes`, `TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip` |
 | C-19 | I5 | High | Collector subprocesses inherited `VULNFROG_*` secrets (including agent and enrollment tokens); Docker/TLS/command reads could grow unbounded; `CollectLogs` had no deadline. | `safeCommandEnv` strips `VULNFROG_*`; `runCommandCapped`, `maxDockerResponseBytes`, `maxTLSCertBytes`, and `MaxFIMFileSize` cap reads; `collectAndShipLogs` wraps collection in a 15-second context. | `internal/collectors.TestSafeCommandEnvStripsVulnfrogSecrets`, `TestRunCommandCappedCapsOutput`, `TestCollectLogsMaxBytesBound`, `TestCollectLogsMaxEventsBound`; timeout is code-inspected |
@@ -277,7 +415,7 @@ workspace and permission boundaries as host records:
 
 **MCP prompts and tools.** `prompts/list` and `prompts/get` serve four fixed,
 versioned plans (`onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`,
-`triage_fleet`) — these are MCP prompts, not tools in `tools/list`. Prompt content is static text plus caller-supplied arguments;
+`triage_fleet`), these are MCP prompts, not tools in `tools/list`. Prompt content is static text plus caller-supplied arguments;
 it never executes a tool, mints a token, or bypasses a permission check. The
 three new tools extend the v0.10.1 32-tool matrix to 35: `get_fleet_overview`
 is read-only (`hosts:read`), `get_agent_install_command` is gated on
@@ -286,9 +424,12 @@ is read-only (`hosts:read`), `get_agent_install_command` is gated on
 
 **Supply chain.** CI and release workflows pin every third-party action to a
 commit SHA, so a moved tag cannot execute new code with release credentials. The
-release jobs (`binaries` and `docker`) have least-privilege permissions and emit
-**SLSA v1.0 Build L2** provenance attestations (`actions/attest-build-provenance`)
-for the release artifacts and the multi-arch GHCR image, in addition to
+release jobs (`binaries`, `docker`, `docker-agent`, `helm`) have least-privilege
+permissions. `binaries`, `docker`, and `docker-agent` emit **SLSA v1.0 Build L2**
+provenance attestations (`actions/attest-build-provenance`) for the release
+artifacts and the multi-arch server and agent GHCR images; `binaries`, `docker`,
+`docker-agent`, and `helm` publish keyless Cosign-signed assets, images, and the
+OCI Helm chart (`oci://ghcr.io/lilfrogdev/charts/vulnfrog`), in addition to
 `SHA256SUMS` and its keyless Cosign bundle (`SHA256SUMS.sigstore.json`).
 Provenance is verifiable with `gh attestation verify`; SLSA v1.0 Build L3 requires
 an isolated, trusted reusable builder workflow and is not claimed here. See §13
@@ -394,51 +535,84 @@ estimated here.
 
 ## 5. Residual risks and known gaps
 
-**G1 — rate limits are per process.** `rateLimiter` keeps buckets in memory.
+**G1: rate limits are per process.** `rateLimiter` keeps buckets in memory.
 Multiple server replicas behind a load balancer do not share counters; use sticky
 sessions, a shared edge limiter, or a single server process when strict global
 limits are required.
 
-**G2 — webhook policy allows loopback and private targets by default.**
+**G2: webhook policy allows loopback and private targets by default.**
 `DefaultWebhookEgressPolicy` is intentionally permissive for self-hosted
 webhooks, while still blocking metadata, link-local, multicast, broadcast, and
 redirect-based bypasses. Operators who need public-only egress should use
 `StrictPublicEgressPolicy` in code or restrict destinations at the network edge;
 there is no server YAML switch for strict egress yet.
 
-**G3 — S3 endpoints may use plain HTTP.** `NewS3ParquetStore` accepts `http://`
+**G3: S3 endpoints may use plain HTTP.** `NewS3ParquetStore` accepts `http://`
 for MinIO and local test endpoints. Production deployments should use HTTPS;
-the SigV4 uploader does not enforce TLS.
+the SigV4 uploader does not enforce TLS, though it honors the configured
+outbound TLS minimum floor once an HTTPS endpoint is used.
 
-**G4 — `CollectLogs` timeout is caller-supplied.** The agent wraps collection in
+**G4: `CollectLogs` timeout is caller-supplied.** The agent wraps collection in
 15 seconds, but `collectors.CollectLogs` itself honors only the passed context.
 Any new caller must supply a deadline.
 
-**G5 — upgrade `--insecure` exists.** `vulnfrog-agent upgrade --insecure` skips
+**G5: upgrade `--insecure` exists.** `vulnfrog-agent upgrade --insecure` skips
 TLS verification for the download. Since v0.12.1 it fails closed unless an
 explicit `--sha256` digest is supplied, and a non-loopback plaintext `http://`
 download also requires the explicit digest; `SHA256SUMS` is never auto-trusted
 over unverified transport (§8). SHA-256 and binary-magic checks still run, and the
 flag remains intended only for controlled mirrors.
 
-**G6 — tags are labeling, not authorization.** Host tags refine queries but do
+**G6: tags are labeling, not authorization.** Host tags refine queries but do
 not grant or restrict access. Anyone with the endpoint's read permission can
 filter by any tag, and anyone with `hosts:enroll` can rewrite tags. Do not treat a
 tag such as `env=prod` or `critical=true` as a security boundary; use workspaces
 and RBAC for that.
 
-**G7 — OIDC `allow_insecure_http` exists.** The switch permits a non-loopback
+**G7: OIDC `allow_insecure_http` exists.** The switch permits a non-loopback
 plaintext issuer explicitly for local development. Production deployments must
 leave it `false`; the server does not otherwise downgrade an `https` issuer, and
 a plaintext issuer is rejected during config validation unless the switch or a
 loopback host is present.
 
-**G8 — MCP stream concurrency quotas and wakeup broker are per process.** The
+**G8: MCP stream concurrency quotas and wakeup broker are per process.** The
 8/principal, 64/workspace, and 256/server stream quotas and the in-memory
 wakeup broker live in one server process, the same deployment model as G1
 (`rateLimiter`). Multi-replica deployments do not share stream counts or wakeup
 fan-out; run a single server process or coordinate shared stream quotas
 externally when strict global workspace/server bounds are required.
+
+**G9: legacy agents remain usable for detection, not proof.** Agents that
+predate the collector coverage and timestamp contract still submit snapshots and
+findings, but their evidence is classified as legacy or pre-deployment and blocks
+verified closure until the agent is upgraded and fresh post-deployment evidence
+is collected.
+
+**G10: verified closure requires a signing key and clock discipline.** Without
+`proof_signing_key_file`, verification remains blocked (`signing_unavailable`)
+and never emits unsigned closures. Rotating the proof signing key changes the
+key ID; retain old public keys to verify historical proofs. Freshness and
+deployment ordering are enforced against server and collector timestamps, so
+skew beyond tolerance blocks verification rather than passing it. Governance
+checkpoint matching is metadata matching, not proof that the checkpoint reflects
+the live chain; obtain checkpoints over a trusted channel.
+
+**G11: manual resolution is not verified remediation.** Manually closing a case
+records workflow state only. It creates no proof and never enters verified-closure
+exports (`include_verified=true` exports only signed `case_proofs` rows), and a
+still-present risk opens a new episode on the next reconciliation.
+`accepted_risk` is time-bounded and reopens automatically when it expires.
+
+**G12: case-scoped wakeups are intentionally narrow.** Wakeup tokens expire
+within 15 minutes, cannot refresh, can read only the bound case resources, cannot
+call tools, and are invalidated on case closure or move, wakeup modification, or
+delegator loss. Token-bearing wakeups are unsupported on OpenClaw; use Hermes or
+`agent_webhook` and treat host or finding text as untrusted prompt input.
+
+**G13: pairing quotas are per SQLite database.** The 256 per-workspace and 4096
+global pending pairing caps are enforced atomically inside one `BEGIN IMMEDIATE`
+database transaction. Multiple server processes sharing the same SQLite database
+share these atomic quotas; deployments with separate databases do not.
 
 ---
 
@@ -454,21 +628,23 @@ CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
 
 The most relevant packages for this audit:
 
-- `internal/netutil` — IP parsing, metadata blocking, trusted proxies, egress client.
-- `internal/secret` — masking, merging, URL sanitization.
-- `internal/api` — OAuth state machines, pairing, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, OIDC callback/cookie/redirect and password-lockdown paths.
-- `internal/auth` — API keys, sessions, OAuth token verification, Argon2 slots, wakeup token cap, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite` — migrations 1–17, atomic initial-admin bootstrap, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors (migration 17 `mcp_signal_heads`/`mcp_signals`).
-- `internal/alerts`, `internal/wakeups` — SSRF, redirect, SMTP, delivery budgets, HMAC secret minimums, and outbound secret scrubbing.
-- `internal/config` — declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, and 16-byte HMAC secret validation.
-- `internal/analyzer`, `internal/ebpf` — bounded caches, behavioral state, and runtime-event argument redaction.
-- `internal/collectors` — env stripping, caps, FIM/shadow handling, log bounds, default process-argument stripping, and the shared secret scrubber (`redact.go`).
-- `cmd/agent` — atomic upgrade, token persistence, CollectLogs timeout.
-- `cmd/vulnfrog` — password prompt, version drift, report escaping, and the concurrent `vulnfrog mcp` stdio bridge (parallel streams + tool calls, cancellation).
-- `internal/compliance` — POA&M CSV formula neutralization.
-- `internal/mcp` — 38-tool permission matrix, prompts, tag filters, workspace isolation, wakeup token read-only, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
-- `internal/logstore` — path traversal, S3 key construction, ClickHouse parameterization.
-- `.github/workflows` — SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations.
+- `internal/netutil`: IP parsing, metadata blocking, trusted proxies, egress client, origin-only URL validation, DNS-pinned SMTP target/STARTTLS validation, independent TLS 1.2/1.3 floors, and the `InsecureSkipVerify` AST allowlist guard.
+- `internal/secret`: masking, merging, URL sanitization.
+- `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, case-scoped wakeup authorization, OIDC callback/cookie/redirect and password-lockdown paths.
+- `internal/auth`: API keys, sessions, OAuth token verification, Argon2 slots, HKDF-SHA256 Stage 1 purpose-separated dual readers (`local.go`, `hkdf_stage1_test.go`), case-scoped wakeup token minting/revalidation, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
+- `internal/store/sqlite`: migrations 1-20, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/alerts`, `internal/wakeups`: SSRF, redirect, DNS-pinned SMTP with numeric ports and `require_starttls`, outbound TLS floors, delivery budgets, case-scoped wakeup delivery and prompt boundaries, HMAC secret minimums, and outbound secret scrubbing.
+- `internal/config`: declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, 16-byte HMAC secret validation, origin-only `base_url`/`public_url`, startup `trusted_proxies` validation, TLS minimum versions for server and agent, loopback-only metrics listen validation, offline bundle keyring/max-age validation, and proof signing key validation.
+- `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, and analyzer TLS floors.
+- `internal/cases`, `internal/proof`: deterministic case keys and grouping, frozen predicate families and version comparators, reconciler verification gates, signed `vulnfrog.proof.v1` closure proofs (`ECDSA-P256-SHA256-DER`), offline envelope verification, governance checkpoints, and governance receipts.
+- `internal/collectors`: env stripping, caps, FIM/shadow handling, log bounds, default process-argument stripping, and the shared secret scrubber (`redact.go`).
+- `internal/metrics`: loopback address validation, Prometheus exposition format, bounded label cardinality, route/method handling, and concurrent registry updates.
+- `cmd/agent`: atomic upgrade, token persistence, CollectLogs timeout, client TLS floors, and `--tls-min-version` / `VULNFROG_AGENT_TLS_MIN_VERSION` precedence.
+- `cmd/vulnfrog`: password prompt, version drift, report escaping, the concurrent `vulnfrog mcp` stdio bridge (parallel streams + tool calls, cancellation), `cases verify-proof` offline verification, bundle keyring/`--bundle-max-age` verification, metrics listener startup/shutdown, and client TLS floor precedence.
+- `internal/compliance`: POA&M CSV formula neutralization and `include_verified=true` closure projection.
+- `internal/mcp`: 38-tool permission matrix, case resources and proof envelopes, case-scoped wakeup token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
+- `internal/logstore`: path traversal, S3 key construction, ClickHouse parameterization, and TLS minimum floors on ClickHouse/S3/custom HTTP clients.
+- `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations.
 
 ---
 
@@ -511,7 +687,7 @@ reconciliation.
 `POST /api/v1/advisories/refresh` requires `compliance:policy`. Mutating
 `default_alert_severity` requires `compliance:policy`. On-demand advisory refresh
 appends an `advisories.refresh` audit event (actor, transport, outcome, and
-`hosts`, `packages`, `new`, `kev_promotions`, `epss_spikes` counts — never tokens
+`hosts`, `packages`, `new`, `kev_promotions`, `epss_spikes` counts, never tokens
 or feed contents) to the external log store, and a failed refresh records a
 `failure` outcome. Invalid
 `default_alert_severity` values are rejected before any policy or channel write.
@@ -533,7 +709,7 @@ set are unchanged and are not claimed as remediated here.
 | **12** | FIPS 140-3 HMAC key lengths | **Resolved** | A centralized 16-byte (128-bit) minimum is enforced for session, webhook, and wakeup HMAC secrets, with delivery paths refusing legacy short secrets. | `internal/secret/secret.go` (`MinHMACSecretBytes`), `internal/auth/crypto_validate.go`, `internal/alerts/notifiers.go`, `internal/wakeups/wakeups.go`, `internal/config/declarative.go` |
 | **18** | Demo defaults / agent upgrade | **Resolved** | Demo binds loopback by default with ephemeral credentials; `upgrade --insecure` and non-loopback plaintext downloads require an explicit `--sha256`. | `cmd/vulnfrog/hub.go`, `internal/demo/demo.go`, `cmd/agent/upgrade.go` |
 
-### Finding 01 — Atomic admin bootstrap and closed-by-default HTTP setup
+### Finding 01: Atomic admin bootstrap and closed-by-default HTTP setup
 
 `sqlite.(*SQLiteStore).BootstrapInitialAdmin` now opens a single transaction,
 verifies the workspace exists and has no users, inserts the first administrator,
@@ -560,7 +736,7 @@ Regression coverage: `internal/store/sqlite.TestBootstrapInitialAdmin`,
 `internal/config.TestLoadHubConfigAllowHTTPBootstrap`, and
 `cmd/vulnfrog.TestServeFailsFastWithoutSessionSecret`.
 
-### Finding 02 — Field-level RBAC projections across REST and MCP
+### Finding 02: Field-level RBAC projections across REST and MCP
 
 `auth.HostDetailProjectionFor` derives a capability set from the authenticated
 principal, and the composite read paths apply it before querying or serializing
@@ -590,7 +766,7 @@ attack surface, and host drift do not query or leak hidden data),
 `TestGetHostDetailProjectsSnapshotAndGeneralFindings`,
 `TestGetHostDetailFullViewerReturnsAllCategories`.
 
-### Finding 03 — Process-argument redaction and outbound secret scrubbing
+### Finding 03: Process-argument redaction and outbound secret scrubbing
 
 Routine process inventory now defaults to executable-only visibility.
 `internal/collectors/processes.go` (`ParseProcessListWithOptions`) keeps PID,
@@ -623,12 +799,13 @@ Regression coverage: `internal/collectors.TestScrubSecretsPEMBlocks`,
 `internal/ebpf.TestEvaluateAndRedactEventScrubsSecretsAfterDetection`,
 `TestEventToLogEventScrubsSecretsDefensively`;
 `internal/alerts.TestDispatchFindingsScrubsOutboundSecrets`;
-`internal/wakeups.TestDispatchScrubsOutboundSecretsPreservingMCPToken`;
+`internal/wakeups.TestDispatchScrubsSecretsAndUntrustedFindingContent`,
+`TestDispatchAgentWebhookWithMCPTokenHeaderOnly`;
 `internal/api.TestRuntimeIngestRedactsSecretsAfterDetection`;
 `internal/config.TestAgentRetainProcessArgsDefaultsFalse` and the YAML/env
 retain-args tests; `cmd/agent.TestRunFlagRetainProcessArgs`.
 
-### Finding 08 — Deterministic, fail-closed OIDC role reconciliation
+### Finding 08: Deterministic, fail-closed OIDC role reconciliation
 
 Mapped OIDC role names are canonicalized before any database lookup:
 `operator` and `member` resolve to the built-in `member` role, `admin` to
@@ -652,7 +829,7 @@ Regression coverage: `internal/auth.TestOIDCRoleHelpers`,
 `TestLoginOrProvisionOIDCOwnerNotDowngraded`;
 `internal/store/sqlite.TestReconcileOIDCUser`.
 
-### Finding 12 — Strict FIPS 140-3 HMAC secret minimum length
+### Finding 12: Strict FIPS 140-3 HMAC secret minimum length
 
 Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`, a strict assessment/CI testing
 mode per Go's `crypto/fips140` documentation) panics when an HMAC key is shorter
@@ -675,7 +852,7 @@ Regression coverage: `internal/secret.TestValidateHMACSecret`;
 `TestDispatchRejectsLegacyShortHMACSecret`;
 `internal/config.TestReconcileDeclarativeRejectsShortHMACSecrets`.
 
-### Finding 18 — Hardened demo defaults and agent upgrade digest guard
+### Finding 18: Hardened demo defaults and agent upgrade digest guard
 
 `vulnfrog serve --demo` now binds `127.0.0.1:8080` (loopback-only) by default
 when neither `--listen` nor `VULNFROG_LISTEN_ADDR` is explicitly set, and emits a
@@ -717,7 +894,7 @@ or audit content, so the SQLite boundary and the CI table-name gate are unchange
 | **11** | OSV batch length validation | **Resolved** | `/v1/querybatch` must return exactly one result per query; a short or long response fails the batch, sets `OSVFailed`, and does not cache the failed batch, so packages are retried on the next analysis. | `internal/analyzer/osv.go` (`OSVClient.batch`, `queryBatch`), `internal/analyzer/analyzer.go` (`Analyze` sets `OSVFailed`) |
 | **17** | Async ingest queue backpressure | **Resolved** | Snapshot acceptance is bounded by a global pending-job limit with one job per host and answers `503 Service Unavailable` with `Retry-After` instead of growing the queue without limit; `analysis_pending` exposes outstanding work. | `internal/api/ingest.go` (`handleIngestSnapshot`, `ErrQueueFull` path), `internal/store/sqlite/analysis_jobs.go` (`AcceptSnapshotAtomic`, `CountPendingAnalysisJobs`), `GET /api/v1/overview` |
 
-### Finding 04 — Authoritative-only finding and drift resolution
+### Finding 04: Authoritative-only finding and drift resolution
 
 `models.SnapshotFacts.CollectorReportFor` normalizes the five collector statuses
 (`complete`, `partial`, `unavailable`, `unsupported`, `skipped`) and treats a
@@ -736,7 +913,7 @@ An `unavailable` firewall with no rules also no longer produces a false
 Regression coverage: `internal/analyzer.TestCarryForwardUnverifiedFindingsCollectorCompleteness`,
 `TestComputeDriftSkipsNonAuthoritativeCollectors`, `internal/api.TestFullSnapshotCarriesForwardOnFailedCollectors`.
 
-### Finding 05 — Readiness that cannot be inflated by missing evidence
+### Finding 05: Readiness that cannot be inflated by missing evidence
 
 `compliance.BuildSummary` assigns every tracked control one of four outcomes:
 `pass`, `fail`, `unknown`, or `not_applicable`. With `observed_hosts == 0` every
@@ -751,7 +928,7 @@ Regression coverage: `internal/compliance.TestBuildSummaryEmpty`,
 `TestBuildSummaryUnscannedFleet`, `TestBuildSummaryPartialCollectorCoverage`,
 `TestRenderOSCALEmptyOmitsEmptyArrays`; `cmd/vulnfrog.TestComplianceInsufficientEvidenceSurfacing`.
 
-### Finding 06 — Revision checks, restart recovery, and coalescing
+### Finding 06: Revision checks, restart recovery, and coalescing
 
 `AcceptSnapshotAtomic` writes the snapshot, inventory, drift, and FIM transition
 findings, increments `hosts.revision`, and upserts one job per host in a single
@@ -770,7 +947,7 @@ Regression coverage: `internal/store/sqlite.TestMigrationV12HostRevisionAndAnaly
 `TestAnalysisJobLeaseBackoffAndRecovery`, `TestLeaseAnalysisJobExpiredLeaseReclamation`,
 `TestCompleteAnalysisJobIgnoresSupersededSnapshot`; `internal/api.TestAsyncSnapshotStaleAnalysisDoesNotOverwriteNewer`.
 
-### Findings 07, 11, and 17 — Fail-closed inputs and bounded background work
+### Findings 07, 11, and 17: Fail-closed inputs and bounded background work
 
 Policy loading is fail-closed: `loadWorkspacePolicy` and `loadComplianceContext`
 return the default policy only for `store.ErrNotFound` and otherwise return the
@@ -810,9 +987,9 @@ credentials/tokens, and audit retry payloads store scrubbed compact intents.
 | **10** | S3 durability and retention | **Implemented** | Content-addressed files and durable `.s3-outbox/` manifests protect unreplicated partitions and quarantine corrupt manifests. Bucket expiry remains an operator responsibility. | `internal/logstore/s3.go` (`appendDeterministicLocalFiles`, `reconcileDueUploads`, `FlushPendingUploads`, `Prune`), `docs/OPERATIONS.md` |
 | **13** | OAuth refresh atomicity & CLI persistence | **Implemented** | Single-transaction `RotateOAuthRefreshToken` rolls back revocation on insert failure while preserving family reuse revocation; CLI/MCP propagate `errTokenPersist` and guard dirty in-memory tokens. | `internal/store/sqlite/oauth.go` (`RotateOAuthRefreshToken`), `internal/api/oauth.go` (`oauthTokenRefresh`), `cmd/vulnfrog/client.go` (`persistTokens`), `cmd/vulnfrog/config.go` (`withConfigLock`) |
 | **14, 15** | Agent liveness & telemetry batching | **Implemented** | Independent execution lanes decouple heartbeats from slow snapshots, separate host vs agent uptime, and enforce 512 KiB / 500-event batching with 413 bisect and explicit drop counters. | `cmd/agent/main.go` (`runDaemonWithClient`, `partitionTelemetryBatches`, `shipTelemetry`), `cmd/agent/client.go`, `internal/ebpf/sensor.go` (`RecordDeliveryDropped`) |
-| **16** | Delivery outbox & audit durability | **Implemented** | Leased delivery retries in SQLite `delivery_outbox` handle alert, wakeup (preserving `Idempotency-Key`), and scrubbed audit-intent retries with dead-letter visibility in health and `doctor`. | `internal/store/sqlite/outbox.go`, `internal/api/server.go`, `internal/api/audit.go` (`auditOutboxPayload`), `internal/alerts/router.go`, `internal/wakeups/wakeups.go` |
+| **16** | Delivery outbox & audit durability | **Implemented** | Leased delivery retries in SQLite `delivery_outbox` handle alert, wakeup (preserving `Idempotency-Key`), and scrubbed audit-intent retries with dead-letter visibility in health and `doctor`. | `internal/store/sqlite/outbox.go`, `internal/api/server.go`, `internal/audit/service.go` (`outboxPayload`), `internal/api/audit.go` (`appendAudit`), `internal/alerts/router.go`, `internal/wakeups/wakeups.go` |
 
-### Finding 09 — Incomplete evidence and pagination
+### Finding 09: Incomplete evidence and pagination
 
 `ParquetStore.Query` marks skipped unreadable files as `partial` and reports scan
 limits separately from page size. `returned_count`, `matched_count` and
@@ -834,7 +1011,7 @@ Regression coverage: `internal/logstore.TestParquetStoreSkipsCorruptPartitionFil
 `internal/mcp.TestMCPLogSearchCompletenessMetadataAndInvalidCursor`;
 `scripts/smoke-cli.sh` checks the CLI page boundary, warning, and MCP response.
 
-### Finding 10 — Recoverable S3 writes and explicit archive boundaries
+### Finding 10: Recoverable S3 writes and explicit archive boundaries
 
 `appendDeterministicLocalFiles` sorts rows and derives the partition filename
 from batch content. Retrying identical input reuses the filename and object key;
@@ -858,7 +1035,7 @@ Regression coverage: `internal/logstore.TestS3ParquetStoreUploadsSignedPartition
 `TestS3ParquetStoreMissingFileAndCorruptManifestHandling`,
 `TestS3ParquetStoreBackgroundReconcilerAndClose`.
 
-### Finding 13 — Atomic OAuth refresh rotation and CLI persistence
+### Finding 13: Atomic OAuth refresh rotation and CLI persistence
 
 `RotateOAuthRefreshToken` in `internal/store/sqlite/oauth.go` revokes the old
 refresh token conditionally (`revoked_at IS NULL AND refresh_expires_at > ?`) and
@@ -879,7 +1056,7 @@ Regression coverage: `internal/store/sqlite.TestRotateOAuthRefreshTokenAtomicAnd
 `TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable`;
 `cmd/vulnfrog.TestTokenRefreshPersistFailurePropagatesAndPreservesDirtyMemory`.
 
-### Findings 14, 15, and 16 — Agent liveness, telemetry limits, and delivery outbox
+### Findings 14, 15, and 16: Agent liveness, telemetry limits, and delivery outbox
 
 **Liveness (Finding 14).** `runDaemonWithClient` in `cmd/agent/main.go` schedules
 heartbeats (with bounded retry), snapshots, enabled log collection, and active
@@ -902,7 +1079,7 @@ only unsent batches on transient errors. `telemetryDroppedLogs` counts log losse
 (`WakeupOutboxPayload`, preserving stable `EventID` as `Idempotency-Key` across
 retries) keep destination credentials and ephemeral MCP tokens out of SQLite.
 `appendAudit` in `internal/api/audit.go` and `recordAudit` in
-`internal/mcp/server.go` enqueue scrubbed compact `auditOutboxPayload` intents
+`internal/mcp/server.go` enqueue scrubbed compact `audit.outboxPayload` intents
 when the log store fails. `EnqueueDelivery` deduplicates inserts;
 `ClaimPendingDeliveries` leases due work to `ProcessDeliveryOutboxOnce` in
 `internal/api/server.go`; CAS-guarded `MarkDeliverySucceeded` and
@@ -941,14 +1118,21 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
 
+The v0.20.0 release keeps the same supply-chain gates and extends the artifact
+inventory with the `vulnfrog-agent` container image and OCI Helm chart described
+in this section.
+
 **Release inventory.** Each release publishes 10 pure-Go FIPS 140-3 binaries
 (`vulnfrog` and `vulnfrog-agent` for Linux and macOS `amd64`/`arm64`, plus Windows
 CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.deb`
 and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
 Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
-document, and the multi-arch GHCR image (`ghcr.io/lilfrogdev/vulnfrog`,
-`linux/amd64` and `linux/arm64`).
+document, the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
+`linux/amd64` and `linux/arm64`), the multi-arch `vulnfrog-agent` GHCR image
+(`ghcr.io/lilfrogdev/vulnfrog-agent`, `linux/amd64` and `linux/arm64`), and the
+OCI Helm chart (`oci://ghcr.io/lilfrogdev/charts/vulnfrog`) published by the
+`helm` release job for stable tags.
 
 **Deterministic reproducible Go builds.** The pure-Go FIPS 140-3 binaries reproduce
 byte-for-byte across clean build directories under identical `SOURCE_DATE_EPOCH`,
@@ -976,6 +1160,11 @@ generator behavior.
 **Checksums, signature, and provenance.** `SHA256SUMS` is generated before Cosign
 signing and covers every binary, `.deb`/`.rpm` package, CycloneDX 1.6 SBOM, and the
 OpenVEX document when emitted; `SHA256SUMS.sigstore.json` is the keyless Cosign
-Sigstore bundle. Release artifacts and GHCR images carry **SLSA v1.0 Build L2**
-provenance attestations (`actions/attest-build-provenance`). SLSA v1.0 Build L3
-requires an isolated, trusted reusable builder workflow and is not claimed.
+Sigstore bundle. Release artifacts and the GHCR server and agent images carry
+**SLSA v1.0 Build L2** provenance attestations (`actions/attest-build-provenance`);
+the `vulnfrog-agent` image also carries per-platform CycloneDX SBOM attestations
+(`actions/attest`). The server image, agent image, and OCI Helm chart are
+keyless-Cosign-signed and verified, and the `helm` job verifies chart metadata
+against the release tag before pushing to `oci://ghcr.io/lilfrogdev/charts/vulnfrog`.
+SLSA v1.0 Build L3 requires an isolated, trusted reusable builder workflow and is
+not claimed.

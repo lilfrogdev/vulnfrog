@@ -25,8 +25,8 @@ audited.
 | Rotating refresh token | MCP clients, CLI | 30 days, rotated on every refresh |
 | Device authorization (RFC 8628) | `vulnfrog login <server-url>`, headless MCP clients | Short-lived user code |
 | API key (`vfk_` prefix) | CI, scripts, clients without OAuth | Until revoked |
-| Agent host token (`vfa_` prefix) | `vulnfrog-agent` | Until the host is removed |
-| Session cookie | Zero-JS consent, device-approval, and invite pages | Browser session |
+| Agent host token (`vfa_` prefix) | `vulnfrog-agent` | Until rotated or revoked; `vulnfrog hosts rotate-token` and `vulnfrog hosts revoke-token` replace or revoke tokens without re-enrolling (overlap grace 60s to 3600s) |
+| Session cookie | Zero-JS consent, device-approval, and invite pages | 7 days |
 | OIDC SSO | Okta, Entra ID, Google, Keycloak, Authentik | Provider session + Vulnfrog token |
 
 Discovery and health:
@@ -93,7 +93,7 @@ registration, and runs an authorization-code flow with PKCE `S256`.
 - Access tokens last 1 hour. Refresh tokens last 30 days and rotate on every
   refresh, revoking the previous token.
 - Consent pages are pure-Go, zero-JS HTML.
-- OAuth client configs need only the URL — no key and no headers.
+- OAuth client configs need only the URL: no key and no headers.
 - Host agent tokens are not valid for MCP; use a user key or OAuth token.
 - Revoked OAuth artifacts are pruned automatically; the server keeps a short
   revocation window so replay is rejected before cleanup.
@@ -113,11 +113,12 @@ the requested **Read & Inventory**, **Operations & Triage**, and **Admin &
 Destructive** checkboxes for fine-grained downscoping. Presets are intersected
 with both the requested scopes and the user's workspace RBAC, and the server
 fails closed when the intersection is empty. Fleet Operator never grants
-`hosts:delete`, `keys:manage`, `workspace:manage`, role/member administration,
-or host moves. When you need API-key or admin access from the CLI/MCP, select
-**Authorize selected** during `vulnfrog login` or OAuth consent and check the
-needed admin permissions in the picker, or run `vulnfrog server key create` on the
-server host.
+`hosts:delete`, `hosts:rotate-token`, `keys:manage`, `workspace:manage`,
+role/member administration, or host moves. `hosts:rotate-token` is grouped under
+**Admin & Destructive** as **Rotate & revoke host agent tokens**. When you need
+API-key or admin access from the CLI/MCP, select **Authorize selected** during
+`vulnfrog login` or OAuth consent and check the needed admin permissions in the
+picker, or run `vulnfrog server key create` on the server host.
 
 For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
 to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1
@@ -131,6 +132,26 @@ The CLI uses the same authorization server. `vulnfrog login <server-url>` opens 
 device flow, and the resulting token is saved to `~/.config/vulnfrog/config.yaml`
 with `0600` permissions. `vulnfrog logout` revokes tokens and clears saved
 credentials.
+
+### HKDF-SHA256 Stage 1 purpose-separated dual readers
+
+v0.20.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
+the configured session secret with HKDF-SHA256 for distinct purposes:
+
+| Purpose | HKDF info |
+| --- | --- |
+| Session HMAC | `vulnfrog/v2/session-hmac-sha256` |
+| OAuth CSRF HMAC | `vulnfrog/v2/oauth-csrf-hmac-sha256` |
+| OIDC transaction AES-256-GCM | `vulnfrog/v2/oidc-tx-aes256-gcm` |
+| MCP event-cursor AES-256-GCM | `vulnfrog/v2/mcp-event-cursor-aes256-gcm` |
+
+The dual readers accept both the legacy v1 format and the purpose-separated v2
+format, so existing session cookies, OAuth CSRF tokens, OIDC transaction state,
+and MCP event cursors stay readable after upgrade. Writers remain on v1
+throughout v0.20.0 and are unchanged until v0.21.0 (the v2 writer path is
+test-gated), so rolling upgrades and rollbacks across v0.20.0 do not invalidate
+live sessions or tokens. The auth layer fails closed when key initialization is
+incomplete.
 
 ## Device flow (RFC 8628)
 
@@ -156,7 +177,9 @@ For CI and headless clients, skip OAuth entirely:
 vulnfrog login --key "$VULNFROG_API_KEY"
 ```
 
-An explicit `--key`, `--url`, or `VULNFROG_API_KEY` overrides saved OAuth tokens.
+An explicit `--key` or `VULNFROG_API_KEY` overrides saved OAuth tokens; an explicit
+`--url` preserves saved OAuth credentials when the origin is unchanged and only
+bypasses them when targeting a different origin.
 
 ## API keys
 
@@ -178,12 +201,45 @@ Keys are stored hashed, bound to one workspace, and rejected outside that worksp
 The same key model applies to REST and MCP. Remove or rotate a key when a pipeline
 is retired; there is no shared tenant-wide key.
 
+### Host agent token rotation
+
+v0.20.0 adds bounded overlapping dual-token rotation for host agent credentials
+(`vfa_` prefix) in migration 20, so a host can replace its token without deleting
+the host record or losing identity and history. The CLI commands are
+`vulnfrog hosts token-status <host-id>`, `vulnfrog hosts rotate-token <host-id>`,
+and `vulnfrog hosts revoke-token <host-id>`; the matching REST endpoints are
+`GET /api/v1/hosts/{id}/token-status`, `POST /api/v1/hosts/{id}/rotate-token`,
+and `POST /api/v1/hosts/{id}/revoke-token`. All require `hosts:rotate-token`,
+require HTTPS (or direct loopback plaintext without proxy headers), and send
+`Cache-Control: no-store`.
+
+| Mode | Behavior |
+| --- | --- |
+| `overlap` (default) | Keeps the previous token valid for a grace window of `60s` to `3600s` (default `15m`; CLI `--grace`). A second overlap rotation is rejected while an overlap is active. |
+| `immediate` | Replaces the primary token and clears the previous token slot immediately (CLI `--immediate`). |
+| `replace_pending` | Replaces an active pending rotation with a new primary token without extending the original grace deadline (CLI `--replace-pending`). |
+
+Revocation targets `previous` (clear the previous token slot) or `all` (clear
+both token slots and increment the generation; the CLI requires `--all --yes`
+for `all`). Every rotation and revocation uses optimistic concurrency:
+REST requires `expected_generation`, the CLI accepts `--if-generation` (and
+otherwise reads `token-status` first), and a stale generation returns
+`409 Conflict`. `token-status` reports `generation`, `active`, `overlap_active`,
+and `previous_valid_until`; the raw new agent token is returned only once by
+`rotate-token`, and the CLI requires `--token-out FILE` or `--stdout` rather than
+printing it implicitly.
+
+The previous token is automatically retired as soon as the agent authenticates
+with the new primary token on a committed heartbeat or snapshot, which records
+`host.token.confirm`. The other governance audit events are `host.token.rotate`,
+`host.token.revoke_previous`, and `host.token.revoke_all`.
+
 ## OIDC single sign-on
 
 Vulnfrog Server ships native OpenID Connect single sign-on for the terminal CLI and
-MCP OAuth. It is **pure Go and stdlib-only** — `crypto/rsa`, `crypto/ecdsa`,
+MCP OAuth. It is **pure Go and stdlib-only** (`crypto/rsa`, `crypto/ecdsa`,
 `crypto/ed25519`, `crypto/sha256`/`sha512`, `crypto/aes` + `crypto/cipher`, and the
-shared `internal/netutil` egress policy — with **zero new `go.mod` dependencies**,
+shared `internal/netutil` egress policy) with **zero new `go.mod` dependencies**,
 and it is compatible with the CMVP-validated Go Cryptographic Module v1.0.0
 (`GOFIPS140=v1.0.0`, default `GODEBUG=fips140=on`). Under the strict
 `GODEBUG=fips140=only` mode, a conservative Vulnfrog project policy restricts OIDC
@@ -328,10 +384,12 @@ Four built-in system roles cover the common cases:
 | `member` | Day-to-day triage, suppression, and read access |
 | `viewer` | Read-only posture, findings, compliance, logs, and crypto |
 
-Custom roles compose 19 granular permissions. Examples: `hosts:read`,
-`findings:read`, `findings:suppress`, `hosts:enroll`, `compliance:read`,
-`compliance:export`, `compliance:policy`, `logs:read`, `fim:read`, `runtime:read`,
-`alerts:read`, `alerts:write`, and `members:read`.
+Custom roles compose 22 granular permissions: `hosts:read`, `hosts:enroll`,
+`hosts:delete`, `hosts:move`, `hosts:rotate-token`, `findings:read`,
+`findings:suppress`, `compliance:read`, `compliance:export`, `compliance:policy`,
+`logs:read`, `fim:read`, `runtime:read`, `alerts:read`, `alerts:write`,
+`members:read`, `members:manage`, `roles:manage`, `keys:manage`,
+`workspace:manage`, `cases:link_change`, and `scans:evaluate`.
 
 ```bash
 vulnfrog role list
@@ -349,6 +407,19 @@ gate compliance reads, exports, and policy, plus `logs:read`, `fim:read`,
 (alert/wakeup mutations and tests), and `members:read`. Legacy scopes expand to the
 same catalog (`read` → all read permissions, `write` → read plus write, `admin` → all
 permissions).
+
+### Host agent token rotation permission
+
+`hosts:rotate-token` gates the host agent token status, rotation, and revocation
+surfaces: `GET /api/v1/hosts/{id}/token-status`,
+`POST /api/v1/hosts/{id}/rotate-token`, `POST /api/v1/hosts/{id}/revoke-token`,
+and `vulnfrog hosts token-status|rotate-token|revoke-token`. It is granted to the
+built-in `owner` and `admin` roles, grouped under **Admin & Destructive** as
+**Rotate & revoke host agent tokens** on the OAuth consent page, and explicitly
+excluded from `member`, `viewer`, the legacy `write` API-key scope, and the
+`Fleet Operator` OAuth consent preset. A custom role or API key can grant it
+explicitly; a Fleet Operator client that needs it must use **Authorize selected**
+and hold the permission in workspace RBAC.
 
 ### Members, invites, and host moves
 
@@ -368,6 +439,22 @@ Move a host and its history between workspaces without re-enrolling:
 ```bash
 vulnfrog host move web-01 --to staging
 ```
+
+### Transactional privilege hierarchy
+
+Role edits, membership changes, and invites enforce actor-privilege hierarchy
+inside a single SQLite `BEGIN IMMEDIATE` transaction (`withImmediateTx`). The
+actor's live permissions are re-resolved from the database inside that
+transaction for sessions, OAuth tokens, and API-key scopes. The caller must hold
+`members:manage` or `roles:manage` and cover both the target's current
+permissions and the proposed permissions (`permCovers`). Invite creation and
+revocation check the invited role's permissions in the same transaction, and
+invite acceptance rechecks expiry, role validity, and last-owner protection
+atomically. Role permission expansion is rejected while unexpired pending
+invites use that role, and member demotion or removal checks the last-owner
+invariant in the same transaction. Concurrent demotions or promotions therefore
+cannot race a caller into granting more privilege than they hold or bypass
+last-owner protection.
 
 ### Workspace resolution and isolation
 
@@ -406,12 +493,18 @@ rather than response filtering after the fact.
 
 ## Governance audit log
 
-Every write through the REST API, MCP server, or declarative reconciliation appends
-a structured audit event to the external log store — there are **zero raw audit
-tables in SQLite**. Events carry `source: "audit"`, the action (`category`), actor,
-message, and structured `fields` (`actor_type`, `actor_id`, `transport`,
-`resource_type`, `resource_id`, `outcome`). The `transport` is `rest`, `mcp`,
-`oidc`, or `declarative`, so you can separate human, agent, SSO, and
+Write operations through the REST API, MCP server, OIDC SSO, and declarative
+reconciliation append structured audit events to the external log store: there
+are **zero raw audit tables in SQLite**. High-impact operations such as workspace
+deletion and host agent token rotation, confirmation, and revocation commit their
+governance chain digest and delivery outbox entry atomically in the same SQLite
+transaction as the state change; other writes (including member and role updates)
+commit first and then record the audit event, logging a warning if the audit
+write fails rather than rolling back the mutation. Events carry `source: "audit"`,
+the action (`category`), actor, message, and structured `fields` (`actor_type`,
+`actor_id`, `transport`, `resource_type`, `resource_id`, `outcome`). The
+`transport` is `rest`, `mcp`, `oidc`, `declarative`, or `agent` (for
+`host.token.confirm`), so you can separate human, agent, SSO, and
 configuration-driven changes.
 
 ```bash
@@ -422,8 +515,10 @@ vulnfrog audit --action auth.sso.denied
 ```
 
 Every SSO attempt appends a secret-free `auth.sso.login` or `auth.sso.denied` event:
-action, actor, transport, issuer/subject, mapped role, and outcome — never tokens,
-authorization codes, assertions, or client secrets. There are no SQLite auth tables.
+action, actor, transport, issuer/subject, mapped role, and outcome: never tokens,
+authorization codes, assertions, or client secrets. SQLite stores authentication,
+RBAC, session/OAuth/OIDC, and host-token metadata tables alongside posture
+metadata, but not raw audit log events or the audited secrets.
 
 Query the same trail over REST at `/api/v1/audit` or through the `query_audit_log`
 MCP tool. Audit events flow through the same Parquet, S3, or ClickHouse store as
@@ -432,7 +527,7 @@ identical. See [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention).
 
 Governance audit events are SHA-256 hash-chained per workspace in SQLite's
 `governance_chain` table, which stores only 32-byte hashes (`payload_hash`,
-`prev_hash`, `entry_hash`) and chain metadata — there are **no raw audit log
+`prev_hash`, `entry_hash`) and chain metadata: there are **no raw audit log
 tables in SQLite**. The `delivery_outbox` table transiently holds complete
 scrubbed audit delivery payloads until confirmed written to the external log
 store (at which point the payload is cleared immediately) or pruned. Verify
