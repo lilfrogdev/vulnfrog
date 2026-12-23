@@ -311,6 +311,10 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 			writeError(w, http.StatusNotFound, "host not found")
 			return
 		}
+		if errors.Is(err, store.ErrHostTokenOverlapActive) {
+			writeError(w, http.StatusConflict, "cannot move host while agent token overlap is active")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "unable to move host")
 		return
 	}

@@ -41,7 +41,95 @@ var (
 	ErrInvalidTransition   = errors.New("invalid case state transition")
 	ErrCaseDetached        = errors.New("case is detached or closed")
 	ErrProofImmutable      = errors.New("case proof is immutable")
+
+	ErrHostTokenStaleGeneration = errors.New("stale host token generation")
+	ErrHostTokenOverlapActive   = errors.New("host token overlap is active")
+	ErrHostTokenNoOverlap       = errors.New("host token overlap is not active")
+	ErrHostTokenInactive        = errors.New("host agent token is inactive")
+	ErrHostTokenUnauthorized    = errors.New("host agent token is unauthorized")
+	ErrBusy                     = errors.New("database is busy")
 )
+
+const (
+	HostTokenRotateModeOverlap        = "overlap"
+	HostTokenRotateModeImmediate      = "immediate"
+	HostTokenRotateModeReplacePending = "replace_pending"
+
+	HostTokenRevokeTargetPrevious = "previous"
+	HostTokenRevokeTargetAll      = "all"
+
+	DefaultHostTokenGrace = 15 * time.Minute
+	MinHostTokenGrace     = 60 * time.Second
+	MaxHostTokenGrace     = 3600 * time.Second
+)
+
+type AgentCredentialMatch struct {
+	HostID            string
+	WorkspaceID       string
+	Hostname          string
+	Generation        int64
+	Previous          bool
+	PreviousExpiresAt *time.Time
+}
+
+type HostTokenStatus struct {
+	HostID             string
+	WorkspaceID        string
+	Generation         int64
+	Active             bool
+	OverlapActive      bool
+	PreviousValidUntil *time.Time
+}
+
+type RotateHostTokenParams struct {
+	WorkspaceID        string
+	HostID             string
+	ExpectedGeneration int64
+	NewHash            string
+	Grace              time.Duration
+	Mode               string
+	Audit              GovernanceAuditAppendParams
+	BuildAudit         func(newGeneration int64, previousValidUntil *time.Time, now time.Time) (GovernanceAuditAppendParams, error)
+	NowFunc            func() time.Time
+}
+
+type RotateHostTokenResult struct {
+	HostID             string
+	WorkspaceID        string
+	Generation         int64
+	PreviousValidUntil *time.Time
+	AuditResult        *GovernanceAuditAppendResult
+}
+
+type RevokeHostTokenParams struct {
+	WorkspaceID        string
+	HostID             string
+	ExpectedGeneration int64
+	Target             string
+	Audit              GovernanceAuditAppendParams
+	BuildAudit         func(newGeneration int64, changed bool, now time.Time) (GovernanceAuditAppendParams, error)
+	NowFunc            func() time.Time
+}
+
+type RevokeHostTokenResult struct {
+	HostID      string
+	WorkspaceID string
+	Generation  int64
+	Changed     bool
+	AuditResult *GovernanceAuditAppendResult
+}
+
+type AgentTokenConfirmation struct {
+	PresentedHash string
+	NowFunc       func() time.Time
+	BuildAudit    func(workspaceID, hostID string, generation int64, now time.Time) (GovernanceAuditAppendParams, error)
+}
+
+type AgentTokenConfirmResult struct {
+	Confirmed   bool
+	Generation  int64
+	AuditResult *GovernanceAuditAppendResult
+}
 
 const (
 	MaxPendingPairingsPerWorkspace       = 256
@@ -384,14 +472,22 @@ type Store interface {
 	UpsertHost(ctx context.Context, host models.Host) error
 	GetHost(ctx context.Context, workspaceID, hostID string) (*models.Host, error)
 	GetHostByAgentTokenHash(ctx context.Context, tokenHash string) (*models.Host, error)
+	MatchHostByAgentTokenHash(ctx context.Context, tokenHash string, now time.Time) (*AgentCredentialMatch, error)
+	ValidateHostAgentToken(ctx context.Context, workspaceID, hostID, tokenHash string, now time.Time) (*AgentCredentialMatch, error)
+	GetHostTokenStatus(ctx context.Context, workspaceID, hostID string, now time.Time) (*HostTokenStatus, error)
+	RotateHostToken(ctx context.Context, params RotateHostTokenParams) (*RotateHostTokenResult, error)
+	RevokeHostToken(ctx context.Context, params RevokeHostTokenParams) (*RevokeHostTokenResult, error)
+	PruneExpiredHostPreviousTokens(ctx context.Context, now time.Time) (int64, error)
 	CountHosts(ctx context.Context, workspaceID string) (int, error)
 	GetWorkspacePostureSummary(ctx context.Context, workspaceID string) (models.PosturePoint, error)
 	ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error)
 	ListHostsPage(ctx context.Context, workspaceID, afterHostID string, limit int) ([]models.Host, error)
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
 	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error)
+	RecordHostHeartbeatWithTokenConfirm(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds *int64, confirm AgentTokenConfirmation) (*models.Host, *AgentTokenConfirmResult, error)
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
+	AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *AgentTokenConfirmResult, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)

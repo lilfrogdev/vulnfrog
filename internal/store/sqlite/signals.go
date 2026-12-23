@@ -184,7 +184,7 @@ func validSignalChange(change string) bool {
 	return false
 }
 
-func emitSignalTx(ctx context.Context, tx *sql.Tx, workspaceID, kind, hostID string, f models.Finding, change string, now time.Time) (int64, error) {
+func emitSignalTx(ctx context.Context, tx sqlTxConn, workspaceID, kind, hostID string, f models.Finding, change string, now time.Time) (int64, error) {
 	rank := models.SeverityRank(f.Severity)
 	if !validSignalCategory(f.Category) || rank < 1 || rank > 5 || !validSignalChange(change) {
 		return 0, nil
@@ -661,7 +661,7 @@ func (s *SQLiteStore) pruneSignalWorkspaceBatch(ctx context.Context, workspaceID
 	return int64(len(rowids)), nil
 }
 
-func advanceSignalFloorTx(ctx context.Context, tx *sql.Tx, workspaceID, kind string, seq int64) error {
+func advanceSignalFloorTx(ctx context.Context, tx sqlTxConn, workspaceID, kind string, seq int64) error {
 	_, err := tx.ExecContext(ctx,
 		`UPDATE mcp_signal_heads SET floor_seq = MAX(floor_seq, ?) WHERE workspace_id = ? AND kind = ?`,
 		seq, workspaceID, kind)

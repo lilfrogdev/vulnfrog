@@ -73,7 +73,7 @@ func (inv *preparedInventory) hash(hostname string) {
 	inv.runtimeHash = inventoryDigest(hostname, runtimeKeys(inv.containers), runtimeKeys(inv.services))
 }
 
-func replaceHostInventoryTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID, hostname string, inv preparedInventory, updatedAt time.Time) error {
+func replaceHostInventoryTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID, hostname string, inv preparedInventory, updatedAt time.Time) error {
 	var prev string
 	err := tx.QueryRowContext(ctx, `SELECT inventory_hash FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&prev)
 	if errors.Is(err, sql.ErrNoRows) {

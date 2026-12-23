@@ -439,7 +439,10 @@ Commands:
     invite        Create, list, or revoke invites
 
   Fleet
-    hosts         List hosts (repeatable --tag filters)
+    hosts         List hosts (repeatable --tag filters) or manage host agent tokens
+    hosts token-status <host-id>              Show host agent token rotation status
+    hosts rotate-token <host-id> --token-out <file> | --stdout
+    hosts revoke-token <host-id> --previous | --all --yes
     host <host>   Show host detail, findings, and attack surface
     host move <host> --to <workspace>
     host tag <host> k=v [k2=v2 ...]

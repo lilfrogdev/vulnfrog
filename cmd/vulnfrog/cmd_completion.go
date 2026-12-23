@@ -27,7 +27,7 @@ var completionCommands = []completionItem{
 	{"member", "List, set-role, or remove workspace members"},
 	{"invite", "Create, list, or revoke invites"},
 	{"status", "Show server health and fleet overview"},
-	{"hosts", "List hosts"},
+	{"hosts", "List hosts or manage host agent tokens"},
 	{"host", "Show host detail, findings, and attack surface"},
 	{"topology", "Show attack surface across the fleet"},
 	{"paths", "Show correlated attack paths"},
@@ -70,6 +70,11 @@ var completionSubcommands = map[string][]completionItem{
 		{"move", "Move a host to another workspace"},
 		{"tag", "Add a tag to a host"},
 		{"untag", "Remove a tag from a host"},
+	},
+	"hosts": {
+		{"token-status", "Show host agent token rotation status"},
+		{"rotate-token", "Rotate a host agent token"},
+		{"revoke-token", "Revoke a host previous or all agent tokens"},
 	},
 	"paths": {
 		{"explain", "Explain a host's risk graph"},

@@ -1130,6 +1130,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/drift", s.withPerm(models.PermHostsRead, s.handleHostDrift))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.withPerm(models.PermHostsDelete, s.handleDeleteHost))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/move", s.withPerm(models.PermHostsMove, s.handleMoveHost))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/token-status", withNoStore(s.withPerm(models.PermHostsRotateToken, s.handleHostTokenStatus)))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/rotate-token", withNoStore(s.withPerm(models.PermHostsRotateToken, s.handleRotateHostToken)))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/revoke-token", withNoStore(s.withPerm(models.PermHostsRotateToken, s.handleRevokeHostToken)))
 	mux.HandleFunc("GET /api/v1/attack-surface", s.withPerm(models.PermHostsRead, s.handleAttackSurface))
 	mux.HandleFunc("GET /api/v1/attack-paths", s.withPerm(models.PermFindingsRead, s.handleAttackPaths))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/risk-graph", s.withPerm(models.PermHostsRead, s.handleHostRiskGraph))
@@ -1545,6 +1548,11 @@ func (s *Server) withAgent(next userHandler) http.HandlerFunc {
 		if !ok || p.Kind != auth.PrincipalAgent {
 			p, err = s.auth.AuthenticateAgentRequest(r)
 		}
+		if errors.Is(err, store.ErrBusy) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+			return
+		}
 		if err != nil || p == nil || p.Kind != auth.PrincipalAgent {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1607,11 +1615,17 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) er
 
 func decodeOptionalBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if errors.Is(err, io.EOF) {
-		return nil
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
 	}
-	return err
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data")
+	}
+	return nil
 }
 
 func nonNil[T any](values []T) []T {

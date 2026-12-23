@@ -1578,17 +1578,23 @@ func runAuthArtifactPruner(ctx context.Context, st store.Store) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := time.Now().UTC()
-			if err := st.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
-				log.Printf("prune oauth artifacts: %v", err)
-			}
-			if err := st.PruneExpiredHostPairings(ctx, now.Add(-store.ExpiredPairingRetention)); err != nil {
-				log.Printf("prune host pairings: %v", err)
-			}
-			if err := st.PruneAuthSessions(ctx, now); err != nil {
-				log.Printf("prune auth sessions: %v", err)
-			}
+			pruneAuthArtifactsOnce(ctx, st, time.Now().UTC())
 		}
+	}
+}
+
+func pruneAuthArtifactsOnce(ctx context.Context, st store.Store, now time.Time) {
+	if err := st.PruneExpiredOAuthArtifacts(ctx, now); err != nil {
+		log.Printf("prune oauth artifacts: %v", err)
+	}
+	if err := st.PruneExpiredHostPairings(ctx, now.Add(-store.ExpiredPairingRetention)); err != nil {
+		log.Printf("prune host pairings: %v", err)
+	}
+	if err := st.PruneAuthSessions(ctx, now); err != nil {
+		log.Printf("prune auth sessions: %v", err)
+	}
+	if _, err := st.PruneExpiredHostPreviousTokens(ctx, now); err != nil {
+		log.Printf("prune expired host previous tokens: %v", err)
 	}
 }
 

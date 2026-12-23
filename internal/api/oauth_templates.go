@@ -160,6 +160,7 @@ var oauthPermissionGroupSpecs = []oauthPermissionGroupSpec{
 		Permissions: []oauthPermissionOption{
 			{Value: models.PermHostsDelete, Label: "Delete hosts"},
 			{Value: models.PermHostsMove, Label: "Move hosts between workspaces"},
+			{Value: models.PermHostsRotateToken, Label: "Rotate & revoke host agent tokens"},
 			{Value: models.PermKeysManage, Label: "Create & revoke API keys"},
 			{Value: models.PermMembersManage, Label: "Invite & manage workspace members"},
 			{Value: models.PermRolesManage, Label: "Create & edit RBAC roles"},

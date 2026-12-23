@@ -1436,6 +1436,7 @@ func oauthDestructivePermissions() []string {
 	return []string{
 		models.PermHostsDelete,
 		models.PermHostsMove,
+		models.PermHostsRotateToken,
 		models.PermKeysManage,
 		models.PermMembersManage,
 		models.PermRolesManage,

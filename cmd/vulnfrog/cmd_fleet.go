@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -676,6 +678,19 @@ func joinPorts(ports []int) string {
 }
 
 func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
+	if idx, sub := hostsSubcommandIndex(args); idx >= 0 {
+		rest := make([]string, 0, len(args)-1)
+		rest = append(rest, args[:idx]...)
+		rest = append(rest, args[idx+1:]...)
+		switch sub {
+		case "token-status":
+			return a.cmdHostsTokenStatus(rest, g)
+		case "rotate-token":
+			return a.cmdHostsRotateToken(rest, g)
+		case "revoke-token":
+			return a.cmdHostsRevokeToken(rest, g)
+		}
+	}
 	p := a.newParser("hosts", &g)
 	filter := p.fs.String("filter", "all", "host filter: all|public|internal|at_risk|offline|drift (at_risk: crit/high, attack path, or posture <70)")
 	var tagFilters cliTagFlags
@@ -858,6 +873,366 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	}
 	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "TAGS", "CRIT/HIGH"}, rows)
 	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), *filter)
+	return 0
+}
+
+func hostsSubcommandIndex(args []string) (int, string) {
+	valueFlags := map[string]bool{
+		"url": true, "key": true, "workspace": true, "client-tls-min-version": true,
+		"filter": true, "tag": true, "grace": true, "token-out": true, "if-generation": true,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && isHostsSubcommand(args[i+1]) {
+				return i + 1, args[i+1]
+			}
+			return -1, ""
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			name, inline := flagTokenName(arg)
+			if !inline && valueFlags[name] {
+				i++
+			}
+			continue
+		}
+		if isHostsSubcommand(arg) {
+			return i, arg
+		}
+		return -1, ""
+	}
+	return -1, ""
+}
+
+func isHostsSubcommand(arg string) bool {
+	switch arg {
+	case "token-status", "rotate-token", "revoke-token":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *cliApp) cmdHostsTokenStatus(args []string, g globalFlags) int {
+	p := a.newParser("hosts token-status", &g)
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) != 1 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog hosts token-status <host-id>")
+		return 2
+	}
+	hostID := strings.TrimSpace(pos[0])
+	if hostID == "" {
+		return a.usagef("host-id must not be empty")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	status, err := c.GetHostTokenStatus(ctx, hostID)
+	if err != nil {
+		return a.errf("cannot get host token status: %v", err)
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, status); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Host ID:              %s\n", status.HostID)
+	fmt.Fprintf(a.stdout, "Workspace:            %s\n", status.WorkspaceID)
+	fmt.Fprintf(a.stdout, "Generation:           %d\n", status.Generation)
+	fmt.Fprintf(a.stdout, "Active:               %t\n", status.Active)
+	fmt.Fprintf(a.stdout, "Overlap active:       %t\n", status.OverlapActive)
+	if status.PreviousValidUntil != "" {
+		fmt.Fprintf(a.stdout, "Previous valid until: %s\n", status.PreviousValidUntil)
+	}
+	return 0
+}
+
+func (a *cliApp) cmdHostsRotateToken(args []string, g globalFlags) int {
+	p := a.newParser("hosts rotate-token", &g)
+	grace := p.fs.String("grace", "15m", "overlap grace window (60s to 3600s)")
+	tokenOut := p.fs.String("token-out", "", "write the new agent token to a file (mode 0600)")
+	toStdout := p.fs.Bool("stdout", false, "print the new agent token to stdout")
+	immediate := p.fs.Bool("immediate", false, "rotate with no overlap window")
+	replacePending := p.fs.Bool("replace-pending", false, "replace a pending token rotation")
+	ifGeneration := p.fs.Int64("if-generation", -1, "require the current token generation to match")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) != 1 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog hosts rotate-token <host-id> [--grace 15m] [--token-out FILE | --stdout] [--immediate] [--replace-pending] [--if-generation N]")
+		return 2
+	}
+	hostID := strings.TrimSpace(pos[0])
+	if hostID == "" {
+		return a.usagef("host-id must not be empty")
+	}
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	tokenOutRaw := strings.TrimSpace(*tokenOut)
+	if tokenOutRaw != "" && *toStdout {
+		return a.usagef("--token-out and --stdout cannot be combined")
+	}
+	if tokenOutRaw == "" && !*toStdout {
+		return a.usagef("refusing to print agent token implicitly; pass --token-out FILE or --stdout")
+	}
+	if tokenOutRaw == "-" {
+		return a.usagef("use --stdout instead of --token-out -")
+	}
+	if *immediate && *replacePending {
+		return a.usagef("--immediate and --replace-pending cannot be combined")
+	}
+	mode := "overlap"
+	if *immediate {
+		mode = "immediate"
+	}
+	if *replacePending {
+		mode = "replace_pending"
+	}
+	var req RotateHostTokenRequest
+	req.Mode = mode
+	if mode != "overlap" {
+		if visited["grace"] {
+			return a.usagef("--grace cannot be used with --immediate or --replace-pending")
+		}
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(*grace))
+		if err != nil {
+			return a.usagef("invalid --grace %q: %v", *grace, err)
+		}
+		if d%time.Second != 0 || d < 60*time.Second || d > 3600*time.Second {
+			return a.usagef("--grace must be a whole number of seconds between 60s and 3600s")
+		}
+		graceSeconds := int64(d / time.Second)
+		req.GraceSeconds = &graceSeconds
+	}
+	ifGenerationSet := visited["if-generation"]
+	if ifGenerationSet && *ifGeneration < 0 {
+		return a.usagef("--if-generation must be >= 0")
+	}
+
+	tokenOutPath := ""
+	if tokenOutRaw != "" {
+		tokenOutPath = filepath.Clean(tokenOutRaw)
+		parent := filepath.Dir(tokenOutPath)
+		info, err := os.Stat(parent)
+		if err != nil {
+			return a.errf("--token-out parent directory %s is not accessible: %v", parent, err)
+		}
+		if !info.IsDir() {
+			return a.errf("--token-out parent %s is not a directory", parent)
+		}
+		if _, err := os.Lstat(tokenOutPath); err == nil {
+			return a.errf("refusing to overwrite existing --token-out path %s", tokenOutPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return a.errf("cannot check --token-out path %s: %v", tokenOutPath, err)
+		}
+	}
+
+	var tokenOutFile *os.File
+	if tokenOutPath != "" {
+		f, err := os.OpenFile(tokenOutPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return a.errf("cannot reserve --token-out %s: %v", tokenOutPath, err)
+		}
+		tokenOutFile = f
+	}
+	discardTokenOut := func() {
+		if tokenOutFile == nil {
+			return
+		}
+		_ = tokenOutFile.Close()
+		_ = os.Remove(tokenOutPath)
+		tokenOutFile = nil
+	}
+
+	c, _, err := a.client(g)
+	if err != nil {
+		discardTokenOut()
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	if ifGenerationSet {
+		req.ExpectedGeneration = *ifGeneration
+	} else {
+		status, err := c.GetHostTokenStatus(ctx, hostID)
+		if err != nil {
+			discardTokenOut()
+			return a.errf("cannot fetch host token status: %v", err)
+		}
+		req.ExpectedGeneration = status.Generation
+	}
+	resp, err := c.RotateHostToken(ctx, hostID, req)
+	if err != nil {
+		discardTokenOut()
+		return a.errf("rotate host token: %v", err)
+	}
+	if *toStdout {
+		restoreSIGPIPE := ignoreSIGPIPE()
+		defer restoreSIGPIPE()
+	}
+	if tokenOutPath != "" {
+		if err := writeReservedTokenFile(tokenOutFile, resp.AgentToken+"\n"); err != nil {
+			closeTokenFile(tokenOutFile)
+			_ = os.Remove(tokenOutPath)
+			tokenOutFile = nil
+			return a.errf("server already rotated the agent credential to generation %d but writing --token-out %s failed: %s; recover with: %s",
+				resp.Generation, tokenOutPath, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, tokenOutPath))
+		}
+		tokenOutFile = nil
+		respHostID := strings.TrimSpace(resp.HostID)
+		if respHostID == "" {
+			respHostID = hostID
+		}
+		if g.JSON {
+			out := struct {
+				HostID             string `json:"host_id"`
+				WorkspaceID        string `json:"workspace_id"`
+				Generation         int64  `json:"generation"`
+				PreviousValidUntil string `json:"previous_valid_until,omitempty"`
+				TokenOut           string `json:"token_out"`
+			}{
+				HostID:             respHostID,
+				WorkspaceID:        resp.WorkspaceID,
+				Generation:         resp.Generation,
+				PreviousValidUntil: resp.PreviousValidUntil,
+				TokenOut:           tokenOutPath,
+			}
+			if err := writeJSONOut(a.stdout, out); err != nil {
+				return a.errf("%v", err)
+			}
+			return 0
+		}
+		fmt.Fprintf(a.stdout, "Rotated agent token for host %s (workspace %s) to generation %d\n", respHostID, resp.WorkspaceID, resp.Generation)
+		if resp.PreviousValidUntil != "" {
+			fmt.Fprintf(a.stdout, "Previous token valid until: %s\n", resp.PreviousValidUntil)
+		}
+		fmt.Fprintf(a.stdout, "New agent token written to %s (not shown)\n", tokenOutPath)
+		return 0
+	}
+	if g.JSON {
+		if err := writeJSONOut(a.stdout, resp); err != nil {
+			return a.errf("server already rotated the agent credential to generation %d but writing the token response to stdout failed: %s; recover with: %s",
+				resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, ""))
+		}
+		return 0
+	}
+	if _, err := fmt.Fprintln(a.stdout, resp.AgentToken); err != nil {
+		return a.errf("server already rotated the agent credential to generation %d but writing the agent token to stdout failed: %s; recover with: %s",
+			resp.Generation, sanitizeTokenWriteError(err, resp.AgentToken), rotateTokenRecoveryHint(hostID, mode, resp.Generation, ""))
+	}
+	return 0
+}
+
+func writeReservedTokenFile(f *os.File, content string) error {
+	if _, err := f.WriteString(content); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func closeTokenFile(f *os.File) {
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+func sanitizeTokenWriteError(err error, secret string) string {
+	msg := err.Error()
+	if secret != "" {
+		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
+	}
+	return msg
+}
+
+func rotateTokenRecoveryHint(hostID, mode string, generation int64, tokenOutPath string) string {
+	flag := "--replace-pending"
+	if mode == "immediate" {
+		flag = "--immediate"
+	}
+	out := tokenOutPath
+	if out == "" {
+		out = "FILE"
+	}
+	return fmt.Sprintf("vulnfrog hosts rotate-token %s %s --if-generation %d --token-out %s", hostID, flag, generation, out)
+}
+
+func (a *cliApp) cmdHostsRevokeToken(args []string, g globalFlags) int {
+	p := a.newParser("hosts revoke-token", &g)
+	previous := p.fs.Bool("previous", false, "revoke the previous agent token")
+	all := p.fs.Bool("all", false, "revoke all agent tokens (requires --yes)")
+	yes := p.fs.Bool("yes", false, "confirm revoking all agent tokens")
+	ifGeneration := p.fs.Int64("if-generation", -1, "require the current token generation to match")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) != 1 {
+		fmt.Fprintln(a.stderr, "usage: vulnfrog hosts revoke-token <host-id> (--previous | --all --yes) [--if-generation N]")
+		return 2
+	}
+	hostID := strings.TrimSpace(pos[0])
+	if hostID == "" {
+		return a.usagef("host-id must not be empty")
+	}
+	if *previous == *all {
+		return a.usagef("pass exactly one of --previous or --all")
+	}
+	target := "previous"
+	if *all {
+		target = "all"
+	}
+	if *all && !*yes {
+		return a.usagef("revoking all credentials disconnects the host immediately; pass --yes to confirm")
+	}
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	ifGenerationSet := visited["if-generation"]
+	if ifGenerationSet && *ifGeneration < 0 {
+		return a.usagef("--if-generation must be >= 0")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	ctx := context.Background()
+	expected := int64(0)
+	if ifGenerationSet {
+		expected = *ifGeneration
+	} else {
+		status, err := c.GetHostTokenStatus(ctx, hostID)
+		if err != nil {
+			return a.errf("cannot fetch host token status: %v", err)
+		}
+		expected = status.Generation
+	}
+	resp, err := c.RevokeHostToken(ctx, hostID, RevokeHostTokenRequest{ExpectedGeneration: expected, Target: target})
+	if err != nil {
+		return a.errf("revoke host token: %v", err)
+	}
+	if g.JSON {
+		out := struct {
+			OK         bool   `json:"ok"`
+			Generation int64  `json:"generation"`
+			HostID     string `json:"host_id"`
+			Target     string `json:"target"`
+		}{OK: resp.OK, Generation: resp.Generation, HostID: hostID, Target: target}
+		if err := writeJSONOut(a.stdout, out); err != nil {
+			return a.errf("%v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(a.stdout, "Revoked %s agent token for host %s; current generation %d\n", target, hostID, resp.Generation)
 	return 0
 }
 

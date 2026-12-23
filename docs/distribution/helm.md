@@ -267,32 +267,70 @@ agent) to deliver tokens securely. Do not store tokens in ConfigMaps, Helm value
 container images, or Git. The agent ConfigMap intentionally contains no
 `enrollment_token` or `agent_token` fields.
 
-### Re-enrollment and credential replacement
+### Credential rotation and replacement
 
-The server does not provide an overlapping dual-token rotation API for a host.
-Credential replacement uses the same single-use enrollment token to persistent
-per-node agent token lifecycle, one node at a time:
+The server supports bounded overlapping dual-token rotation for a host, so a node's
+persistent `agent.token` can be replaced without deleting the host record or losing
+its identity or history. Rotate one node at a time:
 
-1. On the server, revoke or replace the host's existing credential (for example
-   delete the old host record/credential) and create a fresh single-use
-   enrollment token for that node.
-2. On the node, exchange the single-use enrollment token for a replacement
-   persistent per-node agent token with the agent enrollment command, writing
-   the result to a temporary file rather than directly over the mounted path.
-3. Set ownership `65532:65532` and mode `0400` on the temporary file inside
-   `/var/lib/vulnfrog`, then atomically rename it over the configured
-   `agent.credentials.nodeTokenPath` (`mv` within the same filesystem).
-4. Restart only that node's agent pod so it reads the replacement file:
+1. Optionally inspect the host's current credential status and generation:
+
+   ```bash
+   vulnfrog hosts token-status <host-id>
+   ```
+
+2. Issue a bounded overlapping replacement credential on the server (default 15m
+   grace, configurable from 60s to 3600s) and write it to a private `0600` file:
+
+   ```bash
+   vulnfrog hosts rotate-token <host-id> --grace 15m --token-out ./new-agent.token
+   ```
+
+3. Stage the replacement token onto the target node into a temporary file inside
+   `/var/lib/vulnfrog` with `umask 077`, ownership `65532:65532`, and mode `0400`,
+   then atomically rename it over `agent.credentials.nodeTokenPath` (`mv` within
+   the same filesystem).
+4. Recreate only that node's agent pod (include your Helm release label so only
+   the target release is affected):
 
    ```bash
    kubectl -n vulnfrog delete pod \
-     -l app.kubernetes.io/name=vulnfrog,app.kubernetes.io/component=agent \
+     -l app.kubernetes.io/name=vulnfrog,app.kubernetes.io/component=agent,app.kubernetes.io/instance=<release> \
      --field-selector spec.nodeName=<node-name>
    ```
 
-5. Confirm the host checks in with a fresh heartbeat under its current host
-   record. The previous credential is no longer valid; if the replacement fails,
-   repeat the enrollment flow with a new single-use enrollment token.
+   Because the chart mounts the token file as a read-only `hostPath` with
+   `type: File`, the pod must be recreated for the atomic replacement (new inode)
+   to take effect.
+
+5. Confirm both previous-credential retirement and active reporting with the new
+   credential:
+
+   ```bash
+   vulnfrog hosts token-status <host-id>
+   vulnfrog host <host-id>
+   vulnfrog audit --action host.token.confirm --actor <host-id> --limit 5 --json
+   ```
+
+   Verify `overlap_active` is `false` AND either a fresh committed heartbeat or
+   snapshot appears for the host or a `host.token.confirm` audit event is recorded
+   for the new generation. Checking `overlap_active: false` alone is not enough,
+   because it also becomes `false` if the grace window expires without cutover.
+
+Overlapping rotation guarantees server-side authentication continuity during
+rollout, while pod recreation still causes a brief collection pause on that node.
+
+If a rotate-token response is lost before saving the token and the overlap window
+is still active, recover without extending the original grace deadline:
+
+```bash
+vulnfrog hosts rotate-token <host-id> --replace-pending --token-out ./replacement.token
+```
+
+For suspected credential exposure, use immediate rotation (`--immediate`). For
+suspected host compromise, revoke all credentials with
+`vulnfrog hosts revoke-token <host-id> --all --yes` (which retains host evidence),
+remediate the node, and reprovision with a fresh single-use enrollment token.
 
 Periodically rotate credentials and audit for duplicate tokens across nodes; the
 chart cannot detect token reuse if an operator copies one file to multiple hosts.
@@ -302,8 +340,9 @@ chart cannot detect token reuse if an operator copies one file to multiple hosts
 When replacing a node (hardware failure, re-image, or scaling the node pool):
 
 1. Cordon and drain the old node if it is still reachable.
-2. Revoke the old node's token on the server and remove the old host token file when
-   the host is decommissioned.
+2. Revoke all of the old node's credentials with
+   `vulnfrog hosts revoke-token <host-id> --all --yes` and remove the old host
+   token file when the host is decommissioned.
 3. Provision a **new unique token** on the replacement node before uncordoning it or
    scheduling the agent DaemonSet there.
 4. Join the replacement node and verify the new `spec.nodeName` appears as a distinct
@@ -319,7 +358,8 @@ replacement.
 1. Cordon and drain the node.
 2. Remove `/var/lib/vulnfrog/agent.token` (or the configured node token path) from
    the host.
-3. Revoke the node's token on the server.
+3. Revoke all of the node's credentials with
+   `vulnfrog hosts revoke-token <host-id> --all --yes`.
 4. Delete the node object and the stale host record once the agent has stopped
    heartbeating.
 5. Confirm the host disappears from fleet views and that no old token remains valid.

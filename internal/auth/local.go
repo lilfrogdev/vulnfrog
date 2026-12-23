@@ -1326,17 +1326,27 @@ func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Princ
 }
 
 func (a *LocalAdminAuth) VerifyAgentToken(ctx context.Context, rawToken string) (*Principal, error) {
-	host, err := a.st.GetHostByAgentTokenHash(ctx, a.HashToken(rawToken))
+	hash := a.HashToken(rawToken)
+	match, err := a.st.MatchHostByAgentTokenHash(ctx, hash, a.now().UTC())
 	if err != nil {
+		if errors.Is(err, store.ErrBusy) {
+			return nil, err
+		}
+		return nil, ErrInvalidToken
+	}
+	if match == nil {
 		return nil, ErrInvalidToken
 	}
 	p := &Principal{
-		Kind:        PrincipalAgent,
-		ID:          host.ID,
-		WorkspaceID: host.WorkspaceID,
-		HostID:      host.ID,
-		Name:        host.Hostname,
-		Scopes:      []string{agentScope},
+		Kind:                 PrincipalAgent,
+		ID:                   match.HostID,
+		WorkspaceID:          match.WorkspaceID,
+		HostID:               match.HostID,
+		Name:                 match.Hostname,
+		Scopes:               []string{agentScope},
+		AgentTokenHash:       hash,
+		AgentTokenGeneration: match.Generation,
+		AgentTokenPrevious:   match.Previous,
 	}
 	p.IndexPermissions()
 	return p, nil

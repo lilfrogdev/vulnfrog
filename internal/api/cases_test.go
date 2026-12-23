@@ -1325,6 +1325,13 @@ func (s *failingEvidenceSnapshotStore) AcceptSnapshotWithEvidenceAtomic(ctx cont
 	return s.SQLiteStore.AcceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending)
 }
 
+func (s *failingEvidenceSnapshotStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+	if s.failEvidence.Load() {
+		return nil, nil, nil, fmt.Errorf("injected snapshot evidence failure")
+	}
+	return s.SQLiteStore.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm)
+}
+
 type missingEvidenceMetaStore struct {
 	*sqlite.SQLiteStore
 }
