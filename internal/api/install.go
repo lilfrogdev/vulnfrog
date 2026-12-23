@@ -10,10 +10,7 @@ import (
 const defaultAgentDownloadBase = "https://github.com/lilfrogdev/vulnfrog/releases/latest/download"
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
-	serverURL := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
-	if serverURL == "" {
-		serverURL = s.requestScheme(r) + "://" + r.Host
-	}
+	serverURL := s.effectiveBaseURL(r)
 
 	downloadBase := strings.TrimRight(strings.TrimSpace(s.agentDownloadURL), "/")
 	if downloadBase == "" {

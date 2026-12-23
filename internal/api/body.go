@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 var gzipReaders sync.Pool
@@ -62,12 +63,17 @@ func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompr
 	return json.Unmarshal(raw, dst)
 }
 
-// requestScheme only accepts http/https from X-Forwarded-Proto, blocking arbitrary scheme injection.
+// requestScheme only accepts http/https from X-Forwarded-Proto on trusted proxy peers.
 func (s *Server) requestScheme(r *http.Request) string {
-	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
-		scheme := strings.ToLower(proto)
-		if scheme == "http" || scheme == "https" {
-			return scheme
+	if r == nil {
+		return "http"
+	}
+	if netutil.IsTrustedProxy(r, s.trustedProxies) {
+		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
+			scheme := strings.ToLower(proto)
+			if scheme == "http" || scheme == "https" {
+				return scheme
+			}
 		}
 	}
 	if r.TLS != nil {
@@ -101,9 +107,9 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 	}
 	if s.alerts != nil && policy != nil {
 		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.baseURL)
+		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, s.configuredBaseURL())
 		cancel()
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, baseURL)
+	s.dispatchWakeupsAsync(workspaceID, *host, findings, s.configuredBaseURL())
 	s.wakeDeliveryOutboxWorkers()
 }

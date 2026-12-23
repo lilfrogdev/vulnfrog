@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -196,4 +197,28 @@ func WithPrincipal(ctx context.Context, p *Principal) context.Context {
 func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	p, ok := ctx.Value(principalCtxKey{}).(*Principal)
 	return p, ok && p != nil
+}
+
+// PrepareUserForInvite validates and hashes credentials outside DB write locks.
+func (a *LocalAdminAuth) PrepareUserForInvite(ctx context.Context, workspaceID, email, password, roleName string) (*models.User, error) {
+	email = normalizeEmail(email)
+	if !strings.Contains(email, "@") {
+		return nil, ErrInvalidEmail
+	}
+	if len(password) < 8 {
+		return nil, ErrWeakPassword
+	}
+	hash, err := hashPasswordWithSlot(ctx, password)
+	if err != nil {
+		return nil, err
+	}
+	return &models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  workspaceID,
+		Email:        email,
+		PasswordHash: hash,
+		Role:         roleName,
+		AuthProvider: "local",
+		CreatedAt:    a.now().UTC(),
+	}, nil
 }

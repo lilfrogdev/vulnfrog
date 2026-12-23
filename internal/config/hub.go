@@ -81,6 +81,7 @@ type TLSConfig struct {
 type HubConfig struct {
 	ListenAddr                    string `yaml:"listen_addr"`
 	BaseURL                       string `yaml:"base_url"`
+	PublicURL                     string `yaml:"public_url"`
 	DBPath                        string `yaml:"db_path"`
 	SessionSecret                 string `yaml:"session_secret"`
 	AdminEmail                    string `yaml:"admin_email"`
@@ -108,6 +109,7 @@ type HubConfig struct {
 type hubYAML struct {
 	ListenAddr              string            `yaml:"listen_addr"`
 	BaseURL                 string            `yaml:"base_url"`
+	PublicURL               string            `yaml:"public_url"`
 	DBPath                  string            `yaml:"db_path"`
 	SessionSecret           string            `yaml:"session_secret"`
 	AdminEmail              string            `yaml:"admin_email"`
@@ -292,6 +294,23 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	if err := ValidateTLSConfig(&cfg.TLS); err != nil {
 		return cfg, err
 	}
+	if cfg.PublicURL != "" {
+		normalized, err := ValidateBaseURL(cfg.PublicURL)
+		if err != nil {
+			return cfg, fmt.Errorf("server: invalid public_url: %w", err)
+		}
+		cfg.PublicURL = normalized
+	}
+	if cfg.BaseURL != "" {
+		normalized, err := ValidateBaseURL(cfg.BaseURL)
+		if err != nil {
+			return cfg, fmt.Errorf("server: invalid base_url: %w", err)
+		}
+		cfg.BaseURL = normalized
+	}
+	if _, err := netutil.ParseTrustedProxies(cfg.RateLimit.TrustedProxies); err != nil {
+		return cfg, fmt.Errorf("server: invalid rate_limit.trusted_proxies: %w", err)
+	}
 	if cfg.AdvisoryRefreshInterval < 0 {
 		return cfg, fmt.Errorf("server: advisory_refresh_interval must be >= 0, got %s", cfg.AdvisoryRefreshInterval)
 	}
@@ -302,6 +321,17 @@ func LoadHubConfig(path string) (HubConfig, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+func (c HubConfig) EffectiveBaseURL() string {
+	if u := strings.TrimSpace(c.PublicURL); u != "" {
+		return u
+	}
+	return strings.TrimSpace(c.BaseURL)
+}
+
+func ValidateBaseURL(raw string) (string, error) {
+	return netutil.ValidateBaseURL(raw)
 }
 
 // ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.
@@ -333,6 +363,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if src.BaseURL != "" {
 		dst.BaseURL = src.BaseURL
+	}
+	if src.PublicURL != "" {
+		dst.PublicURL = src.PublicURL
 	}
 	if src.DBPath != "" {
 		dst.DBPath = src.DBPath
@@ -575,6 +608,7 @@ func mergeLogStore(dst *HubConfig, src logStoreYAML) {
 func expandHubConfig(cfg *HubConfig) {
 	cfg.ListenAddr = ExpandEnvVars(cfg.ListenAddr)
 	cfg.BaseURL = ExpandEnvVars(cfg.BaseURL)
+	cfg.PublicURL = ExpandEnvVars(cfg.PublicURL)
 	cfg.DBPath = ExpandEnvVars(cfg.DBPath)
 	cfg.SessionSecret = ExpandEnvVars(cfg.SessionSecret)
 	cfg.AdminEmail = ExpandEnvVars(cfg.AdminEmail)
@@ -637,6 +671,9 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_BASE_URL"); v != "" {
 		cfg.BaseURL = v
+	}
+	if v := os.Getenv("VULNFROG_PUBLIC_URL"); v != "" {
+		cfg.PublicURL = v
 	}
 	if v := os.Getenv("VULNFROG_DB_PATH"); v != "" {
 		cfg.DBPath = v

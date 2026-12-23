@@ -1241,3 +1241,205 @@ func TestValidateTLSConfigValid(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBaseURL(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{"https://vulnfrog.example.com", "https://vulnfrog.example.com"},
+		{" http://localhost:8080/ ", "http://localhost:8080"},
+		{"https://vulnfrog.example.com/base/", "https://vulnfrog.example.com/base"},
+	}
+	for _, tc := range valid {
+		got, err := ValidateBaseURL(tc.raw)
+		if err != nil {
+			t.Errorf("ValidateBaseURL(%q) error = %v", tc.raw, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ValidateBaseURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"ftp://vulnfrog.example.com",
+		"https://",
+		"https:///path",
+		"http:example.com",
+		"https://user:pass@vulnfrog.example.com",
+		"https://vulnfrog.example.com?token=1",
+		"https://vulnfrog.example.com?",
+		"https://vulnfrog.example.com#frag",
+		"https://vulnfrog.example.com/#",
+		"https://vulnfrog.example.com/a b",
+		"https://vulnfrog.example.com/\tpath",
+		"https://vulnfrog.example.com/\x7f",
+	}
+	for _, raw := range invalid {
+		if got, err := ValidateBaseURL(raw); err == nil {
+			t.Errorf("ValidateBaseURL(%q) = %q, want error", raw, got)
+		}
+	}
+}
+
+func TestHubConfigEffectiveBaseURL(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  HubConfig
+		want string
+	}{
+		{"public preferred", HubConfig{BaseURL: "http://base.example.com", PublicURL: "https://public.example.com"}, "https://public.example.com"},
+		{"public trimmed", HubConfig{BaseURL: "http://base.example.com", PublicURL: "  https://public.example.com  "}, "https://public.example.com"},
+		{"base fallback", HubConfig{BaseURL: "  http://base.example.com  "}, "http://base.example.com"},
+		{"empty", HubConfig{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.EffectiveBaseURL(); got != tc.want {
+				t.Errorf("EffectiveBaseURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigPublicURL(t *testing.T) {
+	t.Setenv("VULNFROG_BASE_URL", "")
+	t.Setenv("VULNFROG_PUBLIC_URL", "")
+
+	t.Run("yaml public url", func(t *testing.T) {
+		body := `
+server:
+  base_url: "http://internal.local:8080/"
+  public_url: "https://vulnfrog.example.com/"
+`
+		cfg, err := LoadHubConfig(writeHubYAML(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.BaseURL != "http://internal.local:8080" {
+			t.Errorf("BaseURL = %q, want trimmed base url", cfg.BaseURL)
+		}
+		if cfg.PublicURL != "https://vulnfrog.example.com" {
+			t.Errorf("PublicURL = %q, want trimmed public url", cfg.PublicURL)
+		}
+		if got := cfg.EffectiveBaseURL(); got != "https://vulnfrog.example.com" {
+			t.Errorf("EffectiveBaseURL() = %q, want public url", got)
+		}
+	})
+
+	t.Run("env overrides yaml", func(t *testing.T) {
+		t.Setenv("VULNFROG_PUBLIC_URL", " https://env.example.com/ ")
+		body := "server:\n  public_url: \"https://yaml.example.com\"\n"
+		cfg, err := LoadHubConfig(writeHubYAML(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PublicURL != "https://env.example.com" {
+			t.Errorf("PublicURL = %q, want env override", cfg.PublicURL)
+		}
+		if got := cfg.EffectiveBaseURL(); got != "https://env.example.com" {
+			t.Errorf("EffectiveBaseURL() = %q, want env public url", got)
+		}
+	})
+
+	t.Run("falls back to base url", func(t *testing.T) {
+		body := "server:\n  base_url: \"https://base.example.com/\"\n"
+		cfg, err := LoadHubConfig(writeHubYAML(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PublicURL != "" {
+			t.Errorf("PublicURL = %q, want empty", cfg.PublicURL)
+		}
+		if got := cfg.EffectiveBaseURL(); got != "https://base.example.com" {
+			t.Errorf("EffectiveBaseURL() = %q, want base url", got)
+		}
+	})
+
+	invalidCases := map[string]struct {
+		body string
+		want string
+	}{
+		"public ftp":        {body: "server:\n  public_url: \"ftp://example.com\"\n", want: "public_url"},
+		"public query":      {body: "server:\n  public_url: \"https://example.com?token=1\"\n", want: "public_url"},
+		"public userinfo":   {body: "server:\n  public_url: \"https://user:pass@example.com\"\n", want: "public_url"},
+		"base fragment":     {body: "server:\n  base_url: \"https://example.com#frag\"\n", want: "base_url"},
+		"base missing host": {body: "server:\n  base_url: \"https://\"\n", want: "base_url"},
+	}
+	for name, tc := range invalidCases {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadHubConfig(writeHubYAML(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadHubConfig error = %v, want error mentioning %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("invalid env public url", func(t *testing.T) {
+		t.Setenv("VULNFROG_PUBLIC_URL", "ftp://example.com")
+		_, err := LoadHubConfig("")
+		if err == nil || !strings.Contains(err.Error(), "public_url") {
+			t.Fatalf("LoadHubConfig error = %v, want invalid public_url error", err)
+		}
+	})
+}
+
+func TestLoadHubConfigTrustedProxiesValidation(t *testing.T) {
+	t.Run("malformed yaml rejected", func(t *testing.T) {
+		clearRateLimitEnv(t)
+		body := `
+server:
+  rate_limit:
+    trusted_proxies: ["10.0.0.0/8", "not-a-proxy"]
+`
+		_, err := LoadHubConfig(writeHubYAML(t, body))
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+			t.Fatalf("LoadHubConfig error = %v, want invalid trusted_proxies error", err)
+		}
+	})
+
+	t.Run("malformed cidr rejected", func(t *testing.T) {
+		clearRateLimitEnv(t)
+		body := `
+server:
+  rate_limit:
+    trusted_proxies: ["10.0.0.0/99"]
+`
+		_, err := LoadHubConfig(writeHubYAML(t, body))
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+			t.Fatalf("LoadHubConfig error = %v, want invalid trusted_proxies error", err)
+		}
+	})
+
+	t.Run("malformed env rejected", func(t *testing.T) {
+		clearRateLimitEnv(t)
+		t.Setenv("VULNFROG_RATE_LIMIT_TRUSTED_PROXIES", "10.0.0.0/8, bogus")
+		_, err := LoadHubConfig("")
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+			t.Fatalf("LoadHubConfig error = %v, want invalid trusted_proxies error", err)
+		}
+	})
+
+	t.Run("empty trusted proxies valid", func(t *testing.T) {
+		clearRateLimitEnv(t)
+		body := "server:\n  rate_limit:\n    trusted_proxies: []\n"
+		cfg, err := LoadHubConfig(writeHubYAML(t, body))
+		if err != nil {
+			t.Fatalf("LoadHubConfig error = %v, want nil", err)
+		}
+		if len(cfg.RateLimit.TrustedProxies) != 0 {
+			t.Fatalf("TrustedProxies = %v, want empty", cfg.RateLimit.TrustedProxies)
+		}
+
+		defaults, err := LoadHubConfig("")
+		if err != nil {
+			t.Fatalf("LoadHubConfig defaults error = %v, want nil", err)
+		}
+		if len(defaults.RateLimit.TrustedProxies) != 0 {
+			t.Fatalf("default TrustedProxies = %v, want empty", defaults.RateLimit.TrustedProxies)
+		}
+	})
+}

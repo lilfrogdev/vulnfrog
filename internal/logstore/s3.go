@@ -98,7 +98,7 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 		return nil, err
 	}
 
-	client := cfg.HTTPClient
+	client := withRedirectPolicy(cfg.HTTPClient)
 	if client == nil {
 		client = newLogHTTPClient(s3DefaultTimeout)
 	}

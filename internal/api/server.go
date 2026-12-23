@@ -9,12 +9,15 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -23,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -47,6 +51,8 @@ type Options struct {
 	Alerts                  *alerts.Router
 	LogStore                logstore.LogStore
 	BaseURL                 string
+	PublicURL               string
+	TrustedProxies          []string
 	AgentDownloadURL        string
 	DemoMode                bool
 	AirgapMode              bool
@@ -97,7 +103,8 @@ type Server struct {
 	triage               *analyzer.TriageEngine
 	alerts               *alerts.Router
 	logStore             logstore.LogStore
-	baseURL              string
+	configuredURL        string
+	trustedProxies       []netip.Prefix
 	agentDownloadURL     string
 	demoMode             bool
 	airgapMode           bool
@@ -216,6 +223,10 @@ func NewServer(opts Options) *Server {
 	if opts.StaleSnapshotThreshold <= 0 {
 		opts.StaleSnapshotThreshold = service.DefaultStaleSnapshotThreshold
 	}
+	configuredURL := normalizeConfiguredBaseURL(opts.PublicURL)
+	if configuredURL == "" {
+		configuredURL = normalizeConfiguredBaseURL(opts.BaseURL)
+	}
 	s := &Server{
 		outboxWakeCh:         make(chan struct{}, 1),
 		disableOutboxWorkers: opts.DisableOutboxWorkers,
@@ -229,7 +240,7 @@ func NewServer(opts Options) *Server {
 		triage:               triage,
 		alerts:               opts.Alerts,
 		logStore:             opts.LogStore,
-		baseURL:              opts.BaseURL,
+		configuredURL:        configuredURL,
 		agentDownloadURL:     opts.AgentDownloadURL,
 		demoMode:             opts.DemoMode,
 		airgapMode:           opts.AirgapMode,
@@ -265,6 +276,16 @@ func NewServer(opts Options) *Server {
 	if s.maxDynamicOAuthClients <= 0 {
 		s.maxDynamicOAuthClients = defaultMaxDynamicOAuthClients
 	}
+	if s.wakeups != nil {
+		s.wakeups.SetBaseURLProvider(s.configuredBaseURL)
+	}
+	rawProxies := opts.TrustedProxies
+	if len(rawProxies) == 0 && opts.RateLimit != nil {
+		rawProxies = opts.RateLimit.TrustedProxies
+	}
+	if proxies, err := netutil.ParseTrustedProxies(rawProxies); err == nil {
+		s.trustedProxies = proxies
+	}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	if s.epssSpikeThreshold <= 0 {
 		s.epssSpikeThreshold = 0.20
@@ -289,6 +310,7 @@ func NewServer(opts Options) *Server {
 		}
 		if cfg.Enabled {
 			s.rateLimiter = newRateLimiter(cfg)
+			s.rateLimiter.trustedProxies = s.trustedProxies
 			s.rateLimiter.resolvePrincipal = s.rateLimitResolvePrincipal
 		}
 	}
@@ -912,16 +934,103 @@ func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc 
 	}
 }
 
+func normalizeConfiguredBaseURL(raw string) string {
+	normalized, err := netutil.ValidateBaseURL(raw)
+	if err != nil {
+		return ""
+	}
+	return normalized
+}
+
+func sanitizeRequestHost(r *http.Request) string {
+	if r == nil {
+		return "localhost"
+	}
+	raw := strings.TrimSpace(r.Host)
+	if raw == "" || strings.ContainsAny(raw, `/\@`) {
+		return "localhost"
+	}
+	for _, c := range raw {
+		if c <= 0x1f || c == 0x7f || unicode.IsSpace(c) {
+			return "localhost"
+		}
+	}
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		if !validHostPort(port) {
+			return "localhost"
+		}
+		if strings.HasPrefix(raw, "[") {
+			addr, ok := strictIPAddr(host)
+			if !ok || !addr.Is6() {
+				return "localhost"
+			}
+		} else if !validHostName(host) {
+			return "localhost"
+		}
+		return net.JoinHostPort(host, port)
+	}
+	if strings.HasPrefix(raw, "[") || strings.HasSuffix(raw, "]") {
+		if !strings.HasPrefix(raw, "[") || !strings.HasSuffix(raw, "]") {
+			return "localhost"
+		}
+		addr, ok := strictIPAddr(raw[1 : len(raw)-1])
+		if !ok || !addr.Is6() {
+			return "localhost"
+		}
+		return "[" + addr.String() + "]"
+	}
+	if addr, ok := strictIPAddr(raw); ok && addr.Is4() {
+		return addr.String()
+	}
+	if netutil.IsValidDNSName(raw) {
+		return raw
+	}
+	return "localhost"
+}
+
+func strictIPAddr(raw string) (netip.Addr, bool) {
+	if raw == "" || strings.Contains(raw, "%") {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func validHostName(host string) bool {
+	if host == "" || strings.Contains(host, "%") {
+		return false
+	}
+	if _, ok := strictIPAddr(host); ok {
+		return true
+	}
+	return netutil.IsValidDNSName(host)
+}
+
+func validHostPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func (s *Server) configuredBaseURL() string {
+	return s.configuredURL
+}
+
 func (s *Server) effectiveBaseURL(r *http.Request) string {
-	if base := strings.TrimRight(strings.TrimSpace(s.baseURL), "/"); base != "" {
+	if base := s.configuredBaseURL(); base != "" {
 		return base
 	}
-	scheme := s.requestScheme(r)
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "localhost"
-	}
-	return scheme + "://" + host
+	return s.requestScheme(r) + "://" + sanitizeRequestHost(r)
 }
 
 func (s *Server) withAgent(next userHandler) http.HandlerFunc {

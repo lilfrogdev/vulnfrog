@@ -31,6 +31,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -274,7 +275,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			log.Printf("seed demo data: %v", err)
 			return 1
 		}
-		logDemoBanner(cfg.BaseURL, cfg.DBPath, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
+		logDemoBanner(cfg.EffectiveBaseURL(), cfg.DBPath, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
 	} else if err := bootstrapConfiguredAdmin(ctx, st, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
 		log.Printf("%v", err)
 		return 1
@@ -332,12 +333,13 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			}
 		},
 	})
+	effectiveURL := cfg.EffectiveBaseURL()
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:       st,
 		LogStore:    ls,
 		Auth:        authenticator,
 		Triage:      triageEngine,
-		BaseURL:     cfg.BaseURL,
+		BaseURL:     effectiveURL,
 		Wakeups:     wakeupDispatcher,
 		Services:    svcs,
 		ShutdownCtx: ctx,
@@ -353,6 +355,8 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		OSVClient:               osvClient,
 		Alerts:                  alertRouter,
 		BaseURL:                 cfg.BaseURL,
+		PublicURL:               cfg.PublicURL,
+		TrustedProxies:          append([]string(nil), cfg.RateLimit.TrustedProxies...),
 		AgentDownloadURL:        cfg.AgentDownloadURL,
 		DemoMode:                cfg.Demo,
 		AirgapMode:              cfg.AirgapMode,
@@ -385,7 +389,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	defer stopOutbox()
 
 	if !cfg.Demo {
-		go runOfflineDetector(ctx, st, alertRouter, cfg.BaseURL)
+		go runOfflineDetector(ctx, st, alertRouter, effectiveURL)
 		go runAuthArtifactPruner(ctx, st)
 		go runSignalPruner(ctx, st)
 		if cfg.LogStore.RetentionDays > 0 {
@@ -396,7 +400,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, cfg.BaseURL, cfg.TLS.Mode, ls.Driver())
+	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, effectiveURL, cfg.TLS.Mode, ls.Driver())
 	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() {
 		stopOutbox()
 		select {
@@ -450,9 +454,23 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	if err := config.ValidateTLSConfig(&cfg.TLS); err != nil {
 		return err
 	}
+	if _, err := netutil.ParseTrustedProxies(cfg.RateLimit.TrustedProxies); err != nil {
+		return fmt.Errorf("invalid rate_limit.trusted_proxies: %w", err)
+	}
+	if cfg.PublicURL != "" {
+		if _, err := config.ValidateBaseURL(cfg.PublicURL); err != nil {
+			return fmt.Errorf("invalid public_url: %w", err)
+		}
+	}
+	if cfg.BaseURL != "" {
+		if _, err := config.ValidateBaseURL(cfg.BaseURL); err != nil {
+			return fmt.Errorf("invalid base_url: %w", err)
+		}
+	}
+	effectiveURL := cfg.EffectiveBaseURL()
 	if mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode)); mode != "" && mode != "off" &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "http://") {
-		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, strings.TrimSpace(cfg.BaseURL))
+		strings.HasPrefix(strings.ToLower(effectiveURL), "http://") {
+		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, effectiveURL)
 	}
 	if cfg.Demo {
 		if cfg.SessionSecret != "" {
@@ -544,6 +562,16 @@ func isLoopbackListenAddr(addr string) bool {
 	return false
 }
 
+func shellSingleQuote(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, value)
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
 func logDemoBanner(baseURL, dbPath, adminEmail, adminPass, demoAPIKey string, seeded bool) {
 	serverURL := strings.TrimRight(baseURL, "/")
 	log.Printf("demo mode enabled (headless)")
@@ -557,13 +585,13 @@ func logDemoBanner(baseURL, dbPath, adminEmail, adminPass, demoAPIKey string, se
 	}
 	if seeded && demoAPIKey != "" {
 		log.Printf("  api key:  %s", demoAPIKey)
-		log.Printf("  env:      export VULNFROG_URL=%s VULNFROG_API_KEY=%s", serverURL, demoAPIKey)
+		log.Printf("  env:      export VULNFROG_URL=%s VULNFROG_API_KEY=%s", shellSingleQuote(serverURL), shellSingleQuote(demoAPIKey))
 		log.Printf("  try:      vulnfrog status")
 		log.Printf("            vulnfrog triage CVE-2024-6387")
 		log.Printf("            vulnfrog topology")
 	}
 	if !seeded {
-		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run 'vulnfrog server key create --db %s --name demo' to mint a key)", dbPath)
+		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run: vulnfrog server key create --db %s --name demo)", shellSingleQuote(dbPath))
 	}
 }
 
@@ -618,6 +646,18 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 	}
 	if set["base-url"] {
 		cfg.BaseURL = *baseURL
+	}
+	if set["base-url"] || cfg.BaseURL != "" {
+		if _, err := config.ValidateBaseURL(cfg.BaseURL); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server init: invalid base_url: %v\n", err)
+			return 2
+		}
+	}
+	if cfg.PublicURL != "" {
+		if _, err := config.ValidateBaseURL(cfg.PublicURL); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server init: invalid public_url: %v\n", err)
+			return 2
+		}
 	}
 	email := strings.TrimSpace(*emailFlag)
 	if email == "" {
@@ -735,7 +775,7 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 		return 1
 	}
 
-	serverURL := strings.TrimRight(cfg.BaseURL, "/")
+	serverURL := strings.TrimRight(cfg.EffectiveBaseURL(), "/")
 	fmt.Fprintf(stdout, "api key created\n")
 	fmt.Fprintf(stdout, "  id:       %s\n", key.ID)
 	fmt.Fprintf(stdout, "  name:     %s\n", key.Name)
@@ -744,22 +784,22 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 	fmt.Fprintf(stdout, "  (store this key now; it is shown only once)\n\n")
 
 	fmt.Fprintf(stdout, "log in with the CLI:\n")
-	fmt.Fprintf(stdout, "  vulnfrog login --url %s --key %s\n\n", serverURL, rawKey)
+	fmt.Fprintf(stdout, "  vulnfrog login --url %s --key %s\n\n", shellSingleQuote(serverURL), shellSingleQuote(rawKey))
 	fmt.Fprintf(stdout, "or export the environment:\n")
-	fmt.Fprintf(stdout, "  export VULNFROG_URL=%s\n", serverURL)
-	fmt.Fprintf(stdout, "  export VULNFROG_API_KEY=%s\n\n", rawKey)
+	fmt.Fprintf(stdout, "  export VULNFROG_URL=%s\n", shellSingleQuote(serverURL))
+	fmt.Fprintf(stdout, "  export VULNFROG_API_KEY=%s\n\n", shellSingleQuote(rawKey))
 	fmt.Fprintf(stdout, "MCP endpoint:\n")
 	fmt.Fprintf(stdout, "  %s/mcp\n", serverURL)
 	fmt.Fprintf(stdout, "  Authorization: Bearer %s\n\n", rawKey)
 	fmt.Fprintf(stdout, "log in with OAuth 2.1 (device flow, no password needed):\n")
-	fmt.Fprintf(stdout, "  vulnfrog login %s\n\n", serverURL)
+	fmt.Fprintf(stdout, "  vulnfrog login %s\n\n", shellSingleQuote(serverURL))
 	fmt.Fprintf(stdout, "OAuth 2.1 MCP endpoint:\n")
 	fmt.Fprintf(stdout, "  %s/mcp\n", serverURL)
 	fmt.Fprintf(stdout, "  discovery: %s/.well-known/oauth-protected-resource\n\n", serverURL)
 	fmt.Fprintf(stdout, "next steps:\n")
 	fmt.Fprintf(stdout, "  vulnfrog serve\n")
-	fmt.Fprintf(stdout, "  vulnfrog login --url %s --key %s\n", serverURL, rawKey)
-	fmt.Fprintf(stdout, "  export VULNFROG_URL=%s\n", serverURL)
+	fmt.Fprintf(stdout, "  vulnfrog login --url %s --key %s\n", shellSingleQuote(serverURL), shellSingleQuote(rawKey))
+	fmt.Fprintf(stdout, "  export VULNFROG_URL=%s\n", shellSingleQuote(serverURL))
 	fmt.Fprintf(stdout, "  vulnfrog doctor\n")
 	fmt.Fprintf(stdout, "  vulnfrog mcp-config --write\n")
 	if showCard {
@@ -781,11 +821,11 @@ func printInitCredentialsCard(w io.Writer, serverURL, listenAddr, rawKey string)
 	fmt.Fprintf(w, "    caddy reverse-proxy --from https://<your-host> --to %s\n", upstream)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "[server] health check:")
-	fmt.Fprintf(w, "  curl %s/api/v1/health\n", serverURL)
+	fmt.Fprintf(w, "  curl %s/api/v1/health\n", shellSingleQuote(serverURL))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "[laptop] log in and connect your MCP client:")
-	fmt.Fprintf(w, "  OAuth:   vulnfrog login %s\n", serverURL)
-	fmt.Fprintf(w, "  API key: vulnfrog login --url %s --key %s\n", serverURL, rawKey)
+	fmt.Fprintf(w, "  OAuth:   vulnfrog login %s\n", shellSingleQuote(serverURL))
+	fmt.Fprintf(w, "  API key: vulnfrog login --url %s --key %s\n", shellSingleQuote(serverURL), shellSingleQuote(rawKey))
 	fmt.Fprintln(w, "  MCP:     vulnfrog mcp-config --write")
 	fmt.Fprintln(w, "  Check:   vulnfrog doctor")
 	fmt.Fprintf(w, "  Endpoint: %s/mcp (Authorization: Bearer %s)\n", serverURL, rawKey)

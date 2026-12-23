@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -46,10 +47,12 @@ type TokenMinter interface {
 }
 
 type Dispatcher struct {
-	st         store.Store
-	minter     TokenMinter
-	httpClient *http.Client
-	now        func() time.Time
+	st              store.Store
+	minter          TokenMinter
+	httpClient      *http.Client
+	now             func() time.Time
+	baseURLMu       sync.RWMutex
+	baseURLProvider func() string
 }
 
 func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
@@ -62,6 +65,40 @@ func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) 
 		httpClient: httpClient,
 		now:        time.Now,
 	}
+}
+
+func (d *Dispatcher) SetBaseURLProvider(fn func() string) {
+	if d == nil {
+		return
+	}
+	d.baseURLMu.Lock()
+	d.baseURLProvider = fn
+	d.baseURLMu.Unlock()
+}
+
+func normalizeWakeupBaseURL(raw string) string {
+	normalized, err := netutil.ValidateBaseURL(raw)
+	if err != nil {
+		return ""
+	}
+	return normalized
+}
+
+func (d *Dispatcher) getBaseURLProvider() func() string {
+	if d == nil {
+		return nil
+	}
+	d.baseURLMu.RLock()
+	provider := d.baseURLProvider
+	d.baseURLMu.RUnlock()
+	return provider
+}
+
+func (d *Dispatcher) resolveBaseURL(fallback string) string {
+	if provider := d.getBaseURLProvider(); provider != nil {
+		return normalizeWakeupBaseURL(provider())
+	}
+	return normalizeWakeupBaseURL(fallback)
 }
 
 func ValidTargetType(t models.WakeupTargetType) bool {
@@ -526,10 +563,14 @@ func (d *Dispatcher) deliver(ctx context.Context, workspaceID string, w models.A
 }
 
 func (d *Dispatcher) deliverWithKey(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, baseURL, workspacePrompt, idempotencyKey string, ev *models.WakeupEvent) error {
+	return d.deliverWithResolvedBaseURL(ctx, workspaceID, w, host, f, trigger, d.resolveBaseURL(baseURL), workspacePrompt, idempotencyKey, ev)
+}
+
+func (d *Dispatcher) deliverWithResolvedBaseURL(ctx context.Context, workspaceID string, w models.AgentWakeup, host models.Host, f models.Finding, trigger, effectiveBase, workspacePrompt, idempotencyKey string, ev *models.WakeupEvent) error {
 	if idempotencyKey == "" {
 		idempotencyKey = ev.ID
 	}
-	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, baseURL, workspacePrompt, idempotencyKey, ev.SentAt)
+	target, body, headers, err := d.buildDelivery(ctx, workspaceID, w, host, f, trigger, effectiveBase, workspacePrompt, idempotencyKey, ev.SentAt)
 	if err != nil {
 		ev.Status = statusFailed
 		ev.Error = collectors.ScrubSecrets(err.Error())
@@ -672,7 +713,13 @@ func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.Delivery
 			return nil
 		}
 	}
-	err = d.deliverWithKey(ctx, item.WorkspaceID, *w, h, f, p.Trigger, p.BaseURL, p.WorkspacePrompt, p.EventID, &ev)
+	var effectiveBase string
+	if provider := d.getBaseURLProvider(); provider != nil {
+		effectiveBase = normalizeWakeupBaseURL(provider())
+	} else if !w.IncludeMCPToken {
+		effectiveBase = normalizeWakeupBaseURL(p.BaseURL)
+	}
+	err = d.deliverWithResolvedBaseURL(ctx, item.WorkspaceID, *w, h, f, p.Trigger, effectiveBase, p.WorkspacePrompt, p.EventID, &ev)
 	_ = d.st.CreateWakeupEvent(ctx, ev)
 	return err
 }
@@ -875,12 +922,16 @@ func (d *Dispatcher) buildDelivery(ctx context.Context, workspaceID string, w mo
 }
 
 func (d *Dispatcher) mcpAccess(ctx context.Context, workspaceID string, w models.AgentWakeup, baseURL string) (string, string, string, error) {
+	baseURL = normalizeWakeupBaseURL(baseURL)
 	mcpURL := ""
 	if baseURL != "" {
 		mcpURL = strings.TrimRight(baseURL, "/") + "/mcp"
 	}
 	if !w.IncludeMCPToken {
 		return mcpURL, "", "", nil
+	}
+	if baseURL == "" {
+		return "", "", "", fmt.Errorf("wakeup: %w: trusted server base URL is required for token-bearing wakeups", auth.ErrWakeupDelegationDenied)
 	}
 	if d.minter == nil {
 		return mcpURL, "", "", fmt.Errorf("wakeup: %w: mcp token minter is not configured", auth.ErrWakeupDelegationDenied)

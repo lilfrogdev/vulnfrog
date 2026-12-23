@@ -1,12 +1,14 @@
 package alerts
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -984,21 +987,265 @@ func TestAlertRedirectToMetadataNotFollowed(t *testing.T) {
 	requireContains(t, events[0].Error, "302")
 }
 
-func TestSMTPSendHonorsCanceledContext(t *testing.T) {
+func TestEmailNotifierHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	n, err := newEmailNotifier(map[string]string{
+		"smtp_host": "127.0.0.1",
+		"smtp_port": "1",
+		"from":      "from@example.com",
+		"to":        "to@example.com",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	err := sendSMTPContext(ctx, "192.0.2.1", "25", "", "", "from@example.com", []string{"to@example.com"}, []byte("Subject: test\r\n\r\nbody"))
-	if err == nil {
+	if err := n.Notify(ctx, AlertPayload{Title: "test", SentAt: time.Now()}); err == nil {
 		t.Fatal("expected canceled context error")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("sendSMTPContext took %v, want immediate return on canceled ctx", elapsed)
+		t.Fatalf("email Notify took %v, want immediate return on canceled ctx", elapsed)
 	}
+}
 
-	if err := sendSMTPContext(context.Background(), "169.254.169.254", "25", "", "", "a@b.c", []string{"d@e.f"}, nil); err == nil {
-		t.Fatal("expected blocked SMTP metadata host error")
+func TestEmailNotifierRejectsMetadataHost(t *testing.T) {
+	_, err := newEmailNotifier(map[string]string{
+		"smtp_host": "169.254.169.254",
+		"from":      "a@b.c",
+		"to":        "d@e.f",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("newEmailNotifier error = %v, want blocked SMTP metadata host error", err)
+	}
+}
+
+func TestNewEmailNotifierRejectsRawControlSMTPConfig(t *testing.T) {
+	for _, cfg := range []map[string]string{
+		{"smtp_host": "smtp.example.com\r\n", "from": "a@example.com", "to": "b@example.com"},
+		{"smtp_host": "smtp.example.com", "smtp_port": "587\n", "from": "a@example.com", "to": "b@example.com"},
+		{"smtp_host": "smtp.example.com", "require_starttls": "true\r\n", "from": "a@example.com", "to": "b@example.com"},
+	} {
+		if _, err := newEmailNotifier(cfg, nil); err == nil {
+			t.Fatalf("newEmailNotifier(%v) = nil, want error", cfg)
+		}
+	}
+}
+
+func TestValidateChannelConfigEmail(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     map[string]string
+		wantErr bool
+	}{
+		{"valid public host", map[string]string{"smtp_host": "smtp.example.com"}, false},
+		{"valid host and port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "2525"}, false},
+		{"valid loopback relay", map[string]string{"smtp_host": "127.0.0.1", "smtp_port": "25"}, false},
+		{"valid private relay", map[string]string{"smtp_host": "10.0.0.5"}, false},
+		{"valid require_starttls true", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "true"}, false},
+		{"valid require_starttls false", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "false"}, false},
+		{"valid port only", map[string]string{"smtp_port": "587"}, false},
+		{"reject metadata ip", map[string]string{"smtp_host": "169.254.169.254"}, true},
+		{"reject metadata hostname", map[string]string{"smtp_host": "metadata.google.internal"}, true},
+		{"reject scheme", map[string]string{"smtp_host": "smtps://smtp.example.com"}, true},
+		{"reject path", map[string]string{"smtp_host": "smtp.example.com/path"}, true},
+		{"reject userinfo", map[string]string{"smtp_host": "user@smtp.example.com"}, true},
+		{"reject invalid port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "70000"}, true},
+		{"reject nonnumeric port", map[string]string{"smtp_port": "abc"}, true},
+		{"reject zero port", map[string]string{"smtp_port": "0"}, true},
+		{"reject invalid require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "maybe"}, true},
+		{"reject control smtp_host", map[string]string{"smtp_host": "smtp.example.com\r\n"}, true},
+		{"reject control smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587\n"}, true},
+		{"reject control require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "true\r\n"}, true},
+		{"reject masked prefix smtp_host", map[string]string{"smtp_host": "****smtp.example.com"}, true},
+		{"reject masked smtp_host", map[string]string{"smtp_host": secret.Masked}, true},
+		{"reject masked prefix smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "****\r\n"}, true},
+		{"reject masked smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": secret.Masked}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateChannelConfig("email", tc.cfg)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateChannelConfig(email, %v) = nil, want error", tc.cfg)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateChannelConfig(email, %v) = %v, want nil", tc.cfg, err)
+			}
+		})
+	}
+}
+
+type loopbackSMTP struct {
+	ln       net.Listener
+	host     string
+	port     string
+	mu       sync.Mutex
+	commands []string
+	data     string
+}
+
+func newLoopbackSMTP(t *testing.T) *loopbackSMTP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	srv := &loopbackSMTP{ln: ln, host: "127.0.0.1", port: port}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.handle(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return srv
+}
+
+func (s *loopbackSMTP) handle(conn net.Conn) {
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	write := func(line string) { _, _ = conn.Write([]byte(line + "\r\n")) }
+	write("220 localhost ESMTP")
+	var body strings.Builder
+	inData := false
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if inData {
+			if line == "." {
+				inData = false
+				s.mu.Lock()
+				s.data = body.String()
+				s.mu.Unlock()
+				write("250 OK")
+				continue
+			}
+			body.WriteString(line)
+			body.WriteByte('\n')
+			continue
+		}
+		s.mu.Lock()
+		s.commands = append(s.commands, line)
+		s.mu.Unlock()
+		upper := strings.ToUpper(line)
+		switch {
+		case strings.HasPrefix(upper, "EHLO"):
+			_, _ = conn.Write([]byte("250-localhost\r\n250 OK\r\n"))
+		case strings.HasPrefix(upper, "HELO"), strings.HasPrefix(upper, "MAIL FROM"), strings.HasPrefix(upper, "RCPT TO"):
+			write("250 OK")
+		case strings.HasPrefix(upper, "AUTH"):
+			write("535 5.7.8 Authentication failed")
+		case strings.HasPrefix(upper, "DATA"):
+			inData = true
+			write("354 End data with <CR><LF>.<CR><LF>")
+		case strings.HasPrefix(upper, "QUIT"):
+			write("221 Bye")
+			return
+		default:
+			write("500 unexpected command")
+		}
+	}
+}
+
+func (s *loopbackSMTP) recorded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.commands...)
+}
+
+func (s *loopbackSMTP) delivered() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data
+}
+
+func TestEmailNotifierRequireStartTLS(t *testing.T) {
+	t.Run("require_starttls fails closed without auth or mail", func(t *testing.T) {
+		srv := newLoopbackSMTP(t)
+		n, err := newEmailNotifier(map[string]string{
+			"smtp_host":        srv.host,
+			"smtp_port":        srv.port,
+			"username":         "alerts",
+			"password":         "hunter2",
+			"from":             "alerts@example.com",
+			"to":               "ops@example.com",
+			"require_starttls": "true",
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = n.Notify(context.Background(), AlertPayload{Title: "test", Severity: models.SeverityHigh, SentAt: time.Now()})
+		if err == nil || !strings.Contains(err.Error(), "STARTTLS") {
+			t.Fatalf("Notify error = %v, want STARTTLS failure", err)
+		}
+		for _, cmd := range srv.recorded() {
+			upper := strings.ToUpper(cmd)
+			if strings.HasPrefix(upper, "AUTH") || strings.HasPrefix(upper, "MAIL FROM") || strings.HasPrefix(upper, "DATA") {
+				t.Fatalf("SMTP server received %q after STARTTLS failure", cmd)
+			}
+		}
+		if got := srv.delivered(); got != "" {
+			t.Fatalf("SMTP server received message body after STARTTLS failure: %q", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		tls  string
+	}{
+		{"default", ""},
+		{"explicit false", "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newLoopbackSMTP(t)
+			cfg := map[string]string{
+				"smtp_host": srv.host,
+				"smtp_port": srv.port,
+				"from":      "alerts@example.com",
+				"to":        "ops@example.com",
+			}
+			if tc.tls != "" {
+				cfg["require_starttls"] = tc.tls
+			}
+			n, err := newEmailNotifier(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = n.Notify(context.Background(), AlertPayload{Title: "test", Severity: models.SeverityHigh, SentAt: time.Now()})
+			if err != nil {
+				t.Fatalf("Notify error = %v, want success against loopback relay", err)
+			}
+			var sawMail, sawRcpt, sawData bool
+			for _, cmd := range srv.recorded() {
+				upper := strings.ToUpper(cmd)
+				if strings.HasPrefix(upper, "MAIL FROM") {
+					sawMail = true
+				}
+				if strings.HasPrefix(upper, "RCPT TO") {
+					sawRcpt = true
+				}
+				if strings.HasPrefix(upper, "DATA") {
+					sawData = true
+				}
+			}
+			if !sawMail || !sawRcpt || !sawData {
+				t.Fatalf("SMTP commands = %v, want MAIL, RCPT, and DATA", srv.recorded())
+			}
+			if got := srv.delivered(); !strings.Contains(got, "Subject: [Vulnfrog][HIGH] test") {
+				t.Fatalf("delivered body = %q, want alert message", got)
+			}
+		})
 	}
 }
 

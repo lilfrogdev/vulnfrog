@@ -456,11 +456,11 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				continue
 			}
 			if s.alerts != nil {
-				events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.baseURL)
+				events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.configuredBaseURL())
 				res.AlertsDispatched += len(events)
 			}
 			if s.wakeups != nil {
-				events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.baseURL)
+				events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.configuredBaseURL())
 				res.WakeupsDispatched += len(events)
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -26,11 +27,7 @@ func (s *Server) handleAgentBinary(w http.ResponseWriter, r *http.Request) {
 		if dir == "" || !withinDir(dir, candidate) {
 			continue
 		}
-		info, err := os.Lstat(candidate)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		file, err := os.Open(candidate)
+		file, info, closeFn, err := openVerifiedAgentFile(dir, name)
 		if err != nil {
 			continue
 		}
@@ -39,11 +36,73 @@ func (s *Server) handleAgentBinary(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", contentType)
 		http.ServeContent(w, r, name, info.ModTime(), file)
-		file.Close()
+		closeFn()
 		return
 	}
 
 	writeError(w, http.StatusNotFound, "not found")
+}
+
+func openVerifiedAgentFile(dir, name string) (*os.File, os.FileInfo, func(), error) {
+	if dir == "" || name == "" {
+		return nil, nil, nil, os.ErrNotExist
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dirInfo, err := os.Stat(resolvedDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !dirInfo.IsDir() {
+		return nil, nil, nil, os.ErrNotExist
+	}
+	root, err := os.OpenRoot(resolvedDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	linfo, err := root.Lstat(name)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() || linfo.Size() <= 0 {
+		_ = root.Close()
+		return nil, nil, nil, os.ErrNotExist
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	closeFn := func() {
+		_ = file.Close()
+		_ = root.Close()
+	}
+	finfo, err := file.Stat()
+	if err != nil {
+		closeFn()
+		return nil, nil, nil, err
+	}
+	if finfo.Mode()&os.ModeSymlink != 0 || !finfo.Mode().IsRegular() || finfo.Size() <= 0 || !os.SameFile(linfo, finfo) {
+		closeFn()
+		return nil, nil, nil, os.ErrNotExist
+	}
+	if runtime.GOOS != "windows" && finfo.Mode().Perm()&0o002 != 0 {
+		closeFn()
+		return nil, nil, nil, os.ErrNotExist
+	}
+	postInfo, err := root.Lstat(name)
+	if err != nil {
+		closeFn()
+		return nil, nil, nil, err
+	}
+	if postInfo.Mode()&os.ModeSymlink != 0 || !postInfo.Mode().IsRegular() || !os.SameFile(finfo, postInfo) {
+		closeFn()
+		return nil, nil, nil, os.ErrNotExist
+	}
+	return file, finfo, closeFn, nil
 }
 
 func (s *Server) agentBinaryDirs() []string {

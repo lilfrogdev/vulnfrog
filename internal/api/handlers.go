@@ -230,7 +230,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		Initialized:          !needsSetup,
 		HTTPBootstrapEnabled: s.allowHTTPBootstrap && !s.oidcDisablesPasswordLogin(),
 		DemoMode:             s.demoMode,
-		BaseURL:              s.baseURL,
+		BaseURL:              s.configuredBaseURL(),
 		Version:              version.Version,
 		OIDCEnabled:          s.oidc != nil,
 	}
@@ -869,7 +869,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		"raw_token":       raw,
 		"install_command": command,
 		"pair_command":    pairCommand,
-		"server_url":      s.baseURL,
+		"server_url":      s.configuredBaseURL(),
 	})
 }
 
@@ -1002,7 +1002,7 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "alert routing is not configured"})
 		return
 	}
-	if err := s.alerts.TestChannel(r.Context(), p.WorkspaceID, *channel, s.baseURL); err != nil {
+	if err := s.alerts.TestChannel(r.Context(), p.WorkspaceID, *channel, s.configuredBaseURL()); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": netutil.RedactURLError(err).Error()})
 		return
 	}

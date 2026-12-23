@@ -12,9 +12,7 @@ import (
 	"html"
 	"io"
 	"mime"
-	"net"
 	"net/http"
-	"net/smtp"
 	"strings"
 	"time"
 
@@ -105,6 +103,11 @@ func ValidateChannelConfig(chType string, cfg map[string]string) error {
 		field = "api_base"
 	case string(models.AlertChannelPagerDuty):
 		field = "endpoint"
+	case string(models.AlertChannelEmail):
+		if err := netutil.ValidateSMTPConfig(cfg["smtp_host"], cfg["smtp_port"], cfg["require_starttls"]); err != nil {
+			return fmt.Errorf("%s: %w", chType, err)
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -362,23 +365,27 @@ func telegramText(p AlertPayload) string {
 }
 
 type emailNotifier struct {
-	send     smtpSendFunc
-	host     string
-	port     string
-	username string
-	password string
-	from     string
-	to       []string
+	send            smtpSendFunc
+	host            string
+	port            string
+	username        string
+	password        string
+	from            string
+	to              []string
+	requireStartTLS bool
 }
 
 func newEmailNotifier(cfg map[string]string, send smtpSendFunc) (notifier, error) {
-	host := strings.TrimSpace(cfg["smtp_host"])
-	if host == "" {
+	if cfg["smtp_host"] == "" {
 		return nil, errors.New("email: smtp_host is required")
 	}
-	port := strings.TrimSpace(cfg["smtp_port"])
-	if port == "" {
-		port = "587"
+	host, port, err := netutil.ValidateSMTPTarget(cfg["smtp_host"], cfg["smtp_port"])
+	if err != nil {
+		return nil, fmt.Errorf("email: invalid smtp target: %w", err)
+	}
+	requireStartTLS, err := netutil.ParseRequireStartTLS(cfg["require_starttls"])
+	if err != nil {
+		return nil, fmt.Errorf("email: invalid require_starttls: %w", err)
 	}
 	from := strings.TrimSpace(cfg["from"])
 	if from == "" {
@@ -394,13 +401,14 @@ func newEmailNotifier(cfg map[string]string, send smtpSendFunc) (notifier, error
 		return nil, errors.New("email: to is required")
 	}
 	return &emailNotifier{
-		send:     send,
-		host:     host,
-		port:     port,
-		username: strings.TrimSpace(cfg["username"]),
-		password: cfg["password"],
-		from:     from,
-		to:       to,
+		send:            send,
+		host:            host,
+		port:            port,
+		username:        strings.TrimSpace(cfg["username"]),
+		password:        cfg["password"],
+		from:            from,
+		to:              to,
+		requireStartTLS: requireStartTLS,
 	}, nil
 }
 
@@ -415,7 +423,17 @@ func (n *emailNotifier) Notify(ctx context.Context, p AlertPayload) error {
 		}
 		return nil
 	}
-	if err := sendSMTPContext(ctx, n.host, n.port, n.username, n.password, n.from, n.to, msg); err != nil {
+	err := netutil.SendSMTP(ctx, netutil.SMTPMessage{
+		Host:            n.host,
+		Port:            n.port,
+		Username:        n.username,
+		Password:        n.password,
+		From:            n.from,
+		To:              n.to,
+		Body:            msg,
+		RequireStartTLS: n.requireStartTLS,
+	})
+	if err != nil {
 		return fmt.Errorf("email: %w", err)
 	}
 	return nil
@@ -453,61 +471,6 @@ func buildEmailMessage(p AlertPayload, from string, to []string) []byte {
 
 func sanitizeHeader(v string) string {
 	return strings.NewReplacer("\r", " ", "\n", " ").Replace(v)
-}
-
-func sendSMTPContext(ctx context.Context, host, port, username, password, from string, to []string, msg []byte) error {
-	if netutil.IsBlockedMetadataHost(host) {
-		return fmt.Errorf("smtp host %q is not allowed", host)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	if d, ok := ctx.Deadline(); ok {
-		deadline = d
-	}
-	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		tlsCfg := netutil.ClientTLSConfig()
-		tlsCfg.ServerName = host
-		if err := client.StartTLS(tlsCfg); err != nil {
-			return err
-		}
-	}
-	if username != "" {
-		if err := client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
-			return err
-		}
-	}
-	if err := client.Mail(from); err != nil {
-		return err
-	}
-	for _, rcpt := range to {
-		if err := client.Rcpt(rcpt); err != nil {
-			return err
-		}
-	}
-	w, err := client.Data()
-	if err != nil {
-		return err
-	}
-	if _, err := w.Write(msg); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	return client.Quit()
 }
 
 type webhookNotifier struct {

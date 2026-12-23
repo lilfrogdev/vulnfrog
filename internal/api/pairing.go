@@ -139,6 +139,11 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if errors.Is(err, store.ErrPairingCapacity) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "too many pending host pairings; try again later")
+			return
+		}
 		if !errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusInternalServerError, "unable to create pairing")
 			return
