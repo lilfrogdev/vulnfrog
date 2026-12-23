@@ -75,7 +75,7 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["mode", "existingSecret", "minVersion", "outboundMinVersion"],
+          "required": ["mode", "existingSecret"],
           "properties": {
             "mode": {
               "type": "string",
@@ -150,7 +150,6 @@
         "image",
         "mode",
         "serverURL",
-        "tls",
         "credentials",
         "interval",
         "inventoryInterval",
@@ -182,7 +181,7 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["caConfigMap", "caKey", "minVersion"],
+          "required": ["caConfigMap", "caKey"],
           "properties": {
             "caConfigMap": { "type": "string" },
             "caKey": { "type": "string", "minLength": 1 },

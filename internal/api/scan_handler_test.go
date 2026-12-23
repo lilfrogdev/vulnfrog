@@ -827,3 +827,30 @@ func TestHandleEvaluateScanConcurrentBundleReloadProvenance(t *testing.T) {
 		t.Fatalf("expected scans to observe both bundles: seenA=%d seenB=%d", seenA.Load(), seenB.Load())
 	}
 }
+
+func TestHandleEvaluateScanAirgapWithoutBundleFailsKEVCoverage(t *testing.T) {
+	s, _ := newScanHandlerServerWithOptions(t, Options{AirgapMode: true})
+	p := scanPrincipal(models.PermHostsRead, models.PermFindingsRead)
+	body := encodeScanRequest(t, externalscan.EvaluateRequest{
+		Format: externalscan.FormatTrivySARIF,
+		Policy: externalscan.Policy{FailOn: models.SeverityCritical, FailOnKEV: true},
+		Report: scanSARIF("CVE-2025-1111", "2.0", ""),
+	})
+	resp := decodeScanResponse(t, postScan(t, s, p, body))
+	if resp.Complete {
+		t.Fatalf("airgap without bundle scan marked complete: %+v", resp)
+	}
+	if resp.Decision == externalscan.DecisionPass || resp.Decision != externalscan.DecisionFail {
+		t.Fatalf("airgap without bundle fail_on_kev decision = %q, want %q", resp.Decision, externalscan.DecisionFail)
+	}
+	found := false
+	for _, w := range resp.Warnings {
+		if strings.Contains(w, "airgap") && strings.Contains(w, "KEV") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("airgap without bundle warnings = %+v, want missing verified bundle KEV warning", resp.Warnings)
+	}
+}

@@ -119,6 +119,8 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	ctx := context.Background()
 	allowPlainHTTP := expected != ""
 	explicitConfig := set["config"]
+	// Direct upgrades do not need the root-owned auto-discovered config.
+	ignoreConfigPermErr := !explicitConfig && (strings.TrimSpace(*downloadURL) != "" || targetVersion != "latest" || *verify)
 	cfg := config.DefaultAgentConfig()
 	configLoaded := false
 	if *configPath == "" {
@@ -127,7 +129,7 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else if loaded, err := config.LoadAgentConfig(*configPath); err != nil {
-		if explicitConfig || !errors.Is(err, os.ErrNotExist) {
+		if explicitConfig || (!errors.Is(err, os.ErrNotExist) && !(ignoreConfigPermErr && errors.Is(err, os.ErrPermission))) {
 			fmt.Fprintf(stderr, "upgrade: cannot load config %q: %v\n", *configPath, err)
 			return 1
 		}

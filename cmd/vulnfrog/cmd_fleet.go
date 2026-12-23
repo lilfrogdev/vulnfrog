@@ -197,6 +197,11 @@ func (a *cliApp) cmdLogin(args []string, g globalFlags) int {
 }
 
 func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags) int {
+	existing, err := loadConfigFile(path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	savedTLSMinVersion := existing.TLSMinVersion
 	resolved, err := resolveConfigWithTLS(url, key, workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
 	if err != nil {
 		return a.errf("%v", err)
@@ -219,9 +224,9 @@ func (a *cliApp) loginWithAPIKey(url, key, workspace, path string, g globalFlags
 		return a.errf("server reachable but API key was rejected: %v", err)
 	}
 
-	cfg := CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace, TLSMinVersion: resolved.TLSMinVersion}
-	if existing, loadErr := loadConfigFile(path); loadErr == nil && existing.TLSMinVersion != "" {
-		cfg.TLSMinVersion = existing.TLSMinVersion
+	cfg := CLIConfig{ServerURL: url, APIKey: key, Workspace: workspace, TLSMinVersion: savedTLSMinVersion}
+	if latest, loadErr := loadConfigFile(path); loadErr == nil {
+		cfg.TLSMinVersion = latest.TLSMinVersion
 	}
 	if err := saveConfigFile(path, cfg); err != nil {
 		return a.errf("cannot save config: %v", err)
@@ -263,6 +268,11 @@ func (a *cliApp) loginWithDeviceFlow(url, workspace, path string, g globalFlags)
 }
 
 func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g globalFlags) int {
+	existing, err := loadConfigFile(path)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	savedTLSMinVersion := existing.TLSMinVersion
 	resolved, err := resolveConfigWithTLS(url, "", workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
 	if err != nil {
 		return a.errf("%v", err)
@@ -316,7 +326,7 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 			if strings.TrimSpace(tok.AccessToken) == "" {
 				return a.errf("authorization failed: server returned an empty access token")
 			}
-			return a.saveDeviceLogin(url, workspace, path, tok, g)
+			return a.saveDeviceLogin(url, workspace, path, savedTLSMinVersion, tok, g)
 		case "authorization_pending":
 			// keep polling
 		case "slow_down":
@@ -334,22 +344,13 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 	}
 }
 
-func (a *cliApp) saveDeviceLogin(url, workspace, path string, tok OAuthTokenResponse, g globalFlags) int {
+func (a *cliApp) saveDeviceLogin(url, workspace, path, tlsMinVersion string, tok OAuthTokenResponse, g globalFlags) int {
 	cfg := CLIConfig{
-		ServerURL:    url,
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		Workspace:    workspace,
-	}
-	resolved, err := resolveConfigWithTLS(url, "", workspace, g.ClientTLSMinVersion, g.ClientTLSMinVersionSet, path)
-	if err != nil {
-		return a.errf("%v", err)
-	}
-	cfg.ServerURL = resolved.ServerURL
-	cfg.Workspace = resolved.Workspace
-	cfg.TLSMinVersion = resolved.TLSMinVersion
-	if existing, loadErr := loadConfigFile(path); loadErr == nil && existing.TLSMinVersion != "" {
-		cfg.TLSMinVersion = existing.TLSMinVersion
+		ServerURL:     url,
+		AccessToken:   tok.AccessToken,
+		RefreshToken:  tok.RefreshToken,
+		Workspace:     workspace,
+		TLSMinVersion: tlsMinVersion,
 	}
 	if tok.ExpiresIn > 0 {
 		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)

@@ -142,6 +142,7 @@ type Server struct {
 	bundleKeyID             string
 	bundleSignedAt          time.Time
 	bundleExpiresAt         time.Time
+	bundleReloadGen         uint64
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
 	services                *service.Services
@@ -301,6 +302,12 @@ func NewServer(opts Options) *Server {
 	if s.now == nil {
 		s.now = time.Now
 	}
+	if s.osvClient != nil {
+		s.osvClient.SetOfflineBundleValidator(s.offlineBundleUsable)
+	}
+	if s.triage != nil {
+		s.triage.SetOfflineBundleValidator(s.offlineBundleUsable)
+	}
 	if opts.OfflineBundleKeyring != nil {
 		s.offlineBundleKeyring = opts.OfflineBundleKeyring
 	} else if opts.OfflineBundlePubKey != nil {
@@ -392,6 +399,13 @@ func (s *Server) bundleExpiredLocked(now time.Time) (bool, string) {
 		return true, fmt.Sprintf("Offline bundle signed_at %s exceeds allowed future skew", s.bundleSignedAt.UTC().Format(time.RFC3339))
 	}
 	return false, ""
+}
+
+func (s *Server) offlineBundleUsable() bool {
+	s.bundleMu.Lock()
+	defer s.bundleMu.Unlock()
+	expired, _ := s.bundleExpiredLocked(s.currentTime())
+	return !expired
 }
 
 type bundleHealthState struct {

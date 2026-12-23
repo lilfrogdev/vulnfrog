@@ -193,6 +193,7 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 			s.bundleSignedAt = verified.SignedAt
 			s.bundleExpiresAt = verified.ExpiresAt
 		}
+		s.bundleReloadGen++
 		s.bundleMu.Unlock()
 		s.recordBundleOutcome("")
 		return true, nil
@@ -217,6 +218,7 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 	s.bundleKeyID = verified.KeyID
 	s.bundleSignedAt = verified.SignedAt
 	s.bundleExpiresAt = verified.ExpiresAt
+	s.bundleReloadGen++
 	s.bundleMu.Unlock()
 	s.recordBundleOutcome("")
 	return true, nil

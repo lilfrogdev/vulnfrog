@@ -415,18 +415,6 @@ def check_chart_dir(chart_dir):
             lambda v: v["server"]["tls"].__setitem__("mode", "acme"),
         ),
         (
-            "missing server.tls.minVersion",
-            lambda v: v["server"]["tls"].pop("minVersion"),
-        ),
-        (
-            "missing server.tls.outboundMinVersion",
-            lambda v: v["server"]["tls"].pop("outboundMinVersion"),
-        ),
-        (
-            "missing agent.tls.minVersion",
-            lambda v: v["agent"]["tls"].pop("minVersion"),
-        ),
-        (
             "public service type",
             lambda v: v["server"]["service"].__setitem__("type", "LoadBalancer"),
         ),
@@ -570,6 +558,7 @@ def check_chart_dir(chart_dir):
                 ("1.1", "1.1"),
                 ("1.0", "1.0"),
                 ("empty string", ""),
+                ("null", None),
                 ("numeric float 1.3", 1.3),
             ):
                 negative_cases.append(
@@ -584,6 +573,19 @@ def check_chart_dir(chart_dir):
         errs = validate_schema(mutate_valid(fn), schema, schema)
         if not errs:
             errors.append(f"values.schema.json failed to reject: {label}")
+
+    omitted_tls_cases = [
+        ("server.tls.minVersion", lambda v: v["server"]["tls"].pop("minVersion")),
+        (
+            "server.tls.outboundMinVersion",
+            lambda v: v["server"]["tls"].pop("outboundMinVersion"),
+        ),
+        ("agent.tls.minVersion", lambda v: v["agent"]["tls"].pop("minVersion")),
+        ("agent.tls", lambda v: v["agent"].pop("tls")),
+    ]
+    for label, omit in omitted_tls_cases:
+        if validate_schema(mutate_valid(omit), schema, schema):
+            errors.append(f"values.schema.json rejected omitted {label}")
 
     for tls_section in ("server", "agent"):
         tls_keys = (
@@ -644,6 +646,34 @@ def check_chart_dir(chart_dir):
 
     if not open(os.path.join(chart_dir, "values.schema.json")).read().strip():
         errors.append("values.schema.json is empty")
+
+    template_expectations = {
+        "templates/server-configmap.yaml": [
+            ('{{- $serverTLS := .Values.server.tls | default dict }}', 1),
+            ('min_version: {{ $serverTLS.minVersion | default "1.2" | quote }}', 2),
+            ('outbound_min_version: {{ $serverTLS.outboundMinVersion | default "1.2" | quote }}', 2),
+        ],
+        "templates/agent-configmap.yaml": [
+            ('{{- $agentTLS := .Values.agent.tls | default dict }}', 1),
+            ('tls_min_version: {{ $agentTLS.minVersion | default "1.2" | quote }}', 1),
+        ],
+        "templates/agent-daemonset.yaml": [
+            ('{{- $agentTLS := .Values.agent.tls | default dict }}', 1),
+        ],
+    }
+    for rel, needles in template_expectations.items():
+        try:
+            text = open(os.path.join(chart_dir, rel)).read()
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+            continue
+        for needle, min_count in needles:
+            if text.count(needle) < min_count:
+                errors.append(f"{rel}: missing TLS default expression {needle!r}")
+        if ".Values.agent.tls." in text:
+            errors.append(f"{rel}: unguarded .Values.agent.tls access")
+        if ".Values.server.tls." in text:
+            errors.append(f"{rel}: unguarded .Values.server.tls access")
 
     if errors:
         return errors

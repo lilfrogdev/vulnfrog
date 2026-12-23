@@ -996,6 +996,158 @@ func TestUpgradeRejectsInvalidTLSMinVersion(t *testing.T) {
 	})
 }
 
+func writeUnreadableUpgradeConfig(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions required")
+	}
+	cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server_url: https://updates.example.com\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.Chmod(cfgPath, 0o000); err != nil {
+		t.Fatalf("chmod config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+	if _, err := os.ReadFile(cfgPath); !errors.Is(err, os.ErrPermission) {
+		t.Skipf("unreadable config did not return permission error: %v", err)
+	}
+	return cfgPath
+}
+
+func TestUpgradeDefaultConfigPermissionHandling(t *testing.T) {
+	stubAgentUpgradeHooks(t)
+	unsetEnvForTest(t, "VULNFROG_AGENT_TLS_MIN_VERSION")
+	unsetEnvForTest(t, "VULNFROG_SERVER_URL")
+	asset := upgradeAssetName()
+	binary := testAgentBinary(t)
+	srv := newUpgradeTestServer(t, asset, binary, upgradeTestSums(asset, binary))
+	agentReleaseBaseURL = func(string) string { return srv.URL }
+	stubConfigPath := func(t *testing.T, path string) {
+		t.Helper()
+		orig := defaultUpgradeConfigPath
+		defaultUpgradeConfigPath = path
+		t.Cleanup(func() { defaultUpgradeConfigPath = orig })
+	}
+
+	t.Run("unreadable default config with direct upgrade flags succeeds", func(t *testing.T) {
+		cfgPath := writeUnreadableUpgradeConfig(t)
+		stubConfigPath(t, cfgPath)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "explicit version", args: []string{"--version", "v0.20.0"}},
+			{name: "download url", args: []string{"--download-url", srv.URL}},
+			{name: "download url with tls 1.3", args: []string{"--download-url", srv.URL, "--tls-min-version", "1.3"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+				args := append(append([]string{}, tc.args...), "--target", target, "--dry-run")
+				var stdout, stderr bytes.Buffer
+				code := runUpgrade(args, &stdout, &stderr)
+				if code != 0 {
+					t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+				}
+				if !strings.Contains(stdout.String(), "dry-run: target not modified") {
+					t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+				}
+			})
+		}
+
+		t.Run("verify signature without version or download url", func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(binary) })
+			mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(upgradeTestSums(asset, binary)) })
+			mux.HandleFunc("/SHA256SUMS.sigstore.json", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"bundle":"ok"}`)) })
+			sigSrv := httptest.NewServer(mux)
+			t.Cleanup(sigSrv.Close)
+
+			origRelease := agentReleaseBaseURL
+			origLookPath := agentUpgradeLookPath
+			origRunCmd := agentUpgradeRunCmd
+			agentReleaseBaseURL = func(string) string { return sigSrv.URL }
+			agentUpgradeLookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
+			agentUpgradeRunCmd = func(string, ...string) error { return nil }
+			t.Cleanup(func() {
+				agentReleaseBaseURL = origRelease
+				agentUpgradeLookPath = origLookPath
+				agentUpgradeRunCmd = origRunCmd
+			})
+
+			target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+			var stdout, stderr bytes.Buffer
+			code := runUpgrade([]string{"--verify-signature", "--target", target, "--dry-run"}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("runUpgrade --verify-signature = %d, stderr: %s", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "dry-run: target not modified") {
+				t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+			}
+		})
+	})
+
+	t.Run("unreadable default config without direct flags fails closed", func(t *testing.T) {
+		cfgPath := writeUnreadableUpgradeConfig(t)
+		stubConfigPath(t, cfgPath)
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade([]string{"--dry-run"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot load config") {
+			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+		}
+	})
+
+	t.Run("explicit unreadable config fails closed", func(t *testing.T) {
+		cfgPath := writeUnreadableUpgradeConfig(t)
+		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+		var stdout, stderr bytes.Buffer
+		code := runUpgrade([]string{
+			"--config", cfgPath,
+			"--version", "v0.20.0",
+			"--download-url", srv.URL,
+			"--target", target,
+			"--dry-run",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot load config") {
+			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+		}
+	})
+
+	t.Run("malformed readable default config fails closed for direct upgrades", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server_url: [unterminated\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		stubConfigPath(t, cfgPath)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "explicit version", args: []string{"--version", "v0.20.0"}},
+			{name: "download url", args: []string{"--download-url", srv.URL}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+				args := append(append([]string{}, tc.args...), "--target", target, "--dry-run")
+				var stdout, stderr bytes.Buffer
+				code := runUpgrade(args, &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "cannot load config") {
+					t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+				}
+			})
+		}
+	})
+}
+
 func TestUpgradeImplicitDefaultConfigValidation(t *testing.T) {
 	stubConfigPath := func(t *testing.T, path string) {
 		t.Helper()

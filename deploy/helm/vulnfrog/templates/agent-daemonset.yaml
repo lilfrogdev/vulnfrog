@@ -1,4 +1,5 @@
 {{- if .Values.agent.enabled }}
+{{- $agentTLS := .Values.agent.tls | default dict }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -73,7 +74,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-{{- if .Values.agent.tls.caConfigMap }}
+{{- if $agentTLS.caConfigMap }}
             - name: SSL_CERT_FILE
               value: /etc/ssl/certs/vulnfrog-ca.crt
 {{- end }}
@@ -112,10 +113,10 @@ spec:
               mountPath: /sys/kernel/tracing
               readOnly: true
 {{- end }}
-{{- if .Values.agent.tls.caConfigMap }}
+{{- if $agentTLS.caConfigMap }}
             - name: ca-bundle
               mountPath: /etc/ssl/certs/vulnfrog-ca.crt
-              subPath: {{ .Values.agent.tls.caKey | quote }}
+              subPath: {{ $agentTLS.caKey | quote }}
               readOnly: true
 {{- end }}
       volumes:
@@ -160,13 +161,13 @@ spec:
             path: /sys/kernel/tracing
             type: Directory
 {{- end }}
-{{- if .Values.agent.tls.caConfigMap }}
+{{- if $agentTLS.caConfigMap }}
         - name: ca-bundle
           configMap:
-            name: {{ .Values.agent.tls.caConfigMap | quote }}
+            name: {{ $agentTLS.caConfigMap | quote }}
             items:
-              - key: {{ .Values.agent.tls.caKey | quote }}
-                path: {{ .Values.agent.tls.caKey | quote }}
+              - key: {{ $agentTLS.caKey | quote }}
+                path: {{ $agentTLS.caKey | quote }}
 {{- end }}
       {{- with .Values.agent.nodeSelector }}
       nodeSelector:

@@ -55,7 +55,7 @@ doc = {
         "method": "strace-network-syscalls+netns" if netns_bool else "strace-network-syscalls",
         "loopback_only": True,
         "netns_isolated": netns_bool,
-        "trace_syscalls": ["connect", "sendto", "sendmsg"],
+        "trace_syscalls": ["socket", "close", "connect", "sendto", "sendmsg"],
         "allowlist": "designated loopback server endpoint only",
     },
     "tls": tls == "true",
@@ -119,14 +119,29 @@ except OSError as exc:
     print(f"cannot read trace log: {exc}", file=sys.stderr)
     sys.exit(2)
 
+pid_re = re.compile(r'^(?:\[pid\s+(\d+)\]\s*|(\d+)\s+)?(.*)$')
+unfinished_re = re.compile(r'^(.*)<unfinished \.\.\.>\s*$')
+resumed_re = re.compile(r'^<\.\.\.\s+([A-Za-z_][A-Za-z0-9_]*)\s+resumed>(.*)$')
+syscall_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\(')
+socket_re = re.compile(r'^socket\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*[^)]*\)\s*=\s*(-?\d+)')
+close_re = re.compile(r'^close\(\s*(\d+)\s*\)\s*=')
+connect_re = re.compile(r'^connect\(\s*(\d+)\s*,')
 struct_re = re.compile(r'\{[^{}]*sa_family=(AF_INET6|AF_INET)\b[^{}]*\}')
+family_re = re.compile(r'\bsa_family=(AF_INET6|AF_INET)\b')
 port_re = re.compile(r'(?:sin|sin6)_port=htons\((\d+)\)')
 v4_re = re.compile(r'inet_addr\("([^"]+)"\)')
 v6_re = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"')
 
 violations = []
-for line in lines:
-    for match in struct_re.finditer(line):
+dgram_fds = {}
+pending = {}
+
+def scan(pid, syscall, fd, text):
+    matches = list(struct_re.finditer(text))
+    if not matches and family_re.search(text):
+        violations.append("unparseable AF_INET destination in trace line")
+        return
+    for match in matches:
         frag = match.group(0)
         family = match.group(1)
         port_m = port_re.search(frag)
@@ -144,8 +159,76 @@ for line in lines:
         port = int(port_m.group(1))
         endpoint = (str(ip), port)
         label = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
-        if endpoint not in allowed:
-            violations.append(label)
+        if endpoint in allowed:
+            continue
+        if syscall == "connect" and ip.is_unspecified and fd in dgram_fds.get(pid, ()):
+            continue
+        violations.append(label)
+
+def scan_unfinished(pid, prefix):
+    prefix = prefix.lstrip()
+    match = syscall_re.match(prefix)
+    syscall = match.group(1) if match else None
+    fd = None
+    if syscall == "connect":
+        cm = connect_re.match(prefix)
+        if cm:
+            fd = int(cm.group(1))
+    scan(pid, syscall, fd, prefix)
+
+def process(pid, body):
+    body = body.lstrip()
+    match = syscall_re.match(body)
+    syscall = match.group(1) if match else None
+    if syscall == "socket":
+        sm = socket_re.match(body)
+        if sm:
+            domain = sm.group(1).strip()
+            socktype = sm.group(2).strip()
+            fd = int(sm.group(3))
+            if fd >= 0:
+                fds = dgram_fds.setdefault(pid, set())
+                tokens = [t.strip() for t in socktype.split("|")]
+                if domain in ("AF_INET", "AF_INET6") and "SOCK_DGRAM" in tokens:
+                    fds.add(fd)
+                else:
+                    fds.discard(fd)
+    elif syscall == "close":
+        cm = close_re.match(body)
+        if cm:
+            fds = dgram_fds.get(pid)
+            if fds is not None:
+                fds.discard(int(cm.group(1)))
+    elif syscall == "connect":
+        cm = connect_re.match(body)
+        fd = int(cm.group(1)) if cm else None
+        scan(pid, syscall, fd, body)
+    else:
+        scan(pid, syscall, None, body)
+
+for raw in lines:
+    match = pid_re.match(raw)
+    pid = (match.group(1) or match.group(2) or "0") if match else "0"
+    body = match.group(3) if match else raw
+    um = unfinished_re.match(body)
+    if um:
+        if pid in pending:
+            scan_unfinished(pid, pending[pid])
+        pending[pid] = um.group(1)
+        continue
+    rm = resumed_re.match(body)
+    if rm:
+        suffix = rm.group(2)
+        prefix = pending.pop(pid, None)
+        if prefix is not None:
+            process(pid, prefix + suffix)
+        else:
+            scan(pid, rm.group(1), None, suffix)
+        continue
+    process(pid, body)
+
+for pid, prefix in pending.items():
+    scan_unfinished(pid, prefix)
 
 if violations:
     for item in sorted(set(violations)):
@@ -326,7 +409,7 @@ if [ "${INTERNAL_SCENARIO}" -eq 1 ]; then
     STATE_FILE="${SCENARIO_TMP}/agent-${MODE}.state"
 
     "${ENV_ARGS[@]}" ${TLS_VARS[@]+"${TLS_VARS[@]}"} VULNFROG_SESSION_SECRET="${SECRET}" \
-        strace -f -e trace=connect,sendto,sendmsg -o "${SRV_LOG}" \
+        strace -f -e trace=socket,close,connect,sendto,sendmsg -o "${SRV_LOG}" \
         "${CLI}" serve --airgap-mode --listen "127.0.0.1:${PORT}" --base-url "${BASE}" \
         --db "${SRV_DB}" --log-dir "${SRV_LOGS}" \
         --offline-bundle "${BUNDLE}" --bundle-pubkey "${PUBKEY}" \
@@ -361,7 +444,7 @@ if [ "${INTERNAL_SCENARIO}" -eq 1 ]; then
         AGENT_TLS_ENV=("SSL_CERT_FILE=${CERT}")
     fi
     if ! "${ENV_ARGS[@]}" ${AGENT_TLS_ENV[@]+"${AGENT_TLS_ENV[@]}"} \
-        strace -f -e trace=connect,sendto,sendmsg -o "${AGENT_LOG}" \
+        strace -f -e trace=socket,close,connect,sendto,sendmsg -o "${AGENT_LOG}" \
         "${AGENT}" scan --submit --server "${BASE}" --docker-socket /nonexistent/vulnfrog-disabled-docker.sock --enroll-stdin --state-file "${STATE_FILE}" \
         <"${TOKEN_FILE}" >"${AGENT_OUT}" 2>"${AGENT_ERR}"; then
         cat "${AGENT_ERR}" >&2 || true
@@ -460,7 +543,7 @@ fi
 if ! command -v strace >/dev/null 2>&1; then
     skip_or_fail "strace not installed"
 fi
-if ! strace -f -e trace=connect,sendto,sendmsg -o "${TMP}/probe.log" true >/dev/null 2>&1; then
+if ! strace -f -e trace=socket,close,connect,sendto,sendmsg -o "${TMP}/probe.log" true >/dev/null 2>&1; then
     skip_or_fail "strace cannot attach to processes in this environment"
 fi
 if command -v unshare >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
@@ -530,9 +613,60 @@ if [ "${SYN_OK_RC}" -ne 0 ] || [ "${SYN_BAD_RC}" -ne 42 ]; then
 fi
 add_check "detector_allowlist_semantics" "passed" "AF_UNIX/AF_NETLINK ignored; designated loopback endpoint allowed; other loopback/DNS ports flagged with rc=42"
 
+cat >"${TMP}/synthetic-dgram-ok.log" <<'LOG'
+10 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+10 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+10 socket(AF_INET6, SOCK_DGRAM|SOCK_CLOEXEC, <unfinished ...>
+11 close(99) = -1 EBADF (Bad file descriptor)
+10 <... socket resumed>IPPROTO_UDP) = 4
+10 connect(4, {sa_family=AF_INET6, sin6_port=htons(22), sin6_flowinfo=htonl(0), <unfinished ...>
+11 socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) = 1023
+10 <... connect resumed>sin6_addr=inet_pton(AF_INET6, "::"), sin6_scope_id=0}, 28) = 0
+LOG
+cat >"${TMP}/synthetic-stream-unspec.log" <<'LOG'
+1 socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) = 3
+1 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = -1 ENETUNREACH (Network is unreachable)
+LOG
+cat >"${TMP}/synthetic-dgram-sendto.log" <<'LOG'
+1 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+1 sendto(3, "x", 1, 0, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 1
+LOG
+cat >"${TMP}/synthetic-dgram-loopback.log" <<'LOG'
+1 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+1 connect(3, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-closed-dgram.log" <<'LOG'
+1 socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) = 3
+1 close(3) = 0
+1 connect(3, {sa_family=AF_INET, sin_port=htons(22), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+LOG
+cat >"${TMP}/synthetic-unfinished-payload.log" <<'LOG'
+1 sendto(3, "<unfinished ...>", 16, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("8.8.8.8")}, 16) = 16
+LOG
+set +e
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-dgram-ok.log" "127.0.0.1:8443" >/dev/null 2>&1
+DGRAM_OK_RC=$?
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-stream-unspec.log" "127.0.0.1:8443" >/dev/null 2>&1
+STREAM_UNSPEC_RC=$?
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-dgram-sendto.log" "127.0.0.1:8443" >/dev/null 2>&1
+DGRAM_SENDTO_RC=$?
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-dgram-loopback.log" "127.0.0.1:8443" >/dev/null 2>&1
+DGRAM_LOOPBACK_RC=$?
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-closed-dgram.log" "127.0.0.1:8443" >/dev/null 2>&1
+CLOSED_DGRAM_RC=$?
+python3 "${TMP}/detect_egress.py" "${TMP}/synthetic-unfinished-payload.log" "127.0.0.1:8443" >/dev/null 2>&1
+UNFINISHED_PAYLOAD_RC=$?
+set -e
+if [ "${DGRAM_OK_RC}" -ne 0 ] || [ "${STREAM_UNSPEC_RC}" -ne 42 ] || [ "${DGRAM_SENDTO_RC}" -ne 42 ] || [ "${DGRAM_LOOPBACK_RC}" -ne 42 ] || [ "${CLOSED_DGRAM_RC}" -ne 42 ] || [ "${UNFINISHED_PAYLOAD_RC}" -ne 42 ]; then
+    echo "FAIL: detector socket-type self-check failed (dgram_ok=${DGRAM_OK_RC}, stream_unspec=${STREAM_UNSPEC_RC}, dgram_sendto=${DGRAM_SENDTO_RC}, dgram_loopback=${DGRAM_LOOPBACK_RC}, closed_dgram=${CLOSED_DGRAM_RC}, unfinished_payload=${UNFINISHED_PAYLOAD_RC})" >&2
+    write_summary "failed" "detector socket-type self-check failed" "${CHECKS}"
+    exit 1
+fi
+add_check "detector_socket_type_semantics" "passed" "SOCK_DGRAM unspecified connect allowed (incl. SOCK_DGRAM|SOCK_CLOEXEC and split lines); SOCK_STREAM unspecified connect, SOCK_DGRAM sendto, non-unspecified SOCK_DGRAM connect, and closed fd connect rejected with rc=42"
+
 POS_LOG="${TMP}/positive.log"
 set +e
-strace -f -e trace=connect,sendto,sendmsg -o "${POS_LOG}" python3 - <<'PY' >/dev/null 2>&1
+strace -f -e trace=socket,close,connect,sendto,sendmsg -o "${POS_LOG}" python3 - <<'PY' >/dev/null 2>&1
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.settimeout(0.25)

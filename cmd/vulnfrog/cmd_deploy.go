@@ -116,26 +116,39 @@ func (execDeployRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name 
 }
 
 type deployProfile struct {
-	Arch                  string
-	Profile               string
-	TLSMode               string
-	TLSMinVersion         string
-	TLSOutboundMinVersion string
-	AgentTLSMinVersion    string
-	BaseURL               string
-	ListenAddr            string
-	Email                 string
-	ACMEDomain            string
-	AlertSeverity         string
-	CookieSecure          bool
-	AllowHTTPBootstrap    bool
-	BinaryExists          bool
-	DBExists              bool
-	ConfigExists          bool
-	AgentBinaryExists     bool
-	AgentTokenExists      bool
-	InstallAgent          bool
-	Retention             int
+	Arch                      string
+	Profile                   string
+	TLSMode                   string
+	TLSMinVersion             string
+	TLSOutboundMinVersion     string
+	AgentTLSMinVersion        string
+	BaseURL                   string
+	ListenAddr                string
+	Email                     string
+	ACMEDomain                string
+	AlertSeverity             string
+	CookieSecure              bool
+	AllowHTTPBootstrap        bool
+	BinaryExists              bool
+	DBExists                  bool
+	ConfigExists              bool
+	AgentBinaryExists         bool
+	AgentTokenExists          bool
+	BinarySupportsTLSMin      bool
+	AgentBinarySupportsTLSMin bool
+	InstallAgent              bool
+	Retention                 int
+}
+
+type deployProbeState struct {
+	ConfigExists              bool
+	AgentBinaryExists         bool
+	AgentTokenExists          bool
+	ServerTLSMin              string
+	ServerTLSOutboundMin      string
+	AgentTLSMin               string
+	BinarySupportsTLSMin      bool
+	AgentBinarySupportsTLSMin bool
 }
 
 type deployResult struct {
@@ -632,6 +645,27 @@ func buildDeployProfile(opts deployOptions, arch string, tailscaleActive bool, t
 }
 
 func buildDeployProfileFromProbe(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists, configExists, agentBinaryExists, agentTokenExists bool) deployProfile {
+	return buildDeployProfileFromProbeState(opts, arch, tailscaleActive, tailscaleDNS, binaryExists, dbExists, deployProbeState{
+		ConfigExists:      configExists,
+		AgentBinaryExists: agentBinaryExists,
+		AgentTokenExists:  agentTokenExists,
+	})
+}
+
+func resolveDeployTLSMinVersion(explicit, observed string) string {
+	if strings.TrimSpace(explicit) != "" {
+		if normalized, err := netutil.NormalizeTLSMinVersion(explicit); err == nil {
+			return normalized
+		}
+		return netutil.DefaultTLSMinVersion
+	}
+	if normalized, _, err := netutil.ParseExplicitTLSMinVersion(observed); err == nil {
+		return normalized
+	}
+	return netutil.DefaultTLSMinVersion
+}
+
+func buildDeployProfileFromProbeState(opts deployOptions, arch string, tailscaleActive bool, tailscaleDNS string, binaryExists, dbExists bool, state deployProbeState) deployProfile {
 	email := strings.TrimSpace(opts.Email)
 	if email == "" {
 		email = "admin@vulnfrog.local"
@@ -668,40 +702,28 @@ func buildDeployProfileFromProbe(opts deployOptions, arch string, tailscaleActiv
 			mode = "none"
 		}
 	}
-	tlsMinVersion, err := netutil.NormalizeTLSMinVersion(opts.TLSMinVersion)
-	if err != nil {
-		tlsMinVersion = netutil.DefaultTLSMinVersion
-	}
-	tlsOutboundMinVersion, err := netutil.NormalizeTLSMinVersion(opts.TLSOutboundMinVersion)
-	if err != nil {
-		tlsOutboundMinVersion = netutil.DefaultTLSMinVersion
-	}
-	agentTLSMinVersion := ""
-	if raw := strings.TrimSpace(opts.AgentTLSMinVersion); raw != "" {
-		if normalized, normalizeErr := netutil.NormalizeTLSMinVersion(raw); normalizeErr == nil {
-			agentTLSMinVersion = normalized
-		}
-	}
-	if agentTLSMinVersion == "" {
-		agentTLSMinVersion = netutil.DefaultTLSMinVersion
-	}
+	tlsMinVersion := resolveDeployTLSMinVersion(opts.TLSMinVersion, state.ServerTLSMin)
+	tlsOutboundMinVersion := resolveDeployTLSMinVersion(opts.TLSOutboundMinVersion, state.ServerTLSOutboundMin)
+	agentTLSMinVersion := resolveDeployTLSMinVersion(opts.AgentTLSMinVersion, state.AgentTLSMin)
 	profile := deployProfile{
-		Arch:                  arch,
-		Profile:               prof,
-		TLSMode:               mode,
-		TLSMinVersion:         tlsMinVersion,
-		TLSOutboundMinVersion: tlsOutboundMinVersion,
-		AgentTLSMinVersion:    agentTLSMinVersion,
-		Email:                 email,
-		BaseURL:               baseURL,
-		AlertSeverity:         alertSeverity,
-		BinaryExists:          binaryExists,
-		DBExists:              dbExists,
-		ConfigExists:          configExists,
-		AgentBinaryExists:     agentBinaryExists,
-		AgentTokenExists:      agentTokenExists,
-		InstallAgent:          installAgent,
-		Retention:             retention,
+		Arch:                      arch,
+		Profile:                   prof,
+		TLSMode:                   mode,
+		TLSMinVersion:             tlsMinVersion,
+		TLSOutboundMinVersion:     tlsOutboundMinVersion,
+		AgentTLSMinVersion:        agentTLSMinVersion,
+		Email:                     email,
+		BaseURL:                   baseURL,
+		AlertSeverity:             alertSeverity,
+		BinaryExists:              binaryExists,
+		DBExists:                  dbExists,
+		ConfigExists:              state.ConfigExists,
+		AgentBinaryExists:         state.AgentBinaryExists,
+		AgentTokenExists:          state.AgentTokenExists,
+		BinarySupportsTLSMin:      state.BinarySupportsTLSMin,
+		AgentBinarySupportsTLSMin: state.AgentBinarySupportsTLSMin,
+		InstallAgent:              installAgent,
+		Retention:                 retention,
 	}
 	switch mode {
 	case "acme":
@@ -1429,6 +1451,145 @@ func formatDeployCommand(name string, args []string) string {
 	return strings.TrimSpace(name + " " + strings.Join(args, " "))
 }
 
+const deployProbeYAMLAwkHelpers = `function trim(s) {
+  sub(/^[[:blank:]]+/, "", s)
+  sub(/[[:blank:]]+$/, "", s)
+  return s
+}
+function key_name(line,   idx) {
+  idx = index(line, ":")
+  if (idx <= 0) return ""
+  return trim(substr(line, 1, idx - 1))
+}
+function decode_scalar(raw,   s, q, i, n, c, out, rest) {
+  s = trim(raw)
+  if (s == "") return ""
+  q = substr(s, 1, 1)
+  if (q == "\"" || q == "'") {
+    out = ""
+    n = length(s)
+    for (i = 2; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (q == "\"" && c == "\\" && i < n) {
+        i++
+        c = substr(s, i, 1)
+        if (c != "\"" && c != "\\" && c != "/") return ""
+        out = out c
+        continue
+      }
+      if (c == q) {
+        if (q == "'" && i < n && substr(s, i + 1, 1) == "'") {
+          out = out "'"
+          i++
+          continue
+        }
+        rest = substr(s, i + 1)
+        sub(/^[[:blank:]]+/, "", rest)
+        if (rest != "" && rest !~ /^#/) return ""
+        return out
+      }
+      out = out c
+    }
+    return ""
+  }
+  sub(/[[:blank:]]+#.*$/, "", s)
+  s = trim(s)
+  if (s ~ /^[!&*|>]/) return ""
+  return s
+}
+function line_value(line,   idx) {
+  idx = index(line, ":")
+  if (idx <= 0) return ""
+  return decode_scalar(substr(line, idx + 1))
+}
+`
+
+const deployProbeServerTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); in_server = 0; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1; min_v = ""; out_v = "" }
+{
+  line = $0
+  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
+  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
+  if (line ~ /^[[:blank:]]*\t/) next
+  match(line, /^[[:blank:]]*/)
+  indent = RLENGTH
+  trimmed = substr(line, indent + 1)
+  if (indent == 0) {
+    if (trimmed ~ /^server:[[:blank:]]*(#.*)?$/) {
+      in_server = 1; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1
+    } else {
+      in_server = 0; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1
+    }
+    next
+  }
+  if (!in_server) next
+  if (child_indent < 0) child_indent = indent
+  if (indent < child_indent) { in_server = 0; in_tls = 0; next }
+  if (in_tls) {
+    if (indent <= tls_indent) {
+      in_tls = 0
+    } else {
+      if (tls_child < 0) tls_child = indent
+      if (indent == tls_child) {
+        k = key_name(trimmed)
+        if (k == "min_version") {
+          v = line_value(trimmed)
+          if (v == "1.2" || v == "1.3") min_v = v
+        } else if (k == "outbound_min_version") {
+          v = line_value(trimmed)
+          if (v == "1.2" || v == "1.3") out_v = v
+        }
+      }
+      next
+    }
+  }
+  if (indent == child_indent && trimmed ~ /^tls:[[:blank:]]*(#.*)?$/) {
+    in_tls = 1; tls_indent = indent; tls_child = -1
+  }
+  next
+}
+END {
+  if (min_v != "") printf "VF_SERVER_TLS_MIN=%s\n", min_v
+  if (out_v != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", out_v
+}
+`
+
+const deployProbeAgentTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); in_agent = 0; agent_child = -1; nested_v = ""; direct_v = "" }
+{
+  line = $0
+  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
+  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
+  if (line ~ /^[[:blank:]]*\t/) next
+  match(line, /^[[:blank:]]*/)
+  indent = RLENGTH
+  trimmed = substr(line, indent + 1)
+  k = key_name(trimmed)
+  if (indent == 0) {
+    if (trimmed ~ /^agent:[[:blank:]]*(#.*)?$/) {
+      in_agent = 1; agent_child = -1
+    } else {
+      in_agent = 0; agent_child = -1
+      if (k == "tls_min_version") {
+        v = line_value(trimmed)
+        if (v == "1.2" || v == "1.3") direct_v = v
+      }
+    }
+    next
+  }
+  if (!in_agent) next
+  if (agent_child < 0) agent_child = indent
+  if (indent < agent_child) { in_agent = 0; next }
+  if (indent != agent_child) next
+  if (k == "tls_min_version") {
+    v = line_value(trimmed)
+    if (v == "1.2" || v == "1.3") nested_v = v
+  }
+}
+END {
+  v = (nested_v != "") ? nested_v : direct_v
+  if (v != "") printf "VF_AGENT_TLS_MIN=%s\n", v
+}
+`
+
 func deployProbeScript() string {
 	return strings.Join([]string{
 		`printf 'VF_OS=%s\n' "$(uname -s)"`,
@@ -1439,9 +1600,26 @@ func deployProbeScript() string {
 		`else`,
 		`  printf 'VF_TAILSCALE=0\n'`,
 		`fi`,
-		`if [ -x ` + deployRemoteBinary + ` ]; then printf 'VF_BINARY=1\n'; else printf 'VF_BINARY=0\n'; fi`,
+		`if [ -x ` + deployRemoteBinary + ` ]; then`,
+		`  printf 'VF_BINARY=1\n'`,
+		`  if ` + deployRemoteBinary + ` serve --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)' && ` + deployRemoteBinary + ` serve --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-outbound-min-version([[:space:]=]|$)'; then`,
+		`    printf 'VF_BINARY_TLS_MIN=1\n'`,
+		`  else`,
+		`    printf 'VF_BINARY_TLS_MIN=0\n'`,
+		`  fi`,
+		`else`,
+		`  printf 'VF_BINARY=0\n'`,
+		`  printf 'VF_BINARY_TLS_MIN=0\n'`,
+		`fi`,
 		`if sudo -n test -e ` + deployRemoteDB + ` 2>/dev/null || [ -e ` + deployRemoteDB + ` ]; then printf 'VF_DB=1\n'; else printf 'VF_DB=0\n'; fi`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
+		`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
+		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then`,
+		`  vf_read_config ` + deployRemoteConfig + ` | awk ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeServerTLSMinAwk),
+		`fi`,
+		`if sudo -n test -e ` + deployRemoteAgentConfig + ` 2>/dev/null || [ -e ` + deployRemoteAgentConfig + ` ]; then`,
+		`  vf_read_config ` + deployRemoteAgentConfig + ` | awk ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeAgentTLSMinAwk),
+		`fi`,
 		`agent_ok=0`,
 		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,
 		`  agent_stat=$(stat -c '%u %a' ` + deployRemoteAgentBinary + ` 2>/dev/null || stat -f '%u %Lp' ` + deployRemoteAgentBinary + ` 2>/dev/null || true)`,
@@ -1451,7 +1629,17 @@ func deployProbeScript() string {
 		`    if [ $((0$agent_mode & 0022)) -eq 0 ]; then agent_ok=1; fi`,
 		`  fi`,
 		`fi`,
-		`if [ "$agent_ok" = "1" ]; then printf 'VF_AGENT_BINARY=1\n'; else printf 'VF_AGENT_BINARY=0\n'; fi`,
+		`if [ "$agent_ok" = "1" ]; then`,
+		`  printf 'VF_AGENT_BINARY=1\n'`,
+		`  if ` + deployRemoteAgentBinary + ` run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then`,
+		`    printf 'VF_AGENT_BINARY_TLS_MIN=1\n'`,
+		`  else`,
+		`    printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
+		`  fi`,
+		`else`,
+		`  printf 'VF_AGENT_BINARY=0\n'`,
+		`  printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
+		`fi`,
 		`agent_token_ok=0`,
 		`if sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null; then`,
 		`  agent_token_ok=1`,
@@ -1575,6 +1763,14 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	profile, err := probeDeploy(ctx, opts, deps)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		return 1
+	}
+	if profile.BinaryExists && !profile.BinarySupportsTLSMin && (profile.TLSMinVersion == "1.3" || profile.TLSOutboundMinVersion == "1.3") {
+		fmt.Fprintf(stderr, "vulnfrog: existing remote %s binary predates TLS minimum-version enforcement (--tls-min-version / --tls-outbound-min-version) and cannot serve TLS 1.3; upgrade it before deploying TLS 1.3 (run `sudo vulnfrog upgrade` on the host or remove/replace %s)\n", deployRemoteBinary, deployRemoteBinary)
+		return 1
+	}
+	if profile.InstallAgent && profile.AgentTLSMinVersion == "1.3" && profile.AgentBinaryExists && !profile.AgentBinarySupportsTLSMin {
+		fmt.Fprintf(stderr, "vulnfrog: existing remote %s binary predates TLS minimum-version enforcement (--tls-min-version) and cannot use agent TLS 1.3; upgrade it before deploying agent TLS 1.3 (run `sudo vulnfrog-agent upgrade` on the host or remove/replace %s)\n", deployRemoteAgentBinary, deployRemoteAgentBinary)
 		return 1
 	}
 	if profile.InstallAgent {
@@ -1947,16 +2143,23 @@ func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (depl
 		return deployProfile{}, fmt.Errorf("unsupported remote architecture %q (use amd64 or arm64)", values["VF_ARCH"])
 	}
 	tailscaleActive := values["VF_TAILSCALE"] == "1"
-	return buildDeployProfileFromProbe(
+	return buildDeployProfileFromProbeState(
 		opts,
 		arch,
 		tailscaleActive,
 		values["VF_TAILSCALE_DNS"],
 		values["VF_BINARY"] == "1",
 		values["VF_DB"] == "1",
-		values["VF_CONFIG"] == "1",
-		values["VF_AGENT_BINARY"] == "1",
-		values["VF_AGENT_TOKEN"] == "1",
+		deployProbeState{
+			ConfigExists:              values["VF_CONFIG"] == "1",
+			AgentBinaryExists:         values["VF_AGENT_BINARY"] == "1",
+			AgentTokenExists:          values["VF_AGENT_TOKEN"] == "1",
+			ServerTLSMin:              values["VF_SERVER_TLS_MIN"],
+			ServerTLSOutboundMin:      values["VF_SERVER_TLS_OUTBOUND_MIN"],
+			AgentTLSMin:               values["VF_AGENT_TLS_MIN"],
+			BinarySupportsTLSMin:      values["VF_BINARY_TLS_MIN"] == "1",
+			AgentBinarySupportsTLSMin: values["VF_AGENT_BINARY_TLS_MIN"] == "1",
+		},
 	), nil
 }
 

@@ -47,10 +47,11 @@ type OSVQuerier interface {
 }
 
 type OSVClient struct {
-	endpoint   string
-	httpClient *http.Client
-	bundle     *OfflineBundle
-	airgap     bool
+	endpoint    string
+	httpClient  *http.Client
+	bundle      *OfflineBundle
+	airgap      bool
+	bundleValid func() bool
 
 	mu              sync.RWMutex
 	cache           lruTTLCache[[]Vulnerability]
@@ -205,6 +206,15 @@ func (c *OSVClient) SetOfflineBundle(bundle *OfflineBundle, airgap bool) {
 	c.mu.Unlock()
 }
 
+func (c *OSVClient) SetOfflineBundleValidator(fn func() bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.bundleValid = fn
+	c.mu.Unlock()
+}
+
 // ClearCache drops all cached package, advisory, and detail entries.
 func (c *OSVClient) ClearCache() {
 	if c == nil {
@@ -217,11 +227,14 @@ func (c *OSVClient) ClearCache() {
 	c.mu.Unlock()
 }
 
-func (c *OSVClient) offlineConfig() (*OfflineBundle, bool) {
+func (c *OSVClient) offlineConfig() (*OfflineBundle, bool, bool) {
 	c.mu.RLock()
-	bundle, airgap := c.bundle, c.airgap
+	bundle, airgap, valid := c.bundle, c.airgap, c.bundleValid
 	c.mu.RUnlock()
-	return bundle, airgap
+	if bundle != nil && valid != nil && !valid() {
+		return nil, airgap, true
+	}
+	return bundle, airgap, false
 }
 
 func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
@@ -253,7 +266,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		return out, nil
 	}
 
-	bundle, airgap := c.offlineConfig()
+	bundle, airgap, expired := c.offlineConfig()
 	if bundle != nil {
 		bundled, err := bundle.QueryBatch(ctx, pkgs)
 		if err != nil {
@@ -267,6 +280,9 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		}
 	}
 	if airgap {
+		if expired {
+			return out, fmt.Errorf("offline advisory bundle is expired")
+		}
 		return out, nil
 	}
 
@@ -442,7 +458,7 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	bundle, airgap := c.offlineConfig()
+	bundle, airgap, expired := c.offlineConfig()
 	if bundle != nil {
 		bundled, err := bundle.GetAdvisory(ctx, vulnID)
 		if err == nil && bundled != nil {
@@ -456,6 +472,9 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 		}
 	}
 	if airgap {
+		if expired {
+			return nil, fmt.Errorf("advisory %s is unavailable: offline advisory bundle is expired", vulnID)
+		}
 		return nil, fmt.Errorf("advisory %s is unavailable in airgap mode", vulnID)
 	}
 	key := strings.ToUpper(vulnID)

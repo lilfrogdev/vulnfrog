@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -90,6 +91,7 @@ func repoRoot(t *testing.T) string {
 
 func validateInsecureTLSAllowlist(matches []insecureTLSMatch, allowlist map[insecureTLSAllowlistKey]int) []string {
 	counts := make(map[insecureTLSAllowlistKey]int, len(allowlist))
+	lines := make(map[insecureTLSAllowlistKey][]int, len(allowlist))
 	for key := range allowlist {
 		counts[key] = 0
 	}
@@ -100,10 +102,20 @@ func validateInsecureTLSAllowlist(matches []insecureTLSMatch, allowlist map[inse
 			continue
 		}
 		counts[match.key]++
+		lines[match.key] = append(lines[match.key], match.line)
 	}
 	for key, count := range counts {
-		if count == 0 {
+		switch {
+		case count == 0:
 			errs = append(errs, fmt.Sprintf("stale allowlist entry %s :: %s has 0 matches in the repo", key.path, key.fn))
+		case count > 1:
+			lineNumbers := lines[key]
+			sort.Ints(lineNumbers)
+			parts := make([]string, len(lineNumbers))
+			for i, line := range lineNumbers {
+				parts[i] = strconv.Itoa(line)
+			}
+			errs = append(errs, fmt.Sprintf("%s:%d: duplicate InsecureSkipVerify in allowlisted function %q (found %d matches at lines %s; expected exactly 1)", key.path, lineNumbers[0], key.fn, count, strings.Join(parts, ", ")))
 		}
 	}
 	sort.Strings(errs)
@@ -337,5 +349,37 @@ func TestValidateInsecureTLSAllowlistRejectsStaleEntry(t *testing.T) {
 	errs := validateInsecureTLSAllowlist(matches, allowlist)
 	if len(errs) != 1 || !strings.Contains(errs[0], "stale allowlist entry pkg/a.go :: gone") {
 		t.Fatalf("errors = %v, want stale entry error", errs)
+	}
+}
+
+func TestValidateInsecureTLSAllowlistRejectsDuplicateInAllowlistedFunction(t *testing.T) {
+	src := `package p
+
+type TLSConfig struct {
+	InsecureSkipVerify bool
+}
+
+func NewClient(cfg *TLSConfig) {
+	cfg.InsecureSkipVerify = true
+	_ = TLSConfig{InsecureSkipVerify: true}
+}
+`
+	matches := parseSyntheticInsecureTLSMatches(t, "pkg/a.go", src)
+	allowlist := map[insecureTLSAllowlistKey]int{
+		{path: "pkg/a.go", fn: "NewClient"}: 0,
+	}
+	errs := validateInsecureTLSAllowlist(matches, allowlist)
+	if len(errs) != 1 {
+		t.Fatalf("errors = %v, want 1 duplicate match error", errs)
+	}
+	for _, want := range []string{
+		"pkg/a.go:8:",
+		`duplicate InsecureSkipVerify in allowlisted function "NewClient"`,
+		"found 2 matches at lines 8, 9",
+		"expected exactly 1",
+	} {
+		if !strings.Contains(errs[0], want) {
+			t.Errorf("error missing %q: %s", want, errs[0])
+		}
 	}
 }
