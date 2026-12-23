@@ -641,7 +641,7 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 	defer st.Close()
 
 	ctx := context.Background()
-	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
+	authenticator := auth.NewLocalAdminAuth(st, "", false)
 	needsSetup, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server init: read setup status: %v\n", err)
@@ -853,7 +853,7 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
+	authenticator := auth.NewLocalAdminAuth(st, "", false)
 	ctx := context.Background()
 	targetWSID := models.DefaultWorkspaceID
 	if ref := strings.TrimSpace(*workspaceRef); ref != "" {

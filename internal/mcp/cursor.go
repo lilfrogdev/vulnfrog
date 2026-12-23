@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 )
@@ -80,18 +81,29 @@ func (s *Server) sealEventCursor(workspaceID, subject, event, argsHash string, s
 	if err != nil {
 		return "", err
 	}
-	return s.auth.SealValue(payload)
+	return s.auth.SealEventCursor(payload)
 }
 
 func (s *Server) openEventCursor(raw, workspaceID, subject, event, argsHash string) (int64, error) {
 	if s.auth == nil || raw == "" {
 		return 0, errInvalidCursor
 	}
-	decoded, err := base64.RawURLEncoding.Strict().DecodeString(raw)
-	if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != raw {
+	var body string
+	if strings.HasPrefix(raw, "m2.") {
+		body = strings.TrimPrefix(raw, "m2.")
+	} else if strings.Contains(raw, ".") {
+		return 0, errInvalidCursor
+	} else {
+		body = raw
+	}
+	if body == "" {
 		return 0, errInvalidCursor
 	}
-	payload, err := s.auth.OpenValue(raw)
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(body)
+	if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != body {
+		return 0, errInvalidCursor
+	}
+	payload, err := s.auth.OpenEventCursor(raw)
 	if err != nil {
 		return 0, errInvalidCursor
 	}

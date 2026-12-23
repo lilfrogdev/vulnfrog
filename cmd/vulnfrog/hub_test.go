@@ -1420,3 +1420,39 @@ func TestServeFailClosedBeforeDatabaseCreation(t *testing.T) {
 		}
 	})
 }
+
+func TestOfflineAdminCommandsIgnoreShortSessionSecret(t *testing.T) {
+	clearHubEnv(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "server.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server:\n  session_secret: \"short\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	dbPath := filepath.Join(dir, "hub.db")
+
+	var initOut, initErr bytes.Buffer
+	if code := runServerCommand([]string{"init", "--config", cfgPath, "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init with short session_secret failed: code=%d stderr=%s", code, initErr.String())
+	}
+	initKey := extractKey(t, initOut.String())
+
+	var keyOut, keyErr bytes.Buffer
+	if code := runServerCommand([]string{"key", "create", "--config", cfgPath, "--db", dbPath, "--name", "ci", "--scopes", "read"}, &keyOut, &keyErr); code != 0 {
+		t.Fatalf("key create with short session_secret failed: code=%d stderr=%s", code, keyErr.String())
+	}
+	scopedKey := extractKey(t, keyOut.String())
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := auth.NewLocalAdminAuth(st, "", false)
+	if _, err := a.VerifyAPIKey(context.Background(), initKey); err != nil {
+		t.Fatalf("verify init key: %v", err)
+	}
+	if _, err := a.VerifyAPIKey(context.Background(), scopedKey); err != nil {
+		t.Fatalf("verify scoped key: %v", err)
+	}
+}
