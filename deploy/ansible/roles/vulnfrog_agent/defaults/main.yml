@@ -1,0 +1,36 @@
+---
+vulnfrog_agent_version: "0.20.0"
+# auto resolves to package on Debian/RedHat families and binary elsewhere.
+vulnfrog_agent_install_method: auto
+vulnfrog_agent_release_base_url: "https://github.com/lilfrogdev/vulnfrog/releases/download"
+vulnfrog_agent_server_url: "https://vulnfrog.example.com"
+vulnfrog_agent_interval: "5m"
+vulnfrog_agent_inventory_interval: "60m"
+vulnfrog_agent_logs_enabled: false
+vulnfrog_agent_ebpf_enabled: false
+vulnfrog_agent_retain_process_args: false
+vulnfrog_agent_tags: {}
+# Optional 64-hex SHA-256 override; when empty, SHA256SUMS from the release is used.
+vulnfrog_agent_sha256: ""
+# Optional extra CA bundle path passed to curl --cacert; TLS verification stays enabled.
+vulnfrog_agent_ca_bundle: ""
+vulnfrog_agent_enrollment_token: ""
+# Optional static agent token rendered into agent.yaml; when set, no enrollment is required.
+vulnfrog_agent_token: ""
+vulnfrog_agent_owner: root
+vulnfrog_agent_group: root
+vulnfrog_agent_config_dir: /etc/vulnfrog
+vulnfrog_agent_config_path: "{{ vulnfrog_agent_config_dir }}/agent.yaml"
+# Empty auto-detects a vulnfrog system group, falling back to vulnfrog_agent_group.
+vulnfrog_agent_config_dir_group: ""
+vulnfrog_agent_config_dir_mode: "0750"
+vulnfrog_agent_state_dir: /var/lib/vulnfrog-agent
+vulnfrog_agent_state_file: "{{ vulnfrog_agent_state_dir }}/agent.token"
+vulnfrog_agent_bin_dir: /usr/local/bin
+vulnfrog_agent_binary_path: "{{ vulnfrog_agent_bin_dir }}/vulnfrog-agent"
+vulnfrog_agent_service_name: vulnfrog-agent
+vulnfrog_agent_systemd_dir: /etc/systemd/system
+vulnfrog_agent_unit_path: "{{ vulnfrog_agent_systemd_dir }}/{{ vulnfrog_agent_service_name }}.service"
+vulnfrog_agent_ebpf_dropin_dir: "{{ vulnfrog_agent_systemd_dir }}/{{ vulnfrog_agent_service_name }}.service.d"
+vulnfrog_agent_ebpf_dropin_path: "{{ vulnfrog_agent_ebpf_dropin_dir }}/ebpf.conf"
+vulnfrog_agent_manage_service: true

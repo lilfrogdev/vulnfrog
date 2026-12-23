@@ -1,0 +1,8 @@
+# Patterns to ignore when packaging the chart.
+ci/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.swp
+.git/

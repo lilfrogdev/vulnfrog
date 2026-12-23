@@ -1,0 +1,38 @@
+{{- if and .Values.networkPolicy.enabled .Values.server.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "vulnfrog.serverName" . | quote }}
+  labels:
+    {{- include "vulnfrog.serverLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "vulnfrog.serverSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "vulnfrog.agentSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "vulnfrog.readinessTestSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- with .Values.networkPolicy.extraServerIngress }}
+{{- toYaml . | nindent 4 }}
+{{- end }}
+  egress:
+{{- with .Values.networkPolicy.extraServerEgress }}
+{{- toYaml . | nindent 4 }}
+{{- else }} []
+{{- end }}
+{{- end }}

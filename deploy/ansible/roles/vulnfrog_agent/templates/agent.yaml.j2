@@ -1,0 +1,13 @@
+server_url: {{ vulnfrog_agent_server_url | to_json }}
+interval: {{ vulnfrog_agent_interval | to_json }}
+inventory_interval: {{ vulnfrog_agent_inventory_interval | to_json }}
+logs_enabled: {{ vulnfrog_agent_logs_enabled | bool | lower }}
+ebpf_enabled: {{ vulnfrog_agent_ebpf_enabled | bool | lower }}
+retain_process_args: {{ vulnfrog_agent_retain_process_args | bool | lower }}
+{% if vulnfrog_agent_token | default('') | length > 0 %}
+agent_token: {{ vulnfrog_agent_token | to_json }}
+{% endif %}
+tags:
+{% for key, value in (vulnfrog_agent_tags | default({}, true)).items() %}
+  {{ key | to_json }}: {{ value | to_json }}
+{% endfor %}

@@ -51,8 +51,10 @@ jobs:
 
       - name: Agent dependency isolation
         run: |
-          if GOOS=linux GOARCH=amd64 go list -deps ./cmd/agent | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog|golang\.org/x/term'; then
-            echo "Agent isolation violated!"
+          set -euo pipefail
+          deps="$(GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent)"
+          if printf '%s\n' "$deps" | grep -E 'modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|alerts|wakeups|mcp|api|compliance|cases|proof|externalscan)|cmd/vulnfrog|golang\.org/x/term'; then
+            echo "Agent isolation violated!" >&2
             exit 1
           fi
 
@@ -325,6 +327,25 @@ jobs:
         with:
           subject-path: 'dist/*'
 
+      - name: Stage verified agent image inputs
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/agent-image-staging"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp dist/vulnfrog-agent-linux-amd64 dist/vulnfrog-agent-linux-arm64 "$stage/"
+          cp dist/vulnfrog-agent-linux-amd64.cdx.json dist/vulnfrog-agent-linux-arm64.cdx.json "$stage/"
+          grep -E '  vulnfrog-agent-linux-(amd64|arm64)(\.cdx\.json)?$' dist/SHA256SUMS > "$stage/AGENT_SHA256SUMS"
+          test "$(wc -l < "$stage/AGENT_SHA256SUMS")" -eq 4
+          (cd "$stage" && sha256sum -c AGENT_SHA256SUMS)
+
+      - name: Upload agent image inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-release-binaries
+          path: ${{ runner.temp }}/agent-image-staging
+          retention-days: 1
+
       - name: Extract release notes from CHANGELOG.md
         id: release_notes
         run: |
@@ -421,9 +442,596 @@ jobs:
             BUILD_DATE=${{ env.BUILD_DATE }}
             GOFIPS140=v1.0.0
 
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify container image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}@${IMAGE_DIGEST}"
+          cosign sign --yes "$image"
+          cosign verify \
+            --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "$image"
+
       - name: Attest container image provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  docker-agent:
+    runs-on: ubuntu-latest
+    needs: [test, binaries]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve build metadata
+        run: |
+          set -euo pipefail
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Download verified agent image inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agent-release-binaries
+          path: agent-stage
+
+      - name: Verify staged agent binaries
+        run: |
+          set -euo pipefail
+          (cd agent-stage && sha256sum -c AGENT_SHA256SUMS)
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}-agent
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build local amd64 agent image for verification
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: agent-stage
+          file: Dockerfile.agent
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ghcr.io/${{ github.repository }}-agent:verify
+
+      - name: Verify agent image invariants
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}-agent:verify"
+          user="$(docker inspect --format '{{.Config.User}}' "$image")"
+          test "$user" = "65532:65532"
+          ports="$(docker inspect --format '{{if .Config.ExposedPorts}}{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}{{end}}' "$image")"
+          test -z "$ports"
+          version_out="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges "$image" version)"
+          printf '%s\n' "$version_out"
+          printf '%s\n' "$version_out" | grep -F "$VERSION"
+          printf '%s\n' "$version_out" | grep -F "fips_enabled=true"
+          tmp="$(mktemp -d)"
+          cid="$(docker create "$image")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+          docker cp "$cid:/vulnfrog-agent" "$tmp/vulnfrog-agent"
+          actual="$(sha256sum "$tmp/vulnfrog-agent" | awk '{print $1}')"
+          expected="$(awk '$2 == "vulnfrog-agent-linux-amd64" {print $1}' agent-stage/AGENT_SHA256SUMS)"
+          test -n "$expected"
+          test "$actual" = "$expected"
+          printf 'verified agent binary sha256: %s\n' "$actual"
+
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: agent-stage
+          file: Dockerfile.agent
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify agent image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}-agent@${IMAGE_DIGEST}"
+          cosign sign --yes "$image"
+          cosign verify \
+            --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "$image"
+
+      - name: Attest agent image provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-agent
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Resolve agent image platform digests
+        id: platform_digests
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "ghcr.io/${GITHUB_REPOSITORY}-agent@${IMAGE_DIGEST}" > "${RUNNER_TEMP}/agent-index.json"
+          python3 - "${RUNNER_TEMP}/agent-index.json" "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              index = json.load(fh)
+          digests = {}
+          for manifest in index.get("manifests", []):
+              platform = manifest.get("platform") or {}
+              if platform.get("os") != "linux":
+                  continue
+              arch = platform.get("architecture")
+              if arch in ("amd64", "arm64") and arch not in digests:
+                  digests[arch] = manifest["digest"]
+          if set(digests) != {"amd64", "arm64"}:
+              raise SystemExit(f"unexpected platform digests: {digests}")
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              for arch in ("amd64", "arm64"):
+                  out.write(f"{arch}_digest={digests[arch]}\n")
+          PY
+
+      - name: Verify BuildKit SBOM attestations in published agent index
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          AMD64_DIGEST: ${{ steps.platform_digests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.platform_digests.outputs.arm64_digest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import hashlib
+          import io
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          def origin(url):
+              parts = urllib.parse.urlsplit(url)
+              return (parts.scheme.lower(), (parts.hostname or "").lower(), 443 if parts.port is None else parts.port)
+
+          def strip_auth(req):
+              for attr in ("headers", "unredirected_hdrs"):
+                  mapping = getattr(req, attr, None)
+                  if not mapping:
+                      continue
+                  for key in [k for k in mapping if k.lower() == "authorization"]:
+                      del mapping[key]
+
+          class StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_u = urllib.parse.urlsplit(newurl)
+                  if new_u.scheme.lower() != "https":
+                      raise urllib.error.HTTPError(
+                          newurl, code, "refusing non-HTTPS redirect", headers, fp
+                      )
+                  new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new is not None and origin(newurl) != origin(req.full_url):
+                      strip_auth(new)
+                  return new
+
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(
+                      newurl, code, "redirects are disabled for token endpoint", headers, fp
+                  )
+
+          opener = urllib.request.build_opener(StripAuthRedirect())
+          token_opener = urllib.request.build_opener(NoRedirectHandler())
+          repo = f"{os.environ['GITHUB_REPOSITORY']}-agent"
+          index_digest = os.environ["IMAGE_DIGEST"]
+          expected = {
+              "linux/amd64": os.environ["AMD64_DIGEST"],
+              "linux/arm64": os.environ["ARM64_DIGEST"],
+          }
+
+          def inspect_raw(digest):
+              out = subprocess.check_output(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw",
+                   f"ghcr.io/{repo}@{digest}"],
+                  text=True,
+              )
+              return json.loads(out)
+
+          def load_blob(data):
+              if data[:2] == b"\x1f\x8b":
+                  data = gzip.decompress(data)
+              try:
+                  return json.loads(data.decode("utf-8"))
+              except Exception:
+                  pass
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  files = [m for m in tf.getmembers() if m.isfile()]
+                  if len(files) != 1:
+                      raise SystemExit("attestation layer is not a single JSON document")
+                  return json.loads(tf.extractfile(files[0]).read().decode("utf-8"))
+
+          def bearer_token():
+              url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull"
+
+              def fetch(auth):
+                  req = urllib.request.Request(url)
+                  if auth:
+                      req.add_header("Authorization", auth)
+                  with token_opener.open(req, timeout=30) as resp:
+                      return json.load(resp)["token"]
+
+              actor = os.environ.get("GITHUB_ACTOR", "")
+              token = os.environ.get("GH_TOKEN", "")
+              auth = None
+              if actor and token:
+                  cred = base64.b64encode(f"{actor}:{token}".encode()).decode()
+                  auth = f"Basic {cred}"
+              try:
+                  return fetch(auth)
+              except urllib.error.HTTPError:
+                  return fetch(None)
+
+          bearer = bearer_token()
+
+          def fetch_blob(digest):
+              global bearer
+              url = f"https://ghcr.io/v2/{repo}/blobs/{digest}"
+              for attempt in range(2):
+                  req = urllib.request.Request(url)
+                  req.add_header("Authorization", f"Bearer {bearer}")
+                  req.add_header("Accept", "application/vnd.in-toto+json, */*")
+                  try:
+                      with opener.open(req, timeout=60) as resp:
+                          return resp.read()
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 401 and attempt == 0:
+                          bearer = bearer_token()
+                          continue
+                      raise
+              raise SystemExit(f"failed to fetch blob {digest}")
+
+          def spdx_layers(manifest):
+              return [
+                  layer
+                  for layer in manifest.get("layers") or []
+                  if (layer.get("annotations") or {}).get("in-toto.io/predicate-type")
+                  == "https://spdx.dev/Document"
+              ]
+
+          def collect_spdx_layers(descriptor_digest, seen=None):
+              if seen is None:
+                  seen = set()
+              if descriptor_digest in seen:
+                  return []
+              seen.add(descriptor_digest)
+              manifest = inspect_raw(descriptor_digest)
+              if "manifests" in manifest:
+                  layers = []
+                  for child in manifest.get("manifests", []):
+                      layers.extend(collect_spdx_layers(child["digest"], seen))
+                  return layers
+              return spdx_layers(manifest)
+
+          index = inspect_raw(index_digest)
+          for platform, expected_digest in expected.items():
+              expected_hex = expected_digest.split(":", 1)[-1]
+              attestation_digests = []
+              for descriptor in index.get("manifests", []):
+                  annotations = descriptor.get("annotations") or {}
+                  if (
+                      annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+                      and annotations.get("vnd.docker.reference.digest") == expected_digest
+                  ):
+                      attestation_digests.append(descriptor["digest"])
+              if not attestation_digests:
+                  raise SystemExit(
+                      f"missing BuildKit attestation manifest for {platform} digest {expected_digest}"
+                  )
+              layers = []
+              for att_digest in attestation_digests:
+                  layers.extend(collect_spdx_layers(att_digest))
+              if not layers:
+                  raise SystemExit(
+                      f"missing SPDX SBOM layer in BuildKit attestation for {platform}"
+                  )
+              verified = False
+              errors = []
+              for layer in layers:
+                  digest = layer.get("digest")
+                  if not digest:
+                      errors.append("SPDX layer missing digest")
+                      continue
+                  try:
+                      blob = fetch_blob(digest)
+                      actual_blob_digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+                      if actual_blob_digest != digest:
+                          errors.append(
+                              f"{digest}: blob digest mismatch {actual_blob_digest}"
+                          )
+                          continue
+                      document = load_blob(blob)
+                  except Exception as exc:
+                      errors.append(f"{digest}: {exc}")
+                      continue
+                  if not isinstance(document, dict):
+                      errors.append(f"{digest}: attestation is not a JSON object")
+                      continue
+                  if document.get("_type") not in (
+                      "https://in-toto.io/Statement/v0.1",
+                      "https://in-toto.io/Statement/v1",
+                  ):
+                      errors.append(f"{digest}: unexpected _type {document.get('_type')!r}")
+                      continue
+                  if document.get("predicateType") != "https://spdx.dev/Document":
+                      errors.append(
+                          f"{digest}: unexpected predicateType {document.get('predicateType')!r}"
+                      )
+                      continue
+                  pred = document.get("predicate")
+                  if not isinstance(pred, dict) or not str(pred.get("spdxVersion", "")).startswith("SPDX-"):
+                      errors.append(f"{digest}: SPDX predicate is missing or invalid")
+                      continue
+                  packages = pred.get("packages")
+                  if not isinstance(packages, list) or not packages:
+                      errors.append(f"{digest}: SPDX packages are missing or empty")
+                      continue
+                  subjects = document.get("subject")
+                  if not isinstance(subjects, list) or not any(
+                      isinstance(subj, dict)
+                      and isinstance(subj.get("digest"), dict)
+                      and subj["digest"].get("sha256") == expected_hex
+                      for subj in subjects
+                  ):
+                      errors.append(
+                          f"{digest}: subject sha256 digest does not include {expected_hex}"
+                      )
+                      continue
+                  verified = True
+                  print(
+                      f"verified BuildKit SPDX SBOM attestation for {platform}: "
+                      f"{len(packages)} packages, subject {expected_digest}"
+                  )
+                  break
+              if not verified:
+                  raise SystemExit(
+                      f"failed SBOM verification for {platform}: " + "; ".join(errors)
+                  )
+          PY
+
+      - name: Verify published agent platform digests
+        env:
+          AMD64_DIGEST: ${{ steps.platform_digests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.platform_digests.outputs.arm64_digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}-agent"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          for arch in amd64 arm64; do
+            if [ "$arch" = "amd64" ]; then
+              digest="$AMD64_DIGEST"
+            else
+              digest="$ARM64_DIGEST"
+            fi
+            ref="${image}@${digest}"
+            docker pull --platform "linux/${arch}" "$ref"
+            user="$(docker inspect --format '{{.Config.User}}' "$ref")"
+            test "$user" = "65532:65532"
+            ports="$(docker inspect --format '{{if .Config.ExposedPorts}}{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}{{end}}' "$ref")"
+            test -z "$ports"
+            cid="$(docker create --platform "linux/${arch}" "$ref")"
+            docker cp "$cid:/vulnfrog-agent" "$tmp/vulnfrog-agent-${arch}"
+            docker rm -f "$cid" >/dev/null
+            actual="$(sha256sum "$tmp/vulnfrog-agent-${arch}" | awk '{print $1}')"
+            expected="$(awk -v key="vulnfrog-agent-linux-${arch}" '$2 == key {print $1}' agent-stage/AGENT_SHA256SUMS)"
+            test -n "$expected"
+            test "$actual" = "$expected"
+            version_out="$(docker run --rm --platform "linux/${arch}" --read-only --cap-drop=ALL --security-opt=no-new-privileges "$ref" version)"
+            printf '%s\n' "$version_out"
+            printf '%s\n' "$version_out" | grep -F "$VERSION"
+            printf '%s\n' "$version_out" | grep -F "fips_enabled=true"
+            printf 'verified linux/%s published digest %s: %s\n' "$arch" "$digest" "$actual"
+          done
+
+      - name: Attest agent SBOM (linux/amd64)
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-agent
+          subject-digest: ${{ steps.platform_digests.outputs.amd64_digest }}
+          predicate-type: https://cyclonedx.org/bom
+          predicate-path: agent-stage/vulnfrog-agent-linux-amd64.cdx.json
+          push-to-registry: true
+
+      - name: Attest agent SBOM (linux/arm64)
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-agent
+          subject-digest: ${{ steps.platform_digests.outputs.arm64_digest }}
+          predicate-type: https://cyclonedx.org/bom
+          predicate-path: agent-stage/vulnfrog-agent-linux-arm64.cdx.json
+          push-to-registry: true
+
+      - name: Verify agent image attestations
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          AMD64_DIGEST: ${{ steps.platform_digests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.platform_digests.outputs.arm64_digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}-agent"
+          gh attestation verify "oci://${image}@${IMAGE_DIGEST}" --repo "${GITHUB_REPOSITORY}"
+          gh attestation verify "oci://${image}@${AMD64_DIGEST}" --repo "${GITHUB_REPOSITORY}" --predicate-type https://cyclonedx.org/bom
+          gh attestation verify "oci://${image}@${ARM64_DIGEST}" --repo "${GITHUB_REPOSITORY}" --predicate-type https://cyclonedx.org/bom
+
+  helm:
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    needs: [test, binaries, docker, docker-agent]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve build metadata
+        run: |
+          set -euo pipefail
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Verify chart release consistency
+        run: |
+          set -euo pipefail
+          ruby -ryaml - "$VERSION" <<'RB'
+          version = ARGV.fetch(0)
+          chart = YAML.safe_load(File.read("deploy/helm/vulnfrog/Chart.yaml"))
+          values = YAML.safe_load(File.read("deploy/helm/vulnfrog/values.yaml"))
+          semver = /\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\z/
+          chart_version = chart["version"].to_s
+          abort "Chart.yaml version #{chart_version.inspect} is not valid strict SemVer" unless semver.match?(chart_version)
+          checks = {
+            "Chart.yaml appVersion" => chart["appVersion"].to_s,
+            "values.yaml server.image.tag" => values.dig("server", "image", "tag").to_s,
+            "values.yaml agent.image.tag" => values.dig("agent", "image", "tag").to_s,
+          }
+          mismatches = checks.reject { |_, value| value == version }.map { |key, value| "#{key}=#{value.inspect} (expected #{version.inspect})" }
+          if mismatches.any?
+            abort "ERROR: chart metadata out of sync with release tag: #{mismatches.join(", ")}"
+          end
+          puts "chart consistency OK: chart version #{chart_version}, appVersion #{version}"
+          RB
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/helm.tar.gz" https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz
+          echo 'ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  helm.tar.gz' | (cd "$tmp" && sha256sum -c -)
+          tar -xzf "$tmp/helm.tar.gz" -C "$tmp" linux-amd64/helm
+          install -m 0755 "$tmp/linux-amd64/helm" /usr/local/bin/helm
+          helm version
+
+      - name: Lint and verify chart
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml
+          helm lint deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml -f deploy/helm/vulnfrog/ci/ebpf-values.yaml
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml --set server.service.port=443 | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
+          helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml -f deploy/helm/vulnfrog/ci/ebpf-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode ebpf
+
+      - name: Verify schema rejects unsafe values
+        run: |
+          set -euo pipefail
+          expect_fail() {
+            name="$1"
+            pattern="$2"
+            shift 2
+            set +e
+            out="$(helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml "$@" 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ]; then
+              echo "expected helm template failure for: $name" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$out" | grep -Eqi "$pattern"; then
+              printf 'expected schema error for %s matching %s, got:\n%s\n' "$name" "$pattern" "$out" >&2
+              exit 1
+            fi
+          }
+          expect_fail "server.replicas=2" 'server\.replicas.*(maximum|const|must be 1|<= 1|got 2|does not match)' --set server.replicas=2
+          expect_fail "server.existingSecret empty" 'server\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.existingSecret=
+          expect_fail "server tls manual without existingSecret" 'server\.tls\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.tls.mode=manual --set server.tls.existingSecret=
+          expect_fail "server tls off with agent enabled" '(server\.tls\.mode|agent\.serverURL).*(https|does not match|pattern|anyOf|must validate|length|required|explicit|must be set|non-empty)' --set server.tls.mode=off --set agent.enabled=true --set agent.serverURL=
+          expect_fail "server disabled with agent enabled" '(server\.enabled|agent\.serverURL).*(required|explicit|must be set|does not match|pattern|anyOf|must validate|length|non-empty)' --set server.enabled=false --set agent.enabled=true --set agent.serverURL=
+          expect_fail "agent credentials nodeTokenPath empty" 'agent\.credentials\.nodeTokenPath.*(minLength|length must be|does not match|pattern|>= 1)' --set agent.credentials.nodeTokenPath=
+          expect_fail "agent credentials nodeTokenPath invalid" 'agent\.credentials\.nodeTokenPath.*(pattern|does not match|invalid|must match|/var/lib/vulnfrog|length must be)' --set agent.credentials.nodeTokenPath=/etc/shadow
+          expect_fail "agent.mode invalid" 'agent\.mode.*(enum|value must be|must be one of)' --set agent.mode=invalid
+          expect_fail "agent nodeSelector windows" 'agent\.nodeSelector.*(const|linux|does not match|value must be)' --set 'agent.nodeSelector.kubernetes\.io/os=windows'
+          expect_fail "agent serverURL plain http" 'agent\.serverURL.*(pattern|does not match|https|anyOf|must validate)' --set agent.serverURL=http://plain.example.com
+          expect_fail "agent logs enabled" 'agent\.logs\.enabled.*(const|does not match|must be false|value must be)' --set agent.logs.enabled=true
+          expect_fail "agent ebpf Unconfined" 'agent\.ebpf\.seccompProfile\.type.*(enum|must be one of|Localhost|RuntimeDefault|value must be)' --set agent.ebpf.enabled=true --set agent.ebpf.seccompProfile.type=Unconfined
+          expect_fail "agent ebpf Localhost missing profile" 'agent\.ebpf\.seccompProfile\.localhostProfile.*(minLength|length must be|required|non-empty|>= 1)' --set agent.ebpf.enabled=true --set agent.ebpf.seccompProfile.type=Localhost --set agent.ebpf.seccompProfile.localhostProfile=
+          expect_fail "agent credentials extra field" 'agent\.credentials.*(enrollmentToken|Additional property|not allowed|unknown)' --set agent.credentials.enrollmentToken=shared
+
+      - name: Package chart
+        run: |
+          set -euo pipefail
+          find deploy/helm/vulnfrog -type d -name __pycache__ -prune -exec rm -rf {} +
+          find deploy/helm/vulnfrog -type f -name '*.pyc' -delete
+          mkdir -p "${RUNNER_TEMP}/charts"
+          helm package deploy/helm/vulnfrog --destination "${RUNNER_TEMP}/charts" --app-version "${VERSION}"
+
+      - name: Login to GHCR
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Push chart
+        id: push
+        run: |
+          set -euo pipefail
+          chart_pkg="$(ls "${RUNNER_TEMP}"/charts/vulnfrog-*.tgz)"
+          output="$(helm push "$chart_pkg" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts" 2>&1)"
+          printf '%s\n' "$output"
+          digest="$(printf '%s\n' "$output" | awk '/^Digest: /{print $2}' | tail -n1)"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "unexpected chart digest: $digest" >&2; exit 1 ;;
+          esac
+          echo "chart_digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify chart
+        env:
+          CHART_DIGEST: ${{ steps.push.outputs.chart_digest }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts/vulnfrog@${CHART_DIGEST}"
+          cosign sign --yes "$ref"
+          cosign verify \
+            --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "$ref"

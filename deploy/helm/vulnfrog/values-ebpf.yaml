@@ -1,0 +1,7 @@
+# Opt-in eBPF profile; see docs/distribution/helm.md for kernel and seccomp prerequisites.
+agent:
+  ebpf:
+    enabled: true
+    seccompProfile:
+      type: Localhost
+      localhostProfile: profiles/vulnfrog-ebpf.json

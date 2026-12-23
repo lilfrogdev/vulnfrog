@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - vulnfrog_agent_manage_service | bool
+    - not ansible_check_mode
+
+- name: Restart vulnfrog-agent
+  ansible.builtin.systemd:
+    name: "{{ vulnfrog_agent_service_name }}"
+    state: restarted
+    enabled: true
+  when:
+    - vulnfrog_agent_manage_service | bool
+    - vulnfrog_agent_has_credentials | default(false) | bool
+    - not ansible_check_mode

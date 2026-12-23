@@ -1,0 +1,70 @@
+server:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/lilfrogdev/vulnfrog
+    tag: "0.20.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+  existingSecret: ""
+  secretKeys:
+    sessionSecret: session-secret
+    adminEmail: admin-email
+    adminPassword: admin-password
+  baseURL: ""
+  tls:
+    mode: manual
+    existingSecret: ""
+  persistence:
+    enabled: true
+    size: 10Gi
+    accessMode: ReadWriteOnce
+    storageClassName: ""
+  service:
+    type: ClusterIP
+    port: 8080
+  airgapMode: true
+  logRetentionDays: 30
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+agent:
+  enabled: true
+  image:
+    repository: ghcr.io/lilfrogdev/vulnfrog-agent
+    tag: "0.20.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+  mode: node-posture
+  serverURL: ""
+  tls:
+    caConfigMap: ""
+    caKey: ca.crt
+  credentials:
+    nodeTokenPath: /var/lib/vulnfrog/agent.token
+  interval: 5m
+  inventoryInterval: 60m
+  logs:
+    enabled: false
+  ebpf:
+    enabled: false
+    seccompProfile:
+      type: Localhost
+      localhostProfile: profiles/vulnfrog-ebpf.json
+  hostMounts:
+    osReleasePath: /etc/os-release
+    dpkgStatusPath: ""
+    apkInstalledPath: ""
+  resources: {}
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations: []
+
+networkPolicy:
+  enabled: true
+  dnsNamespace: kube-system
+  dnsPort: 53
+  extraServerEgress: []
+  extraServerIngress: []

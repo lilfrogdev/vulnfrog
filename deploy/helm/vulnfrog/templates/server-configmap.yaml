@@ -1,0 +1,28 @@
+{{- if .Values.server.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-config" (include "vulnfrog.serverName" .) | quote }}
+  labels:
+    {{- include "vulnfrog.serverLabels" . | nindent 4 }}
+data:
+  server.yaml: |
+    server:
+      listen_addr: ":8080"
+      base_url: {{ include "vulnfrog.serverBaseURL" . | quote }}
+      db_path: "/data/vulnfrog.db"
+{{ if or (eq .Values.server.tls.mode "manual") (hasPrefix "https://" (include "vulnfrog.serverBaseURL" .)) }}      cookie_secure: true
+{{ else }}      cookie_secure: false
+{{ end }}      airgap_mode: {{ .Values.server.airgapMode }}
+      allow_http_bootstrap: false
+      log_store:
+        driver: parquet
+        dir: /data/logs
+        retention_days: {{ .Values.server.logRetentionDays }}
+{{ if eq .Values.server.tls.mode "manual" }}      tls:
+        mode: manual
+        cert_file: /etc/vulnfrog/tls/tls.crt
+        key_file: /etc/vulnfrog/tls/tls.key
+{{ else }}      tls:
+        mode: off
+{{ end }}{{- end }}

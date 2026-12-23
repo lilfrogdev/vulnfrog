@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +18,9 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 type deployCall struct {
@@ -23,12 +28,26 @@ type deployCall struct {
 	Args []string
 }
 
+type deployStdinCall struct {
+	Name  string
+	Args  []string
+	Stdin string
+}
+
 type mockDeployRunner struct {
-	mu       sync.Mutex
-	calls    []deployCall
-	probe    string
-	initOut  string
-	scpFiles map[string][]byte
+	mu           sync.Mutex
+	calls        []deployCall
+	stdinCalls   []deployStdinCall
+	probe        string
+	initOut      string
+	initErr      error
+	enrollOut    string
+	enrollStderr string
+	enrollErr    error
+	failSubstr   string
+	failErr      error
+	failStderr   string
+	scpFiles     map[string][]byte
 }
 
 func (m *mockDeployRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
@@ -45,19 +64,40 @@ func (m *mockDeployRunner) Run(ctx context.Context, name string, args ...string)
 	}
 	m.mu.Unlock()
 	text := name + " " + strings.Join(args, " ")
+	if m.failSubstr != "" && strings.Contains(text, m.failSubstr) {
+		return "", m.failStderr, m.failErr
+	}
 	switch {
 	case name == "ssh" && strings.Contains(text, "VF_OS="):
 		return m.probe, "", nil
 	case name == "ssh" && strings.Contains(text, "server init"):
-		return m.initOut, "", nil
+		return m.initOut, "", m.initErr
 	}
 	return "", "", nil
+}
+
+func (m *mockDeployRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) (string, string, error) {
+	data, _ := io.ReadAll(stdin)
+	m.mu.Lock()
+	m.stdinCalls = append(m.stdinCalls, deployStdinCall{Name: name, Args: append([]string(nil), args...), Stdin: string(data)})
+	m.calls = append(m.calls, deployCall{Name: name, Args: append([]string(nil), args...)})
+	out := m.enrollOut
+	stderr := m.enrollStderr
+	err := m.enrollErr
+	m.mu.Unlock()
+	return out, stderr, err
 }
 
 func (m *mockDeployRunner) snapshot() []deployCall {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]deployCall(nil), m.calls...)
+}
+
+func (m *mockDeployRunner) stdinSnapshot() []deployStdinCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]deployStdinCall(nil), m.stdinCalls...)
 }
 
 type deployStubTransport struct {
@@ -440,8 +480,8 @@ func TestDeployLoopbackHealthCheckOverSSH(t *testing.T) {
 	if calls[idx].Name != "ssh" {
 		t.Fatalf("loopback health check ran via %q, want ssh", calls[idx].Name)
 	}
-	if !strings.Contains(deployCallText(calls[idx]), "curl -fsS") {
-		t.Fatalf("loopback health check missing curl: %s", deployCallText(calls[idx]))
+	if text := deployCallText(calls[idx]); !strings.Contains(text, "curl -g -sS") || !strings.Contains(text, "%{http_code}") {
+		t.Fatalf("loopback health check missing status probe: %s", text)
 	}
 }
 
@@ -718,4 +758,2240 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 			t.Fatalf("partial install missing checksum preservation for untouched arm64 binary:\n%s", installCmd)
 		}
 	})
+}
+
+type deployRouteTransport struct {
+	mu       sync.Mutex
+	requests []string
+	handler  func(method, path, auth string, body []byte) (int, string)
+}
+
+func (t *deployRouteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		body, _ = io.ReadAll(req.Body)
+		req.Body.Close()
+	}
+	t.mu.Lock()
+	t.requests = append(t.requests, req.Method+" "+req.URL.Path)
+	t.mu.Unlock()
+	status, respBody := http.StatusOK, `{}`
+	if t.handler != nil {
+		status, respBody = t.handler(req.Method, req.URL.Path, req.Header.Get("Authorization"), body)
+	}
+	if respBody == "" {
+		respBody = "{}"
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(respBody)),
+		Request:    req,
+	}, nil
+}
+
+func (t *deployRouteTransport) requestSnapshot() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.requests...)
+}
+
+func TestDeployVpsWebValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		opts deployOptions
+	}{
+		{"tls none", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "none", BaseURL: "https://frog.example.com"}},
+		{"http base url", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "http://frog.example.com"}},
+		{"ip literal", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://1.2.3.4"}},
+		{"localhost", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://localhost"}},
+		{"wildcard", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://*.example.com"}},
+		{"missing base url", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme"}},
+		{"tailscale http base url", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "tailscale", BaseURL: "http://vps.tailnet.ts.net"}},
+		{"unknown profile", deployOptions{Target: "root@vps.example.com", Profile: "bogus", TLS: "none", BaseURL: "http://vps.example.com"}},
+		{"invalid alert severity", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", AlertSeverity: "info"}},
+		{"negative retention", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", LogRetentionDays: -1}},
+		{"install and skip agent", deployOptions{Target: "root@vps.example.com", Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", InstallAgent: true, SkipAgentInstall: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			opts.SSHPort = 22
+			runner := &mockDeployRunner{}
+			deps, _ := baseDeployDeps(t, runner)
+			var out, errOut bytes.Buffer
+			code := runDeploy(context.Background(), opts, deps, &out, &errOut)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2 (stderr=%s)", code, errOut.String())
+			}
+			if calls := runner.snapshot(); len(calls) != 0 {
+				t.Fatalf("validation ran %d remote commands", len(calls))
+			}
+		})
+	}
+}
+
+func TestSetupDeployVpsWebFlagValidationAndHandoff(t *testing.T) {
+	h := newOnboardingHarness(t)
+	bad := [][]string{
+		{"setup", "--deploy", "root@frog.example.com", "--profile", "bogus", "--dry-run", "--base-url", "https://frog.example.com"},
+		{"setup", "--profile", "vps-web", "--dry-run", "--base-url", "https://frog.example.com"},
+		{"setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--base-url", "https://frog.example.com", "--dry-run", "--install-agent", "--skip-agent-install"},
+		{"setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--base-url", "https://frog.example.com", "--dry-run", "--tls", "none"},
+		{"setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--base-url", "https://frog.example.com", "--dry-run", "--alert-severity", "bogus"},
+		{"setup", "--install-agent"},
+		{"setup", "--skip-agent-install"},
+	}
+	for _, args := range bad {
+		code, _, _ := h.run(args...)
+		if code != 2 {
+			t.Fatalf("%v exit = %d, want 2", args, code)
+		}
+	}
+
+	code, out, errOut := h.run("setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--base-url", "https://frog.example.com", "--alert-severity", "critical", "--dry-run")
+	if code != 0 {
+		t.Fatalf("vps-web dry-run exit = %d, stderr=%s", code, errOut)
+	}
+	for _, want := range []string{"profile: vps-web", "alert severity: critical", "tls: acme", "log retention: 30 days (parquet)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("vps-web dry-run missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDeployVpsWebServerYAML(t *testing.T) {
+	opts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		TLS:              "acme",
+		Profile:          "vps-web",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		AlertSeverity:    "high",
+		LogRetentionDays: 14,
+	}
+	profile := buildDeployProfile(opts, "amd64", false, "", true, false)
+	secret := strings.Repeat("ab", 32)
+	yamlText, err := renderDeployServerYAML(profile, secret)
+	if err != nil {
+		t.Fatalf("render server yaml: %v", err)
+	}
+	for _, want := range []string{"allow_http_bootstrap: false", "cookie_secure: true", "driver: parquet", "retention_days: 14"} {
+		if !strings.Contains(yamlText, want) {
+			t.Fatalf("server yaml missing %q:\n%s", want, yamlText)
+		}
+	}
+	var doc deployServerYAML
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		t.Fatalf("parse server yaml: %v", err)
+	}
+	if doc.Server.AllowHTTPBootstrap == nil || *doc.Server.AllowHTTPBootstrap {
+		t.Fatalf("allow_http_bootstrap = %v, want false", doc.Server.AllowHTTPBootstrap)
+	}
+	if !doc.Server.CookieSecure {
+		t.Fatal("cookie_secure = false, want true")
+	}
+	if doc.Server.LogStore.Driver != "parquet" || doc.Server.LogStore.RetentionDays != 14 {
+		t.Fatalf("log_store = %+v", doc.Server.LogStore)
+	}
+	if doc.Server.TLS == nil || doc.Server.TLS.Mode != "acme" || doc.Server.TLS.Domains[0] != "frog.example.com" {
+		t.Fatalf("tls section = %+v", doc.Server.TLS)
+	}
+	if doc.Declarative == nil || len(doc.Declarative.Workspaces) != 1 {
+		t.Fatalf("declarative = %+v", doc.Declarative)
+	}
+	ws := doc.Declarative.Workspaces[0]
+	if ws.ID != models.DefaultWorkspaceID || ws.Name != "Default" || ws.Policy == nil || ws.Policy.DefaultAlertSeverity != "high" {
+		t.Fatalf("declarative workspace = %+v", ws)
+	}
+
+	defaults := deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", Profile: "vps-web", BaseURL: "https://frog.example.com"}
+	defaultProfile := buildDeployProfile(defaults, "amd64", false, "", true, false)
+	if defaultProfile.Retention != 30 || defaultProfile.AlertSeverity != "high" || !defaultProfile.InstallAgent {
+		t.Fatalf("vps-web defaults = retention %d severity %q installAgent %t", defaultProfile.Retention, defaultProfile.AlertSeverity, defaultProfile.InstallAgent)
+	}
+
+	legacy := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", AlertSeverity: "critical"}
+	legacyProfile := buildDeployProfile(legacy, "amd64", false, "", true, false)
+	legacyYAML, err := renderDeployServerYAML(legacyProfile, secret)
+	if err != nil {
+		t.Fatalf("render legacy yaml: %v", err)
+	}
+	var legacyDoc deployServerYAML
+	if err := yaml.Unmarshal([]byte(legacyYAML), &legacyDoc); err != nil {
+		t.Fatalf("parse legacy yaml: %v", err)
+	}
+	if legacyDoc.Server.AllowHTTPBootstrap != nil {
+		t.Fatalf("legacy allow_http_bootstrap should be omitted, got %v", *legacyDoc.Server.AllowHTTPBootstrap)
+	}
+	if legacyDoc.Declarative == nil || len(legacyDoc.Declarative.Workspaces) != 1 || legacyDoc.Declarative.Workspaces[0].Policy.DefaultAlertSeverity != "critical" {
+		t.Fatalf("legacy declarative severity lost: %+v", legacyDoc.Declarative)
+	}
+}
+
+func TestDeployVpsWebFullFlow(t *testing.T) {
+	assertNoFirewall := func(t *testing.T, calls []deployCall) {
+		t.Helper()
+		for _, call := range calls {
+			text := strings.ToLower(deployCallText(call))
+			for _, forbidden := range []string{"ufw", "iptables", "nftables", "firewall-cmd", "firewalld"} {
+				if strings.Contains(text, forbidden) {
+					t.Fatalf("deploy ran firewall command %q: %s", forbidden, deployCallText(call))
+				}
+			}
+		}
+	}
+
+	t.Run("pending first snapshot", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+			initOut:   "api key created\n  key:      vfk_vpskey\n",
+			enrollOut: "Enrolled host hst_enrolled in workspace ws_default\n",
+		}
+		transport := &deployRouteTransport{}
+		rawToken := "vfe_raw_secret_token_123"
+		transport.handler = func(method, path, auth string, body []byte) (int, string) {
+			switch {
+			case method == http.MethodPost && path == "/api/v1/enrollment-tokens":
+				if auth != "Bearer vfk_vpskey" {
+					t.Errorf("enrollment auth = %q", auth)
+				}
+				var req map[string]any
+				if err := json.Unmarshal(body, &req); err != nil {
+					t.Errorf("enrollment body: %v", err)
+				}
+				if req["label"] != "vps-web-local-agent" || req["ttl_minutes"] != float64(15) {
+					t.Errorf("enrollment request = %+v", req)
+				}
+				return http.StatusCreated, `{"raw_token":"` + rawToken + `"}`
+			case method == http.MethodGet && path == "/api/v1/hosts/hst_enrolled":
+				return http.StatusOK, `{"host":{"id":"hst_enrolled"},"latest_snapshot":null}`
+			}
+			return http.StatusOK, `{}`
+		}
+		deps, configPath := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: transport}
+		opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		calls := runner.snapshot()
+		order := []struct {
+			label string
+			index int
+		}{
+			{"probe", deployFindText(calls, "VF_OS=")},
+			{"upload server config", deployFindSCP(calls, "server.yaml")},
+			{"install server config", deployFindText(calls, "install -o root -g vulnfrog -m 0640")},
+			{"init", deployFindText(calls, "server init")},
+			{"enable server", deployFindText(calls, "enable --now vulnfrog-server")},
+			{"install local agent", deployFindText(calls, "/etc/vulnfrog/agent.yaml")},
+			{"enroll via stdin", deployFindText(calls, "--enroll-stdin")},
+			{"enable agent", deployFindText(calls, "enable --now vulnfrog-agent")},
+		}
+		last := -1
+		for _, step := range order {
+			if step.index < 0 {
+				t.Fatalf("missing %s step\ncalls: %+v", step.label, calls)
+			}
+			if step.index <= last {
+				t.Fatalf("%s step ran out of order (index %d after %d)", step.label, step.index, last)
+			}
+			last = step.index
+		}
+		if deployFindSCP(calls, "agent.yaml") < 0 || deployFindSCP(calls, "vulnfrog-agent.service") < 0 {
+			t.Fatalf("missing agent config/unit upload\ncalls: %+v", calls)
+		}
+		if deployFindText(calls, "vulnfrog-agent-linux-amd64") < 0 || deployFindText(calls, "/usr/local/bin/vulnfrog-agent") < 0 {
+			t.Fatalf("missing verified agent binary install\ncalls: %+v", calls)
+		}
+		if deployFindText(calls, "-m 0750 /var/lib/vulnfrog-agent") < 0 || deployFindText(calls, "-m 0600") < 0 || deployFindText(calls, "-m 0644") < 0 {
+			t.Fatalf("missing agent directory/config/unit mode install\ncalls: %+v", calls)
+		}
+		assertNoFirewall(t, calls)
+
+		stdinCalls := runner.stdinSnapshot()
+		if len(stdinCalls) != 1 {
+			t.Fatalf("stdin calls = %d, want 1", len(stdinCalls))
+		}
+		if strings.TrimSpace(stdinCalls[0].Stdin) != rawToken {
+			t.Fatalf("stdin token mismatch: %q", stdinCalls[0].Stdin)
+		}
+		if !strings.Contains(strings.Join(stdinCalls[0].Args, " "), "--enroll-stdin") {
+			t.Fatalf("enroll command missing --enroll-stdin: %v", stdinCalls[0].Args)
+		}
+		for _, call := range calls {
+			if strings.Contains(deployCallText(call), rawToken) {
+				t.Fatalf("raw enrollment token leaked into argv: %s", deployCallText(call))
+			}
+		}
+		for _, sc := range stdinCalls {
+			if strings.Contains(sc.Name+" "+strings.Join(sc.Args, " "), rawToken) {
+				t.Fatalf("raw enrollment token leaked into stdin argv")
+			}
+		}
+
+		agentYAML := string(runner.scpFiles["agent.yaml"])
+		for _, want := range []string{"server_url: https://frog.example.com", "interval: 5m", "inventory_interval: 60m", "logs_enabled: false", "ebpf_enabled: false", "retain_process_args: false"} {
+			if !strings.Contains(agentYAML, want) {
+				t.Fatalf("agent.yaml missing %q:\n%s", want, agentYAML)
+			}
+		}
+		agentUnit := string(runner.scpFiles["vulnfrog-agent.service"])
+		if !strings.Contains(agentUnit, "ExecStart=/usr/local/bin/vulnfrog-agent run --config /etc/vulnfrog/agent.yaml --state-file /var/lib/vulnfrog-agent/agent.token") {
+			t.Fatalf("agent unit ExecStart unexpected:\n%s", agentUnit)
+		}
+		serverYAML := string(runner.scpFiles["server.yaml"])
+		for _, want := range []string{"allow_http_bootstrap: false", "cookie_secure: true", "driver: parquet", "retention_days: 30", "default_alert_severity: high"} {
+			if !strings.Contains(serverYAML, want) {
+				t.Fatalf("server.yaml missing %q:\n%s", want, serverYAML)
+			}
+		}
+
+		requests := transport.requestSnapshot()
+		if !containsString(requests, "POST /api/v1/enrollment-tokens") || !containsString(requests, "GET /api/v1/ready") || !containsString(requests, "GET /api/v1/hosts/hst_enrolled") {
+			t.Fatalf("unexpected HTTP requests: %v", requests)
+		}
+		if deployFindText(calls, "api/v1/ready") >= 0 {
+			t.Fatalf("acme readiness should use public base URL over HTTP, not SSH")
+		}
+		if _, err := os.Stat(configPath); err != nil {
+			t.Fatalf("expected CLI credentials saved: %v", err)
+		}
+		for _, want := range []string{"server readiness: ready", "first authoritative snapshot: pending", "local agent: installed"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("summary missing %q:\n%s", want, out.String())
+			}
+		}
+	})
+
+	t.Run("first snapshot observed", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+			initOut:   "api key created\n  key:      vfk_vpskey\n",
+			enrollOut: "Enrolled host hst_enrolled in workspace ws_default\n",
+		}
+		transport := &deployRouteTransport{}
+		transport.handler = func(method, path, auth string, body []byte) (int, string) {
+			switch path {
+			case "/api/v1/enrollment-tokens":
+				return http.StatusCreated, `{"raw_token":"vfe_observed_token"}`
+			case "/api/v1/hosts/hst_enrolled":
+				return http.StatusOK, `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{"collector_reports":{"packages":{"status":"complete","authoritative":true}}}}}`
+			}
+			return http.StatusOK, `{}`
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: transport}
+		opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com", JSON: true}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		var result deployResult
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatalf("decode deploy result: %v\n%s", err, out.String())
+		}
+		if result.Profile != "vps-web" || result.AlertSeverity != "high" || !result.ServerReady || !result.AgentInstalled || !result.AgentEnrolled || !result.FirstSnapshotObserved {
+			t.Fatalf("unexpected result: %+v", result)
+		}
+		if result.EnrolledHostID != "hst_enrolled" || result.FirstSnapshotStatus != "observed" {
+			t.Fatalf("unexpected snapshot tracking: %+v", result)
+		}
+	})
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDeployVpsWebIdempotentRerun(t *testing.T) {
+	runner := &mockDeployRunner{
+		probe:   "VF_OS=Linux\nVF_ARCH=arm64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+		initOut: "key: vfk_should_not_be_used\n",
+	}
+	deps, configPath := baseDeployDeps(t, runner)
+	opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com"}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+	}
+	calls := runner.snapshot()
+	if idx := deployFindText(calls, "server init"); idx >= 0 {
+		t.Fatalf("server init ran on an initialized database (call %d)", idx)
+	}
+	if len(runner.stdinSnapshot()) != 0 {
+		t.Fatalf("re-enrollment ran despite existing agent token")
+	}
+	preserveIdx := deployFindText(calls, "$SUDO awk")
+	if preserveIdx < 0 {
+		t.Fatalf("missing session_secret preservation script\ncalls: %+v", calls)
+	}
+	preserveText := deployCallText(calls[preserveIdx])
+	if !strings.Contains(preserveText, "session_secret") || !strings.Contains(preserveText, "/etc/vulnfrog/server.yaml") {
+		t.Fatalf("session_secret preservation script unexpected: %s", preserveText)
+	}
+	if strings.Contains(deployCallText(calls[preserveIdx]), "linux/amd64") || strings.Contains(preserveText, "vfk_") {
+		t.Fatalf("unexpected value in preservation script: %s", preserveText)
+	}
+	if deployFindText(calls, "enable --now vulnfrog-agent") < 0 {
+		t.Fatalf("agent service not restarted on rerun")
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("config should not be written on rerun (err=%v)", err)
+	}
+	var serverDoc deployServerYAML
+	if err := yaml.Unmarshal(runner.scpFiles["server.yaml"], &serverDoc); err != nil {
+		t.Fatalf("parse uploaded server yaml: %v", err)
+	}
+	secret := serverDoc.Server.SessionSecret
+	if len(secret) != 64 {
+		t.Fatalf("uploaded session_secret length = %d", len(secret))
+	}
+	for _, call := range calls {
+		if strings.Contains(deployCallText(call), secret) {
+			t.Fatalf("session_secret leaked into ssh/scp argv")
+		}
+	}
+	if !strings.Contains(out.String(), "first authoritative snapshot: unverified") {
+		t.Fatalf("rerun summary should mark snapshot unverified without host id:\n%s", out.String())
+	}
+}
+
+func TestDeployVpsWebDryRunDeterministicAndRedacted(t *testing.T) {
+	opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com", AlertSeverity: "high", DryRun: true}
+	run := func(o deployOptions) (string, deployResult, *mockDeployRunner) {
+		runner := &mockDeployRunner{}
+		deps, configPath := baseDeployDeps(t, runner)
+		deps.SaveConfig = func(string, CLIConfig) error {
+			t.Fatal("dry-run wrote CLI credentials")
+			return nil
+		}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), o, deps, &out, &errOut); code != 0 {
+			t.Fatalf("dry-run exit = %d, stderr=%s", code, errOut.String())
+		}
+		if len(runner.snapshot()) != 0 {
+			t.Fatalf("dry-run executed runner commands: %+v", runner.snapshot())
+		}
+		if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+			t.Fatalf("dry-run wrote config file")
+		}
+		var result deployResult
+		if o.JSON {
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("decode dry-run json: %v\n%s", err, out.String())
+			}
+		}
+		return out.String(), result, runner
+	}
+
+	out1, _, _ := run(opts)
+	out2, _, _ := run(opts)
+	if out1 != out2 {
+		t.Fatalf("dry-run output is not deterministic:\n--- run 1 ---\n%s\n--- run 2 ---\n%s", out1, out2)
+	}
+	for _, want := range []string{
+		"profile: vps-web",
+		"tls: acme",
+		"base URL: https://frog.example.com",
+		"alert severity: high",
+		"log retention: 30 days (parquet)",
+		"session_secret",
+		"no firewall modifications",
+		"<redacted>",
+		"vulnfrog-agent-linux-<arch>",
+		"--enroll-stdin",
+		"/api/v1/ready",
+		"first authoritative snapshot",
+		"allow_http_bootstrap=false",
+		"cookie_secure=true",
+	} {
+		if !strings.Contains(out1, want) {
+			t.Fatalf("dry-run output missing %q:\n%s", want, out1)
+		}
+	}
+	for _, notWant := range []string{"vfe_", "vfk_", "ufw ", "iptables "} {
+		if strings.Contains(out1, notWant) {
+			t.Fatalf("dry-run output unexpectedly contains %q:\n%s", notWant, out1)
+		}
+	}
+
+	jsonOpts := opts
+	jsonOpts.JSON = true
+	json1, result, _ := run(jsonOpts)
+	json2, _, _ := run(jsonOpts)
+	if json1 != json2 {
+		t.Fatalf("JSON dry-run output is not deterministic")
+	}
+	if !result.DryRun || result.Profile != "vps-web" || result.AlertSeverity != "high" || len(result.Steps) == 0 {
+		t.Fatalf("unexpected JSON dry-run result: %+v", result)
+	}
+	for _, want := range []string{"session_secret", "no firewall modifications", "<redacted>", "/api/v1/ready", "first authoritative snapshot"} {
+		found := false
+		for _, step := range result.Steps {
+			if strings.Contains(step, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("JSON dry-run steps missing %q: %+v", want, result.Steps)
+		}
+	}
+}
+
+func deployWriteExecutable(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write executable %s: %v", path, err)
+	}
+}
+
+func deployMockToolBin(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		real, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if err := os.Symlink(real, filepath.Join(dir, name)); err != nil {
+			t.Fatalf("symlink %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+const deployMockSudoScript = `#!/bin/sh
+if [ "$1" = "-n" ]; then
+  shift
+fi
+if [ "$1" = "install" ]; then
+  shift
+  mode=0755
+  src=""
+  dst=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|-g) shift 2 ;;
+      -m) mode="$2"; shift 2 ;;
+      -*) shift ;;
+      *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;
+    esac
+  done
+  exec install -m "$mode" "$src" "$dst"
+fi
+if [ "$1" = "chown" ] || [ "$1" = "chmod" ]; then
+  exit 0
+fi
+exec "$@"
+`
+
+const deployMockInstallScript = `#!/bin/sh
+mode=0755
+src=""
+dst=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-g) shift 2 ;;
+    -m) mode="$2"; shift 2 ;;
+    -*) shift ;;
+    *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;
+  esac
+done
+cat "$src" > "$dst"
+chmod "$mode" "$dst"
+`
+
+const deployMockCurlScript = `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --proto|--proto-redir|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+name=${url##*/}
+if [ -z "$out" ] || [ ! -f "$FIXTURE_DIR/$name" ]; then
+  echo "curl: simulated failure for $name" >&2
+  exit 22
+fi
+exec cp "$FIXTURE_DIR/$name" "$out"
+`
+
+func TestDeployAgentBinaryInstallScriptVerification(t *testing.T) {
+	script := renderDeployAgentBinaryInstallScript("amd64")
+	for _, want := range []string{
+		"set -eu",
+		"sudo -n sh -s --",
+		"mktemp -d",
+		"chown root:root",
+		"chmod 0700",
+		"curl --proto '=https' --proto-redir '=https'",
+		"SHA256SUMS.sigstore.json",
+		"cosign verify-blob",
+		"sha256sum -c",
+		"shasum -a 256 -c",
+		"install -o root -g root -m 0755",
+		deployRemoteAgentBinary,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("agent install script missing %q:\n%s", want, script)
+		}
+	}
+	for _, forbidden := range []string{"sudo mktemp", "sudo chown", "sudo chmod", "sudo install", "sudo mv"} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("agent install script runs unprivileged %q:\n%s", forbidden, script)
+		}
+	}
+	if idx := strings.Index(script, "sudo -n sh -s --"); idx < 0 {
+		t.Fatalf("agent install script missing single privileged invocation:\n%s", script)
+	} else {
+		before := script[:idx]
+		for _, early := range []string{"cd ", "curl ", "chown ", "chmod ", "mktemp", "install "} {
+			if strings.Contains(before, early) {
+				t.Fatalf("agent install script runs %q outside sudo:\n%s", early, script)
+			}
+		}
+	}
+	if strings.Contains(script, deployRemoteAgentBinDir) {
+		t.Fatalf("root agent install must not trust %s:\n%s", deployRemoteAgentBinDir, script)
+	}
+
+	payload := []byte("verified-agent-binary")
+	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
+	cases := []struct {
+		name     string
+		sums     string
+		wantFail bool
+	}{
+		{"missing checksum entry", fmt.Sprintf("%x  vulnfrog-agent-linux-arm64\n", sha256.Sum256([]byte("arm"))), true},
+		{"malformed checksum", "not-a-valid-checksum  vulnfrog-agent-linux-amd64\n", true},
+		{"duplicate checksum entry", fmt.Sprintf("%s  vulnfrog-agent-linux-amd64\n%s  vulnfrog-agent-linux-amd64\n", digest, digest), true},
+		{"mismatched digest", fmt.Sprintf("%x  vulnfrog-agent-linux-amd64\n", sha256.Sum256([]byte("other"))), true},
+		{"valid release", fmt.Sprintf("%s  vulnfrog-agent-linux-amd64\n", digest), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			mockBin := filepath.Join(root, "mockbin")
+			fixtureDir := filepath.Join(root, "fixture")
+			if err := os.MkdirAll(mockBin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(fixtureDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			deployWriteExecutable(t, filepath.Join(mockBin, "sudo"), deployMockSudoScript)
+			deployWriteExecutable(t, filepath.Join(mockBin, "curl"), deployMockCurlScript)
+			deployWriteExecutable(t, filepath.Join(mockBin, "install"), deployMockInstallScript)
+			deployWriteExecutable(t, filepath.Join(mockBin, "chown"), "#!/bin/sh\nexit 0\n")
+			if err := os.WriteFile(filepath.Join(fixtureDir, "SHA256SUMS"), []byte(tc.sums), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(fixtureDir, "vulnfrog-agent-linux-amd64"), payload, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			toolBin := deployMockToolBin(t, "sh", "awk", "mktemp", "rm", "mv", "install", "cp", "shasum", "sha256sum", "chmod", "cat")
+			target := filepath.Join(root, "vulnfrog-agent")
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{
+				"PATH=" + mockBin + ":" + toolBin,
+				"FIXTURE_DIR=" + fixtureDir,
+				"VULNFROG_AGENT_INSTALL_PATH=" + target,
+			}
+			out, err := cmd.CombinedOutput()
+			if tc.wantFail {
+				if err == nil {
+					t.Fatalf("expected script failure, output:\n%s", out)
+				}
+				if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+					t.Fatalf("target %s installed despite verification failure (stat err=%v)\n%s", target, statErr, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected script failure: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatalf("read installed target: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("installed target content = %q, want %q", got, payload)
+			}
+		})
+	}
+}
+
+func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
+	oldOpts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		Profile:          "vps-web",
+		TLS:              "acme",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		AlertSeverity:    "low",
+		LogRetentionDays: 90,
+	}
+	newOpts := oldOpts
+	newOpts.AlertSeverity = "critical"
+	newOpts.LogRetentionDays = 14
+	oldProfile := buildDeployProfile(oldOpts, "amd64", false, "", true, false)
+	newProfile := buildDeployProfile(newOpts, "amd64", false, "", true, false)
+	toolBin := deployMockToolBin(t, "awk", "install", "rm", "cat", "shasum", "sha256sum")
+	runScript := func(existingPath, stagedPath string) ([]byte, error) {
+		script := renderPreserveSessionSecretScript(existingPath, stagedPath)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + toolBin}
+		return cmd.CombinedOutput()
+	}
+	assertUpdatedConfig := func(t *testing.T, stagedPath, wantSecret string) {
+		t.Helper()
+		raw, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatalf("read staged config: %v", err)
+		}
+		cfg, err := config.LoadHubConfig(stagedPath)
+		if err != nil {
+			t.Fatalf("parse updated config as HubConfig: %v\n%s", err, raw)
+		}
+		if cfg.SessionSecret != wantSecret {
+			t.Fatalf("session_secret = %q, want %q\n%s", cfg.SessionSecret, wantSecret, raw)
+		}
+		if cfg.AllowHTTPBootstrap {
+			t.Fatalf("allow_http_bootstrap = true, want false\n%s", raw)
+		}
+		if cfg.LogStore.Driver != "parquet" || cfg.LogStore.RetentionDays != 14 {
+			t.Fatalf("log_store = %+v\n%s", cfg.LogStore, raw)
+		}
+		if cfg.TLS.Mode != "acme" || len(cfg.TLS.Domains) != 1 || cfg.TLS.Domains[0] != "frog.example.com" {
+			t.Fatalf("tls = %+v\n%s", cfg.TLS, raw)
+		}
+		if len(cfg.Declarative.Workspaces) != 1 || cfg.Declarative.Workspaces[0].Policy == nil || cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity == nil || *cfg.Declarative.Workspaces[0].Policy.DefaultAlertSeverity != "critical" {
+			t.Fatalf("declarative = %+v\n%s", cfg.Declarative, raw)
+		}
+		if !strings.Contains(string(raw), "  session_secret: '") {
+			t.Fatalf("session_secret not written as single-quoted 2-space scalar:\n%s", raw)
+		}
+	}
+
+	secrets := []struct {
+		name   string
+		secret string
+	}{
+		{"hex", strings.Repeat("ab", 32)},
+		{"quotes and special chars", "old'secret\"with\\slash #hash: space"},
+		{"plain special chars", "plain-secret-$pecial/+=chars"},
+	}
+	for _, tc := range secrets {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			existingPath := filepath.Join(dir, "existing.yaml")
+			stagedPath := filepath.Join(dir, "staged.yaml")
+			existingYAML, err := renderDeployServerYAML(oldProfile, tc.secret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("cd", 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(existingPath, []byte(existingYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stagedPath, []byte(stagedYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runScript(existingPath, stagedPath); err != nil {
+				t.Fatalf("preserve script failed: %v\n%s", err, out)
+			}
+			assertUpdatedConfig(t, stagedPath, tc.secret)
+		})
+	}
+
+	t.Run("single quoted existing scalar", func(t *testing.T) {
+		dir := t.TempDir()
+		existingPath := filepath.Join(dir, "existing.yaml")
+		stagedPath := filepath.Join(dir, "staged.yaml")
+		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: 'abc''def'\n  cookie_secure: true\n  log_store:\n    retention_days: 30\n"
+		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(existingPath, []byte(existingYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stagedPath, []byte(stagedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runScript(existingPath, stagedPath); err != nil {
+			t.Fatalf("preserve script failed: %v\n%s", err, out)
+		}
+		assertUpdatedConfig(t, stagedPath, "abc'def")
+	})
+
+	t.Run("missing session_secret fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		existingPath := filepath.Join(dir, "existing.yaml")
+		stagedPath := filepath.Join(dir, "staged.yaml")
+		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n"
+		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(existingPath, []byte(existingYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stagedPath, []byte(stagedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runScript(existingPath, stagedPath); err == nil {
+			t.Fatalf("expected preserve script failure for missing secret:\n%s", out)
+		}
+		got, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != stagedYAML {
+			t.Fatalf("staged config was overwritten on failure:\n%s", got)
+		}
+	})
+
+	t.Run("malformed multiline session_secret fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		existingPath := filepath.Join(dir, "existing.yaml")
+		stagedPath := filepath.Join(dir, "staged.yaml")
+		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  session_secret: |-\n    line1\n    line2\n"
+		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(existingPath, []byte(existingYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stagedPath, []byte(stagedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runScript(existingPath, stagedPath); err == nil {
+			t.Fatalf("expected preserve script failure for multiline secret:\n%s", out)
+		}
+		got, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != stagedYAML {
+			t.Fatalf("staged config was overwritten on failure:\n%s", got)
+		}
+	})
+}
+
+func deployAssertNoSecrets(t *testing.T, stdout, stderr string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if strings.Contains(stdout, secret) {
+			t.Fatalf("secret leaked to stdout: %q\nstdout:\n%s\nstderr:\n%s", secret, stdout, stderr)
+		}
+		if strings.Contains(stderr, secret) {
+			t.Fatalf("secret leaked to stderr: %q\nstdout:\n%s\nstderr:\n%s", secret, stdout, stderr)
+		}
+	}
+}
+
+func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
+	const adminPassword = "s3cretAdmin!Pass"
+	const apiKey = "vfk_vps_secret_key_987"
+	initOut := "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n"
+
+	makeDeps := func(t *testing.T, runner deployRunner, healthStatus int) (deployDeps, string) {
+		t.Helper()
+		deps, configPath := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+			return healthStatus, `{}`
+		}}}
+		return deps, configPath
+	}
+	opts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		Profile:          "vps-web",
+		TLS:              "acme",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		SkipAgentInstall: true,
+	}
+	newRunner := func() *mockDeployRunner {
+		return &mockDeployRunner{
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			initOut: initOut,
+		}
+	}
+	assertBootstrap := func(t *testing.T, configPath string) string {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(filepath.Dir(configPath), "vps-web-bootstrap-*.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) != 1 {
+			t.Fatalf("bootstrap credentials files = %v, want 1", matches)
+		}
+		path := matches[0]
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("bootstrap credentials file missing: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("bootstrap credentials file mode = %04o, want 0600", got)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{adminPassword, apiKey} {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("bootstrap credentials file missing %q:\n%s", want, data)
+			}
+		}
+		return path
+	}
+
+	t.Run("success output", func(t *testing.T) {
+		runner := newRunner()
+		deps, configPath := makeDeps(t, runner, http.StatusOK)
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+		bootstrapPath := assertBootstrap(t, configPath)
+		if !strings.Contains(out.String(), "Bootstrap admin credentials saved to "+bootstrapPath+" (0600); record and delete this file.") {
+			t.Fatalf("success output missing bootstrap file notice:\n%s", out.String())
+		}
+	})
+
+	t.Run("json output", func(t *testing.T) {
+		runner := newRunner()
+		deps, configPath := makeDeps(t, runner, http.StatusOK)
+		jsonOpts := opts
+		jsonOpts.JSON = true
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), jsonOpts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+		bootstrapPath := assertBootstrap(t, configPath)
+		var result deployResult
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatalf("decode JSON output: %v\n%s", err, out.String())
+		}
+		if result.BootstrapCredentialsFile != bootstrapPath {
+			t.Fatalf("bootstrap_credentials_file = %q, want %q", result.BootstrapCredentialsFile, bootstrapPath)
+		}
+	})
+
+	t.Run("post-init failure", func(t *testing.T) {
+		runner := newRunner()
+		deps, configPath := makeDeps(t, runner, http.StatusInternalServerError)
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code == 0 {
+			t.Fatalf("runDeploy succeeded despite readiness failure")
+		}
+		deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+		bootstrapPath := assertBootstrap(t, configPath)
+		if !strings.Contains(errOut.String(), "API key already saved to "+configPath+" (0600).") {
+			t.Fatalf("post-init failure missing saved-key notice:\n%s", errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "Bootstrap admin credentials saved to "+bootstrapPath) {
+			t.Fatalf("post-init failure missing bootstrap file notice:\n%s", errOut.String())
+		}
+	})
+
+	t.Run("save config failure", func(t *testing.T) {
+		runner := newRunner()
+		deps, configPath := makeDeps(t, runner, http.StatusOK)
+		deps.SaveConfig = func(string, CLIConfig) error { return errors.New("disk full") }
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 1 {
+			t.Fatalf("runDeploy exit = %d, want 1", code)
+		}
+		deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+		assertBootstrap(t, configPath)
+	})
+}
+
+func TestDeployFreshCaddyDefersAgentEnrollment(t *testing.T) {
+	runner := &mockDeployRunner{
+		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+		initOut: "api key created\n  key:      vfk_caddykey\n",
+	}
+	deps, _ := baseDeployDeps(t, runner)
+	deps.Health = &http.Client{Transport: deployErrorTransport{}}
+	opts := deployOptions{
+		Target:          "root@frog.example.com",
+		SSHPort:         22,
+		Profile:         "vps-web",
+		TLS:             "caddy",
+		BaseURL:         "https://frog.example.com",
+		Email:           "ops@example.com",
+		SkipAgentMirror: true,
+		JSON:            true,
+	}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+	}
+	var result deployResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("decode deploy result: %v\n%s", err, out.String())
+	}
+	if !result.AgentInstalled || result.AgentEnrolled || result.EnrolledHostID != "" || result.FirstSnapshotStatus != "unverified" {
+		t.Fatalf("unexpected caddy agent result: %+v", result)
+	}
+	if len(runner.stdinSnapshot()) != 0 {
+		t.Fatalf("caddy deploy attempted enrollment via stdin: %+v", runner.stdinSnapshot())
+	}
+	calls := runner.snapshot()
+	if deployFindText(calls, "enable --now vulnfrog-agent") >= 0 || deployFindText(calls, "restart vulnfrog-agent") >= 0 {
+		t.Fatalf("caddy deploy started unenrolled agent service\ncalls: %+v", calls)
+	}
+	if deployFindText(calls, "vulnfrog-agent-linux-amd64") < 0 || deployFindText(calls, "/etc/vulnfrog/agent.yaml") < 0 {
+		t.Fatalf("caddy deploy did not install agent binary/config\ncalls: %+v", calls)
+	}
+	joined := strings.Join(result.NextSteps, "\n")
+	for _, want := range []string{"sudo caddy run --config /etc/vulnfrog/Caddyfile", "vulnfrog-agent pair --server https://frog.example.com", "systemctl enable --now vulnfrog-agent"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("caddy next steps missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+const deployMockStatusCurlScript = `#!/bin/sh
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --max-time|-o|-w) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  *"/api/v1/ready") status="${MOCK_READY_STATUS:-000}" ;;
+  *"/api/v1/health") status="${MOCK_HEALTH_STATUS:-000}" ;;
+  *) status=000 ;;
+esac
+if [ "$status" = "000" ]; then
+  exit 7
+fi
+printf '%s' "$status"
+`
+
+func TestDeployRemoteReadinessProbeScript(t *testing.T) {
+	mockBin := t.TempDir()
+	deployWriteExecutable(t, filepath.Join(mockBin, "curl"), deployMockStatusCurlScript)
+	primary := "http://127.0.0.1:8080/api/v1/ready"
+	fallback := "http://127.0.0.1:8080/api/v1/health"
+	script := renderDeployRemoteProbeScript(primary, fallback)
+	toolBin := deployMockToolBin(t, "true")
+	cases := []struct {
+		name      string
+		ready     string
+		health    string
+		wantReady bool
+	}{
+		{"ready 200", "200", "000", true},
+		{"ready 404 falls back to health 200", "404", "200", true},
+		{"ready 503 does not fall back", "503", "200", false},
+		{"ready 500 does not fall back", "500", "200", false},
+		{"ready connection error does not fall back", "000", "200", false},
+		{"ready 404 health 503 fails", "404", "503", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{
+				"PATH=" + mockBin + ":" + toolBin,
+				"MOCK_READY_STATUS=" + tc.ready,
+				"MOCK_HEALTH_STATUS=" + tc.health,
+			}
+			out, err := cmd.CombinedOutput()
+			if tc.wantReady && err != nil {
+				t.Fatalf("expected ready, got %v\n%s", err, out)
+			}
+			if !tc.wantReady && err == nil {
+				t.Fatalf("expected not ready, got success\n%s", out)
+			}
+		})
+	}
+}
+
+func TestWaitForDeployReadyRequiresReady200(t *testing.T) {
+	cases := []struct {
+		name          string
+		readyStatus   int
+		healthStatus  int
+		wantErr       bool
+		wantHealthHit bool
+	}{
+		{"ready 200", http.StatusOK, http.StatusOK, false, false},
+		{"ready 404 falls back to health 200", http.StatusNotFound, http.StatusOK, false, true},
+		{"ready 503 does not fall back", http.StatusServiceUnavailable, http.StatusOK, true, false},
+		{"ready 500 does not fall back", http.StatusInternalServerError, http.StatusOK, true, false},
+		{"ready 404 health 503 fails", http.StatusNotFound, http.StatusServiceUnavailable, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+				if path == "/api/v1/ready" {
+					return tc.readyStatus, `{}`
+				}
+				if path == "/api/v1/health" {
+					return tc.healthStatus, `{}`
+				}
+				return http.StatusNotFound, `{}`
+			}}
+			deps := deployDeps{
+				Health: &http.Client{Transport: transport},
+				Sleep:  func(time.Duration) {},
+			}
+			err := waitForDeployReady(context.Background(), deps, "https://frog.example.com")
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected readiness error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected readiness error: %v", err)
+			}
+			healthHit := false
+			for _, req := range transport.requestSnapshot() {
+				if req == "GET /api/v1/health" {
+					healthHit = true
+				}
+			}
+			if healthHit != tc.wantHealthHit {
+				t.Fatalf("health fallback hit = %v, want %v (requests=%v)", healthHit, tc.wantHealthHit, transport.requestSnapshot())
+			}
+		})
+	}
+}
+
+func TestObserveDeployFirstSnapshotUsesEnrolledHost(t *testing.T) {
+	baseURL := "https://frog.example.com"
+	apiKey := "vfk_observe_key"
+	hostID := "hst_enrolled"
+	cases := []struct {
+		name         string
+		baseURL      string
+		status       int
+		body         string
+		wantObserved bool
+		wantStatus   string
+		wantRequests int
+	}{
+		{
+			name:         "authoritative complete collector report",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{"collector_reports":{"packages":{"status":"complete","authoritative":true}}}}}`,
+			wantObserved: true,
+			wantStatus:   "observed",
+			wantRequests: 1,
+		},
+		{
+			name:         "non-authoritative partial snapshot",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{"collector_reports":{"packages":{"status":"partial","authoritative":false}}}}}`,
+			wantObserved: false,
+			wantStatus:   "received_unverified",
+			wantRequests: 1,
+		},
+		{
+			name:         "snapshot with empty collector reports",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{}}}`,
+			wantObserved: false,
+			wantStatus:   "received_unverified",
+			wantRequests: 1,
+		},
+		{
+			name:         "latest snapshot null",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":null}`,
+			wantObserved: false,
+			wantStatus:   "pending",
+			wantRequests: 1,
+		},
+		{
+			name:         "latest snapshot empty id",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":""}}`,
+			wantObserved: false,
+			wantStatus:   "pending",
+			wantRequests: 1,
+		},
+		{
+			name:         "host missing",
+			status:       http.StatusNotFound,
+			body:         `{"error":"not found"}`,
+			wantObserved: false,
+			wantStatus:   "unverified",
+			wantRequests: 1,
+		},
+		{
+			name:         "server error",
+			status:       http.StatusInternalServerError,
+			body:         `{}`,
+			wantObserved: false,
+			wantStatus:   "unverified",
+			wantRequests: 1,
+		},
+		{
+			name:         "plaintext remote http refused",
+			baseURL:      "http://frog.example.com",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{"collector_reports":{"packages":{"status":"complete","authoritative":true}}}}}`,
+			wantObserved: false,
+			wantStatus:   "unverified",
+			wantRequests: 0,
+		},
+		{
+			name:         "loopback http refused",
+			baseURL:      "http://127.0.0.1:8080",
+			status:       http.StatusOK,
+			body:         `{"host":{"id":"hst_enrolled"},"latest_snapshot":{"id":"snp_first","facts":{"collector_reports":{"packages":{"status":"complete","authoritative":true}}}}}`,
+			wantObserved: false,
+			wantStatus:   "unverified",
+			wantRequests: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+				if path != "/api/v1/hosts/"+hostID {
+					t.Errorf("unexpected path = %q", path)
+				}
+				if auth != "Bearer "+apiKey {
+					t.Errorf("authorization header = %q", auth)
+				}
+				return tc.status, tc.body
+			}}
+			deps := deployDeps{Health: &http.Client{Transport: transport}}
+			url := tc.baseURL
+			if url == "" {
+				url = baseURL
+			}
+			observed, status := observeDeployFirstSnapshot(context.Background(), deps, url, apiKey, hostID)
+			if observed != tc.wantObserved || status != tc.wantStatus {
+				t.Fatalf("observe = (%v, %q), want (%v, %q)", observed, status, tc.wantObserved, tc.wantStatus)
+			}
+			if got := len(transport.requestSnapshot()); got != tc.wantRequests {
+				t.Fatalf("requests = %d, want %d", got, tc.wantRequests)
+			}
+		})
+	}
+}
+
+func TestDeployValidationCanonicalURLAndLoopbackListen(t *testing.T) {
+	cases := []struct {
+		name string
+		opts deployOptions
+	}{
+		{"userinfo", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://user:pass@frog.example.com"}},
+		{"query", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://frog.example.com?token=1"}},
+		{"fragment", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://frog.example.com#frag"}},
+		{"caddy public listen", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "caddy", BaseURL: "https://frog.example.com", Listen: "0.0.0.0:8080"}},
+		{"caddy wildcard listen", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "caddy", BaseURL: "https://frog.example.com", Listen: ":8080"}},
+		{"tailscale public listen", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "tailscale", BaseURL: "https://vps.tailnet.ts.net", Listen: "0.0.0.0:8080"}},
+		{"omitted tls public https non-443 port", deployOptions{Target: "root@frog.example.com", SSHPort: 22, BaseURL: "https://frog.example.com:8443"}},
+		{"non-root path with tls none", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://frog.example.com/vulnfrog"}},
+		{"non-root path with omitted tls", deployOptions{Target: "root@frog.example.com", SSHPort: 22, BaseURL: "https://frog.example.com/vulnfrog"}},
+		{"non-root path on http", deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com/vulnfrog"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateDeployOptions(tc.opts); err == nil {
+				t.Fatalf("validateDeployOptions accepted %+v", tc.opts)
+			}
+			runner := &mockDeployRunner{}
+			deps, _ := baseDeployDeps(t, runner)
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), tc.opts, deps, &out, &errOut); code != 2 {
+				t.Fatalf("runDeploy exit = %d, want 2", code)
+			}
+			if len(runner.snapshot()) != 0 {
+				t.Fatalf("validation ran remote commands: %+v", runner.snapshot())
+			}
+		})
+	}
+	if err := validateDeployOptions(deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "caddy", BaseURL: "https://frog.example.com", Listen: "127.0.0.1:8080"}); err != nil {
+		t.Fatalf("loopback caddy listen rejected: %v", err)
+	}
+}
+
+func TestMintEnrollmentTokenRefusesPlaintextHTTP(t *testing.T) {
+	requests := 0
+	transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+		requests++
+		if auth != "Bearer vfk_key" {
+			t.Errorf("authorization header = %q", auth)
+		}
+		return http.StatusCreated, `{"raw_token":"vfe_ok"}`
+	}}
+	deps := deployDeps{Health: &http.Client{Transport: transport}}
+	if _, err := mintDeployEnrollmentToken(context.Background(), deps, "http://frog.example.com", "vfk_key"); err == nil {
+		t.Fatalf("expected plaintext remote enrollment token refusal")
+	}
+	if requests != 0 {
+		t.Fatalf("credential-bearing request sent over plaintext HTTP")
+	}
+	if _, err := mintDeployEnrollmentToken(context.Background(), deps, "http://127.0.0.1:8080", "vfk_key"); err == nil {
+		t.Fatalf("expected remote loopback enrollment token refusal")
+	}
+	if requests != 0 {
+		t.Fatalf("credential-bearing request sent to loopback URL")
+	}
+	token, err := mintDeployEnrollmentToken(context.Background(), deps, "https://frog.example.com", "vfk_key")
+	if err != nil {
+		t.Fatalf("https enrollment token failed: %v", err)
+	}
+	if token != "vfe_ok" || requests != 1 {
+		t.Fatalf("https enrollment token = %q, requests = %d", token, requests)
+	}
+}
+
+func deployProbeWithPaths(t *testing.T, binPath, tokenPath, statOut string) map[string]string {
+	t.Helper()
+	mockBin := t.TempDir()
+	deployWriteExecutable(t, filepath.Join(mockBin, "sudo"), "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n")
+	deployWriteExecutable(t, filepath.Join(mockBin, "stat"), "#!/bin/sh\nprintf '%s\\n' \"$VF_MOCK_STAT\"\n")
+	script := deployProbeScript()
+	script = strings.ReplaceAll(script, deployRemoteAgentBinary, binPath)
+	script = strings.ReplaceAll(script, deployRemoteAgentToken, tokenPath)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"PATH=" + mockBin + ":/usr/bin:/bin:/usr/sbin:/sbin", "VF_MOCK_STAT=" + statOut}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("probe script failed: %v\n%s", err, out)
+	}
+	return parseDeployProbe(string(out))
+}
+
+func TestDeployProbeValidatesAgentBinaryAndToken(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "vulnfrog-agent")
+	if err := os.WriteFile(binary, []byte("agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(dir, "agent.token")
+	if err := os.WriteFile(token, []byte("vfa_live_token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T) (string, string)
+		statOut    string
+		wantBinary string
+		wantToken  string
+	}{
+		{
+			name: "valid root owned non-writable binary and non-empty token",
+			setup: func(t *testing.T) (string, string) {
+				return binary, token
+			},
+			statOut:    "0 755",
+			wantBinary: "1",
+			wantToken:  "1",
+		},
+		{
+			name: "symlink binary rejected",
+			setup: func(t *testing.T) (string, string) {
+				link := filepath.Join(t.TempDir(), "agent-link")
+				if err := os.Symlink(binary, link); err != nil {
+					t.Fatal(err)
+				}
+				return link, token
+			},
+			statOut:    "0 755",
+			wantBinary: "0",
+			wantToken:  "1",
+		},
+		{
+			name: "non-root owner rejected",
+			setup: func(t *testing.T) (string, string) {
+				return binary, token
+			},
+			statOut:    "501 755",
+			wantBinary: "0",
+			wantToken:  "1",
+		},
+		{
+			name: "group-writable rejected",
+			setup: func(t *testing.T) (string, string) {
+				return binary, token
+			},
+			statOut:    "0 775",
+			wantBinary: "0",
+			wantToken:  "1",
+		},
+		{
+			name: "world-writable rejected",
+			setup: func(t *testing.T) (string, string) {
+				return binary, token
+			},
+			statOut:    "0 757",
+			wantBinary: "0",
+			wantToken:  "1",
+		},
+		{
+			name: "non-executable binary rejected",
+			setup: func(t *testing.T) (string, string) {
+				path := filepath.Join(t.TempDir(), "agent-noexec")
+				if err := os.WriteFile(path, []byte("agent"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return path, token
+			},
+			statOut:    "0 755",
+			wantBinary: "0",
+			wantToken:  "1",
+		},
+		{
+			name: "empty token rejected",
+			setup: func(t *testing.T) (string, string) {
+				path := filepath.Join(t.TempDir(), "agent.token")
+				if err := os.WriteFile(path, []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return binary, path
+			},
+			statOut:    "0 755",
+			wantBinary: "1",
+			wantToken:  "0",
+		},
+		{
+			name: "whitespace-only token rejected",
+			setup: func(t *testing.T) (string, string) {
+				path := filepath.Join(t.TempDir(), "agent.token")
+				if err := os.WriteFile(path, []byte(" \t\n\r\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return binary, path
+			},
+			statOut:    "0 755",
+			wantBinary: "1",
+			wantToken:  "0",
+		},
+		{
+			name: "symlink token rejected",
+			setup: func(t *testing.T) (string, string) {
+				link := filepath.Join(t.TempDir(), "token-link")
+				if err := os.Symlink(token, link); err != nil {
+					t.Fatal(err)
+				}
+				return binary, link
+			},
+			statOut:    "0 755",
+			wantBinary: "1",
+			wantToken:  "0",
+		},
+		{
+			name: "missing token rejected",
+			setup: func(t *testing.T) (string, string) {
+				return binary, filepath.Join(t.TempDir(), "missing.token")
+			},
+			statOut:    "0 755",
+			wantBinary: "1",
+			wantToken:  "0",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binPath, tokenPath := tc.setup(t)
+			values := deployProbeWithPaths(t, binPath, tokenPath, tc.statOut)
+			if got := values["VF_AGENT_BINARY"]; got != tc.wantBinary {
+				t.Fatalf("VF_AGENT_BINARY = %q, want %q", got, tc.wantBinary)
+			}
+			if got := values["VF_AGENT_TOKEN"]; got != tc.wantToken {
+				t.Fatalf("VF_AGENT_TOKEN = %q, want %q", got, tc.wantToken)
+			}
+		})
+	}
+}
+
+func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
+	newOpts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		Profile:          "vps-web",
+		TLS:              "acme",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		AlertSeverity:    "critical",
+		LogRetentionDays: 14,
+	}
+	newProfile := buildDeployProfile(newOpts, "amd64", false, "", true, false)
+	toolBin := deployMockToolBin(t, "awk", "install", "rm", "cat", "shasum", "sha256sum")
+	hasPyYAML := exec.Command("python3", "-c", "import yaml").Run() == nil
+	runScript := func(existingPath, stagedPath, pathEnv string) ([]byte, error) {
+		script := renderPreserveSessionSecretScript(existingPath, stagedPath)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + pathEnv}
+		return cmd.CombinedOutput()
+	}
+	writePair := func(t *testing.T, existingYAML string) (string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		existingPath := filepath.Join(dir, "existing.yaml")
+		stagedPath := filepath.Join(dir, "staged.yaml")
+		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(existingPath, []byte(existingYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stagedPath, []byte(stagedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return existingPath, stagedPath, stagedYAML
+	}
+	standardYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: plainhex123\n  cookie_secure: true\n  log_store:\n    retention_days: 30\n"
+	t.Run("fallback accepts standard plain scalar", func(t *testing.T) {
+		existingPath, stagedPath, _ := writePair(t, standardYAML)
+		if out, err := runScript(existingPath, stagedPath, toolBin); err != nil {
+			t.Fatalf("fallback failed for standard scalar: %v\n%s", err, out)
+		}
+		cfg, err := config.LoadHubConfig(stagedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SessionSecret != "plainhex123" {
+			t.Fatalf("session_secret = %q, want plainhex123", cfg.SessionSecret)
+		}
+	})
+	unsupported := []struct {
+		name       string
+		existing   string
+		wantSecret string
+	}{
+		{
+			name:       "plain scalar with inline comment",
+			existing:   "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: myhex123 # rotate later\n  cookie_secure: true\n",
+			wantSecret: "myhex123",
+		},
+		{
+			name:       "explicit str tag",
+			existing:   "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: !!str myhex123\n  cookie_secure: true\n",
+			wantSecret: "myhex123",
+		},
+		{
+			name:       "multiline plain scalar continuation",
+			existing:   "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: myhex123\n    continued\n  cookie_secure: true\n",
+			wantSecret: "myhex123 continued",
+		},
+	}
+	for _, tc := range unsupported {
+		t.Run(tc.name, func(t *testing.T) {
+			existingPath, stagedPath, stagedYAML := writePair(t, tc.existing)
+			if out, err := runScript(existingPath, stagedPath, toolBin); err == nil {
+				t.Fatalf("fallback unexpectedly accepted unsupported syntax:\n%s", out)
+			}
+			gotStaged, err := os.ReadFile(stagedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotStaged) != stagedYAML {
+				t.Fatalf("fallback overwrote staged config on failure:\n%s", gotStaged)
+			}
+			gotExisting, err := os.ReadFile(existingPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotExisting) != tc.existing {
+				t.Fatalf("fallback modified existing config:\n%s", gotExisting)
+			}
+			if !hasPyYAML {
+				return
+			}
+			existingPath2, stagedPath2, _ := writePair(t, tc.existing)
+			fullPath := toolBin + ":" + os.Getenv("PATH")
+			if out, err := runScript(existingPath2, stagedPath2, fullPath); err != nil {
+				t.Fatalf("PyYAML path failed for supported YAML: %v\n%s", err, out)
+			}
+			cfg, err := config.LoadHubConfig(stagedPath2)
+			if err != nil {
+				t.Fatalf("parse updated config: %v", err)
+			}
+			if cfg.SessionSecret != tc.wantSecret {
+				t.Fatalf("session_secret = %q, want %q", cfg.SessionSecret, tc.wantSecret)
+			}
+		})
+	}
+}
+
+func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
+	cases := []struct {
+		name  string
+		probe string
+	}{
+		{"fresh install", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n"},
+		{"existing agent token rerun", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockDeployRunner{probe: tc.probe}
+			deps, _ := baseDeployDeps(t, runner)
+			opts := deployOptions{
+				Target:       "ops@vps.example.com",
+				SSHPort:      22,
+				TLS:          "none",
+				BaseURL:      "http://vps.example.com",
+				InstallAgent: true,
+				Email:        "ops@example.com",
+			}
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 2 {
+				t.Fatalf("exit code = %d, want 2 (stdout=%s stderr=%s)", code, out.String(), errOut.String())
+			}
+			if calls := runner.snapshot(); len(calls) != 0 {
+				t.Fatalf("plaintext agent deploy ran remote commands: %+v", calls)
+			}
+			if runner.scpFiles != nil {
+				if _, ok := runner.scpFiles["agent.yaml"]; ok {
+					t.Fatalf("plaintext agent deploy uploaded agent config")
+				}
+			}
+			if len(runner.stdinSnapshot()) != 0 {
+				t.Fatalf("plaintext agent deploy enrolled via stdin")
+			}
+		})
+	}
+	t.Run("derived plaintext base URL with existing token", func(t *testing.T) {
+		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"}
+		deps, _ := baseDeployDeps(t, runner)
+		opts := deployOptions{Target: "ops@vps.example.com", SSHPort: 22, TLS: "none", InstallAgent: true, Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 2 {
+			t.Fatalf("exit code = %d, want 2 (stdout=%s stderr=%s)", code, out.String(), errOut.String())
+		}
+		if calls := runner.snapshot(); len(calls) != 1 || !strings.Contains(deployCallText(calls[0]), "VF_OS=") {
+			t.Fatalf("derived plaintext deploy should stop after probe, calls: %+v", calls)
+		}
+		if runner.scpFiles != nil {
+			t.Fatalf("derived plaintext deploy uploaded files: %v", runner.scpFiles)
+		}
+		if len(runner.stdinSnapshot()) != 0 {
+			t.Fatalf("derived plaintext deploy enrolled via stdin")
+		}
+	})
+	if err := validateDeployOptions(deployOptions{Target: "ops@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://127.0.0.1:8080", InstallAgent: true}); err != nil {
+		t.Fatalf("loopback http with --install-agent rejected: %v", err)
+	}
+	if err := validateDeployOptions(deployOptions{Target: "ops@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://vps.example.com", InstallAgent: true}); err != nil {
+		t.Fatalf("https with --install-agent rejected: %v", err)
+	}
+}
+
+func TestDeploySanitizesCredentialErrors(t *testing.T) {
+	const adminPassword = "s3cretAdmin!Pass"
+	const apiKey = "vfk_super_secret_key_42"
+	const rawToken = "vfe_super_secret_token_42"
+	opts := deployOptions{
+		Target:  "root@frog.example.com",
+		SSHPort: 22,
+		Profile: "vps-web",
+		TLS:     "acme",
+		BaseURL: "https://frog.example.com",
+		Email:   "ops@example.com",
+	}
+
+	t.Run("enrollment token API error echoes secrets", func(t *testing.T) {
+		for _, jsonMode := range []bool{false, true} {
+			runner := &mockDeployRunner{
+				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
+				initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
+			}
+			deps, _ := baseDeployDeps(t, runner)
+			deps.Health = &http.Client{Transport: &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+				if path == "/api/v1/enrollment-tokens" {
+					return http.StatusInternalServerError, `{"error":"rejected api key ` + apiKey + ` for admin ` + adminPassword + `"}`
+				}
+				return http.StatusOK, `{}`
+			}}}
+			o := opts
+			o.JSON = jsonMode
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), o, deps, &out, &errOut); code == 0 {
+				t.Fatalf("runDeploy succeeded despite enrollment token failure")
+			}
+			deployAssertNoSecrets(t, out.String(), errOut.String(), apiKey, adminPassword)
+			if strings.Contains(out.String(), "vfe_") || strings.Contains(errOut.String(), "vfe_") {
+				t.Fatalf("token pattern leaked in output:\nstdout=%s\nstderr=%s", out.String(), errOut.String())
+			}
+		}
+	})
+
+	t.Run("SSH enroll stderr echoes raw token", func(t *testing.T) {
+		for _, jsonMode := range []bool{false, true} {
+			runner := &mockDeployRunner{
+				probe:        "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
+				initOut:      "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
+				enrollErr:    errors.New("exit status 1"),
+				enrollStderr: "fatal: enrollment failed for token " + rawToken + " key " + apiKey + "\n",
+			}
+			deps, _ := baseDeployDeps(t, runner)
+			deps.Health = &http.Client{Transport: &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+				if path == "/api/v1/enrollment-tokens" {
+					return http.StatusCreated, `{"raw_token":"` + rawToken + `"}`
+				}
+				return http.StatusOK, `{}`
+			}}}
+			o := opts
+			o.JSON = jsonMode
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), o, deps, &out, &errOut); code == 0 {
+				t.Fatalf("runDeploy succeeded despite enroll failure")
+			}
+			deployAssertNoSecrets(t, out.String(), errOut.String(), rawToken, apiKey, adminPassword)
+			if strings.Contains(out.String(), "vfe_") || strings.Contains(errOut.String(), "vfe_") {
+				t.Fatalf("token pattern leaked in output:\nstdout=%s\nstderr=%s", out.String(), errOut.String())
+			}
+			if deployFindText(runner.snapshot(), "enable --now vulnfrog-agent") >= 0 || deployFindText(runner.snapshot(), "restart vulnfrog-agent") >= 0 {
+				t.Fatalf("failed enrollment still started vulnfrog-agent service")
+			}
+		}
+	})
+}
+
+func TestDeployPartialInitPersistsBootstrapCredentials(t *testing.T) {
+	const adminPassword = "partialAdminPass!42"
+	runner := &mockDeployRunner{
+		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+		initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n",
+		initErr: errors.New("exit status 1"),
+	}
+	deps, configPath := baseDeployDeps(t, runner)
+	opts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		Profile:          "vps-web",
+		TLS:              "acme",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		SkipAgentInstall: true,
+	}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 1 {
+		t.Fatalf("runDeploy exit = %d, want 1 (stderr=%s)", code, errOut.String())
+	}
+	deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword)
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(configPath), "vps-web-bootstrap-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("bootstrap files = %v, want 1", matches)
+	}
+	info, err := os.Stat(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("bootstrap mode = %04o, want 0600", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), adminPassword) {
+		t.Fatalf("bootstrap file missing partial init password:\n%s", data)
+	}
+}
+
+func TestDeployBootstrapFilesNeverOverwrite(t *testing.T) {
+	runnerFor := func(password, apiKey string) *mockDeployRunner {
+		return &mockDeployRunner{
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			initOut: "created admin ops@example.com\n  password: " + password + "\n\napi key created\n  key:      " + apiKey + "\n",
+		}
+	}
+	opts := deployOptions{
+		Target:           "root@frog.example.com",
+		SSHPort:          22,
+		Profile:          "vps-web",
+		TLS:              "acme",
+		BaseURL:          "https://frog.example.com",
+		Email:            "ops@example.com",
+		SkipAgentInstall: true,
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	runOnce := func(runner *mockDeployRunner) {
+		deps := deployDeps{
+			Runner:             runner,
+			Health:             &http.Client{Transport: deployStubTransport{}},
+			Sleep:              func(time.Duration) {},
+			ConfigPath:         configPath,
+			SaveConfig:         saveConfigFile,
+			LocalAgentBinaries: func() map[string]string { return nil },
+			LocalBinary:        func(string, string) string { return "" },
+		}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+	}
+	runOnce(runnerFor("firstPass!1", "vfk_first_key"))
+	runOnce(runnerFor("secondPass!2", "vfk_second_key"))
+	matches, err := filepath.Glob(filepath.Join(dir, "vps-web-bootstrap-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 2 {
+		t.Fatalf("bootstrap files = %v, want 2 distinct files", matches)
+	}
+	if matches[0] == matches[1] {
+		t.Fatalf("bootstrap filenames collided: %v", matches)
+	}
+	contents := map[string]string{}
+	for _, path := range matches {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", path, info.Mode().Perm())
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents[path] = string(data)
+	}
+	foundFirst, foundSecond := false, false
+	for _, data := range contents {
+		if strings.Contains(data, "firstPass!1") && strings.Contains(data, "vfk_first_key") {
+			foundFirst = true
+		}
+		if strings.Contains(data, "secondPass!2") && strings.Contains(data, "vfk_second_key") {
+			foundSecond = true
+		}
+	}
+	if !foundFirst || !foundSecond {
+		t.Fatalf("bootstrap files lost credentials: %v", contents)
+	}
+}
+
+func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "vulnfrog-agent")
+	if err := os.WriteFile(binary, []byte("agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(dir, "agent.token")
+	if err := os.WriteFile(token, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	values := deployProbeWithPaths(t, binary, token, "0 755")
+	if values["VF_AGENT_TOKEN"] != "0" {
+		t.Fatalf("empty agent.token reported VF_AGENT_TOKEN=%q", values["VF_AGENT_TOKEN"])
+	}
+	probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=" + values["VF_AGENT_TOKEN"] + "\n"
+	t.Run("enrolls when token file is empty", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:     probe,
+			initOut:   "api key created\n  key:      vfk_enroll_key\n",
+			enrollOut: "Enrolled host hst_empty_token in workspace ws_default\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+			if path == "/api/v1/enrollment-tokens" {
+				return http.StatusCreated, `{"raw_token":"vfe_enroll_token"}`
+			}
+			return http.StatusOK, `{"hosts":[]}`
+		}}}
+		opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		if len(runner.stdinSnapshot()) != 1 {
+			t.Fatalf("empty token skipped enrollment: stdin calls = %d", len(runner.stdinSnapshot()))
+		}
+		if deployFindText(runner.snapshot(), "test ! -L "+deployRemoteAgentToken) < 0 {
+			t.Fatalf("missing post-enroll token verification")
+		}
+		if deployFindText(runner.snapshot(), "enable --now vulnfrog-agent") < 0 {
+			t.Fatalf("enrolled agent service was not started")
+		}
+	})
+	t.Run("does not start service when post-enroll token verification fails", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:      probe,
+			initOut:    "api key created\n  key:      vfk_enroll_key\n",
+			enrollOut:  "Enrolled host hst_empty_token in workspace ws_default\n",
+			failSubstr: "test ! -L " + deployRemoteAgentToken,
+			failErr:    errors.New("exit status 1"),
+			failStderr: "agent.token is missing or invalid\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+			if path == "/api/v1/enrollment-tokens" {
+				return http.StatusCreated, `{"raw_token":"vfe_enroll_token"}`
+			}
+			return http.StatusOK, `{}`
+		}}}
+		opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code == 0 {
+			t.Fatalf("runDeploy succeeded despite failed post-enroll token verification")
+		}
+		if deployFindText(runner.snapshot(), "enable --now vulnfrog-agent") >= 0 || deployFindText(runner.snapshot(), "restart vulnfrog-agent") >= 0 {
+			t.Fatalf("failed post-enroll verification still started vulnfrog-agent service")
+		}
+	})
+	t.Run("does not start service when empty token and no api key", func(t *testing.T) {
+		probeNoInit := strings.Replace(probe, "VF_DB=0\nVF_CONFIG=0", "VF_DB=1\nVF_CONFIG=1", 1)
+		runner := &mockDeployRunner{probe: probeNoInit}
+		deps, _ := baseDeployDeps(t, runner)
+		opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com"}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+		}
+		if deployFindText(runner.snapshot(), "enable --now vulnfrog-agent") >= 0 || deployFindText(runner.snapshot(), "restart vulnfrog-agent") >= 0 {
+			t.Fatalf("empty agent.token started an unenrolled service")
+		}
+		if !strings.Contains(out.String(), "sudo /usr/local/bin/vulnfrog-agent pair") {
+			t.Fatalf("missing pairing next steps:\n%s", out.String())
+		}
+	})
+}
+
+func TestDeployReadinessCanonicalURLACMEAndIPv6Loopback(t *testing.T) {
+	invalid := []deployOptions{
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog.example.com?"},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog..example.com"},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://.frog.example.com"},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog.example.com."},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://-frog.example.com"},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog-.example.com"},
+		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog.example.com:8443"},
+	}
+	for _, opts := range invalid {
+		if err := validateDeployOptions(opts); err == nil {
+			t.Fatalf("validateDeployOptions accepted invalid URL %q", opts.BaseURL)
+		}
+		runner := &mockDeployRunner{}
+		deps, _ := baseDeployDeps(t, runner)
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 2 {
+			t.Fatalf("runDeploy exit = %d for %q, want 2", code, opts.BaseURL)
+		}
+		if len(runner.snapshot()) != 0 {
+			t.Fatalf("invalid URL ran remote commands: %+v", runner.snapshot())
+		}
+	}
+	if err := validateDeployOptions(deployOptions{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog.example.com:443"}); err != nil {
+		t.Fatalf("explicit ACME port 443 rejected: %v", err)
+	}
+	if got := deployRemoteProbeURL("[::1]:8080", "/api/v1/ready"); got != "http://[::1]:8080/api/v1/ready" {
+		t.Fatalf("IPv6 readiness URL = %q", got)
+	}
+	if got := deployRemoteHealthURL("[::1]:8080"); got != "http://[::1]:8080/api/v1/health" {
+		t.Fatalf("IPv6 health URL = %q", got)
+	}
+	script := renderDeployRemoteProbeScript("http://[::1]:8080/api/v1/ready", "")
+	if !strings.Contains(script, "curl -g ") || !strings.Contains(script, "http://[::1]:8080/api/v1/ready") {
+		t.Fatalf("IPv6 probe script missing curl -g or IPv6 URL:\n%s", script)
+	}
+}
+
+type deployRedirectTransport struct {
+	mu       sync.Mutex
+	paths    []string
+	fromPath string
+	toPath   string
+}
+
+func (t *deployRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	t.paths = append(t.paths, req.URL.Path)
+	t.mu.Unlock()
+	status := http.StatusNotFound
+	header := make(http.Header)
+	body := "{}"
+	switch req.URL.Path {
+	case t.fromPath:
+		status = http.StatusFound
+		header.Set("Location", t.toPath)
+		body = ""
+	case t.toPath:
+		status = http.StatusOK
+		body = "{}"
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func TestDeployReadinessDoesNotFollowRedirects(t *testing.T) {
+	cases := []struct {
+		name     string
+		fromPath string
+		toPath   string
+		wait     func(context.Context, deployDeps, string) error
+	}{
+		{"ready redirect", "/api/v1/ready", "/api/v1/ready-ok", waitForDeployReady},
+		{"health redirect", "/api/v1/health", "/api/v1/health-ok", waitForDeployHealth},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &deployRedirectTransport{fromPath: tc.fromPath, toPath: tc.toPath}
+			client := &http.Client{Transport: transport}
+			deps := deployDeps{Health: client, Sleep: func(time.Duration) {}}
+			if err := tc.wait(context.Background(), deps, "https://frog.example.com"); err == nil {
+				t.Fatalf("redirect was treated as HTTP 200 readiness")
+			}
+			for _, path := range transport.paths {
+				if path == tc.toPath {
+					t.Fatalf("readiness client followed redirect to %s (paths=%v)", tc.toPath, transport.paths)
+				}
+			}
+			if client.CheckRedirect != nil {
+				t.Fatalf("readiness probe mutated caller's HTTP client CheckRedirect")
+			}
+		})
+	}
+}
+
+func TestDeployDryRunNonProfileInstallAgentIncludesSteps(t *testing.T) {
+	runner := &mockDeployRunner{}
+	deps, configPath := baseDeployDeps(t, runner)
+	opts := deployOptions{
+		Target:       "root@frog.example.com",
+		SSHPort:      22,
+		TLS:          "acme",
+		BaseURL:      "https://frog.example.com",
+		InstallAgent: true,
+		DryRun:       true,
+		JSON:         true,
+	}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("dry-run exit = %d, stderr=%s", code, errOut.String())
+	}
+	var result deployResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("decode dry-run json: %v\n%s", err, out.String())
+	}
+	joined := strings.Join(result.Steps, "\n")
+	for _, want := range []string{"install local agent binary", "--enroll-stdin", "/etc/vulnfrog/agent.yaml"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("dry-run steps missing %q:\n%s", want, joined)
+		}
+	}
+	if len(runner.snapshot()) != 0 {
+		t.Fatalf("dry-run executed remote commands: %+v", runner.snapshot())
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run wrote config file")
+	}
+}
+
+type deployForbiddenTransport struct {
+	t *testing.T
+}
+
+func (tr deployForbiddenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.t.Fatalf("operator-local HTTP client must not be called for remote loopback URL: %s %s", req.Method, req.URL)
+	return nil, errors.New("unreachable")
+}
+
+func TestDeployRemoteLoopbackNeverContactsOperatorLocalHTTP(t *testing.T) {
+	for _, baseURL := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+		t.Run(baseURL, func(t *testing.T) {
+			const adminPassword = "loopbackAdminPass!1"
+			const apiKey = "vfk_loopback_secret_key"
+			runner := &mockDeployRunner{
+				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+				initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
+			}
+			deps, configPath := baseDeployDeps(t, runner)
+			deps.Health = &http.Client{Transport: deployForbiddenTransport{t: t}}
+			opts := deployOptions{
+				Target:          "root@vps.example.com",
+				SSHPort:         22,
+				TLS:             "none",
+				BaseURL:         baseURL,
+				Email:           "ops@example.com",
+				InstallAgent:    true,
+				SkipAgentMirror: true,
+				JSON:            true,
+			}
+			var out, errOut bytes.Buffer
+			if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+				t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+			}
+			deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+			if len(runner.stdinSnapshot()) != 0 {
+				t.Fatalf("remote loopback deploy attempted enrollment via stdin: %+v", runner.stdinSnapshot())
+			}
+			calls := runner.snapshot()
+			if deployFindText(calls, "enable --now vulnfrog-agent") >= 0 || deployFindText(calls, "restart vulnfrog-agent") >= 0 {
+				t.Fatalf("remote loopback deploy started unenrolled agent service\ncalls: %+v", calls)
+			}
+			if deployFindText(calls, "vulnfrog-agent-linux-amd64") < 0 || deployFindText(calls, "/etc/vulnfrog/agent.yaml") < 0 {
+				t.Fatalf("remote loopback deploy did not install agent binary/config\ncalls: %+v", calls)
+			}
+			var result deployResult
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("decode deploy result: %v\n%s", err, out.String())
+			}
+			if result.APIKeySaved || !result.AgentInstalled || result.AgentEnrolled || result.EnrolledHostID != "" || result.FirstSnapshotStatus != "unverified" || result.FirstSnapshotObserved {
+				t.Fatalf("unexpected loopback agent result: %+v", result)
+			}
+			if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+				t.Fatalf("remote loopback deploy wrote operator CLI config at %s (err=%v)", configPath, err)
+			}
+			joined := strings.Join(result.NextSteps, "\n")
+			for _, want := range []string{"pair --server " + baseURL, "systemctl enable --now vulnfrog-agent"} {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("loopback next steps missing %q:\n%s", want, joined)
+				}
+			}
+			matches, err := filepath.Glob(filepath.Join(filepath.Dir(configPath), "vps-web-bootstrap-*.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(matches) != 1 {
+				t.Fatalf("bootstrap files = %v, want 1", matches)
+			}
+			info, err := os.Stat(matches[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("bootstrap mode = %04o, want 0600", info.Mode().Perm())
+			}
+			data, err := os.ReadFile(matches[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{adminPassword, apiKey} {
+				if !strings.Contains(string(data), want) {
+					t.Fatalf("bootstrap file missing %q:\n%s", want, data)
+				}
+			}
+		})
+	}
+}
+
+func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
+	const adminPassword = "standaloneAdmin!Pass"
+	const apiKey = "vfk_standalone_secret_key"
+	initOut := "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n"
+	cases := []struct {
+		name       string
+		json       bool
+		failEnroll bool
+	}{
+		{"success text", false, false},
+		{"success json", true, false},
+		{"enrollment failure text", false, true},
+		{"enrollment failure json", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockDeployRunner{
+				probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+				initOut:   initOut,
+				enrollOut: "Enrolled host hst_standalone in workspace ws_default\n",
+			}
+			if tc.failEnroll {
+				runner.enrollErr = errors.New("exit status 1")
+				runner.enrollStderr = "enrollment failed\n"
+			}
+			transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
+				switch path {
+				case "/api/v1/enrollment-tokens":
+					return http.StatusCreated, `{"raw_token":"vfe_standalone_token"}`
+				case "/api/v1/hosts/hst_standalone":
+					return http.StatusOK, `{"host":{"id":"hst_standalone"},"latest_snapshot":null}`
+				}
+				return http.StatusOK, `{}`
+			}}
+			deps, configPath := baseDeployDeps(t, runner)
+			deps.Health = &http.Client{Transport: transport}
+			opts := deployOptions{
+				Target:          "root@vps.example.com",
+				SSHPort:         22,
+				TLS:             "none",
+				BaseURL:         "https://vps.example.com",
+				Email:           "ops@example.com",
+				InstallAgent:    true,
+				SkipAgentMirror: true,
+				JSON:            tc.json,
+			}
+			var out, errOut bytes.Buffer
+			code := runDeploy(context.Background(), opts, deps, &out, &errOut)
+			if tc.failEnroll {
+				if code == 0 {
+					t.Fatalf("runDeploy succeeded despite enrollment failure")
+				}
+			} else if code != 0 {
+				t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+			}
+			deployAssertNoSecrets(t, out.String(), errOut.String(), adminPassword, apiKey)
+			matches, err := filepath.Glob(filepath.Join(filepath.Dir(configPath), "vps-web-bootstrap-*.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(matches) != 1 {
+				t.Fatalf("bootstrap files = %v, want 1", matches)
+			}
+			info, err := os.Stat(matches[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("bootstrap mode = %04o, want 0600", info.Mode().Perm())
+			}
+			data, err := os.ReadFile(matches[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{adminPassword, apiKey} {
+				if !strings.Contains(string(data), want) {
+					t.Fatalf("bootstrap file missing %q:\n%s", want, data)
+				}
+			}
+			if tc.json && !tc.failEnroll {
+				var result deployResult
+				if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+					t.Fatalf("decode JSON output: %v\n%s", err, out.String())
+				}
+				if result.BootstrapCredentialsFile != matches[0] {
+					t.Fatalf("bootstrap_credentials_file = %q, want %q", result.BootstrapCredentialsFile, matches[0])
+				}
+			}
+		})
+	}
 }

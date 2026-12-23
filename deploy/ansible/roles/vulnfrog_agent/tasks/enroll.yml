@@ -1,0 +1,123 @@
+---
+- name: Check for an existing agent token
+  ansible.builtin.stat:
+    path: "{{ vulnfrog_agent_state_file }}"
+    follow: false
+  register: vulnfrog_agent_token_stat
+  when: (vulnfrog_agent_token | default('') | length) == 0
+
+- name: Read existing agent token content
+  ansible.builtin.slurp:
+    src: "{{ vulnfrog_agent_state_file }}"
+  register: vulnfrog_agent_token_content
+  no_log: true
+  check_mode: false
+  when:
+    - (vulnfrog_agent_token | default('') | length) == 0
+    - ((vulnfrog_agent_token_stat | default({})).stat | default({})).exists | default(false)
+    - ((vulnfrog_agent_token_stat | default({})).stat | default({})).isreg | default(false)
+    - not (((vulnfrog_agent_token_stat | default({})).stat | default({})).islnk | default(false))
+
+- name: Validate existing agent token file
+  ansible.builtin.set_fact:
+    vulnfrog_agent_existing_token_valid: >-
+      {{ (vulnfrog_agent_token | default('') | length) == 0
+         and ((vulnfrog_agent_token_stat | default({})).stat | default({})).exists | default(false)
+         and ((vulnfrog_agent_token_stat | default({})).stat | default({})).isreg | default(false)
+         and not (((vulnfrog_agent_token_stat | default({})).stat | default({})).islnk | default(false))
+         and (vulnfrog_agent_token_content is defined)
+         and (vulnfrog_agent_token_content is not skipped)
+         and (vulnfrog_agent_token_content.content is defined)
+         and (((vulnfrog_agent_token_content.content | default('') | b64decode | trim | length) > 0)) }}
+
+- name: Refuse enrolling through a symlinked or non-regular agent token path
+  ansible.builtin.assert:
+    that:
+      - >-
+        not (((vulnfrog_agent_token_stat | default({})).stat | default({})).exists | default(false))
+        or (((vulnfrog_agent_token_stat | default({})).stat | default({})).isreg | default(false)
+            and not (((vulnfrog_agent_token_stat | default({})).stat | default({})).islnk | default(false)))
+    fail_msg: "Refusing to enroll through a symlink or non-regular agent token path"
+  when:
+    - (vulnfrog_agent_token | default('') | length) == 0
+    - (vulnfrog_agent_enrollment_token | length) > 0
+    - not (vulnfrog_agent_existing_token_valid | default(false) | bool)
+
+- name: Enroll agent using token on stdin
+  ansible.builtin.command:
+    argv:
+      - "{{ vulnfrog_agent_bin_path }}"
+      - enroll
+      - --config
+      - "{{ vulnfrog_agent_config_path }}"
+      - --state-file
+      - "{{ vulnfrog_agent_state_file }}"
+      - --enroll-stdin
+    stdin: "{{ vulnfrog_agent_enrollment_token }}\n"
+  no_log: true
+  changed_when: true
+  register: vulnfrog_agent_enroll_result
+  when:
+    - (vulnfrog_agent_token | default('') | length) == 0
+    - not (vulnfrog_agent_existing_token_valid | default(false) | bool)
+    - vulnfrog_agent_enrollment_token | length > 0
+    - not ansible_check_mode
+
+- name: Record enrollment command result
+  ansible.builtin.set_fact:
+    vulnfrog_agent_enrollment_command_succeeded: >-
+      {{ (vulnfrog_agent_enroll_result is defined and
+          not (vulnfrog_agent_enroll_result.skipped | default(false)) and
+          (vulnfrog_agent_enroll_result.rc | default(1)) == 0) }}
+
+- name: Re-inspect agent token path after enrollment
+  ansible.builtin.stat:
+    path: "{{ vulnfrog_agent_state_file }}"
+    follow: false
+  register: vulnfrog_agent_post_enroll_stat
+  when: vulnfrog_agent_enrollment_command_succeeded | bool
+
+- name: Re-read agent token content after enrollment
+  ansible.builtin.slurp:
+    src: "{{ vulnfrog_agent_state_file }}"
+  register: vulnfrog_agent_post_enroll_content
+  no_log: true
+  when:
+    - vulnfrog_agent_enrollment_command_succeeded | bool
+    - ((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).exists | default(false)
+    - ((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).isreg | default(false)
+    - not (((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).islnk | default(false))
+
+- name: Validate enrolled agent token file
+  ansible.builtin.set_fact:
+    vulnfrog_agent_enrollment_succeeded: >-
+      {{ (vulnfrog_agent_enrollment_command_succeeded | default(false) | bool)
+         and ((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).exists | default(false)
+         and ((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).isreg | default(false)
+         and not (((vulnfrog_agent_post_enroll_stat | default({})).stat | default({})).islnk | default(false))
+         and (vulnfrog_agent_post_enroll_content is defined)
+         and (vulnfrog_agent_post_enroll_content is not skipped)
+         and (vulnfrog_agent_post_enroll_content.content is defined)
+         and (((vulnfrog_agent_post_enroll_content.content | default('') | b64decode | trim | length) > 0)) }}
+
+- name: Require a usable agent token after enrollment
+  ansible.builtin.assert:
+    that:
+      - vulnfrog_agent_enrollment_succeeded | default(false) | bool
+    fail_msg: "Enrollment did not produce a usable agent token file"
+  when: vulnfrog_agent_enrollment_command_succeeded | default(false) | bool
+
+- name: Determine whether usable agent credentials exist
+  ansible.builtin.set_fact:
+    vulnfrog_agent_has_credentials: >-
+      {{ ((vulnfrog_agent_token | default('') | length) > 0)
+         or (vulnfrog_agent_existing_token_valid | default(false) | bool)
+         or (vulnfrog_agent_enrollment_succeeded | default(false) | bool) }}
+
+- name: Report unenrolled agent without a token
+  ansible.builtin.debug:
+    msg: "Agent is not enrolled and vulnfrog_agent_enrollment_token was not supplied; skipping service start."
+  when:
+    - (vulnfrog_agent_token | default('') | length) == 0
+    - not (vulnfrog_agent_existing_token_valid | default(false) | bool)
+    - vulnfrog_agent_enrollment_token | length == 0

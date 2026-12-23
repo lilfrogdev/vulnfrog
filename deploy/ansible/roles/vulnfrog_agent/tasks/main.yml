@@ -1,0 +1,179 @@
+---
+- name: Validate release URL, server URL, version, and architecture
+  ansible.builtin.assert:
+    that:
+      - vulnfrog_agent_release_base_url is string
+      - (vulnfrog_agent_release_base_url | urlsplit('scheme')) == 'https'
+      - ((vulnfrog_agent_release_base_url | urlsplit('hostname')) | default('', true) | length) > 0
+      - not (vulnfrog_agent_release_base_url | urlsplit('username'))
+      - not (vulnfrog_agent_release_base_url | urlsplit('password'))
+      - vulnfrog_agent_server_url is string
+      - ((vulnfrog_agent_server_url | urlsplit('hostname')) | default('', true) | length) > 0
+      - not (vulnfrog_agent_server_url | urlsplit('username'))
+      - not (vulnfrog_agent_server_url | urlsplit('password'))
+      - >-
+        (vulnfrog_agent_server_url | urlsplit('scheme')) == 'https' or
+        ((vulnfrog_agent_server_url | urlsplit('scheme')) == 'http' and
+         (vulnfrog_agent_server_url | urlsplit('hostname')) in ['127.0.0.1', 'localhost', '::1'])
+      - vulnfrog_agent_normalized_version is match('^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$')
+      - vulnfrog_agent_arch in ['amd64', 'arm64']
+      - vulnfrog_agent_install_method in ['auto', 'package', 'binary']
+    fail_msg: "Refusing insecure or unsupported vulnfrog_agent configuration"
+
+- name: Validate pinned checksum when supplied
+  ansible.builtin.assert:
+    that:
+      - vulnfrog_agent_sha256 is match('^[0-9a-fA-F]{64}$')
+    fail_msg: "vulnfrog_agent_sha256 must be exactly 64 hex characters"
+  when: vulnfrog_agent_sha256 | length > 0
+
+- name: Reject ambiguous static and enrollment tokens
+  ansible.builtin.assert:
+    that:
+      - >-
+        not (((vulnfrog_agent_token | default('') | length) > 0) and
+             ((vulnfrog_agent_enrollment_token | default('') | length) > 0))
+    fail_msg: "Set either vulnfrog_agent_token or vulnfrog_agent_enrollment_token, not both"
+
+- name: Resolve strict HTTPS curl arguments
+  ansible.builtin.set_fact:
+    vulnfrog_agent_curl_argv: >-
+      {{ ['curl', '--fail', '--silent', '--show-error', '--location',
+          '--proto', '=https', '--proto-redir', '=https']
+         + (['--cacert', vulnfrog_agent_ca_bundle]
+            if (vulnfrog_agent_ca_bundle | default('') | length) > 0 else []) }}
+
+- name: Locate SHA-256 checksum utility
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - command -v sha256sum || command -v shasum
+  register: vulnfrog_agent_sha256_utility_lookup
+  changed_when: false
+  check_mode: false
+
+- name: Resolve SHA-256 checksum argv prefix
+  ansible.builtin.set_fact:
+    vulnfrog_agent_sha256_argv: >-
+      {{ ['shasum', '-a', '256']
+         if ((vulnfrog_agent_sha256_utility_lookup.stdout | trim | regex_replace('^.*/', '')) == 'shasum')
+         else ['sha256sum'] }}
+
+- name: Resolve install method and asset name
+  ansible.builtin.set_fact:
+    vulnfrog_agent_resolved_method: >-
+      {{ vulnfrog_agent_install_method
+         if vulnfrog_agent_install_method != 'auto'
+         else ('package' if ansible_os_family in ['Debian', 'RedHat'] else 'binary') }}
+
+- name: Select package or binary asset for the install method
+  ansible.builtin.set_fact:
+    vulnfrog_agent_asset_name: >-
+      {{ vulnfrog_agent_asset_deb if ansible_os_family == 'Debian'
+         else (vulnfrog_agent_asset_rpm if ansible_os_family == 'RedHat'
+         else vulnfrog_agent_asset_binary) }}
+  when: vulnfrog_agent_resolved_method == 'package'
+
+- name: Select binary asset for the binary install method
+  ansible.builtin.set_fact:
+    vulnfrog_agent_asset_name: "{{ vulnfrog_agent_asset_binary }}"
+  when: vulnfrog_agent_resolved_method == 'binary'
+
+- name: Resolve installed executable path
+  ansible.builtin.set_fact:
+    vulnfrog_agent_bin_path: >-
+      {{ '/usr/bin/vulnfrog-agent' if vulnfrog_agent_resolved_method == 'package'
+         else vulnfrog_agent_binary_path }}
+
+- name: Validate package install is supported on this platform
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family in ['Debian', 'RedHat']
+    fail_msg: "package install requires Debian/Ubuntu or RHEL/Fedora; use vulnfrog_agent_install_method=binary"
+  when: vulnfrog_agent_resolved_method == 'package'
+
+- name: Record pinned checksum
+  ansible.builtin.set_fact:
+    vulnfrog_agent_resolved_sha256: "{{ vulnfrog_agent_sha256 | lower }}"
+  when: vulnfrog_agent_sha256 | length > 0
+
+- name: Resolve release checksum from SHA256SUMS
+  when: vulnfrog_agent_sha256 | length == 0
+  block:
+    - name: Fetch SHA256SUMS over HTTPS
+      ansible.builtin.command:
+        argv: "{{ vulnfrog_agent_curl_argv + [vulnfrog_agent_release_url ~ '/SHA256SUMS'] }}"
+      register: vulnfrog_agent_sums_response
+      check_mode: false
+      changed_when: false
+
+    - name: Extract checksum entries for the target asset
+      ansible.builtin.set_fact:
+        vulnfrog_agent_sum_matches: >-
+          {{ (vulnfrog_agent_sums_response.stdout | default('')).splitlines()
+             | map('trim')
+             | reject('equalto', '')
+             | select('search', '(^|[ \t])\*?' ~ (vulnfrog_agent_asset_name | regex_escape) ~ '$')
+             | list }}
+
+    - name: Require exactly one checksum entry for the target asset
+      ansible.builtin.assert:
+        that:
+          - vulnfrog_agent_sum_matches | length == 1
+        fail_msg: "Expected exactly one SHA256SUMS entry for {{ vulnfrog_agent_asset_name }}"
+
+    - name: Require a well-formed 64-hex checksum entry
+      ansible.builtin.assert:
+        that:
+          - >-
+            (vulnfrog_agent_sum_matches[0] | trim) is match(
+            '^[0-9a-fA-F]{64}[ \t]+\*?' ~ (vulnfrog_agent_asset_name | regex_escape) ~ '$')
+        fail_msg: "Malformed SHA256SUMS entry for {{ vulnfrog_agent_asset_name }}"
+
+    - name: Record verified checksum
+      ansible.builtin.set_fact:
+        vulnfrog_agent_resolved_sha256: "{{ (vulnfrog_agent_sum_matches[0] | trim).split()[0] | lower }}"
+
+- name: Look up vulnfrog system group
+  ansible.builtin.getent:
+    database: group
+    key: vulnfrog
+    fail_key: false
+  when: ansible_os_family != 'Darwin'
+
+- name: Resolve config directory group
+  ansible.builtin.set_fact:
+    vulnfrog_agent_config_dir_group_resolved: >-
+      {{ vulnfrog_agent_config_dir_group
+         if (vulnfrog_agent_config_dir_group | length) > 0
+         else ('vulnfrog' if ((ansible_facts.getent_group | default({})).get('vulnfrog'))
+               else vulnfrog_agent_group) }}
+
+- name: Ensure agent directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ vulnfrog_agent_owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ vulnfrog_agent_config_dir }}", group: "{{ vulnfrog_agent_config_dir_group_resolved }}", mode: "{{ vulnfrog_agent_config_dir_mode }}" }
+    - { path: "{{ vulnfrog_agent_state_dir }}", group: "{{ vulnfrog_agent_group }}", mode: "0750" }
+
+- name: Install agent package
+  ansible.builtin.include_tasks: install_package.yml
+  when: vulnfrog_agent_resolved_method == 'package'
+
+- name: Install agent binary
+  ansible.builtin.include_tasks: install_binary.yml
+  when: vulnfrog_agent_resolved_method == 'binary'
+
+- name: Configure agent
+  ansible.builtin.include_tasks: configure.yml
+
+- name: Enroll agent
+  ansible.builtin.include_tasks: enroll.yml
+
+- name: Manage agent service
+  ansible.builtin.include_tasks: service.yml

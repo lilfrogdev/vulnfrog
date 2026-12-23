@@ -65,6 +65,9 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	sshIdentity := p.fs.String("ssh-identity", "", "SSH private key identity file for --deploy")
 	tlsMode := p.fs.String("tls", "", "TLS mode for --deploy: acme, tailscale, caddy, or none")
 	skipAgentMirror := p.fs.Bool("skip-agent-mirror", false, "with --deploy, skip populating /var/lib/vulnfrog/agent-bin on the remote host")
+	profile := p.fs.String("profile", "", "production deployment profile for --deploy: vps-web")
+	installAgent := p.fs.Bool("install-agent", false, "with --deploy, install and enroll the local agent on the remote host")
+	skipAgentInstall := p.fs.Bool("skip-agent-install", false, "with --deploy, skip local agent installation even when the profile enables it")
 	dryRun := p.fs.Bool("dry-run", false, "with --deploy, print the execution plan without running it")
 	pos, code, ok := p.parse(args)
 	if !ok {
@@ -104,17 +107,34 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	default:
 		return a.usagef("invalid --tls %q (use acme, tailscale, caddy, or none)", *tlsMode)
 	}
+	normalizedProfile := strings.ToLower(strings.TrimSpace(*profile))
+	switch normalizedProfile {
+	case "", "vps-web":
+	default:
+		return a.usagef("invalid --profile %q (valid: vps-web)", *profile)
+	}
+	if *installAgent && *skipAgentInstall {
+		return a.usagef("--install-agent and --skip-agent-install cannot be combined")
+	}
+	if normalizedProfile != "" && deployTarget == "" {
+		return a.usagef("--deploy is required with --profile")
+	}
 	if deployTarget == "" {
-		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 {
-			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, or --skip-agent-mirror")
+		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall {
+			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --skip-agent-mirror, --install-agent, or --skip-agent-install")
 		}
 	} else {
 		if opts.Mode != "" {
 			return a.usagef("--deploy cannot be combined with --mode")
 		}
+		installAgentEnabled := *installAgent || (normalizedProfile == "vps-web" && !*skipAgentInstall)
 		deployOpts := deployOptions{
 			Target:           deployTarget,
 			SkipAgentMirror:  *skipAgentMirror,
+			Profile:          normalizedProfile,
+			AlertSeverity:    opts.AlertSeverity,
+			InstallAgent:     installAgentEnabled,
+			SkipAgentInstall: *skipAgentInstall,
 			SSHPort:          *sshPort,
 			SSHIdentity:      strings.TrimSpace(*sshIdentity),
 			TLS:              normalizedTLS,
@@ -406,7 +426,8 @@ type setupServerSection struct {
 }
 
 type setupLogStoreSection struct {
-	RetentionDays int `yaml:"retention_days"`
+	Driver        string `yaml:"driver,omitempty"`
+	RetentionDays int    `yaml:"retention_days"`
 }
 
 type setupDeclarativeSection struct {

@@ -1,0 +1,39 @@
+# Managed by vulnfrog_agent Ansible role
+[Unit]
+Description=Vulnfrog agent
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart={{ vulnfrog_agent_binary_path }} run --config {{ vulnfrog_agent_config_path }} --state-file {{ vulnfrog_agent_state_file }}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+StateDirectory=vulnfrog-agent
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/vulnfrog-agent
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

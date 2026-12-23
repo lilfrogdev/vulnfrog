@@ -1,0 +1,41 @@
+---
+- name: Render agent configuration
+  ansible.builtin.template:
+    src: agent.yaml.j2
+    dest: "{{ vulnfrog_agent_config_path }}"
+    owner: "{{ vulnfrog_agent_owner }}"
+    group: "{{ vulnfrog_agent_group }}"
+    mode: "0600"
+  no_log: true
+  diff: false
+  notify: Restart vulnfrog-agent
+
+- name: Ensure eBPF drop-in directory exists
+  ansible.builtin.file:
+    path: "{{ vulnfrog_agent_ebpf_dropin_dir }}"
+    state: directory
+    owner: "{{ vulnfrog_agent_owner }}"
+    group: "{{ vulnfrog_agent_group }}"
+    mode: "0755"
+  when: vulnfrog_agent_ebpf_enabled | bool
+
+- name: Install eBPF systemd drop-in
+  ansible.builtin.template:
+    src: vulnfrog-agent-ebpf.conf.j2
+    dest: "{{ vulnfrog_agent_ebpf_dropin_path }}"
+    owner: "{{ vulnfrog_agent_owner }}"
+    group: "{{ vulnfrog_agent_group }}"
+    mode: "0644"
+  when: vulnfrog_agent_ebpf_enabled | bool
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent
+
+- name: Remove eBPF systemd drop-in
+  ansible.builtin.file:
+    path: "{{ vulnfrog_agent_ebpf_dropin_path }}"
+    state: absent
+  when: not (vulnfrog_agent_ebpf_enabled | bool)
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent
