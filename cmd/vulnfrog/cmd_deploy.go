@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,33 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
+
+//go:embed deploy_assets/preserve_secret_helpers.awk
+var preserveSecretAwkHelpers string
+
+//go:embed deploy_assets/preserve_secret.awk
+var preserveSecretAwkMain string
+
+//go:embed deploy_assets/preserve_secret.py
+var preserveSecretPython string
+
+//go:embed deploy_assets/probe_tls_helpers.awk
+var probeTLSHelpersAwk string
+
+//go:embed deploy_assets/probe_tls_server.awk
+var probeTLSServerAwk string
+
+//go:embed deploy_assets/probe_tls_agent.awk
+var probeTLSAgentAwk string
+
+//go:embed deploy_assets/probe_tls_helpers.py
+var probeTLSHelpersPython string
+
+//go:embed deploy_assets/probe_tls_server.py
+var probeTLSServerPython string
+
+//go:embed deploy_assets/probe_tls_agent.py
+var probeTLSAgentPython string
 
 const (
 	deployRemoteAgentBinDir   = "/var/lib/vulnfrog/agent-bin"
@@ -834,286 +862,21 @@ func renderDeployServiceUnit(profile deployProfile) string {
 		capabilities = "CAP_NET_BIND_SERVICE"
 		readWritePaths = deployRemoteDataDir + " " + deployRemoteACMEDir
 	}
-	return fmt.Sprintf(`[Unit]
-Description=Vulnfrog server
-Documentation=https://github.com/lilfrogdev/vulnfrog
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=vulnfrog
-Group=vulnfrog
-WorkingDirectory=%s
-ExecStart=%s serve --config %s
-Restart=always
-RestartSec=5
-TimeoutStopSec=30
-StateDirectory=vulnfrog
-StateDirectoryMode=0750
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-ProtectClock=true
-ProtectHostname=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-RestrictNamespaces=true
-RestrictRealtime=true
-RestrictSUIDSGID=true
-LockPersonality=true
-RemoveIPC=true
-CapabilityBoundingSet=%s
-AmbientCapabilities=%s
-UMask=0077
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-ReadWritePaths=%s
-
-[Install]
-WantedBy=multi-user.target
-`, deployRemoteDataDir, deployRemoteBinary, deployRemoteConfig, capabilities, capabilities, readWritePaths)
+	return renderServerSystemdUnit(serverSystemdUnitOptions{
+		User:               "vulnfrog",
+		Group:              "vulnfrog",
+		WorkingDirectory:   deployRemoteDataDir,
+		ExecStart:          deployRemoteBinary + " serve --config " + deployRemoteConfig,
+		StateDirectory:     "vulnfrog",
+		StateDirectoryMode: "0750",
+		ProtectHome:        "true",
+		Capabilities:       capabilities,
+		ReadWritePaths:     readWritePaths,
+	})
 }
 
 func renderPreserveSessionSecretScript(existingPath, stagedPath string) string {
-	awkHelpers := `function fail(msg) { print "preserve session_secret: " msg > "/dev/stderr"; bad = 1; exit 1 }
-function trim(s) { sub(/^[[:blank:]]+/, "", s); sub(/[[:blank:]]+$/, "", s); return s }
-function decode_scalar(raw,   s, q, body, out, i, n, c, e) {
-  s = trim(raw)
-  if (s == "") fail("empty session_secret")
-  if (s ~ /^[|>]/) fail("block scalar session_secret is not supported")
-  if (s ~ /^!/) fail("tagged session_secret is not supported")
-  if (s ~ /^[&*]/) fail("anchored session_secret is not supported")
-  q = substr(s, 1, 1)
-  if (q == "'") {
-    if (length(s) < 2 || substr(s, length(s), 1) != "'") fail("malformed single-quoted session_secret")
-    body = substr(s, 2, length(s) - 2)
-    out = ""
-    i = 1; n = length(body)
-    while (i <= n) {
-      c = substr(body, i, 1)
-      if (c == "'") {
-        if (i < n && substr(body, i + 1, 1) == "'") { out = out "'"; i += 2; continue }
-        fail("malformed single-quoted session_secret")
-      }
-      out = out c
-      i++
-    }
-    return out
-  }
-  if (q == "\"") {
-    if (length(s) < 2 || substr(s, length(s), 1) != "\"") fail("malformed double-quoted session_secret")
-    body = substr(s, 2, length(s) - 2)
-    out = ""
-    i = 1; n = length(body)
-    while (i <= n) {
-      c = substr(body, i, 1)
-      if (c == "\"") fail("malformed double-quoted session_secret")
-      if (c == "\\") {
-        i++
-        if (i > n) fail("malformed escape in session_secret")
-        e = substr(body, i, 1)
-        if (e == "n" || e == "r" || e == "t" || e == "0") fail("control characters in session_secret")
-        if (e == "\\" || e == "\"" || e == "/") out = out e
-        else fail("unsupported escape in session_secret")
-      } else {
-        out = out c
-      }
-      i++
-    }
-    return out
-  }
-  if (index(s, "#") > 0) fail("commented session_secret is not supported")
-  if (s ~ /^[-?:,\[\]{}&!|>%@\\]/) fail("unsupported plain session_secret syntax")
-  return s
-}
-function single_quote(s,   out, i, n, c) {
-  out = "'"
-  n = length(s)
-  for (i = 1; i <= n; i++) {
-    c = substr(s, i, 1)
-    if (c == "'") out = out "''"
-    else out = out c
-  }
-  return out "'"
-}
-function check_secret(s) {
-  if (s == "") fail("empty session_secret")
-  if (index(s, "\n") > 0 || index(s, "\r") > 0 || index(s, "\t") > 0) fail("control characters in session_secret")
-}
-`
-	extract := awkHelpers + `BEGIN { count = 0; seen = 0; secret = ""; bad = 0; in_existing_server = 0; existing_child_indent = -1; pending = 0; secret_indent = 0; in_staged_server = 0; staged_child_indent = -1 }
-FNR == NR {
-  line = $0
-  if (index(line, "\t") > 0) fail("tab in existing server config")
-  if (line ~ /^[^[:blank:]#]/) {
-    if (pending) pending = 0
-    if (line ~ /^server:[[:blank:]]*$/) { in_existing_server = 1; existing_child_indent = -1 } else { in_existing_server = 0 }
-    next
-  }
-  if (!in_existing_server) next
-  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
-  match(line, /^[[:blank:]]+/)
-  indent = RLENGTH
-  if (pending) {
-    if (indent > secret_indent) fail("multiline plain session_secret continuation is not supported")
-    pending = 0
-  }
-  if (existing_child_indent < 0) existing_child_indent = indent
-  if (indent == existing_child_indent && line ~ /^[[:blank:]]+session_secret:/) {
-    raw = line
-    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
-    count++
-    secret = decode_scalar(raw)
-    pending = 1
-    secret_indent = indent
-  }
-  next
-}
-{
-  line = $0
-  if (index(line, "\t") > 0) fail("tab in staged server config")
-  if (line ~ /^[^[:blank:]#]/) {
-    if (line ~ /^server:[[:blank:]]*$/) { in_staged_server = 1; staged_child_indent = -1 } else { in_staged_server = 0 }
-    print line
-    next
-  }
-  if (!in_staged_server) { print line; next }
-  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) { print line; next }
-  match(line, /^[[:blank:]]+/)
-  indent = RLENGTH
-  if (staged_child_indent < 0) staged_child_indent = indent
-  if (indent == staged_child_indent && line ~ /^[[:blank:]]+session_secret:/) {
-    if (seen == 0) {
-      prefix = substr(line, 1, indent)
-      print prefix "session_secret: " single_quote(secret)
-    }
-    seen++
-    next
-  }
-  print line
-}
-END {
-  if (bad) exit 1
-  if (count != 1) fail("existing config must contain exactly one session_secret under server:")
-  check_secret(secret)
-  if (seen != 1) fail("staged config must contain exactly one session_secret under server:")
-}`
-	validate := awkHelpers + `BEGIN { bad = 0; count = 0; count_tmp = 0; orig = ""; tmps = ""; in_orig = 0; in_tmp = 0; orig_child = -1; tmp_child = -1; pending = 0; pending_tmp = 0; orig_indent = 0; tmp_indent = 0 }
-FNR == NR {
-  line = $0
-  if (index(line, "\t") > 0) fail("tab in existing server config")
-  if (line ~ /^[^[:blank:]#]/) {
-    if (pending) pending = 0
-    if (line ~ /^server:[[:blank:]]*$/) { in_orig = 1; orig_child = -1 } else { in_orig = 0 }
-    next
-  }
-  if (!in_orig) next
-  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
-  match(line, /^[[:blank:]]+/)
-  indent = RLENGTH
-  if (pending) {
-    if (indent > orig_indent) fail("multiline plain session_secret continuation is not supported")
-    pending = 0
-  }
-  if (orig_child < 0) orig_child = indent
-  if (indent == orig_child && line ~ /^[[:blank:]]+session_secret:/) {
-    raw = line
-    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
-    count++
-    orig = decode_scalar(raw)
-    pending = 1
-    orig_indent = indent
-  }
-  next
-}
-{
-  line = $0
-  if (index(line, "\t") > 0) fail("tab in staged server config")
-  if (line ~ /^[^[:blank:]#]/) {
-    if (pending_tmp) pending_tmp = 0
-    if (line ~ /^server:[[:blank:]]*$/) { in_tmp = 1; tmp_child = -1 } else { in_tmp = 0 }
-    next
-  }
-  if (!in_tmp) next
-  if (line ~ /^[[:blank:]]*#/ || line ~ /^[[:blank:]]*$/) next
-  match(line, /^[[:blank:]]+/)
-  indent = RLENGTH
-  if (pending_tmp) {
-    if (indent > tmp_indent) fail("multiline plain session_secret continuation is not supported")
-    pending_tmp = 0
-  }
-  if (tmp_child < 0) tmp_child = indent
-  if (indent == tmp_child && line ~ /^[[:blank:]]+session_secret:/) {
-    raw = line
-    sub(/^[[:blank:]]+session_secret:[[:blank:]]*/, "", raw)
-    count_tmp++
-    tmps = decode_scalar(raw)
-    pending_tmp = 1
-    tmp_indent = indent
-  }
-  next
-}
-END {
-  if (bad) exit 1
-  if (count != 1) fail("existing config must contain exactly one session_secret under server:")
-  if (count_tmp != 1) fail("staged config must contain exactly one session_secret under server:")
-  check_secret(orig)
-  check_secret(tmps)
-  if (orig != tmps) fail("rewritten session_secret does not match existing secret")
-}`
-	primary := `import sys, yaml
-def fail(msg):
-    print("preserve session_secret: " + msg, file=sys.stderr)
-    raise SystemExit(1)
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        orig = yaml.safe_load(f)
-    with open(sys.argv[2], encoding="utf-8") as f:
-        staged = yaml.safe_load(f)
-except Exception as e:
-    fail("invalid YAML input (" + type(e).__name__ + ")")
-if not isinstance(orig, dict) or not isinstance(orig.get("server"), dict):
-    fail("existing config missing server mapping")
-secret = orig["server"].get("session_secret")
-if not isinstance(secret, str) or secret == "":
-    fail("existing config missing non-empty string session_secret")
-if not isinstance(staged, dict) or not isinstance(staged.get("server"), dict):
-    fail("staged config missing server mapping")
-staged["server"]["session_secret"] = secret
-try:
-    out = yaml.safe_dump(staged, sort_keys=False, default_flow_style=False)
-    reloaded = yaml.safe_load(out)
-except Exception as e:
-    fail("failed to serialize staged config (" + type(e).__name__ + ")")
-if not isinstance(reloaded, dict) or not isinstance(reloaded.get("server"), dict) or reloaded["server"].get("session_secret") != secret:
-    fail("rewritten staged config failed session_secret round-trip")
-sys.stdout.write(out)
-`
-	verifyPython := `import sys, yaml
-def fail(msg):
-    print("preserve session_secret: " + msg, file=sys.stderr)
-    raise SystemExit(1)
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        orig = yaml.safe_load(f)
-    with open(sys.argv[2], encoding="utf-8") as f:
-        updated = yaml.safe_load(f)
-except Exception as e:
-    fail("invalid YAML output (" + type(e).__name__ + ")")
-if not isinstance(orig, dict) or not isinstance(orig.get("server"), dict):
-    fail("existing config missing server mapping")
-secret = orig["server"].get("session_secret")
-if not isinstance(secret, str) or secret == "":
-    fail("existing config missing non-empty string session_secret")
-if not isinstance(updated, dict) or not isinstance(updated.get("server"), dict) or updated["server"].get("session_secret") != secret:
-    fail("rewritten session_secret does not match existing secret")
-`
+	awkProgram := preserveSecretAwkHelpers + preserveSecretAwkMain
 	tmp := stagedPath + ".preserved"
 	return strings.Join([]string{
 		`set -eu`,
@@ -1125,13 +888,14 @@ if not isinstance(updated, dict) or not isinstance(updated.get("server"), dict) 
 		`SUDO=""`,
 		`if [ ! -r "$existing" ]; then SUDO="sudo"; fi`,
 		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then`,
-		`  $SUDO python3 - "$existing" "$staged" <<'VULNFROG_PRESERVE_YAML' > "$tmp"`,
-		primary + `VULNFROG_PRESERVE_YAML`,
-		`  $SUDO python3 - "$existing" "$tmp" <<'VULNFROG_VERIFY_YAML'`,
-		verifyPython + `VULNFROG_VERIFY_YAML`,
+		`  $SUDO python3 - extract "$existing" "$staged" <<'VULNFROG_PRESERVE_YAML' > "$tmp"`,
+		preserveSecretPython + `VULNFROG_PRESERVE_YAML`,
+		`  $SUDO python3 - verify "$existing" "$tmp" <<'VULNFROG_VERIFY_YAML'`,
+		preserveSecretPython + `VULNFROG_VERIFY_YAML`,
 		`else`,
-		`  $SUDO awk ` + posixQuote(extract) + ` "$existing" "$staged" > "$tmp"`,
-		`  $SUDO awk ` + posixQuote(validate) + ` "$existing" "$tmp"`,
+		`  run_awk() { if [ -n "$SUDO" ]; then $SUDO sh -c 'LC_ALL=C exec awk "$@"' _ "$@"; else LC_ALL=C awk "$@"; fi; }`,
+		`  run_awk -v mode=extract ` + posixQuote(awkProgram) + ` "$existing" "$staged" > "$tmp"`,
+		`  run_awk -v mode=verify ` + posixQuote(awkProgram) + ` "$existing" "$tmp"`,
 		`fi`,
 		`install -m 0600 "$tmp" "$staged"`,
 	}, "\n")
@@ -1169,45 +933,7 @@ func renderDeployAgentYAML(profile deployProfile) (string, error) {
 }
 
 func renderDeployAgentServiceUnit() string {
-	return `[Unit]
-Description=Vulnfrog agent
-Documentation=https://github.com/lilfrogdev/vulnfrog
-After=network-online.target tailscaled.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-Group=root
-ExecStart=` + deployRemoteAgentBinary + ` run --config ` + deployRemoteAgentConfig + ` --state-file ` + deployRemoteAgentToken + `
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=always
-RestartSec=10
-TimeoutStopSec=20
-StateDirectory=vulnfrog-agent
-StateDirectoryMode=0750
-ReadWritePaths=` + deployRemoteAgentStateDir + `
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-ProtectClock=true
-ProtectHostname=true
-RestrictSUIDSGID=true
-RestrictRealtime=true
-LockPersonality=true
-RemoveIPC=true
-UMask=0077
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
-AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-
-[Install]
-WantedBy=multi-user.target
-`
+	return renderAgentSystemdUnit(deployRemoteAgentBinary, deployRemoteAgentConfig, deployRemoteAgentToken, deployRemoteAgentStateDir)
 }
 
 func renderDeployAgentBinaryInstallScript(arch string) string {
@@ -1291,54 +1017,51 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 	if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
 		return false, false, "", nil, err
 	}
-	stageID, err := randomDeployHex(deps.Random, 8)
-	if err != nil {
-		return false, false, "", nil, fmt.Errorf("generate agent staging id: %w", err)
-	}
-	stage := "/tmp/vulnfrog-agent-deploy-" + stageID
-	if _, err := remote.mustSSH("create agent staging directory", "install -d -m 0700 "+posixQuote(stage)); err != nil {
-		return false, false, "", nil, err
-	}
-	localDir, err := os.MkdirTemp("", "vulnfrog-agent-deploy-")
-	if err != nil {
-		return false, false, "", nil, fmt.Errorf("create local agent staging directory: %w", err)
-	}
-	defer os.RemoveAll(localDir)
-
-	agentYAML, err := renderDeployAgentYAML(profile)
-	if err != nil {
-		return false, false, "", nil, fmt.Errorf("render agent config: %w", err)
-	}
-	agentLocal := filepath.Join(localDir, "agent.yaml")
-	agentUnitLocal := filepath.Join(localDir, "vulnfrog-agent.service")
-	if err := writeSetupFile(agentLocal, agentYAML, 0o600); err != nil {
-		return false, false, "", nil, fmt.Errorf("write %s: %w", agentLocal, err)
-	}
-	if err := writeSetupFile(agentUnitLocal, renderDeployAgentServiceUnit(), 0o644); err != nil {
-		return false, false, "", nil, fmt.Errorf("write %s: %w", agentLocal, err)
-	}
-	if _, err := remote.mustSCP("upload agent config", agentLocal, stage+"/agent.yaml"); err != nil {
-		return false, false, "", nil, err
-	}
-	if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage+"/vulnfrog-agent.service"); err != nil {
-		return false, false, "", nil, err
-	}
-
-	if !profile.AgentBinaryExists {
-		if _, err := remote.mustSSH("install local agent binary (verified from HTTPS release manifest)", renderDeployAgentBinaryInstallScript(profile.Arch)); err != nil {
-			return false, false, "", nil, err
+	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-agent-deploy-", "create agent staging directory", func(stage string) error {
+		localDir, err := os.MkdirTemp("", "vulnfrog-agent-deploy-")
+		if err != nil {
+			return fmt.Errorf("create local agent staging directory: %w", err)
 		}
-	}
-	installLines := []string{
-		"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
-		"sudo install -o root -g root -m 0600 " + posixQuote(stage+"/agent.yaml") + " " + deployRemoteAgentConfig,
-		"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
-	}
-	script := `trap "rm -rf ` + stage + `" EXIT && ` + strings.Join(installLines, " && ")
-	if _, err := remote.mustSSH("install local agent", script); err != nil {
+		defer os.RemoveAll(localDir)
+
+		agentYAML, err := renderDeployAgentYAML(profile)
+		if err != nil {
+			return fmt.Errorf("render agent config: %w", err)
+		}
+		agentLocal := filepath.Join(localDir, "agent.yaml")
+		agentUnitLocal := filepath.Join(localDir, "vulnfrog-agent.service")
+		if err := writeSetupFile(agentLocal, agentYAML, 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", agentLocal, err)
+		}
+		if err := writeSetupFile(agentUnitLocal, renderDeployAgentServiceUnit(), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", agentLocal, err)
+		}
+		if _, err := remote.mustSCP("upload agent config", agentLocal, stage+"/agent.yaml"); err != nil {
+			return err
+		}
+		if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage+"/vulnfrog-agent.service"); err != nil {
+			return err
+		}
+		if !profile.AgentBinaryExists {
+			if _, err := remote.mustSSH("install local agent binary (verified from HTTPS release manifest)", renderDeployAgentBinaryInstallScript(profile.Arch)); err != nil {
+				return err
+			}
+		}
+		installLines := []string{
+			"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
+			"sudo install -o root -g root -m 0600 " + posixQuote(stage+"/agent.yaml") + " " + deployRemoteAgentConfig,
+			"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
+		}
+		script := strings.Join(installLines, " && ")
+		if _, err := remote.mustSSH("install local agent", script); err != nil {
+			return err
+		}
+		installed = true
+		return nil
+	})
+	if err != nil {
 		return false, false, "", nil, err
 	}
-	installed = true
 
 	base := strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
 	switch {
@@ -1368,9 +1091,7 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		if err != nil {
 			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
 		}
-		verifyScript := `sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null` +
-			` || { test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d '[:space:]' < ` + deployRemoteAgentToken + ` 2>/dev/null)"; }`
-		if _, err := remote.mustSSH("verify enrolled agent token", verifyScript); err != nil {
+		if _, err := remote.mustSSH("verify enrolled agent token", deployAgentTokenCheckSnippet()); err != nil {
 			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
 		}
 		enrolled = true
@@ -1451,306 +1172,10 @@ func formatDeployCommand(name string, args []string) string {
 	return strings.TrimSpace(name + " " + strings.Join(args, " "))
 }
 
-const deployProbeYAMLAwkHelpers = `function trim(s) {
-  sub(/^[[:blank:]]+/, "", s)
-  sub(/[[:blank:]]+$/, "", s)
-  return s
+func deployAgentTokenCheckSnippet() string {
+	return `sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null` +
+		` || { test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d '[:space:]' < ` + deployRemoteAgentToken + ` 2>/dev/null)"; }`
 }
-function fail(msg) {
-  print msg > "/dev/stderr"
-  bad = 1
-  exit 1
-}
-function reject_unsupported(label, hint) {
-  fail("probe remote " label ": flow-style or unsupported YAML requires python3 with PyYAML (install PyYAML or pass explicit " hint ")")
-}
-function value_is_block(rest,   s) {
-  s = trim(rest)
-  return (s == "" || substr(s, 1, 1) == "#")
-}
-function value_is_null(rest,   s) {
-  s = trim(rest)
-  if (s == "" || substr(s, 1, 1) == "#") return 0
-  sub(/[[:blank:]]+#.*$/, "", s)
-  s = tolower(trim(s))
-  return (s == "~" || s == "null")
-}
-function decode_scalar(raw,   s, q, i, n, c, out, rest) {
-  s = trim(raw)
-  dec_err = 0
-  if (s == "") return ""
-  q = substr(s, 1, 1)
-  if (q == "\"" || q == "'") {
-    out = ""
-    n = length(s)
-    for (i = 2; i <= n; i++) {
-      c = substr(s, i, 1)
-      if (q == "\"" && c == "\\" && i < n) {
-        i++
-        c = substr(s, i, 1)
-        if (c != "\"" && c != "\\" && c != "/") { dec_err = 1; return "" }
-        out = out c
-        continue
-      }
-      if (c == q) {
-        if (q == "'" && i < n && substr(s, i + 1, 1) == "'") {
-          out = out "'"
-          i++
-          continue
-        }
-        rest = substr(s, i + 1)
-        sub(/^[[:blank:]]+/, "", rest)
-        if (rest != "" && rest !~ /^#/) { dec_err = 1; return "" }
-        return out
-      }
-      out = out c
-    }
-    dec_err = 1
-    return ""
-  }
-  sub(/[[:blank:]]+#.*$/, "", s)
-  s = trim(s)
-  if (s ~ /^[!&*|>]/) { dec_err = 1; return "" }
-  return s
-}
-function split_key(line,   n, i, c, q, idx, raw_key) {
-  n = length(line)
-  q = ""
-  idx = 0
-  for (i = 1; i <= n; i++) {
-    c = substr(line, i, 1)
-    if (q != "") {
-      if (q == "\"" && c == "\\" && i < n) { i++; continue }
-      if (c == q) q = ""
-      continue
-    }
-    if (c == "\"" || c == "'") { q = c; continue }
-    if (c == ":" && (i == n || substr(line, i + 1, 1) ~ /[[:blank:]]/)) {
-      idx = i
-      break
-    }
-  }
-  if (idx <= 0) {
-    entry_key = ""
-    entry_rest = ""
-    entry_has_key = 0
-    entry_dec_err = 0
-    return ""
-  }
-  raw_key = trim(substr(line, 1, idx - 1))
-  entry_key = decode_scalar(raw_key)
-  entry_dec_err = dec_err
-  entry_rest = trim(substr(line, idx + 1))
-  entry_has_key = (raw_key != "")
-  return entry_key
-}
-function is_merge_key(k) {
-  return (k == "<<")
-}
-function decode_tls_min(raw, label, hint,   s, v) {
-  s = trim(raw)
-  if (s == "" || substr(s, 1, 1) == "#") return ""
-  if (s ~ /^[][{}&*!|>?]/) reject_unsupported(label, hint)
-  v = decode_scalar(raw)
-  if (dec_err) reject_unsupported(label, hint)
-  v = trim(v)
-  if (v == "" || tolower(v) == "null" || v == "~") return ""
-  if (v == "1.2" || v == "1.3") return v
-  return ""
-}
-`
-
-const deployProbeServerTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_server = 0; server_child = -1; has_server = 0; in_server_tls = 0; stls_indent = -1; stls_child = -1; srv_min = ""; srv_out = ""; in_top_tls = 0; ttls_indent = -1; ttls_child = -1; top_min = ""; top_out = "" }
-{
-  line = $0
-  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
-  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
-  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-  match(line, /^[[:blank:]]*/)
-  indent = RLENGTH
-  trimmed = substr(line, indent + 1)
-  if (indent == 0) {
-    in_server = 0; server_child = -1
-    in_server_tls = 0; stls_indent = -1; stls_child = -1
-    in_top_tls = 0; ttls_indent = -1; ttls_child = -1
-    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    split_key(trimmed)
-    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    k = entry_key
-    rest = entry_rest
-    if (is_merge_key(k)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    if (k == "server") {
-      if (value_is_block(rest)) { in_server = 1; server_child = -1 }
-      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    } else if (k == "tls") {
-      if (value_is_block(rest)) { in_top_tls = 1; ttls_indent = 0; ttls_child = -1 }
-      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    }
-    next
-  }
-  if (in_top_tls) {
-    if (ttls_child < 0) ttls_child = indent
-    if (indent == ttls_child) {
-      split_key(trimmed)
-      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-      k = entry_key
-      if (k == "min_version") {
-        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
-        if (v == "1.2" || v == "1.3") top_min = v
-      } else if (k == "outbound_min_version") {
-        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
-        if (v == "1.2" || v == "1.3") top_out = v
-      } else if (is_merge_key(k)) {
-        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-      }
-    } else if (indent < ttls_child) {
-      in_top_tls = 0
-    }
-    next
-  }
-  if (!in_server) next
-  if (server_child < 0) { server_child = indent; has_server = 1 }
-  if (indent < server_child) { in_server = 0; in_server_tls = 0; next }
-  if (in_server_tls && indent > stls_indent) {
-    if (stls_child < 0) stls_child = indent
-    if (indent == stls_child) {
-      split_key(trimmed)
-      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-      k = entry_key
-      if (k == "min_version") {
-        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
-        if (v == "1.2" || v == "1.3") srv_min = v
-      } else if (k == "outbound_min_version") {
-        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
-        if (v == "1.2" || v == "1.3") srv_out = v
-      } else if (is_merge_key(k)) {
-        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-      }
-    }
-    next
-  }
-  if (in_server_tls) in_server_tls = 0
-  if (indent == server_child) {
-    split_key(trimmed)
-    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    k = entry_key
-    rest = entry_rest
-    if (k == "tls") {
-      if (value_is_block(rest)) { in_server_tls = 1; stls_indent = indent; stls_child = -1 }
-      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    } else if (is_merge_key(k)) {
-      reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
-    }
-  }
-}
-END {
-  if (bad) exit 1
-  if (has_server) {
-    if (srv_min != "") printf "VF_SERVER_TLS_MIN=%s\n", srv_min
-    if (srv_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", srv_out
-  } else {
-    if (top_min != "") printf "VF_SERVER_TLS_MIN=%s\n", top_min
-    if (top_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", top_out
-  }
-}
-`
-
-const deployProbeAgentTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_agent = 0; agent_child = -1; has_agent = 0; nested_v = ""; direct_v = "" }
-{
-  line = $0
-  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
-  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
-  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-  match(line, /^[[:blank:]]*/)
-  indent = RLENGTH
-  trimmed = substr(line, indent + 1)
-  if (indent == 0) {
-    in_agent = 0; agent_child = -1
-    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    split_key(trimmed)
-    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    k = entry_key
-    rest = entry_rest
-    if (is_merge_key(k)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    if (k == "agent") {
-      if (value_is_block(rest)) { in_agent = 1; agent_child = -1 }
-      else if (!value_is_null(rest)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    } else if (k == "tls_min_version") {
-      v = decode_tls_min(rest, "agent.yaml", "--agent-tls-min-version")
-      if (v == "1.2" || v == "1.3") direct_v = v
-    }
-    next
-  }
-  if (!in_agent) next
-  if (agent_child < 0) { agent_child = indent; has_agent = 1 }
-  if (indent < agent_child) { in_agent = 0; next }
-  if (indent == agent_child) {
-    split_key(trimmed)
-    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    k = entry_key
-    if (k == "tls_min_version") {
-      v = decode_tls_min(entry_rest, "agent.yaml", "--agent-tls-min-version")
-      if (v == "1.2" || v == "1.3") nested_v = v
-    } else if (is_merge_key(k)) {
-      reject_unsupported("agent.yaml", "--agent-tls-min-version")
-    }
-  }
-}
-END {
-  if (bad) exit 1
-  if (has_agent) {
-    if (nested_v != "") printf "VF_AGENT_TLS_MIN=%s\n", nested_v
-  } else {
-    if (direct_v != "") printf "VF_AGENT_TLS_MIN=%s\n", direct_v
-  }
-}
-`
-
-const deployProbeYAMLPyHelpers = `import sys, yaml
-label = sys.argv[1] if len(sys.argv) > 1 else "config"
-try:
-    doc = yaml.safe_load(sys.stdin.read())
-except Exception as e:
-    print("probe remote " + label + ": invalid YAML (" + type(e).__name__ + ")", file=sys.stderr)
-    raise SystemExit(1)
-def normalize(raw):
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        raw = str(raw)
-    elif isinstance(raw, str):
-        raw = raw.strip()
-    else:
-        return None
-    return raw if raw in ("1.2", "1.3") else None
-def emit(key, value):
-    if value is not None:
-        print(key + "=" + value)
-`
-
-const deployProbeServerTLSMinPy = `
-if isinstance(doc, dict):
-    server_cfg = None
-    if "server" in doc and doc["server"] is not None:
-        if isinstance(doc["server"], dict):
-            server_cfg = doc["server"]
-    else:
-        server_cfg = doc
-    if isinstance(server_cfg, dict):
-        tls = server_cfg.get("tls")
-        if isinstance(tls, dict):
-            emit("VF_SERVER_TLS_MIN", normalize(tls.get("min_version")))
-            emit("VF_SERVER_TLS_OUTBOUND_MIN", normalize(tls.get("outbound_min_version")))
-`
-
-const deployProbeAgentTLSMinPy = `
-if isinstance(doc, dict):
-    if "agent" in doc and doc["agent"] is not None:
-        if isinstance(doc["agent"], dict):
-            emit("VF_AGENT_TLS_MIN", normalize(doc["agent"].get("tls_min_version")))
-    else:
-        emit("VF_AGENT_TLS_MIN", normalize(doc.get("tls_min_version")))
-`
 
 func deployProbeScript() string {
 	return strings.Join([]string{
@@ -1780,6 +1205,8 @@ func deployProbeScript() string {
 		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
 		`vf_tmp=""`,
 		`trap 'rm -f "${vf_tmp:-}"' 0`,
+		`vf_py_helpers=` + posixQuote(probeTLSHelpersPython),
+		`vf_awk_helpers=` + posixQuote(probeTLSHelpersAwk),
 		`vf_probe_yaml() {`,
 		`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
 		`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
@@ -1788,18 +1215,18 @@ func deployProbeScript() string {
 		`    exit 1`,
 		`  fi`,
 		`  if [ "$vf_has_pyyaml" = "1" ]; then`,
-		`    python3 -c "$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
+		`    python3 -c "$vf_py_helpers` + "\n" + `$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
 		`  else`,
-		`    awk "$vf_awk" < "$vf_tmp" || exit 1`,
+		`    LC_ALL=C awk "$vf_awk_helpers` + "\n" + `$vf_awk" < "$vf_tmp" || exit 1`,
 		`  fi`,
 		`  rm -f "$vf_tmp"`,
 		`  vf_tmp=""`,
 		`}`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then`,
-		`  vf_probe_yaml ` + deployRemoteConfig + ` server.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeServerTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeServerTLSMinAwk),
+		`  vf_probe_yaml ` + deployRemoteConfig + ` server.yaml ` + posixQuote(probeTLSServerPython) + ` ` + posixQuote(probeTLSServerAwk),
 		`fi`,
 		`if sudo -n test -e ` + deployRemoteAgentConfig + ` 2>/dev/null || [ -e ` + deployRemoteAgentConfig + ` ]; then`,
-		`  vf_probe_yaml ` + deployRemoteAgentConfig + ` agent.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeAgentTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeAgentTLSMinAwk),
+		`  vf_probe_yaml ` + deployRemoteAgentConfig + ` agent.yaml ` + posixQuote(probeTLSAgentPython) + ` ` + posixQuote(probeTLSAgentAwk),
 		`fi`,
 		`agent_ok=0`,
 		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,
@@ -1822,9 +1249,7 @@ func deployProbeScript() string {
 		`  printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
 		`fi`,
 		`agent_token_ok=0`,
-		`if sudo -n sh -c 'test -f ` + deployRemoteAgentToken + ` && test ! -L ` + deployRemoteAgentToken + ` && test -n "$(tr -d "[:space:]" < ` + deployRemoteAgentToken + `)"' 2>/dev/null; then`,
-		`  agent_token_ok=1`,
-		`elif [ -f ` + deployRemoteAgentToken + ` ] && [ ! -L ` + deployRemoteAgentToken + ` ] && [ -n "$(tr -d '[:space:]' < ` + deployRemoteAgentToken + ` 2>/dev/null)" ]; then`,
+		`if ` + deployAgentTokenCheckSnippet() + `; then`,
 		`  agent_token_ok=1`,
 		`fi`,
 		`if [ "$agent_token_ok" = "1" ]; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi`,
@@ -1872,7 +1297,7 @@ func randomDeployHex(r io.Reader, n int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout, stderr io.Writer) int {
+func normalizeDeployOptions(opts deployOptions, deps deployDeps) (deployOptions, deployDeps, error) {
 	opts.Target = strings.TrimSpace(opts.Target)
 	opts.TLS = strings.ToLower(strings.TrimSpace(opts.TLS))
 	opts.Profile = strings.ToLower(strings.TrimSpace(opts.Profile))
@@ -1884,8 +1309,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		opts.SSHPort = 22
 	}
 	if err := validateDeployOptions(opts); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 2
+		return opts, deps, err
 	}
 	if opts.Profile == "vps-web" {
 		if opts.TLS == "" {
@@ -1923,6 +1347,302 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	}
 	if deps.Random == nil {
 		deps.Random = rand.Reader
+	}
+	return opts, deps, nil
+}
+
+func withRemoteStage(remote *deployExec, randReader io.Reader, prefix, desc string, fn func(stage string) error) error {
+	stageID, err := randomDeployHex(randReader, 8)
+	if err != nil {
+		return fmt.Errorf("generate staging id: %w", err)
+	}
+	stage := prefix + stageID
+	if _, err := remote.mustSSH(desc, "install -d -m 0700 "+posixQuote(stage)); err != nil {
+		return err
+	}
+	runErr := fn(stage)
+	baseCtx := remote.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 15*time.Second)
+	defer cancel()
+	cleanupRemote := *remote
+	cleanupRemote.ctx = cleanupCtx
+	_, cleanErr := cleanupRemote.mustSSH("clean up staging directory", "rm -rf "+posixQuote(stage))
+	if cleanErr != nil {
+		if runErr != nil {
+			return errors.Join(runErr, cleanErr)
+		}
+		return cleanErr
+	}
+	return runErr
+}
+
+type deployServerInstallStep struct {
+	Kind        string
+	Description string
+	Display     string
+	SSH         string
+	LocalName   string
+	RemotePath  string
+}
+
+func buildServerInstallSteps(opts deployOptions, profile deployProfile, stage string) []deployServerInstallStep {
+	steps := make([]deployServerInstallStep, 0, 10)
+	if profile.BinaryExists {
+		steps = append(steps, deployServerInstallStep{
+			Kind:    "binary",
+			Display: "install vulnfrog: skipped (" + deployRemoteBinary + " already exists)",
+		})
+	} else {
+		curlScript := "curl -fsSL " + deployInstallURL + " | sudo sh -s -- --dir /usr/local/bin"
+		steps = append(steps, deployServerInstallStep{
+			Kind:    "binary",
+			SSH:     curlScript,
+			Display: "install vulnfrog: " + formatDeployCommand("ssh", deploySSHArgs(opts, curlScript)) + " (or scp a local bin/vulnfrog-linux-<arch> when present)",
+		})
+	}
+	renderStep := fmt.Sprintf("render server config locally (tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, listen_addr=%s, base_url=%s)",
+		profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.ListenAddr, profile.BaseURL)
+	if profile.Profile == "vps-web" {
+		renderStep = fmt.Sprintf("render hardened server config locally (profile=vps-web, tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, allow_http_bootstrap=false, cookie_secure=true, log_store=parquet retention_days=%d, alert_severity=%s, listen_addr=%s, base_url=%s, session_secret=<redacted>)",
+			profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.Retention, profile.AlertSeverity, profile.ListenAddr, profile.BaseURL)
+	}
+	steps = append(steps,
+		deployServerInstallStep{Kind: "local", LocalName: "server", Display: renderStep},
+		deployServerInstallStep{
+			Kind:        "scp",
+			Description: "upload server config",
+			LocalName:   "server.yaml",
+			RemotePath:  stage + "/server.yaml",
+			Display:     "upload server config: " + formatDeployCommand("scp", deploySCPArgs(opts, "<local>/server.yaml", stage+"/server.yaml")),
+		},
+		deployServerInstallStep{
+			Kind:        "scp",
+			Description: "upload systemd unit",
+			LocalName:   "vulnfrog-server.service",
+			RemotePath:  stage + "/vulnfrog-server.service",
+			Display:     "upload systemd unit: " + formatDeployCommand("scp", deploySCPArgs(opts, "<local>/vulnfrog-server.service", stage+"/vulnfrog-server.service")),
+		},
+	)
+	if profile.TLSMode == "caddy" {
+		upstream, _ := setupUpstreamAndPort(profile.ListenAddr)
+		steps = append(steps,
+			deployServerInstallStep{Kind: "local", LocalName: "Caddyfile", Display: "render Caddyfile locally (reverse_proxy " + upstream + ")"},
+			deployServerInstallStep{
+				Kind:        "scp",
+				Description: "upload Caddyfile",
+				LocalName:   "Caddyfile",
+				RemotePath:  stage + "/Caddyfile",
+				Display:     "upload Caddyfile: " + formatDeployCommand("scp", deploySCPArgs(opts, "<local>/Caddyfile", stage+"/Caddyfile")),
+			},
+		)
+	}
+	prepareLines := []string{
+		"(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true)",
+		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir,
+		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
+		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog",
+	}
+	if profile.TLSMode == "acme" {
+		prepareLines = append(prepareLines, "sudo install -d -o vulnfrog -g vulnfrog -m 0700 "+deployRemoteACMEDir)
+	}
+	prepare := strings.Join(prepareLines, " && ")
+	steps = append(steps, deployServerInstallStep{
+		Kind:        "ssh",
+		Description: "prepare system user and directories",
+		SSH:         prepare,
+		Display:     "prepare system user and directories: " + formatDeployCommand("ssh", deploySSHArgs(opts, prepare)),
+	})
+	steps = append(steps, deployServerInstallStep{
+		Kind:        "preserve",
+		Description: "preserve existing session_secret",
+		SSH:         renderPreserveSessionSecretScript(deployRemoteConfig, stage+"/server.yaml"),
+		Display:     "preserve existing session_secret from " + deployRemoteConfig + " on rerun (strict YAML extraction and single-quoted rewrite validated before replacing the config; never printed or passed as an argument)",
+	})
+	installLines := []string{
+		"sudo install -o root -g vulnfrog -m 0640 " + posixQuote(stage+"/server.yaml") + " " + deployRemoteConfig,
+		"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-server.service") + " " + deployRemoteUnit,
+	}
+	if profile.TLSMode == "caddy" {
+		installLines = append(installLines, "sudo install -o root -g root -m 0644 "+posixQuote(stage+"/Caddyfile")+" "+deployRemoteCaddy)
+	}
+	installDisplay := strings.Join(installLines, " && ")
+	steps = append(steps, deployServerInstallStep{
+		Kind:        "ssh",
+		Description: "install server config",
+		SSH:         installDisplay,
+		Display:     "install config and unit: " + formatDeployCommand("ssh", deploySSHArgs(opts, installDisplay)),
+	})
+	return steps
+}
+
+type deployBootstrap struct {
+	apiKey        string
+	adminPassword string
+	bootstrapPath string
+	saved         bool
+	protected     bool
+	baseURL       string
+	deps          deployDeps
+	stderr        io.Writer
+}
+
+func (b deployBootstrap) failAfterInit(err error) int {
+	fmt.Fprintf(b.stderr, "vulnfrog: %v\n", sanitizeDeployError(err, b.apiKey, b.adminPassword))
+	if b.protected {
+		if b.saved {
+			fmt.Fprintf(b.stderr, "API key already saved to %s (0600).\n", b.deps.ConfigPath)
+		}
+		if b.bootstrapPath != "" {
+			fmt.Fprintf(b.stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", b.bootstrapPath)
+		}
+		return 1
+	}
+	if b.apiKey != "" {
+		printDeployKeyRecovery(b.stderr, b.deps.ConfigPath, b.baseURL, b.apiKey)
+	}
+	return 1
+}
+
+func persistDeployBootstrap(ctx context.Context, opts deployOptions, profile deployProfile, deps deployDeps, remote *deployExec, progress, stderr io.Writer) (deployBootstrap, int) {
+	protectedBootstrap := opts.Profile == "vps-web" || profile.InstallAgent
+	state := deployBootstrap{
+		protected: protectedBootstrap,
+		baseURL:   profile.BaseURL,
+		deps:      deps,
+		stderr:    stderr,
+	}
+	writeBootstrap := func() (string, error) {
+		if !protectedBootstrap || (state.adminPassword == "" && state.apiKey == "") {
+			return "", nil
+		}
+		dir := filepath.Dir(deps.ConfigPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return "", err
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "server_url: %s\n", profile.BaseURL)
+		fmt.Fprintf(&b, "admin_email: %s\n", opts.Email)
+		if state.adminPassword != "" {
+			fmt.Fprintf(&b, "admin_password: %s\n", state.adminPassword)
+		}
+		if state.apiKey != "" {
+			fmt.Fprintf(&b, "api_key: %s\n", state.apiKey)
+		}
+		if deps.ConfigPath != "" {
+			fmt.Fprintf(&b, "cli_config: %s\n", deps.ConfigPath)
+		}
+		path := ""
+		for attempt := 0; attempt < 8; attempt++ {
+			id, err := randomDeployHex(deps.Random, 8)
+			if err != nil {
+				return "", err
+			}
+			candidate := filepath.Join(dir, "vps-web-bootstrap-"+id+".txt")
+			f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				return "", err
+			}
+			_, werr := f.WriteString(b.String())
+			cerr := f.Chmod(0o600)
+			serr := f.Sync()
+			clerr := f.Close()
+			if werr != nil || cerr != nil || serr != nil || clerr != nil {
+				os.Remove(candidate)
+				return "", errors.Join(werr, cerr, serr, clerr)
+			}
+			path = candidate
+			break
+		}
+		if path == "" {
+			return "", errors.New("could not create unique bootstrap credentials file")
+		}
+		return path, nil
+	}
+	if !profile.DBExists {
+		initCmd := "sudo -u vulnfrog " + deployRemoteBinary + " server init --config " + deployRemoteConfig +
+			" --email " + posixQuote(opts.Email)
+		initOut, initErr := remote.mustSSH("initialize vulnfrog database", initCmd)
+		state.apiKey = deployAPIKeyPattern.FindString(initOut)
+		if match := deployAdminPasswordPattern.FindStringSubmatch(initOut); match != nil {
+			state.adminPassword = match[1]
+		}
+		if protectedBootstrap {
+			if state.adminPassword != "" || state.apiKey != "" {
+				path, err := writeBootstrap()
+				if err != nil {
+					if initErr != nil {
+						fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, state.apiKey, state.adminPassword))
+					}
+					fmt.Fprintf(stderr, "vulnfrog: save bootstrap credentials: %v\n", sanitizeDeployError(err, state.apiKey, state.adminPassword))
+					return state, 1
+				}
+				state.bootstrapPath = path
+			}
+		}
+		if initErr != nil {
+			if !protectedBootstrap {
+				if state.adminPassword != "" {
+					fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, state.adminPassword)
+				}
+				if state.apiKey != "" {
+					if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, state.apiKey)); err != nil {
+						fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", sanitizeDeployError(err, state.apiKey, state.adminPassword))
+						printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, state.apiKey)
+					} else {
+						fmt.Fprintf(progress, "Saved CLI credentials to %s (0600)\n", deps.ConfigPath)
+					}
+				}
+			}
+			fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, state.apiKey, state.adminPassword))
+			if protectedBootstrap && state.bootstrapPath != "" {
+				fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", state.bootstrapPath)
+			}
+			return state, 1
+		}
+		if protectedBootstrap {
+			if state.bootstrapPath != "" {
+				fmt.Fprintf(progress, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", state.bootstrapPath)
+			}
+		} else if state.adminPassword != "" {
+			fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, state.adminPassword)
+		}
+	}
+	if state.apiKey != "" && !(protectedBootstrap && isLoopbackBaseURL(profile.BaseURL)) {
+		if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, state.apiKey)); err != nil {
+			if protectedBootstrap {
+				fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
+				if state.bootstrapPath == "" {
+					if path, werr := writeBootstrap(); werr == nil {
+						state.bootstrapPath = path
+					}
+				}
+				if state.bootstrapPath != "" {
+					fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", state.bootstrapPath)
+				}
+				return state, 1
+			}
+			fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
+			printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, state.apiKey)
+			return state, 1
+		}
+		state.saved = true
+	}
+	return state, 0
+}
+
+func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout, stderr io.Writer) int {
+	opts, deps, err := normalizeDeployOptions(opts, deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		return 2
 	}
 
 	progress := stdout
@@ -1964,265 +1684,94 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	remote := &deployExec{ctx: ctx, opts: opts, deps: deps, out: progress}
 	fmt.Fprintf(progress, "Deploying Vulnfrog to %s (tls=%s, arch=%s)\n", opts.Target, profile.TLSMode, profile.Arch)
 
-	stageID, err := randomDeployHex(deps.Random, 8)
-	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: generate staging id: %v\n", err)
-		return 1
-	}
-	stage := "/tmp/vulnfrog-deploy-" + stageID
-	if _, err := remote.mustSSH("create staging directory", "install -d -m 0700 "+posixQuote(stage)); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 1
-	}
-
-	if !profile.BinaryExists {
-		if local := deps.LocalBinary("linux", profile.Arch); local != "" {
-			if _, err := remote.mustSCP("upload vulnfrog binary", local, stage+"/vulnfrog"); err != nil {
-				fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-				return 1
-			}
-			script := "sudo install -m 0755 " + posixQuote(stage+"/vulnfrog") + " " + deployRemoteBinary +
-				" && rm -f " + posixQuote(stage+"/vulnfrog")
-			if _, err := remote.mustSSH("install vulnfrog binary", script); err != nil {
-				fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-				return 1
-			}
-		} else {
-			script := "curl -fsSL " + deployInstallURL + " | sudo sh -s -- --dir /usr/local/bin"
-			if _, err := remote.mustSSH("install vulnfrog binary", script); err != nil {
-				fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-				return 1
-			}
+	localDir := ""
+	defer func() {
+		if localDir != "" {
+			os.RemoveAll(localDir)
 		}
-	}
-
-	secret, err := randomDeployHex(deps.Random, 32)
-	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: generate session secret: %v\n", err)
-		return 1
-	}
-	serverYAML, err := renderDeployServerYAML(profile, secret)
-	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: render server config: %v\n", err)
-		return 1
-	}
-	unit := renderDeployServiceUnit(profile)
-
-	localDir, err := os.MkdirTemp("", "vulnfrog-deploy-")
-	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: create local staging directory: %v\n", err)
-		return 1
-	}
-	defer os.RemoveAll(localDir)
-	serverLocal := filepath.Join(localDir, "server.yaml")
-	unitLocal := filepath.Join(localDir, "vulnfrog-server.service")
-	if err := writeSetupFile(serverLocal, serverYAML, 0o600); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: write %s: %v\n", serverLocal, err)
-		return 1
-	}
-	if err := writeSetupFile(unitLocal, unit, 0o644); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: write %s: %v\n", unitLocal, err)
-		return 1
-	}
-	if profile.TLSMode == "caddy" {
-		caddyLocal := filepath.Join(localDir, "Caddyfile")
-		if err := writeSetupFile(caddyLocal, setupCaddyfile(profile.BaseURL, profile.ListenAddr), 0o644); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog: write %s: %v\n", caddyLocal, err)
-			return 1
-		}
-	}
-	if _, err := remote.mustSCP("upload server config", serverLocal, stage+"/server.yaml"); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 1
-	}
-	if _, err := remote.mustSCP("upload systemd unit", unitLocal, stage+"/vulnfrog-server.service"); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 1
-	}
-	if profile.TLSMode == "caddy" {
-		if _, err := remote.mustSCP("upload Caddyfile", filepath.Join(localDir, "Caddyfile"), stage+"/Caddyfile"); err != nil {
-			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-			return 1
-		}
-	}
-
-	prepareLines := []string{
-		"(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true)",
-		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir,
-		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
-		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog",
-	}
-	if profile.TLSMode == "acme" {
-		prepareLines = append(prepareLines, "sudo install -d -o vulnfrog -g vulnfrog -m 0700 "+deployRemoteACMEDir)
-	}
-	if _, err := remote.mustSSH("prepare system user and directories", strings.Join(prepareLines, " && ")); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 1
-	}
-	if profile.ConfigExists {
-		if _, err := remote.mustSSH("preserve existing session_secret", renderPreserveSessionSecretScript(deployRemoteConfig, stage+"/server.yaml")); err != nil {
-			remote.mustSSH("clean up staging directory", "rm -rf "+posixQuote(stage))
-			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-			return 1
-		}
-	}
-	installLines := []string{
-		"sudo install -o root -g vulnfrog -m 0640 " + posixQuote(stage+"/server.yaml") + " " + deployRemoteConfig,
-		"sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-server.service") + " " + deployRemoteUnit,
-	}
-	if profile.TLSMode == "caddy" {
-		installLines = append(installLines, "sudo install -o root -g root -m 0644 "+posixQuote(stage+"/Caddyfile")+" "+deployRemoteCaddy)
-	}
-	installLines = append(installLines, "rm -rf "+posixQuote(stage))
-	cleanupTrap := `trap "rm -rf ` + stage + `" EXIT`
-	if _, err := remote.mustSSH("install server config", cleanupTrap+" && "+strings.Join(installLines, " && ")); err != nil {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
-		return 1
-	}
-
-	vpsWeb := opts.Profile == "vps-web"
-	protectedBootstrap := vpsWeb || profile.InstallAgent
-	apiKey := ""
-	adminPassword := ""
-	bootstrapPath := ""
-	writeBootstrap := func() (string, error) {
-		if !protectedBootstrap || (adminPassword == "" && apiKey == "") {
-			return "", nil
-		}
-		dir := filepath.Dir(deps.ConfigPath)
-		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return "", err
-			}
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "server_url: %s\n", profile.BaseURL)
-		fmt.Fprintf(&b, "admin_email: %s\n", opts.Email)
-		if adminPassword != "" {
-			fmt.Fprintf(&b, "admin_password: %s\n", adminPassword)
-		}
-		if apiKey != "" {
-			fmt.Fprintf(&b, "api_key: %s\n", apiKey)
-		}
-		if deps.ConfigPath != "" {
-			fmt.Fprintf(&b, "cli_config: %s\n", deps.ConfigPath)
-		}
-		path := ""
-		for attempt := 0; attempt < 8; attempt++ {
-			id, err := randomDeployHex(deps.Random, 8)
-			if err != nil {
-				return "", err
-			}
-			candidate := filepath.Join(dir, "vps-web-bootstrap-"+id+".txt")
-			f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err != nil {
-				if errors.Is(err, os.ErrExist) {
+	}()
+	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-deploy-", "create staging directory", func(stage string) error {
+		for _, step := range buildServerInstallSteps(opts, profile, stage) {
+			switch step.Kind {
+			case "binary":
+				if profile.BinaryExists {
 					continue
 				}
-				return "", err
-			}
-			_, werr := f.WriteString(b.String())
-			cerr := f.Chmod(0o600)
-			serr := f.Sync()
-			clerr := f.Close()
-			if werr != nil || cerr != nil || serr != nil || clerr != nil {
-				os.Remove(candidate)
-				return "", errors.Join(werr, cerr, serr, clerr)
-			}
-			path = candidate
-			break
-		}
-		if path == "" {
-			return "", errors.New("could not create unique bootstrap credentials file")
-		}
-		return path, nil
-	}
-	if !profile.DBExists {
-		initCmd := "sudo -u vulnfrog " + deployRemoteBinary + " server init --config " + deployRemoteConfig +
-			" --email " + posixQuote(opts.Email)
-		initOut, initErr := remote.mustSSH("initialize vulnfrog database", initCmd)
-		apiKey = deployAPIKeyPattern.FindString(initOut)
-		if match := deployAdminPasswordPattern.FindStringSubmatch(initOut); match != nil {
-			adminPassword = match[1]
-		}
-		if protectedBootstrap {
-			if adminPassword != "" || apiKey != "" {
-				path, err := writeBootstrap()
+				if local := deps.LocalBinary("linux", profile.Arch); local != "" {
+					if _, err := remote.mustSCP("upload vulnfrog binary", local, stage+"/vulnfrog"); err != nil {
+						return err
+					}
+					script := "sudo install -m 0755 " + posixQuote(stage+"/vulnfrog") + " " + deployRemoteBinary +
+						" && rm -f " + posixQuote(stage+"/vulnfrog")
+					if _, err := remote.mustSSH("install vulnfrog binary", script); err != nil {
+						return err
+					}
+				} else if _, err := remote.mustSSH("install vulnfrog binary", step.SSH); err != nil {
+					return err
+				}
+			case "local":
+				if step.LocalName == "Caddyfile" {
+					if localDir == "" {
+						var err error
+						localDir, err = os.MkdirTemp("", "vulnfrog-deploy-")
+						if err != nil {
+							return fmt.Errorf("create local staging directory: %w", err)
+						}
+					}
+					caddyLocal := filepath.Join(localDir, "Caddyfile")
+					if err := writeSetupFile(caddyLocal, setupCaddyfile(profile.BaseURL, profile.ListenAddr), 0o644); err != nil {
+						return fmt.Errorf("write %s: %w", caddyLocal, err)
+					}
+					continue
+				}
+				secret, err := randomDeployHex(deps.Random, 32)
 				if err != nil {
-					if initErr != nil {
-						fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, apiKey, adminPassword))
-					}
-					fmt.Fprintf(stderr, "vulnfrog: save bootstrap credentials: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
-					return 1
+					return fmt.Errorf("generate session secret: %w", err)
 				}
-				bootstrapPath = path
+				serverYAML, err := renderDeployServerYAML(profile, secret)
+				if err != nil {
+					return fmt.Errorf("render server config: %w", err)
+				}
+				unit := renderDeployServiceUnit(profile)
+				localDir, err = os.MkdirTemp("", "vulnfrog-deploy-")
+				if err != nil {
+					return fmt.Errorf("create local staging directory: %w", err)
+				}
+				serverLocal := filepath.Join(localDir, "server.yaml")
+				unitLocal := filepath.Join(localDir, "vulnfrog-server.service")
+				if err := writeSetupFile(serverLocal, serverYAML, 0o600); err != nil {
+					return fmt.Errorf("write %s: %w", serverLocal, err)
+				}
+				if err := writeSetupFile(unitLocal, unit, 0o644); err != nil {
+					return fmt.Errorf("write %s: %w", unitLocal, err)
+				}
+			case "scp":
+				if _, err := remote.mustSCP(step.Description, filepath.Join(localDir, step.LocalName), step.RemotePath); err != nil {
+					return err
+				}
+			case "preserve":
+				if !profile.ConfigExists {
+					continue
+				}
+				if _, err := remote.mustSSH(step.Description, step.SSH); err != nil {
+					return err
+				}
+			case "ssh":
+				if _, err := remote.mustSSH(step.Description, step.SSH); err != nil {
+					return err
+				}
 			}
 		}
-		if initErr != nil {
-			if !protectedBootstrap {
-				if adminPassword != "" {
-					fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, adminPassword)
-				}
-				if apiKey != "" {
-					if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, apiKey)); err != nil {
-						fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
-						printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
-					} else {
-						fmt.Fprintf(progress, "Saved CLI credentials to %s (0600)\n", deps.ConfigPath)
-					}
-				}
-			}
-			fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(initErr, apiKey, adminPassword))
-			if protectedBootstrap && bootstrapPath != "" {
-				fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
-			}
-			return 1
-		}
-		if protectedBootstrap {
-			if bootstrapPath != "" {
-				fmt.Fprintf(progress, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
-			}
-		} else if adminPassword != "" {
-			fmt.Fprintf(progress, "created admin %s\n  password: %s\n\n", opts.Email, adminPassword)
-		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+		return 1
 	}
 
-	saved := false
-	if apiKey != "" && !(protectedBootstrap && isLoopbackBaseURL(profile.BaseURL)) {
-		if err := deps.SaveConfig(deps.ConfigPath, deployCLIConfigForSave(deps, profile.BaseURL, apiKey)); err != nil {
-			if protectedBootstrap {
-				fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
-				if bootstrapPath == "" {
-					if path, werr := writeBootstrap(); werr == nil {
-						bootstrapPath = path
-					}
-				}
-				if bootstrapPath != "" {
-					fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
-				}
-				return 1
-			}
-			fmt.Fprintf(stderr, "vulnfrog: save CLI credentials: %v\n", err)
-			printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
-			return 1
-		}
-		saved = true
-	}
-	failAfterInit := func(err error) int {
-		fmt.Fprintf(stderr, "vulnfrog: %v\n", sanitizeDeployError(err, apiKey, adminPassword))
-		if protectedBootstrap {
-			if saved {
-				fmt.Fprintf(stderr, "API key already saved to %s (0600).\n", deps.ConfigPath)
-			}
-			if bootstrapPath != "" {
-				fmt.Fprintf(stderr, "Bootstrap admin credentials saved to %s (0600); record and delete this file.\n", bootstrapPath)
-			}
-			return 1
-		}
-		if apiKey != "" {
-			printDeployKeyRecovery(stderr, deps.ConfigPath, profile.BaseURL, apiKey)
-		}
-		return 1
+	bootstrap, code := persistDeployBootstrap(ctx, opts, profile, deps, remote, progress, stderr)
+	if code != 0 {
+		return code
 	}
 
 	if !opts.SkipAgentMirror {
@@ -2230,33 +1779,36 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	}
 	serviceCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-server && sudo systemctl restart vulnfrog-server"
 	if _, err := remote.mustSSH("enable and start vulnfrog service", serviceCmd); err != nil {
-		return failAfterInit(err)
+		return bootstrap.failAfterInit(err)
 	}
 
 	if profile.TLSMode == "tailscale" {
 		script := "sudo tailscale serve --bg " + deployListenPort(profile.ListenAddr)
 		if _, err := remote.mustSSH("configure tailscale serve", script); err != nil {
-			return failAfterInit(err)
+			return bootstrap.failAfterInit(err)
 		}
 	}
 
 	if deployNeedsRemoteHealthCheck(profile) {
 		if profile.Profile == "vps-web" {
 			if err := waitForDeployReadyRemote(ctx, remote, profile.ListenAddr); err != nil {
-				return failAfterInit(err)
+				return bootstrap.failAfterInit(err)
 			}
 		} else if err := waitForDeployHealthRemote(ctx, remote, profile.ListenAddr); err != nil {
-			return failAfterInit(err)
+			return bootstrap.failAfterInit(err)
 		}
 	} else if profile.Profile == "vps-web" {
 		if err := waitForDeployReady(ctx, deps, profile.BaseURL); err != nil {
-			return failAfterInit(err)
+			return bootstrap.failAfterInit(err)
 		}
 	} else if err := waitForDeployHealth(ctx, deps, profile.BaseURL); err != nil {
-		return failAfterInit(err)
+		return bootstrap.failAfterInit(err)
 	}
-	serverReady := true
 
+	return finishDeploy(ctx, opts, profile, deps, remote, bootstrap, stdout, stderr)
+}
+
+func finishDeploy(ctx context.Context, opts deployOptions, profile deployProfile, deps deployDeps, remote *deployExec, bootstrap deployBootstrap, stdout, stderr io.Writer) int {
 	nextSteps := deployNextSteps(profile.BaseURL)
 	if note := deployExternalTLSNote(profile.TLSMode, profile.ListenAddr); note != "" {
 		nextSteps = append(nextSteps, note)
@@ -2268,9 +1820,9 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	agentEnrolled := false
 	enrolledHostID := ""
 	if profile.InstallAgent {
-		installed, enrolled, hostID, agentNextSteps, err := installDeployAgent(ctx, remote, deps, profile, apiKey)
+		installed, enrolled, hostID, agentNextSteps, err := installDeployAgent(ctx, remote, deps, profile, bootstrap.apiKey)
 		if err != nil {
-			return failAfterInit(err)
+			return bootstrap.failAfterInit(err)
 		}
 		agentInstalled = installed
 		agentEnrolled = enrolled
@@ -2279,8 +1831,8 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	}
 	firstSnapshotObserved := false
 	firstSnapshotStatus := "unverified"
-	if apiKey != "" && agentEnrolled && enrolledHostID != "" && !isLoopbackBaseURL(profile.BaseURL) {
-		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, apiKey, enrolledHostID, opts.ClientTLSMinVersion)
+	if bootstrap.apiKey != "" && agentEnrolled && enrolledHostID != "" && !isLoopbackBaseURL(profile.BaseURL) {
+		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, bootstrap.apiKey, enrolledHostID, opts.ClientTLSMinVersion)
 	}
 	result := deployResult{
 		Target:                   opts.Target,
@@ -2289,14 +1841,14 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		BaseURL:                  profile.BaseURL,
 		ListenAddr:               profile.ListenAddr,
 		AlertSeverity:            profile.AlertSeverity,
-		APIKeySaved:              saved,
-		ServerReady:              serverReady,
+		APIKeySaved:              bootstrap.saved,
+		ServerReady:              true,
 		AgentInstalled:           agentInstalled,
 		AgentEnrolled:            agentEnrolled,
 		EnrolledHostID:           enrolledHostID,
 		FirstSnapshotObserved:    firstSnapshotObserved,
 		FirstSnapshotStatus:      firstSnapshotStatus,
-		BootstrapCredentialsFile: bootstrapPath,
+		BootstrapCredentialsFile: bootstrap.bootstrapPath,
 		NextSteps:                nextSteps,
 	}
 	if opts.JSON {
@@ -2306,7 +1858,7 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 		}
 		return 0
 	}
-	printDeploySummary(stdout, result, saved, profile.DBExists, deps.ConfigPath)
+	printDeploySummary(stdout, result, bootstrap.saved, profile.DBExists, deps.ConfigPath)
 	return 0
 }
 
@@ -2352,6 +1904,36 @@ func waitForDeployReady(ctx context.Context, deps deployDeps, baseURL string) er
 	return waitForDeployHTTP(ctx, deps, baseURL, "/api/v1/ready", "/api/v1/health")
 }
 
+func retryDeployProbe(ctx context.Context, sleep func(time.Duration), tries int, attemptFn func() (done bool, err error)) error {
+	delay := 500 * time.Millisecond
+	var lastErr error
+	for attempt := 1; attempt <= tries; attempt++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				if lastErr != nil {
+					return lastErr
+				}
+				return err
+			}
+		}
+		done, err := attemptFn()
+		if done {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		if attempt < tries {
+			sleep(delay)
+			delay = min(delay*2, 3*time.Second)
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no response")
+	}
+	return lastErr
+}
+
 func waitForDeployHTTP(ctx context.Context, deps deployDeps, baseURL, primaryPath, fallbackPath string) error {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	primaryURL := base + primaryPath
@@ -2375,39 +1957,30 @@ func waitForDeployHTTP(ctx context.Context, deps deployDeps, baseURL, primaryPat
 		resp.Body.Close()
 		return resp.StatusCode, nil
 	}
-	delay := 500 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= deployHealthTries; attempt++ {
+	err := retryDeployProbe(ctx, deps.Sleep, deployHealthTries, func() (bool, error) {
 		status, err := probe(primaryURL)
 		if err == nil && status == http.StatusOK {
-			return nil
+			return true, nil
 		}
 		if err == nil && status == http.StatusNotFound && fallbackURL != "" {
 			fallbackStatus, fallbackErr := probe(fallbackURL)
 			if fallbackErr == nil && fallbackStatus == http.StatusOK {
-				return nil
+				return true, nil
 			}
 			if fallbackErr != nil {
-				lastErr = fallbackErr
-			} else {
-				lastErr = fmt.Errorf("%s returned HTTP %d", fallbackURL, fallbackStatus)
+				return false, fallbackErr
 			}
-		} else if err != nil {
-			lastErr = err
-		} else {
-			lastErr = fmt.Errorf("%s returned HTTP %d", primaryURL, status)
+			return false, fmt.Errorf("%s returned HTTP %d", fallbackURL, fallbackStatus)
 		}
-		if attempt < deployHealthTries {
-			deps.Sleep(delay)
-			if delay < 3*time.Second {
-				delay *= 2
-			}
+		if err != nil {
+			return false, err
 		}
+		return false, fmt.Errorf("%s returned HTTP %d", primaryURL, status)
+	})
+	if err != nil {
+		return fmt.Errorf("server did not become healthy at %s: %v", primaryURL, err)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no response")
-	}
-	return fmt.Errorf("server did not become healthy at %s: %v", primaryURL, lastErr)
+	return nil
 }
 
 func deployNeedsRemoteHealthCheck(profile deployProfile) bool {
@@ -2459,25 +2032,17 @@ func waitForDeployRemoteCheck(ctx context.Context, remote *deployExec, listenAdd
 	}
 	script := renderDeployRemoteProbeScript(primaryURL, fallbackURL)
 	fmt.Fprintf(remote.out, "  ssh: verify readiness at %s\n", primaryURL)
-	delay := 500 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= deployHealthTries; attempt++ {
+	err := retryDeployProbe(ctx, remote.deps.Sleep, deployHealthTries, func() (bool, error) {
 		_, stderr, err := remote.deps.Runner.Run(ctx, "ssh", deploySSHArgs(remote.opts, script)...)
 		if err == nil {
-			return nil
+			return true, nil
 		}
-		lastErr = fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr))
-		if attempt < deployHealthTries {
-			remote.deps.Sleep(delay)
-			if delay < 3*time.Second {
-				delay *= 2
-			}
-		}
+		return false, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr))
+	})
+	if err != nil {
+		return fmt.Errorf("server did not become ready at %s: %v", primaryURL, err)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no response")
-	}
-	return fmt.Errorf("server did not become ready at %s: %v", primaryURL, lastErr)
+	return nil
 }
 
 func deployCLIConfigForSave(deps deployDeps, baseURL, apiKey string) CLIConfig {
@@ -2635,47 +2200,10 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 		"probe remote host: " + formatDeployCommand("ssh", deploySSHArgs(opts, "<probe script>")),
 		"create staging directory: " + formatDeployCommand("ssh", deploySSHArgs(opts, "install -d -m 0700 "+posixQuote(stage))),
 	}
-	if profile.BinaryExists {
-		steps = append(steps, "install vulnfrog: skipped ("+deployRemoteBinary+" already exists)")
-	} else {
-		steps = append(steps, "install vulnfrog: "+formatDeployCommand("ssh", deploySSHArgs(opts, "curl -fsSL "+deployInstallURL+" | sudo sh -s -- --dir /usr/local/bin"))+" (or scp a local bin/vulnfrog-linux-<arch> when present)")
+	for _, step := range buildServerInstallSteps(opts, profile, stage) {
+		steps = append(steps, step.Display)
 	}
-	renderStep := fmt.Sprintf("render server config locally (tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, listen_addr=%s, base_url=%s)",
-		profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.ListenAddr, profile.BaseURL)
-	if profile.Profile == "vps-web" {
-		renderStep = fmt.Sprintf("render hardened server config locally (profile=vps-web, tls=%s, tls_min_version=%s, tls_outbound_min_version=%s, allow_http_bootstrap=false, cookie_secure=true, log_store=parquet retention_days=%d, alert_severity=%s, listen_addr=%s, base_url=%s, session_secret=<redacted>)",
-			profile.TLSMode, profile.TLSMinVersion, profile.TLSOutboundMinVersion, profile.Retention, profile.AlertSeverity, profile.ListenAddr, profile.BaseURL)
-	}
-	steps = append(steps,
-		renderStep,
-		"upload server config: "+formatDeployCommand("scp", deploySCPArgs(opts, "<local>/server.yaml", stage+"/server.yaml")),
-		"upload systemd unit: "+formatDeployCommand("scp", deploySCPArgs(opts, "<local>/vulnfrog-server.service", stage+"/vulnfrog-server.service")),
-	)
-	if profile.TLSMode == "caddy" {
-		upstream, _ := setupUpstreamAndPort(profile.ListenAddr)
-		steps = append(steps,
-			"render Caddyfile locally (reverse_proxy "+upstream+")",
-			"upload Caddyfile: "+formatDeployCommand("scp", deploySCPArgs(opts, "<local>/Caddyfile", stage+"/Caddyfile")),
-		)
-	}
-	prepare := "(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true) && " +
-		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir + " && " +
-		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir + " && " +
-		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog"
-	if profile.TLSMode == "acme" {
-		prepare += " && sudo install -d -o vulnfrog -g vulnfrog -m 0700 " + deployRemoteACMEDir
-	}
-	steps = append(steps, "prepare system user and directories: "+formatDeployCommand("ssh", deploySSHArgs(opts, prepare)))
-	install := "sudo install -o root -g vulnfrog -m 0640 " + posixQuote(stage+"/server.yaml") + " " + deployRemoteConfig +
-		" && sudo install -o root -g root -m 0644 " + posixQuote(stage+"/vulnfrog-server.service") + " " + deployRemoteUnit
-	if profile.TLSMode == "caddy" {
-		install += " && sudo install -o root -g root -m 0644 " + posixQuote(stage+"/Caddyfile") + " " + deployRemoteCaddy
-	}
-	install += " && rm -rf " + posixQuote(stage)
-	steps = append(steps, "install config and unit: "+formatDeployCommand("ssh", deploySSHArgs(opts, install)))
-	if profile.Profile == "vps-web" {
-		steps = append(steps, "preserve existing session_secret from "+deployRemoteConfig+" on rerun (strict YAML extraction and single-quoted rewrite validated before replacing the config; never printed or passed as an argument)")
-	}
+	steps = append(steps, "clean up staging directory: "+formatDeployCommand("ssh", deploySSHArgs(opts, "rm -rf "+posixQuote(stage))))
 	if profile.TLSMode == "acme" {
 		steps = append(steps, "systemd capabilities: AmbientCapabilities=CAP_NET_BIND_SERVICE CapabilityBoundingSet=CAP_NET_BIND_SERVICE ReadWritePaths="+deployRemoteDataDir+" "+deployRemoteACMEDir)
 	} else {

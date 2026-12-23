@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,9 +14,14 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
-func newTestStore(t *testing.T) *SQLiteStore {
+var sqliteTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
+	return Open(path)
+})
+
+func newFreshTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
 	if err != nil {
@@ -24,6 +30,25 @@ func newTestStore(t *testing.T) *SQLiteStore {
 	t.Cleanup(func() {
 		_ = s.Close()
 	})
+	return s
+}
+
+func requiresFreshSQLiteStore(testName string) bool {
+	lower := strings.ToLower(testName)
+	for _, token := range []string{"migration", "bootstrap", "wal", "fresh"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func newTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	if requiresFreshSQLiteStore(t.Name()) {
+		return newFreshTestStore(t)
+	}
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
 	return s
 }
 
@@ -3466,7 +3491,7 @@ func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
 
 func TestWALReadPoolPostureSummaryAndMoveHostSuppressionCache(t *testing.T) {
 	ctx := context.Background()
-	s := newTestStore(t)
+	s := newFreshTestStore(t)
 	if s.readDB == nil {
 		t.Fatal("file-backed SQLiteStore should initialize readDB")
 	}

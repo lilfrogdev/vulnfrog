@@ -87,17 +87,21 @@ func (c *hubClient) GetCase(ctx context.Context, caseID string) (*CaseDetailResp
 	return &out, nil
 }
 
+func (c *hubClient) postCaseMutation(ctx context.Context, caseID, action string, body any) (*models.Case, error) {
+	var out struct {
+		Case models.Case `json:"case"`
+	}
+	if err := c.postJSON(ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/"+action, body, &out); err != nil {
+		return nil, err
+	}
+	return &out.Case, nil
+}
+
 func (c *hubClient) AcknowledgeCase(ctx context.Context, caseID string, expectedVersion int64) (*models.Case, error) {
 	body := struct {
 		ExpectedCaseVersion int64 `json:"expected_case_version"`
 	}{ExpectedCaseVersion: expectedVersion}
-	var out struct {
-		Case models.Case `json:"case"`
-	}
-	if err := c.postJSON(ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/acknowledge", body, &out); err != nil {
-		return nil, err
-	}
-	return &out.Case, nil
+	return c.postCaseMutation(ctx, caseID, "acknowledge", body)
 }
 
 func (c *hubClient) ResolveCase(ctx context.Context, caseID, resolutionKind, reason string, expectedVersion int64) (*models.Case, error) {
@@ -106,13 +110,7 @@ func (c *hubClient) ResolveCase(ctx context.Context, caseID, resolutionKind, rea
 		Reason              string `json:"reason"`
 		ExpectedCaseVersion int64  `json:"expected_case_version"`
 	}{ResolutionKind: resolutionKind, Reason: reason, ExpectedCaseVersion: expectedVersion}
-	var out struct {
-		Case models.Case `json:"case"`
-	}
-	if err := c.postJSON(ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/resolve", body, &out); err != nil {
-		return nil, err
-	}
-	return &out.Case, nil
+	return c.postCaseMutation(ctx, caseID, "resolve", body)
 }
 
 func (c *hubClient) AcceptCaseRisk(ctx context.Context, caseID, reason string, acceptedUntil time.Time, expectedVersion int64) (*models.Case, error) {
@@ -121,13 +119,7 @@ func (c *hubClient) AcceptCaseRisk(ctx context.Context, caseID, reason string, a
 		AcceptedUntil       time.Time `json:"accepted_until"`
 		ExpectedCaseVersion int64     `json:"expected_case_version"`
 	}{Reason: reason, AcceptedUntil: acceptedUntil.UTC(), ExpectedCaseVersion: expectedVersion}
-	var out struct {
-		Case models.Case `json:"case"`
-	}
-	if err := c.postJSON(ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/accept-risk", body, &out); err != nil {
-		return nil, err
-	}
-	return &out.Case, nil
+	return c.postCaseMutation(ctx, caseID, "accept-risk", body)
 }
 
 func (c *hubClient) LinkCaseChange(ctx context.Context, caseID, idempotencyKey string, req LinkCaseChangeRequest) (*LinkCaseChangeResponse, error) {

@@ -230,14 +230,19 @@ func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfi
 }
 
 func resolveConfigWithTLS(flagURL, flagKey, flagWorkspace, flagClientTLSMinVersion string, flagClientTLSMinVersionSet bool, configPath string) (CLIConfig, error) {
-	cfg := CLIConfig{}
+	saved := CLIConfig{}
 	if configPath != "" {
 		loaded, err := loadConfigFile(configPath)
 		if err != nil {
 			return CLIConfig{}, err
 		}
-		cfg = loaded
+		saved = loaded
 	}
+	return resolveConfigFromSaved(saved, flagURL, flagKey, flagWorkspace, flagClientTLSMinVersion, flagClientTLSMinVersionSet)
+}
+
+func resolveConfigFromSaved(saved CLIConfig, flagURL, flagKey, flagWorkspace, flagClientTLSMinVersion string, flagClientTLSMinVersionSet bool) (CLIConfig, error) {
+	cfg := saved
 	loadedURL := normalizeServerURL(cfg.ServerURL)
 
 	if envTLSMin, envSet := os.LookupEnv("VULNFROG_CLIENT_TLS_MIN_VERSION"); envSet {

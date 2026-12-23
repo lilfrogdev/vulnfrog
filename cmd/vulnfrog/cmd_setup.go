@@ -847,103 +847,38 @@ func localSystemdUnit(dirAbs, serverPath, dbPathAbs string) string {
 	if dbDir != dirAbs {
 		rwPaths = append(rwPaths, systemdQuotePath(dbDir))
 	}
-	userLines := ""
+	userName := ""
+	groupName := ""
 	if cur, err := user.Current(); err == nil && cur.Username != "" {
-		userLines = "User=" + cur.Username + "\n"
+		userName = cur.Username
 		if grp, err := user.LookupGroupId(cur.Gid); err == nil && grp.Name != "" {
-			userLines += "Group=" + grp.Name + "\n"
+			groupName = grp.Name
 		}
 	}
-	protectHome := "ProtectHome=true"
+	protectHome := "true"
 	if isHomePath(dirAbs) || isHomePath(dbDir) {
-		protectHome = "ProtectHome=false"
+		protectHome = "false"
 	}
-	return fmt.Sprintf(`[Unit]
-Description=Vulnfrog server
-Documentation=https://github.com/lilfrogdev/vulnfrog
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-%sWorkingDirectory=%s
-ExecStart=/usr/local/bin/vulnfrog serve --config %s
-Restart=always
-RestartSec=5
-TimeoutStopSec=30
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-%s
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-ProtectClock=true
-ProtectHostname=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-RestrictNamespaces=true
-RestrictRealtime=true
-RestrictSUIDSGID=true
-LockPersonality=true
-RemoveIPC=true
-CapabilityBoundingSet=
-AmbientCapabilities=
-UMask=0077
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-ReadWritePaths=%s
-
-[Install]
-WantedBy=multi-user.target
-`, userLines, systemdQuotePath(dirAbs), systemdQuotePath(absServer), protectHome, strings.Join(rwPaths, " "))
+	return renderServerSystemdUnit(serverSystemdUnitOptions{
+		User:             userName,
+		Group:            groupName,
+		WorkingDirectory: systemdQuotePath(dirAbs),
+		ExecStart:        "/usr/local/bin/vulnfrog serve --config " + systemdQuotePath(absServer),
+		ProtectHome:      protectHome,
+		ReadWritePaths:   strings.Join(rwPaths, " "),
+	})
 }
 
 func remoteSystemdUnit() string {
-	return `[Unit]
-Description=Vulnfrog server
-Documentation=https://github.com/lilfrogdev/vulnfrog
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=vulnfrog
-Group=vulnfrog
-WorkingDirectory=/var/lib/vulnfrog
-ExecStart=/usr/local/bin/vulnfrog serve --config /etc/vulnfrog/server.yaml
-Restart=always
-RestartSec=5
-TimeoutStopSec=30
-StateDirectory=vulnfrog
-StateDirectoryMode=0750
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-ProtectClock=true
-ProtectHostname=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-RestrictNamespaces=true
-RestrictRealtime=true
-RestrictSUIDSGID=true
-LockPersonality=true
-RemoveIPC=true
-CapabilityBoundingSet=
-AmbientCapabilities=
-UMask=0077
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-
-[Install]
-WantedBy=multi-user.target
-`
+	return renderServerSystemdUnit(serverSystemdUnitOptions{
+		User:               "vulnfrog",
+		Group:              "vulnfrog",
+		WorkingDirectory:   deployRemoteDataDir,
+		ExecStart:          deployRemoteBinary + " serve --config " + deployRemoteConfig,
+		StateDirectory:     "vulnfrog",
+		StateDirectoryMode: "0750",
+		ProtectHome:        "true",
+	})
 }
 
 func remoteComposeFile(baseURL, listenAddr string, logRetentionDays int) string {

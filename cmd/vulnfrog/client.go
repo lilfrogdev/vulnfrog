@@ -934,11 +934,7 @@ func (c *hubClient) doHostTokenRequest(ctx context.Context, method, path string,
 		return nil, &APIError{StatusCode: status, Message: "unexpected redirect"}
 	}
 	if status < 200 || status >= 300 {
-		return nil, &APIError{
-			StatusCode: status,
-			Message:    sanitizedAPIErrorMessage(status, data),
-			Code:       sanitizedAPIErrorCode(data),
-		}
+		return nil, newSanitizedAPIError(status, data)
 	}
 	return data, nil
 }
@@ -988,12 +984,22 @@ func allowlistHostTokenAPIError(msg string) (string, bool) {
 	return normalized, ok
 }
 
-func sanitizedAPIErrorMessage(status int, data []byte) string {
-	var payload struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
+func newSanitizedAPIError(status int, data []byte) *APIError {
+	payload, decoded := decodeAPIErrorPayload(data)
+	return &APIError{
+		StatusCode: status,
+		Message:    sanitizedAPIErrorMessageFromPayload(status, payload, decoded),
+		Code:       sanitizedAPIErrorCodeFromPayload(payload, decoded),
 	}
-	if err := json.Unmarshal(data, &payload); err == nil {
+}
+
+func sanitizedAPIErrorMessage(status int, data []byte) string {
+	payload, decoded := decodeAPIErrorPayload(data)
+	return sanitizedAPIErrorMessageFromPayload(status, payload, decoded)
+}
+
+func sanitizedAPIErrorMessageFromPayload(status int, payload apiErrorPayload, decoded bool) string {
+	if decoded {
 		for _, candidate := range []string{payload.ErrorDescription, payload.Error} {
 			msg := strings.TrimSpace(candidate)
 			if msg == "" {
@@ -1009,10 +1015,12 @@ func sanitizedAPIErrorMessage(status int, data []byte) string {
 }
 
 func sanitizedAPIErrorCode(data []byte) string {
-	var payload struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &payload); err == nil {
+	payload, decoded := decodeAPIErrorPayload(data)
+	return sanitizedAPIErrorCodeFromPayload(payload, decoded)
+}
+
+func sanitizedAPIErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
+	if decoded {
 		if code, ok := allowlistHostTokenAPIError(payload.Error); ok {
 			return code
 		}
@@ -1851,26 +1859,57 @@ func (c *hubClient) sendWithClient(ctx context.Context, client *http.Client, met
 	return data, resp.StatusCode, nil
 }
 
+type apiErrorPayload struct {
+	Error            string
+	ErrorDescription string
+}
+
+func decodeAPIErrorPayload(data []byte) (apiErrorPayload, bool) {
+	var raw struct {
+		Error            json.RawMessage `json:"error"`
+		ErrorDescription json.RawMessage `json:"error_description"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return apiErrorPayload{}, false
+	}
+	var payload apiErrorPayload
+	if len(raw.Error) > 0 {
+		_ = json.Unmarshal(raw.Error, &payload.Error)
+	}
+	if len(raw.ErrorDescription) > 0 {
+		_ = json.Unmarshal(raw.ErrorDescription, &payload.ErrorDescription)
+	}
+	return payload, true
+}
+
 func newAPIError(status int, data []byte) *APIError {
-	return &APIError{StatusCode: status, Message: apiErrorMessage(status, data), Code: apiErrorCode(data)}
+	payload, decoded := decodeAPIErrorPayload(data)
+	return &APIError{
+		StatusCode: status,
+		Message:    apiErrorMessageFromPayload(status, data, payload, decoded),
+		Code:       apiErrorCodeFromPayload(payload, decoded),
+	}
 }
 
 func apiErrorCode(data []byte) string {
-	var payload struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &payload); err == nil {
+	payload, decoded := decodeAPIErrorPayload(data)
+	return apiErrorCodeFromPayload(payload, decoded)
+}
+
+func apiErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
+	if decoded {
 		return strings.TrimSpace(payload.Error)
 	}
 	return ""
 }
 
 func apiErrorMessage(status int, data []byte) string {
-	var payload struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-	}
-	if err := json.Unmarshal(data, &payload); err == nil {
+	payload, decoded := decodeAPIErrorPayload(data)
+	return apiErrorMessageFromPayload(status, data, payload, decoded)
+}
+
+func apiErrorMessageFromPayload(status int, data []byte, payload apiErrorPayload, decoded bool) string {
+	if decoded {
 		if msg := strings.TrimSpace(payload.ErrorDescription); msg != "" {
 			return shortenMessage(msg)
 		}

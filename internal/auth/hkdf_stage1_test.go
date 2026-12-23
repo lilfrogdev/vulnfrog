@@ -223,7 +223,7 @@ func TestHKDFStage1FrozenVectors(t *testing.T) {
 		t.Fatalf("legacy key = %s, want frozen vector", got)
 	}
 
-	a := NewLocalAdminAuth(newTestStore(t), stage1TestSecret, false)
+	a := NewLocalAdminAuth(nil, stage1TestSecret, false)
 	if got := hex.EncodeToString(a.keys.sessionHMAC[:]); got != vectors[0].wantHex {
 		t.Fatalf("stored session HMAC key = %s, want %s", got, vectors[0].wantHex)
 	}
@@ -236,8 +236,8 @@ func TestHKDFStage1FrozenVectors(t *testing.T) {
 }
 
 func TestHKDFStage1EmptySecretPreserved(t *testing.T) {
-	a := NewLocalAdminAuth(newTestStore(t), "", false)
-	b := NewLocalAdminAuth(newTestStore(t), "", false)
+	a := NewLocalAdminAuth(nil, "", false)
+	b := NewLocalAdminAuth(nil, "", false)
 	if len(a.secret) != 32 || len(b.secret) != 32 {
 		t.Fatalf("generated secret lengths = %d, %d, want 32", len(a.secret), len(b.secret))
 	}
