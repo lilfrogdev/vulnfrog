@@ -98,10 +98,80 @@ jobs:
       - name: Agent dependency isolation
         if: needs.changes.outputs.code == 'true'
         run: |
-          if GOOS=linux GOARCH=amd64 go list -deps ./cmd/agent | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog|golang\.org/x/term'; then
+          if GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent | grep -E 'modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan)|cmd/vulnfrog|golang\.org/x/term'; then
             echo "Agent isolation violated!"
             exit 1
           fi
+
+      - name: Benchmark harness syntax check
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          for script in bench/*.sh; do
+            bash -n "$script"
+          done
+          python3 - bench/compare.py bench/validate-cbom-1.6.py <<'PY'
+          import pathlib, sys
+          for path in sys.argv[1:]:
+              compile(pathlib.Path(path).read_text(encoding="utf-8"), path, "exec")
+          PY
+
+      - name: PR microbenchmark smoke check
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          out="$(mktemp)"
+          trap 'rm -f "$out"' EXIT
+          CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -run='^$' -bench='^(BenchmarkAnalyze|BenchmarkBuildAttackPaths10|BenchmarkBuildAttackPaths100)$' -benchtime=50ms -benchmem -count=1 ./internal/analyzer/... | tee "$out"
+          python3 - "$out" <<'PY'
+          import re, sys
+          limits = {
+              "BenchmarkAnalyze": 12000,
+              "BenchmarkBuildAttackPaths10": 2000,
+              "BenchmarkBuildAttackPaths100": 18000,
+          }
+          expected = set(limits)
+          seen = {}
+          for line in open(sys.argv[1], encoding="utf-8"):
+              m = re.match(r'^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+[0-9.]+\s+ns/op\b.*?([0-9]+)\s+allocs/op', line.strip())
+              if m:
+                  seen[m.group(1)] = int(m.group(2))
+          missing = expected - set(seen)
+          if missing:
+              sys.exit(f"missing benchmarks: {sorted(missing)}")
+          zero = [name for name in expected if seen[name] <= 0]
+          if zero:
+              sys.exit(f"benchmarks reported zero allocs/op: {sorted(zero)}")
+          over = [f"{name}={seen[name]} > {limits[name]}" for name in sorted(expected) if seen[name] > limits[name]]
+          if over:
+              sys.exit(f"allocs/op regression gate failed: {', '.join(over)}")
+          print("allocs/op gates passed:", ", ".join(f"{name}={seen[name]}/{limits[name]}" for name in sorted(expected)))
+          PY
+
+      - name: CycloneDX 1.6 CBOM schema validation
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          for f in bom-1.6.schema.json spdx.schema.json jsf-0.82.schema.json; do
+            curl -fsSL --retry 3 -o "$tmp/$f" "https://cyclonedx.org/schema/$f"
+          done
+          cat > "$tmp/SHA256SUMS" <<'EOF'
+          1ebcb88a2c845ecb6ff7bee7aeabdff9422cb0347f3d6875b241bd444b7e098f  bom-1.6.schema.json
+          33863a360fc4d348e183d89c1ca7aa0877f481e7eb55be2d4102a30386188a10  spdx.schema.json
+          2faf5eb3651f2ae5f46091a131770d8d847bbd121139d19c85fc7051bfa58c46  jsf-0.82.schema.json
+          EOF
+          (cd "$tmp" && sha256sum -c SHA256SUMS)
+          python3 -c 'import jsonschema' 2>/dev/null || python3 -m pip install --quiet jsonschema
+          go run ./bench/cbomfixture > "$tmp/fixture-cbom.json"
+          VULNFROG_CBOM_FIXTURE_OUT="$tmp/test-cbom.json" CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./internal/compliance -run '^TestCBOMValidateCycloneDX16Schema$'
+          test -s "$tmp/test-cbom.json"
+          python3 bench/validate-cbom-1.6.py --schema-dir "$tmp" "$tmp/fixture-cbom.json"
+          python3 bench/validate-cbom-1.6.py --schema-dir "$tmp" "$tmp/test-cbom.json"
+          CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 -v ./internal/compliance -run TestCBOM
 
       - name: SQLite zero raw-log/runtime/audit tables
         if: needs.changes.outputs.code == 'true'
@@ -114,6 +184,24 @@ jobs:
       - name: Build native and Linux binaries with checksums
         if: needs.changes.outputs.code == 'true'
         run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
+
+      - name: Install strace for zero-telemetry egress proof
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y strace
+
+      - name: Zero-telemetry egress proof
+        if: needs.changes.outputs.code == 'true'
+        run: ./bench/egress-proof.sh --require-enforcement --out "${RUNNER_TEMP}/egress-proof-summary.json"
+
+      - name: Upload sanitized egress-proof summary
+        if: always() && needs.changes.outputs.code == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: egress-proof-summary
+          path: ${{ runner.temp }}/egress-proof-summary.json
+          if-no-files-found: ignore
 
       - name: Validate packaging (.deb/.rpm via nfpm) and shell syntax
         if: needs.changes.outputs.code == 'true'

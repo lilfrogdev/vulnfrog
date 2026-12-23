@@ -11,6 +11,7 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -98,10 +99,16 @@ func ProbeTLSEndpoint(ctx context.Context, endpoint string, now time.Time) model
 	ctx, cancel := context.WithTimeout(ctx, tlsProbeTimeout)
 	defer cancel()
 	address := tlsDialAddress(endpoint)
+	serverName := tlsEndpointHost(endpoint)
+	if serverName == "" {
+		verified := false
+		info.TrustVerified = &verified
+		info.TrustError = "missing endpoint hostname for TLS verification"
+	}
 
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: tlsProbeTimeout},
-		Config:    probeTLSConfig(),
+		Config:    probeTLSConfig(serverName),
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
@@ -127,10 +134,37 @@ func ProbeTLSEndpoint(ctx context.Context, endpoint string, now time.Time) model
 	info.CipherSuite = tls.CipherSuiteName(state.CipherSuite)
 	info.KeyExchange = netutil.CurveName(state.CurveID)
 	info.PQCKeyExchange = netutil.IsPQCCurve(state.CurveID)
+	verified, trustErr := verifyObservedCertificates(state.PeerCertificates, serverName, now)
+	info.TrustVerified = &verified
+	info.TrustError = trustErr
+	info.VerifiedServerName = serverName
 	return info
 }
 
-func probeTLSConfig() *tls.Config {
+func verifyObservedCertificates(peerCerts []*x509.Certificate, serverName string, now time.Time) (bool, string) {
+	if len(peerCerts) == 0 {
+		return false, "no peer certificates"
+	}
+	serverName = strings.TrimSpace(serverName)
+	if serverName == "" {
+		return false, "missing endpoint hostname for TLS verification"
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range peerCerts[1:] {
+		intermediates.AddCert(cert)
+	}
+	_, err := peerCerts[0].Verify(x509.VerifyOptions{
+		DNSName:       serverName,
+		CurrentTime:   now,
+		Intermediates: intermediates,
+	})
+	if err != nil {
+		return false, truncateRunes(err.Error(), 256)
+	}
+	return true, ""
+}
+
+func probeTLSConfig(serverName string) *tls.Config {
 	// Probe legacy endpoints so tls-legacy-protocol can report TLS 1.0/1.1 accurately.
 	minVersion := uint16(tls.VersionTLS10)
 	if fips140.Enforced() {
@@ -138,9 +172,24 @@ func probeTLSConfig() *tls.Config {
 	}
 	return &tls.Config{
 		InsecureSkipVerify: true,
+		ServerName:         serverName,
 		MinVersion:         minVersion,
 		CurvePreferences:   netutil.PreferredCurves(),
 	}
+}
+
+func tlsEndpointHost(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(endpoint); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	if strings.HasPrefix(endpoint, "[") && strings.HasSuffix(endpoint, "]") {
+		return strings.Trim(endpoint, "[]")
+	}
+	return strings.Trim(endpoint, "[]")
 }
 
 func tlsDialAddress(endpoint string) string {
@@ -156,13 +205,40 @@ const (
 	maxTLSCertBytes = 256 << 10
 )
 
-func readCertFileCapped(path string) ([]byte, error) {
+func hasPrivateKeyPEMOnly(data []byte) bool {
+	if !strings.HasPrefix(strings.TrimSpace(string(data)), "-----BEGIN ") {
+		return false
+	}
+	rest := data
+	found := false
+	for {
+		block, remaining := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if !strings.HasSuffix(block.Type, "PRIVATE KEY") {
+			return false
+		}
+		found = true
+		rest = remaining
+	}
+	return found && strings.TrimSpace(string(rest)) == ""
+}
+
+func readCertFileCapped(path string) ([]byte, bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer file.Close()
-	return io.ReadAll(io.LimitReader(file, maxTLSCertBytes))
+	data, err := io.ReadAll(io.LimitReader(file, maxTLSCertBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > maxTLSCertBytes {
+		return data[:maxTLSCertBytes], true, nil
+	}
+	return data, false, nil
 }
 
 func CollectTLS(ctx context.Context, paths []string, endpoints []string) ([]models.TLSCertInfo, error) {
@@ -170,6 +246,8 @@ func CollectTLS(ctx context.Context, paths []string, endpoints []string) ([]mode
 	certs := []models.TLSCertInfo{}
 
 	var firstErr error
+	truncated := false
+	fileTruncated := false
 	scanned := 0
 patterns:
 	for _, pattern := range paths {
@@ -180,25 +258,45 @@ patterns:
 			}
 			continue
 		}
+		if len(matches) == 0 && !strings.ContainsAny(pattern, "*?[") {
+			if _, statErr := os.Stat(pattern); statErr != nil && firstErr == nil {
+				firstErr = fmt.Errorf("tls cert path %s: %w", pattern, statErr)
+			}
+			continue
+		}
+		explicit := !strings.ContainsAny(pattern, "*?[")
 		sort.Strings(matches)
 		for _, path := range matches {
 			if scanned >= maxTLSCertFiles {
+				truncated = true
 				break patterns
 			}
 			scanned++
-			data, err := readCertFileCapped(path)
+			data, capped, err := readCertFileCapped(path)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
 				continue
 			}
+			if capped {
+				fileTruncated = true
+			}
 			parsed, err := ParseCertPEM(data, path, now)
 			if err != nil {
-				if !errors.Is(err, errNoCertificates) {
-					certs = append(certs, models.TLSCertInfo{Source: "file", Target: path, Error: err.Error()})
+				if errors.Is(err, errNoCertificates) && !explicit && hasPrivateKeyPEMOnly(data) {
+					continue
+				}
+				certs = append(certs, models.TLSCertInfo{Source: "file", Target: path, Error: err.Error()})
+				if firstErr == nil {
+					firstErr = fmt.Errorf("tls cert %s: %w", path, err)
 				}
 				continue
+			}
+			for _, info := range parsed {
+				if info.Error != "" && firstErr == nil {
+					firstErr = fmt.Errorf("tls cert %s: %s", path, info.Error)
+				}
 			}
 			certs = append(certs, parsed...)
 		}
@@ -213,9 +311,33 @@ patterns:
 	probes := make([]models.TLSCertInfo, len(targets))
 	parallelFor(len(targets), 4, func(i int) { probes[i] = ProbeTLSEndpoint(ctx, targets[i], now) })
 	certs = append(certs, probes...)
+	probeFailed := false
+	for _, probe := range probes {
+		if probe.Error != "" {
+			probeFailed = true
+			break
+		}
+	}
 
-	if len(certs) == 0 {
-		return certs, firstErr
+	if truncated || fileTruncated || probeFailed || firstErr != nil {
+		reasons := []string{}
+		if truncated {
+			reasons = append(reasons, "tls certificate scan truncated")
+		}
+		if fileTruncated {
+			reasons = append(reasons, "tls certificate file exceeded size cap")
+		}
+		if probeFailed {
+			reasons = append(reasons, "one or more tls probes failed")
+		}
+		if firstErr != nil {
+			reasons = append(reasons, fmt.Sprintf("tls file error: %v", firstErr))
+		}
+		err := errors.New(strings.Join(reasons, "; "))
+		if truncated || fileTruncated {
+			return certs, truncatedStatusError(models.CollectorStatusPartial, err)
+		}
+		return certs, statusError(models.CollectorStatusPartial, err)
 	}
 	return certs, nil
 }

@@ -263,6 +263,11 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 	}
 	seen := make(map[string]struct{}, len(pkgs))
 	for _, pkg := range pkgs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+		}
 		if strings.TrimSpace(pkg.Name) == "" {
 			continue
 		}

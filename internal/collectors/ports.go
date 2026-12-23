@@ -339,9 +339,13 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", err))
 	}
 	_, ssFound := lookupSafeBinary("ss")
-	out, ssErr := runCommandCapped(ctx, 8<<20, "ss", "-tulnp")
+	out, truncated, ssErr := runCommandCappedStatus(ctx, 8<<20, "ss", "-tulnp")
 	if ssErr == nil {
-		return ParseSSOutput(string(out)), nil
+		sockets := ParseSSOutput(string(out))
+		if truncated {
+			return sockets, truncatedStatusError(models.CollectorStatusPartial, errors.New("listening socket scan truncated"))
+		}
+		return sockets, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", err))
@@ -349,24 +353,40 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 
 	sockets := []models.ListeningSocket{}
 	inodes := []string{}
+	return collectPortsFromProc(ctx, sockets, inodes, "/proc/net", "/proc", ssFound, ssErr)
+}
+
+func collectPortsFromProc(ctx context.Context, sockets []models.ListeningSocket, inodes []string, procNetDir, procRoot string, ssFound bool, ssErr error) ([]models.ListeningSocket, error) {
 	sources := []struct {
-		path  string
-		proto string
-		ipv6  bool
+		path      string
+		proto     string
+		ipv6      bool
+		mandatory bool
 	}{
-		{"/proc/net/tcp", "tcp", false},
-		{"/proc/net/tcp6", "tcp", true},
-		{"/proc/net/udp", "udp", false},
-		{"/proc/net/udp6", "udp", true},
+		{filepath.Join(procNetDir, "tcp"), "tcp", false, true},
+		{filepath.Join(procNetDir, "tcp6"), "tcp", true, false},
+		{filepath.Join(procNetDir, "udp"), "udp", false, true},
+		{filepath.Join(procNetDir, "udp6"), "udp", true, false},
 	}
 	readable := 0
 	missing := 0
+	unreadable := 0
+	mandatoryMissing := 0
+	var firstReadErr error
 	lastErr := ssErr
 	for _, source := range sources {
 		data, err := os.ReadFile(source.path)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				missing++
+				if source.mandatory {
+					mandatoryMissing++
+				}
+			} else {
+				unreadable++
+			}
+			if firstReadErr == nil {
+				firstReadErr = err
 			}
 			lastErr = err
 			continue
@@ -377,13 +397,27 @@ func CollectPorts(ctx context.Context) ([]models.ListeningSocket, error) {
 		inodes = append(inodes, parsedInodes...)
 	}
 
-	enrichSocketsFromProc(ctx, sockets, inodes, "/proc")
+	enrichSocketsFromProc(ctx, sockets, inodes, procRoot)
 	deduped := dedupeSocketsWithInodes(sockets, inodes)
 	if readable == 0 {
 		if !ssFound && missing == len(sources) {
 			return []models.ListeningSocket{}, statusError(models.CollectorStatusUnsupported, fmt.Errorf("listening sockets unsupported: %w", lastErr))
 		}
 		return []models.ListeningSocket{}, statusError(models.CollectorStatusUnavailable, fmt.Errorf("listening sockets unavailable: %w", lastErr))
+	}
+	if missing > 0 || unreadable > 0 {
+		parts := []string{}
+		if missing > 0 {
+			parts = append(parts, fmt.Sprintf("%d missing", missing))
+		}
+		if unreadable > 0 {
+			parts = append(parts, fmt.Sprintf("%d unreadable", unreadable))
+		}
+		msg := fmt.Sprintf("listening socket sources partially unavailable (%s, %d mandatory missing)", strings.Join(parts, ", "), mandatoryMissing)
+		if firstReadErr != nil {
+			return deduped, statusError(models.CollectorStatusPartial, fmt.Errorf("%s: %w", msg, firstReadErr))
+		}
+		return deduped, statusError(models.CollectorStatusPartial, errors.New(msg))
 	}
 	return deduped, nil
 }

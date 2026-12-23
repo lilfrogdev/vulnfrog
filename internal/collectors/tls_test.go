@@ -7,9 +7,13 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -386,8 +390,8 @@ func TestParseCertPEMMalformedEnvelope(t *testing.T) {
 			t.Fatalf("write bad: %v", err)
 		}
 		certs, err := CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
-		if err != nil {
-			t.Fatalf("CollectTLS: %v", err)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("CollectTLS status = %q, want partial (err=%v)", got, err)
 		}
 		if len(certs) != 1 || certs[0].Target != badPath || certs[0].Error == "" {
 			t.Fatalf("certs = %+v, want single error entry for %s", certs, badPath)
@@ -414,8 +418,8 @@ func TestCollectTLSReportsMalformedCertFile(t *testing.T) {
 	}
 
 	certs, err := CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
-	if err != nil {
-		t.Fatalf("CollectTLS: %v", err)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("CollectTLS status = %q, want partial (err=%v)", got, err)
 	}
 	foundValid, foundErr := false, false
 	for _, c := range certs {
@@ -429,6 +433,56 @@ func TestCollectTLSReportsMalformedCertFile(t *testing.T) {
 	if !foundValid || !foundErr {
 		t.Fatalf("certs = %+v, want valid=%v error=%v", certs, foundValid, foundErr)
 	}
+}
+
+func TestCollectTLSRejectsExplicitInvalidFiles(t *testing.T) {
+	t.Run("explicit empty file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.pem")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		certs, err := CollectTLS(context.Background(), []string{path}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+		if len(certs) != 1 || certs[0].Target != path || certs[0].Error == "" {
+			t.Fatalf("certs = %+v, want error entry", certs)
+		}
+	})
+
+	t.Run("explicit garbage file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "garbage.pem")
+		if err := os.WriteFile(path, []byte("not a certificate\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := CollectTLS(context.Background(), []string{path}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+	})
+
+	t.Run("explicit private key only", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "privkey.pem")
+		priv := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+		if err := os.WriteFile(path, priv, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := CollectTLS(context.Background(), []string{path}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+	})
+
+	t.Run("glob garbage file partial", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "garbage.pem"), []byte("garbage"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+	})
 }
 
 func TestCollectTLSSkipsPrivateKeyOnlyPEM(t *testing.T) {
@@ -659,6 +713,156 @@ func TestParseCertPEMRejectsEmptyTBSUniqueIDAndSurplusEndMarker(t *testing.T) {
 		}
 		if !hasErr {
 			t.Fatalf("expected error entry for surplus END CERTIFICATE marker, got %+v", infos)
+		}
+	})
+}
+
+func TestProbeTLSEndpointTrustEvidenceAlongsideBroadObservation(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "https://")
+	info := ProbeTLSEndpoint(context.Background(), endpoint, time.Now().UTC())
+	if info.Error != "" {
+		t.Fatalf("broad TLS observation failed: %s", info.Error)
+	}
+	if info.Subject == "" || info.Issuer == "" {
+		t.Fatalf("broad observation missing certificate identity: %+v", info)
+	}
+	if info.TrustVerified == nil {
+		t.Fatal("TrustVerified = nil, want explicit verification result")
+	}
+	if *info.TrustVerified {
+		t.Fatal("self-signed httptest certificate must not verify against system roots")
+	}
+	if info.TrustError == "" {
+		t.Fatal("TrustError is empty while TrustVerified is false")
+	}
+	if info.VerifiedServerName != "127.0.0.1" {
+		t.Fatalf("VerifiedServerName = %q, want 127.0.0.1", info.VerifiedServerName)
+	}
+}
+
+func TestVerifyObservedCertificatesRequiresHostname(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	verified, trustErr := verifyObservedCertificates([]*x509.Certificate{server.Certificate()}, "", time.Now().UTC())
+	if verified || trustErr != "missing endpoint hostname for TLS verification" {
+		t.Fatalf("verified=%v trustErr=%q, want false/missing hostname", verified, trustErr)
+	}
+	verified, trustErr = verifyObservedCertificates([]*x509.Certificate{server.Certificate()}, "127.0.0.1", time.Now().UTC())
+	if verified || trustErr == "" {
+		t.Fatalf("self-signed cert unexpectedly verified or omitted error: verified=%v trustErr=%q", verified, trustErr)
+	}
+}
+
+func TestCollectTLSPartialPreservesCertsAndReportsFailures(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "valid.pem")
+	now := time.Now().UTC()
+	if err := os.WriteFile(certPath, newSelfSignedCert(t, now.Add(-time.Hour), now.Add(24*time.Hour), "example.test"), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	certs, err := CollectTLS(context.Background(), []string{certPath}, []string{"127.0.0.1:1"})
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("probe failure status = %q, want partial (err=%v)", got, err)
+	}
+	valid, failedProbe := false, false
+	for _, cert := range certs {
+		if cert.Source == "file" && cert.Target == certPath && cert.Error == "" {
+			valid = true
+		}
+		if cert.Source == "probe" && cert.Target == "127.0.0.1:1" && cert.Error != "" {
+			failedProbe = true
+		}
+	}
+	if !valid || !failedProbe {
+		t.Fatalf("certs = %+v, want valid=%v failedProbe=%v", certs, valid, failedProbe)
+	}
+
+	if _, err := CollectTLS(context.Background(), []string{"["}, nil); statusOf(t, err) != models.CollectorStatusPartial {
+		t.Fatalf("glob error status = %q, want partial", statusOf(t, err))
+	}
+
+	oversized := filepath.Join(dir, "oversized.pem")
+	if err := os.WriteFile(oversized, make([]byte, maxTLSCertBytes+10), 0o600); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+	_, err = CollectTLS(context.Background(), []string{oversized}, nil)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial || !isTruncatedError(err) {
+		t.Fatalf("oversized status = %q truncated=%v err=%v, want partial truncated", got, isTruncatedError(err), err)
+	}
+}
+
+func TestCollectTLSTruncationReturnsPartial(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i <= maxTLSCertFiles; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("cert-%03d.pem", i))
+		if err := os.WriteFile(path, []byte{}, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	_, err := CollectTLS(context.Background(), []string{filepath.Join(dir, "*.pem")}, nil)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("CollectTLS status = %q, want partial (err=%v)", got, err)
+	}
+	if !isTruncatedError(err) {
+		t.Fatalf("CollectTLS error %v must report truncation", err)
+	}
+}
+
+func TestCollectTLSPartialOnMissingMalformedAndMixedBundles(t *testing.T) {
+	valid := testCertOptions{
+		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
+		pubKeyBytes: filledBytes(1952, 0x01), sigBytes: filledBytes(3309, 0x02),
+	}
+	validPEM := buildTestCertPEM(t, valid)
+	malformed := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n")
+
+	t.Run("missing explicit path", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing.pem")
+		_, err := CollectTLS(context.Background(), []string{missing}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+	})
+
+	t.Run("malformed pem", func(t *testing.T) {
+		dir := t.TempDir()
+		badPath := filepath.Join(dir, "bad.pem")
+		if err := os.WriteFile(badPath, malformed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		certs, err := CollectTLS(context.Background(), []string{badPath}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+		if len(certs) != 1 || certs[0].Target != badPath || certs[0].Error == "" {
+			t.Fatalf("certs = %+v, want error entry for %s", certs, badPath)
+		}
+	})
+
+	t.Run("mixed bundle preserves valid cert", func(t *testing.T) {
+		dir := t.TempDir()
+		bundlePath := filepath.Join(dir, "bundle.pem")
+		bundle := append(append([]byte(nil), validPEM...), malformed...)
+		if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		certs, err := CollectTLS(context.Background(), []string{bundlePath}, nil)
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial (err=%v)", got, err)
+		}
+		validFound, errorFound := false, false
+		for _, c := range certs {
+			if c.Source == "file" && c.Target == bundlePath && c.Error == "" && c.PublicKeyAlgo == "ML-DSA-65" {
+				validFound = true
+			}
+			if c.Source == "file" && c.Target == bundlePath && c.Error != "" {
+				errorFound = true
+			}
+		}
+		if !validFound || !errorFound {
+			t.Fatalf("certs = %+v, want valid=%v error=%v", certs, validFound, errorFound)
 		}
 	})
 }

@@ -107,7 +107,10 @@ func ParseRpmQuery(output string) []models.PackageInfo {
 	return packages
 }
 
-const maxPackageListBytes = 8 << 20
+const (
+	maxPackageListBytes = 8 << 20
+	maxHostPackages     = 10000
+)
 
 func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 	managers := []struct {
@@ -140,8 +143,12 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 			continue
 		}
 		packages := manager.parse(string(out))
+		if len(packages) > maxHostPackages {
+			packages = packages[:maxHostPackages]
+			return packages, truncatedStatusError(models.CollectorStatusPartial, fmt.Errorf("host package list truncated at %d packages", maxHostPackages))
+		}
 		if truncated {
-			return packages, statusError(models.CollectorStatusPartial, errors.New("package list truncated"))
+			return packages, truncatedStatusError(models.CollectorStatusPartial, errors.New("package list truncated"))
 		}
 		return packages, nil
 	}

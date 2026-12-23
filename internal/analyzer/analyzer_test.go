@@ -1885,6 +1885,172 @@ func hasDriftEvent(events []models.DriftEvent, kind string, severity models.Seve
 	return false
 }
 
+func TestAnalyzeAttachesReachabilityToCVEFindings(t *testing.T) {
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{
+		"openssh-server@8.9": {{
+			ID:       "OSV-2024-1",
+			Summary:  "regreSSHion",
+			Severity: models.SeverityCritical,
+			Aliases:  []string{"CVE-2024-6387"},
+			Fixed:    "8.9p1-3ubuntu0.10",
+		}},
+	}}
+	baseFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 22, PID: 100, Process: "sshd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "8.9", Ecosystem: "Ubuntu", Arch: "amd64"}},
+			LoadedLibraries: []models.LoadedLibrary{{
+				PID: 100, ProcessStart: 1, PackageName: "openssh-server", Version: "8.9", Architecture: "amd64", Provenance: "dpkg_owner",
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+			},
+		}
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	verified := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: baseFacts()}, nil, policy, nil)
+	cve := mustRule(t, verified.Findings, RuleCVEPackage)
+	assertSeverity(t, cve, models.SeverityCritical)
+	if cve.Status != models.FindingStatusOpen {
+		t.Fatalf("verified cve status = %s, want open", cve.Status)
+	}
+	if cve.Reachability == nil || cve.Reachability.State != models.Reachable ||
+		cve.Reachability.HighestStage != models.ReachabilityStageExposed {
+		t.Fatalf("verified reachability = %+v, want reachable/exposed", cve.Reachability)
+	}
+
+	unknownFacts := baseFacts()
+	delete(unknownFacts.CollectorReports, "loaded_libraries")
+	unknownFacts.LoadedLibraries = nil
+	unknown := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_2", Facts: unknownFacts}, nil, policy, nil)
+	unknownCVE := mustRule(t, unknown.Findings, RuleCVEPackage)
+	assertSeverity(t, unknownCVE, models.SeverityCritical)
+	if unknownCVE.Status != models.FindingStatusOpen {
+		t.Fatalf("unknown reachability closed finding: %s", unknownCVE.Status)
+	}
+	if unknownCVE.Reachability == nil || unknownCVE.Reachability.State != models.Unknown {
+		t.Fatalf("unknown reachability = %+v", unknownCVE.Reachability)
+	}
+	if ComputePostureScore(unknown.Findings) != ComputePostureScore(verified.Findings) {
+		t.Fatalf("unknown reachability changed posture score %d vs %d", ComputePostureScore(unknown.Findings), ComputePostureScore(verified.Findings))
+	}
+}
+
+func TestAnalyzeMultiarchFindingReachabilityUsesAnyLoadedArch(t *testing.T) {
+	fake := &fakeOSV{vulns: map[string][]Vulnerability{
+		"openssl@3.0.13": {{
+			ID:       "OSV-2024-2",
+			Summary:  "openssl issue",
+			Severity: models.SeverityHigh,
+			Aliases:  []string{"CVE-2024-2222"},
+			Fixed:    "3.0.14",
+		}},
+	}}
+	now := time.Now().UTC()
+	facts := models.SnapshotFacts{
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.13", Ecosystem: "Ubuntu", Arch: "amd64"},
+			{Name: "openssl", Version: "3.0.13", Ecosystem: "Ubuntu", Arch: "i386"},
+		},
+		LoadedLibraries: []models.LoadedLibrary{{
+			PID: 100, ProcessStart: 1, PackageName: "openssl", Version: "3.0.13", Architecture: "i386", Provenance: "dpkg_owner",
+		}},
+		CollectorReports: map[string]models.CollectorReport{
+			"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_multiarch", Facts: facts}, nil, policy, nil)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if cve.Reachability == nil || cve.Reachability.State != models.Reachable {
+		t.Fatalf("multiarch reachability = %+v, want reachable via i386 loaded library", cve.Reachability)
+	}
+	if cve.Reachability.HighestStage != models.ReachabilityStageLoaded {
+		t.Fatalf("multiarch stage = %s, want loaded", cve.Reachability.HighestStage)
+	}
+}
+
+func nodePostureFacts() models.SnapshotFacts {
+	return models.SnapshotFacts{
+		CollectionMode: models.CollectionModeNodePosture,
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			"ports":    {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"firewall": {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"ssh":      {Status: models.CollectorStatusUnsupported, Authoritative: false},
+		},
+	}
+}
+
+func TestAnalyzeNodePostureHonesty(t *testing.T) {
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	snap := models.Snapshot{ID: "snap_np", Facts: nodePostureFacts()}
+	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	if len(result.Findings) != 0 {
+		t.Fatalf("unexpected findings: %+v", result.Findings)
+	}
+	if result.PostureScore == 100 || result.PostureScore != 0 {
+		t.Fatalf("node-posture score = %d, want 0 when non-package collectors unsupported", result.PostureScore)
+	}
+
+	noPackages := nodePostureFacts()
+	report := noPackages.CollectorReports["packages"]
+	report.Authoritative = false
+	report.Status = models.CollectorStatusUnavailable
+	noPackages.CollectorReports["packages"] = report
+	result = New(nil).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_np2", Facts: noPackages}, nil, policy, nil)
+	if result.PostureScore != 0 {
+		t.Fatalf("node-posture score without authoritative packages = %d, want 0", result.PostureScore)
+	}
+
+	complete := nodePostureFacts()
+	complete.Firewall = models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"}
+	for _, name := range []string{"ports", "firewall", "ssh", "compliance"} {
+		complete.CollectorReports[name] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1}
+	}
+	result = New(nil).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_np3", Facts: complete}, nil, policy, nil)
+	if result.PostureScore != 100 {
+		t.Fatalf("node-posture score with authoritative collectors = %d, want 100", result.PostureScore)
+	}
+}
+
+func TestNodePostureScoreNeverCleanWhenCollectorsUnsupported(t *testing.T) {
+	lowFinding := models.Finding{ID: "f_low", Category: models.CategoryCVE, Severity: models.SeverityLow, Status: models.FindingStatusOpen}
+	if got := ComputePostureScore([]models.Finding{lowFinding}); got != 100 {
+		t.Fatalf("base zero-penalty finding score = %d, want 100", got)
+	}
+	snap := &models.Snapshot{ID: "snap_np_low", Facts: nodePostureFacts()}
+	if got := ComputePostureScoreForSnapshot([]models.Finding{lowFinding}, snap); got != 0 {
+		t.Fatalf("node-posture score with unsupported collectors and open finding = %d, want 0", got)
+	}
+	facts := nodePostureFacts()
+	facts.Firewall = models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"}
+	for _, name := range []string{"ports", "firewall", "ssh"} {
+		facts.CollectorReports[name] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1}
+	}
+	if got := ComputePostureScoreForSnapshot([]models.Finding{lowFinding}, &models.Snapshot{Facts: facts}); got != 0 {
+		t.Fatalf("node-posture score with unsupported compliance = %d, want 0", got)
+	}
+	facts.CollectorReports["compliance"] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1}
+	if got := ComputePostureScoreForSnapshot(nil, &models.Snapshot{Facts: facts}); got != 100 {
+		t.Fatalf("node-posture score with all authoritative collectors = %d, want 100", got)
+	}
+}
+
 func containsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {

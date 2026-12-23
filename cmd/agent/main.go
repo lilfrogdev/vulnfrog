@@ -140,6 +140,10 @@ func cmdPair(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
+	if cfg.NodePosture {
+		fmt.Fprintln(os.Stderr, "pair: node-posture requires a provisioned agent token; pairing is disabled in node-posture mode")
+		return 2
+	}
 	if set["server"] {
 		cfg.ServerURL = *server
 	}
@@ -336,6 +340,10 @@ func cmdEnroll(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
+	if cfg.NodePosture {
+		fmt.Fprintln(os.Stderr, "enroll: node-posture requires a provisioned agent token; enrollment is disabled in node-posture mode")
+		return 2
+	}
 	set := setFlags(fs)
 	if set["server"] {
 		cfg.ServerURL = *server
@@ -403,6 +411,10 @@ type scanFlagValues struct {
 	enroll       *string
 	enrollStdin  *bool
 	dockerSocket *string
+	podmanSocket *string
+	nodePosture  *bool
+	nodeName     *string
+	hostRoot     *string
 	stateFile    *string
 	enableEBPF   *bool
 	retainArgs   *bool
@@ -423,6 +435,10 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.enroll = fs.String("enroll", "", "enrollment token")
 	sv.enrollStdin = fs.Bool("enroll-stdin", false, "read the enrollment token from stdin")
 	sv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
+	sv.podmanSocket = fs.String("podman-socket", "", "path to the Podman socket")
+	sv.nodePosture = fs.Bool("node-posture", false, "collect node-posture evidence only (disables logs, FIM, TLS probes)")
+	sv.nodeName = fs.String("node-name", "", "node name for node-posture evidence")
+	sv.hostRoot = fs.String("host-root", "", "host root filesystem for node-posture evidence")
 	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
@@ -450,8 +466,26 @@ func cmdScan(args []string) int {
 	}
 	overlayFlags(set, &cfg, *sv.server, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
 	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
+	if set["podman-socket"] {
+		cfg.PodmanSocket = *sv.podmanSocket
+	}
+	if set["node-posture"] {
+		cfg.NodePosture = *sv.nodePosture
+	}
+	if set["node-name"] {
+		cfg.NodeName = *sv.nodeName
+	}
+	if set["host-root"] {
+		cfg.HostRoot = *sv.hostRoot
+	}
 	if set["retain-process-args"] {
 		cfg.RetainProcessArgs = *sv.retainArgs
+	}
+	if cfg.NodePosture {
+		if err := finalizeNodePostureConfig(&cfg, set["host-root"]); err != nil {
+			fmt.Fprintf(os.Stderr, "scan: %v\n", err)
+			return 2
+		}
 	}
 	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
@@ -470,6 +504,17 @@ func cmdScan(args []string) int {
 		fmt.Fprintf(os.Stderr, "scan: %v\n", err)
 		return 2
 	}
+	if cfg.NodePosture {
+		if cfg.AgentToken == "" && *sv.stateFile != "" {
+			if stored, loadErr := loadAgentToken(*sv.stateFile); loadErr == nil && stored != "" {
+				cfg.AgentToken = stored
+			}
+		}
+		if cfg.AgentToken == "" {
+			fmt.Fprintf(os.Stderr, "scan: node-posture requires a provisioned agent token (--token, VULNFROG_AGENT_TOKEN, or existing --state-file %s); enrollment is disabled in node-posture mode\n", *sv.stateFile)
+			return 2
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -479,7 +524,7 @@ func cmdScan(args []string) int {
 		cfg.EBPFEnabled = *sv.enableEBPF
 	}
 	if cfg.EBPFEnabled {
-		sensor = ebpf.NewSensor(ebpf.SensorOptions{Enabled: true, CanaryPaths: cfg.CanaryPaths})
+		sensor = ebpf.NewSensor(ebpfSensorOptions(true, cfg))
 		if err := sensor.Start(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: ebpf sensor: %v\n", err)
 		}
@@ -501,6 +546,10 @@ func cmdScan(args []string) int {
 
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
 	if client.Token == "" {
+		if cfg.NodePosture {
+			fmt.Fprintln(os.Stderr, "submit requires a provisioned agent token in node-posture mode")
+			return 2
+		}
 		if cfg.EnrollmentToken == "" {
 			fmt.Fprintln(os.Stderr, "submit requires an agent token (--token or agent_token in config) or --enroll")
 			return 1
@@ -552,13 +601,20 @@ func cmdRun(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
+	set := setFlags(fs)
 	rv.apply(fs, &cfg)
+	if cfg.NodePosture {
+		if err := finalizeNodePostureConfig(&cfg, set["host-root"]); err != nil {
+			fmt.Fprintf(os.Stderr, "run: %v\n", err)
+			return 2
+		}
+	}
 	cfg.Tags, err = validatedTags(cfg.Tags)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run: %v\n", err)
 		return 2
 	}
-	if setFlags(fs)["enroll"] {
+	if set["enroll"] {
 		fmt.Fprintln(os.Stderr, enrollFlagWarning)
 	}
 	if *rv.enrollStdin {
@@ -576,7 +632,7 @@ func cmdRun(args []string) int {
 	defer stopReload()
 
 	explicitServer := setFlags(fs)["server"] || strings.TrimSpace(os.Getenv("VULNFROG_SERVER_URL")) != "" || (*rv.configPath != "" && strings.TrimSpace(cfg.ServerURL) != "")
-	if err := resolveAgentTokenWithServerSource(ctx, &cfg, *rv.stateFile, explicitServer); err != nil {
+	if err := resolveAgentTokenForRun(ctx, &cfg, *rv.stateFile, explicitServer); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return 0
 		}
@@ -598,6 +654,10 @@ type runFlagValues struct {
 	inventoryInterval *time.Duration
 	heartbeat         *time.Duration
 	dockerSocket      *string
+	podmanSocket      *string
+	nodePosture       *bool
+	nodeName          *string
+	hostRoot          *string
 	tlsPaths          stringList
 	tlsEndpoints      stringList
 	fimPaths          stringList
@@ -625,6 +685,10 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.inventoryInterval = fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
 	rv.heartbeat = fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
 	rv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
+	rv.podmanSocket = fs.String("podman-socket", "", "path to the Podman socket")
+	rv.nodePosture = fs.Bool("node-posture", false, "collect node-posture evidence only (disables logs, FIM, TLS probes)")
+	rv.nodeName = fs.String("node-name", "", "node name for node-posture evidence")
+	rv.hostRoot = fs.String("host-root", "", "host root filesystem for node-posture evidence")
 	rv.enableLogs = fs.Bool("enable-logs", false, "enable opt-in security log shipping")
 	rv.logsInterval = fs.Duration("logs-interval", 60*time.Second, "log shipping interval")
 	rv.logCursor = fs.String("log-cursor", "", "path to persist the log offset cursor")
@@ -662,6 +726,18 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 	if set["docker-socket"] {
 		cfg.DockerSocket = *rv.dockerSocket
+	}
+	if set["podman-socket"] {
+		cfg.PodmanSocket = *rv.podmanSocket
+	}
+	if set["node-posture"] {
+		cfg.NodePosture = *rv.nodePosture
+	}
+	if set["node-name"] {
+		cfg.NodeName = *rv.nodeName
+	}
+	if set["host-root"] {
+		cfg.HostRoot = *rv.hostRoot
 	}
 	if set["tls-paths"] {
 		cfg.TLSPaths = []string(rv.tlsPaths)
@@ -710,11 +786,68 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	if cfg.LogCursorFile == "" && *rv.stateFile != "" {
 		cfg.LogCursorFile = filepath.Join(filepath.Dir(*rv.stateFile), "logs.cursor.json")
 	}
+	if cfg.NodePosture {
+		applyNodePosture(cfg)
+	}
+}
+
+func applyNodePosture(cfg *config.AgentConfig) {
+	cfg.LogsEnabled = false
+	cfg.RetainProcessArgs = false
+	cfg.FIMPaths = nil
+	cfg.TLSEndpoints = nil
+	cfg.TLSPaths = nil
+}
+
+func finalizeNodePostureConfig(cfg *config.AgentConfig, explicitHostRoot bool) error {
+	if !cfg.NodePosture {
+		return nil
+	}
+	applyNodePosture(cfg)
+	if strings.TrimSpace(cfg.NodeName) == "" {
+		return errors.New("node-posture requires --node-name or VULNFROG_NODE_NAME")
+	}
+	root := cfg.HostRoot
+	if root == "" {
+		if explicitHostRoot {
+			return errors.New("node-posture --host-root must not be empty")
+		}
+		cfg.HostRoot = "/host"
+		root = "/host"
+	}
+	if err := validateNodePostureHostRoot(root); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateNodePostureHostRoot(root string) error {
+	if root == "" {
+		return errors.New("node-posture --host-root must not be empty")
+	}
+	if root == "/" {
+		return errors.New("node-posture --host-root must not be /")
+	}
+	if strings.ContainsRune(root, 0) {
+		return errors.New("node-posture --host-root contains NUL")
+	}
+	if !filepath.IsAbs(root) {
+		return fmt.Errorf("node-posture --host-root %q must be absolute", root)
+	}
+	if filepath.Clean(root) != root {
+		return fmt.Errorf("node-posture --host-root %q must be a clean path", root)
+	}
+	for _, segment := range strings.Split(root, "/") {
+		if segment == ".." || segment == "." {
+			return fmt.Errorf("node-posture --host-root %q must not contain traversal segments", root)
+		}
+	}
+	return nil
 }
 
 func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-chan os.Signal) int {
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS)
-	sensor := ebpf.NewSensor(ebpf.SensorOptions{Enabled: cfg.EBPFEnabled, CanaryPaths: cfg.CanaryPaths})
+	sensor := ebpf.NewSensor(ebpfSensorOptions(cfg.EBPFEnabled, cfg))
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
 	}
@@ -722,9 +855,19 @@ func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-c
 	return runDaemonWithTrigger(ctx, cfg, client, sensor, reload)
 }
 
+func ebpfSensorOptions(enabled bool, cfg config.AgentConfig) ebpf.SensorOptions {
+	opts := ebpf.SensorOptions{Enabled: enabled, CanaryPaths: cfg.CanaryPaths}
+	if cfg.NodePosture {
+		opts.ProcRoot = "/dev/null"
+		opts.CanaryPaths = nil
+	}
+	return opts
+}
+
 var (
 	hostUptimeFn            = readHostUptimeSeconds
 	collectFactsFn          = collectFacts
+	packageDBFingerprintFn  = collectors.PackageDBFingerprint
 	maxTelemetryBatchBytes  = 512 << 10
 	maxTelemetryBatchEvents = 500
 	telemetryDroppedLogs    atomic.Int64
@@ -750,8 +893,67 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 	return runDaemonWithTrigger(ctx, cfg, client, sensor, reloadCh)
 }
 
+type evidenceEpochStore struct {
+	mu    sync.RWMutex
+	epoch string
+}
+
+func (s *evidenceEpochStore) set(epoch string) {
+	if !models.ValidEvidenceEpoch(epoch) {
+		return
+	}
+	s.mu.Lock()
+	s.epoch = epoch
+	s.mu.Unlock()
+}
+
+func (s *evidenceEpochStore) get() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch
+}
+
+type evidenceEpochContextKey struct{}
+
+func withEvidenceEpoch(ctx context.Context, epoch string) context.Context {
+	return context.WithValue(ctx, evidenceEpochContextKey{}, epoch)
+}
+
+func evidenceEpochFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	epoch, _ := ctx.Value(evidenceEpochContextKey{}).(string)
+	return epoch
+}
+
+func packageDBFingerprintPaths(cfg config.AgentConfig) []string {
+	if !cfg.NodePosture {
+		return nil
+	}
+	root := cfg.HostRoot
+	if root == "" {
+		root = "/host"
+	}
+	return []string{
+		filepath.Join(root, "var/lib/dpkg/status"),
+		filepath.Join(root, "lib/apk/db/installed"),
+	}
+}
+
+func snapshotPackageDBFingerprint(cfg config.AgentConfig) string {
+	if cfg.NodePosture {
+		return collectors.PackageDBFingerprintInRoot(cfg.HostRoot)
+	}
+	return packageDBFingerprintFn(packageDBFingerprintPaths(cfg))
+}
+
 func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *Client, sensor *ebpf.Sensor, reload <-chan os.Signal) int {
+	if cfg.NodePosture {
+		applyNodePosture(&cfg)
+	}
 	agentStartedAt := time.Now()
+	epochs := &evidenceEpochStore{}
 	logsState := "disabled"
 	if cfg.LogsEnabled {
 		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
@@ -766,16 +968,24 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	wg.Go(func() {
 		sendHeartbeat := func() {
 			agentUptime := int64(time.Since(agentStartedAt).Seconds())
+			var hostUptime int64
+			if !cfg.NodePosture {
+				hostUptime = hostUptimeFn()
+			}
 			req := HeartbeatRequest{
 				AgentVersion:       version.Version,
-				UptimeSeconds:      hostUptimeFn(),
+				UptimeSeconds:      hostUptime,
 				AgentUptimeSeconds: &agentUptime,
 			}
+			var resp HeartbeatResponse
 			if err := withRetry(ctx, func() error {
-				_, err := client.Heartbeat(ctx, req)
+				var err error
+				resp, err = client.Heartbeat(ctx, req)
 				return err
 			}); err != nil {
 				log.Printf("heartbeat: %v", err)
+			} else {
+				epochs.set(resp.EvidenceEpoch)
 			}
 		}
 		sendHeartbeat()
@@ -786,15 +996,22 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	wg.Go(func() {
 		var lastFullScan time.Time
 		var lastUploadAt time.Time
-		var lastPkgFingerprint, lastFastHash string
+		var lastPkgFingerprint, lastFastHash, lastUploadedEpoch string
 		scan := func(forceFull bool) {
 			now := time.Now()
-			currHash := collectors.PackageDBFingerprint(nil)
+			// Fence the epoch before collection: a fresh epoch forces an immediate full upload and is never suppressed by fast dedup.
+			capturedEpoch := epochs.get()
+			epochChanged := capturedEpoch != "" && capturedEpoch != lastUploadedEpoch
+			currHash := snapshotPackageDBFingerprint(cfg)
 			mode := models.SnapshotModeFast
-			if forceFull || shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
+			if forceFull || epochChanged || shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
 				mode = models.SnapshotModeFull
 			}
-			facts := collectFactsFn(ctx, cfg, mode, sensor)
+			facts := collectFactsFn(withEvidenceEpoch(ctx, capturedEpoch), cfg, mode, sensor)
+			facts.EvidenceEpoch = capturedEpoch
+			if cfg.NodePosture {
+				facts.CollectionMode = models.CollectionModeNodePosture
+			}
 			currFastHash := ""
 			if mode == models.SnapshotModeFast {
 				currFastHash = fastSnapshotFingerprint(facts, cfg.Tags)
@@ -818,6 +1035,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 				}
 				lastUploadAt = now
 				lastPkgFingerprint = currHash
+				lastUploadedEpoch = capturedEpoch
 			}
 		}
 		scan(false)
@@ -852,13 +1070,13 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	if cfg.EBPFEnabled && sensorStatus.Active {
 		wg.Go(func() {
 			runTicks(ctx, cfg.RuntimeInterval, func() {
-				if err := shipRuntimeEvents(ctx, sensor, client); err != nil {
+				if err := shipRuntimeEvents(ctx, sensor, client, cfg.NodePosture); err != nil {
 					log.Printf("runtime events: %v", err)
 				}
 			})
 			flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			if err := shipRuntimeEvents(flushCtx, sensor, client); err != nil {
+			if err := shipRuntimeEvents(flushCtx, sensor, client, cfg.NodePosture); err != nil {
 				log.Printf("runtime flush: %v", err)
 			}
 		})
@@ -919,6 +1137,17 @@ func resolveAgentToken(ctx context.Context, cfg *config.AgentConfig, stateFile s
 }
 
 func resolveAgentTokenWithServerSource(ctx context.Context, cfg *config.AgentConfig, stateFile string, explicitServer bool) error {
+	return resolveAgentTokenInternal(ctx, cfg, stateFile, explicitServer, true)
+}
+
+func resolveAgentTokenForRun(ctx context.Context, cfg *config.AgentConfig, stateFile string, explicitServer bool) error {
+	if cfg.NodePosture {
+		return resolveAgentTokenInternal(ctx, cfg, stateFile, explicitServer, false)
+	}
+	return resolveAgentTokenInternal(ctx, cfg, stateFile, explicitServer, true)
+}
+
+func resolveAgentTokenInternal(ctx context.Context, cfg *config.AgentConfig, stateFile string, explicitServer, allowPendingPairing bool) error {
 	if cfg.AgentToken != "" {
 		return nil
 	}
@@ -932,7 +1161,7 @@ func resolveAgentTokenWithServerSource(ctx context.Context, cfg *config.AgentCon
 			return nil
 		}
 	}
-	if stateFile != "" {
+	if allowPendingPairing && stateFile != "" {
 		pendingPath := pendingPairingPath(stateFile)
 		pending, err := loadPendingPairing(pendingPath)
 		if err != nil {
@@ -940,6 +1169,9 @@ func resolveAgentTokenWithServerSource(ctx context.Context, cfg *config.AgentCon
 		} else if pending != nil {
 			return completePendingPairing(ctx, cfg, stateFile, pendingPath, pending, explicitServer)
 		}
+	}
+	if cfg.NodePosture {
+		return fmt.Errorf("node-posture requires a provisioned agent token: pass --token, set agent_token in config, or provide an existing state file at %s; enrollment is disabled in node-posture mode", stateFile)
 	}
 	if cfg.EnrollmentToken == "" {
 		return fmt.Errorf("no agent token: pass --token, set agent_token in config, provide an existing state file at %s, or pass --enroll", stateFile)
@@ -1056,6 +1288,7 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	}
 	facts.CollectorReports = maps.Clone(facts.CollectorReports)
 	for name, r := range facts.CollectorReports {
+		r.StartedAt = time.Time{}
 		r.CollectedAt = time.Time{}
 		facts.CollectorReports[name] = r
 	}
@@ -1075,13 +1308,17 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
-	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", SnapshotRequest{
+	req := SnapshotRequest{
 		CollectedAt:   time.Now().UTC(),
 		Facts:         facts,
 		Tags:          cfg.Tags,
 		SnapshotMode:  facts.SnapshotMode,
 		InventoryHash: facts.InventoryHash,
-	}, snapshotSubmitTimeout)
+	}
+	if err := boundSnapshotRequest(&req); err != nil {
+		return SnapshotResponse{}, err
+	}
+	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
 }
 
 func withRetry(ctx context.Context, fn func() error) error {
@@ -1104,6 +1341,10 @@ func withRetry(ctx context.Context, fn func() error) error {
 }
 
 func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+	if cfg.NodePosture {
+		applyNodePosture(&cfg)
+	}
+	epoch := evidenceEpochFromContext(ctx)
 	opts := collectors.Options{
 		DockerSocket:      cfg.DockerSocket,
 		TLSPaths:          cfg.TLSPaths,
@@ -1111,12 +1352,24 @@ func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sens
 		FIMPaths:          cfg.FIMPaths,
 		RetainProcessArgs: cfg.RetainProcessArgs,
 		Mode:              mode,
+		PodmanSocket:      cfg.PodmanSocket,
+		NodePosture:       cfg.NodePosture,
+		NodeName:          cfg.NodeName,
+		HostRoot:          cfg.HostRoot,
+		EvidenceEpoch:     epoch,
 	}
 	if sensor != nil {
 		status := sensor.Status()
 		opts.RuntimeSensor = &status
 	}
-	return collectors.CollectAll(ctx, opts)
+	facts := collectors.CollectAll(ctx, opts)
+	if epoch != "" {
+		facts.EvidenceEpoch = epoch
+	}
+	if cfg.NodePosture {
+		facts.CollectionMode = models.CollectionModeNodePosture
+	}
+	return facts
 }
 
 func shipLogEvents(ctx context.Context, client *Client, events []models.SecurityLogEvent) error {
@@ -1138,8 +1391,18 @@ func shipLogEvents(ctx context.Context, client *Client, events []models.Security
 	return err
 }
 
-func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client) error {
-	batches := partitionTelemetryBatches(ctx, sensor.DrainEvents(), func(e *models.RuntimeEvent) bool {
+func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client, nodePosture ...bool) error {
+	stripArgs := len(nodePosture) > 0 && nodePosture[0]
+	events := sensor.DrainEvents()
+	if stripArgs {
+		for i := range events {
+			events[i].Args = ""
+		}
+	}
+	batches := partitionTelemetryBatches(ctx, events, func(e *models.RuntimeEvent) bool {
+		if stripArgs {
+			e.Args = ""
+		}
 		return shortenTelemetry(&e.Args, &e.Exe, &e.FilePath)
 	}, sensor.RecordDeliveryDropped)
 	remaining, err := shipTelemetry(ctx, batches, func(batch []encodedEvent[models.RuntimeEvent]) error {

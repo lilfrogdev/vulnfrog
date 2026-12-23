@@ -573,3 +573,61 @@ func TestLoadAgentConfigRetainProcessArgsEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadAgentConfigNodePostureYAMLAndEnv(t *testing.T) {
+	t.Setenv("VULNFROG_NODE_ROOT", "/srv/node")
+	cases := map[string]string{
+		"wrapped": `
+agent:
+  podman_socket: "/run/podman/podman.sock"
+  node_posture: true
+  node_name: "edge-01"
+  host_root: "${VULNFROG_NODE_ROOT}"
+`,
+		"direct": `
+podman_socket: "/run/podman/podman.sock"
+node_posture: true
+node_name: "edge-01"
+host_root: "${VULNFROG_NODE_ROOT}"
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.PodmanSocket != "/run/podman/podman.sock" {
+				t.Errorf("PodmanSocket = %q", cfg.PodmanSocket)
+			}
+			if !cfg.NodePosture {
+				t.Error("NodePosture = false, want true")
+			}
+			if cfg.NodeName != "edge-01" {
+				t.Errorf("NodeName = %q", cfg.NodeName)
+			}
+			if cfg.HostRoot != "/srv/node" {
+				t.Errorf("HostRoot = %q, want env-expanded /srv/node", cfg.HostRoot)
+			}
+		})
+	}
+
+	t.Run("env overrides yaml", func(t *testing.T) {
+		t.Setenv("VULNFROG_PODMAN_SOCKET", "/env/podman.sock")
+		t.Setenv("VULNFROG_NODE_POSTURE", "true")
+		t.Setenv("VULNFROG_NODE_NAME", "env-node")
+		t.Setenv("VULNFROG_HOST_ROOT", "/env/root")
+		cfg, err := LoadAgentConfig(writeAgentYAML(t, `
+podman_socket: "/yaml/podman.sock"
+node_posture: false
+node_name: "yaml-node"
+host_root: "/yaml/root"
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PodmanSocket != "/env/podman.sock" || !cfg.NodePosture || cfg.NodeName != "env-node" || cfg.HostRoot != "/env/root" {
+			t.Fatalf("env override cfg = %+v", cfg)
+		}
+	})
+}

@@ -11,6 +11,9 @@ import (
 )
 
 func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
+	if len(args) > 0 && args[0] == "cbom" {
+		return a.cmdCryptoCBOM(args[1:], g)
+	}
 	p := a.newParser("crypto", &g)
 	host := p.fs.String("host", "", "filter by host ID or hostname")
 	var tagFilters cliTagFlags
@@ -90,6 +93,39 @@ func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
 		})
 	}
 	writeTable(a.stdout, []string{"HOST", "TARGET", "TLS", "KEX", "PQC", "KEY", "SIGNATURE", "ISSUES"}, rows)
+	return 0
+}
+
+func (a *cliApp) cmdCryptoCBOM(args []string, g globalFlags) int {
+	p := a.newParser("crypto cbom", &g)
+	host := p.fs.String("host", "", "filter by host ID or hostname")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
+	output := p.fs.String("output", "", "write CBOM JSON to file")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("usage: vulnfrog crypto cbom [--host h] [--tag k=v] [--output path]")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	data, err := c.CryptoCBOM(context.Background(), *host, tagFilters...)
+	if err != nil {
+		return a.errf("crypto cbom: %v", err)
+	}
+	if strings.TrimSpace(*output) == "" {
+		if _, err := a.stdout.Write(data); err != nil {
+			return a.errf("write cbom: %v", err)
+		}
+		return 0
+	}
+	if err := writeFileAtomic(strings.TrimSpace(*output), data, 0o644); err != nil {
+		return a.errf("write %s: %v", *output, err)
+	}
 	return 0
 }
 

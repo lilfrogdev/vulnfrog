@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -332,7 +333,10 @@ func TestTriageAuthGatedSSHMitigation(t *testing.T) {
 		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
 		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
-		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
+		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no", EffectiveObserved: true},
+		CollectorReports: map[string]models.CollectorReport{
+			"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+		},
 	}
 
 	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
@@ -731,6 +735,375 @@ func TestComparePackageVersion(t *testing.T) {
 		if normalizeSign(got) != tc.want {
 			t.Fatalf("comparePackageVersion(%q, %q) = %d, want %d", tc.installed, tc.target, got, tc.want)
 		}
+	}
+}
+
+func TestTriageOfflineBundleAccessor(t *testing.T) {
+	var nilEngine *TriageEngine
+	if nilEngine.OfflineBundle() != nil {
+		t.Fatal("nil engine bundle must be nil")
+	}
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true})
+	if engine.OfflineBundle() != nil {
+		t.Fatal("engine without bundle returned non-nil")
+	}
+	bundle := &OfflineBundle{}
+	engine.SetOfflineBundle(bundle)
+	if engine.OfflineBundle() != bundle {
+		t.Fatal("OfflineBundle did not return loaded bundle")
+	}
+}
+
+func TestTriageAttachesReachabilityWithoutChangingVerdict(t *testing.T) {
+	baseFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true},
+			},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg", Arch: "amd64"}},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+			LoadedLibraries: []models.LoadedLibrary{{
+				PID: 100, ProcessStart: 1, PackageName: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Architecture: "amd64", Provenance: "dpkg_owner",
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+				"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
+			},
+		}
+	}
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: DefaultDemoAdvisories()})
+
+	resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("verified", baseFacts()),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate verified error: %v", err)
+	}
+	verified := resp.Hosts[0]
+	if verified.Verdict != models.VerdictExploitableNow {
+		t.Fatalf("verified verdict = %s, want exploitable_now", verified.Verdict)
+	}
+	if verified.Reachability == nil || verified.Reachability.State != models.Reachable ||
+		verified.Reachability.HighestStage != models.ReachabilityStageExposed {
+		t.Fatalf("verified reachability = %+v, want reachable/exposed", verified.Reachability)
+	}
+
+	unknownFacts := baseFacts()
+	delete(unknownFacts.CollectorReports, "loaded_libraries")
+	unknownFacts.LoadedLibraries = nil
+	resp, err = engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("unknown", unknownFacts),
+		{Host: models.Host{ID: "h_nosnap", Hostname: "nosnap"}},
+	})
+	if err != nil {
+		t.Fatalf("Evaluate unknown error: %v", err)
+	}
+	results := map[string]models.TriageHostResult{}
+	for _, result := range resp.Hosts {
+		results[result.Hostname] = result
+	}
+	unknown := results["unknown"]
+	if unknown.Verdict != models.VerdictExploitableNow {
+		t.Fatalf("unknown reachability downgraded verdict to %s", unknown.Verdict)
+	}
+	if unknown.Reachability == nil || unknown.Reachability.State != models.Unknown ||
+		unknown.Reachability.Coverage != models.ReachabilityCoverageUnavailable {
+		t.Fatalf("unknown reachability = %+v", unknown.Reachability)
+	}
+	noSnap := results["nosnap"]
+	if noSnap.Verdict != models.VerdictNotAffected || noSnap.Reachability == nil || noSnap.Reachability.State != models.Unknown {
+		t.Fatalf("no-snapshot result = %+v reachability = %+v", noSnap, noSnap.Reachability)
+	}
+	if !containsString(noSnap.Reachability.Reasons, "missing_snapshot") {
+		t.Fatalf("no-snapshot reasons = %v", noSnap.Reachability.Reasons)
+	}
+}
+
+func TestTriageMixedHostAndContainerInventoryReachability(t *testing.T) {
+	now := time.Now().UTC()
+	advisoryEngine := func() *TriageEngine {
+		advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+		return NewTriageEngine(TriageOptions{
+			OfflineOnly:  true,
+			DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+		})
+	}
+	baseFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "mixed"},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true},
+			},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg", Arch: "amd64"}},
+			ContainerPackages: []models.ContainerPackageInfo{{
+				ContainerID: "c1", ContainerName: "web", Image: "ubuntu:24.04",
+				Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg",
+			}},
+			LoadedLibraries: []models.LoadedLibrary{{
+				PID: 100, ProcessStart: 1, PackageName: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Architecture: "amd64", Provenance: "dpkg_owner",
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+				"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			},
+		}
+	}
+
+	// Host package is reachable; the container asset is unknown. Reachable must win.
+	hostAndContainer := baseFacts()
+	resp, err := advisoryEngine().Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("mixed-host", hostAndContainer),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	got := resp.Hosts[0]
+	if got.Reachability == nil || got.Reachability.State != models.Reachable || got.Reachability.HighestStage != models.ReachabilityStageExposed {
+		t.Fatalf("mixed reachability = %+v, want reachable/exposed", got.Reachability)
+	}
+
+	// Container-only inventory cannot be proven non-observable from host /proc evidence.
+	containerOnly := baseFacts()
+	containerOnly.Packages = nil
+	containerOnly.LoadedLibraries = nil
+	containerOnly.CollectorReports["loaded_libraries"] = models.CollectorReport{
+		Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now,
+	}
+	resp, err = advisoryEngine().Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("mixed-container", containerOnly),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	got = resp.Hosts[0]
+	if got.Reachability == nil || got.Reachability.State != models.Unknown {
+		t.Fatalf("container reachability = %+v, want unknown", got.Reachability)
+	}
+	if !hasReason(*got.Reachability, "container_workload_scope_unsupported") {
+		t.Fatalf("container reasons = %v, want container_workload_scope_unsupported", got.Reachability.Reasons)
+	}
+	if !hasAssetKind(got.MatchedAssets, "container_package") {
+		t.Fatalf("container asset missing: %+v", got.MatchedAssets)
+	}
+
+	// Absent host scope plus container workload is unknown, never not_observed.
+	if hasReason(*got.Reachability, "not_observed_in_complete_runtime_scope") {
+		t.Fatalf("container scope produced not_observed: %v", got.Reachability.Reasons)
+	}
+}
+
+func TestTriageSSHMitigationRequiresResolvedConfig(t *testing.T) {
+	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory.AuthGated = true
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+	})
+	baseFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "ssh-scope"},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "fw", Active: false},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no", EffectiveObserved: true},
+			CollectorReports: map[string]models.CollectorReport{
+				"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*models.SSHConfig)
+	}{
+		{"match_blocks", func(ssh *models.SSHConfig) { ssh.HasMatchBlocks = true }},
+		{"unreadable_includes", func(ssh *models.SSHConfig) { ssh.UnreadableIncludes = []string{"/etc/ssh/sshd_config.d/extra.conf"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := baseFacts()
+			tc.mutate(&facts.SSH)
+			resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+				hostInput(tc.name, facts),
+			})
+			if err != nil {
+				t.Fatalf("Evaluate error: %v", err)
+			}
+			result := resp.Hosts[0]
+			if result.Verdict == models.VerdictPresentMitigated {
+				t.Fatalf("incomplete SSH config produced mitigation verdict: %+v", result)
+			}
+			if strings.Contains(strings.ToLower(strings.Join(result.Reasons, " ")), "hardened") {
+				t.Fatalf("incomplete SSH config claimed hardening: %v", result.Reasons)
+			}
+		})
+	}
+}
+
+func TestTriageSSHMitigationRequiresAuthoritativeSSHCollector(t *testing.T) {
+	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory.AuthGated = true
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+	})
+	baseFacts := func() models.SnapshotFacts {
+		return models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "ssh-auth"},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "fw", Active: false},
+			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no", EffectiveObserved: true},
+			CollectorReports: map[string]models.CollectorReport{
+				"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			},
+		}
+	}
+	resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("authoritative", baseFacts()),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate authoritative error: %v", err)
+	}
+	if resp.Hosts[0].Verdict != models.VerdictPresentMitigated {
+		t.Fatalf("authoritative hardened SSH verdict = %s, want present_mitigated", resp.Hosts[0].Verdict)
+	}
+	for _, status := range []string{models.CollectorStatusSkipped, models.CollectorStatusPartial, models.CollectorStatusUnsupported} {
+		facts := baseFacts()
+		facts.CollectorReports["ssh"] = models.CollectorReport{Status: status, Authoritative: status != models.CollectorStatusPartial, CoverageVersion: 1}
+		resp, err = engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+			hostInput("nonauth-"+status, facts),
+		})
+		if err != nil {
+			t.Fatalf("Evaluate %s error: %v", status, err)
+		}
+		if resp.Hosts[0].Verdict == models.VerdictPresentMitigated {
+			t.Fatalf("SSH collector %s produced present_mitigated verdict", status)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*models.SnapshotFacts)
+	}{
+		{"truncated_report", func(f *models.SnapshotFacts) {
+			f.CollectorReports["ssh"] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, Truncated: true}
+		}},
+		{"missing_report", func(f *models.SnapshotFacts) { delete(f.CollectorReports, "ssh") }},
+		{"missing_provenance", func(f *models.SnapshotFacts) {
+			f.SSH.EffectiveObserved = false
+			f.SSH.ExplicitDirectives = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := baseFacts()
+			tc.mutate(&facts)
+			resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+				hostInput(tc.name, facts),
+			})
+			if err != nil {
+				t.Fatalf("Evaluate error: %v", err)
+			}
+			if resp.Hosts[0].Verdict == models.VerdictPresentMitigated {
+				t.Fatalf("%s produced present_mitigated verdict", tc.name)
+			}
+		})
+	}
+}
+
+func TestTriageNodePostureDoesNotInferStoppedPackage(t *testing.T) {
+	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	engine := NewTriageEngine(TriageOptions{
+		OfflineOnly:  true,
+		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+	})
+	facts := models.SnapshotFacts{
+		Host:           models.HostMetadata{Hostname: "node-posture"},
+		CollectionMode: models.CollectionModeNodePosture,
+		Packages:       []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages":  {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			"ports":     {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"firewall":  {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"ssh":       {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"docker":    {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"processes": {Status: models.CollectorStatusUnsupported, Authoritative: false},
+			"services":  {Status: models.CollectorStatusUnsupported, Authoritative: false},
+		},
+	}
+	resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
+		hostInput("node-posture", facts),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	result := resp.Hosts[0]
+	if result.Verdict == models.VerdictPresentMitigated {
+		t.Fatalf("node-posture verdict = %s, must not claim package is not running", result.Verdict)
+	}
+	if result.Verdict != models.VerdictInternalOnly {
+		t.Fatalf("node-posture verdict = %s, want internal_only", result.Verdict)
+	}
+	if containsFold(result.Reasons, "no owning process") {
+		t.Fatalf("node-posture reasons inferred stopped asset: %v", result.Reasons)
+	}
+}
+
+func TestTriageMultiarchPreservesArchitectureAndDeduplicatesHashes(t *testing.T) {
+	now := time.Now().UTC()
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true})
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "multiarch"},
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.13", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			{Name: "openssl", Version: "3.0.13", Arch: "arm64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		},
+		LoadedLibraries: []models.LoadedLibrary{
+			{PID: 100, ProcessStart: 1, Device: "8:1", Inode: 1, PackageName: "openssl", Version: "3.0.13", Architecture: "amd64", Provenance: "dpkg_owner"},
+			{PID: 200, ProcessStart: 1, Device: "8:2", Inode: 2, PackageName: "openssl", Version: "3.0.13", Architecture: "arm64", Provenance: "dpkg_owner"},
+		},
+		CollectorReports: map[string]models.CollectorReport{
+			"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+		},
+	}
+	resp, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "openssl", VersionLT: "3.0.14"}, []TriageHostInput{
+		hostInput("multiarch", facts),
+	})
+	if err != nil {
+		t.Fatalf("Evaluate error: %v", err)
+	}
+	got := resp.Hosts[0]
+	if got.Reachability == nil || got.Reachability.State != models.Reachable {
+		t.Fatalf("multiarch reachability = %+v, want reachable", got.Reachability)
+	}
+	if len(got.Reachability.EvidenceHashes) != 2 {
+		t.Fatalf("multiarch hashes = %v, want 2 deduplicated hashes", got.Reachability.EvidenceHashes)
+	}
+	if got.Reachability.EvidenceHashes[0] >= got.Reachability.EvidenceHashes[1] {
+		t.Fatalf("multiarch hashes not sorted: %v", got.Reachability.EvidenceHashes)
+	}
+}
+
+func TestAggregateReachabilityDecisionsDeduplicatesHashes(t *testing.T) {
+	decision := models.ReachabilityDecision{
+		State:          models.Reachable,
+		HighestStage:   models.ReachabilityStageExposed,
+		Coverage:       models.ReachabilityCoverageComplete,
+		Reasons:        []string{"verified_loaded_library"},
+		EvidenceHashes: []string{"sha256:b", "sha256:a"},
+	}
+	got := aggregateReachabilityDecisions([]models.ReachabilityDecision{decision, decision})
+	if len(got.EvidenceHashes) != 2 || got.EvidenceHashes[0] != "sha256:a" || got.EvidenceHashes[1] != "sha256:b" {
+		t.Fatalf("hashes = %v, want sorted unique [sha256:a sha256:b]", got.EvidenceHashes)
+	}
+	if len(got.Reasons) != 1 {
+		t.Fatalf("reasons = %v, want deduplicated", got.Reasons)
 	}
 }
 

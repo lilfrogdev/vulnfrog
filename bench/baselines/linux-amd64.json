@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "kind": "benchmark-result",
+  "recorded_at": "2026-01-01T00:00:00Z",
+  "status": "target",
+  "environment": {
+    "git_commit": "unmeasured",
+    "git_dirty": false,
+    "go_version": "go1.26.12",
+    "gofips140": "v1.0.0",
+    "godebug": "fips140=only",
+    "goos": "linux",
+    "goarch": "amd64",
+    "cpu_model": "unmeasured-dedicated-runner",
+    "cpu_count": 1,
+    "memory_bytes": 0,
+    "kernel": "unmeasured"
+  },
+  "workload": {
+    "name": "initial-target-budget",
+    "seed": 1002,
+    "fixture_profile": "hosts-100",
+    "dimensions": {
+      "hosts": 100,
+      "scan_components": 1000
+    }
+  },
+  "benchmarks": [],
+  "process": {
+    "available": false
+  },
+  "budgets": {
+    "status": "target",
+    "notes": "Initial target budgets only. These are not measured results; replace with a dedicated Linux amd64 runner measurement before using compare.py as a gate.",
+    "targets": {
+      "analyze_p95_ms": 250,
+      "attack_paths_100_p95_ms": 100,
+      "server_rss_mb": 256,
+      "server_cpu_percent_idle": 5
+    }
+  }
+}

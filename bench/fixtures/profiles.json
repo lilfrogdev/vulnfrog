@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic synthetic fixture profiles. Seeds are fixed; no real hosts, credentials, or keys are emitted.",
+  "profiles": [
+    {
+      "name": "hosts-10",
+      "seed": 1001,
+      "hosts": 10,
+      "scan_components": 100,
+      "packages_per_host": 24,
+      "certs_per_host": 2,
+      "sbom_components_per_host": 10
+    },
+    {
+      "name": "hosts-100",
+      "seed": 1002,
+      "hosts": 100,
+      "scan_components": 1000,
+      "packages_per_host": 32,
+      "certs_per_host": 3,
+      "sbom_components_per_host": 10
+    },
+    {
+      "name": "hosts-1000",
+      "seed": 1003,
+      "hosts": 1000,
+      "scan_components": 10000,
+      "packages_per_host": 48,
+      "certs_per_host": 4,
+      "sbom_components_per_host": 10
+    }
+  ]
+}
