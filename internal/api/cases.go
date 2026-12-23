@@ -323,7 +323,6 @@ func (s *Server) handleAcknowledgeCase(w http.ResponseWriter, r *http.Request, p
 	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
 		caseID:              strings.TrimSpace(r.PathValue("id")),
 		expectedCaseVersion: req.ExpectedCaseVersion,
-		now:                 time.Now().UTC(),
 		alertAction:         alerts.CaseAlertActionAcknowledge,
 		auditAction:         "case.acknowledge",
 		auditMessage:        "acknowledged case",
@@ -359,7 +358,6 @@ func (s *Server) handleResolveCase(w http.ResponseWriter, r *http.Request, p *au
 	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
 		caseID:              strings.TrimSpace(r.PathValue("id")),
 		expectedCaseVersion: req.ExpectedCaseVersion,
-		now:                 time.Now().UTC(),
 		reason:              reason,
 		resolutionKind:      resolutionKind,
 		alertAction:         alerts.CaseAlertActionResolve,
@@ -445,18 +443,9 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	c := caseProj.Case
-	params := store.CaseLifecycleTransitionParams{
-		WorkspaceID:         p.WorkspaceID,
-		CaseID:              c.ID,
-		ExpectedCaseVersion: plan.expectedCaseVersion,
-		Actor:               principalActor(p),
-		Reason:              plan.reason,
-		ResolutionKind:      plan.resolutionKind,
-		AcceptedUntilMs:     plan.acceptedUntilMs,
-		NowMs:               plan.now.UnixMilli(),
-	}
+	var hostVal models.Host
 	if plan.alertAction != "" {
-		hostVal := models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
+		hostVal = models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
 		host, herr := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
 		if herr != nil && !errors.Is(herr, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "unable to load host")
@@ -465,14 +454,30 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		if herr == nil && host != nil {
 			hostVal = *host
 		}
+	}
+	now := plan.now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	params := store.CaseLifecycleTransitionParams{
+		WorkspaceID:         p.WorkspaceID,
+		CaseID:              c.ID,
+		ExpectedCaseVersion: plan.expectedCaseVersion,
+		Actor:               principalActor(p),
+		Reason:              plan.reason,
+		ResolutionKind:      plan.resolutionKind,
+		AcceptedUntilMs:     plan.acceptedUntilMs,
+		NowMs:               now.UnixMilli(),
+	}
+	if plan.alertAction != "" {
 		configured := s.configuredBaseURL()
 		if plan.alertAction == alerts.CaseAlertActionAcknowledge {
-			params.OutboxItems = alerts.BuildCaseAcknowledgeOutboxItems(p.WorkspaceID, hostVal, c, configured, plan.now)
+			params.OutboxItems = alerts.BuildCaseAcknowledgeOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
 		} else {
-			params.OutboxItems = alerts.BuildCaseResolveOutboxItems(p.WorkspaceID, hostVal, c, configured, plan.now)
+			params.OutboxItems = alerts.BuildCaseResolveOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
 		}
 		params.BuildChannelOutboxItem = func(liveCase models.Case, channelID string) *models.DeliveryOutboxItem {
-			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, plan.alertAction, configured, plan.now)
+			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, plan.alertAction, configured, now)
 		}
 	}
 	updated, err := plan.transition(ctx, params)
@@ -484,7 +489,7 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		s.metrics.IncCaseTransition(string(updated.State))
 	}
 	if plan.revokeOAuthTokens {
-		_ = s.store.RevokeCaseOAuthTokens(ctx, p.WorkspaceID, c.ID, plan.now)
+		_ = s.store.RevokeCaseOAuthTokens(ctx, p.WorkspaceID, c.ID, now)
 	}
 	s.recordAudit(ctx, p.WorkspaceID, p, plan.auditAction, "case", c.ID, "success", plan.auditMessage)
 	if plan.wakeOutbox {

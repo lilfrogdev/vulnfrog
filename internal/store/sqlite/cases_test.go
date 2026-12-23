@@ -3314,14 +3314,15 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 		"chan_resolve":   {DedupKey: "d4", Triggered: true, DesiredAction: "resolve"},
 		"chan_idle":      {DedupKey: "d5"},
 	})
+	ackNowMs := time.Now().UTC().UnixMilli() + 1
 	acked, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
-		WorkspaceID: ws, CaseID: "case_ack", ExpectedCaseVersion: 1, Actor: "alice", NowMs: nowMs + 1,
+		WorkspaceID: ws, CaseID: "case_ack", ExpectedCaseVersion: 1, Actor: "alice", NowMs: ackNowMs,
 	})
 	if err != nil {
 		t.Fatalf("ack case: %v", err)
 	}
 	for _, channelID := range []string{"chan_triggered", "chan_desired"} {
-		if st := acked.DeliveryState[channelID]; st.DesiredAction != "acknowledge" || st.LastActionAtMs != nowMs+1 {
+		if st := acked.DeliveryState[channelID]; st.DesiredAction != "acknowledge" || st.LastActionAtMs != ackNowMs {
 			t.Fatalf("%s after ack = %+v", channelID, st)
 		}
 	}
@@ -3355,15 +3356,16 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 	if st := stillOpen.DeliveryState["chan_triggered"]; st.DesiredAction != "" || st.LastActionAtMs != 0 {
 		t.Fatalf("delivery state mutated after failed resolve: %+v", st)
 	}
+	resNowMs := time.Now().UTC().UnixMilli() + 3
 	resolved, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
 		WorkspaceID: ws, CaseID: "case_res", ExpectedCaseVersion: 1, Actor: "alice",
-		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: nowMs + 3,
+		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: resNowMs,
 	})
 	if err != nil {
 		t.Fatalf("resolve case: %v", err)
 	}
 	for _, channelID := range []string{"chan_triggered", "chan_desired"} {
-		if st := resolved.DeliveryState[channelID]; st.DesiredAction != "resolve" || st.LastActionAtMs != nowMs+3 {
+		if st := resolved.DeliveryState[channelID]; st.DesiredAction != "resolve" || st.LastActionAtMs != resNowMs {
 			t.Fatalf("%s after resolve = %+v", channelID, st)
 		}
 	}
@@ -4949,4 +4951,106 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 			t.Fatalf("missing persisted finding err = %v", err)
 		}
 	})
+}
+
+func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+
+	seedCase := func(t *testing.T, s *SQLiteStore, id string) (models.Case, int64, int64) {
+		t.Helper()
+		hostID := "hst_" + id
+		mustHost(t, s, ws, hostID, "host-"+id)
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "host-" + id, Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("upsert host: %v", err)
+		}
+		c := makeCaseForReconcile(ws, hostID, id, "key-"+id)
+		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
+		baseMs := c.UpdatedMs
+		advancedMs := baseMs + 5000
+		// Advance cases.updated_ms without bumping version via real alert delivery completion.
+		if _, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
+			WorkspaceID: ws,
+			CaseID:      id,
+			ChannelID:   "ch_1",
+			Action:      "trigger",
+			DedupKey:    "dedup-" + id,
+			NowMs:       advancedMs,
+		}); err != nil {
+			t.Fatalf("CompleteCaseAlertDelivery: %v", err)
+		}
+		loaded, err := s.GetCase(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetCase: %v", err)
+		}
+		if loaded.Version != 1 || loaded.UpdatedMs != advancedMs || !loaded.DeliveryState["ch_1"].Triggered {
+			t.Fatalf("seeded case version=%d updated_ms=%d delivery=%+v, want 1 / %d / triggered", loaded.Version, loaded.UpdatedMs, loaded.DeliveryState["ch_1"], advancedMs)
+		}
+		return *loaded, baseMs, advancedMs
+	}
+
+	s := newTestStore(t)
+	defer s.Close()
+
+	cAck, baseAck, advAck := seedCase(t, s, "case_mono_ack")
+	acked, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cAck.ID,
+		ExpectedCaseVersion: cAck.Version,
+		Actor:               "usr_1",
+		NowMs:               baseAck + 1000,
+	})
+	if err != nil {
+		t.Fatalf("AcknowledgeCase: %v", err)
+	}
+	if acked.UpdatedMs < advAck || acked.AcknowledgedMs == nil || *acked.AcknowledgedMs < advAck || acked.DeliveryState["ch_1"].LastActionAtMs < advAck {
+		t.Fatalf("AcknowledgeCase moved timestamp backward: updated_ms=%d acknowledged_ms=%v delivery=%+v, want >= %d", acked.UpdatedMs, acked.AcknowledgedMs, acked.DeliveryState["ch_1"], advAck)
+	}
+
+	cRes, baseRes, advRes := seedCase(t, s, "case_mono_res")
+	resolved, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRes.ID,
+		ExpectedCaseVersion: cRes.Version,
+		Actor:               "usr_1",
+		ResolutionKind:      models.CaseResolutionMitigated,
+		Reason:              "mitigated",
+		NowMs:               baseRes + 1000,
+	})
+	if err != nil {
+		t.Fatalf("ResolveCaseManual: %v", err)
+	}
+	if resolved.UpdatedMs < advRes || resolved.ClosedMs == nil || *resolved.ClosedMs < advRes || resolved.DeliveryState["ch_1"].LastActionAtMs < advRes {
+		t.Fatalf("ResolveCaseManual moved timestamp backward: updated_ms=%d closed_ms=%v delivery=%+v, want >= %d", resolved.UpdatedMs, resolved.ClosedMs, resolved.DeliveryState["ch_1"], advRes)
+	}
+
+	cRisk, baseRisk, advRisk := seedCase(t, s, "case_mono_risk")
+	staleUntilMs := advRisk - 1
+	if _, err := s.AcceptCaseRisk(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRisk.ID,
+		ExpectedCaseVersion: cRisk.Version,
+		Actor:               "usr_1",
+		Reason:              "stale deadline",
+		AcceptedUntilMs:     &staleUntilMs,
+		NowMs:               baseRisk + 1000,
+	}); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("AcceptCaseRisk with accepted_until_ms <= c.UpdatedMs err = %v, want ErrInvalidTransition", err)
+	}
+	untilMs := advRisk + 60_000
+	accepted, err := s.AcceptCaseRisk(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         ws,
+		CaseID:              cRisk.ID,
+		ExpectedCaseVersion: cRisk.Version,
+		Actor:               "usr_1",
+		Reason:              "accepted",
+		AcceptedUntilMs:     &untilMs,
+		NowMs:               baseRisk + 1000,
+	})
+	if err != nil {
+		t.Fatalf("AcceptCaseRisk: %v", err)
+	}
+	if accepted.UpdatedMs < advRisk {
+		t.Fatalf("AcceptCaseRisk moved timestamp backward: updated_ms=%d, want >= %d", accepted.UpdatedMs, advRisk)
+	}
 }

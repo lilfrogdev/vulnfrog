@@ -30,7 +30,11 @@ func (s *SQLiteStore) runCaseLifecycleTransition(ctx context.Context, params sto
 			result = c
 			return nil
 		}
-		outboxItems, err := spec.apply(ctx, conn, c, nowMs)
+		txNowMs := nowMs
+		if c.UpdatedMs > txNowMs {
+			txNowMs = c.UpdatedMs
+		}
+		outboxItems, err := spec.apply(ctx, conn, c, txNowMs)
 		if err != nil {
 			return err
 		}
@@ -143,6 +147,9 @@ func (s *SQLiteStore) AcceptCaseRisk(ctx context.Context, params store.CaseLifec
 			return false, nil
 		},
 		apply: func(ctx context.Context, conn *sql.Conn, c models.Case, nowMs int64) ([]models.DeliveryOutboxItem, error) {
+			if *params.AcceptedUntilMs <= nowMs {
+				return nil, fmt.Errorf("%w: accepted_until_ms must be in the future", store.ErrInvalidTransition)
+			}
 			if _, err := conn.ExecContext(ctx,
 				`UPDATE cases SET state = ?, accepted_until_ms = ?, resolution_reason = ?, updated_ms = ?, version = version + 1
 				 WHERE workspace_id = ? AND id = ? AND version = ?`,
