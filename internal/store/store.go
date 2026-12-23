@@ -208,6 +208,12 @@ type CaseFindingCategory struct {
 	FindingCategory models.FindingCategory
 }
 
+type OpenCaseFindings struct {
+	ActiveLinkCount int
+	Findings        []models.Finding
+	MaxSeverity     models.Severity
+}
+
 type CaseFilter struct {
 	HostID   string
 	State    models.CaseState
@@ -657,7 +663,9 @@ type Store interface {
 	ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error)
 	ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error)
 	ListCaseFindingCategories(ctx context.Context, workspaceID string, caseIDs []string) (map[string][]CaseFindingCategory, error)
+	LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (OpenCaseFindings, error)
 	GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error)
+	GetActiveCasesForFindings(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error)
 	ListHostCaseMaxEpisodes(ctx context.Context, workspaceID, hostID string) (map[string]int, error)
 	ApplyHostCaseReconciliation(ctx context.Context, update CaseReconcileHostUpdate) error
 	AcknowledgeCase(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)

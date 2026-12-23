@@ -489,60 +489,6 @@ func (s *Server) snapshotBundleHealth(now time.Time) bundleHealthState {
 	}
 }
 
-func caseOpenTriggerCandidates(f *models.Finding) []string {
-	if f == nil {
-		return []string{models.WakeupEventFindingOpened}
-	}
-	out := make([]string, 0, 4)
-	switch f.Category {
-	case models.CategoryRuntime:
-		out = append(out, models.WakeupEventRuntimeDetection)
-	case models.CategoryToxicCombo:
-		out = append(out, models.WakeupEventAttackPath)
-	case models.CategoryFIM:
-		out = append(out, models.WakeupEventFIMChange)
-	}
-	if evidenceBool(f.Evidence, "kev_promoted") {
-		out = append(out, models.WakeupEventKEVPromoted)
-	}
-	if evidenceBool(f.Evidence, "epss_spike") {
-		out = append(out, models.WakeupEventEPSSSpike)
-	}
-	if f.KEV {
-		out = append(out, models.WakeupEventKEVCVE)
-	}
-	out = append(out, models.WakeupEventFindingOpened)
-	return out
-}
-
-func wakeupMatchesTrigger(w models.AgentWakeup, trigger string) bool {
-	if len(w.Events) == 0 {
-		return true
-	}
-	for _, ev := range w.Events {
-		if strings.EqualFold(strings.TrimSpace(ev), trigger) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) selectCaseOpenTrigger(ctx context.Context, workspaceID string, finding *models.Finding) string {
-	candidates := caseOpenTriggerCandidates(finding)
-	wakeups, err := s.store.ListAgentWakeups(ctx, workspaceID)
-	if err != nil {
-		return candidates[0]
-	}
-	for _, candidate := range candidates {
-		for _, w := range wakeups {
-			if w.Enabled && wakeupMatchesTrigger(w, candidate) {
-				return candidate
-			}
-		}
-	}
-	return models.WakeupEventFindingOpened
-}
-
 func (s *Server) Services() *service.Services { return s.services }
 
 func (s *Server) CasesReconciler() *cases.Reconciler { return s.cases }
@@ -1004,34 +950,17 @@ func (s *Server) deliverCaseOpenedOutboxItem(ctx context.Context, item models.De
 		fallback := models.DefaultPolicy(item.WorkspaceID)
 		policy = &fallback
 	}
-	links, err := s.store.ListCaseFindings(ctx, item.WorkspaceID, c.ID, true)
+	openRes, err := s.store.LoadOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
 	if err != nil {
 		return err
 	}
-	openFindings := make([]models.Finding, 0, len(links))
-	for _, link := range links {
-		finding, ferr := s.store.GetFinding(ctx, item.WorkspaceID, link.FindingID)
-		if errors.Is(ferr, store.ErrNotFound) {
-			continue
-		}
-		if ferr != nil {
-			return ferr
-		}
-		if finding == nil || finding.Status != models.FindingStatusOpen {
-			continue
-		}
-		openFindings = append(openFindings, *finding)
-	}
-	if len(openFindings) == 0 {
+	if len(openRes.Findings) == 0 {
 		return nil
 	}
-	openSeverity := models.SeverityInfo
-	maxRank := 0
-	for _, f := range openFindings {
-		if rank := models.SeverityRank(f.Severity); rank > maxRank {
-			maxRank = rank
-			openSeverity = f.Severity
-		}
+	openFindings := openRes.Findings
+	openSeverity := openRes.MaxSeverity
+	if openSeverity == "" {
+		openSeverity = models.SeverityInfo
 	}
 	caseForNotify := *c
 	caseForNotify.Severity = openSeverity
@@ -1376,26 +1305,34 @@ func crossOriginBlocked(r *http.Request, p *auth.Principal) bool {
 	return p != nil && p.Kind == auth.PrincipalUser && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 }
 
+func (s *Server) authenticateRESTPrincipal(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
+	p, err := s.userPrincipal(r)
+	if err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "forbidden")
+		} else {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		}
+		return nil, false
+	}
+	if p.IsCaseToken() {
+		writeError(w, http.StatusForbidden, "forbidden: case-scoped token cannot access REST API")
+		return nil, false
+	}
+	if crossOriginBlocked(r, p) {
+		if err := s.checkCrossOrigin(r); err != nil {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return nil, false
+		}
+	}
+	return p, true
+}
+
 func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.userPrincipal(r)
-		if err != nil {
-			if errors.Is(err, auth.ErrForbidden) {
-				writeError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+		p, ok := s.authenticateRESTPrincipal(w, r)
+		if !ok {
 			return
-		}
-		if p.IsCaseToken() {
-			writeError(w, http.StatusForbidden, "forbidden: case-scoped token cannot access REST API")
-			return
-		}
-		if crossOriginBlocked(r, p) {
-			if err := s.checkCrossOrigin(r); err != nil {
-				writeError(w, http.StatusForbidden, "forbidden")
-				return
-			}
 		}
 		if perm != "" && !p.HasPermission(perm) {
 			writeError(w, http.StatusForbidden, "forbidden: missing permission "+perm)
@@ -1407,24 +1344,9 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 
 func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.userPrincipal(r)
-		if err != nil {
-			if errors.Is(err, auth.ErrForbidden) {
-				writeError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+		p, ok := s.authenticateRESTPrincipal(w, r)
+		if !ok {
 			return
-		}
-		if p.IsCaseToken() {
-			writeError(w, http.StatusForbidden, "forbidden: case-scoped token cannot access REST API")
-			return
-		}
-		if crossOriginBlocked(r, p) {
-			if err := s.checkCrossOrigin(r); err != nil {
-				writeError(w, http.StatusForbidden, "forbidden")
-				return
-			}
 		}
 		allowed := false
 		for _, perm := range perms {

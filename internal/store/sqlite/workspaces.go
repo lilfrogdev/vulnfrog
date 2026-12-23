@@ -414,8 +414,23 @@ type caseDetachConn interface {
 const deleteDetachedCaseWakeupRangeSQL = `DELETE FROM delivery_outbox
  WHERE workspace_id = ? AND kind = ? AND dedupe_key >= ? AND dedupe_key < ? AND status IN ('pending','retry','leased')`
 
-const deleteDetachedCaseOutboxExactSQL = `DELETE FROM delivery_outbox
- WHERE workspace_id = ? AND kind = ? AND dedupe_key = ? AND status IN ('pending','retry','leased')`
+func deleteDetachedCaseOutboxExactKeys(ctx context.Context, conn caseDetachConn, workspaceID, kind string, keys []string) error {
+	for _, chunk := range chunkStrings(keys, batchLoadChunkSize) {
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, workspaceID, kind)
+		for i, key := range chunk {
+			placeholders[i] = "?"
+			args = append(args, key)
+		}
+		query := `DELETE FROM delivery_outbox
+ WHERE workspace_id = ? AND kind = ? AND status IN ('pending','retry','leased') AND dedupe_key IN (` + strings.Join(placeholders, ",") + `)`
+		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, hostID string, now time.Time) error {
 	now = now.UTC()
@@ -464,19 +479,21 @@ func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, 
 		detachedAt, workspaceID, workspaceID, hostID); err != nil {
 		return err
 	}
+	wakeupExactKeys := make([]string, 0, len(sourceCases))
+	openedExactKeys := make([]string, 0, len(sourceCases))
 	for _, sc := range sourceCases {
-		prefix := "case_wakeup:" + sc.id + ":"
-		upper := "case_wakeup:" + sc.id + ";"
+		wakeupExactKeys = append(wakeupExactKeys, "case_wakeup:"+sc.id)
+		openedExactKeys = append(openedExactKeys, "case_opened:"+sc.id)
+	}
+	if err := deleteDetachedCaseOutboxExactKeys(ctx, conn, workspaceID, models.DeliveryKindCaseWakeup, wakeupExactKeys); err != nil {
+		return err
+	}
+	if err := deleteDetachedCaseOutboxExactKeys(ctx, conn, workspaceID, models.DeliveryKindCaseOpened, openedExactKeys); err != nil {
+		return err
+	}
+	for _, sc := range sourceCases {
 		if _, err := conn.ExecContext(ctx, deleteDetachedCaseWakeupRangeSQL,
-			workspaceID, models.DeliveryKindCaseWakeup, prefix, upper); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, deleteDetachedCaseOutboxExactSQL,
-			workspaceID, models.DeliveryKindCaseWakeup, "case_wakeup:"+sc.id); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, deleteDetachedCaseOutboxExactSQL,
-			workspaceID, models.DeliveryKindCaseOpened, "case_opened:"+sc.id); err != nil {
+			workspaceID, models.DeliveryKindCaseWakeup, "case_wakeup:"+sc.id+":", "case_wakeup:"+sc.id+";"); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, deleteDetachedCaseWakeupRangeSQL,
@@ -489,6 +506,7 @@ func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, 
 		channel string
 		state   models.CaseChannelDeliveryState
 	}
+	channelTypes := make(map[string]string)
 	for _, sc := range sourceCases {
 		var states map[string]models.CaseChannelDeliveryState
 		if sc.deliveryState != "" && sc.deliveryState != "{}" {
@@ -539,10 +557,15 @@ func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, 
 		}
 		for _, resolve := range resolves {
 			ch, st := resolve.channel, resolve.state
-			channelType := ""
-			_ = conn.QueryRowContext(ctx, `SELECT channel_type FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, ch).Scan(&channelType)
-			if channelType == "" {
-				channelType = string(models.AlertChannelPagerDuty)
+			channelType, cached := channelTypes[ch]
+			if !cached {
+				var lookedUp string
+				if err := conn.QueryRowContext(ctx, `SELECT channel_type FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, ch).Scan(&lookedUp); err == nil && lookedUp != "" {
+					channelType = lookedUp
+					channelTypes[ch] = channelType
+				} else {
+					channelType = string(models.AlertChannelPagerDuty)
+				}
 			}
 			payload := map[string]any{
 				"case_id":        sc.id,
@@ -1299,22 +1322,12 @@ func (s *SQLiteStore) AcceptWorkspaceInviteWithNewUser(ctx context.Context, invi
 	})
 }
 
-func userExistsConn(ctx context.Context, conn *sql.Conn, userID string) (bool, error) {
-	var one int
-	err := conn.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func memberPermissionsConn(ctx context.Context, conn *sql.Conn, workspaceID, userID string) ([]string, bool, error) {
 	var permsJSON string
 	err := conn.QueryRowContext(ctx,
-		`SELECT wr.permissions_json FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+		`SELECT wr.permissions_json FROM workspace_members wm
+		 JOIN users u ON u.id = wm.user_id
+		 JOIN workspace_roles wr ON wr.id = wm.role_id
 		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).Scan(&permsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
@@ -1348,13 +1361,6 @@ func resolveActorPermissionsConn(ctx context.Context, conn *sql.Conn, actor stor
 			return nil, err
 		}
 		if sessRevokedAt.Valid || !parseTime(sessExpiresAt).After(now) || strings.TrimSpace(sessUserID) != uid || (!actor.AllWorkspaces && sessWorkspace != workspaceID) {
-			return nil, store.ErrForbidden
-		}
-		exists, err := userExistsConn(ctx, conn, uid)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
 			return nil, store.ErrForbidden
 		}
 		live, ok, err := memberPermissionsConn(ctx, conn, workspaceID, uid)
@@ -1397,13 +1403,6 @@ func resolveActorPermissionsConn(ctx context.Context, conn *sql.Conn, actor stor
 			return nil, store.ErrForbidden
 		}
 		if tokWorkspace != "" && tokWorkspace != workspaceID {
-			return nil, store.ErrForbidden
-		}
-		exists, err := userExistsConn(ctx, conn, uid)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
 			return nil, store.ErrForbidden
 		}
 		memberPerms, ok, err := memberPermissionsConn(ctx, conn, workspaceID, uid)
@@ -1449,21 +1448,40 @@ func resolveActorPermissionsConn(ctx context.Context, conn *sql.Conn, actor stor
 	}
 }
 
-func (s *SQLiteStore) UpdateWorkspaceMemberAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, userID, roleID string) (*models.WorkspaceMember, error) {
-	var result *models.WorkspaceMember
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+func (s *SQLiteStore) withAuthorizedWorkspaceTx(ctx context.Context, actor store.MutationActor, workspaceID, requiredPermission string, fn func(conn *sql.Conn, now time.Time, callerPerms []string) error) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		now := time.Now().UTC()
 		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, workspaceID, now)
 		if err != nil {
 			return err
 		}
-		if !permContains(callerPerms, models.PermMembersManage) {
+		if !permContains(callerPerms, requiredPermission) {
 			return store.ErrForbidden
 		}
+		return fn(conn, now, callerPerms)
+	})
+}
 
+func ensureNotLastSystemOwnerConn(ctx context.Context, conn *sql.Conn, workspaceID string) error {
+	var owners int
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+		 WHERE wm.workspace_id = ? AND wr.is_system = 1 AND lower(wr.name) = lower(?)`,
+		workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+		return err
+	}
+	if owners <= 1 {
+		return store.ErrLastOwner
+	}
+	return nil
+}
+
+func (s *SQLiteStore) UpdateWorkspaceMemberAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, userID, roleID string) (*models.WorkspaceMember, error) {
+	var result *models.WorkspaceMember
+	err := s.withAuthorizedWorkspaceTx(ctx, actor, workspaceID, models.PermMembersManage, func(conn *sql.Conn, _ time.Time, callerPerms []string) error {
 		var currentRoleID, currentRoleName, currentPermsJSON string
 		var currentIsSystem int
-		err = conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT wm.role_id, wr.name, wr.is_system, wr.permissions_json FROM workspace_members wm
 			 JOIN workspace_roles wr ON wr.id = wm.role_id
 			 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).
@@ -1493,15 +1511,8 @@ func (s *SQLiteStore) UpdateWorkspaceMemberAuthorized(ctx context.Context, actor
 		}
 
 		if currentIsSystem != 0 && strings.EqualFold(currentRoleName, models.SystemRoleOwner) && roleID != currentRoleID {
-			var owners int
-			if err := conn.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
-				 WHERE wm.workspace_id = ? AND wr.is_system = 1 AND lower(wr.name) = lower(?)`,
-				workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+			if err := ensureNotLastSystemOwnerConn(ctx, conn, workspaceID); err != nil {
 				return err
-			}
-			if owners <= 1 {
-				return store.ErrLastOwner
 			}
 		}
 
@@ -1537,19 +1548,10 @@ func (s *SQLiteStore) UpdateWorkspaceMemberAuthorized(ctx context.Context, actor
 }
 
 func (s *SQLiteStore) DeleteWorkspaceMemberAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, userID string) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, workspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermMembersManage) {
-			return store.ErrForbidden
-		}
-
+	return s.withAuthorizedWorkspaceTx(ctx, actor, workspaceID, models.PermMembersManage, func(conn *sql.Conn, now time.Time, callerPerms []string) error {
 		var targetRoleName, targetPermsJSON string
 		var targetIsSystem int
-		err = conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT wr.name, wr.is_system, wr.permissions_json FROM workspace_members wm
 			 JOIN workspace_roles wr ON wr.id = wm.role_id
 			 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).
@@ -1565,15 +1567,8 @@ func (s *SQLiteStore) DeleteWorkspaceMemberAuthorized(ctx context.Context, actor
 		}
 
 		if targetIsSystem != 0 && strings.EqualFold(targetRoleName, models.SystemRoleOwner) {
-			var owners int
-			if err := conn.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
-				 WHERE wm.workspace_id = ? AND wr.is_system = 1 AND lower(wr.name) = lower(?)`,
-				workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+			if err := ensureNotLastSystemOwnerConn(ctx, conn, workspaceID); err != nil {
 				return err
-			}
-			if owners <= 1 {
-				return store.ErrLastOwner
 			}
 		}
 
@@ -1613,15 +1608,7 @@ func (s *SQLiteStore) CreateWorkspaceRoleAuthorized(ctx context.Context, actor s
 	}
 
 	var result models.WorkspaceRole
-	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, role.WorkspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermRolesManage) {
-			return store.ErrForbidden
-		}
+	err = s.withAuthorizedWorkspaceTx(ctx, actor, role.WorkspaceID, models.PermRolesManage, func(conn *sql.Conn, now time.Time, callerPerms []string) error {
 		if !permCovers(callerPerms, perms) {
 			return store.ErrForbidden
 		}
@@ -1649,10 +1636,10 @@ func (s *SQLiteStore) CreateWorkspaceRoleAuthorized(ctx context.Context, actor s
 		if result.UpdatedAt.IsZero() {
 			result.UpdatedAt = now
 		}
-		_, err = conn.ExecContext(ctx,
+		_, execErr := conn.ExecContext(ctx,
 			`INSERT INTO workspace_roles(id, workspace_id, name, description, permissions_json, is_system, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 0, ?, ?)`,
 			result.ID, result.WorkspaceID, result.Name, result.Description, encodeStrings(perms), formatTime(result.CreatedAt), formatTime(result.UpdatedAt))
-		return mapConflict(err)
+		return mapConflict(execErr)
 	})
 	if err != nil {
 		return nil, err
@@ -1662,16 +1649,7 @@ func (s *SQLiteStore) CreateWorkspaceRoleAuthorized(ctx context.Context, actor s
 
 func (s *SQLiteStore) UpdateWorkspaceRoleAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, roleID string, patch store.RolePatch) (*models.WorkspaceRole, error) {
 	var result models.WorkspaceRole
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, workspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermRolesManage) {
-			return store.ErrForbidden
-		}
-
+	err := s.withAuthorizedWorkspaceTx(ctx, actor, workspaceID, models.PermRolesManage, func(conn *sql.Conn, now time.Time, callerPerms []string) error {
 		existing, err := scanWorkspaceRole(conn.QueryRowContext(ctx,
 			`SELECT `+workspaceRoleColumns+` FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1746,19 +1724,10 @@ func (s *SQLiteStore) UpdateWorkspaceRoleAuthorized(ctx context.Context, actor s
 }
 
 func (s *SQLiteStore) DeleteWorkspaceRoleAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, roleID string) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, workspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermRolesManage) {
-			return store.ErrForbidden
-		}
-
+	return s.withAuthorizedWorkspaceTx(ctx, actor, workspaceID, models.PermRolesManage, func(conn *sql.Conn, _ time.Time, callerPerms []string) error {
 		var isSystem int
 		var existingPermsJSON string
-		err = conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT is_system, permissions_json FROM workspace_roles WHERE workspace_id = ? AND id = ?`,
 			workspaceID, roleID).Scan(&isSystem, &existingPermsJSON)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1802,18 +1771,9 @@ func (s *SQLiteStore) DeleteWorkspaceRoleAuthorized(ctx context.Context, actor s
 
 func (s *SQLiteStore) CreateWorkspaceInviteAuthorized(ctx context.Context, actor store.MutationActor, invite models.WorkspaceInvite) (*models.WorkspaceInvite, error) {
 	var result models.WorkspaceInvite
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, invite.WorkspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermMembersManage) {
-			return store.ErrForbidden
-		}
-
+	err := s.withAuthorizedWorkspaceTx(ctx, actor, invite.WorkspaceID, models.PermMembersManage, func(conn *sql.Conn, now time.Time, callerPerms []string) error {
 		var roleName, rolePermsJSON string
-		err = conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT name, permissions_json FROM workspace_roles WHERE workspace_id = ? AND id = ?`,
 			invite.WorkspaceID, invite.RoleID).Scan(&roleName, &rolePermsJSON)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1834,12 +1794,12 @@ func (s *SQLiteStore) CreateWorkspaceInviteAuthorized(ctx context.Context, actor
 			result.CreatedAt = now
 		}
 		result.RoleName = roleName
-		_, err = conn.ExecContext(ctx,
+		_, execErr := conn.ExecContext(ctx,
 			`INSERT INTO workspace_invites(id, workspace_id, email, role_id, token_hash, token_prefix, invited_by, expires_at, accepted_at, accepted_by, created_at)
 			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			result.ID, result.WorkspaceID, result.Email, result.RoleID, result.TokenHash, result.TokenPrefix, result.InvitedBy,
 			formatTime(result.ExpiresAt), timePtrParam(result.AcceptedAt), result.AcceptedBy, formatTime(result.CreatedAt))
-		return mapConflict(err)
+		return mapConflict(execErr)
 	})
 	if err != nil {
 		return nil, err
@@ -1848,18 +1808,9 @@ func (s *SQLiteStore) CreateWorkspaceInviteAuthorized(ctx context.Context, actor
 }
 
 func (s *SQLiteStore) DeleteWorkspaceInviteAuthorized(ctx context.Context, actor store.MutationActor, workspaceID, inviteID string) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		callerPerms, err := resolveActorPermissionsConn(ctx, conn, actor, workspaceID, now)
-		if err != nil {
-			return err
-		}
-		if !permContains(callerPerms, models.PermMembersManage) {
-			return store.ErrForbidden
-		}
-
+	return s.withAuthorizedWorkspaceTx(ctx, actor, workspaceID, models.PermMembersManage, func(conn *sql.Conn, _ time.Time, callerPerms []string) error {
 		var rolePermsJSON string
-		err = conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT wr.permissions_json FROM workspace_invites i
 			 JOIN workspace_roles wr ON wr.id = i.role_id AND wr.workspace_id = i.workspace_id
 			 WHERE i.workspace_id = ? AND i.id = ?`, workspaceID, inviteID).Scan(&rolePermsJSON)

@@ -95,7 +95,18 @@ func scanGovernanceChainEntry(row rowScanner) (models.GovernanceChainEntry, erro
 	return e, err
 }
 
+type governanceAuditAppendMode uint8
+
+const (
+	governanceAuditAppendIdempotent governanceAuditAppendMode = iota
+	governanceAuditAppendFresh
+)
+
 func appendGovernanceAuditConn(ctx context.Context, conn *sql.Conn, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
+	return appendGovernanceAuditConnWithMode(ctx, conn, params, governanceAuditAppendIdempotent)
+}
+
+func appendGovernanceAuditConnWithMode(ctx context.Context, conn *sql.Conn, params store.GovernanceAuditAppendParams, mode governanceAuditAppendMode) (*store.GovernanceAuditAppendResult, error) {
 	if params.WorkspaceID == "" {
 		return nil, fmt.Errorf("governance audit: workspace_id is required")
 	}
@@ -122,6 +133,9 @@ func appendGovernanceAuditConn(ctx context.Context, conn *sql.Conn, params store
 		params.WorkspaceID, params.EventID))
 	switch {
 	case err == nil:
+		if mode == governanceAuditAppendFresh {
+			return nil, store.ErrConflict
+		}
 		if existing.EventTimeMs != params.EventTimeMs || !bytes.Equal(existing.PayloadHash, params.PayloadHash[:]) {
 			return nil, store.ErrConflict
 		}

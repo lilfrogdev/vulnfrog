@@ -15,6 +15,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 var gzipReaders sync.Pool
@@ -131,14 +132,28 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 	}
 	remaining := findings
 	if s.cases != nil && len(findings) > 0 {
-		remaining = make([]models.Finding, 0, len(findings))
-		for _, f := range findings {
-			if !evidenceBool(f.Evidence, "kev_promoted") && !evidenceBool(f.Evidence, "epss_spike") {
-				if c, err := s.store.GetActiveCaseForFinding(ctx, workspaceID, f.ID); err == nil && c != nil {
-					continue
+		skip := func(f models.Finding) bool {
+			return evidenceBool(f.Evidence, "kev_promoted") || evidenceBool(f.Evidence, "epss_spike")
+		}
+		resolved := store.ResolveActiveCaseFindingGroups(ctx, s.store, workspaceID, findings, skip)
+		if len(resolved.Failed) == 0 {
+			remaining = resolved.Unassociated
+		} else {
+			associated := make(map[string]struct{}, len(findings))
+			for _, g := range resolved.Groups {
+				for _, f := range g.Findings {
+					associated[f.ID] = struct{}{}
 				}
 			}
-			remaining = append(remaining, f)
+			remaining = make([]models.Finding, 0, len(resolved.Unassociated)+len(resolved.Failed))
+			for _, f := range findings {
+				if !skip(f) {
+					if _, ok := associated[f.ID]; ok {
+						continue
+					}
+				}
+				remaining = append(remaining, f)
+			}
 		}
 	}
 	configured := s.configuredBaseURL()

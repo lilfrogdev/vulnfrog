@@ -208,11 +208,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if !json.Valid(raw) {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
 	if err := json.Unmarshal(raw, &req); err != nil {
+		if !json.Valid(raw) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		var fallback snapshotFreshSupplement
 		if jerr := json.Unmarshal(raw, &fallback); jerr != nil {
 			writeError(w, http.StatusBadRequest, "invalid collector metadata")
@@ -272,11 +272,14 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusServiceUnavailable, "request canceled")
 		return
 	}
-	defer func() {
+	releaseHostLock := func() {
 		if unlockHost != nil {
-			unlockHost()
+			fn := unlockHost
+			unlockHost = nil
+			fn()
 		}
-	}()
+	}
+	defer releaseHostLock()
 	now := s.currentTime()
 	if _, err := s.store.ValidateHostAgentToken(ctx, p.WorkspaceID, p.HostID, p.AgentTokenHash, now); err != nil {
 		switch {
@@ -363,38 +366,14 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		drift = analyzer.ComputeDrift(p.WorkspaceID, *host, *prev, snap)
 		fimFindings, _, fimLogs = analyzer.EvaluateFIM(p.WorkspaceID, *host, snap, prev, nil)
 	}
-	if isAsync && s.bgCtx.Err() != nil {
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
+	updatedHost, ok := s.acceptIngestSnapshot(
+		w, ctx, p, host, snap, drift, fimFindings, fimLogs, evidenceMeta,
+		isAsync, confirm, &confirmEvent, releaseHostLock,
+	)
+	if !ok {
 		return
 	}
 	if isAsync {
-		updatedHost, _, confirmRes, err := s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending, confirm)
-		if err != nil {
-			switch {
-			case errors.Is(err, store.ErrHostTokenUnauthorized):
-				writeError(w, http.StatusUnauthorized, "unauthorized")
-			case errors.Is(err, store.ErrBusy):
-				w.Header().Set("Retry-After", "1")
-				writeError(w, http.StatusServiceUnavailable, "database is busy")
-			case errors.Is(err, store.ErrQueueFull):
-				w.Header().Set("Retry-After", "5")
-				writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
-			case isTagLimitOrValidationError(err):
-				writeError(w, http.StatusBadRequest, err.Error())
-			default:
-				writeError(w, http.StatusInternalServerError, "unable to save snapshot")
-			}
-			return
-		}
-		if s.logStore != nil && len(fimLogs) > 0 {
-			if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
-				log.Printf("api: append FIM log events: %v", err)
-			}
-		}
-		unlockHost()
-		unlockHost = nil
-		s.deliverAgentTokenConfirm(ctx, confirmEvent, confirmRes)
 		s.wakeAnalysisWorkers()
 		s.updateAnalysisQueueMetric(ctx)
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -407,75 +386,28 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
-	updatedHost, _, confirmRes, err := s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0, confirm)
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrHostTokenUnauthorized):
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-		case errors.Is(err, store.ErrBusy):
-			w.Header().Set("Retry-After", "1")
-			writeError(w, http.StatusServiceUnavailable, "database is busy")
-		case isTagLimitOrValidationError(err):
-			writeError(w, http.StatusBadRequest, err.Error())
-		default:
-			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
-		}
-		return
-	}
-	if s.logStore != nil && len(fimLogs) > 0 {
-		if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
-			log.Printf("api: append FIM log events: %v", err)
-		}
-	}
-	// Release the host lock before slow OSV lookups so new snapshots are not blocked.
-	unlockHost()
-	unlockHost = nil
-	s.deliverAgentTokenConfirm(ctx, confirmEvent, confirmRes)
 	analysisStart := time.Now()
 	defer func() {
 		if s.metrics != nil {
 			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
 		}
 	}()
-
-	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
+	analysis, err := s.analyzeSnapshot(ctx, p.WorkspaceID, *updatedHost, snap, prev, fimFindings, now, false, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		switch snapshotAnalysisLoadStage(err) {
+		case snapshotLoadPolicy:
+			writeError(w, http.StatusInternalServerError, "unable to load policy")
+		case snapshotLoadSuppressions:
+			writeError(w, http.StatusInternalServerError, "unable to load suppressions")
+		case snapshotLoadFindings:
+			writeError(w, http.StatusInternalServerError, "unable to load findings")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to analyze snapshot")
+		}
 		return
 	}
-	suppressions, err := s.store.ListSuppressions(ctx, p.WorkspaceID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load suppressions")
-		return
-	}
-	existing, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load findings")
-		return
-	}
-	openByFP := make(map[string]models.Finding, len(existing))
-	for _, f := range existing {
-		openByFP[f.Fingerprint] = f
-	}
 
-	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
-	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
-	queryPackages := analyzer.OSVPackagesForHost(snap.Facts.Packages, *updatedHost, snap.Facts)
-	hasPackages := len(queryPackages) > 0 || len(snap.Facts.ContainerPackages) > 0
-	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
-	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
-	if prev != nil && len(fimFindings) > 0 {
-		analyzer.ApplySuppressions(fimFindings, updatedHost.ID, suppressions, now)
-		res.Findings = append(res.Findings, fimFindings...)
-	}
-	if ctx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
-		s.recordAdvisoryOutcome(now, "OSV lookup failed")
-	}
-	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, osvFailed)
-	s.stampLocalAdvisoryEvidence(res.Findings)
-	preservePriorAdvisoryEvidence(res.Findings, openByFP)
-
-	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, osvFailed, osvRecorded, res.Findings, nil, now)
+	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
@@ -501,7 +433,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, now)
-	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, policy, r, false)
+	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, analysis.policy, r, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"snapshot_id":    snap.ID,
@@ -511,6 +443,153 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		"finding_counts": committedHost.FindingCounts,
 		"drift_count":    len(drift),
 	})
+}
+
+type snapshotAnalysis struct {
+	res         analyzer.AnalysisResult
+	policy      *models.Policy
+	osvFailed   bool
+	osvRecorded bool
+}
+
+type snapshotLoadStage int
+
+const (
+	snapshotLoadNone snapshotLoadStage = iota
+	snapshotLoadPolicy
+	snapshotLoadSuppressions
+	snapshotLoadFindings
+)
+
+type snapshotAnalysisError struct {
+	stage snapshotLoadStage
+	err   error
+}
+
+func (e *snapshotAnalysisError) Error() string { return e.err.Error() }
+func (e *snapshotAnalysisError) Unwrap() error { return e.err }
+
+func snapshotAnalysisLoadStage(err error) snapshotLoadStage {
+	var loadErr *snapshotAnalysisError
+	if errors.As(err, &loadErr) {
+		return loadErr.stage
+	}
+	return snapshotLoadNone
+}
+
+var errSnapshotAnalysisAborted = errors.New("snapshot analysis aborted")
+
+// acceptIngestSnapshot persists the snapshot, logs FIM events, then releases the host lock before audit delivery.
+func (s *Server) acceptIngestSnapshot(
+	w http.ResponseWriter,
+	ctx context.Context,
+	p *auth.Principal,
+	host *models.Host,
+	snap models.Snapshot,
+	drift []models.DriftEvent,
+	fimFindings []models.Finding,
+	fimLogs []models.SecurityLogEvent,
+	evidenceMeta *models.SnapshotEvidenceMeta,
+	isAsync bool,
+	confirm store.AgentTokenConfirmation,
+	confirmEvent *models.SecurityLogEvent,
+	unlockHost func(),
+) (*models.Host, bool) {
+	if isAsync && s.bgCtx.Err() != nil {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
+		return nil, false
+	}
+	var (
+		updatedHost *models.Host
+		confirmRes  *store.AgentTokenConfirmResult
+		err         error
+	)
+	if isAsync {
+		updatedHost, _, confirmRes, err = s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending, confirm)
+	} else {
+		updatedHost, _, confirmRes, err = s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0, confirm)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		case isAsync && errors.Is(err, store.ErrQueueFull):
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
+		case isTagLimitOrValidationError(err):
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
+		}
+		return nil, false
+	}
+	if s.logStore != nil && len(fimLogs) > 0 {
+		if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
+	unlockHost()
+	s.deliverAgentTokenConfirm(ctx, *confirmEvent, confirmRes)
+	return updatedHost, true
+}
+
+// analyzeSnapshot loads policy, suppressions, and open findings, then analyzes snap.
+func (s *Server) analyzeSnapshot(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	snap models.Snapshot,
+	prev *models.Snapshot,
+	fimFindings []models.Finding,
+	now time.Time,
+	carryForwardAll bool,
+	aborted func() bool,
+) (*snapshotAnalysis, error) {
+	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
+	if err != nil {
+		return nil, &snapshotAnalysisError{stage: snapshotLoadPolicy, err: err}
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		return nil, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+	}
+	existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
+	if err != nil {
+		return nil, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+	}
+	openByFP := make(map[string]models.Finding, len(existing))
+	for _, f := range existing {
+		openByFP[f.Fingerprint] = f
+	}
+
+	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
+	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, workspaceID, host, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
+	hasPackages := len(snap.Facts.Packages) > 0 || len(snap.Facts.ContainerPackages) > 0
+	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
+	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
+	if prev != nil && len(fimFindings) > 0 {
+		analyzer.ApplySuppressions(fimFindings, host.ID, suppressions, now)
+		res.Findings = append(res.Findings, fimFindings...)
+	}
+	if ctx.Err() == nil && (aborted == nil || !aborted()) && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
+		s.recordAdvisoryOutcome(now, "OSV lookup failed")
+	}
+	if aborted != nil && aborted() {
+		return nil, errSnapshotAnalysisAborted
+	}
+	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, carryForwardAll, osvFailed)
+	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
+		if err := s.logStore.Append(ctx, workspaceID, res.FIMLogEvents); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
+	s.stampLocalAdvisoryEvidence(res.Findings)
+	preservePriorAdvisoryEvidence(res.Findings, openByFP)
+	return &snapshotAnalysis{res: res, policy: policy, osvFailed: osvFailed, osvRecorded: osvRecorded}, nil
 }
 
 func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
@@ -889,57 +968,26 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
 		}
 	}()
-	policy, err := s.loadWorkspacePolicy(ctx, job.WorkspaceID)
+	analysis, err := s.analyzeSnapshot(ctx, job.WorkspaceID, *host, *snap, nil, nil, time.Now().UTC(), true, func() bool {
+		return s.bgCtx.Err() != nil
+	})
 	if err != nil {
-		handleErr(err)
-		return
-	}
-	suppressions, err := s.store.ListSuppressions(ctx, job.WorkspaceID)
-	if err != nil {
-		handleErr(err)
-		return
-	}
-	existing, err := s.store.ListFindings(ctx, job.WorkspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
-	if err != nil {
-		handleErr(err)
-		return
-	}
-	openByFP := make(map[string]models.Finding, len(existing))
-	for _, f := range existing {
-		openByFP[f.Fingerprint] = f
-	}
-
-	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
-	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, job.WorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})
-	queryPackages := analyzer.OSVPackagesForHost(snap.Facts.Packages, *host, snap.Facts)
-	hasPackages := len(queryPackages) > 0 || len(snap.Facts.ContainerPackages) > 0
-	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
-	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
-	if ctx.Err() == nil && s.bgCtx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
-		s.recordAdvisoryOutcome(time.Now().UTC(), "OSV lookup failed")
-	}
-	if s.bgCtx.Err() != nil {
-		rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
-		if rerr != nil {
-			log.Printf("api: release analysis job: %v", rerr)
-			recordOutcome("failed")
-		} else {
-			recordOutcome("retried")
+		if errors.Is(err, errSnapshotAnalysisAborted) {
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			if rerr != nil {
+				log.Printf("api: release analysis job: %v", rerr)
+				recordOutcome("failed")
+			} else {
+				recordOutcome("retried")
+			}
+			s.updateAnalysisQueueMetric(context.Background())
+			return
 		}
-		s.updateAnalysisQueueMetric(context.Background())
+		handleErr(err)
 		return
 	}
-	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, true, osvFailed)
-	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
-		if err := s.logStore.Append(ctx, job.WorkspaceID, res.FIMLogEvents); err != nil {
-			log.Printf("api: append FIM log events: %v", err)
-		}
-	}
-	s.stampLocalAdvisoryEvidence(res.Findings)
-	preservePriorAdvisoryEvidence(res.Findings, openByFP)
-
 	commitNow := time.Now().UTC()
-	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, job.WorkspaceID, host.ID, job.HostRevision, models.OriginSnapshot, job.SnapshotID, osvFailed, osvRecorded, res.Findings, nil, commitNow)
+	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, job.WorkspaceID, host.ID, job.HostRevision, models.OriginSnapshot, job.SnapshotID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, commitNow)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
 			complete("stale")
@@ -950,7 +998,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
 	complete("completed")
-	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, job.BaseURL, false)
+	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, analysis.policy, job.BaseURL, false)
 }
 
 func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID string, host *models.Host, snap models.Snapshot, now time.Time) *models.Host {

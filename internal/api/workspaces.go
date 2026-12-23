@@ -55,13 +55,16 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load workspace")
 		return
 	}
-	hosts, _ := s.store.ListHosts(ctx, p.WorkspaceID)
+	hostCount, err := s.store.CountHosts(ctx, p.WorkspaceID)
+	if err != nil {
+		hostCount = 0
+	}
 	summary := models.WorkspaceSummary{
 		ID:          ws.ID,
 		Name:        ws.Name,
 		RoleName:    p.Role,
 		Permissions: nonNil(p.Permissions),
-		HostCount:   len(hosts),
+		HostCount:   hostCount,
 		CreatedAt:   ws.CreatedAt,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": []models.WorkspaceSummary{summary}})

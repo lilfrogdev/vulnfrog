@@ -15,11 +15,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -72,11 +72,6 @@ type CaseAlertOutboxPayload struct {
 	Escalation  bool            `json:"escalation,omitempty"`
 }
 
-type incidentLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
 type Router struct {
 	st             store.Store
 	httpClient     *http.Client
@@ -86,8 +81,7 @@ type Router struct {
 	stormWindow    time.Duration
 	stormThreshold int
 	stormPause     time.Duration
-	incidentMu     sync.Mutex
-	incidentLocks  map[string]*incidentLockEntry
+	incidentLocks  keylock.Locker
 }
 
 func NewRouter(st store.Store, httpClient *http.Client) *Router {
@@ -113,28 +107,7 @@ func NewRouterWithTLS(st store.Store, httpClient *http.Client, tlsMinVersion uin
 }
 
 func (r *Router) lockIncident(workspaceID, caseID, channelID string) func() {
-	key := workspaceID + "\x00" + caseID + "\x00" + channelID
-	r.incidentMu.Lock()
-	if r.incidentLocks == nil {
-		r.incidentLocks = map[string]*incidentLockEntry{}
-	}
-	entry := r.incidentLocks[key]
-	if entry == nil {
-		entry = &incidentLockEntry{}
-		r.incidentLocks[key] = entry
-	}
-	entry.refs++
-	r.incidentMu.Unlock()
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		r.incidentMu.Lock()
-		entry.refs--
-		if entry.refs == 0 && r.incidentLocks[key] == entry {
-			delete(r.incidentLocks, key)
-		}
-		r.incidentMu.Unlock()
-	}
+	return r.incidentLocks.Lock(workspaceID + "\x00" + caseID + "\x00" + channelID)
 }
 
 func CasePagerDutyDedupKey(workspaceID, channelID, caseID string, episode int) string {
@@ -385,6 +358,10 @@ func caseAlertTitle(c models.Case, hostname, action string) string {
 }
 
 func buildCaseAlertPayload(workspaceID string, host models.Host, c models.Case, channelID, action, baseURL string) CaseAlertOutboxPayload {
+	return buildCaseAlertPayloadWithDedup(workspaceID, host, c, channelID, action, baseURL, c.Episode, "")
+}
+
+func buildCaseAlertPayloadWithDedup(workspaceID string, host models.Host, c models.Case, channelID, action, baseURL string, episode int, dedupKey string) CaseAlertOutboxPayload {
 	hostname := caseAlertHostname(c, host)
 	title := caseAlertTitle(c, hostname, action)
 	description := fmt.Sprintf("Case %s (%s) is %s with severity %s.", c.ID, string(c.Kind), string(c.State), c.Severity)
@@ -395,14 +372,17 @@ func buildCaseAlertPayload(workspaceID string, host models.Host, c models.Case, 
 	if base := SanitizeCaseBaseURL(baseURL); base != "" {
 		caseURL = joinURL(base, caseURL)
 	}
+	if dedupKey == "" {
+		dedupKey = CasePagerDutyDedupKey(workspaceID, channelID, c.ID, episode)
+	}
 	return CaseAlertOutboxPayload{
 		ChannelID:   channelID,
 		CaseID:      c.ID,
 		HostID:      host.ID,
 		Hostname:    hostname,
-		Episode:     c.Episode,
+		Episode:     episode,
 		Action:      action,
-		DedupKey:    CasePagerDutyDedupKey(workspaceID, channelID, c.ID, c.Episode),
+		DedupKey:    dedupKey,
 		Severity:    c.Severity,
 		Title:       title,
 		Description: description,
@@ -410,12 +390,12 @@ func buildCaseAlertPayload(workspaceID string, host models.Host, c models.Case, 
 	}
 }
 
-func (r *Router) enqueueCaseAlertDedupe(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time, dedupeKey string) (bool, error) {
+func newCaseAlertOutboxItem(workspaceID, dedupeKey string, payload CaseAlertOutboxPayload, now time.Time) (models.DeliveryOutboxItem, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return false, err
+		return models.DeliveryOutboxItem{}, err
 	}
-	return r.st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+	return models.DeliveryOutboxItem{
 		WorkspaceID:   workspaceID,
 		Kind:          models.DeliveryKindCaseAlert,
 		DedupeKey:     dedupeKey,
@@ -424,7 +404,15 @@ func (r *Router) enqueueCaseAlertDedupe(ctx context.Context, workspaceID, channe
 		NextAttemptAt: now,
 		CreatedAt:     now,
 		UpdatedAt:     now,
-	})
+	}, nil
+}
+
+func (r *Router) enqueueCaseAlertDedupe(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time, dedupeKey string) (bool, error) {
+	item, err := newCaseAlertOutboxItem(workspaceID, dedupeKey, payload, now)
+	if err != nil {
+		return false, err
+	}
+	return r.st.EnqueueDelivery(ctx, item)
 }
 
 func (r *Router) enqueueCaseAlert(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time) error {
@@ -469,83 +457,48 @@ func (r *Router) enqueueStormPauseSummary(ctx context.Context, workspaceID strin
 	return err
 }
 
-func BuildCaseResolveOutboxItems(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time) []models.DeliveryOutboxItem {
+func buildCaseActionOutboxItems(workspaceID string, host models.Host, c models.Case, action, baseURL string, now time.Time, eligible func(models.CaseChannelDeliveryState) bool) []models.DeliveryOutboxItem {
 	channelIDs := make([]string, 0, len(c.DeliveryState))
 	for channelID, state := range c.DeliveryState {
-		if state.Resolved {
-			continue
-		}
-		if state.Triggered || state.TriggerAttempted || state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve {
+		if eligible(state) {
 			channelIDs = append(channelIDs, channelID)
 		}
 	}
 	sort.Strings(channelIDs)
 	items := make([]models.DeliveryOutboxItem, 0, len(channelIDs))
 	for _, channelID := range channelIDs {
-		payload := buildCaseAlertPayload(workspaceID, host, c, channelID, CaseAlertActionResolve, baseURL)
-		data, err := json.Marshal(payload)
+		payload := buildCaseAlertPayload(workspaceID, host, c, channelID, action, baseURL)
+		item, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action), payload, now)
 		if err != nil {
 			continue
 		}
-		items = append(items, models.DeliveryOutboxItem{
-			WorkspaceID:   workspaceID,
-			Kind:          models.DeliveryKindCaseAlert,
-			DedupeKey:     caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, CaseAlertActionResolve),
-			PayloadJSON:   string(data),
-			Attempts:      0,
-			NextAttemptAt: now,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		})
+		items = append(items, item)
 	}
 	return items
+}
+
+func BuildCaseResolveOutboxItems(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time) []models.DeliveryOutboxItem {
+	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionResolve, baseURL, now, func(state models.CaseChannelDeliveryState) bool {
+		if state.Resolved {
+			return false
+		}
+		return state.Triggered || state.TriggerAttempted || state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve
+	})
 }
 
 func BuildCaseChannelOutboxItem(workspaceID string, host models.Host, c models.Case, channelID, action, baseURL string, now time.Time) *models.DeliveryOutboxItem {
 	payload := buildCaseAlertPayload(workspaceID, host, c, channelID, action, baseURL)
-	data, err := json.Marshal(payload)
+	item, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action), payload, now)
 	if err != nil {
 		return nil
 	}
-	return &models.DeliveryOutboxItem{
-		WorkspaceID:   workspaceID,
-		Kind:          models.DeliveryKindCaseAlert,
-		DedupeKey:     caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action),
-		PayloadJSON:   string(data),
-		Attempts:      0,
-		NextAttemptAt: now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}
+	return &item
 }
 
 func BuildCaseAcknowledgeOutboxItems(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time) []models.DeliveryOutboxItem {
-	channelIDs := make([]string, 0, len(c.DeliveryState))
-	for channelID, state := range c.DeliveryState {
-		if !state.Acknowledged && !state.Resolved && state.DesiredAction != CaseAlertActionResolve && (state.Triggered || state.DesiredAction == CaseAlertActionTrigger) {
-			channelIDs = append(channelIDs, channelID)
-		}
-	}
-	sort.Strings(channelIDs)
-	items := make([]models.DeliveryOutboxItem, 0, len(channelIDs))
-	for _, channelID := range channelIDs {
-		payload := buildCaseAlertPayload(workspaceID, host, c, channelID, CaseAlertActionAcknowledge, baseURL)
-		data, err := json.Marshal(payload)
-		if err != nil {
-			continue
-		}
-		items = append(items, models.DeliveryOutboxItem{
-			WorkspaceID:   workspaceID,
-			Kind:          models.DeliveryKindCaseAlert,
-			DedupeKey:     caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, CaseAlertActionAcknowledge),
-			PayloadJSON:   string(data),
-			Attempts:      0,
-			NextAttemptAt: now,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		})
-	}
-	return items
+	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionAcknowledge, baseURL, now, func(state models.CaseChannelDeliveryState) bool {
+		return !state.Acknowledged && !state.Resolved && state.DesiredAction != CaseAlertActionResolve && (state.Triggered || state.DesiredAction == CaseAlertActionTrigger)
+	})
 }
 
 func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host models.Host, c models.Case, action string, policy models.Policy, baseURL string) error {
@@ -571,33 +524,15 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 		if inMaint {
 			return nil
 		}
-		caseFindings, err := r.st.ListCaseFindings(ctx, workspaceID, c.ID, true)
+		openRes, err := r.st.LoadOpenCaseFindings(ctx, workspaceID, c.ID)
 		if err != nil {
 			return err
 		}
-		if len(caseFindings) > 0 {
-			var openSeverity models.Severity
-			openCount := 0
-			for _, cf := range caseFindings {
-				f, ferr := r.st.GetFinding(ctx, workspaceID, cf.FindingID)
-				if errors.Is(ferr, store.ErrNotFound) {
-					continue
-				}
-				if ferr != nil {
-					return ferr
-				}
-				if f == nil || f.Status != models.FindingStatusOpen {
-					continue
-				}
-				openCount++
-				if models.SeverityRank(f.Severity) > models.SeverityRank(openSeverity) {
-					openSeverity = f.Severity
-				}
-			}
-			if openCount == 0 {
+		if openRes.ActiveLinkCount > 0 {
+			if len(openRes.Findings) == 0 {
 				return nil
 			}
-			effectiveSeverity = openSeverity
+			effectiveSeverity = openRes.MaxSeverity
 		}
 	}
 	window, threshold, pause := r.stormSettings()
@@ -627,22 +562,12 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 				}
 				continue
 			}
-			payload := buildCaseAlertPayload(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL)
+			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL, c.Episode, dedupKey)
 			payload.Severity = effectiveSeverity
 			payload.Description = fmt.Sprintf("Case %s (%s) is %s with severity %s.", c.ID, string(c.Kind), string(c.State), effectiveSeverity)
-			data, err := json.Marshal(payload)
+			triggerItem, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionTrigger), payload, now)
 			if err != nil {
 				return err
-			}
-			triggerItem := models.DeliveryOutboxItem{
-				WorkspaceID:   workspaceID,
-				Kind:          models.DeliveryKindCaseAlert,
-				DedupeKey:     caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionTrigger),
-				PayloadJSON:   string(data),
-				Attempts:      0,
-				NextAttemptAt: now,
-				CreatedAt:     now,
-				UpdatedAt:     now,
 			}
 			if _, err := r.st.SetCaseChannelDesiredActionWithOutbox(ctx, workspaceID, c.ID, ch.ID, CaseAlertActionTrigger, dedupKey, now.UTC().UnixMilli(), &triggerItem); err != nil {
 				return err
@@ -662,7 +587,7 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 				// Trigger is still in flight; delivery reconciliation will enqueue acknowledge.
 				continue
 			}
-			payload := buildCaseAlertPayload(workspaceID, host, c, ch.ID, CaseAlertActionAcknowledge, baseURL)
+			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionAcknowledge, baseURL, c.Episode, dedupKey)
 			if err := r.enqueueCaseAlert(ctx, workspaceID, ch.ID, c, CaseAlertActionAcknowledge, payload, now); err != nil {
 				return err
 			}
@@ -682,7 +607,7 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 				// Trigger is still in flight; delivery reconciliation will enqueue resolve.
 				continue
 			}
-			payload := buildCaseAlertPayload(workspaceID, host, c, ch.ID, CaseAlertActionResolve, baseURL)
+			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionResolve, baseURL, c.Episode, dedupKey)
 			inserted, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, ch.ID, c, CaseAlertActionResolve, payload, now, caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionResolve))
 			if err != nil {
 				return err
@@ -744,24 +669,14 @@ func (r *Router) DispatchCaseEscalation(ctx context.Context, workspaceID string,
 			continue
 		}
 		dedupKey := CasePagerDutyDedupKey(workspaceID, ch.ID, c.ID, c.Episode)
-		payload := buildCaseAlertPayload(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL)
+		payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL, c.Episode, dedupKey)
 		payload.Severity = escalationSeverity
 		payload.Title = "Case escalated: " + caseTargetLabel(c)
 		payload.Description = fmt.Sprintf("Case %s escalated with %d open finding(s); max severity %s.", c.ID, len(open), escalationSeverity)
 		payload.Escalation = true
-		data, err := json.Marshal(payload)
+		item, err := newCaseAlertOutboxItem(workspaceID, caseAlertEscalationOutboxDedupeKey(ch.ID, c.ID, c.Episode, escalationHash), payload, now)
 		if err != nil {
 			return err
-		}
-		item := models.DeliveryOutboxItem{
-			WorkspaceID:   workspaceID,
-			Kind:          models.DeliveryKindCaseAlert,
-			DedupeKey:     caseAlertEscalationOutboxDedupeKey(ch.ID, c.ID, c.Episode, escalationHash),
-			PayloadJSON:   string(data),
-			Attempts:      0,
-			NextAttemptAt: now,
-			CreatedAt:     now,
-			UpdatedAt:     now,
 		}
 		if _, err := r.st.SetCaseChannelDesiredActionWithOutbox(ctx, workspaceID, c.ID, ch.ID, CaseAlertActionTrigger, dedupKey, now.UTC().UnixMilli(), &item); err != nil {
 			return err
@@ -781,38 +696,19 @@ func (r *Router) DispatchFindings(ctx context.Context, workspaceID string, host 
 	} else if inMaint {
 		return nil
 	}
-	type caseEscalationGroup struct {
-		c        models.Case
-		findings []models.Finding
-	}
-	groups := map[string]*caseEscalationGroup{}
-	var groupOrder []string
-	routed := map[string]bool{}
+	openFindings := make([]models.Finding, 0, len(findings))
 	for _, f := range findings {
-		if f.Status != models.FindingStatusOpen {
-			continue
-		}
-		c, cerr := r.st.GetActiveCaseForFinding(ctx, workspaceID, f.ID)
-		if cerr == nil && c != nil {
-			group := groups[c.ID]
-			if group == nil {
-				group = &caseEscalationGroup{c: *c}
-				groups[c.ID] = group
-				groupOrder = append(groupOrder, c.ID)
-			}
-			group.findings = append(group.findings, f)
-			routed[f.ID] = true
-			continue
-		}
-		if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
-			log.Printf("alerts: active case lookup failed for finding %s: %v", f.ID, cerr)
-			routed[f.ID] = true
+		if f.Status == models.FindingStatusOpen {
+			openFindings = append(openFindings, f)
 		}
 	}
-	for _, caseID := range groupOrder {
-		group := groups[caseID]
-		if err := r.DispatchCaseEscalation(ctx, workspaceID, host, group.c, group.findings, policy, baseURL); err != nil {
-			log.Printf("alerts: case escalation routing failed for case %s: %v", group.c.ID, err)
+	resolved := store.ResolveActiveCaseFindingGroups(ctx, r.st, workspaceID, openFindings, nil)
+	for _, lookupErr := range resolved.LookupErrors {
+		log.Printf("alerts: active case lookup failed for finding %s: %v", lookupErr.FindingID, lookupErr.Err)
+	}
+	for _, group := range resolved.Groups {
+		if err := r.DispatchCaseEscalation(ctx, workspaceID, host, group.Case, group.Findings, policy, baseURL); err != nil {
+			log.Printf("alerts: case escalation routing failed for case %s: %v", group.Case.ID, err)
 		}
 	}
 	var events []models.AlertEvent
@@ -820,10 +716,7 @@ func (r *Router) DispatchFindings(ctx context.Context, workspaceID string, host 
 		if !ch.Enabled {
 			continue
 		}
-		for _, f := range findings {
-			if f.Status != models.FindingStatusOpen || routed[f.ID] {
-				continue
-			}
+		for _, f := range resolved.Unassociated {
 			payload := findingAlert(workspaceID, host, f, baseURL, r.now())
 			if ev := r.dispatch(ctx, ch, host, payload, policy); ev != nil {
 				events = append(events, *ev)
@@ -888,28 +781,7 @@ func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.
 		SentAt:      r.now(),
 	}
 	payload = scrubAlertPayload(payload)
-	event := models.AlertEvent{
-		ID:          id.New("alert"),
-		WorkspaceID: workspaceID,
-		ChannelID:   ch.ID,
-		ChannelName: ch.Name,
-		Hostname:    payload.Hostname,
-		Fingerprint: payload.Fingerprint,
-		Severity:    payload.Severity,
-		Title:       payload.Title,
-		SentAt:      payload.SentAt,
-	}
-	n, err := r.notifierFor(ch)
-	if err == nil {
-		err = n.Notify(ctx, payload)
-	}
-	if err != nil {
-		event.Status = "failed"
-		event.Error = collectors.ScrubSecrets(err.Error())
-	} else {
-		event.Status = "sent"
-	}
-	_ = r.st.CreateAlertEvent(ctx, event)
+	_, err := r.sendAndRecordAlert(ctx, ch, "", payload, payload.SentAt)
 	return err
 }
 
@@ -1057,12 +929,12 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 	if episode == 0 {
 		episode = c.Episode
 	}
-	currentDedup := p.DedupKey
-	if currentDedup == "" {
-		currentDedup = state.DedupKey
+	dedupKey := p.DedupKey
+	if dedupKey == "" {
+		dedupKey = state.DedupKey
 	}
-	if currentDedup == "" {
-		currentDedup = CasePagerDutyDedupKey(item.WorkspaceID, ch.ID, c.ID, episode)
+	if dedupKey == "" {
+		dedupKey = CasePagerDutyDedupKey(item.WorkspaceID, ch.ID, c.ID, episode)
 	}
 	switch p.Action {
 	case CaseAlertActionTrigger:
@@ -1086,31 +958,14 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 		if inMaint {
 			return nil
 		}
-		caseFindings, err := r.st.ListCaseFindings(ctx, item.WorkspaceID, c.ID, true)
+		openRes, err := r.st.LoadOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
 		if err != nil {
 			return err
 		}
-		var openSeverity models.Severity
-		openCount := 0
-		for _, cf := range caseFindings {
-			f, ferr := r.st.GetFinding(ctx, item.WorkspaceID, cf.FindingID)
-			if errors.Is(ferr, store.ErrNotFound) {
-				continue
-			}
-			if ferr != nil {
-				return ferr
-			}
-			if f == nil || f.Status != models.FindingStatusOpen {
-				continue
-			}
-			openCount++
-			if models.SeverityRank(f.Severity) > models.SeverityRank(openSeverity) {
-				openSeverity = f.Severity
-			}
-		}
-		if openCount == 0 {
+		if len(openRes.Findings) == 0 {
 			return nil
 		}
+		openSeverity := openRes.MaxSeverity
 		policy, err := r.st.GetPolicy(ctx, item.WorkspaceID)
 		if err != nil {
 			return err
@@ -1125,7 +980,7 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 	case CaseAlertActionAcknowledge:
 		if !state.Triggered {
 			if !state.Resolved && !state.Acknowledged && state.DesiredAction != CaseAlertActionResolve && (state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge) {
-				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionAcknowledge, currentDedup, now.UTC().UnixMilli())
+				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionAcknowledge, dedupKey, now.UTC().UnixMilli())
 				return err
 			}
 			return nil
@@ -1140,7 +995,7 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 		caseClosed := c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil
 		if !state.Triggered && !(state.TriggerAttempted && caseClosed) {
 			if state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve {
-				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionResolve, currentDedup, now.UTC().UnixMilli())
+				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionResolve, dedupKey, now.UTC().UnixMilli())
 				return err
 			}
 			return nil
@@ -1154,16 +1009,7 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 	if p.Hostname == "" {
 		p.Hostname = caseAlertHostname(*c, models.Host{})
 	}
-	if p.Episode == 0 {
-		p.Episode = c.Episode
-	}
-	dedup := p.DedupKey
-	if dedup == "" {
-		dedup = state.DedupKey
-	}
-	if dedup == "" {
-		dedup = CasePagerDutyDedupKey(item.WorkspaceID, ch.ID, c.ID, p.Episode)
-	}
+	dedup := dedupKey
 	if p.Title == "" {
 		p.Title = caseAlertTitle(*c, p.Hostname, p.Action)
 	}
@@ -1214,30 +1060,19 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 			return herr
 		}
 		for _, followAction := range []string{CaseAlertActionResolve, CaseAlertActionAcknowledge} {
-			followPayload := buildCaseAlertPayload(item.WorkspaceID, host, *c, ch.ID, followAction, baseURL)
-			followPayload.Episode = p.Episode
-			followData, merr := json.Marshal(followPayload)
-			if merr != nil {
-				return merr
-			}
-			followDedupe := caseAlertReconciledOutboxDedupeKey(ch.ID, c.ID, p.Episode, followAction)
+			followPayload := buildCaseAlertPayloadWithDedup(item.WorkspaceID, host, *c, ch.ID, followAction, baseURL, episode, dedup)
+			followDedupe := caseAlertReconciledOutboxDedupeKey(ch.ID, c.ID, episode, followAction)
 			if followAction == CaseAlertActionAcknowledge {
 				followDedupe += ":" + item.ID
 			}
-			followItem := &models.DeliveryOutboxItem{
-				WorkspaceID:   item.WorkspaceID,
-				Kind:          models.DeliveryKindCaseAlert,
-				DedupeKey:     followDedupe,
-				PayloadJSON:   string(followData),
-				Attempts:      0,
-				NextAttemptAt: now,
-				CreatedAt:     now,
-				UpdatedAt:     now,
+			followItem, merr := newCaseAlertOutboxItem(item.WorkspaceID, followDedupe, followPayload, now)
+			if merr != nil {
+				return merr
 			}
 			if followAction == CaseAlertActionResolve {
-				reconciledResolve = followItem
+				reconciledResolve = &followItem
 			} else {
-				reconciledAck = followItem
+				reconciledAck = &followItem
 			}
 		}
 	}
@@ -1254,7 +1089,7 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 	return err
 }
 
-func (r *Router) sendAlert(ctx context.Context, ch models.AlertChannel, hostID string, payload AlertPayload, now time.Time) models.AlertEvent {
+func (r *Router) sendAndRecordAlert(ctx context.Context, ch models.AlertChannel, hostID string, payload AlertPayload, now time.Time) (models.AlertEvent, error) {
 	event := models.AlertEvent{
 		ID:          id.New("alert"),
 		WorkspaceID: payload.WorkspaceID,
@@ -1268,16 +1103,21 @@ func (r *Router) sendAlert(ctx context.Context, ch models.AlertChannel, hostID s
 		SentAt:      now,
 	}
 	n, err := r.notifierFor(ch)
+	if err == nil {
+		err = n.Notify(ctx, payload)
+	}
 	if err != nil {
-		event.Status = "failed"
-		event.Error = collectors.ScrubSecrets(err.Error())
-	} else if err := n.Notify(ctx, payload); err != nil {
 		event.Status = "failed"
 		event.Error = collectors.ScrubSecrets(err.Error())
 	} else {
 		event.Status = "sent"
 	}
 	_ = r.st.CreateAlertEvent(ctx, event)
+	return event, err
+}
+
+func (r *Router) sendAlert(ctx context.Context, ch models.AlertChannel, hostID string, payload AlertPayload, now time.Time) models.AlertEvent {
+	event, _ := r.sendAndRecordAlert(ctx, ch, hostID, payload, now)
 	return event
 }
 
