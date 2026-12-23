@@ -44,18 +44,18 @@ server stays running while the full §8.2 workflow is exercised over
    posture (`/api/v1/crypto`), plus polling `/api/v1/ready` until
    `analysis_pending == 0` while failing immediately if `analysis_failed > 0`.
    This is followed by advisory reevaluation
-   (`POST /api/v1/advisories/refresh`) and MCP `initialize` plus `tools/list`
-   on `/mcp`.
+   (`POST /api/v1/advisories/refresh`), live CBOM export
+   (`GET /api/v1/crypto/cbom`, asserting CycloneDX 1.6 metadata),
+   live scan evaluation (`POST /api/v1/scans/evaluate`, asserting a valid
+   decision), and MCP `initialize` plus `tools/list` on `/mcp`.
 5. Clean SIGTERM shutdown of the server.
 
-`/api/v1/crypto/cbom` and `/api/v1/scans/evaluate` route registration is owned
-by PR 2. They are intentionally deferred from this PR's live egress-proof HTTP
-checks and recorded in the summary as
-`"deferred_to_pr2_routes": ["/api/v1/crypto/cbom", "/api/v1/scans/evaluate"]`;
-PR 3 exercises `/api/v1/crypto`, `/api/v1/hosts`, `/api/v1/findings`,
-`/api/v1/advisories/refresh`, MCP `initialize` + `tools/list`, and live HTTPS
-agent `scan --submit`, and the deferred routes will be added to the live checks
-once PR 2 wires them.
+`/api/v1/crypto/cbom` and `/api/v1/scans/evaluate` are exercised live in
+`bench/egress-proof.sh`, and the summary records
+`"deferred_to_pr2_routes": []`. The live workflow also covers
+`/api/v1/ready`, `/api/v1/health`, `/api/v1/hosts`, `/api/v1/findings`,
+`/api/v1/crypto`, `/api/v1/advisories/refresh`, MCP `initialize` plus
+`tools/list`, and live HTTPS agent `scan --submit`.
 
 The agent and server binaries are both traced end to end. The matrix runs
 under both `GOFIPS140=v1.0.0` and strict `GOFIPS140=v1.0.0

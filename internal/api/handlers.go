@@ -24,6 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
+	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 type userView struct {
@@ -636,9 +637,13 @@ func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
 		return
 	}
+	proj := auth.HostDetailProjectionFor(p)
 	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snapshots[host.ID]})
+		inputs = append(inputs, analyzer.TriageHostInput{
+			Host:     host,
+			Snapshot: auth.ProjectSnapshotForAnalysis(snapshots[host.ID], proj),
+		})
 	}
 
 	resp, err := s.triage.Evaluate(ctx, req, inputs)
@@ -653,6 +658,16 @@ func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request, p *auth.Pr
 			writeError(w, http.StatusBadRequest, msg)
 		}
 		return
+	}
+	if projected := auth.ProjectTriageResponse(resp, proj); projected != nil {
+		resp = projected
+	}
+	if s.metrics != nil {
+		for _, host := range resp.Hosts {
+			if host.Reachability != nil {
+				s.metrics.IncReachability(string(host.Reachability.State))
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1186,7 +1201,14 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		policy.RuntimeAllowlist = validated
 	}
 	if req.DefaultTriagePrompt != nil {
-		policy.DefaultTriagePrompt = strings.TrimSpace(*req.DefaultTriagePrompt)
+		prompt := strings.TrimSpace(*req.DefaultTriagePrompt)
+		if prompt != "" {
+			if err := wakeups.ValidatePromptTemplate(prompt); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		policy.DefaultTriagePrompt = prompt
 	}
 	if req.CanaryPaths != nil {
 		validated, err := ebpf.ValidateCanaryPaths(*req.CanaryPaths)

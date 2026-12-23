@@ -328,13 +328,14 @@ const (
 )
 
 type CollectorReport struct {
-	Status          string    `json:"status"`
-	Error           string    `json:"error,omitempty"`
-	StartedAt       time.Time `json:"started_at,omitempty"`
-	CollectedAt     time.Time `json:"collected_at,omitempty"`
-	Authoritative   bool      `json:"authoritative"`
-	CoverageVersion int       `json:"coverage_version,omitempty"`
-	Truncated       bool      `json:"truncated,omitempty"`
+	Status                string    `json:"status"`
+	Error                 string    `json:"error,omitempty"`
+	StartedAt             time.Time `json:"started_at,omitempty"`
+	CollectedAt           time.Time `json:"collected_at,omitempty"`
+	Authoritative         bool      `json:"authoritative"`
+	CoverageVersion       int       `json:"coverage_version,omitempty"`
+	Truncated             bool      `json:"truncated,omitempty"`
+	PortsCompleteFamilies *bool     `json:"ports_complete_families,omitempty"`
 }
 
 func isSlowCollector(name string) bool {
@@ -534,8 +535,9 @@ type SSHConfig struct {
 }
 
 type DockerPosture struct {
-	Available  bool              `json:"available"`
-	Containers []DockerContainer `json:"containers"`
+	Available          bool              `json:"available"`
+	Containers         []DockerContainer `json:"containers"`
+	UnsupportedRuntime string            `json:"unsupported_runtime,omitempty"`
 }
 
 type DockerContainer struct {

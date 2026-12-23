@@ -463,7 +463,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				unlockHost()
 				return res, failureSummary, err
 			}
-			persisted, updatedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, entry.analyzed.Findings, nil, now)
+			persisted, updatedHost, err := s.store.CommitHostAnalysisWithOrigin(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, models.OriginAdvisory, "", entry.analyzed.Findings, nil, now)
 			if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
 				unlockHost()
 				continue
@@ -475,17 +475,80 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			host = *updatedHost
 			unlockHost()
 
+			if s.cases != nil {
+				if _, rerr := s.cases.ReconcileHost(ctx, workspaceID, host.ID, nil); rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
+					log.Printf("api: advisory reeval case reconcile host %s: %v", host.ID, rerr)
+				}
+			}
 			dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
-			if len(dispatch) == 0 {
+			escalations := make([]models.Finding, 0, len(dispatch))
+			for _, finding := range dispatch {
+				if evidenceBool(finding.Evidence, "kev_promoted") || evidenceBool(finding.Evidence, "epss_spike") {
+					escalations = append(escalations, finding)
+				}
+			}
+			if len(escalations) == 0 {
 				continue
 			}
-			if s.alerts != nil {
-				events := s.alerts.DispatchFindings(ctx, workspaceID, host, dispatch, *policy, s.configuredBaseURL())
-				res.AlertsDispatched += len(events)
+			type caseEscalationGroup struct {
+				c        models.Case
+				findings []models.Finding
 			}
-			if s.wakeups != nil {
-				events := s.wakeups.DispatchFindings(ctx, workspaceID, host, dispatch, s.configuredBaseURL())
-				res.WakeupsDispatched += len(events)
+			groups := map[string]*caseEscalationGroup{}
+			groupOrder := make([]string, 0)
+			unassociated := make([]models.Finding, 0, len(escalations))
+			for _, finding := range escalations {
+				if s.cases != nil {
+					c, cerr := s.store.GetActiveCaseForFinding(ctx, workspaceID, finding.ID)
+					if cerr == nil && c != nil {
+						group := groups[c.ID]
+						if group == nil {
+							group = &caseEscalationGroup{c: *c}
+							groups[c.ID] = group
+							groupOrder = append(groupOrder, c.ID)
+						}
+						group.findings = append(group.findings, finding)
+						continue
+					}
+					if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						log.Printf("api: advisory reeval active case lookup for finding %s: %v", finding.ID, cerr)
+						recordFailure("case lookup failed")
+						continue
+					}
+				}
+				unassociated = append(unassociated, finding)
+			}
+			configured := s.configuredBaseURL()
+			queuedCaseEscalation := false
+			for _, caseID := range groupOrder {
+				group := groups[caseID]
+				if s.alerts != nil {
+					if err := s.alerts.DispatchCaseEscalation(ctx, workspaceID, host, group.c, group.findings, *policy, configured); err != nil {
+						log.Printf("api: case escalation alert failed for case %s: %v", group.c.ID, err)
+						recordFailure("case escalation alert failed")
+					}
+				}
+				if s.wakeups != nil {
+					if err := s.wakeups.EnqueueCaseEscalations(ctx, workspaceID, host, group.c, group.findings, configured); err != nil {
+						log.Printf("api: case escalation wakeup enqueue failed for case %s: %v", group.c.ID, err)
+						recordFailure("case escalation wakeup enqueue failed")
+					} else {
+						queuedCaseEscalation = true
+					}
+				}
+			}
+			if queuedCaseEscalation {
+				s.wakeDeliveryOutboxWorkers()
+			}
+			if len(unassociated) > 0 {
+				if s.alerts != nil {
+					events := s.alerts.DispatchFindings(ctx, workspaceID, host, unassociated, *policy, configured)
+					res.AlertsDispatched += len(events)
+				}
+				if s.wakeups != nil {
+					events := s.wakeups.DispatchFindings(ctx, workspaceID, host, unassociated, configured)
+					res.WakeupsDispatched += len(events)
+				}
 			}
 		}
 

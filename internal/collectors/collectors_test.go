@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -2455,6 +2456,49 @@ func TestCollectAllMarksTruncatedTLSReport(t *testing.T) {
 	}
 }
 
+func TestCollectorReportPortsCompleteFamiliesJSONRoundTrip(t *testing.T) {
+	complete := true
+	report := models.CollectorReport{
+		Status:                models.CollectorStatusComplete,
+		Authoritative:         true,
+		CoverageVersion:       models.CurrentCoverageVersion,
+		PortsCompleteFamilies: &complete,
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal complete report: %v", err)
+	}
+	if !strings.Contains(string(raw), `"ports_complete_families":true`) {
+		t.Fatalf("complete report JSON = %s, want ports_complete_families true", raw)
+	}
+	var decoded models.CollectorReport
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal complete report: %v", err)
+	}
+	if decoded.PortsCompleteFamilies == nil || !*decoded.PortsCompleteFamilies {
+		t.Fatalf("complete report round-trip = %+v, want ports_complete_families true", decoded)
+	}
+
+	partial := models.CollectorReport{
+		Status:          models.CollectorStatusPartial,
+		CoverageVersion: models.CurrentCoverageVersion,
+	}
+	raw, err = json.Marshal(partial)
+	if err != nil {
+		t.Fatalf("marshal partial report: %v", err)
+	}
+	if strings.Contains(string(raw), "ports_complete_families") {
+		t.Fatalf("partial report JSON = %s, want ports_complete_families omitted", raw)
+	}
+	decoded = models.CollectorReport{}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal partial report: %v", err)
+	}
+	if decoded.PortsCompleteFamilies != nil {
+		t.Fatalf("partial report round-trip = %+v, want nil ports_complete_families", decoded)
+	}
+}
+
 func TestParseSSHConfigMetadataFields(t *testing.T) {
 	main := `/etc/ssh/sshd_config`
 	dropIn := `/etc/ssh/sshd_config.d/50-test.conf`
@@ -2777,5 +2821,17 @@ func TestCollectAllAssignsPartialTLSCerts(t *testing.T) {
 	report := facts.CollectorReports["tls"]
 	if report.Status != models.CollectorStatusPartial || report.Authoritative {
 		t.Fatalf("tls report = %+v, want partial non-authoritative", report)
+	}
+}
+
+func TestMissingPodmanSocketReportsUnavailable(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "podman.sock")
+	_, err := collectDockerWithRuntime(context.Background(), "podman", missing)
+	if err == nil {
+		t.Fatalf("expected error for missing podman socket")
+	}
+	var statusErr collectorStatusError
+	if !errors.As(err, &statusErr) || statusErr.status != models.CollectorStatusUnavailable {
+		t.Fatalf("missing podman socket status = %v, want %s", err, models.CollectorStatusUnavailable)
 	}
 }

@@ -41,16 +41,11 @@ func (s *Server) handleCryptoCBOM(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
 		return
 	}
-	proj := auth.HostDetailProjectionFor(p)
 	projected := make(map[string]*models.Snapshot, len(snapshots))
-	canReadRuntime := p.HasPermission(models.PermRuntimeRead)
 	for hostID, snap := range snapshots {
-		cp := auth.ProjectSnapshot(snap, proj)
+		cp := auth.ProjectSnapshotForCBOM(snap, p)
 		if cp == nil {
 			continue
-		}
-		if !canReadRuntime {
-			cp.Facts.LoadedLibraries = nil
 		}
 		projected[hostID] = cp
 	}

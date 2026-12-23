@@ -16,6 +16,8 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -1036,15 +1038,93 @@ func permCovers(list, required []string) bool {
 	return true
 }
 
-// MintWakeupMCPToken mints a short-lived, read-only service token pinned to one workspace.
+// CanonicalMCPEndpoint validates a base URL and returns its canonical MCP endpoint.
+func CanonicalMCPEndpoint(baseURL string) (string, error) {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return "", errors.New("mcp endpoint is required")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f || trimmed[i] == '?' || trimmed[i] == '#' {
+			return "", errors.New("invalid mcp endpoint")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
+		return "", errors.New("invalid mcp endpoint")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("invalid mcp endpoint")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", errors.New("invalid mcp endpoint")
+		}
+	default:
+		return "", errors.New("invalid mcp endpoint")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("invalid mcp endpoint")
+		}
+	}
+	path := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(path, "/mcp") {
+		path += "/mcp"
+	}
+	return scheme + "://" + u.Host + path, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+// ValidateCaseTokenResource requires a canonical MCP endpoint URL for case tokens.
+func ValidateCaseTokenResource(resource string) error {
+	if resource == "" || resource != strings.TrimSpace(resource) {
+		return errors.New("invalid case token resource")
+	}
+	if !strings.HasSuffix(resource, "/mcp") || strings.HasSuffix(resource, "/mcp/mcp") {
+		return errors.New("invalid case token resource")
+	}
+	canonical, err := CanonicalMCPEndpoint(resource)
+	if err != nil || canonical != resource {
+		return errors.New("invalid case token resource")
+	}
+	return nil
+}
+
+// MintWakeupMCPToken fails closed: wakeup tokens must be bound to an active case.
 func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
+	return "", time.Time{}, fmt.Errorf("%w: wakeup tokens must be bound to an active case", ErrWakeupDelegationDenied)
+}
+
+// MintCaseWakeupMCPToken mints a short-lived token bound to one active case and wakeup.
+func (a *LocalAdminAuth) MintCaseWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, caseID string, caseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
 		return "", time.Time{}, ErrInvalidWorkspace
 	}
-	if !wakeup.IncludeMCPToken || strings.TrimSpace(wakeup.ID) == "" || (wakeup.WorkspaceID != "" && wakeup.WorkspaceID != workspaceID) {
+	triggerFindingID = strings.TrimSpace(triggerFindingID)
+	triggerEvent = strings.TrimSpace(triggerEvent)
+	destinationURL := strings.TrimSpace(wakeup.Config["url"])
+	if !wakeup.IncludeMCPToken || strings.TrimSpace(wakeup.ID) == "" || (wakeup.WorkspaceID != "" && wakeup.WorkspaceID != workspaceID) || strings.TrimSpace(caseID) == "" || strings.TrimSpace(resource) == "" {
 		return "", time.Time{}, fmt.Errorf("%w: wakeup token delegation is not enabled for workspace", ErrWakeupDelegationDenied)
 	}
+	if caseVersion < 1 || wakeup.UpdatedAt.IsZero() || destinationURL == "" || triggerFindingID == "" || triggerEvent == "" {
+		return "", time.Time{}, fmt.Errorf("%w: case version, wakeup revision, destination, trigger finding, and trigger event are required", ErrWakeupDelegationDenied)
+	}
+	if err := ValidateCaseTokenResource(resource); err != nil {
+		return "", time.Time{}, fmt.Errorf("%w: %v", ErrWakeupDelegationDenied, err)
+	}
+	normalizedResource := resource
 	if ttl <= 0 {
 		ttl = DefaultWakeupTokenTTL
 	}
@@ -1058,16 +1138,22 @@ func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID str
 	now := a.now().UTC()
 	expiresAt := now.Add(ttl)
 	params := store.WakeupTokenMintParams{
-		WorkspaceID:       workspaceID,
-		WakeupID:          wakeup.ID,
-		ExpectedUpdatedAt: wakeup.UpdatedAt,
-		ExpectedURL:       strings.TrimSpace(wakeup.Config["url"]),
+		WorkspaceID:         workspaceID,
+		WakeupID:            wakeup.ID,
+		ExpectedUpdatedAt:   wakeup.UpdatedAt,
+		ExpectedURL:         destinationURL,
+		CaseID:              caseID,
+		ExpectedCaseVersion: caseVersion,
+		TriggerFindingID:    triggerFindingID,
+		TriggerEvent:        triggerEvent,
+		Resource:            normalizedResource,
 		Token: models.OAuthToken{
 			ID:          id.New("otok"),
 			TokenHash:   hash,
 			ClientID:    WakeupOAuthClientID,
 			WorkspaceID: workspaceID,
-			Scope:       ScopeRead,
+			Scope:       "",
+			Permissions: []string{},
 			ExpiresAt:   expiresAt,
 			CreatedAt:   now,
 		},
@@ -1089,29 +1175,48 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		return nil, ErrInvalidToken
 	}
 	if tok.UserID == "" {
-		if tok.ClientID != WakeupOAuthClientID || strings.TrimSpace(tok.WorkspaceID) == "" {
+		if tok.ClientID != WakeupOAuthClientID ||
+			strings.TrimSpace(tok.WorkspaceID) == "" ||
+			strings.TrimSpace(tok.CaseID) == "" ||
+			strings.TrimSpace(tok.WakeupID) == "" ||
+			strings.TrimSpace(tok.Resource) == "" ||
+			len(tok.WakeupBindingHash) != 32 ||
+			tok.RefreshTokenHash != "" ||
+			tok.RefreshExpiresAt != nil {
 			return nil, ErrInvalidToken
 		}
 		if !tok.CreatedAt.IsZero() && tok.ExpiresAt.Sub(tok.CreatedAt) > MaxWakeupTokenTTL {
 			return nil, ErrInvalidToken
 		}
+		if err := ValidateCaseTokenResource(tok.Resource); err != nil {
+			return nil, ErrInvalidToken
+		}
+		if err := a.st.RevalidateCaseWakeupToken(ctx, *tok, now); err != nil {
+			return nil, ErrInvalidToken
+		}
 		if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= 5*time.Minute {
 			_ = a.st.TouchOAuthToken(ctx, tok.ID, now)
 		}
-		effPerms := models.IntersectPermissions(models.ReadOnlyPermissions(), tok.Permissions)
 		exp := tok.ExpiresAt.UTC()
 		p := &Principal{
-			Kind:             PrincipalOAuth,
-			ID:               tok.ID,
-			ClientID:         tok.ClientID,
-			WorkspaceID:      tok.WorkspaceID,
-			AllWorkspaces:    false,
-			Name:             "wakeup-agent",
-			Role:             models.SystemRoleViewer,
-			Scopes:           []string{ScopeRead},
-			Permissions:      effPerms,
-			TokenPermissions: effPerms,
-			ExpiresAt:        &exp,
+			Kind:          PrincipalOAuth,
+			ID:            tok.ID,
+			ClientID:      tok.ClientID,
+			WorkspaceID:   tok.WorkspaceID,
+			AllWorkspaces: false,
+			Name:          "wakeup-agent",
+			Role:          "case_reader",
+			Scopes:        nil,
+			Permissions:   nil,
+			CaseBinding: &models.CaseBinding{
+				WorkspaceID:     tok.WorkspaceID,
+				CaseID:          tok.CaseID,
+				WakeupID:        tok.WakeupID,
+				WakeupUpdatedAt: tok.WakeupUpdatedAt,
+				BindingHash:     append([]byte(nil), tok.WakeupBindingHash...),
+				Resource:        tok.Resource,
+			},
+			ExpiresAt: &exp,
 		}
 		p.IndexPermissions()
 		return p, nil
@@ -1181,6 +1286,9 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 
 func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Principal, workspaceRef string) (*Principal, error) {
 	workspaceRef = strings.TrimSpace(workspaceRef)
+	if p.IsCaseToken() && workspaceRef != "" {
+		return nil, ErrForbidden
+	}
 	if workspaceRef == "" {
 		return p, nil
 	}
@@ -1260,6 +1368,12 @@ func (a *LocalAdminAuth) AuthenticateRequest(r *http.Request) (*Principal, error
 	}
 	if err != nil {
 		return nil, err
+	}
+	if p.IsCaseToken() {
+		if strings.TrimSpace(r.Header.Get("X-Workspace-ID")) != "" || strings.TrimSpace(r.URL.Query().Get("workspace")) != "" {
+			return nil, ErrForbidden
+		}
+		return p, nil
 	}
 	wsRef := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
 	if wsRef == "" {

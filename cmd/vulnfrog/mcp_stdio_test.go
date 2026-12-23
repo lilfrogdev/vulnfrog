@@ -594,3 +594,35 @@ func TestMCPStdioReloadsDiskCredentialsAfterNonRefreshable401(t *testing.T) {
 		t.Fatalf("second response after disk reload = %s, want ok:true", second)
 	}
 }
+
+func TestMCPResourcesModernHeaderForwarding(t *testing.T) {
+	srv, recorded := newHeaderRecordingMCPServer(t)
+	h := newMCPHarness(t)
+	if err := saveConfigFile(h.configPath, CLIConfig{ServerURL: srv.URL, AccessToken: "access-1"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"resources/templates/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"vulnfrog://cases/case_1"}}`,
+	}, "\n") + "\n"
+	if code := h.run(input); code != 0 {
+		t.Fatalf("cmdMCP exit code = %d, want 0 (stderr: %s)", code, h.errOut.String())
+	}
+	got := recorded()
+	want := []recordedMCPHeaders{
+		{Method: "server/discover", ProtocolVersion: "2026-07-28", McpMethod: "server/discover"},
+		{Method: "resources/list", ProtocolVersion: "2026-07-28", McpMethod: "resources/list"},
+		{Method: "resources/templates/list", ProtocolVersion: "2026-07-28", McpMethod: "resources/templates/list"},
+		{Method: "resources/read", ProtocolVersion: "2026-07-28", McpMethod: "resources/read", McpName: "vulnfrog://cases/case_1"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("requests = %d, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("request %d headers = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

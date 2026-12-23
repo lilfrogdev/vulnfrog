@@ -206,6 +206,31 @@ func TestHandleCryptoCBOMProjection(t *testing.T) {
 	}
 }
 
+func TestHandleCryptoCBOMProjectionMinimumPermissions(t *testing.T) {
+	s := newCBOMTestServer(t)
+	seedCBOMFixtures(t, s)
+
+	minPerms := []string{models.PermComplianceExport, models.PermHostsRead}
+	rec, body := callCBOM(t, s, "/api/v1/crypto/cbom", cbomTestPrincipal(minPerms...))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, body)
+	}
+	if !json.Valid([]byte(body)) {
+		t.Fatalf("response is not valid JSON: %s", body)
+	}
+	if !strings.Contains(body, "prod.cbom:443") || !strings.Contains(body, `"value":"installed"`) {
+		t.Fatalf("minimum-permission CBOM missing TLS cert or installed library: %s", body)
+	}
+	for _, hidden := range []string{
+		`"vulnfrog:fips_enabled"`, `"vulnfrog:ssh_pqc_kex"`, `"value":"configured"`,
+		`"type":"ssh"`, "mlkem768x25519-sha256", `"value":"loaded"`, "libcrypto.so.3",
+	} {
+		if strings.Contains(body, hidden) {
+			t.Fatalf("minimum-permission CBOM leaked %q: %s", hidden, body)
+		}
+	}
+}
+
 func TestHandleCryptoCBOMFilters(t *testing.T) {
 	s := newCBOMTestServer(t)
 	seedCBOMFixtures(t, s)

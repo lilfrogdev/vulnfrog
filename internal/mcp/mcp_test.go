@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2727,6 +2728,7 @@ func newWakeupTarget(t *testing.T) (*httptest.Server, <-chan map[string]any) {
 func TestWakeupTools(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 	ctx := context.Background()
 	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
 	reader := createKey(t, a, "wakeup-reader", models.PermAlertsRead)
@@ -2838,12 +2840,114 @@ func TestWakeupTools(t *testing.T) {
 	}
 }
 
+func newWakeupTargetWithHeaders(t *testing.T) (*httptest.Server, <-chan map[string]any, <-chan http.Header) {
+	t.Helper()
+	received := make(chan map[string]any, 4)
+	headers := make(chan http.Header, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		received <- payload
+		headers <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, received, headers
+}
+
+func mcpBearerRequest(t *testing.T, s *Server, token string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func seedActiveCaseForWakeup(t *testing.T, st store.Store, host models.Host) (models.Case, models.Finding) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	finding := models.Finding{
+		ID:          "fnd_wakeup_case_1",
+		WorkspaceID: host.WorkspaceID,
+		HostID:      host.ID,
+		Fingerprint: "fp-wakeup-case-1",
+		RuleID:      "cve-package",
+		Category:    models.CategoryCVE,
+		Severity:    models.SeverityCritical,
+		Status:      models.FindingStatusOpen,
+		Title:       "Vulnerable openssl",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}
+	if _, err := st.UpsertFindings(ctx, host.WorkspaceID, host.ID, []models.Finding{finding}, now); err != nil {
+		t.Fatalf("UpsertFindings: %v", err)
+	}
+	state, err := st.GetHostCaseState(ctx, host.WorkspaceID, host.ID)
+	if err != nil {
+		t.Fatalf("GetHostCaseState: %v", err)
+	}
+	key := sha256.Sum256([]byte("case-wakeup:" + host.ID))
+	memberHash := sha256.Sum256([]byte("member-wakeup:" + finding.ID))
+	c := models.Case{
+		WorkspaceID:        host.WorkspaceID,
+		ID:                 "cas_wakeup_1",
+		HostID:             host.ID,
+		CaseKey:            key[:],
+		Episode:            1,
+		Kind:               models.CaseKindPackage,
+		TargetJSON:         `{"kind":"package","package_name":"openssl"}`,
+		State:              models.CaseStateOpen,
+		Severity:           models.SeverityCritical,
+		MemberHash:         memberHash[:],
+		CreatedMs:          now.UnixMilli(),
+		UpdatedMs:          now.UnixMilli(),
+		LastSeenMs:         now.UnixMilli(),
+		DeliveryStateJSON:  "{}",
+		ActiveFindingCount: 1,
+	}
+	if err := st.ApplyHostCaseReconciliation(ctx, store.CaseReconcileHostUpdate{
+		WorkspaceID:            host.WorkspaceID,
+		HostID:                 host.ID,
+		ExpectedCaseGeneration: state.CaseGeneration,
+		ExpectedHostRevision:   state.Revision,
+		NowMs:                  now.UnixMilli(),
+		UpsertCases:            []models.Case{c},
+		CaseFindings: map[string][]models.CaseFinding{
+			c.ID: {{
+				WorkspaceID: host.WorkspaceID,
+				CaseID:      c.ID,
+				FindingID:   finding.ID,
+				Fingerprint: finding.Fingerprint,
+				RuleID:      finding.RuleID,
+				Category:    finding.Category,
+				TargetHash:  key[:],
+				FirstSeenMs: now.UnixMilli(),
+				LastSeenMs:  now.UnixMilli(),
+				Active:      true,
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyHostCaseReconciliation: %v", err)
+	}
+	stored, err := st.GetCase(ctx, host.WorkspaceID, c.ID)
+	if err != nil {
+		t.Fatalf("GetCase: %v", err)
+	}
+	return *stored, finding
+}
+
 func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 	host, _ := seedHost(t, st)
+	c, finding := seedActiveCaseForWakeup(t, st, host)
 	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-	ts, received := newWakeupTarget(t)
+	ts, received, headers := newWakeupTargetWithHeaders(t)
 
 	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
 		"name":              "MCP wakeup",
@@ -2856,20 +2960,39 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	}
 	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
 
-	before := time.Now().UTC()
+	// Test wakeups never mint or embed bearer tokens.
 	result, text, isErr = callTool(t, s, writer, "test_wakeup", map[string]any{"id": wakeupID})
-	if isErr {
-		t.Fatalf("test_wakeup error: %s", text)
+	if isErr || result["ok"] != true {
+		t.Fatalf("test_wakeup error=%s result=%v", text, result)
 	}
-	if result["ok"] != true {
-		t.Errorf("test_wakeup ok = %v", result["ok"])
+	testPayload := <-received
+	testHeaders := <-headers
+	if got := testHeaders.Get("X-Vulnfrog-MCP-Token"); got != "" {
+		t.Fatalf("test_wakeup unexpectedly sent MCP token header: %q", got)
 	}
-	mcp := asMap(t, (<-received)["mcp"])
-	token, _ := mcp["token"].(string)
+	if mcpMap, ok := testPayload["mcp"].(map[string]any); ok {
+		if tok, _ := mcpMap["token"].(string); tok != "" {
+			t.Fatalf("test_wakeup leaked token in JSON body: %q", tok)
+		}
+	}
+
+	// Real case dispatch mints a case-scoped token delivered only via header.
+	before := time.Now().UTC()
+	events := s.wakeups.DispatchCase(context.Background(), host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+	if len(events) != 1 || events[0].Status != "sent" {
+		t.Fatalf("DispatchCase events = %+v", events)
+	}
+	payload := <-received
+	hdr := <-headers
+	token := hdr.Get("X-Vulnfrog-MCP-Token")
 	if !strings.HasPrefix(token, "vfo_") {
-		t.Fatalf("mcp token = %q, want vfo_ prefix", token)
+		t.Fatalf("header X-Vulnfrog-MCP-Token = %q, want vfo_ prefix", token)
 	}
-	expiresRaw, _ := mcp["token_expires_at"].(string)
+	mcpMap := asMap(t, payload["mcp"])
+	if bodyTok, _ := mcpMap["token"].(string); bodyTok != "" {
+		t.Fatalf("wakeup JSON body leaked bearer token: %q", bodyTok)
+	}
+	expiresRaw, _ := mcpMap["token_expires_at"].(string)
 	expiresAt, err := time.Parse(time.RFC3339, expiresRaw)
 	if err != nil {
 		t.Fatalf("parse token expiry %q: %v", expiresRaw, err)
@@ -2878,33 +3001,40 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 		t.Errorf("wakeup mcp token ttl = %v, want about 15m", ttl)
 	}
 
-	result, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{})
-	if isErr {
-		t.Fatalf("wakeup token list_hosts error: %s", text)
+	// Case-bound token may read its assigned case resource, but is denied all tools.
+	storedWakeup, err := st.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("GetAgentWakeup: %v", err)
 	}
-	if hosts := asSlice(t, result["hosts"]); len(hosts) != 1 || asMap(t, hosts[0])["id"] != host.ID {
-		t.Errorf("wakeup token hosts = %+v", hosts)
+	readToken, _, err := a.MintCaseWakeupMCPToken(context.Background(), models.DefaultWorkspaceID, *storedWakeup, c.ID, c.Version, finding.ID, models.WakeupEventFindingOpened, s.baseURL+"/mcp", time.Minute)
+	if err != nil {
+		t.Fatalf("MintCaseWakeupMCPToken: %v", err)
 	}
-
-	_, text, isErr = callTool(t, s, token, "suppress_finding", map[string]any{"fingerprint": "fp-x", "reason": "nope"})
-	if !isErr || text != "forbidden: missing permission findings:suppress" {
-		t.Errorf("wakeup token suppress_finding error = %q isError = %v", text, isErr)
+	readReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"vulnfrog://cases/` + c.ID + `"}}`)
+	readRec := mcpBearerRequest(t, s, readToken, readReq)
+	if readRec.Code != http.StatusOK || strings.Contains(readRec.Body.String(), `"error"`) {
+		t.Fatalf("case token resources/read failed: code=%d body=%s", readRec.Code, readRec.Body.String())
 	}
-
-	_, text, isErr = callTool(t, s, token, "approve_pairing", map[string]any{"code": "PAIR-X"})
-	if !isErr || text != "forbidden: missing permission hosts:enroll" {
-		t.Errorf("wakeup token approve_pairing error = %q isError = %v", text, isErr)
+	for _, toolName := range []string{"list_hosts", "suppress_finding", "approve_pairing"} {
+		body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + toolName + `","arguments":{}}}`)
+		rec := mcpBearerRequest(t, s, readToken, body)
+		if !strings.Contains(rec.Body.String(), `-32024`) {
+			t.Errorf("case token tools/call(%s) = %s, want -32024 forbidden", toolName, rec.Body.String())
+		}
 	}
-
-	_, text, isErr = callTool(t, s, token, "list_hosts", map[string]any{"workspace": "ws_other"})
-	if !isErr || text != "forbidden: unauthorized workspace" {
-		t.Errorf("wakeup token cross-workspace error = %q isError = %v", text, isErr)
+	crossWS := httptest.NewRequest(http.MethodPost, "/mcp?workspace=ws_other", bytes.NewReader(readReq))
+	crossWS.Header.Set("Authorization", "Bearer "+readToken)
+	crossRec := httptest.NewRecorder()
+	s.ServeHTTP(crossRec, crossWS)
+	if crossRec.Code != http.StatusForbidden {
+		t.Errorf("case token workspace override status = %d, want 403", crossRec.Code)
 	}
 }
 
 func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 	ctx := context.Background()
 	ts, received := newWakeupTarget(t)
 	alertsWriter := createKey(t, a, "alerts-writer", models.PermAlertsRead, models.PermAlertsWrite)
@@ -2971,8 +3101,11 @@ func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
 	if isErr {
 		t.Fatalf("delegator test_wakeup error: %s", text)
 	}
-	if token, _ := asMap(t, (<-received)["mcp"])["token"].(string); !strings.HasPrefix(token, "vfo_") {
-		t.Errorf("delegator test_wakeup token = %q, want vfo_ prefix", token)
+	testBody := <-received
+	if mcpMap, ok := testBody["mcp"].(map[string]any); ok {
+		if token, _ := mcpMap["token"].(string); token != "" {
+			t.Errorf("delegator test_wakeup unexpectedly leaked token %q in JSON body", token)
+		}
 	}
 
 	result, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
@@ -3025,6 +3158,7 @@ func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
 func TestWakeupToolsAlertsWriteOnlyAndProvenance(t *testing.T) {
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
+	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 	ctx := context.Background()
 	ts, received := newWakeupTarget(t)
 	writeOnly := createKey(t, a, "alerts-write-only", models.PermAlertsWrite)
@@ -3241,32 +3375,43 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 	t.Run("api key deleted", func(t *testing.T) {
 		s, st, a := newTestServer(t)
 		s.wakeups = wakeups.NewDispatcher(st, a, nil)
+		_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 		ctx := context.Background()
-		ts, received := newWakeupTarget(t)
+		host, _ := seedHost(t, st)
+		c, finding := seedActiveCaseForWakeup(t, st, host)
+		ts, received, headers := newWakeupTargetWithHeaders(t)
 		delegator := createKey(t, a, "wakeup-delegator", scopes...)
-		other := createKey(t, a, "wakeup-other", scopes...)
 		key, err := st.GetAPIKeyByHash(ctx, a.HashToken(delegator))
 		if err != nil {
 			t.Fatalf("get delegator key: %v", err)
 		}
 		result, text, isErr := callTool(t, s, delegator, "upsert_wakeup", map[string]any{
 			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-			"config": map[string]string{"url": ts.URL},
+			"cooldown_minutes": 0,
+			"config":           map[string]string{"url": ts.URL},
 		})
 		if isErr {
 			t.Fatalf("create include_mcp_token wakeup error: %s", text)
 		}
-		wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
-		if _, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID}); isErr {
-			t.Fatalf("test_wakeup before revocation error: %s", text)
+		_ = asMap(t, result["wakeup"])["id"]
+		events := s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		if len(events) != 1 || events[0].Status != "sent" {
+			t.Fatalf("DispatchCase before revocation = %+v", events)
 		}
 		<-received
+		token := (<-headers).Get("X-Vulnfrog-MCP-Token")
 		if err := st.DeleteAPIKey(ctx, models.DefaultWorkspaceID, key.ID); err != nil {
 			t.Fatalf("delete delegator api key: %v", err)
 		}
-		_, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID})
-		if !isErr || !strings.Contains(text, "delegator api key not found") {
-			t.Errorf("test_wakeup after delegator key deletion = %q isError = %v", text, isErr)
+		// Existing minted case token must immediately fail live revalidation.
+		readReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"vulnfrog://cases/` + c.ID + `"}}`)
+		if rec := mcpBearerRequest(t, s, token, readReq); rec.Code != http.StatusUnauthorized {
+			t.Errorf("revoked delegator token status = %d, want 401", rec.Code)
+		}
+		// Subsequent dispatch must fail minting and deliver nothing.
+		events = s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "delegator api key not found") {
+			t.Errorf("DispatchCase after delegator key deletion = %+v", events)
 		}
 		select {
 		case payload := <-received:
@@ -3278,8 +3423,11 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 	t.Run("workspace membership removed", func(t *testing.T) {
 		s, st, a := newTestServer(t)
 		s.wakeups = wakeups.NewDispatcher(st, a, nil)
+		_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 		ctx := context.Background()
-		ts, received := newWakeupTarget(t)
+		host, _ := seedHost(t, st)
+		c, finding := seedActiveCaseForWakeup(t, st, host)
+		ts, received, headers := newWakeupTargetWithHeaders(t)
 		user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "delegator@example.com", "supersecret", models.SystemRoleAdmin)
 		if err != nil {
 			t.Fatalf("create user: %v", err)
@@ -3295,25 +3443,31 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create session token: %v", err)
 		}
-		other := createKey(t, a, "wakeup-other", scopes...)
 		result, text, isErr := callToolWithSession(t, s, session, "upsert_wakeup", map[string]any{
 			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-			"config": map[string]string{"url": ts.URL},
+			"cooldown_minutes": 0,
+			"config":           map[string]string{"url": ts.URL},
 		})
 		if isErr {
 			t.Fatalf("create include_mcp_token wakeup error: %s", text)
 		}
-		wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
-		if _, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID}); isErr {
-			t.Fatalf("test_wakeup before membership removal error: %s", text)
+		_ = asMap(t, result["wakeup"])["id"]
+		events := s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		if len(events) != 1 || events[0].Status != "sent" {
+			t.Fatalf("DispatchCase before membership removal = %+v", events)
 		}
 		<-received
+		token := (<-headers).Get("X-Vulnfrog-MCP-Token")
 		if err := st.DeleteWorkspaceMember(ctx, models.DefaultWorkspaceID, user.ID); err != nil {
 			t.Fatalf("delete workspace member: %v", err)
 		}
-		_, text, isErr = callTool(t, s, other, "test_wakeup", map[string]any{"id": wakeupID})
-		if !isErr || !strings.Contains(text, "delegator is not a workspace member") {
-			t.Errorf("test_wakeup after membership removal = %q isError = %v", text, isErr)
+		readReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"vulnfrog://cases/` + c.ID + `"}}`)
+		if rec := mcpBearerRequest(t, s, token, readReq); rec.Code != http.StatusUnauthorized {
+			t.Errorf("removed member token status = %d, want 401", rec.Code)
+		}
+		events = s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "delegator is not a workspace member") {
+			t.Errorf("DispatchCase after membership removal = %+v", events)
 		}
 		select {
 		case payload := <-received:
@@ -4632,7 +4786,7 @@ func TestExplainHostRisk(t *testing.T) {
 	clean := seedGraphHost(t, st, "hst_explain_clean", "clean-web", nil, false)
 	seedGraphCVEFinding(t, st, risky.ID, "fnd_explain_risky", models.SeverityCritical, "CVE-2024-3094")
 
-	token := createKey(t, a, "hosts-reader", models.PermHostsRead)
+	token := createKey(t, a, "hosts-findings-reader", models.PermHostsRead, models.PermFindingsRead)
 
 	for _, hostRef := range []string{risky.ID, "RISKY-WEB"} {
 		result, text, isErr := callTool(t, s, token, "explain_host_risk", map[string]any{"host_id": hostRef})
@@ -4682,6 +4836,11 @@ func TestExplainHostRisk(t *testing.T) {
 	if !isErr || text != "forbidden: missing permission hosts:read" {
 		t.Errorf("explain_host_risk denied error = %q isError = %v", text, isErr)
 	}
+	hostsOnly := createKey(t, a, "hosts-only", models.PermHostsRead)
+	_, text, isErr = callTool(t, s, hostsOnly, "explain_host_risk", map[string]any{"host_id": risky.ID})
+	if !isErr || text != "forbidden: missing permission findings:read" {
+		t.Errorf("explain_host_risk hosts-only error = %q isError = %v", text, isErr)
+	}
 }
 
 func TestExplainHostRiskRuntimeWindow(t *testing.T) {
@@ -4710,7 +4869,7 @@ func TestExplainHostRiskRuntimeWindow(t *testing.T) {
 		t.Fatalf("append runtime events: %v", err)
 	}
 
-	token := createKey(t, a, "hosts-reader", models.PermHostsRead)
+	token := createKey(t, a, "hosts-runtime-reader", models.PermHostsRead, models.PermFindingsRead, models.PermRuntimeRead)
 
 	result, text, isErr := callTool(t, s, token, "explain_host_risk", map[string]any{"host_id": recent.Hostname})
 	if isErr {
@@ -5076,5 +5235,37 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	_, text, isErr = callTool(t, s, token, "query_security_logs", map[string]any{"cursor": "%%%bad%%%"})
 	if !isErr || text != "invalid cursor" {
 		t.Fatalf("invalid cursor result = (%q, %v), want ('invalid cursor', true)", text, isErr)
+	}
+}
+
+func TestUpdatePolicyRejectsUnsafeTriagePromptPlaceholders(t *testing.T) {
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "policy-writer", auth.ScopeRead, auth.ScopeWrite)
+
+	for _, tmpl := range []string{
+		"Investigate {{host}}",
+		"Investigate {{title}}",
+		"Investigate {{mcp_token}}",
+	} {
+		_, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+			"default_triage_prompt": tmpl,
+		})
+		if !isErr {
+			t.Fatalf("update_policy accepted unsafe prompt %q", tmpl)
+		}
+		if !strings.Contains(text, "invalid default_triage_prompt") || !strings.Contains(text, "untrusted placeholder") {
+			t.Fatalf("update_policy unsafe prompt %q error = %q", tmpl, text)
+		}
+	}
+
+	safe := "Case {{case_id}} ({{severity}}) {{event}} at {{resource_uri}} ws={{workspace_id}} mcp={{mcp_resource}}"
+	result, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"default_triage_prompt": safe,
+	})
+	if isErr {
+		t.Fatalf("update_policy rejected safe prompt: %s", text)
+	}
+	if got := asMap(t, result["policy"])["default_triage_prompt"]; got != safe {
+		t.Fatalf("default_triage_prompt = %v, want %q", got, safe)
 	}
 }

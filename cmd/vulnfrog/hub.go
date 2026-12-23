@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -29,8 +31,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
+	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -90,6 +94,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to server config file")
 	listen := fs.String("listen", "", "listen address (e.g. :8080)")
+	metricsListen := fs.String("metrics-listen", "", "loopback address for Prometheus /metrics listener (e.g. 127.0.0.1:9091; disabled by default)")
 	baseURL := fs.String("base-url", "", "public base URL")
 	dbPath := fs.String("db", "", "path to SQLite database")
 	demoMode := fs.Bool("demo", false, "enable demo mode with seeded data")
@@ -101,6 +106,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	bundleMaxAgeFlag := fs.String("bundle-max-age", "", "maximum age of signed offline advisory bundles (Go duration, 0 disables)")
 	tlsMinVersionFlag := fs.String("tls-min-version", "", "minimum inbound TLS version (1.2 or 1.3)")
 	tlsOutboundMinVersionFlag := fs.String("tls-outbound-min-version", "", "minimum outbound TLS version (1.2 or 1.3)")
+	proofSigningKeyFlag := fs.String("proof-signing-key", "", "path to ECDSA P-256 private key PEM for signing remediation verification proofs")
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
 	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
@@ -136,6 +142,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if set["listen"] {
 		cfg.ListenAddr = *listen
 	}
+	if set["metrics-listen"] {
+		cfg.MetricsListenAddr = *metricsListen
+	}
 	if set["base-url"] {
 		if strings.TrimSpace(*baseURL) == "" {
 			log.Printf("invalid --base-url: must not be empty")
@@ -168,6 +177,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if err := applyServeTLSFlags(&cfg, set, *tlsMinVersionFlag, *tlsOutboundMinVersionFlag, *bundleMaxAgeFlag); err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 2
+	}
+	if set["proof-signing-key"] {
+		cfg.ProofSigningKeyFileConfigured = true
+		cfg.ProofSigningKeyFile = *proofSigningKeyFlag
 	}
 	if set["airgap-mode"] {
 		cfg.AirgapMode = *airgapMode
@@ -202,6 +215,14 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
 		return 1
 	}
+	var proofSigningKey *ecdsa.PrivateKey
+	if keyPath := strings.TrimSpace(cfg.ProofSigningKeyFile); keyPath != "" {
+		proofSigningKey, err = proof.LoadPrivateKey(keyPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server: load proof signing key: %v\n", err)
+			return 1
+		}
+	}
 
 	var oidcClient *auth.OIDCClient
 	if cfg.OIDC.Enabled {
@@ -231,6 +252,19 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	var metricsReg *metrics.Registry
+	var metricsSrv *http.Server
+	var metricsLn net.Listener
+	if metricsAddr := strings.TrimSpace(cfg.MetricsListenAddr); metricsAddr != "" {
+		metricsReg = metrics.NewRegistry()
+		metricsSrv, metricsLn, err = startMetricsServer(metricsAddr, metricsReg)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server: metrics listener: %v\n", err)
+			return 1
+		}
+		defer shutdownMetricsServer(metricsSrv, metricsLn)
+	}
 
 	st, err := sqlite.Open(cfg.DBPath)
 	if err != nil {
@@ -334,7 +368,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		triageOpts.OfflineOnly = true
 	}
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
+	effectiveURL := cfg.EffectiveBaseURL()
 	wakeupDispatcher := wakeups.NewDispatcherWithTLS(st, authenticator, nil, outboundTLSMin)
+	if err := wakeupDispatcher.SetCanonicalBaseURL(effectiveURL); err != nil {
+		logWakeupBaseURLWarning(effectiveURL, err)
+	}
 
 	var apiSrv *api.Server
 	svcs := service.New(service.Options{
@@ -356,7 +394,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			}
 		},
 	})
-	effectiveURL := cfg.EffectiveBaseURL()
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:       st,
 		LogStore:    ls,
@@ -376,6 +413,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Analyzer:                anlz,
 		Triage:                  triageEngine,
 		OSVClient:               osvClient,
+		OSVQuerier:              osvQuerier,
 		Alerts:                  alertRouter,
 		BaseURL:                 cfg.BaseURL,
 		PublicURL:               cfg.PublicURL,
@@ -403,6 +441,8 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		LogRetentionDays:        cfg.LogStore.RetentionDays,
 		TLSMode:                 cfg.TLS.Mode,
 		AgentBinaryDir:          cfg.AgentBinaryDir,
+		ProofSigningKey:         proofSigningKey,
+		Metrics:                 metricsReg,
 	})
 	go func() {
 		<-ctx.Done()
@@ -410,6 +450,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		mcpSrv.BeginShutdown()
 	}()
 	go apiSrv.RunAnalysisRecoveryLoop(ctx)
+	go apiSrv.RunCaseReconcilerLoop(ctx)
 	outboxCtx, stopOutbox := context.WithCancel(ctx)
 	outboxDone := make(chan struct{})
 	go func() { defer close(outboxDone); apiSrv.RunDeliveryOutboxLoop(outboxCtx) }()
@@ -427,8 +468,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, effectiveURL, cfg.TLS.Mode, ls.Driver())
+	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, redactServerURL(effectiveURL), cfg.TLS.Mode, ls.Driver())
 	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() {
+		shutdownMetricsServer(metricsSrv, metricsLn)
 		stopOutbox()
 		select {
 		case <-outboxDone:
@@ -512,7 +554,42 @@ func loadStartupOfflineBundle(cfg *config.HubConfig, stderr io.Writer) (*analyze
 	return verified, keyring, nil
 }
 
+func startMetricsServer(addr string, reg *metrics.Registry) (*http.Server, net.Listener, error) {
+	metricsSrv, err := metrics.NewServer(addr, reg)
+	if err != nil {
+		return nil, nil, err
+	}
+	metricsLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	go func() {
+		if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("metrics server: %v", err)
+		}
+	}()
+	log.Printf("vulnfrog metrics listening on %s", metricsLn.Addr().String())
+	return metricsSrv, metricsLn, nil
+}
+
+func shutdownMetricsServer(metricsSrv *http.Server, metricsLn net.Listener) {
+	if metricsSrv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = metricsSrv.Shutdown(shutdownCtx)
+		cancel()
+	}
+	if metricsLn != nil {
+		_ = metricsLn.Close()
+	}
+}
+
 func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
+	if err := cfg.ValidateMetricsListenAddr(); err != nil {
+		return err
+	}
+	if err := cfg.ValidateProofSigningKeyFile(); err != nil {
+		return err
+	}
 	if err := config.ValidateTLSConfig(&cfg.TLS); err != nil {
 		return err
 	}
@@ -528,7 +605,7 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	effectiveURL := cfg.EffectiveBaseURL()
 	if mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode)); mode != "" && mode != "off" &&
 		strings.HasPrefix(strings.ToLower(effectiveURL), "http://") {
-		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, effectiveURL)
+		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, redactServerURL(effectiveURL))
 	}
 	if cfg.Demo {
 		if cfg.SessionSecret != "" {
@@ -547,17 +624,29 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	if err := secret.ValidateHMACSecret("session_secret", cfg.SessionSecret); err != nil {
 		return err
 	}
-	baseURL := strings.TrimSpace(cfg.BaseURL)
+	baseURL := strings.TrimSpace(effectiveURL)
+	safeBaseURL := redactServerURL(baseURL)
+	if err := validateWakeupCanonicalBaseURL(baseURL); err != nil {
+		fmt.Fprintf(stderr, "warning: base_url %q is not usable for token-bearing wakeups (%v); token-bearing wakeups require a canonical https:// or loopback http:// base_url\n", safeBaseURL, redactURLCredentials(err.Error()))
+	}
 	if cfg.AllowHTTPBootstrap && !isLoopbackListenAddr(cfg.ListenAddr) && strings.HasPrefix(strings.ToLower(baseURL), "http://") {
-		fmt.Fprintf(stderr, "warning: allow_http_bootstrap is enabled over plaintext %q on non-loopback %q; disable it after setup or run 'vulnfrog server init' locally\n", baseURL, cfg.ListenAddr)
+		fmt.Fprintf(stderr, "warning: allow_http_bootstrap is enabled over plaintext %q on non-loopback %q; disable it after setup or run 'vulnfrog server init' locally\n", safeBaseURL, cfg.ListenAddr)
 	}
 	if strings.Contains(strings.ToLower(baseURL), "vulnfrog.example.com") {
-		fmt.Fprintf(stderr, "warning: base_url %q still uses the placeholder vulnfrog.example.com; set it to your real public URL\n", baseURL)
+		fmt.Fprintf(stderr, "warning: base_url %q still uses the placeholder vulnfrog.example.com; set it to your real public URL\n", safeBaseURL)
 	}
 	if isLoopbackServer(baseURL) && !isLoopbackListenAddr(cfg.ListenAddr) {
-		fmt.Fprintf(stderr, "warning: base_url %q points to loopback while listen_addr %q binds non-loopback interfaces; remote agents cannot reach loopback. Set base_url to a public/Tailscale URL or bind listen_addr to 127.0.0.1\n", baseURL, cfg.ListenAddr)
+		fmt.Fprintf(stderr, "warning: base_url %q points to loopback while listen_addr %q binds non-loopback interfaces; remote agents cannot reach loopback. Set base_url to a public/Tailscale URL or bind listen_addr to 127.0.0.1\n", safeBaseURL, cfg.ListenAddr)
 	}
 	return nil
+}
+
+func logWakeupBaseURLWarning(baseURL string, err error) {
+	log.Printf("warning: base_url %q is not usable for token-bearing wakeups (%v); token-bearing wakeups require a canonical https:// or loopback http:// base_url", redactServerURL(baseURL), redactURLCredentials(err.Error()))
+}
+
+func validateWakeupCanonicalBaseURL(baseURL string) error {
+	return wakeups.NewDispatcher(nil, nil, nil).SetCanonicalBaseURL(baseURL)
 }
 
 // applyDemoDefaults keeps --demo local-only unless the operator overrides the listen address.

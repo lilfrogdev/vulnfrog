@@ -129,6 +129,7 @@ func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath strin
 
 	if runtimeName == "docker" {
 		if detected := containerdOrCrioRuntime(socketPath); detected != "" {
+			posture.UnsupportedRuntime = detected
 			return posture, statusError(models.CollectorStatusUnsupported,
 				fmt.Errorf("%s socket %s is not supported; docker or podman compatibility API required", detected, socketPath))
 		}
@@ -149,7 +150,7 @@ func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath strin
 
 	if runtimeName == "podman" {
 		if _, statErr := os.Stat(socketPath); errors.Is(statErr, fs.ErrNotExist) {
-			return posture, statusError(models.CollectorStatusUnsupported, fmt.Errorf("podman socket not found: %s", socketPath))
+			return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman socket not found: %s", socketPath))
 		}
 		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman daemon unreachable: %w", sockErr))
 	}
@@ -176,6 +177,7 @@ func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath strin
 		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("docker daemon unreachable: %w", sockErr))
 	}
 	if detected := detectContainerdOrCrioSocket(); detected != "" {
+		posture.UnsupportedRuntime = detected
 		return posture, statusError(models.CollectorStatusUnsupported,
 			fmt.Errorf("%s detected without docker or podman compatibility socket", detected))
 	}

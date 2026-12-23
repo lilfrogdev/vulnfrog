@@ -213,6 +213,12 @@ func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
 
 	verifyUsable := func(phase string) {
 		t.Helper()
+		if !s.hasVerifiedOfflineBundle() {
+			t.Fatalf("%s: hasVerifiedOfflineBundle = false, want true", phase)
+		}
+		if !s.osvOutcomeRecorded(&policy, nil, false) {
+			t.Fatalf("%s: osvOutcomeRecorded(hasPackages=false) = false, want true", phase)
+		}
 		if !s.isKEV(cveID) {
 			t.Fatalf("%s: isKEV = false, want true", phase)
 		}
@@ -375,6 +381,12 @@ func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
 	}
 	if _, ok := node.Metadata["epss_score"]; ok {
 		t.Fatalf("expired bundle: graph node still marks epss_score: %+v", node.Metadata)
+	}
+	if s.hasVerifiedOfflineBundle() {
+		t.Fatal("expired bundle: hasVerifiedOfflineBundle = true, want false")
+	}
+	if s.osvOutcomeRecorded(&policy, nil, false) {
+		t.Fatal("expired bundle: osvOutcomeRecorded(hasPackages=false) = true, want false")
 	}
 	assertNoOutbound("expired bundle")
 

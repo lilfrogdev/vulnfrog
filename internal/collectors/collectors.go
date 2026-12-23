@@ -254,6 +254,10 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 				report.Status = models.CollectorStatusPartial
 			}
 		}
+		if name == "ports" && err == nil && report.Status == models.CollectorStatusComplete && report.Authoritative && !report.Truncated {
+			complete := true
+			report.PortsCompleteFamilies = &complete
+		}
 		st.DurationMs = time.Since(start).Milliseconds()
 		return st, report
 	}

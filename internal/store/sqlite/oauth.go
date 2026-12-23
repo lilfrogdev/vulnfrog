@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ const oauthAuthCodeColumns = `code_hash, client_id, user_id, workspace_id, redir
 
 const oauthDeviceCodeColumns = `device_code_hash, user_code, client_id, scope, workspace_id, user_id, permissions_json, status, interval_seconds, expires_at, created_at`
 
-const oauthTokenColumns = `id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash`
+const oauthTokenColumns = `id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash, case_id, wakeup_id, wakeup_updated_at, wakeup_binding_hash, resource`
 
 func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuthClient) error {
 	if client.CreatedAt.IsZero() {
@@ -477,11 +478,15 @@ func insertOAuthToken(ctx context.Context, db tokenExecer, tok models.OAuthToken
 	if strings.TrimSpace(tok.UserID) != "" {
 		userID = tok.UserID
 	}
+	var bindingHash any
+	if len(tok.WakeupBindingHash) > 0 {
+		bindingHash = tok.WakeupBindingHash
+	}
 	_, err := db.ExecContext(ctx,
-		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO oauth_tokens(id, token_hash, refresh_token_hash, client_id, user_id, workspace_id, scope, permissions_json, expires_at, refresh_expires_at, revoked_at, created_at, last_used_at, family_id, auth_code_hash, case_id, wakeup_id, wakeup_updated_at, wakeup_binding_hash, resource) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tok.ID, tok.TokenHash, refreshHash, tok.ClientID, userID, tok.WorkspaceID, tok.Scope, encodeStrings(tok.Permissions),
 		formatTime(tok.ExpiresAt), timePtrParam(tok.RefreshExpiresAt), timePtrParam(tok.RevokedAt), formatTime(tok.CreatedAt), timePtrParam(tok.LastUsedAt),
-		tok.FamilyID, tok.AuthCodeHash)
+		tok.FamilyID, tok.AuthCodeHash, tok.CaseID, tok.WakeupID, tok.WakeupUpdatedAt, bindingHash, tok.Resource)
 	return mapConflict(err)
 }
 
@@ -626,6 +631,14 @@ func (s *SQLiteStore) MintWakeupOAuthTokenAtomic(ctx context.Context, params sto
 	if params.WorkspaceID == "" || params.WakeupID == "" {
 		return fmt.Errorf("%w: missing workspace or wakeup id", store.ErrWakeupDelegationDenied)
 	}
+	if strings.TrimSpace(params.CaseID) == "" || strings.TrimSpace(params.Resource) == "" {
+		return fmt.Errorf("%w: case id and resource are required", store.ErrWakeupDelegationDenied)
+	}
+	if params.ExpectedCaseVersion < 1 || params.ExpectedUpdatedAt.IsZero() ||
+		strings.TrimSpace(params.ExpectedURL) == "" || strings.TrimSpace(params.TriggerFindingID) == "" ||
+		strings.TrimSpace(params.TriggerEvent) == "" {
+		return fmt.Errorf("%w: case version, wakeup revision, destination, trigger finding, and trigger event are required", store.ErrWakeupDelegationDenied)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -641,20 +654,28 @@ func (s *SQLiteStore) MintWakeupOAuthTokenAtomic(ctx context.Context, params sto
 	if err != nil {
 		return err
 	}
-	if !w.IncludeMCPToken {
+	if !w.Enabled || !w.IncludeMCPToken {
 		return fmt.Errorf("%w: wakeup token delegation disabled", store.ErrWakeupDelegationDenied)
 	}
-	if !params.ExpectedUpdatedAt.IsZero() && !w.UpdatedAt.Equal(params.ExpectedUpdatedAt) {
+	if !w.UpdatedAt.Equal(params.ExpectedUpdatedAt) {
 		return fmt.Errorf("%w: wakeup was modified before token mint", store.ErrWakeupDelegationDenied)
 	}
-	if params.ExpectedURL != "" && strings.TrimSpace(w.Config["url"]) != strings.TrimSpace(params.ExpectedURL) {
+	if strings.TrimSpace(w.Config["url"]) != strings.TrimSpace(params.ExpectedURL) {
 		return fmt.Errorf("%w: wakeup destination changed", store.ErrWakeupDelegationDenied)
 	}
-
-	required := models.ReadOnlyPermissions()
-	if len(w.DelegatedPerms) == 0 {
-		return fmt.Errorf("%w: missing delegated permissions", store.ErrWakeupDelegationDenied)
+	if len(w.Events) > 0 {
+		subscribed := false
+		for _, ev := range w.Events {
+			if strings.EqualFold(strings.TrimSpace(ev), strings.TrimSpace(params.TriggerEvent)) {
+				subscribed = true
+				break
+			}
+		}
+		if !subscribed {
+			return fmt.Errorf("%w: trigger event is not subscribed by wakeup", store.ErrWakeupDelegationDenied)
+		}
 	}
+
 	var now time.Time
 	switch {
 	case params.NowFunc != nil:
@@ -664,97 +685,277 @@ func (s *SQLiteStore) MintWakeupOAuthTokenAtomic(ctx context.Context, params sto
 	default:
 		now = time.Now().UTC()
 	}
-	var eff []string
-	switch w.DelegatedByType {
-	case models.WakeupDelegatorSession, models.WakeupDelegatorOAuth:
-		uid := strings.TrimSpace(w.DelegatedByUserID)
-		if uid == "" {
-			return fmt.Errorf("%w: missing delegator user", store.ErrWakeupDelegationDenied)
-		}
-		if err := requireUserTx(ctx, tx, uid); err != nil {
-			return err
-		}
-		live, err := memberPermissionsTx(ctx, tx, w.WorkspaceID, uid)
-		if err != nil {
-			return err
-		}
-		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
-			return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
-		}
-		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
-	case models.WakeupDelegatorAPIKey:
-		kid := strings.TrimSpace(w.DelegatedByKeyID)
-		if kid == "" {
-			return fmt.Errorf("%w: missing delegator api key", store.ErrWakeupDelegationDenied)
-		}
-		var scopesJSON string
-		var expiresAt sql.NullString
-		err := tx.QueryRowContext(ctx,
-			`SELECT scopes_json, expires_at FROM api_keys WHERE workspace_id = ? AND id = ?`,
-			w.WorkspaceID, kid).Scan(&scopesJSON, &expiresAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: delegator api key not found", store.ErrWakeupDelegationDenied)
-		}
-		if err != nil {
-			return err
-		}
-		if exp := parseNullTime(expiresAt); exp != nil && !now.Before(*exp) {
-			return fmt.Errorf("%w: delegator api key expired", store.ErrWakeupDelegationDenied)
-		}
-		live := models.PermissionsForScopes(decodeStrings(scopesJSON))
-		if uid := strings.TrimSpace(w.DelegatedByUserID); uid != "" {
-			if err := requireUserTx(ctx, tx, uid); err != nil {
-				return err
-			}
-			memberPerms, err := memberPermissionsTx(ctx, tx, w.WorkspaceID, uid)
-			if err != nil {
-				return err
-			}
-			live = strictIntersect(live, memberPerms)
-		}
-		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
-			return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
-		}
-		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
-	case models.WakeupDelegatorDeclarative:
-		if strings.TrimSpace(w.DelegatedByUserID) != "" || strings.TrimSpace(w.DelegatedByKeyID) != "" {
-			return fmt.Errorf("%w: invalid declarative delegator provenance", store.ErrWakeupDelegationDenied)
-		}
-		var exists int
-		err := tx.QueryRowContext(ctx, `SELECT 1 FROM workspaces WHERE id = ?`, w.WorkspaceID).Scan(&exists)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: workspace not found", store.ErrWakeupDelegationDenied)
-		}
-		if err != nil {
-			return err
-		}
-		eff = strictIntersect(w.DelegatedPerms, required)
-	default:
-		return fmt.Errorf("%w: missing or unsupported delegator provenance", store.ErrWakeupDelegationDenied)
+	eff, err := evaluateWakeupDelegatorTx(ctx, tx, w, now)
+	if err != nil {
+		return err
 	}
+	required := models.ReadOnlyPermissions()
 	if !permCovers(eff, required) {
 		return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
 	}
+
 	tok := params.Token
-	tok.Permissions = eff
+	if strings.TrimSpace(tok.RefreshTokenHash) != "" || tok.RefreshExpiresAt != nil {
+		return fmt.Errorf("%w: case wakeup token must not carry refresh credentials", store.ErrWakeupDelegationDenied)
+	}
+	if !now.Before(tok.ExpiresAt) || tok.ExpiresAt.Sub(now) > 15*time.Minute {
+		return fmt.Errorf("%w: case wakeup token ttl exceeds 15m", store.ErrWakeupDelegationDenied)
+	}
+	if err := requireActiveCaseTx(ctx, tx, params.WorkspaceID, params.CaseID, params.ExpectedCaseVersion); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT f.id, f.severity FROM case_findings cf
+		 JOIN findings f ON f.workspace_id = cf.workspace_id AND f.id = cf.finding_id
+		 WHERE cf.workspace_id = ? AND cf.case_id = ? AND cf.active = 1 AND f.status = 'open'`,
+		params.WorkspaceID, params.CaseID)
+	if err != nil {
+		return err
+	}
+	triggerOpen, maxRank := false, 0
+	for rows.Next() {
+		var fid string
+		var severity models.Severity
+		if err := rows.Scan(&fid, &severity); err != nil {
+			rows.Close()
+			return err
+		}
+		triggerOpen = triggerOpen || fid == params.TriggerFindingID
+		maxRank = max(maxRank, models.SeverityRank(severity))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !triggerOpen {
+		return fmt.Errorf("%w: trigger finding is not active and open in case", store.ErrWakeupDelegationDenied)
+	}
+	minSeverity := w.MinSeverity
+	if strings.TrimSpace(string(minSeverity)) == "" {
+		var policySeverity string
+		err := tx.QueryRowContext(ctx,
+			`SELECT default_alert_severity FROM policies WHERE workspace_id = ?`, params.WorkspaceID).Scan(&policySeverity)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		minSeverity = models.SeverityHigh
+		if models.ValidAlertSeverity(models.Severity(policySeverity)) {
+			minSeverity = models.Severity(policySeverity)
+		}
+	}
+	if maxRank < models.SeverityRank(minSeverity) {
+		return fmt.Errorf("%w: open case severity is below wakeup threshold", store.ErrWakeupDelegationDenied)
+	}
+	bindingHash := store.ComputeWakeupBindingHash(w.WorkspaceID, w.ID, formatTime(w.UpdatedAt),
+		strings.TrimSpace(w.Config["url"]), w.DelegatedByType, w.DelegatedByUserID, w.DelegatedByKeyID,
+		params.CaseID, params.Resource)
+	tok.CaseID = params.CaseID
+	tok.WakeupID = w.ID
+	tok.WakeupUpdatedAt = formatTime(w.UpdatedAt)
+	tok.WakeupBindingHash = bindingHash
+	tok.Resource = params.Resource
+	tok.Permissions = []string{}
 	if err := insertOAuthToken(ctx, tx, tok); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func requireUserTx(ctx context.Context, tx *sql.Tx, userID string) error {
+func (s *SQLiteStore) RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error {
+	if strings.TrimSpace(workspaceID) == "" || strings.TrimSpace(caseID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE workspace_id = ? AND case_id = ? AND revoked_at IS NULL`,
+		formatTime(revokedAt.UTC()), workspaceID, caseID)
+	return err
+}
+
+func (s *SQLiteStore) RevalidateCaseWakeupToken(ctx context.Context, tok models.OAuthToken, now time.Time) error {
+	if tok.WorkspaceID == "" || tok.WakeupID == "" || tok.CaseID == "" || tok.Resource == "" {
+		return fmt.Errorf("%w: token is missing case binding", store.ErrWakeupDelegationDenied)
+	}
+	if tok.RevokedAt != nil {
+		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrTokenAlreadyRevoked)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if !now.Before(tok.ExpiresAt) {
+		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrTokenExpired)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	w, err := scanAgentWakeup(tx.QueryRowContext(ctx,
+		`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? AND id = ?`,
+		tok.WorkspaceID, tok.WakeupID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: wakeup no longer exists", store.ErrWakeupDelegationDenied)
+	}
+	if err != nil {
+		return err
+	}
+	if !w.IncludeMCPToken {
+		return fmt.Errorf("%w: wakeup token delegation disabled", store.ErrWakeupDelegationDenied)
+	}
+	if tok.WakeupUpdatedAt == "" || tok.WakeupUpdatedAt != formatTime(w.UpdatedAt) {
+		return fmt.Errorf("%w: wakeup was modified after token mint", store.ErrWakeupDelegationDenied)
+	}
+	eff, err := evaluateWakeupDelegatorTx(ctx, tx, w, now)
+	if err != nil {
+		return err
+	}
+	if !permCovers(eff, models.ReadOnlyPermissions()) {
+		return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+	}
+	expected := store.ComputeWakeupBindingHash(w.WorkspaceID, w.ID, tok.WakeupUpdatedAt,
+		strings.TrimSpace(w.Config["url"]), w.DelegatedByType, w.DelegatedByUserID, w.DelegatedByKeyID,
+		tok.CaseID, tok.Resource)
+	if len(tok.WakeupBindingHash) != 32 || subtle.ConstantTimeCompare(tok.WakeupBindingHash, expected) != 1 {
+		return fmt.Errorf("%w: wakeup binding hash mismatch", store.ErrWakeupDelegationDenied)
+	}
+	if err := requireActiveCaseTx(ctx, tx, tok.WorkspaceID, tok.CaseID, 0); err != nil {
+		return err
+	}
+	var hostID string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT host_id FROM cases WHERE workspace_id = ? AND id = ?`,
+		tok.WorkspaceID, tok.CaseID).Scan(&hostID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrNotFound)
+		}
+		return err
+	}
+	var hostExists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM hosts WHERE workspace_id = ? AND id = ?)`,
+		tok.WorkspaceID, hostID).Scan(&hostExists); err != nil {
+		return err
+	}
+	if hostExists == 0 {
+		return fmt.Errorf("%w: case host no longer exists", store.ErrWakeupDelegationDenied)
+	}
+	return nil
+}
+
+func requireActiveCaseTx(ctx context.Context, q rowQuerier, workspaceID, caseID string, expectedVersion int64) error {
+	var version int64
+	var closedMs, detachedMs sql.NullInt64
+	err := q.QueryRowContext(ctx,
+		`SELECT version, closed_ms, detached_ms FROM cases WHERE workspace_id = ? AND id = ?`,
+		workspaceID, caseID).Scan(&version, &closedMs, &detachedMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	if closedMs.Valid || detachedMs.Valid {
+		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrCaseDetached)
+	}
+	if expectedVersion > 0 && version != expectedVersion {
+		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrStaleCaseVersion)
+	}
+	return nil
+}
+
+func evaluateWakeupDelegatorTx(ctx context.Context, q rowQuerier, w models.AgentWakeup, now time.Time) ([]string, error) {
+	required := models.ReadOnlyPermissions()
+	if len(w.DelegatedPerms) == 0 {
+		return nil, fmt.Errorf("%w: missing delegated permissions", store.ErrWakeupDelegationDenied)
+	}
+	var eff []string
+	switch w.DelegatedByType {
+	case models.WakeupDelegatorSession, models.WakeupDelegatorOAuth:
+		uid := strings.TrimSpace(w.DelegatedByUserID)
+		if uid == "" {
+			return nil, fmt.Errorf("%w: missing delegator user", store.ErrWakeupDelegationDenied)
+		}
+		if err := requireUserQ(ctx, q, uid); err != nil {
+			return nil, err
+		}
+		live, err := memberPermissionsQ(ctx, q, w.WorkspaceID, uid)
+		if err != nil {
+			return nil, err
+		}
+		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
+			return nil, fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+		}
+		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
+	case models.WakeupDelegatorAPIKey:
+		kid := strings.TrimSpace(w.DelegatedByKeyID)
+		if kid == "" {
+			return nil, fmt.Errorf("%w: missing delegator api key", store.ErrWakeupDelegationDenied)
+		}
+		var scopesJSON string
+		var expiresAt sql.NullString
+		err := q.QueryRowContext(ctx,
+			`SELECT scopes_json, expires_at FROM api_keys WHERE workspace_id = ? AND id = ?`,
+			w.WorkspaceID, kid).Scan(&scopesJSON, &expiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: delegator api key not found", store.ErrWakeupDelegationDenied)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if exp := parseNullTime(expiresAt); exp != nil && !now.Before(*exp) {
+			return nil, fmt.Errorf("%w: delegator api key expired", store.ErrWakeupDelegationDenied)
+		}
+		live := models.PermissionsForScopes(decodeStrings(scopesJSON))
+		if uid := strings.TrimSpace(w.DelegatedByUserID); uid != "" {
+			if err := requireUserQ(ctx, q, uid); err != nil {
+				return nil, err
+			}
+			memberPerms, err := memberPermissionsQ(ctx, q, w.WorkspaceID, uid)
+			if err != nil {
+				return nil, err
+			}
+			live = strictIntersect(live, memberPerms)
+		}
+		if !permContains(live, models.PermAlertsWrite) || !permCovers(live, required) {
+			return nil, fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+		}
+		eff = strictIntersect(strictIntersect(live, w.DelegatedPerms), required)
+	case models.WakeupDelegatorDeclarative:
+		if strings.TrimSpace(w.DelegatedByUserID) != "" || strings.TrimSpace(w.DelegatedByKeyID) != "" {
+			return nil, fmt.Errorf("%w: invalid declarative delegator provenance", store.ErrWakeupDelegationDenied)
+		}
+		var exists int
+		err := q.QueryRowContext(ctx, `SELECT 1 FROM workspaces WHERE id = ?`, w.WorkspaceID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: workspace not found", store.ErrWakeupDelegationDenied)
+		}
+		if err != nil {
+			return nil, err
+		}
+		eff = strictIntersect(w.DelegatedPerms, required)
+	default:
+		return nil, fmt.Errorf("%w: missing or unsupported delegator provenance", store.ErrWakeupDelegationDenied)
+	}
+	if !permCovers(eff, required) {
+		return nil, fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+	}
+	return eff, nil
+}
+
+func requireUserQ(ctx context.Context, q rowQuerier, userID string) error {
 	var exists int
-	err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&exists)
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: delegator user not found", store.ErrWakeupDelegationDenied)
 	}
 	return err
 }
 
-func memberPermissionsTx(ctx context.Context, tx *sql.Tx, workspaceID, userID string) ([]string, error) {
+func memberPermissionsQ(ctx context.Context, q rowQuerier, workspaceID, userID string) ([]string, error) {
 	var permsJSON string
-	err := tx.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT wr.permissions_json FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id WHERE wm.workspace_id = ? AND wm.user_id = ?`,
 		workspaceID, userID).Scan(&permsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -813,9 +1014,14 @@ func scanOAuthToken(row rowScanner) (models.OAuthToken, error) {
 	var refresh, userID sql.NullString
 	var perms, expiresAt, createdAt string
 	var refreshExpires, revokedAt, lastUsed sql.NullString
+	var bindingHash []byte
 	if err := row.Scan(&t.ID, &t.TokenHash, &refresh, &t.ClientID, &userID, &t.WorkspaceID, &t.Scope, &perms,
-		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed, &t.FamilyID, &t.AuthCodeHash); err != nil {
+		&expiresAt, &refreshExpires, &revokedAt, &createdAt, &lastUsed, &t.FamilyID, &t.AuthCodeHash,
+		&t.CaseID, &t.WakeupID, &t.WakeupUpdatedAt, &bindingHash, &t.Resource); err != nil {
 		return t, err
+	}
+	if len(bindingHash) > 0 {
+		t.WakeupBindingHash = bindingHash
 	}
 	if refresh.Valid {
 		t.RefreshTokenHash = refresh.String

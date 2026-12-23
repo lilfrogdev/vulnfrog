@@ -2036,17 +2036,12 @@ func TestWakeupIncludeMCPTokenAuthorization(t *testing.T) {
 	if !ok {
 		t.Fatalf("wakeup payload missing mcp section: %+v", payload)
 	}
-	token, _ := mcp["token"].(string)
-	if !strings.HasPrefix(token, "vfo_") {
-		t.Fatalf("mcp token = %q, want vfo_ prefix", token)
+	if _, hasToken := mcp["token"]; hasToken {
+		t.Fatalf("unbound test wakeup must not include mcp token: %+v", mcp)
 	}
-	var hosts struct {
-		Hosts []models.Host `json:"hosts"`
+	if got := reqs[1].header.Get("X-Vulnfrog-MCP-Token"); got != "" {
+		t.Fatalf("unbound test wakeup sent mcp token header %q", got)
 	}
-	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, token, &hosts)
-	requireStatus(t, resp, http.StatusOK)
-	resp = env.request(http.MethodPost, "/api/v1/findings/suppress", map[string]any{"fingerprint": "anything"}, token, nil)
-	requireStatus(t, resp, http.StatusForbidden)
 }
 
 func TestWakeupMCPTokenDelegationFailsClosed(t *testing.T) {
@@ -2235,5 +2230,22 @@ func TestDeclarativeWakeupEditRequiresTokenAuthorizationAndOverwritesProvenance(
 	}
 	if stored.DelegatedByType != models.WakeupDelegatorSession || stored.DelegatedByUserID != admin.ID {
 		t.Fatalf("declarative provenance not overwritten: %+v", stored)
+	}
+}
+
+func processOutboxUntil(t *testing.T, server *api.Server, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if server.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
+			continue
+		}
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("outbox delivery condition not met before timeout")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

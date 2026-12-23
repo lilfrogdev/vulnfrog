@@ -1392,6 +1392,10 @@ func (c *hubClient) postJSON(ctx context.Context, path string, body, out any) er
 }
 
 func (c *hubClient) do(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, error) {
+	return c.doWithHeaders(ctx, method, path, params, body, accept, nil)
+}
+
+func (c *hubClient) doWithHeaders(ctx context.Context, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, error) {
 	baseURL, _, _, _ := c.authSnapshot()
 	if err := validateServerURL(baseURL); err != nil {
 		return nil, err
@@ -1408,7 +1412,7 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 		proactiveRefreshed = err == nil
 	}
 
-	data, status, err := c.send(ctx, method, path, params, body, accept)
+	data, status, err := c.sendWithHeaders(ctx, method, path, params, body, accept, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -1417,7 +1421,7 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 		if rerr := c.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
 			return nil, rerr
 		} else if rerr == nil {
-			data, status, err = c.send(ctx, method, path, params, body, accept)
+			data, status, err = c.sendWithHeaders(ctx, method, path, params, body, accept, headers)
 			if err != nil {
 				return nil, err
 			}
@@ -1431,6 +1435,10 @@ func (c *hubClient) do(ctx context.Context, method, path string, params url.Valu
 }
 
 func (c *hubClient) send(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, int, error) {
+	return c.sendWithHeaders(ctx, method, path, params, body, accept, nil)
+}
+
+func (c *hubClient) sendWithHeaders(ctx context.Context, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, int, error) {
 	baseURL, workspace, bearer, apiKey := c.authSnapshot()
 	endpoint := baseURL + path
 	if len(params) > 0 {
@@ -1468,6 +1476,9 @@ func (c *hubClient) send(ctx context.Context, method, path string, params url.Va
 		case apiKey != "":
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
 	}
 
 	resp, err := c.httpClient.Do(req)

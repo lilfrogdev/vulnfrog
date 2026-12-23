@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -34,6 +35,12 @@ var (
 
 	ErrPairingCapacity       = errors.New("pending pairing capacity reached")
 	ErrRoleHasPendingInvites = errors.New("cannot expand role permissions while pending invitations exist")
+
+	ErrStaleCaseVersion    = errors.New("stale case version")
+	ErrIdempotencyConflict = errors.New("idempotency key conflict")
+	ErrInvalidTransition   = errors.New("invalid case state transition")
+	ErrCaseDetached        = errors.New("case is detached or closed")
+	ErrProofImmutable      = errors.New("case proof is immutable")
 )
 
 const (
@@ -69,13 +76,140 @@ type RolePatch struct {
 }
 
 type WakeupTokenMintParams struct {
-	WorkspaceID       string
-	WakeupID          string
-	ExpectedUpdatedAt time.Time
-	ExpectedURL       string
-	Token             models.OAuthToken
-	Now               time.Time
-	NowFunc           func() time.Time
+	WorkspaceID         string
+	WakeupID            string
+	ExpectedUpdatedAt   time.Time
+	ExpectedURL         string
+	CaseID              string
+	ExpectedCaseVersion int64
+	TriggerFindingID    string
+	TriggerEvent        string
+	Resource            string
+	Token               models.OAuthToken
+	Now                 time.Time
+	NowFunc             func() time.Time
+}
+
+func ComputeWakeupBindingHash(workspaceID, wakeupID, wakeupUpdatedAt, destinationURL, delegatorType, delegatorUserID, delegatorKeyID, caseID, resource string) []byte {
+	parts := []string{workspaceID, wakeupID, wakeupUpdatedAt, destinationURL, delegatorType, delegatorUserID, delegatorKeyID, caseID, resource}
+	total := len("vulnfrog.wakeup-binding.v1\x00")
+	for _, p := range parts {
+		total += 4 + len(p)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, "vulnfrog.wakeup-binding.v1\x00"...)
+	for _, p := range parts {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(p)))
+		buf = append(buf, p...)
+	}
+	sum := sha256.Sum256(buf)
+	out := make([]byte, 32)
+	copy(out, sum[:])
+	return out
+}
+
+type PendingCaseHost = models.HostCaseState
+
+type CaseFilter struct {
+	HostID   string
+	State    models.CaseState
+	States   []models.CaseState
+	Kind     models.CaseKind
+	Severity models.Severity
+	Cursor   string
+	Limit    int
+}
+
+type CaseBlockedUpdate struct {
+	CaseID          string
+	ExpectedVersion int64
+	ActiveChangeID  string
+	Reason          string
+	UpdatedMs       int64
+}
+
+type CaseReconcileHostUpdate struct {
+	WorkspaceID                string
+	HostID                     string
+	ExpectedCaseGeneration     int64
+	ExpectedHostRevision       int64
+	ExpectedSnapshotID         string
+	NowMs                      int64
+	UpsertCases                []models.Case
+	CaseFindings               map[string][]models.CaseFinding
+	DeactivateCaseIDs          []string
+	RetireVerifiedCaseIDs      []string
+	BlockedUpdates             []CaseBlockedUpdate
+	ExpectedActiveCaseVersions map[string]int64
+	OutboxItems                []models.DeliveryOutboxItem
+	ClearCasePending           bool
+}
+
+type CommitCaseVerificationParams struct {
+	WorkspaceID            string
+	SigningPublicKey       *ecdsa.PublicKey
+	CaseID                 string
+	ExpectedCaseVersion    int64
+	ExpectedHostRev        int64
+	ExpectedSnapshotID     string
+	ExpectedChangeID       string
+	ExpectedCaseGeneration int64
+	ExpectedEvidenceEpoch  string
+	ExpectedMemberHash     []byte
+	Proof                  models.CaseProof
+	GovernanceAudit        GovernanceAuditAppendParams
+	OutboxItems            []models.DeliveryOutboxItem
+	AutoClose              bool
+	NowMs                  int64
+	BuildChannelOutboxItem func(c models.Case, channelID string) *models.DeliveryOutboxItem
+}
+
+type CommitCaseVerificationResult struct {
+	Case            models.Case
+	Proof           models.CaseProof
+	GovernanceEntry models.GovernanceChainEntry
+	AuditResult     *GovernanceAuditAppendResult
+}
+
+type RecordCaseChangeParams struct {
+	WorkspaceID            string
+	CaseID                 string
+	ExpectedCaseVersion    int64
+	ExpectedCaseGeneration int64
+	Change                 models.CaseChange
+	NewEvidenceEpoch       string
+	NowMs                  int64
+}
+
+type RecordCaseChangeResult struct {
+	Case          models.Case
+	Change        models.CaseChange
+	IdempotentHit bool
+	EvidenceEpoch string
+}
+
+type CaseLifecycleTransitionParams struct {
+	WorkspaceID            string
+	CaseID                 string
+	ExpectedCaseVersion    int64
+	Actor                  string
+	Reason                 string
+	ResolutionKind         string
+	AcceptedUntilMs        *int64
+	NowMs                  int64
+	OutboxItems            []models.DeliveryOutboxItem
+	BuildChannelOutboxItem func(c models.Case, channelID string) *models.DeliveryOutboxItem
+}
+
+type CompleteCaseAlertDeliveryParams struct {
+	WorkspaceID             string
+	CaseID                  string
+	ChannelID               string
+	Action                  string
+	DedupKey                string
+	NowMs                   int64
+	ReconciledAckOutbox     *models.DeliveryOutboxItem
+	ReconciledResolveOutbox *models.DeliveryOutboxItem
 }
 
 // OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
@@ -257,7 +391,10 @@ type Store interface {
 	UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error
 	RecordHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds ...*int64) (*models.Host, error)
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
+	AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
+	CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
+	CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
 	RefreshHostPosture(ctx context.Context, workspaceID, hostID string) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
@@ -418,6 +555,46 @@ type Store interface {
 	// Durable Finding Signals
 	SignalReader
 
+	// Cases & Verification
+	GetHostCaseState(ctx context.Context, workspaceID, hostID string) (*models.HostCaseState, error)
+	ListPendingCaseHosts(ctx context.Context, limit int) ([]models.HostCaseState, error)
+	ListHostsWithPendingCasesAfter(ctx context.Context, afterWorkspaceID, afterHostID string, limit int) ([]PendingCaseHost, error)
+	ListHostsWithPendingCasesAtAfter(ctx context.Context, afterWorkspaceID, afterHostID string, nowMs int64, limit int) ([]PendingCaseHost, error)
+	SetHostEvidenceEpoch(ctx context.Context, workspaceID, hostID, epoch string) error
+	ListCases(ctx context.Context, workspaceID string, filter CaseFilter) ([]models.Case, error)
+	GetCase(ctx context.Context, workspaceID, caseID string) (*models.Case, error)
+	ListHostCases(ctx context.Context, workspaceID, hostID string, includeClosed bool) ([]models.Case, error)
+	ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error)
+	GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error)
+	ApplyHostCaseReconciliation(ctx context.Context, update CaseReconcileHostUpdate) error
+	AcknowledgeCase(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	ResolveCaseManual(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	AcceptCaseRisk(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	RecordCaseChange(ctx context.Context, params RecordCaseChangeParams) (*RecordCaseChangeResult, error)
+	ListCaseChanges(ctx context.Context, workspaceID, caseID string) ([]models.CaseChange, error)
+	GetCaseChange(ctx context.Context, workspaceID, changeID string) (*models.CaseChange, error)
+	GetCaseChangeByIdempotencyKey(ctx context.Context, workspaceID, caseID, idempotencyKey string) (*models.CaseChange, error)
+	UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error
+	SetCaseChannelDesiredAction(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64) (models.CaseChannelDeliveryState, error)
+	SetCaseChannelDesiredActionWithOutbox(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64, item *models.DeliveryOutboxItem) (models.CaseChannelDeliveryState, error)
+	CompleteCaseAlertDelivery(ctx context.Context, params CompleteCaseAlertDeliveryParams) (models.CaseChannelDeliveryState, error)
+	CommitCaseVerification(ctx context.Context, params CommitCaseVerificationParams) (*CommitCaseVerificationResult, error)
+	ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error)
+	ListWorkspaceVerifiedProofs(ctx context.Context, workspaceID string, limit int) ([]models.CaseProof, error)
+	ListWorkspaceVerifiedProofsPage(ctx context.Context, workspaceID string, afterVerifiedMs int64, afterID string, limit int) ([]models.CaseProof, error)
+	SaveSnapshotEvidenceMeta(ctx context.Context, meta models.SnapshotEvidenceMeta) error
+	UpdateSnapshotEvidenceOSVFailed(ctx context.Context, workspaceID, snapshotID string, osvFailed bool) error
+	GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error)
+	CreateMaintenanceWindow(ctx context.Context, win models.MaintenanceWindow) error
+	ListMaintenanceWindows(ctx context.Context, workspaceID string, includeCancelled bool) ([]models.MaintenanceWindow, error)
+	GetMaintenanceWindow(ctx context.Context, workspaceID, windowID string) (*models.MaintenanceWindow, error)
+	CancelMaintenanceWindow(ctx context.Context, workspaceID, windowID string, cancelledAt time.Time) error
+	ListActiveMaintenanceWindows(ctx context.Context, workspaceID string, at time.Time) ([]models.MaintenanceWindow, error)
+	RecordAlertChannelStorm(ctx context.Context, workspaceID, channelID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
+	RecordWakeupStorm(ctx context.Context, workspaceID, wakeupID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
+	RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error
+	RevalidateCaseWakeupToken(ctx context.Context, tok models.OAuthToken, now time.Time) error
+
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
 	UpsertAgentWakeupIfAuthorized(ctx context.Context, wakeup models.AgentWakeup, allowTokenWakeup bool) error
@@ -439,6 +616,9 @@ type Store interface {
 	MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID string, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
 	MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
 	MarkDeliveryDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, now time.Time) error
+	DeferDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int, nextAttemptAt time.Time, now time.Time) error
+	HasDeliveryDedupeKey(ctx context.Context, workspaceID, dedupeKey string) (bool, error)
+	WakeDeferredDeliveriesByKind(ctx context.Context, workspaceID, kind string, now time.Time) error
 	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)
 	DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error)
 	PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error)

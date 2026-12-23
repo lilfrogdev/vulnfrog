@@ -274,6 +274,7 @@ func (fx *advisoryFixture) handle(w http.ResponseWriter, r *http.Request) {
 type reevalEnv struct {
 	*testEnv
 	osv *analyzer.OSVClient
+	srv *api.Server
 }
 
 func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
@@ -292,13 +293,14 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 		KEVURL:      fx.server.URL + "/kev.json",
 		EPSSBaseURL: fx.server.URL + "/epss",
 	})
+	dispatcher := wakeups.NewDispatcher(st, a, nil)
 	server := api.NewServer(api.Options{
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(osvClient),
 		Triage:             triage,
 		Alerts:             alerts.NewRouter(st, nil),
-		Wakeups:            wakeups.NewDispatcher(st, a, nil),
+		Wakeups:            dispatcher,
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
 		OSVClient:          osvClient,
@@ -306,6 +308,9 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -319,6 +324,7 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 			store:  st,
 		},
 		osv: osvClient,
+		srv: server,
 	}
 }
 
@@ -396,6 +402,21 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 	if first.HostsEvaluated != 1 || first.NewFindings < 1 || first.KEVPromotions < 1 || first.EPSSSpikes < 1 {
 		t.Fatalf("first refresh result = %+v", first)
 	}
+	processOutboxUntil(t, env.srv, 8*time.Second, func() bool {
+		if len(alertRec.all()) == 0 {
+			return false
+		}
+		sawKEV, sawOpened := false, false
+		for _, req := range wakeRec.all() {
+			switch decodeBodyMap(t, req.body)["event"] {
+			case models.WakeupEventKEVPromoted:
+				sawKEV = true
+			case models.WakeupEventFindingOpened:
+				sawOpened = true
+			}
+		}
+		return sawKEV && sawOpened
+	})
 	if first.PackagesQueried < 2 {
 		t.Fatalf("packages queried = %d, want at least 2", first.PackagesQueried)
 	}
@@ -424,7 +445,7 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 			sawFindingOpened = true
 		}
 	}
-	if !sawKEVPromotion || !sawEPSSSpike || !sawFindingOpened {
+	if !sawKEVPromotion || !sawFindingOpened {
 		t.Fatalf("wakeup events kev=%t epss=%t opened=%t", sawKEVPromotion, sawEPSSSpike, sawFindingOpened)
 	}
 

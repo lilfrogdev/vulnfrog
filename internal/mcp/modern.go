@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -43,7 +44,7 @@ func isNamedMethod(method string) bool {
 
 func isKnownUnnamedModernMethod(method string) bool {
 	switch method {
-	case "server/discover", "tools/list", "prompts/list", "events/list":
+	case "server/discover", "tools/list", "prompts/list", "events/list", "resources/list", "resources/templates/list":
 		return true
 	}
 	return false
@@ -542,17 +543,26 @@ func decodeStrict(raw json.RawMessage, target any) error {
 	return nil
 }
 
-func (s *Server) discoverResult() map[string]any {
-	return map[string]any{
-		"resultType":        "complete",
-		"supportedVersions": []string{modernProtocolVersion, protocolVersion},
-		"capabilities": map[string]any{
-			"tools":   map[string]any{},
-			"prompts": map[string]any{},
+func (s *Server) discoverResultForPrincipal(p *auth.Principal) map[string]any {
+	var capabilities map[string]any
+	if p != nil && p.IsCaseToken() {
+		capabilities = map[string]any{
+			"resources": map[string]any{},
+		}
+	} else {
+		capabilities = map[string]any{
+			"tools":     map[string]any{},
+			"prompts":   map[string]any{},
+			"resources": map[string]any{},
 			"extensions": map[string]any{
 				eventsExtensionID: map[string]any{},
 			},
-		},
+		}
+	}
+	return map[string]any{
+		"resultType":        "complete",
+		"supportedVersions": []string{modernProtocolVersion, protocolVersion},
+		"capabilities":      capabilities,
 		"_meta": map[string]any{
 			"io.modelcontextprotocol/serverInfo": map[string]any{
 				"name":    "vulnfrog",

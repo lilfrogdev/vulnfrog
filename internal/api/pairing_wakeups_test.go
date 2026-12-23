@@ -81,6 +81,9 @@ func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	dispatcher := wakeups.NewDispatcher(st, a, nil)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 	server := api.NewServer(api.Options{
 		Store:              st,
 		Auth:               a,
@@ -94,6 +97,9 @@ func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -783,6 +789,7 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": testSnapshotFacts()}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	server.WaitBackground()
+	processOutboxUntil(t, server, 8*time.Second, func() bool { return len(rec.all()) >= 2 })
 	if len(rec.all()) < 2 {
 		t.Fatalf("snapshot did not trigger a wakeup: %d request(s)", len(rec.all()))
 	}
@@ -793,6 +800,14 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 	}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	server.WaitBackground()
+	processOutboxUntil(t, server, 8*time.Second, func() bool {
+		for _, req := range rec.all() {
+			if decodeBodyMap(t, req.body)["event"] == models.WakeupEventRuntimeDetection {
+				return true
+			}
+		}
+		return false
+	})
 
 	reqs := rec.all()
 	var token string
@@ -802,10 +817,8 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 		if payload["event"] == models.WakeupEventRuntimeDetection {
 			sawRuntime = true
 		}
-		if mcp, ok := payload["mcp"].(map[string]any); ok {
-			if candidate, ok := mcp["token"].(string); ok && candidate != "" {
-				token = candidate
-			}
+		if candidate := req.header.Get("X-Vulnfrog-MCP-Token"); candidate != "" {
+			token = candidate
 		}
 	}
 	if !sawRuntime {
@@ -815,14 +828,8 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 		t.Fatalf("wakeup payload MCP token = %q, want vfo_ prefix", token)
 	}
 
-	var hosts struct {
-		Hosts []models.Host `json:"hosts"`
-	}
-	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, token, &hosts)
-	requireStatus(t, resp, http.StatusOK)
-	if len(hosts.Hosts) != 1 {
-		t.Fatalf("MCP token saw %d hosts, want 1", len(hosts.Hosts))
-	}
+	resp = env.request(http.MethodGet, "/api/v1/hosts", nil, token, nil)
+	requireStatus(t, resp, http.StatusForbidden)
 
 	resp = env.request(http.MethodPost, "/api/v1/findings/suppress", map[string]any{"fingerprint": "anything"}, token, nil)
 	requireStatus(t, resp, http.StatusForbidden)

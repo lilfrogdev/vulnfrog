@@ -54,23 +54,79 @@ func ProjectSnapshot(snap *models.Snapshot, proj HostDetailProjection) *models.S
 		cp.Facts.FIM = nil
 	}
 	if !proj.CanReadRuntime {
-		cp.Facts.RuntimeSensor = nil
-		cp.Facts.LoadedLibraries = nil
-		if cp.Facts.CollectorReports != nil {
-			delete(cp.Facts.CollectorReports, "loaded_libraries")
-		}
-		if len(cp.Facts.Collectors) > 0 {
-			collectors := make([]models.CollectorStatus, 0, len(cp.Facts.Collectors))
-			for _, collector := range cp.Facts.Collectors {
-				if strings.EqualFold(collector.Name, "loaded_libraries") {
-					continue
-				}
-				collectors = append(collectors, collector)
-			}
-			cp.Facts.Collectors = collectors
-		}
+		stripRuntimeFacts(&cp.Facts)
 	}
 	return &cp
+}
+
+// ScrubRuntimeSnapshot returns a copy with runtime-only facts removed unless allowed.
+func ScrubRuntimeSnapshot(snap *models.Snapshot, canReadRuntime bool) *models.Snapshot {
+	if snap == nil || canReadRuntime {
+		return snap
+	}
+	cp := *snap
+	stripRuntimeFacts(&cp.Facts)
+	return &cp
+}
+
+// ProjectSnapshotForAnalysis returns a copy with hidden compliance, FIM, and runtime facts removed for graph and triage scoring.
+func ProjectSnapshotForAnalysis(snap *models.Snapshot, proj HostDetailProjection) *models.Snapshot {
+	if snap == nil {
+		return nil
+	}
+	if proj.CanReadRuntime && proj.CanReadCompliance && proj.CanReadFIM {
+		return snap
+	}
+	cp := *snap
+	if !proj.CanReadRuntime {
+		stripRuntimeFacts(&cp.Facts)
+	}
+	if !proj.CanReadCompliance {
+		cp.Facts.Compliance = nil
+	}
+	if !proj.CanReadFIM {
+		cp.Facts.FIM = nil
+	}
+	return &cp
+}
+
+// ProjectSnapshotForCBOM returns a minimally projected snapshot for CBOM export.
+func ProjectSnapshotForCBOM(snap *models.Snapshot, p *Principal) *models.Snapshot {
+	if snap == nil || p == nil || !p.HasPermission(models.PermComplianceExport) || !p.HasPermission(models.PermHostsRead) {
+		return nil
+	}
+	proj := HostDetailProjection{
+		CanReadHost:       true,
+		CanReadSnapshot:   true,
+		CanReadCompliance: p.HasPermission(models.PermComplianceRead),
+		CanReadRuntime:    p.HasPermission(models.PermRuntimeRead),
+	}
+	return ProjectSnapshot(snap, proj)
+}
+
+func stripRuntimeFacts(facts *models.SnapshotFacts) {
+	facts.RuntimeSensor = nil
+	facts.LoadedLibraries = nil
+	if facts.CollectorReports != nil {
+		reports := make(map[string]models.CollectorReport, len(facts.CollectorReports))
+		for key, value := range facts.CollectorReports {
+			if strings.EqualFold(key, "loaded_libraries") {
+				continue
+			}
+			reports[key] = value
+		}
+		facts.CollectorReports = reports
+	}
+	if len(facts.Collectors) > 0 {
+		collectors := make([]models.CollectorStatus, 0, len(facts.Collectors))
+		for _, collector := range facts.Collectors {
+			if strings.EqualFold(collector.Name, "loaded_libraries") {
+				continue
+			}
+			collectors = append(collectors, collector)
+		}
+		facts.Collectors = collectors
+	}
 }
 
 func cloneSnapshotFacts(facts models.SnapshotFacts) models.SnapshotFacts {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -123,14 +125,58 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusInternalServerError, "unable to update heartbeat")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"host_id": p.HostID,
 		"status":  string(updated.Status),
-	})
+	}
+	if state, stateErr := s.store.GetHostCaseState(ctx, p.WorkspaceID, p.HostID); stateErr == nil && state != nil && state.EvidenceEpoch != "" {
+		resp["evidence_epoch"] = state.EvidenceEpoch
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
+type responseStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *responseStatusWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseStatusWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *responseStatusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	rw := &responseStatusWriter{ResponseWriter: w}
+	w = rw
+	defer func() {
+		if s.metrics == nil {
+			return
+		}
+		status := rw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		switch {
+		case status == http.StatusOK || status == http.StatusAccepted:
+			s.metrics.IncSnapshot("accepted")
+		case status >= 400 && status < 500:
+			s.metrics.IncSnapshot("rejected")
+		default:
+			s.metrics.IncSnapshot("error")
+		}
+	}()
 	var req struct {
 		CollectedAt   time.Time            `json:"collected_at"`
 		Facts         models.SnapshotFacts `json:"facts"`
@@ -138,7 +184,8 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		SnapshotMode  string               `json:"snapshot_mode"`
 		InventoryHash string               `json:"inventory_hash"`
 	}
-	if err := readMaybeGzipJSON(w, r, &req, snapshotBodyLimit, snapshotBodyLimit); err != nil {
+	raw, err := readMaybeGzipRaw(w, r, snapshotBodyLimit, snapshotBodyLimit)
+	if err != nil {
 		if errors.Is(err, ErrBodyTooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "snapshot payload too large")
 			return
@@ -146,6 +193,32 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if !json.Valid(raw) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		var fallback snapshotFreshSupplement
+		if jerr := json.Unmarshal(raw, &fallback); jerr != nil {
+			writeError(w, http.StatusBadRequest, "invalid collector metadata")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var supplement snapshotFreshSupplement
+	if err := json.Unmarshal(raw, &supplement); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid collector metadata")
+		return
+	}
+	evidenceEpoch := strings.TrimSpace(req.Facts.EvidenceEpoch)
+	if evidenceEpoch == "" {
+		evidenceEpoch = strings.TrimSpace(supplement.EvidenceEpoch)
+	}
+	if evidenceEpoch == "" {
+		evidenceEpoch = strings.TrimSpace(supplement.Facts.EvidenceEpoch)
+	}
+	req.Facts.EvidenceEpoch = evidenceEpoch
 	if len(req.Facts.Packages) > 10000 || len(req.Facts.ContainerPackages) > 10000 {
 		writeError(w, http.StatusRequestEntityTooLarge, "too many packages in snapshot")
 		return
@@ -173,6 +246,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 	req.Facts.SnapshotMode = mode
 	req.Facts.InventoryHash = hash
+	if detail, invalid := snapshotEvidenceStructureIssue(models.Snapshot{Facts: req.Facts}); invalid {
+		writeError(w, http.StatusBadRequest, detail)
+		return
+	}
 
 	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
@@ -194,19 +271,6 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load host")
 		return
 	}
-	if req.Tags != nil {
-		mergedTags, err := s.store.SyncAgentHostTags(ctx, p.WorkspaceID, host.ID, req.Tags, now)
-		if err != nil {
-			if isTagLimitOrValidationError(err) {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "unable to sync host tags")
-			return
-		}
-		host.Tags = mergedTags
-	}
-
 	prev, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		prev = nil
@@ -215,10 +279,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
-	preserveNonAuthoritativeFacts(&req.Facts, prev, now)
+	carriedForward := preserveNonAuthoritativeFacts(&req.Facts, prev, now)
 
 	isAsync := r.URL.Query().Get("async") == "1" || strings.EqualFold(r.URL.Query().Get("async"), "true")
 
+	collectedAtPresent := !req.CollectedAt.IsZero()
 	collectedAt := req.CollectedAt
 	if collectedAt.IsZero() {
 		collectedAt = now
@@ -232,6 +297,32 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		Tags:        req.Tags,
 		Facts:       req.Facts,
 	}
+	if detail, invalid := snapshotEvidenceStructureIssue(snap); invalid {
+		writeError(w, http.StatusBadRequest, detail)
+		return
+	}
+	if s.metrics != nil {
+		for name, rep := range req.Facts.CollectorReports {
+			s.metrics.IncCollectorReport(name, strings.ToLower(strings.TrimSpace(rep.Status)))
+		}
+	}
+	collectorsJSON, err := marshalSnapshotFreshCollectors(buildSnapshotFreshCollectors(req.Facts, supplement, carriedForward))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to encode collector metadata")
+		return
+	}
+	if len(collectorsJSON) > 16384 || !json.Valid([]byte(collectorsJSON)) {
+		writeError(w, http.StatusBadRequest, "invalid collector metadata")
+		return
+	}
+	evidenceMeta := &models.SnapshotEvidenceMeta{
+		WorkspaceID:        p.WorkspaceID,
+		HostID:             host.ID,
+		EvidenceEpoch:      evidenceEpoch,
+		CollectorsJSON:     collectorsJSON,
+		CollectedAtPresent: collectedAtPresent,
+		CreatedMs:          now.UnixMilli(),
+	}
 	applyHostMetadata(host, req.Facts.Host)
 
 	var (
@@ -243,18 +334,21 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		drift = analyzer.ComputeDrift(p.WorkspaceID, *host, *prev, snap)
 		fimFindings, _, fimLogs = analyzer.EvaluateFIM(p.WorkspaceID, *host, snap, prev, nil)
 	}
-
+	if isAsync && s.bgCtx.Err() != nil {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
+		return
+	}
 	if isAsync {
-		if s.bgCtx.Err() != nil {
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusServiceUnavailable, "analysis queue unavailable, retry later")
-			return
-		}
-		updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, true, s.configuredBaseURL(), s.asyncMaxPending)
+		updatedHost, _, err := s.store.AcceptSnapshotWithEvidenceAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending)
 		if err != nil {
 			if errors.Is(err, store.ErrQueueFull) {
 				w.Header().Set("Retry-After", "5")
 				writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
+				return
+			}
+			if isTagLimitOrValidationError(err) {
+				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
@@ -268,6 +362,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		unlockHost()
 		unlockHost = nil
 		s.wakeAnalysisWorkers()
+		s.updateAnalysisQueueMetric(ctx)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"status":          "accepted",
 			"snapshot_id":     snap.ID,
@@ -278,8 +373,12 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
-	updatedHost, _, err := s.store.AcceptSnapshotAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, false, "", 0)
+	updatedHost, _, err := s.store.AcceptSnapshotWithEvidenceAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0)
 	if err != nil {
+		if isTagLimitOrValidationError(err) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "unable to save snapshot")
 		return
 	}
@@ -291,6 +390,12 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	// Release the host lock before slow OSV lookups so new snapshots are not blocked.
 	unlockHost()
 	unlockHost = nil
+	analysisStart := time.Now()
+	defer func() {
+		if s.metrics != nil {
+			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
+		}
+	}()
 
 	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
 	if err != nil {
@@ -312,19 +417,24 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		openByFP[f.Fingerprint] = f
 	}
 
-	res := s.analyzer.AnalyzeWithOptions(ctx, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
+	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
+	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, p.WorkspaceID, *updatedHost, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
+	queryPackages := analyzer.OSVPackagesForHost(snap.Facts.Packages, *updatedHost, snap.Facts)
+	hasPackages := len(queryPackages) > 0 || len(snap.Facts.ContainerPackages) > 0
+	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
+	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
 	if prev != nil && len(fimFindings) > 0 {
 		analyzer.ApplySuppressions(fimFindings, updatedHost.ID, suppressions, now)
 		res.Findings = append(res.Findings, fimFindings...)
 	}
-	if ctx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
+	if ctx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
 		s.recordAdvisoryOutcome(now, "OSV lookup failed")
 	}
-	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, res.OSVFailed)
+	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, false, osvFailed)
 	s.stampLocalAdvisoryEvidence(res.Findings)
 	preservePriorAdvisoryEvidence(res.Findings, openByFP)
 
-	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, res.Findings, nil, now)
+	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, osvFailed, osvRecorded, res.Findings, nil, now)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleRevision) {
 			latest, loadErr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
@@ -373,9 +483,10 @@ func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
 }
 
 // preserveNonAuthoritativeFacts carries previous inventory forward for collectors that could not verify it.
-func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snapshot, now time.Time) {
+func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snapshot, now time.Time) map[string]bool {
+	carried := map[string]bool{}
 	if curr == nil || prev == nil {
-		return
+		return carried
 	}
 	if !curr.CollectorAuthoritative("host") {
 		if curr.Host.Hostname == "" {
@@ -408,45 +519,194 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 	}
 	if !curr.CollectorAuthoritative("packages") && len(curr.Packages) == 0 && len(prev.Facts.Packages) > 0 {
 		curr.Packages = prev.Facts.Packages
+		carried["packages"] = true
 	}
 	if !curr.CollectorAuthoritative("ports") && len(curr.Ports) == 0 && len(prev.Facts.Ports) > 0 {
 		curr.Ports = prev.Facts.Ports
+		carried["ports"] = true
 	}
 	if !curr.CollectorAuthoritative("firewall") && !curr.Firewall.Active && len(curr.Firewall.Rules) == 0 &&
 		(prev.Facts.Firewall.Active || len(prev.Facts.Firewall.Rules) > 0) {
 		curr.Firewall = prev.Facts.Firewall
+		carried["firewall"] = true
 	}
 	if !curr.CollectorAuthoritative("ssh") && !curr.SSH.Present && prev.Facts.SSH.Present {
 		curr.SSH = prev.Facts.SSH
+		carried["ssh"] = true
 	}
 	if !curr.CollectorAuthoritative("docker") && !curr.Docker.Available && len(curr.Docker.Containers) == 0 &&
 		(prev.Facts.Docker.Available || len(prev.Facts.Docker.Containers) > 0) {
 		curr.Docker = prev.Facts.Docker
+		carried["docker"] = true
 	}
 	if !curr.CollectorAuthoritative("processes") && len(curr.Processes) == 0 && len(prev.Facts.Processes) > 0 {
 		curr.Processes = prev.Facts.Processes
+		carried["processes"] = true
 	}
 	if !curr.CollectorAuthoritative("services") && len(curr.Services) == 0 && len(prev.Facts.Services) > 0 {
 		curr.Services = prev.Facts.Services
+		carried["services"] = true
 	}
 	if !curr.CollectorAuthoritative("tls") && len(curr.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 {
 		curr.TLSCerts = refreshCertExpiry(prev.Facts.TLSCerts, now)
+		carried["tls"] = true
 	}
 	if !curr.CollectorAuthoritative("container_packages") && len(curr.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 {
 		curr.ContainerPackages = prev.Facts.ContainerPackages
+		carried["container_packages"] = true
 	}
 	if prev.Facts.Compliance != nil && (!curr.CollectorAuthoritative("compliance") || (curr.SnapshotMode == models.SnapshotModeFast && curr.Compliance == nil)) {
 		curr.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
+		carried["compliance"] = true
 	}
 	if !curr.CollectorAuthoritative("fim") && len(curr.FIM) == 0 && len(prev.Facts.FIM) > 0 {
 		curr.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
+		carried["fim"] = true
 	}
 	if !curr.CollectorAuthoritative("stale_libraries") && len(curr.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 {
 		curr.StaleLibraries = append([]models.StaleLibraryProcess(nil), prev.Facts.StaleLibraries...)
+		carried["stale_libraries"] = true
 	}
 	if (!curr.CollectorAuthoritative("runtime") || curr.SnapshotMode == models.SnapshotModeFast) && curr.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil {
 		curr.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
+		carried["runtime"] = true
 	}
+	return carried
+}
+
+type snapshotFreshSupplement struct {
+	EvidenceEpoch string `json:"evidence_epoch"`
+	Facts         struct {
+		EvidenceEpoch    string `json:"evidence_epoch"`
+		CollectorReports map[string]struct {
+			StartedAt             time.Time       `json:"started_at"`
+			CoverageVersion       int             `json:"coverage_version"`
+			Truncated             bool            `json:"truncated"`
+			SSHIncludesReadable   *bool           `json:"ssh_includes_readable"`
+			SSHUnresolvedMatch    bool            `json:"ssh_unresolved_match"`
+			SSHEffectiveObserved  bool            `json:"ssh_effective_observed"`
+			PortsCompleteFamilies *bool           `json:"ports_complete_families"`
+			PortNamespaceCoverage *bool           `json:"port_namespace_coverage,omitempty"`
+			TLSTrustComplete      *bool           `json:"tls_trust_complete,omitempty"`
+			TLSTrustValidated     map[string]bool `json:"tls_trust_validated"`
+		} `json:"collector_reports"`
+	} `json:"facts"`
+}
+
+func snapshotEvidenceStructureIssue(snap models.Snapshot) (string, bool) {
+	res := models.ValidateSnapshotEvidence(snap, models.EvidenceValidationOptions{})
+	for _, issue := range res.Issues {
+		switch issue.Code {
+		case "invalid_evidence_epoch", "invalid_collection_mode", "too_many_collector_reports",
+			"loaded_libraries_limit_exceeded", "loaded_libraries_bytes_exceeded", "invalid_loaded_library":
+			return issue.Detail, true
+		}
+	}
+	return "", false
+}
+
+func buildSnapshotFreshCollectors(facts models.SnapshotFacts, supplement snapshotFreshSupplement, carried map[string]bool) map[string]cases.CollectorObservation {
+	if len(facts.CollectorReports) == 0 {
+		return nil
+	}
+	out := make(map[string]cases.CollectorObservation, len(facts.CollectorReports))
+	for name, rawReport := range facts.CollectorReports {
+		obs := cases.CollectorObservation{
+			Present:         true,
+			Status:          rawReport.Status,
+			Authoritative:   rawReport.Authoritative,
+			CollectedAt:     rawReport.CollectedAt,
+			Error:           rawReport.Error,
+			StartedAt:       rawReport.StartedAt,
+			CoverageVersion: rawReport.CoverageVersion,
+			Truncated:       rawReport.Truncated,
+		}
+		extra, hasExtra := supplement.Facts.CollectorReports[name]
+		if hasExtra {
+			if obs.StartedAt.IsZero() {
+				obs.StartedAt = extra.StartedAt
+			}
+			if obs.CoverageVersion == 0 {
+				obs.CoverageVersion = extra.CoverageVersion
+			}
+			if !obs.Truncated {
+				obs.Truncated = extra.Truncated
+			}
+		}
+		switch name {
+		case "ssh":
+			obs.SSHEffectiveObserved = facts.SSH.Present && facts.SSH.EffectiveObserved
+			if hasExtra && extra.SSHEffectiveObserved && !obs.SSHEffectiveObserved {
+				obs.Authoritative = false
+			}
+			obs.SSHUnresolvedMatch = (facts.SSH.Present && facts.SSH.HasMatchBlocks) || (hasExtra && extra.SSHUnresolvedMatch)
+			switch {
+			case facts.SSH.Present && len(facts.SSH.UnreadableIncludes) > 0:
+				readable := false
+				obs.SSHIncludesReadable = &readable
+			case hasExtra && extra.SSHIncludesReadable != nil && !*extra.SSHIncludesReadable:
+				readable := false
+				obs.SSHIncludesReadable = &readable
+			case facts.SSH.Present && facts.SSH.EffectiveObserved:
+				readable := true
+				obs.SSHIncludesReadable = &readable
+			}
+		case "ports":
+			if hasExtra {
+				obs.PortNamespaceCoverage = extra.PortNamespaceCoverage
+			}
+			if rawReport.PortsCompleteFamilies != nil {
+				v := *rawReport.PortsCompleteFamilies
+				obs.PortsCompleteFamilies = &v
+			} else if hasExtra && extra.PortsCompleteFamilies != nil {
+				v := *extra.PortsCompleteFamilies
+				obs.PortsCompleteFamilies = &v
+			}
+			if rawReport.PortsCompleteFamilies != nil && hasExtra && extra.PortsCompleteFamilies != nil &&
+				*rawReport.PortsCompleteFamilies != *extra.PortsCompleteFamilies {
+				f := false
+				obs.PortsCompleteFamilies = &f
+				obs.Authoritative = false
+			}
+		case "tls":
+			if hasExtra {
+				obs.TLSTrustComplete = extra.TLSTrustComplete
+				if len(extra.TLSTrustValidated) > 0 {
+					verified := make(map[string]bool, len(extra.TLSTrustValidated))
+					for key, ok := range extra.TLSTrustValidated {
+						target := strings.ToLower(strings.TrimSpace(key))
+						if target == "" {
+							continue
+						}
+						if prev, seen := verified[target]; seen {
+							verified[target] = prev && ok
+						} else {
+							verified[target] = ok
+						}
+					}
+					if len(verified) > 0 {
+						obs.TLSTrustValidated = verified
+					}
+				}
+			}
+		}
+		if carried[name] {
+			obs.CarriedForward = true
+		}
+		out[name] = obs
+	}
+	return out
+}
+
+func marshalSnapshotFreshCollectors(collectors map[string]cases.CollectorObservation) (string, error) {
+	if len(collectors) == 0 {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(collectors)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func (s *Server) wakeAnalysisWorkers() {
@@ -515,28 +775,49 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	ctx, cancel := context.WithTimeout(s.bgCtx, timeout)
 	defer cancel()
 
+	recordOutcome := func(outcome string) {
+		if s.metrics != nil {
+			s.metrics.IncAnalysisJob(outcome)
+		}
+	}
 	handleErr := func(err error) {
 		if s.bgCtx.Err() != nil {
-			if rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); rerr != nil {
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			if rerr != nil {
 				log.Printf("api: release analysis job: %v", rerr)
+				recordOutcome("failed")
+			} else {
+				recordOutcome("retried")
 			}
+			s.updateAnalysisQueueMetric(context.Background())
 			return
 		}
 		backoff := s.analysisRetryBackoff * time.Duration(max(job.Attempts, 1))
-		if ferr := s.store.FailAnalysisJob(context.Background(), job.ID, job.SnapshotID, err.Error(), backoff, time.Now().UTC()); ferr != nil {
+		ferr := s.store.FailAnalysisJob(context.Background(), job.ID, job.SnapshotID, err.Error(), backoff, time.Now().UTC())
+		if ferr != nil {
 			log.Printf("api: fail analysis job: %v", ferr)
+			recordOutcome("failed")
+		} else if job.MaxAttempts > 0 && job.Attempts >= job.MaxAttempts {
+			recordOutcome("failed")
+		} else {
+			recordOutcome("retried")
 		}
+		s.updateAnalysisQueueMetric(context.Background())
 	}
-	complete := func() {
+	complete := func(outcome string) {
 		if err := s.store.CompleteAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); err != nil {
 			log.Printf("api: complete analysis job: %v", err)
+			recordOutcome("failed")
+		} else {
+			recordOutcome(outcome)
 		}
+		s.updateAnalysisQueueMetric(context.Background())
 	}
 
 	snap, err := s.store.GetSnapshot(ctx, job.WorkspaceID, job.SnapshotID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			complete()
+			complete("stale")
 			return
 		}
 		handleErr(err)
@@ -545,7 +826,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	host, err := s.store.GetHost(ctx, job.WorkspaceID, job.HostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			complete()
+			complete("stale")
 			return
 		}
 		handleErr(err)
@@ -553,10 +834,16 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	if host.Revision != job.HostRevision {
 		// A newer snapshot superseded this job.
-		complete()
+		complete("stale")
 		return
 	}
 
+	analysisStart := time.Now()
+	defer func() {
+		if s.metrics != nil {
+			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
+		}
+	}()
 	policy, err := s.loadWorkspacePolicy(ctx, job.WorkspaceID)
 	if err != nil {
 		handleErr(err)
@@ -577,17 +864,27 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 		openByFP[f.Fingerprint] = f
 	}
 
-	res := s.analyzer.AnalyzeWithOptions(ctx, job.WorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})
-	if ctx.Err() == nil && s.bgCtx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && res.OSVFailed {
+	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
+	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, job.WorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})
+	queryPackages := analyzer.OSVPackagesForHost(snap.Facts.Packages, *host, snap.Facts)
+	hasPackages := len(queryPackages) > 0 || len(snap.Facts.ContainerPackages) > 0
+	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
+	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
+	if ctx.Err() == nil && s.bgCtx.Err() == nil && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
 		s.recordAdvisoryOutcome(time.Now().UTC(), "OSV lookup failed")
 	}
 	if s.bgCtx.Err() != nil {
-		if rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); rerr != nil {
+		rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+		if rerr != nil {
 			log.Printf("api: release analysis job: %v", rerr)
+			recordOutcome("failed")
+		} else {
+			recordOutcome("retried")
 		}
+		s.updateAnalysisQueueMetric(context.Background())
 		return
 	}
-	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, true, res.OSVFailed)
+	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, true, osvFailed)
 	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
 		if err := s.logStore.Append(ctx, job.WorkspaceID, res.FIMLogEvents); err != nil {
 			log.Printf("api: append FIM log events: %v", err)
@@ -597,17 +894,17 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	preservePriorAdvisoryEvidence(res.Findings, openByFP)
 
 	commitNow := time.Now().UTC()
-	persisted, committedHost, err := s.store.CommitHostAnalysisIfRevision(ctx, job.WorkspaceID, host.ID, job.HostRevision, res.Findings, nil, commitNow)
+	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, job.WorkspaceID, host.ID, job.HostRevision, models.OriginSnapshot, job.SnapshotID, osvFailed, osvRecorded, res.Findings, nil, commitNow)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
-			complete()
+			complete("stale")
 			return
 		}
 		handleErr(err)
 		return
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
-	complete()
+	complete("completed")
 	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, policy, job.BaseURL, false)
 }
 

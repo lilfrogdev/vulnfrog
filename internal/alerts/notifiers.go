@@ -578,11 +578,11 @@ type pagerDutyNotifier struct {
 }
 
 type pagerDutyEvent struct {
-	RoutingKey  string           `json:"routing_key"`
-	EventAction string           `json:"event_action"`
-	DedupKey    string           `json:"dedup_key,omitempty"`
-	Payload     pagerDutyPayload `json:"payload"`
-	Links       []pagerDutyLink  `json:"links,omitempty"`
+	RoutingKey  string            `json:"routing_key"`
+	EventAction string            `json:"event_action"`
+	DedupKey    string            `json:"dedup_key,omitempty"`
+	Payload     *pagerDutyPayload `json:"payload,omitempty"`
+	Links       []pagerDutyLink   `json:"links,omitempty"`
 }
 
 type pagerDutyPayload struct {
@@ -618,20 +618,33 @@ func newPagerDutyNotifier(cfg map[string]string, client *http.Client) (notifier,
 }
 
 func (n *pagerDutyNotifier) Notify(ctx context.Context, p AlertPayload) error {
-	severity := pagerDutySeverity(p.Severity)
-	component := string(p.Category)
-	if component == "" {
-		component = "vulnfrog"
+	action := p.EventAction
+	if action == "" {
+		action = CaseAlertActionTrigger
 	}
-	class := p.RuleID
-	if class == "" {
-		class = string(p.Category)
+	dedupKey := strings.TrimSpace(p.DedupKey)
+	if dedupKey == "" {
+		if p.CaseID != "" {
+			return errors.New("pagerduty: case alert missing dedup_key")
+		}
+		dedupKey = truncateRunes(p.Fingerprint, 255)
 	}
 	event := pagerDutyEvent{
 		RoutingKey:  n.routingKey,
-		EventAction: "trigger",
-		DedupKey:    truncateRunes(p.Fingerprint, 255),
-		Payload: pagerDutyPayload{
+		EventAction: action,
+		DedupKey:    dedupKey,
+	}
+	if action != CaseAlertActionAcknowledge && action != CaseAlertActionResolve {
+		severity := pagerDutySeverity(p.Severity)
+		component := string(p.Category)
+		if component == "" {
+			component = "vulnfrog"
+		}
+		class := p.RuleID
+		if class == "" {
+			class = string(p.Category)
+		}
+		event.Payload = &pagerDutyPayload{
 			Summary:   truncateRunes(fmt.Sprintf("[%s] %s (%s)", strings.ToUpper(string(p.Severity)), p.Title, orNA(p.Hostname)), 1024),
 			Source:    truncateRunes(orNA(p.Hostname), 255),
 			Severity:  severity,
@@ -652,10 +665,10 @@ func (n *pagerDutyNotifier) Notify(ctx context.Context, p AlertPayload) error {
 				"remediation_cmd": p.RemediationCmd,
 				"toxic_factors":   p.ToxicFactors,
 			},
-		},
-	}
-	if p.URL != "" {
-		event.Links = []pagerDutyLink{{Href: p.URL, Text: "View in Vulnfrog"}}
+		}
+		if p.URL != "" {
+			event.Links = []pagerDutyLink{{Href: p.URL, Text: "View in Vulnfrog"}}
+		}
 	}
 	return postJSON(ctx, n.client, "pagerduty", n.endpoint, event, nil)
 }

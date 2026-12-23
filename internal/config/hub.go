@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
@@ -90,6 +91,7 @@ func (c *TLSConfig) OutboundMinVersionUint16() (uint16, error) {
 
 type HubConfig struct {
 	ListenAddr                    string        `yaml:"listen_addr"`
+	MetricsListenAddr             string        `yaml:"metrics_listen"`
 	BaseURL                       string        `yaml:"base_url"`
 	PublicURL                     string        `yaml:"public_url"`
 	DBPath                        string        `yaml:"db_path"`
@@ -104,6 +106,8 @@ type HubConfig struct {
 	OfflineBundlePath             string        `yaml:"offline_bundle_path"`
 	OfflineBundlePubKeyPath       string        `yaml:"offline_bundle_pubkey"`
 	OfflineBundlePubKeyConfigured bool          `yaml:"-"`
+	ProofSigningKeyFile           string        `yaml:"proof_signing_key_file"`
+	ProofSigningKeyFileConfigured bool          `yaml:"-"`
 	AirgapMode                    bool          `yaml:"airgap_mode"`
 	AllowHTTPBootstrap            bool          `yaml:"allow_http_bootstrap"`
 	OfflineBundleMaxAge           time.Duration `yaml:"offline_bundle_max_age"`
@@ -119,6 +123,7 @@ type HubConfig struct {
 
 type hubYAML struct {
 	ListenAddr              string            `yaml:"listen_addr"`
+	MetricsListenAddr       string            `yaml:"metrics_listen"`
 	BaseURL                 string            `yaml:"base_url"`
 	PublicURL               string            `yaml:"public_url"`
 	DBPath                  string            `yaml:"db_path"`
@@ -133,6 +138,7 @@ type hubYAML struct {
 	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
 	OfflineBundlePubKeyPath yaml.Node         `yaml:"offline_bundle_pubkey"`
 	BundlePubKeyPath        yaml.Node         `yaml:"bundle_pubkey"`
+	ProofSigningKeyFile     yaml.Node         `yaml:"proof_signing_key_file"`
 	AirgapMode              *bool             `yaml:"airgap_mode"`
 	AllowHTTPBootstrap      *bool             `yaml:"allow_http_bootstrap"`
 	OfflineBundleMaxAge     yaml.Node         `yaml:"offline_bundle_max_age"`
@@ -337,6 +343,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	if err := ValidateOIDCConfig(&cfg.OIDC); err != nil {
 		return cfg, err
 	}
+	if err := cfg.ValidateMetricsListenAddr(); err != nil {
+		return cfg, fmt.Errorf("server: metrics_listen: %w", err)
+	}
 	return cfg, nil
 }
 
@@ -370,10 +379,25 @@ func (c *HubConfig) ValidateBaseURLs() error {
 	return nil
 }
 
+func (c *HubConfig) ValidateMetricsListenAddr() error {
+	addr := strings.TrimSpace(c.MetricsListenAddr)
+	if addr == "" {
+		return nil
+	}
+	return metrics.ValidateLoopbackAddr(addr)
+}
+
 // ValidateOfflineBundlePubKey rejects a configured pubkey that resolved empty after CLI/env/YAML merge.
 func (c *HubConfig) ValidateOfflineBundlePubKey() error {
 	if c.OfflineBundlePubKeyConfigured && strings.TrimSpace(c.OfflineBundlePubKeyPath) == "" {
 		return errors.New("server: offline_bundle_pubkey is configured but resolved to an empty path")
+	}
+	return nil
+}
+
+func (c *HubConfig) ValidateProofSigningKeyFile() error {
+	if c.ProofSigningKeyFileConfigured && strings.TrimSpace(c.ProofSigningKeyFile) == "" {
+		return errors.New("server: proof_signing_key_file is configured but resolved to an empty path")
 	}
 	return nil
 }
@@ -414,6 +438,9 @@ func ParseOfflineBundleMaxAge(raw string) (time.Duration, error) {
 func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.ListenAddr != "" {
 		dst.ListenAddr = src.ListenAddr
+	}
+	if src.MetricsListenAddr != "" {
+		dst.MetricsListenAddr = src.MetricsListenAddr
 	}
 	if src.BaseURL != "" {
 		dst.BaseURL = src.BaseURL
@@ -462,6 +489,14 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	} else if aliasPubPresent {
 		dst.OfflineBundlePubKeyConfigured = true
 		dst.OfflineBundlePubKeyPath = aliasPub
+	}
+	proofKeyFile, proofKeyFilePresent, err := decodeYAMLNodeString(src.ProofSigningKeyFile)
+	if err != nil {
+		return fmt.Errorf("server: proof_signing_key_file: %w", err)
+	}
+	if proofKeyFilePresent {
+		dst.ProofSigningKeyFileConfigured = true
+		dst.ProofSigningKeyFile = proofKeyFile
 	}
 	if src.Demo != nil {
 		dst.Demo = *src.Demo
@@ -697,6 +732,7 @@ func mergeLogStore(dst *HubConfig, src logStoreYAML) {
 
 func expandHubConfig(cfg *HubConfig) {
 	cfg.ListenAddr = ExpandEnvVars(cfg.ListenAddr)
+	cfg.MetricsListenAddr = ExpandEnvVars(cfg.MetricsListenAddr)
 	cfg.BaseURL = ExpandEnvVars(cfg.BaseURL)
 	cfg.PublicURL = ExpandEnvVars(cfg.PublicURL)
 	cfg.DBPath = ExpandEnvVars(cfg.DBPath)
@@ -707,6 +743,7 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.AgentBinaryDir = ExpandEnvVars(cfg.AgentBinaryDir)
 	cfg.OfflineBundlePath = ExpandEnvVars(cfg.OfflineBundlePath)
 	cfg.OfflineBundlePubKeyPath = ExpandEnvVars(cfg.OfflineBundlePubKeyPath)
+	cfg.ProofSigningKeyFile = ExpandEnvVars(cfg.ProofSigningKeyFile)
 
 	cfg.TLS.Mode = ExpandEnvVars(cfg.TLS.Mode)
 	cfg.TLS.Email = ExpandEnvVars(cfg.TLS.Email)
@@ -761,6 +798,9 @@ func applyHubEnv(cfg *HubConfig) error {
 	if v := os.Getenv("VULNFROG_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
 	}
+	if v := os.Getenv("VULNFROG_METRICS_LISTEN"); v != "" {
+		cfg.MetricsListenAddr = v
+	}
 	if v := os.Getenv("VULNFROG_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
@@ -806,6 +846,10 @@ func applyHubEnv(cfg *HubConfig) error {
 	if v, ok := os.LookupEnv("VULNFROG_BUNDLE_PUBKEY"); ok {
 		cfg.OfflineBundlePubKeyConfigured = true
 		cfg.OfflineBundlePubKeyPath = v
+	}
+	if v, ok := os.LookupEnv("VULNFROG_PROOF_SIGNING_KEY_FILE"); ok {
+		cfg.ProofSigningKeyFileConfigured = true
+		cfg.ProofSigningKeyFile = v
 	}
 	if v := os.Getenv("VULNFROG_AIRGAP_MODE"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

@@ -92,6 +92,7 @@ type tool struct {
 	inputSchema map[string]any
 	perm        string
 	anyPerms    []string
+	allPerms    []string
 	run         func(ctx context.Context, p *auth.Principal, args json.RawMessage) (any, error)
 }
 
@@ -219,6 +220,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden cross-origin request"})
 		return
 	}
+	if principal.IsCaseToken() {
+		if strings.TrimSpace(r.Header.Get("X-Workspace-ID")) != "" || strings.TrimSpace(r.URL.Query().Get("workspace")) != "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": caseTokenForbiddenMessage})
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": caseTokenForbiddenMessage})
+			return
+		}
+	}
 
 	switch r.Method {
 	case http.MethodDelete:
@@ -277,6 +289,14 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 		return
 	}
 
+	if principal.IsCaseToken() {
+		switch req.Method {
+		case "initialize", "ping", "server/discover", "resources/list", "resources/templates/list", "resources/read":
+		default:
+			writeRPC(w, http.StatusOK, req.ID, nil, &rpcError{Code: errCodeForbidden, Message: caseTokenForbiddenMessage})
+			return
+		}
+	}
 	protocolVer, rpcErr := validateProtocolHeaders(r, req)
 	if rpcErr != nil {
 		omitID := modernRequest && len(bytes.TrimSpace(req.ID)) == 0
@@ -285,6 +305,12 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 	}
 	if protocolVer == modernProtocolVersion {
 		w.Header().Set("MCP-Protocol-Version", modernProtocolVersion)
+	}
+	if principal.IsCaseToken() {
+		if !s.caseTokenBindingValid(principal) || !s.caseTokenAllowedMethod(req.Method, protocolVer) {
+			writeRPC(w, http.StatusOK, req.ID, nil, &rpcError{Code: errCodeForbidden, Message: caseTokenForbiddenMessage})
+			return
+		}
 	}
 	if len(bytes.TrimSpace(req.ID)) == 0 {
 		w.WriteHeader(http.StatusAccepted)
@@ -315,13 +341,20 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		if protocolVer == modernProtocolVersion {
 			return nil, &rpcError{Code: -32601, Message: "Method not found"}
 		}
+		capabilities := map[string]any{
+			"tools":     map[string]any{"listChanged": false},
+			"prompts":   map[string]any{},
+			"resources": map[string]any{"subscribe": false, "listChanged": false},
+		}
+		if principal != nil && principal.IsCaseToken() {
+			capabilities = map[string]any{
+				"resources": map[string]any{"subscribe": false, "listChanged": false},
+			}
+		}
 		return map[string]any{
 			"protocolVersion": protocolVersion,
-			"capabilities": map[string]any{
-				"tools":   map[string]any{"listChanged": false},
-				"prompts": map[string]any{},
-			},
-			"serverInfo": map[string]any{"name": "vulnfrog", "version": version.Version},
+			"capabilities":    capabilities,
+			"serverInfo":      map[string]any{"name": "vulnfrog", "version": version.Version},
 		}, nil
 	case "ping":
 		if protocolVer == modernProtocolVersion {
@@ -329,7 +362,7 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		}
 		return map[string]any{}, nil
 	case "server/discover":
-		return s.discoverResult(), nil
+		return s.discoverResultForPrincipal(principal), nil
 	case "tools/list":
 		result := map[string]any{"tools": s.toolList()}
 		if protocolVer == modernProtocolVersion {
@@ -362,6 +395,12 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 			}
 		}
 		return result, rpcErr
+	case "resources/list":
+		return s.listResources(ctx, principal, req.Params, protocolVer)
+	case "resources/templates/list":
+		return s.listResourceTemplates(principal, protocolVer)
+	case "resources/read":
+		return s.readResource(ctx, principal, req.Params, protocolVer, req.ID)
 	case "events/list":
 		return s.listEvents(ctx, principal, req.Params)
 	case "events/poll":
@@ -412,6 +451,11 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 		}
 		if !allowed {
 			return textResult(fmt.Sprintf("forbidden: missing permission %s", strings.Join(t.anyPerms, " or ")), true), nil
+		}
+	}
+	for _, perm := range t.allPerms {
+		if !effPrincipal.HasPermission(perm) {
+			return textResult(fmt.Sprintf("forbidden: missing permission %s", perm), true), nil
 		}
 	}
 
@@ -501,6 +545,7 @@ func (s *Server) registerTools() {
 		description: "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift. Pass compact: true for routine agent triage to get snapshot summaries and compact findings instead of full payloads.",
 		inputSchema: objectSchema(map[string]any{
 			"host_id":           stringSchema("Host ID to inspect."),
+			"detail":            stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
 			"compact":           boolSchema("When true, replace full snapshots with metadata summaries and return compact active findings and drift (recommended for routine triage)."),
 			"include_snapshots": boolSchema("Include full latest_snapshot and previous_snapshot payloads (defaults to true when compact is false, false when compact is true)."),
 		}, "host_id"),
@@ -526,6 +571,8 @@ func (s *Server) registerTools() {
 			"host_id":  stringSchema("Optional host ID or hostname to restrict attack paths to a single host."),
 			"severity": enumSchema("Optional minimum or exact severity filter.", "critical", "high", "medium", "low"),
 			"limit":    integerSchema("Maximum number of attack paths to return.", 1),
+			"detail":   stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
+			"compact":  boolSchema("When true, omit full node/edge graphs and return bounded path summaries (alias for detail='summary')."),
 		}),
 		perm: models.PermFindingsRead,
 		run:  s.getAttackPaths,
@@ -536,8 +583,9 @@ func (s *Server) registerTools() {
 		inputSchema: objectSchema(map[string]any{
 			"host_id": stringSchema("Host ID or hostname to explain."),
 		}, "host_id"),
-		perm: models.PermHostsRead,
-		run:  s.explainHostRisk,
+		perm:     models.PermHostsRead,
+		allPerms: []string{models.PermFindingsRead},
+		run:      s.explainHostRisk,
 	})
 	s.add(&tool{
 		name:        "list_findings",
@@ -635,6 +683,7 @@ func (s *Server) registerTools() {
 		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift. Pass compact: true for routine agent triage to keep payloads small.",
 		inputSchema: objectSchema(map[string]any{
 			"tags":        configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"detail":      stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
 			"compact":     boolSchema("When true, return a compact posture summary with trimmed top_toxic_findings and recent_drift (recommended for routine triage)."),
 			"drift_limit": map[string]any{"type": "integer", "description": "Maximum number of recent drift events to return (0-50; defaults to 5 when compact is true, 15 otherwise).", "minimum": 0, "maximum": 50},
 		}),
@@ -716,6 +765,7 @@ func (s *Server) registerTools() {
 		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags. Pass compact: true for routine agent triage to keep payloads small.",
 		inputSchema: objectSchema(map[string]any{
 			"tags":    configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+			"detail":  stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
 			"compact": boolSchema("When true, return readiness summary, control family counts, non-passing controls only, and top urgent SLA items without passing control metadata (recommended for routine triage)."),
 		}),
 		perm: models.PermComplianceRead,
@@ -1014,7 +1064,8 @@ func (s *Server) listMembers(ctx context.Context, p *auth.Principal, raw json.Ra
 func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		HostID           string `json:"host_id"`
-		Compact          bool   `json:"compact"`
+		Detail           string `json:"detail"`
+		Compact          *bool  `json:"compact"`
 		IncludeSnapshots *bool  `json:"include_snapshots"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
@@ -1023,20 +1074,24 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 	if err := requireValue("host_id", args.HostID); err != nil {
 		return nil, err
 	}
+	useSummary, err := resolveDetailMode(args.Detail, args.Compact, false)
+	if err != nil {
+		return nil, err
+	}
 
-	includeSnapshots := !args.Compact
+	includeSnapshots := !useSummary
 	if args.IncludeSnapshots != nil {
 		includeSnapshots = *args.IncludeSnapshots
 	}
 	driftLimit := 50
-	if args.Compact {
+	if useSummary {
 		driftLimit = compactHostDriftCap + 1
 	}
 	opts := service.HostDetailOptions{
 		IncludePreviousSnapshot: includeSnapshots,
 		DriftLimit:              driftLimit,
 	}
-	if args.Compact {
+	if useSummary {
 		opts.ExcludeResolvedFindings = true
 		opts.FindingLimit = compactHostFindingFetchLimit
 	}
@@ -1045,7 +1100,7 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		return nil, notFoundError(err, "host", args.HostID)
 	}
 	result := map[string]any{"host": &detail.Host}
-	if args.Compact {
+	if useSummary {
 		result["compact"] = true
 	}
 	if detail.Projection.CanReadSnapshot {
@@ -1057,7 +1112,7 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		}
 	}
 	if detail.Projection.CanReadFindings {
-		if args.Compact {
+		if useSummary {
 			compact := make([]compactFinding, 0, min(len(detail.Findings), compactHostFindingCap))
 			for _, f := range detail.Findings {
 				if len(compact) < compactHostFindingCap {
@@ -1082,7 +1137,7 @@ func (s *Server) getHostDetail(ctx context.Context, p *auth.Principal, raw json.
 		}
 	}
 	if detail.Projection.CanReadDrift {
-		if args.Compact {
+		if useSummary {
 			drift := detail.Drift
 			if len(drift) > compactHostDriftCap {
 				drift = drift[:compactHostDriftCap]
@@ -1134,8 +1189,14 @@ func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json
 		HostID   string            `json:"host_id"`
 		Severity string            `json:"severity"`
 		Limit    int               `json:"limit"`
+		Detail   string            `json:"detail"`
+		Compact  *bool             `json:"compact"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	useSummary, err := resolveDetailMode(args.Detail, args.Compact, false)
+	if err != nil {
 		return nil, err
 	}
 	if err := validateTagFilter(args.Tags); err != nil {
@@ -1157,10 +1218,18 @@ func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json
 	if err != nil {
 		return nil, err
 	}
+	proj := auth.HostDetailProjectionFor(p)
 	if filter.HostID != "" {
 		host, ok := lookupHostReference(hosts, filter.HostID)
 		if !ok {
-			return analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()), nil
+			resp := analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions())
+			if projected := auth.ProjectAttackPathsResponse(&resp, proj); projected != nil {
+				resp = *projected
+			}
+			if useSummary {
+				return summarizeAttackPaths(resp), nil
+			}
+			return resp, nil
 		}
 		filter.HostID = host.ID
 		hosts = []models.Host{host}
@@ -1169,7 +1238,26 @@ func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json
 	if err != nil {
 		return nil, err
 	}
-	return analyzer.BuildAttackPaths(p.WorkspaceID, inputs, filter, s.graphOptions()), nil
+	for i := range inputs {
+		inputs[i].Findings = auth.FilterFindings(inputs[i].Findings, proj)
+		inputs[i].Snapshot = auth.ProjectSnapshotForAnalysis(inputs[i].Snapshot, proj)
+		if !proj.CanReadRuntime {
+			inputs[i].RuntimeEvents = nil
+		}
+	}
+	buildFilter := filter
+	buildFilter.Limit = 0
+	resp := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, buildFilter, s.graphOptions())
+	if projected := auth.ProjectAttackPathsResponse(&resp, proj); projected != nil {
+		resp = *projected
+	}
+	if filter.Limit > 0 && len(resp.Paths) > filter.Limit {
+		resp.Paths = resp.Paths[:filter.Limit]
+	}
+	if useSummary {
+		return summarizeAttackPaths(resp), nil
+	}
+	return resp, nil
 }
 
 func (s *Server) explainHostRisk(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -1198,7 +1286,17 @@ func (s *Server) explainHostRisk(ctx context.Context, p *auth.Principal, raw jso
 	if len(inputs) > 0 {
 		input = inputs[0]
 	}
-	return analyzer.BuildHostRiskExplanation(input, s.graphOptions()), nil
+	proj := auth.HostDetailProjectionFor(p)
+	input.Findings = auth.FilterFindings(input.Findings, proj)
+	input.Snapshot = auth.ProjectSnapshotForAnalysis(input.Snapshot, proj)
+	if !proj.CanReadRuntime {
+		input.RuntimeEvents = nil
+	}
+	explanation := analyzer.BuildHostRiskExplanation(input, s.graphOptions())
+	if projected := auth.ProjectHostRiskExplanation(&explanation, proj); projected != nil {
+		explanation = *projected
+	}
+	return explanation, nil
 }
 
 func lookupHostReference(hosts []models.Host, ref string) (models.Host, bool) {
@@ -1442,12 +1540,20 @@ func (s *Server) assessCVE(ctx context.Context, p *auth.Principal, raw json.RawM
 	if err != nil {
 		return nil, err
 	}
+	proj := auth.HostDetailProjectionFor(p)
 	inputs := make([]analyzer.TriageHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		snapshot := snapshots[host.ID]
+		snapshot := auth.ProjectSnapshotForAnalysis(snapshots[host.ID], proj)
 		inputs = append(inputs, analyzer.TriageHostInput{Host: host, Snapshot: snapshot})
 	}
-	return s.triage.Evaluate(ctx, req, inputs)
+	resp, err := s.triage.Evaluate(ctx, req, inputs)
+	if err != nil {
+		return nil, err
+	}
+	if projected := auth.ProjectTriageResponse(resp, proj); projected != nil {
+		resp = projected
+	}
+	return resp, nil
 }
 
 func (s *Server) listFindings(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2473,10 +2579,15 @@ func (s *Server) setHostTags(ctx context.Context, p *auth.Principal, raw json.Ra
 func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		Tags       map[string]string `json:"tags"`
-		Compact    bool              `json:"compact"`
+		Detail     string            `json:"detail"`
+		Compact    *bool             `json:"compact"`
 		DriftLimit *int              `json:"drift_limit"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	useSummary, err := resolveDetailMode(args.Detail, args.Compact, false)
+	if err != nil {
 		return nil, err
 	}
 	if err := validateTagFilter(args.Tags); err != nil {
@@ -2491,7 +2602,7 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 		if driftLimit > 50 {
 			driftLimit = 50
 		}
-	} else if args.Compact {
+	} else if useSummary {
 		driftLimit = 5
 	}
 	overview, err := s.services.Fleet.GetOverviewWithOptions(ctx, p.WorkspaceID, p, service.OverviewOptions{
@@ -2501,7 +2612,7 @@ func (s *Server) getFleetOverview(ctx context.Context, p *auth.Principal, raw js
 	if err != nil {
 		return nil, err
 	}
-	if !args.Compact {
+	if !useSummary {
 		return overview, nil
 	}
 	return compactFleetOverviewView(overview), nil
@@ -3036,7 +3147,13 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		policy.RuntimeAllowlist = normalizeAllowlist(*args.RuntimeAllowlist)
 	}
 	if args.DefaultTriagePrompt != nil {
-		policy.DefaultTriagePrompt = strings.TrimSpace(*args.DefaultTriagePrompt)
+		prompt := strings.TrimSpace(*args.DefaultTriagePrompt)
+		if prompt != "" {
+			if err := wakeups.ValidatePromptTemplate(prompt); err != nil {
+				return nil, fmt.Errorf("invalid default_triage_prompt: %w", err)
+			}
+		}
+		policy.DefaultTriagePrompt = prompt
 	}
 	if args.CanaryPaths != nil {
 		validated, err := ebpf.ValidateCanaryPaths(*args.CanaryPaths)
@@ -3109,9 +3226,14 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		Tags    map[string]string `json:"tags"`
-		Compact bool              `json:"compact"`
+		Detail  string            `json:"detail"`
+		Compact *bool             `json:"compact"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	useSummary, err := resolveDetailMode(args.Detail, args.Compact, false)
+	if err != nil {
 		return nil, err
 	}
 	if err := validateTagFilter(args.Tags); err != nil {
@@ -3147,7 +3269,7 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 		findings = filteredFindings
 	}
 	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV)
-	if !args.Compact {
+	if !useSummary {
 		return summary, nil
 	}
 	return compactComplianceSummaryView(summary), nil

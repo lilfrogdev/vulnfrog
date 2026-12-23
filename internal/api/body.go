@@ -21,26 +21,26 @@ var gzipReaders sync.Pool
 
 var ErrBodyTooLarge = errors.New("request body too large")
 
-// readMaybeGzipJSON bounds compressed and decompressed payloads, preserving gzip-bomb safety.
-func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompressed, maxDecompressed int64) error {
+// readMaybeGzipRaw bounds compressed and decompressed payloads, preserving gzip-bomb safety.
+func readMaybeGzipRaw(w http.ResponseWriter, r *http.Request, maxCompressed, maxDecompressed int64) ([]byte, error) {
 	body := http.MaxBytesReader(w, r.Body, maxCompressed)
 	compressed, err := io.ReadAll(io.LimitReader(body, maxCompressed+1))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			return ErrBodyTooLarge
+			return nil, ErrBodyTooLarge
 		}
-		return err
+		return nil, err
 	}
 	if int64(len(compressed)) > maxCompressed {
-		return ErrBodyTooLarge
+		return nil, ErrBodyTooLarge
 	}
 
 	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
 		if int64(len(compressed)) > maxDecompressed {
-			return ErrBodyTooLarge
+			return nil, ErrBodyTooLarge
 		}
-		return json.Unmarshal(compressed, dst)
+		return compressed, nil
 	}
 	src := bytes.NewReader(compressed)
 	gz, _ := gzipReaders.Get().(*gzip.Reader)
@@ -50,15 +50,23 @@ func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompr
 		err = gz.Reset(src)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { gz.Close(); src.Reset(nil); gzipReaders.Put(gz) }()
 	raw, err := io.ReadAll(io.LimitReader(gz, maxDecompressed+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(raw)) > maxDecompressed {
-		return ErrBodyTooLarge
+		return nil, ErrBodyTooLarge
+	}
+	return raw, nil
+}
+
+func readMaybeGzipJSON(w http.ResponseWriter, r *http.Request, dst any, maxCompressed, maxDecompressed int64) error {
+	raw, err := readMaybeGzipRaw(w, r, maxCompressed, maxDecompressed)
+	if err != nil {
+		return err
 	}
 	return json.Unmarshal(raw, dst)
 }
@@ -95,7 +103,6 @@ func (s *Server) isSecureCookieRequest(r *http.Request) bool {
 func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
 	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.configuredBaseURL(), recalcHost)
 }
-
 func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, _ string, recalcHost bool) {
 	if host == nil {
 		return
@@ -115,12 +122,35 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 			policy = loaded
 		}
 	}
-	configured := s.configuredBaseURL()
-	if s.alerts != nil && policy != nil {
-		alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s.alerts.DispatchFindings(alertCtx, workspaceID, *host, findings, *policy, configured)
-		cancel()
+	if s.cases != nil {
+		if _, err := s.cases.ReconcileHost(ctx, workspaceID, host.ID, nil); err != nil {
+			log.Printf("api: reconcile cases for host %s: %v", host.ID, err)
+			s.wakeDeliveryOutboxWorkers()
+			return
+		}
 	}
-	s.dispatchWakeupsAsync(workspaceID, *host, findings, configured)
+	remaining := findings
+	if s.cases != nil && len(findings) > 0 {
+		remaining = make([]models.Finding, 0, len(findings))
+		for _, f := range findings {
+			if !evidenceBool(f.Evidence, "kev_promoted") && !evidenceBool(f.Evidence, "epss_spike") {
+				if c, err := s.store.GetActiveCaseForFinding(ctx, workspaceID, f.ID); err == nil && c != nil {
+					continue
+				}
+			}
+			remaining = append(remaining, f)
+		}
+	}
+	configured := s.configuredBaseURL()
+	if len(remaining) > 0 {
+		if s.alerts != nil && policy != nil {
+			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			s.alerts.DispatchFindings(alertCtx, workspaceID, *host, remaining, *policy, configured)
+			cancel()
+		}
+		if s.cases == nil {
+			s.dispatchWakeupsAsync(workspaceID, *host, remaining, configured)
+		}
+	}
 	s.wakeDeliveryOutboxWorkers()
 }

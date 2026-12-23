@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
@@ -50,6 +52,77 @@ func makeOutboxDue(t *testing.T, dbPath string) {
 	if _, err := db.Exec(`UPDATE delivery_outbox SET next_attempt_at = ?`, past); err != nil {
 		t.Fatalf("update next_attempt_at: %v", err)
 	}
+}
+
+func seedOutboxActiveCase(t *testing.T, st *sqlite.SQLiteStore, host models.Host, finding models.Finding) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("seed outbox host: %v", err)
+	}
+	if _, err := st.UpsertFindings(ctx, host.WorkspaceID, host.ID, []models.Finding{finding}, time.Now().UTC()); err != nil {
+		t.Fatalf("seed outbox finding: %v", err)
+	}
+	loaded, err := st.GetHost(ctx, host.WorkspaceID, host.ID)
+	if err != nil {
+		t.Fatalf("load outbox host: %v", err)
+	}
+	state, err := st.GetHostCaseState(ctx, host.WorkspaceID, host.ID)
+	if err != nil {
+		t.Fatalf("load outbox host state: %v", err)
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	caseID := "cas_outbox_" + host.ID
+	key := sha256.Sum256([]byte("case-key:" + caseID))
+	member := sha256.Sum256([]byte("member:" + caseID))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("seed outbox case: %v", err)
+		}
+	}
+	must(st.ApplyHostCaseReconciliation(ctx, store.CaseReconcileHostUpdate{
+		WorkspaceID:            host.WorkspaceID,
+		HostID:                 host.ID,
+		ExpectedCaseGeneration: state.CaseGeneration,
+		ExpectedHostRevision:   loaded.Revision,
+		ExpectedSnapshotID:     state.VerificationSnapshotID,
+		NowMs:                  nowMs,
+		UpsertCases: []models.Case{{
+			WorkspaceID:       host.WorkspaceID,
+			ID:                caseID,
+			HostID:            host.ID,
+			Hostname:          host.Hostname,
+			CaseKey:           key[:],
+			Episode:           1,
+			Kind:              models.CaseKindFallback,
+			Target:            models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: finding.Fingerprint},
+			TargetJSON:        "{}",
+			State:             models.CaseStateOpen,
+			Severity:          models.SeverityHigh,
+			Version:           0,
+			MemberHash:        member[:],
+			CreatedMs:         nowMs,
+			UpdatedMs:         nowMs,
+			LastSeenMs:        nowMs,
+			DeliveryStateJSON: "{}",
+		}},
+		CaseFindings: map[string][]models.CaseFinding{
+			caseID: {{
+				WorkspaceID:  host.WorkspaceID,
+				CaseID:       caseID,
+				FindingID:    finding.ID,
+				Fingerprint:  finding.Fingerprint,
+				RuleID:       finding.RuleID,
+				Category:     finding.Category,
+				TargetHash:   key[:],
+				FirstSeenMs:  nowMs,
+				LastSeenMs:   nowMs,
+				Active:       true,
+				EvidenceHash: member[:],
+			}},
+		},
+	}))
 }
 
 func readOutboxPayloads(t *testing.T, dbPath string) []string {
@@ -125,6 +198,9 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	router := alerts.NewRouter(st, httpClient)
 	dispatcher := wakeups.NewDispatcher(st, a, httpClient)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 	server := api.NewServer(api.Options{
 		Store:                st,
 		Auth:                 a,
@@ -140,6 +216,9 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -200,6 +279,8 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 		Description: "Port 5432 open",
 		FirstSeenAt: now,
 	}
+
+	seedOutboxActiveCase(t, st, host, finding)
 
 	// 1. Trigger alert + wakeup failures and audit append failure to populate delivery_outbox.
 	flakeyLogs.failAppend.Store(true)
@@ -292,6 +373,9 @@ func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	dispatcher := wakeups.NewDispatcher(st, a, httpClient)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 	server := api.NewServer(api.Options{
 		Store:                st,
 		Auth:                 a,
@@ -305,12 +389,18 @@ func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
+	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
+		t.Fatalf("set canonical base URL: %v", err)
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
 	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
 	env.setupAdmin()
+	seedOutboxActiveCase(t, st,
+		models.Host{ID: "hst_outbox", WorkspaceID: models.DefaultWorkspaceID, Hostname: "web-01", Status: models.HostStatusOnline},
+		models.Finding{ID: "fnd_outbox", WorkspaceID: models.DefaultWorkspaceID, HostID: "hst_outbox", Fingerprint: "fp-outbox-1", Category: models.CategoryExposure, Severity: models.SeverityHigh, Status: models.FindingStatusOpen})
 	return env, server, dbPath
 }
 
@@ -378,7 +468,7 @@ func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
 			WorkspaceID:   models.DefaultWorkspaceID,
 			Kind:          models.DeliveryKindWakeup,
 			DedupeKey:     "wakeup:dead:1",
-			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_dead", "http://hub.test"),
+			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_dead", "https://hub.test"),
 			MaxAttempts:   5,
 			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
 		}); err != nil {
@@ -424,7 +514,7 @@ func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
 			WorkspaceID:   models.DefaultWorkspaceID,
 			Kind:          models.DeliveryKindWakeup,
 			DedupeKey:     "wakeup:retry:1",
-			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_retry", "http://hub.test"),
+			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_retry", "https://hub.test"),
 			MaxAttempts:   5,
 			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
 		}); err != nil {

@@ -934,6 +934,388 @@ func TestSanitizeCSVCellInvisibleFormulaPrefixes(t *testing.T) {
 	}
 }
 
+func testVerifiedClosure() VerifiedClosure {
+	return VerifiedClosure{
+		CaseID:              "case-0001",
+		HostID:              "h-db",
+		Hostname:            "db-01",
+		FindingID:           "f-resolved",
+		Fingerprint:         "AAAA0008BBBB",
+		RuleID:              analyzer.RuleComplianceFIPSDisabled,
+		Title:               "FIPS disabled",
+		Description:         "FIPS was re-enabled and verified.",
+		Severity:            models.SeverityMedium,
+		Controls:            []string{"SC-13"},
+		FirstSeenAt:         testNow.Add(-100 * 24 * time.Hour),
+		Remediation:         "Enable FIPS mode.",
+		ChangeID:            "chg-0001",
+		RepositoryRef:       "repo/main",
+		ChangeRef:           "PR-42",
+		CommitDigest:        "sha256:abc123",
+		ArtifactDigest:      "sha256:def456",
+		VerifiedAt:          testNow.Add(-2 * time.Hour),
+		ProofID:             "proof-0001",
+		ProofPayloadHash:    "sha256:" + strings.Repeat("a", 64),
+		SigningKeyID:        strings.Repeat("b", 64),
+		GovernanceEventID:   "gov-0001",
+		GovernanceSeq:       7,
+		GovernanceEntryHash: strings.Repeat("c", 64),
+	}
+}
+
+func TestVerifiedClosureValidation(t *testing.T) {
+	for name, mutate := range map[string]func(*VerifiedClosure){
+		"case":      func(c *VerifiedClosure) { c.CaseID = " " },
+		"proof":     func(c *VerifiedClosure) { c.ProofID = "" },
+		"event":     func(c *VerifiedClosure) { c.GovernanceEventID = "" },
+		"sequence":  func(c *VerifiedClosure) { c.GovernanceSeq = -1 },
+		"time":      func(c *VerifiedClosure) { c.VerifiedAt = time.Time{} },
+		"key":       func(c *VerifiedClosure) { c.SigningKeyID = strings.Repeat("g", 64) },
+		"entry":     func(c *VerifiedClosure) { c.GovernanceEntryHash = strings.Repeat("a", 63) },
+		"payload":   func(c *VerifiedClosure) { c.ProofPayloadHash = "sha256:" + strings.Repeat("z", 64) },
+		"algorithm": func(c *VerifiedClosure) { c.ProofPayloadHash = "sha512:" + strings.Repeat("a", 64) },
+	} {
+		c := testVerifiedClosure()
+		mutate(&c)
+		if validVerifiedClosure(c) {
+			t.Errorf("accepted invalid %s", name)
+		}
+	}
+}
+
+func TestVerifiedPackageClosure(t *testing.T) {
+	c := testVerifiedClosure()
+	c.ProofPayloadHash = strings.TrimPrefix(c.ProofPayloadHash, "sha256:")
+	c.RuleID, c.Category = analyzer.RuleCVEPackage, models.CategoryCVE
+	c.Controls, c.CVEIDs = nil, []string{"CVE-2026-0001"}
+	rows := BuildPOAMRowsWithClosures(nil, nil, []VerifiedClosure{c}, testNow, isKEV)
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	item := rows[0].Item
+	if strings.Join(item.Controls, ",") != "RA-5,SI-2" || !item.KEV || !item.SLADueAt.Equal(c.FirstSeenAt.AddDate(0, 0, 15)) {
+		t.Fatalf("unexpected package enrichment: %+v", item)
+	}
+}
+
+func TestVerifiedClosureMissingDates(t *testing.T) {
+	c := testVerifiedClosure()
+	c.FirstSeenAt = time.Time{}
+	rows := BuildPOAMRowsWithClosures(nil, nil, []VerifiedClosure{c}, testNow, nil)
+	var buf bytes.Buffer
+	if err := RenderPOAMCSVWithClosures(&buf, rows); err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(&buf).ReadAll()
+	if err != nil || len(records) != 2 || records[1][6] != "" || records[1][7] != "" {
+		t.Fatalf("expected blank detection and SLA dates: %v, %v", records, err)
+	}
+}
+
+func TestVerifiedClosureOSCALUniqueUUIDs(t *testing.T) {
+	a := testVerifiedClosure()
+	b, c := a, a
+	b.FindingID = "another-finding"
+	c.Fingerprint = "BBBB0009AAAA"
+	data, err := BuildOSCALAssessmentResultsWithClosures(nil, nil, nil, []VerifiedClosure{a, b, c}, testPolicy(), testNow, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc oscalDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	result := doc.AssessmentResults.Results[0]
+	if len(result.Observations) != 3 || len(result.Findings) != 3 {
+		t.Fatal("expected three observations and findings")
+	}
+	seen := make(map[string]bool)
+	for i, f := range result.Findings {
+		obs := result.Observations[i].UUID
+		if len(f.RelatedObservations) != 1 || f.RelatedObservations[0].ObservationUUID != obs {
+			t.Errorf("incorrect observation reference for %s", f.UUID)
+		}
+		for _, id := range []string{obs, f.UUID} {
+			if id == "" || seen[id] {
+				t.Errorf("empty or repeated UUID %q", id)
+			}
+			seen[id] = true
+		}
+	}
+}
+
+func TestDefaultExportsExcludeResolved(t *testing.T) {
+	rows := BuildPOAMRows(testHosts(), testFindings(), testNow, isKEV)
+	for _, row := range rows {
+		if row.FindingID == "f-resolved" || row.FindingID == "f-info" {
+			t.Errorf("default POA&M unexpectedly includes %q", row.FindingID)
+		}
+	}
+	var buf bytes.Buffer
+	if err := RenderPOAMCSV(&buf, rows); err != nil {
+		t.Fatalf("render csv: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	if len(records[0]) != 12 {
+		t.Fatalf("default header columns = %d, want 12", len(records[0]))
+	}
+
+	data, err := BuildOSCALAssessmentResults(testHosts(), testSnapshots(), testFindings(), testPolicy(), testNow, isKEV)
+	if err != nil {
+		t.Fatalf("build oscal: %v", err)
+	}
+	output := string(data)
+	if strings.Contains(output, OSCALVulnfrogNamespace) || strings.Contains(output, `"links"`) || strings.Contains(output, `"satisfied"`) {
+		t.Errorf("default OSCAL unexpectedly contains closure extensions")
+	}
+	if strings.Contains(output, "AAAA0008") {
+		t.Errorf("default OSCAL unexpectedly includes resolved finding")
+	}
+}
+
+func TestBuildPOAMRowsWithClosures(t *testing.T) {
+	closures := []VerifiedClosure{
+		testVerifiedClosure(),
+		func() VerifiedClosure {
+			c := testVerifiedClosure()
+			c.CaseID = "case-incomplete"
+			c.ProofPayloadHash = ""
+			return c
+		}(),
+		func() VerifiedClosure {
+			c := testVerifiedClosure()
+			c.CaseID = "case-no-seq"
+			c.GovernanceSeq = 0
+			return c
+		}(),
+	}
+
+	rows := BuildPOAMRowsWithClosures(testHosts(), testFindings(), closures, testNow, isKEV)
+	if len(rows) != 7 {
+		t.Fatalf("rows = %d, want 7 (6 open + 1 verified)", len(rows))
+	}
+	openCount := 0
+	for _, row := range rows {
+		if row.CaseID == "" {
+			openCount++
+		}
+	}
+	if openCount != 6 {
+		t.Errorf("open rows = %d, want 6", openCount)
+	}
+
+	verified := rows[6]
+	if verified.CaseID != "case-0001" || verified.ChangeRef != "PR-42" ||
+		verified.ProofPayloadHash != closures[0].ProofPayloadHash || verified.SigningKeyID != closures[0].SigningKeyID ||
+		verified.GovernanceSeq != 7 || verified.GovernanceEntryHash != closures[0].GovernanceEntryHash {
+		t.Errorf("closure metadata = %+v", verified)
+	}
+	if verified.VerifiedAt == nil || !verified.VerifiedAt.Equal(testVerifiedClosure().VerifiedAt) {
+		t.Errorf("verified at = %v", verified.VerifiedAt)
+	}
+	item := verified.Item
+	if item.Status != models.FindingStatus("verified") || item.SLAStatus != "verified" {
+		t.Errorf("verified status = %q/%q", item.Status, item.SLAStatus)
+	}
+	if item.POAMID != "POAM-AAAA0008" {
+		t.Errorf("verified POAM id = %q", item.POAMID)
+	}
+	if len(item.Controls) != 1 || item.Controls[0] != "SC-13" {
+		t.Errorf("verified controls = %v", item.Controls)
+	}
+	for _, row := range rows[:6] {
+		if row.VerifiedAt != nil || row.GovernanceSeq != 0 || row.ProofPayloadHash != "" {
+			t.Errorf("open row unexpectedly has closure metadata: %+v", row)
+		}
+	}
+}
+
+func TestRenderPOAMCSVWithClosures(t *testing.T) {
+	closure := testVerifiedClosure()
+	closure.CaseID = "=cmd|' /C calc'!A0"
+	closure.ChangeRef = "+PR-99"
+	rows := BuildPOAMRowsWithClosures(testHosts(), testFindings(), []VerifiedClosure{closure}, testNow, isKEV)
+
+	var buf bytes.Buffer
+	if err := RenderPOAMCSVWithClosures(&buf, rows); err != nil {
+		t.Fatalf("render csv: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	wantHeader := []string{
+		"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity",
+		"KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status",
+		"Status", "Remediation Plan", "Deviation Rationale",
+		"Case ID", "Change Reference", "Verification Timestamp",
+		"Proof Payload Hash", "Signing Key ID", "Governance Sequence",
+		"Governance Entry Hash",
+	}
+	if len(records) != len(rows)+1 {
+		t.Fatalf("records = %d, want %d", len(records), len(rows)+1)
+	}
+	for i, column := range wantHeader {
+		if records[0][i] != column {
+			t.Errorf("header %d = %q, want %q", i, records[0][i], column)
+		}
+	}
+
+	openRecord := records[1]
+	if len(openRecord) != 19 {
+		t.Fatalf("record columns = %d, want 19", len(openRecord))
+	}
+	if openRecord[12] != "" || openRecord[14] != "" || openRecord[17] != "" {
+		t.Errorf("open row closure columns not empty: %v", openRecord[12:])
+	}
+
+	verifiedRecord := records[len(records)-1]
+	if !strings.HasPrefix(verifiedRecord[12], "'") {
+		t.Errorf("case id not formula-escaped: %q", verifiedRecord[12])
+	}
+	if !strings.HasPrefix(verifiedRecord[13], "'") {
+		t.Errorf("change ref not formula-escaped: %q", verifiedRecord[13])
+	}
+	if verifiedRecord[14] != "2026-12-07T10:00:00Z" {
+		t.Errorf("verification timestamp = %q", verifiedRecord[14])
+	}
+	if verifiedRecord[15] != closure.ProofPayloadHash || verifiedRecord[16] != closure.SigningKeyID {
+		t.Errorf("proof columns = %q/%q", verifiedRecord[15], verifiedRecord[16])
+	}
+	if verifiedRecord[17] != "7" || verifiedRecord[18] != closure.GovernanceEntryHash {
+		t.Errorf("governance columns = %q/%q", verifiedRecord[17], verifiedRecord[18])
+	}
+	if verifiedRecord[9] != "verified" || verifiedRecord[8] != "verified" {
+		t.Errorf("verified status columns = %q/%q", verifiedRecord[8], verifiedRecord[9])
+	}
+}
+
+func TestBuildOSCALAssessmentResultsWithClosures(t *testing.T) {
+	closure := testVerifiedClosure()
+	closure.ChangeRef = "PR-42"
+	incomplete := testVerifiedClosure()
+	incomplete.CaseID = "case-incomplete"
+	incomplete.SigningKeyID = ""
+
+	data, err := BuildOSCALAssessmentResultsWithClosures(
+		testHosts(), testSnapshots(), testFindings(), []VerifiedClosure{closure, incomplete}, testPolicy(), testNow, isKEV,
+	)
+	if err != nil {
+		t.Fatalf("build oscal: %v", err)
+	}
+
+	var doc struct {
+		AssessmentResults struct {
+			Metadata struct {
+				OSCALVersion string `json:"oscal-version"`
+			} `json:"metadata"`
+			Results []struct {
+				Observations []struct {
+					UUID      string   `json:"uuid"`
+					Methods   []string `json:"methods"`
+					Collected string   `json:"collected"`
+					Props     []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+						NS    string `json:"ns"`
+					} `json:"props"`
+					Links []struct {
+						Href string `json:"href"`
+						Rel  string `json:"rel"`
+						Text string `json:"text"`
+					} `json:"links"`
+				} `json:"observations"`
+				Findings []struct {
+					UUID   string `json:"uuid"`
+					Target struct {
+						TargetID string `json:"target-id"`
+						Status   struct {
+							State string `json:"state"`
+						} `json:"status"`
+					} `json:"target"`
+					RelatedObservations []struct {
+						ObservationUUID string `json:"observation-uuid"`
+					} `json:"related-observations"`
+					Props []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+						NS    string `json:"ns"`
+					} `json:"props"`
+				} `json:"findings"`
+			} `json:"results"`
+		} `json:"assessment-results"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if doc.AssessmentResults.Metadata.OSCALVersion != "1.1.2" {
+		t.Errorf("oscal-version = %q", doc.AssessmentResults.Metadata.OSCALVersion)
+	}
+	result := doc.AssessmentResults.Results[0]
+	if len(result.Observations) != 8 || len(result.Findings) != 8 {
+		t.Fatalf("observations/findings = %d/%d, want 8/8", len(result.Observations), len(result.Findings))
+	}
+
+	closureObs := result.Observations[len(result.Observations)-1]
+	if len(closureObs.Methods) != 2 || closureObs.Methods[0] != "EXAMINE" || closureObs.Methods[1] != "TEST" {
+		t.Errorf("closure observation methods = %v", closureObs.Methods)
+	}
+	if closureObs.Collected != "2026-12-07T10:00:00Z" {
+		t.Errorf("closure collected = %q", closureObs.Collected)
+	}
+	obsProps := make(map[string]string)
+	for _, prop := range closureObs.Props {
+		if prop.NS != OSCALVulnfrogNamespace {
+			t.Errorf("prop %q ns = %q", prop.Name, prop.NS)
+		}
+		obsProps[prop.Name] = prop.Value
+	}
+	for _, name := range []string{
+		"case-id", "change-id", "change-ref", "commit-digest", "artifact-digest",
+		"verified-at", "proof-id", "proof-payload-hash", "signing-key-id",
+		"governance-event-id", "governance-seq", "governance-entry-hash",
+	} {
+		if obsProps[name] == "" {
+			t.Errorf("observation missing prop %q", name)
+		}
+	}
+	if len(closureObs.Links) != 1 || closureObs.Links[0].Href != "vulnfrog://cases/case-0001/proofs" || closureObs.Links[0].Rel != "evidence" {
+		t.Errorf("closure observation links = %+v", closureObs.Links)
+	}
+
+	closureFinding := result.Findings[len(result.Findings)-1]
+	if closureFinding.Target.Status.State != "satisfied" {
+		t.Errorf("closure finding state = %q, want satisfied", closureFinding.Target.Status.State)
+	}
+	if closureFinding.Target.TargetID != "sc-13_smt" {
+		t.Errorf("closure finding target = %q", closureFinding.Target.TargetID)
+	}
+	if len(closureFinding.RelatedObservations) != 1 || closureFinding.RelatedObservations[0].ObservationUUID != closureObs.UUID {
+		t.Errorf("closure finding related observations = %+v", closureFinding.RelatedObservations)
+	}
+	findingProps := make(map[string]string)
+	for _, prop := range closureFinding.Props {
+		if prop.NS != OSCALVulnfrogNamespace {
+			t.Errorf("finding prop %q ns = %q", prop.Name, prop.NS)
+		}
+		findingProps[prop.Name] = prop.Value
+	}
+	for _, name := range []string{
+		"case-id", "change-ref", "verified-at", "proof-payload-hash",
+		"signing-key-id", "governance-seq", "governance-entry-hash",
+	} {
+		if findingProps[name] == "" {
+			t.Errorf("finding missing prop %q", name)
+		}
+	}
+	if strings.Contains(string(data), "case-incomplete") {
+		t.Error("incomplete closure was emitted")
+	}
+}
+
 func TestRenderPOAMCSVInvisibleFormulaPrefixesRoundTrip(t *testing.T) {
 	hostname := "\u00a0=cmd|' /C calc'!A0"
 	rows := []models.ComplianceSLAItem{{

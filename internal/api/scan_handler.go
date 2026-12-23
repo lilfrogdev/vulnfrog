@@ -160,6 +160,12 @@ func encodeEvaluateResponse(resp *externalscan.EvaluateResponse, limit int) (*bo
 }
 
 func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	outcome := "error"
+	defer func() {
+		if s.metrics != nil {
+			s.metrics.IncExternalScan(outcome)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(r.Context(), externalscan.DefaultEvalTimeout)
 	defer cancel()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -353,6 +359,9 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 		failOn, req.Policy.FailOnKEV, failOnUnknown, req.CorrelateLive, resp.ReportDigest)
 	s.recordAudit(ctx, workspaceID, p, "scans.evaluate", "external_scan", resp.ReportDigest, resp.Decision, summaryMsg)
 
+	if resp != nil {
+		outcome = resp.Decision
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out.buf.Bytes())

@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"sort"
 	"strings"
 	"time"
 
@@ -678,6 +679,177 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_oauth_device_codes_client ON oauth_device_codes(client_id, expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id)`,
 	}},
+	{version: 19, statements: []string{
+		`CREATE TABLE IF NOT EXISTS cases (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			id TEXT NOT NULL,
+			host_id TEXT NOT NULL,
+			case_key BLOB NOT NULL CHECK(typeof(case_key) = 'blob' AND length(case_key) = 32),
+			episode INTEGER NOT NULL CHECK(episode >= 1),
+			kind TEXT NOT NULL,
+			target_json TEXT NOT NULL CHECK(json_valid(target_json) AND length(target_json) <= 2048),
+			state TEXT NOT NULL CHECK(state IN ('open','investigating','change_proposed','deployed','verification_blocked','verified','closed','accepted_risk')),
+			severity TEXT NOT NULL,
+			version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+			member_hash BLOB NOT NULL CHECK(typeof(member_hash) = 'blob' AND length(member_hash) = 32),
+			created_ms INTEGER NOT NULL,
+			updated_ms INTEGER NOT NULL,
+			last_seen_ms INTEGER NOT NULL,
+			acknowledged_by TEXT,
+			acknowledged_ms INTEGER,
+			active_change_id TEXT,
+			blocked_reason TEXT,
+			accepted_until_ms INTEGER,
+			resolution_kind TEXT,
+			resolution_reason TEXT,
+			closed_ms INTEGER,
+			detached_ms INTEGER,
+			delivery_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(delivery_state_json) AND length(delivery_state_json) <= 16384),
+			open_notified INTEGER NOT NULL DEFAULT 0 CHECK(open_notified IN (0,1)),
+			open_notified_severity TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (workspace_id, id),
+			UNIQUE (workspace_id, case_key, episode)
+		) STRICT`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_cases_active ON cases(workspace_id, case_key) WHERE closed_ms IS NULL AND detached_ms IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_queue ON cases(workspace_id, state, updated_ms DESC, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_host ON cases(workspace_id, host_id, state)`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_accepted_risk_expiry ON cases(state, accepted_until_ms, workspace_id, host_id) WHERE state = 'accepted_risk' AND closed_ms IS NULL AND detached_ms IS NULL`,
+		`CREATE TABLE IF NOT EXISTS case_findings (
+			workspace_id TEXT NOT NULL,
+			case_id TEXT NOT NULL,
+			finding_id TEXT NOT NULL,
+			fingerprint TEXT NOT NULL,
+			rule_id TEXT NOT NULL,
+			category TEXT NOT NULL,
+			target_hash BLOB NOT NULL CHECK(typeof(target_hash) = 'blob' AND length(target_hash) = 32),
+			first_seen_ms INTEGER NOT NULL,
+			last_seen_ms INTEGER NOT NULL,
+			active INTEGER NOT NULL CHECK(active IN (0,1)),
+			evidence_hash BLOB CHECK(evidence_hash IS NULL OR (typeof(evidence_hash) = 'blob' AND length(evidence_hash) = 32)),
+			PRIMARY KEY (workspace_id, case_id, finding_id),
+			FOREIGN KEY (workspace_id, case_id) REFERENCES cases(workspace_id, id) ON DELETE CASCADE
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_case_findings_lookup ON case_findings(workspace_id, finding_id, active)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_case_findings_active ON case_findings(workspace_id, finding_id) WHERE active = 1`,
+		`CREATE TABLE IF NOT EXISTS case_changes (
+			workspace_id TEXT NOT NULL,
+			id TEXT NOT NULL,
+			case_id TEXT NOT NULL,
+			idempotency_key TEXT NOT NULL,
+			request_hash BLOB NOT NULL CHECK(typeof(request_hash) = 'blob' AND length(request_hash) = 32),
+			kind TEXT NOT NULL CHECK(kind IN ('commit','pull_request','deployment')),
+			repository_ref TEXT NOT NULL,
+			change_ref TEXT NOT NULL,
+			commit_digest TEXT NOT NULL,
+			artifact_digest TEXT,
+			phase TEXT NOT NULL CHECK(phase IN ('proposed','deployed','superseded')),
+			actor_kind TEXT NOT NULL,
+			actor_id TEXT NOT NULL,
+			created_ms INTEGER NOT NULL,
+			deployed_ms INTEGER,
+			deployment_revision INTEGER,
+			baseline_snapshot_id TEXT,
+			baseline_member_hash BLOB CHECK(baseline_member_hash IS NULL OR (typeof(baseline_member_hash) = 'blob' AND length(baseline_member_hash) = 32)),
+			predicate_version INTEGER,
+			predicates_json TEXT CHECK(predicates_json IS NULL OR (json_valid(predicates_json) AND length(predicates_json) <= 32768)),
+			deployment_epoch TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (workspace_id, id),
+			UNIQUE (workspace_id, case_id, idempotency_key),
+			FOREIGN KEY (workspace_id, case_id) REFERENCES cases(workspace_id, id) ON DELETE CASCADE
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_case_changes_case ON case_changes(workspace_id, case_id, created_ms DESC)`,
+		`CREATE TABLE IF NOT EXISTS case_proofs (
+			workspace_id TEXT NOT NULL,
+			id TEXT NOT NULL,
+			case_id TEXT NOT NULL,
+			change_id TEXT NOT NULL,
+			snapshot_id TEXT NOT NULL,
+			host_revision INTEGER NOT NULL,
+			predicate_version INTEGER NOT NULL,
+			verifier_version TEXT NOT NULL,
+			observed_ms INTEGER NOT NULL,
+			verified_ms INTEGER NOT NULL,
+			member_hash BLOB NOT NULL CHECK(typeof(member_hash) = 'blob' AND length(member_hash) = 32),
+			evidence_hash BLOB NOT NULL CHECK(typeof(evidence_hash) = 'blob' AND length(evidence_hash) = 32),
+			payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND length(payload_json) <= 32768),
+			payload_hash BLOB NOT NULL CHECK(typeof(payload_hash) = 'blob' AND length(payload_hash) = 32),
+			signature_der BLOB NOT NULL,
+			signing_key_id TEXT NOT NULL,
+			governance_event_id TEXT NOT NULL,
+			governance_seq INTEGER NOT NULL,
+			governance_entry_hash BLOB NOT NULL CHECK(typeof(governance_entry_hash) = 'blob' AND length(governance_entry_hash) = 32),
+			closure_findings_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(closure_findings_json) AND length(closure_findings_json) <= 65536),
+			PRIMARY KEY (workspace_id, id),
+			UNIQUE (workspace_id, case_id, change_id, snapshot_id),
+			UNIQUE (workspace_id, governance_event_id),
+			FOREIGN KEY (workspace_id, case_id) REFERENCES cases(workspace_id, id) ON DELETE CASCADE
+		) STRICT, WITHOUT ROWID`,
+		`CREATE INDEX IF NOT EXISTS idx_case_proofs_case ON case_proofs(workspace_id, case_id, verified_ms DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_case_proofs_ws_verified ON case_proofs(workspace_id, verified_ms DESC, id DESC)`,
+		`CREATE TRIGGER IF NOT EXISTS trg_case_proofs_no_update
+		 BEFORE UPDATE ON case_proofs
+		 BEGIN SELECT RAISE(ABORT, 'case_proofs is immutable'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_case_proofs_no_replace
+		 BEFORE INSERT ON case_proofs
+		 WHEN EXISTS (SELECT 1 FROM case_proofs WHERE workspace_id = NEW.workspace_id AND id = NEW.id)
+		   OR EXISTS (SELECT 1 FROM case_proofs WHERE workspace_id = NEW.workspace_id AND case_id = NEW.case_id AND change_id = NEW.change_id AND snapshot_id = NEW.snapshot_id)
+		   OR EXISTS (SELECT 1 FROM case_proofs WHERE workspace_id = NEW.workspace_id AND governance_event_id = NEW.governance_event_id)
+		 BEGIN SELECT RAISE(ABORT, 'case_proofs is immutable'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_case_proofs_no_delete_active_ws
+		 BEFORE DELETE ON case_proofs
+		 WHEN EXISTS (SELECT 1 FROM workspaces WHERE id = OLD.workspace_id)
+		 BEGIN SELECT RAISE(ABORT, 'case_proofs cannot be deleted while workspace exists'); END`,
+		`CREATE TABLE IF NOT EXISTS maintenance_windows (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			id TEXT NOT NULL,
+			scope TEXT NOT NULL CHECK(scope IN ('workspace','host','tags')),
+			host_id TEXT,
+			selector_json TEXT CHECK(selector_json IS NULL OR (json_valid(selector_json) AND length(selector_json) <= 4096)),
+			starts_ms INTEGER NOT NULL,
+			ends_ms INTEGER NOT NULL,
+			reason TEXT NOT NULL,
+			created_by TEXT NOT NULL,
+			created_ms INTEGER NOT NULL,
+			cancelled_ms INTEGER,
+			version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+			PRIMARY KEY (workspace_id, id),
+			CHECK (ends_ms > starts_ms)
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_maintenance_windows_ws_time ON maintenance_windows(workspace_id, starts_ms, ends_ms)`,
+		`CREATE TABLE IF NOT EXISTS snapshot_evidence_meta (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			snapshot_id TEXT NOT NULL,
+			host_id TEXT NOT NULL,
+			evidence_epoch TEXT NOT NULL DEFAULT '',
+			collectors_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(collectors_json) AND length(collectors_json) <= 16384),
+			osv_failed INTEGER NOT NULL DEFAULT 0 CHECK(osv_failed IN (0,1)),
+			osv_recorded INTEGER NOT NULL DEFAULT 0 CHECK(osv_recorded IN (0,1)),
+			collected_at_present INTEGER NOT NULL DEFAULT 1 CHECK(collected_at_present IN (0,1)),
+			created_ms INTEGER NOT NULL,
+			PRIMARY KEY (workspace_id, snapshot_id),
+			FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE
+		) STRICT, WITHOUT ROWID`,
+		`CREATE INDEX IF NOT EXISTS idx_snapshot_evidence_meta_host ON snapshot_evidence_meta(workspace_id, host_id, created_ms DESC)`,
+		`ALTER TABLE oauth_tokens ADD COLUMN case_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE oauth_tokens ADD COLUMN wakeup_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE oauth_tokens ADD COLUMN wakeup_updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE oauth_tokens ADD COLUMN wakeup_binding_hash BLOB`,
+		`ALTER TABLE oauth_tokens ADD COLUMN resource TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE hosts ADD COLUMN case_generation INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE hosts ADD COLUMN case_pending INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE hosts ADD COLUMN verification_snapshot_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE hosts ADD COLUMN verification_case_gen INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE hosts ADD COLUMN evidence_epoch TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE alert_channels ADD COLUMN storm_bucket_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE alert_channels ADD COLUMN storm_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE alert_channels ADD COLUMN storm_paused_until_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agent_wakeups ADD COLUMN storm_bucket_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agent_wakeups ADD COLUMN storm_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agent_wakeups ADD COLUMN storm_paused_until_ms INTEGER NOT NULL DEFAULT 0`,
+		`CREATE INDEX IF NOT EXISTS idx_hosts_case_pending ON hosts(workspace_id, id) WHERE case_pending = 1`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_kind_dedupe ON delivery_outbox(workspace_id, kind, dedupe_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_case_active ON oauth_tokens(workspace_id, case_id) WHERE case_id != '' AND revoked_at IS NULL`,
+	}, postMigrate: backfillMigration19Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -837,6 +1009,56 @@ func backfillGovernanceChainMetaTx(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT OR IGNORE INTO governance_chain_meta(workspace_id, chain_enabled_at_ms, pruned_before_ms, pruned_through_seq, pruned_at_ms, prune_active, prune_started_at_ms, updated_at) VALUES(?, ?, 0, 0, 0, 0, 0, ?)`,
 			wsID, now.UnixMilli(), formatTime(now)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backfillMigration19Tx(ctx context.Context, tx *sql.Tx) error {
+	nowStr := formatTime(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE client_id = 'vulnfrog-wakeup' AND (case_id = '' OR wakeup_binding_hash IS NULL) AND revoked_at IS NULL`,
+		nowStr); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, permissions_json FROM workspace_roles WHERE is_system = 1 AND lower(name) IN ('owner', 'admin')`)
+	if err != nil {
+		return err
+	}
+	type rolePerms struct {
+		id    string
+		perms []string
+	}
+	var roles []rolePerms
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		roles = append(roles, rolePerms{id: id, perms: decodeStrings(raw)})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, role := range roles {
+		seen := map[string]bool{}
+		perms := []string{}
+		for _, p := range append(role.perms, models.PermCasesLinkChange, models.PermScansEvaluate) {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if !models.ValidPermission(p) || seen[p] {
+				continue
+			}
+			seen[p] = true
+			perms = append(perms, p)
+		}
+		sort.Strings(perms)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE workspace_roles SET permissions_json = ?, updated_at = ? WHERE id = ?`,
+			encodeStrings(perms), nowStr, role.id); err != nil {
 			return err
 		}
 	}

@@ -162,6 +162,7 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	hosts = filterHostsForGraph(hosts, hostFilter, tagFilter)
+	proj := auth.HostDetailProjectionFor(p)
 	filter := analyzer.AttackPathFilter{
 		HostID:   hostFilter,
 		Tags:     tagFilter,
@@ -169,7 +170,11 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		Limit:    limit,
 	}
 	if len(hosts) == 0 {
-		writeJSON(w, http.StatusOK, analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()))
+		response := analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions())
+		if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
+			response = *projected
+		}
+		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
@@ -187,31 +192,59 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	s.enrichFindings(findings)
+	findings = auth.FilterFindings(findings, proj)
 	byHost := make(map[string][]models.Finding, len(hosts))
 	for _, finding := range findings {
 		byHost[finding.HostID] = append(byHost[finding.HostID], finding)
 	}
-	targetHostIDs := make(map[string]struct{}, len(hosts))
-	for _, host := range hosts {
-		if snapshots[host.ID] != nil {
-			targetHostIDs[host.ID] = struct{}{}
+	var events map[string][]models.RuntimeEvent
+	if proj.CanReadRuntime {
+		targetHostIDs := make(map[string]struct{}, len(hosts))
+		for _, host := range hosts {
+			if snapshots[host.ID] != nil {
+				targetHostIDs[host.ID] = struct{}{}
+			}
 		}
+		events = s.queryRecentRuntimeEventsByHost(ctx, p.WorkspaceID, targetHostIDs, 24*time.Hour)
 	}
-	events := s.queryRecentRuntimeEventsByHost(ctx, p.WorkspaceID, targetHostIDs, 24*time.Hour)
 	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
 	for _, host := range hosts {
-		input := analyzer.GraphHostInput{Host: host, Snapshot: snapshots[host.ID], Findings: byHost[host.ID]}
-		if input.Snapshot != nil {
+		input := analyzer.GraphHostInput{
+			Host:     host,
+			Snapshot: auth.ProjectSnapshotForAnalysis(snapshots[host.ID], proj),
+			Findings: byHost[host.ID],
+		}
+		if input.Snapshot != nil && proj.CanReadRuntime {
 			input.RuntimeEvents = events[host.ID]
 		}
 		inputs = append(inputs, input)
 	}
-	response := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, filter, s.graphOptions())
+	buildFilter := filter
+	buildFilter.Limit = 0
+	response := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, buildFilter, s.graphOptions())
+	if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
+		response = *projected
+	}
+	if filter.Limit > 0 && len(response.Paths) > filter.Limit {
+		response.Paths = response.Paths[:filter.Limit]
+	}
+	if s.metrics != nil {
+		for _, path := range response.Paths {
+			if path.Reachability != nil {
+				s.metrics.IncReachability(string(path.Reachability.State))
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleHostRiskGraph(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	if !p.HasPermission(models.PermFindingsRead) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	ctx := r.Context()
+	proj := auth.HostDetailProjectionFor(p)
 	hostID := r.PathValue("id")
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, hostID)
 	if err != nil {
@@ -226,7 +259,7 @@ func (s *Server) handleHostRiskGraph(w http.ResponseWriter, r *http.Request, p *
 	input := analyzer.GraphHostInput{Host: *host}
 	snap, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
 	if err == nil {
-		input.Snapshot = snap
+		input.Snapshot = auth.ProjectSnapshotForAnalysis(snap, proj)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusInternalServerError, "unable to load snapshot")
 		return
@@ -237,8 +270,23 @@ func (s *Server) handleHostRiskGraph(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 	s.enrichFindings(findings)
-	input.Findings = findings
-	input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)
+	input.Findings = auth.FilterFindings(findings, proj)
+	if proj.CanReadRuntime {
+		input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)
+	}
 
-	writeJSON(w, http.StatusOK, analyzer.BuildHostRiskExplanation(input, s.graphOptions()))
+	explanation := analyzer.BuildHostRiskExplanation(input, s.graphOptions())
+	if proj.CanReadFindings {
+		if projected := auth.ProjectHostRiskExplanation(&explanation, proj); projected != nil {
+			explanation = *projected
+		}
+	}
+	if s.metrics != nil {
+		for _, path := range explanation.AttackPaths {
+			if path.Reachability != nil {
+				s.metrics.IncReachability(string(path.Reachability.State))
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, explanation)
 }

@@ -27,6 +27,8 @@ const (
 	PermRolesManage      = "roles:manage"
 	PermKeysManage       = "keys:manage"
 	PermWorkspaceManage  = "workspace:manage"
+	PermCasesLinkChange  = "cases:link_change"
+	PermScansEvaluate    = "scans:evaluate"
 )
 
 const (
@@ -63,6 +65,8 @@ var permissionCatalog = []string{
 	PermRolesManage,
 	PermKeysManage,
 	PermWorkspaceManage,
+	PermCasesLinkChange,
+	PermScansEvaluate,
 }
 
 var readPermissions = []string{
@@ -87,6 +91,8 @@ var writePermissions = []string{
 	PermMembersManage,
 	PermRolesManage,
 	PermKeysManage,
+	PermCasesLinkChange,
+	PermScansEvaluate,
 }
 
 var memberPermissions = []string{
@@ -432,19 +438,24 @@ type OAuthDeviceCode struct {
 }
 
 type OAuthToken struct {
-	ID               string     `json:"id"`
-	TokenHash        string     `json:"-"`
-	RefreshTokenHash string     `json:"-"`
-	ClientID         string     `json:"client_id"`
-	UserID           string     `json:"user_id"`
-	WorkspaceID      string     `json:"workspace_id"`
-	Scope            string     `json:"scope"`
-	Permissions      []string   `json:"permissions"`
-	ExpiresAt        time.Time  `json:"expires_at"`
-	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
-	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
-	FamilyID         string     `json:"-"`
-	AuthCodeHash     string     `json:"-"`
+	ID                string     `json:"id"`
+	TokenHash         string     `json:"-"`
+	RefreshTokenHash  string     `json:"-"`
+	ClientID          string     `json:"client_id"`
+	UserID            string     `json:"user_id"`
+	WorkspaceID       string     `json:"workspace_id"`
+	Scope             string     `json:"scope"`
+	Permissions       []string   `json:"permissions"`
+	ExpiresAt         time.Time  `json:"expires_at"`
+	RefreshExpiresAt  *time.Time `json:"refresh_expires_at,omitempty"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
+	FamilyID          string     `json:"-"`
+	AuthCodeHash      string     `json:"-"`
+	CaseID            string     `json:"case_id,omitempty"`
+	WakeupID          string     `json:"wakeup_id,omitempty"`
+	WakeupUpdatedAt   string     `json:"wakeup_updated_at,omitempty"`
+	WakeupBindingHash []byte     `json:"-"`
+	Resource          string     `json:"resource,omitempty"`
 }

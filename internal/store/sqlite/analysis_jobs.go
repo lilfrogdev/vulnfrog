@@ -3,7 +3,9 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -61,6 +63,41 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	return &host, nil
 }
 
+func loadSnapshotForPostureTx(ctx context.Context, tx *sql.Tx, workspaceID, snapshotID string) (*models.Snapshot, error) {
+	if snapshotID == "" {
+		return nil, nil
+	}
+	var mode, reportsJSON string
+	err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(json_extract(facts_json, '$.collection_mode'), ''),
+		        CASE WHEN json_extract(facts_json, '$.collection_mode') = ?
+		             THEN COALESCE(json_extract(facts_json, '$.collector_reports'), '')
+		             ELSE '' END
+		 FROM snapshots WHERE workspace_id = ? AND id = ?`,
+		models.CollectionModeNodePosture, workspaceID, snapshotID).Scan(&mode, &reportsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if mode != models.CollectionModeNodePosture {
+		return nil, nil
+	}
+	var reports map[string]models.CollectorReport
+	if reportsJSON != "" {
+		_ = json.Unmarshal([]byte(reportsJSON), &reports)
+	}
+	return &models.Snapshot{
+		ID:          snapshotID,
+		WorkspaceID: workspaceID,
+		Facts: models.SnapshotFacts{
+			CollectionMode:   mode,
+			CollectorReports: reports,
+		},
+	}, nil
+}
+
 func (s *SQLiteStore) RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE hosts SET posture_score = ?, finding_counts_json = ? WHERE workspace_id = ? AND id = ?`,
@@ -69,6 +106,10 @@ func (s *SQLiteStore) RecalculateHostPosture(ctx context.Context, workspaceID, h
 }
 
 func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error) {
+	return s.AcceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, nil, enqueueJob, baseURL, maxPending)
+}
+
+func (s *SQLiteStore) AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error) {
 	if snap.ID == "" {
 		snap.ID = id.New("snp")
 	}
@@ -77,12 +118,27 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		now = time.Now().UTC()
 	}
 	snap.CreatedAt = now
+	origCollectedAtPresent := !snap.CollectedAt.IsZero()
 	if snap.CollectedAt.IsZero() {
 		snap.CollectedAt = now
 	}
 	snap.WorkspaceID = workspaceID
 	snap.HostID = host.ID
 	normalizeFacts(&snap.Facts)
+
+	var collectorsJSON string
+	if evidenceMeta != nil {
+		collectorsJSON = evidenceMeta.CollectorsJSON
+		if collectorsJSON == "" {
+			collectorsJSON = "{}"
+		}
+		if !json.Valid([]byte(collectorsJSON)) {
+			return nil, nil, fmt.Errorf("collectors_json is not valid json")
+		}
+		if len(collectorsJSON) > 16384 {
+			return nil, nil, fmt.Errorf("collectors_json exceeds 16384 bytes")
+		}
+	}
 
 	factsJSON := encodeJSON(snap.Facts)
 	summary := snapshotSummary(snap)
@@ -127,6 +183,12 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		}
 	}
 
+	if snap.Tags != nil {
+		if _, err := syncAgentHostTagsTx(ctx, tx, workspaceID, host.ID, snap.Tags, now); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	hostname := firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname, currentHostname)
 	agentVersion := firstNonEmpty(host.AgentVersion, snap.Facts.Host.AgentVersion)
 	uptime := host.UptimeSeconds
@@ -142,6 +204,19 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
 		snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
 		return nil, nil, mapConflict(err)
+	}
+	if evidenceMeta != nil {
+		collectedAtPresent := origCollectedAtPresent && evidenceMeta.CollectedAtPresent
+		createdMs := evidenceMeta.CreatedMs
+		if createdMs <= 0 {
+			createdMs = now.UnixMilli()
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms)
+			 VALUES(?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+			workspaceID, snap.ID, host.ID, evidenceMeta.EvidenceEpoch, collectorsJSON, boolInt(collectedAtPresent), createdMs); err != nil {
+			return nil, nil, mapConflict(err)
+		}
 	}
 	if err := replaceHostInventoryTx(ctx, tx, workspaceID, host.ID, hostname, inv, snap.CollectedAt); err != nil {
 		return nil, nil, err
@@ -218,6 +293,18 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 }
 
 func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {
+	return s.CommitHostAnalysisWithOrigin(ctx, workspaceID, hostID, expectedRevision, models.OriginPolicy, "", findings, drift, now)
+}
+
+func (s *SQLiteStore) CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {
+	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, false, false, findings, drift, now, true)
+}
+
+func (s *SQLiteStore) CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {
+	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, osvFailed, osvRecorded, findings, drift, now, false)
+}
+
+func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, preserveExistingOSV bool) ([]models.Finding, *models.Host, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
@@ -235,8 +322,13 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 	if current.Revision != expectedRevision {
 		return nil, nil, store.ErrStaleRevision
 	}
+	if origin == models.OriginSnapshot {
+		if snapshotID == "" || current.LatestSnapshotID != snapshotID {
+			return nil, nil, store.ErrStaleRevision
+		}
+	}
 
-	persisted, signalNotifications, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, hostID, findings, now, true)
+	persisted, signalNotifications, err := syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, true, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -251,12 +343,67 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 		return nil, nil, err
 	}
 	counts := analyzer.CountOpenFindings(all)
-	score := analyzer.ComputePostureScore(all)
+	postureSnapshotID := current.LatestSnapshotID
+	if origin == models.OriginSnapshot && snapshotID != "" {
+		postureSnapshotID = snapshotID
+	}
+	postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, postureSnapshotID)
+	if err != nil {
+		return nil, nil, err
+	}
+	score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE hosts SET posture_score = ?, finding_counts_json = ?, status = CASE WHEN status = ? AND latest_snapshot_id <> '' THEN ? ELSE status END WHERE workspace_id = ? AND id = ? AND revision = ?`,
-		score, encodeJSON(counts), string(models.HostStatusAwaitingFirstSnapshot), string(models.HostStatusOnline),
-		workspaceID, hostID, expectedRevision); err != nil {
+	grantVerification := false
+	if origin == models.OriginSnapshot {
+		switch {
+		case osvRecorded:
+			res, err := tx.ExecContext(ctx,
+				`UPDATE snapshot_evidence_meta SET osv_failed = ?, osv_recorded = 1
+				 WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ?`,
+				boolInt(osvFailed), workspaceID, snapshotID, hostID)
+			if err != nil {
+				return nil, nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, nil, err
+			}
+			grantVerification = n == 1
+		case preserveExistingOSV:
+			var exists int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS(SELECT 1 FROM snapshot_evidence_meta WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ? AND osv_recorded = 1)`,
+				workspaceID, snapshotID, hostID).Scan(&exists); err != nil {
+				return nil, nil, err
+			}
+			grantVerification = exists == 1
+		default:
+			res, err := tx.ExecContext(ctx,
+				`UPDATE snapshot_evidence_meta SET osv_failed = 0, osv_recorded = 0
+				 WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ?`,
+				workspaceID, snapshotID, hostID)
+			if err != nil {
+				return nil, nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, nil, err
+			}
+			grantVerification = n == 1
+		}
+	}
+
+	update := `UPDATE hosts SET posture_score = ?, finding_counts_json = ?, status = CASE WHEN status = ? AND latest_snapshot_id <> '' THEN ? ELSE status END, case_generation = case_generation + 1, case_pending = 1`
+	args := []any{score, encodeJSON(counts), string(models.HostStatusAwaitingFirstSnapshot), string(models.HostStatusOnline)}
+	if grantVerification {
+		update += `, verification_snapshot_id = ?, verification_case_gen = case_generation + 1`
+		args = append(args, snapshotID)
+	} else {
+		update += `, verification_snapshot_id = '', verification_case_gen = 0`
+	}
+	update += ` WHERE workspace_id = ? AND id = ? AND revision = ?`
+	args = append(args, workspaceID, hostID, expectedRevision)
+	if _, err := tx.ExecContext(ctx, update, args...); err != nil {
 		return nil, nil, err
 	}
 
