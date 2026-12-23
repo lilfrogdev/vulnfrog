@@ -63,6 +63,104 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	return &host, nil
 }
 
+func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds *int64, confirm store.AgentTokenConfirmation) (*models.Host, *store.AgentTokenConfirmResult, error) {
+	var updated *models.Host
+	var confirmRes *store.AgentTokenConfirmResult
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var now time.Time
+		if confirm.NowFunc != nil {
+			now = confirm.NowFunc()
+		}
+		if now.IsZero() {
+			now = at
+		}
+		if now.IsZero() {
+			now = time.Now()
+		}
+		now = now.UTC()
+
+		var primaryHash string
+		var prevHash, prevExpRaw sql.NullString
+		var currentGen int64
+		err := conn.QueryRowContext(ctx,
+			`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
+			 FROM hosts WHERE workspace_id = ? AND id = ?`,
+			workspaceID, hostID).Scan(&primaryHash, &prevHash, &prevExpRaw, &currentGen)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		matchedPrimary, matchedPrev, _, ambiguous := matchCredentialSlots(confirm.PresentedHash, primaryHash, prevHash, prevExpRaw, now)
+		if ambiguous || (!matchedPrimary && !matchedPrev) {
+			return store.ErrHostTokenUnauthorized
+		}
+		shouldClearPrev := matchedPrimary && prevHash.Valid
+		shouldConfirm := matchedPrimary && prevHash.Valid
+
+		set := []string{
+			`last_heartbeat_at = ?`,
+			`status = CASE WHEN latest_snapshot_id = '' THEN ? ELSE ? END`,
+		}
+		args := []any{formatTime(at), string(models.HostStatusAwaitingFirstSnapshot), string(models.HostStatusOnline)}
+		if agentVersion != "" {
+			set = append(set, `agent_version = ?`)
+			args = append(args, agentVersion)
+		}
+		if agentUptimeSeconds != nil {
+			set = append(set, `agent_uptime_seconds = ?`)
+			args = append(args, *agentUptimeSeconds)
+		}
+		if uptimeSeconds != nil {
+			set = append(set, `uptime_seconds = ?`)
+			args = append(args, *uptimeSeconds)
+		}
+		if shouldClearPrev {
+			set = append(set, `previous_agent_token_hash = NULL`, `previous_agent_token_expires_at = NULL`)
+		}
+		where := `WHERE workspace_id = ? AND id = ?`
+		args = append(args, workspaceID, hostID)
+		if matchedPrimary {
+			where += ` AND agent_token_hash = ? AND agent_token_generation = ?`
+			args = append(args, primaryHash, currentGen)
+		} else {
+			where += ` AND previous_agent_token_hash = ? AND agent_token_generation = ?`
+			args = append(args, prevHash.String, currentGen)
+		}
+		row := conn.QueryRowContext(ctx, `UPDATE hosts SET `+strings.Join(set, ", ")+` `+where+` RETURNING `+hostColumns, args...)
+		host, err := scanHost(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrHostTokenUnauthorized
+		}
+		if err != nil {
+			return mapConflict(err)
+		}
+
+		confirmRes = &store.AgentTokenConfirmResult{Confirmed: shouldConfirm, Generation: currentGen}
+		if shouldConfirm {
+			if confirm.BuildAudit == nil {
+				return fmt.Errorf("host token confirmation: governance audit builder is required")
+			}
+			auditParams, err := confirm.BuildAudit(workspaceID, hostID, currentGen, now)
+			if err != nil {
+				return err
+			}
+			auditRes, err := appendFreshCredentialAuditConn(ctx, conn, workspaceID, auditParams)
+			if err != nil {
+				return err
+			}
+			confirmRes.AuditResult = auditRes
+		}
+		updated = &host
+		return nil
+	})
+	if err != nil {
+		return nil, nil, wrapBusyError(err)
+	}
+	return updated, confirmRes, nil
+}
+
 func loadSnapshotForPostureTx(ctx context.Context, tx *sql.Tx, workspaceID, snapshotID string) (*models.Snapshot, error) {
 	if snapshotID == "" {
 		return nil, nil
@@ -110,6 +208,15 @@ func (s *SQLiteStore) AcceptSnapshotAtomic(ctx context.Context, workspaceID stri
 }
 
 func (s *SQLiteStore) AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error) {
+	updated, job, _, err := s.acceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, nil)
+	return updated, job, err
+}
+
+func (s *SQLiteStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+	return s.acceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, &confirm)
+}
+
+func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm *store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
 	if snap.ID == "" {
 		snap.ID = id.New("snp")
 	}
@@ -133,163 +240,243 @@ func (s *SQLiteStore) AcceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			collectorsJSON = "{}"
 		}
 		if !json.Valid([]byte(collectorsJSON)) {
-			return nil, nil, fmt.Errorf("collectors_json is not valid json")
+			return nil, nil, nil, fmt.Errorf("collectors_json is not valid json")
 		}
 		if len(collectorsJSON) > 16384 {
-			return nil, nil, fmt.Errorf("collectors_json exceeds 16384 bytes")
+			return nil, nil, nil, fmt.Errorf("collectors_json exceeds 16384 bytes")
 		}
 	}
 
 	factsJSON := encodeJSON(snap.Facts)
 	summary := snapshotSummary(snap)
 	inv := prepareHostInventory(firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname), snap.Facts)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer tx.Rollback()
+	var updatedHost *models.Host
+	var createdJob *models.AnalysisJob
+	var confirmResult *store.AgentTokenConfirmResult
 	var signalNotifications []store.SignalNotification
 
-	var currentRev int64
-	var currentHostname string
-	err = tx.QueryRowContext(ctx,
-		`SELECT revision, hostname FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID).
-		Scan(&currentRev, &currentHostname)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if enqueueJob && maxPending > 0 {
-		var existingStatus string
-		err := tx.QueryRowContext(ctx,
-			`SELECT status FROM analysis_jobs WHERE workspace_id = ? AND host_id = ?`, workspaceID, host.ID).
-			Scan(&existingStatus)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, nil, err
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var currentRev int64
+		var currentHostname string
+		err := conn.QueryRowContext(ctx,
+			`SELECT revision, hostname FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID).
+			Scan(&currentRev, &currentHostname)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
 		}
-		if existingStatus != models.AnalysisJobStatusPending {
-			var pending int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM analysis_jobs WHERE status = ?`, models.AnalysisJobStatusPending).
-				Scan(&pending); err != nil {
-				return nil, nil, err
-			}
-			if pending >= maxPending {
-				return nil, nil, store.ErrQueueFull
-			}
-		}
-	}
-
-	if snap.Tags != nil {
-		if _, err := syncAgentHostTagsTx(ctx, tx, workspaceID, host.ID, snap.Tags, now); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	hostname := firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname, currentHostname)
-	agentVersion := firstNonEmpty(host.AgentVersion, snap.Facts.Host.AgentVersion)
-	uptime := host.UptimeSeconds
-	if uptime == 0 {
-		uptime = snap.Facts.Host.UptimeSeconds
-	}
-	ips := host.IPs
-	if len(ips) == 0 {
-		ips = snap.Facts.Host.IPs
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-		snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
-		return nil, nil, mapConflict(err)
-	}
-	if evidenceMeta != nil {
-		collectedAtPresent := origCollectedAtPresent && evidenceMeta.CollectedAtPresent
-		createdMs := evidenceMeta.CreatedMs
-		if createdMs <= 0 {
-			createdMs = now.UnixMilli()
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms)
-			 VALUES(?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-			workspaceID, snap.ID, host.ID, evidenceMeta.EvidenceEpoch, collectorsJSON, boolInt(collectedAtPresent), createdMs); err != nil {
-			return nil, nil, mapConflict(err)
-		}
-	}
-	if err := replaceHostInventoryTx(ctx, tx, workspaceID, host.ID, hostname, inv, snap.CollectedAt); err != nil {
-		return nil, nil, err
-	}
-
-	newRev := currentRev + 1
-	res, err := tx.ExecContext(ctx,
-		`UPDATE hosts SET hostname = ?, os = ?, distro = ?, distro_version = ?, kernel = ?, arch = ?, uptime_seconds = ?, ips_json = ?, agent_version = ?, status = ?, latest_snapshot_id = ?, last_snapshot_at = ?, last_heartbeat_at = ?, revision = ?, `+summaryAssignments+` WHERE workspace_id = ? AND id = ?`,
-		hostname, firstNonEmpty(host.OS, snap.Facts.Host.OS), firstNonEmpty(host.Distro, snap.Facts.Host.Distro),
-		firstNonEmpty(host.DistroVersion, snap.Facts.Host.DistroVersion), firstNonEmpty(host.Kernel, snap.Facts.Host.Kernel),
-		firstNonEmpty(host.Arch, snap.Facts.Host.Arch), uptime, encodeStrings(ips), agentVersion,
-		string(models.HostStatusOnline), snap.ID, formatTime(now), formatTime(now), newRev, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, formatTime(summary.LatestCollectedAt), summary.SurfaceJSON, workspaceID, host.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if rows, err := res.RowsAffected(); err != nil {
-		return nil, nil, err
-	} else if rows == 0 {
-		return nil, nil, store.ErrNotFound
-	}
-
-	if len(drift) > 0 {
-		if err := createDriftEventsTx(ctx, tx, drift); err != nil {
-			return nil, nil, err
-		}
-	}
-	if len(fimFindings) > 0 {
-		_, emitted, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, host.ID, fimFindings, now, false)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		signalNotifications = emitted
-	}
 
-	var job *models.AnalysisJob
-	if enqueueJob {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO analysis_jobs(id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts, lease_until, last_error, base_url, created_at, updated_at)
-			 VALUES(?, ?, ?, ?, ?, ?, 0, ?, NULL, '', ?, ?, ?)
-			 ON CONFLICT(workspace_id, host_id) DO UPDATE SET
-				snapshot_id = excluded.snapshot_id,
-				host_revision = excluded.host_revision,
-				status = excluded.status,
-				attempts = excluded.attempts,
-				max_attempts = excluded.max_attempts,
-				lease_until = NULL,
-				last_error = '',
-				base_url = excluded.base_url,
-				updated_at = excluded.updated_at`,
-			id.New("job"), workspaceID, host.ID, snap.ID, newRev, models.AnalysisJobStatusPending, 3, baseURL,
-			formatTime(now), formatTime(now)); err != nil {
-			return nil, nil, err
+		var (
+			matchedPrimary  bool
+			matchedPrev     bool
+			shouldClearPrev bool
+			shouldConfirm   bool
+			currentGen      int64
+			fenceHash       string
+		)
+		var confirmNow time.Time
+		if confirm != nil {
+			confirmNow = now
+			if confirm.NowFunc != nil {
+				confirmNow = confirm.NowFunc()
+			}
+			if confirmNow.IsZero() {
+				confirmNow = now
+			}
+			confirmNow = confirmNow.UTC()
+			var primaryHash string
+			var prevHash, prevExpRaw sql.NullString
+			err := conn.QueryRowContext(ctx,
+				`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
+				 FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID).
+				Scan(&primaryHash, &prevHash, &prevExpRaw, &currentGen)
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			var ambiguous bool
+			matchedPrimary, matchedPrev, _, ambiguous = matchCredentialSlots(confirm.PresentedHash, primaryHash, prevHash, prevExpRaw, confirmNow)
+			if ambiguous || (!matchedPrimary && !matchedPrev) {
+				return store.ErrHostTokenUnauthorized
+			}
+			shouldClearPrev = matchedPrimary && prevHash.Valid
+			shouldConfirm = matchedPrimary && prevHash.Valid
+			if matchedPrimary {
+				fenceHash = primaryHash
+			} else {
+				fenceHash = prevHash.String
+			}
+			confirmResult = &store.AgentTokenConfirmResult{Confirmed: shouldConfirm, Generation: currentGen}
 		}
-		row := tx.QueryRowContext(ctx,
-			`SELECT `+analysisJobColumns+` FROM analysis_jobs WHERE workspace_id = ? AND host_id = ?`, workspaceID, host.ID)
-		created, err := scanAnalysisJob(row)
+
+		if enqueueJob && maxPending > 0 {
+			var existingStatus string
+			err := conn.QueryRowContext(ctx,
+				`SELECT status FROM analysis_jobs WHERE workspace_id = ? AND host_id = ?`, workspaceID, host.ID).
+				Scan(&existingStatus)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if existingStatus != models.AnalysisJobStatusPending {
+				var pending int
+				if err := conn.QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM analysis_jobs WHERE status = ?`, models.AnalysisJobStatusPending).
+					Scan(&pending); err != nil {
+					return err
+				}
+				if pending >= maxPending {
+					return store.ErrQueueFull
+				}
+			}
+		}
+
+		if snap.Tags != nil {
+			if _, err := syncAgentHostTagsTx(ctx, conn, workspaceID, host.ID, snap.Tags, now); err != nil {
+				return err
+			}
+		}
+
+		hostname := firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname, currentHostname)
+		agentVersion := firstNonEmpty(host.AgentVersion, snap.Facts.Host.AgentVersion)
+		uptime := host.UptimeSeconds
+		if uptime == 0 {
+			uptime = snap.Facts.Host.UptimeSeconds
+		}
+		ips := host.IPs
+		if len(ips) == 0 {
+			ips = snap.Facts.Host.IPs
+		}
+
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
+			snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
+			return mapConflict(err)
+		}
+		if evidenceMeta != nil {
+			collectedAtPresent := origCollectedAtPresent && evidenceMeta.CollectedAtPresent
+			createdMs := evidenceMeta.CreatedMs
+			if createdMs <= 0 {
+				createdMs = now.UnixMilli()
+			}
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms)
+				 VALUES(?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+				workspaceID, snap.ID, host.ID, evidenceMeta.EvidenceEpoch, collectorsJSON, boolInt(collectedAtPresent), createdMs); err != nil {
+				return mapConflict(err)
+			}
+		}
+		if err := replaceHostInventoryTx(ctx, conn, workspaceID, host.ID, hostname, inv, snap.CollectedAt); err != nil {
+			return err
+		}
+
+		newRev := currentRev + 1
+		updateSQL := `UPDATE hosts SET hostname = ?, os = ?, distro = ?, distro_version = ?, kernel = ?, arch = ?, uptime_seconds = ?, ips_json = ?, agent_version = ?, status = ?, latest_snapshot_id = ?, last_snapshot_at = ?, last_heartbeat_at = ?, revision = ?, ` + summaryAssignments
+		if shouldClearPrev {
+			updateSQL += `, previous_agent_token_hash = NULL, previous_agent_token_expires_at = NULL`
+		}
+		updateSQL += ` WHERE workspace_id = ? AND id = ?`
+		updateArgs := []any{
+			hostname, firstNonEmpty(host.OS, snap.Facts.Host.OS), firstNonEmpty(host.Distro, snap.Facts.Host.Distro),
+			firstNonEmpty(host.DistroVersion, snap.Facts.Host.DistroVersion), firstNonEmpty(host.Kernel, snap.Facts.Host.Kernel),
+			firstNonEmpty(host.Arch, snap.Facts.Host.Arch), uptime, encodeStrings(ips), agentVersion,
+			string(models.HostStatusOnline), snap.ID, formatTime(now), formatTime(now), newRev, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, formatTime(summary.LatestCollectedAt), summary.SurfaceJSON, workspaceID, host.ID,
+		}
+		if confirm != nil {
+			if matchedPrimary {
+				updateSQL += ` AND agent_token_hash = ? AND agent_token_generation = ?`
+			} else {
+				updateSQL += ` AND previous_agent_token_hash = ? AND agent_token_generation = ?`
+			}
+			updateArgs = append(updateArgs, fenceHash, currentGen)
+		}
+		res, err := conn.ExecContext(ctx, updateSQL, updateArgs...)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		job = &created
-	}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if confirm != nil {
+			if rows != 1 {
+				return store.ErrHostTokenUnauthorized
+			}
+		} else if rows == 0 {
+			return store.ErrNotFound
+		}
 
-	row := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID)
-	updated, err := scanHost(row)
+		if confirm != nil && shouldConfirm {
+			if confirm.BuildAudit == nil {
+				return fmt.Errorf("host token confirmation: governance audit builder is required")
+			}
+			auditParams, err := confirm.BuildAudit(workspaceID, host.ID, currentGen, confirmNow)
+			if err != nil {
+				return err
+			}
+			auditRes, err := appendFreshCredentialAuditConn(ctx, conn, workspaceID, auditParams)
+			if err != nil {
+				return err
+			}
+			confirmResult.AuditResult = auditRes
+		}
+
+		if len(drift) > 0 {
+			if err := createDriftEventsTx(ctx, conn, drift); err != nil {
+				return err
+			}
+		}
+		if len(fimFindings) > 0 {
+			_, emitted, err := syncHostFindingsWithSignalsTx(ctx, conn, workspaceID, host.ID, fimFindings, now, false)
+			if err != nil {
+				return err
+			}
+			signalNotifications = emitted
+		}
+
+		if enqueueJob {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO analysis_jobs(id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts, lease_until, last_error, base_url, created_at, updated_at)
+				 VALUES(?, ?, ?, ?, ?, ?, 0, ?, NULL, '', ?, ?, ?)
+				 ON CONFLICT(workspace_id, host_id) DO UPDATE SET
+					snapshot_id = excluded.snapshot_id,
+					host_revision = excluded.host_revision,
+					status = excluded.status,
+					attempts = excluded.attempts,
+					max_attempts = excluded.max_attempts,
+					lease_until = NULL,
+					last_error = '',
+					base_url = excluded.base_url,
+					updated_at = excluded.updated_at`,
+				id.New("job"), workspaceID, host.ID, snap.ID, newRev, models.AnalysisJobStatusPending, 3, baseURL,
+				formatTime(now), formatTime(now)); err != nil {
+				return err
+			}
+			row := conn.QueryRowContext(ctx,
+				`SELECT `+analysisJobColumns+` FROM analysis_jobs WHERE workspace_id = ? AND host_id = ?`, workspaceID, host.ID)
+			created, err := scanAnalysisJob(row)
+			if err != nil {
+				return err
+			}
+			createdJob = &created
+		}
+
+		row := conn.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID)
+		updated, err := scanHost(row)
+		if err != nil {
+			return err
+		}
+		updatedHost = &updated
+		return nil
+	})
 	if err != nil {
-		return nil, nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, wrapBusyError(err)
 	}
 	s.notifySignals(signalNotifications)
-	return &updated, job, nil
+	return updatedHost, createdJob, confirmResult, nil
 }
 
 func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {

@@ -583,7 +583,10 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 	defer tx.Rollback()
 
 	var oldRev int64
-	if err := tx.QueryRowContext(ctx, `SELECT revision FROM hosts WHERE workspace_id = ? AND id = ?`, fromWorkspaceID, hostID).Scan(&oldRev); err != nil {
+	var prevHash, prevExpRaw sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`SELECT revision, previous_agent_token_hash, previous_agent_token_expires_at FROM hosts WHERE workspace_id = ? AND id = ?`,
+		fromWorkspaceID, hostID).Scan(&oldRev, &prevHash, &prevExpRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrNotFound
 		}
@@ -603,13 +606,19 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 	}
 
 	now := time.Now().UTC()
+	prevExp := parseNullTime(prevExpRaw)
+	if prevHash.Valid && prevExp != nil && now.Before(*prevExp) {
+		return store.ErrHostTokenOverlapActive
+	}
 	movedAt := formatTime(now)
 	if err := detachHostCasesConn(ctx, tx, fromWorkspaceID, hostID, now); err != nil {
 		return err
 	}
 
 	newRev := oldRev + 1
-	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET workspace_id = ?, revision = ? WHERE workspace_id = ? AND id = ?`, toWorkspaceID, newRev, fromWorkspaceID, hostID); err != nil {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE hosts SET workspace_id = ?, revision = ?, previous_agent_token_hash = NULL, previous_agent_token_expires_at = NULL WHERE workspace_id = ? AND id = ?`,
+		toWorkspaceID, newRev, fromWorkspaceID, hostID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,

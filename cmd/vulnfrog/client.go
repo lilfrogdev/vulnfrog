@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,6 +231,39 @@ type MoveHostResponse struct {
 	ToWorkspaceID   string `json:"to_workspace_id"`
 }
 
+type HostTokenStatusResponse struct {
+	HostID             string `json:"host_id"`
+	WorkspaceID        string `json:"workspace_id"`
+	Generation         int64  `json:"generation"`
+	Active             bool   `json:"active"`
+	OverlapActive      bool   `json:"overlap_active"`
+	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
+}
+
+type RotateHostTokenRequest struct {
+	ExpectedGeneration int64  `json:"expected_generation"`
+	GraceSeconds       *int64 `json:"grace_seconds,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+}
+
+type RotateHostTokenResponse struct {
+	HostID             string `json:"host_id"`
+	WorkspaceID        string `json:"workspace_id"`
+	Generation         int64  `json:"generation"`
+	AgentToken         string `json:"agent_token"`
+	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
+}
+
+type RevokeHostTokenRequest struct {
+	ExpectedGeneration int64  `json:"expected_generation"`
+	Target             string `json:"target"`
+}
+
+type RevokeHostTokenResponse struct {
+	OK         bool  `json:"ok"`
+	Generation int64 `json:"generation"`
+}
+
 type CreateInviteResponse struct {
 	Invite    models.WorkspaceInvite `json:"invite"`
 	RawToken  string                 `json:"raw_token"`
@@ -273,6 +307,23 @@ func validateServerURL(raw string) error {
 		return fmt.Errorf("invalid server URL %q: must start with http:// or https://", redactURLCredentials(raw))
 	}
 	return nil
+}
+
+func validateTrustedHostTokenURL(raw string) error {
+	if err := validateServerURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid server URL %q: %v", redactURLCredentials(raw), redactURLCredentials(err.Error()))
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	if strings.EqualFold(u.Scheme, "http") && isLoopbackServer(raw) {
+		return nil
+	}
+	return errors.New("host token operations require HTTPS for non-loopback server URLs")
 }
 
 func newHubClient(baseURL, apiKey string, httpClient *http.Client, tlsMinVersion ...uint16) *hubClient {
@@ -668,6 +719,305 @@ func (c *hubClient) HostDetail(ctx context.Context, hostID string) (HostDetailRe
 	var out HostDetailResponse
 	err := c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil, &out, "")
 	return out, err
+}
+
+func isValidWorkspaceID(ws string) bool {
+	if !strings.HasPrefix(ws, "ws_") || len(ws) <= 3 || len(ws) > 1024 {
+		return false
+	}
+	for i := 3; i < len(ws); i++ {
+		c := ws[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isValidAgentToken(tok string) bool {
+	if !strings.HasPrefix(tok, "vfa_") || len(tok) != 36 {
+		return false
+	}
+	encoded := tok[4:]
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(raw) != 24 {
+		return false
+	}
+	return base64.RawURLEncoding.EncodeToString(raw) == encoded
+}
+
+func isValidRFC3339Timestamp(ts string) bool {
+	if ts == "" || ts != strings.TrimSpace(ts) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, ts)
+	return err == nil
+}
+
+func (c *hubClient) GetHostTokenStatus(ctx context.Context, hostID string) (HostTokenStatusResponse, error) {
+	var out HostTokenStatusResponse
+	data, err := c.doHostTokenRequest(ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/token-status", nil)
+	if err != nil {
+		return out, err
+	}
+	malformed := errors.New("unexpected host token status response from server")
+	var raw struct {
+		HostID             *string `json:"host_id"`
+		WorkspaceID        *string `json:"workspace_id"`
+		Generation         *int64  `json:"generation"`
+		Active             *bool   `json:"active"`
+		OverlapActive      *bool   `json:"overlap_active"`
+		PreviousValidUntil *string `json:"previous_valid_until"`
+	}
+	if err := decodeHostTokenObject(data, &raw); err != nil {
+		return out, malformed
+	}
+	if raw.HostID == nil || *raw.HostID != hostID {
+		return out, malformed
+	}
+	if raw.WorkspaceID == nil || !isValidWorkspaceID(*raw.WorkspaceID) {
+		return out, malformed
+	}
+	if raw.Generation == nil || *raw.Generation < 0 {
+		return out, malformed
+	}
+	if raw.Active == nil || raw.OverlapActive == nil {
+		return out, malformed
+	}
+	prevValidUntil := ""
+	if raw.PreviousValidUntil != nil {
+		prevValidUntil = *raw.PreviousValidUntil
+	}
+	if *raw.OverlapActive {
+		if !isValidRFC3339Timestamp(prevValidUntil) {
+			return out, malformed
+		}
+	} else if raw.PreviousValidUntil != nil {
+		return out, malformed
+	}
+	return HostTokenStatusResponse{
+		HostID:             *raw.HostID,
+		WorkspaceID:        *raw.WorkspaceID,
+		Generation:         *raw.Generation,
+		Active:             *raw.Active,
+		OverlapActive:      *raw.OverlapActive,
+		PreviousValidUntil: prevValidUntil,
+	}, nil
+}
+
+func (c *hubClient) RotateHostToken(ctx context.Context, hostID string, req RotateHostTokenRequest) (RotateHostTokenResponse, error) {
+	var out RotateHostTokenResponse
+	data, err := c.doHostTokenRequest(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/rotate-token", req)
+	if err != nil {
+		return out, err
+	}
+	ambiguous := func(reason string) error {
+		return fmt.Errorf("host token rotation outcome is ambiguous: %s; verify with 'vulnfrog hosts token-status %s' before retrying", reason, hostID)
+	}
+	var raw struct {
+		HostID             *string `json:"host_id"`
+		WorkspaceID        *string `json:"workspace_id"`
+		Generation         *int64  `json:"generation"`
+		AgentToken         *string `json:"agent_token"`
+		PreviousValidUntil *string `json:"previous_valid_until"`
+	}
+	if err := decodeHostTokenObject(data, &raw); err != nil {
+		return out, ambiguous("malformed response")
+	}
+	if raw.HostID == nil || *raw.HostID != hostID {
+		return out, ambiguous("missing or mismatched host_id")
+	}
+	if raw.WorkspaceID == nil || !isValidWorkspaceID(*raw.WorkspaceID) {
+		return out, ambiguous("missing or invalid workspace_id")
+	}
+	if raw.Generation == nil || *raw.Generation != req.ExpectedGeneration+1 {
+		return out, ambiguous("missing or mismatched generation")
+	}
+	if raw.AgentToken == nil || !isValidAgentToken(*raw.AgentToken) {
+		return out, ambiguous("missing or invalid agent_token")
+	}
+	effectiveMode := req.Mode
+	if effectiveMode == "" {
+		effectiveMode = "overlap"
+	}
+	prevValidUntil := ""
+	if raw.PreviousValidUntil != nil {
+		prevValidUntil = *raw.PreviousValidUntil
+	}
+	switch effectiveMode {
+	case "immediate":
+		if raw.PreviousValidUntil != nil {
+			return out, ambiguous("unexpected previous_valid_until")
+		}
+	case "overlap", "replace_pending":
+		if raw.PreviousValidUntil == nil || !isValidRFC3339Timestamp(*raw.PreviousValidUntil) {
+			return out, ambiguous("missing or invalid previous_valid_until")
+		}
+	default:
+		return out, ambiguous("invalid rotation mode")
+	}
+	return RotateHostTokenResponse{
+		HostID:             *raw.HostID,
+		WorkspaceID:        *raw.WorkspaceID,
+		Generation:         *raw.Generation,
+		AgentToken:         *raw.AgentToken,
+		PreviousValidUntil: prevValidUntil,
+	}, nil
+}
+
+func (c *hubClient) RevokeHostToken(ctx context.Context, hostID string, req RevokeHostTokenRequest) (RevokeHostTokenResponse, error) {
+	var out RevokeHostTokenResponse
+	data, err := c.doHostTokenRequest(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/revoke-token", req)
+	if err != nil {
+		return out, err
+	}
+	ambiguous := func(reason string) error {
+		return fmt.Errorf("host token revocation outcome is ambiguous: %s; verify with 'vulnfrog hosts token-status %s' before retrying", reason, hostID)
+	}
+	var raw struct {
+		OK         *bool  `json:"ok"`
+		Generation *int64 `json:"generation"`
+	}
+	if err := decodeHostTokenObject(data, &raw); err != nil {
+		return out, ambiguous("malformed response")
+	}
+	if raw.OK == nil || !*raw.OK {
+		return out, ambiguous("ok is not true")
+	}
+	if raw.Generation == nil {
+		return out, ambiguous("missing generation")
+	}
+	wantGeneration := req.ExpectedGeneration
+	switch req.Target {
+	case "previous":
+	case "all":
+		wantGeneration = req.ExpectedGeneration + 1
+	default:
+		return out, ambiguous("invalid revoke target")
+	}
+	if *raw.Generation != wantGeneration {
+		return out, ambiguous("mismatched generation")
+	}
+	return RevokeHostTokenResponse{OK: *raw.OK, Generation: *raw.Generation}, nil
+}
+
+func decodeHostTokenObject(data []byte, out any) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("response is not a JSON object")
+	}
+	if err := json.Unmarshal(trimmed, out); err != nil {
+		return errors.New("response is not valid JSON")
+	}
+	return nil
+}
+
+func (c *hubClient) doHostTokenRequest(ctx context.Context, method, path string, body any) ([]byte, error) {
+	baseURL, _, _, _ := c.authSnapshot()
+	if err := validateTrustedHostTokenURL(baseURL); err != nil {
+		return nil, err
+	}
+	if c.shouldRefresh() {
+		if err := c.refreshTokens(ctx); errors.Is(err, errTokenPersist) {
+			return nil, err
+		}
+	}
+	data, status, err := c.sendWithClient(ctx, c.hostTokenHTTPClient(), method, path, nil, body, "", nil)
+	if err != nil {
+		if method == http.MethodPost {
+			return nil, errors.New("ambiguous host token mutation: transport or response read failed; the server may already have committed the change; verify state with 'vulnfrog hosts token-status <host-id>' before retrying")
+		}
+		return nil, errors.New("host token status request failed (transport error)")
+	}
+	if status >= 300 && status < 400 {
+		return nil, &APIError{StatusCode: status, Message: "unexpected redirect"}
+	}
+	if status < 200 || status >= 300 {
+		return nil, &APIError{
+			StatusCode: status,
+			Message:    sanitizedAPIErrorMessage(status, data),
+			Code:       sanitizedAPIErrorCode(data),
+		}
+	}
+	return data, nil
+}
+
+func (c *hubClient) hostTokenHTTPClient() *http.Client {
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if c.httpClient == nil {
+		return &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+	}
+	cloned := *c.httpClient
+	cloned.CheckRedirect = noRedirect
+	return &cloned
+}
+
+var allowedHostTokenAPIErrors = map[string]struct{}{
+	"host token operations require https":                      {},
+	"stale host token generation":                              {},
+	"host token rotation overlap is already active":            {},
+	"no active host token overlap to replace":                  {},
+	"host agent token is inactive; reprovision host":           {},
+	"expected_generation is required and must be non-negative": {},
+	"invalid mode":                                   {},
+	"invalid rotation mode":                          {},
+	"grace_seconds must be between 60 and 3600":      {},
+	"grace_seconds is only allowed for overlap mode": {},
+	"invalid target":                                 {},
+	"target must be previous or all":                 {},
+	"invalid request body":                           {},
+	"host id is required":                            {},
+	"host not found":                                 {},
+	"conflict":                                       {},
+	"unauthorized":                                   {},
+	"forbidden":                                      {},
+	"forbidden: missing permission hosts:rotate-token":    {},
+	"forbidden: case-scoped token cannot access rest api": {},
+	"database is busy":                 {},
+	"request canceled":                 {},
+	"rate limit exceeded":              {},
+	"unable to rotate host token":      {},
+	"unable to revoke host token":      {},
+	"unable to load host token status": {},
+}
+
+func allowlistHostTokenAPIError(msg string) (string, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(msg))
+	_, ok := allowedHostTokenAPIErrors[normalized]
+	return normalized, ok
+}
+
+func sanitizedAPIErrorMessage(status int, data []byte) string {
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if err := json.Unmarshal(data, &payload); err == nil {
+		for _, candidate := range []string{payload.ErrorDescription, payload.Error} {
+			msg := strings.TrimSpace(candidate)
+			if msg == "" {
+				continue
+			}
+			if safe, ok := allowlistHostTokenAPIError(msg); ok {
+				return safe
+			}
+			return http.StatusText(status)
+		}
+	}
+	return http.StatusText(status)
+}
+
+func sanitizedAPIErrorCode(data []byte) string {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &payload); err == nil {
+		if code, ok := allowlistHostTokenAPIError(payload.Error); ok {
+			return code
+		}
+	}
+	return ""
 }
 
 func (c *hubClient) AttackSurface(ctx context.Context, hostID, severity, q string) ([]models.AttackSurfaceEntry, error) {
@@ -1439,6 +1789,10 @@ func (c *hubClient) send(ctx context.Context, method, path string, params url.Va
 }
 
 func (c *hubClient) sendWithHeaders(ctx context.Context, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, int, error) {
+	return c.sendWithClient(ctx, c.httpClient, method, path, params, body, accept, headers)
+}
+
+func (c *hubClient) sendWithClient(ctx context.Context, client *http.Client, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, int, error) {
 	baseURL, workspace, bearer, apiKey := c.authSnapshot()
 	endpoint := baseURL + path
 	if len(params) > 0 {
@@ -1481,7 +1835,7 @@ func (c *hubClient) sendWithHeaders(ctx context.Context, method, path string, pa
 		req.Header.Set(key, value)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}

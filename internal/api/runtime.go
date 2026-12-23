@@ -47,7 +47,34 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	}
 
 	ctx := r.Context()
-	now := time.Now().UTC()
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
+	defer func() {
+		if unlockHost != nil {
+			unlockHost()
+		}
+	}()
+	now := s.currentTime()
+	match, err := s.store.ValidateHostAgentToken(ctx, p.WorkspaceID, p.HostID, p.AgentTokenHash, now)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized), errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to verify host token")
+		}
+		return
+	}
+	if s.hostTokenMatchExpired(match) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -69,6 +96,10 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
+	if s.hostTokenMatchExpired(match) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -154,12 +185,17 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
+	var persisted []models.Finding
 	if len(findings) > 0 {
-		persisted, err := s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, findings, now)
+		persisted, err = s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, findings, now)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to save findings")
 			return
 		}
+	}
+	unlockHost()
+	unlockHost = nil
+	if len(findings) > 0 {
 		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, true)
 	}
 

@@ -12,6 +12,7 @@ const (
 	PermHostsEnroll      = "hosts:enroll"
 	PermHostsDelete      = "hosts:delete"
 	PermHostsMove        = "hosts:move"
+	PermHostsRotateToken = "hosts:rotate-token"
 	PermFindingsRead     = "findings:read"
 	PermFindingsSuppress = "findings:suppress"
 	PermComplianceRead   = "compliance:read"
@@ -50,6 +51,7 @@ var permissionCatalog = []string{
 	PermHostsEnroll,
 	PermHostsDelete,
 	PermHostsMove,
+	PermHostsRotateToken,
 	PermFindingsRead,
 	PermFindingsSuppress,
 	PermComplianceRead,
@@ -85,6 +87,7 @@ var writePermissions = []string{
 	PermHostsEnroll,
 	PermHostsDelete,
 	PermHostsMove,
+	PermHostsRotateToken,
 	PermFindingsSuppress,
 	PermCompliancePolicy,
 	PermAlertsWrite,

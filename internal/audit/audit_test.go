@@ -896,6 +896,12 @@ func TestLegacyEventsOnUpgrade(t *testing.T) {
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_bucket_ms`,
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_count`,
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_paused_until_ms`,
+		`DROP TRIGGER IF EXISTS trg_hosts_agent_token_cross_slot_insert`,
+		`DROP TRIGGER IF EXISTS trg_hosts_agent_token_cross_slot_update`,
+		`DROP INDEX IF EXISTS ux_hosts_previous_agent_token`,
+		`ALTER TABLE hosts DROP COLUMN previous_agent_token_expires_at`,
+		`ALTER TABLE hosts DROP COLUMN previous_agent_token_hash`,
+		`ALTER TABLE hosts DROP COLUMN agent_token_generation`,
 		`DELETE FROM schema_migrations WHERE version >= 16`,
 	} {
 		if _, err := raw.Exec(stmt); err != nil {
@@ -1595,6 +1601,12 @@ func TestLegacySubMsDuplicateNotConflict(t *testing.T) {
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_bucket_ms`,
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_count`,
 		`ALTER TABLE agent_wakeups DROP COLUMN storm_paused_until_ms`,
+		`DROP TRIGGER IF EXISTS trg_hosts_agent_token_cross_slot_insert`,
+		`DROP TRIGGER IF EXISTS trg_hosts_agent_token_cross_slot_update`,
+		`DROP INDEX IF EXISTS ux_hosts_previous_agent_token`,
+		`ALTER TABLE hosts DROP COLUMN previous_agent_token_expires_at`,
+		`ALTER TABLE hosts DROP COLUMN previous_agent_token_hash`,
+		`ALTER TABLE hosts DROP COLUMN agent_token_generation`,
 		`DELETE FROM schema_migrations WHERE version >= 16`,
 	} {
 		if _, err := raw.Exec(stmt); err != nil {

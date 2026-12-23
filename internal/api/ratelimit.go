@@ -264,12 +264,22 @@ func (l *rateLimiter) makeRoom(now time.Time) {
 	}
 }
 
+func isHostTokenPath(path string) bool {
+	if !strings.HasPrefix(path, "/api/v1/hosts/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/token-status") || strings.HasSuffix(path, "/rotate-token") || strings.HasSuffix(path, "/revoke-token")
+}
+
 func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 	limiter := s.rateLimiter
 	if limiter == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostTokenPath(r.URL.Path) {
+			setNoStoreHeaders(w)
+		}
 		tier := classifyRateLimitTier(r)
 		limit, remaining, allowed, retryAfter, r := limiter.allowRequest(r, tier)
 		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))

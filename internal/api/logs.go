@@ -62,6 +62,23 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 			unlockHost()
 		}
 	}()
+	match, err := s.store.ValidateHostAgentToken(ctx, p.WorkspaceID, p.HostID, p.AgentTokenHash, s.currentTime())
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized), errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to verify host token")
+		}
+		return
+	}
+	if s.hostTokenMatchExpired(match) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -99,6 +116,10 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 
 	if s.logStore == nil {
 		writeError(w, http.StatusServiceUnavailable, "log store unavailable")
+		return
+	}
+	if s.hostTokenMatchExpired(match) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.logStore.Append(ctx, p.WorkspaceID, req.Events); err != nil {

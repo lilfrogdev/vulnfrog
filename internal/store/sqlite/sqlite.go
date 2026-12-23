@@ -586,7 +586,6 @@ func (s *SQLiteStore) UpsertHost(ctx context.Context, host models.Host) error {
 			agent_uptime_seconds = excluded.agent_uptime_seconds,
 			ips_json = excluded.ips_json,
 			agent_version = excluded.agent_version,
-			agent_token_hash = excluded.agent_token_hash,
 			tags_json = excluded.tags_json,
 			status = excluded.status,
 			posture_score = excluded.posture_score,
@@ -765,7 +764,7 @@ func (s *SQLiteStore) unchangedAgentTags(ctx context.Context, workspaceID, hostI
 	return current, nil
 }
 
-func syncAgentHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
+func syncAgentHostTagsTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, tags map[string]string, now time.Time) (map[string]string, error) {
 	if err := models.ValidateHostTags(tags); err != nil {
 		return nil, err
 	}
@@ -960,7 +959,7 @@ func (s *SQLiteStore) DeleteHostTag(ctx context.Context, workspaceID, hostID, ke
 	return finalizeHostTagsTx(ctx, tx, workspaceID, hostID)
 }
 
-func ensureHostExistsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) error {
+func ensureHostExistsTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string) error {
 	var exists int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&exists); err != nil {
@@ -1029,7 +1028,7 @@ func finalizeHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 	return merged, nil
 }
 
-func updateHostTagsJSONTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, tags map[string]string) error {
+func updateHostTagsJSONTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, tags map[string]string) error {
 	_, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET tags_json = ? WHERE workspace_id = ? AND id = ?`,
 		encodeStringMap(tags), workspaceID, hostID)
@@ -1363,16 +1362,16 @@ func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID 
 	return out, nil
 }
 
-func syncHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
+func syncHostFindingsTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
 	out, _, err := syncHostFindingsWithSignalsTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing)
 	return out, err
 }
 
-func syncHostFindingsWithSignalsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, []store.SignalNotification, error) {
+func syncHostFindingsWithSignalsTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, []store.SignalNotification, error) {
 	return syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing, true)
 }
 
-func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool, bumpCase bool) ([]models.Finding, []store.SignalNotification, error) {
+func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool, bumpCase bool) ([]models.Finding, []store.SignalNotification, error) {
 	now = now.UTC()
 	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
 		return nil, nil, err
@@ -2113,7 +2112,7 @@ func (s *SQLiteStore) CreateDriftEvents(ctx context.Context, events []models.Dri
 	return tx.Commit()
 }
 
-func createDriftEventsTx(ctx context.Context, tx *sql.Tx, events []models.DriftEvent) error {
+func createDriftEventsTx(ctx context.Context, tx sqlTxConn, events []models.DriftEvent) error {
 	for _, ev := range events {
 		if ev.ID == "" {
 			ev.ID = id.New("drift")
@@ -2334,6 +2333,13 @@ type execer interface {
 
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+type sqlTxConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
 func scanHost(row rowScanner) (models.Host, error) {
@@ -2767,10 +2773,13 @@ func conflictIfUnchanged(res sql.Result) error {
 }
 
 func mapConflict(err error) error {
-	if err == nil || !isConflict(err) {
-		return err
+	if err == nil {
+		return nil
 	}
-	return store.ErrConflict
+	if isConflict(err) || strings.Contains(strings.ToLower(err.Error()), "agent token hash conflict across slots") {
+		return store.ErrConflict
+	}
+	return err
 }
 
 func isConflict(err error) bool {

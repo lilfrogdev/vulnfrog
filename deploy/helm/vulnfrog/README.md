@@ -226,43 +226,114 @@ only the node token. Do not copy one node's token to another node, and do not ba
 tokens into images or ConfigMaps. Provision the file before the DaemonSet
 schedules onto the node.
 
-### Re-enrollment and credential replacement
+### Credential rotation and replacement
 
-There is no overlapping dual-token rotation API. Credential replacement uses the
-same single-use enrollment token to persistent per-node `agent.token` lifecycle,
-one node at a time:
+The server supports bounded overlapping dual-token rotation for a host, so a node's
+persistent `agent.token` can be replaced without deleting the host record or losing
+its identity or history. Rotate one node at a time, preserving host identity and
+collection history:
 
-1. On the server, revoke or replace the host's existing credential (for example
-   delete the old host record/credential) and create a fresh single-use
-   enrollment token for the node.
-2. On the node, exchange it for a replacement persistent per-node agent token
-   using the agent enrollment command, writing the token to a temporary file
-   inside the host credential directory.
-3. Set ownership `65532:65532` and mode `0400`, then atomically `mv` the temp file
-   over `agent.credentials.nodeTokenPath`.
-4. Restart only that node's agent pod (for example delete the DaemonSet pod with
-   `--field-selector spec.nodeName=<node>`).
-5. Confirm a fresh heartbeat under the node's current host record. The previous
-   credential is no longer valid; if replacement fails, repeat enrollment with a
-   new single-use enrollment token.
+1. Optionally inspect the host's current credential status and generation on the
+   server:
 
-Periodically replace credentials and audit for duplicate tokens across nodes; the
+   ```bash
+   vulnfrog hosts token-status <host-id>
+   ```
+
+2. Issue a bounded overlapping replacement credential on the server. The default
+   grace window is 15m and is configurable from 60s to 3600s. Write the returned
+   token to a private `0600` file:
+
+   ```bash
+   vulnfrog hosts rotate-token <host-id> --grace 15m --token-out ./new-agent.token
+   ```
+
+3. Stage the replacement token onto the target node into a temporary file inside the
+   host credential directory with `umask 077`, ownership `65532:65532`, and mode
+   `0400`, then atomically `mv` it over `agent.credentials.nodeTokenPath`.
+
+4. Recreate only that node's DaemonSet pod (include your Helm release label so
+   only the target release is affected), for example:
+
+   ```bash
+   kubectl -n vulnfrog delete pod \
+     -l app.kubernetes.io/component=agent,app.kubernetes.io/instance=<release> \
+     --field-selector spec.nodeName=<node>
+   ```
+
+   The chart mounts the token file as a read-only `hostPath` with `type: File`, so
+   the pod must be recreated for the atomic replacement (which swaps the underlying
+   inode) to take effect.
+
+5. Verify automatic retirement of the previous credential AND confirm the restarted
+   pod is actively reporting with the new credential:
+
+   ```bash
+   vulnfrog hosts token-status <host-id>
+   vulnfrog host <host-id>
+   vulnfrog audit --action host.token.confirm --actor <host-id> --limit 5 --json
+   ```
+
+   Confirm `overlap_active` is `false` AND either a fresh committed heartbeat or
+   snapshot appears for the host or a `host.token.confirm` audit event is recorded
+   for the new generation. Checking `overlap_active: false` alone is not enough,
+   because it also becomes `false` if the grace window expires without the new
+   credential ever checking in.
+
+Overlapping rotation guarantees server-side authentication continuity during
+rollout, while pod recreation still causes a brief collection pause on that node.
+
+#### Lost-response recovery
+
+If the rotate-token response is lost before the new token is saved and the overlap
+window is still active, recover the pending replacement without issuing a new grace
+deadline:
+
+```bash
+vulnfrog hosts rotate-token <host-id> --replace-pending --token-out ./replacement.token
+```
+
+This preserves the original grace deadline of the pending credential. If the grace
+window has already expired, `--replace-pending` will be rejected; issue a new
+rotation (`--grace` or `--immediate`) instead.
+
+#### Emergency rotation and revocation
+
+For suspected credential exposure, rotate immediately instead of waiting out an
+overlap window:
+
+```bash
+vulnfrog hosts rotate-token <host-id> --immediate --token-out ./replacement.token
+```
+
+For suspected host compromise, revoke all credentials for the host:
+
+```bash
+vulnfrog hosts revoke-token <host-id> --all --yes
+```
+
+This retains the host's evidence; after remediation, reprovision the host with a
+fresh single-use enrollment token.
+
+Periodically rotate credentials and audit for duplicate tokens across nodes; the
 chart cannot detect token reuse if an operator copies one file to multiple hosts.
 
 ### Node replacement
 
-Drain or cordon the old node, revoke its token on the server, and remove its token
-file when the host is retired. Provision a brand new unique token on the replacement
-node before uncordoning it or allowing the DaemonSet to schedule there, then verify
-the new node appears under its new `spec.nodeName` identity. Never reuse the retired
+Drain or cordon the old node, revoke all of its credentials with
+`vulnfrog hosts revoke-token <host-id> --all --yes`, and remove its token file when
+the host is retired. Provision a brand new unique token on the replacement node
+before uncordoning it or allowing the DaemonSet to schedule there, then verify the
+new node appears under its new `spec.nodeName` identity. Never reuse the retired
 node's token on its replacement.
 
 ### Decommissioning
 
-Cordon and drain the node, remove the token file from the host, revoke the token on
-the server, and confirm the host stops heartbeating. Delete the stale host record and
-delete the node object once workloads are gone. If the host is re-imaged, treat it as
-a new node and provision a new token; do not restore the old one.
+Cordon and drain the node, remove the token file from the host, revoke all of the
+host's credentials with `vulnfrog hosts revoke-token <host-id> --all --yes`, and
+confirm the host stops heartbeating. Delete the stale host record and delete the
+node object once workloads are gone. If the host is re-imaged, treat it as a new
+node and provision a new token; do not restore the old one.
 
 ## Restricted node-posture limitations
 

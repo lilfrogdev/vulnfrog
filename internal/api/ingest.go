@@ -116,15 +116,30 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	ctx := r.Context()
-	updated, err := s.store.RecordHostHeartbeat(ctx, p.WorkspaceID, p.HostID, time.Now().UTC(), req.AgentVersion, req.UptimeSeconds, req.AgentUptimeSeconds)
+	var confirmEvent models.SecurityLogEvent
+	confirm := s.agentTokenConfirmation(p, "heartbeat", &confirmEvent)
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "host not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to update heartbeat")
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
 		return
 	}
+	updated, confirmRes, err := s.store.RecordHostHeartbeatWithTokenConfirm(ctx, p.WorkspaceID, p.HostID, s.currentTime(), req.AgentVersion, req.UptimeSeconds, req.AgentUptimeSeconds, confirm)
+	unlockHost()
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "host not found")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to update heartbeat")
+		}
+		return
+	}
+	s.deliverAgentTokenConfirm(ctx, confirmEvent, confirmRes)
 	resp := map[string]any{
 		"ok":      true,
 		"host_id": p.HostID,
@@ -231,7 +246,6 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		req.Facts.Processes[i].Args = collectors.RedactProcessArgs(req.Facts.Processes[i].Args)
 	}
 	ctx := r.Context()
-	now := time.Now().UTC()
 
 	mode := strings.TrimSpace(req.SnapshotMode)
 	if mode == "" {
@@ -251,6 +265,8 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
+	var confirmEvent models.SecurityLogEvent
+	confirm := s.agentTokenConfirmation(p, "snapshot", &confirmEvent)
 	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "request canceled")
@@ -261,6 +277,19 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 			unlockHost()
 		}
 	}()
+	now := s.currentTime()
+	if _, err := s.store.ValidateHostAgentToken(ctx, p.WorkspaceID, p.HostID, p.AgentTokenHash, now); err != nil {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized), errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to verify host token")
+		}
+		return
+	}
 
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, p.HostID)
 	if err != nil {
@@ -340,18 +369,22 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	if isAsync {
-		updatedHost, _, err := s.store.AcceptSnapshotWithEvidenceAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending)
+		updatedHost, _, confirmRes, err := s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending, confirm)
 		if err != nil {
-			if errors.Is(err, store.ErrQueueFull) {
+			switch {
+			case errors.Is(err, store.ErrHostTokenUnauthorized):
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+			case errors.Is(err, store.ErrBusy):
+				w.Header().Set("Retry-After", "1")
+				writeError(w, http.StatusServiceUnavailable, "database is busy")
+			case errors.Is(err, store.ErrQueueFull):
 				w.Header().Set("Retry-After", "5")
 				writeError(w, http.StatusServiceUnavailable, "analysis queue full, retry later")
-				return
-			}
-			if isTagLimitOrValidationError(err) {
+			case isTagLimitOrValidationError(err):
 				writeError(w, http.StatusBadRequest, err.Error())
-				return
+			default:
+				writeError(w, http.StatusInternalServerError, "unable to save snapshot")
 			}
-			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
 			return
 		}
 		if s.logStore != nil && len(fimLogs) > 0 {
@@ -361,6 +394,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		}
 		unlockHost()
 		unlockHost = nil
+		s.deliverAgentTokenConfirm(ctx, confirmEvent, confirmRes)
 		s.wakeAnalysisWorkers()
 		s.updateAnalysisQueueMetric(ctx)
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -373,13 +407,19 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
-	updatedHost, _, err := s.store.AcceptSnapshotWithEvidenceAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0)
+	updatedHost, _, confirmRes, err := s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0, confirm)
 	if err != nil {
-		if isTagLimitOrValidationError(err) {
+		switch {
+		case errors.Is(err, store.ErrHostTokenUnauthorized):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case errors.Is(err, store.ErrBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "database is busy")
+		case isTagLimitOrValidationError(err):
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to save snapshot")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to save snapshot")
 		return
 	}
 	if s.logStore != nil && len(fimLogs) > 0 {
@@ -390,6 +430,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	// Release the host lock before slow OSV lookups so new snapshots are not blocked.
 	unlockHost()
 	unlockHost = nil
+	s.deliverAgentTokenConfirm(ctx, confirmEvent, confirmRes)
 	analysisStart := time.Now()
 	defer func() {
 		if s.metrics != nil {
@@ -436,6 +477,10 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 
 	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, osvFailed, osvRecorded, res.Findings, nil, now)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
 		if errors.Is(err, store.ErrStaleRevision) {
 			latest, loadErr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
 			if loadErr != nil {

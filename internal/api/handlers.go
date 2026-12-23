@@ -486,7 +486,14 @@ func (s *Server) handleHostDrift(w http.ResponseWriter, r *http.Request, p *auth
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	hostID := r.PathValue("id")
-	err := s.store.DeleteHost(r.Context(), p.WorkspaceID, hostID)
+	ctx := r.Context()
+	unlockHost, err := s.acquireHostWriteLock(ctx, p.WorkspaceID, hostID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "request canceled")
+		return
+	}
+	err = s.store.DeleteHost(ctx, p.WorkspaceID, hostID)
+	unlockHost()
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
@@ -495,7 +502,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		writeError(w, http.StatusInternalServerError, "unable to delete host")
 		return
 	}
-	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.delete", "host", hostID, "success", "deleted host")
+	s.recordAudit(ctx, p.WorkspaceID, p, "host.delete", "host", hostID, "success", "deleted host")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

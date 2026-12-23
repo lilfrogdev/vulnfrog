@@ -41,22 +41,25 @@ const (
 )
 
 type Principal struct {
-	permSet          map[string]struct{}
-	Kind             PrincipalKind       `json:"kind"`
-	ID               string              `json:"id"`
-	UserID           string              `json:"user_id,omitempty"`
-	ClientID         string              `json:"client_id,omitempty"`
-	WorkspaceID      string              `json:"workspace_id"`
-	AllWorkspaces    bool                `json:"all_workspaces,omitempty"`
-	Email            string              `json:"email,omitempty"`
-	Name             string              `json:"name,omitempty"`
-	Role             string              `json:"role,omitempty"`
-	HostID           string              `json:"host_id,omitempty"`
-	CaseBinding      *models.CaseBinding `json:"case_binding,omitempty"`
-	Scopes           []string            `json:"scopes"`
-	Permissions      []string            `json:"permissions"`
-	TokenPermissions []string            `json:"-"`
-	ExpiresAt        *time.Time          `json:"-"`
+	permSet              map[string]struct{}
+	Kind                 PrincipalKind       `json:"kind"`
+	ID                   string              `json:"id"`
+	UserID               string              `json:"user_id,omitempty"`
+	ClientID             string              `json:"client_id,omitempty"`
+	WorkspaceID          string              `json:"workspace_id"`
+	AllWorkspaces        bool                `json:"all_workspaces,omitempty"`
+	Email                string              `json:"email,omitempty"`
+	Name                 string              `json:"name,omitempty"`
+	Role                 string              `json:"role,omitempty"`
+	HostID               string              `json:"host_id,omitempty"`
+	CaseBinding          *models.CaseBinding `json:"case_binding,omitempty"`
+	Scopes               []string            `json:"scopes"`
+	Permissions          []string            `json:"permissions"`
+	TokenPermissions     []string            `json:"-"`
+	ExpiresAt            *time.Time          `json:"-"`
+	AgentTokenHash       string              `json:"-"`
+	AgentTokenGeneration int64               `json:"-"`
+	AgentTokenPrevious   bool                `json:"-"`
 }
 
 func (p *Principal) IsCaseToken() bool {

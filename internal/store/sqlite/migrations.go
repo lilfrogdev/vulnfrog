@@ -850,6 +850,22 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_kind_dedupe ON delivery_outbox(workspace_id, kind, dedupe_key)`,
 		`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_case_active ON oauth_tokens(workspace_id, case_id) WHERE case_id != '' AND revoked_at IS NULL`,
 	}, postMigrate: backfillMigration19Tx},
+	{version: 20, statements: []string{
+		`ALTER TABLE hosts ADD COLUMN previous_agent_token_hash TEXT`,
+		`ALTER TABLE hosts ADD COLUMN previous_agent_token_expires_at TEXT CHECK ((previous_agent_token_hash IS NULL AND previous_agent_token_expires_at IS NULL) OR (previous_agent_token_hash IS NOT NULL AND previous_agent_token_expires_at IS NOT NULL AND typeof(previous_agent_token_hash) = 'text' AND typeof(previous_agent_token_expires_at) = 'text' AND length(CAST(previous_agent_token_expires_at AS BLOB)) = length(previous_agent_token_expires_at) AND length(previous_agent_token_expires_at) BETWEEN 20 AND 30 AND substr(previous_agent_token_expires_at, 1, 19) GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]' AND substr(previous_agent_token_expires_at, 12, 2) <= '23' AND strftime('%Y-%m-%dT%H:%M:%S', substr(previous_agent_token_expires_at, 1, 19)) IS NOT NULL AND strftime('%Y-%m-%dT%H:%M:%S', substr(previous_agent_token_expires_at, 1, 19)) = substr(previous_agent_token_expires_at, 1, 19) AND ((length(previous_agent_token_expires_at) = 20 AND substr(previous_agent_token_expires_at, 20, 1) = 'Z') OR (length(previous_agent_token_expires_at) BETWEEN 22 AND 30 AND substr(previous_agent_token_expires_at, 20, 1) = '.' AND substr(previous_agent_token_expires_at, length(previous_agent_token_expires_at), 1) = 'Z' AND substr(previous_agent_token_expires_at, 21, length(previous_agent_token_expires_at) - 21) NOT GLOB '*[^0-9]*')) AND length(previous_agent_token_hash) = 64 AND length(CAST(previous_agent_token_hash AS BLOB)) = 64 AND previous_agent_token_hash NOT GLOB '*[^0-9a-f]*' AND agent_token_hash <> '' AND previous_agent_token_hash <> agent_token_hash))`,
+		`ALTER TABLE hosts ADD COLUMN agent_token_generation INTEGER NOT NULL DEFAULT 0 CHECK (typeof(agent_token_generation) = 'integer' AND agent_token_generation >= 0)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_hosts_previous_agent_token ON hosts(previous_agent_token_hash) WHERE previous_agent_token_hash IS NOT NULL`,
+		`CREATE TRIGGER IF NOT EXISTS trg_hosts_agent_token_cross_slot_insert
+		 BEFORE INSERT ON hosts
+		 WHEN (NEW.agent_token_hash <> '' AND EXISTS (SELECT 1 FROM hosts WHERE (NEW.id IS NULL OR id IS NOT NEW.id) AND previous_agent_token_hash IS NOT NULL AND previous_agent_token_hash = NEW.agent_token_hash))
+		   OR (NEW.previous_agent_token_hash IS NOT NULL AND EXISTS (SELECT 1 FROM hosts WHERE (NEW.id IS NULL OR id IS NOT NEW.id) AND agent_token_hash <> '' AND agent_token_hash = NEW.previous_agent_token_hash))
+		 BEGIN SELECT RAISE(ABORT, 'agent token hash conflict across slots'); END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_hosts_agent_token_cross_slot_update
+		 BEFORE UPDATE OF agent_token_hash, previous_agent_token_hash ON hosts
+		 WHEN (NEW.agent_token_hash <> '' AND EXISTS (SELECT 1 FROM hosts WHERE rowid <> OLD.rowid AND previous_agent_token_hash IS NOT NULL AND previous_agent_token_hash = NEW.agent_token_hash))
+		   OR (NEW.previous_agent_token_hash IS NOT NULL AND EXISTS (SELECT 1 FROM hosts WHERE rowid <> OLD.rowid AND agent_token_hash <> '' AND agent_token_hash = NEW.previous_agent_token_hash))
+		 BEGIN SELECT RAISE(ABORT, 'agent token hash conflict across slots'); END`,
+	}, postMigrate: backfillMigration20Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -1048,6 +1064,51 @@ func backfillMigration19Tx(ctx context.Context, tx *sql.Tx) error {
 		seen := map[string]bool{}
 		perms := []string{}
 		for _, p := range append(role.perms, models.PermCasesLinkChange, models.PermScansEvaluate) {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if !models.ValidPermission(p) || seen[p] {
+				continue
+			}
+			seen[p] = true
+			perms = append(perms, p)
+		}
+		sort.Strings(perms)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE workspace_roles SET permissions_json = ?, updated_at = ? WHERE id = ?`,
+			encodeStrings(perms), nowStr, role.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backfillMigration20Tx(ctx context.Context, tx *sql.Tx) error {
+	nowStr := formatTime(time.Now().UTC())
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, permissions_json FROM workspace_roles WHERE is_system = 1 AND lower(name) IN ('owner', 'admin')`)
+	if err != nil {
+		return err
+	}
+	type rolePerms struct {
+		id    string
+		perms []string
+	}
+	var roles []rolePerms
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		roles = append(roles, rolePerms{id: id, perms: decodeStrings(raw)})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, role := range roles {
+		seen := map[string]bool{}
+		perms := []string{}
+		for _, p := range append(role.perms, models.PermHostsRotateToken) {
 			p = strings.ToLower(strings.TrimSpace(p))
 			if !models.ValidPermission(p) || seen[p] {
 				continue
