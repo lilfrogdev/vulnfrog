@@ -1456,13 +1456,28 @@ const deployProbeYAMLAwkHelpers = `function trim(s) {
   sub(/[[:blank:]]+$/, "", s)
   return s
 }
-function key_name(line,   idx) {
-  idx = index(line, ":")
-  if (idx <= 0) return ""
-  return trim(substr(line, 1, idx - 1))
+function fail(msg) {
+  print msg > "/dev/stderr"
+  bad = 1
+  exit 1
+}
+function reject_unsupported(label, hint) {
+  fail("probe remote " label ": flow-style or unsupported YAML requires python3 with PyYAML (install PyYAML or pass explicit " hint ")")
+}
+function value_is_block(rest,   s) {
+  s = trim(rest)
+  return (s == "" || substr(s, 1, 1) == "#")
+}
+function value_is_null(rest,   s) {
+  s = trim(rest)
+  if (s == "" || substr(s, 1, 1) == "#") return 0
+  sub(/[[:blank:]]+#.*$/, "", s)
+  s = tolower(trim(s))
+  return (s == "~" || s == "null")
 }
 function decode_scalar(raw,   s, q, i, n, c, out, rest) {
   s = trim(raw)
+  dec_err = 0
   if (s == "") return ""
   q = substr(s, 1, 1)
   if (q == "\"" || q == "'") {
@@ -1473,7 +1488,7 @@ function decode_scalar(raw,   s, q, i, n, c, out, rest) {
       if (q == "\"" && c == "\\" && i < n) {
         i++
         c = substr(s, i, 1)
-        if (c != "\"" && c != "\\" && c != "/") return ""
+        if (c != "\"" && c != "\\" && c != "/") { dec_err = 1; return "" }
         out = out c
         continue
       }
@@ -1485,109 +1500,256 @@ function decode_scalar(raw,   s, q, i, n, c, out, rest) {
         }
         rest = substr(s, i + 1)
         sub(/^[[:blank:]]+/, "", rest)
-        if (rest != "" && rest !~ /^#/) return ""
+        if (rest != "" && rest !~ /^#/) { dec_err = 1; return "" }
         return out
       }
       out = out c
     }
+    dec_err = 1
     return ""
   }
   sub(/[[:blank:]]+#.*$/, "", s)
   s = trim(s)
-  if (s ~ /^[!&*|>]/) return ""
+  if (s ~ /^[!&*|>]/) { dec_err = 1; return "" }
   return s
 }
-function line_value(line,   idx) {
-  idx = index(line, ":")
-  if (idx <= 0) return ""
-  return decode_scalar(substr(line, idx + 1))
+function split_key(line,   n, i, c, q, idx, raw_key) {
+  n = length(line)
+  q = ""
+  idx = 0
+  for (i = 1; i <= n; i++) {
+    c = substr(line, i, 1)
+    if (q != "") {
+      if (q == "\"" && c == "\\" && i < n) { i++; continue }
+      if (c == q) q = ""
+      continue
+    }
+    if (c == "\"" || c == "'") { q = c; continue }
+    if (c == ":" && (i == n || substr(line, i + 1, 1) ~ /[[:blank:]]/)) {
+      idx = i
+      break
+    }
+  }
+  if (idx <= 0) {
+    entry_key = ""
+    entry_rest = ""
+    entry_has_key = 0
+    entry_dec_err = 0
+    return ""
+  }
+  raw_key = trim(substr(line, 1, idx - 1))
+  entry_key = decode_scalar(raw_key)
+  entry_dec_err = dec_err
+  entry_rest = trim(substr(line, idx + 1))
+  entry_has_key = (raw_key != "")
+  return entry_key
+}
+function is_merge_key(k) {
+  return (k == "<<")
+}
+function decode_tls_min(raw, label, hint,   s, v) {
+  s = trim(raw)
+  if (s == "" || substr(s, 1, 1) == "#") return ""
+  if (s ~ /^[][{}&*!|>?]/) reject_unsupported(label, hint)
+  v = decode_scalar(raw)
+  if (dec_err) reject_unsupported(label, hint)
+  v = trim(v)
+  if (v == "" || tolower(v) == "null" || v == "~") return ""
+  if (v == "1.2" || v == "1.3") return v
+  return ""
 }
 `
 
-const deployProbeServerTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); in_server = 0; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1; min_v = ""; out_v = "" }
+const deployProbeServerTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_server = 0; server_child = -1; has_server = 0; in_server_tls = 0; stls_indent = -1; stls_child = -1; srv_min = ""; srv_out = ""; in_top_tls = 0; ttls_indent = -1; ttls_child = -1; top_min = ""; top_out = "" }
 {
   line = $0
   if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
   if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
-  if (line ~ /^[[:blank:]]*\t/) next
+  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
   match(line, /^[[:blank:]]*/)
   indent = RLENGTH
   trimmed = substr(line, indent + 1)
   if (indent == 0) {
-    if (trimmed ~ /^server:[[:blank:]]*(#.*)?$/) {
-      in_server = 1; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1
-    } else {
-      in_server = 0; child_indent = -1; in_tls = 0; tls_indent = -1; tls_child = -1
+    in_server = 0; server_child = -1
+    in_server_tls = 0; stls_indent = -1; stls_child = -1
+    in_top_tls = 0; ttls_indent = -1; ttls_child = -1
+    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (is_merge_key(k)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    if (k == "server") {
+      if (value_is_block(rest)) { in_server = 1; server_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    } else if (k == "tls") {
+      if (value_is_block(rest)) { in_top_tls = 1; ttls_indent = 0; ttls_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    }
+    next
+  }
+  if (in_top_tls) {
+    if (ttls_child < 0) ttls_child = indent
+    if (indent == ttls_child) {
+      split_key(trimmed)
+      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      k = entry_key
+      if (k == "min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") top_min = v
+      } else if (k == "outbound_min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") top_out = v
+      } else if (is_merge_key(k)) {
+        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      }
+    } else if (indent < ttls_child) {
+      in_top_tls = 0
     }
     next
   }
   if (!in_server) next
-  if (child_indent < 0) child_indent = indent
-  if (indent < child_indent) { in_server = 0; in_tls = 0; next }
-  if (in_tls) {
-    if (indent <= tls_indent) {
-      in_tls = 0
-    } else {
-      if (tls_child < 0) tls_child = indent
-      if (indent == tls_child) {
-        k = key_name(trimmed)
-        if (k == "min_version") {
-          v = line_value(trimmed)
-          if (v == "1.2" || v == "1.3") min_v = v
-        } else if (k == "outbound_min_version") {
-          v = line_value(trimmed)
-          if (v == "1.2" || v == "1.3") out_v = v
-        }
-      }
-      next
-    }
-  }
-  if (indent == child_indent && trimmed ~ /^tls:[[:blank:]]*(#.*)?$/) {
-    in_tls = 1; tls_indent = indent; tls_child = -1
-  }
-  next
-}
-END {
-  if (min_v != "") printf "VF_SERVER_TLS_MIN=%s\n", min_v
-  if (out_v != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", out_v
-}
-`
-
-const deployProbeAgentTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); in_agent = 0; agent_child = -1; nested_v = ""; direct_v = "" }
-{
-  line = $0
-  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
-  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
-  if (line ~ /^[[:blank:]]*\t/) next
-  match(line, /^[[:blank:]]*/)
-  indent = RLENGTH
-  trimmed = substr(line, indent + 1)
-  k = key_name(trimmed)
-  if (indent == 0) {
-    if (trimmed ~ /^agent:[[:blank:]]*(#.*)?$/) {
-      in_agent = 1; agent_child = -1
-    } else {
-      in_agent = 0; agent_child = -1
-      if (k == "tls_min_version") {
-        v = line_value(trimmed)
-        if (v == "1.2" || v == "1.3") direct_v = v
+  if (server_child < 0) { server_child = indent; has_server = 1 }
+  if (indent < server_child) { in_server = 0; in_server_tls = 0; next }
+  if (in_server_tls && indent > stls_indent) {
+    if (stls_child < 0) stls_child = indent
+    if (indent == stls_child) {
+      split_key(trimmed)
+      if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+      k = entry_key
+      if (k == "min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") srv_min = v
+      } else if (k == "outbound_min_version") {
+        v = decode_tls_min(entry_rest, "server.yaml", "--tls-min-version/--tls-outbound-min-version")
+        if (v == "1.2" || v == "1.3") srv_out = v
+      } else if (is_merge_key(k)) {
+        reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
       }
     }
     next
   }
-  if (!in_agent) next
-  if (agent_child < 0) agent_child = indent
-  if (indent < agent_child) { in_agent = 0; next }
-  if (indent != agent_child) next
-  if (k == "tls_min_version") {
-    v = line_value(trimmed)
-    if (v == "1.2" || v == "1.3") nested_v = v
+  if (in_server_tls) in_server_tls = 0
+  if (indent == server_child) {
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (k == "tls") {
+      if (value_is_block(rest)) { in_server_tls = 1; stls_indent = indent; stls_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    } else if (is_merge_key(k)) {
+      reject_unsupported("server.yaml", "--tls-min-version/--tls-outbound-min-version")
+    }
   }
 }
 END {
-  v = (nested_v != "") ? nested_v : direct_v
-  if (v != "") printf "VF_AGENT_TLS_MIN=%s\n", v
+  if (bad) exit 1
+  if (has_server) {
+    if (srv_min != "") printf "VF_SERVER_TLS_MIN=%s\n", srv_min
+    if (srv_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", srv_out
+  } else {
+    if (top_min != "") printf "VF_SERVER_TLS_MIN=%s\n", top_min
+    if (top_out != "") printf "VF_SERVER_TLS_OUTBOUND_MIN=%s\n", top_out
+  }
 }
+`
+
+const deployProbeAgentTLSMinAwk = `BEGIN { CR = sprintf("%c", 13); bad = 0; dec_err = 0; entry_dec_err = 0; entry_has_key = 0; entry_key = ""; entry_rest = ""; in_agent = 0; agent_child = -1; has_agent = 0; nested_v = ""; direct_v = "" }
+{
+  line = $0
+  if (length(line) > 0 && substr(line, length(line), 1) == CR) line = substr(line, 1, length(line) - 1)
+  if (line ~ /^[[:blank:]]*$/ || line ~ /^[[:blank:]]*#/) next
+  if (line ~ /^[[:blank:]]*\t/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+  match(line, /^[[:blank:]]*/)
+  indent = RLENGTH
+  trimmed = substr(line, indent + 1)
+  if (indent == 0) {
+    in_agent = 0; agent_child = -1
+    if (trimmed ~ /^[][{}&*!?]/ || trimmed ~ /^---[[:blank:]]+[^[:blank:]#]/) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    k = entry_key
+    rest = entry_rest
+    if (is_merge_key(k)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    if (k == "agent") {
+      if (value_is_block(rest)) { in_agent = 1; agent_child = -1 }
+      else if (!value_is_null(rest)) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    } else if (k == "tls_min_version") {
+      v = decode_tls_min(rest, "agent.yaml", "--agent-tls-min-version")
+      if (v == "1.2" || v == "1.3") direct_v = v
+    }
+    next
+  }
+  if (!in_agent) next
+  if (agent_child < 0) { agent_child = indent; has_agent = 1 }
+  if (indent < agent_child) { in_agent = 0; next }
+  if (indent == agent_child) {
+    split_key(trimmed)
+    if (entry_has_key && entry_dec_err) reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    k = entry_key
+    if (k == "tls_min_version") {
+      v = decode_tls_min(entry_rest, "agent.yaml", "--agent-tls-min-version")
+      if (v == "1.2" || v == "1.3") nested_v = v
+    } else if (is_merge_key(k)) {
+      reject_unsupported("agent.yaml", "--agent-tls-min-version")
+    }
+  }
+}
+END {
+  if (bad) exit 1
+  if (has_agent) {
+    if (nested_v != "") printf "VF_AGENT_TLS_MIN=%s\n", nested_v
+  } else {
+    if (direct_v != "") printf "VF_AGENT_TLS_MIN=%s\n", direct_v
+  }
+}
+`
+
+const deployProbeYAMLPyHelpers = `import sys, yaml
+label = sys.argv[1] if len(sys.argv) > 1 else "config"
+try:
+    doc = yaml.safe_load(sys.stdin.read())
+except Exception as e:
+    print("probe remote " + label + ": invalid YAML (" + type(e).__name__ + ")", file=sys.stderr)
+    raise SystemExit(1)
+def normalize(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        raw = str(raw)
+    elif isinstance(raw, str):
+        raw = raw.strip()
+    else:
+        return None
+    return raw if raw in ("1.2", "1.3") else None
+def emit(key, value):
+    if value is not None:
+        print(key + "=" + value)
+`
+
+const deployProbeServerTLSMinPy = `
+if isinstance(doc, dict):
+    server_cfg = None
+    if "server" in doc and doc["server"] is not None:
+        if isinstance(doc["server"], dict):
+            server_cfg = doc["server"]
+    else:
+        server_cfg = doc
+    if isinstance(server_cfg, dict):
+        tls = server_cfg.get("tls")
+        if isinstance(tls, dict):
+            emit("VF_SERVER_TLS_MIN", normalize(tls.get("min_version")))
+            emit("VF_SERVER_TLS_OUTBOUND_MIN", normalize(tls.get("outbound_min_version")))
+`
+
+const deployProbeAgentTLSMinPy = `
+if isinstance(doc, dict):
+    if "agent" in doc and doc["agent"] is not None:
+        if isinstance(doc["agent"], dict):
+            emit("VF_AGENT_TLS_MIN", normalize(doc["agent"].get("tls_min_version")))
+    else:
+        emit("VF_AGENT_TLS_MIN", normalize(doc.get("tls_min_version")))
 `
 
 func deployProbeScript() string {
@@ -1614,11 +1776,30 @@ func deployProbeScript() string {
 		`if sudo -n test -e ` + deployRemoteDB + ` 2>/dev/null || [ -e ` + deployRemoteDB + ` ]; then printf 'VF_DB=1\n'; else printf 'VF_DB=0\n'; fi`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
 		`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
+		`vf_has_pyyaml=0`,
+		`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
+		`vf_tmp=""`,
+		`trap 'rm -f "${vf_tmp:-}"' 0`,
+		`vf_probe_yaml() {`,
+		`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
+		`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
+		`  if ! vf_read_config "$vf_cfg" > "$vf_tmp"; then`,
+		`    printf 'probe remote %s: unreadable (need read permission or passwordless sudo)\n' "$vf_label" >&2`,
+		`    exit 1`,
+		`  fi`,
+		`  if [ "$vf_has_pyyaml" = "1" ]; then`,
+		`    python3 -c "$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
+		`  else`,
+		`    awk "$vf_awk" < "$vf_tmp" || exit 1`,
+		`  fi`,
+		`  rm -f "$vf_tmp"`,
+		`  vf_tmp=""`,
+		`}`,
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then`,
-		`  vf_read_config ` + deployRemoteConfig + ` | awk ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeServerTLSMinAwk),
+		`  vf_probe_yaml ` + deployRemoteConfig + ` server.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeServerTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeServerTLSMinAwk),
 		`fi`,
 		`if sudo -n test -e ` + deployRemoteAgentConfig + ` 2>/dev/null || [ -e ` + deployRemoteAgentConfig + ` ]; then`,
-		`  vf_read_config ` + deployRemoteAgentConfig + ` | awk ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeAgentTLSMinAwk),
+		`  vf_probe_yaml ` + deployRemoteAgentConfig + ` agent.yaml ` + posixQuote(deployProbeYAMLPyHelpers+deployProbeAgentTLSMinPy) + ` ` + posixQuote(deployProbeYAMLAwkHelpers+deployProbeAgentTLSMinAwk),
 		`fi`,
 		`agent_ok=0`,
 		`if [ -f ` + deployRemoteAgentBinary + ` ] && [ ! -L ` + deployRemoteAgentBinary + ` ] && [ -x ` + deployRemoteAgentBinary + ` ]; then`,

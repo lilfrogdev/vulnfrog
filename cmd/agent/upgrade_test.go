@@ -1021,86 +1021,190 @@ func TestUpgradeDefaultConfigPermissionHandling(t *testing.T) {
 	unsetEnvForTest(t, "VULNFROG_SERVER_URL")
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
-	srv := newUpgradeTestServer(t, asset, binary, upgradeTestSums(asset, binary))
+	sum := sha256.Sum256(binary)
+	sha := fmt.Sprintf("%x", sum)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(binary) })
+	mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(upgradeTestSums(asset, binary)) })
+	mux.HandleFunc("/SHA256SUMS.sigstore.json", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"bundle":"ok"}`)) })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
 	agentReleaseBaseURL = func(string) string { return srv.URL }
+	agentUpgradeLookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
+	agentUpgradeRunCmd = func(string, ...string) error { return nil }
 	stubConfigPath := func(t *testing.T, path string) {
 		t.Helper()
 		orig := defaultUpgradeConfigPath
 		defaultUpgradeConfigPath = path
 		t.Cleanup(func() { defaultUpgradeConfigPath = orig })
 	}
+	directCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "explicit version", args: []string{"--version", "v0.20.0"}},
+		{name: "download url", args: []string{"--download-url", srv.URL}},
+		{name: "verify signature", args: []string{"--verify-signature"}},
+	}
 
-	t.Run("unreadable default config with direct upgrade flags succeeds", func(t *testing.T) {
+	t.Run("unreadable default config without explicit TLS minimum fails closed", func(t *testing.T) {
 		cfgPath := writeUnreadableUpgradeConfig(t)
 		stubConfigPath(t, cfgPath)
-		for _, tc := range []struct {
-			name string
-			args []string
-		}{
-			{name: "explicit version", args: []string{"--version", "v0.20.0"}},
-			{name: "download url", args: []string{"--download-url", srv.URL}},
-			{name: "download url with tls 1.3", args: []string{"--download-url", srv.URL, "--tls-min-version", "1.3"}},
-		} {
+		for _, tc := range directCases {
 			t.Run(tc.name, func(t *testing.T) {
 				target := filepath.Join(t.TempDir(), "vulnfrog-agent")
 				args := append(append([]string{}, tc.args...), "--target", target, "--dry-run")
 				var stdout, stderr bytes.Buffer
 				code := runUpgrade(args, &stdout, &stderr)
-				if code != 0 {
-					t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+				if code != 1 {
+					t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
 				}
-				if !strings.Contains(stdout.String(), "dry-run: target not modified") {
-					t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+				if !strings.Contains(stderr.String(), "cannot load config") {
+					t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "--tls-min-version") {
+					t.Fatalf("stderr = %q, want --tls-min-version guidance", stderr.String())
 				}
 			})
 		}
-
-		t.Run("verify signature without version or download url", func(t *testing.T) {
-			mux := http.NewServeMux()
-			mux.HandleFunc("/"+asset, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(binary) })
-			mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(upgradeTestSums(asset, binary)) })
-			mux.HandleFunc("/SHA256SUMS.sigstore.json", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"bundle":"ok"}`)) })
-			sigSrv := httptest.NewServer(mux)
-			t.Cleanup(sigSrv.Close)
-
-			origRelease := agentReleaseBaseURL
-			origLookPath := agentUpgradeLookPath
-			origRunCmd := agentUpgradeRunCmd
-			agentReleaseBaseURL = func(string) string { return sigSrv.URL }
-			agentUpgradeLookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
-			agentUpgradeRunCmd = func(string, ...string) error { return nil }
-			t.Cleanup(func() {
-				agentReleaseBaseURL = origRelease
-				agentUpgradeLookPath = origLookPath
-				agentUpgradeRunCmd = origRunCmd
-			})
-
+		t.Run("non-direct upgrade", func(t *testing.T) {
 			target := filepath.Join(t.TempDir(), "vulnfrog-agent")
 			var stdout, stderr bytes.Buffer
-			code := runUpgrade([]string{"--verify-signature", "--target", target, "--dry-run"}, &stdout, &stderr)
-			if code != 0 {
-				t.Fatalf("runUpgrade --verify-signature = %d, stderr: %s", code, stderr.String())
+			code := runUpgrade([]string{"--target", target, "--dry-run"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
 			}
-			if !strings.Contains(stdout.String(), "dry-run: target not modified") {
-				t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+			if !strings.Contains(stderr.String(), "cannot load config") {
+				t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+			}
+			if strings.Contains(stderr.String(), "--tls-min-version") {
+				t.Fatalf("stderr = %q, did not expect --tls-min-version guidance", stderr.String())
 			}
 		})
 	})
 
-	t.Run("unreadable default config without direct flags fails closed", func(t *testing.T) {
-		cfgPath := writeUnreadableUpgradeConfig(t)
-		stubConfigPath(t, cfgPath)
-		var stdout, stderr bytes.Buffer
-		code := runUpgrade([]string{"--dry-run"}, &stdout, &stderr)
-		if code != 1 {
-			t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
-		}
-		if !strings.Contains(stderr.String(), "cannot load config") {
-			t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+	t.Run("unreadable default config with explicit TLS minimum succeeds and enforces TLS 1.3", func(t *testing.T) {
+		for _, tlsSource := range []struct {
+			name string
+			flag string
+			env  string
+		}{
+			{name: "flag", flag: "1.3"},
+			{name: "env", env: "1.3"},
+		} {
+			t.Run(tlsSource.name, func(t *testing.T) {
+				if tlsSource.env != "" {
+					t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", tlsSource.env)
+				}
+				cfgPath := writeUnreadableUpgradeConfig(t)
+				stubConfigPath(t, cfgPath)
+				addTLS := func(args []string) []string {
+					if tlsSource.flag != "" {
+						args = append(args, "--tls-min-version", tlsSource.flag)
+					}
+					return args
+				}
+				for _, tc := range directCases {
+					t.Run(tc.name, func(t *testing.T) {
+						target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+						args := addTLS(append(append([]string{}, tc.args...), "--target", target, "--dry-run"))
+						var stdout, stderr bytes.Buffer
+						code := runUpgrade(args, &stdout, &stderr)
+						if code != 0 {
+							t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+						}
+						if !strings.Contains(stdout.String(), "dry-run: target not modified") {
+							t.Fatalf("stdout = %q, want dry-run confirmation", stdout.String())
+						}
+					})
+				}
+
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/"+asset {
+						http.NotFound(w, r)
+						return
+					}
+					_, _ = w.Write(binary)
+				})
+
+				t.Run("TLS 1.3 server succeeds", func(t *testing.T) {
+					tlsSrv, hits := newUpgradeTLSVersionServer(t, tls.VersionTLS13, handler)
+					target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+					args := addTLS([]string{
+						"--download-url", tlsSrv.URL,
+						"--insecure",
+						"--sha256", sha,
+						"--target", target,
+						"--dry-run",
+					})
+					var stdout, stderr bytes.Buffer
+					code := runUpgrade(args, &stdout, &stderr)
+					if code != 0 {
+						t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr.String())
+					}
+					if got := atomic.LoadInt32(hits); got != 1 {
+						t.Fatalf("TLS 1.3 server hits = %d, want 1", got)
+					}
+				})
+
+				t.Run("TLS 1.2 only server is rejected", func(t *testing.T) {
+					tlsSrv, hits := newUpgradeTLSVersionServer(t, tls.VersionTLS12, handler)
+					target := filepath.Join(t.TempDir(), "vulnfrog-agent")
+					args := addTLS([]string{
+						"--download-url", tlsSrv.URL,
+						"--insecure",
+						"--sha256", sha,
+						"--target", target,
+						"--dry-run",
+					})
+					var stdout, stderr bytes.Buffer
+					code := runUpgrade(args, &stdout, &stderr)
+					if code == 0 {
+						t.Fatal("runUpgrade connected to a TLS 1.2-only server with TLS 1.3 minimum")
+					}
+					if got := atomic.LoadInt32(hits); got != 0 {
+						t.Fatalf("TLS 1.2 only server hits = %d, want 0", got)
+					}
+				})
+			})
 		}
 	})
 
-	t.Run("explicit unreadable config fails closed", func(t *testing.T) {
+	t.Run("unreadable default config without direct flags fails closed even with explicit TLS minimum", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			flag string
+			env  string
+		}{
+			{name: "flag", flag: "1.3"},
+			{name: "env", env: "1.3"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.env != "" {
+					t.Setenv("VULNFROG_AGENT_TLS_MIN_VERSION", tc.env)
+				}
+				cfgPath := writeUnreadableUpgradeConfig(t)
+				stubConfigPath(t, cfgPath)
+				args := []string{"--target", filepath.Join(t.TempDir(), "vulnfrog-agent"), "--dry-run"}
+				if tc.flag != "" {
+					args = append(args, "--tls-min-version", tc.flag)
+				}
+				var stdout, stderr bytes.Buffer
+				code := runUpgrade(args, &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("runUpgrade = %d, want 1; stderr: %s", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "cannot load config") {
+					t.Fatalf("stderr = %q, want cannot load config", stderr.String())
+				}
+				if strings.Contains(stderr.String(), "--tls-min-version") {
+					t.Fatalf("stderr = %q, did not expect --tls-min-version guidance", stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("explicit unreadable config fails closed even with direct flags and explicit TLS minimum", func(t *testing.T) {
 		cfgPath := writeUnreadableUpgradeConfig(t)
 		target := filepath.Join(t.TempDir(), "vulnfrog-agent")
 		var stdout, stderr bytes.Buffer
@@ -1108,6 +1212,7 @@ func TestUpgradeDefaultConfigPermissionHandling(t *testing.T) {
 			"--config", cfgPath,
 			"--version", "v0.20.0",
 			"--download-url", srv.URL,
+			"--tls-min-version", "1.3",
 			"--target", target,
 			"--dry-run",
 		}, &stdout, &stderr)
@@ -1131,6 +1236,7 @@ func TestUpgradeDefaultConfigPermissionHandling(t *testing.T) {
 		}{
 			{name: "explicit version", args: []string{"--version", "v0.20.0"}},
 			{name: "download url", args: []string{"--download-url", srv.URL}},
+			{name: "download url with explicit tls minimum", args: []string{"--download-url", srv.URL, "--tls-min-version", "1.3"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				target := filepath.Join(t.TempDir(), "vulnfrog-agent")

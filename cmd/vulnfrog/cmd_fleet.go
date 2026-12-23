@@ -326,7 +326,7 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 			if strings.TrimSpace(tok.AccessToken) == "" {
 				return a.errf("authorization failed: server returned an empty access token")
 			}
-			return a.saveDeviceLogin(url, workspace, path, savedTLSMinVersion, tok, g)
+			return a.saveDeviceLogin(ctx, c, url, workspace, path, savedTLSMinVersion, tok, g)
 		case "authorization_pending":
 			// keep polling
 		case "slow_down":
@@ -344,7 +344,7 @@ func (a *cliApp) loginWithDeviceFlowScope(url, workspace, scope, path string, g 
 	}
 }
 
-func (a *cliApp) saveDeviceLogin(url, workspace, path, tlsMinVersion string, tok OAuthTokenResponse, g globalFlags) int {
+func (a *cliApp) saveDeviceLogin(ctx context.Context, c *hubClient, url, workspace, path, tlsMinVersion string, tok OAuthTokenResponse, g globalFlags) int {
 	cfg := CLIConfig{
 		ServerURL:     url,
 		AccessToken:   tok.AccessToken,
@@ -356,7 +356,7 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path, tlsMinVersion string, tok
 		cfg.TokenExpiresAt = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second).Format(time.RFC3339)
 	}
 	if err := saveConfigFile(path, cfg); err != nil {
-		return a.errf("cannot save config: %v", err)
+		return a.errf("cannot save config: %v (%s)", err, revokeIssuedTokens(ctx, c, tok))
 	}
 
 	if g.JSON {
@@ -385,6 +385,36 @@ func (a *cliApp) saveDeviceLogin(url, workspace, path, tlsMinVersion string, tok
 	}
 	a.printLoginNextSteps()
 	return 0
+}
+
+func revokeIssuedTokens(ctx context.Context, c *hubClient, tok OAuthTokenResponse) string {
+	if c == nil {
+		return "issued OAuth tokens were not revoked: no client"
+	}
+	revokeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	attempted := 0
+	var failures []string
+	revoke := func(label, token string) {
+		if strings.TrimSpace(token) == "" {
+			return
+		}
+		attempted++
+		if err := c.RevokeOAuthToken(revokeCtx, token); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", label, err))
+		}
+	}
+	revoke("refresh token", tok.RefreshToken)
+	if tok.AccessToken != tok.RefreshToken {
+		revoke("access token", tok.AccessToken)
+	}
+	if attempted == 0 {
+		return "issued OAuth tokens were not revoked: no tokens"
+	}
+	if len(failures) > 0 {
+		return "also failed to revoke issued OAuth tokens: " + strings.Join(failures, "; ")
+	}
+	return "revoked issued OAuth tokens"
 }
 
 type versionDriftHost struct {

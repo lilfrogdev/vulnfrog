@@ -60,6 +60,14 @@ jobs:
           helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
           helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml --set server.service.port=443 | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
           helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml -f deploy/helm/vulnfrog/ci/ebpf-values.yaml | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode ebpf
+          tls_null="$(helm template vulnfrog deploy/helm/vulnfrog -f deploy/helm/vulnfrog/ci/posture-values.yaml \
+            --set server.tls.minVersion=null \
+            --set server.tls.outboundMinVersion=null \
+            --set agent.tls.minVersion=null)"
+          printf '%s\n' "$tls_null" | python3 deploy/helm/vulnfrog/ci/verify_manifests.py --mode default
+          printf '%s\n' "$tls_null" | grep -Eq '^[[:space:]]+min_version: "1\.2"[[:space:]]*$'
+          printf '%s\n' "$tls_null" | grep -Eq '^[[:space:]]+outbound_min_version: "1\.2"[[:space:]]*$'
+          printf '%s\n' "$tls_null" | grep -Eq '^[[:space:]]+tls_min_version: "1\.2"[[:space:]]*$'
 
       - name: Verify schema rejects unsafe values
         run: |
@@ -84,6 +92,9 @@ jobs:
           expect_fail "server.replicas=2" 'server\.replicas.*(maximum|const|must be 1|<= 1|got 2|does not match)' --set server.replicas=2
           expect_fail "server.existingSecret empty" 'server\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.existingSecret=
           expect_fail "server tls manual without existingSecret" 'server\.tls\.existingSecret.*(minLength|length must be|required|non-empty|>= 1)' --set server.tls.mode=manual --set server.tls.existingSecret=
+          expect_fail "server.tls.minVersion invalid" 'server\.tls\.minVersion.*(enum|must be one of|value must be|1\.2|1\.3|minLength|length must be|required)' --set-string server.tls.minVersion=1.1
+          expect_fail "server.tls.outboundMinVersion numeric float" 'server\.tls\.outboundMinVersion.*(type|string|number|expected|invalid)' --set server.tls.outboundMinVersion=1.3
+          expect_fail "agent.tls.minVersion empty" 'agent\.tls\.minVersion.*(enum|must be one of|value must be|1\.2|1\.3|minLength|length must be|required)' --set-string agent.tls.minVersion=
           expect_fail "server tls off with agent enabled" '(server\.tls\.mode|agent\.serverURL).*(https|does not match|pattern|anyOf|must validate|length|required|explicit|must be set|non-empty)' --set server.tls.mode=off --set agent.enabled=true --set agent.serverURL=
           expect_fail "server disabled with agent enabled" '(server\.enabled|agent\.serverURL).*(required|explicit|must be set|does not match|pattern|anyOf|must validate|length|non-empty)' --set server.enabled=false --set agent.enabled=true --set agent.serverURL=
           expect_fail "agent credentials nodeTokenPath empty" 'agent\.credentials\.nodeTokenPath.*(minLength|length must be|does not match|pattern|>= 1)' --set agent.credentials.nodeTokenPath=

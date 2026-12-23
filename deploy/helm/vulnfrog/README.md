@@ -113,8 +113,8 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `server.secretKeys.*` | see `values.yaml` | Override secret key names if your Secret uses different keys. |
 | `server.baseURL` | internal URL | Defaults to `https://<fullname>.<namespace>.svc.cluster.local:<port>` for manual TLS. |
 | `server.tls.mode` | `manual` | `manual` or `off`. `manual` requires `server.tls.existingSecret` with `tls.crt` and `tls.key`. |
-| `server.tls.minVersion` | `"1.2"` | Minimum TLS version for server inbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported; `"1.3"` does not forbid classical fallback for compatibility. |
-| `server.tls.outboundMinVersion` | `"1.2"` | Minimum TLS version for server outbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported. |
+| `server.tls.minVersion` | `"1.2"` | Minimum TLS version for server inbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Optional in the chart schema for `--reuse-values` upgrade compatibility; omitting it or clearing it with `--set server.tls.minVersion=null` removes the key during Helm value coalescing and resets the rendered minimum to `"1.2"`. Set `"1.3"` explicitly to enforce TLS 1.3. Hybrid ML-KEM key exchange is preferred when supported; `"1.3"` does not forbid classical fallback for compatibility. |
+| `server.tls.outboundMinVersion` | `"1.2"` | Minimum TLS version for server outbound connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Optional in the chart schema for `--reuse-values` upgrade compatibility; omitting it or clearing it with `--set server.tls.outboundMinVersion=null` removes the key during Helm value coalescing and resets the rendered minimum to `"1.2"`. Set `"1.3"` explicitly to enforce TLS 1.3. Hybrid ML-KEM key exchange is preferred when supported. |
 | `server.persistence.enabled` | `true` | Creates a PVC `volumeClaimTemplates` entry mounted at `/data`. |
 | `server.persistence.size` | `10Gi` | PVC request size. |
 | `server.persistence.accessMode` | `ReadWriteOnce` | Only `ReadWriteOnce` is accepted. |
@@ -129,7 +129,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `agent.serverURL` | internal HTTPS URL | Optional override; when empty the chart derives an `https://` URL and requires `server.enabled: true` with `server.tls.mode: manual` (never derives `http://`). When set, it must be a canonical credential-free `https://` URL with no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`. |
 | `agent.tls.caConfigMap` | `""` | Optional ConfigMap mounted read-only at `/etc/ssl/certs/vulnfrog-ca.crt`; sets `SSL_CERT_FILE`. |
 | `agent.tls.caKey` | `ca.crt` | Key inside `agent.tls.caConfigMap`. |
-| `agent.tls.minVersion` | `"1.2"` | Minimum TLS version for agent to server connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Hybrid ML-KEM key exchange is preferred when supported. |
+| `agent.tls.minVersion` | `"1.2"` | Minimum TLS version for agent to server connections. Accepts `"1.2"` or `"1.3"` (quoted strings). Optional in the chart schema for `--reuse-values` upgrade compatibility; omitting it or clearing it with `--set agent.tls.minVersion=null` (or clearing `agent.tls`) removes the key during Helm value coalescing and resets the rendered minimum to `"1.2"`. Set `"1.3"` explicitly to enforce TLS 1.3. Hybrid ML-KEM key exchange is preferred when supported. |
 | `agent.credentials.nodeTokenPath` | `/var/lib/vulnfrog/agent.token` | Host path mounted read-only with `type: File` (fails closed if absent). Must be a single file directly under an approved credential directory: `/var/lib/vulnfrog/`, `/var/lib/vulnfrog-agent/`, `/etc/vulnfrog/`, or `/run/vulnfrog/`. `/`, root-level files, relative paths, trailing slashes, `..` traversal, and arbitrary host files such as `/etc/shadow` or `/root/.ssh/id_rsa` are rejected. |
 | `agent.interval` | `5m` | Agent scan interval. |
 | `agent.inventoryInterval` | `60m` | Full inventory interval. |
@@ -184,6 +184,12 @@ at `/etc/vulnfrog/tls` using the `tls.crt` and `tls.key` keys, configures the se
 for manual TLS, and uses `HTTPS` probes. With `server.tls.mode=off`, probes use
 `HTTP` and no TLS secret is mounted. ACME is not supported in-cluster; terminate TLS
 at your ingress/proxy instead, or provide a manually managed certificate.
+
+`server.tls.minVersion`, `server.tls.outboundMinVersion`, and `agent.tls.minVersion`
+are optional in the chart schema for `--reuse-values` upgrade compatibility. In Helm,
+omitting any of these keys or clearing them with `--set ...=null` removes the key
+during value coalescing and resets the rendered minimum TLS version to `"1.2"`. Set
+`"1.3"` explicitly to enforce TLS 1.3.
 
 The server config ConfigMap is mounted read-only at `/etc/vulnfrog/server.yaml`.
 The image `ENTRYPOINT` is `/vulnfrog serve`; the chart passes only

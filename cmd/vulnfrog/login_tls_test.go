@@ -302,3 +302,60 @@ func TestDeviceLoginSurvivesConfigCorruptionDuringPolling(t *testing.T) {
 		t.Fatalf("saved tls_min_version = %q, want 1.3", saved.TLSMinVersion)
 	}
 }
+
+func TestDeviceLoginSaveFailureRevokesIssuedTokens(t *testing.T) {
+	clearLoginTLSEnv(t)
+	cases := []struct {
+		name       string
+		revokeFail bool
+		wantSubstr []string
+	}{
+		{"revocation succeeds", false, []string{"cannot save config", "revoked issued OAuth tokens"}},
+		{"revocation fails", true, []string{"cannot save config", "also failed to revoke issued OAuth tokens", "refresh token", "access token"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearLoginTLSEnv(t)
+			hub := newDeviceLoginHub(t, 0)
+			if tc.revokeFail {
+				hub.failPaths = map[string]bool{"/oauth/revoke": true}
+			}
+			h := newCLI(t)
+			mutated := false
+			h.app.sleep = func(time.Duration) {
+				if mutated {
+					return
+				}
+				mutated = true
+				if err := os.Remove(h.configPath); err != nil && !os.IsNotExist(err) {
+					t.Errorf("remove config: %v", err)
+				}
+				if err := os.Mkdir(h.configPath, 0o700); err != nil {
+					t.Errorf("block config path: %v", err)
+				}
+			}
+			code, _, errOut := h.run("login", "--url", hub.url())
+			if code == 0 {
+				t.Fatalf("login succeeded, want non-zero exit")
+			}
+			for _, want := range tc.wantSubstr {
+				requireContains(t, errOut, want)
+			}
+			if strings.Contains(errOut, "at_tls") || strings.Contains(errOut, "rt_tls") {
+				t.Fatalf("stderr leaked issued tokens: %s", errOut)
+			}
+			if !tc.revokeFail {
+				hub.mu.Lock()
+				revoked := append([]string(nil), hub.revokedTokens...)
+				hub.mu.Unlock()
+				got := map[string]bool{}
+				for _, tok := range revoked {
+					got[tok] = true
+				}
+				if !got["rt_tls"] || !got["at_tls"] {
+					t.Fatalf("revoked tokens = %v, want rt_tls and at_tls", got)
+				}
+			}
+		})
+	}
+}
