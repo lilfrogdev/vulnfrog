@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
@@ -430,6 +429,7 @@ type resourceListIterator struct {
 
 	caseBatch      []models.Case
 	caseIndex      int
+	caseVisible    map[string]bool
 	currentCase    *models.Case
 	currentSlots   []resourceDescriptor
 	currentVisible bool
@@ -506,19 +506,20 @@ func (it *resourceListIterator) loadNextCase() error {
 			it.transitionFromCases()
 			return nil
 		}
+		visible, err := cases.VisibleCaseIDsForPrincipal(it.ctx, it.s.store, it.p, batch)
+		if err != nil {
+			return err
+		}
 		it.caseBatch = batch
+		it.caseVisible = visible
 		it.caseIndex = 0
 	}
 	c := it.caseBatch[it.caseIndex]
 	it.caseIndex++
-	proj, err := cases.ProjectCaseForPrincipal(it.ctx, it.s.store, it.p, c)
-	if err != nil {
-		return err
-	}
 	slots := caseResourceDescriptors(c.ID, it.canSummary, it.canProofs)
 	it.currentCase = &c
 	it.currentSlots = slots
-	it.currentVisible = proj.Visible && len(slots) > 0
+	it.currentVisible = it.caseVisible[c.ID] && len(slots) > 0
 	return nil
 }
 
@@ -535,6 +536,7 @@ func (it *resourceListIterator) completeCurrentCase() {
 func (it *resourceListIterator) transitionFromCases() {
 	it.caseBatch = nil
 	it.caseIndex = 0
+	it.caseVisible = nil
 	it.currentCase = nil
 	it.currentSlots = nil
 	it.currentVisible = false
@@ -845,22 +847,26 @@ func compactCaseProof(prf models.CaseProof) map[string]any {
 	}
 }
 
-func (s *Server) buildCaseSummaryResource(ctx context.Context, p *auth.Principal, ref resourceRef, useSummary bool) (any, error) {
-	c, err := s.store.GetCase(ctx, p.WorkspaceID, ref.caseID)
+type caseResourceContext struct {
+	c         *models.Case
+	projected cases.ProjectedCase
+	proj      auth.HostDetailProjection
+	hostname  string
+	hostMeta  map[string]any
+}
+
+func (s *Server) loadCaseResourceContext(ctx context.Context, p *auth.Principal, caseID string) (caseResourceContext, error) {
+	projected, visible, err := cases.LoadProjectedCase(ctx, s.store, p, caseID)
 	if err != nil {
-		return nil, err
+		return caseResourceContext{}, err
 	}
-	projected, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *c)
-	if err != nil {
-		return nil, err
+	if !visible {
+		return caseResourceContext{}, store.ErrNotFound
 	}
-	if !projected.Visible {
-		return nil, store.ErrNotFound
-	}
-	c = &projected.Case
+	c := projected.Case
 	host, err := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, err
+		return caseResourceContext{}, err
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		host = nil
@@ -871,6 +877,21 @@ func (s *Server) buildCaseSummaryResource(ctx context.Context, p *auth.Principal
 		hostname = host.Hostname
 	}
 	hostMeta := hostResourceMetadata(host, c.HostID, hostname, proj, p.IsCaseToken())
+	return caseResourceContext{
+		c:         &c,
+		projected: projected,
+		proj:      proj,
+		hostname:  hostname,
+		hostMeta:  hostMeta,
+	}, nil
+}
+
+func (s *Server) buildCaseSummaryResource(ctx context.Context, p *auth.Principal, ref resourceRef, useSummary bool) (any, error) {
+	rc, err := s.loadCaseResourceContext(ctx, p, ref.caseID)
+	if err != nil {
+		return nil, err
+	}
+	c, hostname, hostMeta := rc.c, rc.hostname, rc.hostMeta
 	if useSummary {
 		return map[string]any{
 			"resource_uri":         ref.canonical,
@@ -922,26 +943,12 @@ func (s *Server) buildCaseSummaryResource(ctx context.Context, p *auth.Principal
 }
 
 func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principal, ref resourceRef, useSummary bool) (any, error) {
-	c, err := s.store.GetCase(ctx, p.WorkspaceID, ref.caseID)
+	rc, err := s.loadCaseResourceContext(ctx, p, ref.caseID)
 	if err != nil {
 		return nil, err
 	}
-	projected, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *c)
-	if err != nil {
-		return nil, err
-	}
-	if !projected.Visible {
-		return nil, store.ErrNotFound
-	}
-	c = &projected.Case
-	host, err := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		host = nil
-	}
-	proj := caseResourceProjection(p)
+	c, projected, proj := rc.c, rc.projected, rc.proj
+	hostname, hostMeta := rc.hostname, rc.hostMeta
 	activeFindings := projected.VisibleActive
 	if activeFindings == nil {
 		activeFindings = []models.Finding{}
@@ -953,10 +960,36 @@ func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principa
 	}
 	filteredChanges, visibleChangeIDs := cases.FilterChangesForPrincipal(changes, projected.VisibleFindingIDs, projected.AllMembersVisible)
 	changeViews := make([]map[string]any, 0, len(filteredChanges))
-	summaryChangeViews := make([]map[string]any, 0, len(filteredChanges))
 	frozenPredicates := make([]models.FrozenPredicate, 0)
 	predicateVersion := 0
+	hasFrozen := false
 	for _, change := range filteredChanges {
+		var (
+			set      models.FrozenPredicateSet
+			setValid bool
+		)
+		predicateCount := 0
+		if change.PredicatesJSON != "" {
+			if err := json.Unmarshal([]byte(change.PredicatesJSON), &set); err == nil {
+				setValid = true
+				predicates := set.Predicates
+				if predicates == nil {
+					predicates = []models.FrozenPredicate{}
+				}
+				predicateCount = len(predicates)
+				if !hasFrozen && len(predicates) > 0 {
+					hasFrozen = true
+					predicateVersion = set.Version
+					if !useSummary {
+						frozenPredicates = predicates
+					}
+				}
+			}
+		}
+		if useSummary {
+			changeViews = append(changeViews, compactCaseChange(change, predicateCount))
+			continue
+		}
 		view := map[string]any{
 			"id":                   change.ID,
 			"case_id":              change.CaseID,
@@ -974,26 +1007,16 @@ func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principa
 			"baseline_snapshot_id": change.BaselineSnapshotID,
 			"predicate_version":    change.PredicateVersion,
 		}
-		predicateCount := 0
-		if change.PredicatesJSON != "" {
-			var set models.FrozenPredicateSet
-			if err := json.Unmarshal([]byte(change.PredicatesJSON), &set); err == nil {
-				predicates := set.Predicates
-				if predicates == nil {
-					predicates = []models.FrozenPredicate{}
-				}
-				predicateCount = len(predicates)
-				view["predicate_set_version"] = set.Version
-				view["predicate_case_kind"] = set.CaseKind
-				view["predicates"] = predicates
-				if len(frozenPredicates) == 0 && len(predicates) > 0 {
-					frozenPredicates = predicates
-					predicateVersion = set.Version
-				}
+		if setValid {
+			predicates := set.Predicates
+			if predicates == nil {
+				predicates = []models.FrozenPredicate{}
 			}
+			view["predicate_set_version"] = set.Version
+			view["predicate_case_kind"] = set.CaseKind
+			view["predicates"] = predicates
 		}
 		changeViews = append(changeViews, view)
-		summaryChangeViews = append(summaryChangeViews, compactCaseChange(change, predicateCount))
 	}
 	activeChangeID := c.ActiveChangeID
 	if activeChangeID != "" {
@@ -1002,11 +1025,6 @@ func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principa
 		}
 	}
 
-	hostname := c.Hostname
-	if hostname == "" && host != nil {
-		hostname = host.Hostname
-	}
-	hostMeta := hostResourceMetadata(host, c.HostID, hostname, proj, p.IsCaseToken())
 	if useSummary {
 		compactFindings := make([]map[string]any, 0, len(activeFindings))
 		for _, finding := range activeFindings {
@@ -1024,9 +1042,9 @@ func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principa
 			"case_version":         c.Version,
 			"active_finding_count": len(activeFindings),
 			"active_findings":      compactFindings,
-			"changes":              summaryChangeViews,
+			"changes":              changeViews,
 			"changes_summary": map[string]any{
-				"total":             len(summaryChangeViews),
+				"total":             len(changeViews),
 				"active_change_id":  activeChangeID,
 				"predicate_version": predicateVersion,
 			},
@@ -1069,31 +1087,21 @@ func (s *Server) buildCaseEvidenceResource(ctx context.Context, p *auth.Principa
 }
 
 func (s *Server) buildCaseProofsResource(ctx context.Context, p *auth.Principal, ref resourceRef, useSummary bool) (any, error) {
-	c, err := s.store.GetCase(ctx, p.WorkspaceID, ref.caseID)
+	projected, visible, err := cases.LoadProjectedCase(ctx, s.store, p, ref.caseID)
 	if err != nil {
 		return nil, err
 	}
-	projected, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *c)
-	if err != nil {
-		return nil, err
-	}
-	if !projected.Visible {
+	if !visible {
 		return nil, store.ErrNotFound
 	}
+	c := projected.Case
 	proofs, err := s.store.ListCaseProofs(ctx, p.WorkspaceID, c.ID)
 	if err != nil {
 		return nil, err
 	}
-	authorizedProofs := make([]models.CaseProof, 0, len(proofs))
-	for _, prf := range proofs {
-		authorized, err := cases.ProofAuthorizedForPrincipal(ctx, s.store, p, prf, nil)
-		if err != nil {
-			return nil, err
-		}
-		if !authorized {
-			continue
-		}
-		authorizedProofs = append(authorizedProofs, prf)
+	authorizedProofs, err := cases.AuthorizedProofs(ctx, s.store, p, proofs)
+	if err != nil {
+		return nil, err
 	}
 	if useSummary {
 		compactProofs := make([]map[string]any, 0, len(authorizedProofs))
@@ -1133,23 +1141,9 @@ func (s *Server) buildHostRiskResource(ctx context.Context, p *auth.Principal, r
 	if err != nil {
 		return nil, err
 	}
-	proj := auth.HostDetailProjectionFor(p)
-	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, []models.Host{*host}, host.ID, nil)
+	explanation, err := s.projectedHostRisk(ctx, p, *host)
 	if err != nil {
 		return nil, err
-	}
-	input := analyzer.GraphHostInput{Host: *host}
-	if len(inputs) > 0 {
-		input = inputs[0]
-	}
-	input.Findings = auth.FilterFindings(input.Findings, proj)
-	input.Snapshot = auth.ProjectSnapshotForAnalysis(input.Snapshot, proj)
-	if !proj.CanReadRuntime {
-		input.RuntimeEvents = nil
-	}
-	explanation := analyzer.BuildHostRiskExplanation(input, s.graphOptions())
-	if projected := auth.ProjectHostRiskExplanation(&explanation, proj); projected != nil {
-		explanation = *projected
 	}
 	out := hostRiskResource{ResourceURI: ref.canonical, HostRiskExplanation: explanation}
 	if useSummary {

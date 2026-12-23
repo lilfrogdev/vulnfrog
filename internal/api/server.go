@@ -407,7 +407,6 @@ func NewServer(opts Options) *Server {
 			ProofSigningKey:   opts.ProofSigningKey,
 			AutoCloseVerified: opts.AutoCloseVerifiedCases,
 			OnOutboxWake:      s.wakeDeliveryOutboxWorkers,
-			FreshObservation:  s.lookupSnapshotFreshObservation,
 			BuildResolveOutbox: func(workspaceID string, host models.Host, c models.Case, now time.Time) []models.DeliveryOutboxItem {
 				return alerts.BuildCaseResolveOutboxItems(workspaceID, host, c, s.configuredBaseURL(), now)
 			},
@@ -1633,26 +1632,6 @@ func nonNil[T any](values []T) []T {
 		return []T{}
 	}
 	return values
-}
-
-func (s *Server) lookupSnapshotFreshObservation(ctx context.Context, workspaceID, hostID, snapshotID string) (map[string]cases.CollectorObservation, string, bool) {
-	if s == nil || s.store == nil || snapshotID == "" {
-		return nil, "", false
-	}
-	meta, err := s.store.GetSnapshotEvidenceMeta(ctx, workspaceID, snapshotID)
-	if err != nil || meta == nil {
-		return nil, "", false
-	}
-	if hostID != "" && meta.HostID != "" && meta.HostID != hostID {
-		return nil, "", false
-	}
-	var collectors map[string]cases.CollectorObservation
-	if raw := strings.TrimSpace(meta.CollectorsJSON); raw != "" && raw != "null" {
-		if err := json.Unmarshal([]byte(raw), &collectors); err != nil {
-			collectors = nil
-		}
-	}
-	return collectors, meta.EvidenceEpoch, meta.OSVFailed
 }
 
 // parseLimitParam reads ?limit with a default and upper bound; invalid values report ok=false.

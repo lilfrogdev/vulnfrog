@@ -2759,3 +2759,325 @@ func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
 			len(highAlertRec.all()), len(highWakeRec.all()), len(lowAlertRec.all()), len(lowWakeRec.all()))
 	}
 }
+
+type caseQueryCountingStore struct {
+	*sqlite.SQLiteStore
+	getFinding                atomic.Int64
+	listCases                 atomic.Int64
+	listCaseFindings          atomic.Int64
+	listCaseChanges           atomic.Int64
+	listCaseFindingsByCaseIDs atomic.Int64
+	getFindingsByIDs          atomic.Int64
+}
+
+func (s *caseQueryCountingStore) reset() {
+	s.getFinding.Store(0)
+	s.listCases.Store(0)
+	s.listCaseFindings.Store(0)
+	s.listCaseChanges.Store(0)
+	s.listCaseFindingsByCaseIDs.Store(0)
+	s.getFindingsByIDs.Store(0)
+}
+
+func (s *caseQueryCountingStore) ListCases(ctx context.Context, workspaceID string, filter store.CaseFilter) ([]models.Case, error) {
+	s.listCases.Add(1)
+	return s.SQLiteStore.ListCases(ctx, workspaceID, filter)
+}
+
+func (s *caseQueryCountingStore) GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error) {
+	s.getFinding.Add(1)
+	return s.SQLiteStore.GetFinding(ctx, workspaceID, findingID)
+}
+
+func (s *caseQueryCountingStore) ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error) {
+	s.listCaseFindings.Add(1)
+	return s.SQLiteStore.ListCaseFindings(ctx, workspaceID, caseID, activeOnly)
+}
+
+func (s *caseQueryCountingStore) ListCaseChanges(ctx context.Context, workspaceID, caseID string) ([]models.CaseChange, error) {
+	s.listCaseChanges.Add(1)
+	return s.SQLiteStore.ListCaseChanges(ctx, workspaceID, caseID)
+}
+
+func (s *caseQueryCountingStore) ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error) {
+	s.listCaseFindingsByCaseIDs.Add(1)
+	return s.SQLiteStore.ListCaseFindingsByCaseIDs(ctx, workspaceID, caseIDs, activeOnly)
+}
+
+func (s *caseQueryCountingStore) GetFindingsByIDs(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Finding, error) {
+	s.getFindingsByIDs.Add(1)
+	return s.SQLiteStore.GetFindingsByIDs(ctx, workspaceID, findingIDs)
+}
+
+func TestCaseListBatchesCaseProjectionQueries(t *testing.T) {
+	var counting *caseQueryCountingStore
+	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
+		counting = &caseQueryCountingStore{SQLiteStore: st}
+		return counting
+	})
+	ctx := context.Background()
+	hostID, _ := env.enrollNamedHost("case-batch-list-host")
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+
+	const caseCount = 25
+	const findingsPerCase = 4
+	rawFindings := make([]models.Finding, 0, caseCount*findingsPerCase)
+	for ci := 0; ci < caseCount; ci++ {
+		for fi := 0; fi < findingsPerCase; fi++ {
+			rawFindings = append(rawFindings, models.Finding{
+				Fingerprint: fmt.Sprintf("fp_case_batch_%02d_%02d", ci, fi),
+				RuleID:      "cve.batch",
+				Category:    models.CategoryCVE,
+				Severity:    models.SeverityHigh,
+				Status:      models.FindingStatusOpen,
+				Title:       fmt.Sprintf("batch finding %d-%d", ci, fi),
+				Description: "batch listing finding",
+			})
+		}
+	}
+	findings, err := env.store.UpsertFindings(ctx, models.DefaultWorkspaceID, hostID, rawFindings, now)
+	if err != nil || len(findings) != len(rawFindings) {
+		t.Fatalf("seed findings: len=%d err=%v", len(findings), err)
+	}
+	host, err := env.store.GetHost(ctx, models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("load host: %v", err)
+	}
+	state, err := env.store.GetHostCaseState(ctx, models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("load host case state: %v", err)
+	}
+	upsertCases := make([]models.Case, 0, caseCount)
+	caseFindings := make(map[string][]models.CaseFinding, caseCount)
+	for ci := 0; ci < caseCount; ci++ {
+		caseID := fmt.Sprintf("cas_batch_%02d", ci)
+		key := sha256.Sum256([]byte("case-key:" + caseID))
+		member := sha256.Sum256([]byte("member:" + caseID))
+		group := findings[ci*findingsPerCase : (ci+1)*findingsPerCase]
+		links := make([]models.CaseFinding, 0, findingsPerCase)
+		for fi, f := range group {
+			targetHash := sha256.Sum256([]byte(fmt.Sprintf("target:%s:%d", caseID, fi)))
+			links = append(links, models.CaseFinding{
+				WorkspaceID:  models.DefaultWorkspaceID,
+				CaseID:       caseID,
+				FindingID:    f.ID,
+				Fingerprint:  f.Fingerprint,
+				RuleID:       f.RuleID,
+				Category:     f.Category,
+				TargetHash:   append([]byte(nil), targetHash[:]...),
+				FirstSeenMs:  nowMs,
+				LastSeenMs:   nowMs,
+				Active:       true,
+				EvidenceHash: append([]byte(nil), member[:]...),
+			})
+		}
+		caseFindings[caseID] = links
+		upsertCases = append(upsertCases, models.Case{
+			WorkspaceID:       models.DefaultWorkspaceID,
+			ID:                caseID,
+			HostID:            hostID,
+			Hostname:          host.Hostname,
+			CaseKey:           append([]byte(nil), key[:]...),
+			Episode:           1,
+			Kind:              models.CaseKindFallback,
+			Target:            models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: group[0].Fingerprint},
+			TargetJSON:        "{}",
+			State:             models.CaseStateOpen,
+			Severity:          models.SeverityHigh,
+			Version:           0,
+			MemberHash:        append([]byte(nil), member[:]...),
+			CreatedMs:         nowMs,
+			UpdatedMs:         nowMs,
+			LastSeenMs:        nowMs,
+			DeliveryStateJSON: "{}",
+		})
+	}
+	if err := env.store.ApplyHostCaseReconciliation(ctx, store.CaseReconcileHostUpdate{
+		WorkspaceID:            models.DefaultWorkspaceID,
+		HostID:                 hostID,
+		ExpectedCaseGeneration: state.CaseGeneration,
+		ExpectedHostRevision:   host.Revision,
+		ExpectedSnapshotID:     state.VerificationSnapshotID,
+		NowMs:                  nowMs,
+		UpsertCases:            upsertCases,
+		CaseFindings:           caseFindings,
+	}); err != nil {
+		t.Fatalf("seed cases: %v", err)
+	}
+
+	counting.reset()
+	var listed caseListResponse
+	resp := env.request(http.MethodGet, "/api/v1/cases?limit=25", nil, "", &listed)
+	requireStatus(t, resp, http.StatusOK)
+	if len(listed.Cases) != caseCount {
+		t.Fatalf("listed cases = %d, want %d", len(listed.Cases), caseCount)
+	}
+	if got := counting.getFinding.Load(); got != 0 {
+		t.Fatalf("case list GetFinding calls = %d, want 0", got)
+	}
+	if got := counting.listCaseFindings.Load(); got != 0 {
+		t.Fatalf("case list ListCaseFindings calls = %d, want 0", got)
+	}
+	if got := counting.listCaseChanges.Load(); got != 0 {
+		t.Fatalf("case list ListCaseChanges calls = %d, want 0", got)
+	}
+	if got := counting.listCaseFindingsByCaseIDs.Load(); got != 1 {
+		t.Fatalf("case list ListCaseFindingsByCaseIDs calls = %d, want 1", got)
+	}
+	if got := counting.getFindingsByIDs.Load(); got != 1 {
+		t.Fatalf("case list GetFindingsByIDs calls = %d, want 1", got)
+	}
+}
+
+func TestCaseListBoundedBatchesPastFilteredTail(t *testing.T) {
+	var counting *caseQueryCountingStore
+	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
+		counting = &caseQueryCountingStore{SQLiteStore: st}
+		return counting
+	})
+	ctx := context.Background()
+	hostID, _ := env.enrollNamedHost("case-filter-tail-host")
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+
+	const (
+		totalCases  = 46
+		visibleHead = 5
+		visibleTail = 1
+	)
+	rawFindings := make([]models.Finding, 0, totalCases)
+	severities := make([]models.Severity, totalCases)
+	for i := 0; i < totalCases; i++ {
+		severity := models.SeverityMedium
+		if i < visibleHead || i >= totalCases-visibleTail {
+			severity = models.SeverityHigh
+		}
+		severities[i] = severity
+		rawFindings = append(rawFindings, models.Finding{
+			Fingerprint: fmt.Sprintf("fp_case_tail_%02d", i),
+			RuleID:      "cve.tail",
+			Category:    models.CategoryCVE,
+			Severity:    severity,
+			Status:      models.FindingStatusOpen,
+			Title:       fmt.Sprintf("tail finding %02d", i),
+			Description: "tail listing finding",
+		})
+	}
+	findings, err := env.store.UpsertFindings(ctx, models.DefaultWorkspaceID, hostID, rawFindings, now)
+	if err != nil || len(findings) != len(rawFindings) {
+		t.Fatalf("seed findings: len=%d err=%v", len(findings), err)
+	}
+	host, err := env.store.GetHost(ctx, models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("load host: %v", err)
+	}
+	state, err := env.store.GetHostCaseState(ctx, models.DefaultWorkspaceID, hostID)
+	if err != nil {
+		t.Fatalf("load host case state: %v", err)
+	}
+	upsertCases := make([]models.Case, 0, totalCases)
+	caseFindings := make(map[string][]models.CaseFinding, totalCases)
+	for i := 0; i < totalCases; i++ {
+		caseID := fmt.Sprintf("cas_tail_%02d", i)
+		key := sha256.Sum256([]byte("case-key:" + caseID))
+		member := sha256.Sum256([]byte("member:" + caseID))
+		targetHash := sha256.Sum256([]byte("target:" + caseID))
+		f := findings[i]
+		caseFindings[caseID] = []models.CaseFinding{{
+			WorkspaceID:  models.DefaultWorkspaceID,
+			CaseID:       caseID,
+			FindingID:    f.ID,
+			Fingerprint:  f.Fingerprint,
+			RuleID:       f.RuleID,
+			Category:     f.Category,
+			TargetHash:   append([]byte(nil), targetHash[:]...),
+			FirstSeenMs:  nowMs,
+			LastSeenMs:   nowMs,
+			Active:       true,
+			EvidenceHash: append([]byte(nil), member[:]...),
+		}}
+		upsertCases = append(upsertCases, models.Case{
+			WorkspaceID:       models.DefaultWorkspaceID,
+			ID:                caseID,
+			HostID:            hostID,
+			Hostname:          host.Hostname,
+			CaseKey:           append([]byte(nil), key[:]...),
+			Episode:           1,
+			Kind:              models.CaseKindFallback,
+			Target:            models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: f.Fingerprint},
+			TargetJSON:        "{}",
+			State:             models.CaseStateOpen,
+			Severity:          severities[i],
+			Version:           0,
+			MemberHash:        append([]byte(nil), member[:]...),
+			CreatedMs:         nowMs,
+			UpdatedMs:         nowMs,
+			LastSeenMs:        nowMs,
+			DeliveryStateJSON: "{}",
+		})
+	}
+	if err := env.store.ApplyHostCaseReconciliation(ctx, store.CaseReconcileHostUpdate{
+		WorkspaceID:            models.DefaultWorkspaceID,
+		HostID:                 hostID,
+		ExpectedCaseGeneration: state.CaseGeneration,
+		ExpectedHostRevision:   host.Revision,
+		ExpectedSnapshotID:     state.VerificationSnapshotID,
+		NowMs:                  nowMs,
+		UpsertCases:            upsertCases,
+		CaseFindings:           caseFindings,
+	}); err != nil {
+		t.Fatalf("seed cases: %v", err)
+	}
+
+	counting.reset()
+	var listed caseListResponse
+	resp := env.request(http.MethodGet, "/api/v1/cases?limit=5&severity=high", nil, "", &listed)
+	requireStatus(t, resp, http.StatusOK)
+	if len(listed.Cases) != visibleHead {
+		t.Fatalf("listed cases = %d, want %d: %+v", len(listed.Cases), visibleHead, listed.Cases)
+	}
+	for i, c := range listed.Cases {
+		wantID := fmt.Sprintf("cas_tail_%02d", i)
+		if c.ID != wantID || c.Severity != models.SeverityHigh {
+			t.Fatalf("listed case %d = %s severity=%s, want %s high", i, c.ID, c.Severity, wantID)
+		}
+	}
+	if listed.NextCursor != "cas_tail_04" {
+		t.Fatalf("next_cursor = %q, want cas_tail_04", listed.NextCursor)
+	}
+	if got := counting.listCases.Load(); got > 3 {
+		t.Fatalf("ListCases calls = %d, want <= 3", got)
+	}
+	if got := counting.listCaseFindingsByCaseIDs.Load(); got > 3 {
+		t.Fatalf("ListCaseFindingsByCaseIDs calls = %d, want <= 3", got)
+	}
+}
+
+func TestCaseDeployLoadsActiveFindingsInBatch(t *testing.T) {
+	var counting *caseQueryCountingStore
+	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
+		counting = &caseQueryCountingStore{SQLiteStore: st}
+		return counting
+	})
+	_, agentToken := env.enrollNamedHost("case-batch-deploy-host")
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	env.srv.WaitBackground()
+	for env.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
+	}
+	c := env.findPackageCase("", "openssl")
+
+	counting.reset()
+	resp, _ = env.doJSON(http.MethodPost, "/api/v1/cases/"+c.ID+"/changes", caseDeployChangeBody(c.Version), "", map[string]string{"Idempotency-Key": "batch-deploy"})
+	requireStatus(t, resp, http.StatusOK)
+	if got := counting.getFinding.Load(); got != 0 {
+		t.Fatalf("deploy change GetFinding calls = %d, want 0", got)
+	}
+	if got := counting.getFindingsByIDs.Load(); got != 1 {
+		t.Fatalf("deploy change GetFindingsByIDs calls = %d, want 1", got)
+	}
+	if got := counting.listCaseFindings.Load(); got != 1 {
+		t.Fatalf("deploy change ListCaseFindings calls = %d, want 1", got)
+	}
+}

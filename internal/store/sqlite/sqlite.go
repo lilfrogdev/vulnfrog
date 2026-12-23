@@ -1629,7 +1629,7 @@ func (s *SQLiteStore) GetFleetFindingOverview(ctx context.Context, workspaceID s
 	return out, err
 }
 
-func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where string, args []any, limit int) ([]models.Finding, error) {
+func (s *SQLiteStore) queryFindingRows(ctx context.Context, where string, args []any, limit int) ([]models.Finding, error) {
 	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname,'') FROM findings f LEFT JOIN hosts h ON h.workspace_id=f.workspace_id AND h.id=f.host_id` + where
 	if limit > 0 {
 		query += ` LIMIT ?`
@@ -1652,13 +1652,102 @@ func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where stri
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return findings, nil
+}
 
+func (s *SQLiteStore) queryFindingRowsByIDs(ctx context.Context, workspaceID string, chunk []string) ([]models.Finding, error) {
+	rows, err := s.reader().QueryContext(ctx, findingsByIDsQuery, encodeJSON(chunk), workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	findings := []models.Finding{}
+	for rows.Next() {
+		f, err := scanFinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		findings = append(findings, f)
+	}
+	return findings, rows.Err()
+}
+
+func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where string, args []any, limit int) ([]models.Finding, error) {
+	findings, err := s.queryFindingRows(ctx, where, args, limit)
+	if err != nil {
+		return nil, err
+	}
 	sups, err := loadActiveSuppressions(ctx, s.reader(), workspaceID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
 	attachSuppressions(findings, sups)
 	return findings, nil
+}
+
+const batchLoadChunkSize = 500
+
+func normalizeBatchIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func chunkStrings(items []string, size int) [][]string {
+	if len(items) == 0 {
+		return nil
+	}
+	if size <= 0 {
+		size = batchLoadChunkSize
+	}
+	out := make([][]string, 0, (len(items)+size-1)/size)
+	for start := 0; start < len(items); start += size {
+		end := start + size
+		if end > len(items) {
+			end = len(items)
+		}
+		out = append(out, items[start:end])
+	}
+	return out
+}
+
+func (s *SQLiteStore) GetFindingsByIDs(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Finding, error) {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	out := map[string]models.Finding{}
+	ids := normalizeBatchIDs(findingIDs)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var findings []models.Finding
+	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+		rows, err := s.queryFindingRowsByIDs(ctx, workspaceID, chunk)
+		if err != nil {
+			return nil, err
+		}
+		findings = append(findings, rows...)
+	}
+	sups, err := loadActiveSuppressions(ctx, s.reader(), workspaceID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	attachSuppressions(findings, sups)
+	for _, f := range findings {
+		out[f.ID] = f
+	}
+	return out, nil
 }
 
 func (s *SQLiteStore) GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error) {
@@ -2314,6 +2403,8 @@ const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, ker
 const snapshotColumns = `id, workspace_id, host_id, collected_at, created_at, facts_json`
 
 const findingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category, f.severity, f.status, f.title, f.description, f.evidence_json, f.remediation, f.remediation_cmd, f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
+
+const findingsByIDsQuery = `SELECT ` + findingColumns + `, COALESCE(h.hostname, '') FROM json_each(?) req CROSS JOIN findings f ON f.workspace_id = ? AND f.id = req.value LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id`
 
 const suppressionColumns = `id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at`
 

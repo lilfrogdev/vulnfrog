@@ -1234,7 +1234,7 @@ func (s *Server) getAttackPaths(ctx context.Context, p *auth.Principal, raw json
 		filter.HostID = host.ID
 		hosts = []models.Host{host}
 	}
-	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, hosts, filter.HostID, filter.Tags)
+	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, hosts, filter.HostID, filter.Tags, proj.CanReadRuntime)
 	if err != nil {
 		return nil, err
 	}
@@ -1278,15 +1278,19 @@ func (s *Server) explainHostRisk(ctx context.Context, p *auth.Principal, raw jso
 	if !ok {
 		return nil, fmt.Errorf("host not found: %s", args.HostID)
 	}
-	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, []models.Host{host}, host.ID, nil)
+	return s.projectedHostRisk(ctx, p, host)
+}
+
+func (s *Server) projectedHostRisk(ctx context.Context, p *auth.Principal, host models.Host) (models.HostRiskExplanation, error) {
+	proj := auth.HostDetailProjectionFor(p)
+	inputs, err := s.loadGraphHostInputsForHosts(ctx, p.WorkspaceID, []models.Host{host}, host.ID, nil, proj.CanReadRuntime)
 	if err != nil {
-		return nil, err
+		return models.HostRiskExplanation{}, err
 	}
 	input := analyzer.GraphHostInput{Host: host}
 	if len(inputs) > 0 {
 		input = inputs[0]
 	}
-	proj := auth.HostDetailProjectionFor(p)
 	input.Findings = auth.FilterFindings(input.Findings, proj)
 	input.Snapshot = auth.ProjectSnapshotForAnalysis(input.Snapshot, proj)
 	if !proj.CanReadRuntime {
@@ -1330,7 +1334,7 @@ func (s *Server) graphOptions() analyzer.GraphOptions {
 	}
 }
 
-func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID string, allHosts []models.Host, hostID string, tags map[string]string) ([]analyzer.GraphHostInput, error) {
+func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID string, allHosts []models.Host, hostID string, tags map[string]string, includeRuntime bool) ([]analyzer.GraphHostInput, error) {
 	now := time.Now().UTC()
 	hosts := make([]models.Host, 0, len(allHosts))
 	for _, host := range allHosts {
@@ -1359,7 +1363,7 @@ func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID st
 		findingsByHost[finding.HostID] = append(findingsByHost[finding.HostID], finding)
 	}
 	runtimeByHost := make(map[string][]models.RuntimeEvent)
-	if s.logStore != nil {
+	if includeRuntime && s.logStore != nil {
 		result, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{
 			HostID: hostID,
 			Source: "ebpf",
@@ -3239,34 +3243,9 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 	if err := validateTagFilter(args.Tags); err != nil {
 		return nil, err
 	}
-	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, true)
+	hosts, snapshots, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, true, args.Tags)
 	if err != nil {
 		return nil, err
-	}
-	if len(args.Tags) > 0 {
-		matched := make([]models.Host, 0, len(hosts))
-		allowed := make(map[string]bool, len(hosts))
-		for _, host := range hosts {
-			if models.MatchHostTags(host.Tags, args.Tags) {
-				matched = append(matched, host)
-				allowed[host.ID] = true
-			}
-		}
-		filteredSnapshots := make(map[string]*models.Snapshot, len(matched))
-		for hostID, snap := range snapshots {
-			if allowed[hostID] {
-				filteredSnapshots[hostID] = snap
-			}
-		}
-		filteredFindings := make([]models.Finding, 0, len(findings))
-		for _, finding := range findings {
-			if allowed[finding.HostID] {
-				filteredFindings = append(filteredFindings, finding)
-			}
-		}
-		hosts = matched
-		snapshots = filteredSnapshots
-		findings = filteredFindings
 	}
 	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV)
 	if !useSummary {
@@ -3316,7 +3295,7 @@ func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.Raw
 		return nil, err
 	}
 
-	hosts, _, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, false)
+	hosts, _, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -3349,23 +3328,45 @@ func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.Raw
 	}, nil
 }
 
-func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, includeSnapshots bool) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
+func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, includeSnapshots bool, tags map[string]string) ([]models.Host, map[string]*models.Snapshot, []models.Finding, models.Policy, error) {
 	hosts, err := s.store.ListHosts(ctx, workspaceID)
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
+	if len(tags) > 0 {
+		matched := make([]models.Host, 0, len(hosts))
+		for _, host := range hosts {
+			if models.MatchHostTags(host.Tags, tags) {
+				matched = append(matched, host)
+			}
+		}
+		hosts = matched
+	}
 
 	var snapshots map[string]*models.Snapshot
-	if includeSnapshots {
-		snapshots, err = s.latestSnapshots(ctx, workspaceID, hosts, "")
+	var findings []models.Finding
+	if len(tags) > 0 && len(hosts) == 0 {
+		snapshots = map[string]*models.Snapshot{}
+		findings = nil
+	} else {
+		if includeSnapshots {
+			snapshots, err = s.latestSnapshots(ctx, workspaceID, hosts, "")
+			if err != nil {
+				return nil, nil, nil, models.Policy{}, err
+			}
+		}
+		filter := store.FindingFilter{}
+		if len(tags) > 0 {
+			hostIDs := make([]string, len(hosts))
+			for i, host := range hosts {
+				hostIDs[i] = host.ID
+			}
+			filter.HostIDs = hostIDs
+		}
+		findings, err = s.store.ListFindings(ctx, workspaceID, filter)
 		if err != nil {
 			return nil, nil, nil, models.Policy{}, err
 		}
-	}
-
-	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{})
-	if err != nil {
-		return nil, nil, nil, models.Policy{}, err
 	}
 
 	policy, err := s.store.GetPolicy(ctx, workspaceID)

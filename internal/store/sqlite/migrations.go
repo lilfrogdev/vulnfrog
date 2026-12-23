@@ -866,6 +866,15 @@ var migrations = []migration{
 		   OR (NEW.previous_agent_token_hash IS NOT NULL AND EXISTS (SELECT 1 FROM hosts WHERE rowid <> OLD.rowid AND agent_token_hash <> '' AND agent_token_hash = NEW.previous_agent_token_hash))
 		 BEGIN SELECT RAISE(ABORT, 'agent token hash conflict across slots'); END`,
 	}, postMigrate: backfillMigration20Tx},
+	{version: 21, statements: []string{
+		`CREATE INDEX IF NOT EXISTS idx_cases_ws_updated_id ON cases(workspace_id, updated_ms DESC, id ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_ws_host_updated_id ON cases(workspace_id, host_id, updated_ms DESC, id ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_ws_host_key_episode ON cases(workspace_id, host_id, case_key, episode)`,
+		`CREATE INDEX IF NOT EXISTS idx_cases_accepted_risk_ws_host_expiry ON cases(workspace_id, host_id, accepted_until_ms) WHERE state = 'accepted_risk' AND closed_ms IS NULL AND detached_ms IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_case_changes_ws_epoch_case ON case_changes(workspace_id, deployment_epoch, case_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_snapshot_evidence_meta_ws_host_epoch ON snapshot_evidence_meta(workspace_id, host_id, evidence_epoch)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_dedupe ON delivery_outbox(workspace_id, dedupe_key)`,
+	}},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {

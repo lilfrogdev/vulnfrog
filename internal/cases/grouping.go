@@ -100,15 +100,15 @@ func canonicalTargetJSON(target models.CaseTarget) (models.CaseTarget, string, e
 	return canonical, string(raw), nil
 }
 
-func ComputeCaseKey(workspaceID, hostID string, target models.CaseTarget) ([]byte, string, error) {
+func computeCaseKeyWithTarget(workspaceID, hostID string, target models.CaseTarget) (models.CaseTarget, string, []byte, string, error) {
 	workspaceID = strings.TrimSpace(workspaceID)
 	hostID = strings.TrimSpace(hostID)
 	if workspaceID == "" || hostID == "" {
-		return nil, "", errors.New("workspace and host IDs are required")
+		return models.CaseTarget{}, "", nil, "", errors.New("workspace and host IDs are required")
 	}
 	canonical, targetJSON, err := canonicalTargetJSON(target)
 	if err != nil {
-		return nil, "", err
+		return models.CaseTarget{}, "", nil, "", err
 	}
 	buf := make([]byte, 0, len(CaseKeyDomain)+64+len(targetJSON))
 	buf = append(buf, CaseKeyDomain...)
@@ -118,7 +118,12 @@ func ComputeCaseKey(workspaceID, hostID string, target models.CaseTarget) ([]byt
 	buf = appendLenPrefixed(buf, targetJSON)
 	sum := sha256.Sum256(buf)
 	key := append([]byte(nil), sum[:]...)
-	return key, hex.EncodeToString(key), nil
+	return canonical, targetJSON, key, hex.EncodeToString(key), nil
+}
+
+func ComputeCaseKey(workspaceID, hostID string, target models.CaseTarget) ([]byte, string, error) {
+	_, _, key, keyHex, err := computeCaseKeyWithTarget(workspaceID, hostID, target)
+	return key, keyHex, err
 }
 
 func evidenceString(evidence map[string]any, keys ...string) string {
@@ -335,85 +340,6 @@ func uniqueNonEmpty(values []string) (string, bool) {
 	return unique, unique != ""
 }
 
-func resolveHostPackageMetadata(snap *models.Snapshot, pkgName string) (ecosystem, manager, arch string) {
-	if snap == nil {
-		return "", "", ""
-	}
-	name := canonicalText(pkgName)
-	if name == "" {
-		return "", "", ""
-	}
-	var ecosystems, managers, archs []string
-	for _, pkg := range snap.Facts.Packages {
-		if canonicalText(pkg.Name) != name {
-			continue
-		}
-		ecosystems = append(ecosystems, pkg.Ecosystem)
-		managers = append(managers, pkg.Manager)
-		archs = append(archs, pkg.Arch)
-	}
-	if value, ok := uniqueNonEmpty(ecosystems); ok {
-		ecosystem = value
-	}
-	if value, ok := uniqueNonEmpty(managers); ok {
-		manager = value
-	}
-	if value, ok := uniqueNonEmpty(archs); ok {
-		arch = value
-	}
-	return ecosystem, manager, arch
-}
-
-func containerPackageMatcher(snap *models.Snapshot, image, id, name string) func(models.ContainerPackageInfo) bool {
-	ids, names := map[string]bool{}, map[string]bool{}
-	ids[id], names[name] = true, true
-	if image != "" {
-		for _, c := range snap.Facts.Docker.Containers {
-			if canonicalImageID(c.ImageID) == image {
-				ids[canonicalText(c.ID)], names[canonicalText(c.Name)] = true, true
-			}
-		}
-	}
-	delete(ids, "")
-	delete(names, "")
-	return func(pkg models.ContainerPackageInfo) bool {
-		return ids[canonicalText(pkg.ContainerID)] || names[canonicalText(pkg.ContainerName)] || (image != "" && canonicalImageID(pkg.Image) == image)
-	}
-}
-
-func resolveContainerPackageMetadata(snap *models.Snapshot, pkgName, imageID, containerID, containerName string) (ecosystem, manager, arch string) {
-	if snap == nil {
-		return "", "", ""
-	}
-	name := canonicalText(pkgName)
-	targetCID := canonicalText(containerID)
-	targetName := canonicalText(containerName)
-	targetImage := canonicalImageID(imageID)
-	if name == "" || (targetCID == "" && targetName == "" && targetImage == "") {
-		return "", "", ""
-	}
-	matches := containerPackageMatcher(snap, targetImage, targetCID, targetName)
-	var ecosystems, managers, archs []string
-	for _, pkg := range snap.Facts.ContainerPackages {
-		if canonicalText(pkg.Name) != name || !matches(pkg) {
-			continue
-		}
-		ecosystems = append(ecosystems, pkg.Ecosystem)
-		managers = append(managers, pkg.Manager)
-		archs = append(archs, pkg.Arch)
-	}
-	if value, ok := uniqueNonEmpty(ecosystems); ok {
-		ecosystem = value
-	}
-	if value, ok := uniqueNonEmpty(managers); ok {
-		manager = value
-	}
-	if value, ok := uniqueNonEmpty(archs); ok {
-		arch = value
-	}
-	return ecosystem, manager, arch
-}
-
 func isLowerHexString(value string) bool {
 	if value == "" {
 		return false
@@ -447,100 +373,6 @@ func isContainerImageDigest(raw string) bool {
 	return len(value) == 64 && isLowerHexString(value)
 }
 
-func resolveContainerImage(snap *models.Snapshot, evidence map[string]any) (imageID, ecosystem, arch string) {
-	imageID = canonicalImageID(evidenceString(evidence, "image_id", "container_image"))
-	nestedIDs := make(map[string]struct{})
-	for _, entry := range advisoryEvidenceEntries(evidence) {
-		if id := canonicalImageID(evidenceString(entry, "image_id", "container_image")); id != "" {
-			nestedIDs[id] = struct{}{}
-		}
-	}
-	if len(nestedIDs) > 1 {
-		return "", "", ""
-	}
-	for id := range nestedIDs {
-		if imageID != "" && imageID != id {
-			return "", "", ""
-		}
-		imageID = id
-	}
-	containerID := canonicalText(evidenceString(evidence, "container_id"))
-	containerName := canonicalText(evidenceString(evidence, "container_name", "container"))
-	imageRef := canonicalImageID(evidenceString(evidence, "image"))
-	if snap != nil && (containerID != "" || containerName != "" || (imageID == "" && imageRef != "")) {
-		matched := make([]models.DockerContainer, 0, 1)
-		for _, container := range snap.Facts.Docker.Containers {
-			if containerID != "" && canonicalText(container.ID) != containerID {
-				continue
-			}
-			if containerName != "" && canonicalText(container.Name) != containerName {
-				continue
-			}
-			if containerID == "" && containerName == "" && imageID == "" {
-				if canonicalText(container.Image) != imageRef && canonicalImageID(container.ImageID) != imageRef {
-					continue
-				}
-			}
-			matched = append(matched, container)
-		}
-		if containerID != "" || containerName != "" {
-			if len(matched) == 0 {
-				return "", "", ""
-			}
-			resolved := canonicalImageID(matched[0].ImageID)
-			if resolved == "" {
-				return "", "", ""
-			}
-			for _, container := range matched[1:] {
-				if canonicalImageID(container.ImageID) != resolved {
-					return "", "", ""
-				}
-			}
-			if imageID != "" && imageID != resolved {
-				return "", "", ""
-			}
-			imageID = resolved
-		} else if imageID == "" {
-			ids := make(map[string]struct{}, len(matched))
-			for _, container := range matched {
-				if id := canonicalImageID(container.ImageID); id != "" {
-					ids[id] = struct{}{}
-				}
-			}
-			if len(ids) != 1 {
-				return "", "", ""
-			}
-			for id := range ids {
-				imageID = id
-			}
-		}
-	}
-	if imageID == "" && isContainerImageDigest(imageRef) {
-		imageID = imageRef
-	}
-	if !isContainerImageDigest(imageID) {
-		return "", "", ""
-	}
-	if snap != nil {
-		matches := containerPackageMatcher(snap, imageID, containerID, containerName)
-		var ecosystems, archs []string
-		for _, pkg := range snap.Facts.ContainerPackages {
-			if !matches(pkg) {
-				continue
-			}
-			ecosystems = append(ecosystems, pkg.Ecosystem)
-			archs = append(archs, pkg.Arch)
-		}
-		if value, ok := uniqueNonEmpty(ecosystems); ok {
-			ecosystem = value
-		}
-		if value, ok := uniqueNonEmpty(archs); ok {
-			arch = value
-		}
-	}
-	return imageID, ecosystem, arch
-}
-
 func signalsContainerFinding(f models.Finding) bool {
 	if strings.Contains(canonicalText(f.RuleID), "container") {
 		return true
@@ -571,29 +403,11 @@ func signalsContainerFinding(f models.Finding) bool {
 	return false
 }
 
-func isContainerPackageFinding(f models.Finding) bool {
-	if f.Category != models.CategoryCVE && f.RuleID != analyzer.RuleCVEPackage {
-		return false
-	}
-	if evidenceString(f.Evidence, "image_id", "container_image") != "" {
-		return true
-	}
-	if evidenceBool(f.Evidence, "container_package") {
-		return true
-	}
-	for _, entry := range advisoryEvidenceEntries(f.Evidence) {
-		if evidenceString(entry, "image_id", "container_image") != "" {
-			return true
-		}
-	}
-	if evidenceBool(f.Evidence, "container") && evidenceString(f.Evidence, "container_id", "container_name") != "" {
-		return true
-	}
-	rule := canonicalText(f.RuleID)
-	return strings.Contains(rule, "container") && (strings.Contains(rule, "cve") || strings.Contains(rule, "package"))
+func ClassifyFindingTarget(f models.Finding, snap *models.Snapshot) models.CaseTarget {
+	return classifyFindingTargetWithIndex(f, newSnapshotIndex(snap))
 }
 
-func ClassifyFindingTarget(f models.Finding, snap *models.Snapshot) models.CaseTarget {
+func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models.CaseTarget {
 	evidence := f.Evidence
 	if evidence == nil {
 		evidence = map[string]any{}
@@ -602,14 +416,14 @@ func ClassifyFindingTarget(f models.Finding, snap *models.Snapshot) models.CaseT
 		return models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: strings.TrimSpace(f.Fingerprint)}
 	}
 
-	if isContainerPackageFinding(f) || signalsContainerFinding(f) {
+	if signalsContainerFinding(f) {
 		pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
 		if pkgName != "" {
-			imageID, ecoLookup, archLookup := resolveContainerImage(snap, evidence)
+			imageID, ecoLookup, archLookup := idx.resolveContainerImage(evidence)
 			if imageID != "" {
 				containerID := canonicalText(evidenceString(evidence, "container_id"))
 				containerName := canonicalText(evidenceString(evidence, "container_name", "container"))
-				lookupEco, lookupManager, lookupArch := resolveContainerPackageMetadata(snap, pkgName, imageID, containerID, containerName)
+				lookupEco, lookupManager, lookupArch := idx.resolveContainerPackageMetadata(pkgName, imageID, containerID, containerName)
 				ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
 				if ecosystem == "" {
 					ecosystem = ecoLookup
@@ -645,7 +459,7 @@ func ClassifyFindingTarget(f models.Finding, snap *models.Snapshot) models.CaseT
 		evidenceString(evidence, "package") != "" {
 		pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
 		if pkgName != "" {
-			lookupEco, lookupManager, lookupArch := resolveHostPackageMetadata(snap, pkgName)
+			lookupEco, lookupManager, lookupArch := idx.resolveHostPackageMetadata(pkgName)
 			ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
 			if ecosystem == "" {
 				ecosystem = lookupEco
@@ -684,9 +498,9 @@ func ClassifyFindingTarget(f models.Finding, snap *models.Snapshot) models.CaseT
 		if endpoint == "" {
 			endpoint = canonicalEndpoint(f.Service)
 		}
-		if snap != nil && (source == "" || endpoint == "") {
+		if idx != nil && (source == "" || endpoint == "") {
 			var sources []string
-			for _, cert := range snap.Facts.TLSCerts {
+			for _, cert := range idx.tlsCerts {
 				if endpoint != "" && canonicalEndpoint(cert.Target) != endpoint {
 					continue
 				}
@@ -798,6 +612,10 @@ func memberHashForTarget(members []models.Finding, target models.CaseTarget) []b
 }
 
 func GroupHostFindings(workspaceID, hostID string, findings []models.Finding, snap *models.Snapshot, paths []models.AttackPath) ([]GroupedCase, error) {
+	return groupHostFindingsWithIndex(workspaceID, hostID, findings, paths, newSnapshotIndex(snap))
+}
+
+func groupHostFindingsWithIndex(workspaceID, hostID string, findings []models.Finding, paths []models.AttackPath, idx *snapshotIndex) ([]GroupedCase, error) {
 	type bucket struct {
 		target     models.CaseTarget
 		targetJSON string
@@ -810,14 +628,10 @@ func GroupHostFindings(workspaceID, hostID string, findings []models.Finding, sn
 		if !activeFinding(finding) {
 			continue
 		}
-		target := ClassifyFindingTarget(finding, snap)
-		key, keyHex, err := ComputeCaseKey(workspaceID, hostID, target)
+		target := classifyFindingTargetWithIndex(finding, idx)
+		canonical, targetJSON, key, keyHex, err := computeCaseKeyWithTarget(workspaceID, hostID, target)
 		if err != nil {
 			return nil, fmt.Errorf("case key for finding %q: %w", finding.ID, err)
-		}
-		canonical, targetJSON, err := canonicalTargetJSON(target)
-		if err != nil {
-			return nil, err
 		}
 		existing, ok := buckets[keyHex]
 		if !ok {

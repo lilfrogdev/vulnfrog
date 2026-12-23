@@ -2430,6 +2430,418 @@ func markHostPending(t *testing.T, env *reconcilerTestEnv, hostID string) {
 	}
 }
 
+func TestReconcileResultAccumulatorOrdering(t *testing.T) {
+	acc := newReconcileResultAccumulator()
+	acc.add(&ReconcileHostResult{
+		OpenedCases:   []models.Case{{ID: "open-1", Severity: models.SeverityLow}, {ID: "open-2", Severity: models.SeverityLow}},
+		UpdatedCases:  []models.Case{{ID: "upd-1", Severity: models.SeverityLow}},
+		VerifiedCases: []models.Case{{ID: "verified-1", Severity: models.SeverityLow}},
+		BlockedCases:  []models.Case{{ID: "blocked-1", BlockedReason: "old"}},
+		Proofs:        []models.CaseProof{{ID: "proof-1", VerifierVersion: "first"}},
+	})
+	acc.add(&ReconcileHostResult{
+		OpenedCases:   []models.Case{{ID: "open-2", Severity: models.SeverityHigh}, {ID: "open-3", Severity: models.SeverityHigh}},
+		UpdatedCases:  []models.Case{{ID: "upd-2", Severity: models.SeverityLow}, {ID: "upd-1", Severity: models.SeverityHigh}},
+		VerifiedCases: []models.Case{{ID: "verified-1", Severity: models.SeverityHigh}, {ID: "verified-2", Severity: models.SeverityLow}},
+		BlockedCases:  []models.Case{{ID: "blocked-2", BlockedReason: "second"}, {ID: "blocked-1", BlockedReason: "new"}},
+		Proofs:        []models.CaseProof{{ID: "proof-1", VerifierVersion: "second"}, {ID: "proof-2", VerifierVersion: "second"}},
+	})
+	acc.add(nil)
+	got := acc.result
+	if got == nil {
+		t.Fatal("accumulator result is nil")
+	}
+	openedIDs := make([]string, 0, len(got.OpenedCases))
+	for _, c := range got.OpenedCases {
+		openedIDs = append(openedIDs, c.ID)
+	}
+	if strings.Join(openedIDs, ",") != "open-1,open-2,open-3" {
+		t.Fatalf("opened order = %v", openedIDs)
+	}
+	if got.OpenedCases[1].Severity != models.SeverityLow {
+		t.Fatalf("opened case should be first-wins: %+v", got.OpenedCases[1])
+	}
+	updatedIDs := make([]string, 0, len(got.UpdatedCases))
+	for _, c := range got.UpdatedCases {
+		updatedIDs = append(updatedIDs, c.ID)
+	}
+	if strings.Join(updatedIDs, ",") != "upd-1,upd-2" {
+		t.Fatalf("updated order = %v", updatedIDs)
+	}
+	if got.UpdatedCases[0].Severity != models.SeverityHigh {
+		t.Fatalf("updated case should be latest-wins: %+v", got.UpdatedCases[0])
+	}
+	verifiedIDs := make([]string, 0, len(got.VerifiedCases))
+	for _, c := range got.VerifiedCases {
+		verifiedIDs = append(verifiedIDs, c.ID)
+	}
+	if strings.Join(verifiedIDs, ",") != "verified-1,verified-2" {
+		t.Fatalf("verified order = %v", verifiedIDs)
+	}
+	if got.VerifiedCases[0].Severity != models.SeverityLow {
+		t.Fatalf("verified case should be first-wins: %+v", got.VerifiedCases[0])
+	}
+	blockedIDs := make([]string, 0, len(got.BlockedCases))
+	for _, c := range got.BlockedCases {
+		blockedIDs = append(blockedIDs, c.ID)
+	}
+	if strings.Join(blockedIDs, ",") != "blocked-1,blocked-2" {
+		t.Fatalf("blocked order = %v", blockedIDs)
+	}
+	if got.BlockedCases[0].BlockedReason != "new" || got.BlockedCases[1].BlockedReason != "second" {
+		t.Fatalf("blocked cases should be latest-wins: %+v", got.BlockedCases)
+	}
+	proofIDs := make([]string, 0, len(got.Proofs))
+	for _, p := range got.Proofs {
+		proofIDs = append(proofIDs, p.ID)
+	}
+	if strings.Join(proofIDs, ",") != "proof-1,proof-2" {
+		t.Fatalf("proof order = %v", proofIDs)
+	}
+	if got.Proofs[0].VerifierVersion != "first" {
+		t.Fatalf("proof should be first-wins: %+v", got.Proofs[0])
+	}
+}
+
+type listHostCasesSpyStore struct {
+	store.Store
+	includeClosedCalls []bool
+	maxEpisodeCalls    int
+}
+
+func (s *listHostCasesSpyStore) ListHostCases(ctx context.Context, workspaceID, hostID string, includeClosed bool) ([]models.Case, error) {
+	s.includeClosedCalls = append(s.includeClosedCalls, includeClosed)
+	return s.Store.ListHostCases(ctx, workspaceID, hostID, includeClosed)
+}
+
+func (s *listHostCasesSpyStore) ListHostCaseMaxEpisodes(ctx context.Context, workspaceID, hostID string) (map[string]int, error) {
+	s.maxEpisodeCalls++
+	return s.Store.ListHostCaseMaxEpisodes(ctx, workspaceID, hostID)
+}
+
+func TestReconcilerUsesActiveCasesAndMaxEpisodes(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	spy := &listHostCasesSpyStore{Store: env.store}
+	rec := env.newReconciler(func(o *ReconcilerOptions) {
+		o.Store = spy
+	})
+	env.now = env.baseTime
+	env.ingestSnapshot("snap_vuln", opensslPackages("1.0.0"), []models.Finding{opensslFinding("fp-openssl-vuln", "CVE-2026-0001")})
+	env.now = env.baseTime.Add(time.Minute)
+	first, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(first.OpenedCases) != 1 || first.OpenedCases[0].Episode != 1 {
+		t.Fatalf("first reconcile = %+v, %v", first, err)
+	}
+	firstCase := first.OpenedCases[0]
+	if _, err := env.store.ResolveCaseManual(env.ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         env.ws,
+		CaseID:              firstCase.ID,
+		ExpectedCaseVersion: firstCase.Version,
+		Actor:               "alice",
+		Reason:              "manual close",
+		ResolutionKind:      models.CaseResolutionManual,
+		NowMs:               env.now.UnixMilli() + 1,
+	}); err != nil {
+		t.Fatalf("manual resolve: %v", err)
+	}
+
+	env.now = env.baseTime.Add(2 * time.Minute)
+	second, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(second.OpenedCases) != 1 {
+		t.Fatalf("second reconcile = %+v, %v", second, err)
+	}
+	reopened := second.OpenedCases[0]
+	if reopened.ID == firstCase.ID || reopened.Episode != 2 || reopened.State != models.CaseStateOpen {
+		t.Fatalf("reopened case = %+v, first ID=%s", reopened, firstCase.ID)
+	}
+	if len(spy.includeClosedCalls) < 2 {
+		t.Fatalf("ListHostCases calls = %d, want at least 2", len(spy.includeClosedCalls))
+	}
+	for i, includeClosed := range spy.includeClosedCalls {
+		if includeClosed {
+			t.Fatalf("ListHostCases call %d requested closed history", i)
+		}
+	}
+	if spy.maxEpisodeCalls < 2 {
+		t.Fatalf("ListHostCaseMaxEpisodes calls = %d, want at least 2", spy.maxEpisodeCalls)
+	}
+	all, err := env.store.ListHostCases(env.ctx, env.ws, env.hostID, true)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("host cases after reopen = %+v, %v", all, err)
+	}
+}
+
+type metaStubStore struct {
+	store.Store
+	meta  *models.SnapshotEvidenceMeta
+	calls int
+}
+
+func (s *metaStubStore) GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error) {
+	s.calls++
+	if s.meta == nil {
+		return nil, store.ErrNotFound
+	}
+	copied := *s.meta
+	return &copied, nil
+}
+
+func TestVerificationContextCachesObservationAndPortRef(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-20 * time.Minute)
+	collected := started.Add(5 * time.Minute)
+	packagesObs := CollectorObservation{
+		Present: true, Status: models.CollectorStatusComplete, Authoritative: true,
+		StartedAt: started, CollectedAt: collected, CoverageVersion: 1,
+	}
+	portsObs := CollectorObservation{
+		Present: true, Status: models.CollectorStatusComplete, Authoritative: true,
+		StartedAt: started, CollectedAt: collected, CoverageVersion: 1,
+		PortsCompleteFamilies: ptrBool(true),
+	}
+	durable := map[string]CollectorObservation{"packages": packagesObs, "ports": portsObs}
+	rawStored, err := json.Marshal(durable)
+	if err != nil {
+		t.Fatalf("marshal durable collectors: %v", err)
+	}
+	host := models.Host{ID: "host_1", WorkspaceID: "ws_1", Hostname: "host", Revision: 6, LatestSnapshotID: "snap_1"}
+	state := models.HostCaseState{
+		WorkspaceID: "ws_1", HostID: "host_1", LatestSnapshotID: "snap_1", Revision: 6,
+		CaseGeneration: 1, VerificationSnapshotID: "snap_1", VerificationCaseGen: 1, EvidenceEpoch: "epoch_1",
+	}
+	snap := models.Snapshot{
+		ID: "snap_1", WorkspaceID: "ws_1", HostID: "host_1",
+		CollectedAt: collected, CreatedAt: now.Add(-10 * time.Minute),
+		Facts: models.SnapshotFacts{
+			EvidenceEpoch: "epoch_1",
+			Packages:      opensslPackages("3.0.1"),
+			Ports: []models.ListeningSocket{{
+				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Public: true,
+			}},
+			Docker: models.DockerPosture{
+				Available: true,
+				Containers: []models.DockerContainer{{
+					ID: "cid1", Name: "web", Image: "nginx:latest", ImageID: containerImageID(), State: "running",
+					Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+				}},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": rawReportFromObservation(packagesObs),
+				"ports":    rawReportFromObservation(portsObs),
+			},
+		},
+	}
+	meta := &models.SnapshotEvidenceMeta{
+		WorkspaceID: "ws_1", HostID: "host_1", SnapshotID: "snap_1",
+		EvidenceEpoch: "epoch_1", CollectorsJSON: string(rawStored),
+		OSVOutcomeRecorded: true, CollectedAtPresent: true, CreatedMs: now.UnixMilli(),
+	}
+	stub := &metaStubStore{meta: meta}
+	rec := NewReconciler(ReconcilerOptions{Store: stub})
+	vc := newVerificationContext(&host, &state, &snap, nil, nil, true)
+
+	obs1 := vc.resolveObservation(context.Background(), rec, "ws_1", "host_1")
+	if obs1.Origin != models.OriginSnapshot || obs1.EvidenceEpoch != "epoch_1" || !obs1.OSVOutcomeRecorded {
+		t.Fatalf("first observation = %+v", obs1)
+	}
+	portsCollector, ok := obs1.Collectors["ports"]
+	if !ok || portsCollector.PortsCompleteFamilies == nil || !*portsCollector.PortsCompleteFamilies {
+		t.Fatalf("first observation ports collector = %+v", portsCollector)
+	}
+	firstObsPtr := vc.resolvedObs
+	if firstObsPtr == nil || vc.cachedDecoded.cols == nil {
+		t.Fatalf("observation decode was not cached: resolved=%v decoded=%+v", firstObsPtr != nil, vc.cachedDecoded)
+	}
+	obs2 := vc.resolveObservation(context.Background(), rec, "ws_1", "host_1")
+	if stub.calls != 2 {
+		t.Fatalf("GetSnapshotEvidenceMeta calls = %d, want 2", stub.calls)
+	}
+	if vc.resolvedObs != firstObsPtr {
+		t.Fatal("unchanged metadata did not reuse cached snapshot observation")
+	}
+	if obs2.Origin != models.OriginSnapshot || obs2.EvidenceEpoch != "epoch_1" {
+		t.Fatalf("second observation = %+v", obs2)
+	}
+
+	memberSum := sha256.Sum256([]byte("member-set"))
+	member := memberSum[:]
+	predicateVersion := 1
+	set := models.FrozenPredicateSet{
+		Version: 1, CaseKind: models.CaseKindPackage,
+		Predicates: []models.FrozenPredicate{{
+			ID: "package:f1", Family: string(models.CaseKindPackage),
+			Package: []models.PackageFixRequirement{{
+				AdvisoryID: "CVE-1", Ecosystem: "debian", PackageName: "openssl",
+				Manager: "dpkg", Arch: "amd64", RequiredFixedVersion: "3.0.0",
+			}},
+		}},
+	}
+	setJSON, err := json.Marshal(set)
+	if err != nil {
+		t.Fatalf("marshal predicate set: %v", err)
+	}
+	revision := int64(5)
+	deployed1 := now.Add(-time.Hour).UnixMilli()
+	change1 := models.CaseChange{
+		ID: "chg_1", WorkspaceID: "ws_1", CaseID: "case_1", Phase: models.CaseChangePhaseDeployed,
+		DeployedMs: &deployed1, DeploymentRevision: &revision,
+		BaselineMemberHash: append([]byte(nil), member...),
+		PredicateVersion:   &predicateVersion, PredicatesJSON: string(setJSON),
+	}
+	case1 := models.Case{
+		WorkspaceID: "ws_1", ID: "case_1", HostID: "host_1", Kind: models.CaseKindPackage,
+		ActiveChangeID: "chg_1", Target: models.CaseTarget{Kind: models.CaseKindPackage},
+	}
+	out1 := evaluateVerificationWithContext(VerificationInput{
+		Case: case1, Change: change1, ExpectedEvidenceEpoch: "epoch_1",
+		CurrentMemberHash: member, Observation: obs1, Now: now,
+	}, vc)
+	if out1.Status != models.VerificationStatusPassed {
+		t.Fatalf("first deployed case outcome = %+v", out1)
+	}
+	deployed2 := started.UnixMilli() + 1
+	change2 := change1
+	change2.ID = "chg_2"
+	change2.CaseID = "case_2"
+	change2.DeployedMs = &deployed2
+	case2 := case1
+	case2.ID = "case_2"
+	case2.ActiveChangeID = "chg_2"
+	out2 := evaluateVerificationWithContext(VerificationInput{
+		Case: case2, Change: change2, ExpectedEvidenceEpoch: "epoch_1",
+		CurrentMemberHash: member, Observation: obs2, Now: now,
+	}, vc)
+	if out2.Status != models.VerificationStatusUnknown || out2.ReasonCode != "predeployment_collection" {
+		t.Fatalf("second deployed case outcome = %+v", out2)
+	}
+
+	ref1 := vc.cachedPortObservationRef(obs2)
+	refPtr := vc.portObsRef
+	if refPtr == nil || vc.portObsRef == nil {
+		t.Fatal("port observation ref was not cached")
+	}
+	ref2 := vc.cachedPortObservationRef(obs2)
+	if vc.portObsRef != refPtr {
+		t.Fatal("port observation ref cache was replaced for identical observation")
+	}
+	if ref1 != ref2 || ref1 != portObservationRef(obs2) {
+		t.Fatalf("cached port ref mismatch: %+v vs %+v", ref1, portObservationRef(obs2))
+	}
+
+	mutated := *meta
+	mutated.OSVFailed = true
+	stub.meta = &mutated
+	obs3 := vc.resolveObservation(context.Background(), rec, "ws_1", "host_1")
+	if !obs3.OSVFailed || obs3.Origin != models.OriginSnapshot {
+		t.Fatalf("mutated metadata observation = %+v", obs3)
+	}
+	if vc.resolvedObs == firstObsPtr {
+		t.Fatal("mutated metadata reused stale cached observation")
+	}
+	staleEpoch := *meta
+	staleEpoch.EvidenceEpoch = "epoch_other"
+	stub.meta = &staleEpoch
+	obs4 := vc.resolveObservation(context.Background(), rec, "ws_1", "host_1")
+	if obs4.Origin != models.OriginPolicy {
+		t.Fatalf("contradicting metadata observation = %+v", obs4)
+	}
+	if stub.calls != 4 {
+		t.Fatalf("GetSnapshotEvidenceMeta calls after mutations = %d, want 4", stub.calls)
+	}
+}
+
+type retryMetaStore struct {
+	store.Store
+	metaCalls     int
+	commitCalls   int
+	onFirstCommit func()
+}
+
+func (s *retryMetaStore) GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error) {
+	s.metaCalls++
+	return s.Store.GetSnapshotEvidenceMeta(ctx, workspaceID, snapshotID)
+}
+
+func (s *retryMetaStore) CommitCaseVerification(ctx context.Context, params store.CommitCaseVerificationParams) (*store.CommitCaseVerificationResult, error) {
+	s.commitCalls++
+	if s.commitCalls == 1 {
+		if s.onFirstCommit != nil {
+			s.onFirstCommit()
+		}
+		return nil, store.ErrStaleCaseVersion
+	}
+	return s.Store.CommitCaseVerification(ctx, params)
+}
+
+func TestReconcilerRetryDiscardsVerificationContext(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	wrapped := &retryMetaStore{Store: env.store}
+	var mutateErr error
+	wrapped.onFirstCommit = func() {
+		meta, err := env.store.GetSnapshotEvidenceMeta(env.ctx, env.ws, "snap_patched")
+		if err != nil || meta == nil {
+			mutateErr = fmt.Errorf("get evidence meta: %v", err)
+			return
+		}
+		mutated := *meta
+		mutated.EvidenceEpoch = "epoch_retry_mutated"
+		mutateErr = env.store.SaveSnapshotEvidenceMeta(env.ctx, mutated)
+	}
+	rec := env.newReconciler(func(o *ReconcilerOptions) {
+		o.Store = wrapped
+	})
+	fixture := env.openAndDeploy(t, rec)
+	env.now = env.baseTime.Add(3 * time.Minute)
+	env.ingestSnapshot("snap_patched", opensslPackages("3.0.1"), nil)
+	env.now = env.baseTime.Add(3*time.Minute + 10*time.Second)
+	res, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil {
+		t.Fatalf("reconcile with stale first commit: %v", err)
+	}
+	if mutateErr != nil {
+		t.Fatalf("mutate evidence meta: %v", mutateErr)
+	}
+	if wrapped.commitCalls != 1 {
+		t.Fatalf("CommitCaseVerification calls = %d, want 1", wrapped.commitCalls)
+	}
+	if wrapped.metaCalls < 2 {
+		t.Fatalf("GetSnapshotEvidenceMeta calls = %d, want at least 2 across retry", wrapped.metaCalls)
+	}
+	if len(res.VerifiedCases) != 0 {
+		t.Fatalf("retry verified stale context: %+v", res.VerifiedCases)
+	}
+	if len(res.BlockedCases) != 1 || res.BlockedCases[0].ID != fixture.caseID || res.BlockedCases[0].BlockedReason != "evidence_epoch_mismatch" {
+		t.Fatalf("retry blocked cases = %+v", res.BlockedCases)
+	}
+}
+
+func TestReconcilerPrepareGovernanceAuditFallback(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	event := models.SecurityLogEvent{
+		ID: "aud_1", WorkspaceID: "ws_1", HostID: "host_1", Hostname: "host",
+		Timestamp: now.Add(-time.Second), Source: "audit", Category: "case.verified",
+		Severity: models.SeverityInfo, Actor: "verifier", Process: "cases",
+		Message: "verified case remediation", Fields: map[string]string{"case_id": "case_1"},
+	}
+	rec := &Reconciler{}
+	gotEvent, gotParams, err := rec.prepareGovernanceAudit(event, now)
+	if err != nil {
+		t.Fatalf("prepareGovernanceAudit fallback: %v", err)
+	}
+	wantEvent, wantParams, err := audit.PrepareGovernanceAuditEvent(event, now, audit.DefaultLeaseDuration)
+	if err != nil {
+		t.Fatalf("PrepareGovernanceAuditEvent: %v", err)
+	}
+	if gotEvent.ID != wantEvent.ID || gotEvent.WorkspaceID != wantEvent.WorkspaceID || gotEvent.Category != wantEvent.Category {
+		t.Fatalf("fallback normalized event = %+v, want %+v", gotEvent, wantEvent)
+	}
+	if gotParams.WorkspaceID != wantParams.WorkspaceID || gotParams.EventID != wantParams.EventID ||
+		gotParams.EventTimeMs != wantParams.EventTimeMs || gotParams.PayloadJSON != wantParams.PayloadJSON ||
+		gotParams.LeaseDuration != audit.DefaultLeaseDuration || !gotParams.Now.Equal(now) {
+		t.Fatalf("fallback params = %+v, want payload/lease matching %+v with Now=%v", gotParams, wantParams, now)
+	}
+}
+
 func TestReconcilerPendingBatchCursorRotatesPastFailures(t *testing.T) {
 	env := newReconcilerTestEnv(t)
 	hostIDs := make([]string, 5)

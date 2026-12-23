@@ -3,6 +3,7 @@ package cases
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1364,6 +1365,101 @@ func TestContainerPackageVerificationStrictIdentity(t *testing.T) {
 	}
 }
 
+func TestContainerPackageVerificationUnattributedAndInventoryPrecedence(t *testing.T) {
+	set := models.FrozenPredicateSet{
+		Version: 1, CaseKind: models.CaseKindContainerPackage,
+		Predicates: []models.FrozenPredicate{{
+			ID: "container_package:f_cnt", Family: string(models.CaseKindContainerPackage),
+			Package: []models.PackageFixRequirement{{
+				AdvisoryID: "CVE-1", Ecosystem: "debian", PackageName: "libssl",
+				ImageID: containerImageID(), RequiredFixedVersion: "3.0.0",
+			}},
+		}},
+	}
+	caseModel := models.Case{
+		WorkspaceID: "ws_1", ID: "case_cnt", HostID: "host_1", Kind: models.CaseKindContainerPackage,
+		ActiveChangeID: "chg_1",
+		Target:         models.CaseTarget{Kind: models.CaseKindContainerPackage, ImageID: containerImageID(), Ecosystem: "debian", PackageName: "libssl"},
+	}
+	docker := models.DockerPosture{Containers: []models.DockerContainer{
+		{ID: "cid1", Name: "web", Image: "nginx:latest", ImageID: containerImageID(), State: "running"},
+	}}
+	validPkg := models.ContainerPackageInfo{
+		ContainerID: "cid1", ContainerName: "web", Image: containerImageID(),
+		Name: "libssl", Version: "3.0.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg",
+	}
+
+	eval := func(facts models.SnapshotFacts) VerificationOutcome {
+		in := newValidInput(set, facts)
+		in.Case = caseModel
+		return EvaluateVerification(in)
+	}
+
+	// validateContainerInventory runs before unattributed detection and package filtering.
+	ambiguousFacts := models.SnapshotFacts{
+		Docker: models.DockerPosture{Containers: []models.DockerContainer{
+			{ID: "cid1", Name: "web", ImageID: containerImageID()},
+			{ID: "cid1", Name: "other", ImageID: containerImageID()},
+		}},
+		ContainerPackages: []models.ContainerPackageInfo{{
+			Name: "otherpkg", Version: "1.0", Ecosystem: "debian", Manager: "dpkg",
+		}},
+	}
+	if got := eval(ambiguousFacts); got.ReasonCode != "ambiguous_container_inventory" {
+		t.Fatalf("ambiguous inventory precedence outcome = %+v", got)
+	}
+
+	// An unattributed package with a different package name still fails closed.
+	unattributedOther := models.SnapshotFacts{
+		Docker: docker,
+		ContainerPackages: []models.ContainerPackageInfo{{
+			Name: "otherpkg", Version: "1.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg",
+		}},
+	}
+	if got := eval(unattributedOther); got.ReasonCode != "unattributed_container_package" {
+		t.Fatalf("unattributed non-matching package outcome = %+v", got)
+	}
+
+	// Earlier matching-package identity failure keeps original slice-order precedence.
+	mismatchThenUnattributed := models.SnapshotFacts{
+		Docker: docker,
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "cid2", ContainerName: "web", Image: containerImageID(), Name: "libssl", Version: "3.0.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg"},
+			{Name: "otherpkg", Version: "1.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg"},
+		},
+	}
+	if got := eval(mismatchThenUnattributed); got.ReasonCode != "container_identity_mismatch" {
+		t.Fatalf("mismatch before unattributed outcome = %+v", got)
+	}
+
+	// A later unattributed package still fails closed before returning a pass.
+	validThenUnattributed := models.SnapshotFacts{
+		Docker: docker,
+		ContainerPackages: []models.ContainerPackageInfo{
+			validPkg,
+			{Name: "otherpkg", Version: "1.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg"},
+		},
+	}
+	if got := eval(validThenUnattributed); got.ReasonCode != "unattributed_container_package" {
+		t.Fatalf("valid then unattributed outcome = %+v", got)
+	}
+
+	// Large unrelated inventory resolves through the package index without affecting the match.
+	largeFacts := models.SnapshotFacts{
+		Docker:            docker,
+		ContainerPackages: []models.ContainerPackageInfo{validPkg},
+	}
+	for i := 0; i < 2000; i++ {
+		largeFacts.ContainerPackages = append(largeFacts.ContainerPackages, models.ContainerPackageInfo{
+			ContainerID: "cid1", ContainerName: "web", Image: containerImageID(),
+			Name: fmt.Sprintf("noise-container-pkg-%04d", i), Version: "1.0", Ecosystem: "debian", Arch: "amd64", Manager: "dpkg",
+		})
+	}
+	if got := eval(largeFacts); got.Status != models.VerificationStatusPassed {
+		t.Fatalf("large container inventory outcome = %+v", got)
+	}
+}
+
 func TestContainerPackageVerificationManagerAndUnresolvedIdentity(t *testing.T) {
 	containerSet := func(manager string) models.FrozenPredicateSet {
 		return models.FrozenPredicateSet{
@@ -2507,5 +2603,62 @@ func TestTLSMixedObservedAndUnobservedDuplicatesBlock(t *testing.T) {
 	got := EvaluateVerification(in)
 	if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "tls_trust_unvalidated" {
 		t.Fatalf("mixed observed/unobserved TLS outcome = %+v, want unknown/tls_trust_unvalidated", got)
+	}
+}
+
+func TestObservationTLSTrustCompleteOverridesFailClosed(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-20 * time.Minute)
+	collected := now.Add(-15 * time.Minute)
+	ingested := now.Add(-10 * time.Minute)
+	host := models.Host{ID: "host_1", WorkspaceID: "ws_1", Revision: 6}
+	state := models.HostCaseState{WorkspaceID: "ws_1", HostID: "host_1", LatestSnapshotID: "snap_1", EvidenceEpoch: "epoch_1"}
+	snap := models.Snapshot{
+		ID: "snap_1", WorkspaceID: "ws_1", HostID: "host_1",
+		CollectedAt: collected, CreatedAt: ingested,
+		Facts: models.SnapshotFacts{
+			EvidenceEpoch: "epoch_1",
+			CollectorReports: map[string]models.CollectorReport{
+				"tls": {Status: models.CollectorStatusComplete, Authoritative: true, StartedAt: started, CollectedAt: collected, CoverageVersion: 1},
+			},
+		},
+	}
+	base := CollectorObservation{
+		Present: true, Status: models.CollectorStatusComplete, Authoritative: true,
+		StartedAt: started, CollectedAt: collected, CoverageVersion: 1,
+	}
+	observe := func(durable, override *bool) *bool {
+		t.Helper()
+		durableObs := base
+		durableObs.TLSTrustComplete = durable
+		raw, err := json.Marshal(map[string]CollectorObservation{"tls": durableObs})
+		if err != nil {
+			t.Fatalf("marshal durable collectors: %v", err)
+		}
+		meta := &models.SnapshotEvidenceMeta{
+			WorkspaceID: "ws_1", SnapshotID: "snap_1", HostID: "host_1",
+			EvidenceEpoch: "epoch_1", CollectorsJSON: string(raw),
+			OSVOutcomeRecorded: true, CollectedAtPresent: true,
+		}
+		overrideObs := base
+		overrideObs.TLSTrustComplete = override
+		obs := ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, map[string]CollectorObservation{"tls": overrideObs}, "", meta, true)
+		return obs.Collectors["tls"].TLSTrustComplete
+	}
+	for _, tc := range []struct {
+		name              string
+		durable, override *bool
+		want              *bool
+	}{
+		{"durable false override true stays false", ptrBool(false), ptrBool(true), ptrBool(false)},
+		{"durable true override false fails closed", ptrBool(true), ptrBool(false), ptrBool(false)},
+		{"durable nil override true", nil, ptrBool(true), ptrBool(true)},
+		{"durable nil override false", nil, ptrBool(false), ptrBool(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := observe(tc.durable, tc.override); !boolPtrEqual(got, tc.want) {
+				t.Fatalf("TLSTrustComplete = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

@@ -75,8 +75,8 @@ type outboxPayload struct {
 	Fields      map[string]string `json:"fields,omitempty"`
 }
 
-func (s *Service) PrepareGovernanceAudit(event models.SecurityLogEvent) (models.SecurityLogEvent, store.GovernanceAuditAppendParams, error) {
-	event = NormalizeAndScrubEvent(event, s.now())
+func PrepareGovernanceAuditEvent(event models.SecurityLogEvent, now time.Time, leaseDuration time.Duration) (models.SecurityLogEvent, store.GovernanceAuditAppendParams, error) {
+	event = NormalizeAndScrubEvent(event, now)
 	payloadHash, err := ComputePayloadHash(event)
 	if err != nil {
 		return event, store.GovernanceAuditAppendParams{}, err
@@ -99,6 +99,9 @@ func (s *Service) PrepareGovernanceAudit(event models.SecurityLogEvent) (models.
 	if err != nil {
 		return event, store.GovernanceAuditAppendParams{}, err
 	}
+	if leaseDuration <= 0 {
+		leaseDuration = DefaultLeaseDuration
+	}
 	return event, store.GovernanceAuditAppendParams{
 		WorkspaceID:   event.WorkspaceID,
 		EventID:       event.ID,
@@ -106,8 +109,12 @@ func (s *Service) PrepareGovernanceAudit(event models.SecurityLogEvent) (models.
 		PayloadHash:   payloadHash,
 		OutboxID:      id.New("dlv"),
 		PayloadJSON:   string(data),
-		LeaseDuration: s.leaseDuration,
+		LeaseDuration: leaseDuration,
 	}, nil
+}
+
+func (s *Service) PrepareGovernanceAudit(event models.SecurityLogEvent) (models.SecurityLogEvent, store.GovernanceAuditAppendParams, error) {
+	return PrepareGovernanceAuditEvent(event, s.now(), s.leaseDuration)
 }
 
 func (s *Service) DeliverRecorded(ctx context.Context, event models.SecurityLogEvent, res *store.GovernanceAuditAppendResult) (*models.GovernanceChainEntry, error) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -11,19 +12,12 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const CurrentPredicateVersion = 1
+const (
+	CurrentPredicateVersion   = 1
+	maxAdvisoryNormalizeDepth = 16
+)
 
-type PackageAdvisoryFix struct {
-	AdvisoryID             string `json:"advisory_id"`
-	Ecosystem              string `json:"ecosystem"`
-	PackageName            string `json:"package_name"`
-	Manager                string `json:"manager,omitempty"`
-	Arch                   string `json:"arch,omitempty"`
-	ImageID                string `json:"image_id,omitempty"`
-	ApplicableRange        string `json:"applicable_range,omitempty"`
-	RequiredFixedVersion   string `json:"required_fixed_version"`
-	AdvisorySourceIdentity string `json:"advisory_source_identity,omitempty"`
-}
+type PackageAdvisoryFix = models.PackageFixRequirement
 
 func predicateID(family models.CaseKind, f models.Finding) string {
 	return fmt.Sprintf("%s:%s", family, f.ID)
@@ -84,17 +78,7 @@ func sortAndDedupRequirements(reqs []models.PackageFixRequirement) []models.Pack
 }
 
 func advisoryFixToRequirement(fix PackageAdvisoryFix) models.PackageFixRequirement {
-	return normalizeRequirement(models.PackageFixRequirement{
-		AdvisoryID:             fix.AdvisoryID,
-		Ecosystem:              fix.Ecosystem,
-		PackageName:            fix.PackageName,
-		Manager:                fix.Manager,
-		Arch:                   fix.Arch,
-		ImageID:                fix.ImageID,
-		ApplicableRange:        fix.ApplicableRange,
-		RequiredFixedVersion:   fix.RequiredFixedVersion,
-		AdvisorySourceIdentity: fix.AdvisorySourceIdentity,
-	})
+	return normalizeRequirement(fix)
 }
 
 func advisoryFixFromMap(raw map[string]any) PackageAdvisoryFix {
@@ -111,6 +95,41 @@ func advisoryFixFromMap(raw map[string]any) PackageAdvisoryFix {
 	}
 }
 
+func isJSONNormalizedValue(value any, depth int) bool {
+	if depth > maxAdvisoryNormalizeDepth {
+		return false
+	}
+	switch typed := value.(type) {
+	case nil, string, bool:
+		return true
+	case float64:
+		return !math.IsNaN(typed) && !math.IsInf(typed, 0)
+	case map[string]any:
+		return isJSONNormalizedMap(typed, depth+1)
+	case []any:
+		for _, item := range typed {
+			if !isJSONNormalizedValue(item, depth+1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONNormalizedMap(m map[string]any, depth int) bool {
+	if depth > maxAdvisoryNormalizeDepth {
+		return false
+	}
+	for _, value := range m {
+		if !isJSONNormalizedValue(value, depth) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
 	if raw == nil {
 		return nil
@@ -118,22 +137,6 @@ func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
 	switch typed := raw.(type) {
 	case []PackageAdvisoryFix:
 		return append([]PackageAdvisoryFix(nil), typed...)
-	case []models.PackageFixRequirement:
-		out := make([]PackageAdvisoryFix, 0, len(typed))
-		for _, req := range typed {
-			out = append(out, PackageAdvisoryFix{
-				AdvisoryID:             req.AdvisoryID,
-				Ecosystem:              req.Ecosystem,
-				PackageName:            req.PackageName,
-				Manager:                req.Manager,
-				Arch:                   req.Arch,
-				ImageID:                req.ImageID,
-				ApplicableRange:        req.ApplicableRange,
-				RequiredFixedVersion:   req.RequiredFixedVersion,
-				AdvisorySourceIdentity: req.AdvisorySourceIdentity,
-			})
-		}
-		return out
 	case []map[string]any:
 		out := make([]PackageAdvisoryFix, 0, len(typed))
 		for _, item := range typed {
@@ -142,6 +145,26 @@ func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
 		return out
 	case map[string]any:
 		return []PackageAdvisoryFix{advisoryFixFromMap(typed)}
+	case []any:
+		out := make([]PackageAdvisoryFix, 0, len(typed))
+		allMaps := true
+		for _, item := range typed {
+			if item == nil {
+				continue
+			}
+			mapped, ok := item.(map[string]any)
+			if !ok || !isJSONNormalizedMap(mapped, 0) {
+				allMaps = false
+				break
+			}
+			if mapped == nil {
+				continue
+			}
+			out = append(out, advisoryFixFromMap(mapped))
+		}
+		if allMaps {
+			return out
+		}
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -164,6 +187,33 @@ func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
 		return []PackageAdvisoryFix{advisoryFixFromMap(typed)}
 	}
 	return nil
+}
+
+type packageRequirementDefaults struct {
+	Ecosystem   string
+	PackageName string
+	Manager     string
+	Arch        string
+	ImageID     string
+}
+
+func applyRequirementDefaults(req models.PackageFixRequirement, defaults packageRequirementDefaults) models.PackageFixRequirement {
+	if req.Ecosystem == "" {
+		req.Ecosystem = defaults.Ecosystem
+	}
+	if req.PackageName == "" {
+		req.PackageName = defaults.PackageName
+	}
+	if req.Manager == "" {
+		req.Manager = defaults.Manager
+	}
+	if req.Arch == "" {
+		req.Arch = defaults.Arch
+	}
+	if req.ImageID == "" {
+		req.ImageID = defaults.ImageID
+	}
+	return normalizeRequirement(req)
 }
 
 func normalizedAdvisoryRequirementsForFinding(f models.Finding, target models.CaseTarget) []models.PackageFixRequirement {
@@ -191,35 +241,24 @@ func normalizedAdvisoryRequirementsForFinding(f models.Finding, target models.Ca
 	if imageID == "" {
 		imageID = canonicalImageID(target.ImageID)
 	}
+	defaults := packageRequirementDefaults{
+		Ecosystem:   ecosystem,
+		PackageName: pkgName,
+		Manager:     manager,
+		Arch:        arch,
+		ImageID:     imageID,
+	}
 	reqs := make([]models.PackageFixRequirement, 0)
 	for _, fix := range parseAdvisoryFixValue(evidence["advisory_fixes"]) {
-		reqs = append(reqs, advisoryFixToRequirement(fix))
+		reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
 	}
 	for _, fix := range parseAdvisoryFixValue(evidence["advisories"]) {
-		reqs = append(reqs, advisoryFixToRequirement(fix))
-	}
-	for i := range reqs {
-		if reqs[i].Ecosystem == "" {
-			reqs[i].Ecosystem = ecosystem
-		}
-		if reqs[i].PackageName == "" {
-			reqs[i].PackageName = pkgName
-		}
-		if reqs[i].Manager == "" {
-			reqs[i].Manager = manager
-		}
-		if reqs[i].Arch == "" {
-			reqs[i].Arch = arch
-		}
-		if reqs[i].ImageID == "" {
-			reqs[i].ImageID = imageID
-		}
-		reqs[i] = normalizeRequirement(reqs[i])
+		reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
 	}
 	return sortAndDedupRequirements(reqs)
 }
 
-func freezePackagePredicates(c models.Case, finding models.Finding, snap *models.Snapshot, advisoriesByFinding map[string][]PackageAdvisoryFix) []models.FrozenPredicate {
+func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapshotIndex, advisoriesByFinding map[string][]PackageAdvisoryFix) []models.FrozenPredicate {
 	predicate := models.FrozenPredicate{
 		ID:        predicateID(c.Kind, finding),
 		Family:    string(c.Kind),
@@ -250,9 +289,9 @@ func freezePackagePredicates(c models.Case, finding models.Finding, snap *models
 	if kind == models.CaseKindContainerPackage {
 		containerID := canonicalText(evidenceString(evidence, "container_id"))
 		containerName := canonicalText(evidenceString(evidence, "container_name", "container"))
-		snapEco, snapManager, snapArch = resolveContainerPackageMetadata(snap, pkgName, imageID, containerID, containerName)
+		snapEco, snapManager, snapArch = idx.resolveContainerPackageMetadata(pkgName, imageID, containerID, containerName)
 	} else {
-		snapEco, snapManager, snapArch = resolveHostPackageMetadata(snap, pkgName)
+		snapEco, snapManager, snapArch = idx.resolveHostPackageMetadata(pkgName)
 	}
 	if ecosystem == "" {
 		ecosystem = snapEco
@@ -272,44 +311,21 @@ func freezePackagePredicates(c models.Case, finding models.Finding, snap *models
 		archFallback = snapArch
 	}
 
+	defaults := packageRequirementDefaults{
+		Ecosystem:   ecosystem,
+		PackageName: pkgName,
+		Manager:     manager,
+		Arch:        archFallback,
+		ImageID:     imageID,
+	}
 	explicit := normalizedAdvisoryRequirementsForFinding(finding, c.Target)
 	if advisoriesByFinding != nil {
 		for _, fix := range advisoriesByFinding[finding.ID] {
-			req := advisoryFixToRequirement(fix)
-			if req.Ecosystem == "" {
-				req.Ecosystem = ecosystem
-			}
-			if req.PackageName == "" {
-				req.PackageName = pkgName
-			}
-			if req.Manager == "" {
-				req.Manager = manager
-			}
-			if req.Arch == "" {
-				req.Arch = archFallback
-			}
-			if req.ImageID == "" {
-				req.ImageID = imageID
-			}
-			explicit = append(explicit, normalizeRequirement(req))
+			explicit = append(explicit, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
 		}
 	}
 	for i := range explicit {
-		if explicit[i].Ecosystem == "" {
-			explicit[i].Ecosystem = ecosystem
-		}
-		if explicit[i].PackageName == "" {
-			explicit[i].PackageName = pkgName
-		}
-		if explicit[i].Manager == "" {
-			explicit[i].Manager = manager
-		}
-		if explicit[i].Arch == "" {
-			explicit[i].Arch = archFallback
-		}
-		if explicit[i].ImageID == "" {
-			explicit[i].ImageID = imageID
-		}
+		explicit[i] = applyRequirementDefaults(explicit[i], defaults)
 	}
 
 	advisorySet := make(map[string]struct{})
@@ -593,11 +609,15 @@ func FreezePredicatesWithPolicy(c models.Case, findings []models.Finding, snap *
 		Version:  CurrentPredicateVersion,
 		CaseKind: kind,
 	}
+	var snapIdx *snapshotIndex
+	if snap != nil && (kind == models.CaseKindPackage || kind == models.CaseKindContainerPackage) {
+		snapIdx = newSnapshotIndex(snap)
+	}
 	for _, finding := range active {
 		switch kind {
 		case models.CaseKindPackage, models.CaseKindContainerPackage:
 			c.Kind = kind
-			out.Predicates = append(out.Predicates, freezePackagePredicates(c, finding, snap, advisoriesByFinding)...)
+			out.Predicates = append(out.Predicates, freezePackagePredicates(c, finding, snapIdx, advisoriesByFinding)...)
 		case models.CaseKindPort:
 			out.Predicates = append(out.Predicates, freezePortPredicates(c, finding)...)
 		case models.CaseKindSSH:
