@@ -137,7 +137,7 @@ func classifyRateLimitTier(r *http.Request) string {
 		return "public"
 	case strings.HasPrefix(path, "/invite/") && method == http.MethodGet:
 		return "public"
-	case path == "/api/v1/ingest/heartbeat", path == "/api/v1/ingest/snapshot",
+	case path == "/api/v1/ingest/heartbeat", path == "/api/v1/ingest/snapshot", path == "/api/v1/ingest/snapshot/refs",
 		path == "/api/v1/agent/logs", path == "/api/v1/agent/runtime":
 		return "agent"
 	default:

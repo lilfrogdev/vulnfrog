@@ -1105,6 +1105,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/agents/pair/poll", s.handlePairPoll)
 	mux.HandleFunc("POST /api/v1/ingest/heartbeat", s.withAgent(s.handleIngestHeartbeat))
 	mux.HandleFunc("POST /api/v1/ingest/snapshot", s.withAgent(s.handleIngestSnapshot))
+	mux.HandleFunc("POST /api/v1/ingest/snapshot/refs", s.withAgent(s.handleIngestSnapshotRefs))
 	mux.HandleFunc("POST /api/v1/agent/logs", s.withAgent(s.handleAgentLogs))
 	mux.HandleFunc("POST /api/v1/agent/runtime", s.withAgent(s.handleAgentRuntime))
 

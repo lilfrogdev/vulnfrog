@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ const (
 	maxResponseBody              = 64 << 10
 	maxSnapshotUncompressedBytes = 4 << 20
 	snapshotPath                 = "/api/v1/ingest/snapshot"
+	snapshotRefsPath             = "/api/v1/ingest/snapshot/refs"
 	logsPath                     = "/api/v1/agent/logs"
 	runtimePath                  = "/api/v1/agent/runtime"
 	pairStartPath                = "/api/v1/agents/pair/start"
@@ -76,15 +78,26 @@ func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 
 // Package-level so tests can shrink them instead of waiting out real timeouts.
 var (
-	defaultRequestTimeout = 15 * time.Second
-	eventSubmitTimeout    = 30 * time.Second
-	snapshotSubmitTimeout = 180 * time.Second
+	defaultRequestTimeout     = 15 * time.Second
+	eventSubmitTimeout        = 30 * time.Second
+	snapshotSubmitTimeout     = 180 * time.Second
+	inventoryRefInlineCeiling = 24 * time.Hour
 )
 
 type Client struct {
 	ServerURL string
 	Token     string
 	HTTP      *http.Client
+
+	mu                                   sync.Mutex
+	supportsInventoryRefs                bool
+	confirmedHostID                      string
+	confirmedPackagesSHA256              string
+	confirmedContainerPackagesSHA256     string
+	lastInlinePackagesAt                 time.Time
+	lastInlineContainerPackagesAt        time.Time
+	lastInlinePackagesAttemptAt          time.Time
+	lastInlineContainerPackagesAttemptAt time.Time
 }
 
 func NewClient(serverURL, token string, insecureSkipTLS bool, tlsMinVersion ...uint16) *Client {
@@ -129,7 +142,36 @@ type apiStatusError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	Code       string
 	RetryAfter time.Duration
+}
+
+func parseAPIErrorCode(raw []byte) string {
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.Code)
+}
+
+func isInventoryRefMissingError(err error) bool {
+	var statusErr *apiStatusError
+	return errors.As(err, &statusErr) &&
+		statusErr.StatusCode == http.StatusConflict &&
+		statusErr.Code == models.ErrorCodeInventoryRefMissing
+}
+
+func isInventoryRefsUnsupportedError(err error) bool {
+	var statusErr *apiStatusError
+	return errors.As(err, &statusErr) &&
+		(statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusMethodNotAllowed)
+}
+
+func isInventoryRefsPath(path string) bool {
+	base, _, _ := strings.Cut(path, "?")
+	return base == "/api/v1/ingest/heartbeat" || strings.HasPrefix(base, snapshotPath)
 }
 
 func (e *apiStatusError) Error() string {
@@ -228,21 +270,23 @@ type HeartbeatResponse struct {
 }
 
 type SnapshotRequest struct {
-	CollectedAt   time.Time            `json:"collected_at"`
-	Facts         models.SnapshotFacts `json:"facts"`
-	Tags          map[string]string    `json:"tags"`
-	SnapshotMode  string               `json:"snapshot_mode,omitempty"`
-	InventoryHash string               `json:"inventory_hash,omitempty"`
+	CollectedAt   time.Time                     `json:"collected_at"`
+	Facts         models.SnapshotFacts          `json:"facts"`
+	Tags          map[string]string             `json:"tags"`
+	SnapshotMode  string                        `json:"snapshot_mode,omitempty"`
+	InventoryHash string                        `json:"inventory_hash,omitempty"`
+	InventoryRefs *models.SnapshotInventoryRefs `json:"inventory_refs,omitempty"`
 }
 
 type SnapshotResponse struct {
-	SnapshotID     string                `json:"snapshot_id"`
-	HostID         string                `json:"host_id"`
-	PostureScore   int                   `json:"posture_score"`
-	FindingCounts  models.SeverityCounts `json:"finding_counts"`
-	DriftCount     int                   `json:"drift_count"`
-	Status         string                `json:"status,omitempty"`
-	AnalysisStatus string                `json:"analysis_status,omitempty"`
+	SnapshotID     string                        `json:"snapshot_id"`
+	HostID         string                        `json:"host_id"`
+	PostureScore   int                           `json:"posture_score"`
+	FindingCounts  models.SeverityCounts         `json:"finding_counts"`
+	DriftCount     int                           `json:"drift_count"`
+	Status         string                        `json:"status,omitempty"`
+	AnalysisStatus string                        `json:"analysis_status,omitempty"`
+	InventoryRefs  *models.SnapshotInventoryRefs `json:"inventory_refs,omitempty"`
 }
 
 type PendingPairing struct {
@@ -324,6 +368,7 @@ func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollRes
 			StatusCode: httpResp.StatusCode,
 			Status:     httpResp.Status,
 			Body:       strings.TrimSpace(string(body)),
+			Code:       parseAPIErrorCode(body),
 		}
 		if httpResp.StatusCode == http.StatusTooManyRequests || (httpResp.StatusCode >= 500 && httpResp.StatusCode <= 599) {
 			if ra, ok := parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now()); ok {
@@ -340,20 +385,270 @@ func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (Heartbeat
 	return resp, err
 }
 
+type snapshotInlineDigests struct {
+	isFullMode          bool
+	pkgDigest           string
+	pkgAttemptedInline  bool
+	pkgTruncated        bool
+	cpkgDigest          string
+	cpkgAttemptedInline bool
+	cpkgTruncated       bool
+}
+
+func cloneSnapshotRequest(req SnapshotRequest) SnapshotRequest {
+	out := req
+	if req.Facts.CollectorReports != nil {
+		out.Facts.CollectorReports = maps.Clone(req.Facts.CollectorReports)
+	}
+	if req.InventoryRefs != nil {
+		refs := *req.InventoryRefs
+		out.InventoryRefs = &refs
+	}
+	return out
+}
+
+func snapshotSentInlineDigests(req SnapshotRequest) snapshotInlineDigests {
+	isFull := req.SnapshotMode == models.SnapshotModeFull
+	sent := snapshotInlineDigests{
+		isFullMode:          isFull,
+		pkgTruncated:        req.Facts.CollectorReports["packages"].Truncated,
+		cpkgTruncated:       req.Facts.CollectorReports["container_packages"].Truncated,
+		pkgAttemptedInline:  isFull && (req.InventoryRefs == nil || req.InventoryRefs.PackagesSHA256 == ""),
+		cpkgAttemptedInline: isFull && (req.InventoryRefs == nil || req.InventoryRefs.ContainerPackagesSHA256 == ""),
+	}
+	if sent.pkgAttemptedInline && !sent.pkgTruncated && len(req.Facts.Packages) > 0 {
+		if _, digest, err := models.CanonicalPackagesJSON(req.Facts.Packages); err == nil {
+			sent.pkgDigest = digest
+		}
+	}
+	if sent.cpkgAttemptedInline && !sent.cpkgTruncated && len(req.Facts.ContainerPackages) > 0 {
+		if _, digest, err := models.CanonicalContainerPackagesJSON(req.Facts.ContainerPackages); err == nil {
+			sent.cpkgDigest = digest
+		}
+	}
+	return sent
+}
+
 func (c *Client) SubmitSnapshot(ctx context.Context, req SnapshotRequest) (SnapshotResponse, error) {
-	var resp SnapshotResponse
-	if err := boundSnapshotRequest(&req); err != nil {
+	now := agentNowFn()
+	cand := cloneSnapshotRequest(req)
+	usedRef := c.prepareSnapshotInventoryRefs(&cand, now, false)
+	path := snapshotPath + "?async=1"
+	if usedRef {
+		path = snapshotRefsPath + "?async=1"
+	}
+	resp, sentInline, err := c.sendSnapshotEnvelope(ctx, cand, path)
+	if err == nil {
+		c.recordAcceptedSnapshot(resp, agentNowFn(), sentInline)
+		return resp, nil
+	}
+	if !usedRef || !(isInventoryRefMissingError(err) || isInventoryRefsUnsupportedError(err)) {
 		return resp, err
 	}
-	body, uncompressed, err := gzipJSON(snapshotPath, req)
+	if ctx.Err() != nil {
+		return resp, ctx.Err()
+	}
+	if isInventoryRefMissingError(err) {
+		c.clearConfirmedInventoryRefs()
+	} else {
+		c.disableInventoryRefs()
+	}
+	fallback := cloneSnapshotRequest(req)
+	fallback.InventoryRefs = nil
+	resp, sentInline, err = c.sendSnapshotEnvelope(ctx, fallback, snapshotPath+"?async=1")
 	if err != nil {
 		return resp, err
 	}
-	if uncompressed > maxSnapshotUncompressedBytes {
-		return resp, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
+	c.recordAcceptedSnapshot(resp, agentNowFn(), sentInline)
+	return resp, nil
+}
+
+func (c *Client) sendSnapshotEnvelope(ctx context.Context, req SnapshotRequest, path string) (SnapshotResponse, snapshotInlineDigests, error) {
+	var resp SnapshotResponse
+	if err := boundSnapshotRequest(&req); err != nil {
+		return resp, snapshotInlineDigests{}, err
 	}
-	err = c.sendWithTimeout(ctx, http.MethodPost, snapshotPath+"?async=1", true, body, "gzip", snapshotSubmitTimeout, &resp)
-	return resp, err
+	sentInline := snapshotSentInlineDigests(req)
+	body, uncompressed, err := gzipJSON(path, req)
+	if err != nil {
+		return resp, sentInline, err
+	}
+	if uncompressed > maxSnapshotUncompressedBytes {
+		return resp, sentInline, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
+	}
+	err = c.sendWithTimeout(ctx, http.MethodPost, path, true, body, "gzip", snapshotSubmitTimeout, &resp)
+	return resp, sentInline, err
+}
+
+func (c *Client) prepareSnapshotInventoryRefs(req *SnapshotRequest, now time.Time, forceInline bool) bool {
+	var pkgDigest, containerDigest string
+	if len(req.Facts.Packages) > 0 {
+		if _, digest, err := models.CanonicalPackagesJSON(req.Facts.Packages); err == nil {
+			pkgDigest = digest
+		}
+	}
+	if len(req.Facts.ContainerPackages) > 0 {
+		if _, digest, err := models.CanonicalContainerPackagesJSON(req.Facts.ContainerPackages); err == nil {
+			containerDigest = digest
+		}
+	}
+
+	c.mu.Lock()
+	eligible := c.supportsInventoryRefs && !forceInline
+	pkgMatch := eligible &&
+		c.confirmedPackagesSHA256 != "" &&
+		!c.lastInlinePackagesAt.IsZero() &&
+		now.Sub(c.lastInlinePackagesAt) < inventoryRefInlineCeiling &&
+		pkgDigest != "" && pkgDigest == c.confirmedPackagesSHA256
+	containerMatch := eligible &&
+		c.confirmedContainerPackagesSHA256 != "" &&
+		!c.lastInlineContainerPackagesAt.IsZero() &&
+		now.Sub(c.lastInlineContainerPackagesAt) < inventoryRefInlineCeiling &&
+		containerDigest != "" && containerDigest == c.confirmedContainerPackagesSHA256
+	c.mu.Unlock()
+
+	req.InventoryRefs = nil
+	var refs models.SnapshotInventoryRefs
+	if pkgMatch {
+		refs.PackagesSHA256 = pkgDigest
+		req.Facts.Packages = nil
+	}
+	if containerMatch {
+		refs.ContainerPackagesSHA256 = containerDigest
+		req.Facts.ContainerPackages = nil
+	}
+	if refs.IsEmpty() {
+		return false
+	}
+	req.InventoryRefs = &refs
+	return true
+}
+
+func (c *Client) recordAcceptedSnapshot(resp SnapshotResponse, now time.Time, sentInline snapshotInlineDigests) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if resp.HostID != "" && c.confirmedHostID != "" && resp.HostID != c.confirmedHostID {
+		c.clearConfirmedInventoryRefsLocked()
+	}
+	if resp.HostID != "" {
+		c.confirmedHostID = resp.HostID
+	}
+	if !c.supportsInventoryRefs {
+		c.clearConfirmedInventoryRefsLocked()
+		return
+	}
+	if sentInline.pkgAttemptedInline {
+		c.lastInlinePackagesAttemptAt = now
+	}
+	if sentInline.cpkgAttemptedInline {
+		c.lastInlineContainerPackagesAttemptAt = now
+	}
+	if resp.InventoryRefs == nil {
+		c.confirmedPackagesSHA256 = ""
+		c.lastInlinePackagesAt = time.Time{}
+		c.confirmedContainerPackagesSHA256 = ""
+		c.lastInlineContainerPackagesAt = time.Time{}
+		return
+	}
+	c.recordInventoryBlockLocked(
+		resp.InventoryRefs.PackagesSHA256,
+		sentInline.pkgDigest,
+		sentInline.pkgAttemptedInline,
+		sentInline.pkgTruncated,
+		&c.confirmedPackagesSHA256,
+		&c.lastInlinePackagesAt,
+		now,
+	)
+	c.recordInventoryBlockLocked(
+		resp.InventoryRefs.ContainerPackagesSHA256,
+		sentInline.cpkgDigest,
+		sentInline.cpkgAttemptedInline,
+		sentInline.cpkgTruncated,
+		&c.confirmedContainerPackagesSHA256,
+		&c.lastInlineContainerPackagesAt,
+		now,
+	)
+}
+
+func (c *Client) recordInventoryBlockLocked(respDigest, sentDigest string, attemptedInline, truncated bool, confirmed *string, lastInline *time.Time, now time.Time) {
+	switch {
+	case respDigest == "" || !models.IsValidInventoryDigest(respDigest):
+		*confirmed = ""
+		*lastInline = time.Time{}
+	case truncated:
+		*confirmed = ""
+		*lastInline = time.Time{}
+	case sentDigest != "" && respDigest == sentDigest:
+		*confirmed = sentDigest
+		*lastInline = now
+	case attemptedInline:
+		*confirmed = ""
+		*lastInline = time.Time{}
+	default:
+		if *confirmed != respDigest || lastInline.IsZero() {
+			*confirmed = ""
+			*lastInline = time.Time{}
+		}
+	}
+}
+
+func (c *Client) needsInlineRefresh(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.supportsInventoryRefs {
+		return false
+	}
+	if c.confirmedPackagesSHA256 != "" &&
+		!c.lastInlinePackagesAt.IsZero() &&
+		now.Sub(c.lastInlinePackagesAt) >= inventoryRefInlineCeiling &&
+		(c.lastInlinePackagesAttemptAt.IsZero() || now.Sub(c.lastInlinePackagesAttemptAt) >= inventoryRefInlineCeiling) {
+		return true
+	}
+	if c.confirmedContainerPackagesSHA256 != "" &&
+		!c.lastInlineContainerPackagesAt.IsZero() &&
+		now.Sub(c.lastInlineContainerPackagesAt) >= inventoryRefInlineCeiling &&
+		(c.lastInlineContainerPackagesAttemptAt.IsZero() || now.Sub(c.lastInlineContainerPackagesAttemptAt) >= inventoryRefInlineCeiling) {
+		return true
+	}
+	return false
+}
+
+func (c *Client) clearConfirmedInventoryRefsLocked() {
+	c.confirmedPackagesSHA256 = ""
+	c.confirmedContainerPackagesSHA256 = ""
+	c.lastInlinePackagesAt = time.Time{}
+	c.lastInlineContainerPackagesAt = time.Time{}
+	c.lastInlinePackagesAttemptAt = time.Time{}
+	c.lastInlineContainerPackagesAttemptAt = time.Time{}
+}
+
+func (c *Client) clearConfirmedInventoryRefs() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearConfirmedInventoryRefsLocked()
+}
+
+func (c *Client) disableInventoryRefs() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.supportsInventoryRefs = false
+	c.clearConfirmedInventoryRefsLocked()
+}
+
+func (c *Client) observeCapabilities(path, header string, authoritative bool) {
+	if !isInventoryRefsPath(path) {
+		return
+	}
+	supported := models.HasCapability(header, models.CapabilityInventoryRefsV1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !supported && !authoritative {
+		return
+	}
+	if !supported && c.supportsInventoryRefs {
+		c.clearConfirmedInventoryRefsLocked()
+	}
+	c.supportsInventoryRefs = supported
 }
 
 func (c *Client) SubmitLogs(ctx context.Context, req LogsRequest) (LogsResponse, error) {
@@ -488,7 +783,7 @@ func submitWithRetryAbort[T any](ctx context.Context, abort <-chan struct{}, cli
 	if err != nil {
 		return result, err
 	}
-	if path == snapshotPath+"?async=1" && uncompressed > maxSnapshotUncompressedBytes {
+	if (path == snapshotPath+"?async=1" || path == snapshotRefsPath+"?async=1") && uncompressed > maxSnapshotUncompressedBytes {
 		return result, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
 	}
 	err = withRetryUntil(ctx, abort, func() error {
@@ -549,6 +844,7 @@ func (c *Client) sendWithTimeout(ctx context.Context, method, path string, auth 
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       strings.TrimSpace(string(raw)),
+			Code:       parseAPIErrorCode(raw),
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
 			if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
@@ -557,6 +853,7 @@ func (c *Client) sendWithTimeout(ctx context.Context, method, path string, auth 
 		}
 		return statusErr
 	}
+	c.observeCapabilities(path, resp.Header.Get(models.CapabilityHeader), true)
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("decode %s: %w", path, err)

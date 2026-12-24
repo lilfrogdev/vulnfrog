@@ -304,6 +304,77 @@ func TestRateLimitVerifiedPrincipalsGetIndependentBuckets(t *testing.T) {
 	}
 }
 
+func TestRateLimitAgentRefsSharedIPIndependentPrincipals(t *testing.T) {
+	cfg := tierTestConfig()
+	cfg.Agent = RateLimitTier{PerMinute: 10, Burst: 2}
+	cfg.API = RateLimitTier{PerMinute: 1, Burst: 1}
+	limiter := newTestLimiter(t, cfg, &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})
+	limiter.principalKey = func(r *http.Request) string {
+		token := bearerValue(r)
+		if strings.HasPrefix(token, "agent-") {
+			return "agt:" + token
+		}
+		return ""
+	}
+	handler := (&Server{rateLimiter: limiter}).rateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	do := func(token string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/snapshot/refs", nil)
+		req.RemoteAddr = "203.0.113.9:5000"
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	firstA := do("agent-a")
+	if firstA.Code != http.StatusOK {
+		t.Fatalf("agent A first status = %d, want 200", firstA.Code)
+	}
+	if got := firstA.Header().Get("X-RateLimit-Limit"); got != "10" {
+		t.Fatalf("agent refs limit header = %q, want 10", got)
+	}
+	if got := firstA.Header().Get("X-RateLimit-Remaining"); got != "1" {
+		t.Fatalf("agent A first remaining = %q, want 1", got)
+	}
+	if rec := do("agent-a"); rec.Code != http.StatusOK {
+		t.Fatalf("agent A second status = %d, want 200", rec.Code)
+	}
+	if rec := do("agent-a"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("agent A third status = %d, want 429", rec.Code)
+	}
+	firstB := do("agent-b")
+	if firstB.Code != http.StatusOK {
+		t.Fatalf("agent B first status = %d, want 200", firstB.Code)
+	}
+	if got := firstB.Header().Get("X-RateLimit-Remaining"); got != "1" {
+		t.Fatalf("agent B first remaining = %q, want 1", got)
+	}
+	if rec := do("agent-b"); rec.Code != http.StatusOK {
+		t.Fatalf("agent B second status = %d, want 200", rec.Code)
+	}
+	if rec := do("agent-b"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("agent B third status = %d, want 429", rec.Code)
+	}
+	for _, key := range []string{"agent|p:agt:agent-a", "agent|p:agt:agent-b", "agent|nat:203.0.113.9"} {
+		if _, ok := limiter.buckets[key]; !ok {
+			t.Fatalf("missing limiter bucket %q", key)
+		}
+	}
+	for _, token := range []string{"agent-c", "agent-d"} {
+		if rec := do(token); rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", token, rec.Code)
+		}
+	}
+	if rec := do("agent-e"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("shared NAT agent status = %d, want 429 from agent NAT ceiling", rec.Code)
+	}
+}
+
 func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
 	cases := []struct {
 		method string
@@ -334,6 +405,7 @@ func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
 		{http.MethodGet, "/invite/abc", "public"},
 		{http.MethodPost, "/api/v1/ingest/heartbeat", "agent"},
 		{http.MethodPost, "/api/v1/ingest/snapshot", "agent"},
+		{http.MethodPost, "/api/v1/ingest/snapshot/refs", "agent"},
 		{http.MethodPost, "/api/v1/agent/logs", "agent"},
 		{http.MethodPost, "/api/v1/agent/runtime", "agent"},
 		{http.MethodGet, "/api/v1/hosts", "api"},

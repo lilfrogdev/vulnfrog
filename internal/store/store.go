@@ -49,6 +49,7 @@ var (
 	ErrHostTokenInactive        = errors.New("host agent token is inactive")
 	ErrHostTokenUnauthorized    = errors.New("host agent token is unauthorized")
 	ErrBusy                     = errors.New("database is busy")
+	ErrInventoryBlockCorrupt    = errors.New("snapshot inventory block corrupt")
 )
 
 const (
@@ -442,6 +443,13 @@ type GovernanceAuditSnapshot struct {
 	ActiveOutbox map[string]string
 }
 
+type InlineSnapshotRecovery struct {
+	Packages                      []models.PackageInfo
+	ContainerPackages             []models.ContainerPackageInfo
+	AllowMissingPackages          bool
+	AllowMissingContainerPackages bool
+}
+
 type Store interface {
 	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
 	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
@@ -538,6 +546,9 @@ type Store interface {
 	GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error)
 	GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error)
 	ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error)
+	GetSnapshotInventoryPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.PackageInfo, error)
+	GetSnapshotInventoryContainerPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error)
+	GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, recovery InlineSnapshotRecovery) (*models.Snapshot, error)
 
 	// Findings
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)

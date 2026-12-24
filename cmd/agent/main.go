@@ -1167,9 +1167,10 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 			// Fence the epoch before collection: a fresh epoch forces full mode and is never suppressed by fast dedup.
 			capturedEpoch, epochChangedCh := epochs.snapshotState()
 			epochChanged := capturedEpoch != "" && capturedEpoch != lastUploadedEpoch
+			inlineRefreshDue := client.needsInlineRefresh(now)
 			currHash := snapshotPackageDBFingerprint(cfg)
 			mode := models.SnapshotModeFast
-			if forceFull || epochChanged || shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
+			if forceFull || epochChanged || inlineRefreshDue || shouldRunFullInventory(now, lastFullScan, cfg.InventoryInterval, lastPkgFingerprint, currHash) {
 				mode = models.SnapshotModeFull
 			}
 			facts := collectFactsFn(withEvidenceEpoch(ctx, capturedEpoch), cfg, mode, sensor)
@@ -1184,7 +1185,8 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 					return
 				}
 			}
-			resp, err := submitSnapshotWithRetryAbort(ctx, epochChangedCh, cfg, client, facts)
+			forceInline := epochChanged || forceFull
+			resp, err := submitSnapshotWithRetryAbortOpts(ctx, epochChangedCh, cfg, client, facts, forceInline)
 			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
 			if err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
@@ -1561,17 +1563,84 @@ func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client
 }
 
 func submitSnapshotWithRetryAbort(ctx context.Context, abort <-chan struct{}, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
-	req := SnapshotRequest{
+	return submitSnapshotWithRetryAbortOpts(ctx, abort, cfg, client, facts, false)
+}
+
+func sendSnapshotInlineOnce(ctx context.Context, abort <-chan struct{}, client *Client, req SnapshotRequest) (SnapshotResponse, snapshotInlineDigests, error) {
+	sendCtx := ctx
+	var cancel context.CancelFunc
+	if abort != nil {
+		sendCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-abort:
+				cancel()
+			case <-sendCtx.Done():
+			}
+		}()
+	}
+	resp, sentInline, err := client.sendSnapshotEnvelope(sendCtx, req, snapshotPath+"?async=1")
+	if err != nil && abort != nil {
+		select {
+		case <-abort:
+			return resp, sentInline, context.Canceled
+		default:
+		}
+	}
+	return resp, sentInline, err
+}
+
+func submitSnapshotWithRetryAbortOpts(ctx context.Context, abort <-chan struct{}, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts, forceInline bool) (SnapshotResponse, error) {
+	baseReq := SnapshotRequest{
 		CollectedAt:   time.Now().UTC(),
 		Facts:         facts,
 		Tags:          cfg.Tags,
 		SnapshotMode:  facts.SnapshotMode,
 		InventoryHash: facts.InventoryHash,
 	}
-	if err := boundSnapshotRequest(&req); err != nil {
+	now := agentNowFn()
+	cand := cloneSnapshotRequest(baseReq)
+	usedRef := client.prepareSnapshotInventoryRefs(&cand, now, forceInline)
+	if err := boundSnapshotRequest(&cand); err != nil {
 		return SnapshotResponse{}, err
 	}
-	return submitWithRetryAbort[SnapshotResponse](ctx, abort, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
+	sentInline := snapshotSentInlineDigests(cand)
+	path := snapshotPath + "?async=1"
+	if usedRef {
+		path = snapshotRefsPath + "?async=1"
+	}
+	resp, err := submitWithRetryAbort[SnapshotResponse](ctx, abort, client, path, cand, snapshotSubmitTimeout)
+	if err == nil {
+		client.recordAcceptedSnapshot(resp, agentNowFn(), sentInline)
+		return resp, nil
+	}
+	if !usedRef || !(isInventoryRefMissingError(err) || isInventoryRefsUnsupportedError(err)) {
+		return resp, err
+	}
+	if ctx.Err() != nil {
+		return SnapshotResponse{}, ctx.Err()
+	}
+	if abort != nil {
+		select {
+		case <-abort:
+			return SnapshotResponse{}, context.Canceled
+		default:
+		}
+	}
+	if isInventoryRefMissingError(err) {
+		client.clearConfirmedInventoryRefs()
+	} else {
+		client.disableInventoryRefs()
+	}
+	inlineReq := cloneSnapshotRequest(baseReq)
+	inlineReq.InventoryRefs = nil
+	resp, sentInline, err = sendSnapshotInlineOnce(ctx, abort, client, inlineReq)
+	if err != nil {
+		return resp, err
+	}
+	client.recordAcceptedSnapshot(resp, agentNowFn(), sentInline)
+	return resp, nil
 }
 
 func cryptoJitterUnit() float64 {

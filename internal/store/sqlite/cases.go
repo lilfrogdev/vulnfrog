@@ -879,15 +879,9 @@ func (s *SQLiteStore) SaveSnapshotEvidenceMeta(ctx context.Context, meta models.
 	if strings.TrimSpace(meta.WorkspaceID) == "" || strings.TrimSpace(meta.SnapshotID) == "" || strings.TrimSpace(meta.HostID) == "" {
 		return fmt.Errorf("snapshot evidence meta requires workspace_id, snapshot_id, and host_id")
 	}
-	collectorsJSON := meta.CollectorsJSON
-	if collectorsJSON == "" {
-		collectorsJSON = "{}"
-	}
-	if !json.Valid([]byte(collectorsJSON)) {
-		return fmt.Errorf("collectors_json is not valid json")
-	}
-	if len(collectorsJSON) > 16384 {
-		return fmt.Errorf("collectors_json exceeds 16384 bytes")
+	collectorsBlob, collectorsRawLen, collectorsSum, err := encodeEvidenceCollectors(meta.CollectorsJSON)
+	if err != nil {
+		return err
 	}
 	createdMs := meta.CreatedMs
 	if createdMs <= 0 {
@@ -896,17 +890,21 @@ func (s *SQLiteStore) SaveSnapshotEvidenceMeta(ctx context.Context, meta models.
 	osvFailed := boolInt(meta.OSVFailed)
 	osvRecorded := boolInt(meta.OSVOutcomeRecorded)
 	collectedAtPresent := boolInt(meta.CollectedAtPresent)
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, collectors_encoding, collectors_blob, collectors_raw_len, collectors_sha256, osv_failed, osv_recorded, collected_at_present, created_ms)
+		 VALUES(?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id, snapshot_id) DO UPDATE SET
 		 host_id = excluded.host_id,
 		 evidence_epoch = excluded.evidence_epoch,
 		 collectors_json = excluded.collectors_json,
+		 collectors_encoding = excluded.collectors_encoding,
+		 collectors_blob = excluded.collectors_blob,
+		 collectors_raw_len = excluded.collectors_raw_len,
+		 collectors_sha256 = excluded.collectors_sha256,
 		 osv_failed = excluded.osv_failed,
 		 osv_recorded = excluded.osv_recorded,
 		 collected_at_present = excluded.collected_at_present`,
-		meta.WorkspaceID, meta.SnapshotID, meta.HostID, meta.EvidenceEpoch, collectorsJSON, osvFailed, osvRecorded, collectedAtPresent, createdMs)
+		meta.WorkspaceID, meta.SnapshotID, meta.HostID, meta.EvidenceEpoch, evidenceEncodingZlibV1, collectorsBlob, collectorsRawLen, collectorsSum, osvFailed, osvRecorded, collectedAtPresent, createdMs)
 	return err
 }
 
@@ -919,18 +917,31 @@ func (s *SQLiteStore) UpdateSnapshotEvidenceOSVFailed(ctx context.Context, works
 
 func (s *SQLiteStore) GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error) {
 	var meta models.SnapshotEvidenceMeta
-	var osvFailed, osvRecorded, collectedAtPresent int
+	var osvFailed, osvRecorded, collectedAtPresent, collectorsEncoding int
+	var collectorsJSON string
+	var collectorsBlob []byte
+	var collectorsRawLen int64
+	var collectorsSHA []byte
 	err := s.reader().QueryRowContext(ctx,
-		`SELECT workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms
+		`SELECT workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, collectors_encoding, collectors_blob, collectors_raw_len, collectors_sha256, osv_failed, osv_recorded, collected_at_present, created_ms
 		 FROM snapshot_evidence_meta WHERE workspace_id = ? AND snapshot_id = ?`,
 		workspaceID, snapshotID).Scan(&meta.WorkspaceID, &meta.SnapshotID, &meta.HostID, &meta.EvidenceEpoch,
-		&meta.CollectorsJSON, &osvFailed, &osvRecorded, &collectedAtPresent, &meta.CreatedMs)
+		&collectorsJSON, &collectorsEncoding, &collectorsBlob, &collectorsRawLen, &collectorsSHA,
+		&osvFailed, &osvRecorded, &collectedAtPresent, &meta.CreatedMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	if collectorsRawLen < 0 || collectorsRawLen > int64(maxDecodedEvidenceMetaBytes) {
+		return nil, fmt.Errorf("invalid collectors_raw_len %d", collectorsRawLen)
+	}
+	decodedCollectors, err := decodeEvidenceCollectors(collectorsEncoding, collectorsJSON, collectorsBlob, int(collectorsRawLen), collectorsSHA)
+	if err != nil {
+		return nil, err
+	}
+	meta.CollectorsJSON = decodedCollectors
 	meta.OSVFailed = osvFailed != 0
 	meta.OSVOutcomeRecorded = osvRecorded != 0
 	meta.CollectedAtPresent = collectedAtPresent != 0

@@ -197,7 +197,7 @@ func (s *SQLiteStore) MarkDeliverySucceededFenced(ctx context.Context, itemID st
 
 	var workspaceID, kind, dedupeKey string
 	err = tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET status='delivered', lease_until=NULL, last_error='',
- payload_json=CASE WHEN kind='audit' THEN '' ELSE payload_json END, delivered_at=?, updated_at=?
+ payload_json=CASE WHEN kind IN ('audit','alert','wakeup','case_alert','case_wakeup','case_opened') THEN '' ELSE payload_json END, delivered_at=?, updated_at=?
  WHERE id=? AND status='leased' AND (? <= 0 OR attempts=?)
  RETURNING workspace_id, kind, dedupe_key`, stamp, stamp, itemID, expectedAttempts, expectedAttempts).
 		Scan(&workspaceID, &kind, &dedupeKey)

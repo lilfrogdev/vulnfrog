@@ -70,6 +70,8 @@ func runServerCommand(args []string, stdout, stderr io.Writer) int {
 		return runWorkspace(args[1:], stdout, stderr)
 	case "auth":
 		return runAuth(args[1:], stdout, stderr)
+	case "db":
+		return runServerDB(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, formatVersionLine("vulnfrog"))
 		return 0
@@ -86,6 +88,7 @@ func printServerUsage(w io.Writer) {
 	fmt.Fprintln(w, "  workspace  create or list workspaces")
 	fmt.Fprintln(w, "  key        create API keys")
 	fmt.Fprintln(w, "  auth       approve a device-flow login")
+	fmt.Fprintln(w, "  db         database maintenance (downgrade-v22)")
 	fmt.Fprintln(w, "  version    print version and build info")
 }
 
@@ -1238,6 +1241,95 @@ func printAuthUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  approve   approve a device-flow login (vulnfrog server auth approve <USER-CODE>)")
+}
+
+func runServerDB(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printServerDBUsage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printServerDBUsage(stdout)
+		return 0
+	case "downgrade-v22":
+		return runServerDBDowngradeV22(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "vulnfrog server db: unknown subcommand %q\n", args[0])
+		printServerDBUsage(stderr)
+		return 2
+	}
+}
+
+func printServerDBUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnfrog server db <command>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  downgrade-v22   rewrite v23 compressed snapshots and evidence back to legacy JSON for v22 rollback")
+}
+
+func runServerDBDowngradeV22(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vulnfrog server db downgrade-v22", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to server config file")
+	dbPath := fs.String("db", "", "path to SQLite database")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	cfg, err := config.LoadHubConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: load config: %v\n", err)
+		return 1
+	}
+	if set["db"] {
+		cfg.DBPath = *dbPath
+	}
+	target := strings.TrimSpace(cfg.DBPath)
+	if target == "" {
+		fmt.Fprintln(stderr, "vulnfrog server db downgrade-v22: database path is required")
+		return 2
+	}
+	if target != ":memory:" && !strings.HasPrefix(target, "file:") {
+		info, err := os.Stat(target)
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: %v\n", err)
+			return 1
+		}
+		if info.IsDir() {
+			fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: %s is a directory\n", target)
+			return 1
+		}
+	}
+
+	st, err := sqlite.Open(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: open database: %v\n", err)
+		return 1
+	}
+	converted, downgradeErr := st.DowngradeSnapshotsToLegacyJSON(context.Background())
+	closeErr := st.Close()
+	if downgradeErr != nil {
+		fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: %v\n", downgradeErr)
+		return 1
+	}
+	if closeErr != nil {
+		fmt.Fprintf(stderr, "vulnfrog server db downgrade-v22: close database: %v\n", closeErr)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "downgraded %d snapshot(s) to legacy JSON format\n", converted)
+	fmt.Fprintln(stdout, "database is ready for rollback to schema v22")
+	return 0
 }
 
 func runAuthApprove(args []string, stdout, stderr io.Writer) int {

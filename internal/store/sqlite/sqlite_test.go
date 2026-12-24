@@ -4950,8 +4950,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 22 {
-		t.Fatalf("schema version = %d (err=%v), want 22", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
+		t.Fatalf("schema version = %d (err=%v), want 23", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int
@@ -5051,15 +5051,26 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 
 	// Verify chunked PruneExpiredHistory (>500 rows) deletes expired snapshots while keeping latest.
 	expiredAt := now.AddDate(0, 0, -60)
+	bulkHost := models.Host{ID: "h_v15_bulk", WorkspaceID: ws, Hostname: "edge-bulk", CreatedAt: now}
+	if err := s.UpsertHost(ctx, bulkHost); err != nil {
+		t.Fatalf("UpsertHost bulk: %v", err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("begin bulk insert: %v", err)
+	}
+	anchor := formatTime(now.Add(-time.Minute))
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES('snap_exp_anchor', ?, ?, ?, ?, '{}')`,
+		ws, bulkHost.ID, anchor, anchor); err != nil {
+		tx.Rollback()
+		t.Fatalf("insert bulk anchor: %v", err)
 	}
 	for i := 0; i < 540; i++ {
 		ts := formatTime(expiredAt.Add(time.Duration(i) * time.Second))
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, '{}')`,
-			fmt.Sprintf("snap_exp_%04d", i), ws, host.ID, ts, ts); err != nil {
+			fmt.Sprintf("snap_exp_%04d", i), ws, bulkHost.ID, ts, ts); err != nil {
 			tx.Rollback()
 			t.Fatalf("insert expired %d: %v", i, err)
 		}

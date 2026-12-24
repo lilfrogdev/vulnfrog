@@ -170,7 +170,7 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 		"maintenance_windows",
 		"mcp_signal_heads", "mcp_signals",
 		"oauth_auth_codes", "oauth_clients", "oauth_device_codes", "oauth_tokens",
-		"policies", "posture_history", "schema_migrations", "snapshot_evidence_meta", "snapshots", "suppressions",
+		"policies", "posture_history", "schema_migrations", "snapshot_evidence_meta", "snapshot_inventory_blocks", "snapshots", "suppressions",
 		"users", "wakeup_events", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
 	}
 	if !reflect.DeepEqual(tables, wantTables) {
