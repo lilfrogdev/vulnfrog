@@ -1351,7 +1351,7 @@ func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID st
 	if len(hosts) == 0 {
 		return nil, nil
 	}
-	findingFilter := store.FindingFilter{Status: models.FindingStatusOpen}
+	findingFilter := store.FindingFilter{Status: models.FindingStatusOpen, Tags: tags}
 	if hostID != "" {
 		findingFilter.HostID = hostID
 	} else if len(tags) > 0 {

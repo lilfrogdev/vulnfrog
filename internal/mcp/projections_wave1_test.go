@@ -22,6 +22,7 @@ type wave1MCPStore struct {
 	projectionHostIDs   [][]string
 	legacySnapshotCalls int
 	findingFilters      []store.FindingFilter
+	beforeFindings      func()
 }
 
 func (c *wave1MCPStore) GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
@@ -51,7 +52,12 @@ func (c *wave1MCPStore) ListFindings(ctx context.Context, workspaceID string, fi
 	}
 	c.mu.Lock()
 	c.findingFilters = append(c.findingFilters, copied)
+	hook := c.beforeFindings
+	c.beforeFindings = nil
 	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return c.Store.ListFindings(ctx, workspaceID, filter)
 }
 
@@ -62,6 +68,7 @@ func (c *wave1MCPStore) reset() {
 	c.projectionHostIDs = nil
 	c.legacySnapshotCalls = 0
 	c.findingFilters = nil
+	c.beforeFindings = nil
 }
 
 func (c *wave1MCPStore) projections() ([]store.SnapshotProjectionKind, [][]string, int) {
@@ -316,8 +323,27 @@ func TestWave1GetAttackPathsTagFilterUsesHostIDs(t *testing.T) {
 	}
 	filter := counted.lastFindingFilter()
 	requireStringSliceEqual(t, "get_attack_paths ListFindings HostIDs", filter.HostIDs, []string{prod.ID})
-	if filter.HostID != "" || len(filter.Tags) != 0 {
-		t.Fatalf("get_attack_paths ListFindings filter = %+v, want only HostIDs [%s]", filter, prod.ID)
+	if filter.HostID != "" || filter.Tags["env"] != "prod" {
+		t.Fatalf("get_attack_paths ListFindings filter = %+v, want HostIDs [%s] and Tags env=prod", filter, prod.ID)
+	}
+	if len(asSlice(t, result["paths"])) == 0 {
+		t.Fatalf("baseline get_attack_paths unexpectedly returned no paths")
+	}
+
+	counted.reset()
+	counted.mu.Lock()
+	counted.beforeFindings = func() {
+		_, _ = st.SetHostTags(context.Background(), models.DefaultWorkspaceID, prod.ID, map[string]string{"env": "dev"}, time.Now().UTC())
+	}
+	counted.mu.Unlock()
+	retagged, text, isErr := callTool(t, s, token, "get_attack_paths", map[string]any{
+		"tags": map[string]string{"env": "prod"},
+	})
+	if isErr {
+		t.Fatalf("get_attack_paths retagged error: %s", text)
+	}
+	if paths := asSlice(t, retagged["paths"]); len(paths) != 0 {
+		t.Fatalf("retagged host findings leaked into get_attack_paths: %+v", paths)
 	}
 }
 

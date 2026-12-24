@@ -31,7 +31,7 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, 
 	}
 	var findings []models.Finding
 	if len(tagFilter) == 0 || len(hosts) > 0 {
-		filter := store.FindingFilter{}
+		filter := store.FindingFilter{Tags: tagFilter}
 		if len(tagFilter) > 0 {
 			filter.HostIDs = make([]string, len(hosts))
 			for i := range hosts {

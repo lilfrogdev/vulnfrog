@@ -31,6 +31,9 @@ type wave1APIStore struct {
 	queueDepthCalls     int
 	failNextQueueDepth  bool
 	findingFilters      []store.FindingFilter
+	overviewFilters     []store.FindingFilter
+	beforeFindings      func()
+	beforeOverview      func()
 }
 
 func newWave1APIStore(inner *sqlite.SQLiteStore) *wave1APIStore {
@@ -69,6 +72,32 @@ func (c *wave1APIStore) CountPendingDeliveriesByKind(ctx context.Context) (map[s
 }
 
 func (c *wave1APIStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
+	copied := cloneFindingFilter(filter)
+	c.mu.Lock()
+	c.findingFilters = append(c.findingFilters, copied)
+	hook := c.beforeFindings
+	c.beforeFindings = nil
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return c.Store.ListFindings(ctx, workspaceID, filter)
+}
+
+func (c *wave1APIStore) GetFleetFindingOverview(ctx context.Context, workspaceID string, filter store.FindingFilter, topLimit int) (store.FleetFindingOverview, error) {
+	copied := cloneFindingFilter(filter)
+	c.mu.Lock()
+	c.overviewFilters = append(c.overviewFilters, copied)
+	hook := c.beforeOverview
+	c.beforeOverview = nil
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return c.Store.GetFleetFindingOverview(ctx, workspaceID, filter, topLimit)
+}
+
+func cloneFindingFilter(filter store.FindingFilter) store.FindingFilter {
 	copied := filter
 	copied.HostIDs = append([]string(nil), filter.HostIDs...)
 	copied.Categories = append([]models.FindingCategory(nil), filter.Categories...)
@@ -78,10 +107,16 @@ func (c *wave1APIStore) ListFindings(ctx context.Context, workspaceID string, fi
 			copied.Tags[k] = v
 		}
 	}
+	return copied
+}
+
+func (c *wave1APIStore) lastOverviewFilter() store.FindingFilter {
 	c.mu.Lock()
-	c.findingFilters = append(c.findingFilters, copied)
-	c.mu.Unlock()
-	return c.Store.ListFindings(ctx, workspaceID, filter)
+	defer c.mu.Unlock()
+	if len(c.overviewFilters) == 0 {
+		return store.FindingFilter{}
+	}
+	return c.overviewFilters[len(c.overviewFilters)-1]
 }
 
 func (c *wave1APIStore) resetCounts() {
@@ -92,6 +127,9 @@ func (c *wave1APIStore) resetCounts() {
 	c.legacySnapshots = 0
 	c.queueDepthCalls = 0
 	c.findingFilters = nil
+	c.overviewFilters = nil
+	c.beforeFindings = nil
+	c.beforeOverview = nil
 }
 
 func (c *wave1APIStore) projections() (map[store.SnapshotProjectionKind]int, []int, int) {
@@ -425,7 +463,7 @@ func TestWave1RESTSnapshotProjections(t *testing.T) {
 		requireWave1Projection(t, counted, store.SnapshotProjectionCrypto, 1)
 	})
 
-	t.Run("compliance tag filter pushes host ids", func(t *testing.T) {
+	t.Run("compliance tag filter pushes host ids and keeps tag predicate", func(t *testing.T) {
 		counted.resetCounts()
 		var summary models.ComplianceSummary
 		resp := env.request(http.MethodGet, "/api/v1/compliance/summary?tag=env=prod", nil, "", &summary)
@@ -435,8 +473,65 @@ func TestWave1RESTSnapshotProjections(t *testing.T) {
 		}
 		requireWave1Projection(t, counted, store.SnapshotProjectionCompliance, 1)
 		filter := counted.lastFindingFilter()
-		if len(filter.HostIDs) != 1 || filter.HostIDs[0] != hostID || len(filter.Tags) != 0 {
-			t.Fatalf("tagged compliance ListFindings filter = %+v, want HostIDs [%s]", filter, hostID)
+		if len(filter.HostIDs) != 1 || filter.HostIDs[0] != hostID || filter.Tags["env"] != "prod" {
+			t.Fatalf("tagged compliance ListFindings filter = %+v, want HostIDs [%s] and Tags env=prod", filter, hostID)
+		}
+	})
+
+	t.Run("retagged host excluded from compliance and overview findings", func(t *testing.T) {
+		ctx := context.Background()
+		now := time.Now().UTC()
+		if _, err := st.SetHostTags(ctx, models.DefaultWorkspaceID, hostID, map[string]string{"env": "prod"}, now); err != nil {
+			t.Fatalf("seed prod tag: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = st.SetHostTags(ctx, models.DefaultWorkspaceID, hostID, map[string]string{"env": "prod"}, time.Now().UTC())
+		})
+		var baselineOV models.FleetOverview
+		resp := env.request(http.MethodGet, "/api/v1/overview?tag=env=prod", nil, "", &baselineOV)
+		requireStatus(t, resp, http.StatusOK)
+		if baselineOV.FindingCounts.Critical+baselineOV.FindingCounts.High == 0 {
+			t.Fatalf("baseline overview unexpectedly has zero critical/high findings: %+v", baselineOV.FindingCounts)
+		}
+
+		counted.resetCounts()
+		counted.mu.Lock()
+		counted.beforeOverview = func() {
+			_, _ = st.SetHostTags(ctx, models.DefaultWorkspaceID, hostID, map[string]string{"env": "dev"}, time.Now().UTC())
+		}
+		counted.mu.Unlock()
+		var ov models.FleetOverview
+		resp = env.request(http.MethodGet, "/api/v1/overview?tag=env=prod", nil, "", &ov)
+		requireStatus(t, resp, http.StatusOK)
+		ovFilter := counted.lastOverviewFilter()
+		if len(ovFilter.HostIDs) != 1 || ovFilter.HostIDs[0] != hostID || ovFilter.Tags["env"] != "prod" {
+			t.Fatalf("tagged overview filter = %+v, want HostIDs [%s] and Tags env=prod", ovFilter, hostID)
+		}
+		if ov.FindingCounts.Critical != 0 || ov.FindingCounts.High != 0 || len(ov.TopToxicFindings) != 0 {
+			t.Fatalf("retagged host findings leaked into overview: counts=%+v top=%+v", ov.FindingCounts, ov.TopToxicFindings)
+		}
+
+		if _, err := st.SetHostTags(ctx, models.DefaultWorkspaceID, hostID, map[string]string{"env": "prod"}, time.Now().UTC()); err != nil {
+			t.Fatalf("restore prod tag: %v", err)
+		}
+		var baselineSummary models.ComplianceSummary
+		resp = env.request(http.MethodGet, "/api/v1/compliance/summary?tag=env=prod", nil, "", &baselineSummary)
+		requireStatus(t, resp, http.StatusOK)
+		if len(baselineSummary.HostMatrix) != 1 || baselineSummary.HostMatrix[0].OpenFindings == 0 {
+			t.Fatalf("baseline compliance summary unexpectedly has zero open findings: %+v", baselineSummary.HostMatrix)
+		}
+
+		counted.resetCounts()
+		counted.mu.Lock()
+		counted.beforeFindings = func() {
+			_, _ = st.SetHostTags(ctx, models.DefaultWorkspaceID, hostID, map[string]string{"env": "dev"}, time.Now().UTC())
+		}
+		counted.mu.Unlock()
+		var summary models.ComplianceSummary
+		resp = env.request(http.MethodGet, "/api/v1/compliance/summary?tag=env=prod", nil, "", &summary)
+		requireStatus(t, resp, http.StatusOK)
+		if len(summary.HostMatrix) != 1 || summary.HostMatrix[0].OpenFindings != 0 {
+			t.Fatalf("retagged host findings leaked into compliance summary: %+v", summary.HostMatrix)
 		}
 	})
 

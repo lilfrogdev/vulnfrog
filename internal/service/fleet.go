@@ -161,11 +161,9 @@ func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID s
 	}
 	if p.CanReadFindings {
 		if len(opts.Tags) == 0 || len(ids) > 0 {
-			filter := store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p)}
+			filter := store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p), Tags: opts.Tags}
 			if len(opts.Tags) > 0 {
 				filter.HostIDs = ids
-			} else {
-				filter.Tags = opts.Tags
 			}
 			overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, filter, 8)
 			if err != nil {
