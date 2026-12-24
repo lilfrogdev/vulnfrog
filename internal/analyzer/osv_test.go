@@ -2241,3 +2241,194 @@ func TestOSVGetAdvisoryPreservesRawDetailExpiryAndCanceledQuerySkipsNetwork(t *t
 		t.Fatalf("package cache expiry = %v (ok=%v), want %v", pkgExp, ok, detailExp)
 	}
 }
+
+func TestOSVBatchCoalescingSkippedForeignChunkRetriesIndependently(t *testing.T) {
+	// Ensure >= osvBatchWorkers+1 chunks so an early chunk failure leaves the final chunk unscheduled.
+	const totalPkgs = (osvBatchWorkers + 1) * osvBatchSize
+	pkgsA := make([]models.PackageInfo, totalPkgs)
+	for i := 0; i < totalPkgs; i++ {
+		pkgsA[i] = models.PackageInfo{
+			Name:      fmt.Sprintf("pkg-%04d", i),
+			Version:   "1.0.0",
+			Ecosystem: "Go",
+		}
+	}
+	targetPkg := pkgsA[totalPkgs-1]
+
+	started := make(chan struct{}, osvBatchWorkers+2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var targetCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var req osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		hasTarget := false
+		for _, q := range req.Queries {
+			if q.Package.Name == targetPkg.Name {
+				hasTarget = true
+				break
+			}
+		}
+		if hasTarget {
+			targetCalls.Add(1)
+			results := make([]osvBatchResult, len(req.Queries))
+			for i, q := range req.Queries {
+				if q.Package.Name == targetPkg.Name {
+					results[i] = osvBatchResult{Vulns: []osvVuln{{
+						ID:       "CVE-2026-TARGET",
+						Summary:  "target vulnerability",
+						Severity: []osvSeverityScore{{Type: "CVSS_V3", Score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}},
+					}}}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		http.Error(w, "chunk failure", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	defer releaseAll()
+
+	client := NewOSVClient(srv.URL, srv.Client())
+	resA := make(chan osvBatchCallResult, 1)
+	resB := make(chan osvBatchCallResult, 1)
+	go func() {
+		v, err := client.QueryBatch(context.Background(), pkgsA)
+		resA <- osvBatchCallResult{vulns: v, err: err}
+	}()
+	// Wait until all initial workers are occupied on chunks 0..osvBatchWorkers-1 so chunk 4 stays queued.
+	for i := 0; i < osvBatchWorkers; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d batch workers started", i, osvBatchWorkers)
+		}
+	}
+	go func() {
+		v, err := client.QueryBatch(context.Background(), []models.PackageInfo{targetPkg})
+		resB <- osvBatchCallResult{vulns: v, err: err}
+	}()
+	waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", targetPkg), 2)
+	releaseAll()
+
+	gotA := awaitOSVBatchResult(t, resA)
+	if gotA.err == nil {
+		t.Fatal("caller A unexpectedly succeeded after chunk failure")
+	}
+	gotB := awaitOSVBatchResult(t, resB)
+	if gotB.err != nil {
+		t.Fatalf("caller B inherited unrelated foreign chunk error: %v", gotB.err)
+	}
+	if list := gotB.vulns[pkgKey(targetPkg)]; len(list) != 1 || list[0].ID != "CVE-2026-TARGET" {
+		t.Fatalf("caller B vulns = %+v, want CVE-2026-TARGET", list)
+	}
+	if targetCalls.Load() != 1 {
+		t.Fatalf("target package OSV batch calls = %d, want 1", targetCalls.Load())
+	}
+}
+
+func TestOfflineBundleMatchCacheBoundsAndReloadEviction(t *testing.T) {
+	mkBundle := func(advCount int) *OfflineBundle {
+		advs := make([]models.TriageAdvisory, advCount)
+		for i := 0; i < advCount; i++ {
+			advs[i] = models.TriageAdvisory{
+				ID:       fmt.Sprintf("CVE-2026-%04d", i),
+				Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:       "shared-pkg",
+					Ecosystem:  "Ubuntu",
+					Introduced: "0",
+					Fixed:      "9.0.0",
+				}},
+			}
+		}
+		b := &OfflineBundle{Advisories: advs}
+		b.index()
+		return b
+	}
+
+	b1 := mkBundle(2)
+	cache := &OfflineBundleMatchCache{maxEntries: 3, maxVulns: 4}
+	pkgs := []models.PackageInfo{
+		{Name: "zero-1", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-2", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-3", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-4", Version: "1.0", Ecosystem: "Ubuntu"},
+	}
+	if _, err := b1.queryBatchWithCache(context.Background(), pkgs, cache, 1); err != nil {
+		t.Fatalf("queryBatchWithCache zero-match cap: %v", err)
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns := len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries != 3 || gotVulns != 0 {
+		t.Fatalf("after 4 zero-match entries: len=%d storedVulns=%d, want 3/0", gotEntries, gotVulns)
+	}
+
+	// Each shared-pkg version matches 2 vulns; 3 distinct versions would total 6 > maxVulns(4), so oldest evicts to <= 4.
+	vulnPkgs := []models.PackageInfo{
+		{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "shared-pkg", Version: "2.0", Ecosystem: "Ubuntu"},
+		{Name: "shared-pkg", Version: "3.0", Ecosystem: "Ubuntu"},
+	}
+	res, err := b1.queryBatchWithCache(context.Background(), vulnPkgs, cache, 1)
+	if err != nil {
+		t.Fatalf("queryBatchWithCache vuln cap: %v", err)
+	}
+	for _, p := range vulnPkgs {
+		if len(res[pkgKey(p)]) != 2 {
+			t.Fatalf("matched %s = %d, want 2", p.Version, len(res[pkgKey(p)]))
+		}
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries > 3 || gotVulns > 4 || gotVulns != gotEntries*2 {
+		t.Fatalf("after vuln-weight cap: len=%d storedVulns=%d, want len<=3 storedVulns<=4 exact accounting", gotEntries, gotVulns)
+	}
+
+	// Oversized single match (> maxVulns) on a new generation evicts stale entries without caching itself.
+	bBig := mkBundle(5)
+	bigRes, err := bBig.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 2)
+	if err != nil {
+		t.Fatalf("queryBatchWithCache oversized: %v", err)
+	}
+	if len(bigRes[pkgKey(models.PackageInfo{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"})]) != 5 {
+		t.Fatalf("oversized result len = %d, want 5", len(bigRes[pkgKey(models.PackageInfo{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"})]))
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries != 0 || gotVulns != 0 {
+		t.Fatalf("after oversized new-generation entry: len=%d storedVulns=%d, want 0/0", gotEntries, gotVulns)
+	}
+
+	// Bundle generation advance clears stale entries, and a late stale-generation write must not wipe it.
+	if _, err := b1.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "zero-1", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 3); err != nil {
+		t.Fatalf("queryBatchWithCache gen reload: %v", err)
+	}
+	if _, err := b1.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "zero-2", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 1); err != nil {
+		t.Fatalf("queryBatchWithCache stale gen: %v", err)
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	activeGen := cache.activeBundleGen
+	cache.mu.Unlock()
+	if gotEntries != 1 || gotVulns != 0 || activeGen != 3 || cache.Len() != 1 {
+		t.Fatalf("after stale generation write: len=%d storedVulns=%d activeGen=%d, want 1/0/3", gotEntries, gotVulns, activeGen)
+	}
+}

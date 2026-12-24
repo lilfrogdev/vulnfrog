@@ -113,6 +113,17 @@ func (c *lruTTLCache[K, V]) put(key K, val V, expires time.Time, limit int) {
 	}
 }
 
+func (c *lruTTLCache[K, V]) evictOldest() (V, bool) {
+	back := c.order.Back()
+	if back == nil {
+		var zero V
+		return zero, false
+	}
+	old := c.order.Remove(back).(ttlEntry[K, V])
+	delete(c.entries, old.key)
+	return old.value, true
+}
+
 type osvPackageKey struct {
 	ecosystem string
 	name      string
@@ -120,8 +131,9 @@ type osvPackageKey struct {
 }
 
 type osvPackageResult struct {
-	vulns []Vulnerability
-	err   error
+	vulns   []Vulnerability
+	err     error
+	skipped bool
 }
 
 type osvBatchFlight struct {
@@ -419,94 +431,138 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		return out, batchErr
 	}
 
-	queries := osvQueries(pkgs)
-	now := time.Now()
-	type orderedFlight struct {
-		flight   *osvBatchFlight
-		cacheKey osvPackageKey
-		outKey   string
-	}
-	watchedSet := make(map[*osvBatchFlight]struct{})
-	watched := make([]*osvBatchFlight, 0, 4)
-	ordered := make([]orderedFlight, 0, len(queries))
-	misses := make([]osvQuery, 0, len(queries))
-	var myFlight *osvBatchFlight
-	var flightCtx context.Context
-
-	c.mu.Lock()
-	for _, q := range queries {
-		outKey := pkgKey(q.pkg)
-		if cached, ok := c.cache.get(q.key, now); ok {
-			if len(cached) > 0 {
-				out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
-			}
-			continue
-		}
-		if flight := c.pkgInFlight[q.key]; flight != nil {
-			if _, ok := watchedSet[flight]; !ok {
-				flight.waiters++
-				watchedSet[flight] = struct{}{}
-				watched = append(watched, flight)
-			}
-			ordered = append(ordered, orderedFlight{flight: flight, cacheKey: q.key, outKey: outKey})
-			continue
-		}
-		misses = append(misses, q)
-		ordered = append(ordered, orderedFlight{cacheKey: q.key, outKey: outKey})
-	}
-	if len(misses) > 0 {
-		var cancel context.CancelFunc
-		flightCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
-		keys := make([]osvPackageKey, len(misses))
-		for i, q := range misses {
-			keys[i] = q.key
-		}
-		myFlight = &osvBatchFlight{done: make(chan struct{}), waiters: 1, cancel: cancel, keys: keys}
-		if c.pkgInFlight == nil {
-			c.pkgInFlight = make(map[osvPackageKey]*osvBatchFlight)
-		}
-		for _, k := range keys {
-			c.pkgInFlight[k] = myFlight
-		}
-		watched = append(watched, myFlight)
-		for i := range ordered {
-			if ordered[i].flight == nil {
-				ordered[i].flight = myFlight
-			}
-		}
-	}
-	c.mu.Unlock()
-	if myFlight != nil {
-		go func() {
-			defer func() {
-				c.mu.Lock()
-				for _, k := range myFlight.keys {
-					if c.pkgInFlight[k] == myFlight {
-						delete(c.pkgInFlight, k)
-					}
-				}
-				c.mu.Unlock()
-				myFlight.cancel()
-				close(myFlight.done)
-			}()
-			myFlight.results, myFlight.batchErr = c.executeBatchMisses(flightCtx, misses)
-		}()
-	}
-	if err := c.waitFlights(ctx, watched); err != nil {
-		return out, err
-	}
+	pending := osvQueries(pkgs)
 	var batchErr error
-	for _, entry := range ordered {
-		res := entry.flight.results[entry.cacheKey]
-		if res.err != nil && batchErr == nil {
-			batchErr = res.err
+	for attempt := 0; len(pending) > 0; attempt++ {
+		now := time.Now()
+		if attempt > 0 {
+			// Foreign batch skipped these chunks; check cache then run directly without rejoining another batch.
+			misses := make([]osvQuery, 0, len(pending))
+			c.mu.Lock()
+			for _, q := range pending {
+				if cached, ok := c.cache.get(q.key, now); ok {
+					if len(cached) > 0 {
+						outKey := pkgKey(q.pkg)
+						out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
+					}
+					continue
+				}
+				misses = append(misses, q)
+			}
+			c.mu.Unlock()
+			if len(misses) == 0 {
+				break
+			}
+			directResults, directErr := c.executeBatchMisses(ctx, misses)
+			if directErr != nil && batchErr == nil {
+				batchErr = directErr
+			}
+			for _, q := range misses {
+				res := directResults[q.key]
+				if res.err != nil && batchErr == nil {
+					batchErr = res.err
+				}
+				if len(res.vulns) > 0 {
+					outKey := pkgKey(q.pkg)
+					out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(res.vulns))
+				}
+			}
+			break
 		}
-		if len(res.vulns) > 0 {
-			out[entry.outKey] = mergeVulnerabilities(out[entry.outKey], cloneVulnerabilities(res.vulns))
+
+		type orderedFlight struct {
+			flight   *osvBatchFlight
+			query    osvQuery
+			cacheKey osvPackageKey
+			outKey   string
 		}
-	}
-	if myFlight != nil && myFlight.batchErr != nil && batchErr == nil {
-		batchErr = myFlight.batchErr
+		watchedSet := make(map[*osvBatchFlight]struct{})
+		watched := make([]*osvBatchFlight, 0, 4)
+		ordered := make([]orderedFlight, 0, len(pending))
+		misses := make([]osvQuery, 0, len(pending))
+		var myFlight *osvBatchFlight
+		var flightCtx context.Context
+
+		c.mu.Lock()
+		for _, q := range pending {
+			outKey := pkgKey(q.pkg)
+			if cached, ok := c.cache.get(q.key, now); ok {
+				if len(cached) > 0 {
+					out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
+				}
+				continue
+			}
+			if flight := c.pkgInFlight[q.key]; flight != nil {
+				if _, ok := watchedSet[flight]; !ok {
+					flight.waiters++
+					watchedSet[flight] = struct{}{}
+					watched = append(watched, flight)
+				}
+				ordered = append(ordered, orderedFlight{flight: flight, query: q, cacheKey: q.key, outKey: outKey})
+				continue
+			}
+			misses = append(misses, q)
+			ordered = append(ordered, orderedFlight{query: q, cacheKey: q.key, outKey: outKey})
+		}
+		if len(misses) > 0 {
+			var cancel context.CancelFunc
+			flightCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+			keys := make([]osvPackageKey, len(misses))
+			for i, q := range misses {
+				keys[i] = q.key
+			}
+			myFlight = &osvBatchFlight{done: make(chan struct{}), waiters: 1, cancel: cancel, keys: keys}
+			if c.pkgInFlight == nil {
+				c.pkgInFlight = make(map[osvPackageKey]*osvBatchFlight)
+			}
+			for _, k := range keys {
+				c.pkgInFlight[k] = myFlight
+			}
+			watched = append(watched, myFlight)
+			for i := range ordered {
+				if ordered[i].flight == nil {
+					ordered[i].flight = myFlight
+				}
+			}
+		}
+		c.mu.Unlock()
+		if myFlight != nil {
+			go func() {
+				defer func() {
+					c.mu.Lock()
+					for _, k := range myFlight.keys {
+						if c.pkgInFlight[k] == myFlight {
+							delete(c.pkgInFlight, k)
+						}
+					}
+					c.mu.Unlock()
+					myFlight.cancel()
+					close(myFlight.done)
+				}()
+				myFlight.results, myFlight.batchErr = c.executeBatchMisses(flightCtx, misses)
+			}()
+		}
+		if err := c.waitFlights(ctx, watched); err != nil {
+			return out, err
+		}
+		var skippedForeign []osvQuery
+		for _, entry := range ordered {
+			res := entry.flight.results[entry.cacheKey]
+			if entry.flight != myFlight && res.skipped {
+				skippedForeign = append(skippedForeign, entry.query)
+				continue
+			}
+			if res.err != nil && batchErr == nil {
+				batchErr = res.err
+			}
+			if len(res.vulns) > 0 {
+				out[entry.outKey] = mergeVulnerabilities(out[entry.outKey], cloneVulnerabilities(res.vulns))
+			}
+		}
+		if myFlight != nil && myFlight.batchErr != nil && batchErr == nil {
+			batchErr = myFlight.batchErr
+		}
+		pending = skippedForeign
 	}
 	return out, batchErr
 }
@@ -630,12 +686,15 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery) (
 	updates := make([]ttlEntry[osvPackageKey, []Vulnerability], 0, len(misses))
 	for i := range results {
 		chunk := results[i]
-		if chunk.err != nil || chunk.vulns == nil {
-			if chunk.err == nil {
-				chunk.err = batchErr
-			}
+		if chunk.err != nil {
 			for _, query := range chunk.queries {
 				packageResults[query.key] = osvPackageResult{err: chunk.err}
+			}
+			continue
+		}
+		if chunk.vulns == nil {
+			for _, query := range chunk.queries {
+				packageResults[query.key] = osvPackageResult{skipped: true}
 			}
 			continue
 		}

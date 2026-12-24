@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -109,7 +108,7 @@ func offlineMatchCacheSize(t *testing.T, cache *analyzer.OfflineBundleMatchCache
 	if cache == nil {
 		t.Fatal("offline match cache is nil")
 	}
-	return reflect.ValueOf(cache).Elem().FieldByName("entries").Len()
+	return cache.Len()
 }
 
 func sortedStrings(values []string) []string {

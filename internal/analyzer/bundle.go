@@ -40,13 +40,75 @@ type offlineBundleMatchKey struct {
 	thirdParty bool
 }
 
+const offlineBundleMatchMaxVulns = 65536
+
+var offlineBundleCacheForever = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
 type OfflineBundleMatchCache struct {
-	mu      sync.RWMutex
-	entries map[offlineBundleMatchKey][]Vulnerability
+	mu              sync.Mutex
+	entries         lruTTLCache[offlineBundleMatchKey, []Vulnerability]
+	activeBundle    *OfflineBundle
+	activeBundleGen uint64
+	storedVulns     int
+	maxEntries      int
+	maxVulns        int
 }
 
 func NewOfflineBundleMatchCache() *OfflineBundleMatchCache {
-	return &OfflineBundleMatchCache{entries: make(map[offlineBundleMatchKey][]Vulnerability)}
+	return &OfflineBundleMatchCache{
+		maxEntries: osvMaxCacheEntries,
+		maxVulns:   offlineBundleMatchMaxVulns,
+	}
+}
+
+func (c *OfflineBundleMatchCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries.entries)
+}
+
+func (c *OfflineBundleMatchCache) limits() (int, int) {
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = osvMaxCacheEntries
+	}
+	maxVulns := c.maxVulns
+	if maxVulns <= 0 {
+		maxVulns = offlineBundleMatchMaxVulns
+	}
+	return maxEntries, maxVulns
+}
+
+func (c *OfflineBundleMatchCache) putLocked(key offlineBundleMatchKey, vulns []Vulnerability) {
+	maxEntries, maxVulns := c.limits()
+	if c.activeBundle != nil && key.bundleGen > 0 && c.activeBundleGen > 0 && key.bundleGen < c.activeBundleGen {
+		return
+	}
+	if c.activeBundle != key.bundle || c.activeBundleGen != key.bundleGen {
+		c.entries = lruTTLCache[offlineBundleMatchKey, []Vulnerability]{}
+		c.storedVulns = 0
+		c.activeBundle = key.bundle
+		c.activeBundleGen = key.bundleGen
+	}
+	if len(vulns) > maxVulns {
+		return
+	}
+	if prev, ok := c.entries.get(key, time.Time{}); ok {
+		c.storedVulns -= len(prev)
+	}
+	c.entries.put(key, vulns, offlineBundleCacheForever, maxEntries+1)
+	c.storedVulns += len(vulns)
+	for len(c.entries.entries) > maxEntries || c.storedVulns > maxVulns {
+		evicted, ok := c.entries.evictOldest()
+		if !ok {
+			c.storedVulns = 0
+			break
+		}
+		c.storedVulns -= len(evicted)
+	}
 }
 
 type offlineBundleMatchCacheKey struct{}
@@ -353,9 +415,9 @@ func (b *OfflineBundle) queryBatchWithCache(ctx context.Context, pkgs []models.P
 	}
 
 	var misses []pkgMatch
-	cache.mu.RLock()
+	cache.mu.Lock()
 	for _, match := range matches {
-		if vulns, ok := cache.entries[match.mk]; ok {
+		if vulns, ok := cache.entries.get(match.mk, time.Time{}); ok {
 			if len(vulns) > 0 {
 				out[match.key] = cloneVulnerabilities(vulns)
 			}
@@ -363,7 +425,7 @@ func (b *OfflineBundle) queryBatchWithCache(ctx context.Context, pkgs []models.P
 			misses = append(misses, match)
 		}
 	}
-	cache.mu.RUnlock()
+	cache.mu.Unlock()
 	computed := make([][]Vulnerability, len(misses))
 	for i, match := range misses {
 		if ctx != nil {
@@ -374,11 +436,8 @@ func (b *OfflineBundle) queryBatchWithCache(ctx context.Context, pkgs []models.P
 		computed[i], candidateBuf = b.matchPackage(match.pkg, candidateBuf)
 	}
 	cache.mu.Lock()
-	if cache.entries == nil {
-		cache.entries = make(map[offlineBundleMatchKey][]Vulnerability)
-	}
 	for i, match := range misses {
-		cache.entries[match.mk] = computed[i]
+		cache.putLocked(match.mk, computed[i])
 	}
 	cache.mu.Unlock()
 	for i, match := range misses {
