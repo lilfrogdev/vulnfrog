@@ -49,6 +49,7 @@ var (
 	ErrHostTokenInactive        = errors.New("host agent token is inactive")
 	ErrHostTokenUnauthorized    = errors.New("host agent token is unauthorized")
 	ErrBusy                     = errors.New("database is busy")
+	ErrInventoryBlockCorrupt    = errors.New("snapshot inventory block corrupt")
 )
 
 const (
@@ -538,6 +539,9 @@ type Store interface {
 	GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error)
 	GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error)
 	ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error)
+	GetSnapshotInventoryPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.PackageInfo, error)
+	GetSnapshotInventoryContainerPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error)
+	GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, inlinePackages []models.PackageInfo, inlineContainerPackages []models.ContainerPackageInfo) (*models.Snapshot, error)
 
 	// Findings
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)

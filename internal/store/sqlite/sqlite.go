@@ -38,6 +38,7 @@ type SQLiteStore struct {
 	lastOptimizeAt          time.Time
 	optimizeInterval        time.Duration
 	snapshotPruneByteBudget int64
+	onPruneBatch            func(deleted int64, batchBytes int64)
 	suppressionMu           sync.RWMutex
 	suppressionGen          uint64
 	suppressionNextExp      map[string]time.Time
@@ -1115,6 +1116,9 @@ func (s *SQLiteStore) DeleteHost(ctx context.Context, workspaceID, hostID string
 	if err := notFoundIfEmpty(res, err); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM snapshot_evidence_meta WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
 		return err
 	}
@@ -1173,20 +1177,78 @@ AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.snapshot_id=s.id AND j.sta
 AND EXISTS (SELECT 1 FROM snapshots s2 WHERE s2.workspace_id=s.workspace_id AND s2.host_id=s.host_id
 AND (s2.collected_at,s2.created_at,s2.id) > (s.collected_at,s.created_at,s.id))`
 
-const snapshotPruneCandidateQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
+const snapshotPruneSelectFrom = `SELECT s.rowid, s.created_at, octet_length(s.facts_json) + COALESCE(octet_length(s.facts_blob), 0), s.workspace_id, s.host_id, s.pkg_block_digest, s.container_pkg_block_digest, COALESCE(octet_length(pb.payload_blob), 0), COALESCE(octet_length(cb.payload_blob), 0)
 FROM snapshots s INDEXED BY idx_snapshots_created_at
-WHERE s.created_at < ?` + snapshotPruneEligibilityClause + `
+LEFT JOIN snapshot_inventory_blocks pb ON s.pkg_block_digest != '' AND pb.workspace_id = s.workspace_id AND pb.host_id = s.host_id AND pb.kind = 'packages' AND pb.digest = s.pkg_block_digest
+LEFT JOIN snapshot_inventory_blocks cb ON s.container_pkg_block_digest != '' AND cb.workspace_id = s.workspace_id AND cb.host_id = s.host_id AND cb.kind = 'container_packages' AND cb.digest = s.container_pkg_block_digest
+WHERE s.created_at `
+
+const snapshotPruneCandidateQuery = snapshotPruneSelectFrom + `< ?` + snapshotPruneEligibilityClause + `
 ORDER BY s.created_at ASC, s.rowid ASC LIMIT ?`
 
-const snapshotPruneCandidateSameTimeQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
-FROM snapshots s INDEXED BY idx_snapshots_created_at
-WHERE s.created_at = ? AND s.rowid > ?` + snapshotPruneEligibilityClause + `
+const snapshotPruneCandidateSameTimeQuery = snapshotPruneSelectFrom + `= ? AND s.rowid > ?` + snapshotPruneEligibilityClause + `
 ORDER BY s.rowid ASC LIMIT ?`
 
-const snapshotPruneCandidateAfterTimeQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
-FROM snapshots s INDEXED BY idx_snapshots_created_at
-WHERE s.created_at > ? AND s.created_at < ?` + snapshotPruneEligibilityClause + `
+const snapshotPruneCandidateAfterTimeQuery = snapshotPruneSelectFrom + `> ? AND s.created_at < ?` + snapshotPruneEligibilityClause + `
 ORDER BY s.created_at ASC, s.rowid ASC LIMIT ?`
+
+type snapshotPruneCandidate struct {
+	rowid          int64
+	createdAt      string
+	workspaceID    string
+	hostID         string
+	pkgDigest      string
+	cpkgDigest     string
+	pkgBlockBytes  int64
+	cpkgBlockBytes int64
+}
+
+func inventoryBlockGCDeleteQuery(kind string) string {
+	digestColumn := "pkg_block_digest"
+	if kind == models.InventoryBlockKindContainerPackage {
+		digestColumn = "container_pkg_block_digest"
+	}
+	return `DELETE FROM snapshot_inventory_blocks
+ WHERE workspace_id = ? AND host_id = ? AND kind = ? AND digest = ?
+   AND NOT EXISTS (
+     SELECT 1 FROM snapshots s
+     WHERE s.workspace_id = snapshot_inventory_blocks.workspace_id
+       AND s.host_id = snapshot_inventory_blocks.host_id
+       AND s.` + digestColumn + ` = snapshot_inventory_blocks.digest
+       AND s.` + digestColumn + ` != ''
+   )`
+}
+
+func pruneDeletedInventoryBlocks(ctx context.Context, conn *sql.Conn, candidates []snapshotPruneCandidate) error {
+	type blockRef struct {
+		workspaceID string
+		hostID      string
+		kind        string
+		digest      string
+	}
+	refs := []blockRef{}
+	seen := map[blockRef]struct{}{}
+	add := func(workspaceID, hostID, kind, digest string) {
+		if digest == "" {
+			return
+		}
+		ref := blockRef{workspaceID: workspaceID, hostID: hostID, kind: kind, digest: digest}
+		if _, ok := seen[ref]; !ok {
+			seen[ref] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
+	for _, c := range candidates {
+		add(c.workspaceID, c.hostID, models.InventoryBlockKindPackages, c.pkgDigest)
+		add(c.workspaceID, c.hostID, models.InventoryBlockKindContainerPackage, c.cpkgDigest)
+	}
+	for _, ref := range refs {
+		if _, err := conn.ExecContext(ctx, inventoryBlockGCDeleteQuery(ref.kind), ref.workspaceID, ref.hostID, ref.kind, ref.digest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int64, error) {
 	const maxRowsPerBatch = 500
@@ -1200,11 +1262,12 @@ func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int
 			return total, err
 		}
 		var deleted int64
+		var batchBytes int64
 		var nextCreatedAt string
 		var nextRowID int64
 		err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-			var rowids []int64
-			var batchBytes int64
+			var candidates []snapshotPruneCandidate
+			seenBlocks := map[inventoryBlockKey]struct{}{}
 			budgetHit := false
 			collect := func(query string, args ...any) error {
 				rows, err := conn.QueryContext(ctx, query, args...)
@@ -1213,20 +1276,39 @@ func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int
 				}
 				defer rows.Close()
 				for rows.Next() {
-					var rowid, size int64
-					var createdAt string
-					if err := rows.Scan(&rowid, &createdAt, &size); err != nil {
+					var candidate snapshotPruneCandidate
+					var size int64
+					if err := rows.Scan(&candidate.rowid, &candidate.createdAt, &size, &candidate.workspaceID, &candidate.hostID, &candidate.pkgDigest, &candidate.cpkgDigest, &candidate.pkgBlockBytes, &candidate.cpkgBlockBytes); err != nil {
 						return err
 					}
-					if len(rowids) > 0 && batchBytes+size > s.snapshotPruneByteBudget {
+					pkgKey := inventoryBlockKey{workspaceID: candidate.workspaceID, hostID: candidate.hostID, kind: models.InventoryBlockKindPackages, digest: candidate.pkgDigest}
+					cpkgKey := inventoryBlockKey{workspaceID: candidate.workspaceID, hostID: candidate.hostID, kind: models.InventoryBlockKindContainerPackage, digest: candidate.cpkgDigest}
+					rowBytes := size
+					if candidate.pkgDigest != "" {
+						if _, ok := seenBlocks[pkgKey]; !ok {
+							rowBytes += candidate.pkgBlockBytes
+						}
+					}
+					if candidate.cpkgDigest != "" {
+						if _, ok := seenBlocks[cpkgKey]; !ok {
+							rowBytes += candidate.cpkgBlockBytes
+						}
+					}
+					if len(candidates) > 0 && batchBytes+rowBytes > s.snapshotPruneByteBudget {
 						budgetHit = true
 						break
 					}
-					rowids = append(rowids, rowid)
-					batchBytes += size
-					nextCreatedAt = createdAt
-					nextRowID = rowid
-					if len(rowids) >= maxRowsPerBatch {
+					candidates = append(candidates, candidate)
+					if candidate.pkgDigest != "" {
+						seenBlocks[pkgKey] = struct{}{}
+					}
+					if candidate.cpkgDigest != "" {
+						seenBlocks[cpkgKey] = struct{}{}
+					}
+					batchBytes += rowBytes
+					nextCreatedAt = candidate.createdAt
+					nextRowID = candidate.rowid
+					if len(candidates) >= maxRowsPerBatch {
 						budgetHit = true
 						break
 					}
@@ -1241,20 +1323,20 @@ func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int
 				if err := collect(snapshotPruneCandidateSameTimeQuery, cursorCreatedAt, cursorRowID, maxRowsPerBatch); err != nil {
 					return err
 				}
-				if !budgetHit && len(rowids) < maxRowsPerBatch {
-					if err := collect(snapshotPruneCandidateAfterTimeQuery, cursorCreatedAt, stamp, maxRowsPerBatch-len(rowids)); err != nil {
+				if !budgetHit && len(candidates) < maxRowsPerBatch {
+					if err := collect(snapshotPruneCandidateAfterTimeQuery, cursorCreatedAt, stamp, maxRowsPerBatch-len(candidates)); err != nil {
 						return err
 					}
 				}
 			}
-			if len(rowids) == 0 {
+			if len(candidates) == 0 {
 				return nil
 			}
-			placeholders := make([]string, len(rowids))
-			args := make([]any, len(rowids))
-			for i, rowid := range rowids {
+			placeholders := make([]string, len(candidates))
+			args := make([]any, len(candidates))
+			for i, candidate := range candidates {
 				placeholders[i] = "?"
-				args[i] = rowid
+				args[i] = candidate.rowid
 			}
 			res, err := conn.ExecContext(ctx, `DELETE FROM snapshots WHERE rowid IN (`+strings.Join(placeholders, ",")+`)`, args...)
 			if err != nil {
@@ -1262,6 +1344,9 @@ func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int
 			}
 			n, err := res.RowsAffected()
 			if err != nil {
+				return err
+			}
+			if err := pruneDeletedInventoryBlocks(ctx, conn, candidates); err != nil {
 				return err
 			}
 			deleted = n
@@ -1272,6 +1357,9 @@ func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int
 		}
 		if deleted == 0 {
 			return total, nil
+		}
+		if s.onPruneBatch != nil {
+			s.onPruneBatch(deleted, batchBytes)
 		}
 		cursorCreatedAt = nextCreatedAt
 		cursorRowID = nextRowID
@@ -1676,7 +1764,10 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 		snap.CollectedAt = snap.CreatedAt
 	}
 	normalizeFacts(&snap.Facts)
-	factsJSON := encodeJSON(snap.Facts)
+	encoded, err := encodeSnapshotForStorage(snap.Facts)
+	if err != nil {
+		return err
+	}
 	summary := snapshotSummary(snap)
 	projection := buildSnapshotProjection(snap)
 	inv := prepareHostInventory(snap.Facts.Host.Hostname, snap.Facts)
@@ -1698,9 +1789,14 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 		hostname = snap.Facts.Host.Hostname
 	}
 
+	if err := upsertSnapshotInventoryBlocks(ctx, tx, snap.WorkspaceID, snap.HostID, encoded); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json, facts_encoding, facts_blob, facts_raw_len, facts_sha256, pkg_block_digest, container_pkg_block_digest)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snap.ID, snap.WorkspaceID, snap.HostID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt),
+		encoded.factsJSON, encoded.encoding, encoded.blob, encoded.rawLen, encoded.sum, encoded.pkgBlockDigest, encoded.containerPkgBlockDigest); err != nil {
 		return mapConflict(err)
 	}
 
@@ -1721,8 +1817,8 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 
 func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID string) (*models.Snapshot, error) {
 	row := s.reader().QueryRowContext(ctx,
-		`SELECT `+snapshotColumns+` FROM snapshots WHERE workspace_id = ? AND id = ?`, workspaceID, snapshotID)
-	snap, err := scanSnapshot(row)
+		`SELECT `+snapshotJoinColumns+` FROM snapshots s`+snapshotBlockJoins+` WHERE s.workspace_id = ? AND s.id = ?`, workspaceID, snapshotID)
+	snap, err := scanSnapshotWithBlocks(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1734,21 +1830,26 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, workspaceID, snapshotID s
 
 func (s *SQLiteStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
 	out := map[string]*models.Snapshot{}
-	const query = `SELECT s.id,s.workspace_id,s.host_id,s.collected_at,s.created_at,s.facts_json
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	const query = `SELECT ` + snapshotJoinColumns + `
  FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
  AND s.id=COALESCE(
   (SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id=h.latest_snapshot_id AND s1.workspace_id=h.workspace_id AND s1.host_id=h.id),
   (SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id=h.workspace_id AND s2.host_id=h.id ORDER BY s2.collected_at DESC,s2.created_at DESC,s2.id DESC LIMIT 1)
- )
+ )` + snapshotBlockJoins + `
  WHERE h.workspace_id = ?`
-	err := forHostBatches(hostIDs, "h.id", func(filter string, args []any) error {
-		rows, err := s.reader().QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
+	err = forHostBatches(hostIDs, "h.id", func(filter string, args []any) error {
+		rows, err := tx.QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			snap, err := scanSnapshot(rows)
+			snap, err := scanSnapshotWithBlocks(rows)
 			if err != nil {
 				return err
 			}
@@ -1764,15 +1865,15 @@ func (s *SQLiteStore) GetLatestSnapshots(ctx context.Context, workspaceID string
 
 func (s *SQLiteStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
 	row := s.reader().QueryRowContext(ctx,
-		`SELECT s.id,s.workspace_id,s.host_id,s.collected_at,s.created_at,s.facts_json
+		`SELECT `+snapshotJoinColumns+`
  FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
  AND s.id=COALESCE(
   (SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id=h.latest_snapshot_id AND s1.workspace_id=h.workspace_id AND s1.host_id=h.id),
   (SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id=h.workspace_id AND s2.host_id=h.id ORDER BY s2.collected_at DESC,s2.created_at DESC,s2.id DESC LIMIT 1)
- )
+ )`+snapshotBlockJoins+`
  WHERE h.workspace_id = ? AND h.id = ?`,
 		workspaceID, hostID)
-	snap, err := scanSnapshot(row)
+	snap, err := scanSnapshotWithBlocks(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1783,27 +1884,63 @@ func (s *SQLiteStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID
 }
 
 func (s *SQLiteStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error) {
-	query := `SELECT ` + snapshotColumns + ` FROM snapshots WHERE workspace_id = ? AND host_id = ? ORDER BY collected_at DESC, created_at DESC`
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	query := `SELECT ` + storedSnapshotColumns + ` FROM snapshots s WHERE s.workspace_id = ? AND s.host_id = ? ORDER BY s.collected_at DESC, s.created_at DESC`
 	args := []any{workspaceID, hostID}
 	if limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	rows, err := s.reader().QueryContext(ctx, query, args...)
+	stored, err := queryStoredSnapshots(ctx, tx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return loadStoredSnapshots(ctx, tx, workspaceID, stored)
+}
 
-	snaps := []models.Snapshot{}
-	for rows.Next() {
-		snap, err := scanSnapshot(rows)
-		if err != nil {
-			return nil, err
-		}
-		snaps = append(snaps, snap)
+func (s *SQLiteStore) GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, inlinePackages []models.PackageInfo, inlineContainerPackages []models.ContainerPackageInfo) (*models.Snapshot, error) {
+	row := s.reader().QueryRowContext(ctx,
+		`SELECT `+snapshotJoinColumns+`
+ FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
+ AND s.id=COALESCE(
+  (SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id=h.latest_snapshot_id AND s1.workspace_id=h.workspace_id AND s1.host_id=h.id),
+  (SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id=h.workspace_id AND s2.host_id=h.id ORDER BY s2.collected_at DESC,s2.created_at DESC,s2.id DESC LIMIT 1)
+ )`+snapshotBlockJoins+`
+ WHERE h.workspace_id = ? AND h.id = ?`,
+		workspaceID, hostID)
+	stored, pkgBlock, cpkgBlock, err := scanStoredSnapshotWithBlocks(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
 	}
-	return snaps, rows.Err()
+	if err != nil {
+		return nil, err
+	}
+	facts, err := decodeSnapshotFactsFromBlocks(stored.fields, pkgBlock, cpkgBlock)
+	if err == nil {
+		snap := stored.model(facts)
+		return &snap, nil
+	}
+	if stored.fields.factsEncoding != snapshotEncodingZlibV1 {
+		return nil, err
+	}
+	facts, err = recoverSnapshotFactsWithInlineInventory(stored.fields, pkgBlock, cpkgBlock, inlinePackages, inlineContainerPackages)
+	if err != nil {
+		return nil, err
+	}
+	snap := stored.model(facts)
+	return &snap, nil
+}
+
+func (s *SQLiteStore) GetSnapshotInventoryPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.PackageInfo, error) {
+	return decodeInventoryBlockPackages(ctx, s.reader(), workspaceID, hostID, digest)
+}
+
+func (s *SQLiteStore) GetSnapshotInventoryContainerPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error) {
+	return decodeInventoryBlockContainerPackages(ctx, s.reader(), workspaceID, hostID, digest)
 }
 
 func (s *SQLiteStore) ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error) {
@@ -3001,8 +3138,6 @@ func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, chann
 
 const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, agent_uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at`
 
-const snapshotColumns = `id, workspace_id, host_id, collected_at, created_at, facts_json`
-
 const findingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category, f.severity, f.status, f.title, f.description, f.evidence_json, f.remediation, f.remediation_cmd, f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
 
 const findingsByIDsQuery = `SELECT ` + findingColumns + `, COALESCE(h.hostname, '') FROM json_each(?) req CROSS JOIN findings f ON f.workspace_id = ? AND f.id = req.value LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id`
@@ -3063,19 +3198,6 @@ func scanHost(row rowScanner) (models.Host, error) {
 	h.LastSnapshotAt = parseNullTime(lastSnapshot)
 	h.CreatedAt = parseTime(createdAt)
 	return h, nil
-}
-
-func scanSnapshot(row rowScanner) (models.Snapshot, error) {
-	var snap models.Snapshot
-	var collectedAt, createdAt, facts string
-	err := row.Scan(&snap.ID, &snap.WorkspaceID, &snap.HostID, &collectedAt, &createdAt, &facts)
-	if err != nil {
-		return snap, err
-	}
-	snap.CollectedAt = parseTime(collectedAt)
-	snap.CreatedAt = parseTime(createdAt)
-	snap.Facts = decodeFacts(facts)
-	return snap, nil
 }
 
 func scanFinding(row rowScanner) (models.Finding, error) {

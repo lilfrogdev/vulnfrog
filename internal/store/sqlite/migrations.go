@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -906,6 +907,26 @@ var migrations = []migration{
 			UPDATE host_snapshot_projections SET workspace_id = NEW.workspace_id WHERE host_id = NEW.id;
 		 END`,
 	}, postMigrate: backfillMigration22Tx},
+	{version: 23, statements: []string{
+		`CREATE TABLE IF NOT EXISTS snapshot_inventory_blocks (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL CHECK(kind IN ('packages', 'container_packages')),
+			digest TEXT NOT NULL CHECK(length(digest) = 64 AND octet_length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+			codec INTEGER NOT NULL CHECK(codec = 1),
+			raw_len INTEGER NOT NULL CHECK(raw_len > 0),
+			payload_blob BLOB NOT NULL CHECK(typeof(payload_blob) = 'blob' AND length(payload_blob) > 0),
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, host_id, kind, digest)
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_snapshot_inventory_blocks_host ON snapshot_inventory_blocks(host_id)`,
+		`CREATE TRIGGER IF NOT EXISTS trg_hosts_sync_inv_blocks_ws
+		 AFTER UPDATE OF workspace_id ON hosts
+		 WHEN OLD.workspace_id <> NEW.workspace_id
+		 BEGIN
+			UPDATE snapshot_inventory_blocks SET workspace_id = NEW.workspace_id WHERE workspace_id = OLD.workspace_id AND host_id = NEW.id;
+		 END`,
+	}, postMigrate: backfillMigration23Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -1196,6 +1217,99 @@ func backfillMigration22Tx(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+type columnDDL struct {
+	name string
+	ddl  string
+}
+
+func ensureColumnsTx(ctx context.Context, tx *sql.Tx, table string, cols []columnDDL) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, col := range cols {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backfillMigration23Tx(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumnsTx(ctx, tx, "snapshots", []columnDDL{
+		{"facts_encoding", `ALTER TABLE snapshots ADD COLUMN facts_encoding INTEGER NOT NULL DEFAULT 0`},
+		{"facts_blob", `ALTER TABLE snapshots ADD COLUMN facts_blob BLOB`},
+		{"facts_raw_len", `ALTER TABLE snapshots ADD COLUMN facts_raw_len INTEGER NOT NULL DEFAULT 0`},
+		{"facts_sha256", `ALTER TABLE snapshots ADD COLUMN facts_sha256 BLOB`},
+		{"pkg_block_digest", `ALTER TABLE snapshots ADD COLUMN pkg_block_digest TEXT NOT NULL DEFAULT ''`},
+		{"container_pkg_block_digest", `ALTER TABLE snapshots ADD COLUMN container_pkg_block_digest TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS trg_snapshots_guard_v23_downgrade
+		BEFORE INSERT ON snapshots
+		WHEN NEW.facts_encoding = 0
+		  AND EXISTS (
+			SELECT 1 FROM snapshots s
+			WHERE s.workspace_id = NEW.workspace_id
+			  AND s.host_id = NEW.host_id
+			  AND s.facts_encoding != 0
+		  )
+		BEGIN
+			SELECT RAISE(ABORT, 'cannot insert legacy snapshot while v23 compressed snapshots exist for host');
+		END`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_snapshots_pkg_block ON snapshots(workspace_id, host_id, pkg_block_digest) WHERE pkg_block_digest != ''`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_snapshots_container_pkg_block ON snapshots(workspace_id, host_id, container_pkg_block_digest) WHERE container_pkg_block_digest != ''`); err != nil {
+		return err
+	}
+	if err := ensureColumnsTx(ctx, tx, "snapshot_evidence_meta", []columnDDL{
+		{"collectors_encoding", `ALTER TABLE snapshot_evidence_meta ADD COLUMN collectors_encoding INTEGER NOT NULL DEFAULT 0`},
+		{"collectors_blob", `ALTER TABLE snapshot_evidence_meta ADD COLUMN collectors_blob BLOB`},
+		{"collectors_raw_len", `ALTER TABLE snapshot_evidence_meta ADD COLUMN collectors_raw_len INTEGER NOT NULL DEFAULT 0`},
+		{"collectors_sha256", `ALTER TABLE snapshot_evidence_meta ADD COLUMN collectors_sha256 BLOB`},
+	}); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS trg_snapshot_evidence_meta_guard_v23_downgrade
+		BEFORE INSERT ON snapshot_evidence_meta
+		WHEN NEW.collectors_encoding = 0
+		  AND EXISTS (
+			SELECT 1 FROM snapshot_evidence_meta m
+			WHERE m.workspace_id = NEW.workspace_id
+			  AND m.host_id = NEW.host_id
+			  AND m.collectors_encoding != 0
+		  )
+		BEGIN
+			SELECT RAISE(ABORT, 'cannot insert legacy snapshot evidence while v23 compressed evidence exists for host');
+		END`); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *SQLiteStore) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1213,6 +1327,10 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	var prevMaxVersion int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&prevMaxVersion); err != nil {
 		return err
+	}
+	maxVersion := migrations[len(migrations)-1].version
+	if prevMaxVersion > maxVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", prevMaxVersion, maxVersion)
 	}
 
 	for _, m := range migrations {

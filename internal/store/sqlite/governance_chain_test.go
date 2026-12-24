@@ -359,6 +359,8 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
 	now := ts(2026, 9, 4, 9, 0, 0)
+	deliveredAt := now.Add(time.Minute)
+	stamp := formatTime(deliveredAt)
 
 	auditPayload := `{"secret":"audit-detail"}`
 	res, err := s.AppendGovernanceAudit(ctx, store.GovernanceAuditAppendParams{
@@ -372,49 +374,123 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendGovernanceAudit: %v", err)
 	}
-	var payload, status string
-	if err := s.db.QueryRowContext(ctx, `SELECT payload_json, status FROM delivery_outbox WHERE id = ?`, res.OutboxID).Scan(&payload, &status); err != nil {
-		t.Fatalf("query audit outbox before delivery: %v", err)
-	}
-	if payload != auditPayload || status != models.DeliveryStatusLeased {
-		t.Fatalf("audit outbox before delivery = (%q,%q)", payload, status)
-	}
-	if err := s.MarkDeliverySucceeded(ctx, res.OutboxID, now); err != nil {
-		t.Fatalf("MarkDeliverySucceeded audit: %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT payload_json, status FROM delivery_outbox WHERE id = ?`, res.OutboxID).Scan(&payload, &status); err != nil {
-		t.Fatalf("query audit outbox after delivery: %v", err)
-	}
-	if payload != "" || status != models.DeliveryStatusDelivered {
-		t.Fatalf("audit outbox after delivery = (%q,%q), want ('',delivered)", payload, status)
+	if err := s.MarkDeliverySucceededFenced(ctx, res.OutboxID, 1, deliveredAt); err != nil {
+		t.Fatalf("MarkDeliverySucceededFenced audit: %v", err)
 	}
 
-	wakeupPayload := `{"wakeup_id":"wake_1"}`
+	kinds := []string{
+		models.DeliveryKindAlert,
+		models.DeliveryKindWakeup,
+		models.DeliveryKindCaseAlert,
+		models.DeliveryKindCaseWakeup,
+		models.DeliveryKindCaseOpened,
+	}
+	for _, kind := range kinds {
+		payload := fmt.Sprintf(`{"kind":%q,"secret":"payload-detail"}`, kind)
+		if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+			ID:            "dlv_" + kind,
+			WorkspaceID:   ws,
+			Kind:          kind,
+			DedupeKey:     kind + ":dedupe",
+			PayloadJSON:   payload,
+			NextAttemptAt: now,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatalf("EnqueueDelivery %s: %v", kind, err)
+		}
+	}
+	claimed, err := s.ClaimPendingDeliveries(ctx, now, time.Minute, 10)
+	if err != nil || len(claimed) != len(kinds) {
+		t.Fatalf("ClaimPendingDeliveries = %+v, err=%v, want %d", claimed, err, len(kinds))
+	}
+	for _, item := range claimed {
+		if err := s.MarkDeliverySucceeded(ctx, item.ID, deliveredAt); err != nil {
+			t.Fatalf("MarkDeliverySucceeded %s: %v", item.Kind, err)
+		}
+	}
+
+	checkDelivered := func(id, wantKind, wantDedupe string) {
+		t.Helper()
+		var payload, dedupe, status, delivered, updated, kind string
+		var attempts int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT kind, payload_json, dedupe_key, status, attempts, delivered_at, updated_at FROM delivery_outbox WHERE id = ?`, id).
+			Scan(&kind, &payload, &dedupe, &status, &attempts, &delivered, &updated); err != nil {
+			t.Fatalf("query delivered %s: %v", id, err)
+		}
+		if kind != wantKind || payload != "" || dedupe != wantDedupe || status != models.DeliveryStatusDelivered ||
+			attempts != 1 || delivered != stamp || updated != stamp {
+			t.Fatalf("delivered row %s = kind=%q payload=%q dedupe=%q status=%q attempts=%d delivered=%q updated=%q",
+				id, kind, payload, dedupe, status, attempts, delivered, updated)
+		}
+	}
+	checkDelivered(res.OutboxID, models.DeliveryKindAudit, "audit:aud_payload")
+	for _, kind := range kinds {
+		checkDelivered("dlv_"+kind, kind, kind+":dedupe")
+	}
+
+	pendingPayload := `{"pending":true}`
 	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-		ID:            "dlv_wakeup",
+		ID:            "dlv_pending_untouched",
+		WorkspaceID:   ws,
+		Kind:          models.DeliveryKindAudit,
+		DedupeKey:     "audit:pending",
+		PayloadJSON:   pendingPayload,
+		NextAttemptAt: now.Add(time.Hour),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("EnqueueDelivery pending: %v", err)
+	}
+	if err := s.MarkDeliverySucceeded(ctx, "dlv_pending_untouched", deliveredAt); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("MarkDeliverySucceeded pending error = %v, want ErrNotFound", err)
+	}
+
+	leasedPayload := `{"leased":true}`
+	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+		ID:            "dlv_leased_untouched",
 		WorkspaceID:   ws,
 		Kind:          models.DeliveryKindWakeup,
-		DedupeKey:     "wakeup:wake_1",
-		PayloadJSON:   wakeupPayload,
+		DedupeKey:     "wakeup:leased",
+		PayloadJSON:   leasedPayload,
 		NextAttemptAt: now,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}); err != nil {
-		t.Fatalf("EnqueueDelivery wakeup: %v", err)
+		t.Fatalf("EnqueueDelivery leased: %v", err)
 	}
-	claimed, err := s.ClaimPendingDeliveries(ctx, now, time.Minute, 10)
-	if err != nil || len(claimed) != 1 || claimed[0].ID != "dlv_wakeup" {
-		t.Fatalf("ClaimPendingDeliveries = %+v, err=%v", claimed, err)
+	leased, err := s.ClaimPendingDeliveries(ctx, now, time.Hour, 10)
+	if err != nil || len(leased) != 1 || leased[0].ID != "dlv_leased_untouched" {
+		t.Fatalf("ClaimPendingDeliveries leased = %+v, err=%v", leased, err)
 	}
-	if err := s.MarkDeliverySucceeded(ctx, "dlv_wakeup", now); err != nil {
-		t.Fatalf("MarkDeliverySucceeded wakeup: %v", err)
+	if err := s.MarkDeliverySucceededFenced(ctx, "dlv_leased_untouched", 99, deliveredAt); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale MarkDeliverySucceededFenced error = %v, want ErrNotFound", err)
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT payload_json, status FROM delivery_outbox WHERE id = ?`, "dlv_wakeup").Scan(&payload, &status); err != nil {
-		t.Fatalf("query wakeup outbox after delivery: %v", err)
+
+	deadPayload := `{"dead_letter":true}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO delivery_outbox(id, workspace_id, kind, dedupe_key, payload_json, status, attempts, max_attempts, next_attempt_at, lease_until, last_error, created_at, updated_at, delivered_at)
+		 VALUES('dlv_dead_untouched', ?, ?, 'alert:dead', ?, 'dead_letter', 2, 2, ?, NULL, 'exhausted', ?, ?, NULL)`,
+		ws, models.DeliveryKindCaseAlert, deadPayload, formatTime(now), formatTime(now), formatTime(now)); err != nil {
+		t.Fatalf("insert dead letter row: %v", err)
 	}
-	if payload != wakeupPayload || status != models.DeliveryStatusDelivered {
-		t.Fatalf("non-audit payload was altered: (%q,%q)", payload, status)
+
+	checkUntouched := func(id, wantStatus, wantKind, wantDedupe, wantPayload string) {
+		t.Helper()
+		var payload, dedupe, status, kind string
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT kind, payload_json, dedupe_key, status FROM delivery_outbox WHERE id = ?`, id).
+			Scan(&kind, &payload, &dedupe, &status); err != nil {
+			t.Fatalf("query %s: %v", id, err)
+		}
+		if kind != wantKind || payload != wantPayload || dedupe != wantDedupe || status != wantStatus {
+			t.Fatalf("non-delivered row %s changed: kind=%q payload=%q dedupe=%q status=%q", id, kind, payload, dedupe, status)
+		}
 	}
+	checkUntouched("dlv_pending_untouched", models.DeliveryStatusPending, models.DeliveryKindAudit, "audit:pending", pendingPayload)
+	checkUntouched("dlv_leased_untouched", models.DeliveryStatusLeased, models.DeliveryKindWakeup, "wakeup:leased", leasedPayload)
+	checkUntouched("dlv_dead_untouched", models.DeliveryStatusDeadLetter, models.DeliveryKindCaseAlert, "alert:dead", deadPayload)
 }
 
 func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
@@ -478,8 +554,8 @@ func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 22 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 22", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 23", version, err)
 	}
 	for _, wsID := range []string{"ws_legacy_a", "ws_legacy_b"} {
 		var enabledAt int64

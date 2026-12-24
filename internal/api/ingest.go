@@ -106,6 +106,7 @@ func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	w.Header().Set(models.CapabilityHeader, models.CapabilityInventoryRefsV1)
 	var req struct {
 		AgentVersion       string `json:"agent_version"`
 		UptimeSeconds      *int64 `json:"uptime_seconds"`
@@ -172,9 +173,23 @@ func (w *responseStatusWriter) Write(p []byte) (int, error) {
 
 func (w *responseStatusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+type ingestInventoryRefs struct {
+	PackagesSHA256          *string `json:"packages_sha256"`
+	ContainerPackagesSHA256 *string `json:"container_packages_sha256"`
+}
+
 func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	s.handleIngestSnapshotWithRefsMode(w, r, p, false)
+}
+
+func (s *Server) handleIngestSnapshotRefs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	s.handleIngestSnapshotWithRefsMode(w, r, p, true)
+}
+
+func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http.Request, p *auth.Principal, requireRefs bool) {
 	rw := &responseStatusWriter{ResponseWriter: w}
 	w = rw
+	w.Header().Set(models.CapabilityHeader, models.CapabilityInventoryRefsV1)
 	defer func() {
 		if s.metrics == nil {
 			return
@@ -198,6 +213,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		Tags          map[string]string    `json:"tags"`
 		SnapshotMode  string               `json:"snapshot_mode"`
 		InventoryHash string               `json:"inventory_hash"`
+		InventoryRefs *ingestInventoryRefs `json:"inventory_refs,omitempty"`
 	}
 	raw, err := readMaybeGzipRaw(w, r, snapshotBodyLimit, snapshotBodyLimit)
 	if err != nil {
@@ -234,6 +250,45 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		evidenceEpoch = strings.TrimSpace(supplement.Facts.EvidenceEpoch)
 	}
 	req.Facts.EvidenceEpoch = evidenceEpoch
+	if req.InventoryRefs != nil {
+		if req.InventoryRefs.PackagesSHA256 != nil {
+			if !models.IsValidInventoryDigest(*req.InventoryRefs.PackagesSHA256) {
+				writeError(w, http.StatusBadRequest, "invalid inventory_refs.packages_sha256")
+				return
+			}
+			if req.Facts.Packages != nil {
+				writeError(w, http.StatusBadRequest, "cannot specify both inline packages and inventory_refs.packages_sha256")
+				return
+			}
+		}
+		if req.InventoryRefs.ContainerPackagesSHA256 != nil {
+			if !models.IsValidInventoryDigest(*req.InventoryRefs.ContainerPackagesSHA256) {
+				writeError(w, http.StatusBadRequest, "invalid inventory_refs.container_packages_sha256")
+				return
+			}
+			if req.Facts.ContainerPackages != nil {
+				writeError(w, http.StatusBadRequest, "cannot specify both inline container_packages and inventory_refs.container_packages_sha256")
+				return
+			}
+		}
+	}
+	if requireRefs && (req.InventoryRefs == nil || (req.InventoryRefs.PackagesSHA256 == nil && req.InventoryRefs.ContainerPackagesSHA256 == nil)) {
+		writeError(w, http.StatusBadRequest, "inventory_refs required")
+		return
+	}
+	var resolvedRefs *models.SnapshotInventoryRefs
+	if req.InventoryRefs != nil {
+		candidate := &models.SnapshotInventoryRefs{}
+		if req.InventoryRefs.PackagesSHA256 != nil {
+			candidate.PackagesSHA256 = *req.InventoryRefs.PackagesSHA256
+		}
+		if req.InventoryRefs.ContainerPackagesSHA256 != nil {
+			candidate.ContainerPackagesSHA256 = *req.InventoryRefs.ContainerPackagesSHA256
+		}
+		if !candidate.IsEmpty() {
+			resolvedRefs = candidate
+		}
+	}
 	if len(req.Facts.Packages) > 10000 || len(req.Facts.ContainerPackages) > 10000 {
 		writeError(w, http.StatusRequestEntityTooLarge, "too many packages in snapshot")
 		return
@@ -303,7 +358,57 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusInternalServerError, "unable to load host")
 		return
 	}
-	prev, err := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+	if resolvedRefs != nil {
+		var missing []string
+		if ref := resolvedRefs.PackagesSHA256; ref != "" {
+			pkgs, lookupErr := s.store.GetSnapshotInventoryPackages(ctx, p.WorkspaceID, host.ID, ref)
+			if errors.Is(lookupErr, store.ErrNotFound) || errors.Is(lookupErr, store.ErrInventoryBlockCorrupt) {
+				missing = append(missing, models.InventoryBlockKindPackages)
+			} else if lookupErr != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load inventory block")
+				return
+			} else {
+				req.Facts.Packages = pkgs
+			}
+		}
+		if ref := resolvedRefs.ContainerPackagesSHA256; ref != "" {
+			cpkgs, lookupErr := s.store.GetSnapshotInventoryContainerPackages(ctx, p.WorkspaceID, host.ID, ref)
+			if errors.Is(lookupErr, store.ErrNotFound) || errors.Is(lookupErr, store.ErrInventoryBlockCorrupt) {
+				missing = append(missing, models.InventoryBlockKindContainerPackage)
+			} else if lookupErr != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load inventory block")
+				return
+			} else {
+				req.Facts.ContainerPackages = cpkgs
+			}
+		}
+		if len(missing) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":   "referenced inventory block not found",
+				"code":    models.ErrorCodeInventoryRefMissing,
+				"missing": missing,
+			})
+			return
+		}
+	}
+	if len(req.Facts.Packages) > 10000 || len(req.Facts.ContainerPackages) > 10000 {
+		writeError(w, http.StatusRequestEntityTooLarge, "too many packages in snapshot")
+		return
+	}
+	var inlinePkgs []models.PackageInfo
+	if (resolvedRefs == nil || resolvedRefs.PackagesSHA256 == "") && len(req.Facts.Packages) > 0 {
+		inlinePkgs = req.Facts.Packages
+	}
+	var inlineCpkgs []models.ContainerPackageInfo
+	if (resolvedRefs == nil || resolvedRefs.ContainerPackagesSHA256 == "") && len(req.Facts.ContainerPackages) > 0 {
+		inlineCpkgs = req.Facts.ContainerPackages
+	}
+	var prev *models.Snapshot
+	if len(inlinePkgs) > 0 || len(inlineCpkgs) > 0 {
+		prev, err = s.store.GetLatestSnapshotWithInlineRecovery(ctx, p.WorkspaceID, host.ID, inlinePkgs, inlineCpkgs)
+	} else {
+		prev, err = s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		prev = nil
 	} else if err != nil {
@@ -331,6 +436,11 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	}
 	if detail, invalid := snapshotEvidenceStructureIssue(snap); invalid {
 		writeError(w, http.StatusBadRequest, detail)
+		return
+	}
+	refs, err := snapshotInventoryRefsResponse(snap.Facts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to encode inventory refs")
 		return
 	}
 	if s.metrics != nil {
@@ -376,13 +486,17 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	if isAsync {
 		s.wakeAnalysisWorkers()
 		s.updateAnalysisQueueMetric(ctx)
-		writeJSON(w, http.StatusAccepted, map[string]any{
+		resp := map[string]any{
 			"status":          "accepted",
 			"snapshot_id":     snap.ID,
 			"host_id":         host.ID,
 			"host_revision":   updatedHost.Revision,
 			"analysis_status": analysisStatusPending,
-		})
+		}
+		if refs != nil {
+			resp["inventory_refs"] = refs
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
 
@@ -419,14 +533,18 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 				writeError(w, http.StatusInternalServerError, "unable to load host")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
+			resp := map[string]any{
 				"snapshot_id":    snap.ID,
 				"host_id":        host.ID,
 				"host_revision":  latest.Revision,
 				"posture_score":  latest.PostureScore,
 				"finding_counts": latest.FindingCounts,
 				"drift_count":    len(drift),
-			})
+			}
+			if refs != nil {
+				resp["inventory_refs"] = refs
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
@@ -435,14 +553,36 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request, p 
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, now)
 	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, analysis.policy, r, false)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"snapshot_id":    snap.ID,
 		"host_id":        host.ID,
 		"host_revision":  committedHost.Revision,
 		"posture_score":  committedHost.PostureScore,
 		"finding_counts": committedHost.FindingCounts,
 		"drift_count":    len(drift),
-	})
+	}
+	if refs != nil {
+		resp["inventory_refs"] = refs
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func snapshotInventoryRefsResponse(facts models.SnapshotFacts) (*models.SnapshotInventoryRefs, error) {
+	_, pkgDigest, err := models.CanonicalPackagesJSON(facts.Packages)
+	if err != nil {
+		return nil, err
+	}
+	_, cpkgDigest, err := models.CanonicalContainerPackagesJSON(facts.ContainerPackages)
+	if err != nil {
+		return nil, err
+	}
+	if pkgDigest == "" && cpkgDigest == "" {
+		return nil, nil
+	}
+	return &models.SnapshotInventoryRefs{
+		PackagesSHA256:          pkgDigest,
+		ContainerPackagesSHA256: cpkgDigest,
+	}, nil
 }
 
 type snapshotAnalysis struct {

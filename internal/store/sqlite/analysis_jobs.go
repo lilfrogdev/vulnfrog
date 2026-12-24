@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -153,6 +152,49 @@ func loadSnapshotForPostureTx(ctx context.Context, tx *sql.Tx, workspaceID, snap
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	var factsEncoding int
+	var factsJSON string
+	var factsBlob, factsSHA []byte
+	var factsRawLen int64
+	var pkgDigest, cpkgDigest string
+	err = tx.QueryRowContext(ctx,
+		`SELECT facts_encoding, facts_json, facts_blob, facts_raw_len, facts_sha256, pkg_block_digest, container_pkg_block_digest
+		 FROM snapshots WHERE workspace_id = ? AND id = ?`,
+		workspaceID, snapshotID).Scan(&factsEncoding, &factsJSON, &factsBlob, &factsRawLen, &factsSHA, &pkgDigest, &cpkgDigest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if factsEncoding != snapshotEncodingLegacy {
+		facts, err := decodeDynamicFactsV1(factsEncoding, factsBlob, factsRawLen, factsSHA, pkgDigest, cpkgDigest)
+		if err != nil {
+			return nil, err
+		}
+		if facts.CollectionMode != models.CollectionModeNodePosture {
+			return nil, nil
+		}
+		return &models.Snapshot{
+			ID:          snapshotID,
+			WorkspaceID: workspaceID,
+			Facts: models.SnapshotFacts{
+				CollectionMode:   facts.CollectionMode,
+				CollectorReports: facts.CollectorReports,
+			},
+		}, nil
+	}
+	if err := validateLegacySnapshotRow(storedSnapshotFields{
+		factsJSON:               factsJSON,
+		factsEncoding:           factsEncoding,
+		factsBlob:               factsBlob,
+		factsRawLen:             factsRawLen,
+		factsSHA256:             factsSHA,
+		pkgBlockDigest:          pkgDigest,
+		containerPkgBlockDigest: cpkgDigest,
+	}); err != nil {
+		return nil, err
+	}
 	err = tx.QueryRowContext(ctx,
 		`SELECT COALESCE(json_extract(facts_json, '$.collection_mode'), ''),
 		        CASE WHEN json_extract(facts_json, '$.collection_mode') = ?
@@ -220,21 +262,21 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 	snap.HostID = host.ID
 	normalizeFacts(&snap.Facts)
 
-	var collectorsJSON string
+	var collectorsBlob []byte
+	var collectorsRawLen int
+	var collectorsSum []byte
 	if evidenceMeta != nil {
-		collectorsJSON = evidenceMeta.CollectorsJSON
-		if collectorsJSON == "" {
-			collectorsJSON = "{}"
-		}
-		if !json.Valid([]byte(collectorsJSON)) {
-			return nil, nil, nil, fmt.Errorf("collectors_json is not valid json")
-		}
-		if len(collectorsJSON) > 16384 {
-			return nil, nil, nil, fmt.Errorf("collectors_json exceeds 16384 bytes")
+		var err error
+		collectorsBlob, collectorsRawLen, collectorsSum, err = encodeEvidenceCollectors(evidenceMeta.CollectorsJSON)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 	}
 
-	factsJSON := encodeJSON(snap.Facts)
+	encoded, err := encodeSnapshotForStorage(snap.Facts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	summary := snapshotSummary(snap)
 	projection := buildSnapshotProjection(snap)
 	inv := prepareHostInventory(firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname), snap.Facts)
@@ -243,7 +285,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 	var confirmResult *store.AgentTokenConfirmResult
 	var signalNotifications []store.SignalNotification
 
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var currentRev int64
 		var currentHostname string
 		var cred hostCredentialState
@@ -304,9 +346,14 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			ips = snap.Facts.Host.IPs
 		}
 
+		if err := upsertSnapshotInventoryBlocks(ctx, conn, workspaceID, host.ID, encoded); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
-			snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt), factsJSON); err != nil {
+			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json, facts_encoding, facts_blob, facts_raw_len, facts_sha256, pkg_block_digest, container_pkg_block_digest)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			snap.ID, workspaceID, host.ID, formatTime(snap.CollectedAt), formatTime(snap.CreatedAt),
+			encoded.factsJSON, encoded.encoding, encoded.blob, encoded.rawLen, encoded.sum, encoded.pkgBlockDigest, encoded.containerPkgBlockDigest); err != nil {
 			return mapConflict(err)
 		}
 		if evidenceMeta != nil {
@@ -316,9 +363,9 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 				createdMs = now.UnixMilli()
 			}
 			if _, err := conn.ExecContext(ctx,
-				`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, osv_failed, osv_recorded, collected_at_present, created_ms)
-				 VALUES(?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-				workspaceID, snap.ID, host.ID, evidenceMeta.EvidenceEpoch, collectorsJSON, boolInt(collectedAtPresent), createdMs); err != nil {
+				`INSERT INTO snapshot_evidence_meta(workspace_id, snapshot_id, host_id, evidence_epoch, collectors_json, collectors_encoding, collectors_blob, collectors_raw_len, collectors_sha256, osv_failed, osv_recorded, collected_at_present, created_ms)
+				 VALUES(?, ?, ?, ?, '{}', ?, ?, ?, ?, 0, 0, ?, ?)`,
+				workspaceID, snap.ID, host.ID, evidenceMeta.EvidenceEpoch, evidenceEncodingZlibV1, collectorsBlob, collectorsRawLen, collectorsSum, boolInt(collectedAtPresent), createdMs); err != nil {
 				return mapConflict(err)
 			}
 		}
