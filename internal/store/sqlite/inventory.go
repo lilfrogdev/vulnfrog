@@ -119,12 +119,15 @@ func replaceHostInventoryTx(ctx context.Context, tx sqlTxConn, workspaceID, host
 		return nil
 	}
 	if oldPkg != pkgHash {
-		rows := make([][]any, len(packages))
-		for i, p := range packages {
-			rows[i] = []any{p[0], p[1], p[2], p[3], p[4], p[5], p[6]}
-		}
-		if err := replace("inventory_packages", `INSERT INTO inventory_packages(workspace_id, host_id, hostname, source, container_name, name, version, arch, ecosystem, manager, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, rows); err != nil {
+		if oldPkg == "" || len(packages) == 0 {
+			rows := make([][]any, len(packages))
+			for i, p := range packages {
+				rows[i] = []any{p[0], p[1], p[2], p[3], p[4], p[5], p[6]}
+			}
+			if err := replace("inventory_packages", insertInventoryPackageSQL, rows); err != nil {
+				return err
+			}
+		} else if err := replaceHostPackagesIncremental(ctx, tx, workspaceID, hostID, hostname, packages, updated); err != nil {
 			return err
 		}
 	}
@@ -138,8 +141,102 @@ func replaceHostInventoryTx(ctx context.Context, tx sqlTxConn, workspaceID, host
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE hosts SET inventory_hash = ? WHERE workspace_id = ? AND id = ?`, combined, workspaceID, hostID)
+	hashSQL := `UPDATE hosts SET inventory_hash = ? WHERE workspace_id = ? AND id = ?`
+	hashArgs := []any{combined, workspaceID, hostID}
+	if oldPkg != pkgHash {
+		hashSQL = `UPDATE hosts SET inventory_hash = ?, inventory_packages_updated_at = ? WHERE workspace_id = ? AND id = ?`
+		hashArgs = []any{combined, updated, workspaceID, hostID}
+	}
+	_, err = tx.ExecContext(ctx, hashSQL, hashArgs...)
 	return err
+}
+
+const insertInventoryPackageSQL = `INSERT INTO inventory_packages(workspace_id, host_id, hostname, source, container_name, name, version, arch, ecosystem, manager, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+func replaceHostPackagesIncremental(ctx context.Context, tx sqlTxConn, workspaceID, hostID, hostname string, packages [][7]string, updated string) error {
+	type packageKey [8]string
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, hostname, source, container_name, name, version, arch, ecosystem, manager
+		FROM inventory_packages WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID)
+	if err != nil {
+		return err
+	}
+	existing := map[packageKey][]int64{}
+	existingCount := 0
+	for rows.Next() {
+		var rowid int64
+		var key packageKey
+		if err := rows.Scan(&rowid, &key[0], &key[1], &key[2], &key[3], &key[4], &key[5], &key[6], &key[7]); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[key] = append(existing[key], rowid)
+		existingCount++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	toInsert := make([][7]string, 0, len(packages))
+	for _, p := range packages {
+		key := packageKey{hostname, p[0], p[1], p[2], p[3], p[4], p[5], p[6]}
+		ids := existing[key]
+		if len(ids) == 0 {
+			toInsert = append(toInsert, p)
+			continue
+		}
+		existing[key] = ids[1:]
+	}
+	toDelete := make([]int64, 0, existingCount)
+	for _, ids := range existing {
+		toDelete = append(toDelete, ids...)
+	}
+
+	if existingCount == 0 || (len(toDelete)+len(toInsert))*2 >= existingCount+len(packages) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inventory_packages WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID); err != nil {
+			return err
+		}
+		return insertInventoryPackages(ctx, tx, workspaceID, hostID, hostname, packages, updated)
+	}
+
+	const deleteChunk = 500
+	for start := 0; start < len(toDelete); start += deleteChunk {
+		chunk := toDelete[start:min(start+deleteChunk, len(toDelete))]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, rowid := range chunk {
+			placeholders[i] = "?"
+			args[i] = rowid
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inventory_packages WHERE rowid IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return insertInventoryPackages(ctx, tx, workspaceID, hostID, hostname, toInsert, updated)
+}
+
+func insertInventoryPackages(ctx context.Context, tx sqlTxConn, workspaceID, hostID, hostname string, packages [][7]string, updated string) error {
+	if len(packages) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, insertInventoryPackageSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	args := make([]any, 11)
+	args[0], args[1], args[2], args[10] = workspaceID, hostID, hostname, updated
+	for _, p := range packages {
+		for i := range p {
+			args[3+i] = p[i]
+		}
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func inventoryPackageRows(facts models.SnapshotFacts) [][7]string {
@@ -336,21 +433,31 @@ func dedupePorts(ports []int) []int {
 	return out
 }
 
-func (s *SQLiteStore) SearchInventoryPackages(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryPackage, error) {
-	query := `SELECT workspace_id, host_id, hostname, source, container_name, name, version, arch, ecosystem, manager, updated_at
-		FROM inventory_packages WHERE workspace_id = ?`
+func searchInventoryPackagesQuery(workspaceID string, filter store.InventoryFilter) (string, []any) {
+	query := `SELECT p.workspace_id, p.host_id, p.hostname, p.source, p.container_name, p.name, p.version, p.arch, p.ecosystem, p.manager,
+ CASE WHEN COALESCE(h.inventory_packages_updated_at, '') <> '' THEN h.inventory_packages_updated_at ELSE p.updated_at END
+ FROM inventory_packages p
+ LEFT JOIN hosts h ON h.workspace_id = p.workspace_id AND h.id = p.host_id
+ WHERE p.workspace_id = ?`
 	args := []any{workspaceID}
 	if filter.HostID != "" {
-		query += ` AND host_id = ?`
+		query += ` AND p.host_id = ?`
 		args = append(args, filter.HostID)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		query += ` AND (instr(lower(name), ?) > 0 OR instr(lower(version), ?) > 0 OR instr(lower(ecosystem), ?) > 0 OR instr(lower(container_name), ?) > 0 OR instr(lower(hostname), ?) > 0)`
+		query += ` AND (instr(lower(p.name), ?) > 0 OR instr(lower(p.version), ?) > 0 OR instr(lower(p.ecosystem), ?) > 0 OR instr(lower(p.container_name), ?) > 0 OR instr(lower(p.hostname), ?) > 0)`
 		args = append(args, q, q, q, q, q)
 	}
-	query += ` ORDER BY name COLLATE NOCASE ASC, hostname ASC, source ASC LIMIT ?`
-	args = append(args, inventoryLimit(filter.Limit))
+	if filter.HostID != "" {
+		query += ` ORDER BY +p.name COLLATE NOCASE ASC, p.hostname ASC, p.source ASC, p.container_name ASC, p.version ASC, p.host_id ASC, p.name COLLATE BINARY ASC LIMIT ?`
+	} else {
+		query += ` ORDER BY p.name COLLATE NOCASE ASC, p.hostname ASC, p.source ASC, p.container_name ASC, p.version ASC, p.host_id ASC, p.name COLLATE BINARY ASC LIMIT ?`
+	}
+	return query, append(args, inventoryLimit(filter.Limit))
+}
 
+func (s *SQLiteStore) SearchInventoryPackages(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryPackage, error) {
+	query, args := searchInventoryPackagesQuery(workspaceID, filter)
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -370,7 +477,7 @@ func (s *SQLiteStore) SearchInventoryPackages(ctx context.Context, workspaceID s
 	return packages, rows.Err()
 }
 
-func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryContainer, error) {
+func searchInventoryContainersQuery(workspaceID string, filter store.InventoryFilter) (string, []any) {
 	query := `SELECT workspace_id, host_id, hostname, container_id, name, image, state, running_as_root, privileged, docker_sock, host_network, ports_json, public, updated_at
 		FROM inventory_containers WHERE workspace_id = ?`
 	args := []any{workspaceID}
@@ -385,9 +492,16 @@ func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID
 		query += ` AND (instr(lower(name), ?) > 0 OR instr(lower(image), ?) > 0 OR instr(lower(hostname), ?) > 0 OR instr(lower(state), ?) > 0)`
 		args = append(args, q, q, q, q)
 	}
-	query += ` ORDER BY hostname ASC, name COLLATE NOCASE ASC LIMIT ?`
-	args = append(args, inventoryLimit(filter.Limit))
+	if filter.HostID != "" {
+		query += ` ORDER BY +hostname ASC, name COLLATE NOCASE ASC LIMIT ?`
+	} else {
+		query += ` ORDER BY hostname ASC, name COLLATE NOCASE ASC LIMIT ?`
+	}
+	return query, append(args, inventoryLimit(filter.Limit))
+}
 
+func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryContainer, error) {
+	query, args := searchInventoryContainersQuery(workspaceID, filter)
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -415,7 +529,7 @@ func (s *SQLiteStore) SearchInventoryContainers(ctx context.Context, workspaceID
 	return containers, rows.Err()
 }
 
-func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryService, error) {
+func searchInventoryServicesQuery(workspaceID string, filter store.InventoryFilter) (string, []any) {
 	query := `SELECT workspace_id, host_id, hostname, unit_name, process_name, user_name, active, public, ports_json, updated_at
 		FROM inventory_services WHERE workspace_id = ?`
 	args := []any{workspaceID}
@@ -430,9 +544,16 @@ func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID s
 		query += ` AND (instr(lower(unit_name), ?) > 0 OR instr(lower(process_name), ?) > 0 OR instr(lower(user_name), ?) > 0 OR instr(lower(hostname), ?) > 0)`
 		args = append(args, q, q, q, q)
 	}
-	query += ` ORDER BY public DESC, unit_name COLLATE NOCASE ASC, hostname ASC LIMIT ?`
-	args = append(args, inventoryLimit(filter.Limit))
+	if filter.HostID != "" {
+		query += ` ORDER BY +public DESC, unit_name COLLATE NOCASE ASC, hostname ASC LIMIT ?`
+	} else {
+		query += ` ORDER BY public DESC, unit_name COLLATE NOCASE ASC, hostname ASC LIMIT ?`
+	}
+	return query, append(args, inventoryLimit(filter.Limit))
+}
 
+func (s *SQLiteStore) SearchInventoryServices(ctx context.Context, workspaceID string, filter store.InventoryFilter) ([]models.InventoryService, error) {
+	query, args := searchInventoryServicesQuery(workspaceID, filter)
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

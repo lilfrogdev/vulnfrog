@@ -126,6 +126,34 @@ func loadSnapshotForPostureTx(ctx context.Context, tx *sql.Tx, workspaceID, snap
 	}
 	var mode, reportsJSON string
 	err := tx.QueryRowContext(ctx,
+		`SELECT collection_mode, node_reports_json FROM host_snapshot_projections WHERE workspace_id = ? AND snapshot_id = ? AND projection_version = ?`,
+		workspaceID, snapshotID, store.CurrentSnapshotProjectionVersion).Scan(&mode, &reportsJSON)
+	if err == nil {
+		switch mode {
+		case "", models.CollectionModeStandard:
+			if reportsJSON == "" {
+				return nil, nil
+			}
+		case models.CollectionModeNodePosture:
+			trimmed := strings.TrimSpace(reportsJSON)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				var reports map[string]models.CollectorReport
+				if json.Unmarshal([]byte(trimmed), &reports) == nil {
+					return &models.Snapshot{
+						ID:          snapshotID,
+						WorkspaceID: workspaceID,
+						Facts: models.SnapshotFacts{
+							CollectionMode:   mode,
+							CollectorReports: reports,
+						},
+					}, nil
+				}
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	err = tx.QueryRowContext(ctx,
 		`SELECT COALESCE(json_extract(facts_json, '$.collection_mode'), ''),
 		        CASE WHEN json_extract(facts_json, '$.collection_mode') = ?
 		             THEN COALESCE(json_extract(facts_json, '$.collector_reports'), '')
@@ -208,6 +236,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 
 	factsJSON := encodeJSON(snap.Facts)
 	summary := snapshotSummary(snap)
+	projection := buildSnapshotProjection(snap)
 	inv := prepareHostInventory(firstNonEmpty(host.Hostname, snap.Facts.Host.Hostname), snap.Facts)
 	var updatedHost *models.Host
 	var createdJob *models.AnalysisJob
@@ -327,6 +356,9 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			}
 		} else if rows == 0 {
 			return store.ErrNotFound
+		}
+		if err := upsertSnapshotProjection(ctx, conn, workspaceID, host.ID, snap.ID, snap.CollectedAt, projection); err != nil {
+			return err
 		}
 
 		if confirm != nil {

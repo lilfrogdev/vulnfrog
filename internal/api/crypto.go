@@ -6,6 +6,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 func (s *Server) handleCryptoPosture(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -32,7 +33,7 @@ func (s *Server) handleCryptoPosture(w http.ResponseWriter, r *http.Request, p *
 		}
 		hosts = selected
 	}
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	snapshots, err := s.latestSnapshotProjections(ctx, p.WorkspaceID, hosts, store.SnapshotProjectionCrypto)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
 		return

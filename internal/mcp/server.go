@@ -44,6 +44,8 @@ const (
 	defaultLogQueryLimit = 100
 	defaultAuditLimit    = 50
 	runtimeRecentCap     = 25
+
+	processSearchHostBatchSize = 10
 )
 
 type Options struct {
@@ -1349,9 +1351,14 @@ func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID st
 	if len(hosts) == 0 {
 		return nil, nil
 	}
-	findingFilter := store.FindingFilter{Status: models.FindingStatusOpen}
+	findingFilter := store.FindingFilter{Status: models.FindingStatusOpen, Tags: tags}
 	if hostID != "" {
 		findingFilter.HostID = hostID
+	} else if len(tags) > 0 {
+		findingFilter.HostIDs = make([]string, len(hosts))
+		for i := range hosts {
+			findingFilter.HostIDs[i] = hosts[i].ID
+		}
 	}
 	findings, err := s.store.ListFindings(ctx, workspaceID, findingFilter)
 	if err != nil {
@@ -1467,40 +1474,43 @@ func (s *Server) searchProcesses(ctx context.Context, workspaceID string, filter
 			return nil, err
 		}
 	}
-	snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts, "")
-	if err != nil {
-		return nil, err
-	}
 	query := strings.ToLower(strings.TrimSpace(filter.Query))
 	items := make([]map[string]any, 0)
-	for _, host := range hosts {
-		if len(items) >= limit {
-			break
+	for start := 0; start < len(hosts) && len(items) < limit; start += processSearchHostBatchSize {
+		end := min(start+processSearchHostBatchSize, len(hosts))
+		snapshots, err := s.latestSnapshotProjections(ctx, workspaceID, hosts[start:end], "", store.SnapshotProjectionProcesses)
+		if err != nil {
+			return nil, err
 		}
-		snapshot := snapshots[host.ID]
-		if snapshot == nil {
-			continue
-		}
-		hostname := host.Hostname
-		if hostname == "" {
-			hostname = snapshot.Facts.Host.Hostname
-		}
-		for _, proc := range snapshot.Facts.Processes {
+		for _, host := range hosts[start:end] {
 			if len(items) >= limit {
 				break
 			}
-			if query != "" && !processMatchesQuery(proc, hostname, query) {
+			snapshot := snapshots[host.ID]
+			if snapshot == nil {
 				continue
 			}
-			items = append(items, map[string]any{
-				"host_id":  host.ID,
-				"hostname": hostname,
-				"pid":      proc.PID,
-				"ppid":     proc.PPID,
-				"user":     proc.User,
-				"comm":     proc.Comm,
-				"args":     proc.Args,
-			})
+			hostname := host.Hostname
+			if hostname == "" {
+				hostname = snapshot.Facts.Host.Hostname
+			}
+			for _, proc := range snapshot.Facts.Processes {
+				if len(items) >= limit {
+					break
+				}
+				if query != "" && !processMatchesQuery(proc, hostname, query) {
+					continue
+				}
+				items = append(items, map[string]any{
+					"host_id":  host.ID,
+					"hostname": hostname,
+					"pid":      proc.PID,
+					"ppid":     proc.PPID,
+					"user":     proc.User,
+					"comm":     proc.Comm,
+					"args":     proc.Args,
+				})
+			}
 		}
 	}
 	return items, nil
@@ -1773,7 +1783,7 @@ func (s *Server) getRuntimeSummary(ctx context.Context, p *auth.Principal, raw j
 		openByHost[finding.HostID]++
 	}
 
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, hostFilter)
+	snapshots, err := s.latestSnapshotProjections(ctx, p.WorkspaceID, hosts, hostFilter, store.SnapshotProjectionRuntime)
 	if err != nil {
 		return nil, err
 	}
@@ -2127,7 +2137,7 @@ func (s *Server) getFIMStatus(ctx context.Context, p *auth.Principal, raw json.R
 		driftByPath[key] = append(driftByPath[key], event)
 	}
 
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, hostFilter)
+	snapshots, err := s.latestSnapshotProjections(ctx, p.WorkspaceID, hosts, hostFilter, store.SnapshotProjectionFIM)
 	if err != nil {
 		return nil, err
 	}
@@ -3279,7 +3289,7 @@ func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw js
 		}
 		hosts = filtered
 	}
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts, "")
+	snapshots, err := s.latestSnapshotProjections(ctx, p.WorkspaceID, hosts, "", store.SnapshotProjectionCrypto)
 	if err != nil {
 		return nil, err
 	}
@@ -3350,7 +3360,7 @@ func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, i
 		findings = nil
 	} else {
 		if includeSnapshots {
-			snapshots, err = s.latestSnapshots(ctx, workspaceID, hosts, "")
+			snapshots, err = s.latestSnapshotProjections(ctx, workspaceID, hosts, "", store.SnapshotProjectionCompliance)
 			if err != nil {
 				return nil, nil, nil, models.Policy{}, err
 			}
@@ -3609,6 +3619,19 @@ func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts 
 		return nil, nil
 	}
 	return s.store.GetLatestSnapshots(ctx, workspaceID, ids)
+}
+
+func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID string, hosts []models.Host, hostFilter string, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
+	ids := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if hostFilter == "" || host.ID == hostFilter {
+			ids = append(ids, host.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.store.GetLatestSnapshotProjections(ctx, workspaceID, ids, kind)
 }
 
 func processMatchesQuery(proc models.ProcessInfo, hostname, q string) bool {

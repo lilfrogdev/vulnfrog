@@ -192,6 +192,11 @@ type Server struct {
 	postureMu     sync.Mutex
 	postureLastAt map[string]time.Time
 
+	outboxMetricsMu          sync.Mutex
+	outboxMetricsLastAt      time.Time
+	outboxMetricsMinInterval time.Duration
+	outboxMetricsDraining    bool
+
 	cases   *cases.Reconciler
 	metrics *metrics.Registry
 }
@@ -296,34 +301,35 @@ func NewServer(opts Options) *Server {
 		oidc:                 opts.OIDC,
 		allowHTTPBootstrap:   opts.AllowHTTPBootstrap,
 
-		osvClient:               opts.OSVClient,
-		osvTracked:              osvTracked,
-		offlineBundlePath:       strings.TrimSpace(opts.OfflineBundlePath),
-		offlineBundlePubKey:     opts.OfflineBundlePubKey,
-		offlineBundlePubKeyPath: strings.TrimSpace(opts.OfflineBundlePubKeyPath),
-		offlineBundleMaxAge:     max(opts.OfflineBundleMaxAge, 0),
-		now:                     opts.Now,
-		bundleSHA256:            strings.TrimSpace(opts.OfflineBundleSHA256),
-		bundleLoaded:            strings.TrimSpace(opts.OfflineBundleSHA256) != "",
-		bundleVerified:          opts.OfflineBundleVerified,
-		bundleKeyID:             strings.TrimSpace(opts.OfflineBundleKeyID),
-		bundleSignedAt:          bundleSignedAt,
-		epssSpikeThreshold:      opts.EPSSSpikeThreshold,
-		advisoryRefreshInterval: opts.AdvisoryRefreshInterval,
-		advisoryReevalPageSize:  opts.AdvisoryReevalPageSize,
-		staleSnapshotThreshold:  opts.StaleSnapshotThreshold,
-		logRetentionDays:        max(opts.LogRetentionDays, 0),
-		tlsMode:                 tlsMode,
-		agentBinaryDir:          strings.TrimSpace(opts.AgentBinaryDir),
-		asyncMaxWorkers:         asyncMaxWorkers,
-		asyncMaxPending:         asyncMaxPending,
-		disableAnalysisWorkers:  opts.DisableAnalysisWorkers,
-		analysisLeaseDuration:   leaseDuration,
-		analysisRetryBackoff:    retryBackoff,
-		maxDynamicOAuthClients:  opts.MaxDynamicOAuthClients,
-		crossOrigin:             http.NewCrossOriginProtection(),
-		postureLastAt:           make(map[string]time.Time),
-		metrics:                 opts.Metrics,
+		osvClient:                opts.OSVClient,
+		osvTracked:               osvTracked,
+		offlineBundlePath:        strings.TrimSpace(opts.OfflineBundlePath),
+		offlineBundlePubKey:      opts.OfflineBundlePubKey,
+		offlineBundlePubKeyPath:  strings.TrimSpace(opts.OfflineBundlePubKeyPath),
+		offlineBundleMaxAge:      max(opts.OfflineBundleMaxAge, 0),
+		now:                      opts.Now,
+		bundleSHA256:             strings.TrimSpace(opts.OfflineBundleSHA256),
+		bundleLoaded:             strings.TrimSpace(opts.OfflineBundleSHA256) != "",
+		bundleVerified:           opts.OfflineBundleVerified,
+		bundleKeyID:              strings.TrimSpace(opts.OfflineBundleKeyID),
+		bundleSignedAt:           bundleSignedAt,
+		epssSpikeThreshold:       opts.EPSSSpikeThreshold,
+		advisoryRefreshInterval:  opts.AdvisoryRefreshInterval,
+		advisoryReevalPageSize:   opts.AdvisoryReevalPageSize,
+		staleSnapshotThreshold:   opts.StaleSnapshotThreshold,
+		logRetentionDays:         max(opts.LogRetentionDays, 0),
+		tlsMode:                  tlsMode,
+		agentBinaryDir:           strings.TrimSpace(opts.AgentBinaryDir),
+		asyncMaxWorkers:          asyncMaxWorkers,
+		asyncMaxPending:          asyncMaxPending,
+		disableAnalysisWorkers:   opts.DisableAnalysisWorkers,
+		analysisLeaseDuration:    leaseDuration,
+		analysisRetryBackoff:     retryBackoff,
+		maxDynamicOAuthClients:   opts.MaxDynamicOAuthClients,
+		crossOrigin:              http.NewCrossOriginProtection(),
+		postureLastAt:            make(map[string]time.Time),
+		outboxMetricsMinInterval: 5 * time.Second,
+		metrics:                  opts.Metrics,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -768,9 +774,6 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	if s.store == nil || ctx.Err() != nil {
 		return 0
 	}
-	if s.metrics != nil {
-		defer s.updateDeliveryQueueMetrics(ctx)
-	}
 	var (
 		items []models.DeliveryOutboxItem
 		err   error
@@ -791,6 +794,7 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 		if ctx.Err() == nil {
 			log.Printf("outbox: claim failed: %v", err)
 		}
+		s.maybeUpdateDeliveryQueueMetrics(ctx, false, false)
 		return 0
 	}
 	var wg sync.WaitGroup
@@ -803,6 +807,14 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 		s.healthMu.Lock()
 		s.healthCache = healthSnapshot{}
 		s.healthMu.Unlock()
+	}
+	switch {
+	case len(items) == s.outboxMaxWorkers:
+		s.maybeUpdateDeliveryQueueMetrics(ctx, true, false)
+	case len(items) > 0:
+		s.maybeUpdateDeliveryQueueMetrics(ctx, false, true)
+	default:
+		s.maybeUpdateDeliveryQueueMetrics(ctx, false, false)
 	}
 	return len(items)
 }
@@ -820,17 +832,65 @@ func deliveryMetricKind(kind string) string {
 	}
 }
 
-func (s *Server) updateDeliveryQueueMetrics(ctx context.Context) {
+func (s *Server) maybeUpdateDeliveryQueueMetrics(ctx context.Context, draining bool, force bool) {
 	if s.metrics == nil || s.store == nil {
 		return
 	}
+	interval := s.outboxMetricsMinInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	now := s.currentTime()
+	s.outboxMetricsMu.Lock()
+	defer s.outboxMetricsMu.Unlock()
+	effectiveForce := force
+	if draining {
+		s.outboxMetricsDraining = true
+	} else if s.outboxMetricsDraining {
+		effectiveForce = true
+	}
+	elapsed := now.Sub(s.outboxMetricsLastAt)
+	if !effectiveForce && !s.outboxMetricsLastAt.IsZero() && elapsed >= 0 && elapsed < interval {
+		return
+	}
+	if s.updateDeliveryQueueMetricsLocked(ctx) {
+		s.outboxMetricsLastAt = now
+		if !draining {
+			s.outboxMetricsDraining = false
+		}
+	} else if force {
+		s.outboxMetricsDraining = true
+	}
+}
+
+func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID string, hosts []models.Host, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
+	if len(hosts) == 0 {
+		return map[string]*models.Snapshot{}, nil
+	}
+	ids := make([]string, len(hosts))
+	for i := range hosts {
+		ids[i] = hosts[i].ID
+	}
+	return s.store.GetLatestSnapshotProjections(ctx, workspaceID, ids, kind)
+}
+
+func (s *Server) updateDeliveryQueueMetrics(ctx context.Context) {
+	s.outboxMetricsMu.Lock()
+	defer s.outboxMetricsMu.Unlock()
+	s.updateDeliveryQueueMetricsLocked(ctx)
+}
+
+func (s *Server) updateDeliveryQueueMetricsLocked(ctx context.Context) bool {
+	if s.metrics == nil || s.store == nil {
+		return false
+	}
 	reader, ok := s.store.(deliveryQueueDepthReader)
 	if !ok {
-		return
+		return false
 	}
 	counts, err := reader.CountPendingDeliveriesByKind(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	totals := map[string]int{"alert": 0, "wakeup": 0, "audit": 0, "other": 0}
 	for kind, count := range counts {
@@ -839,6 +899,7 @@ func (s *Server) updateDeliveryQueueMetrics(ctx context.Context) {
 	for kind, count := range totals {
 		s.metrics.SetDeliveryQueueDepth(kind, count)
 	}
+	return true
 }
 
 func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutboxItem) {

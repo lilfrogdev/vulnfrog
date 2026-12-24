@@ -93,8 +93,8 @@ func TestHostTokenMigrationV20FreshUpgradeAndRoleBackfill(t *testing.T) {
 	ctx := context.Background()
 	fresh := newTestStore(t)
 	var version int
-	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 21 {
-		t.Fatalf("fresh schema version = %d (err=%v), want 21", version, err)
+	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 22 {
+		t.Fatalf("fresh schema version = %d (err=%v), want 22", version, err)
 	}
 	columns := map[string]bool{}
 	rows, err := fresh.db.QueryContext(ctx, `PRAGMA table_info(hosts)`)
@@ -220,8 +220,8 @@ func TestHostTokenMigrationV20FreshUpgradeAndRoleBackfill(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 21 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 21", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 22 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 22", version, err)
 	}
 	legacyHost, err := upgraded.GetHost(ctx, "ws_v18", "host_v18")
 	if err != nil {
