@@ -174,6 +174,8 @@ if ($Version -eq 'latest') {
     $BaseUrl = "$Releases/download/$Version"
 }
 $AssetUrl = if ($DownloadUrl) { $DownloadUrl } else { "$BaseUrl/$Asset" }
+$ZipAsset = "vulnfrog-windows-$Arch.zip"
+$ZipUrl = "$BaseUrl/$ZipAsset"
 $ResolvedChecksumsUrl = if ($ChecksumsUrl) { $ChecksumsUrl } else { "$BaseUrl/SHA256SUMS" }
 if (-not $Uninstall) {
     if ($ChecksumsUrl) { $null = Assert-SafeUrl '-ChecksumsUrl' $ChecksumsUrl $true }
@@ -184,8 +186,11 @@ $ChecksumSource = if ($Sha256) { "pinned SHA-256 $Sha256" } else { $ResolvedChec
 $Cosign = Get-Command cosign -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $CheckSignature = $VerifySignature -or (-not $Sha256 -and $Cosign -and $ResolvedChecksumsUrl.StartsWith("$Releases/", [StringComparison]::OrdinalIgnoreCase))
 if ($DryRun) {
-    Write-Output "Dry run: install $Version", "Architecture: $Arch", "Asset: $Asset", "Download: $AssetUrl",
-        "Checksums: $ChecksumSource", "Verify signature: $CheckSignature", "Install path: $Target", "User PATH: $PathAction"
+    Write-Output "Dry run: install $Version", "Architecture: $Arch", "Asset: $Asset", "Download: $AssetUrl"
+    if (-not $Sha256 -and -not $DownloadUrl) {
+        Write-Output "Archive: $ZipUrl (preferred when listed in SHA256SUMS)"
+    }
+    Write-Output "Checksums: $ChecksumSource", "Verify signature: $CheckSignature", "Install path: $Target", "User PATH: $PathAction"
     return
 }
 if ($CheckSignature -and -not $Cosign) { throw 'Install cosign to use -VerifySignature.' }
@@ -195,12 +200,7 @@ New-Item -ItemType Directory -Path $TempDir | Out-Null
 try {
     $TmpBin = Join-Path $TempDir $Asset
     $AllowHttpBinary = [bool]($Sha256 -and ([Uri]$AssetUrl).Scheme -eq 'http')
-    Invoke-SafeDownload $AssetUrl $TmpBin $AllowHttpBinary
-    if (-not (Test-Path -LiteralPath $TmpBin -PathType Leaf) -or (Get-Item -LiteralPath $TmpBin).Length -eq 0) {
-        throw 'Downloaded binary is missing or empty.'
-    }
-    $Actual = (Get-FileHash -LiteralPath $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    if (-not $Sha256) {
+    if (-not $Sha256 -and -not $DownloadUrl) {
         $ChecksumsPath = Join-Path $TempDir 'SHA256SUMS'
         Invoke-SafeDownload $ResolvedChecksumsUrl $ChecksumsPath $false
         if ($CheckSignature) {
@@ -213,15 +213,102 @@ try {
                 --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' $ChecksumsPath
             if ($LASTEXITCODE -ne 0) { throw 'Cosign signature verification failed.' }
         }
+        $ZipSha256 = $null
+        $RawSha256 = $null
         foreach ($Line in Get-Content -LiteralPath $ChecksumsPath) {
-            if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(?:.*[/\\])?([^/\\]+)$' -and $Matches[2] -ceq $Asset) {
-                if ($Sha256) { throw "Duplicate checksums for $Asset." }
-                $Sha256 = $Matches[1].ToLowerInvariant()
+            if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(?:.*[/\\])?([^/\\]+)$') {
+                $EntryName = $Matches[2]
+                $EntryHash = $Matches[1].ToLowerInvariant()
+                if ($EntryName -ceq $ZipAsset) {
+                    if ($ZipSha256) { throw "Duplicate checksums for $ZipAsset." }
+                    $ZipSha256 = $EntryHash
+                } elseif ($EntryName -ceq $Asset) {
+                    if ($RawSha256) { throw "Duplicate checksums for $Asset." }
+                    $RawSha256 = $EntryHash
+                }
             }
         }
-        if (-not $Sha256) { throw "No valid checksum for $Asset." }
+        $CanUseZip = $false
+        if ($ZipSha256) {
+            try {
+                Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+                Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+                $CanUseZip = $null -ne [System.IO.Compression.ZipArchiveEntry].GetProperty('ExternalAttributes')
+            } catch {
+                $CanUseZip = $false
+            }
+        }
+        if ($ZipSha256 -and $CanUseZip) {
+            $TmpZip = Join-Path $TempDir $ZipAsset
+            Invoke-SafeDownload $ZipUrl $TmpZip $false
+            if (-not (Test-Path -LiteralPath $TmpZip -PathType Leaf) -or (Get-Item -LiteralPath $TmpZip).Length -eq 0) {
+                throw 'Downloaded archive is missing or empty.'
+            }
+            $ZipActual = (Get-FileHash -LiteralPath $TmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($ZipActual -cne $ZipSha256) { throw "SHA-256 mismatch for $ZipAsset." }
+            $Archive = [System.IO.Compression.ZipFile]::OpenRead($TmpZip)
+            $EntryStream = $null
+            $OutStream = $null
+            try {
+                if ($Archive.Entries.Count -ne 1) { throw "Archive must contain exactly one member: $ZipAsset." }
+                $Entry = $Archive.Entries[0]
+                if ($Entry.FullName -cne $Asset) { throw "Unexpected archive member: $($Entry.FullName)" }
+                if ((($Entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw "Refusing symlink archive member: $($Entry.FullName)." }
+                if (($Entry.ExternalAttributes -band 0x400) -ne 0) { throw "Refusing reparse point archive member: $($Entry.FullName)." }
+                $EntryStream = $Entry.Open()
+                $OutStream = [System.IO.File]::Create($TmpBin)
+                $EntryStream.CopyTo($OutStream)
+            } finally {
+                if ($null -ne $OutStream) { $OutStream.Dispose() }
+                if ($null -ne $EntryStream) { $EntryStream.Dispose() }
+                $Archive.Dispose()
+            }
+            if (-not (Test-Path -LiteralPath $TmpBin -PathType Leaf) -or (Get-Item -LiteralPath $TmpBin).Length -eq 0) {
+                throw 'Extracted binary is missing or empty.'
+            }
+            if ($RawSha256) {
+                $Actual = (Get-FileHash -LiteralPath $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($Actual -cne $RawSha256) { throw "SHA-256 mismatch for $Asset." }
+            }
+        } else {
+            if (-not $RawSha256) { throw "No valid checksum for $Asset." }
+            $Sha256 = $RawSha256
+            Invoke-SafeDownload $AssetUrl $TmpBin $AllowHttpBinary
+            if (-not (Test-Path -LiteralPath $TmpBin -PathType Leaf) -or (Get-Item -LiteralPath $TmpBin).Length -eq 0) {
+                throw 'Downloaded binary is missing or empty.'
+            }
+            $Actual = (Get-FileHash -LiteralPath $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -cne $Sha256) { throw "SHA-256 mismatch for $Asset." }
+        }
+    } else {
+        Invoke-SafeDownload $AssetUrl $TmpBin $AllowHttpBinary
+        if (-not (Test-Path -LiteralPath $TmpBin -PathType Leaf) -or (Get-Item -LiteralPath $TmpBin).Length -eq 0) {
+            throw 'Downloaded binary is missing or empty.'
+        }
+        $Actual = (Get-FileHash -LiteralPath $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not $Sha256) {
+            $ChecksumsPath = Join-Path $TempDir 'SHA256SUMS'
+            Invoke-SafeDownload $ResolvedChecksumsUrl $ChecksumsPath $false
+            if ($CheckSignature) {
+                $BundlePath = "$ChecksumsPath.sigstore.json"
+                $BundleUriBuilder = [UriBuilder]::new($ResolvedChecksumsUrl)
+                $BundleUriBuilder.Path = "$($BundleUriBuilder.Path).sigstore.json"
+                Invoke-SafeDownload $BundleUriBuilder.Uri.AbsoluteUri $BundlePath $false
+                & $Cosign.Source verify-blob --bundle $BundlePath `
+                    --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' `
+                    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' $ChecksumsPath
+                if ($LASTEXITCODE -ne 0) { throw 'Cosign signature verification failed.' }
+            }
+            foreach ($Line in Get-Content -LiteralPath $ChecksumsPath) {
+                if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(?:.*[/\\])?([^/\\]+)$' -and $Matches[2] -ceq $Asset) {
+                    if ($Sha256) { throw "Duplicate checksums for $Asset." }
+                    $Sha256 = $Matches[1].ToLowerInvariant()
+                }
+            }
+            if (-not $Sha256) { throw "No valid checksum for $Asset." }
+        }
+        if ($Actual -cne $Sha256) { throw "SHA-256 mismatch for $Asset." }
     }
-    if ($Actual -cne $Sha256) { throw "SHA-256 mismatch for $Asset." }
 
     if (Test-Path -LiteralPath $Dir -PathType Leaf) { throw "Install directory path is an existing file: $Dir" }
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $Dir | Out-Null }

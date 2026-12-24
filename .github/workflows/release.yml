@@ -49,6 +49,14 @@ jobs:
       - name: Test (race detector)
         run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 20m -count=1 ./...
 
+      - name: Installer archive tests
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          bash -n scripts/install.sh
+          bash -n scripts/test-install.sh
+          bash scripts/test-install.sh
+
       - name: Agent dependency isolation
         run: |
           set -euo pipefail
@@ -256,6 +264,11 @@ jobs:
             done
           done
 
+      - name: Package deterministic compressed release archives
+        run: |
+          set -euo pipefail
+          make build-archives BIN_DIR=dist SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" WRITE_SHA256SUMS=0 REQUIRE_ALL=1
+
       - name: Generate and verify SHA256SUMS
         run: |
           set -euo pipefail
@@ -273,6 +286,11 @@ jobs:
             vulnfrog-darwin-amd64 vulnfrog-agent-darwin-amd64
             vulnfrog-darwin-arm64 vulnfrog-agent-darwin-arm64
             vulnfrog-windows-amd64.exe vulnfrog-windows-arm64.exe
+            vulnfrog-linux-amd64.tar.gz vulnfrog-agent-linux-amd64.tar.gz
+            vulnfrog-linux-arm64.tar.gz vulnfrog-agent-linux-arm64.tar.gz
+            vulnfrog-darwin-amd64.tar.gz vulnfrog-agent-darwin-amd64.tar.gz
+            vulnfrog-darwin-arm64.tar.gz vulnfrog-agent-darwin-arm64.tar.gz
+            vulnfrog-windows-amd64.zip vulnfrog-windows-arm64.zip
             "vulnfrog_${VERSION}_linux_amd64.deb" "vulnfrog_${VERSION}_linux_arm64.deb"
             "vulnfrog_${VERSION}_linux_amd64.rpm" "vulnfrog_${VERSION}_linux_arm64.rpm"
             "vulnfrog-agent_${VERSION}_linux_amd64.deb" "vulnfrog-agent_${VERSION}_linux_arm64.deb"

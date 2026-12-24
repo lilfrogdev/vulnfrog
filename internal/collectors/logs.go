@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -20,6 +21,10 @@ import (
 const (
 	DefaultMaxLogBytes  = 512 << 10
 	DefaultMaxLogEvents = 200
+	logStreamChunkSize  = 32 << 10
+	maxLogLineBytes     = 64 << 10
+	maxLogCursorBytes   = 1 << 20
+	journaldResumeToken = "journald"
 )
 
 var (
@@ -52,12 +57,15 @@ type LogCollectorOptions struct {
 type LogCursorState struct {
 	Files         map[string]FileCursor `json:"files"`
 	JournalCursor string                `json:"journal_cursor,omitempty"`
+	ResumePath    string                `json:"resume_path,omitempty"`
 	UpdatedAt     time.Time             `json:"updated_at"`
 }
 
 type FileCursor struct {
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
+	Inode         uint64 `json:"inode"`
+	Offset        int64  `json:"offset"`
+	AtLineStart   bool   `json:"at_line_start,omitempty"`
+	InPartialLine bool   `json:"in_partial_line,omitempty"`
 }
 
 type LogCollectResult struct {
@@ -73,12 +81,20 @@ func LoadLogCursor(path string) (LogCursorState, error) {
 	if path == "" {
 		return empty, nil
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return empty, nil
 	}
 	if err != nil {
 		return empty, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxLogCursorBytes+1))
+	if err != nil {
+		return empty, err
+	}
+	if len(data) > maxLogCursorBytes {
+		return empty, nil // corrupt cursor: restart from tail rather than stall
 	}
 	state := LogCursorState{}
 	if err := json.Unmarshal(data, &state); err != nil {
@@ -170,50 +186,116 @@ func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResul
 		Events: []models.SecurityLogEvent{},
 		Cursor: cursor,
 	}
-	remainingBytes := maxBytes
-	authAuditReadable := 0
+	type logSource struct {
+		path     string
+		parse    logLineParser
+		journald bool
+	}
 	seen := map[string]bool{}
-
-	collect := func(paths []string, parse logLineParser) int {
-		readable := 0
+	collectUnique := func(paths []string, parse logLineParser) []logSource {
+		out := make([]logSource, 0, len(paths))
 		for _, path := range paths {
 			if path == "" || seen[path] {
 				continue
 			}
 			seen[path] = true
-			if remainingBytes <= 0 || len(result.Events) >= maxEvents || ctx.Err() != nil {
-				continue
-			}
-			prior, hasPrior := cursor.Files[path]
-			res := readLogFile(ctx, path, parse, prior, hasPrior, remainingBytes, maxEvents-len(result.Events), nowFn())
-			remainingBytes -= res.bytesRead
-			if res.hasCursor && (!hasPrior || prior != res.cursor) {
-				result.CursorChanged = true
-				result.Cursor.Files[path] = res.cursor
-			}
-			result.Events = append(result.Events, res.events...)
-			if res.readable {
-				readable++
+			out = append(out, logSource{path: path, parse: parse})
+		}
+		return out
+	}
+	authSources := collectUnique(authPaths, ParseAuthLine)
+	auditSources := collectUnique(auditPaths, ParseAuditLine)
+	firewallSources := collectUnique(firewallPaths, ParseFirewallLine)
+
+	hasReadableAuthAudit := false
+	for _, src := range authSources {
+		if isReadableRegularLog(src.path) {
+			hasReadableAuthAudit = true
+			break
+		}
+	}
+	if !hasReadableAuthAudit {
+		for _, src := range auditSources {
+			if isReadableRegularLog(src.path) {
+				hasReadableAuthAudit = true
+				break
 			}
 		}
-		return readable
 	}
 
-	authAuditReadable += collect(authPaths, ParseAuthLine)
-	authAuditReadable += collect(auditPaths, ParseAuditLine)
-	collect(firewallPaths, ParseFirewallLine)
+	sources := make([]logSource, 0, len(authSources)+len(auditSources)+len(firewallSources)+1)
+	sources = append(sources, authSources...)
+	sources = append(sources, auditSources...)
+	sources = append(sources, firewallSources...)
+	if opts.JournaldFallback && !hasReadableAuthAudit {
+		sources = append(sources, logSource{path: journaldResumeToken, journald: true})
+	}
+
+	startIdx := 0
+	if cursor.ResumePath != "" {
+		for i, src := range sources {
+			if src.path == cursor.ResumePath {
+				startIdx = i
+				break
+			}
+		}
+	}
+
+	remainingBytes := maxBytes
+	nextResume := ""
+	for i := range len(sources) {
+		src := sources[(startIdx+i)%len(sources)]
+		if ctx.Err() != nil {
+			break
+		}
+		if src.journald {
+			if remainingBytes <= 0 || len(result.Events) >= maxEvents {
+				if nextResume == "" {
+					nextResume = journaldResumeToken
+				}
+				continue
+			}
+			budgetBefore := remainingBytes
+			eventBudgetBefore := maxEvents - len(result.Events)
+			events, next, readBytes, truncated := collectJournaldEvents(ctx, cursor.JournalCursor, remainingBytes, eventBudgetBefore, nowFn)
+			remainingBytes = max(0, remainingBytes-readBytes)
+			result.Events = append(result.Events, events...)
+			if next != "" && next != cursor.JournalCursor {
+				result.CursorChanged = true
+				result.Cursor.JournalCursor = next
+			}
+			hitReducedBudget := (truncated && budgetBefore < maxBytes) || (len(events) >= eventBudgetBefore && eventBudgetBefore < maxEvents)
+			if hitReducedBudget && nextResume == "" {
+				nextResume = journaldResumeToken
+			}
+			continue
+		}
+		if remainingBytes <= 0 || len(result.Events) >= maxEvents {
+			if nextResume == "" && isReadableRegularLog(src.path) {
+				nextResume = src.path
+			}
+			continue
+		}
+		prior, hasPrior := cursor.Files[src.path]
+		res := readLogFile(ctx, src.path, src.parse, prior, hasPrior, remainingBytes, maxBytes, maxEvents-len(result.Events), nowFn())
+		remainingBytes = max(0, remainingBytes-res.bytesRead)
+		if res.hasCursor && (!hasPrior || prior != res.cursor) {
+			result.CursorChanged = true
+			result.Cursor.Files[src.path] = res.cursor
+		}
+		if res.deferred && nextResume == "" {
+			nextResume = src.path
+		}
+		result.Events = append(result.Events, res.events...)
+	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return result, ctxErr
 	}
 
-	if authAuditReadable == 0 && opts.JournaldFallback && len(result.Events) < maxEvents {
-		events, next := collectJournaldEvents(ctx, cursor.JournalCursor, maxBytes, maxEvents-len(result.Events), nowFn)
-		result.Events = append(result.Events, events...)
-		if next != "" && next != cursor.JournalCursor {
-			result.CursorChanged = true
-			result.Cursor.JournalCursor = next
-		}
+	if nextResume != cursor.ResumePath {
+		result.CursorChanged = true
+		result.Cursor.ResumePath = nextResume
 	}
 
 	if result.CursorChanged {
@@ -228,121 +310,237 @@ type logFileResult struct {
 	hasCursor bool
 	bytesRead int64
 	readable  bool
+	deferred  bool
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func openRegularLog(path string) (*os.File, os.FileInfo, error) {
+	cleanPath := filepath.Clean(path)
+	if cleanPath == "" || cleanPath == "." || cleanPath == string(filepath.Separator) {
+		return nil, nil, fs.ErrInvalid
+	}
+	base := filepath.Base(cleanPath)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) || strings.HasSuffix(path, string(filepath.Separator)) {
+		return nil, nil, fs.ErrInvalid
+	}
+	return openRegularFileNoFollow(cleanPath)
+}
+
+func isReadableRegularLog(path string) bool {
+	file, _, err := openRegularLog(path)
+	if err != nil {
+		return false
+	}
+	_ = file.Close()
+	return true
 }
 
 // readLogFile consumes at most byteBudget bytes and only advances over complete lines.
-func readLogFile(ctx context.Context, path string, parse logLineParser, prior FileCursor, hasPrior bool, byteBudget int64, eventBudget int, now time.Time) logFileResult {
+func readLogFile(ctx context.Context, path string, parse logLineParser, prior FileCursor, hasPrior bool, byteBudget, fullBudget int64, eventBudget int, now time.Time) logFileResult {
 	var res logFileResult
 	if byteBudget <= 0 || eventBudget <= 0 || ctx.Err() != nil {
 		return res
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return res
+	if fullBudget <= 0 || fullBudget < byteBudget {
+		fullBudget = byteBudget
 	}
-	inode := fileInode(info)
-	size := info.Size()
-
-	offset := int64(0)
-	switch {
-	case hasPrior && (prior.Inode != inode || size < prior.Offset):
-		offset = 0 // rotated or truncated
-	case hasPrior:
-		offset = prior.Offset
-	case size > byteBudget:
-		offset = size - byteBudget
-	}
-	if hasPrior && offset >= size {
-		return logFileResult{cursor: FileCursor{Inode: inode, Offset: size}, hasCursor: true, readable: true}
-	}
-
-	file, err := os.Open(path)
+	file, info, err := openRegularLog(path)
 	if err != nil {
 		return res
 	}
 	defer file.Close()
 	res.readable = true
 
+	inode := fileInode(info)
+	size := info.Size()
+	offset := int64(0)
+	switch {
+	case hasPrior && (prior.Inode != inode || size < prior.Offset):
+		offset = 0 // rotated or truncated
+	case hasPrior:
+		offset = prior.Offset
+	case size > fullBudget:
+		offset = size - fullBudget
+	}
+	if offset >= size {
+		atStart, inPartial := offset == 0, false
+		if hasPrior && prior.Inode == inode && prior.Offset == size {
+			atStart, inPartial = prior.AtLineStart, prior.InPartialLine
+		}
+		return logFileResult{
+			cursor:    FileCursor{Inode: inode, Offset: size, AtLineStart: atStart, InPartialLine: inPartial},
+			hasCursor: true,
+			readable:  true,
+		}
+	}
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return res
 	}
-	buf := make([]byte, min(size-offset, byteBudget))
-	n, err := io.ReadFull(file, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return res
-	}
-	buf = buf[:n]
-	res.bytesRead = int64(n)
-
-	start := 0
-	if offset > 0 && n > 0 {
+	atLineStart := offset == 0
+	inPartialLine := false
+	skipPartialFirst := false
+	probeBytes := int64(0)
+	if offset > 0 {
+		// Always probe offset-1 so same-inode copytruncate regrowth cannot reuse stale boundary flags.
 		var prev [1]byte
-		if _, err := file.ReadAt(prev[:], offset-1); err == nil && prev[0] != '\n' {
-			idx := bytes.IndexByte(buf, '\n')
-			if idx < 0 {
-				// Full chunk with no newline means a single line exceeds the budget; skip it so we never stall.
-				if int64(n) == byteBudget {
-					res.cursor = FileCursor{Inode: inode, Offset: offset + int64(n)}
-				} else {
-					res.cursor = FileCursor{Inode: inode, Offset: offset}
-				}
-				res.hasCursor = true
-				return res
+		nPrev, err := file.ReadAt(prev[:], offset-1)
+		probeBytes = int64(nPrev)
+		if err != nil {
+			return logFileResult{readable: true, bytesRead: probeBytes}
+		}
+		atLineStart = prev[0] == '\n'
+		inPartialLine = !atLineStart
+		skipPartialFirst = inPartialLine
+	}
+	streamBudget := byteBudget - probeBytes
+	if byteBudget == fullBudget {
+		// Full-budget reads allow 1 lookbehind probe byte so exact-budget and 1-byte reads never stall.
+		streamBudget = byteBudget
+	}
+	maxRead := min(size-offset, streamBudget)
+	if maxRead <= 0 {
+		return logFileResult{
+			bytesRead: probeBytes,
+			cursor:    FileCursor{Inode: inode, Offset: offset, AtLineStart: atLineStart, InPartialLine: inPartialLine},
+			hasCursor: true,
+			readable:  true,
+			deferred:  offset < size && byteBudget < fullBudget,
+		}
+	}
+
+	cr := &countingReader{r: io.LimitReader(file, maxRead)}
+	br := bufio.NewReaderSize(cr, int(min(maxRead, logStreamChunkSize)))
+	consumed := int64(0)
+	lineBytes := int64(0)
+	oversized := false
+	var lineBuf []byte
+	skipFirst := skipPartialFirst
+
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		frag, err := br.ReadSlice('\n')
+		switch err {
+		case nil:
+			lineBytes += int64(len(frag))
+			consumed += lineBytes
+			lineBytes = 0
+			if skipFirst {
+				skipFirst = false
+				lineBuf = lineBuf[:0]
+				oversized = false
+				continue
 			}
-			start = idx + 1
+			fragNoNL := frag[:len(frag)-1]
+			if !oversized && len(lineBuf)+len(fragNoNL) <= maxLogLineBytes+1 {
+				var content []byte
+				if len(lineBuf) == 0 {
+					content = fragNoNL
+				} else {
+					lineBuf = append(lineBuf, fragNoNL...)
+					content = lineBuf
+				}
+				content = bytes.TrimSuffix(content, []byte("\r"))
+				if len(content) <= maxLogLineBytes {
+					if event, ok := parse(string(content), now); ok {
+						res.events = append(res.events, event)
+					}
+				}
+			}
+			lineBuf = lineBuf[:0]
+			oversized = false
+			if len(res.events) >= eventBudget {
+				goto done
+			}
+		case bufio.ErrBufferFull:
+			lineBytes += int64(len(frag))
+			if skipFirst {
+				continue
+			}
+			if !oversized {
+				if len(lineBuf)+len(frag) <= maxLogLineBytes+1 {
+					lineBuf = append(lineBuf, frag...)
+				} else {
+					oversized = true
+					lineBuf = lineBuf[:0]
+				}
+			}
+		case io.EOF:
+			goto done
+		default:
+			return logFileResult{readable: true, bytesRead: probeBytes + cr.n}
 		}
 	}
 
-	consumed := start
-	for i := start; i < len(buf); {
-		idx := bytes.IndexByte(buf[i:], '\n')
-		if idx < 0 {
-			break
-		}
-		end := i + idx
-		line := strings.TrimSuffix(string(buf[i:end]), "\r")
-		if event, ok := parse(line, now); ok {
-			res.events = append(res.events, event)
-		}
-		i = end + 1
-		consumed = i
-		if len(res.events) >= eventBudget {
-			break
-		}
+done:
+	nextAtStart, nextInPartial := atLineStart, inPartialLine
+	deferred := false
+	if consumed > 0 {
+		nextAtStart, nextInPartial = true, false
+	} else if cr.n >= fullBudget {
+		consumed = cr.n
+		nextAtStart, nextInPartial = false, true
+	} else if offset < size && byteBudget < fullBudget && cr.n >= maxRead {
+		deferred = true
 	}
-
-	if consumed == 0 && int64(n) == byteBudget {
-		consumed = n // trailing overlong line filled the chunk: advance past it
+	res.bytesRead = probeBytes + cr.n
+	res.cursor = FileCursor{
+		Inode:         inode,
+		Offset:        offset + consumed,
+		AtLineStart:   nextAtStart,
+		InPartialLine: nextInPartial,
 	}
-
-	res.cursor = FileCursor{Inode: inode, Offset: offset + int64(consumed)}
 	res.hasCursor = true
+	res.deferred = deferred
 	return res
 }
 
-func collectJournaldEvents(ctx context.Context, afterCursor string, maxBytes int64, limit int, now func() time.Time) ([]models.SecurityLogEvent, string) {
-	if limit <= 0 {
-		return nil, afterCursor
+func collectJournaldEvents(ctx context.Context, afterCursor string, maxBytes int64, limit int, now func() time.Time) ([]models.SecurityLogEvent, string, int64, bool) {
+	if limit <= 0 || maxBytes <= 0 {
+		return nil, afterCursor, 0, false
 	}
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxLogBytes
-	}
-	if maxInt := int64(^uint(0) >> 1); maxBytes > maxInt {
+	if maxInt := int64(^uint(0)>>1) - 1; maxBytes > maxInt {
 		maxBytes = maxInt
 	}
 	args := []string{"-o", "json", "--no-pager", "-n", strconv.Itoa(limit * 4)}
 	if afterCursor != "" {
 		args = append(args, "--after-cursor", afterCursor)
 	}
-	var out cappedBuffer
-	out.remaining = int(maxBytes)
-	cmd := commandContext(ctx, "journalctl", args...)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return nil, afterCursor
+	jctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := commandContext(jctx, "journalctl", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, afterCursor, 0, false
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, afterCursor, 0, false
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	truncated := int64(len(data)) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
+		cancel()
+	}
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil || (waitErr != nil && !truncated) {
+		return nil, afterCursor, int64(len(data)), truncated
 	}
 
-	return parseJournaldStream(out.buf.Bytes(), afterCursor, limit, now)
+	events, cursor := parseJournaldStream(data, afterCursor, limit, now)
+	return events, cursor, int64(len(data)), truncated
 }
 
 func parseJournaldStream(data []byte, afterCursor string, limit int, now func() time.Time) ([]models.SecurityLogEvent, string) {

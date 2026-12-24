@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +12,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,9 +35,12 @@ import (
 )
 
 const (
-	usageText         = "usage: vulnfrog-agent <version|pair|enroll|scan|run|upgrade> [flags]"
-	defaultStateFile  = "/var/lib/vulnfrog/agent.token"
-	enrollFlagWarning = "warning: passing enrollment token via --enroll exposes it in process listings; prefer VULNFROG_ENROLL_TOKEN or --enroll-stdin"
+	usageText           = "usage: vulnfrog-agent <version|pair|enroll|scan|run|upgrade> [flags]"
+	defaultStateFile    = "/var/lib/vulnfrog/agent.token"
+	enrollFlagWarning   = "warning: passing enrollment token via --enroll exposes it in process listings; prefer VULNFROG_ENROLL_TOKEN or --enroll-stdin"
+	minRetryBackoff     = 500 * time.Millisecond
+	maxRetryDelay       = 60 * time.Second
+	maxRetryAfterJitter = 5 * time.Second
 )
 
 var (
@@ -49,6 +55,10 @@ var (
 			return nil
 		}
 	}
+	retrySleepFn       = pairPollSleep
+	retryJitterUnitFn  = cryptoJitterUnit
+	scheduleIdentityFn = defaultScheduleIdentity
+	agentNowFn         = time.Now
 )
 
 func main() {
@@ -215,11 +225,13 @@ func cmdPair(args []string) int {
 	fmt.Printf("Waiting for approval (expires %s)...\n", start.ExpiresAt.Format(time.RFC3339))
 
 	interval := pairInterval(start.IntervalSeconds)
+	transientFailures := 0
 	for {
 		resp, status, err := client.PairPoll(ctx, PairPollRequest{
 			PairingID:  start.PairingID,
 			PollSecret: start.PollSecret,
 		})
+		sleepDelay := interval
 		if err != nil {
 			if ctx.Err() != nil {
 				fmt.Fprintln(os.Stderr, "pair: timed out or canceled")
@@ -229,11 +241,15 @@ func cmdPair(args []string) int {
 				fmt.Fprintf(os.Stderr, "pair poll: %v\n", err)
 				return 1
 			}
+			sleepDelay = pairPollRetryDelay(transientFailures, interval, err, retryJitterUnitFn())
+			transientFailures++
 			fmt.Fprintf(os.Stderr, "pair: transient poll error, retrying: %v\n", err)
 		} else {
+			transientFailures = 0
 			if resp.IntervalSeconds > 0 {
 				interval = pairInterval(resp.IntervalSeconds)
 			}
+			sleepDelay = interval
 			switch {
 			case status == http.StatusOK && (resp.Status == "" || resp.Status == string(models.PairingStatusApproved)):
 				if resp.AgentToken == "" {
@@ -264,7 +280,7 @@ func cmdPair(args []string) int {
 				return 1
 			}
 		}
-		if err := pairPollSleep(ctx, interval); err != nil {
+		if err := pairPollSleep(ctx, sleepDelay); err != nil {
 			fmt.Fprintln(os.Stderr, "pair: timed out or canceled")
 			return 1
 		}
@@ -973,24 +989,83 @@ func runDaemonWithClient(ctx context.Context, cfg config.AgentConfig, client *Cl
 	return runDaemonWithTrigger(ctx, cfg, client, sensor, reloadCh)
 }
 
-type evidenceEpochStore struct {
-	mu    sync.RWMutex
-	epoch string
+func defaultScheduleIdentity(cfg config.AgentConfig) string {
+	if cfg.NodePosture && strings.TrimSpace(cfg.NodeName) != "" {
+		return "node:" + strings.TrimSpace(cfg.NodeName)
+	}
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if id := readBoundedIdentityFile(path); id != "" {
+			return "mid:" + id
+		}
+	}
+	if name, err := os.Hostname(); err == nil && strings.TrimSpace(name) != "" {
+		return "host:" + strings.TrimSpace(name)
+	}
+	if cfg.AgentToken != "" {
+		return fmt.Sprintf("tok:%x", sha256.Sum256([]byte(cfg.AgentToken)))
+	}
+	return ""
 }
 
-func (s *evidenceEpochStore) set(epoch string) {
+func readBoundedIdentityFile(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func deterministicPhaseOffset(identity, lane string, interval time.Duration) time.Duration {
+	if interval <= 0 || identity == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(lane + "\x00" + identity))
+	v := binary.BigEndian.Uint64(sum[:8])
+	return time.Duration(v % uint64(interval))
+}
+
+type evidenceEpochStore struct {
+	mu      sync.RWMutex
+	epoch   string
+	changed chan struct{}
+}
+
+func (s *evidenceEpochStore) set(epoch string) bool {
 	if !models.ValidEvidenceEpoch(epoch) {
-		return
+		return false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch == epoch {
+		return false
+	}
 	s.epoch = epoch
-	s.mu.Unlock()
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+	return true
 }
 
 func (s *evidenceEpochStore) get() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.epoch
+}
+
+// snapshotState returns the current epoch and a channel closed when a newer epoch is stored.
+func (s *evidenceEpochStore) snapshotState() (string, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.epoch, s.changed
 }
 
 type evidenceEpochContextKey struct{}
@@ -1034,6 +1109,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	}
 	agentStartedAt := time.Now()
 	epochs := &evidenceEpochStore{}
+	scheduleID := scheduleIdentityFn(cfg)
 	logsState := "disabled"
 	if cfg.LogsEnabled {
 		logsState = fmt.Sprintf("enabled every %s", cfg.LogsInterval)
@@ -1046,6 +1122,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		var cooldown retryCooldown
 		sendHeartbeat := func() {
 			agentUptime := int64(time.Since(agentStartedAt).Seconds())
 			var hostUptime int64
@@ -1058,11 +1135,13 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 				AgentUptimeSeconds: &agentUptime,
 			}
 			var resp HeartbeatResponse
-			if err := withRetry(ctx, func() error {
+			err := withRetry(ctx, func() error {
 				var err error
 				resp, err = client.Heartbeat(ctx, req)
 				return err
-			}); err != nil {
+			})
+			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
+			if err != nil {
 				log.Printf("heartbeat: %v", err)
 			} else {
 				epochs.set(resp.EvidenceEpoch)
@@ -1070,17 +1149,23 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 		}
 		sendHeartbeat()
 		if ctx.Err() == nil {
-			runTicks(ctx, cfg.Heartbeat, sendHeartbeat)
+			runTicksWithPhase(ctx, cfg.Heartbeat, deterministicPhaseOffset(scheduleID, "heartbeat", cfg.Heartbeat), func() {
+				if cooldown.active(agentNowFn()) {
+					return
+				}
+				sendHeartbeat()
+			})
 		}
 	})
 	wg.Go(func() {
+		var cooldown retryCooldown
 		var lastFullScan time.Time
 		var lastUploadAt time.Time
 		var lastPkgFingerprint, lastFastHash, lastUploadedEpoch string
 		scan := func(forceFull bool) {
-			now := time.Now()
-			// Fence the epoch before collection: a fresh epoch forces an immediate full upload and is never suppressed by fast dedup.
-			capturedEpoch := epochs.get()
+			now := agentNowFn()
+			// Fence the epoch before collection: a fresh epoch forces full mode and is never suppressed by fast dedup.
+			capturedEpoch, epochChangedCh := epochs.snapshotState()
 			epochChanged := capturedEpoch != "" && capturedEpoch != lastUploadedEpoch
 			currHash := snapshotPackageDBFingerprint(cfg)
 			mode := models.SnapshotModeFast
@@ -1099,7 +1184,9 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 					return
 				}
 			}
-			if resp, err := submitSnapshotWithRetry(ctx, cfg, client, facts); err != nil {
+			resp, err := submitSnapshotWithRetryAbort(ctx, epochChangedCh, cfg, client, facts)
+			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
+			if err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
 			} else {
 				if snapshotAcceptedAsync(resp) {
@@ -1119,18 +1206,40 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 			}
 		}
 		scan(false)
+		var phaseC <-chan time.Time
 		var tickC <-chan time.Time
+		var ticker *time.Ticker
+		defer func() {
+			if ticker != nil {
+				ticker.Stop()
+			}
+		}()
 		if cfg.Interval > 0 {
-			ticker := time.NewTicker(cfg.Interval)
-			defer ticker.Stop()
-			tickC = ticker.C
+			phase := deterministicPhaseOffset(scheduleID, "snapshot", cfg.Interval)
+			if phase > 0 {
+				phaseTimer := time.NewTimer(cfg.Interval + phase)
+				defer phaseTimer.Stop()
+				phaseC = phaseTimer.C
+			} else {
+				ticker = time.NewTicker(cfg.Interval)
+				tickC = ticker.C
+			}
 		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-phaseC:
+				phaseC = nil
+				ticker = time.NewTicker(cfg.Interval)
+				tickC = ticker.C
+				if !cooldown.active(agentNowFn()) {
+					scan(false)
+				}
 			case <-tickC:
-				scan(false)
+				if !cooldown.active(agentNowFn()) {
+					scan(false)
+				}
 			case <-reload:
 				log.Printf("received SIGHUP: triggering on-demand full snapshot")
 				scan(true)
@@ -1139,9 +1248,15 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	})
 	if cfg.LogsEnabled {
 		wg.Go(func() {
+			var cooldown retryCooldown
 			opts := collectors.LogCollectorOptions{CursorPath: cfg.LogCursorFile, JournaldFallback: true}
-			runTicks(ctx, cfg.LogsInterval, func() {
-				if err := collectAndShipLogs(ctx, cfg, client, opts); err != nil {
+			runTicksWithPhase(ctx, cfg.LogsInterval, deterministicPhaseOffset(scheduleID, "logs", cfg.LogsInterval), func() {
+				if cooldown.active(agentNowFn()) {
+					return
+				}
+				err := collectAndShipLogs(ctx, cfg, client, opts)
+				cooldown.record(agentNowFn(), err, retryJitterUnitFn())
+				if err != nil {
 					log.Printf("logs: %v", err)
 				}
 			})
@@ -1149,8 +1264,14 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	}
 	if cfg.EBPFEnabled && sensorStatus.Active {
 		wg.Go(func() {
-			runTicks(ctx, cfg.RuntimeInterval, func() {
-				if err := shipRuntimeEvents(ctx, sensor, client, cfg.NodePosture); err != nil {
+			var cooldown retryCooldown
+			runTicksWithPhase(ctx, cfg.RuntimeInterval, deterministicPhaseOffset(scheduleID, "runtime", cfg.RuntimeInterval), func() {
+				if cooldown.active(agentNowFn()) {
+					return
+				}
+				err := shipRuntimeEvents(ctx, sensor, client, cfg.NodePosture)
+				cooldown.record(agentNowFn(), err, retryJitterUnitFn())
+				if err != nil {
 					log.Printf("runtime events: %v", err)
 				}
 			})
@@ -1166,14 +1287,48 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	return 0
 }
 
+func initialTickDelay(interval, phase time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	if phase <= 0 {
+		return interval
+	}
+	if phase >= interval {
+		phase %= interval
+		if phase == 0 {
+			return interval
+		}
+	}
+	return phase
+}
+
 func runTicks(ctx context.Context, interval time.Duration, fn func()) {
+	runTicksWithPhase(ctx, interval, 0, fn)
+}
+
+func runTicksWithPhase(ctx context.Context, interval, phase time.Duration, fn func()) {
 	if interval <= 0 {
 		<-ctx.Done()
 		return
 	}
+	delay := initialTickDelay(interval, phase)
+	if delay < interval {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		fn()
+		if ctx.Err() != nil {
+			return
+		}
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for ctx.Err() == nil {
+	for {
 		select {
 		case <-ctx.Done():
 			return
@@ -1312,11 +1467,13 @@ func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateF
 	interval := pairInterval(pending.IntervalSeconds)
 	log.Printf("pairing pending: polling in the background for approval of code %s (expires %s)", pending.PairingCode, pending.ExpiresAt.Format(time.RFC3339))
 
+	transientFailures := 0
 	for {
 		resp, status, err := client.PairPoll(ctx, PairPollRequest{
 			PairingID:  pending.PairingID,
 			PollSecret: pending.PollSecret,
 		})
+		sleepDelay := interval
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1325,11 +1482,15 @@ func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateF
 				removePendingPairing(pendingPath)
 				return fmt.Errorf("pair poll: %w (stale pending pairing removed; re-run `vulnfrog-agent pair` to pair again)", err)
 			}
+			sleepDelay = pairPollRetryDelay(transientFailures, interval, err, retryJitterUnitFn())
+			transientFailures++
 			log.Printf("pair: transient poll error, retrying: %v", err)
 		} else {
+			transientFailures = 0
 			if resp.IntervalSeconds > 0 {
 				interval = pairInterval(resp.IntervalSeconds)
 			}
+			sleepDelay = interval
 			switch {
 			case status == http.StatusOK && (resp.Status == "" || resp.Status == string(models.PairingStatusApproved)):
 				if resp.AgentToken == "" {
@@ -1354,7 +1515,7 @@ func completePendingPairing(ctx context.Context, cfg *config.AgentConfig, stateF
 				return fmt.Errorf("pairing %s%s", state, pairErrorSuffix(resp.Error))
 			}
 		}
-		if err := pairPollSleep(ctx, interval); err != nil {
+		if err := pairPollSleep(ctx, sleepDelay); err != nil {
 			return err
 		}
 	}
@@ -1396,6 +1557,10 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
+	return submitSnapshotWithRetryAbort(ctx, nil, cfg, client, facts)
+}
+
+func submitSnapshotWithRetryAbort(ctx context.Context, abort <-chan struct{}, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
 	req := SnapshotRequest{
 		CollectedAt:   time.Now().UTC(),
 		Facts:         facts,
@@ -1406,10 +1571,71 @@ func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client
 	if err := boundSnapshotRequest(&req); err != nil {
 		return SnapshotResponse{}, err
 	}
-	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
+	return submitWithRetryAbort[SnapshotResponse](ctx, abort, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
+}
+
+func cryptoJitterUnit() float64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return float64(binary.BigEndian.Uint64(b[:])>>11) / (1 << 53)
+}
+
+func retryBackoffDelay(attempt int, err error, jitterUnit float64) time.Duration {
+	if math.IsNaN(jitterUnit) || jitterUnit < 0 {
+		jitterUnit = 0
+	}
+	if jitterUnit >= 1 {
+		jitterUnit = math.Nextafter(1, 0)
+	}
+	var statusErr *apiStatusError
+	if errors.As(err, &statusErr) && statusErr.RetryAfter > 0 {
+		base := min(max(statusErr.RetryAfter, minRetryAfter), maxRetryAfter)
+		jitterMax := min(base/4, maxRetryAfterJitter)
+		delay := base + time.Duration(float64(jitterMax)*jitterUnit)
+		return min(delay, maxRetryDelay)
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
+	base := min(time.Duration(1<<attempt)*time.Second, maxRetryDelay)
+	half := base / 2
+	delay := half + time.Duration(float64(base)*jitterUnit)
+	return min(max(delay, minRetryBackoff), maxRetryDelay)
+}
+
+type retryCooldown struct {
+	until time.Time
+}
+
+func (c *retryCooldown) active(now time.Time) bool {
+	return !c.until.IsZero() && now.Before(c.until)
+}
+
+func (c *retryCooldown) record(now time.Time, err error, jitterUnit float64) {
+	if err == nil {
+		c.until = time.Time{}
+		return
+	}
+	var statusErr *apiStatusError
+	if errors.As(err, &statusErr) && statusErr.RetryAfter > 0 {
+		c.until = now.Add(retryBackoffDelay(0, err, jitterUnit))
+	}
+}
+
+func pairPollRetryDelay(attempt int, interval time.Duration, err error, jitterUnit float64) time.Duration {
+	return max(interval, retryBackoffDelay(attempt, err, jitterUnit))
 }
 
 func withRetry(ctx context.Context, fn func() error) error {
+	return withRetryUntil(ctx, nil, fn)
+}
+
+func withRetryUntil(ctx context.Context, abort <-chan struct{}, fn func() error) error {
 	const attempts = 3
 	var err error
 	for i := 0; i < attempts; i++ {
@@ -1419,12 +1645,49 @@ func withRetry(ctx context.Context, fn func() error) error {
 		if ctx.Err() != nil || i == attempts-1 || !isRetryable(err) {
 			return err
 		}
-		select {
-		case <-ctx.Done():
+		if abort != nil {
+			select {
+			case <-abort:
+				return err
+			default:
+			}
+		}
+		delay := retryBackoffDelay(i, err, retryJitterUnitFn())
+		if sleepErr := waitRetryDelay(ctx, abort, delay); sleepErr != nil {
 			return err
-		case <-time.After(time.Duration(i+1) * time.Second):
+		}
+		if abort != nil {
+			select {
+			case <-abort:
+				return err
+			default:
+			}
 		}
 	}
+	return err
+}
+
+func waitRetryDelay(ctx context.Context, abort <-chan struct{}, delay time.Duration) error {
+	if abort == nil {
+		return retrySleepFn(ctx, delay)
+	}
+	select {
+	case <-abort:
+		return context.Canceled
+	default:
+	}
+	sleepCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-abort:
+			cancel()
+		case <-done:
+		}
+	}()
+	err := retrySleepFn(sleepCtx, delay)
+	close(done)
+	cancel()
 	return err
 }
 

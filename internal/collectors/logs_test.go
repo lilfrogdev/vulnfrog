@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -586,6 +587,752 @@ func TestCollectLogsIdleCursorUnchangedAndTruncatedJournaldSkipped(t *testing.T)
 	events, cursor := parseJournaldStream([]byte(good+"\n"+truncated+"\n"), "cur-0", 10, func() time.Time { return testNow })
 	if len(events) != 1 || cursor != "cur-1" {
 		t.Fatalf("journald events=%d cursor=%q, want 1 / cur-1", len(events), cursor)
+	}
+}
+
+func TestReadLogFileStreamsBoundedChunksAndResumes(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.log")
+	const total = 3000
+	lines := make([]string, 0, total)
+	want := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		actor := fmt.Sprintf("user%04d", i)
+		lines = append(lines, sshFailLine(actor))
+		want = append(want, actor)
+	}
+	writeLogFile(t, auth, lines...)
+	info, err := os.Stat(auth)
+	if err != nil {
+		t.Fatalf("stat auth: %v", err)
+	}
+	if info.Size() <= logStreamChunkSize*2 {
+		t.Fatalf("test log size = %d, want > %d", info.Size(), logStreamChunkSize*2)
+	}
+
+	first := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, 100, testNow)
+	if len(first.events) != 100 {
+		t.Fatalf("direct read events = %d, want 100", len(first.events))
+	}
+	if first.bytesRead > logStreamChunkSize*2 {
+		t.Fatalf("direct read bytes = %d, want <= %d", first.bytesRead, logStreamChunkSize*2)
+	}
+	if got := eventActors(first.events); got != strings.Join(want[:100], ",") {
+		t.Errorf("first 100 actors mismatch")
+	}
+	if !first.hasCursor || !first.readable {
+		t.Fatalf("direct read cursor=%v hasCursor=%v readable=%v", first.cursor, first.hasCursor, first.readable)
+	}
+	var firstSize int64
+	for _, line := range lines[:100] {
+		firstSize += int64(len(line) + 1)
+	}
+	if first.cursor.Offset != firstSize {
+		t.Fatalf("direct read cursor offset = %d, want %d", first.cursor.Offset, firstSize)
+	}
+
+	opts := logTestOptions(dir, auth)
+	opts.MaxEvents = 100
+	var got []string
+	ticks := 0
+	for ; ticks < 60; ticks++ {
+		res := collectAndSave(t, opts)
+		if len(res.Events) == 0 {
+			break
+		}
+		if len(res.Events) > 100 {
+			t.Fatalf("tick %d events = %d, want <= 100", ticks, len(res.Events))
+		}
+		for _, event := range res.Events {
+			got = append(got, event.Actor)
+		}
+	}
+	if ticks < 2 {
+		t.Fatalf("ticks = %d, want multiple ticks", ticks)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("resumed events = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("resumed event %d actor = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestReadLogFileChunkBoundaryAndOversizedLine(t *testing.T) {
+	t.Run("chunk boundary", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		filler := strings.Repeat("x", logStreamChunkSize-10)
+		writeLogFile(t, auth, filler, sshFailLine("boundary"), sshFailLine("after"))
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat auth: %v", err)
+		}
+		res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if !res.readable || !res.hasCursor {
+			t.Fatalf("readable=%v hasCursor=%v, want both true", res.readable, res.hasCursor)
+		}
+		if got := eventActors(res.events); got != "boundary,after" {
+			t.Errorf("actors = %q, want boundary,after", got)
+		}
+		if res.cursor.Offset != info.Size() {
+			t.Errorf("cursor offset = %d, want %d", res.cursor.Offset, info.Size())
+		}
+		if res.bytesRead != info.Size() {
+			t.Errorf("bytesRead = %d, want %d", res.bytesRead, info.Size())
+		}
+	})
+
+	t.Run("oversized line", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		big := sshFailLine("huge") + " " + strings.Repeat("z", maxLogLineBytes)
+		writeLogFile(t, auth, big, sshFailLine("after-big"))
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat auth: %v", err)
+		}
+		res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if !res.readable || !res.hasCursor {
+			t.Fatalf("readable=%v hasCursor=%v, want both true", res.readable, res.hasCursor)
+		}
+		if got := eventActors(res.events); got != "after-big" {
+			t.Errorf("actors = %q, want after-big", got)
+		}
+		if res.cursor.Offset != info.Size() {
+			t.Errorf("cursor offset = %d, want %d", res.cursor.Offset, info.Size())
+		}
+	})
+}
+
+func TestReadLogFileRejectsSymlinkEscape(t *testing.T) {
+	outside := t.TempDir()
+	target := filepath.Join(outside, "secret.log")
+	writeLogFile(t, target, sshFailLine("escaped"))
+	dir := t.TempDir()
+	link := filepath.Join(dir, "auth.log")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	res := readLogFile(context.Background(), link, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+	if res.readable || res.hasCursor || len(res.events) != 0 || res.bytesRead != 0 {
+		t.Fatalf("symlink escape read result = %+v, want rejected", res)
+	}
+}
+
+func TestCollectLogsSmallRemainderDoesNotDropNextFileLine(t *testing.T) {
+	dir := t.TempDir()
+	authA := filepath.Join(dir, "auth-a.log")
+	authB := filepath.Join(dir, "auth-b.log")
+	const maxBytes = int64(128)
+	filler := strings.Repeat("a", int(maxBytes)-9)
+	writeLogFile(t, authA, filler)
+	prefix := "prefix-line"
+	writeLogFile(t, authB, prefix, sshFailLine("bob"))
+	infoA, err := os.Stat(authA)
+	if err != nil {
+		t.Fatalf("stat auth a: %v", err)
+	}
+	infoB, err := os.Stat(authB)
+	if err != nil {
+		t.Fatalf("stat auth b: %v", err)
+	}
+	opts := logTestOptions(dir, authA)
+	opts.AuthLogPaths = []string{authA, authB}
+	opts.MaxBytes = maxBytes
+	seedOffset := int64(len(prefix) + 1)
+	if err := SaveLogCursor(opts.CursorPath, LogCursorState{
+		Files: map[string]FileCursor{
+			authA: {Inode: fileInode(infoA), Offset: 0},
+			authB: {Inode: fileInode(infoB), Offset: seedOffset},
+		},
+	}); err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+
+	first := collectAndSave(t, opts)
+	if len(first.Events) != 0 {
+		t.Fatalf("first tick events = %d, want 0", len(first.Events))
+	}
+	if cur := first.Cursor.Files[authB]; cur.Offset != seedOffset {
+		t.Fatalf("first tick file B offset = %d, want %d", cur.Offset, seedOffset)
+	}
+
+	second := collectAndSave(t, opts)
+	if got := eventActors(second.Events); got != "bob" {
+		t.Errorf("second tick actors = %q, want bob", got)
+	}
+}
+
+func TestReadLogFileMaxLogLineBoundary(t *testing.T) {
+	base := sshFailLine("boundary-user")
+	exact := base + " " + strings.Repeat("x", maxLogLineBytes-len(base)-1)
+	if len(exact) != maxLogLineBytes {
+		t.Fatalf("exact line length = %d, want %d", len(exact), maxLogLineBytes)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		ending string
+	}{
+		{"lf", "\n"},
+		{"crlf", "\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			auth := filepath.Join(dir, "auth.log")
+			if err := os.WriteFile(auth, []byte(exact+tc.ending), 0o644); err != nil {
+				t.Fatalf("write log: %v", err)
+			}
+			info, err := os.Stat(auth)
+			if err != nil {
+				t.Fatalf("stat log: %v", err)
+			}
+			res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+			if got := eventActors(res.events); got != "boundary-user" {
+				t.Errorf("actors = %q, want boundary-user", got)
+			}
+			if res.cursor.Offset != info.Size() || res.bytesRead != info.Size() {
+				t.Errorf("cursor offset / bytesRead = %d / %d, want %d", res.cursor.Offset, res.bytesRead, info.Size())
+			}
+		})
+	}
+
+	t.Run("over limit", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		body := exact + "x\n" + sshFailLine("after") + "\n"
+		if err := os.WriteFile(auth, []byte(body), 0o644); err != nil {
+			t.Fatalf("write log: %v", err)
+		}
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat log: %v", err)
+		}
+		res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if got := eventActors(res.events); got != "after" {
+			t.Errorf("actors = %q, want after", got)
+		}
+		if res.cursor.Offset != info.Size() {
+			t.Errorf("cursor offset = %d, want %d", res.cursor.Offset, info.Size())
+		}
+	})
+}
+
+func TestReadLogFileAccountsProbeInBytesRead(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.log")
+	firstLine := sshFailLine("first")
+	writeLogFile(t, auth, firstLine, sshFailLine("second"))
+	info, err := os.Stat(auth)
+	if err != nil {
+		t.Fatalf("stat log: %v", err)
+	}
+	prior := FileCursor{Inode: fileInode(info), Offset: int64(len(firstLine) + 1)}
+	const budget = int64(32)
+	res := readLogFile(context.Background(), auth, ParseAuthLine, prior, true, budget, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+	if res.bytesRead > budget {
+		t.Fatalf("bytesRead = %d, want <= %d", res.bytesRead, budget)
+	}
+	if res.bytesRead != budget {
+		t.Errorf("bytesRead = %d, want %d (includes probe byte)", res.bytesRead, budget)
+	}
+	if res.cursor.Offset != prior.Offset {
+		t.Errorf("cursor offset = %d, want %d", res.cursor.Offset, prior.Offset)
+	}
+	if !res.cursor.AtLineStart || res.cursor.InPartialLine {
+		t.Errorf("cursor boundary = (%v,%v), want (true,false)", res.cursor.AtLineStart, res.cursor.InPartialLine)
+	}
+}
+
+func TestCollectLogsLaterLargeFileNotStarvedByActiveFirstFile(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "auth1.log")
+	second := filepath.Join(dir, "auth2.log")
+	// Pad first-file lines to 120 bytes so MaxBytes=128 leaves only 8 bytes for second file every tick.
+	paddedLine := func(actor string) string {
+		base := sshFailLine(actor)
+		pad := 119 - len(base)
+		return base + strings.Repeat(" ", pad)
+	}
+	writeLogFile(t, first, paddedLine("active0"))
+	writeLogFile(t, second, sshFailLine("older"), sshFailLine("second0"))
+
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor.json"),
+		MaxBytes:         128,
+		AuthLogPaths:     []string{first, second},
+		AuditLogPaths:    []string{filepath.Join(dir, "audit.log")},
+		FirewallPaths:    []string{filepath.Join(dir, "firewall.log")},
+		JournaldFallback: false,
+		Now:              func() time.Time { return testNow },
+	}
+
+	res1 := collectAndSave(t, opts)
+	if res1.Cursor.ResumePath != second {
+		t.Fatalf("tick 1 ResumePath = %q, want %q", res1.Cursor.ResumePath, second)
+	}
+
+	// Continuously append a 120-byte line to first file on every tick; second file must still advance and emit.
+	var secondActors []string
+	var firstActors []string
+	for i := 1; i <= 4; i++ {
+		appendLogFile(t, first, paddedLine(fmt.Sprintf("active%d", i)))
+		if i == 2 {
+			appendLogFile(t, second, sshFailLine("fresh"))
+		}
+		res := collectAndSave(t, opts)
+		for _, ev := range res.Events {
+			if strings.HasPrefix(ev.Actor, "active") {
+				firstActors = append(firstActors, ev.Actor)
+			} else {
+				secondActors = append(secondActors, ev.Actor)
+			}
+		}
+	}
+	if !strings.Contains(strings.Join(secondActors, ","), "second0") || !strings.Contains(strings.Join(secondActors, ","), "fresh") {
+		t.Fatalf("second file starved under continuously active first file: second=%v first=%v", secondActors, firstActors)
+	}
+	if len(firstActors) == 0 {
+		t.Fatalf("first file stopped making progress: first=%v second=%v", firstActors, secondActors)
+	}
+}
+
+func TestReadLogFileInitialTailAlignedAndMisaligned(t *testing.T) {
+	t.Run("aligned tail keeps full tail records", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		l1, l2, l3 := sshFailLine("u1"), sshFailLine("u2"), sshFailLine("u3")
+		writeLogFile(t, auth, l1, l2, l3)
+		budget := int64(len(l2)+1) + int64(len(l3)+1)
+		res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, budget, budget, DefaultMaxLogEvents, testNow)
+		if got := eventActors(res.events); got != "u2,u3" {
+			t.Fatalf("aligned tail actors = %q, want u2,u3", got)
+		}
+	})
+
+	t.Run("misaligned tail discards partial first record", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		prefix := "Dec  7 01:02:03 web01 sshd[1234]: "
+		suffix := "Failed password for bisected from 203.0.113.5 port 44221 ssh2"
+		fullFirst := prefix + suffix
+		second := sshFailLine("clean")
+		writeLogFile(t, auth, fullFirst, second)
+		// Start inside fullFirst right before "Failed password..." so without boundary probe it would parse as a partial record.
+		budget := int64(len(suffix)+1) + int64(len(second)+1)
+		res := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, budget, budget, DefaultMaxLogEvents, testNow)
+		if got := eventActors(res.events); got != "clean" {
+			t.Fatalf("misaligned tail actors = %q, want clean (partial first record must be discarded)", got)
+		}
+	})
+}
+
+func TestReadLogFileExactBudgetAndOneByteBudget(t *testing.T) {
+	t.Run("resumed exact-budget record is never dropped", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		first := sshFailLine("first")
+		second := sshFailLine("exact")
+		writeLogFile(t, auth, first, second)
+		opts := logTestOptions(dir, auth)
+		opts.MaxBytes = int64(len(second) + 1)
+		opts.MaxEvents = 1
+
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		// Seed a legacy cursor (without boundary flags) right after first line.
+		if err := SaveLogCursor(opts.CursorPath, LogCursorState{
+			Files: map[string]FileCursor{auth: {Inode: fileInode(info), Offset: int64(len(first) + 1)}},
+		}); err != nil {
+			t.Fatalf("seed cursor: %v", err)
+		}
+		var actors []string
+		for range 2 {
+			res := collectAndSave(t, opts)
+			if got := eventActors(res.Events); got != "" {
+				actors = append(actors, got)
+			}
+		}
+		if strings.Join(actors, ",") != "exact" {
+			t.Fatalf("exact-budget resumed actors = %q, want exact", strings.Join(actors, ","))
+		}
+
+		// Known-boundary cursor parses an exact-budget record on the very first tick.
+		third := sshFailLine("known")
+		appendLogFile(t, auth, third)
+		opts.MaxBytes = int64(len(third) + 1)
+		res := collectAndSave(t, opts)
+		if got := eventActors(res.Events); got != "known" {
+			t.Fatalf("known-boundary exact-budget actors = %q, want known", got)
+		}
+	})
+
+	t.Run("one-byte budget after positive offset makes progress", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		writeLogFile(t, auth, "abc", "def")
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		cur := FileCursor{Inode: fileInode(info), Offset: 4}
+		for range 6 {
+			res := readLogFile(context.Background(), auth, ParseAuthLine, cur, true, 1, 1, DefaultMaxLogEvents, testNow)
+			cur = res.cursor
+		}
+		if cur.Offset <= 4 {
+			t.Fatalf("1-byte budget stalled at offset %d, want > 4", cur.Offset)
+		}
+	})
+}
+
+func TestCollectLogsJournaldFallbackSkippedWithoutRemainingBytes(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	marker := filepath.Join(dir, "journalctl-called")
+	journalLine := journalJSONLine(t, map[string]string{
+		"__CURSOR": "jcur-1",
+		"MESSAGE":  sshFailLine("fromjournal"),
+	})
+	script := "#!/bin/sh\necho called > " + marker + "\nprintf '%s\\n' '" + journalLine + "'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake journalctl: %v", err)
+	}
+	originalBins := safeBinDirs
+	safeBinDirs = []string{binDir}
+	defer func() { safeBinDirs = originalBins }()
+
+	firewall := filepath.Join(dir, "firewall.log")
+	firewallLine := "Dec  7 01:02:08 web01 kernel: [45678.123456] [UFW BLOCK] IN=eth0 OUT= MAC=aa:bb SRC=203.0.113.5 DST=10.0.0.5 PROTO=TCP SPT=44321 DPT=22"
+	writeLogFile(t, firewall, firewallLine)
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor.json"),
+		MaxBytes:         int64(len(firewallLine) + 1),
+		AuthLogPaths:     []string{filepath.Join(dir, "missing-auth.log")},
+		AuditLogPaths:    []string{filepath.Join(dir, "missing-audit.log")},
+		FirewallPaths:    []string{firewall},
+		JournaldFallback: true,
+		Now:              func() time.Time { return testNow },
+	}
+	res := collectAndSave(t, opts)
+	if len(res.Events) != 1 || res.Events[0].Source != "firewall" {
+		t.Fatalf("events = %+v, want single firewall event", res.Events)
+	}
+	if res.Cursor.JournalCursor != "" {
+		t.Errorf("journal cursor = %q, want empty", res.Cursor.JournalCursor)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("journalctl was invoked with no remaining byte budget")
+	}
+	if res.Cursor.ResumePath != journaldResumeToken {
+		t.Fatalf("ResumePath = %q, want %q", res.Cursor.ResumePath, journaldResumeToken)
+	}
+
+	// Next tick with busy firewall still gives journald a fair turn first.
+	appendLogFile(t, firewall, firewallLine)
+	opts.MaxBytes = int64(len(journalLine) + 1)
+	res2 := collectAndSave(t, opts)
+	if got := eventActors(res2.Events); got != "fromjournal" {
+		t.Fatalf("tick 2 actors = %q, want fromjournal", got)
+	}
+	if res2.Cursor.JournalCursor != "jcur-1" {
+		t.Errorf("tick 2 journal cursor = %q, want jcur-1", res2.Cursor.JournalCursor)
+	}
+	if res2.Cursor.ResumePath != firewall {
+		t.Errorf("tick 2 ResumePath = %q, want %q", res2.Cursor.ResumePath, firewall)
+	}
+}
+
+func TestCollectLogsJournaldFairTurnWithMultipleBusyFirewallFilesAndTinyRemainder(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	journalLine := journalJSONLine(t, map[string]string{
+		"__CURSOR": "jcur-fair",
+		"MESSAGE":  sshFailLine("fairjournal"),
+	})
+	script := "#!/bin/sh\nprintf '%s\\n' '" + journalLine + "'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake journalctl: %v", err)
+	}
+	originalBins := safeBinDirs
+	safeBinDirs = []string{binDir}
+	defer func() { safeBinDirs = originalBins }()
+
+	fw1 := filepath.Join(dir, "fw1.log")
+	fw2 := filepath.Join(dir, "fw2.log")
+	fwLine := "Dec  7 01:02:08 web01 kernel: [45678.123456] [UFW BLOCK] IN=eth0 OUT= MAC=aa:bb SRC=203.0.113.5 DST=10.0.0.5 PROTO=TCP SPT=44321 DPT=22"
+	writeLogFile(t, fw1, fwLine)
+	writeLogFile(t, fw2, fwLine)
+
+	// Two busy firewall files: budget fits one firewall line per tick, so round-robin must reach journald by tick 3.
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor-two.json"),
+		MaxBytes:         int64(max(len(fwLine)+1, len(journalLine)+1)),
+		AuthLogPaths:     []string{filepath.Join(dir, "missing-auth.log")},
+		AuditLogPaths:    []string{filepath.Join(dir, "missing-audit.log")},
+		FirewallPaths:    []string{fw1, fw2},
+		JournaldFallback: true,
+		Now:              func() time.Time { return testNow },
+	}
+	sawJournal := false
+	for i := range 3 {
+		if i > 0 {
+			appendLogFile(t, fw1, fwLine)
+			appendLogFile(t, fw2, fwLine)
+		}
+		res := collectAndSave(t, opts)
+		if strings.Contains(eventActors(res.Events), "fairjournal") {
+			sawJournal = true
+			break
+		}
+	}
+	if !sawJournal {
+		t.Fatal("journald starved behind two continuously busy firewall files")
+	}
+
+	// Single busy firewall file leaving too few bytes (8B) for one journald JSON line must defer journald to next tick.
+	fw3 := filepath.Join(dir, "fw3.log")
+	writeLogFile(t, fw3, fwLine)
+	optsTiny := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor-tiny.json"),
+		MaxBytes:         int64(len(fwLine) + 1 + 8),
+		AuthLogPaths:     []string{filepath.Join(dir, "missing-auth.log")},
+		AuditLogPaths:    []string{filepath.Join(dir, "missing-audit.log")},
+		FirewallPaths:    []string{fw3},
+		JournaldFallback: true,
+		Now:              func() time.Time { return testNow },
+	}
+	r1 := collectAndSave(t, optsTiny)
+	if r1.Cursor.ResumePath != journaldResumeToken {
+		t.Fatalf("tiny-remainder tick 1 ResumePath = %q, want %q", r1.Cursor.ResumePath, journaldResumeToken)
+	}
+	appendLogFile(t, fw3, fwLine)
+	optsTiny.MaxBytes = int64(len(journalLine) + 1)
+	r2 := collectAndSave(t, optsTiny)
+	if !strings.Contains(eventActors(r2.Events), "fairjournal") || r2.Cursor.JournalCursor != "jcur-fair" {
+		t.Fatalf("tiny-remainder tick 2 did not advance journald: events=%q cursor=%q", eventActors(r2.Events), r2.Cursor.JournalCursor)
+	}
+}
+
+func TestReadLogFileCopytruncateReprobesBoundary(t *testing.T) {
+	overwriteSameInode := func(t *testing.T, path, content string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatalf("truncate %s: %v", path, err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", path, err)
+		}
+	}
+
+	t.Run("prior AtLineStart true regrows mid-line", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		initial := sshFailLine("initial")
+		writeLogFile(t, auth, initial)
+		first := readLogFile(context.Background(), auth, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if !first.cursor.AtLineStart || first.cursor.InPartialLine {
+			t.Fatalf("initial cursor = %+v, want AtLineStart=true InPartialLine=false", first.cursor)
+		}
+
+		// Same inode truncated and regrown past prior.Offset with a non-newline at prior.Offset-1.
+		offset := int(first.cursor.Offset)
+		prefix := strings.Repeat("a", offset)
+		suffix := "Failed password for bisected from 203.0.113.5 port 44221 ssh2"
+		overwriteSameInode(t, auth, prefix+suffix+"\n"+sshFailLine("after-mid")+"\n")
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fileInode(info) != first.cursor.Inode {
+			t.Fatalf("inode changed across copytruncate: %d vs %d", fileInode(info), first.cursor.Inode)
+		}
+
+		second := readLogFile(context.Background(), auth, ParseAuthLine, first.cursor, true, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if got := eventActors(second.events); got != "after-mid" {
+			t.Fatalf("copytruncate mid-line actors = %q, want after-mid", got)
+		}
+	})
+
+	t.Run("prior InPartialLine true regrows at line start", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		writeLogFile(t, auth, strings.Repeat("x", 120))
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		prior := FileCursor{
+			Inode:         fileInode(info),
+			Offset:        40,
+			AtLineStart:   false,
+			InPartialLine: true,
+		}
+
+		// Same inode truncated and regrown past prior.Offset with '\n' at prior.Offset-1.
+		filler := strings.Repeat("b", int(prior.Offset)-1) + "\n"
+		overwriteSameInode(t, auth, filler+sshFailLine("complete-new")+"\n")
+		info2, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fileInode(info2) != prior.Inode {
+			t.Fatalf("inode changed across copytruncate: %d vs %d", fileInode(info2), prior.Inode)
+		}
+
+		res := readLogFile(context.Background(), auth, ParseAuthLine, prior, true, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+		if got := eventActors(res.events); got != "complete-new" {
+			t.Fatalf("copytruncate line-start actors = %q, want complete-new", got)
+		}
+	})
+}
+
+func TestReadLogFileSearchOnlyParentDirAndSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires non-root Unix permissions")
+	}
+	root := t.TempDir()
+	searchDir := filepath.Join(root, "search-only")
+	if err := os.Mkdir(searchDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	auth := filepath.Join(searchDir, "auth.log")
+	writeLogFile(t, auth, sshFailLine("searchonly"))
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.log")
+	writeLogFile(t, secret, sshFailLine("escaped"))
+	link := filepath.Join(searchDir, "link.log")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(searchDir, 0o755) })
+	if err := os.Chmod(searchDir, 0o111); err != nil {
+		t.Fatalf("chmod 0111: %v", err)
+	}
+	if _, err := os.ReadDir(searchDir); err == nil {
+		t.Skip("filesystem does not enforce 0111 directory permissions")
+	}
+
+	opts := logTestOptions(root, auth)
+	res := collectAndSave(t, opts)
+	if got := eventActors(res.Events); got != "searchonly" {
+		t.Fatalf("search-only parent dir actors = %q, want searchonly", got)
+	}
+
+	linkRes := readLogFile(context.Background(), link, ParseAuthLine, FileCursor{}, false, DefaultMaxLogBytes, DefaultMaxLogBytes, DefaultMaxLogEvents, testNow)
+	if linkRes.readable || linkRes.hasCursor || len(linkRes.events) != 0 {
+		t.Fatalf("symlink inside search-only dir = %+v, want rejected", linkRes)
+	}
+}
+
+func TestCollectLogsJournaldNotStarvedWhenReducedBudgetEmitsOneRecord(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	j1 := journalJSONLine(t, map[string]string{"__CURSOR": "jcur-1", "MESSAGE": sshFailLine("j1")})
+	j2 := journalJSONLine(t, map[string]string{"__CURSOR": "jcur-2", "MESSAGE": sshFailLine("j2")})
+	j3 := journalJSONLine(t, map[string]string{"__CURSOR": "jcur-3", "MESSAGE": sshFailLine("j3")})
+	script := "#!/bin/sh\n" +
+		"after=\"\"\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--after-cursor\" ]; then after=\"$2\"; shift 2; else shift; fi\n" +
+		"done\n" +
+		"case \"$after\" in\n" +
+		"  \"\") printf '%s\\n%s\\n%s\\n' '" + j1 + "' '" + j2 + "' '" + j3 + "' ;;\n" +
+		"  \"jcur-1\") printf '%s\\n%s\\n' '" + j2 + "' '" + j3 + "' ;;\n" +
+		"  \"jcur-2\") printf '%s\\n' '" + j3 + "' ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake journalctl: %v", err)
+	}
+	originalBins := safeBinDirs
+	safeBinDirs = []string{binDir}
+	defer func() { safeBinDirs = originalBins }()
+
+	fw := filepath.Join(dir, "firewall.log")
+	fwLine := "Dec  7 01:02:08 web01 kernel: [45678.123456] [UFW BLOCK] IN=eth0 OUT= MAC=aa:bb SRC=203.0.113.5 DST=10.0.0.5 PROTO=TCP SPT=44321 DPT=22 " + strings.Repeat("p", 80)
+	writeLogFile(t, fw, fwLine)
+
+	// Budget fits fwLine + j1 + partial j2, so journald emits 1 record under a reduced budget and truncates.
+	budget := int64(len(fwLine)+1) + int64(len(j1)+1) + 16
+	if budget < int64(len(j2)+1+len(j3)+1) {
+		t.Fatalf("test budget %d too small to fit j2+j3 (%d)", budget, len(j2)+1+len(j3)+1)
+	}
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor.json"),
+		MaxBytes:         budget,
+		AuthLogPaths:     []string{filepath.Join(dir, "missing-auth.log")},
+		AuditLogPaths:    []string{filepath.Join(dir, "missing-audit.log")},
+		FirewallPaths:    []string{fw},
+		JournaldFallback: true,
+		Now:              func() time.Time { return testNow },
+	}
+
+	r1 := collectAndSave(t, opts)
+	if r1.Cursor.JournalCursor != "jcur-1" {
+		t.Fatalf("tick 1 JournalCursor = %q, want jcur-1", r1.Cursor.JournalCursor)
+	}
+	if r1.Cursor.ResumePath != journaldResumeToken {
+		t.Fatalf("tick 1 ResumePath = %q, want %q", r1.Cursor.ResumePath, journaldResumeToken)
+	}
+
+	// Keep firewall busy; next tick must start with journald and drain j2 and j3 with the full budget.
+	appendLogFile(t, fw, fwLine)
+	r2 := collectAndSave(t, opts)
+	if got := eventActors(r2.Events); !strings.Contains(got, "j2,j3") {
+		t.Fatalf("tick 2 actors = %q, want j2,j3 drained first", got)
+	}
+	if r2.Cursor.JournalCursor != "jcur-3" {
+		t.Fatalf("tick 2 JournalCursor = %q, want jcur-3", r2.Cursor.JournalCursor)
+	}
+}
+
+func TestLoadLogCursorRejectsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	valid := `{"files":{"/var/log/auth.log":{"inode":7,"offset":9}}}`
+	atLimit := filepath.Join(dir, "at-limit.json")
+	if err := os.WriteFile(atLimit, []byte(valid+strings.Repeat(" ", maxLogCursorBytes-len(valid))), 0o600); err != nil {
+		t.Fatalf("write at-limit cursor: %v", err)
+	}
+	loaded, err := LoadLogCursor(atLimit)
+	if err != nil {
+		t.Fatalf("load at-limit cursor: %v", err)
+	}
+	if loaded.Files["/var/log/auth.log"] != (FileCursor{Inode: 7, Offset: 9}) {
+		t.Errorf("at-limit cursor files = %+v, want auth entry", loaded.Files)
+	}
+
+	over := filepath.Join(dir, "over.json")
+	if err := os.WriteFile(over, []byte(valid+strings.Repeat(" ", maxLogCursorBytes-len(valid)+1)), 0o600); err != nil {
+		t.Fatalf("write oversized cursor: %v", err)
+	}
+	loaded, err = LoadLogCursor(over)
+	if err != nil {
+		t.Fatalf("load oversized cursor: %v", err)
+	}
+	if loaded.Files == nil || len(loaded.Files) != 0 {
+		t.Errorf("oversized cursor files = %+v, want empty non-nil map", loaded.Files)
 	}
 }
 

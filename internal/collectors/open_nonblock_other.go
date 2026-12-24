@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 func openRegularFileInRoot(root *os.Root, relPath string) (*os.File, os.FileInfo, error) {
@@ -42,4 +43,13 @@ func openRegularFileInRootWithError(root *os.Root, relPath string, nonRegularErr
 		return nil, nil, nonRegularErr()
 	}
 	return f, openedInfo, nil
+}
+
+func openRegularFileNoFollow(path string) (*os.File, os.FileInfo, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	return openRegularFileInRoot(root, filepath.Base(path))
 }
