@@ -263,20 +263,26 @@ func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
 	env := newTestEnv(t)
 
 	var health struct {
-		Status   string `json:"status"`
-		Version  string `json:"version"`
-		DemoMode bool   `json:"demo_mode"`
+		Status  string `json:"status"`
+		Version string `json:"version"`
 	}
 	resp := env.request(http.MethodGet, "/api/v1/health", nil, "", &health)
 	requireStatus(t, resp, http.StatusOK)
 	if health.Status != "ok" || health.Version == "" {
 		t.Fatalf("unexpected health response: %+v", health)
 	}
+	_, raw := env.rawRequest(http.MethodGet, "/api/v1/health", nil, "")
+	var healthRaw map[string]any
+	if err := json.Unmarshal(raw, &healthRaw); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if _, ok := healthRaw["demo_mode"]; ok {
+		t.Fatal("health response unexpectedly exposed demo_mode")
+	}
 
 	var status struct {
 		NeedsSetup    bool      `json:"needs_setup"`
 		Authenticated bool      `json:"authenticated"`
-		DemoMode      bool      `json:"demo_mode"`
 		BaseURL       string    `json:"base_url"`
 		Version       string    `json:"version"`
 		User          *userJSON `json:"user"`
@@ -285,6 +291,14 @@ func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if !status.NeedsSetup || status.Authenticated {
 		t.Fatalf("unexpected pre-setup auth status: %+v", status)
+	}
+	_, raw = env.rawRequest(http.MethodGet, "/api/v1/auth/status", nil, "")
+	var statusRaw map[string]any
+	if err := json.Unmarshal(raw, &statusRaw); err != nil {
+		t.Fatalf("decode auth status: %v", err)
+	}
+	if _, ok := statusRaw["demo_mode"]; ok {
+		t.Fatal("auth status response unexpectedly exposed demo_mode")
 	}
 
 	env.setupAdminViaHTTP()
@@ -1368,8 +1382,29 @@ func TestInventoryEndpoints(t *testing.T) {
 
 func TestTriageEndpoint(t *testing.T) {
 	env := newTestEnvWithAnalyzerAndTriage(t, analyzer.New(nil), analyzer.NewTriageEngine(analyzer.TriageOptions{
-		DemoFixtures: analyzer.DefaultDemoAdvisories(),
-		OfflineOnly:  true,
+		StaticAdvisories: map[string]models.TriageAdvisory{
+			"CVE-2024-6387": {
+				ID:             "CVE-2024-6387",
+				Aliases:        []string{"CVE-2024-6387"},
+				Summary:        "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
+				Severity:       models.SeverityCritical,
+				CVSSScore:      8.1,
+				CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+				AttackVector:   "network",
+				KEV:            false,
+				EPSSScore:      0.41,
+				EPSSPercentile: 0.97,
+				FixedVersions:  []string{"1:9.6p1-3ubuntu13.3"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:       "openssh-server",
+					Ecosystem:  "Ubuntu",
+					Introduced: "4.4p1",
+					Fixed:      "1:9.6p1-3ubuntu13.3",
+				}},
+				Source: "static",
+			},
+		},
+		OfflineOnly: true,
 	}))
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()

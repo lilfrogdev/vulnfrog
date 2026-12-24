@@ -241,7 +241,6 @@ type reportHTMLData struct {
 	ServerVersion string
 	FIPS          bool
 	FIPSBadge     string
-	DemoMode      bool
 
 	PostureScore        string
 	Evidence            *models.EvidenceConfidence
@@ -302,7 +301,6 @@ func reportBuildData(
 		ServerVersion: strings.TrimSpace(health.Version),
 		FIPS:          health.fipsEffectiveEnabled(),
 		FIPSBadge:     "FIPS 140-3: " + health.fipsStatusLabel(),
-		DemoMode:      health.DemoMode,
 	}
 	if data.ServerVersion == "" {
 		data.ServerVersion = "unknown"
@@ -705,7 +703,6 @@ footer{padding-top:30px;padding-bottom:44px;color:var(--muted);font-size:12px}
   Vulnfrog
 </div>
 <span class="badge {{if .FIPS}}ok{{else}}warn{{end}}">{{.FIPSBadge}}</span>
-{{if .DemoMode}}<span class="badge neutral">demo mode</span>{{end}}
 </div>
 <h1>Executive Security &amp; Compliance Report</h1>
 <p class="sub">

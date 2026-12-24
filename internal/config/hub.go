@@ -97,7 +97,6 @@ type HubConfig struct {
 	SessionSecret                 string        `yaml:"session_secret"`
 	AdminEmail                    string        `yaml:"admin_email"`
 	AdminPassword                 string        `yaml:"admin_password"`
-	Demo                          bool          `yaml:"demo"`
 	CookieSecure                  bool          `yaml:"cookie_secure"`
 	EnableOSV                     bool          `yaml:"enable_osv"`
 	AgentDownloadURL              string        `yaml:"agent_download_url"`
@@ -129,7 +128,6 @@ type hubYAML struct {
 	SessionSecret           string            `yaml:"session_secret"`
 	AdminEmail              string            `yaml:"admin_email"`
 	AdminPassword           string            `yaml:"admin_password"`
-	Demo                    *bool             `yaml:"demo"`
 	CookieSecure            *bool             `yaml:"cookie_secure"`
 	EnableOSV               *bool             `yaml:"enable_osv"`
 	AgentDownloadURL        string            `yaml:"agent_download_url"`
@@ -497,9 +495,6 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 		dst.ProofSigningKeyFileConfigured = true
 		dst.ProofSigningKeyFile = proofKeyFile
 	}
-	if src.Demo != nil {
-		dst.Demo = *src.Demo
-	}
 	if src.CookieSecure != nil {
 		dst.CookieSecure = *src.CookieSecure
 	}
@@ -817,11 +812,6 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_ADMIN_PASSWORD"); v != "" {
 		cfg.AdminPassword = v
-	}
-	if v := os.Getenv("VULNFROG_DEMO"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Demo = b
-		}
 	}
 	if v := os.Getenv("VULNFROG_COOKIE_SECURE"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

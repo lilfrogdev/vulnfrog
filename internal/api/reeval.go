@@ -50,7 +50,7 @@ func (s *Server) runAdvisoryReevalPass(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if s.demoMode || (s.airgapMode && s.offlineBundlePath == "") || (s.disableOSVNetwork && s.offlineBundlePath == "") {
+	if (s.airgapMode && s.offlineBundlePath == "") || (s.disableOSVNetwork && s.offlineBundlePath == "") {
 		return
 	}
 	results, err := s.ReevaluateAllWorkspaces(ctx)
@@ -300,9 +300,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 	if err := ctx.Err(); err != nil {
 		return res, "", err
 	}
-	if s.demoMode {
-		res.SkippedReason = "demo mode"
-	} else if s.airgapMode && s.offlineBundlePath == "" {
+	if s.airgapMode && s.offlineBundlePath == "" {
 		res.SkippedReason = "airgap mode without offline bundle"
 	}
 	failureSummary := ""
