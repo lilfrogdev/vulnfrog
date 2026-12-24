@@ -2116,22 +2116,25 @@ func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
 	client := NewOSVClient("http://127.0.0.1:1", nil)
 	client.maxCacheEntries = 2
 	now := time.Now()
+	stale := osvPackageKey{ecosystem: "go", name: "stale", version: "1.0.0"}
+	live := osvPackageKey{ecosystem: "go", name: "live", version: "1.0.0"}
+	fresh := osvPackageKey{ecosystem: "go", name: "fresh", version: "1.0.0"}
 	client.mu.Lock()
-	client.cache.put("go|stale@1.0.0", nil, now.Add(-time.Hour), client.cacheLimit())
-	client.cache.put("go|live@1.0.0", nil, now.Add(time.Hour), client.cacheLimit())
+	client.cache.put(stale, nil, now.Add(-time.Hour), client.cacheLimit())
+	client.cache.put(live, nil, now.Add(time.Hour), client.cacheLimit())
 	client.mu.Unlock()
 
-	client.cache.put("go|fresh@1.0.0", nil, now.Add(osvCacheTTL), client.cacheLimit())
+	client.cache.put(fresh, nil, now.Add(osvCacheTTL), client.cacheLimit())
 
 	client.mu.RLock()
 	defer client.mu.RUnlock()
-	if _, ok := client.cache.entries["go|stale@1.0.0"]; ok {
+	if _, ok := client.cache.entries[stale]; ok {
 		t.Error("expired entry was not swept")
 	}
-	if _, ok := client.cache.entries["go|live@1.0.0"]; !ok {
+	if _, ok := client.cache.entries[live]; !ok {
 		t.Error("live entry was evicted before the expired one")
 	}
-	if _, ok := client.cache.entries["go|fresh@1.0.0"]; !ok {
+	if _, ok := client.cache.entries[fresh]; !ok {
 		t.Error("fresh entry was not stored")
 	}
 	if len(client.cache.entries) > 2 {

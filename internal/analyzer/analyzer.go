@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1584,6 +1585,11 @@ type snapshotIndex struct {
 	hasOpenSSLListener                           bool
 	running                                      []string
 	runningContainerPkgs                         map[string]struct{}
+	runningIndexed                               bool
+	runningByGram                                map[uint16][]int
+	runningContainerPkgList                      []string
+	containerPkgExact, containerPkgByAlias       map[string]struct{}
+	containerPkgByGram, containerPkgAnchor       map[uint32][]int
 }
 
 func newSnapshotIndex(f models.SnapshotFacts, full bool) *snapshotIndex {
@@ -1784,18 +1790,107 @@ func (x *snapshotIndex) packageRunning(name string) bool {
 	if _, ok := x.runningContainerPkgs[name]; ok {
 		return true
 	}
-	keywords := processKeywords(name)
-	for _, v := range x.running {
-		if matchesProcessKeywords(v, name, keywords) {
+	x.ensureRunningIndex()
+	for _, keyword := range processKeywords(name) {
+		if k := strings.ToLower(strings.TrimSpace(keyword)); len(k) >= 2 && x.runningContains(k) {
 			return true
 		}
 	}
-	for p := range x.runningContainerPkgs {
-		if packageMatches(p, name) {
+	if len(name) >= 3 && x.runningContains(name) {
+		return true
+	}
+	nt := normalizePackageName(name)
+	if _, ok := x.containerPkgExact[nt]; ok {
+		return true
+	}
+	for _, alias := range packageAliases(nt) {
+		if _, ok := x.containerPkgByAlias[alias]; ok {
+			return true
+		}
+	}
+	if len(nt) >= 4 {
+		var best []int
+		for j := 0; j+4 <= len(nt); j++ {
+			g := uint32(nt[j])<<24 | uint32(nt[j+1])<<16 | uint32(nt[j+2])<<8 | uint32(nt[j+3])
+			if slices.ContainsFunc(x.containerPkgAnchor[g], func(i int) bool { return packageMatches(x.runningContainerPkgList[i], name) }) {
+				return true
+			}
+			ids := x.containerPkgByGram[g]
+			if len(ids) == 0 {
+				best = []int{}
+			} else if best == nil || len(ids) < len(best) {
+				best = ids
+			}
+		}
+		if slices.ContainsFunc(best, func(i int) bool { return packageMatches(x.runningContainerPkgList[i], name) }) {
 			return true
 		}
 	}
 	return false
+}
+
+func addPosting[K comparable](m map[K][]int, key K, i int) {
+	ids := m[key]
+	if len(ids) == 0 || ids[len(ids)-1] != i {
+		m[key] = append(ids, i)
+	}
+}
+
+func (x *snapshotIndex) runningContains(needle string) bool {
+	best := []int(nil)
+	for j := 0; j+2 <= len(needle); j++ {
+		ids := x.runningByGram[uint16(needle[j])<<8|uint16(needle[j+1])]
+		if len(ids) == 0 {
+			return false
+		}
+		if best == nil || len(ids) < len(best) {
+			best = ids
+		}
+	}
+	return slices.ContainsFunc(best, func(i int) bool { return strings.Contains(x.running[i], needle) })
+}
+
+func (x *snapshotIndex) ensureRunningIndex() {
+	if x.runningIndexed {
+		return
+	}
+	x.runningIndexed = true
+	x.runningByGram = make(map[uint16][]int)
+	for i, v := range x.running {
+		for j := 0; j+2 <= len(v); j++ {
+			addPosting(x.runningByGram, uint16(v[j])<<8|uint16(v[j+1]), i)
+		}
+	}
+	if len(x.runningContainerPkgs) == 0 {
+		return
+	}
+	x.containerPkgExact, x.containerPkgByAlias = make(map[string]struct{}, len(x.runningContainerPkgs)), map[string]struct{}{}
+	x.containerPkgByGram, x.containerPkgAnchor = map[uint32][]int{}, map[uint32][]int{}
+	for raw := range x.runningContainerPkgs {
+		np := normalizePackageName(raw)
+		if _, seen := x.containerPkgExact[np]; np == "" || seen {
+			continue
+		}
+		x.containerPkgExact[np] = struct{}{}
+		i := len(x.runningContainerPkgList)
+		x.runningContainerPkgList = append(x.runningContainerPkgList, raw)
+		for _, alias := range packageAliases(np) {
+			x.containerPkgByAlias[alias] = struct{}{}
+		}
+		for j := 0; j+4 <= len(np); j++ {
+			addPosting(x.containerPkgByGram, uint32(np[j])<<24|uint32(np[j+1])<<16|uint32(np[j+2])<<8|uint32(np[j+3]), i)
+		}
+		if len(np) >= 4 {
+			rarest := uint32(np[0])<<24 | uint32(np[1])<<16 | uint32(np[2])<<8 | uint32(np[3])
+			for j := 4; j+4 <= len(np); j++ {
+				g := uint32(np[j])<<24 | uint32(np[j+1])<<16 | uint32(np[j+2])<<8 | uint32(np[j+3])
+				if len(x.containerPkgByGram[g]) < len(x.containerPkgByGram[rarest]) {
+					rarest = g
+				}
+			}
+			x.containerPkgAnchor[rarest] = append(x.containerPkgAnchor[rarest], i)
+		}
+	}
 }
 
 func staleServiceKey(service, comm string) string {

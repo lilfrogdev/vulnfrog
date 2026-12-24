@@ -50,44 +50,57 @@ type OSVClient struct {
 	endpoint    string
 	httpClient  *http.Client
 	bundle      *OfflineBundle
+	bundleGen   uint64
 	airgap      bool
 	bundleValid func() bool
 
 	mu              sync.RWMutex
-	cache           lruTTLCache[[]Vulnerability]
-	advisoryCache   lruTTLCache[models.TriageAdvisory]
-	rawDetails      lruTTLCache[osvVuln]
+	cache           lruTTLCache[osvPackageKey, []Vulnerability]
+	advisoryCache   lruTTLCache[string, models.TriageAdvisory]
+	rawDetails      lruTTLCache[string, osvVuln]
+	pkgInFlight     map[osvPackageKey]*osvBatchFlight
+	detailFlights   singleFlight[string, detailFlightResult]
 	maxCacheEntries int
 }
 
-type lruTTLCache[V any] struct {
-	entries map[string]*list.Element
+type detailFlightResult struct {
+	vuln    osvVuln
+	expires time.Time
+}
+
+type lruTTLCache[K comparable, V any] struct {
+	entries map[K]*list.Element
 	order   list.List
 }
-type ttlEntry[V any] struct {
-	key     string
+type ttlEntry[K comparable, V any] struct {
+	key     K
 	value   V
 	expires time.Time
 }
 
-func (c *lruTTLCache[V]) get(key string, now time.Time) (V, bool) {
+func (c *lruTTLCache[K, V]) get(key K, now time.Time) (V, bool) {
+	val, _, ok := c.getWithExpiry(key, now)
+	return val, ok
+}
+
+func (c *lruTTLCache[K, V]) getWithExpiry(key K, now time.Time) (V, time.Time, bool) {
 	if el := c.entries[key]; el != nil {
-		entry := el.Value.(ttlEntry[V])
+		entry := el.Value.(ttlEntry[K, V])
 		if now.Before(entry.expires) {
 			c.order.MoveToFront(el)
-			return entry.value, true
+			return entry.value, entry.expires, true
 		}
 		delete(c.entries, key)
 		c.order.Remove(el)
 	}
 	var zero V
-	return zero, false
+	return zero, time.Time{}, false
 }
-func (c *lruTTLCache[V]) put(key string, val V, expires time.Time, limit int) {
+func (c *lruTTLCache[K, V]) put(key K, val V, expires time.Time, limit int) {
 	if c.entries == nil {
-		c.entries = make(map[string]*list.Element)
+		c.entries = make(map[K]*list.Element)
 	}
-	entry := ttlEntry[V]{key, val, expires}
+	entry := ttlEntry[K, V]{key, val, expires}
 	if el := c.entries[key]; el != nil {
 		el.Value = entry
 		c.order.MoveToFront(el)
@@ -95,14 +108,114 @@ func (c *lruTTLCache[V]) put(key string, val V, expires time.Time, limit int) {
 		c.entries[key] = c.order.PushFront(entry)
 	}
 	for len(c.entries) > max(0, limit) {
-		old := c.order.Remove(c.order.Back()).(ttlEntry[V])
+		old := c.order.Remove(c.order.Back()).(ttlEntry[K, V])
 		delete(c.entries, old.key)
 	}
 }
 
+type osvPackageKey struct {
+	ecosystem string
+	name      string
+	version   string
+}
+
+type osvPackageResult struct {
+	vulns []Vulnerability
+	err   error
+}
+
+type osvBatchFlight struct {
+	done     chan struct{}
+	waiters  int
+	cancel   context.CancelFunc
+	keys     []osvPackageKey
+	results  map[osvPackageKey]osvPackageResult
+	batchErr error
+}
+
+type singleFlightCall[V any] struct {
+	done    chan struct{}
+	waiters int
+	cancel  context.CancelFunc
+	val     V
+	err     error
+}
+
+type singleFlight[K comparable, V any] struct {
+	mu    sync.Mutex
+	calls map[K]*singleFlightCall[V]
+}
+
+func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func(context.Context) (V, error)) (val V, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return val, err
+	}
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[K]*singleFlightCall[V])
+	}
+	call, ok := g.calls[key]
+	if ok {
+		call.waiters++
+	} else {
+		flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &singleFlightCall[V]{done: make(chan struct{}), waiters: 1, cancel: cancel}
+		g.calls[key] = call
+		go func() {
+			defer func() {
+				g.mu.Lock()
+				if g.calls[key] == call {
+					delete(g.calls, key)
+				}
+				g.mu.Unlock()
+				call.cancel()
+				close(call.done)
+			}()
+			call.val, call.err = fn(flightCtx)
+		}()
+	}
+	g.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-ctx.Done():
+		g.mu.Lock()
+		if call.waiters--; call.waiters == 0 {
+			if g.calls[key] == call {
+				delete(g.calls, key)
+			}
+			call.cancel()
+		}
+		g.mu.Unlock()
+		return val, ctx.Err()
+	}
+}
+
 type osvQuery struct {
+	key       osvPackageKey
 	pkg       models.PackageInfo
 	ecosystem string
+}
+
+func osvQueries(pkgs []models.PackageInfo) []osvQuery {
+	seen := make(map[osvPackageKey]struct{}, len(pkgs))
+	queries := make([]osvQuery, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if strings.TrimSpace(pkg.Name) == "" || models.IsThirdPartyDebPackage(pkg) {
+			continue
+		}
+		ecosystem := osvEcosystem(pkg)
+		key := osvCacheKey(ecosystem, pkg)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		queries = append(queries, osvQuery{key: key, pkg: pkg, ecosystem: ecosystem})
+	}
+	return queries
 }
 
 type osvBatchRequest struct {
@@ -202,6 +315,7 @@ func (c *OSVClient) SetOfflineBundle(bundle *OfflineBundle, airgap bool) {
 	}
 	c.mu.Lock()
 	c.bundle = bundle
+	c.bundleGen++
 	c.airgap = airgap
 	c.mu.Unlock()
 }
@@ -221,20 +335,20 @@ func (c *OSVClient) ClearCache() {
 		return
 	}
 	c.mu.Lock()
-	c.cache = lruTTLCache[[]Vulnerability]{}
-	c.advisoryCache = lruTTLCache[models.TriageAdvisory]{}
-	c.rawDetails = lruTTLCache[osvVuln]{}
+	c.cache = lruTTLCache[osvPackageKey, []Vulnerability]{}
+	c.advisoryCache = lruTTLCache[string, models.TriageAdvisory]{}
+	c.rawDetails = lruTTLCache[string, osvVuln]{}
 	c.mu.Unlock()
 }
 
-func (c *OSVClient) offlineConfig() (*OfflineBundle, bool, bool) {
+func (c *OSVClient) offlineConfig() (*OfflineBundle, uint64, bool, bool) {
 	c.mu.RLock()
-	bundle, airgap, valid := c.bundle, c.airgap, c.bundleValid
+	bundle, bundleGen, airgap, valid := c.bundle, c.bundleGen, c.airgap, c.bundleValid
 	c.mu.RUnlock()
 	if bundle != nil && valid != nil && !valid() {
-		return nil, airgap, true
+		return nil, bundleGen, airgap, true
 	}
-	return bundle, airgap, false
+	return bundle, bundleGen, airgap, false
 }
 
 func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
@@ -266,9 +380,9 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		return out, nil
 	}
 
-	bundle, airgap, expired := c.offlineConfig()
+	bundle, bundleGen, airgap, expired := c.offlineConfig()
 	if bundle != nil {
-		bundled, err := bundle.QueryBatch(ctx, pkgs)
+		bundled, err := bundle.queryBatchWithCache(ctx, pkgs, offlineBundleMatchCacheFromContext(ctx), bundleGen)
 		if err != nil {
 			if airgap {
 				return out, err
@@ -285,37 +399,153 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		}
 		return out, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 
-	now := time.Now()
-	seen := make(map[string]struct{}, len(pkgs))
-	c.mu.Lock()
-	var misses []osvQuery
-	for _, pkg := range pkgs {
-		if strings.TrimSpace(pkg.Name) == "" || models.IsThirdPartyDebPackage(pkg) {
-			continue
-		}
-		key := pkgKey(pkg)
-		ecosystem := osvEcosystem(pkg)
-		dedupeKey := ecosystem + "\x00" + key
-		if _, ok := seen[dedupeKey]; ok {
-			continue
-		}
-		seen[dedupeKey] = struct{}{}
-		if !refresh {
-			if cached, ok := c.cache.get(c.cacheKey(ecosystem, pkg), now); ok {
-				if len(cached) > 0 {
-					out[key] = mergeVulnerabilities(out[key], cloneVulnerabilities(cached))
-				}
-				continue
+	if refresh {
+		queries := osvQueries(pkgs)
+		results, batchErr := c.executeBatchMisses(ctx, queries)
+		for _, q := range queries {
+			res := results[q.key]
+			if res.err != nil && batchErr == nil {
+				batchErr = res.err
+			}
+			if len(res.vulns) > 0 {
+				key := pkgKey(q.pkg)
+				out[key] = mergeVulnerabilities(out[key], cloneVulnerabilities(res.vulns))
 			}
 		}
-		misses = append(misses, osvQuery{pkg: pkg, ecosystem: ecosystem})
-	}
-	c.mu.Unlock()
-	if len(misses) == 0 {
-		return out, nil
+		return out, batchErr
 	}
 
+	queries := osvQueries(pkgs)
+	now := time.Now()
+	type orderedFlight struct {
+		flight   *osvBatchFlight
+		cacheKey osvPackageKey
+		outKey   string
+	}
+	watchedSet := make(map[*osvBatchFlight]struct{})
+	watched := make([]*osvBatchFlight, 0, 4)
+	ordered := make([]orderedFlight, 0, len(queries))
+	misses := make([]osvQuery, 0, len(queries))
+	var myFlight *osvBatchFlight
+	var flightCtx context.Context
+
+	c.mu.Lock()
+	for _, q := range queries {
+		outKey := pkgKey(q.pkg)
+		if cached, ok := c.cache.get(q.key, now); ok {
+			if len(cached) > 0 {
+				out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
+			}
+			continue
+		}
+		if flight := c.pkgInFlight[q.key]; flight != nil {
+			if _, ok := watchedSet[flight]; !ok {
+				flight.waiters++
+				watchedSet[flight] = struct{}{}
+				watched = append(watched, flight)
+			}
+			ordered = append(ordered, orderedFlight{flight: flight, cacheKey: q.key, outKey: outKey})
+			continue
+		}
+		misses = append(misses, q)
+		ordered = append(ordered, orderedFlight{cacheKey: q.key, outKey: outKey})
+	}
+	if len(misses) > 0 {
+		var cancel context.CancelFunc
+		flightCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		keys := make([]osvPackageKey, len(misses))
+		for i, q := range misses {
+			keys[i] = q.key
+		}
+		myFlight = &osvBatchFlight{done: make(chan struct{}), waiters: 1, cancel: cancel, keys: keys}
+		if c.pkgInFlight == nil {
+			c.pkgInFlight = make(map[osvPackageKey]*osvBatchFlight)
+		}
+		for _, k := range keys {
+			c.pkgInFlight[k] = myFlight
+		}
+		watched = append(watched, myFlight)
+		for i := range ordered {
+			if ordered[i].flight == nil {
+				ordered[i].flight = myFlight
+			}
+		}
+	}
+	c.mu.Unlock()
+	if myFlight != nil {
+		go func() {
+			defer func() {
+				c.mu.Lock()
+				for _, k := range myFlight.keys {
+					if c.pkgInFlight[k] == myFlight {
+						delete(c.pkgInFlight, k)
+					}
+				}
+				c.mu.Unlock()
+				myFlight.cancel()
+				close(myFlight.done)
+			}()
+			myFlight.results, myFlight.batchErr = c.executeBatchMisses(flightCtx, misses)
+		}()
+	}
+	if err := c.waitFlights(ctx, watched); err != nil {
+		return out, err
+	}
+	var batchErr error
+	for _, entry := range ordered {
+		res := entry.flight.results[entry.cacheKey]
+		if res.err != nil && batchErr == nil {
+			batchErr = res.err
+		}
+		if len(res.vulns) > 0 {
+			out[entry.outKey] = mergeVulnerabilities(out[entry.outKey], cloneVulnerabilities(res.vulns))
+		}
+	}
+	if myFlight != nil && myFlight.batchErr != nil && batchErr == nil {
+		batchErr = myFlight.batchErr
+	}
+	return out, batchErr
+}
+
+func (c *OSVClient) waitFlights(ctx context.Context, flights []*osvBatchFlight) error {
+	for _, flight := range flights {
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Lock()
+		for _, flight := range flights {
+			flight.waiters--
+			if flight.waiters > 0 {
+				continue
+			}
+			for _, k := range flight.keys {
+				if c.pkgInFlight[k] == flight {
+					delete(c.pkgInFlight, k)
+				}
+			}
+			flight.cancel()
+		}
+		c.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery) (map[osvPackageKey]osvPackageResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	type chunkResult struct {
 		queries []osvQuery
 		vulns   [][]osvVuln
@@ -325,16 +555,12 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 	results := make([]chunkResult, numChunks)
 	for chunkIdx := range results {
 		start := chunkIdx * osvBatchSize
-		end := start + osvBatchSize
-		if end > len(misses) {
-			end = len(misses)
-		}
+		end := min(start+osvBatchSize, len(misses))
 		results[chunkIdx].queries = misses[start:end]
 	}
 
 	var failed atomic.Bool
 	workers := min(osvBatchWorkers, numChunks)
-	// Pre-fill and close so early worker exits can never block the producer.
 	jobs := make(chan int, numChunks)
 	for chunkIdx := range results {
 		jobs <- chunkIdx
@@ -360,9 +586,8 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		}()
 	}
 	wg.Wait()
-
 	if err := ctx.Err(); err != nil {
-		return out, err
+		return nil, err
 	}
 
 	var batchErr error
@@ -396,23 +621,37 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 		}
 	}
 
+	now := time.Now()
 	details := c.fetchDetails(ctx, detailIDs)
-	updates := make([]ttlEntry[[]Vulnerability], 0, len(misses))
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	packageResults := make(map[osvPackageKey]osvPackageResult, len(misses))
+	updates := make([]ttlEntry[osvPackageKey, []Vulnerability], 0, len(misses))
 	for i := range results {
 		chunk := results[i]
 		if chunk.err != nil || chunk.vulns == nil {
+			if chunk.err == nil {
+				chunk.err = batchErr
+			}
+			for _, query := range chunk.queries {
+				packageResults[query.key] = osvPackageResult{err: chunk.err}
+			}
 			continue
 		}
 		for queryIdx, query := range chunk.queries {
+			key := query.key
 			vulns := make([]Vulnerability, 0)
 			failedDetail := false
+			expires := now.Add(osvCacheTTL)
 			if queryIdx < len(chunk.vulns) {
 				for _, v := range chunk.vulns[queryIdx] {
-					wasMinimal := osvMinimal(v)
-					if wasMinimal {
+					if osvMinimal(v) {
 						if detail, ok := details[v.ID]; ok {
-							v = mergeOSVVuln(detail, v)
+							v = mergeOSVVuln(detail.vuln, v)
+							if !detail.expires.IsZero() && detail.expires.Before(expires) {
+								expires = detail.expires
+							}
 						} else if _, attempted := detailSeen[v.ID]; attempted {
 							failedDetail = true
 						}
@@ -431,20 +670,22 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 				}
 			}
 			if !failedDetail {
-				updates = append(updates, ttlEntry[[]Vulnerability]{c.cacheKey(query.ecosystem, query.pkg), cloneVulnerabilities(vulns), now.Add(osvCacheTTL)})
+				updates = append(updates, ttlEntry[osvPackageKey, []Vulnerability]{key, cloneVulnerabilities(vulns), expires})
 			}
-			if len(vulns) > 0 {
-				out[pkgKey(query.pkg)] = mergeVulnerabilities(out[pkgKey(query.pkg)], vulns)
-			}
+			packageResults[key] = osvPackageResult{vulns: vulns}
 		}
 	}
 
 	c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
 	for _, u := range updates {
 		c.cache.put(u.key, u.value, u.expires, c.cacheLimit())
 	}
 	c.mu.Unlock()
-	return out, batchErr
+	return packageResults, batchErr
 }
 
 func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.TriageAdvisory, error) {
@@ -458,7 +699,7 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	bundle, airgap, expired := c.offlineConfig()
+	bundle, _, airgap, expired := c.offlineConfig()
 	if bundle != nil {
 		bundled, err := bundle.GetAdvisory(ctx, vulnID)
 		if err == nil && bundled != nil {
@@ -487,13 +728,13 @@ func (c *OSVClient) GetAdvisory(ctx context.Context, vulnID string) (*models.Tri
 		return &advisory, nil
 	}
 
-	vuln, err := c.fetchDetail(ctx, vulnID)
+	detail, err := c.fetchDetailWithExpiry(ctx, vulnID)
 	if err != nil {
 		return nil, err
 	}
-	advisory := advisoryFromOSVVuln(vuln, vulnID)
+	advisory := advisoryFromOSVVuln(detail.vuln, vulnID)
 	c.mu.Lock()
-	c.advisoryCache.put(key, cloneTriageAdvisory(advisory), now.Add(osvCacheTTL), c.cacheLimit())
+	c.advisoryCache.put(key, cloneTriageAdvisory(advisory), detail.expires, c.cacheLimit())
 	c.mu.Unlock()
 	return &advisory, nil
 }
@@ -538,8 +779,8 @@ func (c *OSVClient) batch(ctx context.Context, queries []osvQuery) ([][]osvVuln,
 	return results, nil
 }
 
-func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]osvVuln {
-	out := make(map[string]osvVuln, len(ids))
+func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]detailFlightResult {
+	out := make(map[string]detailFlightResult, len(ids))
 	if len(ids) == 0 {
 		return out
 	}
@@ -549,8 +790,8 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 	pending := make([]string, 0, len(ids))
 	c.mu.Lock()
 	for _, id := range ids {
-		if vuln, ok := c.rawDetails.get(id, now); ok {
-			out[id] = vuln
+		if vuln, exp, ok := c.rawDetails.getWithExpiry(id, now); ok {
+			out[id] = detailFlightResult{vuln: vuln, expires: exp}
 		} else {
 			pending = append(pending, id)
 		}
@@ -567,13 +808,10 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 					return
 				}
 				id := pending[i]
-				vuln, err := c.fetchDetail(ctx, id)
+				detail, err := c.fetchDetailWithExpiry(ctx, id)
 				if err == nil {
-					c.mu.Lock()
-					c.rawDetails.put(id, vuln, now.Add(osvCacheTTL), c.cacheLimit())
-					c.mu.Unlock()
 					mu.Lock()
-					out[id] = vuln
+					out[id] = detail
 					mu.Unlock()
 				}
 			}
@@ -584,24 +822,49 @@ func (c *OSVClient) fetchDetails(ctx context.Context, ids []string) map[string]o
 }
 
 func (c *OSVClient) fetchDetail(ctx context.Context, id string) (osvVuln, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/v1/vulns/"+url.PathEscape(id), nil)
-	if err != nil {
-		return osvVuln{}, err
+	res, err := c.fetchDetailWithExpiry(ctx, id)
+	return res.vuln, err
+}
+
+func (c *OSVClient) fetchDetailWithExpiry(ctx context.Context, id string) (detailFlightResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	resp, err := c.client().Do(req)
-	if err != nil {
-		return osvVuln{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, osvMaxBodyBytes))
-		return osvVuln{}, fmt.Errorf("osv vuln %s status %d", id, resp.StatusCode)
-	}
-	var vuln osvVuln
-	if err := json.NewDecoder(io.LimitReader(resp.Body, osvMaxBodyBytes)).Decode(&vuln); err != nil {
-		return osvVuln{}, err
-	}
-	return vuln, nil
+	return c.detailFlights.do(ctx, id, func(ctx context.Context) (detailFlightResult, error) {
+		now := time.Now()
+		c.mu.Lock()
+		if cached, exp, ok := c.rawDetails.getWithExpiry(id, now); ok {
+			c.mu.Unlock()
+			return detailFlightResult{vuln: cached, expires: exp}, nil
+		}
+		c.mu.Unlock()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/v1/vulns/"+url.PathEscape(id), nil)
+		if err != nil {
+			return detailFlightResult{}, err
+		}
+		resp, err := c.client().Do(req)
+		if err != nil {
+			return detailFlightResult{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, osvMaxBodyBytes))
+			return detailFlightResult{}, fmt.Errorf("osv vuln %s status %d", id, resp.StatusCode)
+		}
+		var vuln osvVuln
+		if err := json.NewDecoder(io.LimitReader(resp.Body, osvMaxBodyBytes)).Decode(&vuln); err != nil {
+			return detailFlightResult{}, err
+		}
+		expires := time.Now().Add(osvCacheTTL)
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return detailFlightResult{}, err
+		}
+		c.rawDetails.put(id, vuln, expires, c.cacheLimit())
+		c.mu.Unlock()
+		return detailFlightResult{vuln: vuln, expires: expires}, nil
+	})
 }
 
 func (c *OSVClient) cacheLimit() int {
@@ -650,8 +913,8 @@ func (c *OSVClient) client() *http.Client {
 	return c.httpClient
 }
 
-func (c *OSVClient) cacheKey(ecosystem string, pkg models.PackageInfo) string {
-	return strings.ToLower(ecosystem) + "|" + pkgKey(pkg)
+func osvCacheKey(ecosystem string, pkg models.PackageInfo) osvPackageKey {
+	return osvPackageKey{ecosystem: strings.ToLower(ecosystem), name: pkg.Name, version: pkg.Version}
 }
 
 func pkgKey(pkg models.PackageInfo) string {

@@ -2,6 +2,8 @@ package analyzer
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
@@ -1315,6 +1317,92 @@ table ip6 filter {
 			if !entry.Toxic {
 				t.Fatalf("exposed container port 8080 missing toxic finding link: %+v", entry)
 			}
+		}
+	}
+}
+
+func TestAttackSurfaceFindingIndexParity(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1"},
+		Firewall: models.FirewallPosture{Backend: "none", Active: false, DefaultInbound: "allow"},
+		Docker: models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{
+				{
+					ID: "ctrweb1234567890", Name: "web", Image: "nginx:latest", State: "running",
+					Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 22, ContainerPort: 80, Protocol: "tcp"}},
+				},
+				{
+					ID: "ctrdb1234567890", Name: "db", Image: "postgres:16", State: "running",
+					Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 5432, ContainerPort: 5432, Protocol: "tcp"}},
+				},
+			},
+		},
+		Ports: []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", ContainerID: "ctrweb", ContainerName: "web", Public: true},
+			{Protocol: "tcp", BindAddress: "::", Port: 22, Process: "sshd", ContainerID: "ctrweb1234567890", ContainerName: "Web", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, Process: "postgres", Public: true},
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 22, Process: "udp22", Public: true},
+			{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "tailscaled", Public: true},
+			{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 8080, Process: "app", Public: false},
+		},
+	}
+	findings := []models.Finding{
+		{ID: "f_resolved_22", Category: models.CategoryExposure, Status: models.FindingStatusResolved, Severity: models.SeverityCritical, Port: 22, Service: "ssh", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"}},
+		{ID: "f_open_22", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityMedium, Port: 22, Service: "ssh", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"}},
+		{ID: "f_suppressed_22", Category: models.CategoryToxicCombo, Status: models.FindingStatusSuppressed, Severity: models.SeverityCritical, Port: 22, Service: "ssh", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"}},
+		{ID: "f_open_web_toxic", Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen, Severity: models.SeverityHigh, Service: "Web", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"}},
+		{ID: "f_open_22_high", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityHigh, Port: 22, Service: "web", Evidence: map[string]any{"protocol": "tcp", "process": "sshd", "container": "web"}},
+		{ID: "f_suppressed_web", Category: models.CategoryExposure, Status: models.FindingStatusSuppressed, Severity: models.SeverityLow, Service: "web", Evidence: map[string]any{"protocol": "tcp", "process": "sshd"}},
+		{ID: "f_open_db", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityHigh, Service: "db", Evidence: map[string]any{"protocol": "tcp", "process": "postgres"}},
+		{ID: "f_open_5432", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityCritical, Port: 5432, Service: "postgres", Evidence: map[string]any{"protocol": "tcp", "process": "postgres"}},
+		{ID: "f_tailscale_port", Category: models.CategoryExposure, RuleID: RuleExposurePublicPort, Status: models.FindingStatusOpen, Severity: models.SeverityMedium, Port: 41641, Service: "tailscale", Evidence: map[string]any{"protocol": "udp", "process": "tailscaled"}},
+	}
+	entries := ComputeAttackSurface(baseHost(), models.Snapshot{ID: "snap_surface_index", WorkspaceID: "ws_1", Facts: facts}, findings)
+	if len(entries) != 6 {
+		t.Fatalf("entries = %d, want 6: %+v", len(entries), entries)
+	}
+	type wantEntry struct {
+		ids    string
+		count  int
+		risk   models.Severity
+		toxic  bool
+		status string
+	}
+	want := map[string]wantEntry{
+		"tcp/22/0.0.0.0/sshd": {
+			ids:   "f_open_22,f_suppressed_22,f_open_web_toxic,f_open_22_high,f_suppressed_web",
+			count: 3, risk: models.SeverityHigh, toxic: true, status: FirewallStatusExposed,
+		},
+		"tcp/22/::/sshd": {
+			ids:   "f_open_22,f_suppressed_22,f_open_web_toxic,f_open_22_high,f_suppressed_web",
+			count: 3, risk: models.SeverityHigh, toxic: true, status: FirewallStatusExposed,
+		},
+		"tcp/5432/0.0.0.0/postgres": {
+			ids:   "f_open_db,f_open_5432",
+			count: 2, risk: models.SeverityCritical, toxic: false, status: FirewallStatusExposed,
+		},
+		"udp/22/0.0.0.0/udp22": {
+			ids: "", count: 0, risk: models.SeverityInfo, toxic: false, status: FirewallStatusExposed,
+		},
+		"udp/41641/0.0.0.0/tailscaled": {
+			ids: "", count: 0, risk: models.SeverityInfo, toxic: false, status: FirewallStatusExposed,
+		},
+		"tcp/8080/127.0.0.1/app": {
+			ids: "", count: 0, risk: models.SeverityInfo, toxic: false, status: FirewallStatusLoopback,
+		},
+	}
+	for _, entry := range entries {
+		key := fmt.Sprintf("%s/%d/%s/%s", entry.Protocol, entry.Port, entry.BindAddress, entry.Process)
+		expected, ok := want[key]
+		if !ok {
+			t.Fatalf("unexpected entry %q: %+v", key, entry)
+		}
+		if got := strings.Join(entry.FindingIDs, ","); got != expected.ids {
+			t.Errorf("%s FindingIDs = %q, want %q", key, got, expected.ids)
+		}
+		if entry.FindingCount != expected.count || entry.ExposureRisk != expected.risk || entry.Toxic != expected.toxic || entry.FirewallStatus != expected.status {
+			t.Errorf("%s entry = %+v, want count=%d risk=%s toxic=%t status=%s", key, entry, expected.count, expected.risk, expected.toxic, expected.status)
 		}
 	}
 }

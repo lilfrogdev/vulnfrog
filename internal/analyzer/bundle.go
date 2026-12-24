@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -25,8 +26,38 @@ type OfflineBundle struct {
 	Advisories  []models.TriageAdvisory `json:"advisories"`
 	KEVCVEs     map[string]string       `json:"kev_cves"`
 	EPSSScores  map[string]OfflineEPSS  `json:"epss_scores"`
-	byID        map[string]models.TriageAdvisory
+	advisories  []models.TriageAdvisory
+	byID        map[string]uint32
 	byPackage   map[string][]int
+}
+
+type offlineBundleMatchKey struct {
+	bundle     *OfflineBundle
+	bundleGen  uint64
+	ecosystem  string
+	name       string
+	version    string
+	thirdParty bool
+}
+
+type OfflineBundleMatchCache struct {
+	mu      sync.RWMutex
+	entries map[offlineBundleMatchKey][]Vulnerability
+}
+
+func NewOfflineBundleMatchCache() *OfflineBundleMatchCache {
+	return &OfflineBundleMatchCache{entries: make(map[offlineBundleMatchKey][]Vulnerability)}
+}
+
+type offlineBundleMatchCacheKey struct{}
+
+func WithOfflineBundleMatchCache(ctx context.Context, cache *OfflineBundleMatchCache) context.Context {
+	return context.WithValue(ctx, offlineBundleMatchCacheKey{}, cache)
+}
+
+func offlineBundleMatchCacheFromContext(ctx context.Context) *OfflineBundleMatchCache {
+	cache, _ := ctx.Value(offlineBundleMatchCacheKey{}).(*OfflineBundleMatchCache)
+	return cache
 }
 
 type rawBundle struct {
@@ -149,9 +180,13 @@ func normalizeBundleID(id string) string {
 }
 
 func (b *OfflineBundle) index() {
-	b.byID = make(map[string]models.TriageAdvisory, len(b.Advisories)*2)
-	b.byPackage = make(map[string][]int)
+	b.advisories = make([]models.TriageAdvisory, len(b.Advisories))
 	for i, advisory := range b.Advisories {
+		b.advisories[i] = cloneTriageAdvisory(advisory)
+	}
+	b.byID = make(map[string]uint32, len(b.advisories)*2)
+	b.byPackage = make(map[string][]int)
+	for i, advisory := range b.advisories {
 		for _, affected := range advisory.AffectedPackages {
 			name := normalizePackageName(affected.Name)
 			add := func(key string) {
@@ -170,10 +205,10 @@ func (b *OfflineBundle) index() {
 			}
 		}
 		if id := normalizeBundleID(advisory.ID); id != "" {
-			b.byID[id] = advisory
+			b.byID[id] = uint32(i)
 		}
 	}
-	for i, advisory := range b.Advisories {
+	for i, advisory := range b.advisories {
 		for _, affected := range advisory.AffectedPackages {
 			name := normalizePackageName(affected.Name)
 			if len(name) < 4 {
@@ -188,7 +223,7 @@ func (b *OfflineBundle) index() {
 		for _, alias := range advisory.Aliases {
 			if id := normalizeBundleID(alias); id != "" {
 				if _, ok := b.byID[id]; !ok {
-					b.byID[id] = advisory
+					b.byID[id] = uint32(i)
 				}
 			}
 		}
@@ -200,8 +235,11 @@ func (b *OfflineBundle) lookupAdvisory(id string) (models.TriageAdvisory, bool) 
 		return models.TriageAdvisory{}, false
 	}
 	if b.byID != nil {
-		advisory, ok := b.byID[id]
-		return advisory, ok
+		idx, ok := b.byID[id]
+		if ok && int(idx) < len(b.advisories) {
+			return b.advisories[idx], true
+		}
+		return models.TriageAdvisory{}, false
 	}
 	for _, advisory := range b.Advisories {
 		if normalizeBundleID(advisory.ID) == id {
@@ -247,6 +285,10 @@ func (b *OfflineBundle) appendCandidates(ids []int, name string) []int {
 
 // QueryBatch matches packages against the bundled advisories without any network access.
 func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
+	return b.queryBatchWithCache(ctx, pkgs, nil, 0)
+}
+
+func (b *OfflineBundle) queryBatchWithCache(ctx context.Context, pkgs []models.PackageInfo, cache *OfflineBundleMatchCache, bundleGen uint64) (map[string][]Vulnerability, error) {
 	out := make(map[string][]Vulnerability)
 	if b == nil || len(pkgs) == 0 {
 		return out, nil
@@ -256,19 +298,21 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 			return out, err
 		}
 	}
+	origBundle := b
 	if b.byPackage == nil && len(b.Advisories) > 0 {
 		copyBundle := *b
 		copyBundle.index()
 		b = &copyBundle
 	}
+
+	type pkgMatch struct {
+		key string
+		pkg models.PackageInfo
+		mk  offlineBundleMatchKey
+	}
 	seen := make(map[string]struct{}, len(pkgs))
-	var candidateBuf []int
+	matches := make([]pkgMatch, 0, len(pkgs))
 	for _, pkg := range pkgs {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return out, err
-			}
-		}
 		if strings.TrimSpace(pkg.Name) == "" {
 			continue
 		}
@@ -277,34 +321,103 @@ func (b *OfflineBundle) QueryBatch(ctx context.Context, pkgs []models.PackageInf
 			continue
 		}
 		seen[key] = struct{}{}
-		firstID := ""
-		var pkgSeen map[string]struct{}
-		candidates := b.appendCandidates(candidateBuf[:0], pkg.Name)
-		candidateBuf = candidates
-		for _, i := range candidates {
-			advisory := b.Advisories[i]
-			vuln, ok := matchBundleAdvisory(advisory, pkg)
-			if !ok {
-				continue
-			}
-			if vuln.ID != "" {
-				if firstID == "" {
-					firstID = vuln.ID
-				} else if vuln.ID == firstID {
-					continue
-				} else if pkgSeen == nil {
-					pkgSeen = map[string]struct{}{firstID: {}, vuln.ID: {}}
-				} else {
-					if _, dup := pkgSeen[vuln.ID]; dup {
-						continue
-					}
-					pkgSeen[vuln.ID] = struct{}{}
+		matches = append(matches, pkgMatch{
+			key: key,
+			pkg: pkg,
+			mk: offlineBundleMatchKey{
+				bundle:     origBundle,
+				bundleGen:  bundleGen,
+				ecosystem:  strings.ToLower(osvEcosystem(pkg)),
+				name:       pkg.Name,
+				version:    pkg.Version,
+				thirdParty: models.IsThirdPartyDebPackage(pkg),
+			},
+		})
+	}
+
+	var candidateBuf []int
+	if cache == nil {
+		for _, match := range matches {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return out, err
 				}
 			}
-			out[key] = append(out[key], vuln)
+			var vulns []Vulnerability
+			vulns, candidateBuf = b.matchPackage(match.pkg, candidateBuf)
+			if len(vulns) > 0 {
+				out[match.key] = vulns
+			}
+		}
+		return out, nil
+	}
+
+	var misses []pkgMatch
+	cache.mu.RLock()
+	for _, match := range matches {
+		if vulns, ok := cache.entries[match.mk]; ok {
+			if len(vulns) > 0 {
+				out[match.key] = cloneVulnerabilities(vulns)
+			}
+		} else {
+			misses = append(misses, match)
+		}
+	}
+	cache.mu.RUnlock()
+	computed := make([][]Vulnerability, len(misses))
+	for i, match := range misses {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+		}
+		computed[i], candidateBuf = b.matchPackage(match.pkg, candidateBuf)
+	}
+	cache.mu.Lock()
+	if cache.entries == nil {
+		cache.entries = make(map[offlineBundleMatchKey][]Vulnerability)
+	}
+	for i, match := range misses {
+		cache.entries[match.mk] = computed[i]
+	}
+	cache.mu.Unlock()
+	for i, match := range misses {
+		if len(computed[i]) > 0 {
+			out[match.key] = cloneVulnerabilities(computed[i])
 		}
 	}
 	return out, nil
+}
+
+func (b *OfflineBundle) matchPackage(pkg models.PackageInfo, candidateBuf []int) ([]Vulnerability, []int) {
+	firstID := ""
+	var pkgSeen map[string]struct{}
+	var out []Vulnerability
+	candidates := b.appendCandidates(candidateBuf[:0], pkg.Name)
+	candidateBuf = candidates
+	for _, i := range candidates {
+		advisory := b.advisories[i]
+		vuln, ok := matchBundleAdvisory(advisory, pkg)
+		if !ok {
+			continue
+		}
+		if vuln.ID != "" {
+			if firstID == "" {
+				firstID = vuln.ID
+			} else if vuln.ID == firstID {
+				continue
+			} else if pkgSeen == nil {
+				pkgSeen = map[string]struct{}{firstID: {}, vuln.ID: {}}
+			} else {
+				if _, dup := pkgSeen[vuln.ID]; dup {
+					continue
+				}
+				pkgSeen[vuln.ID] = struct{}{}
+			}
+		}
+		out = append(out, vuln)
+	}
+	return out, candidateBuf
 }
 
 func matchBundleAdvisory(advisory models.TriageAdvisory, pkg models.PackageInfo) (Vulnerability, bool) {

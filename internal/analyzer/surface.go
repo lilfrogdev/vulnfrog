@@ -492,6 +492,7 @@ func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 }
 func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex) []models.AttackSurfaceEntry {
 	facts := snap.Facts
+	fIdx := newSurfaceFindingIndex(findings)
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
 		container, hasContainer := idx.containerForSocket(socket)
@@ -505,16 +506,34 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			}
 		}
 		status := idx.fwIdx.status(effectiveSocket)
-		linked := linkedFindings(effectiveSocket, status, findings)
+		var portIdx, svcIdx []int
+		if effectiveSocket.Port != 0 {
+			portIdx = fIdx.byPort[effectiveSocket.Port]
+		}
+		if effectiveSocket.ContainerName != "" {
+			svcIdx = fIdx.byZeroPortService[strings.ToLower(effectiveSocket.ContainerName)]
+		}
 		risk := models.SeverityInfo
 		if status == FirewallStatusBlocked || status == FirewallStatusRestricted {
 			risk = models.SeverityLow
 		}
 		toxic := false
-		findingIDs := make([]string, 0, len(linked))
+		findingIDs := make([]string, 0, len(portIdx)+len(svcIdx))
 		openFindings := 0
-		for _, finding := range linked {
-			if finding.Status == models.FindingStatusResolved {
+		for pi, si := 0, 0; pi < len(portIdx) || si < len(svcIdx); {
+			candidate := 0
+			if si >= len(svcIdx) || (pi < len(portIdx) && portIdx[pi] < svcIdx[si]) {
+				candidate = portIdx[pi]
+				pi++
+			} else {
+				candidate = svcIdx[si]
+				si++
+			}
+			finding := fIdx.active[candidate]
+			if !effectiveSocket.Public && (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) {
+				continue
+			}
+			if !findingMatchesSocketIdentity(finding, effectiveSocket, status) {
 				continue
 			}
 			findingIDs = append(findingIDs, finding.ID)
@@ -581,30 +600,32 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 	return entries
 }
 
-func linkedFindings(socket models.ListeningSocket, status string, findings []models.Finding) []models.Finding {
-	linked := make([]models.Finding, 0)
+type surfaceFindingIndex struct {
+	active            []models.Finding
+	byPort            map[int][]int
+	byZeroPortService map[string][]int
+}
+
+func newSurfaceFindingIndex(findings []models.Finding) surfaceFindingIndex {
+	idx := surfaceFindingIndex{
+		active:            make([]models.Finding, 0, len(findings)),
+		byPort:            make(map[int][]int),
+		byZeroPortService: make(map[string][]int),
+	}
 	for _, finding := range findings {
-		if !socket.Public && (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) {
+		if finding.Status == models.FindingStatusResolved {
 			continue
 		}
-		if finding.Port != 0 && finding.Port == socket.Port {
-			if !findingMatchesSocketIdentity(finding, socket, status) {
-				continue
-			}
-			linked = append(linked, finding)
-			continue
-		}
-		if socket.ContainerName != "" && finding.Service != "" && strings.EqualFold(finding.Service, socket.ContainerName) {
-			if finding.Port != 0 && finding.Port != socket.Port {
-				continue
-			}
-			if !findingMatchesSocketIdentity(finding, socket, status) {
-				continue
-			}
-			linked = append(linked, finding)
+		i := len(idx.active)
+		idx.active = append(idx.active, finding)
+		if finding.Port != 0 {
+			idx.byPort[finding.Port] = append(idx.byPort[finding.Port], i)
+		} else if finding.Service != "" {
+			key := strings.ToLower(finding.Service)
+			idx.byZeroPortService[key] = append(idx.byZeroPortService[key], i)
 		}
 	}
-	return linked
+	return idx
 }
 
 func findingMatchesSocketIdentity(finding models.Finding, socket models.ListeningSocket, status string) bool {
