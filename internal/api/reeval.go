@@ -143,6 +143,7 @@ func (s *Server) ReevaluateWorkspace(ctx context.Context, workspaceID string) (m
 
 type advisoryPass struct {
 	epss           map[string]analyzer.EPSSScore
+	offlineCache   *analyzer.OfflineBundleMatchCache
 	used, modified bool
 	failure        string
 	abort          bool
@@ -232,6 +233,7 @@ func (s *Server) refreshPass(ctx context.Context, p *advisoryPass) {
 		return
 	}
 	p.epss = make(map[string]analyzer.EPSSScore)
+	p.offlineCache = analyzer.NewOfflineBundleMatchCache()
 	var err error
 	p.used, err = s.reloadOfflineBundleIfChanged()
 	if err != nil {
@@ -270,6 +272,9 @@ func (s *Server) pageFindings(ctx context.Context, workspaceID string, hosts []m
 func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, recordOutcome bool, pass *advisoryPass) (models.AdvisoryRefreshResult, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if pass.offlineCache == nil {
+		pass.offlineCache = analyzer.NewOfflineBundleMatchCache()
 	}
 	release, err := s.acquireReevalLock(ctx, workspaceID)
 	if err != nil {
@@ -320,6 +325,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			recordFailure(pass.failure)
 		}
 	}
+	passCtx := analyzer.WithOfflineBundleMatchCache(ctx, pass.offlineCache)
 	pageSize := s.advisoryReevalPageSize
 	if pageSize <= 0 {
 		pageSize = 50
@@ -372,7 +378,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		}
 		packages := refreshPackages(loaded, seenPackages)
 		if s.osvClient != nil && policy.EnableOSV && (!s.disableOSVNetwork || s.offlineBundlePath != "") && len(packages) > 0 {
-			if _, err := s.osvClient.RefreshBatch(ctx, packages); err != nil {
+			if _, err := s.osvClient.RefreshBatch(passCtx, packages); err != nil {
 				if ctx.Err() == nil {
 					recordFailure("OSV refresh failed")
 				}
@@ -396,7 +402,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				defer wg.Done()
 				for i := w; i < len(loaded) && ctx.Err() == nil; i += workers {
 					item := loaded[i]
-					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(ctx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})}
+					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})}
 				}
 			}()
 		}

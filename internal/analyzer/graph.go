@@ -70,6 +70,9 @@ type graphBuilder struct {
 	exposed                        []models.ListeningSocket
 	fwIdx                          firewallIndex
 	idx                            *snapshotIndex
+	containerIdx                   *snapshotIndex
+	portSockets                    map[int]models.ListeningSocket
+	exposedByContainer             map[string]models.ListeningSocket
 	reachIdx                       *reachabilityIndex
 	findingIDs                     map[string]models.Finding
 }
@@ -97,6 +100,9 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		}
 	}
 	b.fwIdx = newFirewallIndex(b.facts.Firewall)
+	if len(b.facts.Docker.Containers) > 0 {
+		b.containerIdx = newSnapshotIndexWithFirewall(b.facts, false, b.fwIdx)
+	}
 	if input.Snapshot != nil {
 		b.reachIdx = newReachabilityIndexWithFirewall(b.facts, b.fwIdx)
 	}
@@ -128,11 +134,24 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		return b.open[i].ID < b.open[j].ID
 	})
 
+	b.portSockets = make(map[int]models.ListeningSocket)
+	portExposed := make(map[int]bool)
+	for _, socket := range b.facts.Ports {
+		if socket.Port <= 0 {
+			continue
+		}
+		exposed := b.fwIdx.status(socket) == FirewallStatusExposed
+		if _, ok := b.portSockets[socket.Port]; ok && (portExposed[socket.Port] || !exposed) {
+			continue
+		}
+		b.portSockets[socket.Port] = socket
+		portExposed[socket.Port] = exposed
+	}
 	for _, socket := range b.facts.Ports {
 		if normalizeProtocol(socket.Protocol) == "" || socket.Port <= 0 {
 			continue
 		}
-		if container, ok := containerForSocket(socket, b.facts.Docker.Containers); ok {
+		if container, ok := b.containerForSocket(socket); ok {
 			if socket.ContainerID == "" {
 				socket.ContainerID = container.ID
 			}
@@ -150,6 +169,21 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		}
 		return normalizeProtocol(b.exposed[i].Protocol) < normalizeProtocol(b.exposed[j].Protocol)
 	})
+	b.exposedByContainer = make(map[string]models.ListeningSocket)
+	for _, socket := range b.exposed {
+		if key := strings.ToLower(strings.TrimSpace(socket.ContainerName)); key != "" {
+			if _, ok := b.exposedByContainer[key]; !ok {
+				b.exposedByContainer[key] = socket
+			}
+		}
+		if container, ok := b.containerForSocket(socket); ok {
+			if key := strings.ToLower(strings.TrimSpace(container.Name)); key != "" {
+				if _, ok := b.exposedByContainer[key]; !ok {
+					b.exposedByContainer[key] = socket
+				}
+			}
+		}
+	}
 	b.rootPrivileged = b.hostRootPrivileged()
 	b.defenseMissing = b.missingDefenses()
 	b.signals = b.collectSignals(input.RuntimeEvents)
@@ -832,44 +866,35 @@ func (b *graphBuilder) hasGenericInternetExposure() bool {
 	return false
 }
 
+func (b *graphBuilder) containerForSocket(socket models.ListeningSocket) (models.DockerContainer, bool) {
+	idx := b.containerIdx
+	if idx == nil {
+		idx = b.idx
+	}
+	if idx == nil {
+		return models.DockerContainer{}, false
+	}
+	return idx.containerForSocket(socket)
+}
+
 func (b *graphBuilder) entrySocketForPort(port int) (models.ListeningSocket, bool) {
 	if port <= 0 {
 		return models.ListeningSocket{}, false
 	}
-	var fallback models.ListeningSocket
-	for _, socket := range b.facts.Ports {
-		if socket.Port != port {
-			continue
-		}
-		if b.fwIdx.status(socket) == FirewallStatusExposed {
-			return socket, true
-		}
-		if fallback.Port == 0 {
-			fallback = socket
-		}
-	}
-	if fallback.Port != 0 {
-		return fallback, true
-	}
-	return models.ListeningSocket{}, false
+	socket, ok := b.portSockets[port]
+	return socket, ok
 }
 
 func (b *graphBuilder) exposedSocketForContainer(name string) (models.ListeningSocket, bool) {
 	name = strings.ToLower(strings.TrimSpace(name))
-	for _, socket := range b.exposed {
-		if name == "" {
-			return socket, true
+	if name == "" {
+		if len(b.exposed) == 0 {
+			return models.ListeningSocket{}, false
 		}
-		if strings.ToLower(strings.TrimSpace(socket.ContainerName)) == name {
-			return socket, true
-		}
-		if container, ok := containerForSocket(socket, b.facts.Docker.Containers); ok {
-			if strings.ToLower(strings.TrimSpace(container.Name)) == name {
-				return socket, true
-			}
-		}
+		return b.exposed[0], true
 	}
-	return models.ListeningSocket{}, false
+	socket, ok := b.exposedByContainer[name]
+	return socket, ok
 }
 
 func (b *graphBuilder) snapshotIdx() *snapshotIndex {
@@ -989,41 +1014,10 @@ type graphCVECandidate struct {
 	epss      float64
 }
 
-func (b *graphBuilder) cveNodeAdvisory(cve string, candidates []graphCVECandidate, fallback models.Severity) (models.Severity, bool, float64) {
-	sev := models.Severity("")
-	kev := b.opts.IsKEV != nil && b.opts.IsKEV(cve)
-	epss := 0.0
-	if b.opts.EPSSScore != nil {
-		epss = b.opts.EPSSScore(cve)
-	}
-	for _, candidate := range candidates {
-		matched := false
-		for _, id := range candidate.cves {
-			if id == cve {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		if sev == "" || models.SeverityRank(candidate.finding.Severity) > models.SeverityRank(sev) {
-			sev = candidate.finding.Severity
-		}
-		// Only inherit finding-level KEV/EPSS when the finding maps to this single CVE.
-		if len(candidate.cves) == 1 {
-			if candidate.finding.KEV || evidenceBool(candidate.finding.Evidence, "kev") {
-				kev = true
-			}
-			if score := graphEvidenceNumber(candidate.finding.Evidence, "epss_score"); score > epss {
-				epss = score
-			}
-		}
-	}
-	if sev == "" {
-		sev = fallback
-	}
-	return sev, kev, epss
+type graphCVEMeta struct {
+	severity models.Severity
+	kev      bool
+	epss     float64
 }
 
 type graphReachTarget struct {
@@ -1121,6 +1115,7 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		candidates := groups[key]
 		findings := make([]models.Finding, 0, len(candidates))
 		cveSet := make(map[string]struct{})
+		cveMeta := make(map[string]graphCVEMeta)
 		exposed := false
 		kev := false
 		epss := 0.0
@@ -1130,6 +1125,20 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			findings = append(findings, candidate.finding)
 			for _, cve := range candidate.cves {
 				cveSet[cve] = struct{}{}
+				meta := cveMeta[cve]
+				if meta.severity == "" || models.SeverityRank(candidate.finding.Severity) > models.SeverityRank(meta.severity) {
+					meta.severity = candidate.finding.Severity
+				}
+				// Only inherit finding-level KEV/EPSS when the finding maps to this single CVE.
+				if len(candidate.cves) == 1 {
+					if candidate.finding.KEV || evidenceBool(candidate.finding.Evidence, "kev") {
+						meta.kev = true
+					}
+					if score := graphEvidenceNumber(candidate.finding.Evidence, "epss_score"); score > meta.epss {
+						meta.epss = score
+					}
+				}
+				cveMeta[cve] = meta
 			}
 			exposed = exposed || candidate.exposed
 			kev = kev || candidate.kev
@@ -1202,7 +1211,7 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		if directSocket {
 			containerName := ""
 			containerImage := ""
-			if container, ok := containerForSocket(entry, b.facts.Docker.Containers); ok && (strings.EqualFold(container.Name, service) || strings.EqualFold(entry.ContainerName, service)) {
+			if container, ok := b.containerForSocket(entry); ok && (strings.EqualFold(container.Name, service) || strings.EqualFold(entry.ContainerName, service)) {
 				containerName = container.Name
 				containerImage = container.Image
 				metadata := map[string]any{}
@@ -1233,7 +1242,18 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		packageID := parts.addNode(packageNode)
 		parts.addEdge(hostID, packageID, models.GraphEdgeDependsOn)
 		for _, cve := range cves {
-			cveSeverity, cveKEV, cveEPSS := b.cveNodeAdvisory(cve, candidates, severity)
+			meta := cveMeta[cve]
+			cveSeverity := meta.severity
+			if cveSeverity == "" {
+				cveSeverity = severity
+			}
+			cveKEV := meta.kev || (b.opts.IsKEV != nil && b.opts.IsKEV(cve))
+			cveEPSS := meta.epss
+			if b.opts.EPSSScore != nil {
+				if score := b.opts.EPSSScore(cve); score > cveEPSS {
+					cveEPSS = score
+				}
+			}
 			cveNode := graphCVENode(cve, cveSeverity, cveKEV, cveEPSS)
 			cveID := parts.addNode(cveNode)
 			parts.addEdge(packageID, cveID, models.GraphEdgeVulnerableTo)
@@ -1591,7 +1611,7 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 		anchorID := ""
 		if vector.container != "" {
 			metadata := map[string]any{}
-			if container, ok := containerForSocket(vector.socket, b.facts.Docker.Containers); ok {
+			if container, ok := b.containerForSocket(vector.socket); ok {
 				if container.Image != "" {
 					metadata["image"] = container.Image
 				}

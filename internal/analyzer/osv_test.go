@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -534,7 +535,7 @@ func TestOSVQueryBatchContextCanceled(t *testing.T) {
 func TestOSVLRUEvictionPromotesRecentKey(t *testing.T) {
 	now := time.Now().UTC()
 	exp := now.Add(time.Hour)
-	var c lruTTLCache[int]
+	var c lruTTLCache[string, int]
 	c.put("k1", 1, exp, 2)
 	c.put("k2", 2, exp, 2)
 	if v, ok := c.get("k1", now); !ok || v != 1 {
@@ -1193,5 +1194,1241 @@ func TestOfflineBundleSkipsThirdPartyDebAdvisories(t *testing.T) {
 	}
 	if list := vulns[pkgKey(official)]; len(list) != 1 || list[0].ID != "CVE-2025-7777" {
 		t.Fatalf("official nodejs vulns = %+v, want CVE-2025-7777", vulns[pkgKey(official)])
+	}
+}
+
+func TestOSVCacheKeyStructuredNoCollision(t *testing.T) {
+	if osvCacheKey("Go", models.PackageInfo{Name: "a|b", Version: "1"}) ==
+		osvCacheKey("Go|a", models.PackageInfo{Name: "b", Version: "1"}) {
+		t.Fatal("structured cache keys collided across ecosystem/name boundary")
+	}
+	var batchCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		batchCalls.Add(1)
+		var payload osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode batch request: %v", err)
+			return
+		}
+		writeOSVBatchVulns(t, w, payload)
+	}))
+	defer server.Close()
+
+	pkgs := []models.PackageInfo{
+		{Name: "a|b", Version: "1", Ecosystem: "Go"},
+		{Name: "b", Version: "1", Ecosystem: "Go|a"},
+	}
+	client := NewOSVClient(server.URL, server.Client())
+	for round := 0; round < 2; round++ {
+		vulns, err := client.QueryBatch(context.Background(), pkgs)
+		if err != nil {
+			t.Fatalf("QueryBatch round %d: %v", round, err)
+		}
+		for _, pkg := range pkgs {
+			got := vulns[pkgKey(pkg)]
+			if len(got) != 1 || got[0].ID != "CVE-"+pkg.Name {
+				t.Fatalf("round %d %s vulns = %+v, want CVE-%s", round, pkgKey(pkg), got, pkg.Name)
+			}
+		}
+	}
+	if got := batchCalls.Load(); got != 1 {
+		t.Fatalf("batch calls = %d, want 1 (second round should be cached)", got)
+	}
+}
+
+type osvBatchCallResult struct {
+	vulns map[string][]Vulnerability
+	err   error
+}
+
+func awaitOSVBatchResult(t *testing.T, ch <-chan osvBatchCallResult) osvBatchCallResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QueryBatch result")
+		return osvBatchCallResult{}
+	}
+}
+
+func writeOSVBatchVulns(t *testing.T, w http.ResponseWriter, payload osvBatchRequest) {
+	t.Helper()
+	results := make([]osvBatchResult, len(payload.Queries))
+	for i, q := range payload.Queries {
+		results[i] = osvBatchResult{Vulns: []osvVuln{{
+			ID:               "CVE-" + q.Package.Name,
+			Summary:          "summary " + q.Package.Name,
+			DatabaseSpecific: map[string]any{"severity": "HIGH"},
+		}}}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(osvBatchResponse{Results: results}); err != nil {
+		t.Errorf("encode batch response: %v", err)
+	}
+}
+
+func waitForOSVBatchFlightWaiters(t *testing.T, client *OSVClient, key osvPackageKey, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		client.mu.RLock()
+		flight := client.pkgInFlight[key]
+		got := 0
+		if flight != nil {
+			got = flight.waiters
+		}
+		client.mu.RUnlock()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("batch flight waiters for %+v did not reach %d", key, want)
+}
+
+func waitForNoOSVBatchFlights(t *testing.T, client *OSVClient) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		client.mu.RLock()
+		n := len(client.pkgInFlight)
+		client.mu.RUnlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("OSV batch flights did not drain")
+}
+
+func TestOSVQueryBatchCoalescesColdMisses(t *testing.T) {
+	t.Run("identical sets hit OSV once", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+				http.NotFound(w, r)
+				return
+			}
+			batchCalls.Add(1)
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			writeOSVBatchVulns(t, w, payload)
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		pkgs := []models.PackageInfo{
+			{Name: "alpha", Version: "1", Ecosystem: "Go"},
+			{Name: "beta", Version: "2", Ecosystem: "Go"},
+		}
+		client := NewOSVClient(server.URL, server.Client())
+		run := func(ch chan<- osvBatchCallResult) {
+			vulns, err := client.QueryBatch(context.Background(), pkgs)
+			ch <- osvBatchCallResult{vulns: vulns, err: err}
+		}
+		c1 := make(chan osvBatchCallResult, 1)
+		c2 := make(chan osvBatchCallResult, 1)
+		go run(c1)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no batch request started")
+		}
+		go run(c2)
+		waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", pkgs[0]), 2)
+		releaseAll()
+		for i, ch := range []chan osvBatchCallResult{c1, c2} {
+			res := awaitOSVBatchResult(t, ch)
+			if res.err != nil {
+				t.Fatalf("caller %d error: %v", i, res.err)
+			}
+			for _, pkg := range pkgs {
+				list := res.vulns[pkgKey(pkg)]
+				if len(list) != 1 || list[0].ID != "CVE-"+pkg.Name {
+					t.Fatalf("caller %d %s vulns = %+v", i, pkgKey(pkg), list)
+				}
+			}
+		}
+		if got := batchCalls.Load(); got != 1 {
+			t.Fatalf("batch calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("overlapping sets share in-flight packages", func(t *testing.T) {
+		var mu sync.Mutex
+		queried := map[string]int{}
+		started := make(chan struct{}, 4)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+				http.NotFound(w, r)
+				return
+			}
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			mu.Lock()
+			for _, q := range payload.Queries {
+				queried[q.Package.Name]++
+			}
+			mu.Unlock()
+			started <- struct{}{}
+			<-release
+			writeOSVBatchVulns(t, w, payload)
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		pkgs1 := []models.PackageInfo{
+			{Name: "alpha", Version: "1", Ecosystem: "Go"},
+			{Name: "beta", Version: "2", Ecosystem: "Go"},
+		}
+		pkgs2 := []models.PackageInfo{
+			{Name: "beta", Version: "2", Ecosystem: "Go"},
+			{Name: "gamma", Version: "3", Ecosystem: "Go"},
+		}
+		client := NewOSVClient(server.URL, server.Client())
+		c1 := make(chan osvBatchCallResult, 1)
+		go func() {
+			vulns, err := client.QueryBatch(context.Background(), pkgs1)
+			c1 <- osvBatchCallResult{vulns: vulns, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first batch request did not start")
+		}
+		c2 := make(chan osvBatchCallResult, 1)
+		go func() {
+			vulns, err := client.QueryBatch(context.Background(), pkgs2)
+			c2 <- osvBatchCallResult{vulns: vulns, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second batch request did not start")
+		}
+		waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", pkgs1[1]), 2)
+		releaseAll()
+		res1 := awaitOSVBatchResult(t, c1)
+		res2 := awaitOSVBatchResult(t, c2)
+		if res1.err != nil || res2.err != nil {
+			t.Fatalf("errors: c1=%v c2=%v", res1.err, res2.err)
+		}
+		for _, pkg := range pkgs1 {
+			if list := res1.vulns[pkgKey(pkg)]; len(list) != 1 || list[0].ID != "CVE-"+pkg.Name {
+				t.Fatalf("caller 1 %s vulns = %+v", pkgKey(pkg), list)
+			}
+		}
+		for _, pkg := range pkgs2 {
+			if list := res2.vulns[pkgKey(pkg)]; len(list) != 1 || list[0].ID != "CVE-"+pkg.Name {
+				t.Fatalf("caller 2 %s vulns = %+v", pkgKey(pkg), list)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, name := range []string{"alpha", "beta", "gamma"} {
+			if got := queried[name]; got != 1 {
+				t.Fatalf("package %s queried %d times, want 1 (%v)", name, got, queried)
+			}
+		}
+	})
+
+	t.Run("one caller cancel keeps flight for remaining waiter", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		started := make(chan struct{}, 1)
+		canceledRequest := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+				http.NotFound(w, r)
+				return
+			}
+			batchCalls.Add(1)
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				select {
+				case canceledRequest <- struct{}{}:
+				default:
+				}
+				return
+			}
+			writeOSVBatchVulns(t, w, payload)
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		pkgs := []models.PackageInfo{{Name: "alpha", Version: "1", Ecosystem: "Go"}}
+		client := NewOSVClient(server.URL, server.Client())
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		c1 := make(chan osvBatchCallResult, 1)
+		go func() {
+			vulns, err := client.QueryBatch(ctx1, pkgs)
+			c1 <- osvBatchCallResult{vulns: vulns, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch request did not start")
+		}
+		c2 := make(chan osvBatchCallResult, 1)
+		go func() {
+			vulns, err := client.QueryBatch(context.Background(), pkgs)
+			c2 <- osvBatchCallResult{vulns: vulns, err: err}
+		}()
+		waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", pkgs[0]), 2)
+		cancel1()
+		res1 := awaitOSVBatchResult(t, c1)
+		if !errors.Is(res1.err, context.Canceled) {
+			t.Fatalf("canceled caller error = %v, want context.Canceled", res1.err)
+		}
+		releaseAll()
+		res2 := awaitOSVBatchResult(t, c2)
+		if res2.err != nil {
+			t.Fatalf("remaining caller error: %v", res2.err)
+		}
+		if list := res2.vulns[pkgKey(pkgs[0])]; len(list) != 1 || list[0].ID != "CVE-alpha" {
+			t.Fatalf("remaining caller vulns = %+v", list)
+		}
+		select {
+		case <-canceledRequest:
+			t.Fatal("remaining waiter lost its in-flight request")
+		default:
+		}
+		if got := batchCalls.Load(); got != 1 {
+			t.Fatalf("batch calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("all callers cancel aborts flight and does not cache", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		var block atomic.Bool
+		block.Store(true)
+		started := make(chan struct{}, 1)
+		aborted := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+				http.NotFound(w, r)
+				return
+			}
+			batchCalls.Add(1)
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			if block.Load() {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				aborted <- struct{}{}
+				return
+			}
+			writeOSVBatchVulns(t, w, payload)
+		}))
+		defer server.Close()
+
+		pkgs := []models.PackageInfo{{Name: "alpha", Version: "1", Ecosystem: "Go"}}
+		client := NewOSVClient(server.URL, server.Client())
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel1()
+		defer cancel2()
+		c1 := make(chan osvBatchCallResult, 1)
+		c2 := make(chan osvBatchCallResult, 1)
+		run := func(ctx context.Context, ch chan<- osvBatchCallResult) {
+			vulns, err := client.QueryBatch(ctx, pkgs)
+			ch <- osvBatchCallResult{vulns: vulns, err: err}
+		}
+		go run(ctx1, c1)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch request did not start")
+		}
+		go run(ctx2, c2)
+		waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", pkgs[0]), 2)
+		cancel1()
+		cancel2()
+		if res := awaitOSVBatchResult(t, c1); !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("caller 1 error = %v, want context.Canceled", res.err)
+		}
+		if res := awaitOSVBatchResult(t, c2); !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("caller 2 error = %v, want context.Canceled", res.err)
+		}
+		select {
+		case <-aborted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled flight did not abort the batch request")
+		}
+		waitForNoOSVBatchFlights(t, client)
+		client.mu.RLock()
+		_, cached := client.cache.entries[osvCacheKey("Go", pkgs[0])]
+		client.mu.RUnlock()
+		if cached {
+			t.Fatal("canceled lookup was cached")
+		}
+		block.Store(false)
+		vulns, err := client.QueryBatch(context.Background(), pkgs)
+		if err != nil {
+			t.Fatalf("retry QueryBatch error: %v", err)
+		}
+		if list := vulns[pkgKey(pkgs[0])]; len(list) != 1 || list[0].ID != "CVE-alpha" {
+			t.Fatalf("retry vulns = %+v", list)
+		}
+		if got := batchCalls.Load(); got != 2 {
+			t.Fatalf("batch calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("failed lookup propagates error and does not cache", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		var fail atomic.Bool
+		fail.Store(true)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/querybatch" {
+				http.NotFound(w, r)
+				return
+			}
+			call := batchCalls.Add(1)
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			if call == 1 {
+				started <- struct{}{}
+				<-release
+			}
+			if fail.Load() {
+				http.Error(w, "unavailable", http.StatusInternalServerError)
+				return
+			}
+			writeOSVBatchVulns(t, w, payload)
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		pkgs := []models.PackageInfo{{Name: "alpha", Version: "1", Ecosystem: "Go"}}
+		client := NewOSVClient(server.URL, server.Client())
+		c1 := make(chan osvBatchCallResult, 1)
+		c2 := make(chan osvBatchCallResult, 1)
+		run := func(ch chan<- osvBatchCallResult) {
+			vulns, err := client.QueryBatch(context.Background(), pkgs)
+			ch <- osvBatchCallResult{vulns: vulns, err: err}
+		}
+		go run(c1)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch request did not start")
+		}
+		go run(c2)
+		waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", pkgs[0]), 2)
+		releaseAll()
+		for i, ch := range []chan osvBatchCallResult{c1, c2} {
+			res := awaitOSVBatchResult(t, ch)
+			if res.err == nil || !strings.Contains(res.err.Error(), "500") {
+				t.Fatalf("caller %d error = %v, want HTTP 500", i, res.err)
+			}
+		}
+		if got := batchCalls.Load(); got != 1 {
+			t.Fatalf("batch calls = %d, want 1", got)
+		}
+		client.mu.RLock()
+		_, cached := client.cache.entries[osvCacheKey("Go", pkgs[0])]
+		client.mu.RUnlock()
+		if cached {
+			t.Fatal("failed lookup was cached")
+		}
+		fail.Store(false)
+		vulns, err := client.QueryBatch(context.Background(), pkgs)
+		if err != nil {
+			t.Fatalf("retry QueryBatch error: %v", err)
+		}
+		if list := vulns[pkgKey(pkgs[0])]; len(list) != 1 || list[0].ID != "CVE-alpha" {
+			t.Fatalf("retry vulns = %+v", list)
+		}
+		if got := batchCalls.Load(); got != 2 {
+			t.Fatalf("batch calls = %d, want 2", got)
+		}
+	})
+}
+
+type advisoryCallResult struct {
+	advisory *models.TriageAdvisory
+	err      error
+}
+
+func awaitAdvisoryResult(t *testing.T, ch <-chan advisoryCallResult) advisoryCallResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for GetAdvisory result")
+		return advisoryCallResult{}
+	}
+}
+
+func waitForDetailFlightWaiters(t *testing.T, client *OSVClient, key string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		client.detailFlights.mu.Lock()
+		call := client.detailFlights.calls[key]
+		got := 0
+		if call != nil {
+			got = call.waiters
+		}
+		client.detailFlights.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("detail flight waiters for %q did not reach %d", key, want)
+}
+
+func waitForNoDetailFlights(t *testing.T, client *OSVClient) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		client.detailFlights.mu.Lock()
+		n := len(client.detailFlights.calls)
+		client.detailFlights.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("detail flights did not drain")
+}
+
+func TestOSVDetailCoalescingAndCancellation(t *testing.T) {
+	const cveID = "CVE-2026-9001"
+	writeDetail := func(w http.ResponseWriter, id string) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(osvVuln{ID: id, Summary: "detail " + id, DatabaseSpecific: map[string]any{"severity": "HIGH"}}); err != nil {
+			t.Errorf("encode detail: %v", err)
+		}
+	}
+
+	t.Run("fetchDetail coalesces concurrent callers", func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			writeDetail(w, strings.TrimPrefix(r.URL.Path, "/v1/vulns/"))
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		client := NewOSVClient(server.URL, server.Client())
+		type detailResult struct {
+			vuln osvVuln
+			err  error
+		}
+		ch := make(chan detailResult, 2)
+		run := func() {
+			v, err := client.fetchDetail(context.Background(), cveID)
+			ch <- detailResult{v, err}
+		}
+		go run()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detail request did not start")
+		}
+		go run()
+		waitForDetailFlightWaiters(t, client, cveID, 2)
+		releaseAll()
+		for i := 0; i < 2; i++ {
+			select {
+			case res := <-ch:
+				if res.err != nil || res.vuln.ID != cveID {
+					t.Fatalf("caller %d = %+v, %v", i, res.vuln, res.err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for fetchDetail")
+			}
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("detail calls = %d, want 1", got)
+		}
+		waitForNoDetailFlights(t, client)
+	})
+
+	t.Run("GetAdvisory coalesces and caches claimed detail", func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			writeDetail(w, strings.TrimPrefix(r.URL.Path, "/v1/vulns/"))
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		client := NewOSVClient(server.URL, server.Client())
+		c1 := make(chan advisoryCallResult, 1)
+		c2 := make(chan advisoryCallResult, 1)
+		run := func(ch chan<- advisoryCallResult) {
+			advisory, err := client.GetAdvisory(context.Background(), cveID)
+			ch <- advisoryCallResult{advisory: advisory, err: err}
+		}
+		go run(c1)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detail request did not start")
+		}
+		go run(c2)
+		waitForDetailFlightWaiters(t, client, cveID, 2)
+		releaseAll()
+		for i, ch := range []chan advisoryCallResult{c1, c2} {
+			res := awaitAdvisoryResult(t, ch)
+			if res.err != nil || res.advisory == nil || res.advisory.ID != cveID {
+				t.Fatalf("caller %d = %+v, %v", i, res.advisory, res.err)
+			}
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("detail calls = %d, want 1", got)
+		}
+		third, err := client.GetAdvisory(context.Background(), cveID)
+		if err != nil || third == nil || third.ID != cveID {
+			t.Fatalf("cached GetAdvisory = %+v, %v", third, err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("detail calls after cached advisory = %d, want 1", got)
+		}
+	})
+
+	t.Run("one waiter cancel keeps detail flight alive", func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{}, 1)
+		canceledRequest := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseAll := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				select {
+				case canceledRequest <- struct{}{}:
+				default:
+				}
+				return
+			}
+			writeDetail(w, strings.TrimPrefix(r.URL.Path, "/v1/vulns/"))
+		}))
+		defer server.Close()
+		defer releaseAll()
+
+		client := NewOSVClient(server.URL, server.Client())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c1 := make(chan advisoryCallResult, 1)
+		c2 := make(chan advisoryCallResult, 1)
+		go func() {
+			advisory, err := client.GetAdvisory(ctx, cveID)
+			c1 <- advisoryCallResult{advisory: advisory, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detail request did not start")
+		}
+		go func() {
+			advisory, err := client.GetAdvisory(context.Background(), cveID)
+			c2 <- advisoryCallResult{advisory: advisory, err: err}
+		}()
+		waitForDetailFlightWaiters(t, client, cveID, 2)
+		cancel()
+		res1 := awaitAdvisoryResult(t, c1)
+		if !errors.Is(res1.err, context.Canceled) {
+			t.Fatalf("canceled caller error = %v, want context.Canceled", res1.err)
+		}
+		releaseAll()
+		res2 := awaitAdvisoryResult(t, c2)
+		if res2.err != nil || res2.advisory == nil || res2.advisory.ID != cveID {
+			t.Fatalf("remaining caller = %+v, %v", res2.advisory, res2.err)
+		}
+		select {
+		case <-canceledRequest:
+			t.Fatal("remaining waiter lost its detail request")
+		default:
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("detail calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("all waiters cancel aborts detail flight and does not cache", func(t *testing.T) {
+		var calls atomic.Int32
+		var block atomic.Bool
+		block.Store(true)
+		started := make(chan struct{}, 1)
+		aborted := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			if block.Load() {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				aborted <- struct{}{}
+				return
+			}
+			writeDetail(w, strings.TrimPrefix(r.URL.Path, "/v1/vulns/"))
+		}))
+		defer server.Close()
+
+		client := NewOSVClient(server.URL, server.Client())
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel1()
+		defer cancel2()
+		c1 := make(chan advisoryCallResult, 1)
+		c2 := make(chan advisoryCallResult, 1)
+		run := func(ctx context.Context, ch chan<- advisoryCallResult) {
+			advisory, err := client.GetAdvisory(ctx, cveID)
+			ch <- advisoryCallResult{advisory: advisory, err: err}
+		}
+		go run(ctx1, c1)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detail request did not start")
+		}
+		go run(ctx2, c2)
+		waitForDetailFlightWaiters(t, client, cveID, 2)
+		cancel1()
+		cancel2()
+		for i, ch := range []chan advisoryCallResult{c1, c2} {
+			res := awaitAdvisoryResult(t, ch)
+			if !errors.Is(res.err, context.Canceled) {
+				t.Fatalf("caller %d error = %v, want context.Canceled", i, res.err)
+			}
+		}
+		select {
+		case <-aborted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled detail flight did not abort request")
+		}
+		waitForNoDetailFlights(t, client)
+		client.mu.RLock()
+		_, cached := client.advisoryCache.entries[strings.ToUpper(cveID)]
+		client.mu.RUnlock()
+		if cached {
+			t.Fatal("canceled advisory lookup was cached")
+		}
+		block.Store(false)
+		advisory, err := client.GetAdvisory(context.Background(), cveID)
+		if err != nil || advisory == nil || advisory.ID != cveID {
+			t.Fatalf("retry GetAdvisory = %+v, %v", advisory, err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("detail calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("failed detail propagates and does not cache", func(t *testing.T) {
+		var calls atomic.Int32
+		var fail atomic.Bool
+		fail.Store(true)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			if fail.Load() {
+				http.Error(w, "detail unavailable", http.StatusInternalServerError)
+				return
+			}
+			writeDetail(w, strings.TrimPrefix(r.URL.Path, "/v1/vulns/"))
+		}))
+		defer server.Close()
+
+		client := NewOSVClient(server.URL, server.Client())
+		if _, err := client.GetAdvisory(context.Background(), cveID); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("failed GetAdvisory error = %v, want HTTP 500", err)
+		}
+		client.mu.RLock()
+		_, cached := client.advisoryCache.entries[cveID]
+		client.mu.RUnlock()
+		if cached {
+			t.Fatal("failed advisory lookup was cached")
+		}
+		fail.Store(false)
+		advisory, err := client.GetAdvisory(context.Background(), cveID)
+		if err != nil || advisory == nil || advisory.ID != cveID {
+			t.Fatalf("retry GetAdvisory = %+v, %v", advisory, err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("detail calls = %d, want 2", got)
+		}
+	})
+}
+
+func TestOfflineBundleCompactIndexAndMatchCache(t *testing.T) {
+	t.Run("direct id overrides alias", func(t *testing.T) {
+		bundle := &OfflineBundle{Advisories: []models.TriageAdvisory{
+			{ID: "CVE-2026-0100", Summary: "direct", Severity: models.SeverityHigh, Aliases: []string{"GHSA-AAAA"}},
+			{ID: "CVE-2026-0200", Summary: "alias collision", Severity: models.SeverityCritical, Aliases: []string{"CVE-2026-0100"}},
+		}}
+		bundle.index()
+		direct, err := bundle.GetAdvisory(context.Background(), "CVE-2026-0100")
+		if err != nil || direct.ID != "CVE-2026-0100" || direct.Summary != "direct" {
+			t.Fatalf("direct id lookup = %+v, %v", direct, err)
+		}
+		alias, err := bundle.GetAdvisory(context.Background(), "ghsa-aaaa")
+		if err != nil || alias.ID != "CVE-2026-0100" {
+			t.Fatalf("alias lookup = %+v, %v", alias, err)
+		}
+	})
+
+	t.Run("snapshot and returned advisory are immutable", func(t *testing.T) {
+		bundle := &OfflineBundle{Advisories: []models.TriageAdvisory{{
+			ID:            "CVE-2026-0300",
+			Summary:       "original",
+			Severity:      models.SeverityHigh,
+			Aliases:       []string{"GHSA-0300"},
+			FixedVersions: []string{"1.2.3"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       "openssl",
+				Ecosystem:  "Ubuntu:24.04",
+				Introduced: "0",
+				Fixed:      "1.2.4",
+				Versions:   []string{"1.2.3"},
+			}},
+		}}}
+		bundle.index()
+		bundle.Advisories[0].ID = "CVE-MUTATED"
+		bundle.Advisories[0].Summary = "mutated"
+		bundle.Advisories[0].AffectedPackages[0].Name = "mutated-pkg"
+		got, err := bundle.GetAdvisory(context.Background(), "CVE-2026-0300")
+		if err != nil || got.ID != "CVE-2026-0300" || got.Summary != "original" || got.AffectedPackages[0].Name != "openssl" {
+			t.Fatalf("snapshot lookup = %+v, %v", got, err)
+		}
+		if _, err := bundle.GetAdvisory(context.Background(), "CVE-MUTATED"); err == nil {
+			t.Fatal("mutated source advisory became visible")
+		}
+		got.Summary = "hacked"
+		got.Aliases[0] = "hacked"
+		got.FixedVersions[0] = "hacked"
+		got.AffectedPackages[0].Name = "hacked"
+		got.AffectedPackages[0].Versions[0] = "hacked"
+		again, err := bundle.GetAdvisory(context.Background(), "CVE-2026-0300")
+		if err != nil || again.Summary != "original" || again.Aliases[0] != "GHSA-0300" ||
+			again.FixedVersions[0] != "1.2.3" || again.AffectedPackages[0].Name != "openssl" ||
+			again.AffectedPackages[0].Versions[0] != "1.2.3" {
+			t.Fatalf("returned advisory was mutable: %+v, %v", again, err)
+		}
+	})
+
+	t.Run("match cache parity and generation invalidation", func(t *testing.T) {
+		bundle1 := &OfflineBundle{Advisories: []models.TriageAdvisory{
+			{
+				ID: "CVE-2026-0400", Summary: "openssl vuln", Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.2"}},
+			},
+			{
+				ID: "CVE-2026-0401", Summary: "curl vuln", Severity: models.SeverityMedium,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "curl", Ecosystem: "Debian:12", Introduced: "0", Fixed: "8.6.0"}},
+			},
+		}}
+		bundle1.index()
+		pkgs := []models.PackageInfo{
+			{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu:24.04"},
+			{Name: "curl", Version: "8.5.0", Ecosystem: "Debian:12"},
+			{Name: "bash", Version: "5.2", Ecosystem: "Ubuntu:24.04"},
+		}
+		want, err := bundle1.QueryBatch(context.Background(), pkgs)
+		if err != nil {
+			t.Fatalf("uncached QueryBatch: %v", err)
+		}
+		cache := NewOfflineBundleMatchCache()
+		ctx := WithOfflineBundleMatchCache(context.Background(), cache)
+		got, err := bundle1.queryBatchWithCache(ctx, pkgs, cache, 1)
+		if err != nil {
+			t.Fatalf("cached QueryBatch: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("cached output = %+v, want %+v", got, want)
+		}
+		list := got[pkgKey(pkgs[0])]
+		if len(list) != 1 {
+			t.Fatalf("openssl vulns = %+v", list)
+		}
+		list[0].ID = "MUTATED"
+		again, err := bundle1.queryBatchWithCache(ctx, pkgs, cache, 1)
+		if err != nil {
+			t.Fatalf("second cached QueryBatch: %v", err)
+		}
+		if again[pkgKey(pkgs[0])][0].ID != "CVE-2026-0400" {
+			t.Fatalf("cached vuln was mutated: %+v", again[pkgKey(pkgs[0])])
+		}
+
+		bundle2 := &OfflineBundle{Advisories: []models.TriageAdvisory{{
+			ID: "CVE-2026-0499", Summary: "replacement", Severity: models.SeverityCritical,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.2"}},
+		}}}
+		bundle2.index()
+		got2, err := bundle2.queryBatchWithCache(ctx, pkgs, cache, 2)
+		if err != nil {
+			t.Fatalf("next generation QueryBatch: %v", err)
+		}
+		openssl := got2[pkgKey(pkgs[0])]
+		if len(openssl) != 1 || openssl[0].ID != "CVE-2026-0499" {
+			t.Fatalf("generation 2 openssl vulns = %+v, want CVE-2026-0499", openssl)
+		}
+		if list := got2[pkgKey(pkgs[1])]; len(list) != 0 {
+			t.Fatalf("generation 2 leaked stale curl match: %+v", list)
+		}
+		if list := got2[pkgKey(pkgs[2])]; len(list) != 0 {
+			t.Fatalf("generation 2 unexpected bash match: %+v", list)
+		}
+
+		bundleOther := &OfflineBundle{Advisories: []models.TriageAdvisory{{
+			ID: "CVE-2026-0555", Summary: "other bundle gen 1", Severity: models.SeverityLow,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.2"}},
+		}}}
+		bundleOther.index()
+		gotOther, err := bundleOther.queryBatchWithCache(ctx, pkgs, cache, 1)
+		if err != nil {
+			t.Fatalf("other bundle gen 1 QueryBatch: %v", err)
+		}
+		if list := gotOther[pkgKey(pkgs[0])]; len(list) != 1 || list[0].ID != "CVE-2026-0555" {
+			t.Fatalf("other bundle at gen 1 collided with first bundle: %+v", list)
+		}
+	})
+}
+
+func TestOSVGetAdvisoryPreservesRawDetailExpiryAndCanceledQuerySkipsNetwork(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client := NewOSVClient(srv.URL, srv.Client())
+	origExp := time.Now().Add(2 * time.Minute)
+	client.mu.Lock()
+	client.rawDetails.put("CVE-2026-9999", osvVuln{ID: "CVE-2026-9999", Summary: "cached detail"}, origExp, client.cacheLimit())
+	client.mu.Unlock()
+
+	adv, err := client.GetAdvisory(context.Background(), "CVE-2026-9999")
+	if err != nil || adv == nil || adv.Summary != "cached detail" {
+		t.Fatalf("GetAdvisory = %+v, %v", adv, err)
+	}
+	client.mu.Lock()
+	_, advExp, ok := client.advisoryCache.getWithExpiry("CVE-2026-9999", time.Now())
+	client.mu.Unlock()
+	if !ok || !advExp.Equal(origExp) {
+		t.Fatalf("advisoryCache expiry = %v (ok=%v), want %v", advExp, ok, origExp)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.QueryBatch(canceledCtx, []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu:24.04"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled QueryBatch err = %v, want context.Canceled", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for cached detail and canceled QueryBatch, got %d", hits.Load())
+	}
+
+	batchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/querybatch" {
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{Vulns: []osvVuln{{ID: "CVE-2026-9998"}}}}})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer batchSrv.Close()
+	batchClient := NewOSVClient(batchSrv.URL, batchSrv.Client())
+	detailExp := time.Now().Add(90 * time.Second)
+	batchClient.mu.Lock()
+	batchClient.rawDetails.put("CVE-2026-9998", osvVuln{
+		ID: "CVE-2026-9998",
+		Affected: []osvAffected{{
+			Package:  osvAffectedPackage{Name: "openssl", Ecosystem: "Ubuntu:24.04"},
+			Versions: []string{"1.0.0"},
+		}},
+	}, detailExp, batchClient.cacheLimit())
+	batchClient.mu.Unlock()
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu:24.04"}
+	if _, err := batchClient.QueryBatch(context.Background(), []models.PackageInfo{pkg}); err != nil {
+		t.Fatalf("QueryBatch: %v", err)
+	}
+	batchClient.mu.Lock()
+	_, pkgExp, ok := batchClient.cache.getWithExpiry(osvCacheKey("Ubuntu:24.04", pkg), time.Now())
+	batchClient.mu.Unlock()
+	if !ok || !pkgExp.Equal(detailExp) {
+		t.Fatalf("package cache expiry = %v (ok=%v), want %v", pkgExp, ok, detailExp)
+	}
+}
+
+func TestOSVBatchCoalescingSkippedForeignChunkRetriesIndependently(t *testing.T) {
+	// Ensure >= osvBatchWorkers+1 chunks so an early chunk failure leaves the final chunk unscheduled.
+	const totalPkgs = (osvBatchWorkers + 1) * osvBatchSize
+	pkgsA := make([]models.PackageInfo, totalPkgs)
+	for i := 0; i < totalPkgs; i++ {
+		pkgsA[i] = models.PackageInfo{
+			Name:      fmt.Sprintf("pkg-%04d", i),
+			Version:   "1.0.0",
+			Ecosystem: "Go",
+		}
+	}
+	targetPkg := pkgsA[totalPkgs-1]
+
+	started := make(chan struct{}, osvBatchWorkers+2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var targetCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var req osvBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		hasTarget := false
+		for _, q := range req.Queries {
+			if q.Package.Name == targetPkg.Name {
+				hasTarget = true
+				break
+			}
+		}
+		if hasTarget {
+			targetCalls.Add(1)
+			results := make([]osvBatchResult, len(req.Queries))
+			for i, q := range req.Queries {
+				if q.Package.Name == targetPkg.Name {
+					results[i] = osvBatchResult{Vulns: []osvVuln{{
+						ID:       "CVE-2026-TARGET",
+						Summary:  "target vulnerability",
+						Severity: []osvSeverityScore{{Type: "CVSS_V3", Score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}},
+					}}}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		http.Error(w, "chunk failure", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	defer releaseAll()
+
+	client := NewOSVClient(srv.URL, srv.Client())
+	resA := make(chan osvBatchCallResult, 1)
+	resB := make(chan osvBatchCallResult, 1)
+	go func() {
+		v, err := client.QueryBatch(context.Background(), pkgsA)
+		resA <- osvBatchCallResult{vulns: v, err: err}
+	}()
+	// Wait until all initial workers are occupied on chunks 0..osvBatchWorkers-1 so chunk 4 stays queued.
+	for i := 0; i < osvBatchWorkers; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d batch workers started", i, osvBatchWorkers)
+		}
+	}
+	go func() {
+		v, err := client.QueryBatch(context.Background(), []models.PackageInfo{targetPkg})
+		resB <- osvBatchCallResult{vulns: v, err: err}
+	}()
+	waitForOSVBatchFlightWaiters(t, client, osvCacheKey("Go", targetPkg), 2)
+	releaseAll()
+
+	gotA := awaitOSVBatchResult(t, resA)
+	if gotA.err == nil {
+		t.Fatal("caller A unexpectedly succeeded after chunk failure")
+	}
+	gotB := awaitOSVBatchResult(t, resB)
+	if gotB.err != nil {
+		t.Fatalf("caller B inherited unrelated foreign chunk error: %v", gotB.err)
+	}
+	if list := gotB.vulns[pkgKey(targetPkg)]; len(list) != 1 || list[0].ID != "CVE-2026-TARGET" {
+		t.Fatalf("caller B vulns = %+v, want CVE-2026-TARGET", list)
+	}
+	if targetCalls.Load() != 1 {
+		t.Fatalf("target package OSV batch calls = %d, want 1", targetCalls.Load())
+	}
+}
+
+func TestOfflineBundleMatchCacheBoundsAndReloadEviction(t *testing.T) {
+	mkBundle := func(advCount int) *OfflineBundle {
+		advs := make([]models.TriageAdvisory, advCount)
+		for i := 0; i < advCount; i++ {
+			advs[i] = models.TriageAdvisory{
+				ID:       fmt.Sprintf("CVE-2026-%04d", i),
+				Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:       "shared-pkg",
+					Ecosystem:  "Ubuntu",
+					Introduced: "0",
+					Fixed:      "9.0.0",
+				}},
+			}
+		}
+		b := &OfflineBundle{Advisories: advs}
+		b.index()
+		return b
+	}
+
+	b1 := mkBundle(2)
+	cache := &OfflineBundleMatchCache{maxEntries: 3, maxVulns: 4}
+	pkgs := []models.PackageInfo{
+		{Name: "zero-1", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-2", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-3", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "zero-4", Version: "1.0", Ecosystem: "Ubuntu"},
+	}
+	if _, err := b1.queryBatchWithCache(context.Background(), pkgs, cache, 1); err != nil {
+		t.Fatalf("queryBatchWithCache zero-match cap: %v", err)
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns := len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries != 3 || gotVulns != 0 {
+		t.Fatalf("after 4 zero-match entries: len=%d storedVulns=%d, want 3/0", gotEntries, gotVulns)
+	}
+
+	// Each shared-pkg version matches 2 vulns; 3 distinct versions would total 6 > maxVulns(4), so oldest evicts to <= 4.
+	vulnPkgs := []models.PackageInfo{
+		{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"},
+		{Name: "shared-pkg", Version: "2.0", Ecosystem: "Ubuntu"},
+		{Name: "shared-pkg", Version: "3.0", Ecosystem: "Ubuntu"},
+	}
+	res, err := b1.queryBatchWithCache(context.Background(), vulnPkgs, cache, 1)
+	if err != nil {
+		t.Fatalf("queryBatchWithCache vuln cap: %v", err)
+	}
+	for _, p := range vulnPkgs {
+		if len(res[pkgKey(p)]) != 2 {
+			t.Fatalf("matched %s = %d, want 2", p.Version, len(res[pkgKey(p)]))
+		}
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries > 3 || gotVulns > 4 || gotVulns != gotEntries*2 {
+		t.Fatalf("after vuln-weight cap: len=%d storedVulns=%d, want len<=3 storedVulns<=4 exact accounting", gotEntries, gotVulns)
+	}
+
+	// Oversized single match (> maxVulns) on a new generation evicts stale entries without caching itself.
+	bBig := mkBundle(5)
+	bigRes, err := bBig.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 2)
+	if err != nil {
+		t.Fatalf("queryBatchWithCache oversized: %v", err)
+	}
+	if len(bigRes[pkgKey(models.PackageInfo{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"})]) != 5 {
+		t.Fatalf("oversized result len = %d, want 5", len(bigRes[pkgKey(models.PackageInfo{Name: "shared-pkg", Version: "1.0", Ecosystem: "Ubuntu"})]))
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	cache.mu.Unlock()
+	if gotEntries != 0 || gotVulns != 0 {
+		t.Fatalf("after oversized new-generation entry: len=%d storedVulns=%d, want 0/0", gotEntries, gotVulns)
+	}
+
+	// Bundle generation advance clears stale entries, and a late stale-generation write must not wipe it.
+	if _, err := b1.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "zero-1", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 3); err != nil {
+		t.Fatalf("queryBatchWithCache gen reload: %v", err)
+	}
+	if _, err := b1.queryBatchWithCache(context.Background(), []models.PackageInfo{{Name: "zero-2", Version: "1.0", Ecosystem: "Ubuntu"}}, cache, 1); err != nil {
+		t.Fatalf("queryBatchWithCache stale gen: %v", err)
+	}
+	cache.mu.Lock()
+	gotEntries, gotVulns = len(cache.entries.entries), cache.storedVulns
+	activeGen := cache.activeBundleGen
+	cache.mu.Unlock()
+	if gotEntries != 1 || gotVulns != 0 || activeGen != 3 || cache.Len() != 1 {
+		t.Fatalf("after stale generation write: len=%d storedVulns=%d activeGen=%d, want 1/0/3", gotEntries, gotVulns, activeGen)
 	}
 }

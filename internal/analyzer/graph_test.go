@@ -890,3 +890,302 @@ func TestGraphIsolatesPerCVEAdvisoryMetadata(t *testing.T) {
 		t.Fatalf("CVE-2024-2222 node = %+v, want epss=0.02 medium", plainNode)
 	}
 }
+
+func graphTestNodeIDs(path models.AttackPath) []string {
+	out := make([]string, 0, len(path.Nodes))
+	for _, node := range path.Nodes {
+		out = append(out, node.ID)
+	}
+	return out
+}
+
+func graphTestEdges(path models.AttackPath) []string {
+	out := make([]string, 0, len(path.Edges))
+	for _, edge := range path.Edges {
+		out = append(out, edge.From+">"+edge.Relation+">"+edge.To)
+	}
+	return out
+}
+
+func TestGraphCVEServiceMetadataSingleVsMultiCVE(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_multi_cve_meta", "web1", nil)
+	snap := graphTestSnapshot("snap_multi_cve_meta", []models.ListeningSocket{
+		{Protocol: "tcp", Port: 443, Process: "openssl", Public: true},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+
+	singleKEV := graphTestFinding("f_single_kev", RuleCVEPackage, models.CategoryCVE, models.SeverityMedium, "openssl", 443)
+	singleKEV.CVEIDs = []string{"CVE-2024-1111"}
+	singleKEV.KEV = true
+	singleKEV.Evidence["exposed"] = true
+	singleKEV.Evidence["epss_score"] = 0.88
+
+	multi := graphTestFinding("f_multi", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "openssl", 443)
+	multi.CVEIDs = []string{"CVE-2024-2222", "CVE-2024-3333"}
+	multi.KEV = true
+	multi.Evidence["exposed"] = true
+	multi.Evidence["epss_score"] = 0.70
+
+	singleOption := graphTestFinding("f_single_option", RuleCVEPackage, models.CategoryCVE, models.SeverityLow, "openssl", 443)
+	singleOption.CVEIDs = []string{"CVE-2024-4444"}
+	singleOption.Evidence["exposed"] = true
+	singleOption.Evidence["epss_score"] = 0.05
+
+	singleShared := graphTestFinding("f_single_shared", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "openssl", 443)
+	singleShared.CVEIDs = []string{"CVE-2024-2222"}
+	singleShared.Evidence["exposed"] = true
+	singleShared.Evidence["epss_score"] = 0.33
+
+	opts := GraphOptions{
+		Now:   now,
+		IsKEV: func(cve string) bool { return cve == "CVE-2024-4444" },
+		EPSSScore: func(cve string) float64 {
+			switch cve {
+			case "CVE-2024-1111":
+				return 0.10
+			case "CVE-2024-2222":
+				return 0.05
+			case "CVE-2024-3333":
+				return 0.20
+			case "CVE-2024-4444":
+				return 0.25
+			}
+			return 0
+		},
+	}
+	input := []GraphHostInput{{
+		Host: host, Snapshot: snap,
+		Findings: []models.Finding{singleKEV, multi, singleOption, singleShared},
+	}}
+	response := BuildAttackPaths("ws_1", input, AttackPathFilter{}, opts)
+	if response.TotalPaths != 1 || len(response.Paths) != 1 {
+		t.Fatalf("paths = %d/%d, want 1: %+v", response.TotalPaths, len(response.Paths), response.Paths)
+	}
+	path := response.Paths[0]
+	if path.Kind != models.AttackPathInternetCVE || path.Score != 90 || path.Severity != models.SeverityCritical {
+		t.Fatalf("path kind/score/severity = %s/%d/%s, want internet_cve/90/critical", path.Kind, path.Score, path.Severity)
+	}
+	if path.Title != "Internet-exposed openssl has 4 known vulnerabilities" {
+		t.Errorf("title = %q", path.Title)
+	}
+	if path.Summary != "web1 reaches openssl on tcp/443 and depends on package openssl (CISA KEV) (EPSS 0.88)" {
+		t.Errorf("summary = %q", path.Summary)
+	}
+	wantNodes := []string{
+		"cve:CVE-2024-1111", "cve:CVE-2024-2222", "cve:CVE-2024-3333", "cve:CVE-2024-4444",
+		"host:host_multi_cve_meta", "internet", "package:openssl", "port:tcp/443", "service:openssl",
+	}
+	if got := graphTestNodeIDs(path); strings.Join(got, "|") != strings.Join(wantNodes, "|") {
+		t.Errorf("nodes = %v, want %v", got, wantNodes)
+	}
+	wantEdges := []string{
+		"host:host_multi_cve_meta>" + models.GraphEdgeDependsOn + ">package:openssl",
+		"internet>" + models.GraphEdgeExposes + ">port:tcp/443",
+		"package:openssl>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-1111",
+		"package:openssl>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-2222",
+		"package:openssl>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-3333",
+		"package:openssl>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-4444",
+		"port:tcp/443>" + models.GraphEdgeBinds + ">service:openssl",
+		"service:openssl>" + models.GraphEdgeRuns + ">host:host_multi_cve_meta",
+	}
+	if got := graphTestEdges(path); strings.Join(got, "|") != strings.Join(wantEdges, "|") {
+		t.Errorf("edges = %v, want %v", got, wantEdges)
+	}
+
+	wantCVE := map[string]struct {
+		severity models.Severity
+		kev      bool
+		epss     float64
+	}{
+		"CVE-2024-1111": {models.SeverityMedium, true, 0.88},
+		"CVE-2024-2222": {models.SeverityCritical, false, 0.33},
+		"CVE-2024-3333": {models.SeverityCritical, false, 0.20},
+		"CVE-2024-4444": {models.SeverityLow, true, 0.25},
+	}
+	for _, node := range path.Nodes {
+		if node.Kind != models.GraphNodeCVE {
+			continue
+		}
+		want, ok := wantCVE[node.Label]
+		if !ok {
+			t.Fatalf("unexpected CVE node %q", node.Label)
+		}
+		_, hasKEV := node.Metadata["kev"]
+		if node.Severity != want.severity || hasKEV != want.kev || node.Metadata["epss_score"] != want.epss {
+			t.Errorf("CVE node %s = severity:%s metadata:%v, want severity:%s kev:%t epss:%.2f", node.Label, node.Severity, node.Metadata, want.severity, want.kev, want.epss)
+		}
+		delete(wantCVE, node.Label)
+	}
+	if len(wantCVE) != 0 {
+		t.Fatalf("missing CVE nodes: %+v", wantCVE)
+	}
+
+	repeat := BuildAttackPaths("ws_1", input, AttackPathFilter{}, opts)
+	firstJSON, firstErr := json.Marshal(response.Paths)
+	repeatJSON, repeatErr := json.Marshal(repeat.Paths)
+	if firstErr != nil || repeatErr != nil || string(firstJSON) != string(repeatJSON) {
+		t.Fatalf("attack paths are not deterministic: %v / %v", firstErr, repeatErr)
+	}
+}
+
+func TestGraphContainerAndPortIndexParity(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_idx", "web1", nil)
+	snap := graphTestSnapshot("snap_idx", []models.ListeningSocket{
+		{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 6379, Process: "cache-idle", Public: false},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 6379, Process: "cache", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "edge", ContainerID: "edgecont", ContainerName: "edge-alias", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9443, Process: "api-proc", ContainerName: "api", Public: true},
+		{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 1234, Process: "dev", Public: false},
+	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	snap.Facts.Docker = models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{
+			{ID: "edgecontainer0123456789abcdef", Name: "edge", Image: "edge:1", State: "running"},
+			{ID: "api0123456789abcdef", Name: "api", Image: "api:2", State: "running"},
+			{
+				ID: "cache0123456789abcdef", Name: "cache", Image: "cache:3", State: "running",
+				Ports: []models.DockerPortBinding{
+					{HostIP: "127.0.0.1", HostPort: 6379, ContainerPort: 6379, Protocol: "tcp"},
+					{HostIP: "0.0.0.0", HostPort: 6379, ContainerPort: 6379, Protocol: "tcp"},
+				},
+			},
+		},
+	}
+
+	edgeFinding := graphTestFinding("f_edge", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "edge", 8443)
+	edgeFinding.CVEIDs = []string{"CVE-2024-AAAA"}
+	edgeFinding.Evidence["exposed"] = true
+	apiFinding := graphTestFinding("f_api", RuleCVEPackage, models.CategoryCVE, models.SeverityLow, "api", 9443)
+	apiFinding.CVEIDs = []string{"CVE-2024-BBBB"}
+	apiFinding.Evidence["exposed"] = true
+	cacheFinding := graphTestFinding("f_cache", RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, "cache", 6379)
+	cacheFinding.CVEIDs = []string{"CVE-2024-CCCC"}
+	cacheFinding.Evidence["exposed"] = true
+	findings := []models.Finding{edgeFinding, apiFinding, cacheFinding}
+	opts := GraphOptions{Now: now}
+
+	b := newGraphBuilder(GraphHostInput{Host: host, Snapshot: snap, Findings: findings}, opts)
+	for _, tc := range []struct {
+		port int
+		want models.ListeningSocket
+	}{
+		{6379, snap.Facts.Ports[1]},
+		{1234, snap.Facts.Ports[4]},
+	} {
+		socket, ok := b.entrySocketForPort(tc.port)
+		if !ok || socket != tc.want {
+			t.Errorf("entrySocketForPort(%d) = (%+v, %t), want %+v", tc.port, socket, ok, tc.want)
+		}
+	}
+	if _, ok := b.entrySocketForPort(0); ok {
+		t.Error("entrySocketForPort(0) returned a socket")
+	}
+	if _, ok := b.entrySocketForPort(5555); ok {
+		t.Error("entrySocketForPort(5555) returned a socket")
+	}
+	for _, tc := range []struct {
+		name string
+		port int
+	}{
+		{"edge", 8443}, {"edge-alias", 8443}, {"api", 9443}, {"cache", 6379}, {"", 6379},
+	} {
+		socket, ok := b.exposedSocketForContainer(tc.name)
+		if !ok || socket.Port != tc.port {
+			t.Errorf("exposedSocketForContainer(%q) = (%+v, %t), want port %d", tc.name, socket, ok, tc.port)
+		}
+	}
+
+	input := []GraphHostInput{{Host: host, Snapshot: snap, Findings: findings}}
+	response := BuildAttackPaths("ws_1", input, AttackPathFilter{}, opts)
+	if response.TotalPaths != 3 || len(response.Paths) != 3 {
+		t.Fatalf("paths = %d/%d, want 3: %+v", response.TotalPaths, len(response.Paths), response.Paths)
+	}
+	byFinding := make(map[string]models.AttackPath)
+	for _, path := range response.Paths {
+		if len(path.FindingIDs) != 1 {
+			t.Fatalf("path finding ids = %v, want one", path.FindingIDs)
+		}
+		byFinding[path.FindingIDs[0]] = path
+	}
+	type wantPath struct {
+		nodes     []string
+		edges     []string
+		score     int
+		severity  models.Severity
+		title     string
+		summary   string
+		container string
+		image     string
+	}
+	wants := map[string]wantPath{
+		"f_edge": {
+			nodes: []string{"container:edge", "cve:CVE-2024-AAAA", "host:host_idx", "internet", "package:edge", "port:tcp/8443"},
+			edges: []string{
+				"container:edge>" + models.GraphEdgeRuns + ">host:host_idx",
+				"host:host_idx>" + models.GraphEdgeDependsOn + ">package:edge",
+				"internet>" + models.GraphEdgeExposes + ">port:tcp/8443",
+				"package:edge>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-AAAA",
+				"port:tcp/8443>" + models.GraphEdgeBinds + ">container:edge",
+			},
+			score: 50, severity: models.SeverityMedium,
+			title:     "Internet-exposed edge is vulnerable to CVE-2024-AAAA",
+			summary:   "web1 reaches edge on tcp/8443 and depends on package edge",
+			container: "container:edge", image: "edge:1",
+		},
+		"f_api": {
+			nodes: []string{"container:api", "cve:CVE-2024-BBBB", "host:host_idx", "internet", "package:api", "port:tcp/9443"},
+			edges: []string{
+				"container:api>" + models.GraphEdgeRuns + ">host:host_idx",
+				"host:host_idx>" + models.GraphEdgeDependsOn + ">package:api",
+				"internet>" + models.GraphEdgeExposes + ">port:tcp/9443",
+				"package:api>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-BBBB",
+				"port:tcp/9443>" + models.GraphEdgeBinds + ">container:api",
+			},
+			score: 25, severity: models.SeverityLow,
+			title:     "Internet-exposed api is vulnerable to CVE-2024-BBBB",
+			summary:   "web1 reaches api on tcp/9443 and depends on package api",
+			container: "container:api", image: "api:2",
+		},
+		"f_cache": {
+			nodes: []string{"container:cache", "cve:CVE-2024-CCCC", "host:host_idx", "internet", "package:cache", "port:tcp/6379"},
+			edges: []string{
+				"container:cache>" + models.GraphEdgeRuns + ">host:host_idx",
+				"host:host_idx>" + models.GraphEdgeDependsOn + ">package:cache",
+				"internet>" + models.GraphEdgeExposes + ">port:tcp/6379",
+				"package:cache>" + models.GraphEdgeVulnerableTo + ">cve:CVE-2024-CCCC",
+				"port:tcp/6379>" + models.GraphEdgeBinds + ">container:cache",
+			},
+			score: 65, severity: models.SeverityHigh,
+			title:     "Internet-exposed cache is vulnerable to CVE-2024-CCCC",
+			summary:   "web1 reaches cache on tcp/6379 and depends on package cache",
+			container: "container:cache", image: "cache:3",
+		},
+	}
+	for id, want := range wants {
+		path, ok := byFinding[id]
+		if !ok {
+			t.Fatalf("missing path for finding %s", id)
+		}
+		if got := graphTestNodeIDs(path); strings.Join(got, "|") != strings.Join(want.nodes, "|") {
+			t.Errorf("%s nodes = %v, want %v", id, got, want.nodes)
+		}
+		if got := graphTestEdges(path); strings.Join(got, "|") != strings.Join(want.edges, "|") {
+			t.Errorf("%s edges = %v, want %v", id, got, want.edges)
+		}
+		if path.Score != want.score || path.Severity != want.severity || path.Title != want.title || path.Summary != want.summary {
+			t.Errorf("%s path = score:%d severity:%s title:%q summary:%q, want %d/%s/%q/%q", id, path.Score, path.Severity, path.Title, path.Summary, want.score, want.severity, want.title, want.summary)
+		}
+		containerNode, ok := graphNodeByKind(path, models.GraphNodeContainer)
+		if !ok || containerNode.ID != want.container || containerNode.Metadata["image"] != want.image {
+			t.Errorf("%s container node = (%+v, %t), want %s image %s", id, containerNode, ok, want.container, want.image)
+		}
+	}
+
+	repeat := BuildAttackPaths("ws_1", input, AttackPathFilter{}, opts)
+	firstJSON, firstErr := json.Marshal(response.Paths)
+	repeatJSON, repeatErr := json.Marshal(repeat.Paths)
+	if firstErr != nil || repeatErr != nil || string(firstJSON) != string(repeatJSON) {
+		t.Fatalf("attack paths are not deterministic: %v / %v", firstErr, repeatErr)
+	}
+}
