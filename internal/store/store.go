@@ -443,6 +443,13 @@ type GovernanceAuditSnapshot struct {
 	ActiveOutbox map[string]string
 }
 
+type InlineSnapshotRecovery struct {
+	Packages                      []models.PackageInfo
+	ContainerPackages             []models.ContainerPackageInfo
+	AllowMissingPackages          bool
+	AllowMissingContainerPackages bool
+}
+
 type Store interface {
 	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
 	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
@@ -541,7 +548,7 @@ type Store interface {
 	ListHostSnapshots(ctx context.Context, workspaceID, hostID string, limit int) ([]models.Snapshot, error)
 	GetSnapshotInventoryPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.PackageInfo, error)
 	GetSnapshotInventoryContainerPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error)
-	GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, inlinePackages []models.PackageInfo, inlineContainerPackages []models.ContainerPackageInfo) (*models.Snapshot, error)
+	GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, recovery InlineSnapshotRecovery) (*models.Snapshot, error)
 
 	// Findings
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)

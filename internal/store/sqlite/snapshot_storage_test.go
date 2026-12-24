@@ -2480,7 +2480,7 @@ func TestZeroedEncodingDiscriminatorFailsClosed(t *testing.T) {
 		}},
 		{"loadSnapshotForPostureTx", postureErr},
 		{"GetLatestSnapshotWithInlineRecovery", func() error {
-			_, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, pkgs, cpkgs)
+			_, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{Packages: pkgs, ContainerPackages: cpkgs})
 			return err
 		}},
 	} {
@@ -2542,11 +2542,11 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_normal"
 		seed(t, s, ws, hostID, "snap_recover_normal")
-		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, nil, nil)
+		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{})
 		if err != nil || !reflect.DeepEqual(got.Facts.Packages, pkgs) || !reflect.DeepEqual(got.Facts.ContainerPackages, cpkgs) {
 			t.Fatalf("normal recovery path = %+v, err=%v", got, err)
 		}
-		if _, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, "h_recover_missing", nil, nil); !errors.Is(err, store.ErrNotFound) {
+		if _, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, "h_recover_missing", store.InlineSnapshotRecovery{}); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("missing host error = %v, want ErrNotFound", err)
 		}
 	})
@@ -2565,7 +2565,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 			t.Fatalf("GetLatestSnapshot missing block error = %v, want missing rejection", err)
 		}
 		inlinePkgs := append([]models.PackageInfo(nil), pkgs...)
-		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, inlinePkgs, nil)
+		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{Packages: inlinePkgs})
 		if err != nil {
 			t.Fatalf("GetLatestSnapshotWithInlineRecovery missing packages block: %v", err)
 		}
@@ -2592,7 +2592,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 			t.Fatal("GetLatestSnapshot corrupt container block unexpectedly decoded")
 		}
 		inlineCPkgs := append([]models.ContainerPackageInfo(nil), cpkgs...)
-		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, nil, inlineCPkgs)
+		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{ContainerPackages: inlineCPkgs})
 		if err != nil {
 			t.Fatalf("GetLatestSnapshotWithInlineRecovery corrupt container block: %v", err)
 		}
@@ -2605,7 +2605,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("mismatched inline inventory fails closed", func(t *testing.T) {
+	t.Run("mismatched inline inventory fails closed without allow missing", func(t *testing.T) {
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_mismatch_pkg"
@@ -2616,12 +2616,12 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 			t.Fatalf("delete packages block: %v", err)
 		}
 		wrongPkgs := []models.PackageInfo{{Name: "wrong-pkg", Version: "9.9.9", Ecosystem: "Ubuntu", Manager: "dpkg"}}
-		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, wrongPkgs, nil); err == nil || !strings.Contains(err.Error(), "missing") {
+		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{Packages: wrongPkgs}); err == nil || !strings.Contains(err.Error(), "missing") {
 			t.Fatalf("mismatched inline packages snapshot = %+v, err=%v, want missing block error", snap, err)
 		}
 	})
 
-	t.Run("mismatched inline container inventory fails closed", func(t *testing.T) {
+	t.Run("mismatched inline container inventory fails closed without allow missing", func(t *testing.T) {
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_mismatch_cpkg"
@@ -2634,8 +2634,38 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 		wrongCPkgs := []models.ContainerPackageInfo{
 			{ContainerID: "wrong-c1", ContainerName: "wrong-container", Image: "wrong:1", Name: "wrong-np", Version: "9.9", Ecosystem: "Alpine", Manager: "apk"},
 		}
-		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, nil, wrongCPkgs); err == nil {
+		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{ContainerPackages: wrongCPkgs}); err == nil {
 			t.Fatalf("mismatched inline container packages snapshot = %+v, want error", snap)
+		}
+	})
+
+	t.Run("allow missing marks previous collector partial while preserving intact data", func(t *testing.T) {
+		s := newTestStore(t)
+		const ws = models.DefaultWorkspaceID
+		const hostID = "h_recover_allow_missing"
+		seed(t, s, ws, hostID, "snap_recover_allow_missing")
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
+			ws, hostID, models.InventoryBlockKindPackages); err != nil {
+			t.Fatalf("delete packages block: %v", err)
+		}
+		wrongPkgs := []models.PackageInfo{{Name: "changed-pkg", Version: "2.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"}}
+		got, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{
+			Packages:             wrongPkgs,
+			AllowMissingPackages: true,
+		})
+		if err != nil {
+			t.Fatalf("GetLatestSnapshotWithInlineRecovery allow missing packages: %v", err)
+		}
+		if len(got.Facts.Packages) != 0 {
+			t.Fatalf("recovered missing packages = %+v, want empty", got.Facts.Packages)
+		}
+		if !reflect.DeepEqual(got.Facts.ContainerPackages, cpkgs) {
+			t.Fatalf("intact container packages = %+v, want %+v", got.Facts.ContainerPackages, cpkgs)
+		}
+		rep := got.Facts.CollectorReportFor("packages")
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative {
+			t.Fatalf("packages collector report = %+v, want partial non-authoritative", rep)
 		}
 	})
 
@@ -2647,7 +2677,12 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 		if _, err := s.db.ExecContext(ctx, `UPDATE snapshots SET facts_blob = X'00' WHERE workspace_id = ? AND id = 'snap_recover_corrupt_facts'`, ws); err != nil {
 			t.Fatalf("corrupt facts_blob: %v", err)
 		}
-		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, pkgs, cpkgs); err == nil || !strings.Contains(err.Error(), "decode snapshot facts") {
+		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{
+			Packages:                      pkgs,
+			ContainerPackages:             cpkgs,
+			AllowMissingPackages:          true,
+			AllowMissingContainerPackages: true,
+		}); err == nil || !strings.Contains(err.Error(), "decode snapshot facts") {
 			t.Fatalf("corrupt facts_blob recovery = %+v, err=%v, want decode failure", snap, err)
 		}
 	})
@@ -2660,7 +2695,12 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 		if _, err := s.db.ExecContext(ctx, `UPDATE snapshots SET facts_encoding = 0 WHERE workspace_id = ? AND id = 'snap_recover_legacy'`, ws); err != nil {
 			t.Fatalf("zero facts_encoding: %v", err)
 		}
-		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, pkgs, cpkgs); err == nil || !strings.Contains(err.Error(), "unexpected v23 metadata") {
+		if snap, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{
+			Packages:                      pkgs,
+			ContainerPackages:             cpkgs,
+			AllowMissingPackages:          true,
+			AllowMissingContainerPackages: true,
+		}); err == nil || !strings.Contains(err.Error(), "unexpected v23 metadata") {
 			t.Fatalf("legacy encoding recovery = %+v, err=%v, want rejection", snap, err)
 		}
 	})
@@ -2916,7 +2956,7 @@ func TestSnapshotDynamicFactsRejectExplicitEmptyInlineArrays(t *testing.T) {
 			if _, err := s.GetLatestSnapshot(ctx, ws, hostID); err == nil || !strings.Contains(err.Error(), "inline") {
 				t.Fatalf("GetLatestSnapshot %s error = %v, want inline inventory rejection", tc.name, err)
 			}
-			if _, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, nil, nil); err == nil || !strings.Contains(err.Error(), "inline") {
+			if _, err := s.GetLatestSnapshotWithInlineRecovery(ctx, ws, hostID, store.InlineSnapshotRecovery{}); err == nil || !strings.Contains(err.Error(), "inline") {
 				t.Fatalf("GetLatestSnapshotWithInlineRecovery %s error = %v, want inline inventory rejection", tc.name, err)
 			}
 		})

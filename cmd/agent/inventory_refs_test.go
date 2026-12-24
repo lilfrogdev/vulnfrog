@@ -1676,6 +1676,221 @@ func TestInventoryRefsPerKindInlineRefreshCeiling(t *testing.T) {
 			t.Fatalf("ref uploads between full refreshes = %d, want >= 1", gotRefUploads)
 		}
 	})
+
+	t.Run("expired packages ceiling refreshes only packages inline while container ref stays active", func(t *testing.T) {
+		origNow, origCeiling := agentNowFn, inventoryRefInlineCeiling
+		origCollect, origID, origPkg := collectFactsFn, scheduleIdentityFn, packageDBFingerprintFn
+		t.Cleanup(func() {
+			agentNowFn, inventoryRefInlineCeiling = origNow, origCeiling
+			collectFactsFn, scheduleIdentityFn, packageDBFingerprintFn = origCollect, origID, origPkg
+		})
+
+		base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := base
+		pkgFP := "stable-package-db-fingerprint"
+		useUpdatedContainers := false
+		agentNowFn = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		setPhase := func(ts time.Time, fp string, updated bool) {
+			clockMu.Lock()
+			now = ts
+			if fp != "" {
+				pkgFP = fp
+			}
+			useUpdatedContainers = updated
+			clockMu.Unlock()
+		}
+		inventoryRefInlineCeiling = time.Hour
+		scheduleIdentityFn = func(config.AgentConfig) string { return "" }
+		packageDBFingerprintFn = func([]string) string {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return pkgFP
+		}
+
+		baseFacts := inventoryTestFacts(4, 2)
+		updatedContainerFacts := inventoryTestFacts(4, 3)
+		_, pkgDigest, err := models.CanonicalPackagesJSON(baseFacts.Packages)
+		if err != nil {
+			t.Fatalf("CanonicalPackagesJSON: %v", err)
+		}
+		_, updatedCpkgDigest, err := models.CanonicalContainerPackagesJSON(updatedContainerFacts.ContainerPackages)
+		if err != nil {
+			t.Fatalf("CanonicalContainerPackagesJSON: %v", err)
+		}
+
+		collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+			clockMu.Lock()
+			updated := useUpdatedContainers
+			clockMu.Unlock()
+			facts := baseFacts
+			if updated {
+				facts = updatedContainerFacts
+			}
+			facts.SnapshotMode = mode
+			if mode == models.SnapshotModeFast {
+				facts.Packages = nil
+				facts.ContainerPackages = nil
+			}
+			return facts
+		}
+
+		state := &inventoryRefsState{}
+		type capturedReq struct {
+			path string
+			req  SnapshotRequest
+		}
+		var mu sync.Mutex
+		var captured []capturedReq
+		gotUpload := make(chan int, 16)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/ingest/heartbeat":
+				w.Header().Set(models.CapabilityHeader, models.CapabilityInventoryRefsV1)
+				_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+			case snapshotPath, snapshotRefsPath:
+				req, _, ok := decodeSnapshotBody(t, r)
+				if !ok {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				refs, confirmed := state.apply(req)
+				if !confirmed {
+					w.Header().Set(models.CapabilityHeader, models.CapabilityInventoryRefsV1)
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write([]byte(`{"code":"inventory_ref_missing"}`))
+					return
+				}
+				if req.SnapshotMode == models.SnapshotModeFull {
+					mu.Lock()
+					captured = append(captured, capturedReq{path: r.URL.Path, req: req})
+					n := len(captured)
+					mu.Unlock()
+					select {
+					case gotUpload <- n:
+					default:
+					}
+				}
+				writeInventorySnapshotResponse(w, refs)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := config.DefaultAgentConfig()
+		cfg.ServerURL = srv.URL
+		cfg.AgentToken = "agent-tok"
+		cfg.Interval = 25 * time.Millisecond
+		cfg.InventoryInterval = 24 * time.Hour
+		cfg.Heartbeat = time.Hour
+		cfg.LogsEnabled = false
+		cfg.EBPFEnabled = false
+
+		reload := make(chan os.Signal, 1)
+		done := make(chan int, 1)
+		client := NewClient(srv.URL, "agent-tok", false)
+		go func() {
+			done <- runDaemonWithTrigger(ctx, cfg, client, ebpf.NewSensor(ebpf.SensorOptions{}), reload)
+		}()
+		var stopOnce sync.Once
+		stop := func() {
+			stopOnce.Do(func() {
+				cancel()
+				<-done
+			})
+		}
+		defer stop()
+
+		waitForCount := func(target int) {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for {
+				mu.Lock()
+				n := len(captured)
+				mu.Unlock()
+				if n >= target {
+					return
+				}
+				select {
+				case <-gotUpload:
+				case <-deadline:
+					stop()
+					mu.Lock()
+					defer mu.Unlock()
+					t.Fatalf("timed out waiting for full upload #%d (got %d)", target, len(captured))
+				}
+			}
+		}
+		waitForClient := func(desc string, cond func() bool) {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for {
+				client.mu.Lock()
+				ok := cond()
+				client.mu.Unlock()
+				if ok {
+					return
+				}
+				select {
+				case <-deadline:
+					stop()
+					t.Fatalf("timed out waiting for %s", desc)
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+
+		// Upload #1 (initial inline at base); once confirmed, advance +30m and trigger container change.
+		waitForCount(1)
+		waitForClient("initial confirmation", func() bool {
+			return client.confirmedPackagesSHA256 == pkgDigest && !client.lastInlinePackagesAt.IsZero()
+		})
+		setPhase(base.Add(30*time.Minute), "container-changed-fingerprint", true)
+		// Wait for upload #2 (pkg ref + inline container at +30m), then advance to +61m (packages expired, container fresh).
+		waitForCount(2)
+		waitForClient("updated container confirmation", func() bool {
+			return client.confirmedContainerPackagesSHA256 == updatedCpkgDigest && client.lastInlineContainerPackagesAt.Equal(base.Add(30*time.Minute))
+		})
+		setPhase(base.Add(61*time.Minute), "", true)
+		waitForCount(3)
+		waitForClient("refreshed packages confirmation", func() bool {
+			return client.lastInlinePackagesAt.Equal(base.Add(61 * time.Minute))
+		})
+		// Trigger SIGHUP to prove explicit forceFull still sends both inventories inline.
+		reload <- os.Interrupt
+		waitForCount(4)
+		stop()
+
+		mu.Lock()
+		defer mu.Unlock()
+		u2 := captured[1]
+		if u2.path != snapshotRefsPath || u2.req.InventoryRefs == nil ||
+			u2.req.InventoryRefs.PackagesSHA256 != pkgDigest || u2.req.InventoryRefs.ContainerPackagesSHA256 != "" ||
+			len(u2.req.Facts.Packages) != 0 || len(u2.req.Facts.ContainerPackages) != len(updatedContainerFacts.ContainerPackages) {
+			t.Fatalf("upload #2 path=%q refs=%+v inline=(%d,%d), want pkg ref + inline container",
+				u2.path, u2.req.InventoryRefs, len(u2.req.Facts.Packages), len(u2.req.Facts.ContainerPackages))
+		}
+		u3 := captured[2]
+		if u3.path != snapshotRefsPath || u3.req.InventoryRefs == nil ||
+			u3.req.InventoryRefs.PackagesSHA256 != "" || u3.req.InventoryRefs.ContainerPackagesSHA256 != updatedCpkgDigest ||
+			len(u3.req.Facts.Packages) != len(updatedContainerFacts.Packages) || len(u3.req.Facts.ContainerPackages) != 0 {
+			t.Fatalf("upload #3 (packages ceiling expired, container fresh) path=%q refs=%+v inline=(%d,%d), want inline pkg + container ref",
+				u3.path, u3.req.InventoryRefs, len(u3.req.Facts.Packages), len(u3.req.Facts.ContainerPackages))
+		}
+		u4 := captured[3]
+		if u4.path != snapshotPath || u4.req.InventoryRefs != nil ||
+			len(u4.req.Facts.Packages) != len(updatedContainerFacts.Packages) || len(u4.req.Facts.ContainerPackages) != len(updatedContainerFacts.ContainerPackages) {
+			t.Fatalf("upload #4 (SIGHUP forceFull) path=%q refs=%+v inline=(%d,%d), want both inline on /snapshot",
+				u4.path, u4.req.InventoryRefs, len(u4.req.Facts.Packages), len(u4.req.Facts.ContainerPackages))
+		}
+	})
 }
 
 func TestInventoryRefsTruncatedInventoryDoesNotSpinFullScans(t *testing.T) {

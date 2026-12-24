@@ -1902,7 +1902,7 @@ func (s *SQLiteStore) ListHostSnapshots(ctx context.Context, workspaceID, hostID
 	return loadStoredSnapshots(ctx, tx, workspaceID, stored)
 }
 
-func (s *SQLiteStore) GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, inlinePackages []models.PackageInfo, inlineContainerPackages []models.ContainerPackageInfo) (*models.Snapshot, error) {
+func (s *SQLiteStore) GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, recovery store.InlineSnapshotRecovery) (*models.Snapshot, error) {
 	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+snapshotJoinColumns+`
  FROM hosts h JOIN snapshots s ON s.workspace_id=h.workspace_id AND s.host_id=h.id
@@ -1927,7 +1927,7 @@ func (s *SQLiteStore) GetLatestSnapshotWithInlineRecovery(ctx context.Context, w
 	if stored.fields.factsEncoding != snapshotEncodingZlibV1 {
 		return nil, err
 	}
-	facts, err = recoverSnapshotFactsWithInlineInventory(stored.fields, pkgBlock, cpkgBlock, inlinePackages, inlineContainerPackages)
+	facts, err = recoverSnapshotFactsWithInlineInventory(stored.fields, pkgBlock, cpkgBlock, recovery)
 	if err != nil {
 		return nil, err
 	}

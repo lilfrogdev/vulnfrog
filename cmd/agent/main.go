@@ -1185,7 +1185,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 					return
 				}
 			}
-			forceInline := epochChanged || forceFull || inlineRefreshDue
+			forceInline := epochChanged || forceFull
 			resp, err := submitSnapshotWithRetryAbortOpts(ctx, epochChangedCh, cfg, client, facts, forceInline)
 			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
 			if err != nil {

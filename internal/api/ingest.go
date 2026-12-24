@@ -403,9 +403,15 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 	if (resolvedRefs == nil || resolvedRefs.ContainerPackagesSHA256 == "") && len(req.Facts.ContainerPackages) > 0 {
 		inlineCpkgs = req.Facts.ContainerPackages
 	}
+	recovery := store.InlineSnapshotRecovery{
+		Packages:                      inlinePkgs,
+		ContainerPackages:             inlineCpkgs,
+		AllowMissingPackages:          req.Facts.CollectorAuthoritative("packages"),
+		AllowMissingContainerPackages: req.Facts.CollectorAuthoritative("container_packages"),
+	}
 	var prev *models.Snapshot
-	if len(inlinePkgs) > 0 || len(inlineCpkgs) > 0 {
-		prev, err = s.store.GetLatestSnapshotWithInlineRecovery(ctx, p.WorkspaceID, host.ID, inlinePkgs, inlineCpkgs)
+	if len(recovery.Packages) > 0 || len(recovery.ContainerPackages) > 0 || recovery.AllowMissingPackages || recovery.AllowMissingContainerPackages {
+		prev, err = s.store.GetLatestSnapshotWithInlineRecovery(ctx, p.WorkspaceID, host.ID, recovery)
 	} else {
 		prev, err = s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
 	}

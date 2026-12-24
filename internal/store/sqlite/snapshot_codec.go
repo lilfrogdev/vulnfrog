@@ -843,7 +843,7 @@ func decodeContainerPackagesBlockOrRecoverInline(digest string, block *storedInv
 	return slices.Clone(inline), len(raw), nil
 }
 
-func recoverSnapshotFactsWithInlineInventory(fields storedSnapshotFields, pkgBlock, cpkgBlock *storedInventoryBlock, inlinePackages []models.PackageInfo, inlineContainerPackages []models.ContainerPackageInfo) (models.SnapshotFacts, error) {
+func recoverSnapshotFactsWithInlineInventory(fields storedSnapshotFields, pkgBlock, cpkgBlock *storedInventoryBlock, recovery store.InlineSnapshotRecovery) (models.SnapshotFacts, error) {
 	if fields.factsEncoding != snapshotEncodingZlibV1 {
 		return models.SnapshotFacts{}, fmt.Errorf("unsupported snapshot facts encoding %d", fields.factsEncoding)
 	}
@@ -857,22 +857,40 @@ func recoverSnapshotFactsWithInlineInventory(fields storedSnapshotFields, pkgBlo
 	if err != nil {
 		return models.SnapshotFacts{}, err
 	}
+	markPrevCollectorPartial := func(name string) {
+		if facts.CollectorReports == nil {
+			facts.CollectorReports = make(map[string]models.CollectorReport, 2)
+		}
+		facts.CollectorReports[name] = models.CollectorReport{
+			Status:        models.CollectorStatusPartial,
+			Authoritative: false,
+			Error:         "previous inventory block unavailable",
+		}
+	}
 	var pkgRawLen, cpkgRawLen int
 	if fields.pkgBlockDigest != "" {
-		packages, rawLen, err := decodePackagesBlockOrRecoverInline(fields.pkgBlockDigest, pkgBlock, inlinePackages)
+		packages, rawLen, err := decodePackagesBlockOrRecoverInline(fields.pkgBlockDigest, pkgBlock, recovery.Packages)
 		if err != nil {
-			return models.SnapshotFacts{}, err
+			if !recovery.AllowMissingPackages {
+				return models.SnapshotFacts{}, err
+			}
+			markPrevCollectorPartial("packages")
+		} else {
+			facts.Packages = packages
+			pkgRawLen = rawLen
 		}
-		facts.Packages = packages
-		pkgRawLen = rawLen
 	}
 	if fields.containerPkgBlockDigest != "" {
-		packages, rawLen, err := decodeContainerPackagesBlockOrRecoverInline(fields.containerPkgBlockDigest, cpkgBlock, inlineContainerPackages)
+		packages, rawLen, err := decodeContainerPackagesBlockOrRecoverInline(fields.containerPkgBlockDigest, cpkgBlock, recovery.ContainerPackages)
 		if err != nil {
-			return models.SnapshotFacts{}, err
+			if !recovery.AllowMissingContainerPackages {
+				return models.SnapshotFacts{}, err
+			}
+			markPrevCollectorPartial("container_packages")
+		} else {
+			facts.ContainerPackages = packages
+			cpkgRawLen = rawLen
 		}
-		facts.ContainerPackages = packages
-		cpkgRawLen = rawLen
 	}
 	if err := validateAggregateDecodedSize(int(fields.factsRawLen), pkgRawLen, cpkgRawLen); err != nil {
 		return models.SnapshotFacts{}, err

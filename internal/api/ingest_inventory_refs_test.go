@@ -1688,23 +1688,110 @@ func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("mismatched inline inventory", func(t *testing.T) {
-		env, db, hostID, agentToken, _, _ := seed(t, "mismatched-inventory-host")
+	t.Run("non-authoritative fast snapshot still fails closed on corrupt inventory block", func(t *testing.T) {
+		env, db, hostID, agentToken, _, _ := seed(t, "corrupt-fast-host")
 		if n := execIngestRecoverySQL(t, db, `UPDATE snapshot_inventory_blocks SET payload_blob = X'00' WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
 			ws, hostID, models.InventoryBlockKindPackages); n != 1 {
 			t.Fatalf("corrupted inventory blocks = %d, want 1", n)
 		}
 		nextCollected := base.Add(time.Minute)
-		mismatchFacts := inventoryRefsRoundTripFacts(nextCollected, 8080)
-		mismatchFacts.Packages = []models.PackageInfo{{Name: "different-package", Version: "9.9.9", Ecosystem: "Ubuntu", Manager: "apt"}}
-		resp, raw := env.rawRequest(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"collected_at": nextCollected, "facts": mismatchFacts}, agentToken)
+		fastFacts := inventoryRefsRoundTripFacts(nextCollected, 8080)
+		fastFacts.SnapshotMode = models.SnapshotModeFast
+		fastFacts.Packages = nil
+		fastFacts.ContainerPackages = nil
+		fastFacts.CollectorReports["packages"] = models.CollectorReport{Status: models.CollectorStatusSkipped, Authoritative: false}
+		fastFacts.CollectorReports["container_packages"] = models.CollectorReport{Status: models.CollectorStatusSkipped, Authoritative: false}
+		resp, raw := env.rawRequest(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
+			"collected_at":  nextCollected,
+			"snapshot_mode": models.SnapshotModeFast,
+			"facts":         fastFacts,
+		}, agentToken)
 		requireStatus(t, resp, http.StatusInternalServerError)
 		assertInventoryRefsCapability(t, resp)
 		if !strings.Contains(string(raw), "unable to load previous snapshot") {
-			t.Fatalf("mismatched inline response = %s, want unable to load previous snapshot", raw)
+			t.Fatalf("fast snapshot corrupt block response = %s, want unable to load previous snapshot", raw)
 		}
 		if got := countIngestRecoveryRows(t, db, `SELECT COUNT(*) FROM snapshots WHERE workspace_id = ? AND host_id = ?`, ws, hostID); got != 1 {
-			t.Fatalf("snapshots after mismatched inline upload = %d, want 1", got)
+			t.Fatalf("snapshots after fast upload on corrupt block = %d, want 1", got)
+		}
+	})
+
+	t.Run("authoritative full upload with changed packages self-heals missing or corrupt historical block", func(t *testing.T) {
+		env, db, hostID, agentToken, _, _ := seed(t, "changed-baseline-host")
+		if n := execIngestRecoverySQL(t, db, `DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
+			ws, hostID, models.InventoryBlockKindPackages); n != 1 {
+			t.Fatalf("deleted packages block rows = %d, want 1", n)
+		}
+		nextCollected := base.Add(time.Minute)
+		changedFacts := inventoryRefsRoundTripFacts(nextCollected, 8080)
+		changedFacts.Packages = []models.PackageInfo{{Name: "different-package", Version: "9.9.9", Ecosystem: "Ubuntu", Manager: "apt"}}
+		var accepted snapshotAcceptedResponse
+		resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"collected_at": nextCollected, "facts": changedFacts}, agentToken, &accepted)
+		requireStatus(t, resp, http.StatusOK)
+		assertInventoryRefsCapability(t, resp)
+		_, wantPkgDigest, err := models.CanonicalPackagesJSON(changedFacts.Packages)
+		if err != nil {
+			t.Fatalf("CanonicalPackagesJSON: %v", err)
+		}
+		if accepted.SnapshotID == "" || accepted.InventoryRefs == nil || accepted.InventoryRefs.PackagesSHA256 != wantPkgDigest {
+			t.Fatalf("accepted response = %+v, want new packages digest %q", accepted, wantPkgDigest)
+		}
+		latest, err := env.store.GetLatestSnapshot(context.Background(), ws, hostID)
+		if err != nil {
+			t.Fatalf("GetLatestSnapshot after self-heal: %v", err)
+		}
+		if !reflect.DeepEqual(latest.Facts.Packages, changedFacts.Packages) {
+			t.Fatalf("latest packages = %+v, want %+v", latest.Facts.Packages, changedFacts.Packages)
+		}
+		// Port drift from intact dynamic facts must still be recorded while spurious package drift is suppressed.
+		driftEvents, err := env.store.ListDriftEvents(context.Background(), ws, hostID, 50)
+		if err != nil {
+			t.Fatalf("ListDriftEvents: %v", err)
+		}
+		sawPortDrift := false
+		for _, ev := range driftEvents {
+			if strings.HasPrefix(ev.Kind, "package_") {
+				t.Fatalf("unexpected package drift event when previous packages block was unavailable: %+v", ev)
+			}
+			if ev.Kind == "port_added" || ev.Kind == "port_removed" {
+				sawPortDrift = true
+			}
+		}
+		if !sawPortDrift {
+			t.Fatalf("expected intact port drift events to survive packages block recovery, got %+v", driftEvents)
+		}
+		// Subsequent refs upload using the healed baseline must succeed.
+		followupCollected := nextCollected.Add(time.Minute)
+		followupFacts := changedFacts
+		followupFacts.Ports = []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 9090, Process: "svc"}}
+		var followup snapshotAcceptedResponse
+		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot/refs", map[string]any{
+			"collected_at":   followupCollected,
+			"facts":          factsBodyOmittingInventory(t, followupFacts),
+			"inventory_refs": accepted.InventoryRefs,
+		}, agentToken, &followup)
+		requireStatus(t, resp, http.StatusOK)
+	})
+
+	t.Run("authoritative empty container packages self-heals missing historical container block", func(t *testing.T) {
+		env, db, hostID, agentToken, _, _ := seed(t, "empty-containers-heal-host")
+		if n := execIngestRecoverySQL(t, db, `DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
+			ws, hostID, models.InventoryBlockKindContainerPackage); n != 1 {
+			t.Fatalf("deleted container block rows = %d, want 1", n)
+		}
+		nextCollected := base.Add(time.Minute)
+		emptyContainerFacts := inventoryRefsRoundTripFacts(nextCollected, 5432)
+		emptyContainerFacts.ContainerPackages = nil
+		emptyContainerFacts.CollectorReports["container_packages"] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true}
+		var accepted snapshotAcceptedResponse
+		resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"collected_at": nextCollected, "facts": emptyContainerFacts}, agentToken, &accepted)
+		requireStatus(t, resp, http.StatusOK)
+		latest, err := env.store.GetLatestSnapshot(context.Background(), ws, hostID)
+		if err != nil {
+			t.Fatalf("GetLatestSnapshot after empty container self-heal: %v", err)
+		}
+		if len(latest.Facts.ContainerPackages) != 0 {
+			t.Fatalf("latest container packages = %+v, want empty", latest.Facts.ContainerPackages)
 		}
 	})
 }

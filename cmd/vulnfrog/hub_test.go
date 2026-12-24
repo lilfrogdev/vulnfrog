@@ -7,6 +7,8 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"database/sql"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -781,7 +783,7 @@ func TestHelpAndUnknownCommand(t *testing.T) {
 		if code := runServerCommand([]string{arg}, &out, &errOut); code != 0 {
 			t.Fatalf("%q exit code = %d, stderr: %s", arg, code, errOut.String())
 		}
-		for _, want := range []string{"serve", "init", "workspace", "key", "auth", "version"} {
+		for _, want := range []string{"serve", "init", "workspace", "key", "auth", "db", "version"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%q usage missing %q:\n%s", arg, want, out.String())
 			}
@@ -1191,7 +1193,7 @@ func TestServerCommandBareInvocationPrintsUsage(t *testing.T) {
 	if code := runServerCommand(nil, &out, &errOut); code != 0 {
 		t.Fatalf("bare server command exit code = %d, stderr: %s", code, errOut.String())
 	}
-	for _, want := range []string{"serve", "init", "key", "workspace", "auth", "version"} {
+	for _, want := range []string{"serve", "init", "key", "workspace", "auth", "db", "version"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("bare server usage missing %q:\n%s", want, out.String())
 		}
@@ -2045,5 +2047,137 @@ func TestMetricsListenerServesBuildInfoAndShutsDown(t *testing.T) {
 	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
 		_ = conn.Close()
 		t.Fatal("metrics listener still accepting after shutdown")
+	}
+}
+
+func TestServerDBDowngradeV22(t *testing.T) {
+	clearHubEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	// Missing DB must fail without creating a file.
+	var out, errOut bytes.Buffer
+	if code := runBinary("vulnfrog", []string{"server", "db", "downgrade-v22", "--db", dbPath}, &out, &errOut); code != 1 {
+		t.Fatalf("missing db exit code = %d, want 1 (stderr: %s)", code, errOut.String())
+	}
+	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("downgrade-v22 created missing database (stat err: %v)", err)
+	}
+
+	// Usage / validation checks.
+	out.Reset()
+	errOut.Reset()
+	if code := runServerCommand([]string{"db", "--help"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "downgrade-v22") {
+		t.Fatalf("db --help code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := runServerCommand([]string{"db", "bogus"}, &out, &errOut); code != 2 {
+		t.Fatalf("db bogus exit code = %d, want 2", code)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := runServerCommand([]string{"db", "downgrade-v22", "--db", dbPath, "extra"}, &out, &errOut); code != 2 {
+		t.Fatalf("db downgrade-v22 extra arg exit code = %d, want 2", code)
+	}
+
+	// Seed a real v23 SQLite database with compressed snapshot, inventory blocks, and compressed evidence metadata.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	host := models.Host{ID: "h_dg_cli", WorkspaceID: models.DefaultWorkspaceID, Hostname: "dg-cli-host", OS: "linux", Arch: "amd64", Status: "online"}
+	if err := st.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	snap := models.Snapshot{
+		ID:          "snap_dg_cli",
+		WorkspaceID: models.DefaultWorkspaceID,
+		HostID:      host.ID,
+		CollectedAt: now,
+		CreatedAt:   now,
+		Facts: models.SnapshotFacts{
+			Host:         models.HostMetadata{Hostname: host.Hostname, OS: "linux"},
+			SnapshotMode: models.SnapshotModeFull,
+			Packages:     []models.PackageInfo{{Name: "openssl", Version: "3.0.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			ContainerPackages: []models.ContainerPackageInfo{
+				{ContainerID: "c1", ContainerName: "app", Image: "app:1", Name: "musl", Version: "1.2.4", Ecosystem: "Alpine", Manager: "apk"},
+			},
+		},
+	}
+	if err := st.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if err := st.SaveSnapshotEvidenceMeta(ctx, models.SnapshotEvidenceMeta{
+		WorkspaceID:        models.DefaultWorkspaceID,
+		SnapshotID:         snap.ID,
+		HostID:             host.ID,
+		CollectorsJSON:     `{"packages":{"status":"complete","authoritative":true}}`,
+		CollectedAtPresent: true,
+		CreatedMs:          now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertSnapshotEvidenceMeta: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	// Run offline CLI downgrade.
+	out.Reset()
+	errOut.Reset()
+	if code := runBinary("vulnfrog", []string{"server", "db", "downgrade-v22", "--db", dbPath}, &out, &errOut); code != 0 {
+		t.Fatalf("downgrade-v22 exit code = %d, want 0 (stderr: %s)", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "downgraded 1 snapshot(s)") {
+		t.Fatalf("downgrade-v22 stdout = %q, want downgraded 1 snapshot(s)", out.String())
+	}
+
+	// Verify raw SQLite rows are legacy JSON (facts_encoding=0, collectors_encoding=0) and inventory blocks are cleared.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer rawDB.Close()
+	var factsEncoding int
+	var factsJSON string
+	if err := rawDB.QueryRow(`SELECT facts_encoding, facts_json FROM snapshots WHERE id = ?`, snap.ID).Scan(&factsEncoding, &factsJSON); err != nil {
+		t.Fatalf("query snapshot row: %v", err)
+	}
+	if factsEncoding != 0 {
+		t.Fatalf("facts_encoding = %d, want 0", factsEncoding)
+	}
+	var decodedFacts models.SnapshotFacts
+	if err := json.Unmarshal([]byte(factsJSON), &decodedFacts); err != nil {
+		t.Fatalf("unmarshal legacy facts_json: %v", err)
+	}
+	if len(decodedFacts.Packages) != 1 || decodedFacts.Packages[0].Name != "openssl" || len(decodedFacts.ContainerPackages) != 1 {
+		t.Fatalf("decoded legacy facts mismatch: %+v", decodedFacts)
+	}
+	var collectorsEncoding int
+	var collectorsJSON string
+	if err := rawDB.QueryRow(`SELECT collectors_encoding, collectors_json FROM snapshot_evidence_meta WHERE snapshot_id = ?`, snap.ID).Scan(&collectorsEncoding, &collectorsJSON); err != nil {
+		t.Fatalf("query evidence row: %v", err)
+	}
+	if collectorsEncoding != 0 || !strings.Contains(collectorsJSON, `"packages"`) {
+		t.Fatalf("evidence row after downgrade = encoding:%d json:%q", collectorsEncoding, collectorsJSON)
+	}
+	var blockCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM snapshot_inventory_blocks`).Scan(&blockCount); err != nil {
+		t.Fatalf("count inventory blocks: %v", err)
+	}
+	if blockCount != 0 {
+		t.Fatalf("snapshot_inventory_blocks count = %d, want 0", blockCount)
+	}
+	_ = rawDB.Close()
+
+	// Idempotent re-run converts 0 snapshots and succeeds.
+	out.Reset()
+	errOut.Reset()
+	if code := runBinary("vulnfrog", []string{"server", "db", "downgrade-v22", "--db", dbPath}, &out, &errOut); code != 0 {
+		t.Fatalf("second downgrade-v22 exit code = %d, want 0 (stderr: %s)", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "downgraded 0 snapshot(s)") {
+		t.Fatalf("second downgrade-v22 stdout = %q, want downgraded 0 snapshot(s)", out.String())
 	}
 }

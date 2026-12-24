@@ -487,7 +487,7 @@ Commands:
 
   Administration
     serve         Run the VulnFrog server in this process
-    server        Server administration (init, key, workspace, auth, version)
+    server        Server administration (init, key, workspace, auth, db, version)
     enroll        Create enrollment tokens, approve pairings, or print commands
                   (create, command, list, pending, approve, reject)
     alert         Manage alert channels and view alert history
