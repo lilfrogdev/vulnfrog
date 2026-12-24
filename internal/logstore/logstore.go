@@ -23,6 +23,18 @@ type AuditScanner interface {
 	ScanAuditEvents(ctx context.Context, workspaceID string, visit func(models.SecurityLogEvent) error) (partial bool, warnings []string, err error)
 }
 
+type MultiHostRuntimeQuery struct {
+	HostIDs      []string
+	Since        time.Time
+	Until        time.Time
+	PerHostLimit int
+	MaxScanRows  int
+}
+
+type MultiHostRuntimeQuerier interface {
+	QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (map[string][]models.SecurityLogEvent, error)
+}
+
 type PruneBeforeResult struct {
 	Deleted          int
 	Cutoff           time.Time

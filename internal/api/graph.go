@@ -11,6 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
+	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -29,10 +30,33 @@ func (s *Server) graphOptions() analyzer.GraphOptions {
 	}
 }
 
+func logEventsToRuntime(events []models.SecurityLogEvent) []models.RuntimeEvent {
+	out := make([]models.RuntimeEvent, 0, len(events))
+	for _, event := range events {
+		if !strings.EqualFold(strings.TrimSpace(event.Source), "ebpf") {
+			continue
+		}
+		out = append(out, ebpf.LogEventToRuntimeEvent(event))
+	}
+	return out
+}
+
 // queryRecentRuntimeEvents reads ebpf log events and reconstructs runtime events for graph correlation.
 func (s *Server) queryRecentRuntimeEvents(ctx context.Context, workspaceID, hostID string, window time.Duration) []models.RuntimeEvent {
 	if s.logStore == nil || window <= 0 {
 		return nil
+	}
+	if mq, ok := s.logStore.(logstore.MultiHostRuntimeQuerier); ok {
+		byHost, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
+			HostIDs:      []string{hostID},
+			Since:        time.Now().UTC().Add(-window),
+			PerHostLimit: 500,
+		})
+		if err != nil {
+			log.Printf("api: query runtime events for graph: %v", err)
+			return nil
+		}
+		return logEventsToRuntime(byHost[hostID])
 	}
 	res, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{
 		HostID: hostID,
@@ -44,14 +68,7 @@ func (s *Server) queryRecentRuntimeEvents(ctx context.Context, workspaceID, host
 		log.Printf("api: query runtime events for graph: %v", err)
 		return nil
 	}
-	out := make([]models.RuntimeEvent, 0, len(res.Events))
-	for _, event := range res.Events {
-		if !strings.EqualFold(strings.TrimSpace(event.Source), "ebpf") {
-			continue
-		}
-		out = append(out, ebpf.LogEventToRuntimeEvent(event))
-	}
-	return out
+	return logEventsToRuntime(res.Events)
 }
 
 // queryRecentRuntimeEventsByHost batches workspace eBPF reads with cursor pagination so busy or excluded hosts cannot starve other hosts.
@@ -60,18 +77,39 @@ func (s *Server) queryRecentRuntimeEventsByHost(ctx context.Context, workspaceID
 	if s.logStore == nil || window <= 0 || len(hostIDs) == 0 {
 		return out
 	}
+	const (
+		perHostLimit         = 500
+		pageLimit            = 2000
+		maxPages             = 10
+		multiHostMaxScanRows = maxPages * 50_000
+	)
 	if len(hostIDs) == 1 {
 		for hid := range hostIDs {
 			out[hid] = s.queryRecentRuntimeEvents(ctx, workspaceID, hid, window)
 		}
 		return out
 	}
+	if mq, ok := s.logStore.(logstore.MultiHostRuntimeQuerier); ok {
+		ids := make([]string, 0, len(hostIDs))
+		for hid := range hostIDs {
+			ids = append(ids, hid)
+		}
+		byHost, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
+			HostIDs:      ids,
+			Since:        time.Now().UTC().Add(-window),
+			PerHostLimit: perHostLimit,
+			MaxScanRows:  multiHostMaxScanRows,
+		})
+		if err != nil {
+			log.Printf("api: query runtime events for graph: %v", err)
+			return out
+		}
+		for _, hid := range ids {
+			out[hid] = logEventsToRuntime(byHost[hid])
+		}
+		return out
+	}
 
-	const (
-		perHostLimit = 500
-		pageLimit    = 2000
-		maxPages     = 10
-	)
 	since := time.Now().UTC().Add(-window)
 	cursor := ""
 	fullHosts := 0
@@ -182,11 +220,24 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
 		return
 	}
-	hostID := ""
-	if hostFilter != "" && len(hosts) == 1 {
-		hostID = hosts[0].ID
+	findingFilter := store.FindingFilter{
+		Status: models.FindingStatusOpen,
 	}
-	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID, Status: models.FindingStatusOpen})
+	if hostFilter != "" || len(tagFilter) > 0 {
+		if len(hosts) == 1 {
+			findingFilter.HostID = hosts[0].ID
+		} else {
+			hostIDs := make([]string, len(hosts))
+			for i, host := range hosts {
+				hostIDs[i] = host.ID
+			}
+			findingFilter.HostIDs = hostIDs
+		}
+		if len(tagFilter) > 0 {
+			findingFilter.Tags = tagFilter
+		}
+	}
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, findingFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
