@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,50 @@ const (
 	runtimePath                  = "/api/v1/agent/runtime"
 	pairStartPath                = "/api/v1/agents/pair/start"
 	pairPollPath                 = "/api/v1/agents/pair/poll"
+	minRetryAfter                = 1 * time.Second
+	maxRetryAfter                = 60 * time.Second
 )
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	s := strings.TrimSpace(header)
+	if s == "" {
+		return 0, false
+	}
+	allDigits := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		secs, err := strconv.ParseInt(s, 10, 64)
+		if errors.Is(err, strconv.ErrRange) {
+			return maxRetryAfter, true
+		}
+		if err != nil {
+			return 0, false
+		}
+		if secs <= int64(minRetryAfter/time.Second) {
+			return minRetryAfter, true
+		}
+		if secs >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := t.Sub(now)
+		if d < minRetryAfter {
+			d = minRetryAfter
+		}
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
+}
 
 // Package-level so tests can shrink them instead of waiting out real timeouts.
 var (
@@ -85,6 +129,7 @@ type apiStatusError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *apiStatusError) Error() string {
@@ -273,13 +318,19 @@ func (c *Client) PairPoll(ctx context.Context, req PairPollRequest) (PairPollRes
 		}
 		return resp, httpResp.StatusCode, nil
 	default:
-		return resp, httpResp.StatusCode, &apiStatusError{
+		statusErr := &apiStatusError{
 			Method:     http.MethodPost,
 			Path:       pairPollPath,
 			StatusCode: httpResp.StatusCode,
 			Status:     httpResp.Status,
 			Body:       strings.TrimSpace(string(body)),
 		}
+		if httpResp.StatusCode == http.StatusTooManyRequests || (httpResp.StatusCode >= 500 && httpResp.StatusCode <= 599) {
+			if ra, ok := parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now()); ok {
+				statusErr.RetryAfter = ra
+			}
+		}
+		return resp, httpResp.StatusCode, statusErr
 	}
 }
 
@@ -488,13 +539,19 @@ func (c *Client) sendWithTimeout(ctx context.Context, method, path string, auth 
 		return fmt.Errorf("read %s response: %w", path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &apiStatusError{
+		statusErr := &apiStatusError{
 			Method:     method,
 			Path:       path,
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       strings.TrimSpace(string(raw)),
 		}
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
+			if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				statusErr.RetryAfter = ra
+			}
+		}
+		return statusErr
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {

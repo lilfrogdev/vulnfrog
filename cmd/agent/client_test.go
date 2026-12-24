@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -290,4 +291,85 @@ func TestClientHeartbeatEvidenceEpoch(t *testing.T) {
 		t.Fatalf("EvidenceEpoch = %q, want %q", got.EvidenceEpoch, want.EvidenceEpoch)
 	}
 	<-requests
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	date := func(d time.Duration) string {
+		return now.Add(d).UTC().Format(http.TimeFormat)
+	}
+	cases := []struct {
+		name   string
+		header string
+		want   time.Duration
+		ok     bool
+	}{
+		{name: "seconds", header: "5", want: 5 * time.Second, ok: true},
+		{name: "trimmed seconds", header: " 12 ", want: 12 * time.Second, ok: true},
+		{name: "zero clamped to min", header: "0", want: minRetryAfter, ok: true},
+		{name: "seconds clamped to max", header: "300", want: maxRetryAfter, ok: true},
+		{name: "overflow clamped to max", header: strings.Repeat("9", 30), want: maxRetryAfter, ok: true},
+		{name: "negative rejected", header: "-5", want: 0, ok: false},
+		{name: "non-digit rejected", header: "5x", want: 0, ok: false},
+		{name: "empty rejected", header: "   ", want: 0, ok: false},
+		{name: "garbage rejected", header: "soon", want: 0, ok: false},
+		{name: "future HTTP date", header: date(10 * time.Second), want: 10 * time.Second, ok: true},
+		{name: "past HTTP date clamped to min", header: date(-30 * time.Second), want: minRetryAfter, ok: true},
+		{name: "far future HTTP date clamped to max", header: date(2 * time.Hour), want: maxRetryAfter, ok: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tc.header, now)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("parseRetryAfter(%q) = (%s, %v), want (%s, %v)", tc.header, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestClientRetryAfterStatusErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		status int
+		header string
+		want   time.Duration
+	}{
+		{name: "snapshot 429", method: "snapshot", status: http.StatusTooManyRequests, header: "5", want: 5 * time.Second},
+		{name: "heartbeat 503", method: "heartbeat", status: http.StatusServiceUnavailable, header: "12", want: 12 * time.Second},
+		{name: "heartbeat 429 clamped", method: "heartbeat", status: http.StatusTooManyRequests, header: "300", want: maxRetryAfter},
+		{name: "snapshot 503 invalid ignored", method: "snapshot", status: http.StatusServiceUnavailable, header: "not-a-delay", want: 0},
+		{name: "snapshot 400 ignored", method: "snapshot", status: http.StatusBadRequest, header: "5", want: 0},
+		{name: "pair poll 503", method: "pairpoll", status: http.StatusServiceUnavailable, header: "7", want: 7 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", tc.header)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"limited"}`))
+			}))
+			defer srv.Close()
+			client := NewClient(srv.URL, "secret-token", false)
+			var err error
+			switch tc.method {
+			case "snapshot":
+				_, err = client.SubmitSnapshot(context.Background(), SnapshotRequest{})
+			case "heartbeat":
+				_, err = client.Heartbeat(context.Background(), HeartbeatRequest{})
+			case "pairpoll":
+				_, _, err = client.PairPoll(context.Background(), PairPollRequest{PairingID: "pair-1", PollSecret: "secret"})
+			}
+			var statusErr *apiStatusError
+			if !errors.As(err, &statusErr) {
+				t.Fatalf("error = %v, want *apiStatusError", err)
+			}
+			if statusErr.StatusCode != tc.status {
+				t.Fatalf("StatusCode = %d, want %d", statusErr.StatusCode, tc.status)
+			}
+			if statusErr.RetryAfter != tc.want {
+				t.Fatalf("RetryAfter = %s, want %s", statusErr.RetryAfter, tc.want)
+			}
+		})
+	}
 }
